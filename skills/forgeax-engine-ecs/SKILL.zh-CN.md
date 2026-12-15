@@ -67,7 +67,7 @@ Fiber 决定 ECS 贡献是否存在；`world.update(deltaSeconds)` 仍直接执�
 
 ## 保存的路径与按距离跟随
 
-在 World realm 安装 `@forgeax/engine/path` 的 `pathPlugin()`。普通 keyed SceneAsset 中创作 `Path`、`PathFollower`，通过 Pack/GUID 交付。`FixedUpdate` 在 Scene propagation 前推进带符号 world-unit distance。物理实体选择 desired motion，增加 `DesiredPathPose`，由现有 motor 消费。轴、缩放、重新导入、封闭错误恢复见 [Path README](../../packages/path/README.md)。使用独立 accuracy/World performance gates；真实 Pack/browser/RHI 证据见 [path-follow](../../apps/perf/path-follow)。
+在 World realm 安装 `@forgeax/engine/navigation/path` 的 `pathPlugin()`。普通 keyed SceneAsset 中创作 `Path`、`PathFollower`，通过 Pack/GUID 交付。`FixedUpdate` 在 Scene propagation 前推进带符号 world-unit distance。物理实体选择 desired motion，增加 `DesiredPathPose`，由现有 motor 消费。轴、缩放、重新导入、封闭错误恢复见 [Path README](../../packages/navigation/src/path/README.md)。使用独立 accuracy/World performance gates；真实 Pack/browser/RHI 证据见 [path-follow](../../apps/perf/path-follow)。
 
 ## 曲线驱动关节链
 
@@ -129,6 +129,10 @@ world.replaceSystem(Update, Movement, {
 
 系统归属由注册时选择的 schedule 决定。`after: [FixedUpdate]`、`before: [FixedUpdate]` 仅用于 Update 内固有 fixed-anchor edge，不能用它们替代注册时 schedule 选择。
 
+### 一局与阶段的生命周期
+
+`createWorldScope(world)` 持有一个生命周期（一局、一个阶段、一次暂停）向 World 添加的内容：`scope.spawn(...)`、`scope.adopt(entity)`、`scope.addSystem(schedule, system)`、`scope.insertResource(key, value)`，以及用于租约和监听器的 `scope.defer(release)`。`scope.close()` 按后进先出全部移除，并跳过玩法已自行移除的项；关闭后所有调用返回 `world-scope-closed`，迟到的 `adopt` 会销毁该实体。阶段枚举及其切换规则留在游戏代码中，用 `runIf` 选择系统（见 [`state-machine.ts`](../../packages/engine/examples/state-machine.ts)）。
+
 ### 领域 schedule
 
 非模拟 owner（renderer 的 Render World）通过 `defineSchedule('Name')` 声明阶段，以 token 注册，`world.run(token)` 执行。仅空诊断名被拒绝；同名 token 仍不同。run 只排序自己的 schedule、flush 自己的 commands，不推进 Time，也不由 world.update 驱动。游戏代码使用 Update/FixedUpdate。
@@ -158,6 +162,8 @@ console.log(fixed.droppedSeconds, fixed.droppedUpdates);
 `world.update(deltaSeconds)` 验证 finite 非负 delta，按 maxDeltaSeconds clamp，运行 Update 一次，以固定增量排空 FixedUpdate。达到 cap 无法完整追赶时，`FixedTime.droppedSeconds`、`droppedUpdates` 报告丢弃工作，它们是可观察指标，不是错误或 App 级 clamp。
 
 可变积分读 `Time.delta`，绝对时间行为读 `Time.elapsed`，确定性固定模拟读 `FixedTime.delta`。手动 World 可用 `world.update(0)` 运行零 delta 帧。
+
+冷却、延时、生存期和缓动不必手写倒计时：使用 `@forgeax/engine/scene` 的 `Timer`（缓动字段写入再加 `Tween`）。它们跟随暂停与时间缩放，每个 timer 可选 update、fixed 或 unscaled 时钟（见 `packages/scene/README.md` 的 Timers and tweens）。
 
 后端 completion fence 仅在 update 驱动、`catchUp: 'substeps'` 的 FixedUpdate 内使用 `deferFixedStep(world, completion)`，resolve 前采用后端结果。ECS 保留余下 systems、commands、原始 catch-up budget；reject/poison 丢弃保留 commands，不重试部分工作。系统保持同步，不跨边界保留借用 query/arena view。World.run 和 aggregate catch-up 不支持 deferral。见 [ECS 调度契约](../../packages/ecs/README.md#schedules-time-and-resources)。
 

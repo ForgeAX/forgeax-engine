@@ -16,14 +16,12 @@ import {
   type Renderer,
 } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   type EncodedTape,
   openReplay,
   replayDeviceRequest,
 } from '@forgeax/engine-rhi-debug';
-import * as captureWebgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { createMaterialPackCooker } from '@forgeax/engine-shader-compiler';
 import { type AssetHandle, createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
@@ -35,6 +33,8 @@ import { surfaceEvidenceGuid } from '../../../../apps/preview/src/surface-standa
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
+import * as captureWebgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { createDevImportTransport } from '../dev-import-transport';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';

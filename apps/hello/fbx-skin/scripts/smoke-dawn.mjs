@@ -112,7 +112,7 @@ try {
 // --- 1. dawn.node binding setup ---
 let create, globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   throw new Error(`[smoke] FAIL - dawn.node import: ${err instanceof Error ? err.message : String(err)}`);
 }
@@ -255,7 +255,7 @@ try {
 const { createWorldContext, ENTITY_NULL_RAW, World } = await import('@forgeax/engine-ecs');
 const { scenePlugin, Transform } = await import('@forgeax/engine-scene');
 const { Camera, DirectionalLight, renderComponentsPlugin } = await import('@forgeax/engine-render');
-const { Skin, skinningPlugin } = await import('@forgeax/engine-skinning');
+const { Skin, skinningPlugin } = await import('@forgeax/engine-geometry/skinning');
 const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { SceneInstance } = await import('@forgeax/engine-render');
 const {

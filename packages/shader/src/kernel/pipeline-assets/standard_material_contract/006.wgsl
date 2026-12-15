@@ -1,0 +1,1 @@
+  @location(__FX_TPL_0__) local_pos: vec3<f32>,

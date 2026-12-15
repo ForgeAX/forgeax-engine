@@ -16,7 +16,7 @@ const targetFrames = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
 const hdrGuid = '019e4a26-3c29-7420-af5d-20f2724a16b0';
 const tintGuid = '019e3969-1d46-79d1-9d22-ffd8c6859c64';
 const errors = [];
-const { create, globals } = await import('@forgeax/engine-dawn-node');
+const { create, globals } = await import('upstream-webgpu');
 Object.assign(globalThis, globals);
 if (!globalThis.navigator) Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
 const gpu = create([]);

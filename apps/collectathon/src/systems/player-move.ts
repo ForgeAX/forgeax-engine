@@ -6,12 +6,12 @@ import { PhysicsWorldResource } from '@forgeax/engine-physics';
 //   (1) two guards (D-9): PhysicsWorld resource present + hasBody(player) -- the
 //       Rapier WASM loads async, so the first frames must no-op rather than throw
 //   (2) planar intent from WASD, rotated into the camera's XZ basis
-//   (3) vertical velocity integrated from gravity + grounded jump (D-8: grounded
-//       read as a real boolean, compared === true, NEVER !== 0)
-//   (4) PhysicsWorld.moveAndSlide writes the parent Transform.local
+//   (3) stepCharacterMotor owns gravity, jump and landing and writes the parent
+//       Transform through PhysicsWorld.moveAndSlide
+//   (4) the grounded flag is read back as a real boolean (D-8: === true, NEVER !== 0)
 //   (5) third-person camera follows the player at a fixed orbit offset
 //
-// The pure decision helpers (planarIntent / readGrounded / integrateVertical)
+// The pure decision helpers (planarIntent / readGrounded)
 // are exported and unit-tested in __tests__/player-move.test.ts; the closure
 // system fn wires them to the live app input + physics.
 
@@ -21,14 +21,15 @@ import { INPUT_SNAPSHOT_RESOURCE_KEY, InputFrameStartScan } from '@forgeax/engin
 import type { Mat4Like, Vec3 } from '@forgeax/engine-math';
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import type { PhysicsWorld } from '@forgeax/engine-physics';
-import { CharacterController } from '@forgeax/engine-physics';
+import { CharacterController, stepCharacterMotor } from '@forgeax/engine-physics';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { PlayerMoveOrder } from '../system-order';
 
 import { readDt } from './frame-time';
 
 export const MOVE_SPEED = 4; // units/second planar
-export const GRAVITY = -12; // units/second^2
+// CharacterMotor tuning, applied where the player is spawned.
+export const GRAVITY = 12; // units/second^2, downward
 export const JUMP_SPEED = 6; // units/second initial upward
 
 // Facing: humanoid.fbx authors the rig facing +Z in model space (after the
@@ -101,35 +102,6 @@ export function planarIntent(snap: KeyboardLike): { dx: number; dz: number } {
   return { dx, dz };
 }
 
-export interface VerticalState {
-  readonly velocity: number;
-  readonly grounded: boolean;
-  readonly jump: boolean;
-}
-export interface VerticalParams {
-  readonly gravity: number;
-  readonly jumpSpeed: number;
-  readonly dt: number;
-}
-
-/**
- * Integrate one vertical-velocity step. Grounded + jump applies the jump
- * impulse; otherwise gravity accumulates. When grounded and falling, the result
- * is clamped to a single gravity step (snap-to-ground glue) so a long fall does
- * not build up while standing.
- */
-export function integrateVertical(state: VerticalState, params: VerticalParams): number {
-  let v = state.velocity;
-  if (state.grounded && state.jump) {
-    v = params.jumpSpeed;
-  }
-  v += params.gravity * params.dt;
-  if (state.grounded && !state.jump && v < 0) {
-    v = params.gravity * params.dt;
-  }
-  return v;
-}
-
 /**
  * One-way movement signal produced by player-move and consumed by player-anim.
  *
@@ -164,7 +136,6 @@ export function createMoveSystem(
   camera: EntityHandle,
   signal: PlayerMoveSignal,
 ): System<readonly []> {
-  let verticalVel = 0;
   // Scratch vectors reused per frame (no per-frame allocation in the hot path).
   const fwd = vec3.create();
   const right = vec3.create();
@@ -195,18 +166,16 @@ export function createMoveSystem(
       const basis = cameraPlanarBasis(world, camera, fwd, right);
       const rightX = right[0] ?? 1;
       const rightZ = right[2] ?? 0;
-      const moveX = (rightX * intent.dx + basis.fwdX * -intent.dz) * MOVE_SPEED * dt;
-      const moveZ = (rightZ * intent.dx + basis.fwdZ * -intent.dz) * MOVE_SPEED * dt;
+      const moveX = (rightX * intent.dx + basis.fwdX * -intent.dz) * MOVE_SPEED;
+      const moveZ = (rightZ * intent.dx + basis.fwdZ * -intent.dz) * MOVE_SPEED;
 
-      const grounded = readGrounded(world as unknown as WorldGetLike, player);
-      const jump = snap ? snap.keyboard.down(' ') : false;
-      verticalVel = integrateVertical(
-        { velocity: verticalVel, grounded, jump },
-        { gravity: GRAVITY, jumpSpeed: JUMP_SPEED, dt },
+      stepCharacterMotor(
+        world,
+        pw,
+        player,
+        { velocityX: moveX, velocityZ: moveZ, jump: snap ? snap.keyboard.down(' ') : false },
+        dt,
       );
-      const dy = verticalVel * dt;
-
-      pw.moveAndSlide(player, vec3.create(moveX, dy, moveZ));
 
       // Face the planar move direction. moveAndSlide writes back ONLY position
       // (rapier3d computeMove sets Transform.pos + grounded, never rotation), so
@@ -223,10 +192,7 @@ export function createMoveSystem(
       // Publish the locomotion signal for player-anim (one-way producer).
       signal.moving = intent.dx !== 0 || intent.dz !== 0;
 
-      // Landed -> reset accumulated fall so the next jump starts clean.
-      const groundedNow = readGrounded(world as unknown as WorldGetLike, player);
-      if (groundedNow) verticalVel = 0;
-      signal.grounded = groundedNow;
+      signal.grounded = readGrounded(world as unknown as WorldGetLike, player);
 
       followCamera(world, player, camera);
     },

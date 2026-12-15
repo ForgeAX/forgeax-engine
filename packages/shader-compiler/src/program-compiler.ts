@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { serialize } from 'node:v8';
 import { threadId } from 'node:worker_threads';
-import { composeShader } from '@forgeax/engine-naga';
 import { ok } from '@forgeax/engine-types';
 import {
   type CompileOptions,
@@ -11,6 +10,7 @@ import {
   compileShaderWithComposition,
 } from './compile.js';
 import { freezeCompilerValue } from './frozen.js';
+import { composeShader } from './naga/index.js';
 import { canonicalizePortableWgsl } from './wgsl-compat.js';
 
 let nextCompilerInstance = 0;

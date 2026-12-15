@@ -14,8 +14,8 @@ import {
   type TextureFormatCode,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
-import type { TextureFormat } from '@forgeax/engine-rhi';
 import { IBL_PREFILTER_PMREM_WGSL } from '@forgeax/engine-shader';
+import type { TextureFormat } from '@forgeax/engine-types';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_COPY_SRC,

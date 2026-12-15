@@ -7,8 +7,7 @@ import {
   defineComponent,
   type EntityHandle,
 } from '@forgeax/engine-ecs';
-import { inState } from '@forgeax/engine-state';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 import { scoringTargetEntities, type ScoringTargetQuery } from './scoring-target';
 
 const INITIAL_HEALTH = 100;
@@ -66,7 +65,7 @@ export function installTargetHealth(world: World, targetQuery: ScoringTargetQuer
 
   const systemToken1 = defineSystem({
     name: 'game-target-health-contiguous',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     queries: [],
     fn: () => {
       const dt = world.getResource(Time).delta;

@@ -3,6 +3,7 @@ import {
   getGlobalForgeaxNative,
   type NativeExtensionRegistry,
 } from '@forgeax/engine-native-runtime/cabi';
+import { decodeTangentFrame32Word } from '../pipeline/standard-material-contract.js';
 // Opt-in Node-API native Rust wgpu 30 dedicated OS render thread backend for @forgeax/engine-render-kernel.
 // Keeps the main `@forgeax/engine-render-kernel` entrypoint 100% browser-portable while enabling
 // off-main-thread culling, pass planning, and native Metal/DX12/Vulkan command encoding in Node hosts.
@@ -44,6 +45,12 @@ import type { NativeVideoDecoder } from './video.js';
 import type { NativeDrawableSize } from './viewport.js';
 
 export {
+  type NativeRhiReplaySessionInfo,
+  type OpenedNativeRhiReplay,
+  type OpenNativeRhiReplayOptions,
+  openNativeRhiReplaySession,
+} from './rhi-replay.js';
+export {
   createNativeWindowPointerLock,
   dispatchNativeWindowUiInput,
   type NativeWindowUiInput,
@@ -51,10 +58,277 @@ export {
 export { type NativeVideoDecoder, NativeVideoLayer } from './video.js';
 export { type NativeDrawableSize, type NativeViewport, resolveNativeViewport } from './viewport.js';
 
+function jsonNum(v: number | undefined): string {
+  return v !== undefined && Number.isFinite(v) ? String(v) : 'null';
+}
+
+export const PIPELINED_CULL_RECORD_FLOATS = 22;
+export const PIPELINED_CULL_RECORD_BYTES = PIPELINED_CULL_RECORD_FLOATS * 4;
+const EMPTY_CULLS_BYTES = new Uint8Array(0);
+
+/** Reusable scratch buffer for zero-allocation binary cull packing. */
+export interface PipelinedCullBinaryScratch {
+  f32: Float32Array;
+  u32: Uint32Array;
+  u8: Uint8Array;
+}
+
+/**
+ * Packs `KernelCullParams[]` into fixed 88-byte little-endian binary records
+ * (`viewProj[16]`, `cameraPos[3]`, `layerMask: u32`, `flags: u32`, `lodBias: f32`),
+ * eliminating per-frame JSON formatting and Rust `serde_json` parsing.
+ */
+export function packPipelinedCullsBinary(
+  culls: readonly KernelCullParams[] | undefined,
+  scratch?: PipelinedCullBinaryScratch,
+): Uint8Array {
+  if (culls === undefined || culls.length === 0) return EMPTY_CULLS_BYTES;
+  const count = culls.length;
+  const neededFloats = count * PIPELINED_CULL_RECORD_FLOATS;
+  let f32: Float32Array;
+  let u32: Uint32Array;
+  let u8: Uint8Array;
+  if (scratch !== undefined) {
+    if (scratch.f32.length < neededFloats) {
+      const cap = Math.max(neededFloats, scratch.f32.length * 2, PIPELINED_CULL_RECORD_FLOATS * 8);
+      const buf = new ArrayBuffer(cap * 4);
+      scratch.f32 = new Float32Array(buf);
+      scratch.u32 = new Uint32Array(buf);
+      scratch.u8 = new Uint8Array(buf);
+    }
+    f32 = scratch.f32;
+    u32 = scratch.u32;
+    u8 = scratch.u8;
+  } else {
+    const buf = new ArrayBuffer(neededFloats * 4);
+    f32 = new Float32Array(buf);
+    u32 = new Uint32Array(buf);
+    u8 = new Uint8Array(buf);
+  }
+  for (let i = 0; i < count; i++) {
+    const c = culls[i] as KernelCullParams;
+    const base = i * PIPELINED_CULL_RECORD_FLOATS;
+    const vp = c.viewProj;
+    for (let j = 0; j < 16; j++) {
+      f32[base + j] = vp[j] ?? 0;
+    }
+    const cp = c.cameraPos;
+    f32[base + 16] = cp[0] ?? 0;
+    f32[base + 17] = cp[1] ?? 0;
+    f32[base + 18] = cp[2] ?? 0;
+    u32[base + 19] = (c.layerMask ?? 0xffff_ffff) >>> 0;
+    u32[base + 20] = (c.flags ?? 0) >>> 0;
+    f32[base + 21] = c.lodBias ?? 0;
+  }
+  return u8.subarray(0, count * PIPELINED_CULL_RECORD_BYTES);
+}
+
+/**
+ * Serializes `KernelCullParams[]` directly to JSON without allocating intermediate
+ * `Array.from(viewProj)` copies or wrapper objects per frame.
+ */
+export function serializePipelinedCullsJson(
+  culls: readonly KernelCullParams[] | undefined,
+): string {
+  if (culls === undefined || culls.length === 0) return '[]';
+  let out = '[';
+  for (let i = 0; i < culls.length; i++) {
+    const c = culls[i] as KernelCullParams;
+    const vp = c.viewProj;
+    const cp = c.cameraPos;
+    if (i > 0) out += ',';
+    out += '{"viewProj":[';
+    for (let j = 0; j < vp.length; j++) {
+      if (j > 0) out += ',';
+      out += jsonNum(vp[j]);
+    }
+    out += `],"cameraPos":[${jsonNum(cp[0])},${jsonNum(cp[1])},${jsonNum(cp[2])}],"layerMask":${jsonNum(
+      c.layerMask ?? 0xffff_ffff,
+    )},"flags":${jsonNum(c.flags ?? 0)},"lodBias":${jsonNum(c.lodBias ?? 0)}}`;
+  }
+  out += ']';
+  return out;
+}
+
 export interface NativeReadbackTexture {
   readonly width: number;
   readonly height: number;
   readonly pixels: Uint8Array;
+}
+
+export interface NativeRhiCaptureOptions {
+  /** Number of consecutive frames to capture (default: 1). */
+  readonly frames?: number;
+  /** Optional output `.rhitape` path written atomically on the native worker without copying raw tape bytes to JS. */
+  readonly outputPath?: string;
+  /** Maximum byte size for any single snapshotted pre-capture resource (default: 64 MiB). */
+  readonly maxResourceBytes?: number;
+  /** Total pre-capture snapshot byte budget across all live resources (default: 256 MiB). */
+  readonly byteBudget?: number;
+  /** Blob compression policy (`'auto'` | `'gzip'` | `'none'`, default: `'auto'`). */
+  readonly compression?: 'auto' | 'gzip' | 'none';
+}
+
+export type NativeRhiCaptureResult =
+  | {
+      readonly kind: 'bytes';
+      readonly digest: string;
+      readonly bytes: Uint8Array;
+    }
+  | {
+      readonly kind: 'rhi-tape';
+      readonly digest: string;
+      readonly path: string;
+      readonly bytes: number;
+    };
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function rotr32(x: number, n: number): number {
+  return (x >>> n) | (x << (32 - n));
+}
+
+/** Pure-JS FIPS 180-4 SHA-256 (zero `node:crypto` dependency so V8 Host `native-cabi` stays self-contained). */
+function hasRhiTapeMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 19 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x48 &&
+    bytes[2] === 0x49 &&
+    bytes[3] === 0x54 &&
+    bytes[4] === 0x41 &&
+    bytes[5] === 0x50 &&
+    bytes[6] === 0x45
+  );
+}
+
+function decodeNativeRhiCapturePayload(
+  raw: Uint8Array,
+): Result<NativeRhiCaptureResult, KernelError> {
+  const copy = new Uint8Array(raw.byteLength);
+  copy.set(raw);
+  if (hasRhiTapeMagic(copy)) {
+    return ok({
+      kind: 'bytes',
+      digest: sha256Prefixed(copy),
+      bytes: copy,
+    });
+  }
+  try {
+    const text = new TextDecoder().decode(copy);
+    const parsed = JSON.parse(text) as {
+      kind?: string;
+      digest?: string;
+      path?: string;
+      bytes?: number;
+    };
+    if (
+      parsed.kind === 'rhi-tape' &&
+      typeof parsed.digest === 'string' &&
+      typeof parsed.path === 'string' &&
+      typeof parsed.bytes === 'number'
+    ) {
+      return ok({
+        kind: 'rhi-tape',
+        digest: parsed.digest,
+        path: parsed.path,
+        bytes: parsed.bytes,
+      });
+    }
+    return kernelErr(
+      'kernel-backend-runtime-error',
+      'NativeRenderKernel.captureRhiFrame',
+      'valid RHITAPE binary or rhi-tape JSON reference',
+      `unexpected capture payload: ${text.slice(0, 120)}`,
+    );
+  } catch (err) {
+    return kernelErr(
+      'kernel-backend-runtime-error',
+      'NativeRenderKernel.captureRhiFrame',
+      'valid RHITAPE binary or rhi-tape JSON reference',
+      String(err),
+    );
+  }
+}
+
+function sha256Prefixed(data: Uint8Array): string {
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const len = data.byteLength;
+  const bitLenHi = Math.floor((len * 8) / 0x100000000);
+  const bitLenLo = (len * 8) >>> 0;
+  const paddedLen = (len + 9 + 63) & ~63;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(data);
+  padded[len] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(paddedLen - 8, bitLenHi, false);
+  dv.setUint32(paddedLen - 4, bitLenLo, false);
+
+  const w = new Uint32Array(64);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = dv.getUint32(off + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const w15 = w[i - 15] ?? 0;
+      const w2 = w[i - 2] ?? 0;
+      const s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3);
+      const s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10);
+      w[i] = ((w[i - 16] ?? 0) + s0 + (w[i - 7] ?? 0) + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i++) {
+      const s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + s1 + ch + (SHA256_K[i] ?? 0) + (w[i] ?? 0)) >>> 0;
+      const s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (s0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  const hex = (n: number) => (n >>> 0).toString(16).padStart(8, '0');
+  return `sha256:${hex(h0)}${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}${hex(h5)}${hex(h6)}${hex(h7)}`;
 }
 
 export type AndroidBackendPolicy = 'conservative' | 'permissive';
@@ -145,12 +419,18 @@ export interface NativeThreadStats {
   readonly poolMemoryBytes: number;
   readonly deviceGeneration: number;
   readonly recoveryCount: number;
+  readonly lastPassCount?: number;
+  readonly lastDrawCount?: number;
+  readonly lastSceneDrawCount?: number;
+  readonly lastTriangleCount?: number;
   readonly surfaceFormat?: string;
   readonly adapterName: string;
   readonly backendName: string;
   readonly textureCompressionBc?: boolean;
   readonly textureCompressionEtc2?: boolean;
   readonly textureCompressionAstc?: boolean;
+  readonly timestampQuery?: boolean;
+  readonly timestampPeriodNs?: number;
   readonly maxTextureArrayLayers?: number;
   readonly rayQuery?: boolean;
   readonly maxBlasPrimitiveCount?: number;
@@ -208,6 +488,7 @@ export interface NativeAddonHandle {
   ): void;
   supportsCompute?(): boolean;
   supportsScene4Bgl?(): boolean;
+  supportsSplitVertexStreams?(): boolean;
   supportsForwardExtras?(): boolean;
   supportsExtendedLighting?(): boolean;
   commitSceneDelta(bytes: Uint8Array): number;
@@ -228,7 +509,7 @@ export interface NativeAddonHandle {
     width: number,
     height: number,
     deltaBytes: Uint8Array | null,
-    cullsJson: string,
+    cullsPayload: Uint8Array | string,
     inputCmds: Uint32Array,
     uniformBytes: Uint8Array,
   ): number;
@@ -243,12 +524,22 @@ export interface NativeAddonHandle {
   flush(): void;
   trimPoolTextures(): number;
   recoverDevice(): number;
+  armRhiCapture?(optionsJson?: string): number;
+  takeRhiCapture?(captureId: number): Uint8Array;
   stats(): NativeThreadStats;
+  setPassLabels?(labels: readonly string[]): void;
+  enablePassTiming?(maxPasses?: number, maxFrames?: number): boolean;
+  takePassTimingJson?(): string;
   dispose(): void;
 }
 
 export interface NativeAddonModule {
   nativeKernelVersion(): string;
+  rhiReplayOpen?: (tapeBytes: Uint8Array) => number;
+  rhiReplayInfoJson?: (session: number) => string;
+  rhiReplayReadResources?: (session: number, requestJson: string) => Uint8Array;
+  rhiReplayTimeFrame?: (session: number, optionsJson?: string) => Uint8Array;
+  rhiReplayClose?: (session: number) => void;
   NativeRenderKernelHandle: new (
     maxInFlight?: number,
     windowOptionsJson?: string | null,
@@ -809,6 +1100,11 @@ export class NativeRenderKernel {
   private pendingFrameId = 0;
   private pendingWidth = 1;
   private pendingHeight = 1;
+  private readonly pendingRhiCaptures = new Map<
+    number,
+    (res: Result<NativeRhiCaptureResult, KernelError>) => void
+  >();
+  private rhiCapturePollTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly addon: NativeAddonModule,
@@ -834,10 +1130,13 @@ export class NativeRenderKernel {
     const updateMaterialParams = this.handle.updateMaterialParams?.bind(this.handle);
     const setSkinJoints = this.handle.setSkinJoints?.bind(this.handle);
     const uploadVisibleSurfaceData = this.handle.uploadVisibleSurfaceData?.bind(this.handle);
+    const splitVertexStreams = this.handle.supportsSplitVertexStreams?.() === true;
     this.assets = {
-      supportsSplitVertexStreams: false,
+      supportsSplitVertexStreams: splitVertexStreams,
       createMesh: (desc, vertexBytes, indexBytes) => {
-        const { cleanDesc, interleavedBytes } = reinterleaveStandardMeshStreams(desc, vertexBytes);
+        const { cleanDesc, interleavedBytes } = splitVertexStreams
+          ? { cleanDesc: desc, interleavedBytes: vertexBytes }
+          : reinterleaveStandardMeshStreams(desc, vertexBytes);
         return this.wrap(
           'createMesh',
           () =>
@@ -869,6 +1168,7 @@ export class NativeRenderKernel {
               ),
           }),
       destroyMesh: (id) => this.wrap('destroyMesh', () => this.handle.destroyMesh(id)),
+      nativeEnvPrefilter: true,
       createTexture: (desc, initialBytes) =>
         this.wrap(
           'createTexture',
@@ -916,11 +1216,16 @@ export class NativeRenderKernel {
         ),
       destroySampler: (id) => this.wrap('destroySampler', () => this.handle.destroySampler(id)),
       registerShaderProgram: (desc) => {
+        const { vertexStreamMask: _nativeStreamMask, ...nativeDesc } = desc;
+        const effectiveDesc =
+          this.assets.supportsSplitVertexStreams && _nativeStreamMask !== undefined
+            ? desc
+            : nativeDesc;
         const noColorTargets =
-          (desc.colorFormats !== undefined || desc.colorTargets !== undefined) &&
-          (desc.colorFormats?.length ?? 0) === 0 &&
-          (desc.colorTargets?.length ?? 0) === 0;
-        const payload = noColorTargets ? { ...desc, noColorTargets: true } : desc;
+          (effectiveDesc.colorFormats !== undefined || effectiveDesc.colorTargets !== undefined) &&
+          (effectiveDesc.colorFormats?.length ?? 0) === 0 &&
+          (effectiveDesc.colorTargets?.length ?? 0) === 0;
+        const payload = noColorTargets ? { ...effectiveDesc, noColorTargets: true } : effectiveDesc;
         return this.wrap(
           'registerShaderProgram',
           () => this.handle.registerShaderProgram(JSON.stringify(payload)) as ShaderProgramId,
@@ -1017,7 +1322,7 @@ export class NativeRenderKernel {
   }
 
   submitFrame(recorder: FrameRecorder): Result<NativeFrameReceipt, KernelError> {
-    return this.wrap('submitFrame', () => {
+    const submitted = this.wrap<NativeFrameReceipt>('submitFrame', () => {
       const r = this.handle.submitFrameSync(recorder.commandSlice, recorder.uniformDataSlice);
       return {
         frameId: r.frameId,
@@ -1026,6 +1331,8 @@ export class NativeRenderKernel {
         submittedPassCount: r.submittedPassCount,
         mergedPassCount: r.mergedPassCount,
         submittedDrawCount: r.submittedDrawCount,
+        submittedSceneDrawCount: r.submittedSceneDrawCount,
+        submittedTriangleCount: r.submittedTriangleCount,
         submittedIndirectCount: r.submittedIndirectCount,
         pendingPipelineCount: r.pendingPipelineCount,
         firstMissingObjectId: r.firstMissingObjectId,
@@ -1040,6 +1347,10 @@ export class NativeRenderKernel {
         submittedBitmap: r.submittedBitmap,
       };
     });
+    if (this.pendingRhiCaptures.size > 0) {
+      this.pollPendingRhiCaptures();
+    }
+    return submitted;
   }
 
   /**
@@ -1058,6 +1369,15 @@ export class NativeRenderKernel {
     return this.recorder;
   }
 
+  private readonly cullBinaryScratch: PipelinedCullBinaryScratch = (() => {
+    const buf = new ArrayBuffer(PIPELINED_CULL_RECORD_BYTES * 8);
+    return {
+      f32: new Float32Array(buf),
+      u32: new Uint32Array(buf),
+      u8: new Uint8Array(buf),
+    };
+  })();
+
   /**
    * Non-blocking fire-and-forget frame submission to the dedicated OS render thread.
    * Offloads SceneDelta application, frustum/light culling, two-pass RT planning,
@@ -1071,29 +1391,22 @@ export class NativeRenderKernel {
     },
   ): Result<number, KernelError> {
     const deltaBytes = options?.delta !== undefined ? options.delta.finish() : null;
-    const cullsJson =
-      options?.culls === undefined || options.culls.length === 0
-        ? '[]'
-        : JSON.stringify(
-            options.culls.map((c) => ({
-              viewProj: Array.from(c.viewProj),
-              cameraPos: c.cameraPos,
-              layerMask: c.layerMask ?? 0xffff_ffff,
-              flags: c.flags ?? 0,
-              lodBias: c.lodBias ?? 0,
-            })),
-          );
-    return this.wrap('submitPipelinedFrameAsync', () =>
+    const cullsBytes = packPipelinedCullsBinary(options?.culls, this.cullBinaryScratch);
+    const res = this.wrap('submitPipelinedFrameAsync', () =>
       this.handle.submitPipelinedFrameAsync(
         this.pendingFrameId,
         this.pendingWidth,
         this.pendingHeight,
         deltaBytes,
-        cullsJson,
+        cullsBytes,
         recorder.commandSlice,
         recorder.uniformDataSlice,
       ),
     );
+    if (this.pendingRhiCaptures.size > 0) {
+      this.ensureRhiCapturePolling();
+    }
+    return res;
   }
 
   readbackPoolTexture(slotId: number): Result<NativeReadbackTexture, KernelError> {
@@ -1228,8 +1541,111 @@ export class NativeRenderKernel {
     return res;
   }
 
+  /**
+   * Arms a native `.rhitape` v7 frame capture on the dedicated Rust `wgpu` render thread
+   * and resolves automatically once the target frame(s) complete submission.
+   */
+  async captureRhiFrame(
+    options?: NativeRhiCaptureOptions,
+  ): Promise<Result<NativeRhiCaptureResult, KernelError>> {
+    const armFn = this.handle.armRhiCapture;
+    if (typeof armFn !== 'function' || typeof this.handle.takeRhiCapture !== 'function') {
+      return kernelErr(
+        'kernel-capability-unsupported',
+        'NativeRenderKernel.captureRhiFrame',
+        'native addon built with rhi-debug support',
+        'rebuild @forgeax/engine-native-runtime with feature rhi-debug enabled',
+      );
+    }
+    const payload: Record<string, unknown> = {
+      frames: Math.max(1, Math.floor(options?.frames ?? 1)),
+    };
+    if (options?.outputPath !== undefined && options.outputPath.length > 0) {
+      payload.outputPath = options.outputPath;
+    }
+    if (options?.maxResourceBytes !== undefined) {
+      payload.maxResourceBytes = options.maxResourceBytes;
+    }
+    if (options?.byteBudget !== undefined) {
+      payload.byteBudget = options.byteBudget;
+    }
+    if (options?.compression !== undefined) {
+      payload.compression = options.compression;
+    }
+    const armed = this.wrap('armRhiCapture', () =>
+      armFn.call(this.handle, JSON.stringify(payload)),
+    );
+    if (!armed.ok) return armed;
+    const captureId = armed.value;
+    return new Promise<Result<NativeRhiCaptureResult, KernelError>>((resolve) => {
+      this.pendingRhiCaptures.set(captureId, resolve);
+      this.ensureRhiCapturePolling();
+    });
+  }
+
+  private ensureRhiCapturePolling(): void {
+    if (this.rhiCapturePollTimer !== null || this.pendingRhiCaptures.size === 0) {
+      return;
+    }
+    this.rhiCapturePollTimer = setTimeout(() => {
+      this.rhiCapturePollTimer = null;
+      this.pollPendingRhiCaptures();
+      if (this.pendingRhiCaptures.size > 0) {
+        this.ensureRhiCapturePolling();
+      }
+    }, 2);
+  }
+
+  private pollPendingRhiCaptures(): void {
+    const takeFn = this.handle.takeRhiCapture;
+    if (this.pendingRhiCaptures.size === 0 || typeof takeFn !== 'function') {
+      return;
+    }
+    for (const [captureId, resolve] of Array.from(this.pendingRhiCaptures.entries())) {
+      const polled = this.wrap('takeRhiCapture', () => takeFn.call(this.handle, captureId));
+      if (!polled.ok) {
+        this.pendingRhiCaptures.delete(captureId);
+        resolve(polled);
+        continue;
+      }
+      if (polled.value.byteLength === 0) {
+        continue;
+      }
+      this.pendingRhiCaptures.delete(captureId);
+      resolve(decodeNativeRhiCapturePayload(polled.value));
+    }
+    if (this.pendingRhiCaptures.size === 0 && this.rhiCapturePollTimer !== null) {
+      clearTimeout(this.rhiCapturePollTimer);
+      this.rhiCapturePollTimer = null;
+    }
+  }
+
   getThreadStats(): Result<NativeThreadStats, KernelError> {
     return this.wrap('getThreadStats', () => this.handle.stats());
+  }
+
+  setPassLabels(labels: readonly string[]): void {
+    try {
+      this.handle.setPassLabels?.(labels);
+    } catch {
+      // Optional diagnostic labels; ignore if older native binary lacks hook.
+    }
+  }
+
+  enablePassTiming(maxPasses = 256, maxFrames = 4): boolean {
+    try {
+      return Boolean(this.handle.enablePassTiming?.(maxPasses, maxFrames));
+    } catch {
+      return false;
+    }
+  }
+
+  takePassTimingJson(): string {
+    try {
+      return this.handle.takePassTimingJson?.() ?? '';
+    } catch {
+      return '';
+    }
   }
 
   /**
@@ -1286,6 +1702,23 @@ export class NativeRenderKernel {
   }
 
   dispose(): void {
+    if (this.rhiCapturePollTimer !== null) {
+      clearTimeout(this.rhiCapturePollTimer);
+      this.rhiCapturePollTimer = null;
+    }
+    if (this.pendingRhiCaptures.size > 0) {
+      for (const resolve of this.pendingRhiCaptures.values()) {
+        resolve(
+          kernelErr(
+            'kernel-backend-runtime-error',
+            'NativeRenderKernel.captureRhiFrame',
+            'frame submitted before kernel disposal',
+            'NativeRenderKernel was disposed while an RHI frame capture was still armed',
+          ),
+        );
+      }
+      this.pendingRhiCaptures.clear();
+    }
     this.trimListeners.clear();
     this.handle.dispose();
   }
@@ -1414,7 +1847,15 @@ export {
 interface SoaAttrField {
   readonly baseByte: number;
   readonly strideByte: number;
+  readonly format: GPUVertexFormat;
   readonly count: number;
+}
+
+function formatComponents(fmt: GPUVertexFormat): number {
+  if (fmt.endsWith('x2')) return 2;
+  if (fmt.endsWith('x3')) return 3;
+  if (fmt.endsWith('x4')) return 4;
+  return 1;
 }
 
 function findSoaAttrField(
@@ -1425,16 +1866,39 @@ function findSoaAttrField(
   for (const s of streams) {
     for (const a of s.attributes) {
       if (a.shaderLocation === location) {
-        const comp = a.format === 'float32x2' ? 2 : a.format === 'float32x3' ? 3 : 4;
         return {
           baseByte: s.offset + a.offset,
           strideByte: s.arrayStride,
-          count: Math.min(comp, maxComponents),
+          format: a.format,
+          count: Math.min(formatComponents(a.format), maxComponents),
         };
       }
     }
   }
   return undefined;
+}
+
+function readAttrComponent(
+  view: DataView,
+  byteOffset: number,
+  fmt: GPUVertexFormat,
+  comp: number,
+): number {
+  if (fmt.startsWith('float32')) return view.getFloat32(byteOffset + comp * 4, true);
+  if (fmt.startsWith('uint16')) return view.getUint16(byteOffset + comp * 2, true);
+  if (fmt.startsWith('uint8')) return view.getUint8(byteOffset + comp);
+  if (fmt.startsWith('unorm16')) return view.getUint16(byteOffset + comp * 2, true) / 65535;
+  if (fmt.startsWith('snorm16'))
+    return Math.max(-1, view.getInt16(byteOffset + comp * 2, true) / 32767);
+  if (fmt.startsWith('unorm8')) return view.getUint8(byteOffset + comp) / 255;
+  if (fmt.startsWith('snorm8')) return Math.max(-1, view.getInt8(byteOffset + comp) / 127);
+  return view.getFloat32(byteOffset + comp * 4, true);
+}
+
+function attrElemBytes(fmt: GPUVertexFormat): number {
+  if (fmt.includes('16')) return 2;
+  if (fmt.includes('8')) return 1;
+  return 4;
 }
 
 function copySoaFieldFloats(
@@ -1443,17 +1907,44 @@ function copySoaFieldFloats(
   field: SoaAttrField | undefined,
   vCount: number,
   out: Float32Array,
+  rowFloats: number,
   dstOffset: number,
 ): void {
   if (field === undefined) return;
   const n = field.count;
+  const needBytes = n * attrElemBytes(field.format);
   for (let v = 0; v < vCount; v++) {
     const srcByte = field.baseByte + v * field.strideByte;
-    if (srcByte + n * 4 > byteLen) break;
-    const dst = v * 12 + dstOffset;
+    if (srcByte + needBytes > byteLen) break;
+    const dst = v * rowFloats + dstOffset;
     for (let c = 0; c < n; c++) {
-      out[dst + c] = view.getFloat32(srcByte + c * 4, true);
+      out[dst + c] = readAttrComponent(view, srcByte, field.format, c);
     }
+  }
+}
+
+function applyTangentFrame32Field(
+  view: DataView,
+  byteLen: number,
+  tfField: SoaAttrField | undefined,
+  vCount: number,
+  out: Float32Array,
+  rowFloats: number,
+): void {
+  if (tfField === undefined) return;
+  const decoded = new Float32Array(7);
+  for (let v = 0; v < vCount; v++) {
+    const srcByte = tfField.baseByte + v * tfField.strideByte;
+    if (srcByte + 4 > byteLen) break;
+    decodeTangentFrame32Word(view.getUint32(srcByte, true), decoded, 0);
+    const d = v * rowFloats;
+    out[d + 3] = decoded[0] ?? 0;
+    out[d + 4] = decoded[1] ?? 1;
+    out[d + 5] = decoded[2] ?? 0;
+    out[d + 8] = decoded[3] ?? 1;
+    out[d + 9] = decoded[4] ?? 0;
+    out[d + 10] = decoded[5] ?? 0;
+    out[d + 11] = decoded[6] ?? 1;
   }
 }
 
@@ -1463,50 +1954,73 @@ function applySoaVertexColorFallback(
   colField: SoaAttrField | undefined,
   vCount: number,
   out: Float32Array,
+  rowFloats: number,
 ): void {
   if (colField === undefined) return;
+  const needBytes = colField.count * attrElemBytes(colField.format);
   for (let v = 0; v < vCount; v++) {
-    const dst = v * 12 + 8;
+    const dst = v * rowFloats + 8;
     if ((out[dst + 3] ?? 1) > 1.5) continue;
     const srcByte = colField.baseByte + v * colField.strideByte;
-    if (srcByte + colField.count * 4 > byteLen) break;
-    const r = view.getFloat32(srcByte, true);
+    if (srcByte + needBytes > byteLen) break;
+    const r = readAttrComponent(view, srcByte, colField.format, 0);
     out[dst] = r;
-    out[dst + 1] = colField.count >= 2 ? view.getFloat32(srcByte + 4, true) : r;
-    out[dst + 2] = colField.count >= 3 ? view.getFloat32(srcByte + 8, true) : r;
-    const a = colField.count >= 4 ? view.getFloat32(srcByte + 12, true) : 1;
+    out[dst + 1] = colField.count >= 2 ? readAttrComponent(view, srcByte, colField.format, 1) : r;
+    out[dst + 2] = colField.count >= 3 ? readAttrComponent(view, srcByte, colField.format, 2) : r;
+    const a = colField.count >= 4 ? readAttrComponent(view, srcByte, colField.format, 3) : 1;
     out[dst + 3] = 3.0 + Math.max(0, Math.min(1, a));
   }
 }
 
-/**
- * Re-interleaves split SOA static mesh streams back into standard 48B `[pos(3f), norm(3f), uv(2f), tan(4f)]`
- * layout when a pre-split `MeshAsset` reaches `NativeRenderKernel.assets.createMesh` directly, ensuring both
- * native rasterization and `SceneAccelerationState` HWRT BLAS builders read valid 48B vertices.
- */
 export function reinterleaveStandardMeshStreams(
   desc: KernelMeshDesc,
   vertexBytes: Uint8Array,
 ): { readonly cleanDesc: KernelMeshDesc; readonly interleavedBytes: Uint8Array } {
   const streams = desc.vertexStreams;
-  if (desc.vertexLayoutId !== 1 || streams === undefined || streams.length === 0) {
+  if (streams === undefined || streams.length === 0) {
     return { cleanDesc: desc, interleavedBytes: vertexBytes };
   }
+  const jointsField = findSoaAttrField(streams, 4, 4);
+  const weightsField = findSoaAttrField(streams, 5, 4);
+  const isSkinned =
+    jointsField !== undefined ||
+    weightsField !== undefined ||
+    desc.vertexLayoutId === 2 ||
+    desc.vertexLayoutId === 5 ||
+    desc.vertexLayoutId === 6 ||
+    desc.vertexLayoutId === 9;
+  const rowFloats = isSkinned ? 20 : 12;
   const vCount = Math.max(0, desc.vertexCount | 0);
-  const out = new Float32Array(vCount * 12);
+  const out = new Float32Array(vCount * rowFloats);
   for (let v = 0; v < vCount; v++) {
-    const d = v * 12;
+    const d = v * rowFloats;
     out[d + 4] = 1;
     out[d + 8] = 1;
     out[d + 11] = 1;
+    if (isSkinned) out[d + 16] = 1;
   }
   const view = new DataView(vertexBytes.buffer, vertexBytes.byteOffset, vertexBytes.byteLength);
   const byteLen = vertexBytes.byteLength;
-  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 0, 3), vCount, out, 0);
-  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 1, 3), vCount, out, 3);
-  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 2, 2), vCount, out, 6);
-  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 3, 4), vCount, out, 8);
-  applySoaVertexColorFallback(view, byteLen, findSoaAttrField(streams, 13, 4), vCount, out);
-  const { vertexStreams: _omitted, ...cleanDesc } = desc;
-  return { cleanDesc, interleavedBytes: new Uint8Array(out.buffer) };
+  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 0, 3), vCount, out, rowFloats, 0);
+  applyTangentFrame32Field(view, byteLen, findSoaAttrField(streams, 14, 1), vCount, out, rowFloats);
+  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 1, 3), vCount, out, rowFloats, 3);
+  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 2, 2), vCount, out, rowFloats, 6);
+  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 3, 4), vCount, out, rowFloats, 8);
+  if (isSkinned) {
+    copySoaFieldFloats(view, byteLen, jointsField, vCount, out, rowFloats, 12);
+    copySoaFieldFloats(view, byteLen, weightsField, vCount, out, rowFloats, 16);
+  }
+  applySoaVertexColorFallback(
+    view,
+    byteLen,
+    findSoaAttrField(streams, 13, 4),
+    vCount,
+    out,
+    rowFloats,
+  );
+  const { vertexStreams: _omitted, ...rest } = desc;
+  return {
+    cleanDesc: { ...rest, vertexLayoutId: isSkinned ? 2 : 1 },
+    interleavedBytes: new Uint8Array(out.buffer),
+  };
 }

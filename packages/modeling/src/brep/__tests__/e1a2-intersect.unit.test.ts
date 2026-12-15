@@ -1,8 +1,7 @@
 // biome-ignore-all lint/style/noNonNullAssertion: fixed-size fixtures indexed under noUncheckedIndexedAccess
 import { describe, expect, it } from 'vitest';
-import { curvePoint } from '../curves';
 import { BOUND_SAFETY, branchPCurvePoint, intersectSurfaces } from '../intersect';
-import { makeFrame, surfacePoint } from '../surfaces';
+import { curvePoint, makeFrame, surfacePoint } from '../surfaces';
 import type { Frame } from '../types';
 import { cross3, dist3, dot3, len3, madd3, type P3, scale3, sub3 } from '../vec';
 import { implicit } from './e1/check';

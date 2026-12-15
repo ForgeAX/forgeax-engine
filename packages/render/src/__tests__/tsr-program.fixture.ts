@@ -1,16 +1,3 @@
-import type {
-  BindGroupLayout,
-  BindGroupLayoutEntry,
-  ComputePipeline,
-  RenderPipeline,
-  Result,
-  RhiDevice,
-  RhiError,
-  Sampler,
-  ShaderModule,
-  ShaderModuleDescriptor,
-  TextureFormat,
-} from '@forgeax/engine-rhi';
 import {
   TSR_ANALYZE_FRAGMENT_WGSL,
   TSR_ANALYZE_WGSL,
@@ -52,6 +39,18 @@ import {
   TSR_SPATIAL_FRAGMENT_WGSL,
   TSR_SPATIAL_WGSL,
 } from '@forgeax/engine-shader';
+import type { Result, TextureFormat } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
+import type {
+  BindGroupLayout,
+  BindGroupLayoutEntry,
+  ComputePipeline,
+  RenderPipeline,
+  RhiDevice,
+  Sampler,
+  ShaderModule,
+  ShaderModuleDescriptor,
+} from './test-rhi-types.fixture';
 
 /** Validated CPU descriptors for the fixed 1x TSR analysis layout. */
 export const TSR_ANALYSIS_FORMATS = Object.freeze({

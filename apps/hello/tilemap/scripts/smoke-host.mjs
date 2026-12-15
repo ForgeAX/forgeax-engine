@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { create, globals } from '@forgeax/engine-dawn-node';
+import { create, globals } from 'upstream-webgpu';
 import { World } from '@forgeax/engine-ecs';
 import { registerPropagateTransforms } from '@forgeax/engine-scene';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';

@@ -3,8 +3,8 @@ import type { RenderError, Renderer, RendererOptions } from '@forgeax/engine-ren
 import { RenderFeatureRegistrationConflictError } from '@forgeax/engine-render/internal';
 import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import type { BundlerOptions } from '@forgeax/engine-render/internal/host-contract';
-import type { RhiCanvasTarget, RhiDevice } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import type { RhiCanvasTarget } from '@forgeax/engine-types/internal/rhi';
 import {
   createKernelCompatRenderer,
   type KernelCompatDebugDrawHost,
@@ -12,13 +12,16 @@ import {
 } from './createKernelCompatRenderer';
 import { buildKernelCompatOptions } from './createRenderer';
 
+/** The one `RendererOptions` projection; App hosts add only their own inputs to its result. */
+export { buildKernelCompatOptions };
+
 export interface RendererHostAssembly {
   readonly renderer: Renderer;
   readonly assets: AssetRegistry;
   readonly initialization: Promise<Result<void, RenderError>>;
   readonly debugDrawHost: KernelCompatDebugDrawHost;
   readonly featureHost: KernelCompatFeatureHost;
-  readonly device?: RhiDevice | undefined;
+  readonly device?: unknown;
 }
 
 /**

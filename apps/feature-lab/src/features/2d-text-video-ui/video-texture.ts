@@ -1,11 +1,11 @@
-import { AssetRegistry } from '@forgeax/engine/assets-runtime';
-import type { EntityHandle } from '@forgeax/engine/ecs';
-import { createPrimitiveMesh } from '@forgeax/engine/geometry';
 import {
+  AssetRegistry,
   VIDEO_SOURCE_PROVIDER_KEY,
   VideoPlayer,
   type VideoSourceProvider,
-} from '@forgeax/engine/graphics-extras';
+} from '@forgeax/engine/assets-runtime';
+import type { EntityHandle } from '@forgeax/engine/ecs';
+import { createPrimitiveMesh } from '@forgeax/engine/geometry';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import { Transform } from '@forgeax/engine/scene';
 import { defineFeature, type FeatureCheck } from '../../lab/feature';

@@ -86,7 +86,7 @@ const engineDocuments = [
     'packages/gltf/README.md',
     'packages/fbx/README.md',
     'packages/ui/README.md',
-    'packages/audio-webaudio/README.md',
+    'packages/audio/src/webaudio/README.md',
   ].map((path) => [
     path,
     [
@@ -186,7 +186,7 @@ const authorityAuditDocuments = [
   'packages/assets-runtime/README.md',
   'packages/vfx/README.md',
   'packages/vfx-compiler/README.md',
-  'packages/ddc/README.md',
+  'packages/pack/src/ddc/README.md',
   'packages/devkit/README.md',
 ];
 const materialRouteTokens = [

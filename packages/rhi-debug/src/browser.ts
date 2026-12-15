@@ -1,3 +1,5 @@
+/// <reference types="@webgpu/types" preserve="true" />
+
 // @forgeax/engine-rhi-debug/browser -- browser-only capture transport.
 
 import { err, ok, type Result } from '@forgeax/engine-types';

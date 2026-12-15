@@ -49,6 +49,7 @@ function mockConstructedRenderHost() {
       assets: {},
       debugDrawHost: undefined,
       initialization: Promise.resolve({ ok: true, value: undefined }),
+      kernelRenderer: { ownedGpuDevice: undefined },
       renderer: {
         draw: mocks.draw,
         drawScheduled: mocks.scheduled,

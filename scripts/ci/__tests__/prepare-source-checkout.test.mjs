@@ -110,5 +110,41 @@ test('Source preparation restores the Engine pin without accessing unrelated pri
       }
     },
   );
+  await t.test(
+    'explicit Modeling preparation exits 0 as an idempotent no-op when packages/modeling is a monorepo directory',
+    () => {
+      const monorepo = resolve(temporary, 'monorepo-engine');
+      git(temporary, 'init', '-q', monorepo);
+      git(monorepo, 'config', 'user.name', 'CI test');
+      git(monorepo, 'config', 'user.email', 'ci@example.invalid');
+      mkdirSync(resolve(monorepo, 'packages/modeling'), { recursive: true });
+      writeFileSync(
+        resolve(monorepo, 'packages/modeling/package.json'),
+        '{"name":"@forgeax/engine-modeling"}\n',
+      );
+      git(monorepo, 'add', 'packages/modeling/package.json');
+      git(monorepo, 'commit', '-qm', 'monorepo modeling');
+      writeFileSync(
+        resolve(monorepo, 'packages/modeling/.git'),
+        'gitdir: ../../.git/modules/packages/modeling\n',
+      );
+      mkdirSync(resolve(monorepo, 'packages/modeling/src'));
+      const stale = resolve(monorepo, 'packages/modeling/src/legacy.ts');
+      writeFileSync(stale, 'export const obsolete = true;\n');
+      const workspaceEnv = { ...env, GITHUB_ACTIONS: 'true', GITHUB_WORKSPACE: monorepo };
+      const prepared = spawnSync(process.execPath, [script, 'packages/modeling'], {
+        cwd: monorepo,
+        env: workspaceEnv,
+        encoding: 'utf8',
+      });
+      assert.equal(prepared.status, 0, prepared.stderr);
+      assert.deepEqual(JSON.parse(prepared.stdout), [
+        { path: 'packages/modeling', status: 'expanded' },
+      ]);
+      assert.equal(existsSync(stale), false);
+      assert.equal(existsSync(resolve(monorepo, 'packages/modeling/.git')), false);
+      assert.equal(existsSync(resolve(monorepo, 'packages/modeling/package.json')), true);
+    },
+  );
   assert.equal(existsSync(resolve(root, 'forgeax-engine-assets/.git')), false);
 });

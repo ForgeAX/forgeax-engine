@@ -31,7 +31,7 @@ Namespaces (`vec3` / `mat4` / `quat` / `color` ...) group pure functions with `o
 | `quat.rotateAxis(out, q, axis, angleRadians)` | `=> Quat` | Incrementally rotate `q` around world `axis` by the angle in radians and renormalize. Use for per-frame spin/animation, like Bevy `Transform::rotate_y`/`rotate_axis`; premultiplying the delta uses world-axis order. Repeated manual `multiply(q, fromAxisAngle(...))` without normalization drifts away from a unit quaternion. |
 | `quat.right/up/forward(out, q)` | `=> Vec3` | Local basis vectors expressed in world space: right=q·+X / up=q·+Y / forward=q·−Z. Matches `mat4.getRight/getUp/getForward` and Bevy `Transform::local_x`/`local_y`/`forward`. Use for movement/aiming along local orientation instead of manual `transformVec3(out, q, [0,0,-1])`; unit quaternion input gives unit vectors. |
 | `color.srgbToLinear/linearToSrgb/fromHex/toHex` | out-param / value | Color-space conversion. |
-| `easing.cubicInOut / smoothstep / smootherstep / elasticInOut(t)` | `=> number` | Scalar time remapping, clamped to [0,1]. `cubicInOut` / `smoothstep` / `smootherstep` ease in/out; `elasticInOut` preserves elastic overshoot, like Bevy `EaseFunction`. Use for animation/UI/camera transitions instead of hand-written polynomials; `easing` is an extensible namespace. |
+| `easing.linear / quadIn / quadOut / quadInOut / cubicIn / cubicOut / cubicInOut / sineInOut / expoOut / backOut / bounceOut / smoothstep / smootherstep / elasticInOut(t)` | `=> number` | Scalar time remapping, clamped to [0,1]. `*In` starts slow, `*Out` ends slow, `backOut` and `elasticInOut` overshoot, like Bevy `EaseFunction`. Scene `Tween` applies one to a component field over a `Timer`. Use for animation/UI/camera transitions instead of hand-written polynomials; `easing` is an extensible namespace. |
 | `ray.screenToRay(out, sx, sy, vpW, vpH, view, proj)` | `=> Ray` | Screen coordinates to world ray. |
 | `ray.worldToScreen(out, worldPos, viewProj, canvasW, canvasH)` | `=> { onScreen, behind }` | World coordinates to screen pixels; dual of `ray.screenToRay`. |
 | `ray.rayAabbIntersects(r, aabb)` | `=> RayAabbResult` | Ray/bounding-box intersection. |
@@ -87,7 +87,7 @@ See the compiled end-to-end example in [`math-picking.ts`](../../packages/engine
 
 ## Screen picking: vertex queries (pickVertex / pickVertexOnEntity)
 
-> Vertex picking queries without editing. Import from `@forgeax/engine/picking`; it composes `rayTriangleIntersects` and `screenToRay`.
+> Vertex picking queries without editing. Import from `@forgeax/engine/runtime/picking`; it composes `rayTriangleIntersects` and `screenToRay`.
 
 | Function / type | Form | Purpose |
 |:--|:--|:--|
@@ -118,5 +118,5 @@ See the compiled end-to-end example in [`math-picking.ts`](../../packages/engine
 ## Further reading
 
 - Namespace/function quick reference, naming, degenerate-input policy, and NDC projection modes: [`packages/math/README.md`](../../packages/math/README.md).
-- Picking (`pick`, `pickTriangle`, `pickVertex`, `pickVertexOnEntity`): [`packages/picking/README.md`](../../packages/picking/README.md).
+- Picking (`pick`, `pickTriangle`, `pickVertex`, `pickVertexOnEntity`): [`packages/runtime/src/picking/README.md`](../../packages/runtime/src/picking/README.md).
 - Derived `GlobalTransform.world` contract: [`packages/scene/README.md`](../../packages/scene/README.md).

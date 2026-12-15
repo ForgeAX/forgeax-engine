@@ -943,10 +943,24 @@ test('retired packages keep their chunk identity but never reach a Vitest comman
   for (const retired of retiredCoverageProjects) {
     assert.ok(projects.includes(retired), retired);
     const group = groups.find((candidate) => candidate.projects.includes(retired));
-    assert.ok(group.label.split(':')[0].split(',').includes(retired), group.label);
+    if (group !== undefined) {
+      assert.ok(group.label.split(':')[0].split(',').includes(retired), group.label);
+      const args = buildGroupArgs({ cliPath: 'vitest', group, maxWorkers: 1, coverage: false });
+      assert.equal(args.includes(retired), false, group.label);
+      assert.ok(args.includes('--project'), 'a retired package never empties its group');
+    }
+  }
+  for (const group of groups) {
     const args = buildGroupArgs({ cliPath: 'vitest', group, maxWorkers: 1, coverage: false });
-    assert.equal(args.includes(retired), false, group.label);
-    assert.ok(args.includes('--project'), 'a retired package never empties its group');
+    assert.ok(
+      args.includes('--project'),
+      `every emitted group retains a runnable project: ${group.label}`,
+    );
+    assert.equal(
+      args.some((arg) => retiredCoverageProjects.includes(arg)),
+      false,
+      group.label,
+    );
   }
   const typecheck = buildTypecheckArgs({ cliPath: 'vitest', projects, maxWorkers: 1 });
   assert.equal(
@@ -3150,7 +3164,6 @@ test('cold Standard compilation and worker parity each have one exclusive instru
       '@forgeax/engine-shader-compiler',
       '@forgeax/engine-vite-plugin-pack',
       '@forgeax/engine-gltf',
-      '@forgeax/engine-naga',
       '@forgeax/engine-runtime',
       'unit',
     ],

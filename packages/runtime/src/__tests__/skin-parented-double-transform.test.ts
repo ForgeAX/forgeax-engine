@@ -33,10 +33,10 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { World } from '@forgeax/engine-ecs';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import type { Mat4, Vec3 } from '@forgeax/engine-math';
 import { mat4, vec3 } from '@forgeax/engine-math';
 import { ChildOf, GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import { describe, expect, it } from 'vitest';
 
 // ── helpers ──────────────────────────────────────────────────────────────

@@ -263,14 +263,6 @@ const isolatedCoverageFileSets = [
     weight: 240,
   },
   {
-    // Run 40653718555 crossed the unchanged 5 s budget while hashing the
-    // complete 30 + 3 MiB source-identity oracle beside platform coverage.
-    // Preserve the whole file; this exclusive placement weight is an estimate.
-    project: '@forgeax/engine-rhi-debug',
-    files: ['packages/rhi-debug/src/webgpu-adapter/__tests__/pipeline-library.unit.test.ts'],
-    weight: 15,
-  },
-  {
     // Runs 40643748921 and 40646042246 contended cold production cooking and irradiance recovery
     // with instrumented Shader children on eight CPUs. Keep the full files and
     // their 30 s / 5 s deadlines; this is a placement estimate, not a new timing receipt.
@@ -584,8 +576,7 @@ const coverageProjectWeights = new Map([
   ['@forgeax/engine-animation', 75],
   ['@forgeax/engine-app', 220],
   ['@forgeax/engine-assets-runtime', 160],
-  ['@forgeax/engine-audio', 15],
-  ['@forgeax/engine-audio-webaudio', 20],
+  ['@forgeax/engine-audio', 35],
   ['@forgeax/engine-codec', 65],
   ['@forgeax/engine-devkit', 1180],
   ['@forgeax/engine-ecs', 55],
@@ -596,13 +587,11 @@ const coverageProjectWeights = new Map([
   ['@forgeax/engine-import', 55],
   ['@forgeax/engine-input', 35],
   ['@forgeax/engine-math', 30],
-  ['@forgeax/engine-net', 40],
-  ['@forgeax/engine-net-websocket', 15],
+  ['@forgeax/engine-net', 55],
   ['@forgeax/engine-pack', 165],
   ['@forgeax/engine-physics-rapier2d', 15],
   ['@forgeax/engine-physics-rapier3d', 90],
   ['@forgeax/engine-platform-wechat', 30],
-  ['@forgeax/engine-preview', 15],
   ['@forgeax/engine-profiler', 15],
   ['@forgeax/engine-render', 1100],
   ['@forgeax/engine-rhi-debug', 40],
@@ -617,7 +606,7 @@ const coverageProjectWeights = new Map([
   ['@forgeax/engine-ui-blitz', 30],
   ['@forgeax/engine-vfx', 20],
   ['@forgeax/engine-vfx-compiler', 20],
-  ['@forgeax/engine-vfx-render', 35],
+  ['@forgeax/engine-vfx', 35],
   // Complete ordinary child in run 41579286478: 383.91 s, including imports.
   ['@forgeax/engine-vite-plugin-pack', 385],
   // The full-project 1120 s forecast included the now-isolated source builds.
@@ -785,15 +774,36 @@ function validateTypecheckOnlyOptions(options) {
 // so the chunks and timing identities of the eighty-project prefix stay stable.
 // They have no Vitest project and are dropped from every command line.
 export const retiredCoverageProjects = Object.freeze([
+  '@forgeax/engine-audio-webaudio',
+  '@forgeax/engine-dawn-node',
+  '@forgeax/engine-ddc',
+  '@forgeax/engine-debug-draw',
   '@forgeax/engine-dsh',
+  '@forgeax/engine-graphics-extras',
+  '@forgeax/engine-host',
   '@forgeax/engine-intelligence',
   '@forgeax/engine-intelligence-dsh',
   '@forgeax/engine-intelligence-fake',
   '@forgeax/engine-interaction',
+  '@forgeax/engine-naga',
+  '@forgeax/engine-net-websocket',
   '@forgeax/engine-npc',
+  '@forgeax/engine-path',
+  '@forgeax/engine-picking',
+  '@forgeax/engine-platform-browser',
+  '@forgeax/engine-preview',
+  '@forgeax/engine-project',
+  '@forgeax/engine-rhi',
+  '@forgeax/engine-rhi-wgpu-native',
+  '@forgeax/engine-skinning',
+  '@forgeax/engine-state',
+  '@forgeax/engine-vfx-render',
+  '@forgeax/engine-wgpu-wasm',
   '@forgeax/engine-rhi-null',
   '@forgeax/engine-rhi-wgpu',
   '@forgeax/engine-rhi-webgpu',
+  '@forgeax/engine-vite-plugin-rhi-debug',
+  '@forgeax/engine-wgpu-node',
 ]);
 
 /** Roster names that still own a Vitest project. */

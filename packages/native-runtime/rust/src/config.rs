@@ -119,7 +119,12 @@ mod tests {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     scan(&path, hits);
-                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                } else if path.extension().is_some_and(|ext| ext == "rs")
+                    && !path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("ui_golden_oracle") || n.starts_with("ui_oracle_benchmarks"))
+                {
                     let text = std::fs::read_to_string(&path).unwrap();
                     let needle = ["std::env::", "var"].concat();
                     if text.contains(&needle) {

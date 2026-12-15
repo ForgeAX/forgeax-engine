@@ -1,4 +1,5 @@
-import { type Result, RhiError } from '@forgeax/engine-rhi';
+import type { Result } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 
 export interface SourceViewPreparation extends Generator<Promise<void> | undefined> {
   /** Completed native demand, independent of its group's current execution gate. */

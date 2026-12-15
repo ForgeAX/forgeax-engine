@@ -210,7 +210,10 @@ export function deriveCheckoutIdentity(expectedSha) {
 }
 
 function expectedRustVersion() {
-  const text = readFileSync(resolve(ENGINE_ROOT, 'packages/wgpu-wasm/rust-toolchain.toml'), 'utf8');
+  const text = readFileSync(
+    resolve(ENGINE_ROOT, 'packages/render-wasm/rust-toolchain.toml'),
+    'utf8',
+  );
   const channel = /^channel\s*=\s*"([^"]+)"/m.exec(text)?.[1] ?? null;
   return channel;
 }
@@ -264,7 +267,7 @@ export function inspectToolchain(contract, payloadClasses) {
     node: nodeExpected,
     pnpm: exactVersion('pnpm', 'pnpm', ['--version'], pnpmExpected, /([0-9]+\.[0-9]+\.[0-9]+)/),
   };
-  if (payloadClasses.includes('wgpu-wasm')) {
+  if (payloadClasses.includes('render-wasm')) {
     const rustExpected = expectedRustVersion();
     toolchain.rust = exactVersion(
       'rustc',
@@ -287,7 +290,7 @@ export function inspectToolchain(contract, payloadClasses) {
       /rustc\s+([0-9]+\.[0-9]+\.[0-9]+)/,
     );
   }
-  if (payloadClasses.includes('wgpu-wasm') || payloadClasses.includes('engine-dist')) {
+  if (payloadClasses.includes('render-wasm') || payloadClasses.includes('engine-dist')) {
     toolchain.wasmPack = exactVersion(
       'wasm-pack',
       'wasm-pack',
@@ -334,8 +337,8 @@ function cleanRequestedOutputs(payloadClasses) {
     for (const directory of packageDirectories())
       rmSync(join(directory, 'dist'), { recursive: true, force: true });
   }
-  if (payloadClasses.includes('wgpu-wasm'))
-    rmSync(resolve(ENGINE_ROOT, 'packages/wgpu-wasm/pkg'), { recursive: true, force: true });
+  if (payloadClasses.includes('render-wasm'))
+    rmSync(resolve(ENGINE_ROOT, 'packages/render-wasm/pkg'), { recursive: true, force: true });
   if (payloadClasses.includes('fbx-wasm'))
     rmSync(resolve(ENGINE_ROOT, 'packages/fbx/pkg'), { recursive: true, force: true });
   if (payloadClasses.includes('wasm-codec'))
@@ -369,7 +372,7 @@ function runBuild(contract, payloadClasses) {
   stageTimingsMs.install = Date.now() - installStartedAt;
   cleanRequestedOutputs(payloadClasses);
 
-  for (const payloadClass of ['wgpu-wasm', 'fbx-wasm', 'wasm-codec']) {
+  for (const payloadClass of ['render-wasm', 'fbx-wasm', 'wasm-codec']) {
     if (!payloadClasses.includes(payloadClass)) continue;
     const startedAt = Date.now();
     const [command, ...args] = contract.payloadClasses[payloadClass].build;
@@ -377,7 +380,7 @@ function runBuild(contract, payloadClasses) {
       code: 'engine-source-build-failed',
       env: {
         ...process.env,
-        FORGEAX_WGPU_WASM_OPT_MODE: 'disabled',
+        FORGEAX_RENDER_WASM_OPT_MODE: 'disabled',
       },
     });
     stageTimingsMs[payloadClass] = Date.now() - startedAt;
@@ -395,7 +398,7 @@ function runBuild(contract, payloadClasses) {
 }
 
 const REQUIRED_PAYLOAD_FILES = {
-  'wgpu-wasm': ['wgpu_wasm.js', 'wgpu_wasm_bg.wasm'],
+  'render-wasm': ['render_wasm.js', 'render_wasm_bg.wasm'],
   'fbx-wasm': ['fbx-wasm.mjs', 'fbx-wasm.wasm'],
   'wasm-codec': [
     'basis_transcoder.mjs',
@@ -480,8 +483,8 @@ export function stagePayloads(output, payloadClasses) {
           hint: 'Run the canonical package build and inspect its first failing package.',
         });
       }
-    } else if (payloadClass === 'wgpu-wasm') {
-      const source = resolve(ENGINE_ROOT, 'packages/wgpu-wasm/pkg');
+    } else if (payloadClass === 'render-wasm') {
+      const source = resolve(ENGINE_ROOT, 'packages/render-wasm/pkg');
       assertPayloadComplete(source, payloadClass);
       copyTree(source, target);
     } else if (payloadClass === 'fbx-wasm') {

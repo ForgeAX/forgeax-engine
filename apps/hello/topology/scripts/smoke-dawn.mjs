@@ -33,7 +33,7 @@ const FOCUSED_FALSIFIERS = ['point-square', 'line-width', 'depth-sort', 'lane'];
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (error) {
   console.error(`[smoke] FAIL - dawn.node import failed: ${errorMessage(error)}`);
   process.exit(1);

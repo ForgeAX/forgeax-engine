@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { it } from 'node:test';
 import { createNativePreviewPresentation, createProjectDocumentFrameOwner, installNativePreviewHost, bindWorkspacePreviewSurface,
   dedicatedPreviewPresentation } from '../packages/view-workspace-core/src/preview-surface.ts';
-import { createBrowserFrontendPlatform } from '@forgeax/engine-host/platform';
+import { createBrowserFrontendPlatform } from '@forgeax/engine-devkit/host/platform';
 
 function events(target = {}) {
   const listeners = new Map();

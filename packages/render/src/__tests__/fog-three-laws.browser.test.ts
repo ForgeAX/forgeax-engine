@@ -1,8 +1,8 @@
 import { mat4, vec3 } from '@forgeax/engine-math';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
 import common from '../../../shader/src/common.wgsl?raw';
 import fogModule from '../../../shader/src/fog.wgsl?raw';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 import { computeViewProjectionMatrix } from '../camera-projection-matrix';
 import type { FogFrame } from '../extract/environment';
 import type { CameraSnapshot } from '../render-contract';

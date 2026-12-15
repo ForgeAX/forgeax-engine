@@ -685,6 +685,16 @@ impl Device {
         self.trace.lock().take()
     }
 
+    /// Install, replace, or clear the active trace object on this device,
+    /// returning any previously installed trace object.
+    #[cfg(feature = "trace")]
+    pub fn set_trace(
+        &self,
+        trace: Option<Box<dyn trace::Trace + Send + Sync + 'static>>,
+    ) -> Option<Box<dyn trace::Trace + Send + Sync + 'static>> {
+        mem::replace(&mut *self.trace.lock(), trace)
+    }
+
     /// Checks that we are operating within the memory budget reported by the native APIs.
     ///
     /// If we are not, the device gets invalidated.

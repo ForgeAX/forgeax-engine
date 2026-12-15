@@ -755,3 +755,349 @@ export function compileFullscreenFragmentWithWgslBuilder(
     host,
   };
 }
+
+const DEPTH_VALUE_BUILTINS = new Set([
+  'textureLoad',
+  'textureSample',
+  'textureSampleLevel',
+  'textureGather',
+]);
+
+const SHADOW_COMPARE_BUILTINS = new Set([
+  'textureSampleCompare',
+  'textureSampleCompareLevel',
+  'textureGatherCompare',
+]);
+
+const DEPTH_BUILTIN_CALL_RE =
+  /(?<![\w.])(texture(?:Load|Sample(?:Level|Compare(?:Level)?)?|Gather(?:Compare)?))\s*\(/g;
+
+export interface RestoreStandardZInWgslOptions {
+  readonly depthValueVars?: ReadonlySet<string>;
+  readonly shadowCompareVars?: ReadonlySet<string>;
+  readonly shadowCompareSamplers?: ReadonlySet<string>;
+}
+
+/**
+ * Resolves WGSL variable identifiers declared for `texture_depth(_multisampled)_2d` bindings
+ * at the specified flat binding indices within `@group(groupIndex)`.
+ */
+export function resolveFlattenedDepthVarNames(
+  wgsl: string,
+  targetFlatBindings: ReadonlySet<number>,
+  targetGroup = 0,
+): Set<string> {
+  const out = new Set<string>();
+  if (targetFlatBindings.size === 0) return out;
+  const declRe =
+    /@(?:binding\(\s*(\d+)\s*\)\s*@group\(\s*(\d+)\s*\)|group\(\s*(\d+)\s*\)\s*@binding\(\s*(\d+)\s*\))\s*var\s+(\w+)\s*:\s*texture_depth(?:_multisampled)?_2d\b/g;
+  for (const m of wgsl.matchAll(declRe)) {
+    const bindingIdx = Number(m[1] ?? m[4]);
+    const groupIdx = Number(m[2] ?? m[3]);
+    const varName = m[5];
+    if (groupIdx === targetGroup && varName !== undefined && targetFlatBindings.has(bindingIdx)) {
+      out.add(varName);
+    }
+  }
+  return out;
+}
+
+function advancePastWgslComment(source: string, index: number): number {
+  if (source[index] !== '/') return -1;
+  const next = source[index + 1];
+  if (next === '/') {
+    const nl = source.indexOf('\n', index + 2);
+    return nl < 0 ? source.length : nl + 1;
+  }
+  if (next === '*') {
+    const end = source.indexOf('*/', index + 2);
+    return end < 0 ? source.length : end + 2;
+  }
+  return -1;
+}
+
+function findNextWgslCommentStart(source: string, fromIndex: number): number {
+  let i = fromIndex;
+  while (i < source.length) {
+    const slash = source.indexOf('/', i);
+    if (slash < 0) return -1;
+    const next = source[slash + 1];
+    if (next === '/' || next === '*') return slash;
+    i = slash + 1;
+  }
+  return -1;
+}
+
+function splitWgslCallArgs(
+  source: string,
+  openParenIdx: number,
+): { readonly closeParenIdx: number; readonly args: string[] } | undefined {
+  const args: string[] = [];
+  let depth = 1;
+  let argStart = openParenIdx + 1;
+  let i = argStart;
+  while (i < source.length) {
+    const afterComment = advancePastWgslComment(source, i);
+    if (afterComment >= 0) {
+      i = afterComment;
+      continue;
+    }
+    const ch = source[i];
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        args.push(source.slice(argStart, i));
+        return { closeParenIdx: i, args };
+      }
+    } else if (ch === ',' && depth === 1) {
+      args.push(source.slice(argStart, i));
+      argStart = i + 1;
+    }
+    i++;
+  }
+  return undefined;
+}
+
+function formatRewrittenDepthBuiltin(
+  fnName: string,
+  rewrittenArgs: string[],
+  depthValueVars: ReadonlySet<string>,
+  shadowCompareVars: ReadonlySet<string>,
+  shadowCompareSamplers: ReadonlySet<string>,
+): string {
+  const arg0 = rewrittenArgs[0]?.trim() ?? '';
+  const arg1 = rewrittenArgs[1]?.trim() ?? '';
+  if (
+    SHADOW_COMPARE_BUILTINS.has(fnName) &&
+    rewrittenArgs.length >= 4 &&
+    (shadowCompareVars.has(arg0) || shadowCompareSamplers.has(arg1))
+  ) {
+    rewrittenArgs[3] = ` (1.0 - (${(rewrittenArgs[3] as string).trim()}))`;
+    return `${fnName}(${rewrittenArgs.join(',')})`;
+  }
+  const callText = `${fnName}(${rewrittenArgs.join(',')})`;
+  if (DEPTH_VALUE_BUILTINS.has(fnName) && depthValueVars.has(arg0)) {
+    return fnName === 'textureGather' ? `(vec4<f32>(1.0) - ${callText})` : `(1.0 - ${callText})`;
+  }
+  return callText;
+}
+
+function rewriteWgslDepthCalls(
+  source: string,
+  depthValueVars: ReadonlySet<string>,
+  shadowCompareVars: ReadonlySet<string>,
+  shadowCompareSamplers: ReadonlySet<string>,
+): string {
+  let out = '';
+  let cursor = 0;
+  let nextComment = findNextWgslCommentStart(source, 0);
+  while (cursor < source.length) {
+    DEPTH_BUILTIN_CALL_RE.lastIndex = cursor;
+    const match = DEPTH_BUILTIN_CALL_RE.exec(source);
+    if (match === null) {
+      out += source.slice(cursor);
+      break;
+    }
+    if (nextComment >= 0 && nextComment < match.index) {
+      const commentEnd = advancePastWgslComment(source, nextComment);
+      out += source.slice(cursor, commentEnd);
+      cursor = commentEnd;
+      nextComment = findNextWgslCommentStart(source, cursor);
+      continue;
+    }
+    const fnName = match[1] as string;
+    const openParenIdx = match.index + match[0].length - 1;
+    const parsed = splitWgslCallArgs(source, openParenIdx);
+    if (parsed === undefined) {
+      out += source.slice(cursor);
+      break;
+    }
+    const rewrittenArgs: string[] = [];
+    for (let i = 0; i < parsed.args.length; i++) {
+      rewrittenArgs.push(
+        rewriteWgslDepthCalls(
+          parsed.args[i] as string,
+          depthValueVars,
+          shadowCompareVars,
+          shadowCompareSamplers,
+        ),
+      );
+    }
+    out += source.slice(cursor, match.index);
+    out += formatRewrittenDepthBuiltin(
+      fnName,
+      rewrittenArgs,
+      depthValueVars,
+      shadowCompareVars,
+      shadowCompareSamplers,
+    );
+    cursor = parsed.closeParenIdx + 1;
+    if (nextComment >= 0 && nextComment < cursor) {
+      nextComment = findNextWgslCommentStart(source, cursor);
+    }
+  }
+  return out;
+}
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+/**
+ * Restores Standard-Z `[0, 1]` values (`1.0 - d`) when Three.js r187 `WGSLNodeBuilder` shaders
+ * (`reversedDepthBuffer: false`) read Reverse-Z main scene depth or compare against Reverse-Z
+ * directional shadow maps, leaving non-targeted depth textures untouched.
+ */
+export function restoreStandardZInWgsl(
+  wgsl: string,
+  options: RestoreStandardZInWgslOptions,
+): string {
+  const depthValueVars = options.depthValueVars ?? EMPTY_STRING_SET;
+  const shadowCompareVars = options.shadowCompareVars ?? EMPTY_STRING_SET;
+  const shadowCompareSamplers = options.shadowCompareSamplers ?? EMPTY_STRING_SET;
+  if (
+    depthValueVars.size === 0 &&
+    shadowCompareVars.size === 0 &&
+    shadowCompareSamplers.size === 0
+  ) {
+    return wgsl;
+  }
+  return rewriteWgslDepthCalls(wgsl, depthValueVars, shadowCompareVars, shadowCompareSamplers);
+}
+
+const SCREEN_DERIVATIVE_CALL_RE = /\b(?:dpdx|dpdy|fwidth)(?:Coarse|Fine)?\s*\(/g;
+const WGSL_LET_DECL_RE = /\blet\s+([A-Za-z_]\w*)(?:\s*:\s*[^=;]+)?\s*=\s*([^;]+);/g;
+const WGSL_VAR_DECL_RE = /\bvar(?:<[^>]+>)?\s+([A-Za-z_]\w*)\b/g;
+const WGSL_CONST_TYPE_CONSTRUCTOR_RE =
+  /\b(?:f32\b|f16\b|vec[234](?:\s*<\s*(?:f32|f16)\s*>|[fh]\b|\b))/g;
+const WGSL_NUMERIC_LITERAL_RE =
+  /\b\d+(?:\.\d*)?(?:[eE][+-]?\d+)?[fuih]?\b|\.\d+(?:[eE][+-]?\d+)?[fuih]?\b/g;
+const WGSL_IDENT_RE = /\b[A-Za-z_]\w*\b/g;
+
+function isPureConstantWgslExpr(expr: string, constIdents: ReadonlySet<string>): boolean {
+  const trimmed = expr.trim();
+  if (trimmed.length === 0 || /\.[A-Za-z_]/.test(trimmed) || /[[\]{};:?&|^~%!]/.test(trimmed)) {
+    return false;
+  }
+  const stripped = trimmed
+    .replace(WGSL_CONST_TYPE_CONSTRUCTOR_RE, ' ')
+    .replace(WGSL_NUMERIC_LITERAL_RE, ' ');
+  for (const m of stripped.matchAll(WGSL_IDENT_RE)) {
+    if (!constIdents.has(m[0])) return false;
+  }
+  const leftovers = stripped.replace(WGSL_IDENT_RE, '');
+  return /^[\s+\-*/,()]*$/.test(leftovers);
+}
+
+function collectConstantLetIdents(block: string): Set<string> {
+  const decls: Array<readonly [string, string]> = [];
+  const seen = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const m of block.matchAll(WGSL_VAR_DECL_RE)) {
+    ambiguous.add(m[1] as string);
+  }
+  for (const m of block.matchAll(WGSL_LET_DECL_RE)) {
+    const name = m[1] as string;
+    const rhs = m[2] as string;
+    if (seen.has(name)) ambiguous.add(name);
+    seen.add(name);
+    decls.push([name, rhs]);
+  }
+  const constIdents = new Set<string>();
+  for (let pass = 0; pass < 8; pass++) {
+    let added = false;
+    for (let i = 0; i < decls.length; i++) {
+      const [name, rhs] = decls[i] as readonly [string, string];
+      if (ambiguous.has(name) || constIdents.has(name)) continue;
+      if (isPureConstantWgslExpr(rhs, constIdents)) {
+        constIdents.add(name);
+        added = true;
+      }
+    }
+    if (!added) break;
+  }
+  return constIdents;
+}
+
+function findMatchingCloseParen(source: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < source.length; i++) {
+    const ch = source.charCodeAt(i);
+    if (ch === 40) depth++;
+    else if (ch === 41) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function foldConstantDerivativesInBlock(block: string): string {
+  SCREEN_DERIVATIVE_CALL_RE.lastIndex = 0;
+  if (!SCREEN_DERIVATIVE_CALL_RE.test(block)) return block;
+  const constIdents = collectConstantLetIdents(block);
+  SCREEN_DERIVATIVE_CALL_RE.lastIndex = 0;
+  let out = '';
+  let cursor = 0;
+  let changed = false;
+  let match = SCREEN_DERIVATIVE_CALL_RE.exec(block);
+  while (match !== null) {
+    const callStart = match.index;
+    const openIdx = callStart + match[0].length - 1;
+    const closeIdx = findMatchingCloseParen(block, openIdx);
+    if (closeIdx < 0) break;
+    const arg = block.slice(openIdx + 1, closeIdx).trim();
+    if (constIdents.has(arg) || isPureConstantWgslExpr(arg, constIdents)) {
+      out += block.slice(cursor, callStart);
+      out += `((${arg}) * 0.0f)`;
+      cursor = closeIdx + 1;
+      SCREEN_DERIVATIVE_CALL_RE.lastIndex = cursor;
+      changed = true;
+    }
+    match = SCREEN_DERIVATIVE_CALL_RE.exec(block);
+  }
+  return changed ? out + block.slice(cursor) : block;
+}
+
+/**
+ * Folds screen-space derivatives (`dpdx` / `dpdy` / `fwidth`) applied to compile-time constant
+ * expressions (e.g. `let nodeConst14 = (0.0f * 0.62f); dpdx(nodeConst14)`) to `((arg) * 0.0f)`.
+ * Naga's HLSL backend constant-folds such expressions into unsuffixed `ddx(0.0)` / `ddy(0.0)`,
+ * which DXC rejects under DX12 with `DXIL intrinsic overload must be valid` (`dx.op.unary.f64`).
+ */
+export function foldConstantScreenDerivativesInWgsl(wgsl: string): string {
+  SCREEN_DERIVATIVE_CALL_RE.lastIndex = 0;
+  if (!SCREEN_DERIVATIVE_CALL_RE.test(wgsl)) return wgsl;
+  const fnRe = /\bfn\s+[A-Za-z_]\w*\s*\(/g;
+  let out = '';
+  let cursor = 0;
+  let matchedFn = false;
+  let match = fnRe.exec(wgsl);
+  while (match !== null) {
+    const braceStart = wgsl.indexOf('{', match.index + match[0].length);
+    if (braceStart < 0) break;
+    let depth = 0;
+    let braceEnd = -1;
+    for (let i = braceStart; i < wgsl.length; i++) {
+      const ch = wgsl.charCodeAt(i);
+      if (ch === 123) depth++;
+      else if (ch === 125) {
+        depth--;
+        if (depth === 0) {
+          braceEnd = i;
+          break;
+        }
+      }
+    }
+    if (braceEnd < 0) break;
+    matchedFn = true;
+    out += wgsl.slice(cursor, braceStart + 1);
+    out += foldConstantDerivativesInBlock(wgsl.slice(braceStart + 1, braceEnd));
+    out += '}';
+    cursor = braceEnd + 1;
+    fnRe.lastIndex = cursor;
+    match = fnRe.exec(wgsl);
+  }
+  if (!matchedFn) return foldConstantDerivativesInBlock(wgsl);
+  return out + wgsl.slice(cursor);
+}

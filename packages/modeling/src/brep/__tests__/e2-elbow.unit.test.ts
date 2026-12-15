@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { pipeElbow } from '../elbow';
+import { pipeElbow } from '../build';
 import { measure } from '../measure';
 import { tessellate } from '../tessellate';
 import { boundaryEdges } from './support';

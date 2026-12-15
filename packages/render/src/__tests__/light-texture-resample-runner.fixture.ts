@@ -1,12 +1,3 @@
-import type {
-  Buffer,
-  RhiCommandEncoder,
-  RhiDevice,
-  RhiError,
-  ShaderModule,
-  Texture,
-  TextureView,
-} from '@forgeax/engine-rhi';
 import {
   type ManifestEntry,
   mipDimension,
@@ -15,6 +6,7 @@ import {
   type TextureAsset,
   textureFormatBlock,
 } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_COPY_SRC,
@@ -32,6 +24,14 @@ import {
   COOKIE_SLICE_MIP_CHAIN_BYTES,
   COOKIE_SLICE_SIZE,
 } from '../prepare/extended-lighting/resources';
+import type {
+  Buffer,
+  RhiCommandEncoder,
+  RhiDevice,
+  ShaderModule,
+  Texture,
+  TextureView,
+} from './test-rhi-types.fixture';
 
 export interface LightTextureResampleShaderFactory {
   createShaderModule(descriptor: {

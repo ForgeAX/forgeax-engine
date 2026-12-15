@@ -161,9 +161,7 @@ impl NativeUiDocument {
     #[napi(js_name = "set_canvas_layer_promoted")]
     pub fn set_canvas_layer_promoted(&mut self, id: BigInt, promoted: bool) -> Result<()> {
         let node_id = to_u64(id);
-        if promoted {
-            self.canvas_revisions.remove(&node_id);
-        }
+        self.canvas_revisions.remove(&node_id);
         self.doc_mut()?
             .set_canvas_layer_promoted(node_id, promoted)
             .map_err(ui_err)

@@ -1,7 +1,3 @@
-import {
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
 import { BinWriter, reviveNumber, textDecoder } from './ffi-codec';
 import { getNativeModelingExtensionRegistry } from './native-host';
@@ -15,6 +11,7 @@ import {
   prependU64,
 } from './protocol';
 import { err, KernelError, type KernelResult, ok } from './result';
+import { getModelingKernelWasm, type ModelingKernelWasmExports } from './wasm-state';
 
 const EMPTY_BYTES = new Uint8Array(0);
 

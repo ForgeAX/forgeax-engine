@@ -239,7 +239,7 @@ impl WgpuKernelExecutor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kernel.ui-compositor.test-readback"),
             });
-        let did_work = self.encode_native_ui_pass(&mut encoder, ui_tex_id, source)?;
+        let did_work = self.encode_native_ui_pass(&mut encoder, ui_tex_id, source, None)?;
         let target = self.dynamic_textures.get(&readback_tex_id).ok_or_else(|| {
             NativeKernelError::ResourceNotFound(format!("dynamic texture {readback_tex_id}"))
         })?;
@@ -335,6 +335,7 @@ impl WgpuKernelExecutor {
         encoder: &mut wgpu::CommandEncoder,
         output: u32,
         source: Option<wgpu::Texture>,
+        bg_scene_view: Option<&wgpu::TextureView>,
     ) -> Result<bool, NativeKernelError> {
         if self.ui_compositor.has_work_for(output)
             && !self
@@ -391,6 +392,7 @@ impl WgpuKernelExecutor {
                 deferred_texs,
                 output,
                 source.as_ref(),
+                bg_scene_view,
             );
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -401,6 +403,10 @@ impl WgpuKernelExecutor {
             let (did_work, rasters) = res?;
             self.vello_ui_raster_count = self.vello_ui_raster_count.saturating_add(rasters);
             return Ok(did_work);
+        }
+        if let (Some(src), Some(bg_view)) = (source.as_ref(), bg_scene_view) {
+            self.ui_compositor
+                .encode_background_only(&self.device, &self.queue, encoder, src, bg_view);
         }
         let ui_updated = self.pending_vello_ui.as_ref().is_some_and(|ui| ui.tex_id == output);
         if ui_updated {

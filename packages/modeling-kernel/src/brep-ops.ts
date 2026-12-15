@@ -1,4 +1,3 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import {
   decodeFxbr,
   encodeFxbr,
@@ -27,6 +26,7 @@ import {
 } from './protocol';
 import type { RustFxemNames } from './query-export';
 import { err, KernelError, type KernelResult, ok } from './result';
+import type { ModelingKernelWasmExports } from './wasm-state';
 
 // ---- Wire Constants (matched with kernel-protocol/src/rpc/brep_ops.rs) ------
 

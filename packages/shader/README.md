@@ -938,7 +938,7 @@ An unloaded or failed source registry stays unloaded in its fork, so the origina
 validation and source-failure behavior still applies.
 
 The WGSL-level module and the RHI GPU handle are different concepts. This
-package owns the former; `@forgeax/engine-rhi` owns the latter.
+package owns the former; the GPU backend owns the latter.
 
 ## Contract derivation
 

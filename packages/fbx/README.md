@@ -144,7 +144,7 @@ This runs `scripts/fetch-wasm.mjs`, which:
 4. Downloads and extracts it into `pkg/`. emcc emits a **pair** —
    `pkg/fbx-wasm.wasm` + its self-loading `pkg/fbx-wasm.mjs` glue — and the
    runtime imports the `.mjs` glue, so the release ships the whole `pkg/` as one
-   tarball (mirrors `@forgeax/engine-wgpu-wasm` and `@forgeax/engine-codec`), not
+   tarball (mirrors `@forgeax/engine-render-wasm` and `@forgeax/engine-codec`), not
    a lone `.wasm`.
 
 The content key guarantees you get the bundle that matches your exact source --
@@ -238,6 +238,18 @@ unambiguous source joint names must resolve. The shared [animation enclosure
 contract](../animation/README.md#imported-animation-bounds) defines coverage and
 fail-closed cases. No per-frame import or bind-pose guess is needed to enter the
 GPU skin lane.
+
+### Joint pruning
+
+Before skeleton geometry is derived, `pruneFbxSkinJoints` keeps only the
+skeleton joints that some skin weights, in skeleton order, using the same
+`compactSkinJoints` helper as the glTF importer
+(`@forgeax/engine-geometry/skinning`). Every skin is rewritten to index the
+compacted skeleton directly, so its joint paths equal the skeleton's even when
+the source listed them in another order. Unweighted joints remain nodes and
+entities: clips, sockets and props attached to them keep working, and only the
+palette shrinks. The skeleton is left as authored when a skin names a joint
+outside it or when every joint carries weight.
 
 ## Animation fidelity and cost
 

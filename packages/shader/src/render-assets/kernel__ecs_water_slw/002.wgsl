@@ -1,0 +1,11 @@
+__FX_RTPL_0__@group(1) @binding(__FX_RTPL_1__) var waterInfoTexture: texture_2d<f32>;
+@group(1) @binding(__FX_RTPL_2__) var waterInfoSampler: sampler;
+@group(1) @binding(__FX_RTPL_3__) var<uniform> waterInfoDescriptor: WaterInfoDescriptor;
+@group(1) @binding(__FX_RTPL_4__) var<uniform> waterMaterialDrawData: WaterMaterialDrawData;
+@group(1) @binding(__FX_RTPL_5__) var surfaceRawDepthTexture: texture_depth_2d;
+@group(1) @binding(__FX_RTPL_6__) var waterFoamTexture: texture_2d<f32>;
+@group(1) @binding(__FX_RTPL_7__) var waterNormalTexture: texture_2d<f32>;
+@group(1) @binding(__FX_RTPL_8__) var waterFluidTexture: texture_2d<f32>;
+@group(1) @binding(__FX_RTPL_9__) var waterOceanTexture: texture_2d<f32>;
+@group(1) @binding(__FX_RTPL_10__) var waterOceanFoamTexture: texture_2d<f32>;
+@group(1) @binding(__FX_RTPL_11__) var NormalDetailTex: texture_2d<f32>;

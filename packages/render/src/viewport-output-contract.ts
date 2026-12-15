@@ -1,4 +1,4 @@
-import type { RhiCaps, RhiLimits } from '@forgeax/engine-rhi';
+import type { RhiCaps, RhiLimits } from '@forgeax/engine-types/internal/rhi';
 import type { Antialias } from './components/camera';
 import type { StandardProfile } from './pipeline/standard-profile';
 
@@ -16,6 +16,14 @@ export const VIEWPORT_OUTPUT_MODES = [
   'depth',
   'lighting-only',
   'overview',
+  'indirect-gi',
+  'reflections',
+  'screen-probes',
+  'radiance-cache',
+  'radiance-cache-surface',
+  'radiance-cache-atlas',
+  'gi-history',
+  'velocity',
 ] as const;
 
 export type ViewportOutputMode = (typeof VIEWPORT_OUTPUT_MODES)[number];

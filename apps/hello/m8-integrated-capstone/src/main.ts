@@ -6,17 +6,16 @@ import type { AssetHandle } from '@forgeax/engine-types';
 import { configureRuntimeAssetCatalog, createRuntimeAssetImportTransport, runtimeBinding } from '@forgeax/apps-shared/asset-runtime-config';
 import { createApp } from '@forgeax/engine-app/browser';
 import { AUDIO_ENGINE_RESOURCE_KEY, AudioSource, audioPlugin } from '@forgeax/engine-audio';
-import { webAudioPlugin } from '@forgeax/engine-audio-webaudio';
+import { webAudioPlugin } from '@forgeax/engine-audio/webaudio';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-input';
 import { FixedTime, Update, FixedUpdate } from '@forgeax/engine-ecs';
 import { CollidingEntities } from '@forgeax/engine-physics';
 import physics3d from '@forgeax/engine-physics-rapier3d';
-import { pick } from '@forgeax/engine-picking';
+import { pick } from '@forgeax/engine-runtime/picking';
 import { MeshRenderer } from '@forgeax/engine-render';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { addOnEnter, defineState, getState, setNextState } from '@forgeax/engine-state';
 
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { CapstoneVelocity, buildCapstoneScene } from './scene';
@@ -32,7 +31,8 @@ const resource1 = defineResource<unknown>("m8CapstoneContent");
 
 
 const SFX_GUID = '019e7535-5e5e-75fe-a328-0b08e3a72744';
-const Phase = defineState('M8CapstonePhase', ['boot', 'playing', 'mutated', 'recovered'] as const);
+type Phase = 'boot' | 'playing' | 'mutated' | 'recovered';
+const Phase = defineResource<{ value: Phase }>('M8CapstonePhase');
 const canvas = document.querySelector<HTMLCanvasElement>('#app');
 const status = document.querySelector<HTMLSpanElement>('#status');
 const audioStatus = document.querySelector<HTMLSpanElement>('#audio-status');
@@ -81,7 +81,8 @@ const customMaterial = assets.create({
   passes: [{ name: 'Forward', program: { module: pulseShaderId }, renderState: { tags: { LightMode: 'Forward' }, queue: 2000 } }],
   values: pulseParams,
 }).unwrap();
-const phase = { value: 'boot' };
+const phase: { value: Phase } = { value: 'boot' };
+world.insertResource(Phase, phase);
 const fixedTicks = { value: 0 };
 const pickCount = { value: 0 };
 const content = { ready: false, revision: 0, bytes: 0, title: '', markers: 0 };
@@ -93,12 +94,6 @@ let clipHandle = 0 as unknown as AssetHandle<'audio'>;
 let rearmAudio = false;
 let collisionSeen = false;
 
-const phaseOnEnter = (next: 'playing' | 'mutated' | 'recovered') => {
-  addOnEnter(Phase, next, () => { phase.value = next; });
-};
-phaseOnEnter('playing');
-phaseOnEnter('mutated');
-phaseOnEnter('recovered');
 
 const guid = AssetGuid.parse(SFX_GUID);
 if (!guid.ok) throw new Error(`m8-capstone: invalid SFX GUID ${SFX_GUID}`);
@@ -179,9 +174,7 @@ const systemToken2 = defineSystem({
     audioCounters.previousActive = active;
     const contacts = world.get(scene.actor, CollidingEntities);
     collisionSeen ||= contacts.ok && contacts.value.entities.length > 0;
-    if (phase.value === 'boot' && content.ready) setNextState(world, Phase, 'playing');
-    const current = getState(world, Phase);
-    if (current.ok) phase.value = current.value;
+    if (phase.value === 'boot' && content.ready) phase.value = 'playing';
     status.textContent = [
       `phase=${phase.value}`,
       `content=${content.ready ? 'ready' : 'loading'}`,
@@ -199,7 +192,7 @@ const systemToken2 = defineSystem({
 world.addSystem(Update, systemToken2).unwrap();
 
 const markMutated = () => {
-  if (phase.value === 'playing') setNextState(world, Phase, 'mutated');
+  if (phase.value === 'playing') phase.value = 'mutated';
 };
 const pickCenter = () => {
   propagateTransforms(world);
@@ -225,7 +218,7 @@ const injectFault = () => {
   return { ok: false, code: result.error.code };
 };
 const recover = () => {
-  setNextState(world, Phase, 'recovered');
+  phase.value = 'recovered';
   recovery.value += 1;
   return { ok: true, entityCount: world.inspect().entityCount };
 };

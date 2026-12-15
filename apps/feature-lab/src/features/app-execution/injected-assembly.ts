@@ -2,7 +2,7 @@ import { createApp } from '@forgeax/engine/app';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { defineSystem, FixedTime, FixedUpdate, Update, World } from '@forgeax/engine/ecs';
 import { createPrimitiveMesh } from '@forgeax/engine/geometry';
-import { createBrowserPlatform } from '@forgeax/engine/platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine/platform/browser';
 import type { Plugin } from '@forgeax/engine/plugin';
 import { createRenderer } from '@forgeax/engine/runtime';
 import { CheckList, defineFeature } from '../../lab/feature';

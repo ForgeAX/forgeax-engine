@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // DBuffer Projected Decals KernelRenderFeature (UE5-aligned).
 // Pass 1 (`decal-project`):
 //   - Route B pre-opaque Forward (`fs_depth` from `decal-project.wgsl`): reconstructs world position
@@ -55,13 +56,8 @@ export const PROJECTED_DECAL_ROUGHNESS_FORMAT: GPUTextureFormat = 'rgba8unorm';
 const GPU_BUFFER_USAGE_UNIFORM = 0x0040;
 const GPU_BUFFER_USAGE_COPY_DST = 0x0008;
 
-const DECAL_DEFERRED_VIEW_STRUCT_WGSL = /* wgsl */ `
-struct View {
-  worldViewProj : mat4x4<f32>,
-  inverseViewProj : mat4x4<f32>,
-  temporalProjection : vec4<f32>,
-};
-`;
+const DECAL_DEFERRED_VIEW_STRUCT_WGSL =
+  PIPELINE_WGSL_ASSETS['features__projected_decal_feature/001'];
 
 function buildDeferredDecalProjectWgsl(normalLayout: 1 | 2): string {
   const gbufferBody = STANDARD_GBUFFER_WGSL.replace(/^#define_import_path[^\n]*\n/, '').replace(

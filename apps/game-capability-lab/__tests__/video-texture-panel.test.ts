@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { VIDEO_SOURCE_PROVIDER_KEY, VideoPlayer } from '@forgeax/engine-graphics-extras';
+import { VIDEO_SOURCE_PROVIDER_KEY, VideoPlayer } from '@forgeax/engine-assets-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { World } from '@forgeax/engine-ecs';
 import {

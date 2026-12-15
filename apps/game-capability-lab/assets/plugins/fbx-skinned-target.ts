@@ -10,7 +10,7 @@ import {
   VisibilityStateValue,
 } from '@forgeax/engine-render';
 import { GlobalTransform, Transform, worldDespawnScene } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { vec3 } from '@forgeax/engine-math';
 import { installFbxTargetCompanionSystem } from './systems/fbx-target-companion';
 

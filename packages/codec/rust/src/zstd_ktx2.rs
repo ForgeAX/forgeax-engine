@@ -199,7 +199,15 @@ fn expected_level_bytes(info: NativeVkFormatInfo, width: u32, height: u32) -> us
 /// Unpacks a non-Basis pre-compressed or uncompressed KTX2 container (including Zstandard
 /// supercompression scheme 2) entirely in native Rust/C with zero JS/WASM decompression.
 pub fn unpack_native_ktx2(bytes: &[u8]) -> Result<NativeTranscodedKtx2, String> {
-    unpack_native_ktx2_impl(bytes, |_| Ok(Vec::new()))
+    unpack_native_ktx2_impl(bytes, crate::default_mobile_ktx2_max_dim(), |_| Ok(Vec::new()))
+}
+
+/// Unpacks a non-Basis KTX2 container while skipping leading mip levels exceeding `max_dim`.
+pub fn unpack_native_ktx2_capped(
+    bytes: &[u8],
+    max_dim: u32,
+) -> Result<NativeTranscodedKtx2, String> {
+    unpack_native_ktx2_impl(bytes, max_dim, |_| Ok(Vec::new()))
 }
 
 /// Unpacks native KTX2 into a caller-framed buffer. The callback sees validated metadata before
@@ -208,11 +216,13 @@ pub fn unpack_native_ktx2_with_prefix(
     bytes: &[u8],
     prefix: impl FnOnce(&NativeTranscodedKtx2) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
-    unpack_native_ktx2_impl(bytes, prefix).map(|output| output.data)
+    unpack_native_ktx2_impl(bytes, crate::default_mobile_ktx2_max_dim(), prefix)
+        .map(|output| output.data)
 }
 
 fn unpack_native_ktx2_impl(
     bytes: &[u8],
+    max_dim: u32,
     prefix: impl FnOnce(&NativeTranscodedKtx2) -> Result<Vec<u8>, String>,
 ) -> Result<NativeTranscodedKtx2, String> {
     if bytes.len() < 80 || bytes[..12] != KTX2_MAGIC {
@@ -247,11 +257,27 @@ fn unpack_native_ktx2_impl(
         return Err("native-ktx2-unpack-failed: truncated level index".to_owned());
     }
 
-    let mut levels = Vec::with_capacity(level_count as usize);
-    let mut sources = Vec::with_capacity(level_count as usize);
+    // Skip oversized leading mip levels BEFORE Zstd decompression on constrained mobile hosts.
+    let mut start_level = 0u32;
+    if max_dim > 0 && level_count > 1 {
+        while start_level + 1 < level_count {
+            let w = (width >> start_level).max(1);
+            let h = (height >> start_level).max(1);
+            if w <= max_dim && h <= max_dim {
+                break;
+            }
+            start_level += 1;
+        }
+    }
+
+    let out_level_count = (level_count - start_level) as usize;
+    let out_width = (width >> start_level).max(1);
+    let out_height = (height >> start_level).max(1);
+    let mut levels = Vec::with_capacity(out_level_count);
+    let mut sources = Vec::with_capacity(out_level_count);
     let mut payload_len = 0usize;
 
-    for level in 0..level_count {
+    for level in start_level..level_count {
         let entry_off = 80 + (level as usize) * 24;
         let byte_offset = usize::try_from(read_u64_le(bytes, entry_off))
             .map_err(|_| "native-ktx2-unpack-failed: offset overflow".to_owned())?;
@@ -300,7 +326,7 @@ fn unpack_native_ktx2_impl(
             .ok_or_else(|| "native-ktx2-unpack-failed: output length overflow".to_owned())?;
         sources.push((level_slice, direct_zstd));
         levels.push(NativeTranscodedMip {
-            level,
+            level: level - start_level,
             width: w,
             height: h,
             byte_offset: out_offset,
@@ -310,8 +336,8 @@ fn unpack_native_ktx2_impl(
 
     let mut output = NativeTranscodedKtx2 {
         format: info.gpu_format.to_owned(),
-        width,
-        height,
+        width: out_width,
+        height: out_height,
         is_srgb: info.is_srgb,
         has_alpha: info.has_alpha,
         levels,

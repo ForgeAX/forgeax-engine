@@ -42,6 +42,9 @@ mod executor_pipelines;
 pub use executor_pipelines::SPLIT_STREAM_MASK_TAG_BIT;
 #[path = "executor_readback.rs"]
 mod executor_readback;
+#[path = "executor_rhi_capture.rs"]
+mod executor_rhi_capture;
+pub(crate) use executor_rhi_capture::{create_traceable_buffer, create_traceable_texture};
 #[path = "executor_rt.rs"]
 mod executor_rt;
 #[path = "executor_surface.rs"]
@@ -118,8 +121,12 @@ const MAX_GPU_SUBMISSIONS_IN_FLIGHT: usize = 2;
 pub struct FrameExecBreakdown {
     pub encode_ns: u64,
     pub vello_ui_ns: u64,
+    pub acquire_ns: u64,
+    pub hal_encode_ns: u64,
     pub submit_ns: u64,
+    pub present_ns: u64,
     pub gpu_wait_ns: u64,
+    pub gpu_in_flight_count: u32,
     pub pass_count: u32,
     pub draw_count: u32,
 }
@@ -165,6 +172,7 @@ pub struct PendingVelloGpuUi {
 /// Native wgpu 30 executor owning Device, Queue, persistent GPU buffers/textures,
 /// fixed 4-BGL scene GPU state, optional native swapchain surface, lazy PSO cache,
 /// and transient RT pool. Executes resolved `PHYS_*` streams directly with zero JS.
+
 pub struct WgpuKernelExecutor {
     adapter: Option<wgpu::Adapter>,
     pub device: wgpu::Device,
@@ -275,6 +283,10 @@ pub struct WgpuKernelExecutor {
     pub(super) compiled_psos_this_frame: u32,
     pub(super) mobile_post_trim_sync_frames: u8,
     pub(super) frame_batch: FrameBatchState,
+    #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+    pub(crate) rhi_tape_recorder: Option<forgeax_rhi_tape_recorder::RhiTapeRecorderController>,
+    #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+    pub(crate) rhi_capture_scope_depth: u32,
 }
 
 /// Accumulates sub-frame command buffers across nested `begin_frame_batch` / `end_frame_batch`
@@ -395,7 +407,10 @@ impl SharedShaderCompiler {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if desc.layout_family_id == LAYOUT_FAMILY_SCENE_4BGL as u32
+        // `.rhitape` v7 captures portable WGSL (`Action::CreateShaderModule`), whereas
+        // `create_shader_module_passthrough` hands raw SPIR-V words to Vulkan without WGSL.
+        if !cfg!(feature = "rhi-debug")
+            && desc.layout_family_id == LAYOUT_FAMILY_SCENE_4BGL as u32
             && desc.compute_entry_point.is_none()
         {
             let vs_ep = desc.vertex_entry_point.as_deref().unwrap_or("vs_main");
@@ -642,6 +657,38 @@ impl WgpuKernelExecutor {
         max_vertex_ssbos: Option<u32>,
         max_fragment_ssbos: Option<u32>,
     ) -> Self {
+        #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+        let rhi_tape_recorder = Some(
+            forgeax_rhi_tape_recorder::RhiTapeRecorderController::install(
+                &device,
+                wgpu::TextureFormat::Bgra8Unorm,
+            ),
+        );
+        Self::from_optional_adapter_device_and_queue_inner(
+            adapter,
+            device,
+            queue,
+            adapter_name,
+            backend_name,
+            max_vertex_ssbos,
+            max_fragment_ssbos,
+            #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+            rhi_tape_recorder,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_optional_adapter_device_and_queue_inner(
+        adapter: Option<wgpu::Adapter>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: String,
+        backend_name: String,
+        max_vertex_ssbos: Option<u32>,
+        max_fragment_ssbos: Option<u32>,
+        #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+        rhi_tape_recorder: Option<forgeax_rhi_tape_recorder::RhiTapeRecorderController>,
+    ) -> Self {
         let scene_4bgl = Self::init_scene_4bgl_with_stage_limits(
             adapter.as_ref(),
             &device,
@@ -754,6 +801,10 @@ impl WgpuKernelExecutor {
             compiled_psos_this_frame: 0,
             mobile_post_trim_sync_frames: 0,
             frame_batch: FrameBatchState::default(),
+            #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+            rhi_tape_recorder,
+            #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+            rhi_capture_scope_depth: 0,
         }
     }
 
@@ -829,6 +880,19 @@ impl WgpuKernelExecutor {
         device.on_uncaptured_error(std::sync::Arc::new(|err| {
             eprintln!("[kernel-wgpu] uncaptured wgpu error: {err}");
         }));
+
+        #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+        let default_trace_fmt = surface_init
+            .as_ref()
+            .map(|(_, cfg)| cfg.format)
+            .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
+        #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+        let rhi_tape_recorder = Some(
+            forgeax_rhi_tape_recorder::RhiTapeRecorderController::install(
+                &device,
+                default_trace_fmt,
+            ),
+        );
 
         let surface = surface_init.map(|(surface, config)| {
             let format = config.format;
@@ -942,6 +1006,10 @@ impl WgpuKernelExecutor {
             compiled_psos_this_frame: 0,
             mobile_post_trim_sync_frames: 0,
             frame_batch: FrameBatchState::default(),
+            #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+            rhi_tape_recorder,
+            #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+            rhi_capture_scope_depth: 0,
         })
     }
 
@@ -972,6 +1040,10 @@ impl WgpuKernelExecutor {
             max_frames,
         ));
         true
+    }
+
+    pub fn disable_pass_timing(&mut self) {
+        self.pass_timing = None;
     }
 
     /// Nanoseconds per timestamp tick, or `None` when the device cannot time passes.
@@ -1540,6 +1612,26 @@ impl WgpuKernelExecutor {
     /// Attaches split vertex stream descriptors to a live mesh, updating `mesh.vertex_stride`
     /// to Stream 0's position stride (e.g. `12` bytes for planar `splitVertexData`) so HWRT
     /// `BlasTriangleGeometry` and `compute_mesh_face_normals` read Stream 0 positions accurately.
+    /// Resolves `(pos_byte_offset, pos_array_stride)` for `@location(0)` across split vertex streams.
+    pub fn resolve_split_stream_position_layout(
+        streams: &[NativeMeshVertexStreamDesc],
+    ) -> Option<(u64, u64)> {
+        for s in streams {
+            if s.array_stride < 12 {
+                continue;
+            }
+            if let Some(attr) = s.attributes.iter().find(|a| a.shader_location == 0) {
+                if attr.offset.saturating_add(12) <= s.array_stride {
+                    return Some((s.offset.saturating_add(attr.offset), s.array_stride));
+                }
+            }
+        }
+        streams
+            .first()
+            .filter(|s| s.array_stride >= 12 && s.attributes.is_empty())
+            .map(|s| (s.offset, s.array_stride))
+    }
+
     pub fn set_mesh_vertex_streams(
         &mut self,
         mesh_id: u32,
@@ -1547,47 +1639,39 @@ impl WgpuKernelExecutor {
     ) {
         if streams.is_empty() {
             self.meshes.vertex_streams.remove(&mesh_id);
-            let mut stride_changed = false;
+            let mut layout_changed = false;
             if let Some(mesh) = self.meshes.get_mut(&mesh_id) {
-                if mesh.vertex_stride != mesh.raw_vertex_stride {
+                if mesh.vertex_stride != mesh.raw_vertex_stride || mesh.vertex_pos_offset != 0 {
+                    mesh.vertex_pos_offset = 0;
                     mesh.vertex_stride = mesh.raw_vertex_stride;
                     mesh.version = mesh.version.wrapping_add(1);
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         mesh.rt_face_normals = None;
                     }
-                    stride_changed = true;
+                    layout_changed = true;
                 }
             }
-            if stride_changed {
+            if layout_changed {
                 self.scene_accel.remove_mesh(mesh_id);
             }
         } else if let Some(mesh) = self.meshes.get_mut(&mesh_id) {
-            let pos_stride = streams
-                .first()
-                .filter(|s| {
-                    s.offset == 0
-                        && s.array_stride >= 12
-                        && (s.attributes.is_empty()
-                            || s.attributes
-                                .iter()
-                                .any(|a| a.shader_location == 0 && a.offset == 0))
-                })
-                .map(|s| s.array_stride);
-            let mut stride_changed = false;
-            if let Some(stride) = pos_stride {
-                if mesh.vertex_stride != stride {
+            let pos_layout = Self::resolve_split_stream_position_layout(&streams);
+            let mut layout_changed = false;
+            if let Some((pos_offset, stride)) = pos_layout {
+                if mesh.vertex_stride != stride || mesh.vertex_pos_offset != pos_offset {
+                    mesh.vertex_pos_offset = pos_offset;
                     mesh.vertex_stride = stride;
                     mesh.version = mesh.version.wrapping_add(1);
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         mesh.rt_face_normals = None;
                     }
-                    stride_changed = true;
+                    layout_changed = true;
                 }
             }
             self.meshes.vertex_streams.insert(mesh_id, streams);
-            if stride_changed {
+            if layout_changed {
                 self.scene_accel.remove_mesh(mesh_id);
             }
         }
@@ -1614,6 +1698,42 @@ impl WgpuKernelExecutor {
     }
 
     /// Sets the optional split vertex stream cap for a registered shader program.
+    /// Sets an explicit bitmask of mesh split vertex stream indices (bits 0..30) bound by `shader_id`,
+    /// preserving any `step_mode == "instance"` vertex buffer slots declared on the shader.
+    pub fn set_shader_vertex_stream_mask(&mut self, shader_id: u32, mask: Option<u32>) {
+        let selector = mask.map(|m| {
+            self::executor_pipelines::SPLIT_STREAM_MASK_TAG_BIT | (m & 0x7FFF_FFFF)
+        });
+        self.set_shader_max_vertex_stream_count(shader_id, selector);
+    }
+
+    /// Sets the `f64` camera-relative `TranslatedWorld` shift (`-cameraPos`) applied on CPU before
+    /// casting object, instance-batch, and punctual-light positions to `f32`.
+    pub fn set_pre_view_translation(&mut self, tx: f64, ty: f64, tz: f64) {
+        if let Some(ref mut s) = self.scene_4bgl {
+            s.set_pre_view_translation([tx, ty, tz]);
+        }
+    }
+
+    #[inline]
+    pub fn pre_view_translation(&self) -> [f64; 3] {
+        self.scene_4bgl.as_ref().map_or([0.0, 0.0, 0.0], |s| s.pre_view_translation())
+    }
+
+    /// Registers an authoritative `f64` world-space origin for `object_id` so large-world
+    /// `TranslatedWorld` subtraction (`origin_f64 + pre_view_translation_f64`) preserves sub-mm precision.
+    pub fn set_object_world_origin_f64(&mut self, object_id: u32, ox: f64, oy: f64, oz: f64) {
+        if let Some(ref mut s) = self.scene_4bgl {
+            s.set_object_world_origin_f64(object_id, [ox, oy, oz]);
+        }
+    }
+
+    pub fn remove_object_world_origin_f64(&mut self, object_id: u32) {
+        if let Some(ref mut s) = self.scene_4bgl {
+            s.remove_object_world_origin_f64(object_id);
+        }
+    }
+
     pub fn set_shader_max_vertex_stream_count(
         &mut self,
         shader_id: u32,
@@ -1743,6 +1863,17 @@ impl WgpuKernelExecutor {
             self.retained_vello_ui_had_live_backdrop = false;
         }
 
+        #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+        {
+            let default_fmt = self
+                .surface
+                .as_ref()
+                .map(|s| s.format)
+                .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
+            if let Some(ref rec) = self.rhi_tape_recorder {
+                rec.reinstall_after_recovery(&device, default_fmt);
+            }
+        }
         self.scene_4bgl = Self::init_scene_4bgl(self.adapter.as_ref(), &device, &queue);
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1875,7 +2006,7 @@ impl WgpuKernelExecutor {
             if let Some(native_mat) = materials.get_mut(&mat_id) {
                 let needed = ((mat.param_bytes.len() + 15) & !15).max(16) as u64;
                 if needed > native_mat.uniform_size {
-                    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    let buf = create_traceable_buffer(device, &wgpu::BufferDescriptor {
                         label: Some("kernel.material.ubo.resized"),
                         size: needed,
                         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -1994,7 +2125,7 @@ impl WgpuKernelExecutor {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn offscreen(&self) -> Self {
-        let mut target = Self::from_optional_adapter_device_and_queue(
+        let mut target = Self::from_optional_adapter_device_and_queue_inner(
             self.adapter.clone(),
             self.device.clone(),
             self.queue.clone(),
@@ -2002,6 +2133,8 @@ impl WgpuKernelExecutor {
             self.backend_name.clone(),
             None,
             None,
+            #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+            self.rhi_tape_recorder.clone(),
         );
         target.device_generation = self.device_generation;
         target.shader_compiler = std::sync::Arc::clone(&self.shader_compiler);
@@ -2035,7 +2168,7 @@ impl WgpuKernelExecutor {
             }
             self.note_destroyed_gpu_bytes(old_bytes);
         }
-        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let buf = create_traceable_buffer(&self.device, &wgpu::BufferDescriptor {
             label: desc.label.as_deref().or(Some("kernel.buffer")),
             size,
             usage,
@@ -2270,6 +2403,11 @@ impl WgpuKernelExecutor {
                 }
             }
         }
+        let initial_stream_selector =
+            self::executor_pipelines::encode_vertex_stream_mask_selector(
+                desc.vertex_stream_mask,
+                desc.max_vertex_stream_count,
+            );
         self.shaders.insert(
             key,
             NativeShader {
@@ -2278,7 +2416,7 @@ impl WgpuKernelExecutor {
                 last_module_use_frame: self.executed_frame_count,
                 has_compiled_pso: false,
                 desc,
-                max_vertex_stream_count: None,
+                max_vertex_stream_count: initial_stream_selector,
                 dynamic_uniform_sizes,
                 fullscreen_pipeline: None,
                 fullscreen_pipeline_msaa: None,
@@ -2327,7 +2465,7 @@ impl WgpuKernelExecutor {
             .as_deref()
             .map(|l| format!("{l}.ubo"))
             .unwrap_or_else(|| format!("kernel.material.{mat_id}.ubo"));
-        let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let uniform_buffer = create_traceable_buffer(&self.device, &wgpu::BufferDescriptor {
             label: Some(&label),
             size,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -3733,242 +3871,8 @@ impl WgpuKernelExecutor {
             scan += slen;
         }
     }
-
-    /// Reads back pixels queued by `PHYS_REQUEST_READBACK` for `ticket_id`, blocking until the
-    /// map completes. Browser WebGPU completes maps only between tasks; use
-    /// `begin_readback_ticket` and `poll_readback_ticket` there.
-    pub fn readback_ticket(
-        &mut self,
-        ticket_id: u32,
-    ) -> Result<(u32, u32, String, Vec<u8>), NativeKernelError> {
-        self.begin_readback_ticket(ticket_id)?;
-        self.poll_device_sync();
-        self.poll_readback_ticket(ticket_id)?.ok_or_else(|| {
-            self.pending_readbacks.remove(&ticket_id);
-            NativeKernelError::ReadbackFailed("ticket map did not complete".to_owned())
-        })
-    }
-
-    /// Requests the map of a queued readback without waiting for it. Repeated calls are no-ops.
-    /// Asks the device to report when it has finished everything submitted so far, and returns
-    /// the serial `completed_work_serial` reaches then. Serials complete in order.
-    pub fn begin_submitted_work_done(&mut self) -> u32 {
-        self.work_done_requested = self.work_done_requested.wrapping_add(1);
-        let serial = self.work_done_requested;
-        let completed = std::sync::Arc::clone(&self.work_done_completed);
-        self.queue.on_submitted_work_done(move || {
-            completed.store(serial, std::sync::atomic::Ordering::Release);
-        });
-        serial
-    }
-
-    /// The highest serial of `begin_submitted_work_done` whose work the device has finished.
-    /// Browser WebGPU advances it between tasks; other devices advance it in this poll.
-    pub fn completed_work_serial(&mut self) -> u32 {
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        self.work_done_completed.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub fn begin_readback_ticket(&mut self, ticket_id: u32) -> Result<(), NativeKernelError> {
-        let pending = self.pending_readbacks.get_mut(&ticket_id).ok_or_else(|| {
-            NativeKernelError::ResourceNotFound(format!("readback ticket {ticket_id}"))
-        })?;
-        let PendingReadback::Texture {
-            staging,
-            map_status,
-            ..
-        } = pending
-        else {
-            return Err(NativeKernelError::ReadbackFailed(format!(
-                "ticket {ticket_id} is not a texture readback"
-            )));
-        };
-        if map_status.is_some() {
-            return Ok(());
-        }
-        let status: ReadbackMapStatus = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let status_cb = std::sync::Arc::clone(&status);
-        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-            if let Ok(mut guard) = status_cb.lock() {
-                *guard = Some(res);
-            }
-        });
-        *map_status = Some(status);
-        Ok(())
-    }
-
-    /// Returns the pixels of a readback begun with `begin_readback_ticket`, or `None` while its
-    /// map is outstanding. The ticket is consumed once it yields pixels or an error.
-    pub fn poll_readback_ticket(
-        &mut self,
-        ticket_id: u32,
-    ) -> Result<Option<(u32, u32, String, Vec<u8>)>, NativeKernelError> {
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        let map_res = {
-            let pending = self.pending_readbacks.get(&ticket_id).ok_or_else(|| {
-                NativeKernelError::ResourceNotFound(format!("readback ticket {ticket_id}"))
-            })?;
-            let PendingReadback::Texture { map_status, .. } = pending else {
-                return Err(NativeKernelError::ReadbackFailed(format!(
-                    "ticket {ticket_id} is not a texture readback"
-                )));
-            };
-            let status = map_status.as_ref().ok_or_else(|| {
-                NativeKernelError::ReadbackFailed("ticket map was not begun".to_owned())
-            })?;
-            match status.lock().ok().and_then(|mut guard| guard.take()) {
-                Some(res) => res,
-                None => return Ok(None),
-            }
-        };
-        let pending = self.pending_readbacks.remove(&ticket_id).ok_or_else(|| {
-            NativeKernelError::ResourceNotFound(format!("readback ticket {ticket_id}"))
-        })?;
-        let PendingReadback::Texture {
-            staging,
-            width,
-            height,
-            unpadded_row,
-            padded_row,
-            format,
-            ..
-        } = pending
-        else {
-            return Err(NativeKernelError::ReadbackFailed(format!(
-                "ticket {ticket_id} is not a texture readback"
-            )));
-        };
-        map_res.map_err(|e| NativeKernelError::ReadbackFailed(format!("ticket map failed: {e}")))?;
-        let slice = staging.slice(..);
-
-        let mapped = slice.get_mapped_range().map_err(|e| {
-            NativeKernelError::ReadbackFailed(format!("ticket get_mapped_range failed: {e}"))
-        })?;
-        let mut out = vec![0u8; (unpadded_row * height) as usize];
-        for row in 0..height as usize {
-            let src_off = row * padded_row as usize;
-            let dst_off = row * unpadded_row as usize;
-            out[dst_off..dst_off + unpadded_row as usize]
-                .copy_from_slice(&mapped[src_off..src_off + unpadded_row as usize]);
-        }
-        drop(mapped);
-        staging.unmap();
-        Ok(Some((
-            width,
-            height,
-            format_to_webgpu_str(format).to_owned(),
-            out,
-        )))
-    }
-
-    /// Destroys all pending/in-flight readback staging buffers and clears queued tickets.
-    pub fn abort_in_flight_readbacks(&mut self) {
-        for (_, rb) in self.pending_readbacks.drain() {
-            rb.destroy_staging();
-        }
-    }
-
-    /// Discards a single queued readback ticket and destroys its staging buffer.
-    pub fn discard_readback_ticket(&mut self, ticket_id: u32) {
-        if let Some(rb) = self.pending_readbacks.remove(&ticket_id) {
-            rb.destroy_staging();
-        }
-    }
-
-    /// Starts an asynchronous readback of `size` bytes from `buf_id` into a staging buffer,
-    /// returning a synthetic ticket id for `poll_read_buffer`.
-    pub fn begin_read_buffer(&mut self, buf_id: u32, size: u64) -> Result<u32, NativeKernelError> {
-        let src = self
-            .buffers
-            .get(&buf_id)
-            .ok_or_else(|| NativeKernelError::ResourceNotFound(format!("buffer {buf_id}")))?;
-        let read_len = size.min(src.size()) as usize;
-        if read_len == 0 {
-            return Err(NativeKernelError::ReadbackFailed(
-                "read_buffer requested 0 bytes".to_owned(),
-            ));
-        }
-        let aligned_len = ((read_len + 3) & !3).max(4) as u64;
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kernel.buf-readback-async"),
-            size: aligned_len,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kernel.buf-readback-async-enc"),
-            });
-        encoder.copy_buffer_to_buffer(src, 0, &staging, 0, aligned_len);
-        self.queue.submit(std::iter::once(encoder.finish()));
-
-        let status: ReadbackMapStatus = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let status_cb = std::sync::Arc::clone(&status);
-        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-            if let Ok(mut guard) = status_cb.lock() {
-                *guard = Some(res);
-            }
-        });
-        let mut ticket_id = 0x8000_0001u32;
-        while self.pending_readbacks.contains_key(&ticket_id) {
-            ticket_id = ticket_id.wrapping_add(1).max(0x8000_0001);
-        }
-        self.pending_readbacks.insert(
-            ticket_id,
-            PendingReadback::Buffer {
-                staging,
-                read_len,
-                map_status: status,
-            },
-        );
-        Ok(ticket_id)
-    }
-
-    /// Polls an asynchronous buffer readback begun with `begin_read_buffer`.
-    pub fn poll_read_buffer(&mut self, ticket_id: u32) -> Result<Option<Vec<u8>>, NativeKernelError> {
-        let _ = self.device.poll(wgpu::PollType::Poll);
-        let map_res = {
-            let pending = self.pending_readbacks.get(&ticket_id).ok_or_else(|| {
-                NativeKernelError::ResourceNotFound(format!("buffer readback ticket {ticket_id}"))
-            })?;
-            let PendingReadback::Buffer { map_status, .. } = pending else {
-                return Err(NativeKernelError::ReadbackFailed(format!(
-                    "ticket {ticket_id} is not a buffer readback"
-                )));
-            };
-            match map_status.lock().ok().and_then(|mut guard| guard.take()) {
-                Some(res) => res,
-                None => return Ok(None),
-            }
-        };
-        let pending = self.pending_readbacks.remove(&ticket_id).ok_or_else(|| {
-            NativeKernelError::ResourceNotFound(format!("buffer readback ticket {ticket_id}"))
-        })?;
-        let PendingReadback::Buffer {
-            staging, read_len, ..
-        } = pending
-        else {
-            return Err(NativeKernelError::ReadbackFailed(format!(
-                "ticket {ticket_id} is not a buffer readback"
-            )));
-        };
-        map_res.map_err(|e| {
-            NativeKernelError::ReadbackFailed(format!("buffer readback map failed: {e}"))
-        })?;
-        let slice = staging.slice(..);
-        let mapped = slice.get_mapped_range().map_err(|e| {
-            NativeKernelError::ReadbackFailed(format!(
-                "buffer readback get_mapped_range failed: {e}"
-            ))
-        })?;
-        let out = mapped[..read_len.min(mapped.len())].to_vec();
-        drop(mapped);
-        staging.unmap();
-        staging.destroy();
-        Ok(Some(out))
-    }
 }
+
 
 /// Derives concrete `wgpu::TextureUsages` for a `PHYS_ENSURE_POOL_TEX` pool slot.
 ///

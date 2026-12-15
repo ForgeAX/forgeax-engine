@@ -12,7 +12,7 @@
 // `[hello-triangle] backend=webgpu`, `frames observed=<N>`, `pixelSamples=<json>`.
 //
 // Boilerplate factored out into ./smoke-helpers.mjs (originally shared with the
-// since-deleted smoke-wgpu-wasm.mjs; bug-20260610 made the rhi-wgpu dawn-node
+// since-deleted smoke-render-wasm.mjs; bug-20260610 made the rhi-wgpu dawn-node
 // variant invalid by contract -- rhi-wgpu is browser-only WebGL2 fallback now).
 // (feat-20260514-ci-jscpd-duplication-gate M3 T-012 / clone #1+#3 cash-out). Token
 // preservation contract: this file still hosts the canonical ECS/runtime imports,

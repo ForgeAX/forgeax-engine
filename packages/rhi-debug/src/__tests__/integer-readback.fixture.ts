@@ -1,16 +1,20 @@
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
-import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
-import * as webgpu from '../webgpu-adapter/index';
+import {
+  attachGpuDeviceRecorder,
+  buildFrameModel,
+  decodeTape,
+  openReplay,
+  requestReplayBackend,
+} from '../index';
+import { ambientGpu, requestRealGpuDevice } from './helpers/real-gpu-device';
 
 export async function verifyIntegerReadback(format: 'r32uint' | 'rg32uint' = 'r32uint') {
   const channels = format === 'rg32uint' ? 2 : 1;
-  const recorder = attachRecorder(webgpu).unwrap();
-  const adapter = (await recorder.backend.rhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const shader = (
-    await recorder.backend.createShaderModule(device, {
-      code: `@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
+  const device = await requestRealGpuDevice();
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
+  const shader = device.createShaderModule({
+    code: `@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
       let p = array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
       return vec4f(p[i],0,1);
     }
@@ -18,26 +22,21 @@ export async function verifyIntegerReadback(format: 'r32uint' | 'rg32uint' = 'r3
       let values = array<u32,3>(0x5912296bu,0xffabcdefu,0xffffffffu);
       return ${channels === 2 ? 'vec2u(values[u32(p.x)], ~values[u32(p.x)])' : 'values[u32(p.x)]'};
     }`,
-    })
-  ).unwrap();
-  const texture = device
-    .createTexture({
-      size: { width: 3, height: 2, depthOrArrayLayers: 1 },
-      format,
-      usage: 0x10,
-    })
-    .unwrap();
-  const view = device.createTextureView(texture, {}).unwrap();
-  const pipeline = device
-    .createRenderPipeline({
-      layout: 'auto',
-      vertex: { module: shader, entryPoint: 'vs', buffers: [] },
-      fragment: { module: shader, entryPoint: 'fs', targets: [{ format }] },
-    })
-    .unwrap();
+  });
+  const texture = device.createTexture({
+    size: { width: 3, height: 2, depthOrArrayLayers: 1 },
+    format,
+    usage: 0x10,
+  });
+  const view = texture.createView({});
+  const pipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shader, entryPoint: 'vs', buffers: [] },
+    fragment: { module: shader, entryPoint: 'fs', targets: [{ format }] },
+  });
   const capture = recorder.captureFrame();
   (await recorder.frameBoundary()).unwrap();
-  const encoder = device.createCommandEncoder({}).unwrap();
+  const encoder = device.createCommandEncoder({});
   const pass = encoder.beginRenderPass({
     colorAttachments: [
       {
@@ -51,7 +50,7 @@ export async function verifyIntegerReadback(format: 'r32uint' | 'rg32uint' = 'r3
   pass.setPipeline(pipeline);
   pass.draw(3);
   pass.end();
-  device.queue.submit([encoder.finish().unwrap()]).unwrap();
+  device.queue.submit([encoder.finish()]);
   await device.queue.onSubmittedWorkDone();
   (await recorder.frameBoundary()).unwrap();
   const tape = decodeTape((await capture).unwrap().bytes).unwrap();
@@ -59,10 +58,8 @@ export async function verifyIntegerReadback(format: 'r32uint' | 'rg32uint' = 'r3
   if (work?.attachments?.colorViewHandleIds[0] === undefined)
     throw new Error('missing integer output work');
   const resourceId = work.attachments.colorViewHandleIds[0];
-  const fresh = (await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-  const replay = (
-    await openReplay(tape, { device: fresh, createShaderModule: webgpu.createShaderModule })
-  ).unwrap();
+  const freshBackend = (await requestReplayBackend(tape, ambientGpu())).unwrap();
+  const replay = (await openReplay(tape, freshBackend)).unwrap();
   try {
     const result = await replay.readResourceAtWork(resourceId, work.workIndex);
     expect(result.ok, JSON.stringify(result.ok ? {} : result.error)).toBe(true);
@@ -84,5 +81,8 @@ export async function verifyIntegerReadback(format: 'r32uint' | 'rg32uint' = 'r3
   } finally {
     (await replay.dispose()).unwrap();
     (await recorder.dispose()).unwrap();
+    freshBackend.dispose();
+    texture.destroy();
+    device.destroy();
   }
 }

@@ -25,7 +25,7 @@ const fixtures = vi.hoisted(() => {
   return { browser, guid, png, runtime, session };
 });
 
-vi.mock('@forgeax/engine-app', () => ({
+vi.mock('@forgeax/engine-app/workspace', () => ({
   createEngineWorkspaceRuntime: vi.fn(() => fixtures.runtime),
 }));
 vi.mock('../browser-capture.js', () => ({

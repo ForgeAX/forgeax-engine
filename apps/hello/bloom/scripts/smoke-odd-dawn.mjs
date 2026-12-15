@@ -14,7 +14,7 @@ import { teardownDawnInstance } from '../../../../scripts/lib/dawn-teardown.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url));
 const appRoot = resolve(here, '..');
-const { create, globals } = await import('@forgeax/engine-dawn-node');
+const { create, globals } = await import('upstream-webgpu');
 Object.assign(globalThis, globals);
 let gpu = create([]);
 const adapter = await gpu.requestAdapter();

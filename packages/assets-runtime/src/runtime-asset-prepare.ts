@@ -31,6 +31,69 @@ const fail = (code: AssetErrorCode, expected: string, hint: string): Result<neve
   err(new AssetError({ code, expected, hint }));
 
 /** Source inheritance is resolved once, before content enters the runtime owner. */
+const RUNTIME_PHYSICAL_SWITCH_GROUPS: readonly (readonly [
+  'clearcoat' | 'anisotropy' | 'sheen' | 'diffuseTransmission' | 'iridescence',
+  readonly string[],
+])[] = [
+  [
+    'clearcoat',
+    [
+      'clearcoat',
+      'clearcoatRoughness',
+      'clearcoatNormalScale',
+      'clearcoatTexture',
+      'clearcoatRoughnessTexture',
+      'clearcoatNormalTexture',
+    ],
+  ],
+  ['anisotropy', ['anisotropyStrength', 'anisotropyRotation', 'anisotropyTexture']],
+  ['sheen', ['sheenColor', 'sheenRoughness', 'sheenColorTexture', 'sheenRoughnessTexture']],
+  [
+    'diffuseTransmission',
+    [
+      'diffuseTransmission',
+      'diffuseTransmissionColor',
+      'diffuseTransmissionTexture',
+      'diffuseTransmissionColorTexture',
+    ],
+  ],
+  [
+    'iridescence',
+    [
+      'iridescence',
+      'iridescenceIor',
+      'iridescenceThicknessMinimum',
+      'iridescenceThicknessMaximum',
+      'iridescenceTexture',
+      'iridescenceThicknessTexture',
+    ],
+  ],
+];
+
+function withRuntimeAuthoredPhysicalSwitches(
+  resolved: MaterialAsset,
+  rawInput: MaterialAsset,
+): MaterialAsset {
+  if (
+    rawInput.parent !== undefined ||
+    resolved.domain !== 'surface' ||
+    resolved.parameters === undefined
+  ) {
+    return resolved;
+  }
+  const declared = new Set(resolved.parameters.map((p) => p.name));
+  const sw = resolved.staticSwitches ?? {};
+  let added = false;
+  const nextSw: Record<string, boolean> = { ...(sw as Record<string, boolean>) };
+  for (const [switchName, paramNames] of RUNTIME_PHYSICAL_SWITCH_GROUPS) {
+    if (sw[switchName] === undefined && paramNames.some((n) => declared.has(n))) {
+      nextSw[switchName] = true;
+      added = true;
+    }
+  }
+  return added ? { ...resolved, staticSwitches: nextSw } : resolved;
+}
+
 export function prepareRuntimeAsset(
   input: Asset,
   source: (guid: string) => Asset | undefined,
@@ -61,7 +124,9 @@ export function prepareRuntimeAsset(
     staticSwitches: _selectedDefaults,
     cooked: _publication,
     ...selectedContent
-  } = selectMaterialStaticContract(resolved.value.asset) as MaterialAsset & {
+  } = selectMaterialStaticContract(
+    withRuntimeAuthoredPhysicalSwitches(resolved.value.asset, value),
+  ) as MaterialAsset & {
     readonly cooked?: unknown;
   };
   const asset = {

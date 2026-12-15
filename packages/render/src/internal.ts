@@ -76,24 +76,48 @@ export {
   createViewportHitRequests,
   type ViewportHitFrameState,
 } from './assembly/viewport-hit-requests';
+// Read by the render entry of the water package.
+export { cameraNearPlaneCornerDistanceM } from './camera-projection-matrix';
 export { assertCameraProjectionOffset, validateCameraPerspectiveFov } from './components/camera';
 export { assertTextureMipSkip } from './device/texture-mip-skip';
 export {
   createLightResourceUnavailable,
+  RenderFeatureCapabilityMissingError,
+  RenderFeaturePreparationFailedError,
   RenderFeatureRegistrationConflictError,
+  RenderFeatureStageFailedError,
 } from './errors/render';
 export { renderMaterialContext } from './extract/material-context';
 export {
   type FullscreenRenderFeatureDeclaration,
   fullscreenRenderFeatureDeclaration,
 } from './features/fullscreen';
+export type { RenderFeatureDrawDeclaration } from './features/plan';
 export {
   isOwnedRenderFeatureProgramData,
   ownRenderFeatureProgramData,
   type RenderFeatureNativePlanBuilder,
   type RenderFeatureNativePlanToken,
 } from './features/prepared-gpu-work';
-export { sourceMaterialProgramDemand } from './material-program-selection';
+export type { RenderFeatureWaterMaterialInput } from './features/prepared-graphics';
+export { captureFeatureSourceAssetVersion } from './features/source';
+export {
+  GPU_TEXTURE_USAGE_COPY_SRC,
+  GPU_TEXTURE_USAGE_STORAGE_BINDING,
+  GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+} from './gpu-texture-usage';
+export { materialProgramInputs, waterProgramEntryPoints } from './material-program-inputs';
+export {
+  materialProgramSelectionsForMaterial,
+  sourceMaterialProgramDemand,
+} from './material-program-selection';
+export {
+  captureMaterialSource,
+  type MaterialSourceReferences,
+  type MaterialSourceSnapshot,
+  materialSourceMatchesCurrent,
+  materialSourceReferences,
+} from './material-source';
 export { resolveMeshMaterialBindings } from './mesh-material-bindings';
 export { prepareAssetPatch } from './publication/asset-patch';
 export { encodeClosedLevelRows, sameClosedLevelRows } from './publication/closed-level-rows';
@@ -116,16 +140,21 @@ export {
 } from './publication/packed-rows-mesh';
 export { captureLevelMaterialPrograms, installPublicationPrograms } from './publication/programs';
 export {
-  applyReceivedActiveCamera,
-  applyReceivedAssetPatch,
-  receivedAssetRank,
-  remapReceivedAsset,
-  samplesReceivedTarget,
-} from './publication/received-assets';
+  createReceivedAssetTable,
+  type ReceivedAssetTable,
+} from './publication/received-asset-table';
+export { receivedAssetRank } from './publication/received-assets';
 export {
   adoptWorkerPublicationMaterials,
   ownReceivedPublicationMaterials,
 } from './publication/received-materials';
+export {
+  applyReceivedScene,
+  bindReceivedCameraTargets,
+  clearReceivedCameraTargets,
+  createReceivedCameraTargets,
+  createReceivedReplica,
+} from './publication/received-scene';
 export {
   type ClosedLevelAssetHold,
   type ClosedLevelAssetPayload,
@@ -140,6 +169,7 @@ export {
   renderPublicationTiming,
 } from './publication/record';
 export { RENDER_WORLD_COMPONENTS } from './publication/render-world-components';
+export { worldRenderResources } from './publication/resource-scope';
 export {
   type GpuPassTimingIntervalSummary,
   summarizeGpuPassTimingIntervals,
@@ -161,9 +191,7 @@ export {
 } from './scene/staged-mesh-source';
 export { type StreamingMaterialRejection, streamingMaterialRejection } from './streaming-material';
 export { getTransparentSortConfig } from './systems/transparent-sort-config';
-export * from './water/underwater-feature';
-export { createWaterInfoSourceFeature } from './water/water-info-feature';
 export {
-  WATER_INFO_FEATURE_IDENTITY,
-  type WaterInfoPublicationInput,
-} from './water/water-info-publication-work';
+  requireWaterBodyBakedSources,
+  waterMaterialEntryPointReferences,
+} from './water/material-admission';

@@ -12,9 +12,9 @@ import {
   type RenderFeature,
 } from '@forgeax/engine-render';
 import { buildFrameModel, decodeTape, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim';
 import { computeProjectionMatrix } from '../camera-projection-matrix';
 

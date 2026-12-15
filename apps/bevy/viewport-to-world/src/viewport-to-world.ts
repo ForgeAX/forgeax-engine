@@ -1,7 +1,7 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 
 import { quat, ray, vec3 } from '@forgeax/engine-math';
-import { viewportToWorld } from '@forgeax/engine-picking';
+import { viewportToWorld } from '@forgeax/engine-runtime/picking';
 import { Transform } from '@forgeax/engine-scene';
 import {
   Camera,

@@ -19,8 +19,6 @@ export default definePack({
         music: { $asset: guidText(assetGuid(playerPackage, 'audio/ambient')) },
         chime: { $asset: guidText(assetGuid(playerPackage, 'audio/checkpoint')) },
         speed: 5.5,
-        jumpSpeed: 6.25,
-        gravity: 17,
         transform: { $asset: guidText(assetGuid(PACKAGE_IDS.character, 'animation/player-transform')) },
         wheels: { $asset: guidText(assetGuid(PACKAGE_IDS.character, 'animation/player-wheels')) },
         walk: { $asset: guidText(assetGuid(PACKAGE_IDS.character, 'animation/player-walk')) },

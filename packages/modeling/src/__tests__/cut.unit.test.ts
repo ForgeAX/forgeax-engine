@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { PlaneCutOptions } from '../cut';
 import { model } from '../model';
+import type { PlaneCutOptions } from '../model-op-types';
 import { sel } from '../selectors';
 import { bounds, expectContract, faceSizes, sharpEdges } from './contract';
 

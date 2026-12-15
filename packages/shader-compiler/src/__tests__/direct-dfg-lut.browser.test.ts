@@ -7,8 +7,8 @@ import {
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine/render-kernel';
-import { ensureReady } from '@forgeax/engine/wgpu-wasm';
-import { composeShader } from '@forgeax/engine-naga';
+import { ensureReady } from '@forgeax/engine/render-wasm';
+import { composeShader } from '@forgeax/engine-shader-compiler/naga';
 import { expect, it } from 'vitest';
 import brdfSource from '../../../shader/src/brdf.wgsl?raw';
 import { directDfgLutBytes } from '../../../shader/src/direct-dfg-lut-data';

@@ -9,7 +9,7 @@ import {
   type NetError,
   NetSession,
 } from '@forgeax/engine-net';
-import { listenWebSocketEndpoint } from '@forgeax/engine-net-websocket/node';
+import { listenWebSocketEndpoint } from '@forgeax/engine-net/websocket/node';
 import { expect, it, vi } from 'vitest';
 import {
   createWechatSocketConnector,

@@ -57,6 +57,7 @@ input {
 }
 
 select {
+    appearance: auto;
     display: inline-block;
     box-sizing: border-box;
     font-size: 13.333333px;
@@ -78,6 +79,7 @@ input[type="hidden" i] {
 
 input[type="checkbox" i],
 input[type="radio" i] {
+    appearance: auto;
     background: transparent;
 }
 
@@ -132,6 +134,7 @@ input[type="number" i] {
 }
 
 input[type="range" i] {
+    appearance: auto;
     width: 129px;
     height: 16px;
     margin: 2px;
@@ -151,9 +154,7 @@ input[type="button"] {
     color: light-dark(black, white);
     background-color: light-dark(#EFEFEF, #3B3B3B);
     text-align: center;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+    display: inline-block;
 }
 
 input:disabled,

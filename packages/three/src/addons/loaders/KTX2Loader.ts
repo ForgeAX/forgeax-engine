@@ -111,6 +111,7 @@ export class KTX2Loader extends Loader {
   transcoderBinary: ArrayBuffer | null = null;
   transcoderPending: Promise<void> | null = null;
   workerLimit = 4;
+  maxMipDimension = 0;
   workerConfig: KTX2WorkerConfig | null = null;
   readonly workerPool: KTX2WorkerPoolShim;
 
@@ -143,6 +144,21 @@ export class KTX2Loader extends Loader {
     this.workerLimit = Math.max(1, workerLimit | 0);
     this.workerPool.setWorkerLimit(this.workerLimit);
     return this;
+  }
+
+  /** Caps the largest uploaded mip dimension when a multi-mip chain is present (0 = uncapped). */
+  setMaxMipDimension(maxDim: number): this {
+    this.maxMipDimension = Number.isFinite(maxDim) && maxDim > 0 ? Math.floor(maxDim) : 0;
+    return this;
+  }
+
+  private resolveMaxMipDimension(): number {
+    if (this.maxMipDimension > 0) return this.maxMipDimension;
+    const globalCap = (globalThis as { __forgeaxMaxKtx2Dimension?: unknown })
+      .__forgeaxMaxKtx2Dimension;
+    return typeof globalCap === 'number' && Number.isFinite(globalCap) && globalCap > 0
+      ? Math.floor(globalCap)
+      : 0;
   }
 
   async detectSupportAsync(renderer: KTX2RendererLike): Promise<this> {
@@ -316,6 +332,26 @@ export class KTX2Loader extends Loader {
     height: number,
     mipmaps: KTX2Mipmap[],
   ): CompressedTexture {
+    const maxDim = this.resolveMaxMipDimension();
+    if (maxDim > 0 && mipmaps.length > 1) {
+      const eligible = mipmaps.findIndex((mip) => Math.max(mip.width, mip.height) <= maxDim);
+      const start = eligible < 0 ? mipmaps.length - 1 : eligible;
+      const first = mipmaps[start];
+      if (start > 0 && first !== undefined) {
+        const kept = mipmaps.slice(start);
+        const totalBytes = kept.reduce((sum, mip) => sum + mip.data.byteLength, 0);
+        const compact = new Uint8Array(totalBytes);
+        let offset = 0;
+        mipmaps = kept.map((mip) => {
+          compact.set(mip.data, offset);
+          const data = compact.subarray(offset, offset + mip.data.byteLength);
+          offset += mip.data.byteLength;
+          return { ...mip, data };
+        });
+        width = first.width;
+        height = first.height;
+      }
+    }
     const [threeFormat, compressed, type] = GPU_FORMAT_MAP[gpuFormat] ?? [
       RGBAFormat,
       false,

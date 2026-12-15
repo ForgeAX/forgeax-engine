@@ -1,7 +1,6 @@
-import type { Buffer, RhiDevice, Texture } from '@forgeax/engine-rhi';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_COPY_SRC,
@@ -20,6 +19,7 @@ import {
   packLightTextureLevel,
 } from './light-texture-resample-reference';
 import { prepareLightTextureSliceResample } from './light-texture-resample-runner.fixture';
+import type { Buffer, RhiDevice, Texture } from './test-rhi-types.fixture';
 
 const ALIGNMENT = 256;
 const F32_MAX_ERROR = 2e-5;

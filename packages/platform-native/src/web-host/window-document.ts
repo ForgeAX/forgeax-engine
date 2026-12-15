@@ -318,6 +318,7 @@ export interface CreateNativeWindowShimOptions {
   readonly imageBitmapCtor: unknown;
   readonly imageCtor: unknown;
   readonly xhrCtor?: unknown;
+  readonly onClose?: () => void;
 }
 
 export interface NativeWindowShimHandle {
@@ -625,7 +626,17 @@ export function createNativeWindowShim(
     scrollBy() {},
     focus() {},
     blur() {},
+    close() {
+      options.onClose?.();
+    },
     ...domEvents,
+    NodeFilter: target.NodeFilter,
+    ShadowRoot: target.ShadowRoot,
+    Node: target.Node,
+    Comment: target.Comment,
+    Element: target.Element,
+    HTMLElement: target.HTMLElement,
+    SVGElement: target.SVGElement,
     URL: target.URL,
     Blob: target.Blob,
     Headers: target.Headers,
@@ -691,6 +702,7 @@ export function createNativeWindowShim(
   target.clearInterval = trackedClearInterval;
   target.requestAnimationFrame = requestAnimationFrameFn;
   target.cancelAnimationFrame = cancelAnimationFrameFn;
+  target.close = winObj.close;
   if (options.xhrCtor) target.XMLHttpRequest = options.xhrCtor;
   if (mobile) target.ontouchstart = null;
   Object.defineProperties(target, {

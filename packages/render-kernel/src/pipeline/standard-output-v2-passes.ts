@@ -1302,13 +1302,39 @@ export function packStandardOutputV2FrameUniforms(
   });
 }
 
+/** Returns true when a `before-present` feature directly consumes an unblitted scene color target. */
+export function hasFusedBeforePresentFeature(
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  topology: KernelStandardGraphTopology,
+): boolean {
+  if (topology.hasExternalOutputTarget || topology.hasDebugLines || topology.hasUiOverlay) {
+    return false;
+  }
+  for (let i = 0; i < features.length; i++) {
+    const f = features[i];
+    if (
+      f !== undefined &&
+      f.enabled !== false &&
+      f.stage === 'before-present' &&
+      f.consumesUnblittedSceneColor === true
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Emits a conditional blit ONLY if a custom post feature wrote to a non-surface texture. */
 export function finishRemainingPostAndBlit(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
   allocated: StandardGraphTargets,
+  features?: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
 ): Result<void, KernelError> {
   if (allocated.targets.currentColor.id === allocated.outputTarget.id) return ok(undefined);
+  if (features !== undefined && hasFusedBeforePresentFeature(features, topology)) {
+    return ok(undefined);
+  }
   const blit = addPresentBlitPass(
     builder,
     allocated.targets.currentColor,

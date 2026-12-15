@@ -25,13 +25,10 @@
       "path": "../assets-runtime"
     },
     {
-      "path": "../audio-webaudio"
-    },
-    {
       "path": "../codec"
     },
     {
-      "path": "../debug-draw"
+      "path": "../render"
     },
     {
       "path": "../font"
@@ -49,9 +46,6 @@
       "path": "../geometry"
     },
     {
-      "path": "../graphics-extras"
-    },
-    {
       "path": "../image"
     },
     {
@@ -59,9 +53,6 @@
     },
     {
       "path": "../terrain"
-    },
-    {
-      "path": "../rhi"
     },
     {
       "path": "../rhi-debug"
@@ -79,9 +70,6 @@
       "path": "../plugin"
     },
     {
-      "path": "../state"
-    },
-    {
       "path": "../vfx"
     },
     {
@@ -91,19 +79,10 @@
       "path": "../import"
     },
     {
-      "path": "../render"
-    },
-    {
       "path": "../scene"
     },
     {
-      "path": "../skinning"
-    },
-    {
       "path": "../audio"
-    },
-    {
-      "path": "../water"
     }
   ]
 }

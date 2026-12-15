@@ -3,10 +3,47 @@
 
 # `@forgeax/engine-render`
 
+## Contract
+
+- **Owns** the render side of a World: the render components (`Camera`, `MeshFilter`,
+  `MeshRenderer`, lights), extraction and preparation of each frame, and the
+  `RenderFeature` seam for added passes. It creates no device and runs no frame loop:
+  [Runtime](../runtime/README.md) assembles a Renderer and [App](../app/README.md) drives frames.
+- **Entries** are the `exports` of [package.json](package.json): `.` for components and
+  features; `./authoring`, `./debug-draw`, `./debug-view`, `./tasks` and `./kernel` for
+  focused consumers; `./internal/*` serves other Engine packages. Games import through
+  `@forgeax/engine`.
+- **Failures** a caller can expect return a structured `Result`. Error codes are closed
+  unions declared beside their producer.
+- **Below** are topic notes in the order they were added, not a reading order. Start from
+  [Public frame contract](#public-frame-contract) and
+  [RenderFeature: the producer seam](#renderfeature-the-producer-seam-first-read-index).
+
 Retained field byte limits cover the complete numeric backing of samples and
 canonical surface geometry. Each field snapshot counts a shared backing once;
 instances of the same field share its snapshot. Admission precedes that field's
 clone. Metadata and caller-held older snapshots have separate ownership.
+
+## Per-entity tint
+
+`MeshRenderer.tint` is a linear RGBA multiplied into a Standard-material mesh's base
+colour and alpha, after the material's own. Entities that share one material keep
+sharing it: no material, pipeline or bind group is created per tint. Ones (the
+default) are neutral; channels above one brighten, so a hit flash is a `Timer` and
+a `Tween` on the field:
+
+```ts
+world.set(enemy, MeshRenderer, { tint: [1, 0.3, 0.3, 1] }).unwrap(); // stays tinted
+world.addComponent(enemy, { component: Timer, data: { seconds: 0.15 } }).unwrap();
+world.addComponent(enemy, {
+  component: Tween,
+  data: { component: 'MeshRenderer', field: 'tint', from: [6, 6, 6, 1], to: [1, 1, 1, 1] },
+}).unwrap();
+```
+
+Negative channels clamp to zero. A tint edit republishes that entity's draw rows,
+at the cost of any other `MeshRenderer` field edit. For a custom direct mesh shader
+use `MeshDrawParameters` below instead.
 
 ## Direct mesh draw parameters
 
@@ -1616,7 +1653,7 @@ be drawn, and attaching the World again creates a fresh read lease.
 
 `RenderFeatureSceneResource` can request `kind: 'scene-sdf'` for the current
 source and a
-[`RenderFeatureSceneSdfDescriptor`](src/features/scene-sdf.ts). The producer
+[`RenderFeatureSceneSdfDescriptor`](src/features/plan.ts). The producer
 reads the full current retained CPU composition even when GPU Scene tables or
 GI are absent. The actual recording RenderSystem passes its current retained
 projection and resource scopes into preparation, including per-view recording
@@ -1642,7 +1679,7 @@ skip composition. Candidate replacement adopts only on accepted submission.
 A source changing inside a transaction fails closed, rejected candidates retire,
 and accepted resources survive their last consuming fence. World detach and
 device recovery use the same lifetime owner. The particle helper and response
-contract belong to [VFX](../vfx-render/README.md#managed-scene-sdf-collision).
+contract belong to [VFX](../vfx/src/render/README.md#managed-scene-sdf-collision).
 
 > [!NOTE]
 > This package-owner README contains physical `@forgeax/engine-render` imports
@@ -1690,7 +1727,7 @@ new band directly; they do not enqueue intermediate levels.
 | Standard temporal data for rigid LOD meshes | Reuses the selected geometry and coverage; transition samples reject stale color history. The depth-and-velocity prepass and the scene-data producers (`fs_scene_velocity`, `fs_temporal`, `fs_temporal_depth`) consume the colour pass's per-level compacted indirect commands, as Unreal's HISM does for every mesh pass. Admission is by name for the stock Standard program, or by the program's own proof for a content-addressed (Pack-cooked) one: `positionBounds: 'standard-input'`, `vs_temporal` and those fragment entries. A program without either proof records a direct residual draw at LOD0 in that pass. |
 | Cached camera-only frame | Grouping, candidates and the filtered plan are retained across every band and threshold; the GPU cull recomputes height, level and coverage from the view camera. |
 | Missing lower mesh or invalid projection | Resident fallback remains visible; a missing level never fades to an empty draw. |
-| Skinned, transparent, or arbitrary custom shader | Existing single-level behavior; no uncontracted opacity or extra draw is injected. |
+| Skinned, transparent, or arbitrary custom shader | Existing single-level behavior; no uncontracted opacity or extra draw is injected. A skinned `MeshAsset.lods` chain switches level at the threshold (see [Skinned LOD and shadow proxies](#skinned-lod-and-shadow-proxies)). |
 | CPU lane (no compute, storage or indirect, e.g. WebGL2) | Rigid indexed meshes hard-select resident levels per camera from the same projected height, without crossfade. Explicit `Instances` select each composed entity/instance transform independently. Uniform-only opaque collections group equal levels inside each 128-instance page, so alternating levels need at most one draw per page/level/submesh. Main and shadow recording share the same packing and selected resident `first/count/baseVertex` ranges. Authored matrices, generations and ordinal identities remain unchanged; each distinct view permutation owns its buffer. Unchanged revisions upload nothing, a proven next revision uploads affected buckets, and skipped revisions upload conservatively. Blended collections retain original-order consecutive runs; storage-backed CPU draws retain their existing ranges. Skinned and morphed instances keep LOD0. Source submeshes retain material/claim identity; meshes without resident ranges keep their source index range and zero base vertex. |
 
 The GPU cull owns selection. Each candidate derives its projected height from
@@ -3873,9 +3910,7 @@ capability use the existing CPU record lane and its structured admission
 reason. These tests prove the owner boundary and fail-closed behavior;
 Browser, Dawn, and physical GPU frame evidence remain separate gates. A
 missing Surface ABI, pass, resource, or prepared generation is a
-producer/preparation error. The public paired math and two example Surface
-modules live in
-[`src/examples/single-layer-medium-surface.ts`](src/examples/single-layer-medium-surface.ts).
+producer/preparation error.
 
 The public route is one `RenderFeature<FrameData>` through the Standard
 Pipeline and the active RenderGraph pass. In the examples below, `type FrameData`
@@ -4292,7 +4327,7 @@ world.spawn(
 
 - The capsules are `SkeletonAsset.shadowCapsules`: bind-space segments with
   a radius, each bound to one joint. glTF and FBX import fit them for every
-  skeleton (`fitShadowCapsules` in `@forgeax/engine-skinning`); procedural
+  skeleton (`fitShadowCapsules` in `@forgeax/engine-geometry/skinning`); procedural
   skeletons author them directly. Loaders reject malformed sets and more than
   `MAX_SHADOW_CAPSULES_PER_SKELETON` capsules.
 - Admission needs a capsule consumer in Forward or Deferred, a `castShadow` DirectionalLight, a
@@ -6245,6 +6280,82 @@ and stays fail-closed at material pipeline admission below that limit.
 The limit is a per-stage sum, so moving the backdrop into the View group would not
 free a slot; the shared-slot variant is the whole low-limit answer.
 
+## Skin palettes
+
+`EcsSkinSync` is the only producer of render skin palettes. Meshes whose `Skin` has the
+same skeleton, ordered joint list and blend mode share one palette, one kernel
+key and one upload per changed frame; LOD meshes, outfits and shadow proxies
+bound to the same joints therefore cost no extra palette work. A palette slot is
+rebuilt only when its joint's propagated `GlobalTransform` changed: the sync
+drains that query's changed column spans once per frame and multiplies the
+moved joints by their inverse bind matrices, so a still character reads no
+joints and a moving one reads only the joints that moved. Membership is
+reconciled when the World's structure epoch changes, and `Skin` edits in
+between rebind through a changed query. A replaced skeleton asset rebuilds its
+palettes. Released palette keys are reused, so kernel palette storage is
+bounded by the peak number of live palettes. The scene velocity writer copies
+the published palette and writes its two joint buffers only when the palette
+changed, plus one write that makes them equal.
+
+`renderer.inspect().skinning.lastSync` reports the joint reads, palette
+rebuilds and uploads of the last frame. With 100 characters of two meshes on
+a 65-joint skeleton (M-series Mac, Node 24) the sync took 0.0005 ms when still,
+0.054 ms with a tenth of the characters moving and 0.45 ms with every joint
+moving; the per-mesh scan it replaced took 6.8 to 7.1 ms in all four cases. The
+steady state allocates nothing per character.
+
+### Skinned LOD and shadow proxies
+
+A skinned mesh's `MeshAsset.lods` levels bind the same `Skin` joints and the
+same palette; each level carries `skinIndex`/`skinWeight` for that joint list.
+Skinned programs have no screen-door coverage, so a skinned mesh switches level
+at the threshold instead of drawing a dithered pair, and the scene velocity
+pass draws the same level. Like other skinned draws, its levels are not frustum
+culled against bind-pose bounds.
+
+A low-poly shadow proxy is an ordinary skinned mesh on the same joints whose
+`MeshRenderer.renderLayers` bit lies outside every camera's `Camera.cullMask`;
+the full mesh sets `ShadowParticipation.cast: false`. Shadow views do not
+apply camera masks, so the proxy alone casts while cameras draw only the full
+mesh, and both share one palette:
+
+```ts
+const joints = Uint32Array.from(characterJoints);
+world.spawn(
+  { component: Transform, data: {} },
+  { component: MeshFilter, data: { assetHandle: body } },
+  { component: MeshRenderer, data: { materials: [skinMaterial], renderLayers: 1 } },
+  { component: ShadowParticipation, data: { cast: false } },
+  { component: Skin, data: { skeleton, joints } },
+);
+world.spawn(
+  { component: Transform, data: {} },
+  { component: MeshFilter, data: { assetHandle: shadowProxy } },
+  { component: MeshRenderer, data: { materials: [skinMaterial], renderLayers: 0x8000_0000 } },
+  { component: Skin, data: { skeleton, joints } },
+);
+// Every camera excludes that bit: Camera.cullMask: 0x7fff_ffff.
+```
+
+### Blend modes
+
+`Skin.dualQuaternion` publishes the skin's joint palette as dual-quaternion
+slots (see `@forgeax/engine-geometry/skinning`). Every palette reader tests the
+slot marker on the joint slot it already loads: the storage and WebGL2 uniform
+Standard, G-buffer, depth, shadow and OIT skin paths, and the skinned velocity
+writer for both the current and previous palette. A linear palette keeps its
+arithmetic unchanged; no per-draw flag, pipeline variant or material route
+exists. The palette producer encodes after building the linear palette and
+keeps linear blending for the whole skin when a joint has shear, reflection or
+non-uniform scale. `renderer.inspect().skinning` reports active skins, distinct
+palettes, dual-quaternion skins and each linear fallback with its first
+non-rigid joint.
+
+The marker test costs linear skins a little: on an M-series Mac (Dawn Metal,
+RHI replay timing) 1.6 million skinned vertices took 0.06 ms more in the
+forward pass (+4.5%) and no more in the depth pre-pass; dual-quaternion
+blending of the same vertices took about 0.09 ms more than linear.
+
 ## Preintegrated Skin
 
 Select `shadingModel: 'preintegrated-skin'` through `Materials.surface`. Each direct light adds a preintegrated RGB scattering response controlled by linear `subsurfaceColor` and `subsurfaceOpacity` in [0, 1] (default 0.35). Higher opacity narrows scattering. RGB zero gives an exact Default Lit control. Both mesh and skinned Surface programs use the same `surface.subsurface` multiplier. The compact Deferred base attachments stay at 24 B/pixel. Full Deferred widens the lighting context from one word to two while a colored subsurface writer is present. The skin model alone schedules no screen-space diffusion. [Scanned head comparison](../../apps/preview/research-head/README.md)
@@ -6393,7 +6504,7 @@ on the same alias against canonical Standard.
 ## Particle feature boundary
 
 Particle rendering is provided by
-[`@forgeax/engine-vfx-render`](../vfx-render/README.md). This package owns the
+[`@forgeax/engine-vfx/render`](../vfx/src/render/README.md). This package owns the
 generic RenderFeature host, prepared graphics resolver, pipeline readiness
 contract, and structured renderer errors; it does not own VFX simulation or
 particle asset authoring.
@@ -8756,9 +8867,7 @@ void pointFaces; // point views additionally expose the cube `face`.
 The per-view cache is keyed by light identity and view parameters. A cache hit
 does not dispatch or record a duplicate shadow view. The inspection labels and
 identity helpers are anchored in
-[`spot-light.ts`](src/components/spot-light.ts),
-[`shadow-views.ts`](src/gpu-driven/shadow-views.ts), and
-[`frame.ts`](src/record/frame.ts); repair the producer named by a structured
+[`spot-light.ts`](src/components/spot-light.ts); repair the producer named by a structured
 `failure.detail` before retrying the unchanged frame.
 
 For offline recovery, read `renderer.inspect().renderScene.gpuDriven.channels`.
@@ -9306,7 +9415,7 @@ The render package remains the owner of render vocabulary and extract/plan/recor
 ### Shared fixed Gerstner input
 
 `waterGerstnerSurfaceBindings({ name, program, viewIdentity, source, contract })`
-returns an ordinary `graphics-bindings` declaration. Obtain `source` from
+from `@forgeax/engine/water/render` returns an ordinary `graphics-bindings` declaration. Obtain `source` from
 Water's `waterGerstnerSurfaceSource` and `contract` from the plan context's
 `materialShaderBindingContract` for the selected cooked graphics program.
 The program imports the Engine Water shader rather than declaring private
@@ -9585,8 +9694,7 @@ For the complete declaration shape, read
 [`features/plan.ts`](src/features/plan.ts). For Standard profile and lane
 selection, read the internal pipeline implementation through the host seam;
 there is no public full-pipeline registration API. The producer
-asset contract is [`@forgeax/engine-vfx`](../vfx/README.md), while graph
-ownership is [`@forgeax/engine-render-graph`](../render-graph/README.md).
+asset contract is [`@forgeax/engine-vfx`](../vfx/README.md).
 
 > [!WARNING]
 > Wave 2 delivered this generic prepared public seam. A downstream Wave 3 VFX
@@ -9704,7 +9812,7 @@ diagnostics are present, repair the scene relation and resolve again. Do not
 hide the issue with a custom mesh, camera workaround, or material substitute.
 
 Out of scope: camera frustum policy, picking, app lifecycle, asset import, and
-VFX shadow behavior. `@forgeax/engine-vfx-render` remains the producer-owned
+VFX shadow behavior. `@forgeax/engine-vfx/render` remains the producer-owned
 particle bridge and consumes the same effective visibility boundary.
 
 ## Semantic scene data
@@ -10506,7 +10614,7 @@ value matches; a changed camera, extent or effective warp publishes a detached
 replacement. Receipt frame identity remains independent of mapping identity. `mapDisplayToScene` and
 `mapSceneToDisplay` write continuous output-viewport physical pixels through
 out-parameters; inverse points cropped outside the display rectangle return
-`false`. The public `@forgeax/engine-picking` display entrypoints use this
+`false`. The public `@forgeax/engine-runtime/picking` display entrypoints use this
 mapping once, while legacy picking continues to accept unwarped viewport
 coordinates. DOM/ShadowRoot HUD layout remains unchanged; world labels and
 vertex radius sorting must use the inverse mapping in display pixels.
@@ -12213,7 +12321,7 @@ alignment, output alias and device limits; `record` may return an RHI error. The
 owns initialization, ordering, submission and retirement; the recorder owns no buffers.
 
 > [!IMPORTANT]
-> The GPU producer must obey the [ray/grid/settings byte contract](src/raytracing/global-sdf-query.ts)
+> The GPU producer must obey the [ray/grid/settings byte contract](src/raytracing/global-sdf.ts)
 > and run before query. Validating CPU placeholder rays cannot validate later GPU writes.
 > This seam does not yet connect ordinary Renderer placement, field validity or GI lighting.
 
@@ -12499,6 +12607,64 @@ contract receipt retains the authored static selection.
 
 `GlyphText` retains Font/text/size/color facts in the persistent scene. Font edits replace one shared fixed content root; publication and adoption never enumerate labels. View layout generates immutable geometry only when consumed, with equal Font/text/size reuse and tint-only material projection. No derived Mesh/Material asset identity or World component is created. Font atlas/sampler references remain in the existing asset closure across Workers. Picking consumes the same metric/layout kernel.
 
+### World labels
+
+A name tag, a damage number or a floating score is a `GlyphText` entity; nothing
+else is needed to face the camera, live for a while, fade or rise.
+
+```ts
+import { GlyphText } from '@forgeax/engine/render/authoring';
+import { ChildOf, Timer, TimerFinish, Transform, Tween, TweenEase } from '@forgeax/engine/scene';
+
+// Name tag: a child of the character. It follows the parent and faces the camera.
+world.spawn(
+  { component: Transform, data: { pos: [0, 2.1, 0] } },
+  { component: ChildOf, data: { parent: character } },
+  { component: GlyphText, data: { fontHandle: font, text: 'Guard', fontSize: 0.02 } },
+);
+
+// Damage number: lives 0.8 s and fades; a second entity's Tween lifts it.
+const [x, y, z] = hitPoint;
+const life = { seconds: 0.8, onFinish: TimerFinish.despawn };
+const red = [1, 0.3, 0.2];
+const label = world
+  .spawn(
+    { component: Transform, data: { pos: [x, y, z] } },
+    { component: GlyphText, data: { fontHandle: font, text: '-12', fontSize: 0.03, color: [...red, 1] } },
+    { component: Timer, data: life },
+    {
+      component: Tween,
+      data: { component: 'GlyphText', field: 'color', from: [...red, 1], to: [...red, 0], ease: TweenEase.cubicIn },
+    },
+  )
+  .unwrap();
+world.spawn(
+  { component: Timer, data: life },
+  {
+    component: Tween,
+    data: { target: label, component: 'Transform', field: 'pos', from: [x, y, z, 0], to: [x, y + 0.6, z, 0], ease: TweenEase.cubicOut },
+  },
+);
+```
+
+- **Facing is the default.** A label is drawn on the camera's right and up axes
+  around its world position; do not copy the camera rotation into its Transform.
+  A camera-facing label uses the entity's translation only, so its rotation and
+  scale do not apply. `worldOriented: true` makes it follow the full transform
+  instead (a sign on a wall).
+- **Size is world size.** `fontSize` scales the font's metric units into world
+  units, so a label gets smaller with distance like any other object. Changing
+  `fontSize` or `text` lays the label out again; changing `color` only retints it,
+  which is why the fade above is cheap.
+- **Lifetime, fade and motion are `Timer` and `Tween`.** One entity carries one
+  `Tween`, so the second motion lives on its own entity and names the label as
+  `target`. It ends itself when the label is gone.
+- **Reuse.** Labels with the same font, text and size share one layout, so spawning
+  a label per hit is fine. A single pooled label that is re-armed by writing
+  `Timer.elapsed = 0` (as `apps/game-capability-lab` does) avoids even that.
+- `GlyphText` is part of the render vocabulary installed by
+  `renderComponentsPlugin`, so it can be named in scene data and by `Tween`.
+
 Generated layout buffers use the normal GPU residency owner with a bounded current cache and submission-fenced retirement. A previous fixed layout remains renderable after Font adoption or cache eviction. The renderer's internal `generatedMesh` input is mutually exclusive with an authored `assetHandle`; generated geometry never crosses publication as an asset.
 
 Encoded Texture assets retain their Basis/KTX2 source bytes. Texture residency
@@ -12759,3 +12925,5 @@ For animated fullscreen uniforms, keep `params.defaultValue` fixed and supply
 Those bytes are validated against `params.byteSize`, uploaded from the current
 accepted frame and excluded from graph/shader identity. Changing defaults to
 carry a clock would instead change program topology every frame.
+
+See the [debug-draw entry](src/debug-draw/README.md) for `@forgeax/engine/render/debug-draw`.

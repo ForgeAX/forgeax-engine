@@ -30,7 +30,23 @@ import {
 } from '@forgeax/engine-render';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
 import type { KernelGraphResourceOrigin } from '@forgeax/engine-render-kernel';
-import type { Buffer as RhiBuffer, RhiDevice, Texture as RhiTexture } from '@forgeax/engine-rhi';
+
+type CompatBufferHandle = object;
+type CompatTextureHandle = GPUTexture;
+export interface CompatDeviceHandle {
+  createCommandEncoder(desc?: { readonly label?: string }): {
+    readonly ok: boolean;
+    readonly value: {
+      copyTextureToBuffer(src: unknown, dst: unknown, size: unknown): void;
+      finish(desc?: unknown): { readonly ok: boolean; readonly value: unknown };
+    };
+  };
+  readonly queue: {
+    submit(buffers: readonly unknown[]): unknown;
+    onSubmittedWorkDone(): Promise<void>;
+  };
+}
+
 import { type DebugLineLayers, DebugLines } from '@forgeax/engine-scene';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { KernelDeviceCaps, KernelRuntimeRenderer } from './createKernelRenderer';
@@ -48,10 +64,10 @@ export type CompatObservationDomain = FrameDomainObservation['domain'];
 export type CompatObservationInclude = FrameReceiptObservation['include'][number];
 
 interface KernelRenderHostOptionalRhiSurface {
-  readonly getRhiDevice?: () => RhiDevice | undefined;
+  readonly getRhiDevice?: () => CompatDeviceHandle | undefined;
   readonly getGraphTarget?: (name: string) =>
     | {
-        readonly texture: RhiTexture;
+        readonly texture: CompatTextureHandle;
         readonly format: string;
         readonly width: number;
         readonly height: number;
@@ -134,7 +150,7 @@ function createCompatKernelReadbackBuffer(size: number): CompatKernelReadbackBuf
 }
 
 interface CompatKernelReadbackDeviceController {
-  readonly device: RhiDevice;
+  readonly device: CompatDeviceHandle;
   trackWork(work: Promise<void>): void;
   drainAll(): void;
 }
@@ -163,9 +179,9 @@ export function createCompatKernelReadbackDevice(): CompatKernelReadbackDeviceCo
     createBuffer(desc: { readonly size: number }) {
       const buf = createCompatKernelReadbackBuffer(desc.size);
       createdBuffers.add(buf);
-      return ok(buf as unknown as RhiBuffer);
+      return ok(buf as unknown as CompatBufferHandle);
     },
-    async destroyBuffer(buffer: RhiBuffer) {
+    async destroyBuffer(buffer: CompatBufferHandle) {
       if (isCompatKernelReadbackBuffer(buffer)) {
         buffer.destroyed = true;
         buffer.resolvePendingRead();
@@ -177,9 +193,9 @@ export function createCompatKernelReadbackDevice(): CompatKernelReadbackDeviceCo
       const copies: CompatCopyCommand[] = [];
       return ok({
         copyBufferToBuffer(
-          source: RhiBuffer,
+          source: CompatBufferHandle,
           sourceOffset: number,
-          destination: RhiBuffer,
+          destination: CompatBufferHandle,
           destinationOffset: number,
           size: number,
         ) {
@@ -199,7 +215,7 @@ export function createCompatKernelReadbackDevice(): CompatKernelReadbackDeviceCo
       });
     },
     queue: {
-      writeBuffer(buffer: RhiBuffer, offset: number, data: ArrayBufferView | ArrayBuffer) {
+      writeBuffer(buffer: CompatBufferHandle, offset: number, data: ArrayBufferView | ArrayBuffer) {
         if (isCompatKernelReadbackBuffer(buffer)) {
           const src = ArrayBuffer.isView(data)
             ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
@@ -240,7 +256,7 @@ export function createCompatKernelReadbackDevice(): CompatKernelReadbackDeviceCo
         }
       },
     },
-  } as unknown as RhiDevice;
+  } as unknown as CompatDeviceHandle;
 
   return {
     device,
@@ -445,7 +461,7 @@ export function wrapCompatPreparedBufferFeature(
   });
 }
 
-export function getOptionalHostRhiDevice(host: KernelRenderHost): RhiDevice | undefined {
+export function getOptionalHostRhiDevice(host: KernelRenderHost): CompatDeviceHandle | undefined {
   return (host as unknown as KernelRenderHostOptionalRhiSurface).getRhiDevice?.();
 }
 

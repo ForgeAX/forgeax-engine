@@ -1,16 +1,11 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { type AssetHandle, err, ok, type Result } from '@forgeax/engine-types';
+import { type AssetHandle, err, ok, type Result, type WorldAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import type { AppLevelCandidate } from '../levels/app-level-owner';
 import { LevelCandidateError, type LevelCandidateStatus } from '../levels/candidate';
 import { AppLevelService, type LevelExchangeMembers } from '../levels/level-service';
 import { distanceToBounds, type WorldBounds, WorldIndex } from '../streaming/world-index';
-import {
-  createWorldStreaming,
-  type WorldCell,
-  type WorldPartition,
-  type WorldStreaming,
-} from '../streaming/world-streaming';
+import { createWorldStreaming, type WorldStreaming } from '../streaming/world-streaming';
 
 function sceneGuid(n: number): string {
   return `019ea55c-c729-7e26-819f-${n.toString(16).padStart(12, '0')}`;
@@ -18,6 +13,60 @@ function sceneGuid(n: number): string {
 
 function box(x: number, z: number, size: number): WorldBounds {
   return { min: [x, 0, z], max: [x + size, 50, z + size] };
+}
+
+interface WorldCell {
+  readonly id: string;
+  readonly scene: string;
+  readonly bounds: WorldBounds;
+  readonly layer?: string;
+  readonly replaces?: string;
+  /** GUID of the cell's object Scene. */
+  readonly objects?: string;
+}
+
+interface WorldPartition {
+  readonly layers: readonly {
+    readonly name: string;
+    readonly activeRadius: number;
+    readonly preparedRadius: number;
+    readonly hysteresis?: number;
+  }[];
+  readonly cells: readonly WorldCell[];
+}
+
+function assetGuid(n: number): string {
+  return `019ea55c-c729-7e26-a000-${n.toString(16).padStart(12, '0')}`;
+}
+
+/**
+ * The cooked form of a test world. Every cell holds one asset of its own that weighs 100 bytes;
+ * with `shared`, every cell also holds one common asset of that weight.
+ */
+function manifest(partition: WorldPartition, shared?: number): WorldAsset {
+  const own = partition.cells.map((_, index) => ({ guid: assetGuid(index + 1), bytes: 100 }));
+  return {
+    kind: 'world',
+    version: 1,
+    cellSize: 100,
+    layers: partition.layers.map((layer) => ({ hysteresis: 0, ...layer })),
+    cells: partition.cells.map((cell, index) => ({
+      id: cell.id,
+      scene: cell.scene,
+      ...(cell.objects === undefined ? {} : { objects: cell.objects }),
+      bounds: [...cell.bounds.min, ...cell.bounds.max],
+      layer: Math.max(
+        0,
+        partition.layers.findIndex((layer) => layer.name === cell.layer),
+      ),
+      ...(cell.replaces === undefined
+        ? {}
+        : { replaces: partition.cells.findIndex((other) => other.id === cell.replaces) }),
+      assets: shared === undefined ? [index] : [index, own.length],
+      entities: 1,
+    })),
+    assets: shared === undefined ? own : [...own, { guid: assetGuid(0xffff), bytes: shared }],
+  };
 }
 
 interface FakeCandidate {
@@ -30,11 +79,12 @@ interface FakeCandidate {
 /** The real Level service over scripted candidates; `pump` completes queued transitions. */
 function world(
   options: {
-    /** `false`: the route has no exchange. `'refuse'`: it has one and the boundary refuses it. */
-    exchange?: boolean | 'refuse';
-    failScenes?: readonly string[];
-    /** Content weight a Scene's Level reports once it holds its content. */
-    bytes?: (scene: string) => number;
+    /** `false`: the service has no exchange. */
+    exchange?: boolean;
+    /** Exchanges the boundary refuses before it accepts one. */
+    refusals?: number;
+    /** Scenes whose load fails while they are listed; a test may empty it. */
+    failScenes?: string[];
   } = {},
 ) {
   const sceneOfHandle = new Map<number, string>();
@@ -42,6 +92,9 @@ function world(
   const byLevel = new Map<AppLevelCandidate, FakeCandidate>();
   const queue: (() => void)[] = [];
   const log: string[] = [];
+  const priorities = new Map<string, number>();
+  let refusals = options.refusals ?? 0;
+  let clock = 0;
   let nextHandle = 1;
   let loading = 0;
   let maxLoading = 0;
@@ -78,15 +131,7 @@ function world(
         },
         level: undefined as unknown as AppLevelCandidate,
         report(phase) {
-          fake.status = {
-            ...fake.status,
-            phase,
-            current: true,
-            contentBytes:
-              phase === 'prepared' || phase === 'active'
-                ? (options.bytes?.(scene) ?? 0)
-                : fake.status.contentBytes,
-          };
+          fake.status = { ...fake.status, phase, current: true };
           log.push(`${scene}:${phase}`);
           observe(ok(fake.status));
         },
@@ -118,6 +163,9 @@ function world(
           });
           return ok(undefined);
         },
+        prioritize: (priority) => {
+          priorities.set(scene, priority);
+        },
         inspect: () => fake.status,
       };
       (fake as { level: AppLevelCandidate }).level = level;
@@ -133,7 +181,8 @@ function world(
             settle = resolve;
           });
           queue.push(() => {
-            if (options.exchange === 'refuse') {
+            if (refusals > 0) {
+              refusals--;
               log.push('exchange:refused');
               settle(
                 err(new LevelCandidateError({ reason: 'render-unavailable', phase: 'prepared' })),
@@ -159,6 +208,11 @@ function world(
     service,
     log,
     loadOrder,
+    priorities,
+    now: () => clock,
+    advance(ms: number): void {
+      clock += ms;
+    },
     get maxLoading() {
       return maxLoading;
     },
@@ -249,40 +303,37 @@ describe('WorldIndex', () => {
 
 describe('createWorldStreaming validation', () => {
   const levels = world().service;
-  const layer = { name: 'near', activeRadius: 10, preparedRadius: 20 };
-  const cell = { id: 'a', scene: sceneGuid(1), bounds: box(0, 0, 10) };
-  it.each([
-    ['world-streaming-no-layers', { layers: [], cells: [cell] }],
-    ['world-streaming-invalid-layer', { layers: [{ ...layer, preparedRadius: 5 }], cells: [] }],
-    ['world-streaming-duplicate-layer', { layers: [layer, layer], cells: [] }],
-    ['world-streaming-duplicate-cell', { layers: [layer], cells: [cell, cell] }],
-    [
-      'world-streaming-invalid-bounds',
-      { layers: [layer], cells: [{ ...cell, bounds: { min: [1, 0, 0], max: [0, 1, 1] } }] },
-    ],
-    ['world-streaming-unknown-layer', { layers: [layer], cells: [{ ...cell, layer: 'far' }] }],
-    ['world-streaming-unknown-proxy', { layers: [layer], cells: [{ ...cell, replaces: 'p' }] }],
-    [
-      'world-streaming-nested-proxy',
-      {
-        layers: [layer],
-        cells: [
-          { ...cell, id: 'p' },
-          { ...cell, id: 'q', replaces: 'p' },
-          { ...cell, id: 'r', replaces: 'q' },
-        ],
-      },
-    ],
-  ] as const)('rejects %s', (code, partition) => {
-    const created = createWorldStreaming({ levels, partition: partition as WorldPartition });
-    expect(created).toMatchObject({ ok: false, error: { code } });
+  const valid = manifest({
+    layers: [{ name: 'near', activeRadius: 10, preparedRadius: 20 }],
+    cells: [{ id: 'a', scene: sceneGuid(1), bounds: box(0, 0, 10) }],
   });
 
-  it('rejects a non-positive budget', () => {
-    const partition = { layers: [layer], cells: [cell] };
-    expect(createWorldStreaming({ levels, partition, maxPreparing: 0 })).toMatchObject({
+  it('rejects a world the cook did not write and names the member', () => {
+    const cell = valid.cells[0] as WorldAsset['cells'][number];
+    const created = createWorldStreaming({
+      levels,
+      world: { ...valid, cells: [{ ...cell, layer: 3 }] },
+    });
+    expect(created).toMatchObject({
       ok: false,
-      error: { code: 'world-streaming-invalid-budget' },
+      error: {
+        code: 'world-streaming-invalid-world',
+        detail: { subject: '$.cells[0].layer: an index into layers' },
+      },
+    });
+  });
+
+  it.each([
+    ['maxPreparing', { maxPreparing: 0 }],
+    ['maxActivationsPerUpdate', { maxActivationsPerUpdate: 0 }],
+    ['contentByteBudget', { contentByteBudget: 0 }],
+    ['contentByteBudget', { contentByteBudget: -1 }],
+    ['contentByteBudget', { contentByteBudget: Number.NaN }],
+    ['contentByteBudget', { contentByteBudget: Number.POSITIVE_INFINITY }],
+  ] as const)('rejects a %s that is not above zero', (subject, options) => {
+    expect(createWorldStreaming({ levels, world: valid, ...options })).toMatchObject({
+      ok: false,
+      error: { code: 'world-streaming-invalid-budget', detail: { subject } },
     });
   });
 });
@@ -292,7 +343,7 @@ describe('WorldStreaming scheduling', () => {
     const w = world();
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: gridPartition(),
+      world: manifest(gridPartition()),
       maxPreparing: 2,
     }).unwrap();
     const anchor = [250, 10, 250];
@@ -320,7 +371,7 @@ describe('WorldStreaming scheduling', () => {
     const w = world();
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: gridPartition(),
+      world: manifest(gridPartition()),
     }).unwrap();
     await run(w, streaming, [250, 10, 250], 80);
     const settled = w.log.length;
@@ -341,7 +392,7 @@ describe('WorldStreaming scheduling', () => {
     const w = world();
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: gridPartition(),
+      world: manifest(gridPartition()),
     }).unwrap();
     await run(w, streaming, [50, 10, 50], 80);
     expect(streaming.cell('c00')?.level?.phase).toBe('active');
@@ -357,20 +408,83 @@ describe('WorldStreaming scheduling', () => {
     expect(w.visible()).toEqual([]);
   });
 
-  it('keeps a failed cell failed until it leaves range, without blocking its neighbours', async () => {
+  it('tries a failed cell again, later each time, without blocking its neighbours', async () => {
+    const failing = sceneGuid(2 * 5 + 2 + 1);
+    const failScenes = [failing];
+    const w = world({ failScenes });
+    const streaming = createWorldStreaming({
+      levels: w.service,
+      world: manifest(gridPartition()),
+      now: w.now,
+    }).unwrap();
+    const attempts = () => w.loadOrder.filter((s) => s === failing).length;
+    await run(w, streaming, [250, 10, 250], 80);
+    expect(streaming.cell('c22')).toMatchObject({
+      failure: { code: 'level-load-failed' },
+      attempts: 1,
+    });
+    expect(streaming.cell('c12')?.level?.phase).toBe('active');
+    expect(streaming.inspect().failed).toBe(1);
+    // No time has passed: however many updates run, the cell is not asked again.
+    expect(attempts()).toBe(1);
+
+    // The delays double: 0.5 s, then 1 s, then 2 s.
+    for (const [wait, expected] of [
+      [499, 1],
+      [1, 2],
+      [999, 2],
+      [1, 3],
+      [1999, 3],
+      [1, 4],
+    ] as const) {
+      w.advance(wait);
+      await run(w, streaming, [250, 10, 250], 12);
+      expect(attempts()).toBe(expected);
+    }
+    expect(streaming.cell('c22')?.attempts).toBe(4);
+
+    // The content is repaired: the next attempt succeeds and the cell is like any other.
+    failScenes.length = 0;
+    w.advance(4000);
+    await run(w, streaming, [250, 10, 250], 30);
+    expect(streaming.cell('c22')).toMatchObject({ attempts: 0, level: { phase: 'active' } });
+    expect(streaming.cell('c22')?.failure).toBeUndefined();
+    expect(streaming.inspect().failed).toBe(0);
+  });
+
+  it('forgets a failure when the cell leaves range', async () => {
     const failing = sceneGuid(2 * 5 + 2 + 1);
     const w = world({ failScenes: [failing] });
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: gridPartition(),
+      world: manifest(gridPartition()),
+      now: w.now,
     }).unwrap();
     await run(w, streaming, [250, 10, 250], 80);
-    expect(streaming.cell('c22')?.failure?.code).toBe('level-load-failed');
-    expect(streaming.cell('c12')?.level?.phase).toBe('active');
-    expect(streaming.inspect().failed).toBe(1);
-    expect(w.loadOrder.filter((s) => s === failing)).toHaveLength(1);
+    expect(streaming.cell('c22')?.attempts).toBe(1);
     await run(w, streaming, [], 60);
     expect(streaming.cell('c22')?.failure).toBeUndefined();
+    expect(streaming.cell('c22')?.attempts).toBe(0);
+    expect(streaming.inspect()).toMatchObject({ failed: 0, live: 0 });
+  });
+
+  it('orders Level work: cells that must show, then cells leaving, then prepared-only cells', async () => {
+    const w = world();
+    const streaming = createWorldStreaming({
+      levels: w.service,
+      world: manifest(gridPartition()),
+      maxPreparing: 25,
+    }).unwrap();
+    await run(w, streaming, [250, 10, 250], 80);
+    const rank = (x: number, z: number) => w.priorities.get(sceneGuid(x * 5 + z + 1)) as number;
+    // c22 holds the anchor; c12 is active too but farther; c02 is only kept prepared.
+    expect(rank(2, 2)).toBe(0);
+    expect(rank(1, 2)).toBeGreaterThan(rank(2, 2));
+    expect(rank(0, 2)).toBeGreaterThan(rank(1, 2) + 2 ** 32);
+    // Move far along +x: c22 leaves. Leaving outranks every prepared-only cell.
+    streaming.update([10_000, 10, 250]);
+    expect(rank(2, 2)).toBeGreaterThanOrEqual(2 ** 32);
+    expect(rank(2, 2)).toBeLessThan(2 * 2 ** 32);
   });
 });
 
@@ -412,7 +526,7 @@ describe('WorldStreaming replacement groups', () => {
     const w = world();
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: proxyPartition(),
+      world: manifest(proxyPartition()),
       maxPreparing: 1,
     }).unwrap();
     const seen = { any: false };
@@ -426,7 +540,7 @@ describe('WorldStreaming replacement groups', () => {
     await run(w, streaming, [-50, 10, 50], 80, check);
     expect(w.visible()).toEqual([...DETAIL].sort());
     expect(streaming.cell('proxy')?.level?.phase).toBe('prepared');
-    expect(streaming.inspect()).toMatchObject({ exchanges: 1, overlapExchanges: 0 });
+    expect(streaming.inspect()).toMatchObject({ exchanges: 1, exchangeRefusals: 0 });
     expect(w.log.filter((e) => e.startsWith('exchange:'))).toEqual([
       'exchange:+65,+66,+67,+68,-64',
     ]);
@@ -438,81 +552,91 @@ describe('WorldStreaming replacement groups', () => {
     expect(streaming.cell('d00')?.level?.phase).toBe('unloaded');
   });
 
-  it('keeps the proxy visible while any detail cell cannot become ready', async () => {
-    const w = world({ failScenes: [sceneGuid(103)] });
+  it('keeps the proxy visible while a detail cell cannot become ready, and swaps once it can', async () => {
+    const failScenes = [sceneGuid(103)];
+    const w = world({ failScenes });
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: proxyPartition(),
+      world: manifest(proxyPartition()),
+      now: w.now,
     }).unwrap();
-    await run(w, streaming, [1500, 10, 100], 30);
-    await run(w, streaming, [-50, 10, 50], 80);
+    const seen = { any: false };
+    const check = () => expectNoGapOrOverlap(w.visible(), seen);
+    await run(w, streaming, [1500, 10, 100], 30, check);
+    await run(w, streaming, [-50, 10, 50], 80, check);
     expect(w.visible()).toEqual([PROXY]);
     expect(streaming.cell('d10')?.failure?.code).toBe('level-load-failed');
     expect(streaming.inspect().exchanges).toBe(0);
+    failScenes.length = 0;
+    w.advance(500);
+    await run(w, streaming, [-50, 10, 50], 80, check);
+    expect(w.visible()).toEqual([...DETAIL].sort());
+    expect(streaming.inspect()).toMatchObject({ exchanges: 1, failed: 0 });
   });
 
-  it('shows the new side before hiding the old one where the route cannot exchange', async () => {
+  it('keeps the proxy and reports why where the Level service cannot exchange', async () => {
     const w = world({ exchange: false });
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: proxyPartition(),
-      maxActivationsPerUpdate: 4,
+      world: manifest(proxyPartition()),
+      now: w.now,
     }).unwrap();
-    let everEmpty = false;
-    let shown = false;
-    const check = () => {
-      const visible = w.visible();
-      if (visible.length > 0) shown = true;
-      // Overlap is allowed on this route; a hole is not.
-      const covered = visible.includes(PROXY) || DETAIL.every((scene) => visible.includes(scene));
-      if (shown && !covered) everEmpty = true;
-    };
+    const seen = { any: false };
+    const check = () => expectNoGapOrOverlap(w.visible(), seen);
     await run(w, streaming, [1500, 10, 100], 30, check);
     await run(w, streaming, [-50, 10, 50], 120, check);
-    expect(w.visible()).toEqual([...DETAIL].sort());
-    await run(w, streaming, [1500, 10, 100], 120, check);
+    // The picture never shows both sides and never neither: the proxy stays.
     expect(w.visible()).toEqual([PROXY]);
-    expect(everEmpty).toBe(false);
-    expect(streaming.inspect()).toMatchObject({ exchanges: 0, overlapExchanges: 2 });
+    expect(streaming.inspect()).toMatchObject({ exchanges: 0, exchangeRefusals: 1, failed: 0 });
+    expect(streaming.inspect().exchangeFailure).toMatch(/level-participation-failed/);
+    // Each further request waits out a longer delay.
+    w.advance(500);
+    await run(w, streaming, [-50, 10, 50], 20, check);
+    expect(streaming.inspect().exchangeRefusals).toBe(2);
+    w.advance(999);
+    await run(w, streaming, [-50, 10, 50], 20, check);
+    expect(streaming.inspect().exchangeRefusals).toBe(2);
   });
 
-  it('falls back to overlap, without a hole, when the boundary refuses the exchange', async () => {
-    const w = world({ exchange: 'refuse' });
+  it('asks again after the boundary refuses an exchange, and then completes it', async () => {
+    const w = world({ refusals: 2 });
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: proxyPartition(),
-      maxActivationsPerUpdate: 4,
+      world: manifest(proxyPartition()),
+      now: w.now,
     }).unwrap();
-    let everEmpty = false;
-    let shown = false;
-    const check = () => {
-      const visible = w.visible();
-      if (visible.length > 0) shown = true;
-      const covered = visible.includes(PROXY) || DETAIL.every((scene) => visible.includes(scene));
-      if (shown && !covered) everEmpty = true;
-    };
+    const seen = { any: false };
+    const check = () => expectNoGapOrOverlap(w.visible(), seen);
     await run(w, streaming, [1500, 10, 100], 30, check);
     expect(w.visible()).toEqual([PROXY]);
     await run(w, streaming, [-50, 10, 50], 160, check);
-    expect(w.visible()).toEqual([...DETAIL].sort());
-    // One refusal is enough: the group does not ask the boundary again.
+    expect(w.visible()).toEqual([PROXY]);
     expect(w.log.filter((entry) => entry === 'exchange:refused')).toHaveLength(1);
-    expect(streaming.inspect()).toMatchObject({ exchanges: 0, overlapExchanges: 1, failed: 0 });
+    expect(streaming.inspect()).toMatchObject({ exchanges: 0, exchangeRefusals: 1, failed: 0 });
     // The cause chain, outermost first.
     expect(streaming.inspect().exchangeFailure).toMatch(
       /level-participation-failed.*<- LevelCandidateError.*render-unavailable/,
     );
+    w.advance(500);
+    await run(w, streaming, [-50, 10, 50], 20, check);
+    expect(w.visible()).toEqual([PROXY]);
+    expect(streaming.inspect().exchangeRefusals).toBe(2);
+    w.advance(1000);
+    await run(w, streaming, [-50, 10, 50], 20, check);
+    expect(w.visible()).toEqual([...DETAIL].sort());
+    expect(streaming.inspect()).toMatchObject({ exchanges: 1, exchangeRefusals: 2, failed: 0 });
+    expect(streaming.inspect().exchangeFailure).toBeUndefined();
+    // The way back needs no waiting: the delay belonged to the refused request.
     await run(w, streaming, [1500, 10, 100], 160, check);
     expect(w.visible()).toEqual([PROXY]);
-    expect(streaming.inspect()).toMatchObject({ exchanges: 0, overlapExchanges: 2, failed: 0 });
-    expect(everEmpty).toBe(false);
+    expect(streaming.inspect()).toMatchObject({ exchanges: 2, exchangeRefusals: 2 });
   });
 
   it('shows detail directly when the anchor starts inside and no proxy is visible', async () => {
     const w = world();
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: proxyPartition(),
+      world: manifest(proxyPartition()),
     }).unwrap();
     await run(w, streaming, [50, 10, 50], 80);
     expect(w.visible()).toEqual([...DETAIL].sort());
@@ -524,7 +648,7 @@ describe('WorldStreaming replacement groups', () => {
     const w = world();
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: proxyPartition(),
+      world: manifest(proxyPartition()),
     }).unwrap();
     await run(w, streaming, [50, 10, 50], 80);
     const closing = streaming.close();
@@ -538,42 +662,100 @@ describe('WorldStreaming replacement groups', () => {
   });
 });
 
-describe('WorldStreaming content budget', () => {
-  const budgeted = (contentByteBudget: number): WorldPartition => {
+describe('WorldStreaming objects', () => {
+  /** Records object placement in the same log as the Level transitions. */
+  const host = (log: string[]) => ({
+    show: (cell: { id: string }) => log.push(`show:${cell.id}`),
+    hide: (cell: { id: string }) => log.push(`hide:${cell.id}`),
+  });
+
+  it("places a cell's objects once it is active and removes them before it hides", async () => {
+    const w = world();
     const partition = gridPartition();
-    return {
-      ...partition,
-      layers: [{ ...(partition.layers[0] as WorldPartition['layers'][number]), contentByteBudget }],
-    };
-  };
+    const cells = partition.cells.map((cell) =>
+      cell.id === 'c22' ? { ...cell, objects: sceneGuid(900) } : cell,
+    );
+    const streaming = createWorldStreaming({
+      levels: w.service,
+      world: manifest({ ...partition, cells }),
+      objects: host(w.log),
+    }).unwrap();
+    const c22 = sceneGuid(13);
+    await run(w, streaming, [250, 10, 250], 120);
+    const active = w.log.indexOf(`${c22}:active`);
+    expect(active).toBeGreaterThanOrEqual(0);
+    expect(w.log.indexOf('show:c22')).toBeGreaterThan(active);
+    // Every active cell is shown, with objects or not: what an object stands on depends on all.
+    expect(w.log.filter((line) => line.startsWith('show:'))).toHaveLength(w.visible().length);
+    // Out of active range but still prepared: the objects go before the cell hides.
+    await run(w, streaming, [250, 10, 420], 120);
+    const hidden = w.log.indexOf(`${c22}:prepared`, active);
+    expect(hidden).toBeGreaterThan(active);
+    expect(w.log.indexOf('hide:c22')).toBeGreaterThan(w.log.indexOf('show:c22'));
+    expect(w.log.indexOf('hide:c22')).toBeLessThan(hidden);
+    // Back, then gone with no anchor: shown again, and removed before the cell unloads.
+    await run(w, streaming, [250, 10, 250], 120);
+    expect(w.log.filter((line) => line === 'show:c22')).toHaveLength(2);
+    const before = w.log.length;
+    await run(w, streaming, [], 120);
+    const tail = w.log.slice(before);
+    expect(tail.indexOf('hide:c22')).toBeGreaterThanOrEqual(0);
+    expect(tail.indexOf('hide:c22')).toBeLessThan(tail.indexOf(`${c22}:retired`));
+  });
+
+  it('removes the objects of detail cells before the proxy takes their place', async () => {
+    const w = world();
+    const partition = proxyPartition();
+    const cells = partition.cells.map((cell, index) =>
+      cell.replaces === undefined ? cell : { ...cell, objects: sceneGuid(900 + index) },
+    );
+    const streaming = createWorldStreaming({
+      levels: w.service,
+      world: manifest({ ...partition, cells }),
+      objects: host(w.log),
+    }).unwrap();
+    await run(w, streaming, [1500, 10, 100], 30);
+    await run(w, streaming, [-50, 10, 50], 120);
+    expect(w.visible()).toEqual([...DETAIL].sort());
+    expect(w.log.filter((line) => line.startsWith('show:d')).sort()).toEqual([
+      'show:d00',
+      'show:d01',
+      'show:d10',
+      'show:d11',
+    ]);
+    await run(w, streaming, [1500, 10, 100], 120);
+    expect(w.visible()).toEqual([PROXY]);
+    const exchange = w.log.lastIndexOf(
+      w.log.filter((line) => line.startsWith('exchange:')).at(-1) as string,
+    );
+    for (const id of ['d00', 'd01', 'd10', 'd11']) {
+      const hide = w.log.lastIndexOf(`hide:${id}`);
+      expect(hide).toBeGreaterThanOrEqual(0);
+      expect(hide).toBeLessThan(exchange);
+    }
+  });
+});
+
+describe('WorldStreaming content budget', () => {
+  const budgeted = (contentByteBudget: number, shared?: number) => ({
+    world: manifest(gridPartition(), shared),
+    contentByteBudget,
+  });
   const ids = gridPartition().cells.map((cell) => cell.id);
   const rows = (streaming: WorldStreaming) =>
     ids.map((id) => streaming.cell(id) as NonNullable<ReturnType<WorldStreaming['cell']>>);
 
-  it('rejects a budget that is not a positive finite number', () => {
-    for (const budget of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
-      const created = createWorldStreaming({
-        levels: world().service,
-        partition: budgeted(budget),
-      });
-      expect(created.ok).toBe(false);
-      if (!created.ok) expect(created.error.code).toBe('world-streaming-invalid-budget');
-    }
-  });
-
   it('keeps the nearest prepared cells inside the budget and never re-prepares the rest', async () => {
-    const w = world({ bytes: () => 100 });
+    const w = world();
     // Five cells are active around the middle of c22; sixteen more are inside the prepared radius.
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: budgeted(1100),
+      ...budgeted(1100),
     }).unwrap();
     await run(w, streaming, [250, 10, 250], 200);
     const status = streaming.inspect();
     expect(status).toMatchObject({ active: 5, prepared: 6, failed: 0 });
-    expect(status.budgets).toEqual([
-      { layer: 'near', budget: 1100, contentBytes: 1100, overBudget: false },
-    ]);
+    expect(status.budget).toEqual({ limit: 1100, contentBytes: 1100, overBudget: false });
     const kept = rows(streaming).filter((row) => row.requested === 'prepared');
     const out = rows(streaming).filter((row) => row.evicted);
     expect(kept).toHaveLength(6);
@@ -586,18 +768,18 @@ describe('WorldStreaming content budget', () => {
       expect(row).toMatchObject({ goal: 'unloaded', requested: 'unloaded' });
       expect(row.failure).toBeUndefined();
     }
-    // A cell whose weight is known and does not fit is not loaded again.
+    // A cell that does not fit is not loaded again.
     const loads = w.loadOrder.length;
     await run(w, streaming, [250, 10, 250], 60);
     expect(w.loadOrder.length).toBe(loads);
     expect(streaming.inspect().evictions).toBe(status.evictions);
   });
 
-  it('stays inside the budget on a first visit, before any cell has reported its weight', async () => {
-    const w = world({ bytes: () => 100 });
+  it('stays inside the budget on a first visit: the manifest knows every weight', async () => {
+    const w = world();
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: budgeted(1100),
+      ...budgeted(1100),
     }).unwrap();
     // Twenty-one cells are wanted; the budget holds eleven. Step by step, so the most ever
     // requested at once is seen and not only the settled state.
@@ -612,16 +794,53 @@ describe('WorldStreaming content budget', () => {
     // The ten that do not fit were never loaded, so nothing was evicted to make room.
     expect(w.loadOrder).toHaveLength(11);
     expect(streaming.inspect()).toMatchObject({ active: 5, prepared: 6, failed: 0, evictions: 0 });
-    expect(streaming.inspect().budgets).toEqual([
-      { layer: 'near', budget: 1100, contentBytes: 1100, overBudget: false },
-    ]);
+    expect(streaming.inspect().budget).toEqual({
+      limit: 1100,
+      contentBytes: 1100,
+      overBudget: false,
+    });
+  });
+
+  it('counts an asset several kept cells hold once', async () => {
+    const w = world();
+    // Every cell holds 100 bytes of its own and one common asset of 1000 bytes. Counted per
+    // cell, two cells would fill the budget; counted once, the same eleven cells fit as before.
+    const streaming = createWorldStreaming({
+      levels: w.service,
+      ...budgeted(2100, 1000),
+    }).unwrap();
+    await run(w, streaming, [250, 10, 250], 200);
+    expect(streaming.cell('c22')?.contentBytes).toBe(1100);
+    expect(streaming.inspect()).toMatchObject({
+      active: 5,
+      prepared: 6,
+      failed: 0,
+      evictions: 0,
+      budget: { limit: 2100, contentBytes: 2100, overBudget: false },
+    });
+  });
+
+  it('forgets an eviction when the anchor jumps out of range', async () => {
+    const w = world();
+    const streaming = createWorldStreaming({
+      levels: w.service,
+      ...budgeted(1100),
+    }).unwrap();
+    await run(w, streaming, [250, 10, 250], 200);
+    expect(rows(streaming).filter((row) => row.evicted)).toHaveLength(10);
+    await run(w, streaming, [90_000, 10, 90_000], 200);
+    expect(rows(streaming).filter((row) => row.evicted)).toHaveLength(0);
+    expect(streaming.inspect()).toMatchObject({
+      live: 0,
+      budget: { contentBytes: 0, overBudget: false },
+    });
   });
 
   it('evicts loaded cells when nearer cells need the room, and takes them back', async () => {
-    const w = world({ bytes: () => 100 });
+    const w = world();
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: budgeted(1100),
+      ...budgeted(1100),
     }).unwrap();
     await run(w, streaming, [250, 10, 250], 200);
     const before = streaming.inspect().evictions;
@@ -637,7 +856,7 @@ describe('WorldStreaming content budget', () => {
     // Five cells are active by distance and two more by hysteresis; all of them are shown.
     expect(after.active).toBe(7);
     expect(w.visible()).toHaveLength(7);
-    expect(after.budgets[0]).toMatchObject({ contentBytes: 1100, overBudget: false });
+    expect(after.budget).toMatchObject({ contentBytes: 1100, overBudget: false });
     const nowLoaded = rows(streaming)
       .filter(loaded)
       .map((row) => row.id);
@@ -646,36 +865,33 @@ describe('WorldStreaming content budget', () => {
     await run(w, streaming, [250, 10, 250], 200);
     const back = streaming.inspect();
     expect(back.failed).toBe(0);
-    expect(back.budgets[0]).toMatchObject({ contentBytes: 1100, overBudget: false });
+    expect(back.budget).toMatchObject({ contentBytes: 1100, overBudget: false });
     expect(rows(streaming).every((row) => row.failure === undefined)).toBe(true);
     expect(streaming.cell('c22')).toMatchObject({ requested: 'active', evicted: false });
   });
 
-  it('keeps every cell that must be active and reports the layer over budget', async () => {
-    const w = world({ bytes: () => 100 });
+  it('keeps every cell that must be active and reports the world over budget', async () => {
+    const w = world();
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: budgeted(300),
+      ...budgeted(300),
     }).unwrap();
     await run(w, streaming, [250, 10, 250], 200);
     expect(streaming.inspect()).toMatchObject({ active: 5, prepared: 0, failed: 0 });
-    expect(streaming.inspect().budgets).toEqual([
-      { layer: 'near', budget: 300, contentBytes: 500, overBudget: true },
-    ]);
+    expect(streaming.inspect().budget).toEqual({
+      limit: 300,
+      contentBytes: 500,
+      overBudget: true,
+    });
     expect(w.visible()).toHaveLength(5);
   });
 
   it('still exchanges a replacement group that the budget cannot hold prepared', async () => {
-    const w = world({ bytes: () => 100 });
-    const partition = proxyPartition();
+    const w = world();
     const streaming = createWorldStreaming({
       levels: w.service,
-      partition: {
-        ...partition,
-        layers: partition.layers.map((layer) =>
-          layer.name === 'detail' ? { ...layer, contentByteBudget: 150 } : layer,
-        ),
-      },
+      world: manifest(proxyPartition()),
+      contentByteBudget: 150,
       maxPreparing: 1,
     }).unwrap();
     const seen = { any: false };
@@ -684,7 +900,7 @@ describe('WorldStreaming content budget', () => {
     expect(w.visible()).toEqual([PROXY]);
     await run(w, streaming, [-50, 10, 50], 120, check);
     expect(w.visible()).toEqual([...DETAIL].sort());
-    expect(streaming.inspect()).toMatchObject({ exchanges: 1, overlapExchanges: 0, failed: 0 });
+    expect(streaming.inspect()).toMatchObject({ exchanges: 1, exchangeRefusals: 0, failed: 0 });
     await run(w, streaming, [1500, 10, 100], 120, check);
     expect(w.visible()).toEqual([PROXY]);
     expect(streaming.inspect().exchanges).toBe(2);

@@ -2,7 +2,7 @@ import { type BrowserFrameCompleted, type BrowserFrameSubmitted, FORGEAX_FRAME_C
 import { createApp } from '@forgeax/engine-app/browser';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { computeDisplayScreenRay } from '../../picking/src/display-picking';
+import { computeDisplayScreenRay } from '../../runtime/src/picking/display-picking';
 import { createCleanupEvidenceWriter } from './render-worker-cleanup-evidence';
 import { verifyRenderWorkerMultiCamera } from './render-worker-multi-camera.fixture';
 

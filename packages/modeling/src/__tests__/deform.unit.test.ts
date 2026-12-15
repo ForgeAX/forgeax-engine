@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { path } from '../curve';
-import { meanValueWeights } from '../deform';
 import { meshVolume, type Tuple3 } from '../geom';
 import { type Model, model, type OpReport } from '../model';
 import { sel } from '../selectors';
 import { bounds, expectContract } from './contract';
+import { meanValueWeights } from './helpers/deform-reference';
 
 function strip(): Model {
   const m = model();

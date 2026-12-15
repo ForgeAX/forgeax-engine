@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DdcEntryStore, DdcLifecycle, DdcStoreError, ddcOutputDigest } from '@forgeax/engine-ddc';
+import {
+  DdcEntryStore,
+  DdcLifecycle,
+  DdcStoreError,
+  ddcOutputDigest,
+} from '@forgeax/engine-pack/ddc';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { temporaryDirectories } from '../../../../scripts/test/temporary-directories.mjs';
 import {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { recipes } from '../recipes';
-import { cycloidal } from '../recipes/cam';
+import { cycloidal } from '../recipes/gear';
 import { corners, expectClean } from './recipe-contract';
 
 const BASE = 0.03;

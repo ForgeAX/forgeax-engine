@@ -43,7 +43,7 @@ import {
 
 import { ChildOf, Transform } from '@forgeax/engine-scene';
 
-import { Skin, skinningPlugin } from '@forgeax/engine-skinning';
+import { Skin, skinningPlugin } from '@forgeax/engine-geometry/skinning';
 
 import { Camera } from '@forgeax/engine-render';
 import { perspective } from '@forgeax/engine-render';

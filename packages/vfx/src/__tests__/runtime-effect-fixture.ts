@@ -6,8 +6,8 @@ import {
 import type { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import type { Asset, AssetHandle } from '@forgeax/engine-types';
-import { particleEffectContribution } from '@forgeax/engine-vfx';
 import { afterEach } from 'vitest';
+import { particleEffectContribution } from '../index.js';
 
 const fixtures = new WeakMap<AssetRegistry, Map<string, AssetHandle>>();
 const installed = new WeakSet<AssetRegistry>();

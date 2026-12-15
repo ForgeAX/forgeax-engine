@@ -19,13 +19,15 @@ import {
   deriveVertexLayoutProjection,
   type VertexLayoutProjection,
 } from '@forgeax/engine-geometry';
-import { err, ok, type Result } from '@forgeax/engine-rhi';
 import {
   ASSET_ERROR_HINTS,
   AssetError,
   deriveTextureLayout,
+  err,
   isCompressedFormat,
   type MeshAsset,
+  ok,
+  type Result,
   type SampledTextureAsset,
   type Submesh,
   type TextureShape,

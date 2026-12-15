@@ -247,8 +247,11 @@ function combineDeferredExcludedQueues(
   frame: KernelStandardPipelineFrame,
   forwardOnlyCustom: readonly { readonly queue: number }[],
 ): readonly { readonly queue: number }[] {
-  if (forwardOnlyCustom.length === 0) return frame.customDeferredGbufferQueues;
-  return [...frame.customDeferredGbufferQueues, ...forwardOnlyCustom];
+  const fssOnly = frame.customScreenShadowQueues ?? [];
+  if (forwardOnlyCustom.length === 0 && fssOnly.length === 0) {
+    return frame.customDeferredGbufferQueues;
+  }
+  return [...frame.customDeferredGbufferQueues, ...forwardOnlyCustom, ...fssOnly];
 }
 
 function collectForwardOnlyCustomGBufferQueues(
@@ -272,11 +275,14 @@ function emitForwardOnlyCustomGBufferDraws(
   drawFlags: number,
 ): void {
   const forwardCustom = collectForwardOnlyCustomGBufferQueues(frame, true);
-  const covers2491Band = frame.customDeferredGbufferQueues.length === 0;
   for (let i = 0; i < forwardCustom.length; i++) {
     const entry = forwardCustom[i];
     if (entry === undefined) continue;
-    if (covers2491Band && entry.queue >= 2491 && entry.queue <= 2500) continue;
+    if (
+      (entry.queue >= 2350 && entry.queue <= 2449) ||
+      (entry.queue >= 2491 && entry.queue <= 2500)
+    )
+      continue;
     if (entry.skinned === true && frame.skinnedObjectCount <= 0) continue;
     pass.drawRenderers({
       cullId: frame.mainCullId,
@@ -329,7 +335,18 @@ function emitRigidDeferredGbufferRanges(
   } else {
     emitGbufRange(0, 2345, rigidShader, SORT_FRONT_TO_BACK, occlusionFlags);
   }
-  emitGbufRange(2349, 2450, rigidShader, SORT_FRONT_TO_BACK, occlusionFlags);
+  emitGbufRange(2349, 2349, rigidShader, SORT_FRONT_TO_BACK, occlusionFlags);
+  emitGbufRange(2450, 2450, rigidShader, SORT_FRONT_TO_BACK, occlusionFlags);
+}
+
+function selectCustomDeferredQueueShader(
+  entry: KernelStandardPipelineFrame['customDeferredGbufferQueues'][number],
+  variant: DeferredGbufferVariant,
+): ShaderProgramId {
+  const shaders = (variant.withTemporal ? entry.temporal : undefined) ?? entry;
+  if (variant.compact) return shaders.compactShaderId ?? shaders.shaderId;
+  if (variant.hasSubsurfaceContext) return shaders.fullSssShaderId ?? shaders.shaderId;
+  return shaders.shaderId;
 }
 
 function emitSkinnedDeferredGbufferRanges(
@@ -431,7 +448,7 @@ function createDeferredGbufferDrawEncoder(
       forEachUnexcludedQueueRange(
         queueMin,
         queueMax,
-        forwardOnlyCustom,
+        allDeferredExcluded,
         () => true,
         (qMin, qMax) => {
           if (!tryIndirectGbuf(qMin, qMax, overrideShader)) {
@@ -459,33 +476,38 @@ function createDeferredGbufferDrawEncoder(
       rigidShader,
       occlusionFlags,
     );
-    forEachUnexcludedQueueRange(
-      2491,
-      2500,
-      allDeferredExcluded,
-      () => true,
-      (qMin, qMax) => {
-        if (!tryIndirectGbuf(qMin, qMax, rigidShader)) {
-          pass.drawRenderers({
-            cullId: frame.mainCullId,
-            passTag: PASS_TAG_GBUFFER,
-            sortMode: SORT_MATERIAL_PSO,
-            drawFlags: DRAW_FLAG_INSTANCING,
-            queueMin: qMin,
-            queueMax: qMax,
-            layerMask: mask,
-            viewUniformOffset: frame.viewUniformOffset,
-            viewUniformLength: frame.viewUniformLength,
-            overrideShader: rigidShader,
-            passAttachmentId: attachId,
-          });
-        }
-      },
-    );
+    if (!skipForwardOnlyQueue) {
+      forEachUnexcludedQueueRange(
+        2491,
+        2500,
+        allDeferredExcluded,
+        () => true,
+        (qMin, qMax) => {
+          if (!tryIndirectGbuf(qMin, qMax, rigidShader)) {
+            pass.drawRenderers({
+              cullId: frame.mainCullId,
+              passTag: PASS_TAG_GBUFFER,
+              sortMode: SORT_MATERIAL_PSO,
+              drawFlags: DRAW_FLAG_INSTANCING,
+              queueMin: qMin,
+              queueMax: qMax,
+              layerMask: mask,
+              viewUniformOffset: frame.viewUniformOffset,
+              viewUniformLength: frame.viewUniformLength,
+              overrideShader: rigidShader,
+              passAttachmentId: attachId,
+            });
+          }
+        },
+      );
+    }
     for (let q = 0; q < frame.customDeferredGbufferQueues.length; q++) {
       const entry = frame.customDeferredGbufferQueues[q];
       if (entry === undefined) continue;
-      if (!tryIndirectGbuf(entry.queue, entry.queue, entry.shaderId)) {
+      if (entry.skinned === true && frame.skinnedObjectCount <= 0) continue;
+      const customShaderId = selectCustomDeferredQueueShader(entry, variant);
+      if (customShaderId === 0) continue;
+      if (!tryIndirectGbuf(entry.queue, entry.queue, customShaderId)) {
         pass.drawRenderers({
           cullId: frame.mainCullId,
           passTag: PASS_TAG_GBUFFER,
@@ -496,7 +518,7 @@ function createDeferredGbufferDrawEncoder(
           layerMask: mask,
           viewUniformOffset: frame.viewUniformOffset,
           viewUniformLength: frame.viewUniformLength,
-          overrideShader: entry.shaderId,
+          overrideShader: customShaderId,
           passAttachmentId: attachId,
         });
       }
@@ -852,21 +874,31 @@ export function addDeferredForwardOpaquePass(
                   passAttachmentId: 2,
                 });
               }
-              if (frame.customDeferredGbufferQueues.length === 0) {
-                pass.drawRenderers({
-                  cullId: frame.mainCullId,
-                  passTag: PASS_TAG_FORWARD_OPAQUE,
-                  sortMode: SORT_MATERIAL_PSO,
-                  drawFlags: DRAW_FLAG_INSTANCING,
-                  queueMin: 2491,
-                  queueMax: 2500,
-                  layerMask: mask,
-                  viewUniformOffset: frame.viewUniformOffset,
-                  viewUniformLength: frame.viewUniformLength,
-                  extraBindings: frame.shadowBindSet,
-                  passAttachmentId: 2,
-                });
-              }
+              const emitFwdCustomUnexcluded = (rangeMin: number, rangeMax: number) => {
+                forEachUnexcludedQueueRange(
+                  rangeMin,
+                  rangeMax,
+                  frame.customDeferredGbufferQueues,
+                  () => true,
+                  (qMin, qMax) => {
+                    pass.drawRenderers({
+                      cullId: frame.mainCullId,
+                      passTag: PASS_TAG_FORWARD_OPAQUE,
+                      sortMode: SORT_MATERIAL_PSO,
+                      drawFlags: DRAW_FLAG_INSTANCING,
+                      queueMin: qMin,
+                      queueMax: qMax,
+                      layerMask: mask,
+                      viewUniformOffset: frame.viewUniformOffset,
+                      viewUniformLength: frame.viewUniformLength,
+                      extraBindings: frame.shadowBindSet,
+                      passAttachmentId: 2,
+                    });
+                  },
+                );
+              };
+              emitFwdCustomUnexcluded(2350, 2449);
+              emitFwdCustomUnexcluded(2491, 2500);
               emitForwardOnlyCustomGBufferDraws(pass, frame, mask, occlusionFlags);
               if (frame.skinnedObjectCount > 0) {
                 if (frame.unfoggedOpaque === true) {

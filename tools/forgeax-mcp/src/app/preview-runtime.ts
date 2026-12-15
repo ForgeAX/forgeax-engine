@@ -2,13 +2,13 @@ import { navigateBrowserDocument } from '@forgeax/view/workspace/document-naviga
 import { APP_VERSION, TRANSPORT_TOOL } from '../contract';
 import { z } from 'zod/v4';
 import { App } from '@modelcontextprotocol/ext-apps';
-import { createFrontendPlatformPlugin } from '@forgeax/engine-host/platform';
+import { createFrontendPlatformPlugin } from '@forgeax/engine-devkit/host/platform';
 import { connectMcpHost } from './host-transport';
 import { viewportInputPlugin } from '@forgeax/view/plugins/viewport/input';
-import type { HostTransportClient } from '@forgeax/engine-host/transport';
+import type { HostTransportClient } from '@forgeax/engine-devkit/host/transport';
 import type { Context } from '@forgeax/engine-plugin';
 import core from '@forgeax/view/workspace/frontend-plugin';
-import { writeBrowserClipboard } from '@forgeax/engine-host/platform';
+import { writeBrowserClipboard } from '@forgeax/engine-devkit/host/platform';
 import { installNetworkRuntime } from './network-runtime';
 import { createMcpDocumentRuntime } from './document-runtime';
 import { createMcpProgramHosts } from './program-host';

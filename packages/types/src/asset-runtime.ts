@@ -36,6 +36,7 @@ export function builtinAssetKinds() {
     'ies-profile',
     'terrain',
     'navigation-mesh',
+    'world',
     'water-body',
     'water-zone',
     'water-wave-set',
@@ -93,6 +94,12 @@ export interface AssetDecoder<P> {
   decode(input: AssetDecoderInput<P>): Promise<AssetDecoderResult<P>>;
   /** Synchronous runtime admission. The returned value is captured before commit. */
   prepare?(value: P, context: AssetPreparationContext): Result<P, AssetError>;
+  /**
+   * The payload checks of `decode` for content that arrives without a Pack envelope,
+   * returning the normalized value. It reads no other asset. A Registry requires it for a
+   * built-in kind whose validator belongs to the decoder's package.
+   */
+  validate?(value: P): Result<P, AssetError>;
 }
 
 /** References visited by preparation become the accepted content's owned dependencies. */

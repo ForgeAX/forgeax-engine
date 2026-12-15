@@ -178,7 +178,7 @@ including a press and release that occur between two scans.
 
 ### action (Declarative Device-Independent Semantics)
 
-4-member `ActionBinding` discriminant union: `'key'` | `'mouseButton'` | `'gamepadButton'` | `'gamepadAxis'`. Declared via `INPUT_MAP_KEY` Resource (`ActionConfig[]`). Per-action deadzone default: **0.2** (Godot prior-art). Aggregation: OR for pressed, MAX for strength/raw. Duplicate action names: last-wins (D-8).
+Closed `ActionBinding` union: `'key'` (logical key) | `'code'` (physical key position, layout-independent) | `'mouseButton'` | `'gamepadButton'` | `'gamepadAxis'` | `'virtualAxis'` (one direction of a named virtual axis) | `'virtualButton'` (a named on-screen button). Declare the map with `installInputMap(world, map)`, which returns its release; a game plugin calls it inside `ctx.effect`, and `createApp({ inputMap })` does the same for canvas-form apps. Per-action deadzone default: **0.2** (Godot prior-art). Aggregation: OR for pressed, MAX for strength/raw. Duplicate action names: last-wins (D-8).
 
 | Call | Returns | Semantics |
 |:--|:--|:--|
@@ -190,6 +190,34 @@ including a press and release that occur between two scans.
 | `snap.getVector(nX, pX, nY, pY, opts?)` | `{x: number, y: number}` | Four actions form a 2D vector with one radial deadzone (Godot input.cpp F2): `length<=deadzone` gives (0,0); `length>1` clamps to the unit circle; otherwise `vec*inverse_lerp(deadzone, 1, length)/length`. Default deadzone averages the four per-action values; `opts.deadzone` overrides it. Reads action `raw`, not `strength`, to avoid a square deadzone from separate axis remapping. |
 
 WASD: bind a/d/w/s through `getVector('moveLeft','moveRight','moveUp','moveDown')`; diagonal magnitude is 1 rather than sqrt(2) (AC-06).
+
+### On-screen controls
+
+UI in the presentation realm writes `GameHost.virtualControls` (the `virtualControls` member of the Host's composite input backend). The values travel inside the ordinary input sample, so a game in an Engine Worker reads them like any other device: bind them to actions, or read `snap.virtualAxis(name)` for a drag.
+
+| Call | Semantics |
+|:--|:--|
+| `setAxis(name, x, y)` | Hold a stick; each component is clamped to [-1, 1] and `(0, 0)` releases it. A configured virtual joystick of the same name is added to it. |
+| `addAxis(name, dx, dy)` | Add a drag delta. The next sample delivers the sum once and clears it. |
+| `setButton(name, held)` | Hold or release a button. A press is kept until the next sample, so a tap shorter than a frame still gives one `justPressed`. |
+| `reset()` | Release everything. `clear()`, a closed input gate and `detach()` do the same. |
+
+Empty names and non-finite values are ignored. The synthetic injection lease does not gate these writes: they are human input.
+
+```ts
+// Engine plugin: one map for keyboard, gamepad and touch.
+yield installInputMap(world, [
+  { action: 'right', bindings: [
+    { type: 'code', code: 'KeyD' },
+    { type: 'gamepadAxis', axis: 0, sign: 1 },
+    { type: 'virtualAxis', name: 'move', axis: 'x', sign: 1 },
+  ] },
+  { action: 'jump', bindings: [{ type: 'code', code: 'Space' }, { type: 'virtualButton', name: 'jump' }] },
+]);
+// UI plugin (presentation realm):
+host.virtualControls?.setAxis('move', stickX, stickY);
+host.virtualControls?.setButton('jump', true);
+```
 
 ### gesture (Five Touch Recognizers)
 
@@ -248,7 +276,7 @@ Calls before `engine.run()` return an empty snapshot without throwing. This char
 | Out-of-bounds coordinates | Preserve pointer `x`/`y` without clamping, including negative/oversized values; charter P3 requires explicit documentation. |
 | `touch-action` | Browser backend `attach` sets `canvas.style.touchAction='none'` when `.style` exists, silently skipping fake canvases without it; detach restores the original. AI users need no manual CSS. |
 | Blur / visibilitychange to `hidden` | Clear pointerMap and queue cancel events for active pointers; immediately release W3C/provider pointer lock; reset gamepad edges. A focus-reset sample boundary suppresses mouse/action releases from old snapshots, avoiding stale edges next frame. The next focused `sample()` resumes naturally. |
-| assemble form — action surface | Assemble-form hosts must manually `world.insertResource(INPUT_MAP_KEY, map)` to enable action readpoints (D-7). Canvas-form `createApp` does this automatically. |
+| assemble form — action surface | Assemble-form hosts and Pack game plugins call `installInputMap(world, map)` to enable action readpoints (D-7). Canvas-form `createApp({ inputMap })` does this automatically. |
 | Lazy controller-db subexport | Dynamically import `@forgeax/engine-input/controller-db` only for the first connected nonstandard gamepad (D-2). Until then or on DB miss, nonstandard slots retain empty signals with `standardMapping=false`. Standard gamepads never trigger loading (C-5). |
 | Gesture cancellation on blur | `onBlur` cancels each active recognizer, resets continuous values to identity and clears timers (AC-18), preventing stale gestures after refocus. |
 | pointer-lock gate = game gate AND host predicate | `onCanvasClick` evaluates `gameGate && (predicate?.() ?? true)`. `gameGate` defaults to `true` and is set via `InputBackend.setPointerLockAllowed()`. `predicate` is `BrowserInputBackendOptions.pointerLockAllowed` (frozen at attach). Both must be true for a click to request lock. |

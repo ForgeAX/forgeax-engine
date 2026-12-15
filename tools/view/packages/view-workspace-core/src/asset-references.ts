@@ -1,4 +1,4 @@
-import type { EngineWorkspaceAssetReference } from '@forgeax/engine/app';
+import type { EngineWorkspaceAssetReference } from '@forgeax/engine/app/workspace';
 export const PRIMARY_ASSET_REFERENCE_FIELDS = Object.freeze(['MeshFilter.assetHandle', 'SceneInstance.source', 'AudioSource.clip', 'ParticleEffectPlayer.effect', 'Terrain.asset']);
 
 export type AssetReferenceScope = {

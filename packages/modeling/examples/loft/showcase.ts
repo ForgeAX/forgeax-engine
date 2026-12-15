@@ -1,5 +1,5 @@
 import type { Result } from '@forgeax/engine-types';
-import { loft } from '../../src/brep/loft';
+import { loft } from '../../src/brep/build';
 import type { Frame, Shape } from '../../src/brep/types';
 import type { P2, P3 } from '../../src/brep/vec';
 import { cos, sin } from '../../src/dmath';

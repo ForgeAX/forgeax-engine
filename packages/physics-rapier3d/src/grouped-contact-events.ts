@@ -126,7 +126,7 @@ export function restoreStaticContactEvents(
   fixedStep: number,
   addPair: (a: number, b: number) => boolean,
   shapeId: (handle: number) => string | undefined,
-  publish: (event: Rapier3DCollisionEvent) => void,
+  publish: (event: Omit<Rapier3DCollisionEvent, 'sequence'>) => void,
 ): void {
   transitions.reconcile(raw, (a, b, first, second) => {
     if (!addPair(a, b)) return;

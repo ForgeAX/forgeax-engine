@@ -1,8 +1,8 @@
-import type { EngineWorkspaceTarget } from '@forgeax/engine/app';
+import type { EngineWorkspaceTarget } from '@forgeax/engine/app/workspace';
 import type { WorkspaceState, WorkspaceTarget } from './contract.ts';
 import type { ViewWorkspaceClient } from './client.ts';
 import type { ViewPresentation, PreviewOwner } from './engine-presentation.ts';
-import type { FrontendFrame, FrontendPlatform } from '@forgeax/engine-host/platform';
+import type { FrontendFrame, FrontendPlatform } from '@forgeax/engine-devkit/host/platform';
 export type PreviewSurfaceResult = { ok: true; ready?: Promise<void>; dispose?: () => void | Promise<void> } | { ok: false; error: { code: string; expected: string; hint: string } };
 export type PreviewSurfaceOptions = { requestId?: string; presentation?: ViewPresentation; target?: WorkspaceTarget; container?: HTMLElement | null; canvas?: unknown; owner?: PreviewOwner; sceneTargetId?: string; api?: Pick<ViewWorkspaceClient, 'resizePreview'> };
 

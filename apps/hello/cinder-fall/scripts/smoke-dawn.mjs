@@ -94,7 +94,7 @@ const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@fo
 const { createApp } = await import('@forgeax/engine-app');
 const { GlobalTransform, Transform, scenePlugin } = await import('@forgeax/engine-scene');
 const { loadVfxGpuEffect, ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } = await import('@forgeax/engine-vfx');
-const { createCameraProvider, createVfxRuntimeHost } = await import('@forgeax/engine-vfx-render');
+const { createCameraProvider, createVfxRuntimeHost } = await import('@forgeax/engine-vfx/render');
 
 const cameraPosition = [0, 4.9, 10.0];
 const cameraTarget = [0, 3.8, 0];
@@ -209,7 +209,7 @@ let lastReceipt;
 phase('frame-loop');
 for (let frame = 0; frame < FRAMES; frame += 1) {
   world.update(1 / 60).unwrap();
-  const receipt = await drawReadyFrame(renderer, { source: lease });
+  const receipt = await drawReadyFrame(renderer, { source: lease }, undefined, { stageTimeoutMs: 45_000, timeoutMs: 90_000 });
   drawCount += 1;
   lastReceipt = receipt;
   if (frame % 10 === 0) console.log(`[cinder-fall-dawn] frame=${frame + 1}/${FRAMES}`);

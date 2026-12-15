@@ -26,9 +26,11 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { prepareRapierSource } from '../../physics-rapier3d/scripts/prepare-rapier-source.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
+await prepareRapierSource();
 const REPO_ROOT = resolve(__dirname, '../../..');
 const OPENXR_LOADER_VERSION = '1.1.65';
 const OPENXR_AAR_URL = `https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/${OPENXR_LOADER_VERSION}/openxr_loader_for_android-${OPENXR_LOADER_VERSION}.aar`;
@@ -209,6 +211,7 @@ function main() {
   }
 
   // 2) Cross-compile libforgeax_native_runtime.so for aarch64-linux-android
+  run(process.execPath, [join(REPO_ROOT, 'packages/physics-rapier3d/scripts/prepare-rapier-source.mjs')]);
   const cargoTargetDir = process.env.CARGO_TARGET_DIR || join(REPO_ROOT, '.cargo-target');
   const clang = join(ndkBin, 'aarch64-linux-android30-clang');
   const cargoArgs = [

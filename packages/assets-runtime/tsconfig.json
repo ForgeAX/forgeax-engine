@@ -31,7 +31,7 @@
       "path": "../geometry"
     },
     {
-      "path": "../graphics-extras"
+      "path": "../font"
     },
     {
       "path": "../image"
@@ -43,25 +43,16 @@
       "path": "../plugin"
     },
     {
-      "path": "../rhi"
-    },
-    {
       "path": "../shader"
     },
     {
       "path": "../scene"
     },
     {
-      "path": "../skinning"
-    },
-    {
       "path": "../types"
     },
     {
       "path": "../terrain"
-    },
-    {
-      "path": "../water"
     }
   ],
   "exclude": [

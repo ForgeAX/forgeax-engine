@@ -1,4 +1,4 @@
-import { observeStagePlan, validatedStagePlan } from '@forgeax/engine-vfx-render';
+import { observeStagePlan, validatedStagePlan } from '@forgeax/engine-vfx/render';
 import { describe, expect, it } from 'vitest';
 
 describe('Boss Lightning turbulence stage Browser contract', () => {

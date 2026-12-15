@@ -15,7 +15,7 @@ import {
   type RustEditMeshStore,
   syncTsToRust,
 } from './mesh-store-rust';
-import { DEFAULT_VIEWS, MAX_VIEWS } from './visibility-audit';
+import { DEFAULT_VIEWS, MAX_VIEWS } from './shut-lines';
 
 export interface SeamVisibilityOptions {
   /** UV channel whose islands define the seams (default 'uv0'). */

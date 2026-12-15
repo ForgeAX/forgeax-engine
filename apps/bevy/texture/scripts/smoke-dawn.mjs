@@ -4,6 +4,7 @@ import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
+import { openDawnCanvas } from '../../scripts/dawn-readback.mjs';
 // bevy-texture headless dawn smoke — reproduces the app's texture World in
 // node-dawn and asserts a real textured render (unlit + baseColorTexture).
 //
@@ -25,76 +26,7 @@ const WIDTH = 200;
 const HEIGHT = 150;
 
 // --- dawn.node binding setup ---
-let create;
-let globals;
-try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
-} catch (err) {
-  console.error(`[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-Object.assign(globalThis, globals);
-if (!('navigator' in globalThis) || globalThis.navigator === undefined) {
-  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });
-}
-let gpu;
-try {
-  gpu = create([]);
-} catch (err) {
-  console.error(`[smoke] FAIL - dawn-node create([]) failed: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu, configurable: true, writable: true });
-gpu.getPreferredCanvasFormat = () => 'rgba8unorm';
-
-let sharedDevice;
-const originalRequestAdapter = globalThis.navigator.gpu.requestAdapter.bind(globalThis.navigator.gpu);
-globalThis.navigator.gpu.requestAdapter = async (opts) => {
-  const rawAdapter = await originalRequestAdapter(opts);
-  if (rawAdapter === null) return rawAdapter;
-  const originalRequestDevice = rawAdapter.requestDevice.bind(rawAdapter);
-  rawAdapter.requestDevice = async (desc) => {
-    const dev = await originalRequestDevice(desc);
-    if (!sharedDevice) sharedDevice = dev;
-    return dev;
-  };
-  return rawAdapter;
-};
-
-// --- mock canvas + offscreen render target ---
-let renderTarget;
-function ensureRenderTarget(device, format) {
-  if (renderTarget) return renderTarget;
-  renderTarget = device.createTexture({
-    size: { width: WIDTH, height: HEIGHT, depthOrArrayLayers: 1 },
-    format,
-    usage: 0x10 | 0x01,
-    viewFormats: ['rgba8unorm-srgb'],
-  });
-  return renderTarget;
-}
-const mockCanvas = {
-  width: WIDTH,
-  height: HEIGHT,
-  getContext(kind) {
-    if (kind !== 'webgpu') return null;
-    return {
-      configure(desc) {
-        ensureRenderTarget(desc.device, desc.format ?? 'rgba8unorm');
-      },
-      unconfigure() {},
-      getCurrentTexture() {
-        if (!renderTarget) {
-          if (!sharedDevice) throw new Error('no shared device captured');
-          ensureRenderTarget(sharedDevice, 'rgba8unorm');
-        }
-        return renderTarget;
-      },
-    };
-  },
-  addEventListener() {},
-  removeEventListener() {},
-};
+const dawn = await openDawnCanvas(WIDTH, HEIGHT);
 
 // --- build the texture World ---
 const { World } = await import('@forgeax/engine-ecs');
@@ -112,14 +44,14 @@ const MANIFEST_URL = processShaderManifestUrl(MANIFEST_PATH);
 
 let renderer;
 try {
-  const hostResult = await createKernelCompatRenderer(mockCanvas);
+  const hostResult = await createKernelCompatRenderer(dawn.canvas);
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } catch (err) {
   console.error(`[smoke] FAIL - createRenderer threw: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 } finally {
-  globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
+  dawn.release();
 }
 console.log(`[bevy-texture] backend=${rendererBackend(renderer)}`);
 
@@ -203,7 +135,7 @@ for (let i = 0; i < TARGET_FRAMES; i++) {
   if (!r.ok) console.error(`[smoke] draw frame ${i} error: ${r.error.code}`);
   framesObserved++;
 }
-const device = sharedDevice;
+const device = dawn.device;
 if (!device) {
   console.error('[smoke] FAIL - no shared device captured for readback');
   process.exit(1);
@@ -211,7 +143,7 @@ if (!device) {
 await device.queue.onSubmittedWorkDone();
 console.log(`[smoke] frames observed=${framesObserved} (target=${TARGET_FRAMES})`);
 
-if (!renderTarget) {
+if (!dawn.target) {
   console.error('[smoke] FAIL - renderTarget never allocated');
   process.exit(1);
 }
@@ -221,7 +153,7 @@ const readbackBuffer = device.createBuffer({ size: bytesPerRow * HEIGHT, usage: 
 {
   const enc = device.createCommandEncoder();
   enc.copyTextureToBuffer(
-    { texture: renderTarget },
+    { texture: dawn.target },
     { buffer: readbackBuffer, bytesPerRow, rowsPerImage: HEIGHT },
     { width: WIDTH, height: HEIGHT, depthOrArrayLayers: 1 },
   );

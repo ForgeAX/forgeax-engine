@@ -1,27 +1,13 @@
-import type { RhiInstance } from '@forgeax/engine-rhi';
 import { describe, expect, it, vi } from 'vitest';
-import { createShaderModule, rhi } from '../null-adapter/index';
-import { wrap } from '../recorder';
-import { recorderDeviceIdentity, snapshotResourceBytes } from '../recorder/core';
-import {
-  attachRecorder,
-  estimateSnapshotBytes,
-  type RecordableBackend,
-  snapshotFrame,
-} from '../recorder/session';
-
-function backend(): RecordableBackend {
-  return {
-    rhi: {
-      requestAdapter: vi.fn(() => Promise.resolve({ ok: false as const, error: {} })),
-    } as unknown as RhiInstance,
-    createShaderModule: vi.fn(),
-  };
-}
+import { instrumentGpuDevice } from '../recorder';
+import { snapshotResourceBytes } from '../recorder/core';
+import { attachGpuDeviceRecorder } from '../recorder/gpu-device';
+import { estimateSnapshotBytes, snapshotFrame } from '../recorder/session';
+import { createStubGpuDevice } from './helpers/stub-gpu-device';
 
 describe('RecorderSession bounded options', () => {
   it('fails before snapshot allocation when the byte budget is exhausted', async () => {
-    const attached = attachRecorder(backend());
+    const attached = await attachGpuDeviceRecorder(createStubGpuDevice());
     expect(attached.ok).toBe(true);
     if (!attached.ok) return;
 
@@ -37,7 +23,7 @@ describe('RecorderSession bounded options', () => {
   });
 
   it('keeps timeout and budget as bounded options instead of frame-count controls', async () => {
-    const attached = attachRecorder(backend());
+    const attached = await attachGpuDeviceRecorder(createStubGpuDevice());
     expect(attached.ok).toBe(true);
     if (!attached.ok) return;
 
@@ -51,10 +37,10 @@ describe('RecorderSession bounded options', () => {
 
 describe('snapshot byte accounting', () => {
   it('does not drain the GPU queue when every live seed is omitted', async () => {
-    const recorder = wrap(rhi, createShaderModule);
-    const device = (await (await recorder.requestAdapter()).unwrap().requestDevice()).unwrap();
-    device.createBuffer({ size: 64, usage: 0x0c }).unwrap();
-    const realDevice = recorderDeviceIdentity(device) ?? device;
+    const device = createStubGpuDevice();
+    const recorder = instrumentGpuDevice(device);
+    device.createBuffer({ size: 64, usage: 0x0c });
+    const realDevice = device;
     const drain = vi.spyOn(realDevice.queue, 'onSubmittedWorkDone');
     recorder.arm(1).unwrap();
     expect((await recorder.snapshotAllLiveResources(100, 0)).ok).toBe(true);
@@ -62,16 +48,14 @@ describe('snapshot byte accounting', () => {
   });
 
   it('uses complete format, mip and layer bytes before any GPU readback', async () => {
-    const recorder = wrap(rhi, createShaderModule);
-    const device = (await (await recorder.requestAdapter()).unwrap().requestDevice()).unwrap();
-    device
-      .createTexture({
-        size: { width: 8, height: 8, depthOrArrayLayers: 2 },
-        format: 'rgba16float',
-        mipLevelCount: 3,
-        usage: 4,
-      })
-      .unwrap();
+    const device = createStubGpuDevice();
+    const recorder = instrumentGpuDevice(device);
+    device.createTexture({
+      size: { width: 8, height: 8, depthOrArrayLayers: 2 },
+      format: 'rgba16float',
+      mipLevelCount: 3,
+      usage: 4,
+    });
     expect(estimateSnapshotBytes(recorder)).toBe(1344);
     recorder.arm(1).unwrap();
     const readback = vi.spyOn(recorder, 'snapshotAllLiveResources');
@@ -85,29 +69,23 @@ describe('snapshot byte accounting', () => {
     recorder.disposeError();
   });
 
-  it('counts compressed blocks and excludes unseedable scratch and MSAA', async () => {
-    const recorder = wrap(rhi, createShaderModule);
-    const device = (await (await recorder.requestAdapter()).unwrap().requestDevice()).unwrap();
-    device
-      .createTexture({
-        size: { width: 8, height: 8, depthOrArrayLayers: 2 },
-        format: 'bc1-rgba-unorm',
-        mipLevelCount: 2,
-        usage: 4,
-      })
-      .unwrap();
-    device
-      .createTexture({
-        size: { width: 8, height: 8 },
-        format: 'rgba8unorm',
-        sampleCount: 4,
-        usage: 16,
-      })
-      .unwrap();
-    device
-      .createTexture({ size: { width: 8, height: 8 }, format: 'depth24plus', usage: 16 })
-      .unwrap();
-    device.createBuffer({ size: 4096, usage: 9 }).unwrap();
+  it('counts compressed blocks and excludes unseedable scratch and MSAA', () => {
+    const device = createStubGpuDevice();
+    const recorder = instrumentGpuDevice(device);
+    device.createTexture({
+      size: { width: 8, height: 8, depthOrArrayLayers: 2 },
+      format: 'bc1-rgba-unorm',
+      mipLevelCount: 2,
+      usage: 4,
+    });
+    device.createTexture({
+      size: { width: 8, height: 8 },
+      format: 'rgba8unorm',
+      sampleCount: 4,
+      usage: 16,
+    });
+    device.createTexture({ size: { width: 8, height: 8 }, format: 'depth24plus', usage: 16 });
+    device.createBuffer({ size: 4096, usage: 9 });
     expect(estimateSnapshotBytes(recorder)).toBe(80);
   });
 });

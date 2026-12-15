@@ -19,17 +19,13 @@ import {
   renderGraphCompileCount,
   renderOrderedViewBindCount,
 } from '@forgeax/engine-render/internal';
-import {
-  attachRecorder,
-  buildFrameModel,
-  decodeTape,
-  summarizePasses,
-} from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import { buildFrameModel, decodeTape, summarizePasses } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { type AssetHandle, ok, RenderQueue } from '@forgeax/engine-types';
 import { assert, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import {
   constructRuntimeRendererHost,
   type RendererHostAssembly,

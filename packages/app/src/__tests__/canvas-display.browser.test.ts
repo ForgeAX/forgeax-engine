@@ -1,5 +1,5 @@
 import type { DisplayFacts } from '@forgeax/engine-platform';
-import { createBrowserPlatform } from '@forgeax/engine-platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine-platform/browser';
 import { expect, it } from 'vitest';
 import { measureCanvasDrawingBuffer } from '../canvas-sizing';
 

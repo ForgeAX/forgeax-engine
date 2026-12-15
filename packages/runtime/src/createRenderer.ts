@@ -4,8 +4,8 @@ import type { RenderError, Renderer, RendererOptions } from '@forgeax/engine-ren
 import { RenderFeatureRegistrationConflictError } from '@forgeax/engine-render/internal';
 import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import type { BundlerOptions } from '@forgeax/engine-render/internal/host-contract';
-import type { RhiCanvasTarget } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import type { RhiCanvasTarget } from '@forgeax/engine-types/internal/rhi';
 import {
   type CreateKernelCompatRendererOptions,
   createKernelCompatRenderer,
@@ -123,7 +123,14 @@ export function buildKernelCompatOptions(
       ? {}
       : { androidBackendPolicy: options.androidBackendPolicy }),
     ...(options?.features === undefined ? {} : { features: options.features }),
+    ...(options?.receivedWorldSystems === undefined
+      ? {}
+      : { receivedWorldSystems: options.receivedWorldSystems }),
+    ...(options?.water === undefined ? {} : { water: options.water }),
     ...(options?.standardProfile === undefined ? {} : { standardProfile: options.standardProfile }),
+    ...(options?.outputColorSpace === undefined
+      ? {}
+      : { outputColorSpace: options.outputColorSpace }),
     ...(options?.surfaceAlphaMode === undefined
       ? {}
       : { surfaceAlphaMode: options.surfaceAlphaMode }),

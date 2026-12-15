@@ -1291,6 +1291,29 @@ impl crate::document::BaseDocument {
             .filter(|styles| !styles.clone_display().is_none())
             .map(|styles| styles.clone_background_color().resolve_to_absolute(&styles.clone_color()))
     }
+
+    /// Resolve the `::placeholder` pseudo-element color and opacity for a text input, if authored.
+    pub fn placeholder_color(&self, id: NodeId) -> Option<(AbsoluteColor, f32)> {
+        let node = self.nodes.get(id)?;
+        let styles = node.primary_styles()?;
+        style::thread_state::enter(ThreadState::LAYOUT);
+        let guard = self.guard.read();
+        let guards = StylesheetGuards {
+            author: &guard,
+            ua_or_user: &guard,
+        };
+        let placeholder = self.stylist.lazily_compute_pseudo_element_style(
+            &guards,
+            node,
+            &PseudoElement::Placeholder,
+            RuleInclusion::All,
+            &styles,
+            true,
+            None,
+        );
+        style::thread_state::exit(ThreadState::LAYOUT);
+        placeholder.map(|ph| (ph.clone_color(), ph.get_effects().opacity))
+    }
 }
 
 /// A handle to a node that Servo's style traits are implemented against
@@ -1559,7 +1582,26 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::Lang(_) => false,
             NonTSPseudoClass::CustomState(_) => false,
             NonTSPseudoClass::Link => self.element_state().contains(ElementState::UNVISITED),
-            NonTSPseudoClass::PlaceholderShown => false,
+            NonTSPseudoClass::PlaceholderShown => self.element_data().is_some_and(|el| {
+                el.text_input_is_multiline().is_some()
+                    && el
+                        .attr(local_name!("placeholder"))
+                        .is_some_and(|p| !p.is_empty())
+                    && el.text_input_data().map_or_else(
+                        || {
+                            if el.name.local == local_name!("textarea") {
+                                self.children.iter().all(|&cid| {
+                                    self.with(cid)
+                                        .text_data()
+                                        .is_none_or(|t| t.content.is_empty())
+                                })
+                            } else {
+                                el.attr(local_name!("value")).is_none_or(|v| v.is_empty())
+                            }
+                        },
+                        |input| input.editor.raw_text().is_empty(),
+                    )
+            }),
             NonTSPseudoClass::ReadWrite => false,
             NonTSPseudoClass::ReadOnly => false,
             NonTSPseudoClass::ServoNonZeroBorder => false,
@@ -2557,10 +2599,20 @@ fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
     }
 
     node.data.downcast_element().is_some_and(|el| {
-        out_of_sync(
-            &style.get_background().background_image.0,
-            &el.background_images,
-        ) || out_of_sync(&style.get_svg().mask_image.0, &el.mask_images)
+        let content_out_of_sync = match (
+            crate::layout::damage::content_replacement_image_url(style),
+            el.content_image.as_ref(),
+        ) {
+            (Some(url), Some(data)) => **url != *data.url,
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        content_out_of_sync
+            || out_of_sync(
+                &style.get_background().background_image.0,
+                &el.background_images,
+            )
+            || out_of_sync(&style.get_svg().mask_image.0, &el.mask_images)
     })
 }
 

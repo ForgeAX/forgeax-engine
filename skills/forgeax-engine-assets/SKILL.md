@@ -83,6 +83,9 @@ Use the App/Engine `assets` owner. `assets.create(content)` and
 `await assets.load(guid, kind)` return caller-owned `AssetHandle` references;
 bind those directly to ECS `asset(kind)` fields. A standalone World uses
 `new World({ assets })`. `assets.read(handle)` returns detached content.
+A loaded SceneAsset is a prefab: `assets.instantiate(scene, world)` spawns one instance
+and returns its root, `world.set(root, Transform, ...)` places it, and
+`worldDespawnScene(world, root)` retires it ([Scene README](../../packages/scene/README.md#spawning-authored-prefabs-during-play)).
 Use `assets.read(handle, ['field'])` to copy selected top-level fields. For a
 Mesh loaded with `{ usage: 'render' }`, read `['materialSlots']` to bind materials
 without restoring CPU geometry. The same form reads texture `['shape', 'format']`

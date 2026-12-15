@@ -39,7 +39,7 @@
     "build:android-aar": "node scripts/build-android-aar.mjs",
     "build:xcframework": "node scripts/build-xcframework.mjs",
     "test": "vitest run",
-    "test:rust": "cargo test --manifest-path rust/Cargo.toml --no-default-features --features canvas2d,io",
+    "test:rust": "node ../physics-rapier3d/scripts/prepare-rapier-source.mjs && cargo test --manifest-path rust/Cargo.toml --no-default-features --features canvas2d,io,physics",
     "typecheck": "tsc -b"
   },
   "dependencies": {

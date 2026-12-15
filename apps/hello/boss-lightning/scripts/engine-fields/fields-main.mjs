@@ -1,7 +1,7 @@
 import { createToolPreviewHost, createToolPreviewRecipe, replayToolPreviewCapture } from '@forgeax/engine/app';
 import { FixedTime } from '@forgeax/engine/ecs';
 import { scenePlugin } from '@forgeax/engine/scene';
-import { createVfxRuntimeHost } from '@forgeax/engine/vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine/vfx/render';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import snapshot from '../roi21-field-snapshot.json';
 import { FIELD_DT, FIELD_HEIGHT, FIELD_WIDTH, fieldCamera, populateFieldScene } from './field-scene.ts';

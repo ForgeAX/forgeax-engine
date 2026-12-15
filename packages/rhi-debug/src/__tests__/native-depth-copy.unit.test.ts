@@ -1,17 +1,12 @@
-import type { RhiDevice, Texture } from '@forgeax/engine-rhi';
-import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import { isDepth32FloatCopySource, readbackDepthTexture } from '../readback-depth';
 
 it.each([
-  { width: 3, backendKind: 'webgpu', copySource: true, direct: true },
-  { width: 64, backendKind: 'webgpu', copySource: true, direct: true },
-  { width: 3, backendKind: 'wgpu-native', copySource: true, direct: true },
-  { width: 3, backendKind: 'webgpu', copySource: false, direct: false },
-  { width: 3, backendKind: 'null', copySource: true, direct: false },
-])('routes depth readback $backendKind/$copySource/$width', async ({
+  { width: 3, copySource: true, direct: true },
+  { width: 64, copySource: true, direct: true },
+  { width: 3, copySource: false, direct: false },
+])('routes depth readback copySource=$copySource width=$width', async ({
   width,
-  backendKind,
   copySource,
   direct,
 }) => {
@@ -22,11 +17,17 @@ it.each([
   );
   const storage = new Map<unknown, Uint8Array>();
   const unmap = vi.fn();
+  const destroyBuffer = vi.fn();
   const createBuffer = vi.fn(({ size }: { size: number }) => {
     const bytes = new Uint8Array(size);
-    const buffer = { mapAsync: async () => ok({ getMappedRange: () => ok(bytes.buffer), unmap }) };
+    const buffer = {
+      mapAsync: async () => undefined,
+      getMappedRange: () => bytes.buffer,
+      unmap,
+      destroy: destroyBuffer,
+    };
     storage.set(buffer, bytes);
-    return ok(buffer);
+    return buffer;
   });
   const copy = vi.fn(
     (
@@ -45,40 +46,37 @@ it.each([
   );
   const createTexture = vi.fn();
   const createPipeline = vi.fn();
-  const destroyBuffer = vi.fn();
-  const destroyTexture = vi.fn();
-  const shader = vi.fn(async () => {
+  const createShaderModule = vi.fn(() => {
     throw new Error('native depth copy must not compile a raster shader');
   });
   const device = {
-    caps: { backendKind },
     limits: { maxBufferSize: 1024 * 1024 },
-    createTextureView: () => ok({}),
-    createBindGroupLayout: () => ok({}),
-    createPipelineLayout: () => ok({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createShaderModule,
     createTexture,
     createRenderPipeline: createPipeline,
     createBuffer,
-    createCommandEncoder: () => ok({ copyTextureToBuffer: copy, finish: () => ok({}) }),
-    queue: { submit: () => ok(undefined), onSubmittedWorkDone: async () => {} },
-    destroyBuffer,
-    destroyTexture,
-  } as unknown as RhiDevice;
+    createCommandEncoder: () => ({ copyTextureToBuffer: copy, finish: () => ({}) }),
+    queue: { submit: () => undefined, onSubmittedWorkDone: async () => undefined },
+  } as unknown as GPUDevice;
+  const sourceTexture = {
+    createView: () => ({}),
+  } as unknown as GPUTexture;
   const result = await readbackDepthTexture(
     device,
-    {} as Texture,
+    sourceTexture,
     width,
     height,
     1,
     2,
-    shader,
     true,
     undefined,
     copySource,
   );
   if (!direct) {
     expect(result.ok).toBe(false);
-    expect(shader).toHaveBeenCalledTimes(1);
+    expect(createShaderModule).toHaveBeenCalledTimes(1);
     expect(copy).not.toHaveBeenCalled();
     expect(createBuffer).not.toHaveBeenCalled();
     return;
@@ -89,10 +87,9 @@ it.each([
   expect(createBuffer).toHaveBeenCalledExactlyOnceWith({ size: 512, usage: 9 });
   expect(unmap).toHaveBeenCalledTimes(1);
   expect(destroyBuffer).toHaveBeenCalledTimes(1);
-  expect(shader).not.toHaveBeenCalled();
+  expect(createShaderModule).not.toHaveBeenCalled();
   expect(createTexture).not.toHaveBeenCalled();
   expect(createPipeline).not.toHaveBeenCalled();
-  expect(destroyTexture).not.toHaveBeenCalled();
 });
 
 it('requires explicit depth32float and COPY_SRC metadata', () => {

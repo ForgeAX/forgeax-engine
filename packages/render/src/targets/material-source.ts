@@ -1,4 +1,3 @@
-import type { TextureView } from '@forgeax/engine-rhi';
 import type { RenderError } from '../errors/render';
 import type { RenderResult } from '../render-contract';
 import {
@@ -27,7 +26,7 @@ export interface RenderTargetMaterialSourceBinding {
   readonly format: RenderTargetDescriptor['format'];
   readonly view: RenderTargetMaterialSourceView;
   /** Renderer-local physical view, present only for the active generation. */
-  readonly textureView?: TextureView;
+  readonly textureView?: GPUTextureView;
 }
 
 // Each Renderer owns exactly one table; disposal removes it in one operation.

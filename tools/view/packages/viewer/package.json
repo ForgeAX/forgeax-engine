@@ -28,7 +28,6 @@
     "@forgeax/view-plugin-asset-references": "workspace:*",
     "@forgeax/engine": "workspace:*",
     "@forgeax/view-workspace-core": "workspace:*",
-    "@forgeax/engine-host": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/view-components": "workspace:*",
     "@forgeax/view-plugin-content-browser": "workspace:*",
@@ -48,7 +47,8 @@
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "@forgeax/view-plugin-history": "workspace:*",
-    "@forgeax/view-plugin-parameters": "workspace:*"
+    "@forgeax/view-plugin-parameters": "workspace:*",
+    "@forgeax/engine-devkit": "workspace:*"
   },
   "devDependencies": {
     "@types/react": "^19.1.0",

@@ -88,12 +88,19 @@ pnpm exec forgeax rhi summary --artifact <path> --passes --label particle --json
 pnpm exec forgeax rhi summary --artifact <path> --json
 pnpm exec forgeax rhi inspect --artifact <path> --work-index <workIndex> --json
 pnpm exec forgeax rhi read --artifact <path> --reads '[{"binding":{"group":0,"binding":2},"workIndex":<workIndex>,"image":{"format":"rgba16float","width":256,"height":256,"tile":{"tileWidth":8,"tileHeight":8,"index":0,"border":1},"png":"probe0.png"}}]' --json
+pnpm exec forgeax rhi diff --artifact <candidate> --compare <baseline> --json
 pnpm exec forgeax rhi timing <path>
 ```
 
+### Execution path boundaries (`gpuDeviceObserver`, Ray Query, WebGL2, Native)
+
+- **Browser / Worker WebGPU & Node Dawn (`upstream-webgpu`)**: The WASM kernel invokes `gpuDeviceObserver.deviceCreated(device)` at startup; `attachGpuDeviceRecorder` records one v7 `.rhitape`.
+- **Native Rust & Hardware Ray Query (`NativeRenderKernel.captureRhiFrame` & `openNativeRhiReplaySession`)**: Direct Rust `kernel-wgpu` frames—including hardware Ray Query (`BLAS` / `TLAS` creation, `buildAccelerationStructures`, and TLAS bind groups)—capture v7 `.rhitape` via `NativeRenderKernel.captureRhiFrame(options)` (`{ kind: 'bytes' }` or `{ outputPath }` -> `{ kind: 'rhi-tape' }`, `maxResourceBytes`, `unseededResources`) over the deadlock-free two-phase C-ABI (`kernel_arm_rhi_capture` / `kernel_take_rhi_capture`; see [`core.ts`](../../packages/render-kernel/src/desktop/core.ts), [`native-rhi-capture.unit.test.ts`](../../packages/render-kernel/src/__tests__/native-rhi-capture.unit.test.ts), and [`rhi-debug-native-capture.integration.test.ts`](../../packages/devkit/src/__tests__/rhi-debug-native-capture.integration.test.ts)). `kernel-wgpu/rhi-debug` is enabled in `default` dev/desktop builds, disabled in `c-abi-only` static release builds for zero release overhead, and `#![cfg(not(target_arch = "wasm32"))]` adds `+0` WASM bytes. `forgeax rhi` (`rhi.summary`, `rhi.inspect`, `rhi.read`, `rhi.diff`, `rhi.timing`) and `apps/rhi-debug-viewer` (via its opt-in Vite native replay proxy `/__forgeax-debug/replay/*`) automatically route acceleration-structure tapes (or `FORGEAX_RHI_REPLAY_PROVIDER=native`) through `openNativeRhiReplaySession` (`@forgeax/engine-render-kernel/native`, backed by `forgeax-rhi-tape-replayer` over `@forgeax/engine-native-runtime`; Dawn returns `replay-backend-unavailable` for acceleration-structure tapes).
+- **WebGL2 fallback**: Hosts with WebGPU record a synchronized headless **WebGPU Twin**; hosts without WebGPU record a bounded **`FXKJ` Kernel Journal** (`createKernelJournalRecorder`), upload it via `uploadTape` to `@forgeax/engine-rhi-debug/vite`, and let `forgeax rhi` re-execute it on Node Dawn into the final frame's `.rhitape`. Twin/Journal validate pass scheduling, bindings, and shader logic (not raw GL driver quirks).
+
 ### Contributor Vite dev demos
 
-Repo demos whose `vite.config.ts` mounts `vitePluginRhiDebug` (such as `apps/water/*`)
+Repo demos whose `vite.config.ts` mounts `vitePluginRhiDebug` from `@forgeax/engine-rhi-debug/vite` (such as `apps/water/*`)
 attach the recorder automatically during `vite dev`. Start the demo with
 `FORGEAX_RHI_CAPTURE_ROOT=<dir>` (outside the source tree), call
 `await globalThis.__forgeax.captureFrame()` from the page or Playwright, and `POST`
@@ -240,8 +247,9 @@ after the composite, separates an accumulation fault from a composite fault.
   ray-query work, read the binding's `accelerationStructure` (`status`,
   `instanceCount`, `blasHandleIds`) before suspecting the shader: `unbuilt` or a
   wrong instance count is a producer bug in the build, not in traversal. Open the
-  replay device with `replayDeviceRequest(tape, ...)`: it requires the Ray Query
-  feature for AS tapes (native wgpu via `@forgeax/engine/rhi-wgpu-native`).
+  replay device with `replayDeviceRequest(tape, ...)` or replay through `forgeax rhi`'s
+  `openNativeRhiReplaySession` (`@forgeax/engine-render-kernel/native` / `forgeax-rhi-tape-replayer`):
+  AS tapes require hardware Ray Query support.
 - Use the declared readback format matrix; return structured unsupported or
   failed results instead of guessing a conversion.
 

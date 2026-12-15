@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { type Model, model } from '../../model';
+import * as stage from '..';
 import { box, extrude } from '../build';
-import * as stage from '../index';
 import { measure } from '../measure';
-import { faceReference, selectFace, selectFaces } from '../select';
 import type { Shape } from '../types';
+import { faceReference, selectFace, selectFaces } from '../types';
 import { validate } from '../validate';
 
 type Pt = [number, number];

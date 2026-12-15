@@ -37,7 +37,7 @@ const HEIGHT = 150;
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(
     `[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -128,7 +128,7 @@ const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer, perspective } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 
-const { VideoPlayer } = await import('@forgeax/engine-graphics-extras');
+const { VideoPlayer } = await import('@forgeax/engine-assets-runtime');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
 
 let renderer;

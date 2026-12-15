@@ -28,7 +28,7 @@ import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/eng
 import { Materials } from '@forgeax/engine-render';
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 
-import { pick, pickVertex, pickVertexOnEntity, type VertexHit } from '@forgeax/engine-picking';
+import { pick, pickVertex, pickVertexOnEntity, type VertexHit } from '@forgeax/engine-runtime/picking';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';

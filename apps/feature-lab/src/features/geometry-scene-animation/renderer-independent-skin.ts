@@ -1,7 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { createWorldContext, type EntityHandle, World } from '@forgeax/engine/ecs';
+import { resolveSkinJoints, Skin, skinningPlugin } from '@forgeax/engine/geometry/skinning';
 import { Name, scenePlugin, Transform } from '@forgeax/engine/scene';
-import { resolveSkinJoints, Skin, skinningPlugin } from '@forgeax/engine/skinning';
 import type { SkeletonAsset } from '@forgeax/engine/types';
 import { defineFeature } from '../../lab/feature';
 

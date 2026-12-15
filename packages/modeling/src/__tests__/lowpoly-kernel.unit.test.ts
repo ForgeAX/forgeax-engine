@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { type Model, model, type OpReport, type PerspectiveView, silhouetteIoU } from '../index';
+import { type Model, model, type OpReport, type PerspectiveView, silhouetteIoU } from '..';
 import { sel } from '../selectors';
 
 type Metrics = Record<string, number>;

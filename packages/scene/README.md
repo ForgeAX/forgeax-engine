@@ -93,6 +93,35 @@ branch on `error.code` and repair a diagnosable stale edge, mirror mismatch, or
 cycle through `World.set`/`World.removeComponent` (or the owning structural
 command) before retrying while the World is healthy.
 
+## Spawning authored prefabs during play
+
+A prefab is a SceneAsset. Load it once, then spawn and retire instances as play needs them:
+
+```ts
+import { SceneInstance } from '@forgeax/engine/render';
+import { Transform, worldDespawnScene } from '@forgeax/engine/scene';
+
+const prefab = (await assets.load(projectileGuid, 'scene')).unwrap();
+
+const root = assets.instantiate(prefab, world).unwrap();      // one instance
+world.set(root, Transform, { pos: [x, y, z] }).unwrap();       // place it by its root
+const [body] = world.get(root, SceneInstance).unwrap().mapping; // members, in authored order
+// ...
+worldDespawnScene(world, root).unwrap();                       // retire it with every member
+```
+
+- The returned root carries `SceneInstance` and `Transform`; every authored entity is
+  below it. Placing, turning or scaling the root moves the whole instance, including
+  dynamic physics bodies, which keep their world pose under a moved parent.
+- It works without a renderer: a [gameplay test](../app/README.md#gameplay-tests-without-a-browser)
+  World registers `SceneInstance`, so prefab rules can be tested in Node.
+- Instantiation reads the committed Scene where it is. A spawn pays for the entities
+  it creates, not for a copy of the Scene. Replacing the asset's content affects later
+  spawns only.
+- A retired root is a stale handle: retiring it again does nothing to newer instances.
+- Tie a run's instances to its lifetime with `scope.defer(() => worldDespawnScene(world, root))`
+  from `createWorldScope`.
+
 ## Numeric workspace ownership
 
 Scene topology uses the World's synchronous FrameArena for temporary numeric
@@ -125,6 +154,93 @@ into Physics or animation. Update propagation runs after the fixed block.
 | `readPresentationWorldMatrix(world, entity)` | Borrowed world matrix for camera following and every render consumer; descendants inherit the sampled parent |
 | `setTransformLookAt(world, entity, eye, target, up?)` | Camera-style write: position at `eye`, -Z toward `target`; writes (and marks changed) only when the stored f32 pose differs |
 | `resetTransformInterpolation(world, entity)` | Reset history after an explicit fixed-tick teleport or discontinuity |
+
+### Camera rigs
+
+Pure functions for a pointer-look orbit camera and camera-relative movement. They hold no
+World state and read no input or physics: the game passes the pointer delta, the follow
+target and a ray callback, and writes the result with `setTransformLookAt`. Yaw 0 looks
+toward world -Z, camera-right is +X, and moving the pointer down raises the pitch.
+
+| Function | Use |
+|:--|:--|
+| `integratePointerLook(yaw, pitch, dx, dy, limits, out?)` | Pointer delta to orbit angles; pitch clamped to the limits |
+| `cameraRelativeMove(yaw, horizontal, vertical, out?)` | Stick or WASD axes to a world XZ direction; `length` is clamped to 1 |
+| `facingYaw(moveX, moveZ)` | Yaw that turns authored forward (-Z) onto a move direction |
+| `orbitPosition(target, yaw, pitch, distance, out?)` | Eye position on the orbit; also used to place the authored camera |
+| `orbitClearDistance(cast, target, yaw, pitch, clearance)` | Orbit distance that stays in front of the first surface the ray meets |
+| `createOrbitFollow()`, `stepOrbitFollow(follow, target, yaw, pitch, distance, dt, tuning)` | `eye` and `look` points eased toward their goals; set `follow.snap` after a teleport |
+| `followAmount(rate, dt)` | Frame-rate independent easing factor, `1 - exp(-rate * dt)` |
+
+```ts
+const follow = createOrbitFollow();
+const angles = { yaw: 0, pitch: 0.2 };
+const cast = (origin: Vec3, direction: Vec3, max: number) =>
+  physics.raycast(origin, direction, max)?.timeOfImpact;
+
+// Each frame, after gameplay has moved the target:
+integratePointerLook(angles.yaw, angles.pitch, pointer.dx, pointer.dy, LOOK, angles);
+const clear = orbitClearDistance(cast, target, angles.yaw, angles.pitch, CLEARANCE);
+stepOrbitFollow(follow, target, angles.yaw, angles.pitch, clear, dt, TUNING);
+setTransformLookAt(world, camera, follow.eye, follow.look);
+```
+
+`stepOrbitFollow` and the functions given an `out` write into caller storage and create no
+objects or arrays. `templates/game-3d/assets/camera/camera.pack.ts` is the reference consumer.
+
+### Timers and tweens
+
+`Timer` is a countdown on the World clock and `Tween` an eased write to one float field.
+Both are ordinary components that `scenePlugin` registers and advances; there is no
+callback queue and no tween registry. Cancel with `despawn` or `removeComponent`.
+
+| Need | Author |
+|:--|:--|
+| Cooldown or delay on a gameplay entity | `Timer { seconds }`; read `timerFinished(timer)` or `finishedCount`; restart with `elapsed: 0` |
+| Repeating pulse | `mode: TimerMode.repeat`; `finishedCount` is the completions of the step just run, more than 1 after a long step |
+| Lifetime | `onFinish: TimerFinish.despawn` despawns the timer's entity when a `once` timer completes |
+| Runs while the game is paused | `clock: TimerClock.unscaled` (raw host time); `update` and `fixed` follow `acquireTimeScale` |
+| Deterministic simulation | `clock: TimerClock.fixed` advances once per fixed step |
+| Move, scale, rotate or fade over time | `Tween` beside a `Timer`; `mode: TweenMode.pingPong` with a repeat timer loops there and back |
+
+```ts
+import { Timer, TimerFinish, Transform, Tween, TweenEase, timerFinished } from '@forgeax/engine/scene';
+
+// A popup that rises one metre in half a second and removes itself.
+world.spawn(
+  { component: Transform, data: { pos: [x, y, z] } },
+  { component: Timer, data: { seconds: 0.5, onFinish: TimerFinish.despawn } },
+  {
+    component: Tween,
+    data: {
+      component: Transform.name,
+      field: 'pos',
+      from: [x, y, z, 0],
+      to: [x, y + 1, z, 0],
+      ease: TweenEase.cubicOut,
+    },
+  },
+);
+
+// A cooldown: put the Timer on the actor and read it in the actor's own system.
+if (timerFinished(world.get(turret, Timer).unwrap())) {
+  fire();
+  world.set(turret, Timer, { elapsed: 0 });
+}
+```
+
+- An actor that needs several timers spawns one entity per timer. A tween whose
+  `target` is another entity ends itself when that entity or component is gone.
+- The tween has no duration of its own: duration, clock, pause and repeat come from the
+  `Timer` on the same entity. Progress for your own curve is `timerFraction(timer)` with
+  `easing.*` from `@forgeax/engine/math`.
+- `Tween.component` is a registered component name and `field` an `f32` or
+  `array<f32, 2..4>` field; anything else fails the step with `tween-binding-invalid`.
+  `Transform.quat` is renormalized after the lerp, which suits turns under 90 degrees.
+- A system that reads `finishedCount` or tweened values in the same step orders itself
+  `after: [TimerSet]` (`TimerFixedSet` in `FixedUpdate`). Both run before transform propagation.
+- Timers and tweens know nothing about game phases. A phase that should stop its timers
+  despawns them or holds a time-scale lease.
 
 Before Update propagation, the reader samples the same hierarchy prospectively.
 After propagation, it borrows the published matrix. Consume the borrow before

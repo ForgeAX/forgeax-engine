@@ -511,19 +511,16 @@ impl BaseDocument {
             }
         };
 
-        let guard = lock.read();
-        if let CssRule::FontFace(_) = &new_rule {
-            crate::net::fetch_font_face_rules(
-                std::iter::once(&new_rule),
-                self.tx.clone(),
-                self.id(),
-                Some(node_id),
-                &self.net_provider,
-                &self.shell_provider,
-                &guard,
-                self.abort_signal.as_ref(),
-            );
+        let font_plans = if let CssRule::FontFace(_) = &new_rule {
+            let guard = lock.read();
+            crate::net::collect_font_face_plans(std::iter::once(&new_rule), &guard)
+        } else {
+            Vec::new()
+        };
+        if !font_plans.is_empty() {
+            self.process_font_face_rules(font_plans, Some(node_id));
         }
+        let guard = self.guard.read();
         let (change_kind, ancestors) = match &list {
             RuleList::Css(_) => (RuleChangeKind::Insertion, ancestors.as_slice()),
             // The keyframes rule itself changed; its ancestors exclude it

@@ -3,9 +3,9 @@
 // convergence (`KernelRenderHost.fromRenderer(threeRenderer.getKernelSceneRenderer())`) with
 // zero dependency on legacy `packages/render/src/world/*` or `packages/render-graph`.
 
-import { createDebugDrawSource, type DebugDrawSource } from '@forgeax/engine-debug-draw';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import type { Context, Plugin } from '@forgeax/engine-plugin';
+import { createDebugDrawSource, type DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import type { KernelRenderHost, KernelRenderWorldOptions } from '@forgeax/engine-render/kernel';
 import { err, ok, type Result } from '@forgeax/engine-types';
 
@@ -73,7 +73,7 @@ export interface CreateKernelAppOptions {
   readonly width?: number | undefined;
   /** Default viewport height in pixels for `render()` / `step()`. */
   readonly height?: number | undefined;
-  /** Automatically bind a `@forgeax/engine-debug-draw` `DebugDrawSource` onto `DebugDrawKernelFeature` (default `true`). */
+  /** Automatically bind a `@forgeax/engine-render/debug-draw` `DebugDrawSource` onto `DebugDrawKernelFeature` (default `true`). */
   readonly enableDebugDraw?: boolean | undefined;
   /** Optional extra Cordis plugins installed in the App context alongside `kernelRenderHostPlugin`. */
   readonly plugins?: readonly Plugin[] | undefined;

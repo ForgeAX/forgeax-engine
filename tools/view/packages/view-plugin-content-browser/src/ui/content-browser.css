@@ -84,6 +84,33 @@
 .cb-source-group-head .cb-folder-icon { color: var(--cb-folder-icon); }
 .cb-source-group-name,
 .cb-source-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cb-source-badge {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 1px var(--fx-ref-space-4);
+  border-radius: var(--fx-ref-radius-4);
+  background: var(--fx-color-surface-inset);
+  color: var(--fx-color-text-muted);
+  font-size: var(--fx-type-caption-font-size);
+  font-weight: var(--fx-ref-font-weight-400);
+}
+.cb-library-search-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--fx-ref-space-8);
+  padding: var(--fx-ref-space-6) var(--fx-ref-space-12);
+  border-bottom: var(--fx-border-width) solid var(--fx-color-border-subtle);
+  background: var(--fx-color-surface-raised);
+  color: var(--fx-color-text-secondary);
+  font-size: var(--fx-type-caption-font-size);
+}
+.cb-library-search-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .cb-source-group-body { padding: var(--fx-ref-space-2) 0 var(--fx-ref-space-4); }
 .cb-source-empty {
   padding: var(--fx-ref-space-4) var(--fx-ref-space-12) var(--fx-ref-space-4) var(--fx-ref-space-16);

@@ -1,14 +1,14 @@
 import {
-  attachRecorder,
+  attachGpuDeviceRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   summarizeFrame,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import type {} from '@vitest/browser-playwright';
 import { expect, it } from 'vitest';
 import { cdp, commands, page } from 'vitest/browser';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { disabledControlsRasterCase } from '../../../ui-blitz/src/__tests__/disabled-controls-fixture.js';
 import { required } from '../../../ui-blitz/src/__tests__/fixture.js';
 import { compareUiRaster } from '../../../ui-blitz/src/__tests__/gpu-parity-fixture.js';
@@ -139,10 +139,8 @@ it('matches Chromium checkable and range geometry through native layout and WebG
   iframe.srcdoc = html;
   stage.append(legend, iframe);
   document.body.append(stage);
-  const recorder = attachRecorder(webgpu).unwrap();
-  const device = (
-    await (await recorder.backend.rhi.requestAdapter()).unwrap().requestDevice()
-  ).unwrap();
+  const device = await required(await navigator.gpu.requestAdapter()).requestDevice();
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
   const replayDevice = (await (await webgpu.requestAdapter()).unwrap().requestDevice()).unwrap();
   try {
     await loaded;
@@ -216,8 +214,7 @@ it('matches Chromium checkable and range geometry through native layout and WebG
           ],
         },
       ],
-      createShaderModule: async (owner, code) =>
-        (await recorder.backend.createShaderModule(owner, { code })).unwrap(),
+      createShaderModule: async (owner, code) => owner.createShaderModule({ code }),
       save: async (_name, _width, expected, actual) => {
         livePixels = actual;
         const rect = required(nativeDisabledRect);
@@ -318,7 +315,7 @@ it('matches Chromium checkable and range geometry through native layout and WebG
           comparison,
           digest: capture.digest,
           bytes: capture.byteLength,
-          backend: device.caps.backendKind,
+          backend: 'webgpu',
           unseededResources: model.unseededResources,
         },
         null,
@@ -387,8 +384,7 @@ it('matches Chromium checkable and range geometry through native layout and WebG
       wasm,
       font,
       fontFamily: 'Reset Form',
-      createShaderModule: async (owner, code) =>
-        (await recorder.backend.createShaderModule(owner, { code })).unwrap(),
+      createShaderModule: async (owner, code) => owner.createShaderModule({ code }),
       cases: [
         {
           name: 'range',

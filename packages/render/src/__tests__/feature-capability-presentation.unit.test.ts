@@ -5,8 +5,8 @@ import {
   ok,
   type ShaderProgramId,
 } from '@forgeax/engine-render-kernel';
-import type { RhiCaps } from '@forgeax/engine-rhi';
 import { Transform } from '@forgeax/engine-scene';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { describe, expect, it, vi } from 'vitest';
 import { Camera, perspective } from '../components/camera';
 import type { RenderFeature, RenderFeaturePlanContext } from '../features/types';

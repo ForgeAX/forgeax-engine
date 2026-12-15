@@ -43,7 +43,7 @@ const manifestBody = readShaderManifestText(resolve(distRoot, 'shaders', 'manife
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (error) {
   fail(`webgpu import failed: ${error instanceof Error ? error.message : String(error)}`);
 }

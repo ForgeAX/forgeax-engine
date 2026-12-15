@@ -3,7 +3,12 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DdcEntryStore, DdcLifecycle, ddcOutputDigest, semanticDdcKey } from '@forgeax/engine-ddc';
+import {
+  DdcEntryStore,
+  DdcLifecycle,
+  ddcOutputDigest,
+  semanticDdcKey,
+} from '@forgeax/engine-pack/ddc';
 
 const FEATURE_ID = 'feat-20260812-format-classification-tier1';
 const SOURCE_SHA256 = 'a87159400f5de776ce46304540999c2e7f84cec07defceaa661d0a0926a9c2d5';

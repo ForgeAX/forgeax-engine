@@ -276,7 +276,7 @@ const rail = createProfileSweepGeometry(
 The cap triangulator is the pinned MIT Earcut dependency also used by Three.js.
 Geometry retains domain admission and offset checks instead of relying on a
 triangulator's partial output. Source comparison, CPU benchmarks and production
-Renderer/RHI Debug evidence are in the [modeling report](../../docs/advanced-modeling.md).
+Renderer/RHI Debug evidence are in the modeling report.
 
 ### 2D primitive geometry
 
@@ -706,3 +706,12 @@ and the direct attachment validator shares only the source-identity policy.
 Surface-edge ordering reads the weld identities of its selected endpoints.
 Changing an exact representative within a weld group preserves that identity;
 the same endpoint records feed final line packing.
+
+See the [skinning entry](src/skinning/README.md) for `@forgeax/engine/geometry/skinning`.
+
+## Tile cell encoding
+
+| Symbol | Kind | Notes |
+|:--|:--|:--|
+| `encodeTileBits(tileId, flipH, flipV, flipDiagonal, ...)` | function | packs a tile cell into a `u32` |
+| `decodeTileBits(packed)` | function | `{ tileId, flipH, flipV, flipDiagonal }` |

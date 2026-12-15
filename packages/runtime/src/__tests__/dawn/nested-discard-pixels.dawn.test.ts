@@ -1,5 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   ANTIALIAS_MSAA,
   ANTIALIAS_NONE,
@@ -13,7 +14,6 @@ import {
   type RenderWorldLease,
 } from '@forgeax/engine-render';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import { afterAll, describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../../scripts/test/render-quality.json' with { type: 'json' };

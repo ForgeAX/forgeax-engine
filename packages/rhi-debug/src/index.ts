@@ -1,3 +1,5 @@
+/// <reference types="@webgpu/types" preserve="true" />
+
 // @forgeax/engine-rhi-debug/src/index.ts -- v7 public contract.
 //
 // AI cold-start path: one .rhitape ArtifactRef, one FrameModel workIndex, and one
@@ -33,6 +35,20 @@ export {
   type ResourceLifecycleEntry,
   type ResourceLifecycleSummary,
 } from './frame-model';
+export {
+  analyzeConvergence,
+  analyzeSparseRcStats,
+  analyzeTemporalStability,
+  type ConvergenceReport,
+  type ConvergenceSample,
+  detectSpatialCheckerboard,
+  type MacroBlockTemporalStats,
+  type RgbaFrameView,
+  type SparseRcFrameCounters,
+  type SparseRcStatsReport,
+  type SpatialCheckerboardReport,
+  type TemporalStabilityReport,
+} from './frame-quality';
 export * from './image';
 export {
   type FrameSummary,
@@ -71,12 +87,19 @@ export {
   TAPE_MAGIC,
 } from './protocol/types';
 export * from './protocol/upload';
+export * from './ray-query';
 export { readbackTexturePixels } from './readback';
 export { attachGpuDeviceRecorder } from './recorder/gpu-device';
 export { kernelDeviceRecorder } from './recorder/kernel-device';
 export { createKernelJournalRecorder, type KernelJournalReader } from './recorder/kernel-journal';
 export * from './recorder/session';
 export { replayDeviceRequest, usesAccelerationStructures } from './replay/device-request';
+export {
+  openDriverReplay,
+  type ReplayDriver,
+  type ReplayDriverTimedRunOptions,
+  type ReplayDriverTimedTicks,
+} from './replay/driver';
 export {
   type GpuReplay,
   type GpuReplayBackend,
@@ -128,6 +151,17 @@ export {
   type WorkOutputRead,
   workOutputs,
 } from './replay/session';
+export {
+  compareTapes,
+  formatTapeDiffTable,
+  type PassDiffEntry,
+  type PassDiffMetrics,
+  type PassDiffStatus,
+  type TapeDiffOptions,
+  type TapeDiffResult,
+  type TapeDiffSource,
+  type TapeDiffSummary,
+} from './tape-diff';
 export { decodeTexelRaw, decodeToRgba8 } from './texel-decode';
 export {
   bytesPerTexel,

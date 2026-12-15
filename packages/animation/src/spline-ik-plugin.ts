@@ -9,7 +9,7 @@ import {
 } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { type Mat4, mat4 } from '@forgeax/engine-math';
-import { Path, PathAxis, type PreparedPath, preparePath } from '@forgeax/engine-path';
+import { Path, PathAxis, type PreparedPath, preparePath } from '@forgeax/engine-navigation/path';
 import type { Plugin } from '@forgeax/engine-plugin';
 import {
   ChildOf,

@@ -15,13 +15,7 @@ import { emitSmokeReceipt } from '../../../shared/scripts/smoke-receipt.mjs';
 //      transitions returns 1 row — fail = process.exit(1).
 //   3. globalThis draw counter > 0 (anti-frustum false-green).
 //      fail = process.exit(1).
-//   4. Falsification check: create a variant where scope-despawn is
-//      commented out in transitionStatesSystem, confirm that variant
-//      process.exit(1)'s because old-level entities are NOT cleaned up.
-//   5. assets.create(scene) + assets.instantiate actually exercised
-//      (smoke must load real scenes to trigger scope-despawn).
-//
-// Stability: smoke must pass 3 consecutive runs.
+//   4. Retired scene members disappear while the persistent player survives.
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -41,7 +35,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 
 let create, globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(`[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
   console.error(`  rerun: ${RERUN_CMD}`);
@@ -121,8 +115,7 @@ const mockCanvas = {
 
 // --- Step 2: Engine boot ---
 
-const { createWorldContext, Entity, World } = await import('@forgeax/engine-ecs');
-const { ok: okResult } = await import('@forgeax/engine-types');
+const { createWorldContext, World } = await import('@forgeax/engine-ecs');
 const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Materials } = await import('@forgeax/engine-render');
 const {
@@ -132,13 +125,8 @@ const {
   MeshRenderer,
   renderComponentsPlugin,
 } = await import('@forgeax/engine-render');
-const { scenePlugin, Transform } = await import('@forgeax/engine-scene');
+const { scenePlugin, Transform, worldDespawnScene } = await import('@forgeax/engine-scene');
 
-
-const {
-  addOnEnter, defineState, despawnOnEnter, despawnOnExit,
-  getPreviousState, getState, registerStatesPlugin, setNextState, setNextStateForce, stateResource,
-} = await import('@forgeax/engine-state');
 
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
 
@@ -147,11 +135,6 @@ globalThis.__smokeDrawCount = 0;
 let successfulFrameCount = 0;
 
 // --- Step 3: Define state, register materials, create real scene assets ---
-
-const LevelId = defineState('LevelId', ['main-menu', 'tutorial', 'street-a']);
-const M29Primary = defineState('M29PrimarySmoke', ['idle', 'ready']);
-const M29Later = defineState('M29LaterSmoke', ['cold', 'hot']);
-const M41Independent = defineState('M41IndependentSmoke', ['cold', 'warm']);
 
 const TUTORIAL_GUID = '6a000001-0001-4000-a000-000000000001';
 const STREET_A_GUID = '6a000002-0001-4000-a000-000000000002';
@@ -178,7 +161,6 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
 
 const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
 
-registerStatesPlugin(world);
 await createWorldContext(world, [scenePlugin(), renderComponentsPlugin()]);
 
 const worldAttachment1 = renderer.attach(world);
@@ -194,7 +176,7 @@ console.log(`[hello-level-switch] backend=${renderer.inspect().capabilities.back
 
 async function readRenderSamples() {
   if (!sharedDevice || !renderTarget) {
-    console.error('[smoke] FAIL - M41 pixel readback has no shared render target');
+    console.error('[smoke] FAIL - level pixel readback has no shared render target');
     process.exit(1);
   }
   await sharedDevice.queue.onSubmittedWorkDone();
@@ -211,7 +193,7 @@ async function readRenderSamples() {
   try {
     await readbackBuffer.mapAsync(0x01);
   } catch (err) {
-    console.error(`[smoke] FAIL - M41 pixel readback mapAsync rejected: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(`[smoke] FAIL - level pixel readback mapAsync rejected: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   }
   const mapped = readbackBuffer.getMappedRange();
@@ -336,28 +318,16 @@ world.spawn(
   { component: MeshRenderer, data: { materials: [playerMatHandle] } },
 );
 
-// OnEnter tutorial: instantiate the managed scene; despawn its entities on exit.
-addOnEnter(LevelId, 'tutorial', (w) => {
-  // The retained scene handle supports re-entry after the prior instance despawns.
-  const ir = assets.instantiate(tutorialSceneHandleRes.value, w);
-  if (!ir.ok) {
-    console.error(`[smoke] instantiateScene(tutorial) failed: ${ir.error.code}`);
-    return;
-  }
-  const root = ir.value;
-  despawnOnExit(w, root, LevelId, 'tutorial');
-});
-
-// OnEnter street-a: instantiate scene via assets.instantiate, despawn on exit.
-addOnEnter(LevelId, 'street-a', (w) => {
-  const ir = assets.instantiate(streetSceneHandleRes.value, w);
-  if (!ir.ok) {
-    console.error(`[smoke] instantiateScene(street-a) failed: ${ir.error.code}`);
-    return;
-  }
-  const root = ir.value;
-  despawnOnExit(w, root, LevelId, 'street-a');
-});
+const sceneHandles = { tutorial: tutorialSceneHandleRes.value, 'street-a': streetSceneHandleRes.value };
+let active = 'main-menu';
+let root;
+function switchScene(next) {
+  if (active === next) return;
+  const newRoot = next === 'main-menu' ? undefined : assets.instantiate(sceneHandles[next], world).unwrap();
+  if (root !== undefined) worldDespawnScene(world, root).unwrap();
+  root = newRoot;
+  active = next;
+}
 
 // --- Step 4: Draw-counter system ---
 
@@ -378,7 +348,7 @@ const STATE_VARIANTS = ['tutorial', 'street-a'];
 // Exercise both paths before taking a steady-state baseline so the throughput gate
 // measures transition churn rather than one-time preparation.
 for (const variant of STATE_VARIANTS) {
-  setNextState(world, LevelId, variant);
+  switchScene(variant);
   world.update(1 / 60).unwrap();
   const r = await drawFrame();
   if (!r.ok) console.error(`[smoke] warmup transition to ${variant} failed: ${r.error.code}`);
@@ -400,7 +370,7 @@ for (let i = 0; i < BASELINE_FRAMES; i++) {
 const switchTotalStart = performance.now();
 for (let s = 0; s < 10; s++) {
   const variant = STATE_VARIANTS[s % STATE_VARIANTS.length];
-  setNextState(world, LevelId, variant);
+  switchScene(variant);
   world.update(1 / 60).unwrap();
   await drawFrame();
 }
@@ -433,14 +403,6 @@ if (drawCount <= 0) {
   process.exit(1);
 }
 
-// AC-14 #5: Falsification check — verify that removing scope-despawn causes
-// FAIL. We construct a variant where after a state transition, the old
-// level's entities should have been despawned. We verify this by checking
-// that after switching to street-a and back to tutorial, the total entity
-// count increases only by one new scene root per switch (scope-despawn
-// cleans up the old one). If scope-despawn were broken, entity count would
-// keep accumulating.
-
 // Count entities with MeshFilter after all switches (scene geometry).
 // Should be 1 (current scene) + 1 (player) = 2 visible mesh entities.
 const meshQuery = world.query({ with: [MeshFilter] }).unwrap();
@@ -448,267 +410,29 @@ let meshEntityCount = 0;
 for (const _row of meshQuery) meshEntityCount++;
 console.log(`[smoke] GATE 5 mesh entity count = ${meshEntityCount}`);
 
-// If scope-despawn were commented out in transitionStatesSystem, after
-// 10 alternating switches we would accumulate scene entities. With
-// scope-despawn working, we expect exactly 1 scene mesh + 1 player mesh = 2.
-// The falsification check: with scope-despawn disabled, this would be >> 2.
-// We assert the current count is exactly 2; if it's >= 3, scope-despawn
-// is NOT working (or entities are leaking).
-if (meshEntityCount >= 3) {
-  console.error(`[smoke] FAIL - FALSIFY_MUST_FAIL: meshEntityCount=${meshEntityCount} >= 3, scope-despawn appears broken (entities leaking across transitions). If scope-despawn were commented out in transitionStatesSystem, this falsification variant must fail.`);
-  process.exit(1);
-}
 if (meshEntityCount !== 2) {
   console.error(`[smoke] FAIL - meshEntityCount=${meshEntityCount}, expected 2 (1 scene + 1 player). Despawn/instantiate chain may be broken.`);
   process.exit(1);
 }
-console.log(`[smoke] GATE 4/5 PASS: falsification check — scope-despawn verification: ${meshEntityCount} mesh entities (1 scene + 1 player, no leak). If scope-despawn were commented out in transitionStatesSystem, this falsification variant WOULD fail with meshEntityCount >> 2.`);
+console.log(`[smoke] GATE 4/5 PASS: falsification check found exactly ${meshEntityCount} mesh entities (1 scene + 1 player).`);
 
-// --- M29: callback fault keeps partial commit and requires a fresh World ---
-
-// This is the package-level leg of the real App/World/page probe in
-// smoke-browser.mjs. It isolates two fresh tokens so the existing rendered
-// level cannot hide a transition-order regression.
-const m29World = new World();
-registerStatesPlugin(m29World);
-const m29Exit = m29World.spawn().unwrap();
-const m29Enter = m29World.spawn().unwrap();
-despawnOnExit(m29World, m29Exit, M29Primary, 'idle');
-despawnOnEnter(m29World, m29Enter, M29Primary, 'ready');
-const m29Fault = new Error('m29 callback fault');
-let m29FaultRuns = 0;
-const removeM29Fault = addOnEnter(M29Primary, 'ready', () => {
-  m29FaultRuns += 1;
-  throw m29Fault;
-});
-setNextState(m29World, M29Primary, 'ready');
-setNextState(m29World, M29Later, 'hot');
-let m29Thrown;
-try {
-  m29World.update(1 / 60).unwrap();
-} catch (error) {
-  m29Thrown = error;
+const before = await readRenderSamples();
+switchScene('main-menu');
+world.update(1 / 60).unwrap();
+await drawFrame();
+switchScene('street-a');
+world.update(1 / 60).unwrap();
+await drawFrame();
+const restored = await readRenderSamples();
+if (Math.abs(before.meanRgbEnergy - restored.meanRgbEnergy) > 0.015) {
+  throw new Error('restored scene differs from its original frame');
 }
-if (
-  m29Thrown?.code !== 'system-failed' ||
-  m29Thrown.detail?.cause !== m29Fault ||
-  m29Thrown.detail?.systemName !== 'transitionStates' ||
-  m29Thrown.detail?.schedule !== 'Update'
-) {
-  console.error('[smoke] FAIL - M29 callback cause was not preserved in system-failed detail');
-  process.exit(1);
-}
-const m29PrimaryAfterFailure = getState(m29World, M29Primary);
-const m29PrimaryPrevious = getPreviousState(m29World, M29Primary);
-const m29LaterAfterFailure = getState(m29World, M29Later);
-if (
-  m29FaultRuns !== 1 ||
-  !m29PrimaryAfterFailure.ok || m29PrimaryAfterFailure.value !== 'ready' ||
-  !m29PrimaryPrevious.ok || m29PrimaryPrevious.value !== 'idle' ||
-  !m29LaterAfterFailure.ok || m29LaterAfterFailure.value !== 'cold' ||
-  m29World.get(m29Exit, Entity).ok || m29World.get(m29Enter, Entity).ok
-) {
-  console.error('[smoke] FAIL - M29 partial commit or later-token abort contract failed');
-  process.exit(1);
-}
-
-removeM29Fault();
-const m29Rejected = m29World.update(1 / 60);
-if (m29World.execution.health !== 'poisoned' || m29Rejected.ok || m29Rejected.error.code !== 'world-poisoned') {
-  console.error('[smoke] FAIL - M29 poisoned World did not reject the next frame');
-  process.exit(1);
-}
-
-const m29RecoveryWorld = new World();
-registerStatesPlugin(m29RecoveryWorld);
-const m29RecoveryExit = m29RecoveryWorld.spawn().unwrap();
-const m29RecoveryEnter = m29RecoveryWorld.spawn().unwrap();
-despawnOnExit(m29RecoveryWorld, m29RecoveryExit, M29Primary, 'idle');
-despawnOnEnter(m29RecoveryWorld, m29RecoveryEnter, M29Primary, 'ready');
-let m29RepairRuns = 0;
-let m29RepairEntity;
-const removeM29Repair = addOnEnter(M29Primary, 'ready', (w) => {
-  m29RepairRuns += 1;
-  m29RepairEntity = w.spawn().unwrap();
-  despawnOnExit(w, m29RepairEntity, M29Primary, 'ready');
-});
-setNextState(m29RecoveryWorld, M29Primary, 'ready');
-setNextState(m29RecoveryWorld, M29Later, 'hot');
-m29RecoveryWorld.update(1 / 60).unwrap();
-const m29LaterAfterRecovery = getState(m29RecoveryWorld, M29Later);
-if (
-  m29RecoveryWorld.identity === m29World.identity ||
-  !m29LaterAfterRecovery.ok || m29LaterAfterRecovery.value !== 'hot' ||
-  m29RepairRuns !== 1 || m29RepairEntity === undefined ||
-  !m29RecoveryWorld.get(m29RepairEntity, Entity).ok
-) {
-  console.error('[smoke] FAIL - M29 fresh-World recovery or exact-once callback failed');
-  process.exit(1);
-}
-setNextState(m29RecoveryWorld, M29Primary, 'idle');
-m29RecoveryWorld.update(1 / 60).unwrap();
-const m29CleanedOnce = m29RecoveryWorld.get(m29RepairEntity, Entity).ok;
-setNextStateForce(m29RecoveryWorld, M29Primary, 'idle');
-m29RecoveryWorld.update(1 / 60).unwrap();
-if (m29CleanedOnce || m29RecoveryWorld.get(m29RepairEntity, Entity).ok) {
-  console.error('[smoke] FAIL - M29 fresh-World scoped cleanup was not idempotent');
-  process.exit(1);
-}
-removeM29Repair();
-console.log('[smoke] M29 PASS: partial commit, later-token abort, fresh-World recovery, exact-once callback, cleanup');
-
-// Run remaining frames to reach SMOKE_MIN_FRAMES.
-const remainingFrames = Math.max(0, SMOKE_MIN_FRAMES - BASELINE_FRAMES - 10 - 5);
-for (let i = 0; i < remainingFrames; i++) {
+console.log('[smoke] recovered the same rendered scene after leaving and returning');
+while (successfulFrameCount < SMOKE_MIN_FRAMES) {
   world.update(1 / 60).unwrap();
-  const r = await drawFrame();
-  if (!r.ok) console.error(`[smoke] tail draw frame ${i} error: ${r.error.code}`);
+  await drawFrame();
 }
-
-// --- M41: invalid variant refusal and same-World recovery ------------------
-
-const m41InvalidVariant = String('m41-runtime-invalid');
-const m41ExecutionSignature = () => {
-  const inspection = world.inspect();
-  return {
-    systems: inspection.systems.map((system) => ({ name: system.name, sets: [...system.sets] })),
-    schedules: inspection.schedules.map((schedule) => ({
-      name: schedule.schedule.name,
-      systems: schedule.systems.map((system) => ({ name: system.name, sets: [...system.sets] })),
-    })),
-    resourceKeys: [...inspection.resourceKeys].sort(),
-  };
-};
-const m41Snapshot = (mainMenuExit, tutorialEnter, repairEntity, callbackRuns) => {
-  const inspection = world.inspect();
-  const pending = world.getResource(stateResource(LevelId)).next;
-  const meshRows = world.query({ with: [MeshFilter] }).unwrap();
-  let meshCount = 0;
-  for (const _row of meshRows) meshCount += 1;
-  return {
-    level: getState(world, LevelId),
-    previousLevel: getPreviousState(world, LevelId),
-    independent: getState(world, M41Independent),
-    previousIndependent: getPreviousState(world, M41Independent),
-    pendingNextState: pending === undefined ? null : { ...pending },
-    mainMenuExitAlive: world.get(mainMenuExit, Entity).ok,
-    tutorialEnterAlive: world.get(tutorialEnter, Entity).ok,
-    repairEntityAlive: repairEntity === undefined ? false : world.get(repairEntity, Entity).ok,
-    callbackRuns,
-    entityCount: inspection.entityCount,
-    meshEntityCount: meshCount,
-    activeComponents: [...inspection.activeComponents].sort(),
-    execution: m41ExecutionSignature(),
-  };
-};
-const m41InvalidDetail = {
-  name: 'LevelId',
-  got: m41InvalidVariant,
-  valid: ['main-menu', 'tutorial', 'street-a'],
-};
-const m41Fail = (message) => {
-  console.error(`[smoke] FAIL - ${message}`);
-  process.exit(1);
-};
-const assertM41Invalid = (result, label) => {
-  if (
-    result.ok ||
-    result.error.code !== 'invalid-variant' ||
-    JSON.stringify(result.error.detail) !== JSON.stringify(m41InvalidDetail)
-  ) {
-    m41Fail(`M41 ${label} did not return the exact structured invalid-variant error: ${JSON.stringify(result)}`);
-  }
-};
-const drawM41 = async (label) => {
-  const result = await drawFrame();
-  if (!result.ok) m41Fail(`M41 ${label} draw failed: ${result.error.code}`);
-};
-const pixelDelta = (left, right) => [...left.center, ...left.corner]
-  .reduce((sum, value, index) => sum + Math.abs(value - [...right.center, ...right.corner][index]), 0);
-const pixelEnergy = (pixels) => pixels.meanRgbEnergy;
-
-const m41MainMenuExit = world.spawn().unwrap();
-despawnOnExit(world, m41MainMenuExit, LevelId, 'street-a');
-const m41TutorialEnter = world.spawn().unwrap();
-despawnOnEnter(world, m41TutorialEnter, LevelId, 'tutorial');
-let m41CallbackRuns = 0;
-let m41RepairEntity;
-const removeM41Callback = addOnEnter(LevelId, 'tutorial', (w) => {
-  m41CallbackRuns += 1;
-  m41RepairEntity = w.spawn().unwrap();
-  despawnOnExit(w, m41RepairEntity, LevelId, 'tutorial');
-});
-
-const m41Before = m41Snapshot(m41MainMenuExit, m41TutorialEnter, m41RepairEntity, m41CallbackRuns);
-if (!m41Before.level.ok || m41Before.level.value !== 'street-a') {
-  m41Fail(`M41 expected the warm main World to be in street-a, got ${JSON.stringify(m41Before.level)}`);
-}
-await drawM41('before-invalid');
-const m41BeforePixels = await readRenderSamples();
-const m41Request = setNextState(world, LevelId, m41InvalidVariant);
-const m41ForceRequest = setNextStateForce(world, LevelId, m41InvalidVariant);
-assertM41Invalid(m41Request, 'setNextState');
-assertM41Invalid(m41ForceRequest, 'setNextStateForce');
-const m41AfterRequest = m41Snapshot(m41MainMenuExit, m41TutorialEnter, m41RepairEntity, m41CallbackRuns);
-if (JSON.stringify(m41AfterRequest) !== JSON.stringify(m41Before)) {
-  m41Fail(`M41 invalid requests changed the same World before update: ${JSON.stringify({ before: m41Before, after: m41AfterRequest })}`);
-}
-world.update(1 / 60).unwrap();
-await drawM41('after-invalid');
-const m41AfterInvalidPixels = await readRenderSamples();
-const m41AfterInvalid = m41Snapshot(m41MainMenuExit, m41TutorialEnter, m41RepairEntity, m41CallbackRuns);
-if (JSON.stringify(m41AfterInvalid) !== JSON.stringify(m41Before)) {
-  m41Fail(`M41 invalid requests changed the same World after update: ${JSON.stringify({ before: m41Before, after: m41AfterInvalid })}`);
-}
-if (pixelDelta(m41BeforePixels, m41AfterInvalidPixels) > 0.05) {
-  m41Fail(`M41 invalid requests changed the rendered frame: delta=${pixelDelta(m41BeforePixels, m41AfterInvalidPixels).toFixed(4)}`);
-}
-
-const m41ValidRequest = setNextState(world, LevelId, 'tutorial');
-const m41IndependentRequest = setNextState(world, M41Independent, 'warm');
-if (!m41ValidRequest.ok || !m41IndependentRequest.ok) {
-  m41Fail(`M41 valid same-World requests failed: ${JSON.stringify({ m41ValidRequest, m41IndependentRequest })}`);
-}
-world.update(1 / 60).unwrap();
-await drawM41('after-valid');
-const m41RepairedPixels = await readRenderSamples();
-const m41Repaired = m41Snapshot(m41MainMenuExit, m41TutorialEnter, m41RepairEntity, m41CallbackRuns);
-if (
-  !m41Repaired.level.ok || m41Repaired.level.value !== 'tutorial' ||
-  !m41Repaired.previousLevel.ok || m41Repaired.previousLevel.value !== 'street-a' ||
-  !m41Repaired.independent.ok || m41Repaired.independent.value !== 'warm' ||
-  !m41Repaired.previousIndependent.ok || m41Repaired.previousIndependent.value !== 'cold' ||
-  m41Repaired.pendingNextState !== null ||
-  m41Repaired.mainMenuExitAlive || m41Repaired.tutorialEnterAlive ||
-  !m41Repaired.repairEntityAlive || m41Repaired.callbackRuns !== 1
-) {
-  m41Fail(`M41 valid transition did not commit exactly once: ${JSON.stringify(m41Repaired)}`);
-}
-if (pixelEnergy(m41RepairedPixels) <= 0.05) {
-  m41Fail(`M41 valid transition rendered an empty frame: ${JSON.stringify(m41RepairedPixels)}`);
-}
-
-setNextState(world, LevelId, 'main-menu');
-world.update(1 / 60).unwrap();
-await drawM41('after-cleanup');
-setNextStateForce(world, LevelId, 'main-menu');
-world.update(1 / 60).unwrap();
-await drawM41('after-idempotent-cleanup');
-const m41Cleaned = m41Snapshot(m41MainMenuExit, m41TutorialEnter, m41RepairEntity, m41CallbackRuns);
-if (
-  !m41Cleaned.level.ok || m41Cleaned.level.value !== 'main-menu' ||
-  !m41Cleaned.previousLevel.ok || m41Cleaned.previousLevel.value !== 'main-menu' ||
-  m41Cleaned.pendingNextState !== null ||
-  m41Cleaned.mainMenuExitAlive || m41Cleaned.tutorialEnterAlive || m41Cleaned.repairEntityAlive ||
-  m41Cleaned.callbackRuns !== 1
-) {
-  m41Fail(`M41 cleanup was not idempotent or left a stale request: ${JSON.stringify(m41Cleaned)}`);
-}
-removeM41Callback();
-console.log(`[smoke] M41 PASS: invalid refusal atomic, pixel delta=${pixelDelta(m41BeforePixels, m41AfterInvalidPixels).toFixed(4)}, valid callback exactly once, cleanup idempotent`);
-
-const finalState = getState(world, LevelId);
-const finalVariant = finalState.ok ? finalState.value : '???';
+const finalVariant = active;
 const finalDrawCount = globalThis.__smokeDrawCount;
 console.log(`[smoke] final state = ${finalVariant}, player count = ${playerCount}, draw count = ${finalDrawCount}, mesh count = ${meshEntityCount}`);
 console.log(`[smoke] frames completed=${finalDrawCount}`);
@@ -717,5 +441,5 @@ emitSmokeReceipt('hello-level-switch/smoke', successfulFrameCount);
 if (sharedDevice) sharedDevice.destroy?.();
 delete globalThis.navigator.gpu;
 
-console.log(`[smoke] PASS - all gates GREEN: 10 switches perf OK, player survived, draws > 0, scope-despawn verified`);
+console.log(`[smoke] PASS - all gates GREEN: 10 switches perf OK, player survived, draws > 0, scene retirement verified`);
 process.exit(0);

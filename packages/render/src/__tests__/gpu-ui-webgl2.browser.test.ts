@@ -3,7 +3,7 @@ import { expect, it } from 'vitest';
 import { gpuShaders } from '../../../ui-blitz/src/gpu-shaders';
 import { createGpuUiRaster } from '../assembly/gpu-ui-raster';
 import {
-  createShaderModule,
+  asGpuDevice,
   disposeDevice,
   ensureReady,
   requestAdapter,
@@ -54,12 +54,12 @@ it('executes the shipped UI shaders through Naga GLSL300 and integer WebGL2 inpu
   };
   let raster: Awaited<ReturnType<typeof createGpuUiRaster>> | undefined;
   try {
+    const gpuDevice = asGpuDevice(device);
     raster = await createGpuUiRaster({
-      device,
+      device: gpuDevice,
       shaders: gpuShaders,
       retire: (owner, release) => void owner.queue.onSubmittedWorkDone().then(release, release),
-      createShaderModule: async (owner, code) =>
-        (await createShaderModule(owner, { code })).unwrap(),
+      createShaderModule: async (owner, code) => owner.createShaderModule({ code }),
     });
 
     const rgba = [32, 64, 128, 255];
@@ -124,32 +124,32 @@ it('executes the shipped UI shaders through Naga GLSL300 and integer WebGL2 inpu
       raster.prepare(frame(scene.passes, color));
       const output = raster.texture;
       if (!output) throw new Error('UI raster did not allocate its output');
-      const staging = device.createBuffer({ size: 256 * 8, usage: 0x01 | 0x08 }).unwrap();
+      const staging = gpuDevice.createBuffer({ size: 256 * 8, usage: 0x01 | 0x08 });
       try {
-        const encoder = device.createCommandEncoder().unwrap();
+        const encoder = gpuDevice.createCommandEncoder();
         raster.encode(encoder);
         encoder.copyTextureToBuffer(
           { texture: output },
           { buffer: staging, bytesPerRow: 256, rowsPerImage: 8 },
           { width: 8, height: 8, depthOrArrayLayers: 1 },
         );
-        device.queue.submit([encoder.finish().unwrap()]).unwrap();
-        const completed = device.queue.onSubmittedWorkDone();
-        const mapped = (await staging.mapAsync(1)).unwrap();
+        gpuDevice.queue.submit([encoder.finish()]);
+        const completed = gpuDevice.queue.onSubmittedWorkDone();
+        await staging.mapAsync(1);
         try {
-          const bytes = new Uint8Array(mapped.getMappedRange().unwrap());
+          const bytes = new Uint8Array(staging.getMappedRange());
           for (let y = 0; y < 8; y++)
             for (let x = 0; x < 8; x++)
               expect([...bytes.subarray(y * 256 + x * 4, y * 256 + x * 4 + 4)], scene.name).toEqual(
                 scene.colored(x, y) ? rgba : [0, 0, 0, 0],
               );
         } finally {
-          mapped.unmap();
+          staging.unmap();
         }
         await completed;
         expect(gl.getError(), scene.name).toBe(gl.NO_ERROR);
       } finally {
-        device.destroyBuffer(staging).unwrap();
+        staging.destroy();
       }
     }
     // All five production pipelines compile their vertex and fragment stages via Naga GLSL300.

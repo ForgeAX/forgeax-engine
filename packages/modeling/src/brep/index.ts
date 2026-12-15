@@ -1,16 +1,87 @@
-export { type BlendSide, type Section, sectionOf } from './blend';
-export { type BooleanOp, booleanSolids } from './boolean';
-export * from './build';
-export { chamferBetween, chamferEdgeGeometry } from './chamfer';
-export * from './collider-fit';
-export * from './continuity';
-export { curvePoint, curveTangent, pcurveFor, pcurvePoint, pcurveTangent } from './curves';
-export * from './diagnostics';
-export { type DraftedPrismOptions, draftedPrism } from './draft';
-export * from './edit';
-export { type PipeElbowOptions, pipeElbow } from './elbow';
-export * from './feature-constraints';
 export {
+  applyPattern,
+  axisRotation,
+  type BoxOptions,
+  type BuildOptions,
+  box,
+  type CircularPatternOptions,
+  type ConeOptions,
+  type CylinderOptions,
+  circularPattern,
+  cone,
+  cylinder,
+  type DraftedPrismOptions,
+  draftedPrism,
+  type ExtrudeOptions,
+  extrude,
+  type HousingOptions,
+  housing,
+  IDENTITY_PLACEMENT,
+  type LinearPatternOptions,
+  type LoftOptions,
+  type LoftSection,
+  linearPattern,
+  loft,
+  mirrorPair,
+  nurbsSegment,
+  type PatternLine,
+  type PipeElbowOptions,
+  type Placement,
+  type ProfileSegment,
+  pipeElbow,
+  type RevolveOptions,
+  type RevolveProfileOptions,
+  revolve,
+  revolveProfile,
+  type SphereOptions,
+  type SweepOptions,
+  sphere,
+  sweep,
+  type TorusOptions,
+  type TubOptions,
+  torus,
+  transformShape,
+  tub,
+} from './build';
+export * from './edit';
+export {
+  type BranchPCurve,
+  type BranchSpan,
+  type BranchSpans,
+  branchPCurvePoint,
+  classifyOnFace,
+  cutBranch,
+  type FaceTrim,
+  faceTrim,
+  type IntersectionBranch,
+  type IntersectionPartial,
+  type IntersectionPartialCode,
+  type IntersectionReceipt,
+  type IntersectionWindow,
+  type IntersectOptions,
+  inFaceUv,
+  intersectSurfaces,
+  type SpanCut,
+  type SpanCutKind,
+  type SurfaceIntersection,
+  type TrimClass,
+} from './intersect';
+export {
+  type FaceMeasure,
+  type Measure,
+  measure,
+  measureTrimmedFace,
+  type TrimmedFaceMeasure,
+} from './measure';
+export type {
+  BlendSide,
+  Section,
+} from './ops';
+export {
+  type BooleanOp,
+  booleanSolids,
+  chamferBetween,
+  chamferEdgeGeometry,
   type EdgeBlend,
   type FilletBoxOptions,
   type FilletCylinderOptions,
@@ -20,31 +91,10 @@ export {
   filletCylinder,
   filletEdgeGeometry,
   filletPrism,
-} from './fillet';
-export * from './heal';
-export { type HousingOptions, housing } from './housing';
-export {
-  type BranchPCurve,
-  branchPCurvePoint,
-  type IntersectionBranch,
-  type IntersectionPartial,
-  type IntersectionPartialCode,
-  type IntersectionReceipt,
-  type IntersectionWindow,
-  type IntersectOptions,
-  intersectSurfaces,
-  type SurfaceIntersection,
-} from './intersect';
-export * from './loft';
-export {
-  type FaceMeasure,
-  type Measure,
-  measure,
-  measureTrimmedFace,
-  type TrimmedFaceMeasure,
-} from './measure';
-export { offsetSurface } from './offset';
-export * from './pattern';
+  offsetSurface,
+  type RevolveShellOptions,
+  revolveShell,
+} from './ops';
 export {
   type QuadOptions,
   type QuadReport,
@@ -52,15 +102,52 @@ export {
   type QuadSource,
   quadrangulate,
 } from './quad';
-export * from './query';
-export * from './revolve-profile';
-export { type FaceQuery, faceReference, selectFace, selectFaces } from './select';
-export * from './serialize';
-export { type RevolveShellOptions, revolveShell } from './shell';
-export * from './ssi';
 export {
+  type Camera,
+  type Clearance,
+  type ClearanceKind,
+  type ClearanceOptions,
+  type Closest,
+  type Contact,
+  clearanceBetween,
+  closestOnEdge,
+  closestOnFace,
+  closestOnShape,
+  type FaceCurve,
+  type Foot,
+  type JoinedCurve,
+  type Plane,
+  type PlaneSection,
+  type SearchOptions,
+  type SectionOptions,
+  type ShapeDistance,
+  type SignedDistance,
+  type Silhouette,
+  type SilhouetteOptions,
+  sectionByPlane,
+  shapeDistance,
+  shapeLowerBound,
+  signedDistance,
+  silhouette,
+} from './query';
+export {
+  intersectFaces,
+  type ParamBox,
+  type SsiBranch,
+  type SsiEnd,
+  type SsiFace,
+  type SsiIssue,
+  type SsiOptions,
+  type SsiReason,
+  type SsiResult,
+  type SsiStats,
+} from './ssi';
+export {
+  curvePoint,
+  curveTangent,
   frameDefect,
   makeFrame,
+  pcurvePoint,
   type SurfaceDomain,
   type SurfaceInverse,
   surfaceDerivatives,
@@ -70,22 +157,76 @@ export {
   surfacePoint,
   wrapPeriod,
 } from './surfaces';
-export * from './sweep';
 export {
   type SampledMesh,
   type TessellateOptions,
   tessellate,
   tessellateSampled,
 } from './tessellate';
-export { axisRotation, IDENTITY_PLACEMENT, type Placement, transformShape } from './transform';
-export { classifyOnFace, type FaceTrim, faceTrim, inFaceUv, type TrimClass } from './trim-face';
 export {
-  type BranchSpan,
-  type BranchSpans,
-  cutBranch,
-  type SpanCut,
-  type SpanCutKind,
-} from './trim-span';
-export { type TubOptions, tub } from './tub';
-export * from './types';
-export { type BrepIssue, type ShellTopology, type ValidationReport, validate } from './validate';
+  BREP_HINTS,
+  BREP_LIMITS,
+  type BrepDetailCode,
+  brepError,
+  brepFail,
+  type Coedge,
+  type Curve,
+  deepFreeze,
+  type Edge,
+  type Face,
+  type FaceQuery,
+  type Frame,
+  faceReference,
+  type Loop,
+  type PCurve,
+  type Shape,
+  type Shell,
+  type Surface,
+  type SurfaceKind,
+  selectFace,
+  selectFaces,
+  type Vertex,
+} from './types';
+export {
+  BREP_JSON_FORMAT,
+  BREP_JSON_VERSION,
+  type BrepIssue,
+  type ColliderCandidate,
+  type ColliderFitOptions,
+  type ColliderFitReport,
+  type ConstraintInspection,
+  type ConstraintKind,
+  type ConstraintOrigin,
+  type Continuity,
+  type ContinuityOptions,
+  type ContinuityReport,
+  type ContinuitySample,
+  type ContinuitySkip,
+  colliderFit,
+  constraintsOfFace,
+  type Defect,
+  type DefectKind,
+  deriveFeatureConstraints,
+  deserializeShape,
+  type EdgeContinuity,
+  type FeatureConstraint,
+  type FeatureConstraintSet,
+  findDefects,
+  type HealOptions,
+  type HealReport,
+  type HealResult,
+  heal,
+  inspectConstraints,
+  measureContinuity,
+  type Repair,
+  type RepairKind,
+  type ShapePatch,
+  type ShapeSurfaces,
+  type ShapeSurfacesOptions,
+  type ShellTopology,
+  serializeShape,
+  shapeSurfaces,
+  type Unrepaired,
+  type ValidationReport,
+  validate,
+} from './validate';

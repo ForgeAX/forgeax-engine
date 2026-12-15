@@ -156,6 +156,9 @@ const appOptionChecks: OptionChecks<Required<DevKitAppOptions>> = {
   },
   renderTaskYield: validateRenderTaskYield,
   renderFeatures: validateRenderFeatureContributions,
+  water(value) {
+    if (typeof value !== 'boolean') throw new TypeError('devkitAppOptions.water must be a boolean');
+  },
   vfxDependencies(value) {
     if (
       !Array.isArray(value) ||

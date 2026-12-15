@@ -1,13 +1,13 @@
 // Unit tests for P1 HZB occlusion pyramid, persistent GPU-driven indirect batch table,
 // persistent incremental frustum cull cache, persistent object bounds table, and capability gates.
 
-import type { Buffer, RhiDevice } from '@forgeax/engine-rhi';
 import {
   GPU_DRIVEN_OCCLUSION_CULL_WGSL,
   HZB_OCCLUSION_DOWNSAMPLE_WGSL,
   HZB_OCCLUSION_MIP0_WGSL,
 } from '@forgeax/engine-shader';
 import { describe, expect, it, vi } from 'vitest';
+import type { GpuIndirectBatchDevice, RhiCaps } from '../index.js';
 import {
   buildHzbPyramidPlan,
   computeHzbPyramidBytes,
@@ -24,7 +24,7 @@ import {
   WGSL_GBUFFER_OCCLUSION_CULL,
 } from '../index.js';
 
-function makeMockDevice(capsOverrides?: Partial<RhiDevice['caps']>) {
+function makeMockDevice(capsOverrides?: Partial<RhiCaps>) {
   const writes: { bufferOffset: number; dataOffset?: number; size?: number }[] = [];
   let createdBuffers = 0;
   let destroyedBuffers = 0;
@@ -38,31 +38,30 @@ function makeMockDevice(capsOverrides?: Partial<RhiDevice['caps']>) {
       storageTexture: true,
       ...capsOverrides,
     },
-    createBuffer: vi.fn((desc: { label?: string; size: number; usage: number }) => {
+    createBuffer: vi.fn((desc: GPUBufferDescriptor) => {
       createdBuffers += 1;
       return {
-        ok: true as const,
-        value: { id: createdBuffers, size: desc.size } as unknown as Buffer,
-      };
-    }),
-    destroyBuffer: vi.fn(() => {
-      destroyedBuffers += 1;
+        id: createdBuffers,
+        size: desc.size,
+        destroy: () => {
+          destroyedBuffers += 1;
+        },
+      } as unknown as GPUBuffer;
     }),
     queue: {
       writeBuffer: vi.fn(
         (
-          _buf: Buffer,
+          _buf: GPUBuffer,
           bufferOffset: number,
           _data: ArrayBufferView | ArrayBuffer,
           dataOffset?: number,
           size?: number,
         ) => {
           writes.push({ bufferOffset, dataOffset, size });
-          return { ok: true as const, value: undefined };
         },
       ),
     },
-  } as unknown as RhiDevice;
+  } as unknown as GpuIndirectBatchDevice & { readonly caps: Partial<RhiCaps> };
   return {
     device,
     writes,

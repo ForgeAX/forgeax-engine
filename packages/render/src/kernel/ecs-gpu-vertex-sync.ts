@@ -67,6 +67,10 @@ function readMeshAsset(registry: AssetRegistryLike, handle: AssetHandle): MeshAs
 
 export class EcsGpuVertexSync {
   private readonly active = new Map<EntityHandle, ActiveGpuVertexRecord>();
+
+  get activeCount(): number {
+    return this.active.size;
+  }
   private readonly seenThisFrame = new Set<EntityHandle>();
   private resolver: GpuVertexBufferResolver | undefined;
 

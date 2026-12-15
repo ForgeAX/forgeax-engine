@@ -1,25 +1,18 @@
-import type {
-  BlasBuildEntry,
-  Buffer,
-  CommandBuffer,
-  PipelineLayout,
-  RenderPassColorAttachment,
-  RenderPassDepthStencilAttachment,
-  RhiBindingResource,
-  RhiCommandEncoder,
-  RhiDevice,
-  RhiError,
-  RhiQueue,
-  RhiRenderPipelineOps,
-  TlasBuildEntry,
-} from '@forgeax/engine-rhi';
+/// <reference types="@webgpu/types" />
+
 import { ok, type Result } from '@forgeax/engine-types';
 import type { RhiDebugError } from '../errors';
+import { projectWebGpuDescriptor } from '../internal/webgpu-dictionaries';
 import type { RhiCallEvent, Tape } from '../protocol/types';
+import type {
+  GPUBlasBuildEntry,
+  GPUTlasBuildEntry,
+  RecordableGPUCommandEncoder,
+  RecordableGPUDevice,
+} from '../ray-query';
 import type { RecordedBlasBuild, RecordedTlasBuild } from '../types';
 import {
   blob,
-  checkResult,
   clearBuffer,
   commandEncoderCall,
   endPass,
@@ -28,6 +21,7 @@ import {
   finish,
   missingResource,
   passCall,
+  type ReplayShaderCompiler,
   seedInitialData,
   unsupportedEvent,
   voidPassCall,
@@ -43,14 +37,11 @@ import { isDepthTextureFormat } from './texture-format';
 export { eventFailure } from './execute-support';
 
 export interface ReplayExecutionContext {
-  readonly device: RhiDevice;
-  readonly queue: RhiQueue;
+  readonly device: RecordableGPUDevice;
+  readonly queue: GPUQueue;
   readonly tape: Tape;
   readonly table: ResourceTable;
-  readonly createShaderModule: (
-    device: RhiDevice,
-    desc: { readonly code: string; readonly label?: string | undefined },
-  ) => Promise<Result<import('@forgeax/engine-rhi').ShaderModule, RhiError>>;
+  readonly createShaderModule: ReplayShaderCompiler;
 }
 
 const DESTROY_KINDS = {
@@ -60,6 +51,14 @@ const DESTROY_KINDS = {
   destroyBlas: 'blas',
   destroyTlas: 'tlas',
 } as const;
+
+function stripUndefined<T extends object>(source: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (value !== undefined) out[key] = value;
+  }
+  return out as T;
+}
 
 function passResourceCall<
   P extends 'render-pass' | 'compute-pass' | 'pass',
@@ -84,6 +83,27 @@ function passResourceCall<
   });
 }
 
+function tryCreateResource<K extends ReplayResource['kind']>(
+  context: ReplayExecutionContext,
+  eventIndex: number,
+  event: RhiCallEvent,
+  create: () => ReplayResourceValues[K],
+  kind: K,
+  resourceId?: string,
+): Result<void, RhiDebugError> {
+  let value: ReplayResourceValues[K];
+  try {
+    value = create();
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'create', cause);
+  }
+  const id = resourceId ?? ('handleId' in event ? event.handleId : undefined);
+  if (id === undefined) {
+    return eventFailure(eventIndex, event, 'lookup', 'created resource has no handle id');
+  }
+  return context.table.set(id, { kind, value } as ReplayResource, eventRecord(event));
+}
+
 export async function executeEvent(
   context: ReplayExecutionContext,
   event: RhiCallEvent,
@@ -94,67 +114,86 @@ export async function executeEvent(
       case 'frameMark':
         return ok(undefined);
       case 'createBuffer':
-        return createResource(
+        return tryCreateResource(
           context,
           eventIndex,
           event,
-          context.device.createBuffer(event.desc),
+          () => context.device.createBuffer(projectWebGpuDescriptor('buffer', event.desc)),
           'buffer',
         );
       case 'createTexture':
-        return createResource(
+        return tryCreateResource(
           context,
           eventIndex,
           event,
-          context.device.createTexture(replayTextureDescriptor(event.desc) as never),
+          () =>
+            context.device.createTexture(
+              projectWebGpuDescriptor('texture', replayTextureDescriptor(event.desc)),
+            ),
           'texture',
         );
       case 'createQuerySet':
-        return createResource(
+        return tryCreateResource(
           context,
           eventIndex,
           event,
-          context.device.createQuerySet(event.desc),
+          () => context.device.createQuerySet(projectWebGpuDescriptor('querySet', event.desc)),
           'query-set',
         );
       case 'createBlas':
-        return createResource(
+        return tryCreateResource(
           context,
           eventIndex,
           event,
-          context.device.createBlas(event.desc),
+          () => {
+            if (typeof context.device.createBlas !== 'function') {
+              throw new Error('replay device does not support createBlas');
+            }
+            return context.device.createBlas(event.desc);
+          },
           'blas',
         );
       case 'createTlas':
-        return createResource(
+        return tryCreateResource(
           context,
           eventIndex,
           event,
-          context.device.createTlas(event.desc),
+          () => {
+            if (typeof context.device.createTlas !== 'function') {
+              throw new Error('replay device does not support createTlas');
+            }
+            return context.device.createTlas(event.desc);
+          },
           'tlas',
         );
       case 'createSampler':
-        return createResource(
+        return tryCreateResource(
           context,
           eventIndex,
           event,
-          context.device.createSampler(event.desc),
+          () => context.device.createSampler(projectWebGpuDescriptor('sampler', event.desc)),
           'sampler',
         );
       case 'createBindGroupLayout':
-        return createResource(
+        return tryCreateResource(
           context,
           eventIndex,
           event,
-          context.device.createBindGroupLayout(event.desc as never),
+          () =>
+            context.device.createBindGroupLayout(
+              projectWebGpuDescriptor('bindGroupLayout', event.desc),
+            ),
           'bind-group-layout',
         );
       case 'createCommandEncoder':
-        return createResource(
+        return tryCreateResource(
           context,
           eventIndex,
           event,
-          context.device.createCommandEncoder(event.desc),
+          () =>
+            context.device.createCommandEncoder(
+              projectWebGpuDescriptor('commandEncoder', event.desc),
+            ) as RecordableGPUCommandEncoder,
           'command',
           event.cmdHandleId,
         );
@@ -196,15 +235,10 @@ export async function executeEvent(
         return resolveQuerySet(context, event, eventIndex);
       case 'beginOcclusionQuery':
       case 'endOcclusionQuery':
-        return passCall(context, event, eventIndex, 'render-pass', (pass) =>
-          checkResult(
-            event.kind === 'beginOcclusionQuery'
-              ? pass.beginOcclusionQuery(event.queryIndex)
-              : pass.endOcclusionQuery(),
-            eventIndex,
-            event,
-            'encode',
-          ),
+        return voidPassCall(context, event, eventIndex, 'render-pass', (pass) =>
+          event.kind === 'beginOcclusionQuery'
+            ? pass.beginOcclusionQuery(event.queryIndex)
+            : pass.endOcclusionQuery(),
         );
       case 'copyBufferToBuffer':
       case 'copyBufferToTexture':
@@ -257,7 +291,10 @@ export async function executeEvent(
           'pass',
           event.bindGroupHandleId,
           'bind-group',
-          (pass, bg) => pass.setBindGroup(event.index, bg, event.dynamicOffsets),
+          (pass, bg) =>
+            event.dynamicOffsets === undefined
+              ? pass.setBindGroup(event.index, bg)
+              : pass.setBindGroup(event.index, bg, event.dynamicOffsets),
         );
       case 'draw':
         return voidPassCall(context, event, eventIndex, 'render-pass', (p) =>
@@ -286,9 +323,7 @@ export async function executeEvent(
           p.setStencilReference(event.reference),
         );
       case 'resetRenderState':
-        return passCall(context, event, eventIndex, 'render-pass', (p) =>
-          checkResult(p.executeBundles([]), eventIndex, event, 'encode'),
-        );
+        return voidPassCall(context, event, eventIndex, 'render-pass', (p) => p.executeBundles([]));
       case 'endRenderPass':
         return endPass(context, event, eventIndex, 'render-pass');
       case 'setBlendConstant':
@@ -359,24 +394,7 @@ function replayTextureDescriptor(
   descriptor: Extract<RhiCallEvent, { kind: 'createTexture' }>['desc'],
 ): Extract<RhiCallEvent, { kind: 'createTexture' }>['desc'] {
   if (!isDepthTextureFormat(descriptor.format)) return descriptor;
-  // Depth readback uses a package-owned depth-to-color blit and thus
-  // needs the source texture to be bindable on a fresh replay device.
   return { ...descriptor, usage: (descriptor.usage ?? 0) | 0x04 };
-}
-
-function createResource<K extends ReplayResource['kind']>(
-  context: ReplayExecutionContext,
-  eventIndex: number,
-  event: RhiCallEvent,
-  result: Result<NoInfer<ReplayResourceValues[K]>, RhiError>,
-  kind: K,
-  resourceId?: string,
-): Result<void, RhiDebugError> {
-  if (!result.ok) return eventFailure(eventIndex, event, 'create', result.error);
-  const id = resourceId ?? ('handleId' in event ? event.handleId : undefined);
-  if (id === undefined)
-    return eventFailure(eventIndex, event, 'lookup', 'created resource has no handle id');
-  return context.table.set(id, { kind, value: result.value } as ReplayResource, eventRecord(event));
 }
 
 function destroyResource(
@@ -389,11 +407,13 @@ function destroyResource(
   kind: 'buffer' | 'texture' | 'query-set' | 'blas' | 'tlas',
 ): Result<void, RhiDebugError> {
   const entry = context.table.get(event.handleId);
-  if (entry === undefined || entry.resource.kind !== kind)
+  if (entry === undefined || entry.resource.kind !== kind) {
     return missingResource(eventIndex, event, event.handleId, kind);
-  const result = destroyReplayResource(context.device, entry.resource);
-  if (result !== undefined && !result.ok)
+  }
+  const result = destroyReplayResource(entry.resource);
+  if (result !== undefined && !result.ok) {
     return eventFailure(eventIndex, event, 'create', result.error);
+  }
   context.table.delete(event.handleId);
   return ok(undefined);
 }
@@ -419,18 +439,18 @@ function resolveQuerySet(
   if (!encoder.ok) return encoder;
   if (!querySet.ok) return querySet;
   if (!destination.ok) return destination;
-  return checkResult(
+  try {
     encoder.value.resolveQuerySet(
       querySet.value,
       event.firstQuery,
       event.queryCount,
       destination.value,
       event.destinationOffset,
-    ),
-    eventIndex,
-    event,
-    'encode',
-  );
+    );
+    return ok(undefined);
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'encode', cause);
+  }
 }
 
 function buildAccelerationStructures(
@@ -450,29 +470,33 @@ function buildAccelerationStructures(
   );
 }
 
-/**
- * Encode recorded BLAS/TLAS builds with replay-device objects. Bootstrap
- * acceleration structures reuse it to rebuild their capture-start state.
- */
 export function encodeAccelerationStructureBuild(
   context: ReplayExecutionContext,
-  encoder: RhiCommandEncoder,
+  encoder: RecordableGPUCommandEncoder,
   blasBuilds: readonly RecordedBlasBuild[],
   tlasBuilds: readonly RecordedTlasBuild[],
   event: RhiCallEvent,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
+  if (typeof encoder.buildAccelerationStructures !== 'function') {
+    return eventFailure(
+      eventIndex,
+      event,
+      'encode',
+      'command encoder does not support buildAccelerationStructures',
+    );
+  }
   const lookup = <K extends ReplayResource['kind']>(id: string, kind: K) =>
     context.table.require(id, kind, eventIndex, event.kind);
-  const blas: BlasBuildEntry[] = [];
+  const blas: GPUBlasBuildEntry[] = [];
   for (const build of blasBuilds) {
     const target = lookup(build.blasHandleId, 'blas');
     if (!target.ok) return target;
-    const geometries: BlasBuildEntry['geometries'][number][] = [];
+    const geometries: GPUBlasBuildEntry['geometries'][number][] = [];
     for (const geometry of build.geometries) {
       const vertexBuffer = lookup(geometry.vertexBufferHandleId, 'buffer');
       if (!vertexBuffer.ok) return vertexBuffer;
-      let index: { buffer: Buffer; firstIndex?: number } | undefined;
+      let index: { buffer: GPUBuffer; firstIndex?: number } | undefined;
       if (geometry.index !== undefined && geometry.index !== null) {
         const indexBuffer = lookup(geometry.index.bufferHandleId, 'buffer');
         if (!indexBuffer.ok) return indexBuffer;
@@ -494,11 +518,11 @@ export function encodeAccelerationStructureBuild(
     }
     blas.push({ blas: target.value, geometries });
   }
-  const tlas: TlasBuildEntry[] = [];
+  const tlas: GPUTlasBuildEntry[] = [];
   for (const build of tlasBuilds) {
     const target = lookup(build.tlasHandleId, 'tlas');
     if (!target.ok) return target;
-    const instances: TlasBuildEntry['instances'][number][] = [];
+    const instances: GPUTlasBuildEntry['instances'][number][] = [];
     for (const instance of build.instances) {
       const instanceBlas = lookup(instance.blasHandleId, 'blas');
       if (!instanceBlas.ok) return instanceBlas;
@@ -511,7 +535,12 @@ export function encodeAccelerationStructureBuild(
     }
     tlas.push({ tlas: target.value, instances });
   }
-  return checkResult(encoder.buildAccelerationStructures(blas, tlas), eventIndex, event, 'encode');
+  try {
+    encoder.buildAccelerationStructures(blas, tlas);
+    return ok(undefined);
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'encode', cause);
+  }
 }
 
 async function createShaderModule(
@@ -519,12 +548,12 @@ async function createShaderModule(
   event: Extract<RhiCallEvent, { kind: 'createShaderModule' }>,
   eventIndex: number,
 ): Promise<Result<void, RhiDebugError>> {
-  return createResource(
-    context,
-    eventIndex,
-    event,
-    await context.createShaderModule(context.device, { code: event.wgslCode }),
-    'shader-module',
+  const compiled = await context.createShaderModule(context.device, { code: event.wgslCode });
+  if (!compiled.ok) return eventFailure(eventIndex, event, 'create', compiled.error);
+  return context.table.set(
+    event.handleId,
+    { kind: 'shader-module', value: compiled.value },
+    eventRecord(event),
   );
 }
 
@@ -535,11 +564,11 @@ function createTextureView(
 ): Result<void, RhiDebugError> {
   const texture = context.table.require(event.sourceHandleId, 'texture', eventIndex, event.kind);
   if (!texture.ok) return texture;
-  return createResource(
+  return tryCreateResource(
     context,
     eventIndex,
     event,
-    context.device.createTextureView(texture.value, event.desc),
+    () => texture.value.createView(projectWebGpuDescriptor('textureView', event.desc)),
     'texture-view',
     event.resultHandleId,
   );
@@ -551,17 +580,14 @@ function getBindGroupLayout(
   eventIndex: number,
 ): Result<void, RhiDebugError> {
   const pipeline = context.table.get(event.pipelineHandleId)?.resource;
-  if (pipeline?.kind !== 'render-pipeline' && pipeline?.kind !== 'compute-pipeline')
+  if (pipeline?.kind !== 'render-pipeline' && pipeline?.kind !== 'compute-pipeline') {
     return missingResource(eventIndex, event, event.pipelineHandleId, 'pipeline');
-  return createResource(
+  }
+  return tryCreateResource(
     context,
     eventIndex,
     event,
-    ok(
-      (pipeline.value as typeof pipeline.value & RhiRenderPipelineOps).getBindGroupLayout(
-        event.index,
-      ),
-    ),
+    () => pipeline.value.getBindGroupLayout(event.index),
     'bind-group-layout',
   );
 }
@@ -584,22 +610,20 @@ function createBindGroup(
     event.kind,
   );
   if (!layout.ok) return layout;
-  const entries: Array<{ binding: number; resource: RhiBindingResource }> = [];
+  const entries: GPUBindGroupEntry[] = [];
   for (const [index, entry] of event.entries.entries()) {
     const resourceId = event.resourceHandleIds[index];
-    if (resourceId === undefined)
+    if (resourceId === undefined) {
       return eventFailure(eventIndex, event, 'lookup', 'bind group resource handle is missing');
+    }
     const resolved = context.table.get(resourceId)?.resource;
     if (entry.resourceKind === 'buffer' && resolved?.kind === 'buffer') {
       entries.push({
         binding: entry.binding,
         resource: {
-          kind: 'buffer',
-          value: {
-            buffer: resolved.value,
-            ...(entry.bufferOffset === undefined ? {} : { offset: entry.bufferOffset }),
-            ...(entry.bufferSize === undefined ? {} : { size: entry.bufferSize }),
-          },
+          buffer: resolved.value,
+          ...(entry.bufferOffset === undefined ? {} : { offset: entry.bufferOffset }),
+          ...(entry.bufferSize === undefined ? {} : { size: entry.bufferSize }),
         },
       });
     } else if (
@@ -608,17 +632,17 @@ function createBindGroup(
     ) {
       entries.push({
         binding: entry.binding,
-        resource: { kind: entry.resourceKind, value: resolved.value } as RhiBindingResource,
+        resource: resolved.value as unknown as GPUBindingResource,
       });
     } else {
       return missingResource(eventIndex, event, resourceId, entry.resourceKind);
     }
   }
-  return createResource(
+  return tryCreateResource(
     context,
     eventIndex,
     event,
-    context.device.createBindGroup({ layout: layout.value, entries }),
+    () => context.device.createBindGroup({ layout: layout.value, entries }),
     'bind-group',
   );
 }
@@ -628,17 +652,17 @@ function createPipelineLayout(
   event: Extract<RhiCallEvent, { kind: 'createPipelineLayout' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const layouts: import('@forgeax/engine-rhi').BindGroupLayout[] = [];
+  const layouts: GPUBindGroupLayout[] = [];
   for (const id of event.bglHandleIds) {
     const layout = context.table.require(id, 'bind-group-layout', eventIndex, event.kind);
     if (!layout.ok) return layout;
     layouts.push(layout.value);
   }
-  return createResource(
+  return tryCreateResource(
     context,
     eventIndex,
     event,
-    context.device.createPipelineLayout({ bindGroupLayouts: layouts }),
+    () => context.device.createPipelineLayout({ bindGroupLayouts: layouts }),
     'pipeline-layout',
   );
 }
@@ -661,16 +685,23 @@ function createRenderPipeline(
       'render pipeline shader module handle is missing',
     );
   }
-  return createResource(
+  return tryCreateResource(
     context,
     eventIndex,
     event,
-    context.device.createRenderPipeline({
-      ...event.desc,
-      layout: layout.value,
-      ...(vertex === undefined ? {} : { vertex: { ...vertex, module: vertexShader } }),
-      ...(fragment === undefined ? {} : { fragment: { ...fragment, module: fragmentShader } }),
-    } as never),
+    () =>
+      context.device.createRenderPipeline(
+        stripUndefined({
+          ...event.desc,
+          layout: layout.value,
+          ...(vertex === undefined || vertexShader === undefined
+            ? {}
+            : { vertex: stripUndefined({ ...vertex, module: vertexShader }) }),
+          ...(fragment === undefined || fragmentShader === undefined
+            ? {}
+            : { fragment: stripUndefined({ ...fragment, module: fragmentShader }) }),
+        }) as GPURenderPipelineDescriptor,
+      ),
     'render-pipeline',
   );
 }
@@ -683,22 +714,26 @@ function createComputePipeline(
   const layout = replayPipelineLayout(context, event, eventIndex);
   if (!layout.ok) return layout;
   const shader = shaderValue(context, event.computeShaderModuleHandleId);
-  if (shader === undefined)
+  if (shader === undefined) {
     return eventFailure(
       eventIndex,
       event,
       'lookup',
       'compute pipeline shader module handle is missing',
     );
-  return createResource(
+  }
+  return tryCreateResource(
     context,
     eventIndex,
     event,
-    context.device.createComputePipeline({
-      ...event.desc,
-      layout: layout.value,
-      compute: { ...event.desc.compute, module: shader },
-    } as never),
+    () =>
+      context.device.createComputePipeline(
+        stripUndefined({
+          ...event.desc,
+          layout: layout.value,
+          compute: stripUndefined({ ...event.desc.compute, module: shader }),
+        }) as GPUComputePipelineDescriptor,
+      ),
     'compute-pipeline',
   );
 }
@@ -707,7 +742,7 @@ function replayPipelineLayout(
   context: ReplayExecutionContext,
   event: Extract<RhiCallEvent, { kind: 'createRenderPipeline' | 'createComputePipeline' }>,
   eventIndex: number,
-): Result<PipelineLayout | 'auto', RhiDebugError> {
+): Result<GPUPipelineLayout | 'auto', RhiDebugError> {
   return event.layoutHandleId === 'layout:auto'
     ? ok('auto')
     : context.table.require(event.layoutHandleId, 'pipeline-layout', eventIndex, event.kind);
@@ -716,7 +751,7 @@ function replayPipelineLayout(
 function shaderValue(
   context: ReplayExecutionContext,
   id: string | undefined,
-): import('@forgeax/engine-rhi').ShaderModule | undefined {
+): GPUShaderModule | undefined {
   const resource = id === undefined ? undefined : context.table.get(id)?.resource;
   return resource?.kind === 'shader-module' ? resource.value : undefined;
 }
@@ -730,12 +765,18 @@ function writeBuffer(
   if (!buffer.ok) return buffer;
   const bytes = blob(context.tape, event.dataHash, event, eventIndex);
   if (!bytes.ok) return bytes;
-  return checkResult(
-    context.queue.writeBuffer(buffer.value, event.bufferOffset, bytes.value, 0, event.size),
-    eventIndex,
-    event,
-    'write',
-  );
+  try {
+    context.queue.writeBuffer(
+      buffer.value,
+      event.bufferOffset,
+      bytes.value as Uint8Array<ArrayBuffer>,
+      0,
+      event.size,
+    );
+    return ok(undefined);
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'write', cause);
+  }
 }
 
 function writeTexture(
@@ -752,27 +793,29 @@ function writeTexture(
   if (!texture.ok) return texture;
   const bytes = blob(context.tape, event.dataHash, event, eventIndex);
   if (!bytes.ok) return bytes;
-  const { destination: dst, dataLayout: layout } = event;
-  return checkResult(
+  const layout = event.dataLayout;
+  try {
     context.queue.writeTexture(
       {
         texture: texture.value,
-        mipLevel: dst.mipLevel ?? 0,
-        origin: dst.origin,
-        aspect: dst.aspect,
-      } as never,
-      bytes.value,
+        ...(event.destination.mipLevel === undefined
+          ? {}
+          : { mipLevel: event.destination.mipLevel }),
+        ...(event.destination.origin === undefined ? {} : { origin: event.destination.origin }),
+        ...(event.destination.aspect === undefined ? {} : { aspect: event.destination.aspect }),
+      },
+      bytes.value as Uint8Array<ArrayBuffer>,
       {
-        offset: layout.offset ?? 0,
+        ...(layout.offset === undefined ? {} : { offset: layout.offset }),
         ...(layout.bytesPerRow === undefined ? {} : { bytesPerRow: layout.bytesPerRow }),
         ...(layout.rowsPerImage === undefined ? {} : { rowsPerImage: layout.rowsPerImage }),
       },
       event.size,
-    ),
-    eventIndex,
-    event,
-    'write',
-  );
+    );
+    return ok(undefined);
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'write', cause);
+  }
 }
 
 function submit(
@@ -780,13 +823,18 @@ function submit(
   event: Extract<RhiCallEvent, { kind: 'submit' }>,
   eventIndex: number,
 ): Result<void, RhiDebugError> {
-  const commandBuffers: CommandBuffer[] = [];
+  const commandBuffers: GPUCommandBuffer[] = [];
   for (const id of event.cmdHandleIds) {
     const commandBuffer = context.table.require(id, 'command-buffer', eventIndex, event.kind);
     if (!commandBuffer.ok) return commandBuffer;
     commandBuffers.push(commandBuffer.value);
   }
-  return checkResult(context.queue.submit(commandBuffers), eventIndex, event, 'submit');
+  try {
+    context.queue.submit(commandBuffers);
+    return ok(undefined);
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'submit', cause);
+  }
 }
 
 function beginRenderPass(
@@ -797,17 +845,17 @@ function beginRenderPass(
   const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   const colors = Array.from(event.desc.colorAttachments).map((attachment, index) => {
-    if (attachment === null || attachment === undefined) return attachment;
+    if (attachment === null || attachment === undefined) return null;
     const viewId = event.colorAttachmentViewHandleIds[index];
     const view = viewId === undefined ? undefined : context.table.get(viewId)?.resource;
     if (view?.kind !== 'texture-view') throw new Error(`missing color attachment view ${viewId}`);
     const resolveId = event.colorAttachmentResolveTargetHandleIds?.[index];
     const resolve = resolveId === undefined ? undefined : context.table.get(resolveId)?.resource;
-    return {
+    return stripUndefined({
       ...attachment,
       view: view.value,
       ...(resolve?.kind === 'texture-view' ? { resolveTarget: resolve.value } : {}),
-    } as RenderPassColorAttachment;
+    }) as GPURenderPassColorAttachment;
   });
   const depth =
     event.depthStencilViewHandleId === undefined
@@ -822,21 +870,22 @@ function beginRenderPass(
   }
   const timestamp = replayTimestampWrites(context, event, eventIndex);
   if (!timestamp.ok) return timestamp;
-  const descriptor = {
-    ...event.desc,
+  const descriptor: GPURenderPassDescriptor = {
+    ...(event.desc.label === undefined ? {} : { label: event.desc.label }),
+    ...(event.desc.maxDrawCount === undefined ? {} : { maxDrawCount: event.desc.maxDrawCount }),
     ...(timestamp.value === undefined ? {} : { timestampWrites: timestamp.value }),
     colorAttachments: colors,
     ...(depth?.kind === 'texture-view'
       ? {
-          depthStencilAttachment: {
+          depthStencilAttachment: stripUndefined({
             ...event.desc.depthStencilAttachment,
             view: depth.value,
-          } as RenderPassDepthStencilAttachment,
+          }) as GPURenderPassDepthStencilAttachment,
         }
       : {}),
     ...(querySet?.kind === 'query-set' ? { occlusionQuerySet: querySet.value } : {}),
   };
-  const pass = encoder.value.beginRenderPass(descriptor as never);
+  const pass = encoder.value.beginRenderPass(descriptor);
   return context.table.set(
     event.passHandleId,
     { kind: 'render-pass', value: pass },
@@ -848,11 +897,12 @@ function replayTimestampWrites(
   context: ReplayExecutionContext,
   event: Extract<RhiCallEvent, { kind: 'beginRenderPass' | 'beginComputePass' }>,
   eventIndex: number,
-): Result<import('@forgeax/engine-rhi').RenderPassTimestampWrites | undefined, RhiDebugError> {
+): Result<GPURenderPassTimestampWrites | undefined, RhiDebugError> {
   if (event.desc?.timestampWrites === undefined) return ok(undefined);
   const handle = event.timestampQuerySetHandleId;
-  if (handle === undefined)
+  if (handle === undefined) {
     return missingResource(eventIndex, event, 'timestamp-query-set', 'query-set');
+  }
   const query = context.table.require(handle, 'query-set', eventIndex, event.kind);
   if (!query.ok) return query;
   return ok({
@@ -916,9 +966,11 @@ function replayCopy(
     const dst = req(event.destination.textureHandleId, 'texture');
     if (!src.ok) return src;
     if (!dst.ok) return dst;
+    const { bufferHandleId: _b, ...srcInfo } = event.source;
+    const { textureHandleId: _t, ...dstInfo } = event.destination;
     encoder.value.copyBufferToTexture(
-      { ...event.source, buffer: src.value },
-      { ...event.destination, texture: dst.value },
+      stripUndefined({ ...srcInfo, buffer: src.value }),
+      stripUndefined({ ...dstInfo, texture: dst.value }),
       event.copySize,
     );
   } else if (event.kind === 'copyTextureToBuffer') {
@@ -926,9 +978,11 @@ function replayCopy(
     const dst = req(event.destination.bufferHandleId, 'buffer');
     if (!src.ok) return src;
     if (!dst.ok) return dst;
+    const { textureHandleId: _t, ...srcInfo } = event.source;
+    const { bufferHandleId: _b, ...dstInfo } = event.destination;
     encoder.value.copyTextureToBuffer(
-      { ...event.source, texture: src.value },
-      { ...event.destination, buffer: dst.value },
+      stripUndefined({ ...srcInfo, texture: src.value }),
+      stripUndefined({ ...dstInfo, buffer: dst.value }),
       event.copySize,
     );
   } else {
@@ -936,9 +990,11 @@ function replayCopy(
     const dst = req(event.destination.textureHandleId, 'texture');
     if (!src.ok) return src;
     if (!dst.ok) return dst;
+    const { textureHandleId: _ts, ...srcInfo } = event.source;
+    const { textureHandleId: _td, ...dstInfo } = event.destination;
     encoder.value.copyTextureToTexture(
-      { ...event.source, texture: src.value },
-      { ...event.destination, texture: dst.value },
+      stripUndefined({ ...srcInfo, texture: src.value }),
+      stripUndefined({ ...dstInfo, texture: dst.value }),
       event.copySize,
     );
   }

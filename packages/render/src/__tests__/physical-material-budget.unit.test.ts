@@ -1,6 +1,5 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
-import type { RhiAdapter } from '@forgeax/engine-rhi';
 import { STANDARD_PARALLAX_DISPLACEMENT_BIT, standardTextureMask } from '@forgeax/engine-shader';
 import { STANDARD_MATERIAL_PARAM_SCHEMA } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -18,6 +17,8 @@ import {
 } from '../material-sampled-texture-budget';
 import { Materials } from '../materials';
 import { DEFAULT_STANDARD_PBR_SHADER_ID } from '../pbr-shader-ids';
+import { materialStandardTextureMask } from '../render-system-extract';
+import type { RhiAdapter } from './test-rhi-types.fixture';
 
 function createDummyTexture(assets: AssetRegistry) {
   return assets
@@ -185,5 +186,29 @@ describe('Standard physical material sampled-texture budget', () => {
     expect(bumpOnly).not.toBe(0);
     expect(normalAndBump & bumpOnly).toBe(bumpOnly);
     expect(normalAndBump).not.toBe(bumpOnly);
+  });
+  it('enforces Wave E Tier-1 sparse @group(1) texture + sampler budget against device limits', () => {
+    const mat = Materials.standard({
+      staticSwitches: { clearcoat: true },
+      baseColor: [1, 1, 1, 1],
+      baseColorTexture: 1,
+      normalTexture: 2,
+      metallicTexture: 3,
+      roughnessTexture: 4,
+      clearcoat: 1,
+      clearcoatTexture: 5,
+      clearcoatRoughnessTexture: 6,
+      clearcoatNormalTexture: 7,
+      iridescence: 1,
+      iridescenceTexture: 8,
+      iridescenceThicknessTexture: 9,
+    });
+    const mask = materialStandardTextureMask(
+      mat.parameters,
+      DEFAULT_STANDARD_PBR_SHADER_ID,
+      mat.values ?? {},
+    );
+    expect(mask).not.toBe(0);
+    expect(STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES).toBe(30);
   });
 });

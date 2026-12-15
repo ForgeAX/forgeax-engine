@@ -3,11 +3,10 @@ import { Entity, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { readComponentMutationEpoch } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { GlobalTransform, readPresentationWorldMatrix } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import type { AssetHandle, MeshAsset, SkeletonAsset } from '@forgeax/engine-types';
-import { skeletonDefinitionValid } from '../scene/skin-inputs';
-import type { SkinBindingInput } from '../scene/skin-scene-inputs';
+import { type SkinBindingInput, skeletonDefinitionValid } from '../scene/skin-inputs';
 
 /** Match ordinary extraction: a zero Skeleton is a dormant rigid binding. */
 export function hasCandidateSkin(world: World, entity: number): boolean {

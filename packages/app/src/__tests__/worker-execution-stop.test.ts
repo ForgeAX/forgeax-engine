@@ -1,7 +1,7 @@
-import { createHostAudioConsumer } from '@forgeax/engine-audio-webaudio';
+import { createHostAudioConsumer } from '@forgeax/engine-audio/webaudio';
 import { attachBrowserInputBackend } from '@forgeax/engine-input';
 import { platformError as nativePlatformError } from '@forgeax/engine-platform';
-import { createBrowserPlatform } from '@forgeax/engine-platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine-platform/browser';
 import { err, ok } from '@forgeax/engine-types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveEngineStartup } from '../configuration';
@@ -31,7 +31,7 @@ const probes = vi.hoisted(() => {
   };
 });
 
-vi.mock('@forgeax/engine-platform-browser', async () => {
+vi.mock('@forgeax/engine-platform/browser', async () => {
   const { ok } = await import('@forgeax/engine-types');
   return {
     createBrowserPlatform: vi.fn(() =>
@@ -95,7 +95,7 @@ vi.mock('@forgeax/engine-input', async (importOriginal) => ({
   }),
 }));
 
-vi.mock('@forgeax/engine-audio-webaudio', () => ({
+vi.mock('@forgeax/engine-audio/webaudio', () => ({
   createHostAudioConsumer: vi.fn(() => ({
     consume: vi.fn(),
     dispose: probes.audioDispose,

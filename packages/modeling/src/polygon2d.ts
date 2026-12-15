@@ -1,7 +1,7 @@
 import { ok, type Result } from '@forgeax/engine-types';
 import { maxOf } from './arrays';
 import { degenerateGeometry, type ModelingError } from './errors';
-import { orient2d } from './predicates';
+import { orient2d } from './geom';
 
 type P2 = readonly [number, number];
 
@@ -416,21 +416,4 @@ function delaunayFlips(points: readonly P2[], triangles: number[][], metric: P2)
     }
   }
   return tris;
-}
-
-/**
- * Well-shaped triangles covering an outline with holes (same conventions as
- * `convexPartition`): ear clipping, then Delaunay flips under `metric`.
- */
-export function triangulatePolygon(
-  points: readonly P2[],
-  outer: readonly number[],
-  holes: readonly (readonly number[])[],
-  metric: P2 = [1, 1],
-): Result<number[][], ModelingError> {
-  const ring = bridgeHoles(points, outer, holes);
-  if (!ring.ok) return ring;
-  const triangles = clipEars(points, ring.value);
-  if (!triangles.ok) return triangles;
-  return ok(delaunayFlips(points, triangles.value, metric));
 }

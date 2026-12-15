@@ -111,7 +111,51 @@ export interface ResolvedMaterialBlend {
   readonly usesBlending: boolean;
 }
 
-export function resolveThreeMaterialBlend(material: Material): ResolvedMaterialBlend {
+const PRESERVE_OPAQUE_ALPHA_COMPONENT: GPUBlendComponent = {
+  srcFactor: 'zero',
+  dstFactor: 'one',
+  operation: 'add',
+};
+
+/**
+ * Returns true when `blendState.alpha` can reduce an already-opaque (`1.0`) destination alpha
+ * below `1.0` (e.g. `CustomBlending` with `blendSrcAlpha = ZeroFactor, blendDstAlpha = OneMinusSrcAlphaFactor`).
+ */
+export function canBlendReduceOpaqueAlpha(blendState: GPUBlendState): boolean {
+  const a = blendState.alpha;
+  const op = a.operation ?? 'add';
+  const src = a.srcFactor ?? 'one';
+  const dst = a.dstFactor ?? 'zero';
+  if ((op === 'add' || op === 'max') && dst === 'one') return false;
+  if (op === 'add' && src === 'one' && dst === 'one-minus-src-alpha') return false;
+  return true;
+}
+
+function withOpaqueAlphaPreservation(
+  resolved: ResolvedMaterialBlend,
+  preserveOpaqueAlpha: boolean,
+): ResolvedMaterialBlend {
+  if (
+    !preserveOpaqueAlpha ||
+    resolved.blendState === undefined ||
+    !canBlendReduceOpaqueAlpha(resolved.blendState)
+  ) {
+    return resolved;
+  }
+  return {
+    usesBlending: resolved.usesBlending,
+    blendState: {
+      color: resolved.blendState.color,
+      alpha: PRESERVE_OPAQUE_ALPHA_COMPONENT,
+    },
+    blendKey: `${resolved.blendKey}:opaque-a`,
+  };
+}
+
+export function resolveThreeMaterialBlend(
+  material: Material,
+  preserveOpaqueAlpha = false,
+): ResolvedMaterialBlend {
   const blending = material.blending;
   if (blending === NoBlending) {
     return { blendKey: 'none', usesBlending: false };
@@ -127,14 +171,17 @@ export function resolveThreeMaterialBlend(material: Material): ResolvedMaterialB
     const srcAlpha = mapBlendFactor(material.blendSrcAlpha ?? material.blendSrc);
     const dstAlpha = mapBlendFactor(material.blendDstAlpha ?? material.blendDst);
     const opAlpha = mapBlendOperation(material.blendEquationAlpha ?? material.blendEquation);
-    return {
-      usesBlending: true,
-      blendState: {
-        color: { srcFactor: srcColor, dstFactor: dstColor, operation: opColor },
-        alpha: { srcFactor: srcAlpha, dstFactor: dstAlpha, operation: opAlpha },
+    return withOpaqueAlphaPreservation(
+      {
+        usesBlending: true,
+        blendState: {
+          color: { srcFactor: srcColor, dstFactor: dstColor, operation: opColor },
+          alpha: { srcFactor: srcAlpha, dstFactor: dstAlpha, operation: opAlpha },
+        },
+        blendKey: `custom:${srcColor}:${dstColor}:${opColor}:${srcAlpha}:${dstAlpha}:${opAlpha}`,
       },
-      blendKey: `custom:${srcColor}:${dstColor}:${opColor}:${srcAlpha}:${dstAlpha}:${opAlpha}`,
-    };
+      preserveOpaqueAlpha,
+    );
   }
   const premul = material.premultipliedAlpha === true;
   if (blending === NormalBlending && !premul) {
@@ -143,7 +190,10 @@ export function resolveThreeMaterialBlend(material: Material): ResolvedMaterialB
   if (blending === AdditiveBlending && !premul) {
     return { blendKey: 'additive', usesBlending: true };
   }
-  return resolveNonDefaultPresetBlend(blending, premul);
+  return withOpaqueAlphaPreservation(
+    resolveNonDefaultPresetBlend(blending, premul),
+    preserveOpaqueAlpha,
+  );
 }
 
 function resolveNonDefaultPresetBlend(blending: number, premul: boolean): ResolvedMaterialBlend {

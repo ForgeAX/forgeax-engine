@@ -4,7 +4,6 @@ import { defineSystem } from "@forgeax/engine-ecs";
 import { MeshRenderer } from '@forgeax/engine-render';
 import { FixedTime, FixedUpdate, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
-import { inState } from '@forgeax/engine-state';
 import type { GameplayAudio } from '../gameplay-audio';
 import type { GameplayChangeDetectionHandle } from '../change-detection';
 import type { ChromaticAberrationHandle } from '../chromatic-aberration';
@@ -15,7 +14,7 @@ import type { HitStreakHandle } from '../hit-streak';
 import type { WorldScoreTextHandle } from '../world-score-text';
 import type { MatHandle } from '../scene-runtime';
 import { activeScoringTargetEntities, scoringPoints, type ScoringTargetQuery, ScoringTarget } from '../scoring-target';
-import { GameState } from '../gameplay-state';
+import { isPlaying } from '../gameplay-state';
 import { HitFlash } from '../components/gameplay';
 import type { TargetRelayHandle } from '../target-relay';
 
@@ -89,7 +88,7 @@ export function installTargetFeedbackSystem(ctx: TargetFeedbackSystemContext): v
   const systemToken1 = defineSystem({
     name: 'game-target-feedback',
 sets: [GameTargetFeedbackOrder],
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     after: [GameProjectileSimulationOrder],
     queries: [],
     fn: () => {

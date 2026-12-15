@@ -1,5 +1,5 @@
 // Canvas assembly tests replace native platform acquisition while testing other owners.
-// Real platform behavior is exercised by platform-browser's browser suite.
+// Real platform behavior is exercised by the platform browser suite.
 import type { Platform } from '@forgeax/engine-platform';
 import { ok } from '@forgeax/engine-types';
 

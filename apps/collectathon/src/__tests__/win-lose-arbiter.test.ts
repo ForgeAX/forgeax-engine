@@ -3,7 +3,7 @@
 //
 // The arbiter is the SOLE system that requests Win/Lose transitions, so the
 // same-frame mutual-exclusion question (requirements boundary: Win and Lose must
-// never both fire in one frame; F-08 setNextState defers a frame, so a single
+// never both fire in one frame; phase changes apply on the next update, so a single
 // authoritative verdict per frame is the design) reduces to ONE pure function:
 //
 //   arbitrate({ health, score, total, playerOnActivePortal }) -> 'Win' | 'Lose' | null
@@ -11,7 +11,7 @@
 // Priority is Win > Lose (documented in the impl): if the player collects the
 // last Core and reaches the active Portal the same frame their health hits 0, the
 // run is a Win, not a Lose -- the player completed the objective. arbitrate
-// returns at most one verdict, guaranteeing the system calls setNextState once.
+// returns at most one verdict, guaranteeing the system requests one phase change.
 //
 // These tests fail until apps/collectathon/src/systems/win-lose-arbiter.ts
 // exports arbitrate.

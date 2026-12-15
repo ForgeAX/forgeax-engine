@@ -1,4 +1,4 @@
-import type { HostRequestOptions } from '@forgeax/engine-host/transport';
+import type { HostRequestOptions } from '@forgeax/engine-devkit/host/transport';
 import type { WorkspaceRequest } from './contract.ts';
 export type ViewExtensionInvoke = (input: { extensionId: string; capability: string; service: string; request: unknown; signal?: AbortSignal; generation?: number }) => unknown | Promise<unknown>;
 export type ViewExtensionOptions = { invoke: ViewExtensionInvoke; extensionId?: string; capabilities?: readonly string[] };

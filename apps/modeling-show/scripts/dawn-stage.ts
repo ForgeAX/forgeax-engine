@@ -125,7 +125,7 @@ export async function createDawnStage(width: number, height: number): Promise<Da
         if (capture !== undefined) (await recorder?.frameBoundary())?.unwrap();
         // The cold Show can rebuild Standard pipelines after geometry promotion.
         // Use its existing scene deadline for the signalled preparation phase.
-        await drawReadyFrame(renderer, { source: lease }, undefined, { timeoutMs: 90_000 }).catch((error: unknown) => {
+        await drawReadyFrame(renderer, { source: lease }, undefined, { stageTimeoutMs: 45_000, timeoutMs: 90_000 }).catch((error: unknown) => {
           // Keep the original readiness failure; diagnose only its bounded
           // recent renderer errors, without collecting more successful frames.
           console.error('show renderer errors at failure:', errors.slice(-8));

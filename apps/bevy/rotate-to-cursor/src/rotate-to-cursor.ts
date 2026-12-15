@@ -2,7 +2,7 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { quat, ray, vec3 } from '@forgeax/engine-math';
 import type { InputSnapshot } from '@forgeax/engine-input';
-import { viewportToWorld } from '@forgeax/engine-picking';
+import { viewportToWorld } from '@forgeax/engine-runtime/picking';
 import { Camera, MeshFilter, MeshRenderer, orthographic } from '@forgeax/engine-render';
 import { SPRITE_PREMULTIPLIED_ALPHA_BLEND } from '@forgeax/engine-render/authoring';
 import { Transform } from '@forgeax/engine-scene';

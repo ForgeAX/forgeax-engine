@@ -49,9 +49,9 @@ access, and Commands directly. Do not query Context inside systems or register p
 
 ## Saved paths and distance following
 
-Install `pathPlugin()` from `@forgeax/engine/path` in the World realm. Author `Path` and `PathFollower` in an ordinary keyed SceneAsset and deliver it through Pack/GUID. `FixedUpdate` advances signed world-unit distance before Scene propagation. For physics entities choose desired motion, add `DesiredPathPose`, and consume it in the existing motor.
+Install `pathPlugin()` from `@forgeax/engine/navigation/path` in the World realm. Author `Path` and `PathFollower` in an ordinary keyed SceneAsset and deliver it through Pack/GUID. `FixedUpdate` advances signed world-unit distance before Scene propagation. For physics entities choose desired motion, add `DesiredPathPose`, and consume it in the existing motor.
 
-Use [`packages/path/README.md`](../../packages/path/README.md) for axes, scale, reimport and closed error recovery.
+Use [`packages/navigation/src/path/README.md`](../../packages/navigation/src/path/README.md) for axes, scale, reimport and closed error recovery.
 
 ## Curve-driven joint chains
 
@@ -72,6 +72,10 @@ Scheduling mutations (`world.addSystem`, `world.addSystems`, `world.removeSystem
 
 A system belongs to the schedule selected at registration. Use `after: [FixedUpdate]` or `before: [FixedUpdate]` only as the intrinsic fixed-anchor edge inside `Update`; pick the schedule at registration to place a system.
 
+### Run and phase lifetimes
+
+`createWorldScope(world)` owns what one lifetime adds (a run, a phase, a pause): `scope.spawn(...)`, `scope.adopt(entity)`, `scope.addSystem(schedule, system)`, `scope.insertResource(key, value)` and `scope.defer(release)` for leases and listeners. `scope.close()` removes all of it newest first and skips what gameplay already removed; afterwards every call returns `world-scope-closed`, and a late `adopt` despawns its entity. Keep the phase union and its transitions in game code with `runIf` (see [`state-machine.ts`](../../packages/engine/examples/state-machine.ts)).
+
 ### Domain schedules
 
 A non-simulation owner (the renderer's Render World) declares phases with `defineSchedule('Name')`, registers systems by passing that token to `addSystem`, and executes them with `world.run(token)`. Only the empty diagnostic name is rejected. Same-name tokens remain distinct. A run orders only its own schedule, flushes its commands, never advances `Time`, and is never driven by `world.update`. Game code stays on `Update`/`FixedUpdate`.
@@ -83,6 +87,8 @@ Configure `new World({ time: { fixedDeltaSeconds, maxStepsPerUpdate, maxDeltaSec
 `world.update(deltaSeconds)` validates a finite non-negative delta, clamps it by `maxDeltaSeconds`, runs `Update` once, and drains `FixedUpdate` in fixed increments. If the cap prevents full catch-up, `FixedTime.droppedSeconds` and `FixedTime.droppedUpdates` report the discarded work. They are observable metrics, not errors and not an app-level clamp.
 
 Use `Time.delta` for variable-rate integration and `Time.elapsed` for absolute-time behavior. Use `FixedTime.delta` for deterministic fixed simulation. A manually constructed World can run a zero-delta frame with `world.update(0)`.
+
+Cooldowns, delays, lifetimes and eased motion need no hand-written countdown: add `Timer` (and `Tween` for an eased field write) from `@forgeax/engine/scene`. They follow pause and time scale and choose the update, fixed or unscaled clock per timer ("Timers and tweens" in `packages/scene/README.md`).
 
 For a backend completion fence, use `deferFixedStep(world, completion)` only
 inside an update-driven `FixedUpdate` with `catchUp: 'substeps'`. Adopt the

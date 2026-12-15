@@ -2,17 +2,16 @@
 // Unconditionally constructs unified `KernelRenderHost` via `createKernelCompatRenderer`.
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { pickDisplay, pickTriangleDisplay } from '@forgeax/engine-picking';
 import type { Renderer, RendererOptions } from '@forgeax/engine-render';
 import type {
   RendererHostAssembly,
   RendererHostBundlerOptions,
 } from '@forgeax/engine-render/internal/host-contract';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
-import {
-  createKernelCompatRenderer,
-  type KernelCompatViewportHitPicker,
-} from '@forgeax/engine-runtime';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
+import { buildKernelCompatOptions } from '@forgeax/engine-runtime/internal/renderer-host';
+import type { AppWater } from '../types';
+import { pickViewportHitEntity } from '../viewport-hit-picker';
 
 export interface WorkerRendererArchitectureInput {
   readonly rendererOptions: RendererOptions;
@@ -26,7 +25,9 @@ export interface ConstructWorkerRendererHostParams extends WorkerRendererArchite
   readonly canvas: OffscreenCanvas;
   readonly bundler: WorkerRendererHostBundlerOptions;
   /** Observes the WebGPU device a kernel creates for itself; RHI Debug attaches here. */
-  readonly gpuDeviceObserver?: KernelWorkerCompatOptions['gpuDeviceObserver'];
+  readonly gpuDeviceObserver?: RendererOptions['gpuDeviceObserver'];
+  /** The bootstrap's water; omitted, the host draws no water. */
+  readonly water?: AppWater | undefined;
 }
 
 export interface ConstructedWorkerRendererHost {
@@ -37,148 +38,8 @@ export interface ConstructedWorkerRendererHost {
   readonly debugDrawHost: RendererHostAssembly['debugDrawHost'];
   readonly initialization: RendererHostAssembly['initialization'];
   readonly kernelHost?: KernelRenderHost | undefined;
+  /** The WebGPU device the kernel created for itself; absent when it runs on WebGL2. */
   readonly gpuDevice?: GPUDevice | undefined;
-}
-
-/** Ray-picking resolver shared by OffscreenCanvas KernelRenderHost workers. */
-export function createWorkerViewportHitPicker(): KernelCompatViewportHitPicker {
-  return (world, request, mapping) => {
-    const tri = pickTriangleDisplay(
-      world,
-      request.x,
-      request.y,
-      mapping,
-      request.width,
-      request.height,
-    );
-    if (tri.status === 'hit') return tri.hit.entity;
-    if (tri.status === 'miss') return null;
-    const bounds = pickDisplay(world, request.x, request.y, mapping, request.width, request.height);
-    return bounds?.entity ?? null;
-  };
-}
-
-type KernelWorkerCompatOptions = NonNullable<Parameters<typeof createKernelCompatRenderer>[1]> & {
-  readonly gpuPassTiming?: RendererOptions['gpuPassTiming'];
-  readonly profiler?: RendererOptions['profiler'];
-};
-
-function buildKernelWorkerDiagnosticOptions(rendererOptions: RendererOptions) {
-  return {
-    ...(rendererOptions.gpuPassTiming === undefined
-      ? {}
-      : { gpuPassTiming: rendererOptions.gpuPassTiming }),
-    ...(rendererOptions.profiler === undefined ? {} : { profiler: rendererOptions.profiler }),
-    ...(rendererOptions.deviceFaults === undefined
-      ? {}
-      : { deviceFaults: rendererOptions.deviceFaults }),
-    ...(rendererOptions.ssrIdentity === undefined
-      ? {}
-      : { ssrIdentity: rendererOptions.ssrIdentity }),
-    ...(rendererOptions.staticShadowBudgetBytes === undefined
-      ? {}
-      : { staticShadowBudgetBytes: rendererOptions.staticShadowBudgetBytes }),
-    ...(rendererOptions.shadowWorkload === undefined
-      ? {}
-      : { shadowWorkload: rendererOptions.shadowWorkload }),
-    ...(rendererOptions.captureReflectionFallbackReadback === undefined
-      ? {}
-      : {
-          captureReflectionFallbackReadback: rendererOptions.captureReflectionFallbackReadback,
-        }),
-    ...(rendererOptions.featureTextureReadbackBudgetBytes === undefined
-      ? {}
-      : {
-          featureTextureReadbackBudgetBytes: rendererOptions.featureTextureReadbackBudgetBytes,
-        }),
-    ...(rendererOptions.textureMipSkip === undefined
-      ? {}
-      : { textureMipSkip: rendererOptions.textureMipSkip }),
-    ...(rendererOptions.dynamicGeometryMeshBudgetBytes === undefined
-      ? {}
-      : { dynamicGeometryMeshBudgetBytes: rendererOptions.dynamicGeometryMeshBudgetBytes }),
-    ...(rendererOptions.assetBudgetBytes === undefined
-      ? {}
-      : { assetBudgetBytes: rendererOptions.assetBudgetBytes }),
-  };
-}
-
-function buildKernelWorkerOptions(
-  canvas: OffscreenCanvas,
-  rendererOptions: RendererOptions,
-  bundler: WorkerRendererHostBundlerOptions,
-): KernelWorkerCompatOptions {
-  return {
-    ...(bundler === undefined ? {} : { bundler }),
-    ...(rendererOptions.renderBackend === undefined
-      ? {}
-      : { renderBackend: rendererOptions.renderBackend }),
-    ...(rendererOptions.androidBackendPolicy === undefined
-      ? {}
-      : { androidBackendPolicy: rendererOptions.androidBackendPolicy }),
-    ...(rendererOptions.features === undefined ? {} : { features: rendererOptions.features }),
-    ...(rendererOptions.standardProfile === undefined
-      ? {}
-      : { standardProfile: rendererOptions.standardProfile }),
-    ...buildKernelWorkerDiagnosticOptions(rendererOptions),
-    width: canvas.width > 0 ? canvas.width : undefined,
-    height: canvas.height > 0 ? canvas.height : undefined,
-    pickViewportHit: createWorkerViewportHitPicker(),
-  };
-}
-
-function isNativeGpuDevice(value: unknown): value is GPUDevice {
-  return (
-    value !== undefined &&
-    value !== null &&
-    typeof (value as GPUDevice).createBuffer === 'function' &&
-    typeof (value as GPUDevice).createShaderModule === 'function' &&
-    typeof (value as GPUDevice).createRenderPipelineAsync === 'function' &&
-    typeof (value as GPUDevice).createCommandEncoder === 'function'
-  );
-}
-
-function resolveNativeGpuDevice(
-  compatValue: { readonly renderer: unknown; readonly device?: unknown },
-  capturedDevice: GPUDevice | undefined,
-): GPUDevice | undefined {
-  const fromRenderer = (
-    compatValue.renderer as { readonly nativeDevice?: () => unknown }
-  ).nativeDevice?.();
-  if (isNativeGpuDevice(fromRenderer)) return fromRenderer;
-  const fromValue = compatValue.device;
-  if (isNativeGpuDevice(fromValue)) return fromValue;
-  const unwrappedValue = (fromValue as { readonly nativeDevice?: unknown } | undefined)
-    ?.nativeDevice;
-  if (isNativeGpuDevice(unwrappedValue)) return unwrappedValue;
-  return isNativeGpuDevice(capturedDevice) ? capturedDevice : undefined;
-}
-
-async function createKernelCompatCapturingDevice(
-  canvas: OffscreenCanvas,
-  options: KernelWorkerCompatOptions,
-) {
-  let capturedDevice: GPUDevice | undefined;
-  const adapterProto = typeof GPUAdapter === 'function' ? GPUAdapter.prototype : undefined;
-  const originalRequestDevice = adapterProto?.requestDevice;
-  if (adapterProto !== undefined && typeof originalRequestDevice === 'function') {
-    adapterProto.requestDevice = async function (
-      this: GPUAdapter,
-      descriptor?: GPUDeviceDescriptor,
-    ) {
-      const device = await originalRequestDevice.call(this, descriptor);
-      capturedDevice = device;
-      return device;
-    };
-  }
-  try {
-    const compat = await createKernelCompatRenderer(canvas, options);
-    return { compat, capturedDevice };
-  } finally {
-    if (adapterProto !== undefined && originalRequestDevice !== undefined) {
-      adapterProto.requestDevice = originalRequestDevice;
-    }
-  }
 }
 
 /**
@@ -187,11 +48,13 @@ async function createKernelCompatCapturingDevice(
 export async function constructWorkerRendererHost(
   params: ConstructWorkerRendererHostParams,
 ): Promise<ConstructedWorkerRendererHost> {
-  const { compat, capturedDevice } = await createKernelCompatCapturingDevice(params.canvas, {
-    ...buildKernelWorkerOptions(params.canvas, params.rendererOptions, params.bundler),
+  const compat = await createKernelCompatRenderer(params.canvas, {
+    ...(params.water === undefined ? {} : { water: params.water.kernel }),
+    ...buildKernelCompatOptions(params.canvas, params.rendererOptions, params.bundler),
     ...(params.gpuDeviceObserver === undefined
       ? {}
       : { gpuDeviceObserver: params.gpuDeviceObserver }),
+    pickViewportHit: pickViewportHitEntity,
   });
   if (!compat.ok) {
     throw compat.error;
@@ -204,6 +67,6 @@ export async function constructWorkerRendererHost(
     debugDrawHost: compat.value.debugDrawHost as unknown as RendererHostAssembly['debugDrawHost'],
     initialization: compat.value.initialization,
     kernelHost: compat.value.host,
-    gpuDevice: resolveNativeGpuDevice(compat.value, capturedDevice),
+    gpuDevice: compat.value.kernelRenderer.ownedGpuDevice,
   };
 }

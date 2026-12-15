@@ -27,10 +27,10 @@ import { testAssets } from './helpers/runtime-assets';
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { ShaderRegistry } from '@forgeax/engine-shader';
-import { Skin } from '@forgeax/engine-skinning';
 import type { MaterialProgramAbi } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MaterialRenderProjection } from '../../../assets-runtime/src/material/runtime-shader';

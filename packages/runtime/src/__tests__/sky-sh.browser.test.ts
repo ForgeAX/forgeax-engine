@@ -1,28 +1,28 @@
 import { halfFloat } from '@forgeax/engine-math';
+import { SKY_SH_WGSL } from '@forgeax/engine-shader';
+import type { Result } from '@forgeax/engine-types';
+import { shaderSourceDescriptor } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
+import { expect, it } from 'vitest';
+import {
+  createShaderModule,
+  createShaderModuleImmediate,
+  disposeDevice,
+  rhi,
+} from '../../../../scripts/test/webgpu-test-harness';
+import { DeviceScope } from '../../../render/src/device/device-scope';
 import type {
   BindGroupEntry,
   BindGroupLayoutEntry,
   Buffer,
   ComputePipeline,
   RenderPipeline,
-  Result,
   RhiCommandEncoder,
   RhiDevice,
-  RhiError,
   Sampler,
   ShaderModule,
   TextureView,
-} from '@forgeax/engine-rhi';
-import {
-  createShaderModule,
-  createShaderModuleImmediate,
-  disposeDevice,
-  rhi,
-} from '@forgeax/engine-rhi-debug/webgpu-adapter';
-import { SKY_SH_WGSL } from '@forgeax/engine-shader';
-import { shaderSourceDescriptor } from '@forgeax/engine-types';
-import { expect, it } from 'vitest';
-import { DeviceScope } from '../../../render/src/device/device-scope';
+} from './test-rhi-types.fixture';
 
 const PACKED_VECTORS = 7;
 const SKY_SH_BYTES = PACKED_VECTORS * 16;

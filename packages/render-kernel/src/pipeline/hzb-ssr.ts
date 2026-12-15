@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Authoritative HZB Screen-Space Reflections (SSR) on KernelRenderGraph.
 // Consumes the single-authority WGSL stages from `@forgeax/engine-shader`
 // (`ssr-ray.wgsl`, `ssr-trace.wgsl`, `ssr-temporal.wgsl`, `ssr-compose.wgsl`, `ssr-forward.wgsl`),
@@ -88,12 +89,7 @@ const POST_SCENE_COLOR_HALF_EXTRA_SLOT = 'post-scene-color-half' as const;
 
 export { POST_SCENE_COLOR_HALF_EXTRA_SLOT as POST_SCENE_COLOR_HALF_EXTRA_KEY };
 
-const SSR_FULLSCREEN_VS_WGSL = /* wgsl */ `
-@vertex fn ssr_fullscreen(@builtin(vertex_index) index : u32) -> @builtin(position) vec4<f32> {
-  let positions = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
-  return vec4<f32>(positions[index], 0.0, 1.0);
-}
-`;
+const SSR_FULLSCREEN_VS_WGSL = PIPELINE_WGSL_ASSETS['hzb_ssr/001'];
 
 function toCompactSsrNormalLayout(wgsl: string): string {
   return wgsl.replace(
@@ -105,14 +101,12 @@ function toCompactSsrNormalLayout(wgsl: string): string {
 function buildSsrTraceCompactComputeWgsl(): string {
   const withCompact = toCompactSsrNormalLayout(SSR_TRACE_COMPUTE_WGSL).replace(
     '@group(0) @binding(2) var sceneNormal : texture_2d<u32>;\n',
-    `@group(0) @binding(2) var sceneNormal : texture_2d<u32>;\n@group(0) @binding(${SSR_COMPACT_TRACE_MATERIAL_BINDING}) var defaultGBufferB : texture_2d<u32>;\n`,
+    PIPELINE_WGSL_ASSETS['hzb_ssr/002'].replaceAll(
+      '__FX_TPL_0__',
+      String(SSR_COMPACT_TRACE_MATERIAL_BINDING),
+    ),
   );
-  return `${withCompact}
-@compute @workgroup_size(8, 8, 1)
-fn ssr_trace_compact(@builtin(global_invocation_id) globalId : vec3<u32>) {
-  storeOpaqueSsrTrace(globalId, defaultGBufferB, true);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['hzb_ssr/003'].replaceAll('__FX_TPL_0__', String(withCompact));
 }
 
 function buildSsrTraceFragmentWgsl(compact: boolean): string {
@@ -120,7 +114,10 @@ function buildSsrTraceFragmentWgsl(compact: boolean): string {
   if (compact) {
     wgsl = wgsl.replace(
       '@group(0) @binding(2) var sceneNormal : texture_2d<u32>;\n',
-      `@group(0) @binding(2) var sceneNormal : texture_2d<u32>;\n@group(0) @binding(${SSR_COMPACT_TRACE_MATERIAL_BINDING}) var defaultGBufferB : texture_2d<u32>;\n`,
+      PIPELINE_WGSL_ASSETS['hzb_ssr/004'].replaceAll(
+        '__FX_TPL_0__',
+        String(SSR_COMPACT_TRACE_MATERIAL_BINDING),
+      ),
     );
   }
   wgsl = wgsl
@@ -135,8 +132,8 @@ function buildSsrTraceFragmentWgsl(compact: boolean): string {
   const cut = wgsl.indexOf('fn storeOpaqueSsrTrace(');
   const body = cut >= 0 ? wgsl.slice(0, cut) : wgsl;
   const fsEntry = compact
-    ? `@fragment fn ssr_trace_fragment_compact(@builtin(position) position : vec4<f32>) -> SsrTraceOutput {\n  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), defaultGBufferB, true);\n}`
-    : `@fragment fn ssr_trace_fragment(@builtin(position) position : vec4<f32>) -> SsrTraceOutput {\n  return evaluateSsrTrace(vec3<u32>(vec2<u32>(position.xy), 0u), sceneNormal, false);\n}`;
+    ? PIPELINE_WGSL_ASSETS['hzb_ssr/005']
+    : PIPELINE_WGSL_ASSETS['hzb_ssr/006'];
   return `${body}\n${SSR_FULLSCREEN_VS_WGSL}\n${fsEntry}\n`;
 }
 
@@ -159,11 +156,9 @@ function buildSsrTemporalFragmentWgsl(compact: boolean): string {
     );
   const cut = wgsl.indexOf('@compute @workgroup_size(8, 8, 1)\nfn ssr_temporal(');
   const body = cut >= 0 ? wgsl.slice(0, cut) : wgsl;
-  return `${body}\n${SSR_FULLSCREEN_VS_WGSL}
-@fragment fn ssr_temporal_fragment(@builtin(position) position : vec4<f32>) -> SsrTemporalOutput {
-  return evaluateSsrTemporal(vec3<u32>(vec2<u32>(position.xy), 0u));
-}
-`;
+  return PIPELINE_WGSL_ASSETS['hzb_ssr/007']
+    .replaceAll('__FX_TPL_0__', String(body))
+    .replaceAll('__FX_TPL_1__', String(SSR_FULLSCREEN_VS_WGSL));
 }
 
 function buildSsrReflectionMipFragmentWgsl(): string {
@@ -173,24 +168,20 @@ function buildSsrReflectionMipFragmentWgsl(): string {
   );
   const cut = withoutStorage.indexOf('@compute @workgroup_size(8, 8, 1)\nfn ssr_reflection_mip(');
   const body = cut >= 0 ? withoutStorage.slice(0, cut) : withoutStorage;
-  return `${body}\n${SSR_FULLSCREEN_VS_WGSL}
-@fragment fn ssr_reflection_mip_fragment(@builtin(position) position : vec4<f32>) -> @location(0) vec4<f32> {
-  let size = max(textureDimensions(currentTrace, 0) / vec2<u32>(2u), vec2<u32>(1u));
-  return evaluateSsrReflectionMip(vec3<u32>(vec2<u32>(position.xy), 0u), size);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['hzb_ssr/008']
+    .replaceAll('__FX_TPL_0__', String(body))
+    .replaceAll('__FX_TPL_1__', String(SSR_FULLSCREEN_VS_WGSL));
 }
 
 function buildSsrComposeCompactWgsl(): string {
   const wgsl = toCompactSsrNormalLayout(SSR_COMPOSE_WGSL).replace(
     '@group(0) @binding(3) var normalRoughness : texture_2d<u32>;\n',
-    `@group(0) @binding(3) var normalRoughness : texture_2d<u32>;\n@group(0) @binding(${SSR_COMPACT_COMPOSE_MATERIAL_BINDING}) var defaultGBufferB : texture_2d<u32>;\n`,
+    PIPELINE_WGSL_ASSETS['hzb_ssr/009'].replaceAll(
+      '__FX_TPL_0__',
+      String(SSR_COMPACT_COMPOSE_MATERIAL_BINDING),
+    ),
   );
-  return `${wgsl}
-@fragment fn fs_ssr_compose_compact(in : ComposeVertex) -> @location(0) vec4<f32> {
-  return evaluateSsrCompose(in, defaultGBufferB, true);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['hzb_ssr/010'].replaceAll('__FX_TPL_0__', String(wgsl));
 }
 
 function buildSsrComposeFragmentWgsl(compact: boolean): string {
@@ -198,19 +189,25 @@ function buildSsrComposeFragmentWgsl(compact: boolean): string {
   if (compact) {
     wgsl = wgsl.replace(
       '@group(0) @binding(3) var normalRoughness : texture_2d<u32>;\n',
-      `@group(0) @binding(3) var normalRoughness : texture_2d<u32>;\n@group(0) @binding(${SSR_COMPACT_COMPOSE_MATERIAL_BINDING}) var defaultGBufferB : texture_2d<u32>;\n`,
+      PIPELINE_WGSL_ASSETS['hzb_ssr/011'].replaceAll(
+        '__FX_TPL_0__',
+        String(SSR_COMPACT_COMPOSE_MATERIAL_BINDING),
+      ),
     );
   }
   wgsl = wgsl
     .replace(
       '@group(0) @binding(5) var<uniform> view : View;\n',
-      `@group(0) @binding(5) var<uniform> view : View;\n@group(0) @binding(${SSR_FRAGMENT_COMPOSE_MIP_COUNT_BINDING}) var<uniform> reflectionMipCount : vec4<u32>;\n`,
+      PIPELINE_WGSL_ASSETS['hzb_ssr/012'].replaceAll(
+        '__FX_TPL_0__',
+        String(SSR_FRAGMENT_COMPOSE_MIP_COUNT_BINDING),
+      ),
     )
     .replace('return textureNumLevels(radiance);', 'return max(reflectionMipCount.x, 1u);')
     .replace('@vertex fn vs_ssr_compose(', '@vertex fn vs_ssr_compose_fragment(')
     .replace('@fragment fn fs_ssr_compose(', '@fragment fn fs_ssr_compose_fragment(');
   if (compact) {
-    wgsl = `${wgsl}\n@fragment fn fs_ssr_compose_fragment_compact(in : ComposeVertex) -> @location(0) vec4<f32> {\n  return evaluateSsrCompose(in, defaultGBufferB, true);\n}\n`;
+    wgsl = PIPELINE_WGSL_ASSETS['hzb_ssr/013'].replaceAll('__FX_TPL_0__', String(wgsl));
   }
   return wgsl;
 }

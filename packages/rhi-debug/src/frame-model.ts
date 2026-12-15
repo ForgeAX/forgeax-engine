@@ -14,7 +14,11 @@ import {
 import type { TapePassEntry, TapeWorkEntry } from './protocol/tape-index';
 import { buildTapeIndex } from './protocol/tape-index';
 import type { Tape as V7Tape } from './protocol/types';
-import { computeTextureLayout, projectTextureExtent } from './texel-layout';
+import {
+  computeTexture3dTotalBytes,
+  computeTextureLayout,
+  projectTextureExtent,
+} from './texel-layout';
 import type { HandleId, RecordedTlasInstance, RhiCallEvent } from './types';
 
 type JsonPrimitive = string | number | boolean | null;
@@ -779,11 +783,25 @@ function estimateBytes(event: RhiCallEvent): ResourceByteEstimate {
   }
 
   const dimension = event.desc.dimension ?? '2d';
-  if (dimension === '3d') {
-    return { status: 'unavailable', reason: 'unsupported-texture-dimension' };
-  }
   const size = projectTextureExtent(event.desc.size);
   if (size === undefined) return { status: 'unavailable', reason: 'invalid-texture-size' };
+  if (dimension === '3d') {
+    const total3d = computeTexture3dTotalBytes(
+      event.desc.format,
+      size.width,
+      size.height,
+      size.layerCount,
+      event.desc.mipLevelCount ?? 1,
+    );
+    if (total3d === undefined) {
+      return { status: 'unavailable', reason: 'unsupported-texture-format' };
+    }
+    return {
+      status: 'known',
+      bytes: total3d * (event.desc.sampleCount ?? 1),
+      basis: 'texture-tight-layout',
+    };
+  }
   const layers = dimension === '1d' ? 1 : size.layerCount;
   const layout = computeTextureLayout(
     event.desc.format,

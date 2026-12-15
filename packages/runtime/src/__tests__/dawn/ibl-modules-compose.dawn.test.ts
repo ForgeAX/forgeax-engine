@@ -21,7 +21,7 @@ import { brdfShaderImports } from '../../../../shader/src/__tests__/shader-libra
 // explicit `@types/node` types entry (which would regress brand-type
 // narrowing in createRenderer.ts).
 
-import { composeShader, parse } from '@forgeax/engine-naga';
+import { composeShader, parse } from '@forgeax/engine-shader-compiler/naga';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 interface NodeFs {

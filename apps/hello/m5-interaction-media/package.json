@@ -14,7 +14,7 @@
       "id": "hello-m5-interaction-media",
       "script": "smoke",
       "domains": ["Inspection, debugging, and development bridges", "Rendering and shader construction", "Simulation and media implementations", "World and host contract"],
-      "packages": ["@forgeax/engine-picking", "@forgeax/engine-debug-draw", "@forgeax/engine-math", "@forgeax/engine-assets-runtime", "@forgeax/engine-font", "@forgeax/engine-runtime", "@forgeax/engine-app"],
+      "packages": ["@forgeax/engine-runtime", "@forgeax/engine-render", "@forgeax/engine-math", "@forgeax/engine-assets-runtime", "@forgeax/engine-font", "@forgeax/engine-app"],
       "risks": ["baseline", "dynamic", "churn", "behavioral", "fault", "recovery", "cleanup", "visual"],
       "phaseInputs": ["baseline", "dynamic", "churn", "behavioral", "fault", "recovery"],
       "evidence": {

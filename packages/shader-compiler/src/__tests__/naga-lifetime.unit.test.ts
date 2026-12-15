@@ -5,8 +5,8 @@ const handles = vi.hoisted(() => ({
   validated: [] as Array<{ free: ReturnType<typeof vi.fn> }>,
 }));
 
-vi.mock('@forgeax/engine-naga', async (original) => {
-  const actual = await original<typeof import('@forgeax/engine-naga')>();
+vi.mock('../naga/index.js', async (original) => {
+  const actual = await original<typeof import('../naga/index.js')>();
   return {
     ...actual,
     prepareNagaCompiler: async () => {

@@ -1566,7 +1566,7 @@ export async function bootstrapDawn(label, tape, options = {}) {
   let createDawn;
   let gpuGlobals;
   try {
-    ({ create: createDawn, globals: gpuGlobals } = await import('@forgeax/engine-dawn-node'));
+    ({ create: createDawn, globals: gpuGlobals } = await import('upstream-webgpu'));
   } catch (err) {
     fail(2, `[${label}] webgpu (dawn-node) import failed: ${err?.message ?? err}`);
   }
@@ -1610,9 +1610,9 @@ export async function bootstrapDawn(label, tape, options = {}) {
       maxUniformBufferBindingSize: adapter.limits.maxUniformBufferBindingSize,
     },
     deviceCaps: {
-      backendKind: devRes.value.device.caps.backendKind,
-      timestampQuery: devRes.value.device.caps.timestampQuery,
-      timestampPeriodNanoseconds: devRes.value.device.caps.timestampPeriodNanoseconds,
+      backendKind: 'webgpu',
+      timestampQuery: devRes.value.gpuDevice.features.has('timestamp-query'),
+      timestampPeriodNanoseconds: devRes.value.gpuDevice.features.has('timestamp-query') ? 1 : 0,
     },
   };
   console.log(`[${label}] Node Dawn backend: ${JSON.stringify(backend)}`);

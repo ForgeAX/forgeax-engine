@@ -39,13 +39,20 @@ import {
   VisibilityStateValue,
 } from '@forgeax/engine/render';
 import {
+  queryWaterBodySnapshot,
+  rotateWaterVector,
   WATER_BUOYANCY_RESOURCE,
   WATER_SYSTEM_RESOURCE,
+  type WaterBuoyancyState,
+  type WaterBuoyancyStep,
+  WaterQueryFlags,
+  type WaterSystem,
+} from '@forgeax/engine/water';
+import {
   WaterBuoyancy,
   WaterBuoyancyCompletion,
-  type WaterBuoyancyState,
   waterSceneSnapshot,
-} from '@forgeax/engine/runtime';
+} from '@forgeax/engine/water/scene';
 import {
   ChildOf,
   readPresentationWorldMatrix,
@@ -58,13 +65,6 @@ import {
   worldResolveSceneEntity,
 } from '@forgeax/engine/scene';
 import { err, ok, type WaterZoneAsset } from '@forgeax/engine/types';
-import {
-  queryWaterBodySnapshot,
-  rotateWaterVector,
-  type WaterBuoyancyStep,
-  WaterQueryFlags,
-  type WaterSystem,
-} from '@forgeax/engine/water';
 import { createWaterCameraControls } from '../../camera-controls';
 import { dressWaterStage, stageRuntimePanel } from '../../presentation';
 import { applyBoatControls } from './boat-controls';
@@ -80,6 +80,7 @@ import {
   START_POSITIONS,
   WATER_R5_PACKAGE,
 } from './identity';
+import { appWater } from '@forgeax/engine/water/app';
 import './style.css';
 import '../../settings-panel.css';
 import './experience.css';
@@ -131,6 +132,7 @@ async function main() {
     await createApp(
       canvas,
       {
+        water: appWater,
         plugins: [physics3d],
         uiRoot: node('controls-panel'),
         pointerLockAllowed: () => false,

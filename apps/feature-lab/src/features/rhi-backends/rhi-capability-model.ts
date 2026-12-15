@@ -1,6 +1,6 @@
-import { rhi as nullRhi } from '@forgeax/engine/rhi-debug/null-adapter';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { webgpuDevice } from './support/gpu';
+import { bootWebgl2App } from './support/webgl2-app';
 
 const BOOLEAN_CAPS = [
   'compute',
@@ -20,9 +20,9 @@ export default defineFeature({
   catalog: 'RHI capability model',
   kind: 'probe',
   summary:
-    'Backend kind, features, limits, and optional operations are plain queryable data on the renderer and on every RhiDevice; different backends answer the same questions with different data.',
+    'Backend kind, features, limits, and optional operations are plain queryable data on the renderer; different backends answer the same questions with honest data.',
   expect:
-    "All checks pass: renderer capabilities list backendKind plus boolean caps, adapter/device limits are numbers, caps.textureCompressionBc mirrors the device feature set, and a RhiNull device answers the same fields with backendKind 'null'.",
+    "All checks pass: renderer capabilities list backendKind plus boolean caps, WebGPU device limits are numbers, caps.textureCompressionBc mirrors the device feature set, and the WebGL2 backend answers the same fields with backendKind 'wgpu-webgl2'.",
   setup({ app }) {
     return {
       async checks() {
@@ -42,35 +42,35 @@ export default defineFeature({
         );
 
         const gpu = await webgpuDevice(checks);
-        if (gpu === undefined) return checks.items;
-        const { device } = gpu;
-        const limits = device.limits;
-        checks.ok(
-          'device limits are numbers',
-          typeof limits.maxBindGroups === 'number' &&
-            typeof limits.maxStorageBufferBindingSize === 'number',
-          `maxBindGroups=${limits.maxBindGroups} maxStorageBufferBindingSize=${limits.maxStorageBufferBindingSize}`,
-        );
-        checks.equal(
-          'caps.textureCompressionBc mirrors device.features',
-          device.caps.textureCompressionBc,
-          device.features.has('texture-compression-bc'),
-        );
-        checks.ok(
-          'device without timestamp-query reports timestampQuery false',
-          device.caps.timestampQuery === device.features.has('timestamp-query'),
-          `caps=${device.caps.timestampQuery} feature=${device.features.has('timestamp-query')}`,
-        );
+        if (gpu !== undefined) {
+          const { device } = gpu;
+          try {
+            const limits = device.limits;
+            checks.ok(
+              'device limits are numbers',
+              typeof limits.maxBindGroups === 'number' &&
+                typeof limits.maxStorageBufferBindingSize === 'number',
+              `maxBindGroups=${limits.maxBindGroups} maxStorageBufferBindingSize=${limits.maxStorageBufferBindingSize}`,
+            );
+            checks.equal(
+              'caps.textureCompressionBc mirrors adapter/device feature support',
+              caps.textureCompressionBc,
+              gpu.adapterFeatures.has('texture-compression-bc'),
+            );
+          } finally {
+            device.destroy();
+          }
+        }
 
-        const nullAdapter = await nullRhi.requestAdapter();
-        const nullDevice = nullAdapter.ok ? await nullAdapter.value.requestDevice() : undefined;
-        checks.ok('RhiNull device created', nullDevice?.ok === true);
-        if (nullDevice?.ok === true) {
-          checks.equal('RhiNull backendKind', nullDevice.value.caps.backendKind, 'null');
+        const webgl2 = await bootWebgl2App();
+        checks.ok('WebGL2 App booted', webgl2.ok, webgl2.ok ? undefined : webgl2.reason);
+        if (webgl2.ok) {
+          const webgl2Caps = webgl2.app.renderer.inspect().capabilities;
+          checks.equal('WebGL2 backendKind', webgl2Caps.backendKind, 'wgpu-webgl2');
           checks.equal(
-            'same cap fields on both backends',
-            Object.keys(nullDevice.value.caps).sort(),
-            Object.keys(device.caps).sort(),
+            'same cap fields across backends',
+            Object.keys(webgl2Caps).sort(),
+            Object.keys(caps).sort(),
           );
         }
         return checks.items;

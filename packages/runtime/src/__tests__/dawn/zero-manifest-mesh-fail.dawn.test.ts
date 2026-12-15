@@ -5,7 +5,7 @@
 // structured `RhiError shader-compile-failed` fires through
 // `Renderer.onError` when a `MeshRenderer` entity reaches the per-entity
 // loop in the zero-manifest path; this dawn test exercises the same
-// surface against the real wgpu-wasm + naga binding so the rhi-wgpu
+// surface against the real render-wasm + naga binding so the rhi-wgpu
 // path stays in lockstep with rhi-webgpu (charter P4 consistent
 // abstraction; OOS-4 dual-impl behaviour parity).
 //

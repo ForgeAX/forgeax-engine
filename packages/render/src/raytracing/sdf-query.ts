@@ -3,16 +3,9 @@ import {
   type MeshDistanceField,
   validateMeshDistanceField,
 } from '@forgeax/engine-geometry';
-import type { RhiDevice, RhiError, ShaderModule } from '@forgeax/engine-rhi';
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 import { ok, type Result } from '@forgeax/engine-types';
-import { createPackedRayQuery, type PackedRayQuery } from './query.js';
-import {
-  packReferenceRays,
-  type RayReferenceError,
-  type ReferenceRay,
-  rayGeometryKey,
-  rayReferenceFailure,
-} from './scene';
+import { type RayReferenceError, rayReferenceFailure } from './scene';
 import { packGeometricField, SDF_BRICK_EDGE, SdfFieldUpload } from './sdf-field-storage';
 import { SDF_INSTANCE_WGSL } from './sdf-instance-wgsl';
 import { appendSdfSceneCandidates } from './sdf-scene-candidates';
@@ -67,9 +60,6 @@ export function sdfInstanceKey(instance: SdfMeshInstance): string {
         ],
   ]);
 }
-export interface SdfQuery extends PackedRayQuery<'sdf'> {
-  readonly sources: readonly { readonly instanceId: number; readonly key: string }[];
-}
 export interface SdfQueryOptions {
   readonly maxSteps?: number;
   /** Ray distance favors diffuse coverage; clearance reduces reflection self-occlusion. */
@@ -88,152 +78,31 @@ export interface SdfSceneFieldPayload {
 }
 export const SDF_HIT_STRIDE = 64;
 export const SDF_INSTANCE_STRIDE = 144;
-export const SDF_SAMPLE_WGSL = `
-${SDF_INSTANCE_WGSL}
-struct Ray { origin: vec3f, tMin: f32, direction: vec3f, tMax: f32, mask: vec4u }
-struct SdfHit { state: vec4u, metrics: vec4f, position: vec4f, normal: vec4f }
-fn sdfTexel(m: Instance, c: vec3u) -> f32 {
-  if(m.error.w==1.0 || m.error.w==2.0){
-    let first=select(m.field.x,fields[m.field.x+4u],m.error.w==2.0);
-    let edge=${SDF_BRICK_EDGE}u;
-    let dims=(m.field.yzw+vec3u(edge-1u))/edge;
-    let b=c/edge;
-    let entry=fields[first+(b.z*dims.y+b.y)*dims.x+b.x];
-    let p=c%edge;let local=(p.z*edge+p.y)*edge+p.x;
-    return unpack2x16snorm(fields[first+entry+(local>>1u)])[local&1u]*m.extent.w;
-  }
-  return bitcast<f32>(fields[m.field.x+(c.z*m.field.z+c.y)*m.field.y+c.x]);
-}
-fn sdfValue(m: Instance, p: vec3f) -> f32 {
-  let q=clamp((p-m.origin.xyz)/m.origin.w,vec3f(0),vec3f(m.field.yzw-vec3u(1u)));
-  let cell=vec3u(min(floor(q),vec3f(m.field.yzw-vec3u(2u))));
-  let f=q-vec3f(cell); var value=0.0;
-  for(var z=0u;z<2u;z++){ for(var y=0u;y<2u;y++){for(var x=0u;x<2u;x++){
-    let c=cell+vec3u(x,y,z); let w=select(vec3f(1)-f,f,vec3u(x,y,z)>vec3u(0));
-    value+=sdfTexel(m,c)*w.x*w.y*w.z;
-  }}}
-  return value;
-}
-`;
-export const SDF_TRACE_WGSL = `${SDF_SAMPLE_WGSL}
-fn sdfNormal(m: Instance,p: vec3f) -> vec3f {
-  let h=select(m.origin.w,m.origin.w*0.5,m.error.w>0.5);let g=vec3f(sdfValue(m,p+vec3f(h,0,0))-sdfValue(m,p-vec3f(h,0,0)),
-    sdfValue(m,p+vec3f(0,h,0))-sdfValue(m,p-vec3f(0,h,0)),sdfValue(m,p+vec3f(0,0,h))-sdfValue(m,p-vec3f(0,0,h)));
-  let n=transpose(mat3x3f(m.inverse[0].xyz,m.inverse[1].xyz,m.inverse[2].xyz))*g;
-  return n/max(length(n),1e-20);
-}
-fn traceSdf(ray: Ray, instanceCount: u32, maxSteps: u32, rayDistanceExpansion: bool) -> SdfHit {
-var result=SdfHit(vec4u(${SdfQueryStatus.miss}u,0xffffffffu,0xffffffffu,0xffffffffu),vec4f(ray.tMax,0,0,0),vec4f(0),vec4f(0));
-  var totalSteps=0u;
-  for(var i=0u;i<instanceCount;i++){
-    if((sdfInstanceMask(i)&ray.mask.x)==0u){continue;}
-    if(!sdfInstanceValid(i)){result.state.x=${SdfQueryStatus.missingField}u;return result;}
-    let m=sdfInstanceAt(i);
-    let o=(m.inverse*vec4f(ray.origin,1)).xyz;let d=(m.inverse*vec4f(ray.direction,0)).xyz;
-    let visibility=m.error.w>0.5;let lo=select(m.origin.xyz,m.origin.xyz+vec3f(m.origin.w),visibility);
-    var near=ray.tMin;var far=ray.tMax;var overlap=true;
-    for(var axis=0u;axis<3u;axis++){
-      if(d[axis]==0.0){if(o[axis]<lo[axis]||o[axis]>m.extent[axis]){overlap=false;}}
-      else{let a=(lo[axis]-o[axis])/d[axis];let b=(m.extent[axis]-o[axis])/d[axis];near=max(near,min(a,b));far=min(far,max(a,b));}
-    }
-    if(!overlap||near>far||near>result.metrics.x){continue;}
-    var t=near;var status=${SdfQueryStatus.miss}u;var steps=0u;var insideHeuristic=0.0;
-    if(m.field.x==0xffffffffu){status=${SdfQueryStatus.missingField}u;}
-    else if(visibility){
-      let speed=length(d);var maxDistance=0.0;
-      for(var step=0u;step<maxSteps;step++){
-        steps++;let value=sdfValue(m,o+d*t);
-        if(step==0u && near==ray.tMin && value<0.0){insideHeuristic=1.0;}
-        maxDistance=max(maxDistance,value);
-        let expansionDistance=select(maxDistance,t*speed,rayDistanceExpansion);
-        let expansion=m.error.x*clamp(expansionDistance/(2.0*m.error.x),0.0,1.0);
-        // A zero sample at the first closed-interval contact is a surface even
-        // when clearance history has not accumulated any expansion yet.
-        if(value<=expansion){
-          t=clamp(t+(value-expansion)/speed,near,far);status=${SdfQueryStatus.visibilityHit}u;break;
-        }
-        let next=t+max(value,m.error.z)/speed;
-        if(next<=t){status=${SdfQueryStatus.stepBudget}u;break;}
-        t=next;
-        if(t>far+expansion/speed || t>result.metrics.x){break;}
-        if(step+1u==maxSteps){status=${SdfQueryStatus.stepBudget}u;}
-      }
-    }else {
-      for(var step=0u;step<maxSteps;step++){
-        if(t>far||t>result.metrics.x){break;}
-        steps++;let p=o+d*t;let value=sdfValue(m,p);
-        if(value < -m.error.x && step==0u && near==ray.tMin){status=${SdfQueryStatus.insideStart}u;break;}
-        if(value<=m.error.x+m.origin.w*0.02){status=${SdfQueryStatus.surfaceBand}u;break;}
-        let advance=(value-m.error.x)*0.9/length(d);
-        if(t+advance<=t){status=${SdfQueryStatus.stepBudget}u;break;}
-        t+=advance;
-        if(step+1u==maxSteps && t<=far){status=${SdfQueryStatus.stepBudget}u;}
-      }
-    }
-    totalSteps+=steps;
-    if(status!=${SdfQueryStatus.miss}u && t<=result.metrics.x){
-      var n=vec3f(0);if(status==${SdfQueryStatus.surfaceBand}u||status==${SdfQueryStatus.visibilityHit}u){n=sdfNormal(m,o+d*t);}
-      result=SdfHit(vec4u(status,m.ids.xyz),vec4f(t,m.error.y,0,insideHeuristic),vec4f(ray.origin+ray.direction*t,1),vec4f(n,0));
-    }
-  }
-  result.metrics.z=f32(totalSteps);return result;
-}
-`;
-export const SDF_QUERY_WGSL = `
-@group(0) @binding(0) var<storage,read> instances: array<RawInstance>;
-@group(0) @binding(1) var<storage,read> fields: array<u32>;
-@group(0) @binding(2) var<storage,read> rays: array<Ray>;
-@group(0) @binding(3) var<storage,read_write> hits: array<SdfHit>;
-@group(0) @binding(4) var<uniform> settings: vec4u;
-${SDF_TRACE_WGSL}
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3u){
- if(gid.x<arrayLength(&rays)){hits[gid.x]=traceSdf(rays[gid.x],settings.x,settings.y,settings.z==1u);}
-}
-`;
+export const SDF_SAMPLE_WGSL = RENDER_WGSL_ASSETS['raytracing__sdf_query/001']
+  .replaceAll('__FX_RTPL_0__', String(SDF_INSTANCE_WGSL))
+  .replaceAll('__FX_RTPL_1__', String(SDF_BRICK_EDGE));
+export const SDF_TRACE_WGSL = RENDER_WGSL_ASSETS['raytracing__sdf_query/002']
+  .replaceAll('__FX_RTPL_0__', String(SDF_SAMPLE_WGSL))
+  .replaceAll('__FX_RTPL_1__', String(SdfQueryStatus.miss))
+  .replaceAll('__FX_RTPL_2__', String(SdfQueryStatus.missingField))
+  .replaceAll('__FX_RTPL_3__', String(SdfQueryStatus.miss))
+  .replaceAll('__FX_RTPL_4__', String(SdfQueryStatus.missingField))
+  .replaceAll('__FX_RTPL_5__', String(SdfQueryStatus.visibilityHit))
+  .replaceAll('__FX_RTPL_6__', String(SdfQueryStatus.stepBudget))
+  .replaceAll('__FX_RTPL_7__', String(SdfQueryStatus.stepBudget))
+  .replaceAll('__FX_RTPL_8__', String(SdfQueryStatus.insideStart))
+  .replaceAll('__FX_RTPL_9__', String(SdfQueryStatus.surfaceBand))
+  .replaceAll('__FX_RTPL_10__', String(SdfQueryStatus.stepBudget))
+  .replaceAll('__FX_RTPL_11__', String(SdfQueryStatus.stepBudget))
+  .replaceAll('__FX_RTPL_12__', String(SdfQueryStatus.miss))
+  .replaceAll('__FX_RTPL_13__', String(SdfQueryStatus.surfaceBand))
+  .replaceAll('__FX_RTPL_14__', String(SdfQueryStatus.visibilityHit));
+export const SDF_QUERY_WGSL = RENDER_WGSL_ASSETS['raytracing__sdf_query/003'].replaceAll(
+  '__FX_RTPL_0__',
+  String(SDF_TRACE_WGSL),
+);
 
 /** One bounded snapshot. Missing field entries retain bounds so they cannot become sky. */
-export async function createSdfQuery(
-  device: RhiDevice,
-  compile: (
-    device: RhiDevice,
-    desc: { code: string; label?: string },
-  ) => Promise<Result<ShaderModule, RhiError>>,
-  source: readonly SdfMeshInstance[],
-  rays: readonly ReferenceRay[],
-  options: SdfQueryOptions = {},
-): Promise<Result<SdfQuery, RayReferenceError | RhiError>> {
-  if (!options || typeof options !== 'object' || Array.isArray(options))
-    return rayReferenceFailure('SDF query options must be an object');
-  const { maxSteps = 128, visibilityExpansion = 'clearance' } = options;
-  if (visibilityExpansion !== 'clearance' && visibilityExpansion !== 'ray-distance')
-    return rayReferenceFailure('SDF visibility expansion must be clearance or ray-distance');
-  const packed = packReferenceRays(rays);
-  if (!packed.ok) return packed;
-  if (source.length > 64 || !Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 1024)
-    return rayReferenceFailure('SDF profile allows 64 instances and 1..1024 steps', true);
-  const scene = packSdfScene(source);
-  if (!scene.ok) return scene;
-  const sources = source.map((instance) => ({
-    instanceId: instance.instanceId,
-    key: rayGeometryKey(
-      instance,
-      'missing' in instance.field ? 'missing' : instance.field.meshDigest,
-    ),
-  }));
-  const rayCount = rays.length;
-  const data = {
-    instances: scene.value.instances,
-    fields: scene.value.fields,
-    rays: packed.value,
-    hits: rays.length * SDF_HIT_STRIDE,
-    settings: new Uint8Array(
-      new Uint32Array([source.length, maxSteps, visibilityExpansion === 'ray-distance' ? 1 : 0, 0])
-        .buffer,
-    ),
-  };
-  const query = await createPackedRayQuery(device, compile, 'sdf', SDF_QUERY_WGSL, data, rayCount);
-  return query.ok ? ok({ ...query.value, sources }) : query;
-}
 
 /** Shared frozen scene packing for query, composition and diffuse transport kernels. */
 function sdfSceneCapacity(count: number, maximum: number, capacity: number) {

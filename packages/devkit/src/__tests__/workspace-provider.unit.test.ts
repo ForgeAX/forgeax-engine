@@ -10,8 +10,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
+import { createApp } from '@forgeax/engine-app';
 import {
-  createApp,
   createEngineWorkspaceRuntime,
   ENGINE_WORKSPACE_COMMAND_TOPIC,
   type EngineWorkspaceProjectHandle,
@@ -20,12 +20,12 @@ import {
   type EngineWorkspaceTarget,
   engineWorkspaceBrowserPlugin,
   engineWorkspaceResultService,
-} from '@forgeax/engine-app';
+} from '@forgeax/engine-app/workspace';
 import { AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
+import { createBackendHost } from '@forgeax/engine-devkit/host/backend';
+import { createHostAssembly } from '@forgeax/engine-devkit/host/protocol';
+import type { HostTransportClient } from '@forgeax/engine-devkit/host/transport';
 import { defineResource, World } from '@forgeax/engine-ecs';
-import { createBackendHost } from '@forgeax/engine-host/backend';
-import { createHostAssembly } from '@forgeax/engine-host/protocol';
-import type { HostTransportClient } from '@forgeax/engine-host/transport';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { preparePackProgram } from '@forgeax/engine-pack/runtime';
 import { definePackageId } from '@forgeax/engine-pack/source';

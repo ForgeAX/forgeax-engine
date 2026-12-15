@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { type BomItem, bom, bomTable } from '../bom';
 import { EditMesh } from '../mesh';
+import { type BomItem, bom, bomTable } from './helpers/bom';
 
 function cube(center: readonly [number, number, number] = [0, 0, 0]): EditMesh {
   const mesh = new EditMesh();

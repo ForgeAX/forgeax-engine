@@ -151,7 +151,11 @@ async function copyTreeZeroWasm(
       continue;
     }
     if (!entry.isFile()) continue;
-    if (entry.name.toLowerCase().endsWith('.wasm')) {
+    const lowerName = entry.name.toLowerCase();
+    if (
+      lowerName.endsWith('.wasm') ||
+      /^wasm\/rapier[23]d\.(?:provenance\.json|license)$/i.test(relPath)
+    ) {
       strippedWasm.push(relPath);
       continue;
     }

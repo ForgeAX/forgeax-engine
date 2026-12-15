@@ -1,6 +1,7 @@
 import { cone, cylinder, extrude, revolve, sphere, torus } from '../src/brep/build';
 import { measure } from '../src/brep/measure';
-import { countOps, OP_KINDS, type OpCounts } from '../src/brep/ops';
+import { OP_KINDS, type OpCounts } from '../src/brep/ops';
+import { countOps } from '../src/brep/__tests__/helpers/brep-test-wrappers';
 import { tessellate } from '../src/brep/tessellate';
 import type { Shape } from '../src/brep/types';
 import { validate } from '../src/brep/validate';

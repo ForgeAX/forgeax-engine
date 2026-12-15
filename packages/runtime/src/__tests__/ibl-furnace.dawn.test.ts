@@ -1,10 +1,9 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import type { Renderer } from '@forgeax/engine-render';
-import type { RhiInstance } from '@forgeax/engine-rhi';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { luminancePng, offscreenCanvas } from './hdr-evidence.fixture';
 import {
@@ -19,6 +18,7 @@ import {
 import { observeNativeDeviceRequests } from './native-device-work.fixture';
 import { shaderManifestUrl, shaderPublicationUrl } from './shader-manifest-url.fixture';
 import { unwrap } from './specular-aa.fixture';
+import type { RhiInstance } from './test-rhi-types.fixture';
 
 // A uniform white panorama is indistinguishable from the white fallback cube,
 // so readiness comes from the renderer's IBL binding receipt.

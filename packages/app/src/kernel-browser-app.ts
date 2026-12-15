@@ -24,7 +24,7 @@ import { APP_PHASE_CATALOG } from './types';
 export interface CreateKernelBrowserAppOptions extends CreateKernelRendererOptions {
   /** Optional pre-existing ECS `World`. */
   readonly world?: World | undefined;
-  /** Automatically bind `@forgeax/engine-debug-draw` `DebugDrawSource` (default `true`). */
+  /** Automatically bind `@forgeax/engine-render/debug-draw` `DebugDrawSource` (default `true`). */
   readonly enableDebugDraw?: boolean | undefined;
   /** Optional extra Cordis plugins installed alongside `kernelRenderHostPlugin`. */
   readonly plugins?: readonly Plugin[] | undefined;

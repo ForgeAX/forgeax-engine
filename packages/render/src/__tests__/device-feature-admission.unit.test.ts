@@ -1,6 +1,6 @@
-import type { RhiAdapter } from '@forgeax/engine-rhi';
 import { describe, expect, it } from 'vitest';
 import { deriveDeviceFeatureAdmission } from '../assembly/device-feature-admission.js';
+import type { RhiAdapter } from './test-rhi-types.fixture';
 
 function adapter(
   features: string[],

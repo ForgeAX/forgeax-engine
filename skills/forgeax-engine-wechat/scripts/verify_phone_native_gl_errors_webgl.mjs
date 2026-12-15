@@ -20,7 +20,7 @@ const collector = (await bundlePhoneDiagnostic('startup')).replace('__FORGEAX_PR
 const temporary = process.argv[4] ? undefined : await mkdtemp(resolve(tmpdir(), 'forgeax-wasm-collector-'));
 const nativeDirectory = resolve(process.argv[4] || temporary);
 if (temporary) {
-  const { buildNativeWgpu } = await import(pathToFileURL(resolve(engine, 'packages/wgpu-wasm/scripts/native-build.mjs')));
+  const { buildNativeWgpu } = await import(pathToFileURL(resolve(engine, 'packages/render-wasm/scripts/native-build.mjs')));
   await buildNativeWgpu({ out: nativeDirectory });
 }
 const nativeGlue = await readFile(resolve(nativeDirectory, 'wgpu-native.mjs'), 'utf8');
@@ -28,12 +28,12 @@ const wasm = await readFile(resolve(nativeDirectory, 'wgpu.wasm'));
 const { build } = createRequire(await realpath(resolve(engine, 'node_modules/tsup/dist/index.js')))('esbuild');
 const hostRequire = createRequire(resolve(engine, 'packages/platform-wechat/package.json'));
 const bundled = await build({ stdin: { contents: nativeGlue, resolveDir: nativeDirectory, sourcefile: 'wgpu-native.mjs' },
-  alias: { '@forgeax/engine/wgpu-wasm/native-host': hostRequire.resolve('@noble/hashes/sha2.js') },
+  alias: { '@forgeax/engine/render-wasm/native-host': hostRequire.resolve('@noble/hashes/sha2.js') },
   bundle: true, write: false, format: 'esm', platform: 'neutral', target: 'chrome70' });
 const glue = bundled.outputFiles[0].text;
 const server = createServer((request, response) => {
-  if (request.url === '/wgpu_wasm.js') { response.setHeader('Content-Type', 'text/javascript'); response.end(glue); }
-  else if (request.url === '/wgpu_wasm_bg.wasm') { response.setHeader('Content-Type', 'application/wasm'); response.end(wasm); }
+  if (request.url === '/render_wasm.js') { response.setHeader('Content-Type', 'text/javascript'); response.end(glue); }
+  else if (request.url === '/render_wasm_bg.wasm') { response.setHeader('Content-Type', 'application/wasm'); response.end(wasm); }
   else if (request.url === '/observer.js') { response.setHeader('Content-Type', 'text/javascript'); response.end(collector); }
   else { response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><canvas width="4" height="4"></canvas>'); }
 });
@@ -71,11 +71,11 @@ try {
       await import('/observer.js');
     });
     const result = await page.evaluate(async inject => {
-      const binding = await import('/wgpu_wasm.js');
+      const binding = await import('/render_wasm.js');
       const canvas = wx.createCanvas();
       await binding.initializeNativeWgpu({ surfaces: [canvas],
-        readWasm: async () => new Uint8Array(await (await fetch('/wgpu_wasm_bg.wasm')).arrayBuffer()),
-        instantiate: imports => WXWebAssembly.instantiate('wgpu_wasm_bg.wasm', imports) });
+        readWasm: async () => new Uint8Array(await (await fetch('/render_wasm_bg.wasm')).arrayBuffer()),
+        instantiate: imports => WXWebAssembly.instantiate('render_wasm_bg.wasm', imports) });
       const instance = await binding.RhiWgpuInstance.create();
       const adapter = await instance.requestAdapterWithCanvas(canvas);
       const device = await adapter.requestDevice({});

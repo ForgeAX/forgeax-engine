@@ -47,7 +47,7 @@ async function source(path: string, bytes: string): Promise<void> {
 async function checkout(name: string): Promise<readonly [string, string]> {
   const root = join(directory, name);
   const shader = join(root, 'packages/shader');
-  const vfx = join(root, 'packages/vfx-render');
+  const vfx = join(root, 'packages/vfx');
   const project = join(root, 'project/shaders');
   const extra = join(root, 'shared/shaders');
   await source(join(shader, 'src/nested/material.wgsl'), shaderSource);
@@ -58,7 +58,7 @@ async function checkout(name: string): Promise<readonly [string, string]> {
   await source(join(project, 'surface.wgsl'), projectSource);
   await source(join(extra, 'nested/helper.wgsl'), '#define_import_path game::helper\n');
   resolvedPackages.set('@forgeax/engine-shader/package.json', join(shader, 'package.json'));
-  resolvedPackages.set('@forgeax/engine-vfx-render/package.json', join(vfx, 'package.json'));
+  resolvedPackages.set('@forgeax/engine-vfx/package.json', join(vfx, 'package.json'));
   return [project, extra];
 }
 

@@ -98,7 +98,7 @@ impl WgpuKernelExecutor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kernel.ui-oracle.pass"),
             });
-        let ran = self.encode_native_ui_pass(&mut encoder, output_dyn_tex_id, backdrop_source)?;
+        let ran = self.encode_native_ui_pass(&mut encoder, output_dyn_tex_id, backdrop_source, None)?;
         self.queue.submit(std::iter::once(encoder.finish()));
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         Ok(ran)

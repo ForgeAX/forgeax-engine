@@ -123,10 +123,13 @@ impl BaseDocument {
 
         let pt3 = crate::util::PerfTimer::now();
         self.resolve_deferred_tasks();
-        // Flush background/mask images from style to dedicated storage on the
+        // Flush background/mask/content images from style to dedicated storage on the
         // nodes whose style changed (queued by the style traversal and by
         // pseudo-element box construction), fetching any not-yet-loaded images.
         self.flush_pending_style_images();
+        if std::mem::take(&mut self.pending_sync_image_fetches) {
+            self.handle_messages();
+        }
         phases_us[3] = pt3.elapsed_us_u32();
         timer.record_time("pconstruct");
 
@@ -235,9 +238,9 @@ impl BaseDocument {
         clock_drives_paint || scrollbar_expired || !damage.is_empty()
     }
 
-    fn resolve_transforms(&mut self, node_id: NodeId) -> Rect {
+    fn resolve_transforms(&mut self, node_id: NodeId) -> (Rect, bool) {
         let Some(node) = self.nodes.get(node_id) else {
-            return Rect::ZERO;
+            return (Rect::ZERO, false);
         };
         // Hidden subtrees retain hoisted/layout lists for restoration, but
         // their descendants may no longer have computed styles or live boxes.
@@ -247,7 +250,7 @@ impl BaseDocument {
         {
             self.nodes[node_id].cached_transform_overflow = None;
             self.nodes[node_id].geometry_version = self.geometry_version_gen;
-            return Rect::ZERO;
+            return (Rect::ZERO, false);
         }
 
         let scale = self.viewport.scale_f64();
@@ -281,9 +284,11 @@ impl BaseDocument {
             h
         };
         if can_reuse_cached {
-            if let Some((cached_sig, cached_rect)) = self.nodes[node_id].cached_transform_overflow {
+            if let Some((cached_sig, cached_rect, cached_has_transform)) =
+                self.nodes[node_id].cached_transform_overflow
+            {
                 if cached_sig == layout_sig {
-                    return cached_rect;
+                    return (cached_rect, cached_has_transform);
                 }
             }
         }
@@ -296,27 +301,27 @@ impl BaseDocument {
         } else {
             self.nodes[node_id].transform().as_deref().copied()
         };
-        let mut scroll_overflow = self.nodes[node_id].base_scroll_overflow;
-        let border = self.nodes[node_id].final_layout().border;
-        let parent_overflow = self.nodes[node_id].layout_style().overflow();
+        let final_layout = self.nodes[node_id].final_layout();
+        let border = final_layout.border;
+        let padding_box_w = (final_layout.size.width - border.left - border.right).max(0.0);
+        let padding_box_h = (final_layout.size.height - border.top - border.bottom).max(0.0);
+        let is_inline_root = self.nodes[node_id]
+            .flags
+            .contains(crate::node::NodeFlags::IS_INLINE_ROOT);
+        let parent_style = self.nodes[node_id].layout_style();
+        let parent_overflow = parent_style.overflow();
         let parent_scrolls =
             parent_overflow.x.is_scroll_container() || parent_overflow.y.is_scroll_container();
-        let mut include_scroll = |rect: Rect| {
-            let rect = Affine::scale(1.0 / scale).transform_rect_bbox(rect);
-            if parent_scrolls && (rect.x1 <= border.left as f64 || rect.y1 <= border.top as f64) {
-                return;
-            }
-            // Child bounds are border-relative; CSS scroll extents start at
-            // the parent's padding edge. Retain Taffy's padding/margin extent.
-            scroll_overflow.left = scroll_overflow.left.min(rect.x0 as f32 - border.left);
-            scroll_overflow.top = scroll_overflow.top.min(rect.y0 as f32 - border.top);
-            scroll_overflow.right = scroll_overflow.right.max(rect.x1 as f32 - border.left);
-            scroll_overflow.bottom = scroll_overflow.bottom.max(rect.y1 as f32 - border.top);
-        };
+        let parent_contained =
+            parent_scrolls || parent_style.contain().contains_scrollable_overflow();
+        drop(parent_style);
 
-        let w = self.nodes[node_id].final_layout().size.width as f64 * scale;
-        let h = self.nodes[node_id].final_layout().size.height as f64 * scale;
+        let w = final_layout.size.width as f64 * scale;
+        let h = final_layout.size.height as f64 * scale;
         let mut overflow = Rect::new(0.0, 0.0, w, h);
+
+        let mut child_scroll_rects: smallvec::SmallVec<[Rect; 8]> = smallvec::SmallVec::new();
+        let mut any_child_has_transform = false;
 
         let layout_children = std::mem::take(self.nodes[node_id].layout_children.get_mut());
 
@@ -328,9 +333,10 @@ impl BaseDocument {
                 if self.nodes[child_id].is_out_of_flow() {
                     continue;
                 }
-                let child_rect_in_self = self.resolve_transforms(child_id);
+                let (child_rect_in_self, child_has_transform) = self.resolve_transforms(child_id);
                 overflow = overflow.union(child_rect_in_self);
-                include_scroll(self.scroll_overflow_contribution(child_id, scale));
+                any_child_has_transform |= child_has_transform;
+                child_scroll_rects.push(self.scroll_overflow_contribution(child_id, scale));
             }
         }
         let hoisted_children =
@@ -339,9 +345,10 @@ impl BaseDocument {
             if !self.nodes.contains_key(child_id) {
                 continue;
             }
-            let child_rect_in_self = self.resolve_transforms(child_id);
+            let (child_rect_in_self, child_has_transform) = self.resolve_transforms(child_id);
             overflow = overflow.union(child_rect_in_self);
-            include_scroll(self.scroll_overflow_contribution(child_id, scale));
+            any_child_has_transform |= child_has_transform;
+            child_scroll_rects.push(self.scroll_overflow_contribution(child_id, scale));
         }
         *self.nodes[node_id].hoisted_children.borrow_mut() = hoisted_children;
         for pseudo in [self.nodes[node_id].before(), self.nodes[node_id].after()] {
@@ -349,9 +356,38 @@ impl BaseDocument {
             if self.nodes[pseudo].is_out_of_flow() {
                 continue;
             }
-            let child_rect_in_self = self.resolve_transforms(pseudo);
+            let (child_rect_in_self, child_has_transform) = self.resolve_transforms(pseudo);
             overflow = overflow.union(child_rect_in_self);
-            include_scroll(self.scroll_overflow_contribution(pseudo, scale));
+            any_child_has_transform |= child_has_transform;
+            child_scroll_rects.push(self.scroll_overflow_contribution(pseudo, scale));
+        }
+
+        // CSS Overflow 3 §2.2: when a descendant carries a CSS transform, Taffy's
+        // pre-transform `base_scroll_overflow` retains that child's untransformed
+        // ghost box (e.g. a pin at `left: 98%; transform: translateX(-50%)`).
+        // Recompute from this box's own padding box + children's transformed
+        // contributions instead of unioning with the stale untransformed extent.
+        let mut scroll_overflow = if any_child_has_transform && !is_inline_root {
+            taffy::Rect {
+                left: 0.0,
+                top: 0.0,
+                right: padding_box_w,
+                bottom: padding_box_h,
+            }
+        } else {
+            self.nodes[node_id].base_scroll_overflow
+        };
+        for rect in child_scroll_rects {
+            let rect = Affine::scale(1.0 / scale).transform_rect_bbox(rect);
+            if parent_scrolls && (rect.x1 <= border.left as f64 || rect.y1 <= border.top as f64) {
+                continue;
+            }
+            // Child bounds are border-relative; CSS scroll extents start at
+            // the parent's padding edge.
+            scroll_overflow.left = scroll_overflow.left.min(rect.x0 as f32 - border.left);
+            scroll_overflow.top = scroll_overflow.top.min(rect.y0 as f32 - border.top);
+            scroll_overflow.right = scroll_overflow.right.max(rect.x1 as f32 - border.left);
+            scroll_overflow.bottom = scroll_overflow.bottom.max(rect.y1 as f32 - border.top);
         }
 
         self.nodes[node_id]
@@ -370,7 +406,10 @@ impl BaseDocument {
         };
 
         let result = full.transform_rect_bbox(overflow);
-        self.nodes[node_id].cached_transform_overflow = Some((layout_sig, result));
+        let exposes_transform =
+            transform.is_some() || (!parent_contained && any_child_has_transform);
+        self.nodes[node_id].cached_transform_overflow =
+            Some((layout_sig, result, exposes_transform));
         self.nodes[node_id].geometry_version = self.geometry_version_gen;
         if self.nodes[node_id].is_out_of_flow() {
             // Ensure any intervening stacking-context ancestor along the DOM chain
@@ -393,7 +432,7 @@ impl BaseDocument {
                 cur = p.parent.or_else(|| p.shadow_host_id());
             }
         }
-        result
+        (result, exposes_transform)
     }
 
     /// The resolved box's contribution to its parent's scroll range. A
@@ -439,7 +478,9 @@ impl BaseDocument {
         }
         rect = Affine::scale(scale).transform_rect_bbox(rect);
         if let Some(transform) = node.transform().as_deref() {
-            rect = rect.union(transform.transform_rect_bbox(rect));
+            // CSS Overflow 3 §2.2: transformed elements contribute their transformed
+            // bounding box to scrollable overflow, not the union with their pre-transform box.
+            rect = transform.transform_rect_bbox(rect);
         }
         rect + kurbo::Vec2::new(
             layout.location.x as f64 * scale,

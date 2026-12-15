@@ -1,9 +1,9 @@
 import { AnimationPlayer, AnimationTargetId } from '@forgeax/engine/animation';
+import { Skin } from '@forgeax/engine/geometry/skinning';
 import { model, rig, sel } from '@forgeax/engine/modeling';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import { ChildOf, Name, Transform } from '@forgeax/engine/scene';
-import { Skin } from '@forgeax/engine/skinning';
 import { type MaterialAsset, ok } from '@forgeax/engine/types';
 
 type Point = [number, number, number];

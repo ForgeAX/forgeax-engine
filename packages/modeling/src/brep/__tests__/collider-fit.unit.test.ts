@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { box, cylinder, sphere, torus } from '../build';
-import { colliderFit } from '../collider-fit';
 import type { Shape } from '../types';
+import { colliderFit } from '../validate';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!r.ok) throw new Error(JSON.stringify(r.error));

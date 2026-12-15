@@ -17,6 +17,7 @@ import {
   Grid2X2,
   HardDrive,
   List,
+  Package,
   Settings2,
   Shapes,
   Star,
@@ -69,11 +70,19 @@ import {
   buildKindFilters,
   deriveViewItems,
   fileKindLabel,
+  findLibrarySearchMatches,
   nextSortState,
   setSortDir,
   toggleFilterId,
 } from './derived-view';
-import { dirOfPath, normalizePathInput, viewItemKey } from './format';
+import {
+  LIBRARIES_ROOT_PATH,
+  folderDepthOf,
+  isEngineLibrary,
+  normalizePathInput,
+  parentFolderPath,
+  viewItemKey,
+} from './format';
 import { familyIcon, itemIcon, kindIcon } from './icons';
 import { assetSourcePath, projectCatalog, visibleCatalogFolders, type CatalogAsset, type PackSourceRow } from './workspace-catalog';
 import { ResizeHandle, useLocalSize } from './resize-handle';
@@ -260,9 +269,31 @@ export function ContentBrowserPanel({
   const projectLabel = project?.name ?? project?.root ?? 'No project';
   const htmlFiles = currentCatalog?.htmlFiles ?? EMPTY_HTML_FILES;
   const htmlListingIssue = currentCatalog?.htmlIssue ?? '';
-  const catalog = useMemo(() => projectCatalog({ root: project?.root ?? '', assetRoots: project?.assetRoots ?? EMPTY_HTML_FILES, assets: snapshot.assets ?? [], sources: packSources, htmlFiles }), [project?.root, project?.assetRoots, snapshot.assets, packSources, htmlFiles]);
+  const [showEngineContent, setShowEngineContent] = useState<boolean>(() => {
+    try {
+      return globalThis.localStorage?.getItem('view.cb.showEngineContent') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const mountedAssetLibraries = project?.assetLibraries ?? EMPTY_HTML_FILES;
+  const hasMountedLibraries = mountedAssetLibraries.length > 0;
+  const catalog = useMemo(
+    () => projectCatalog({
+      root: project?.root ?? '',
+      assetRoots: project?.assetRoots ?? EMPTY_HTML_FILES,
+      assetLibraries: mountedAssetLibraries,
+      showEngineContent,
+      assets: snapshot.assets ?? [],
+      sources: packSources,
+      htmlFiles,
+    }),
+    [project?.root, project?.assetRoots, mountedAssetLibraries, showEngineContent, snapshot.assets, packSources, htmlFiles],
+  );
   const files = catalog.files;
   const folders = catalog.folders;
+  const projectFolders = useMemo(() => folders.filter((entry) => !entry.librarySpecifier), [folders]);
+  const libraryFolders = useMemo(() => folders.filter((entry) => Boolean(entry.librarySpecifier)), [folders]);
   const readPreview = useCallback(async (path: string, options?: { signal?: AbortSignal }) => {
     if (!client?.transport.request) return null;
     previewRead.current?.dispose();
@@ -353,7 +384,7 @@ export function ContentBrowserPanel({
   const sortButtonRef = useRef<HTMLButtonElement>(null);
   const settingsButtonRef = useRef<HTMLButtonElement>(null);
   const splitRef = useRef<HTMLDivElement>(null);
-  const [groups, setGroups] = useState({ favorites: true, project: true });
+  const [groups, setGroups] = useState({ favorites: true, project: true, libraries: true });
   const [favorites, setFavorites] = useState(new Set<string>());
   const [collapsed, setCollapsed] = useState(new Set<string>());
   const [expandedPacks, setExpandedPacks] = useState<Set<string>>(new Set());
@@ -417,6 +448,18 @@ export function ContentBrowserPanel({
     [activeFamilies, activeKinds, expandedPacks, folder, folders, labeledFiles, query, revealFocus, sortState],
   );
   const { viewItems, foldersInPath, searchActive } = derived;
+  const activeFolder = useMemo(() => folders.find((entry) => entry.path === folder), [folders, folder]);
+  const isLibraryLocation = folder === LIBRARIES_ROOT_PATH || Boolean(activeFolder?.librarySpecifier);
+  const librarySearchSummary = useMemo(() => {
+    if (!searchActive || isLibraryLocation || folder === '' || libraryFolders.length === 0) return null;
+    const summary = findLibrarySearchMatches({
+      files: labeledFiles,
+      searchQuery: query,
+      activeFamilies,
+      activeKinds,
+    });
+    return summary.matchCount > 0 ? summary : null;
+  }, [activeFamilies, activeKinds, folder, isLibraryLocation, labeledFiles, libraryFolders.length, query, searchActive]);
   const assetFacts = useMemo(() => new Map(files.flatMap(file => file.assets.map(asset =>
     [asset.guid, { publicationId: asset.publicationId, lifecycle: asset.lifecycle }] as const))), [files]);
   const onVisibleAssets = useCallback((guids: string[]) => {
@@ -504,7 +547,7 @@ export function ContentBrowserPanel({
       await client.selectTab(VIEW_WORKSPACE_TAB_ID, { signal: lease.signal });
       if (!current() || !await revealPanel() || !current()) return false;
       const history = historyRef.current;
-      const directory = dirOfPath(file.path);
+      const directory = parentFolderPath(file.path, file.librarySpecifier);
       if (history.history[history.historyIndex] !== directory) {
         const nextHistory = [...history.history.slice(0, history.historyIndex + 1), directory];
         setHistory(nextHistory);
@@ -627,11 +670,26 @@ export function ContentBrowserPanel({
     cancelReveal();
     userMovedEpoch.current = openEpoch.current;
     const normalized = normalizePathInput(path);
-    if (normalized === folder || (normalized !== '' && !folders.some(entry => entry.path === normalized))) return;
+    const validLibrariesRoot = normalized === LIBRARIES_ROOT_PATH && hasMountedLibraries;
+    if (normalized === folder || (normalized !== '' && !validLibrariesRoot && !folders.some(entry => entry.path === normalized))) return;
     const next = history.slice(0, historyIndex + 1);
     next.push(normalized);
     setHistory(next);
     setHistoryIndex(next.length - 1);
+  };
+
+  const toggleShowEngineContent = (checked: boolean) => {
+    setShowEngineContent(checked);
+    try {
+      globalThis.localStorage?.setItem('view.cb.showEngineContent', checked ? 'true' : 'false');
+    } catch { /* ignore storage restrictions */ }
+    if (!checked && activeFolder?.librarySpecifier && isEngineLibrary(activeFolder.librarySpecifier)) {
+      const fallback = project?.assetRoots?.[0] ?? '';
+      const next = history.slice(0, historyIndex + 1);
+      next.push(fallback);
+      setHistory(next);
+      setHistoryIndex(next.length - 1);
+    }
   };
 
   const selectItem = (item: CBViewItem, event?: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'shiftKey'>) => {
@@ -926,10 +984,35 @@ export function ContentBrowserPanel({
               </button>
               {groups.project ? (
                 <div className="cb-source-group-body">
-                  {visibleCatalogFolders(folders, collapsed).map((entry) => renderTreeRow(entry.path, entry.name, entry.path.split('/').length - 1))}
+                  {visibleCatalogFolders(projectFolders, collapsed).map((entry) => renderTreeRow(entry.path, entry.name, folderDepthOf(entry)))}
                 </div>
               ) : null}
             </section>
+            {hasMountedLibraries ? (
+              <section className="cb-source-group" data-source-group="libraries">
+                <button
+                  type="button"
+                  data-action={CONTENT_BROWSER_ACTIONS.toggleSourceGroup}
+                  className={`cb-source-group-head${folder === LIBRARIES_ROOT_PATH ? ' is-sel' : ''}${groups.libraries ? '' : ' collapsed'}`}
+                  aria-expanded={groups.libraries}
+                  onClick={() => navigate(LIBRARIES_ROOT_PATH)}
+                  onDoubleClick={() => setGroups((current) => ({ ...current, libraries: !current.libraries }))}
+                  onContextMenu={(event) => showMenu(event, folderMenu(LIBRARIES_ROOT_PATH, t('contentBrowser.libraries')))}
+                >
+                  <span className="cb-source-chev" onClick={(event) => { event.stopPropagation(); setGroups((current) => ({ ...current, libraries: !current.libraries })); }}><ChevronDown size={12} /></span>
+                  <Package className="cb-source-group-icon" size={15} />
+                  <span className="cb-source-group-name">{t('contentBrowser.libraries')}</span>
+                  <span className="cb-source-badge">{t('contentBrowser.readOnlyBadge')}</span>
+                </button>
+                {groups.libraries ? (
+                  <div className="cb-source-group-body">
+                    {libraryFolders.length
+                      ? visibleCatalogFolders(libraryFolders, collapsed).map((entry) => renderTreeRow(entry.path, entry.name, folderDepthOf(entry)))
+                      : <div className="cb-source-empty">{t('contentBrowser.noVisibleLibraries')}</div>}
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
           </div>
         </aside>
         <ResizeHandle
@@ -947,7 +1030,8 @@ export function ContentBrowserPanel({
               <CBNavigationBar
                 currentPath={folder}
                 projectLabel={projectLabel}
-                allDirs={folders.map((entry) => entry.path)}
+                librariesLabel={t('contentBrowser.libraries')}
+                folders={folders}
                 canGoBack={historyIndex > 0}
                 canGoForward={historyIndex < history.length - 1}
                 refreshDisabled={!project || loading}
@@ -976,6 +1060,29 @@ export function ContentBrowserPanel({
               {loading ? <div role="status">{t('contentBrowser.loading')}</div> : null}
               {actionError ? <div role="alert">{actionError}</div> : null}
               {htmlListingIssue ? <div role="status">{htmlListingIssue}</div> : null}
+              {librarySearchSummary ? (
+                <div className="cb-library-search-banner" role="status">
+                  <span className="cb-library-search-text">
+                    {librarySearchSummary.libraries.length === 1
+                      ? t('contentBrowser.libraryMatchesSingle', {
+                        count: librarySearchSummary.matchCount,
+                        library: librarySearchSummary.libraries[0]!,
+                      })
+                      : t('contentBrowser.libraryMatchesMultiple', {
+                        count: librarySearchSummary.matchCount,
+                        libraries: librarySearchSummary.libraries.length,
+                      })}
+                  </span>
+                  <Button
+                    size="compact"
+                    variant="quiet"
+                    data-action={CONTENT_BROWSER_ACTIONS.navigate}
+                    onClick={() => navigate(librarySearchSummary.targetPath)}
+                  >
+                    {t('contentBrowser.viewLibraryMatches')}
+                  </Button>
+                </div>
+              ) : null}
               {loadFailed ? (
                 <EmptyState
                   className="cb-empty"
@@ -1023,7 +1130,13 @@ export function ContentBrowserPanel({
                     ? t('contentBrowser.statusSelected', { count: viewItems.length, selected: selectedIds.size })
                     : t('contentBrowser.statusCount', { count: viewItems.length })}
                 </span>
-                <span>{folder || projectLabel}</span>
+                <span>
+                  {folder === LIBRARIES_ROOT_PATH
+                    ? `${t('contentBrowser.libraries')} · ${t('contentBrowser.readOnlyBadge')}`
+                    : activeFolder?.readOnly
+                      ? `${folder} · ${t('contentBrowser.readOnlyBadge')}`
+                      : (folder || projectLabel)}
+                </span>
               </footer>
             </div>
             {detailPanelOpen ? (
@@ -1043,7 +1156,7 @@ export function ContentBrowserPanel({
                     <CBPreviewPanel
                       key={`${previewOwnerKey}:${previewKey ?? ''}`}
                       previewItem={previewItem}
-                      detailTabs={client && detailTabs ? detailContributions.filter(contribution => {
+                      detailTabs={client && detailTabs && !previewItem?.readOnly ? detailContributions.filter(contribution => {
                         if (!previewItem || previewItem.type === 'folder') return false;
                         const isFile = previewItem.type === 'file';
                         const sourcePath = isFile ? previewItem.diskPath : previewItem.packPath;
@@ -1055,7 +1168,7 @@ export function ContentBrowserPanel({
                       foldersInPath={folders}
                       diskFiles={labeledFiles}
                       projectLabel={projectLabel}
-                      readPreview={readPreview}
+                      readPreview={previewItem?.readOnly ? undefined : readPreview}
                       onOpenAsset={activateItem}
                       onClose={() => setDetailPanelExpanded(false)}
                       onDrag={(delta) => {
@@ -1193,6 +1306,14 @@ export function ContentBrowserPanel({
               setDetailPanelOpen(checked);
               setDetailPanelExpanded(false);
             }}
+          />
+          <Switch
+            layout="row"
+            className="cb-settings-switch-row"
+            label={t('contentBrowser.actions.showEngineContent')}
+            checked={showEngineContent}
+            data-action={CONTENT_BROWSER_ACTIONS.toggleEngineContent}
+            onCheckedChange={toggleShowEngineContent}
           />
           {client && project ? <Button variant="quiet" size="compact" aria-expanded={runtimeOpen} onClick={() => {
             setRuntimeOpen(!runtimeOpen);

@@ -12,7 +12,6 @@
 import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
 import type { AssetRegistry, CatalogSource } from '@forgeax/engine-assets-runtime';
 import type { AudioBackend } from '@forgeax/engine-audio';
-import type { DebugDrawSource } from '@forgeax/engine-debug-draw';
 import type { TimePolicy, World } from '@forgeax/engine-ecs';
 import type { ActionConfig, InputBackend } from '@forgeax/engine-input';
 import type { PhysicsWorld, PhysicsWorld2D } from '@forgeax/engine-physics';
@@ -21,6 +20,7 @@ import type { Context, Plugin, PluginPrograms } from '@forgeax/engine-plugin';
 import type { Profiler } from '@forgeax/engine-profiler';
 import type {
   GpuPassTimingOptions,
+  InstallReceivedWorldSystems,
   OutputColorSpace,
   RenderError,
   Renderer,
@@ -30,8 +30,9 @@ import type {
   SsrAdmissionIdentity,
   ViewportOutputExtension,
 } from '@forgeax/engine-render';
+import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import type { BundlerOptions as RenderBundlerOptions } from '@forgeax/engine-render/internal/host-contract';
-import type { RhiError } from '@forgeax/engine-rhi';
+import type { CreateKernelWater } from '@forgeax/engine-render/kernel';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import type { EngineEnvironmentError } from '@forgeax/engine-runtime';
 import type {
@@ -39,6 +40,7 @@ import type {
   Result,
   RuntimeAssetBinding,
 } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 
 import type { AssetRuntimeAssemblyError } from './asset-runtime-catalog';
 import type { AppError, AppErrorCode } from './errors';
@@ -146,6 +148,21 @@ export interface CanvasDrawingBufferSize {
 }
 
 /**
+ * Water for an App: `appWater` of `@forgeax/engine/water/app`. An App without it loads no water
+ * module, draws no water and refuses water content.
+ */
+export interface AppWater {
+  /** The World install, with its fluid impulse route when a render Worker steps the fluid. */
+  readonly plugin: (options: { readonly fluidImpulses?: 'publish' }) => Plugin;
+  /** What a kernel render host draws and simulates for water. */
+  readonly kernel: CreateKernelWater;
+  /** Features an Engine Worker publishes when a render Worker owns the Renderer. */
+  readonly sourceFeatures: () => readonly RenderFeature<unknown>[];
+  /** The reconcile a render Worker runs on the World it receives. */
+  readonly receivedWorld: InstallReceivedWorldSystems;
+}
+
+/**
  * Options for createApp(canvas, opts?, bundler?) from @forgeax/engine/app/browser.
  *
  * feat-20260608-create-app-param-surface-trim / M2 / D-3: self-describing
@@ -187,6 +204,8 @@ export interface CreateAppOptions extends InputAttachOptions {
   readonly assetRuntimeBinding?: RuntimeAssetBinding;
   /** Producer-owned render features forwarded to the renderer unchanged. */
   readonly features?: readonly RenderFeature<unknown>[];
+  /** Water for this App; with `execution`, the execution bootstrap returns it instead. */
+  readonly water?: AppWater;
   /** Standard profile forwarded to the single renderer-owned pipeline. */
   readonly standardProfile?: RenderProfile;
   /**
@@ -267,8 +286,8 @@ export interface CreateAppOptions extends InputAttachOptions {
    * `snap.action(name).isPressed()`. Duplicate action names follow last-wins
    * semantics (D-8).
    *
-   * This is canvas-form only. Assemble-form hosts insert the
-   * `INPUT_MAP_KEY` Resource directly.
+   * This is canvas-form only. Assemble-form hosts and Pack game plugins call
+   * `installInputMap(world, map)`.
    */
   readonly inputMap?: readonly ActionConfig[] | undefined;
   /** Source-realm admission, sampled after update; UI-only preserves pending scene edits. */
@@ -297,8 +316,8 @@ export interface AppHostAdapter extends BundlerOptions {
   readonly configurationHost?: import('./configuration-core').EngineConfigurationHost;
   /** Host-only audio owner, constructed after configuration in every execution placement. */
   readonly createHostAudio?: (
-    options?: import('@forgeax/engine-audio-webaudio').HostAudioConsumerOptions,
-  ) => import('@forgeax/engine-audio-webaudio').HostAudioConsumer;
+    options?: import('@forgeax/engine-audio/webaudio').HostAudioConsumerOptions,
+  ) => import('@forgeax/engine-audio/webaudio').HostAudioConsumer;
   /**
    * Attach the optional recorder to the WebGPU device a kernel created for itself. Called
    * before the kernel creates a resource on `device`; `surface` is the canvas context the

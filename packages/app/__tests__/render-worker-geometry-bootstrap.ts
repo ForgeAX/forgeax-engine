@@ -14,7 +14,7 @@ import {
   type RenderFeature,
 } from '@forgeax/engine-render';
 import { MorphWeights, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { ok, type MaterialAsset } from '@forgeax/engine-types';
 import type { ExecutionBootstrapEntry } from '../src/execution/bootstrap-entry';
 

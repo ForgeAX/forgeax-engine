@@ -1,10 +1,14 @@
-import { RAY_QUERY_FEATURE, type RhiAdapter } from '@forgeax/engine-rhi';
 import {
   STANDARD_PARALLAX_DISPLACEMENT_BIT,
   type StandardSharedTransmissionHost,
   standardMaskHasBit,
   standardSharedTransmissionConflicts,
 } from '@forgeax/engine-shader';
+import {
+  RAY_QUERY_FEATURE,
+  type RhiFeatures,
+  type RhiLimits,
+} from '@forgeax/engine-types/internal/rhi';
 import { ATMOSPHERE_REQUIRED_SAMPLED_TEXTURES } from '../environment/capability';
 import { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '../prepare/extended-lighting/resources';
 import type { MaterialSnapshot } from '../render-system-extract';
@@ -131,7 +135,10 @@ const SAMPLED_TEXTURE_TIERS: readonly number[] = [
   STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES,
 ];
 
-type AdapterFeatureProbe = Pick<RhiAdapter, 'features'> & Partial<Pick<RhiAdapter, 'limits'>>;
+type AdapterFeatureProbe = {
+  readonly features: RhiFeatures;
+  readonly limits?: Partial<RhiLimits> | undefined;
+};
 
 export function deriveDeviceFeatureAdmission(adapter: AdapterFeatureProbe): DeviceFeatureAdmission {
   const requiredFeatures: GPUFeatureName[] = OPTIONAL_ADAPTER_FEATURES.filter((feature) =>

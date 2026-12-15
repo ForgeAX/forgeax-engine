@@ -4,6 +4,11 @@ import { componentSchema } from '@forgeax/engine-ecs/internal';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { decodeReplicationPacket, isReplicationDataPacket } from './codec';
 import { NetError } from './errors';
+import {
+  type ReplicaInterpolation,
+  ReplicaPresentation,
+  type ReplicaPresentedValue,
+} from './interpolation';
 import type { ReplicationLimits, ReplicationProfile } from './profile';
 import type { ReplicationDataPacket } from './protocol';
 
@@ -26,9 +31,23 @@ export class ReplicaCoordinator {
   #epoch = -1;
   #lastSequence = 0;
   #stopped = false;
-  constructor(world: World, profile: ReplicationProfile) {
+  readonly #presentation: ReplicaPresentation | undefined;
+  constructor(world: World, profile: ReplicationProfile, interpolation?: ReplicaInterpolation) {
     this.#world = world;
     this.#profile = profile;
+    this.#presentation = interpolation && new ReplicaPresentation(interpolation);
+  }
+  /** Move presentation time forward. Call once per presented frame. */
+  advance(deltaSeconds: number): void {
+    this.#presentation?.advance(deltaSeconds);
+  }
+  /**
+   * The interpolated value of an interpolated component, or undefined when the
+   * component is not interpolated or the entity does not have it.
+   * `readComponent` keeps returning what the authority sent.
+   */
+  present(id: number, component: Component): ReplicaPresentedValue | undefined {
+    return this.#presentation?.present(id, component);
   }
   entityFor(id: number): EntityHandle | undefined {
     return this.#entities.get(id);
@@ -53,6 +72,7 @@ export class ReplicaCoordinator {
   clear(): void {
     for (const entity of this.#entities.values()) this.#world.despawn(entity).unwrap();
     this.#entities.clear();
+    this.#presentation?.clear();
     this.#epoch = -1;
     this.#lastSequence = 0;
     this.#lastTick = 0;
@@ -190,6 +210,8 @@ export class ReplicaCoordinator {
       if (packet.epoch > this.#epoch) {
         for (const entity of this.#entities.values()) this.#world.despawn(entity).unwrap();
         this.#entities.clear();
+        // A new epoch is a discontinuity: nothing blends across it.
+        this.#presentation?.clear();
       }
       for (const record of packet.entities)
         if (record.kind === 'upsert' && !this.#entities.has(record.id))
@@ -204,6 +226,7 @@ export class ReplicaCoordinator {
             if (entry.operation === 'remove') {
               const removal = this.#world.removeComponent(entity, component);
               if (!removal.ok) throw removal.error;
+              this.#presentation?.drop(record.id, component);
               continue;
             }
             const data = Object.fromEntries(
@@ -222,6 +245,11 @@ export class ReplicaCoordinator {
               ? this.#world.set(entity, component, data)
               : this.#world.addComponent(entity, { component, data });
             if (!write.ok) throw write.error;
+            this.#presentation?.accept(
+              record.id,
+              component,
+              this.#world.get(entity, component).unwrap() as Record<string, unknown>,
+            );
           }
         }
       for (const record of packet.entities)
@@ -230,6 +258,7 @@ export class ReplicaCoordinator {
           if (entity === undefined) throw new Error(`missing despawn entity ${record.id}`);
           this.#world.despawn(entity).unwrap();
           this.#entities.delete(record.id);
+          this.#presentation?.drop(record.id);
         }
       this.#epoch = packet.epoch;
       this.#lastSequence = packet.sequence;
@@ -249,8 +278,9 @@ export class ReplicaCoordinator {
 export function createReplicaCoordinator(
   world: World,
   profile: ReplicationProfile,
+  interpolation?: ReplicaInterpolation,
 ): ReplicaCoordinator {
-  return new ReplicaCoordinator(world, profile);
+  return new ReplicaCoordinator(world, profile, interpolation);
 }
 export function applyReplicationPacket(
   replica: ReplicaCoordinator,

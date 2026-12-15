@@ -57,16 +57,19 @@ const child = spawn(executable, ['--smoke', '--report-dir', reportDir, ...proces
 let exited = false;
 const exit = new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', (code, signal) => { exited = true; resolve({ code, signal }); }); });
 const deadline = Date.now() + 120000;
+const timedOut = last => 'Tauri smoke timed out ' + (last ? 'after' : 'before') + ' the Host reported: ' + JSON.stringify({ phase: last?.phase, visibility: last?.visibility, startupError: last?.startupError }) + (last?.visibility === 'hidden' ? '; the WebView document is hidden, so its scripts and frames are suspended. Run the smoke in an unlocked desktop session with the window on screen' : '');
 let captured = false;
+let last;
 try {
 while (!exited && Date.now() < deadline) {
   try {
     const report = JSON.parse(await readFile(resolve(reportDir, 'report.json'), 'utf8'));
+    last = report;
     captured ||= report.snapshot === 'webview-ready.png';
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
   await setTimeout(100);
 }
-if (!exited) throw new Error('Tauri smoke timed out');
+if (!exited) throw new Error(timedOut(last));
 const status = await exit;
 const report = JSON.parse(await readFile(resolve(reportDir, 'report.json'), 'utf8'));
 const digest = async path => createHash('sha256').update(await readFile(path)).digest('hex');
@@ -90,7 +93,7 @@ mod storage;
 #[cfg(any(target_os = "windows", target_os = "android"))]
 mod asset_server;
 
-struct HostState { report_dir: Option<PathBuf>, report: Mutex<serde_json::Value>, closing: AtomicBool }
+struct HostState { report_dir: Option<PathBuf>, report: Mutex<serde_json::Value>, closing: AtomicBool, occlusion_ignored: AtomicBool }
 
 fn save(state: &HostState) -> Result<(), String> {
     if let Some(directory) = &state.report_dir {
@@ -111,12 +114,32 @@ fn smoke_report(window: tauri::WebviewWindow, state: tauri::State<'_, HostState>
     let phase = report["phase"].as_str().unwrap_or("").to_owned();
     #[cfg(target_os = "macos")]
     let viewport = report["viewport"]["innerWidth"].as_f64().zip(report["viewport"]["innerHeight"].as_f64());
-    report["native"] = serde_json::json!({ "tauri": tauri::VERSION, "os": std::env::consts::OS, "arch": std::env::consts::ARCH });
+    report["native"] = serde_json::json!({ "tauri": tauri::VERSION, "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "occlusionIgnored": state.occlusion_ignored.load(Ordering::SeqCst) });
     *state.report.lock().map_err(|e| e.to_string())? = report;
     save(&state)?;
     #[cfg(target_os = "macos")]
     if matches!(phase.as_str(), "document-loaded" | "ready" | "failed") { capture_webview(&window, phase, viewport)?; }
     Ok(())
+}
+
+// A smoke run renders whether or not its window is on screen, like Playwright's Chromium with
+// occlusion backgrounding off: an occluded WKWebView (a locked or covered desktop) hides its
+// document and stops its frames. Ordinary launches keep WebKit's occlusion detection. The view
+// is already in its window, so hiding and showing it makes WebKit recompute its visibility.
+#[cfg(target_os = "macos")]
+fn ignore_window_occlusion(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use objc2::{msg_send, runtime::AnyObject, sel};
+    let handle = window.app_handle().clone();
+    window.with_webview(move |webview| unsafe {
+        let native = &*(webview.inner() as *const AnyObject);
+        let available: bool = msg_send![native, respondsToSelector: sel!(_setWindowOcclusionDetectionEnabled:)];
+        if available {
+            let _: () = msg_send![native, _setWindowOcclusionDetectionEnabled: false];
+            let _: () = msg_send![native, setHidden: true];
+            let _: () = msg_send![native, setHidden: false];
+        }
+        handle.state::<HostState>().occlusion_ignored.store(available, Ordering::SeqCst);
+    }).map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -223,7 +246,7 @@ pub fn run() {
     #[cfg(target_os = "android")]
     let builder = builder.register_uri_scheme_protocol(asset_server::PROTOCOL, |ctx, req| asset_server::protocol_response(ctx.app_handle(), req));
     builder
-        .manage(HostState { report_dir, report: Mutex::new(serde_json::json!({ "phase": "launching" })), closing: AtomicBool::new(false) })
+        .manage(HostState { report_dir, report: Mutex::new(serde_json::json!({ "phase": "launching" })), closing: AtomicBool::new(false), occlusion_ignored: AtomicBool::new(false) })
         .manage(storage::StorageState::default())
         .invoke_handler(tauri::generate_handler![smoke_report, finish_close, request_close, storage::storage_io])
         .on_page_load(move |window, payload| {
@@ -245,6 +268,8 @@ pub fn run() {
             if let Some(source) = &probe { builder = builder.initialization_script(source); }
             if smoke { builder = builder.initialization_script(SMOKE); }
             let window = builder.build()?;
+            #[cfg(target_os = "macos")]
+            if smoke { ignore_window_occlusion(&window)?; }
             #[cfg(desktop)]
             window.set_focus()?;
             #[cfg(desktop)]

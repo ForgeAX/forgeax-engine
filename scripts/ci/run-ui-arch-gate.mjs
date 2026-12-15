@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { prepareRapierSource } from '../../packages/physics-rapier3d/scripts/prepare-rapier-source.mjs';
 import { CODE_FILE_LINE_LIMIT, countPhysicalLines } from '../check-code-file-lines.mjs';
 import { COMPLEXITY_THRESHOLD, measureSource } from '../check-function-complexity.mjs';
 
@@ -81,6 +82,8 @@ function cleanWorkspaceUiCrates(cargoTargetDir) {
     { CARGO_TARGET_DIR: cargoTargetDir },
   );
 }
+
+await prepareRapierSource();
 
 function runRustOracleWithCrossWorktreeFallback(cargoTargetDir, benchJsonPath, failureDir) {
   const testArgs = [

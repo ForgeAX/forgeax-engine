@@ -84,7 +84,7 @@ const GATE_DEFINITION_FILES = new Set([
 
 // apps/dual-impl-spike formerly drove the raw spec WebGPU API as its
 // dual-implementation perf-comparison baseline; the spike app was archived
-// in feat-20260511-naga-rhi-wgpu-merge M5 (the forgeax/wgpu-wasm
+// in feat-20260511-naga-rhi-wgpu-merge M5 (the forgeax/render-wasm
 // productionised merge cashed it out — plan-strategy D-P5). The prefix is
 // kept here as a defensive carve-out — if a follow-up spike resurfaces
 // under the same path it stays exempt from the M6 gate without requiring

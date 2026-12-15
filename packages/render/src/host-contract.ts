@@ -1,5 +1,5 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import type { RhiError } from '@forgeax/engine-rhi';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import type { RenderError } from './errors/render';
 import type { RenderFeature } from './features/types';
 import type { RenderDebugOverlay, Renderer, RenderResult } from './render-contract';

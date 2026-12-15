@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Screen-space tiled Capsule Shadows KernelRenderFeature (UE5-aligned).
 // Directly consumes `CAPSULE_SHADOW_WGSL` (`capsuleVisibility`) from `@forgeax/engine-shader`
 // and bins light-swept world capsules into 16x16 screen tiles.
@@ -125,72 +126,10 @@ export interface CapsuleShadowKernelFeatureHandle extends CapsuleShadowRouteBPro
 }
 
 function buildCapsuleShadowFallbackWgsl(): string {
-  return /* wgsl */ `
-struct CapsuleShadowFallbackUniform {
-  inv_view_proj: mat4x4<f32>,
-  to_light_cone: vec4<f32>,
-  // x: capsuleCount, y: 0, z: ambientFloor, w: enabled (0|1)
-  tile_params: vec4<f32>,
-  capsules: array<vec4<f32>, ${CAPSULE_SHADOW_FALLBACK_MAX_CAPSULES * 2}>,
-};
-
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
-  let x = f32((idx << 1u) & 2u);
-  let y = f32(idx & 2u);
-  return VsOut(vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0), vec2<f32>(x, y));
-}
-
-${CAPSULE_SHADOW_WGSL}
-
-@group(0) @binding(0) var<uniform> u_cap: CapsuleShadowFallbackUniform;
-@group(0) @binding(1) var t_color: texture_2d<f32>;
-@group(0) @binding(2) var t_depth: texture_depth_2d;
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let c_dims = vec2<i32>(textureDimensions(t_color, 0));
-  let cp = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
-  let base_col = textureLoad(t_color, cp, 0);
-  if (u_cap.tile_params.w < 0.5) {
-    return base_col;
-  }
-  let count = min(u32(max(u_cap.tile_params.x, 0.0) + 0.5), ${CAPSULE_SHADOW_FALLBACK_MAX_CAPSULES}u);
-  if (count == 0u) {
-    return base_col;
-  }
-  let d_dims = vec2<i32>(textureDimensions(t_depth, 0));
-  let dp = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
-  let depth = textureLoad(t_depth, dp, 0);
-  if (depth <= 0.0) {
-    return base_col;
-  }
-  let uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
-  let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
-  let wp_h = u_cap.inv_view_proj * ndc;
-  let wp = wp_h.xyz / max(abs(wp_h.w), 1e-6);
-
-  let to_light = u_cap.to_light_cone.xyz;
-  let cone = u_cap.to_light_cone.w;
-  var vis = 1.0;
-  for (var i = 0u; i < count; i = i + 1u) {
-    let a_r = u_cap.capsules[i * 2u];
-    let b_reach = u_cap.capsules[i * 2u + 1u];
-    vis = min(vis, capsuleVisibility(wp, to_light, a_r.xyz, a_r.w, b_reach.xyz, b_reach.w, cone));
-  }
-  if (vis >= 0.9999) {
-    return base_col;
-  }
-  let ambient_floor = clamp(u_cap.tile_params.z, 0.0, 0.95);
-  let atten = mix(ambient_floor, 1.0, vis);
-  return vec4<f32>(base_col.rgb * atten, base_col.a);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['features__capsule_shadow_feature/001']
+    .replaceAll('__FX_TPL_0__', String(CAPSULE_SHADOW_FALLBACK_MAX_CAPSULES * 2))
+    .replaceAll('__FX_TPL_1__', String(CAPSULE_SHADOW_WGSL))
+    .replaceAll('__FX_TPL_2__', String(CAPSULE_SHADOW_FALLBACK_MAX_CAPSULES));
 }
 
 function buildCapsuleShadowWgsl(msaaDepth: boolean): string {
@@ -198,84 +137,14 @@ function buildCapsuleShadowWgsl(msaaDepth: boolean): string {
   const depthDims = msaaDepth
     ? 'vec2<i32>(textureDimensions(t_depth))'
     : 'vec2<i32>(textureDimensions(t_depth, 0))';
-  return /* wgsl */ `
-struct CapsuleShadowUniform {
-  inv_view_proj: mat4x4<f32>,
-  // xyz: normalized vector toward light, w: cone half-angle in radians
-  to_light_cone: vec4<f32>,
-  // x: tilesX, y: tilesY, z: ambientFloor, w: enabled (0|1)
-  tile_params: vec4<f32>,
-};
-
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
-  let x = f32((idx << 1u) & 2u);
-  let y = f32(idx & 2u);
-  return VsOut(vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0), vec2<f32>(x, y));
-}
-
-${CAPSULE_SHADOW_WGSL}
-
-@group(0) @binding(0) var<uniform> u_cap: CapsuleShadowUniform;
-@group(0) @binding(1) var t_color: texture_2d<f32>;
-@group(0) @binding(2) var t_depth: ${depthType};
-@group(0) @binding(3) var<storage, read> s_capsules: array<vec4<f32>>;
-@group(0) @binding(4) var<storage, read> s_tiles: array<u32>;
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let c_dims = vec2<i32>(textureDimensions(t_color, 0));
-  let cp = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
-  let base_col = textureLoad(t_color, cp, 0);
-  if (u_cap.tile_params.w < 0.5) {
-    return base_col;
-  }
-
-  let d_dims = ${depthDims};
-  let dp = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
-  let depth = textureLoad(t_depth, dp, 0);
-  if (depth <= 0.0) {
-    return base_col;
-  }
-
-  let tiles_x = u32(max(u_cap.tile_params.x, 1.0));
-  let tiles_y = u32(max(u_cap.tile_params.y, 1.0));
-  let tx = min(u32(cp.x) / ${CAPSULE_SHADOW_TILE_SIZE}u, tiles_x - 1u);
-  let ty = min(u32(cp.y) / ${CAPSULE_SHADOW_TILE_SIZE}u, tiles_y - 1u);
-  let header = s_tiles[ty * tiles_x + tx];
-  let count = header & ${(1 << CAPSULE_SHADOW_TILE_COUNT_BITS) - 1}u;
-  if (count == 0u) {
-    return base_col;
-  }
-
-  let base_idx = header >> ${CAPSULE_SHADOW_TILE_COUNT_BITS}u;
-  let uv = (vec2<f32>(dp) + vec2<f32>(0.5)) / max(vec2<f32>(d_dims), vec2<f32>(1.0));
-  let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
-  let wp_h = u_cap.inv_view_proj * ndc;
-  let wp = wp_h.xyz / max(abs(wp_h.w), 1e-6);
-
-  let to_light = u_cap.to_light_cone.xyz;
-  let cone = u_cap.to_light_cone.w;
-  var vis = 1.0;
-  for (var i = 0u; i < count; i = i + 1u) {
-    let cap_idx = s_tiles[base_idx + i];
-    let a_r = s_capsules[cap_idx * 2u];
-    let b_reach = s_capsules[cap_idx * 2u + 1u];
-    vis = min(vis, capsuleVisibility(wp, to_light, a_r.xyz, a_r.w, b_reach.xyz, b_reach.w, cone));
-  }
-  if (vis >= 0.9999) {
-    return base_col;
-  }
-  let ambient_floor = clamp(u_cap.tile_params.z, 0.0, 0.95);
-  let atten = mix(ambient_floor, 1.0, vis);
-  return vec4<f32>(base_col.rgb * atten, base_col.a);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['features__capsule_shadow_feature/002']
+    .replaceAll('__FX_TPL_0__', String(CAPSULE_SHADOW_WGSL))
+    .replaceAll('__FX_TPL_1__', String(depthType))
+    .replaceAll('__FX_TPL_2__', String(depthDims))
+    .replaceAll('__FX_TPL_3__', String(CAPSULE_SHADOW_TILE_SIZE))
+    .replaceAll('__FX_TPL_4__', String(CAPSULE_SHADOW_TILE_SIZE))
+    .replaceAll('__FX_TPL_5__', String((1 << CAPSULE_SHADOW_TILE_COUNT_BITS) - 1))
+    .replaceAll('__FX_TPL_6__', String(CAPSULE_SHADOW_TILE_COUNT_BITS));
 }
 
 /** Tile table words for a lighting target: headers plus the shared index pool. */

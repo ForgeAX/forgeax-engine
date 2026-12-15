@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x525fe279cb5cf3b6
+// ABI_HASH: 0x4d4a8effa05d276a
 
 #ifndef FORGEAX_NATIVE_H
 #define FORGEAX_NATIVE_H
@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define FORGEAX_NATIVE_ABI_VERSION 2u
-#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x525fe279cb5cf3b6)
+#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x4d4a8effa05d276a)
 
 typedef struct ForgeaxByteSlice {
   const uint8_t* ptr;
@@ -74,7 +74,7 @@ int32_t forgeax_kernel_commit_scene_delta(uint64_t kernel, ForgeaxByteSlice byte
 int32_t forgeax_kernel_begin_frame(uint64_t kernel, uint64_t frame_id, uint32_t width, uint32_t height);
 int32_t forgeax_kernel_cull_json(uint64_t kernel, ForgeaxByteSlice view_proj_bytes, double cam_x, double cam_y, double cam_z, uint32_t layer_mask, uint32_t flags, double lod_bias, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_kernel_submit_frame_sync_json(uint64_t kernel, ForgeaxByteSlice cmd_bytes, ForgeaxByteSlice uniform_bytes, ForgeaxOwnedBytes* out_value);
-int32_t forgeax_kernel_submit_pipelined_frame_async(uint64_t kernel, uint64_t frame_id, uint32_t width, uint32_t height, ForgeaxByteSlice delta_bytes, ForgeaxByteSlice culls_json, ForgeaxByteSlice cmd_bytes, ForgeaxByteSlice uniform_bytes, uint64_t* out_value);
+int32_t forgeax_kernel_submit_pipelined_frame_async(uint64_t kernel, uint64_t frame_id, uint32_t width, uint32_t height, ForgeaxByteSlice delta_bytes, ForgeaxByteSlice culls_bytes, ForgeaxByteSlice cmd_bytes, ForgeaxByteSlice uniform_bytes, uint64_t* out_value);
 int32_t forgeax_kernel_readback_pool_texture(uint64_t kernel, uint32_t slot_id, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_kernel_readback_buffer(uint64_t kernel, uint32_t buf_id, uint32_t offset, uint32_t size, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_kernel_readback_ticket(uint64_t kernel, uint32_t ticket_id, ForgeaxOwnedBytes* out_value);
@@ -82,6 +82,16 @@ int32_t forgeax_kernel_flush(uint64_t kernel);
 int32_t forgeax_kernel_trim_pool_textures(uint64_t kernel, uint64_t* out_value);
 int32_t forgeax_kernel_recover_device(uint64_t kernel, uint64_t* out_value);
 int32_t forgeax_kernel_stats_json(uint64_t kernel, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_kernel_set_pass_labels(uint64_t kernel, ForgeaxByteSlice labels_json);
+int32_t forgeax_kernel_enable_pass_timing(uint64_t kernel, uint32_t max_passes, uint32_t max_frames, uint8_t* out_value);
+int32_t forgeax_kernel_take_pass_timing_json(uint64_t kernel, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_kernel_arm_rhi_capture(uint64_t kernel, ForgeaxByteSlice options_json, uint64_t* out_value);
+int32_t forgeax_kernel_take_rhi_capture(uint64_t kernel, uint64_t capture_id, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_rhi_replay_open(ForgeaxByteSlice tape_bytes, uint64_t* out_value);
+int32_t forgeax_rhi_replay_info_json(uint64_t session, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_rhi_replay_read_resources(uint64_t session, ForgeaxByteSlice request_json, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_rhi_replay_time_frame(uint64_t session, ForgeaxByteSlice options_json, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_rhi_replay_close(uint64_t session);
 int32_t forgeax_canvas2d_create(uint32_t width, uint32_t height, uint64_t* out_value);
 int32_t forgeax_canvas2d_dispose(uint64_t canvas);
 int32_t forgeax_canvas2d_flush_commands(uint64_t canvas, ForgeaxByteSlice cmd_bytes, uint64_t* out_value);
@@ -150,6 +160,13 @@ int32_t forgeax_xr_set_passthrough(uint64_t session, uint8_t enabled, uint32_t* 
 int32_t forgeax_xr_trigger_haptics(uint64_t session, uint32_t hand, double amplitude, uint64_t duration_ns, double frequency_hz, uint32_t* out_value);
 int32_t forgeax_xr_ui_layer_create(uint64_t session, uint32_t width, uint32_t height, uint64_t* out_value);
 int32_t forgeax_xr_ui_layer_destroy(uint64_t session, uint64_t layer);
+int32_t forgeax_physics_create_world(uint32_t dim, ForgeaxByteSlice config_json, uint64_t* out_value);
+int32_t forgeax_physics_dispose_world(uint64_t world);
+int32_t forgeax_physics_exec_batch_fxp1(uint64_t world, ForgeaxByteSlice cmd_bytes, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_physics_query_fxp1(uint64_t world, ForgeaxByteSlice query_bytes, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_physics_snapshot(uint64_t world, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_physics_restore(uint64_t world, ForgeaxByteSlice bytes, uint8_t* out_value);
+int32_t forgeax_physics_capabilities_json(uint64_t world, ForgeaxOwnedBytes* out_value);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,119 @@
+{
+  "backend": "ts",
+  "quality": "baseline",
+  "cases": 290,
+  "operations": 475,
+  "legalityRate": 1,
+  "provenanceCompleteness": 1,
+  "ngonBoundRate": 0.9517241379310345,
+  "retriedOperations": 6,
+  "families": [
+    {
+      "family": "plate-holes",
+      "cases": 60,
+      "legal": 60,
+      "withinBound": 60
+    },
+    {
+      "family": "slots",
+      "cases": 50,
+      "legal": 50,
+      "withinBound": 50
+    },
+    {
+      "family": "nested",
+      "cases": 50,
+      "legal": 50,
+      "withinBound": 50
+    },
+    {
+      "family": "coplanar",
+      "cases": 25,
+      "legal": 25,
+      "withinBound": 25
+    },
+    {
+      "family": "radial",
+      "cases": 25,
+      "legal": 25,
+      "withinBound": 25
+    },
+    {
+      "family": "freeform",
+      "cases": 50,
+      "legal": 50,
+      "withinBound": 36
+    },
+    {
+      "family": "radial-windows",
+      "cases": 30,
+      "legal": 30,
+      "withinBound": 30
+    }
+  ],
+  "illegal": [],
+  "overBound": [
+    {
+      "name": "freeform union x5 seed6000",
+      "excess": 4
+    },
+    {
+      "name": "freeform union x4 seed6001",
+      "excess": 4
+    },
+    {
+      "name": "freeform difference x3 seed6006",
+      "excess": 12
+    },
+    {
+      "name": "freeform union x4 seed6007",
+      "excess": 5
+    },
+    {
+      "name": "freeform union x4 seed6014",
+      "excess": 7
+    },
+    {
+      "name": "freeform union x4 seed6019",
+      "excess": 14
+    },
+    {
+      "name": "freeform union x4 seed6024",
+      "excess": 5
+    },
+    {
+      "name": "freeform union x4 seed6031",
+      "excess": 4
+    },
+    {
+      "name": "freeform union x5 seed6033",
+      "excess": 3
+    },
+    {
+      "name": "freeform union x6 seed6034",
+      "excess": 2
+    },
+    {
+      "name": "freeform union x3 seed6038",
+      "excess": 6
+    },
+    {
+      "name": "freeform union x2 seed6039",
+      "excess": 1
+    },
+    {
+      "name": "freeform union x3 seed6044",
+      "excess": 5
+    },
+    {
+      "name": "freeform union x2 seed6046",
+      "excess": 2
+    }
+  ],
+  "timing": {
+    "totalMs": 15459,
+    "medianMs": 25.4,
+    "p95Ms": 250.2,
+    "maxMs": 380.6
+  }
+}

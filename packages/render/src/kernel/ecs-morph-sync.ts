@@ -457,7 +457,7 @@ export class EcsMorphSync {
         const baseMesh = loadBaseMesh();
         if (baseMesh === undefined) return;
         const morphKey = `ecs.morph:${Number(entity)}`;
-        if (!assetSync.replaceSyntheticMesh(morphKey, baseMesh)) return;
+        if (!assetSync.replaceSyntheticMesh(morphKey, baseMesh, { interleavedOnly: true })) return;
         source.setMeshExternalVertexBuffer(morphKey, resolved.outputBuffer);
         source.setMeshBounds(morphKey, resolved.boundsMin, resolved.boundsMax);
         this.gpuActive.set(entity, {

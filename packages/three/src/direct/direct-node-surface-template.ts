@@ -23,6 +23,7 @@ import type {
   FlatUniformSource,
   FlatUniformValueKind,
 } from './direct-node-surface';
+import { finalizeFlatUniformPlan } from './direct-node-surface-packer';
 import {
   DIRECT_SURFACE_ROOTS,
   detectCustomMaterialHooks,
@@ -286,6 +287,8 @@ type TslTemplateTextureBindingSpec =
   | {
       readonly kind: 'shared-texture-node';
       readonly base: DirectNodeSurfaceTextureBinding;
+      readonly textureNodeRef: WeakRef<{ readonly value?: unknown }>;
+      readonly textureRef?: WeakRef<Texture> | undefined;
     }
   | {
       readonly kind: 'texture-node';
@@ -296,13 +299,17 @@ type TslTemplateTextureBindingSpec =
 
 type TslTemplateUpdateNodeSpec =
   | PersistedUpdateNodeSpec
-  | { readonly kind: 'shared-update-node'; readonly node: object };
+  | { readonly kind: 'shared-update-node'; readonly nodeRef: WeakRef<object> };
 
 type TslTemplateFlatSourceSpec =
   | { readonly kind: 'uniform-leaf'; readonly leafIndex: number }
   | { readonly kind: 'builtin-uniform'; readonly builtin: PersistedBuiltinUniformKind }
   | { readonly kind: 'texture-matrix'; readonly tbIndex: number }
   | { readonly kind: 'texture-flipy'; readonly tbIndex: number }
+  | {
+      readonly kind: 'shared-uniform-node';
+      readonly nodeRef: WeakRef<{ readonly value?: unknown }>;
+    }
   | { readonly kind: 'static'; readonly source: FlatUniformSource };
 
 interface TslTemplateFlatReaderSpec {
@@ -314,7 +321,11 @@ interface TslTemplateFlatReaderSpec {
 
 interface TslTemplateStorageBindingSpec {
   readonly leafIndex: number;
-  readonly base: DirectNodeSurfaceStorageBinding;
+  readonly base: {
+    readonly name: string;
+    readonly group1Binding: number;
+    readonly visibility: 'vertex' | 'fragment' | 'vertex-fragment';
+  };
 }
 
 interface TslPlanTemplate {
@@ -326,6 +337,14 @@ interface TslPlanTemplate {
   readonly shadowHasFragment?: boolean | undefined;
   readonly gbufferShaderKey?: string | undefined;
   readonly gbufferWgsl?: string | undefined;
+  readonly deferredGbufferShaderKey?: string | undefined;
+  readonly deferredGbufferWgsl?: string | undefined;
+  readonly screenShadowShaderKey?: string | undefined;
+  readonly screenShadowWgsl?: string | undefined;
+  readonly depthPrepassShaderKey?: string | undefined;
+  readonly depthPrepassWgsl?: string | undefined;
+  readonly forwardOnlyInDeferred?: boolean | undefined;
+  readonly hasNodeTransmission?: boolean | undefined;
   readonly extraVec4Count: number;
   readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
   readonly maxTextureSlot: number;
@@ -384,6 +403,31 @@ export function clearDirectNodeSurfaceTemplateCache(): void {
   tslPlanTemplates.clear();
   tslTemplateHits = 0;
   tslTemplateMisses = 0;
+}
+
+function isTemplateWeakRefExpired(tmpl: TslPlanTemplate): boolean {
+  for (let i = 0; i < tmpl.textureSpecs.length; i++) {
+    const spec = tmpl.textureSpecs[i];
+    if (spec?.kind === 'shared-texture-node') {
+      if (spec.textureNodeRef.deref() === undefined) return true;
+      if (spec.textureRef !== undefined && spec.textureRef.deref() === undefined) return true;
+    }
+  }
+  for (let i = 0; i < tmpl.readerSpecs.length; i++) {
+    const src = tmpl.readerSpecs[i]?.source;
+    if (src?.kind === 'shared-uniform-node' && src.nodeRef.deref() === undefined) {
+      return true;
+    }
+  }
+  if (tmpl.updateNodeSpecs !== undefined) {
+    for (let i = 0; i < tmpl.updateNodeSpecs.length; i++) {
+      const spec = tmpl.updateNodeSpecs[i];
+      if (spec?.kind === 'shared-update-node' && spec.nodeRef.deref() === undefined) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function getTslFunctionDiskHash(fn: object): string | undefined {
@@ -968,7 +1012,8 @@ export function buildTslTemplateWalk(
     (m.vertexColors === true ? 8 : 0) |
     (m.transparent === true ? 16 : 0) |
     (m.fog === false ? 0 : 32) |
-    ((Number(m.side ?? 0) & 3) << 6);
+    ((Number(m.side ?? 0) & 3) << 6) |
+    (m.alphaHash === true ? 2048 : 0);
   hashFeedU32Both(ctx, headerFlags);
   hashFeedStrBoth(ctx, attrSignature);
   hashFeedStrBoth(ctx, typeof m.type === 'string' ? m.type : '');
@@ -1039,8 +1084,22 @@ function mapTemplateTextureSpecs(
     if (tb.textureNode === undefined) return undefined;
     const match = findTextureLeafMatch(tb.textureNode, leaves.textureNodes);
     if (match === undefined) {
-      // TextureNode captured inside a shared-identity Fn closure (same JS Function object => same node).
-      specs.push({ kind: 'shared-texture-node', base: tb });
+      // TextureNode captured inside a shared-identity Fn closure: hold WeakRefs so disposed
+      // per-scene Fn closures and their captured Textures/DataArrayTextures can be GC'd cleanly.
+      const base: DirectNodeSurfaceTextureBinding = {
+        name: tb.name,
+        slot: tb.slot,
+        group1Binding: tb.group1Binding,
+        wgslType: tb.wgslType,
+        visibility: tb.visibility,
+        ...(tb.viewportKind === undefined ? {} : { viewportKind: tb.viewportKind }),
+      };
+      specs.push({
+        kind: 'shared-texture-node',
+        base,
+        textureNodeRef: new WeakRef(tb.textureNode),
+        ...(tb.texture === undefined ? {} : { textureRef: new WeakRef(tb.texture) }),
+      });
       continue;
     }
     specs.push({
@@ -1201,8 +1260,9 @@ function mapTemplateUpdateNodeSpecs(
       u.isReferenceNode !== true &&
       u.isMaterialReferenceNode !== true
     ) {
-      // Shared module-level UniformNode (e.g. highpModelViewMatrix or shared Fn uniform().onObjectUpdate).
-      specs.push({ kind: 'shared-update-node', node: n });
+      // Shared UniformNode (e.g. highpModelViewMatrix or Fn closure uniform().onObjectUpdate):
+      // hold a WeakRef so per-scene closures never pin scene graphs inside the global template map.
+      specs.push({ kind: 'shared-update-node', nodeRef: new WeakRef(n) });
       continue;
     }
     return undefined;
@@ -1220,8 +1280,9 @@ function mapTemplateFlatSource(
     if (leafIndex >= 0) return { kind: 'uniform-leaf', leafIndex };
     const builtin = matchBuiltinUniformNode(source.node);
     if (builtin !== undefined) return { kind: 'builtin-uniform', builtin };
-    // Unmatched UniformNode inside a shared-identity Fn closure is shared across all callers of that Fn.
-    return { kind: 'static', source };
+    // Unmatched UniformNode inside a Fn closure: hold WeakRef so scene-scoped uniforms/closures
+    // are never retained by the global template cache after the owning Fn is garbage collected.
+    return { kind: 'shared-uniform-node', nodeRef: new WeakRef(source.node) };
   }
   if (source.kind === 'frame-time' || source.kind === 'camera-matrix') {
     return { kind: 'static', source };
@@ -1273,7 +1334,14 @@ function compileTemplateFromPlan(
     const sb = plan.storageBindings[i] as DirectNodeSurfaceStorageBinding;
     const leafIndex = leaves.storageAttrs.indexOf(sb.attribute);
     if (leafIndex < 0) return undefined;
-    storageSpecs.push({ leafIndex, base: sb });
+    storageSpecs.push({
+      leafIndex,
+      base: {
+        name: sb.name,
+        group1Binding: sb.group1Binding,
+        visibility: sb.visibility,
+      },
+    });
   }
   const readerSpecs: TslTemplateFlatReaderSpec[] = [];
   for (let i = 0; i < flatPlan.readers.length; i++) {
@@ -1296,6 +1364,14 @@ function compileTemplateFromPlan(
     shadowHasFragment: plan.shadowHasFragment,
     gbufferShaderKey: plan.gbufferShaderKey,
     gbufferWgsl: plan.gbufferWgsl,
+    deferredGbufferShaderKey: plan.deferredGbufferShaderKey,
+    deferredGbufferWgsl: plan.deferredGbufferWgsl,
+    screenShadowShaderKey: plan.screenShadowShaderKey,
+    screenShadowWgsl: plan.screenShadowWgsl,
+    depthPrepassShaderKey: plan.depthPrepassShaderKey,
+    depthPrepassWgsl: plan.depthPrepassWgsl,
+    forwardOnlyInDeferred: plan.forwardOnlyInDeferred,
+    hasNodeTransmission: plan.hasNodeTransmission,
     extraVec4Count: plan.extraVec4Count,
     customMaterialLayout: plan.customMaterialLayout,
     maxTextureSlot: plan.maxTextureSlot,
@@ -1319,12 +1395,25 @@ function compileTemplateFromPlan(
 function rebindTemplateTextureBindings(
   specs: readonly TslTemplateTextureBindingSpec[],
   textureNodes: readonly object[],
-): DirectNodeSurfaceTextureBinding[] {
+): DirectNodeSurfaceTextureBinding[] | undefined {
   const textureBindings: DirectNodeSurfaceTextureBinding[] = [];
   for (let i = 0; i < specs.length; i++) {
     const spec = specs[i] as TslTemplateTextureBindingSpec;
-    if (spec.kind === 'material-ref' || spec.kind === 'shared-texture-node') {
+    if (spec.kind === 'material-ref') {
       textureBindings.push(spec.base);
+      continue;
+    }
+    if (spec.kind === 'shared-texture-node') {
+      const liveNode = spec.textureNodeRef.deref();
+      if (liveNode === undefined) return undefined;
+      const liveTex = spec.textureRef !== undefined ? spec.textureRef.deref() : undefined;
+      if (spec.textureRef !== undefined && liveTex === undefined) return undefined;
+      const texVal = liveTex ?? (liveNode.value as Texture | undefined);
+      textureBindings.push({
+        ...spec.base,
+        textureNode: liveNode,
+        ...(texVal != null && typeof texVal === 'object' ? { texture: texVal } : {}),
+      });
       continue;
     }
     const rawLeaf = textureNodes[spec.leafIndex] as {
@@ -1348,7 +1437,7 @@ function rebindTemplateFlatReaders(
   specs: readonly TslTemplateFlatReaderSpec[],
   uniformNodes: readonly object[],
   textureBindings: readonly DirectNodeSurfaceTextureBinding[],
-): FlatUniformReader[] {
+): FlatUniformReader[] | undefined {
   const readers: FlatUniformReader[] = [];
   for (let i = 0; i < specs.length; i++) {
     const spec = specs[i] as TslTemplateFlatReaderSpec;
@@ -1358,6 +1447,13 @@ function rebindTemplateFlatReaders(
       boundSource = {
         kind: 'uniform-node',
         node: uniformNodes[src.leafIndex] as { readonly value?: unknown },
+      };
+    } else if (src.kind === 'shared-uniform-node') {
+      const liveNode = src.nodeRef.deref();
+      if (liveNode === undefined) return undefined;
+      boundSource = {
+        kind: 'uniform-node',
+        node: liveNode,
       };
     } else if (src.kind === 'builtin-uniform') {
       boundSource = {
@@ -1387,6 +1483,65 @@ function rebindTemplateFlatReaders(
   return readers;
 }
 
+function rebindTemplateUpdateNodes(
+  specs: readonly TslTemplateUpdateNodeSpec[] | undefined,
+  uniformNodes: readonly object[],
+): unknown[] | undefined {
+  const nodes: unknown[] = [];
+  if (specs === undefined) return nodes;
+  for (const spec of specs) {
+    if (spec.kind === 'builtin') {
+      nodes.push(resolveBuiltinUpdateNode(spec.builtin));
+    } else if (spec.kind === 'uniform-leaf') {
+      nodes.push(uniformNodes[spec.leafIndex]);
+    } else {
+      const liveNode = spec.nodeRef.deref();
+      if (liveNode === undefined) return undefined;
+      nodes.push(liveNode);
+    }
+  }
+  return nodes;
+}
+
+function instantiateTemplateCompanionFields(tmpl: TslPlanTemplate): Partial<DirectNodeSurfacePlan> {
+  return {
+    ...(tmpl.shadowShaderKey === undefined ? {} : { shadowShaderKey: tmpl.shadowShaderKey }),
+    ...(tmpl.shadowWgsl === undefined
+      ? {}
+      : { shadowWgsl: tmpl.shadowWgsl, shadowHasFragment: tmpl.shadowHasFragment }),
+    ...(tmpl.gbufferShaderKey === undefined ? {} : { gbufferShaderKey: tmpl.gbufferShaderKey }),
+    ...(tmpl.gbufferWgsl === undefined ? {} : { gbufferWgsl: tmpl.gbufferWgsl }),
+    ...instantiateTemplateWaveECompanionFields(tmpl),
+  };
+}
+
+function instantiateTemplateWaveECompanionFields(
+  tmpl: TslPlanTemplate,
+): Partial<DirectNodeSurfacePlan> {
+  return {
+    ...(tmpl.deferredGbufferShaderKey === undefined
+      ? {}
+      : {
+          deferredGbufferShaderKey: tmpl.deferredGbufferShaderKey,
+          deferredGbufferWgsl: tmpl.deferredGbufferWgsl,
+        }),
+    ...(tmpl.screenShadowShaderKey === undefined
+      ? {}
+      : {
+          screenShadowShaderKey: tmpl.screenShadowShaderKey,
+          screenShadowWgsl: tmpl.screenShadowWgsl,
+        }),
+    ...(tmpl.depthPrepassShaderKey === undefined
+      ? {}
+      : {
+          depthPrepassShaderKey: tmpl.depthPrepassShaderKey,
+          depthPrepassWgsl: tmpl.depthPrepassWgsl,
+        }),
+    ...(tmpl.forwardOnlyInDeferred === true ? { forwardOnlyInDeferred: true } : {}),
+    ...(tmpl.hasNodeTransmission === true ? { hasNodeTransmission: true } : {}),
+  };
+}
+
 function instantiatePlanFromTemplate(
   tmpl: TslPlanTemplate,
   material: Material,
@@ -1400,6 +1555,7 @@ function instantiatePlanFromTemplate(
     return undefined;
   }
   const textureBindings = rebindTemplateTextureBindings(tmpl.textureSpecs, leaves.textureNodes);
+  if (textureBindings === undefined) return undefined;
   const storageBindings: DirectNodeSurfaceStorageBinding[] = tmpl.storageSpecs.map((spec) => ({
     name: spec.base.name,
     group1Binding: spec.base.group1Binding,
@@ -1407,30 +1563,15 @@ function instantiatePlanFromTemplate(
     attribute: leaves.storageAttrs[spec.leafIndex] as ThreeStorageAttributeLike,
   }));
   const readers = rebindTemplateFlatReaders(tmpl.readerSpecs, leaves.uniformNodes, textureBindings);
-  const reboundUpdateNodes: unknown[] = [];
-  if (tmpl.updateNodeSpecs !== undefined && tmpl.updateNodeSpecs.length > 0) {
-    for (let i = 0; i < tmpl.updateNodeSpecs.length; i++) {
-      const spec = tmpl.updateNodeSpecs[i] as TslTemplateUpdateNodeSpec;
-      if (spec.kind === 'builtin') {
-        reboundUpdateNodes.push(resolveBuiltinUpdateNode(spec.builtin));
-      } else if (spec.kind === 'uniform-leaf') {
-        reboundUpdateNodes.push(leaves.uniformNodes[spec.leafIndex]);
-      } else {
-        reboundUpdateNodes.push(spec.node);
-      }
-    }
-  }
+  if (readers === undefined) return undefined;
+  const reboundUpdateNodes = rebindTemplateUpdateNodes(tmpl.updateNodeSpecs, leaves.uniformNodes);
+  if (reboundUpdateNodes === undefined) return undefined;
   const { host, frame } = getSharedTemplateRuntime();
   return {
     shaderKey: tmpl.shaderKey,
     attrSignature: tmpl.attrSignature,
     wgsl: tmpl.wgsl,
-    ...(tmpl.shadowShaderKey === undefined ? {} : { shadowShaderKey: tmpl.shadowShaderKey }),
-    ...(tmpl.shadowWgsl === undefined
-      ? {}
-      : { shadowWgsl: tmpl.shadowWgsl, shadowHasFragment: tmpl.shadowHasFragment }),
-    ...(tmpl.gbufferShaderKey === undefined ? {} : { gbufferShaderKey: tmpl.gbufferShaderKey }),
-    ...(tmpl.gbufferWgsl === undefined ? {} : { gbufferWgsl: tmpl.gbufferWgsl }),
+    ...instantiateTemplateCompanionFields(tmpl),
     extraVec4Count: tmpl.extraVec4Count,
     ...(tmpl.customMaterialLayout === undefined
       ? {}
@@ -1459,7 +1600,7 @@ function instantiatePlanFromTemplate(
     frame,
     updateNodes: reboundUpdateNodes,
     uniformSources: [],
-    flatUniformPlan: { updateNodes: reboundUpdateNodes, readers },
+    flatUniformPlan: finalizeFlatUniformPlan(reboundUpdateNodes, readers),
   };
 }
 
@@ -1477,8 +1618,9 @@ function fromPersistedTslTemplate(persisted: PersistedTslPlanTemplate): TslPlanT
     storageSpecs: persisted.storageSpecs.map((s) => ({
       leafIndex: s.leafIndex,
       base: {
-        ...s.base,
-        attribute: undefined as unknown as ThreeStorageAttributeLike,
+        name: s.base.name,
+        group1Binding: s.base.group1Binding,
+        visibility: s.base.visibility,
       },
     })),
   };
@@ -1501,6 +1643,9 @@ export function tryInstantiateCachedTslPlan(
   if (instantiated !== undefined) {
     tslTemplateHits += 1;
     return instantiated;
+  }
+  if (isTemplateWeakRefExpired(cached)) {
+    tslPlanTemplates.delete(walk.key);
   }
   return undefined;
 }

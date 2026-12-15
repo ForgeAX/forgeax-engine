@@ -3,7 +3,7 @@
 // header for the shared pattern rationale). SkinErrorCode folds the 3-member
 // SkinExtractErrorCode subset union.
 
-import type { SkinError, SkinErrorCode } from '@forgeax/engine-skinning';
+import type { SkinError, SkinErrorCode } from '@forgeax/engine-geometry/skinning';
 
 function exhaustiveSwitchOnSkinCode(code: SkinErrorCode): string {
   switch (code) {

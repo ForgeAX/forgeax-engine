@@ -1,6 +1,5 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import { pickTriangleDisplay, type TriangleHit } from '@forgeax/engine-picking';
 import {
   type BarrelDistortionMapping,
   freezeBarrelDistortionMapping,
@@ -8,6 +7,7 @@ import {
   MeshRenderer,
   mapDisplayToScene,
 } from '@forgeax/engine-render';
+import { pickTriangleDisplay, type TriangleHit } from '@forgeax/engine-runtime/picking';
 import type {
   ExecutionHdrFrameObservation,
   ExecutionHdrObservationResult,

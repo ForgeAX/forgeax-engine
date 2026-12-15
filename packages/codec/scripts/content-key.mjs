@@ -6,7 +6,7 @@
 // Release, content-keyed so a bundle is uploaded once per unique source state
 // and fetched deterministically.
 //
-// Like @forgeax/engine-wgpu-wasm (and unlike @forgeax/engine-fbx's lone .wasm),
+// Like @forgeax/engine-render-wasm (and unlike @forgeax/engine-fbx's lone .wasm),
 // the codec pkg/ carries multiple files — two emscripten glue .mjs + two .wasm,
 // nested one level (encode/) — so the release asset is the WHOLE pkg/ packed as
 // a .tar.gz.

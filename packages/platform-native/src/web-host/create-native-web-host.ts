@@ -41,6 +41,12 @@ import {
   readVfsAssetWithFallback,
 } from './media.js';
 import { installFastTextDecoder } from './text-decoder.js';
+import {
+  type CompiledUiOriginRule,
+  compileUiOriginAllowlist,
+  isAllowedExternalUiUrl,
+  MAX_EXTERNAL_UI_RESOURCE_BYTES,
+} from './ui-origin-policy.js';
 import { parseNativeCliArg, sanitizeCssForBlitz } from './utils.js';
 import { createNativeVideoMediaHost } from './video-media.js';
 import {
@@ -101,6 +107,11 @@ export interface CreateNativeWebHostOptions {
   readonly passPrefix?: string;
   readonly extensions?: readonly NativeExtensionMountSpec[];
   readonly rewriteFileUrl?: (strippedPath: string, origin: string) => string | null;
+  /**
+   * Explicit HTTPS origin allowlist for external Blitz UI resources (such as static `<iframe>`
+   * documents and their sub-resources). Default-deny when omitted or empty.
+   */
+  readonly allowedUiOrigins?: readonly string[];
   readonly onIframeSrc?: NativeIframeSrcHandler;
   readonly onBridgeEvent?: (event: NativeWebHostBridgePayload) => void;
   readonly onCloseRequested?: () => void;
@@ -206,11 +217,24 @@ export function resolveSameOriginVfsAssetPath(resolvedUrl: string, origin: strin
   return segments.length > 0 ? segments.join('/') : null;
 }
 
+export interface ExternalUiResourceResponse {
+  readonly status: number;
+  readonly body: Uint8Array;
+  readonly finalUrl?: string;
+}
+
+export type ExternalUiResourceFetcher = (
+  url: string,
+  signal?: AbortSignal,
+) => Promise<ExternalUiResourceResponse>;
+
 export interface BlitzUiResourceReaderParams {
   readonly origin: string;
   readonly stylesheetUrl: string;
   readonly bundlePathMarkers?: readonly string[] | undefined;
   readonly rewriteFileUrl?: ((strippedPath: string, origin: string) => string | null) | undefined;
+  readonly allowedUiOrigins?: readonly string[] | undefined;
+  readonly fetchExternal?: ExternalUiResourceFetcher | undefined;
   readonly uiBundle: { readonly read: (url: string) => Promise<Uint8Array> };
   readonly tryReadVfsAsset: (rel: string) => Uint8Array | null;
   readonly decoder: { readonly decode: (bytes: Uint8Array) => string };
@@ -218,14 +242,21 @@ export interface BlitzUiResourceReaderParams {
 }
 
 /**
- * Creates the Blitz UI `resources.read(url)` callback: checks the `native-ui.json` bundle first
- * and falls back to same-origin static VFS assets (e.g. `maps/map_flat.png?h=...`) on miss.
+ * Creates the Blitz UI `resources.read(url, signal)` callback:
+ * 1. Checks the packaged `native-ui.json` bundle first.
+ * 2. Falls back to same-origin static VFS assets (e.g. `maps/map_flat.png?h=...`).
+ * 3. For cross-origin `https:` URLs, remains default-deny unless the URL matches an explicit rule
+ *    in `allowedUiOrigins` and an external HTTP fetcher is configured (enforcing 2xx status,
+ *    post-redirect origin re-validation when reported, and a hard byte-size ceiling).
  */
 export function createBlitzUiResourceReader(
   params: BlitzUiResourceReaderParams,
-): (url: string) => Promise<Uint8Array> {
+): (url: string, signal?: AbortSignal) => Promise<Uint8Array> {
   const encoder = params.encoder ?? new TextEncoder();
-  return async (url: string): Promise<Uint8Array> => {
+  const compiledOrigins: readonly CompiledUiOriginRule[] = compileUiOriginAllowlist(
+    params.allowedUiOrigins,
+  );
+  return async (url: string, signal?: AbortSignal): Promise<Uint8Array> => {
     const resolvedUrl = normalizeBundledFileUrl(url, {
       origin: params.origin,
       ...(params.bundlePathMarkers ? { bundlePathMarkers: params.bundlePathMarkers } : {}),
@@ -237,8 +268,29 @@ export function createBlitzUiResourceReader(
     } catch (bundleError) {
       const vfsPath = resolveSameOriginVfsAssetPath(resolvedUrl, params.origin);
       const vfsBytes = vfsPath !== null ? params.tryReadVfsAsset(vfsPath) : null;
-      if (vfsBytes === null) throw bundleError;
-      bytes = vfsBytes;
+      if (vfsBytes !== null) {
+        bytes = vfsBytes;
+      } else if (params.fetchExternal && isAllowedExternalUiUrl(resolvedUrl, compiledOrigins)) {
+        if (signal?.aborted) throw signal.reason ?? new Error('UI resource request aborted');
+        const response = await params.fetchExternal(resolvedUrl, signal);
+        if (signal?.aborted) throw signal.reason ?? new Error('UI resource request aborted');
+        if (response.finalUrl && !isAllowedExternalUiUrl(response.finalUrl, compiledOrigins)) {
+          throw new Error(
+            `External UI resource redirect target blocked by origin policy: ${response.finalUrl}`,
+          );
+        }
+        if (response.status < 200 || response.status >= 300) {
+          throw new Error(`External UI resource fetch failed (${response.status}): ${resolvedUrl}`);
+        }
+        if (response.body.byteLength > MAX_EXTERNAL_UI_RESOURCE_BYTES) {
+          throw new RangeError(
+            `External UI resource exceeds ${MAX_EXTERNAL_UI_RESOURCE_BYTES} bytes: ${resolvedUrl}`,
+          );
+        }
+        bytes = response.body;
+      } else {
+        throw bundleError;
+      }
     }
     return resolvedUrl === params.stylesheetUrl || /\.css(?:[?#]|$)/i.test(resolvedUrl)
       ? encoder.encode(sanitizeCssForBlitz(params.decoder.decode(bytes)))
@@ -785,8 +837,18 @@ async function initBlitzUiRuntime(params: {
   readonly decoder: { decode: (input: Uint8Array) => string };
   readonly readVfsAsset: (rel: string) => Uint8Array;
   readonly tryReadVfsAsset: (rel: string) => Uint8Array | null;
+  readonly fetchExternal?: ExternalUiResourceFetcher | undefined;
 }) {
-  const { cfg, options, viewport, safeArea, decoder, readVfsAsset, tryReadVfsAsset } = params;
+  const {
+    cfg,
+    options,
+    viewport,
+    safeArea,
+    decoder,
+    readVfsAsset,
+    tryReadVfsAsset,
+    fetchExternal,
+  } = params;
   const encoder = new TextEncoder();
   const uiBindingRes = loadNativeUiDocumentBinding();
   if (!uiBindingRes.ok) throw uiBindingRes.error;
@@ -831,6 +893,8 @@ async function initBlitzUiRuntime(params: {
         stylesheetUrl,
         bundlePathMarkers: options.bundlePathMarkers,
         rewriteFileUrl: options.rewriteFileUrl,
+        allowedUiOrigins: options.allowedUiOrigins,
+        fetchExternal,
         uiBundle,
         tryReadVfsAsset,
         decoder,
@@ -1055,6 +1119,12 @@ export function createNativeWindowLoop(params: {
     hostClearInterval,
   } = params;
   let closeRequested = bootCloseRequested;
+  const requestClose = (): void => {
+    if (!closeRequested) {
+      closeRequested = true;
+      options.onCloseRequested?.();
+    }
+  };
   let windowMinimized = false;
   let lastWindowPollMs = -1000;
   let last3dPresentMs = -1000;
@@ -1099,12 +1169,7 @@ export function createNativeWindowLoop(params: {
       onMinimizedChange: (minimized) => {
         windowMinimized = minimized;
       },
-      onCloseRequested: () => {
-        if (!closeRequested) {
-          closeRequested = true;
-          options.onCloseRequested?.();
-        }
-      },
+      onCloseRequested: requestClose,
     });
     if (res.closed) closeRequested = true;
     return closeRequested;
@@ -1132,6 +1197,7 @@ export function createNativeWindowLoop(params: {
     get closeRequested() {
       return closeRequested;
     },
+    requestClose,
     get uiOnlyMode() {
       return uiOnlyMode;
     },
@@ -1258,6 +1324,19 @@ export async function createNativeWebHost(
       decoder,
       readVfsAsset,
       tryReadVfsAsset,
+      fetchExternal: spi.httpRequest
+        ? (() => {
+            const httpRequest = spi.httpRequest;
+            return async (url: string) => {
+              const resp = await httpRequest({ url, method: 'GET' });
+              return {
+                status: resp.status,
+                body: resp.body,
+                ...(resp.finalUrl ? { finalUrl: resp.finalUrl } : {}),
+              };
+            };
+          })()
+        : undefined,
     }));
   } finally {
     bootCloseRequested = bootPump.stop();
@@ -1358,6 +1437,8 @@ export async function createNativeWebHost(
   const NativeXHR = createNativeXmlHttpRequestClass(nativeFetch);
   const initialQuery = options.initialQuery?.replace(/^\?/, '') ?? '';
   const baseHref = new URL('/index.html', cfg.origin).href;
+  let requestWindowClose: (() => void) | null = null;
+  let pendingWindowClose = false;
   const winShim = createNativeWindowShim({
     target,
     spi,
@@ -1376,6 +1457,10 @@ export async function createNativeWebHost(
     imageBitmapCtor: NativeImageBitmap,
     imageCtor: NativeImage,
     xhrCtor: NativeXHR,
+    onClose: () => {
+      if (requestWindowClose) requestWindowClose();
+      else pendingWindowClose = true;
+    },
   });
 
   target.__FORGEAX_DIRECT_KERNEL_OPTS__ = (canvas?: Element) => {
@@ -1416,6 +1501,7 @@ export async function createNativeWebHost(
       kernel,
       headless: cfg.headless,
       outputFormat: surfaceFormat,
+      getSurfaceSize: () => ({ width: viewport.pixelWidth, height: viewport.pixelHeight }),
       shadowMapSize: cfg.shadowMapSize,
       ...(cfg.enableUi ? { kernelFeatures: [overlay.feature] } : {}),
     };
@@ -1465,7 +1551,7 @@ export async function createNativeWebHost(
     viewport,
     safeArea,
     controls,
-    bootCloseRequested,
+    bootCloseRequested: bootCloseRequested || pendingWindowClose,
     setDocHidden: (hidden) => {
       docHidden = hidden;
     },
@@ -1473,6 +1559,9 @@ export async function createNativeWebHost(
     hostSetInterval,
     hostClearInterval,
   });
+  requestWindowClose = () => {
+    windowLoop.requestClose();
+  };
 
   const dispose = createOrderedDisposer(
     [

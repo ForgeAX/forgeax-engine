@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { createShaderModule, requestAdapter } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { it } from 'vitest';
 import { controlsWorkflowRasterCase } from '../../../ui-blitz/src/__tests__/controls-workflow-gpu-fixture.js';
+import { required } from '../../../ui-blitz/src/__tests__/fixture.js';
 import type { UiWasmHost } from '../../../ui-blitz/src/index.js';
 import { verifyGpuUiParity } from './gpu-ui-parity.fixture.js';
 
@@ -17,18 +17,18 @@ it('renders the composite inventory and settings workflow on Dawn', async () => 
     readWasm: async () => bytes,
     instantiate: (imports) => WebAssembly.instantiate(bytes, imports as WebAssembly.Imports),
   };
-  const device = (await (await requestAdapter()).unwrap().requestDevice()).unwrap();
+  const device = await required(await navigator.gpu.requestAdapter()).requestDevice();
   const directory = 'artifacts/ui-controls-workflow/dawn';
   await mkdir(directory, { recursive: true });
   const results = await verifyGpuUiParity({
     device,
     createReplacementDevice: async () =>
-      (await (await requestAdapter()).unwrap().requestDevice()).unwrap(),
+      await required(await navigator.gpu.requestAdapter()).requestDevice(),
     wasm,
     font,
     fontFamily: 'Inventory Fixture',
     cases: [controlsWorkflowRasterCase],
-    createShaderModule: async (owner, code) => (await createShaderModule(owner, { code })).unwrap(),
+    createShaderModule: async (owner, code) => owner.createShaderModule({ code }),
     save: async (name, width, expected, actual) => {
       await Promise.all([
         writeFile(`${directory}/${name}.cpu.rgba`, expected),

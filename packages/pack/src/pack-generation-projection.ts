@@ -28,7 +28,8 @@ const imports = new Set([
   '@forgeax/engine/import/mesh-lod-generator',
   '@forgeax/engine-import/mesh-lod-generator',
 ]);
-const namedImports: Readonly<Record<string, ReadonlySet<string>>> = {
+const namedImports = new Map<string, ReadonlySet<string>>();
+for (const [entry, names] of Object.entries({
   render: new Set([
     'Materials',
     'Camera',
@@ -64,9 +65,18 @@ const namedImports: Readonly<Record<string, ReadonlySet<string>>> = {
     'ChildOf',
     'Children',
     'Mobility',
+    'Timer',
+    'TimerClock',
+    'TimerFinish',
+    'TimerMode',
+    'Tween',
+    'TweenEase',
+    'TweenMode',
     'WaterZoneInstance',
     'WaterBodyInstance',
     'WaterTerrainProvider',
+    // Pure placement math for an authored camera pose.
+    'orbitPosition',
   ]),
   terrain: new Set(['Terrain']),
   water: new Set([
@@ -79,13 +89,19 @@ const namedImports: Readonly<Record<string, ReadonlySet<string>>> = {
   ]),
   physics: new Set([
     'CharacterController',
+    'CharacterMotor',
     'Collider',
     'ColliderShapeValue',
     'RigidBody',
     'RigidBodyTypeValue',
   ]),
-  skinning: new Set(['Skin']),
-};
+  'geometry/skinning': new Set(['Skin']),
+  // The pointer-target marker is authored data; its plugin and resource are runtime.
+  'runtime/picking': new Set(['Pickable']),
+})) {
+  namedImports.set(`@forgeax/engine/${entry}`, names);
+  namedImports.set(`@forgeax/engine-${entry}`, names);
+}
 const ambient = new Set([
   'process',
   'global',
@@ -164,8 +180,7 @@ export function projectPackGenerationModules(
         specifier !== undefined &&
         (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
       ) {
-        const packageName = /^@forgeax\/engine(?:\/|-)([^/]+)$/.exec(specifier)?.[1];
-        const allowed = packageName ? namedImports[packageName] : undefined;
+        const allowed = namedImports.get(specifier);
         if (allowed) {
           const reason = namedImportRejection(node, specifier, allowed);
           if (reason) reject(reason);

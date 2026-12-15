@@ -1,3 +1,45 @@
+import type {
+  BatchedMeshInternal,
+  DirectSceneSyncOutput,
+  FastObject3D,
+  StaticGroupRowVisibilitySnapshot,
+  StaticGroupState,
+  TrackedMeshState,
+  TrackedRow,
+} from './direct-scene-state';
+
+export type { DirectSceneSyncOutput, TrackedMeshState, TrackedRow } from './direct-scene-state';
+
+import { computeMeshSub0TriCount } from './direct-geometry-packing';
+import {
+  bindDynamicRowTransformSlab,
+  buildSpriteBillboardMatrix,
+  computeInstancedLocalBounds,
+  computeMeshFlags,
+  finiteMatrix,
+  identityElements,
+  readMaterialUvChannel,
+  updateSkinnedShadowKeepSphere,
+  warmSubtreeShaders,
+} from './direct-scene-geometry';
+import {
+  type CachedSkinSlot,
+  DEFAULT_SKELETON_UPDATE,
+  isAffineMat4,
+  matsEqual16,
+  type StandardSkeletonCache,
+  updateStandardSkeletonFast,
+  writeSkinnedJoints,
+} from './direct-scene-skinning';
+import {
+  auditStaticGroupIfNeeded,
+  canReuseStaticSubtree,
+  createStaticGroupState,
+  finalizeStaticGroupCapture,
+  isStaticGroupOutsideView,
+  readObjectRefScalar,
+  refreshStaticGroupMaterials,
+} from './direct-scene-static-groups';
 // Direct O(dirty) Three.js scene walker writing binary FXK1 SceneDelta straight into RenderKernel.
 // Zero ECS World, zero intermediate entity mirror, automatic GPU instancing for THREE.InstancedMesh,
 // GPU skinning for THREE.SkinnedMesh, and WebGL2 uniform fallback support.
@@ -13,15 +55,10 @@ import {
   type KernelSceneSource,
   type KernelStandardLightInput,
   type KernelStandardSceneRenderer,
+  KernelTransformSlab,
   type KernelUniformFallbackDraw,
-  type MaterialId,
-  type MeshId,
   OBJ_FLAG_CAST_SHADOW,
-  OBJ_FLAG_FRUSTUM_CULLED,
-  OBJ_FLAG_MASKED,
-  OBJ_FLAG_RECEIVE_SHADOW,
   OBJ_FLAG_TRANSPARENT,
-  OBJ_FLAG_VISIBLE,
   ok,
   type RenderKernelExecutionTarget,
   type RenderObjectId,
@@ -34,7 +71,6 @@ import {
   type BufferGeometry,
   type InstancedMesh,
   type Material,
-  Matrix4,
   type Mesh,
   MeshDepthMaterial,
   MeshNormalMaterial,
@@ -60,44 +96,40 @@ import {
 } from './direct-camera-env';
 import { type DirectCompatibilityLedger, describeThreeOwner } from './direct-compat-ledger';
 import {
+  computeWorldBoundingSphere,
+  extractWebGpuFrustumPlanes,
+  worldSphereIntersectsFrustum,
+} from './direct-frustum-cull';
+import {
   allMixedInstancedRowsMatch,
   copyMat16At,
+  getIdentityInstanceMatrices,
   INSTANCE_COLORS,
   INSTANCE_MATRICES,
   INSTANCE_PARENT,
   isMirroredMatrix,
   matsDiffer16At,
+  readGeometryInstanceCount,
   resolveEffectiveRowQueue,
   resolveInstancedParity,
   rowMetadataMatches,
   syncInstanceAttributes,
 } from './direct-instanced-parity';
-import { isTwoPassDoubleSideTransparentMaterial } from './direct-material-packing';
+import { canBlendReduceOpaqueAlpha } from './direct-material-blend';
+import {
+  isTwoPassDoubleSideTransparentMaterial,
+  MAT_STEADY_TRANSMISSION,
+} from './direct-material-packing';
 import { type DirectReflectorBaseLike, hasAuthoredSurfaceNodes } from './direct-node-surface';
 import type { DirectVelocityCandidate } from './direct-scene-velocity';
+import {
+  getStaticAuditMode,
+  getStaticObjectMeta,
+  hasAnyStaticObjects,
+  type StaticObjectMeta,
+} from './direct-static-contract';
 import { DirectTransformCache } from './direct-transform-cache';
-
-interface FastObject3D extends Object3D {
-  isScene?: boolean;
-  isMesh?: boolean;
-  isInstancedMesh?: boolean;
-  isBatchedMesh?: boolean;
-  isSkinnedMesh?: boolean;
-  isPoints?: boolean;
-  isLine?: boolean;
-  isLineSegments?: boolean;
-  isLineLoop?: boolean;
-  isSprite?: boolean;
-  isLight?: boolean;
-  isClippingGroup?: boolean;
-  enabled?: boolean;
-  clippingPlanes?: readonly {
-    readonly normal: { readonly x: number; readonly y: number; readonly z: number };
-    readonly constant: number;
-  }[];
-  geometry?: BufferGeometry;
-  material?: Material | Material[];
-}
+import { DirectTransparentSort } from './direct-transparent-sort';
 
 const MAX_DENSE_OBJECT_ID = 262_144;
 const HIBERNATE_GRACE_FRAMES = 16;
@@ -110,412 +142,6 @@ const MAX_HIBERNATED_ROWS = 2048;
  */
 export const DIRECT_REFLECTOR_RECEIVER_LAYER_BIT = 0x4000_0000;
 
-interface TrackedRow extends KernelSceneMatrixSlot<Float64Array> {
-  meshId: MeshId;
-  submeshStart: number;
-  materialId: MaterialId;
-  layerMask: number;
-  objFlags: number;
-  queue: number;
-  skinSlot: number;
-  doubleSidePass?: 0 | 1 | 2 | undefined;
-  transmissionBack?: boolean | undefined;
-  isTransmission?: boolean | undefined;
-  readonly entityOrder: number;
-  localBoundsMin: readonly [number, number, number];
-  localBoundsMax: readonly [number, number, number];
-}
-
-interface TrackedMeshState {
-  readonly threeId: number;
-  sourceObject: Object3D;
-  lastEpoch: number;
-  hiddenFrames: number;
-  rows: TrackedRow[];
-  params?: SceneInstanceParams;
-  paramsEpoch?: number;
-  instances?: {
-    readonly parentMatrix: Float64Array;
-    matrix: InstancedMesh['instanceMatrix'];
-    color: InstancedMesh['instanceColor'];
-    matrixVersion: number;
-    colorVersion: number;
-  };
-  instancedBatchCount?: number | undefined;
-  instancedBatchFlags?: number | undefined;
-  lastGeometry: BufferGeometry | undefined;
-  lastMeshEntry: DirectMeshEntry | undefined;
-  velocityMeshRec?: DirectMeshEntry['record'] | undefined;
-  lastUvChannel?: number | undefined;
-  lastMaterial: unknown;
-  lastMatEntry: DirectMaterialEntry | undefined;
-  lastMirrored?: boolean | undefined;
-  lastMixedParity?: boolean | undefined;
-  lastInstanceParityMatrix?: InstancedMesh['instanceMatrix'] | undefined;
-  lastInstanceParityVersion?: number | undefined;
-  lastInstanceParityCount?: number | undefined;
-  lastInstanceParity?: 0 | 1 | 2 | undefined;
-  lastSyncedWorldVer?: number | undefined;
-  lastReceiveShadow?: boolean | undefined;
-  lastObjectRefVal?: number | undefined;
-  renderOrder?: number | undefined;
-  groupOrder?: number | undefined;
-}
-
-interface BatchedMeshInternal extends Mesh {
-  /** @internal */
-  readonly _geometryInfo?: readonly {
-    readonly active?: boolean;
-    readonly start: number;
-    readonly count: number;
-  }[];
-  /** @internal */
-  readonly _instanceInfo?: readonly {
-    readonly active: boolean;
-    readonly visible: boolean;
-    readonly geometryIndex: number;
-  }[];
-  /** @internal */
-  readonly _matricesTexture?: { readonly image?: { readonly data?: ArrayLike<number> } } | null;
-  /** @internal */
-  readonly _colorsTexture?: { readonly image?: { readonly data?: ArrayLike<number> } } | null;
-}
-
-function readMaterialUvChannel(material: unknown): number {
-  if (typeof material !== 'object' || material === null) return 0;
-  const m = material as {
-    readonly map?: { readonly channel?: number } | null;
-    readonly alphaMap?: { readonly channel?: number } | null;
-    readonly normalMap?: { readonly channel?: number } | null;
-    readonly roughnessMap?: { readonly channel?: number } | null;
-    readonly metalnessMap?: { readonly channel?: number } | null;
-    readonly emissiveMap?: { readonly channel?: number } | null;
-    readonly aoMap?: { readonly channel?: number } | null;
-  };
-  const ch =
-    m.map?.channel ??
-    m.alphaMap?.channel ??
-    m.normalMap?.channel ??
-    m.roughnessMap?.channel ??
-    m.metalnessMap?.channel ??
-    m.emissiveMap?.channel ??
-    m.aoMap?.channel ??
-    0;
-  return ch > 0 && ch <= 3 ? ch : 0;
-}
-
-export interface DirectSceneSyncOutput {
-  readonly hasTransparent: boolean;
-  readonly hasUnfoggedOpaque: boolean;
-  readonly hasCustomBlend?: boolean | undefined;
-  readonly hasAlphaReducingBlend?: boolean | undefined;
-  readonly transparentQueueCount?: number | undefined;
-  readonly hasTransmission?: boolean | undefined;
-  readonly transmissionPreEnd?: number | undefined;
-  readonly transmissionBackEnd?: number | undefined;
-  readonly skinnedObjectCount: number;
-  readonly shadowCastersRevision: number;
-  readonly skipShadowRender: boolean;
-  readonly pendingShadowLights: readonly DirectShadowLightLike[];
-  readonly skipScene4BglDraw: boolean;
-  readonly overrideMode?: 'normal' | 'depth' | undefined;
-  readonly clippingPlane?: readonly [number, number, number, number] | undefined;
-  readonly clippingPlane1?: readonly [number, number, number, number] | undefined;
-  readonly clipIntersection?: boolean | undefined;
-  readonly stencilRef?: number | undefined;
-  readonly lights: readonly KernelStandardLightInput[];
-  readonly skylight: ReturnType<typeof extractDirectLighting>['skylight'];
-  readonly primaryShadowLight?: ReturnType<typeof extractDirectLighting>['primaryShadowLight'];
-  readonly fallbackDraws: readonly KernelUniformFallbackDraw[];
-  readonly stats: {
-    readonly objectCount: number;
-    readonly triangleCount: number;
-    readonly upserts: number;
-    readonly dirtyTransforms: number;
-    readonly removed: number;
-    readonly sceneRevision: number;
-  };
-}
-
-// Non-finite inputs retain the IEEE behavior of a full matrix product.
-function finiteMatrix(values: ArrayLike<number>, offset: number): boolean {
-  let sum = 0;
-  for (let k = 0; k < 16; k++) sum += values[offset + k] as number;
-  return Number.isFinite(sum);
-}
-
-const identityElements = new Float64Array(new Matrix4().elements);
-
-function readObjectRefScalar(obj: Object3D, prop: string | undefined): number | undefined {
-  if (prop === undefined) return undefined;
-  const val = (obj as unknown as Record<string, unknown>)[prop];
-  return typeof val === 'number' && Number.isFinite(val) ? val : 0;
-}
-
-function readIndirectInstanceCount(geometry: BufferGeometry): number | undefined {
-  const g = geometry as unknown as {
-    readonly indirect?: { readonly array?: ArrayLike<number> } | null;
-    readonly indirectOffset?: number;
-  };
-  const arr = g.indirect?.array;
-  if (arr === undefined || arr === null) return undefined;
-  const u32Idx = ((g.indirectOffset ?? 0) >>> 2) + 1;
-  return Math.max(0, (arr[u32Idx] ?? 0) | 0);
-}
-
-function isDiscardMaskedMaterial(mat: DirectMaterialEntry): boolean {
-  return !mat.transparent && (mat.masked || mat.alphaHash || mat.canDiscard === true);
-}
-
-function computeMeshFlags(obj: Object3D, mat: DirectMaterialEntry): number {
-  return (
-    OBJ_FLAG_VISIBLE |
-    (obj.castShadow ? OBJ_FLAG_CAST_SHADOW : 0) |
-    (obj.receiveShadow ? OBJ_FLAG_RECEIVE_SHADOW : 0) |
-    (obj.frustumCulled ? OBJ_FLAG_FRUSTUM_CULLED : 0) |
-    (mat.transparent ? OBJ_FLAG_TRANSPARENT : 0) |
-    (isDiscardMaskedMaterial(mat) ? OBJ_FLAG_MASKED : 0)
-  );
-}
-
-function buildSpriteBillboardMatrix(
-  spriteWorld: ArrayLike<number>,
-  cameraWorld: ArrayLike<number> | undefined,
-  rotation: number,
-  centerX: number,
-  centerY: number,
-  out: Float64Array,
-  sizeAttenuation = true,
-  cameraIsOrthographic = false,
-): void {
-  let sx = Math.hypot(spriteWorld[0] as number, spriteWorld[1] as number, spriteWorld[2] as number);
-  let sy = Math.hypot(spriteWorld[4] as number, spriteWorld[5] as number, spriteWorld[6] as number);
-  const rx0 = cameraWorld !== undefined ? (cameraWorld[0] as number) : 1;
-  const rx1 = cameraWorld !== undefined ? (cameraWorld[1] as number) : 0;
-  const rx2 = cameraWorld !== undefined ? (cameraWorld[2] as number) : 0;
-  const rLen = Math.hypot(rx0, rx1, rx2) || 1;
-  const ux0 = cameraWorld !== undefined ? (cameraWorld[4] as number) : 0;
-  const ux1 = cameraWorld !== undefined ? (cameraWorld[5] as number) : 1;
-  const ux2 = cameraWorld !== undefined ? (cameraWorld[6] as number) : 0;
-  const uLen = Math.hypot(ux0, ux1, ux2) || 1;
-  const fx0 = cameraWorld !== undefined ? (cameraWorld[8] as number) : 0;
-  const fx1 = cameraWorld !== undefined ? (cameraWorld[9] as number) : 0;
-  const fx2 = cameraWorld !== undefined ? (cameraWorld[10] as number) : 1;
-  const fLen = Math.hypot(fx0, fx1, fx2) || 1;
-  if (!sizeAttenuation && !cameraIsOrthographic && cameraWorld !== undefined) {
-    const dx = (cameraWorld[12] as number) - (spriteWorld[12] as number);
-    const dy = (cameraWorld[13] as number) - (spriteWorld[13] as number);
-    const dz = (cameraWorld[14] as number) - (spriteWorld[14] as number);
-    const viewDepth = (dx * fx0 + dy * fx1 + dz * fx2) / fLen;
-    if (viewDepth > 1e-5) {
-      sx *= viewDepth;
-      sy *= viewDepth;
-    }
-  }
-
-  const rnx = rx0 / rLen;
-  const rny = rx1 / rLen;
-  const rnz = rx2 / rLen;
-  const unx = ux0 / uLen;
-  const uny = ux1 / uLen;
-  const unz = ux2 / uLen;
-  const cos = rotation === 0 ? 1 : Math.cos(rotation);
-  const sin = rotation === 0 ? 0 : Math.sin(rotation);
-
-  const ax = (rnx * cos + unx * sin) * sx;
-  const ay = (rny * cos + uny * sin) * sx;
-  const az = (rnz * cos + unz * sin) * sx;
-  const bx = (-rnx * sin + unx * cos) * sy;
-  const by = (-rny * sin + uny * cos) * sy;
-  const bz = (-rnz * sin + unz * cos) * sy;
-  const ox = (0.5 - centerX) * ax + (0.5 - centerY) * bx;
-  const oy = (0.5 - centerX) * ay + (0.5 - centerY) * by;
-  const oz = (0.5 - centerX) * az + (0.5 - centerY) * bz;
-
-  out[0] = ax;
-  out[1] = ay;
-  out[2] = az;
-  out[3] = 0;
-  out[4] = bx;
-  out[5] = by;
-  out[6] = bz;
-  out[7] = 0;
-  out[8] = fx0 / fLen;
-  out[9] = fx1 / fLen;
-  out[10] = fx2 / fLen;
-  out[11] = 0;
-  out[12] = (spriteWorld[12] as number) + ox;
-  out[13] = (spriteWorld[13] as number) + oy;
-  out[14] = (spriteWorld[14] as number) + oz;
-  out[15] = 1;
-}
-
-interface CachedSkinSlot {
-  readonly bindMat: ArrayLike<number>;
-  readonly bindInv: ArrayLike<number>;
-  readonly boneCount: number;
-  readonly boneMatsLength: number;
-  readonly slot: number;
-  readonly slice: Float32Array;
-}
-
-const skinMatScratch = new Float64Array(16);
-
-function matsEqual16(a: ArrayLike<number>, b: ArrayLike<number>): boolean {
-  for (let i = 0; i < 16; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function isAffineMat4(m: ArrayLike<number>, offset = 0): boolean {
-  return m[offset + 3] === 0 && m[offset + 7] === 0 && m[offset + 11] === 0 && m[offset + 15] === 1;
-}
-
-function writeAffineBindInvJoints(
-  out: Float32Array,
-  baseFloat: number,
-  bindInv: ArrayLike<number>,
-  boneMats: Float32Array,
-  boneCount: number,
-): void {
-  const a00 = bindInv[0] as number;
-  const a01 = bindInv[1] as number;
-  const a02 = bindInv[2] as number;
-  const a10 = bindInv[4] as number;
-  const a11 = bindInv[5] as number;
-  const a12 = bindInv[6] as number;
-  const a20 = bindInv[8] as number;
-  const a21 = bindInv[9] as number;
-  const a22 = bindInv[10] as number;
-  const a30 = bindInv[12] as number;
-  const a31 = bindInv[13] as number;
-  const a32 = bindInv[14] as number;
-  for (let b = 0; b < boneCount; b++) {
-    const src = b * 16;
-    const dst = baseFloat + src;
-    if (!isAffineMat4(boneMats, src)) {
-      mat4.multiply(out, bindInv, boneMats, src, 0, dst);
-      continue;
-    }
-    const b00 = boneMats[src] as number;
-    const b01 = boneMats[src + 1] as number;
-    const b02 = boneMats[src + 2] as number;
-    const b10 = boneMats[src + 4] as number;
-    const b11 = boneMats[src + 5] as number;
-    const b12 = boneMats[src + 6] as number;
-    const b20 = boneMats[src + 8] as number;
-    const b21 = boneMats[src + 9] as number;
-    const b22 = boneMats[src + 10] as number;
-    const b30 = boneMats[src + 12] as number;
-    const b31 = boneMats[src + 13] as number;
-    const b32 = boneMats[src + 14] as number;
-    out[dst] = a00 * b00 + a10 * b01 + a20 * b02;
-    out[dst + 1] = a01 * b00 + a11 * b01 + a21 * b02;
-    out[dst + 2] = a02 * b00 + a12 * b01 + a22 * b02;
-    out[dst + 3] = 0;
-    out[dst + 4] = a00 * b10 + a10 * b11 + a20 * b12;
-    out[dst + 5] = a01 * b10 + a11 * b11 + a21 * b12;
-    out[dst + 6] = a02 * b10 + a12 * b11 + a22 * b12;
-    out[dst + 7] = 0;
-    out[dst + 8] = a00 * b20 + a10 * b21 + a20 * b22;
-    out[dst + 9] = a01 * b20 + a11 * b21 + a21 * b22;
-    out[dst + 10] = a02 * b20 + a12 * b21 + a22 * b22;
-    out[dst + 11] = 0;
-    out[dst + 12] = a00 * b30 + a10 * b31 + a20 * b32 + a30;
-    out[dst + 13] = a01 * b30 + a11 * b31 + a21 * b32 + a31;
-    out[dst + 14] = a02 * b30 + a12 * b31 + a22 * b32 + a32;
-    out[dst + 15] = 1;
-  }
-}
-
-function writeSkinnedJoints(
-  out: Float32Array,
-  baseFloat: number,
-  bindInv: ArrayLike<number>,
-  bindMat: ArrayLike<number>,
-  boneMats: Float32Array,
-  boneCount: number,
-): void {
-  if (!matsDiffer16At(identityElements, 0, bindMat)) {
-    if (!matsDiffer16At(identityElements, 0, bindInv) && boneMats.length >= boneCount * 16) {
-      out.set(boneMats.subarray(0, boneCount * 16), baseFloat);
-      return;
-    }
-    if (isAffineMat4(bindInv)) {
-      writeAffineBindInvJoints(out, baseFloat, bindInv, boneMats, boneCount);
-      return;
-    }
-    for (let b = 0; b < boneCount; b++) {
-      const src = b * 16;
-      mat4.multiply(out, bindInv, boneMats, src, 0, baseFloat + src);
-    }
-    return;
-  }
-  for (let b = 0; b < boneCount; b++) {
-    const src = b * 16;
-    mat4.multiply(skinMatScratch, bindInv, boneMats, src, 0, 0);
-    mat4.multiply(out, skinMatScratch, bindMat, 0, 0, baseFloat + src);
-  }
-}
-
-function computeInstancedLocalBounds(
-  mesh: InstancedMesh,
-  baseMin: readonly [number, number, number],
-  baseMax: readonly [number, number, number],
-  count: number,
-): {
-  readonly min: readonly [number, number, number];
-  readonly max: readonly [number, number, number];
-} {
-  const bb = mesh.boundingBox;
-  if (bb !== null && Number.isFinite(bb.min.x) && Number.isFinite(bb.max.x)) {
-    return {
-      min: [bb.min.x, bb.min.y, bb.min.z],
-      max: [bb.max.x, bb.max.y, bb.max.z],
-    };
-  }
-  const cx = (baseMin[0] + baseMax[0]) * 0.5;
-  const cy = (baseMin[1] + baseMax[1]) * 0.5;
-  const cz = (baseMin[2] + baseMax[2]) * 0.5;
-  const hx = Math.abs(baseMax[0] - baseMin[0]) * 0.5;
-  const hy = Math.abs(baseMax[1] - baseMin[1]) * 0.5;
-  const hz = Math.abs(baseMax[2] - baseMin[2]) * 0.5;
-  const arr = mesh.instanceMatrix.array;
-  let minX = Number.POSITIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let minZ = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
-  let maxZ = Number.NEGATIVE_INFINITY;
-  for (let i = 0; i < count; i++) {
-    const o = i * 16;
-    const m0 = arr[o] as number;
-    const m1 = arr[o + 1] as number;
-    const m2 = arr[o + 2] as number;
-    const m4 = arr[o + 4] as number;
-    const m5 = arr[o + 5] as number;
-    const m6 = arr[o + 6] as number;
-    const m8 = arr[o + 8] as number;
-    const m9 = arr[o + 9] as number;
-    const m10 = arr[o + 10] as number;
-    const tx = m0 * cx + m4 * cy + m8 * cz + (arr[o + 12] as number);
-    const ty = m1 * cx + m5 * cy + m9 * cz + (arr[o + 13] as number);
-    const tz = m2 * cx + m6 * cy + m10 * cz + (arr[o + 14] as number);
-    const ex = Math.abs(m0) * hx + Math.abs(m4) * hy + Math.abs(m8) * hz;
-    const ey = Math.abs(m1) * hx + Math.abs(m5) * hy + Math.abs(m9) * hz;
-    const ez = Math.abs(m2) * hx + Math.abs(m6) * hy + Math.abs(m10) * hz;
-    if (tx - ex < minX) minX = tx - ex;
-    if (ty - ey < minY) minY = ty - ey;
-    if (tz - ez < minZ) minZ = tz - ez;
-    if (tx + ex > maxX) maxX = tx + ex;
-    if (ty + ey > maxY) maxY = ty + ey;
-    if (tz + ez > maxZ) maxZ = tz + ez;
-  }
-  if (!Number.isFinite(minX)) return { min: baseMin, max: baseMax };
-  return { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] };
-}
-
 export class ThreeDirectSceneSink {
   private readonly renderer: KernelStandardSceneRenderer;
   private readonly assets: ThreeDirectAssetCache;
@@ -524,11 +150,16 @@ export class ThreeDirectSceneSink {
   private readonly stateById: (TrackedMeshState | undefined)[] = [];
   private readonly overflowStates = new Map<number, TrackedMeshState>();
   private readonly liveStates: TrackedMeshState[] = [];
+  private readonly skinnedShadowSphere = { x: 0, y: 0, z: 0, radius: -1 };
   private readonly deferredSkinnedMeshes: Mesh[] = [];
+  private readonly deferredSkinnedSkipCmp: boolean[] = [];
+  private readonly deferredSkinnedWorldVer: number[] = [];
   private readonly collectedLights: CollectedThreeLights = createCollectedThreeLights();
   private readonly pendingShadowLights: DirectShadowLightLike[] = [];
 
   private readonly matrices = new KernelSceneMatrixPages<Float64Array>(Float64Array);
+  private readonly dynamicTransformSlab = new KernelTransformSlab();
+  private slabDirtyTransforms = 0;
   private readonly upserts: UpsertObjectInput[] = [];
   private readonly removed: RenderObjectId[] = [];
   private readonly fallbackDraws: KernelUniformFallbackDraw[] = [];
@@ -544,36 +175,13 @@ export class ThreeDirectSceneSink {
   private readonly fallbackMatPool: Float32Array[] = [];
   private fallbackMatCursor = 0;
   private batchedColorScratch = new Float32Array(0);
-  private readonly transparentSortPool: {
-    row: TrackedRow;
-    id: number;
-    object: Object3D;
-    geometry: BufferGeometry | undefined;
-    material: unknown;
-    group: null;
-    z: number;
-    renderOrder: number;
-    groupOrder: number;
-    passOrder: number;
-    transBackTier: number;
-  }[] = [];
-  private readonly transparentSortScratch: {
-    row: TrackedRow;
-    id: number;
-    object: Object3D;
-    geometry: BufferGeometry | undefined;
-    material: unknown;
-    group: null;
-    z: number;
-    renderOrder: number;
-    groupOrder: number;
-    passOrder: number;
-    transBackTier: number;
-  }[] = [];
+  private readonly transparentSort = new DirectTransparentSort();
   private frameSkinJoints = new Float32Array(256 * 16);
   private lastSkinJointsSlice: Float32Array | undefined;
+  private lastSkinWorldSpace = false;
   private readonly frameUpdatedSkeletons = new Set<Skeleton>();
   private readonly frameSkinSlots = new Map<Skeleton, CachedSkinSlot[]>();
+  private readonly standardSkeletonCaches = new WeakMap<Skeleton, StandardSkeletonCache>();
 
   private readonly sceneSource: KernelSceneSource;
   private readonly ownsSceneSource: boolean;
@@ -588,6 +196,7 @@ export class ThreeDirectSceneSink {
   private activeCameraLayerMask = 0xffff_ffff;
   private activeSyncLayerMask = 0xffff_ffff;
   private activeShadowAutoUpdate = true;
+  private activePreserveOpaqueAlpha = false;
   private activeOverrideMaterial: Material | null = null;
   private activeClippingPlane: readonly [number, number, number, number] | undefined;
   private activeClippingPlane1: readonly [number, number, number, number] | undefined;
@@ -597,6 +206,10 @@ export class ThreeDirectSceneSink {
   private hasUnfoggedOpaque = false;
   private hasCustomBlend = false;
   private hasAlphaReducingBlend = false;
+  private frustumCullingActive = false;
+  private activeShadowEnabled = false;
+  private readonly frustumPlanes = new Float64Array(24);
+  private readonly sphereScratch = new Float64Array(4);
   private skinnedObjectCount = 0;
   private nextSkinSlotOffset = 0;
   private liveObjectCount = 0;
@@ -607,6 +220,9 @@ export class ThreeDirectSceneSink {
   private retainedSceneRoot: Object3D | undefined;
   private readonly activeReflectors = new Map<DirectReflectorBaseLike, Material>();
   private lastReflectorScene: Object3D | undefined;
+  private staticGroups = new WeakMap<Object3D, StaticGroupState>();
+  private readonly staticAuditProgress = { cursor: 0, checked: 0, seen: 0 };
+  private activeStaticCapture: StaticGroupState | undefined;
   private readonly ledger: DirectCompatibilityLedger | undefined;
 
   private static nextAnonymousSourceId = 1;
@@ -650,7 +266,32 @@ export class ThreeDirectSceneSink {
     }
     this.removed.push(row.objectId);
     this.sceneSource.releaseObjectId(row.objectId);
-    this.matrices.remove(row);
+    if (row.slabSlot !== undefined) {
+      this.dynamicTransformSlab.free(row.slabSlot, row.slabOwner?.matrixWorld);
+      row.slabSlot = undefined;
+      row.slabOwner = undefined;
+    } else if (row.slot >= 0) {
+      this.matrices.remove(row as unknown as KernelSceneMatrixSlot<Float64Array>);
+      row.slot = -1;
+    }
+  }
+
+  private bindDynamicRowTransformSlab(row: TrackedRow, obj: Object3D): void {
+    bindDynamicRowTransformSlab(this.dynamicTransformSlab, this.matrices, row, obj);
+  }
+
+  /** Detaches a row from the dynamic transform slab into static matrix storage before freezing. */
+  private detachRowFromDynamicSlab(row: TrackedRow): void {
+    const slot = row.slabSlot;
+    if (slot === undefined) return;
+    const snap = new Float32Array(slot.view);
+    this.dynamicTransformSlab.free(slot, row.slabOwner?.matrixWorld);
+    row.slabSlot = undefined;
+    row.slabOwner = undefined;
+    row.world = this.matrices.empty;
+    row.offset = 0;
+    this.matrices.add(row as unknown as KernelSceneMatrixSlot<Float64Array>);
+    this.stageTransform(row, snap, 0);
   }
 
   private publishParams(
@@ -677,21 +318,98 @@ export class ThreeDirectSceneSink {
     this.params.push(state.params);
   }
 
-  private recordMaterialReflectors(material: Material, matEntry: DirectMaterialEntry): void {
+  private recordMaterialReflectors(
+    material: Material,
+    matEntry: DirectMaterialEntry,
+    mesh?: Mesh,
+    geometry?: BufferGeometry,
+  ): void {
     const reflectors = matEntry.tslPlan?.reflectors;
     if (reflectors === undefined || reflectors.length === 0) return;
+    if (
+      this.frustumCullingActive &&
+      mesh !== undefined &&
+      geometry !== undefined &&
+      mesh.frustumCulled !== false &&
+      computeWorldBoundingSphere(mesh, geometry, mesh.matrixWorld.elements, this.sphereScratch) &&
+      !worldSphereIntersectsFrustum(
+        this.sphereScratch[0] as number,
+        this.sphereScratch[1] as number,
+        this.sphereScratch[2] as number,
+        this.sphereScratch[3] as number,
+        this.frustumPlanes,
+      )
+    ) {
+      return;
+    }
     for (let i = 0; i < reflectors.length; i++) {
       this.activeReflectors.set(reflectors[i] as DirectReflectorBaseLike, material);
     }
   }
 
-  private static canBlendReduceOpaqueAlpha(blendState: GPUBlendState): boolean {
-    const a = blendState.alpha;
-    const op = a.operation ?? 'add';
-    const src = a.srcFactor ?? 'one';
-    const dst = a.dstFactor ?? 'zero';
-    if ((op === 'add' || op === 'max') && dst === 'one') return false;
-    if (op === 'add' && src === 'one' && dst === 'one-minus-src-alpha') return false;
+  private markTransparentState(state: TrackedMeshState, visible = true): void {
+    if (visible) this.hasTransparent = true;
+    this.transparentSort.track(state, this.frameEpoch);
+  }
+
+  private lookupTrackedStateFast(threeId: number): TrackedMeshState | undefined {
+    return threeId >= 0 && threeId < MAX_DENSE_OBJECT_ID
+      ? this.stateById[threeId]
+      : this.overflowStates.get(threeId);
+  }
+
+  /**
+   * Minimal off-frustum coarse check reserved exclusively for `SkinnedMesh`es to avoid
+   * expensive `skeleton.update()` + bone matrix uploads when outside both camera and shadow bounds.
+   * All ordinary mesh frustum & shadow culling is owned solely by Rust `kernel-core::cull`.
+   */
+  private trySkipOffFrustumSkinnedMesh(
+    mesh: Mesh,
+    geometry: BufferGeometry,
+    state: TrackedMeshState | undefined,
+  ): boolean {
+    if (
+      this.activeStaticCapture !== undefined ||
+      !this.frustumCullingActive ||
+      mesh.frustumCulled === false ||
+      state === undefined ||
+      state.rows.length === 0
+    ) {
+      return false;
+    }
+    if (this.activeShadowEnabled && mesh.castShadow && this.skinnedShadowSphere.radius < 0) {
+      return false;
+    }
+    if (
+      !computeWorldBoundingSphere(mesh, geometry, mesh.matrixWorld.elements, this.sphereScratch)
+    ) {
+      return false;
+    }
+    const sx = this.sphereScratch[0] as number;
+    const sy = this.sphereScratch[1] as number;
+    const sz = this.sphereScratch[2] as number;
+    const sr = this.sphereScratch[3] as number;
+    if (worldSphereIntersectsFrustum(sx, sy, sz, sr, this.frustumPlanes)) {
+      return false;
+    }
+    if (this.activeShadowEnabled && mesh.castShadow && this.skinnedShadowSphere.radius > 0) {
+      const dx = sx - this.skinnedShadowSphere.x;
+      const dy = sy - this.skinnedShadowSphere.y;
+      const dz = sz - this.skinnedShadowSphere.z;
+      const rr = sr + this.skinnedShadowSphere.radius;
+      if (dx * dx + dy * dy + dz * dz <= rr * rr) return false;
+    }
+    state.lastEpoch = this.frameEpoch;
+    const firstRow = state.rows[0];
+    if (firstRow !== undefined && firstRow.slabSlot !== undefined) {
+      this.bindDynamicRowTransformSlab(firstRow, mesh);
+    }
+    for (let i = 0; i < state.rows.length; i++) {
+      if (((state.rows[i] as TrackedRow).objFlags & OBJ_FLAG_TRANSPARENT) !== 0) {
+        this.markTransparentState(state, false);
+        break;
+      }
+    }
     return true;
   }
 
@@ -700,7 +418,7 @@ export class ThreeDirectSceneSink {
     else if (!matEntry.fog) this.hasUnfoggedOpaque = true;
     if (matEntry.blendState !== undefined) {
       this.hasCustomBlend = true;
-      if (ThreeDirectSceneSink.canBlendReduceOpaqueAlpha(matEntry.blendState)) {
+      if (canBlendReduceOpaqueAlpha(matEntry.blendState)) {
         this.hasAlphaReducingBlend = true;
       }
     }
@@ -745,38 +463,7 @@ export class ThreeDirectSceneSink {
    * pre-uploading detached mesh VB/IB buffers and textures into GPU VRAM.
    */
   warmSubtreeAssets(root: Object3D): number {
-    this.assets.beginFrameEpoch();
-    let warmed = 0;
-    const walk = (obj: Object3D): void => {
-      const fast = obj as FastObject3D;
-      const isLine = fast.isLine === true;
-      const isPoints = fast.isPoints === true;
-      if ((fast.isMesh === true || isLine || isPoints) && fast.geometry !== undefined) {
-        const topology: KernelPrimitiveTopology = isPoints
-          ? 'point-list'
-          : isLine
-            ? fast.isLineSegments === true
-              ? 'line-list'
-              : 'line-strip'
-            : 'triangle-list';
-        const skinned = fast.isSkinnedMesh === true;
-        const geo = fast.geometry;
-        const rawMat = fast.material;
-        const mats = Array.isArray(rawMat) ? rawMat : rawMat !== undefined ? [rawMat] : [];
-        for (let i = 0; i < mats.length; i++) {
-          const m = mats[i] as Material | undefined;
-          if (m === undefined || m.visible === false) continue;
-          this.assets.warmMaterialShadersOnly(m, skinned, topology, geo);
-        }
-        warmed += 1;
-      }
-      const children = obj.children;
-      for (let i = 0; i < children.length; i++) {
-        walk(children[i] as Object3D);
-      }
-    };
-    walk(root);
-    return warmed;
+    return warmSubtreeShaders(this.assets, root);
   }
 
   private shouldSkipNonCameraLayer(obj: Object3D): boolean {
@@ -818,6 +505,7 @@ export class ThreeDirectSceneSink {
   private resetSyncScratch(
     scene: Object3D,
     options: {
+      readonly shadowMapEnabled: boolean;
       readonly shadowMapAutoUpdate?: boolean | undefined;
       readonly cameraMatrixWorld?: ArrayLike<number> | undefined;
       readonly cameraProjectionMatrix?: ArrayLike<number> | undefined;
@@ -825,13 +513,25 @@ export class ThreeDirectSceneSink {
       readonly viewportHeight?: number | undefined;
       readonly pixelRatio?: number | undefined;
       readonly cameraIsOrthographic?: boolean | undefined;
+      readonly cameraViewProj?: Float32Array | undefined;
       readonly cameraLayerMask?: number | undefined;
       readonly extraSyncLayerMask?: number | undefined;
       readonly preserveReflectors?: boolean | undefined;
+      /** When true, alpha-reducing custom blends preserve `dst.a = 1.0` for opaque display canvases (`alpha: false`). */
+      readonly preserveOpaqueAlpha?: boolean | undefined;
       readonly skipEnvIrradianceFallback?: boolean | undefined;
     },
   ): void {
     this.frameEpoch += 1;
+    if (getStaticAuditMode() === 'sample') {
+      this.staticAuditProgress.cursor =
+        this.staticAuditProgress.seen > 0
+          ? (this.staticAuditProgress.cursor + this.staticAuditProgress.checked) %
+            this.staticAuditProgress.seen
+          : 0;
+      this.staticAuditProgress.seen = 0;
+      this.staticAuditProgress.checked = 0;
+    }
     this.assets.beginFrameEpoch();
     if (options.preserveReflectors !== true) {
       this.activeReflectors.clear();
@@ -842,13 +542,26 @@ export class ThreeDirectSceneSink {
     this.fallbackDraws.length = 0;
     this.fallbackMatCursor = 0;
     this.deferredSkinnedMeshes.length = 0;
+    this.deferredSkinnedSkipCmp.length = 0;
+    this.deferredSkinnedWorldVer.length = 0;
     this.resetTransforms(this.liveObjectCount);
+    this.slabDirtyTransforms = 0;
     this.params.length = 0;
     this.instancedBatches.length = 0;
+    this.transparentSort.beginFrame();
     this.hasTransparent = false;
     this.hasUnfoggedOpaque = false;
     this.hasCustomBlend = false;
     this.hasAlphaReducingBlend = false;
+    this.activeShadowEnabled = options.shadowMapEnabled;
+    this.frustumCullingActive =
+      options.cameraViewProj !== undefined &&
+      options.preserveReflectors !== true &&
+      (options.extraSyncLayerMask ?? 0) === 0 &&
+      this.activeOverrideMaterial === null;
+    if (this.frustumCullingActive && options.cameraViewProj !== undefined) {
+      extractWebGpuFrustumPlanes(options.cameraViewProj, this.frustumPlanes);
+    }
     this.skinnedObjectCount = 0;
     this.nextSkinSlotOffset = 0;
     this.frameUpdatedSkeletons.clear();
@@ -866,6 +579,8 @@ export class ThreeDirectSceneSink {
       (this.activeCameraLayerMask | ((options.extraSyncLayerMask ?? 0) >>> 0)) >>> 0;
     this.activeCameraIsOrthographic = options.cameraIsOrthographic === true;
     this.activeShadowAutoUpdate = options.shadowMapAutoUpdate !== false;
+    this.activePreserveOpaqueAlpha = options.preserveOpaqueAlpha === true;
+    this.assets.setPreserveOpaqueAlpha(this.activePreserveOpaqueAlpha);
     this.currentGroupOrder = 0;
     this.activeClippingPlane = undefined;
     this.activeClippingPlane1 = undefined;
@@ -898,6 +613,8 @@ export class ThreeDirectSceneSink {
       readonly cameraLayerMask?: number | undefined;
       readonly extraSyncLayerMask?: number | undefined;
       readonly preserveReflectors?: boolean | undefined;
+      /** When true, alpha-reducing custom blends preserve `dst.a = 1.0` for opaque display canvases (`alpha: false`). */
+      readonly preserveOpaqueAlpha?: boolean | undefined;
       readonly skipEnvIrradianceFallback?: boolean | undefined;
       /** When false, skips writing Three.js lights into SceneDelta (used when another authority owns lights). */
       readonly publishLights?: boolean | undefined;
@@ -911,8 +628,8 @@ export class ThreeDirectSceneSink {
     const fuseMatrices =
       options.updateMatrices && (scene as FastObject3D).matrixWorldAutoUpdate !== false;
 
-    this.resetSyncScratch(scene, options);
     const overrideMode = this.configureSceneOverride(scene);
+    this.resetSyncScratch(scene, options);
     resetCollectedThreeLights(this.collectedLights);
 
     const supports4Bgl = this.renderer.supportsScene4Bgl;
@@ -922,11 +639,7 @@ export class ThreeDirectSceneSink {
       this.walkObject(scene, supports4Bgl, this.assets.currentEpoch);
     }
 
-    // Sync deferred SkinnedMeshes AFTER the full scene walk so all sibling/descendant
-    // bone world matrices are guaranteed up-to-date before skeleton.update().
-    for (let i = 0; i < this.deferredSkinnedMeshes.length; i++) {
-      this.syncMesh(this.deferredSkinnedMeshes[i] as Mesh, true);
-    }
+    this.syncDeferredSkinnedMeshes();
 
     // Auxiliary custom-GLSL-only scenes (such as EffectComposer's FullScreenQuad) produce
     // zero 4-BGL rows; skip despawning & committing so the main scene's retained GPU rows,
@@ -962,7 +675,10 @@ export class ThreeDirectSceneSink {
       supports4Bgl &&
       this.hasTransparent &&
       options.preserveReflectors !== true
-        ? this.applyTransparentSortBuckets(
+        ? this.transparentSort.applyBuckets(
+            this.frameEpoch,
+            (this.activeCameraLayerMask | DIRECT_REFLECTOR_RECEIVER_LAYER_BIT) >>> 0,
+            this.upserts,
             options.sortObjects === false ? null : options.transparentSort,
             options.cameraViewProj,
             options.sortObjects !== false,
@@ -987,6 +703,26 @@ export class ThreeDirectSceneSink {
         lighting,
       ),
     );
+  }
+
+  private syncDeferredSkinnedMeshes(): void {
+    // Sync deferred SkinnedMeshes AFTER the full scene walk so all sibling/descendant
+    // bone world matrices and shadow lights are guaranteed up-to-date before skeleton.update().
+    if (this.deferredSkinnedMeshes.length > 0) {
+      updateSkinnedShadowKeepSphere(
+        this.activeShadowEnabled && this.frustumCullingActive,
+        this.collectedLights,
+        this.skinnedShadowSphere,
+      );
+      for (let i = 0; i < this.deferredSkinnedMeshes.length; i++) {
+        this.syncMesh(
+          this.deferredSkinnedMeshes[i] as Mesh,
+          true,
+          this.deferredSkinnedSkipCmp[i] === true,
+          this.deferredSkinnedWorldVer[i] ?? 0,
+        );
+      }
+    }
   }
 
   private buildSyncSceneOutput(
@@ -1046,239 +782,10 @@ export class ThreeDirectSceneSink {
         objectCount: this.liveObjectCount,
         triangleCount: this.liveTriangleCount,
         upserts: this.upserts.length,
-        dirtyTransforms: this.transformCount,
+        dirtyTransforms: this.transformCount + this.slabDirtyTransforms,
         removed: this.removed.length,
         sceneRevision: this.sceneSource.sceneRevision,
       },
-    };
-  }
-
-  private projectTransparentRowDepth(
-    state: TrackedMeshState,
-    row: TrackedRow,
-    viewProj: Float32Array,
-  ): number {
-    // Match Three.js RenderLists / StandardDrawingPipeline:
-    // - InstancedMesh sorts by its own matrixWorld origin.
-    // - Regular transparent meshes sort by geometry.boundingSphere.center transformed by
-    //   matrixWorld and projected to clip-space Z via viewProj (matching Vector4.applyMatrix4(viewProj).z,
-    //   which is strictly monotonic with depth in front of the camera so co-located meshes sharing
-    //   origin (0,0,0) sort accurately back-to-front while keeping RenderItem.z exact).
-    const isInst =
-      (state.sourceObject as { readonly isInstancedMesh?: boolean }).isInstancedMesh === true;
-    const m = isInst ? state.sourceObject.matrixWorld.elements : row.world;
-    const base = isInst ? 0 : row.offset;
-    let x = m[base + 12] as number;
-    let y = m[base + 13] as number;
-    let pz = m[base + 14] as number;
-    if (!isInst && state.lastGeometry !== undefined) {
-      if (state.lastGeometry.boundingSphere === null) {
-        state.lastGeometry.computeBoundingSphere();
-      }
-      const bs = state.lastGeometry.boundingSphere;
-      if (bs !== null) {
-        const cx = bs.center.x;
-        const cy = bs.center.y;
-        const cz = bs.center.z;
-        x =
-          (m[base] as number) * cx +
-          (m[base + 4] as number) * cy +
-          (m[base + 8] as number) * cz +
-          x;
-        y =
-          (m[base + 1] as number) * cx +
-          (m[base + 5] as number) * cy +
-          (m[base + 9] as number) * cz +
-          y;
-        pz =
-          (m[base + 2] as number) * cx +
-          (m[base + 6] as number) * cy +
-          (m[base + 10] as number) * cz +
-          pz;
-      }
-    }
-    const cz =
-      (viewProj[2] as number) * x +
-      (viewProj[6] as number) * y +
-      (viewProj[10] as number) * pz +
-      (viewProj[14] as number);
-    const cw =
-      (viewProj[3] as number) * x +
-      (viewProj[7] as number) * y +
-      (viewProj[11] as number) * pz +
-      (viewProj[15] as number);
-    // viewProj is Reverse-Z (cz = cw - z_fwd); recover forward-Z clip-space Z (matching
-    // Three.js Vector4.applyMatrix4(projScreenMatrix).z) so RenderItem.z is exact and b.z - a.z
-    // sorts back-to-front.
-    return cw - cz;
-  }
-
-  private collectTransparentSortItems(viewProj: Float32Array | undefined): {
-    readonly items: {
-      row: TrackedRow;
-      id: number;
-      object: Object3D;
-      geometry: BufferGeometry | undefined;
-      material: unknown;
-      group: null;
-      z: number;
-      renderOrder: number;
-      groupOrder: number;
-      passOrder: number;
-      transBackTier: number;
-    }[];
-    readonly hasTransmission: boolean;
-  } {
-    const items = this.transparentSortScratch;
-    items.length = 0;
-    let poolIdx = 0;
-    let hasTransmission = false;
-    const epoch = this.frameEpoch;
-    const camMask = (this.activeCameraLayerMask | DIRECT_REFLECTOR_RECEIVER_LAYER_BIT) >>> 0;
-    for (let i = 0; i < this.liveStates.length; i++) {
-      const state = this.liveStates[i] as TrackedMeshState;
-      if (state.lastEpoch !== epoch) continue;
-      for (let r = 0; r < state.rows.length; r++) {
-        const row = state.rows[r] as TrackedRow;
-        if ((row.objFlags & OBJ_FLAG_TRANSPARENT) === 0) continue;
-        if ((row.layerMask & camMask) === 0) continue;
-        if (row.isTransmission === true) hasTransmission = true;
-        const z =
-          viewProj !== undefined ? this.projectTransparentRowDepth(state, row, viewProj) : 0;
-        let rec = this.transparentSortPool[poolIdx];
-        if (rec === undefined) {
-          rec = {
-            row,
-            id: state.threeId,
-            object: state.sourceObject,
-            geometry: state.lastGeometry,
-            material: state.lastMaterial,
-            group: null,
-            z,
-            renderOrder: state.renderOrder ?? 0,
-            groupOrder: state.groupOrder ?? 0,
-            passOrder: row.doubleSidePass ?? 0,
-            transBackTier: row.transmissionBack === true ? 0 : 1,
-          };
-          this.transparentSortPool.push(rec);
-        } else {
-          rec.row = row;
-          rec.id = state.threeId;
-          rec.object = state.sourceObject;
-          rec.geometry = state.lastGeometry;
-          rec.material = state.lastMaterial;
-          rec.z = z;
-          rec.renderOrder = state.renderOrder ?? 0;
-          rec.groupOrder = state.groupOrder ?? 0;
-          rec.passOrder = row.doubleSidePass ?? 0;
-          rec.transBackTier = row.transmissionBack === true ? 0 : 1;
-        }
-        poolIdx += 1;
-        items.push(rec);
-      }
-    }
-    return { items, hasTransmission };
-  }
-
-  private sortTransparentItems(
-    items: ReturnType<ThreeDirectSceneSink['collectTransparentSortItems']>['items'],
-    sortObjects: boolean,
-    transparentSort:
-      | ((
-          a: { id: number; z: number; renderOrder: number; groupOrder: number },
-          b: { id: number; z: number; renderOrder: number; groupOrder: number },
-        ) => number)
-      | null
-      | undefined,
-  ): void {
-    if (!sortObjects) {
-      items.sort((a, b) => a.transBackTier - b.transBackTier || a.passOrder - b.passOrder);
-      return;
-    }
-    if (transparentSort != null) {
-      items.sort(
-        (a, b) =>
-          a.transBackTier - b.transBackTier || transparentSort(a, b) || a.passOrder - b.passOrder,
-      );
-      return;
-    }
-    items.sort(
-      (a, b) =>
-        a.transBackTier - b.transBackTier ||
-        a.groupOrder - b.groupOrder ||
-        a.renderOrder - b.renderOrder ||
-        b.z - a.z ||
-        a.id - b.id ||
-        a.passOrder - b.passOrder,
-    );
-  }
-
-  private applyTransparentSortBuckets(
-    transparentSort:
-      | ((
-          a: { id: number; z: number; renderOrder: number; groupOrder: number },
-          b: { id: number; z: number; renderOrder: number; groupOrder: number },
-        ) => number)
-      | null
-      | undefined,
-    viewProj: Float32Array | undefined,
-    sortObjects = true,
-  ):
-    | {
-        readonly queueCount: number;
-        readonly hasTransmission: boolean;
-        readonly transmissionPreEnd: number;
-        readonly transmissionBackEnd: number;
-      }
-    | undefined {
-    const { items, hasTransmission } = this.collectTransparentSortItems(viewProj);
-    if (items.length === 0 || (items.length <= 1 && !hasTransmission)) {
-      return undefined;
-    }
-    this.sortTransparentItems(items, sortObjects, transparentSort);
-    const maxBuckets = Math.min(items.length, 1000);
-    let transmissionPreEnd = maxBuckets;
-    let transmissionBackEnd = 0;
-    let bucketCursor = -1;
-    let prevId = -1;
-    let prevPass = -1;
-    let prevTier = -1;
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i] as (typeof items)[number];
-      const row = item.row;
-      if (item.id !== prevId || item.passOrder !== prevPass || item.transBackTier !== prevTier) {
-        bucketCursor += 1;
-        prevId = item.id;
-        prevPass = item.passOrder;
-        prevTier = item.transBackTier;
-      }
-      const bucketIdx = Math.min(bucketCursor, maxBuckets - 1);
-      const targetQueue = 3000 + bucketIdx;
-      if (row.queue !== targetQueue) {
-        row.queue = targetQueue;
-        this.upserts.push(row);
-      }
-      if (row.isTransmission === true && bucketIdx < transmissionPreEnd) {
-        transmissionPreEnd = bucketIdx;
-      }
-      if (row.transmissionBack === true && bucketIdx + 1 > transmissionBackEnd) {
-        transmissionBackEnd = bucketIdx + 1;
-      }
-    }
-    const usedBuckets = Math.min(bucketCursor + 1, maxBuckets);
-    if (!hasTransmission) {
-      return {
-        queueCount: usedBuckets,
-        hasTransmission: false,
-        transmissionPreEnd: 0,
-        transmissionBackEnd: 0,
-      };
-    }
-    return {
-      queueCount: usedBuckets,
-      hasTransmission: true,
-      transmissionPreEnd: Math.min(transmissionPreEnd, usedBuckets),
-      transmissionBackEnd: Math.min(Math.max(transmissionBackEnd, transmissionPreEnd), usedBuckets),
     };
   }
 
@@ -1289,6 +796,8 @@ export class ThreeDirectSceneSink {
       readonly shadowMapAutoUpdate?: boolean | undefined;
       readonly shadowMapType?: import('three/src/Three.Core.js').ShadowMapType | undefined;
       readonly preserveReflectors?: boolean | undefined;
+      /** When true, alpha-reducing custom blends preserve `dst.a = 1.0` for opaque display canvases (`alpha: false`). */
+      readonly preserveOpaqueAlpha?: boolean | undefined;
     },
   ): { readonly skipShadowRender: boolean; readonly forceRevisionBump: boolean } {
     if (preserveRetainedScene) {
@@ -1347,7 +856,10 @@ export class ThreeDirectSceneSink {
       (writer) => {
         if (this.removed.length > 0) writer.removeObjects(this.removed);
         if (this.upserts.length > 0) writer.upsertObjects(this.upserts);
-        writer.setTransforms(this.transformIds, this.transformMatrices, this.transformCount);
+        if (this.transformCount > 0) {
+          writer.setTransforms(this.transformIds, this.transformMatrices, this.transformCount);
+        }
+        this.dynamicTransformSlab.writeToDelta(writer);
         writer.setInstanceParams(this.params);
         for (let i = 0; i < this.instancedBatches.length; i++) {
           writer.setInstances(this.instancedBatches[i] as SceneInstancedBatchInput);
@@ -1364,7 +876,7 @@ export class ThreeDirectSceneSink {
           skinnedObjectCount: this.skinnedObjectCount,
           shadowCastersChanged,
           upserts: this.upserts.length,
-          dirtyTransforms: this.transformCount,
+          dirtyTransforms: this.transformCount + this.slabDirtyTransforms,
           removed: this.removed.length,
         },
       },
@@ -1386,11 +898,15 @@ export class ThreeDirectSceneSink {
       row.objFlags = 0;
       row.layerMask = 0;
       this.upserts.push(row);
-      if (!isBulkBatch) this.stageTransform(row);
+      if (!isBulkBatch && row.slabSlot === undefined) this.stageTransform(row);
     }
   }
 
   private removeTrackedStateAt(index: number, state: TrackedMeshState): void {
+    if (state.staticGroup !== undefined) {
+      state.staticGroup.built = false;
+      state.staticGroup = undefined;
+    }
     const rows = state.rows;
     for (let r = 0; r < rows.length; r++) {
       this.freeRow(rows[r] as TrackedRow);
@@ -1419,7 +935,9 @@ export class ThreeDirectSceneSink {
     while (i > 0) {
       i -= 1;
       const state = live[i] as TrackedMeshState;
-      if (state.lastEpoch === epoch) {
+      const aliveEpoch =
+        state.staticGroup !== undefined ? state.staticGroup.lastEpoch : state.lastEpoch;
+      if (aliveEpoch === epoch) {
         state.hiddenFrames = 0;
         continue;
       }
@@ -1461,15 +979,17 @@ export class ThreeDirectSceneSink {
     worldVer: number,
   ): void {
     if (rec.isInstancedMesh === true) {
-      this.syncInstancedMesh(obj as InstancedMesh, assetEpoch);
+      this.syncInstancedMesh(obj as InstancedMesh, assetEpoch, skipMatrixCompare, worldVer);
     } else if (rec.isBatchedMesh === true) {
       this.syncBatchedMesh(obj as BatchedMeshInternal);
     } else if (rec.isSkinnedMesh === true) {
       this.deferredSkinnedMeshes.push(obj as Mesh);
+      this.deferredSkinnedSkipCmp.push(skipMatrixCompare);
+      this.deferredSkinnedWorldVer.push(worldVer);
     } else if (supports4Bgl && !Array.isArray((obj as Mesh).material)) {
       this.syncSingleMaterialMeshFast(obj as Mesh, assetEpoch, skipMatrixCompare, worldVer);
     } else {
-      this.syncMesh(obj as Mesh, false);
+      this.syncMesh(obj as Mesh, false, skipMatrixCompare, worldVer);
     }
   }
 
@@ -1537,7 +1057,239 @@ export class ThreeDirectSceneSink {
     this.captureClippingGroup(rec);
   }
 
+  private detachStaticGroup(group: StaticGroupState): void {
+    const members = group.memberStates;
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i] as TrackedMeshState;
+      if (m.staticGroup === group) m.staticGroup = undefined;
+    }
+    group.memberStates.length = 0;
+    group.memberRowSnapshots.length = 0;
+    group.dynamicMaterials.length = 0;
+    group.monitoredTextures.length = 0;
+    group.dynamicNodes.length = 0;
+    group.transparentMemberStates.length = 0;
+    group.foldedChildMetas.length = 0;
+    group.auditObjectRefs.length = 0;
+    group.reflectors.length = 0;
+    group.built = false;
+  }
+
+  private hideStaticGroupRows(group: StaticGroupState): void {
+    const members = group.memberStates;
+    for (let i = 0; i < members.length; i++) {
+      this.hideTrackedStateRows(members[i] as TrackedMeshState);
+    }
+  }
+
+  private restoreStaticGroupRows(group: StaticGroupState): void {
+    const snaps = group.memberRowSnapshots;
+    for (let i = 0; i < snaps.length; i++) {
+      const snap = snaps[i] as StaticGroupRowVisibilitySnapshot;
+      const row = snap.row;
+      if (row.objFlags === snap.objFlags && row.layerMask === snap.layerMask) continue;
+      if ((snap.objFlags & OBJ_FLAG_CAST_SHADOW) !== 0 && this.activeShadowAutoUpdate) {
+        this.shadowCastersRevision += 1;
+      }
+      row.objFlags = snap.objFlags;
+      row.layerMask = snap.layerMask;
+      this.upserts.push(row);
+      if (!snap.isBulkBatch) this.stageTransform(row);
+    }
+  }
+
+  private trySyncSteadyStaticGroup(
+    group: StaticGroupState,
+    supports4Bgl: boolean,
+    assetEpoch: number,
+    fused: boolean,
+  ): boolean {
+    auditStaticGroupIfNeeded(group, this.staticAuditProgress);
+    group.lastEpoch = this.frameEpoch;
+    if (!group.root.visible) {
+      if (group.lastVisible) this.hideStaticGroupRows(group);
+      group.lastVisible = false;
+      return true;
+    }
+    if (!group.lastVisible) this.restoreStaticGroupRows(group);
+    group.lastVisible = true;
+
+    if (
+      this.frustumCullingActive &&
+      isStaticGroupOutsideView(group, this.activeShadowEnabled, this.frustumPlanes)
+    ) {
+      return true;
+    }
+    if (!refreshStaticGroupMaterials(group, this.assets, assetEpoch)) return false;
+    this.applySteadyStaticGroupState(group, supports4Bgl, assetEpoch, fused);
+    return true;
+  }
+
+  private applySteadyStaticGroupState(
+    group: StaticGroupState,
+    supports4Bgl: boolean,
+    assetEpoch: number,
+    fused: boolean,
+  ): void {
+    this.liveObjectCount += group.objectCount;
+    this.live4BglCount += group.live4BglCount;
+    this.liveTriangleCount += group.triangleCount;
+    if (group.hasTransparent) this.hasTransparent = true;
+    if (group.hasUnfoggedOpaque) this.hasUnfoggedOpaque = true;
+    if (group.hasCustomBlend) this.hasCustomBlend = true;
+    if (group.hasAlphaReducingBlend) this.hasAlphaReducingBlend = true;
+    if (group.frameStencilRef !== undefined) this.frameStencilRef = group.frameStencilRef;
+    for (const reflector of group.reflectors) {
+      this.activeReflectors.set(reflector.reflector, reflector.material);
+    }
+    for (const member of group.transparentMemberStates) this.markTransparentState(member, false);
+    for (const node of group.dynamicNodes) {
+      if (fused) this.walkObjectFused(node, node.parent, 0, supports4Bgl, assetEpoch);
+      else this.walkObject(node, supports4Bgl, assetEpoch);
+    }
+  }
+
+  private trySyncStaticSubtree(
+    obj: Object3D,
+    parent: Object3D | null,
+    parentWorldVer: number,
+    supports4Bgl: boolean,
+    assetEpoch: number,
+    fused: boolean,
+  ): boolean {
+    const staticMeta = getStaticObjectMeta(obj);
+    if (staticMeta === undefined) return false;
+    const fastRoot = obj as FastObject3D;
+    if (fastRoot.isSkinnedMesh === true || fastRoot.isLight === true) return false;
+
+    if (this.activeStaticCapture !== undefined) {
+      const nestedOld = this.staticGroups.get(obj);
+      if (nestedOld !== undefined) {
+        this.detachStaticGroup(nestedOld);
+        this.staticGroups.delete(obj);
+      }
+      this.activeStaticCapture.foldedChildMetas.push({
+        meta: staticMeta,
+        capturedVersion: staticMeta.version,
+      });
+      return false;
+    }
+
+    const group = this.staticGroups.get(obj);
+    if (!staticMeta.isStatic) {
+      if (group !== undefined) {
+        this.detachStaticGroup(group);
+        this.staticGroups.delete(obj);
+      }
+      return false;
+    }
+
+    if (!supports4Bgl || this.activeOverrideMaterial !== null) {
+      if (group !== undefined && this.activeOverrideMaterial !== null) {
+        this.detachStaticGroup(group);
+      }
+      return false;
+    }
+
+    if (
+      group !== undefined &&
+      canReuseStaticSubtree(
+        group,
+        parentWorldVer,
+        fused,
+        this.activeSyncLayerMask,
+        this.activePreserveOpaqueAlpha,
+      ) &&
+      this.trySyncSteadyStaticGroup(group, supports4Bgl, assetEpoch, fused)
+    ) {
+      return true;
+    }
+    return this.captureStaticSubtree(
+      obj,
+      parent,
+      parentWorldVer,
+      supports4Bgl,
+      assetEpoch,
+      fused,
+      staticMeta,
+      group,
+    );
+  }
+
+  private captureStaticSubtree(
+    obj: Object3D,
+    parent: Object3D | null,
+    parentWorldVer: number,
+    supports4Bgl: boolean,
+    assetEpoch: number,
+    fused: boolean,
+    staticMeta: StaticObjectMeta,
+    group: StaticGroupState | undefined,
+  ): boolean {
+    // Capture or rebuild frame.
+    if (!obj.visible) {
+      if (group?.built) {
+        if (group.lastVisible) {
+          this.hideStaticGroupRows(group);
+          group.lastVisible = false;
+        }
+        group.lastEpoch = this.frameEpoch;
+      }
+      return true;
+    }
+
+    if (group === undefined) {
+      group = createStaticGroupState(obj, staticMeta, this.activePreserveOpaqueAlpha);
+      this.staticGroups.set(obj, group);
+    } else {
+      this.detachStaticGroup(group);
+    }
+
+    const objBefore = this.liveObjectCount;
+    const bglBefore = this.live4BglCount;
+    const triBefore = this.liveTriangleCount;
+    this.activeStaticCapture = group;
+    try {
+      if (fused) {
+        this.walkObjectFusedBody(obj, parent, parentWorldVer, supports4Bgl, assetEpoch);
+      } else {
+        this.walkObjectBody(obj, supports4Bgl, assetEpoch);
+      }
+    } finally {
+      this.activeStaticCapture = undefined;
+    }
+    finalizeStaticGroupCapture(group, objBefore, bglBefore, triBefore, parentWorldVer, {
+      frameEpoch: this.frameEpoch,
+      activePreserveOpaqueAlpha: this.activePreserveOpaqueAlpha,
+      activeSyncLayerMask: this.activeSyncLayerMask,
+      sphereScratch: this.sphereScratch,
+      liveObjectCount: this.liveObjectCount,
+      live4BglCount: this.live4BglCount,
+      liveTriangleCount: this.liveTriangleCount,
+      assets: this.assets,
+      lookupTrackedStateFast: (id) => this.lookupTrackedStateFast(id),
+      detachRowFromDynamicSlab: (row) => this.detachRowFromDynamicSlab(row),
+    });
+    return true;
+  }
+
   private walkObjectFused(
+    obj: Object3D,
+    parent: Object3D | null,
+    parentWorldVer: number,
+    supports4Bgl: boolean,
+    assetEpoch: number,
+  ): void {
+    if (
+      hasAnyStaticObjects() &&
+      this.trySyncStaticSubtree(obj, parent, parentWorldVer, supports4Bgl, assetEpoch, true)
+    ) {
+      return;
+    }
+    this.walkObjectFusedBody(obj, parent, parentWorldVer, supports4Bgl, assetEpoch);
+  }
+
+  private walkObjectFusedBody(
     obj: Object3D,
     parent: Object3D | null,
     parentWorldVer: number,
@@ -1563,6 +1315,16 @@ export class ThreeDirectSceneSink {
   }
 
   private walkObject(obj: Object3D, supports4Bgl: boolean, assetEpoch: number): void {
+    if (
+      hasAnyStaticObjects() &&
+      this.trySyncStaticSubtree(obj, null, 0, supports4Bgl, assetEpoch, false)
+    ) {
+      return;
+    }
+    this.walkObjectBody(obj, supports4Bgl, assetEpoch);
+  }
+
+  private walkObjectBody(obj: Object3D, supports4Bgl: boolean, assetEpoch: number): void {
     if (!obj.visible) return;
     const rec = obj as FastObject3D & { readonly isGroup?: boolean };
     const prevGroupOrder = this.currentGroupOrder;
@@ -1756,10 +1518,10 @@ export class ThreeDirectSceneSink {
     );
   }
 
-  private getOrCreateState(obj: Object3D): TrackedMeshState {
+  private getOrCreateState(obj: Object3D, previous?: TrackedMeshState): TrackedMeshState {
     const threeId = obj.id;
     const useDense = threeId >= 0 && threeId < MAX_DENSE_OBJECT_ID;
-    let state = useDense ? this.stateById[threeId] : this.overflowStates.get(threeId);
+    let state = previous ?? (useDense ? this.stateById[threeId] : this.overflowStates.get(threeId));
     if (state === undefined) {
       state = {
         threeId,
@@ -1769,10 +1531,17 @@ export class ThreeDirectSceneSink {
         rows: [],
         lastGeometry: undefined,
         lastMeshEntry: undefined,
+        lastUvChannel: 0,
         lastMaterial: undefined,
         lastMatEntry: undefined,
+        lastMirrored: false,
+        // Velocity history compares defined versions. Until sync, it must inspect the matrix.
+        lastSyncedWorldVer: undefined,
+        lastReceiveShadow: undefined,
+        lastObjectRefVal: undefined,
         renderOrder: obj.renderOrder,
         groupOrder: this.currentGroupOrder,
+        lastTransparentEpoch: 0,
       };
       if (useDense) {
         this.stateById[threeId] = state;
@@ -1794,21 +1563,24 @@ export class ThreeDirectSceneSink {
     geometry: BufferGeometry,
     assetEpoch: number,
     uvChannel = 0,
+    skinned = false,
   ): DirectMeshEntry | undefined {
     const cached = state.lastMeshEntry;
     const sameInputs =
       cached !== undefined &&
       state.lastGeometry === geometry &&
-      (state.lastUvChannel ?? 0) === uvChannel;
+      (state.lastUvChannel ?? 0) === uvChannel &&
+      Boolean(state.lastSkinned) === skinned;
     if (sameInputs && cached.lastCheckedEpoch === assetEpoch) {
       return cached;
     }
     const entry = sameInputs
-      ? this.assets.validateCachedSingleMeshEntry(cached, geometry, uvChannel)
-      : this.assets.ensureMesh(geometry, false, false, 'triangle-list', false, uvChannel);
+      ? this.assets.validateCachedSingleMeshEntry(cached, geometry, uvChannel, skinned)
+      : this.assets.ensureMesh(geometry, skinned, false, 'triangle-list', false, uvChannel);
     if (entry !== undefined) {
       state.lastGeometry = geometry;
       state.lastUvChannel = uvChannel;
+      state.lastSkinned = skinned;
       state.lastMeshEntry = entry;
     }
     return entry;
@@ -1942,136 +1714,11 @@ export class ThreeDirectSceneSink {
     );
   }
 
-  private steadySingleRowMatches(
-    row: TrackedRow,
-    mesh: Mesh,
-    meshEntry: DirectMeshEntry,
-    matEntry: DirectMaterialEntry,
-    state: TrackedMeshState,
-  ): boolean {
-    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
-    const flags = computeMeshFlags(mesh, matEntry);
-    if (
-      row.meshId !== meshEntry.record.meshId ||
-      row.submeshStart !== 0 ||
-      row.materialId !== matEntry.materialId ||
-      row.layerMask !== layerMask ||
-      row.objFlags !== flags ||
-      row.skinSlot !== 0
-    ) {
-      return false;
+  private noteSlabTransformChange(flags: number): void {
+    this.slabDirtyTransforms += 1;
+    if ((flags & OBJ_FLAG_CAST_SHADOW) !== 0 && this.activeShadowAutoUpdate) {
+      this.shadowCastersRevision += 1;
     }
-    const queue = matEntry.queue;
-    const queueMatches =
-      row.queue === queue ||
-      ((flags & OBJ_FLAG_TRANSPARENT) !== 0 &&
-        queue >= 3000 &&
-        queue < 4000 &&
-        row.queue >= 3000 &&
-        row.queue < 4000);
-    if (!queueMatches) return false;
-    if (state.lastReceiveShadow !== (mesh.receiveShadow !== false)) return false;
-    const objRefProp = matEntry.tslPlan?.objectRefProp;
-    return (
-      objRefProp === undefined || readObjectRefScalar(mesh, objRefProp) === state.lastObjectRefVal
-    );
-  }
-
-  private isSteadySingleMeshCandidate(
-    state: TrackedMeshState,
-    mesh: Mesh,
-    geometry: BufferGeometry,
-    threeMat: Material,
-    uvChannel: number,
-  ): boolean {
-    return !(
-      this.meshHasMorphTargets(mesh, geometry) ||
-      (state.lastUvChannel ?? 0) !== uvChannel ||
-      isTwoPassDoubleSideTransparentMaterial(threeMat)
-    );
-  }
-
-  private validateSteadySingleMeshAssets(
-    state: TrackedMeshState,
-    geometry: BufferGeometry,
-    threeMat: Material,
-    uvChannel: number,
-    assetEpoch: number,
-  ): boolean {
-    const meshEntry = state.lastMeshEntry;
-    const matEntry = state.lastMatEntry;
-    if (meshEntry === undefined || matEntry === undefined) return false;
-    if (meshEntry.lastCheckedEpoch !== assetEpoch) {
-      const validatedMesh = this.assets.validateCachedSingleMeshEntry(
-        meshEntry,
-        geometry,
-        uvChannel,
-      );
-      if (validatedMesh === undefined) return false;
-      state.lastMeshEntry = validatedMesh;
-    }
-    if (
-      matEntry.lastCheckedEpoch !== assetEpoch ||
-      matEntry.lastExternalTexVer !== this.assets.externalTextureVersion
-    ) {
-      const validatedMat = this.assets.validateCachedMaterialEntry(
-        matEntry,
-        threeMat,
-        false,
-        'triangle-list',
-        geometry,
-        Boolean(state.lastMirrored),
-      );
-      if (validatedMat === undefined) return false;
-      state.lastMatEntry = validatedMat;
-    }
-    return true;
-  }
-
-  private trySyncSteadySingleMesh(
-    state: TrackedMeshState,
-    mesh: Mesh,
-    geometry: BufferGeometry,
-    threeMat: Material,
-    assetEpoch: number,
-    matrixUnchanged: boolean,
-  ): boolean {
-    if (!matrixUnchanged || state.rows.length !== 1) return false;
-    const row = state.rows[0];
-    if (
-      row === undefined ||
-      (row.doubleSidePass ?? 0) !== 0 ||
-      state.lastGeometry !== geometry ||
-      state.lastMaterial !== threeMat ||
-      state.lastMeshEntry === undefined ||
-      state.lastMatEntry === undefined
-    ) {
-      return false;
-    }
-    const uvChannel = readMaterialUvChannel(threeMat);
-    if (!this.isSteadySingleMeshCandidate(state, mesh, geometry, threeMat, uvChannel)) {
-      return false;
-    }
-    if (!this.validateSteadySingleMeshAssets(state, geometry, threeMat, uvChannel, assetEpoch)) {
-      return false;
-    }
-    const meshEntry = state.lastMeshEntry;
-    const matEntry = state.lastMatEntry;
-    if (
-      meshEntry === undefined ||
-      matEntry === undefined ||
-      !this.steadySingleRowMatches(row, mesh, meshEntry, matEntry, state)
-    ) {
-      return false;
-    }
-    if (matEntry.stencilWrite) this.frameStencilRef = matEntry.stencilRef;
-    this.recordMaterialReflectors(threeMat, matEntry);
-    this.recordMaterialFlags(matEntry);
-    row.isTransmission = matEntry.transmission > 0;
-    this.liveObjectCount += 1;
-    this.live4BglCount += 1;
-    this.addSubmeshTriangles(meshEntry, 0);
-    return true;
   }
 
   private commitSingleMaterialMeshFast(
@@ -2090,7 +1737,10 @@ export class ThreeDirectSceneSink {
       state.rows[0].doubleSidePass = 0;
       state.rows[0].transmissionBack = false;
     }
-    const matElems = matrixUnchanged && hadRow ? undefined : mesh.matrixWorld.elements;
+    const useDynamicSlab =
+      this.activeStaticCapture === undefined && this.renderer.supportsScene4Bgl;
+    const matElems =
+      useDynamicSlab || (matrixUnchanged && hadRow) ? undefined : mesh.matrixWorld.elements;
     this.syncTrackedRow(
       state,
       0,
@@ -2102,7 +1752,12 @@ export class ThreeDirectSceneSink {
       matEntry.queue,
       0,
       matElems,
+      0,
+      useDynamicSlab ? mesh : undefined,
     );
+    if (useDynamicSlab && (!hadRow || !matrixUnchanged)) {
+      this.noteSlabTransformChange(flags);
+    }
     this.syncObjectRefParam(state, mesh, matEntry, hadRow);
   }
 
@@ -2116,9 +1771,7 @@ export class ThreeDirectSceneSink {
     const geometry = mesh.geometry as BufferGeometry | undefined;
     const rawMat = mesh.material;
     if (geometry === undefined || rawMat === undefined || Array.isArray(rawMat)) return;
-    const indirectCount = readIndirectInstanceCount(geometry);
-    if (indirectCount !== undefined) {
-      this.syncIndirectMesh(mesh, geometry, indirectCount);
+    if (this.trySyncGeometryInstances(mesh, geometry)) {
       return;
     }
     const threeMat = this.activeOverrideMaterial ?? rawMat;
@@ -2127,18 +1780,7 @@ export class ThreeDirectSceneSink {
       this.syncWireframeMesh(mesh, geometry, threeMat);
       return;
     }
-    const state = this.getOrCreateState(mesh);
-    const firstRow = state.rows[0];
-    const matrixUnchanged =
-      firstRow !== undefined &&
-      (skipMatrixCompare
-        ? worldVer !== 0 && state.lastSyncedWorldVer === worldVer
-        : !matsDiffer16At(firstRow.world, firstRow.offset, mesh.matrixWorld.elements));
-    if (
-      this.trySyncSteadySingleMesh(state, mesh, geometry, threeMat, assetEpoch, matrixUnchanged)
-    ) {
-      return;
-    }
+    const state = this.getOrCreateState(mesh, this.lookupTrackedStateFast(mesh.id));
     const meshEntry = this.resolveSingleMaterialMeshEntry(
       state,
       mesh,
@@ -2147,6 +1789,12 @@ export class ThreeDirectSceneSink {
       assetEpoch,
     );
     if (meshEntry === undefined) return;
+    const firstRow = state.rows[0];
+    const matrixUnchanged =
+      firstRow !== undefined &&
+      skipMatrixCompare &&
+      worldVer !== 0 &&
+      state.lastSyncedWorldVer === worldVer;
     const mirrored =
       matrixUnchanged && state.lastMirrored !== undefined
         ? state.lastMirrored
@@ -2174,13 +1822,63 @@ export class ThreeDirectSceneSink {
       mirrored,
     );
     if (matEntry === undefined) return;
-    this.recordMaterialReflectors(threeMat, matEntry);
+    this.recordMaterialReflectors(threeMat, matEntry, mesh, geometry);
     this.recordMaterialFlags(matEntry);
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
-    this.addSubmeshTriangles(meshEntry, 0);
-    this.commitSingleMaterialMeshFast(state, mesh, meshEntry, matEntry, matrixUnchanged);
+    this.liveTriangleCount += computeMeshSub0TriCount(meshEntry.record);
+    if (!this.trySyncSteadySlabRow(state, mesh, meshEntry, matEntry, matrixUnchanged)) {
+      this.commitSingleMaterialMeshFast(state, mesh, meshEntry, matEntry, matrixUnchanged);
+    }
     state.lastSyncedWorldVer = worldVer;
+  }
+
+  private trySyncSteadySlabRow(
+    state: TrackedMeshState,
+    mesh: Mesh,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    matrixUnchanged: boolean,
+  ): boolean {
+    const row = state.rows[0];
+    if (
+      row === undefined ||
+      state.rows.length !== 1 ||
+      row.doubleSidePass !== 0 ||
+      row.slabSlot === undefined ||
+      this.activeStaticCapture !== undefined ||
+      !this.renderer.supportsScene4Bgl ||
+      matEntry.stencilWrite ||
+      matEntry.tslPlan?.objectRefProp !== undefined ||
+      state.paramsEpoch === this.frameEpoch ||
+      state.lastReceiveShadow !== (mesh.receiveShadow !== false)
+    ) {
+      return false;
+    }
+    const flags = computeMeshFlags(mesh, matEntry);
+    if (
+      !rowMetadataMatches(
+        row,
+        meshEntry.record.meshId,
+        0,
+        matEntry.materialId,
+        this.resolveRowLayerMask(mesh, matEntry),
+        flags,
+        resolveEffectiveRowQueue(row, flags, matEntry.queue),
+        0,
+      )
+    ) {
+      return false;
+    }
+    state.velocityMeshRec = meshEntry.record;
+    row.isTransmission =
+      matEntry.transmission > 0 || (matEntry.steadySpecialMask & MAT_STEADY_TRANSMISSION) !== 0;
+    if ((flags & OBJ_FLAG_TRANSPARENT) !== 0) this.markTransparentState(state);
+    if ((mesh.matrixWorld.elements as ArrayLike<number>) !== row.slabSlot.view) {
+      this.bindDynamicRowTransformSlab(row, mesh);
+    }
+    if (!matrixUnchanged) this.noteSlabTransformChange(flags);
+    return true;
   }
 
   private syncWireframeMesh(mesh: Mesh, geometry: BufferGeometry, threeMat: Material): void {
@@ -2217,18 +1915,20 @@ export class ThreeDirectSceneSink {
     matEntry: DirectMaterialEntry,
     hadRow: boolean,
     isSkinned = false,
+    worldSpaceSkin = false,
   ): void {
     const objRefVal = readObjectRefScalar(mesh, matEntry.tslPlan?.objectRefProp);
     const recvShadow = mesh.receiveShadow !== false;
+    const paramZ = isSkinned && !worldSpaceSkin ? (recvShadow ? 1 : 2) : recvShadow ? 0 : -1;
     const refChanged = objRefVal !== undefined && (!hadRow || state.lastObjectRefVal !== objRefVal);
-    const recvChanged =
-      isSkinned ||
-      (!hadRow && !recvShadow) ||
-      (state.lastReceiveShadow !== undefined && state.lastReceiveShadow !== recvShadow);
+    const paramZChanged =
+      (!hadRow && paramZ !== 0) ||
+      (state.lastParamZ !== undefined && state.lastParamZ !== paramZ) ||
+      (state.paramsEpoch === this.frameEpoch && paramZ !== 0);
     state.lastReceiveShadow = recvShadow;
-    if (refChanged || recvChanged) {
+    state.lastParamZ = paramZ;
+    if (refChanged || paramZChanged) {
       if (objRefVal !== undefined) state.lastObjectRefVal = objRefVal;
-      const paramZ = isSkinned ? (recvShadow ? 1 : 2) : recvShadow ? 0 : -1;
       this.publishParams(state, undefined, false, objRefVal, paramZ);
     }
   }
@@ -2244,6 +1944,7 @@ export class ThreeDirectSceneSink {
 
   private findCachedSkinSlot(
     skeleton: Skeleton,
+    worldSpace: boolean,
     bindMat: ArrayLike<number>,
     bindInv: ArrayLike<number>,
     boneCount: number,
@@ -2254,10 +1955,10 @@ export class ThreeDirectSceneSink {
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i] as CachedSkinSlot;
       if (
+        entry.worldSpace === worldSpace &&
         entry.boneCount === boneCount &&
         entry.boneMatsLength === boneMatsLength &&
-        matsEqual16(entry.bindMat, bindMat) &&
-        matsEqual16(entry.bindInv, bindInv)
+        (worldSpace || (matsEqual16(entry.bindMat, bindMat) && matsEqual16(entry.bindInv, bindInv)))
       ) {
         return entry;
       }
@@ -2265,11 +1966,21 @@ export class ThreeDirectSceneSink {
     return undefined;
   }
 
-  private uploadSkinnedJoints(mesh: SkinnedMesh): number {
+  private uploadSkinnedJoints(mesh: SkinnedMesh, meshEntry: DirectMeshEntry): number {
+    this.lastSkinWorldSpace = false;
     const skeleton = mesh.skeleton;
     if (skeleton === undefined || skeleton.bones.length === 0) return 0;
     if (!this.frameUpdatedSkeletons.has(skeleton)) {
-      skeleton.update();
+      if (skeleton.update === DEFAULT_SKELETON_UPDATE) {
+        updateStandardSkeletonFast(
+          skeleton,
+          this.standardSkeletonCaches,
+          this.transformCache,
+          this.frameEpoch,
+        );
+      } else {
+        skeleton.update();
+      }
       this.frameUpdatedSkeletons.add(skeleton);
     }
     const boneCount = skeleton.bones.length;
@@ -2277,7 +1988,26 @@ export class ThreeDirectSceneSink {
     if (boneMats === null) return 0;
     const bindMat = mesh.bindMatrix.elements;
     const bindInv = mesh.bindMatrixInverse.elements;
-    const cached = this.findCachedSkinSlot(skeleton, bindMat, bindInv, boneCount, boneMats.length);
+    // With an attached affine mesh and identity bindMatrix, the GPU can restore
+    // the mesh-space homogeneous coordinate using the world translation. This
+    // lets attached submeshes share the raw Skeleton joints in one slot.
+    // Packed split streams use the kernel's mesh-space skinning shader.
+    const worldSpace =
+      this.renderer.supportsScene4Bgl &&
+      meshEntry.record.hasSplitStreams !== true &&
+      mesh.bindMode === 'attached' &&
+      boneMats.length >= boneCount * 16 &&
+      isAffineMat4(mesh.matrixWorld.elements) &&
+      !matsDiffer16At(identityElements, 0, bindMat);
+    this.lastSkinWorldSpace = worldSpace;
+    const cached = this.findCachedSkinSlot(
+      skeleton,
+      worldSpace,
+      bindMat,
+      bindInv,
+      boneCount,
+      boneMats.length,
+    );
     if (cached !== undefined) {
       this.lastSkinJointsSlice = cached.slice;
       this.skinnedObjectCount += 1;
@@ -2290,11 +2020,16 @@ export class ThreeDirectSceneSink {
     const baseFloat = slotOffset * 16;
     const needed = baseFloat + boneCount * 16;
     this.ensureSkinJointCapacity(baseFloat, needed);
-    writeSkinnedJoints(this.frameSkinJoints, baseFloat, bindInv, bindMat, boneMats, boneCount);
+    if (worldSpace) {
+      this.frameSkinJoints.set(boneMats.subarray(0, boneCount * 16), baseFloat);
+    } else {
+      writeSkinnedJoints(this.frameSkinJoints, baseFloat, bindInv, bindMat, boneMats, boneCount);
+    }
     this.nextSkinSlotOffset += boneCount;
     const slice = this.frameSkinJoints.subarray(baseFloat, needed);
     const slot = slotOffset + 1;
     const record: CachedSkinSlot = {
+      worldSpace,
       bindMat,
       bindInv,
       boneCount,
@@ -2309,7 +2044,7 @@ export class ThreeDirectSceneSink {
       entries.push(record);
     }
     this.lastSkinJointsSlice = slice;
-    this.renderer.setSkinJoints(slotOffset, slice);
+    if (!this.renderer.supportsScene4Bgl) this.renderer.setSkinJoints(slotOffset, slice);
     this.skinnedObjectCount += 1;
     if (mesh.castShadow) {
       this.shadowCastersRevision += 1;
@@ -2368,6 +2103,12 @@ export class ThreeDirectSceneSink {
         ? Math.max(2451, Math.min(2490, matEntry.queue))
         : matEntry.queue;
     const prevRow = state.rows[rowIdx];
+    const useDynamicSlab =
+      !_isMultiMat &&
+      rowIdx === 0 &&
+      meshEntry.record.submeshes.length <= 1 &&
+      this.activeStaticCapture === undefined &&
+      this.renderer.supportsScene4Bgl;
     this.syncTrackedRow(
       state,
       rowIdx,
@@ -2378,9 +2119,18 @@ export class ThreeDirectSceneSink {
       flags,
       queue,
       skinSlot,
-      worldElems,
+      useDynamicSlab ? undefined : worldElems,
+      0,
+      useDynamicSlab ? mesh : undefined,
     );
-    this.syncObjectRefParam(state, mesh, matEntry, prevRow !== undefined, isSkinned);
+    this.syncObjectRefParam(
+      state,
+      mesh,
+      matEntry,
+      prevRow !== undefined,
+      isSkinned,
+      isSkinned && this.lastSkinWorldSpace,
+    );
   }
 
   private lookupExistingState(obj: Object3D): TrackedMeshState | undefined {
@@ -2393,6 +2143,14 @@ export class ThreeDirectSceneSink {
     return state;
   }
 
+  private trySyncGeometryInstances(mesh: Mesh, geometry: BufferGeometry, skinned = false): boolean {
+    if (skinned) return false;
+    const count = readGeometryInstanceCount(geometry);
+    if (count === undefined) return false;
+    this.syncIndirectMesh(mesh, geometry, count);
+    return true;
+  }
+
   private syncIndirectMesh(mesh: Mesh, geometry: BufferGeometry, count: number): void {
     if (count === 0) {
       const prev = this.lookupExistingState(mesh);
@@ -2403,9 +2161,6 @@ export class ThreeDirectSceneSink {
     const threeMat = this.activeOverrideMaterial ?? rawMat;
     if (threeMat === undefined || threeMat.visible === false) return;
     const state = this.getOrCreateState(mesh);
-    this.clearInstancedBatchIfActive(state);
-    state.lastSyncedWorldVer = 0;
-    this.trimTrackedRows(state, count);
     const assetEpoch = this.assets.currentEpoch;
     const meshEntry = this.resolveCachedSingleMesh(
       state,
@@ -2424,10 +2179,28 @@ export class ThreeDirectSceneSink {
     if (meshEntry === undefined || matEntry === undefined) return;
     this.recordMaterialReflectors(threeMat, matEntry);
     this.recordMaterialFlags(matEntry);
+    if (matEntry.transparent) this.markTransparentState(state);
+    if (this.renderer.supportsScene4Bgl && this.supportsNativeInstancedBatches && count >= 2) {
+      this.syncInstancedBufferGeometryBatch4Bgl(mesh, geometry, state, meshEntry, matEntry, count);
+      return;
+    }
+    this.clearInstancedBatchIfActive(state);
+    state.lastSyncedWorldVer = 0;
+    this.trimTrackedRows(state, count);
     this.liveObjectCount += count;
     this.live4BglCount += count;
-    if (!this.renderer.supportsScene4Bgl) return;
+    if (this.renderer.supportsScene4Bgl) {
+      this.syncExpandedGeometryInstances(mesh, state, meshEntry, matEntry, count);
+    }
+  }
 
+  private syncExpandedGeometryInstances(
+    mesh: Mesh,
+    state: TrackedMeshState,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    count: number,
+  ): void {
     const layerMask = this.resolveRowLayerMask(mesh, matEntry);
     const flags = computeMeshFlags(mesh, matEntry);
     const survivingCount = state.rows.length;
@@ -2493,6 +2266,89 @@ export class ThreeDirectSceneSink {
     this.publishIndirectTslParams(state, needsTslInstParams, objRefVal);
   }
 
+  private syncInstancedBufferGeometryBatch4Bgl(
+    mesh: Mesh,
+    geometry: BufferGeometry,
+    state: TrackedMeshState,
+    meshEntry: DirectMeshEntry,
+    matEntry: DirectMaterialEntry,
+    count: number,
+  ): void {
+    if (state.rows.length > 1) this.trimTrackedRows(state, 1);
+    this.liveObjectCount += 1;
+    this.live4BglCount += 1;
+    this.addSubmeshTriangles(meshEntry, 0, count);
+    const layerMask = this.resolveRowLayerMask(mesh, matEntry);
+    const flags = computeMeshFlags(mesh, matEntry);
+    const first = state.rows[0];
+    const effectiveQueue = resolveEffectiveRowQueue(first, flags, matEntry.queue);
+    const baseMetadataMatches =
+      first !== undefined &&
+      rowMetadataMatches(
+        first,
+        meshEntry.record.meshId,
+        0,
+        matEntry.materialId,
+        layerMask,
+        flags,
+        effectiveQueue,
+        0,
+      );
+    const recvShadow = mesh.receiveShadow !== false;
+    const objRefVal = readObjectRefScalar(mesh, matEntry.tslPlan?.objectRefProp);
+    const batchFlags = matEntry.tslPlan !== undefined ? INSTANCES_FLAG_WRITE_INSTANCE_INDEX : 0;
+    const worldElems = mesh.matrixWorld.elements;
+    const hadRow = first !== undefined;
+    const worldDirty = !hadRow || matsDiffer16At(first.world, first.offset, worldElems, 0);
+    const countChanged = state.instancedBatchCount !== count;
+    const refChanged = objRefVal !== state.lastObjectRefVal;
+    const recvChanged = state.lastReceiveShadow !== recvShadow;
+    const flagsChanged = state.instancedBatchFlags !== batchFlags;
+    if (
+      baseMetadataMatches &&
+      !worldDirty &&
+      !countChanged &&
+      !refChanged &&
+      !recvChanged &&
+      !flagsChanged
+    ) {
+      return;
+    }
+    this.syncTrackedRow(
+      state,
+      0,
+      meshEntry,
+      matEntry,
+      0,
+      layerMask,
+      flags,
+      effectiveQueue,
+      0,
+      worldDirty ? worldElems : undefined,
+    );
+    const row = state.rows[0] as TrackedRow;
+    if (!hadRow || countChanged) {
+      const bb = geometry.boundingBox;
+      if (bb !== null) {
+        row.localBoundsMin = [bb.min.x, bb.min.y, bb.min.z];
+        row.localBoundsMax = [bb.max.x, bb.max.y, bb.max.z];
+        if (baseMetadataMatches && hadRow) this.upserts.push(row);
+      }
+    }
+    this.instancedBatches.push({
+      objectId: row.objectId,
+      instanceCount: count,
+      paramY: objRefVal ?? 0,
+      paramZ: recvShadow ? 0 : -1,
+      flags: batchFlags,
+      matrices: getIdentityInstanceMatrices(count),
+    });
+    state.instancedBatchCount = count;
+    state.instancedBatchFlags = batchFlags;
+    state.lastObjectRefVal = objRefVal;
+    state.lastReceiveShadow = recvShadow;
+  }
+
   private publishIndirectTslParams(
     state: TrackedMeshState,
     needsTslInstParams: boolean,
@@ -2503,35 +2359,69 @@ export class ThreeDirectSceneSink {
     this.publishParams(state, undefined, needsTslInstParams, objRefVal, undefined, startIndex);
   }
 
-  private syncMesh(mesh: Mesh, isSkinned: boolean): void {
+  private syncMesh(mesh: Mesh, isSkinned: boolean, skipMatrixCompare = false, worldVer = 0): void {
     if (this.shouldSkipNonCameraLayer(mesh)) return;
     const geometry = mesh.geometry as BufferGeometry | undefined;
     if (geometry === undefined) return;
-    if (!isSkinned) {
-      const indirectCount = readIndirectInstanceCount(geometry);
-      if (indirectCount !== undefined) {
-        this.syncIndirectMesh(mesh, geometry, indirectCount);
-        return;
-      }
+    if (this.trySyncGeometryInstances(mesh, geometry, isSkinned)) return;
+    if (
+      isSkinned &&
+      this.trySkipOffFrustumSkinnedMesh(mesh, geometry, this.lookupTrackedStateFast(mesh.id))
+    ) {
+      return;
     }
     const isMultiMat = Array.isArray(mesh.material);
     const firstMat =
       this.activeOverrideMaterial ??
-      (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material);
+      (isMultiMat ? (mesh.material as Material[])[0] : (mesh.material as Material));
+    const state = this.getOrCreateState(mesh);
     const uvChannel = readMaterialUvChannel(firstMat);
     const meshEntry = this.meshHasMorphTargets(mesh, geometry)
       ? this.assets.ensureMorphTargetMesh(mesh, geometry, isSkinned, isMultiMat)
-      : this.assets.ensureMesh(geometry, isSkinned, isMultiMat, 'triangle-list', false, uvChannel);
+      : isMultiMat
+        ? this.assets.ensureMesh(geometry, isSkinned, true, 'triangle-list', false, uvChannel)
+        : this.resolveCachedSingleMesh(
+            state,
+            geometry,
+            this.assets.currentEpoch,
+            uvChannel,
+            isSkinned,
+          );
     if (meshEntry === undefined) return;
 
+    this.syncMeshRows(
+      mesh,
+      geometry,
+      state,
+      meshEntry,
+      isSkinned,
+      isMultiMat,
+      skipMatrixCompare,
+      worldVer,
+    );
+  }
+
+  private syncMeshRows(
+    mesh: Mesh,
+    geometry: BufferGeometry,
+    state: TrackedMeshState,
+    meshEntry: DirectMeshEntry,
+    isSkinned: boolean,
+    isMultiMat: boolean,
+    skipMatrixCompare: boolean,
+    worldVer: number,
+  ): void {
+    const matrixUnchanged =
+      state.rows[0] !== undefined &&
+      skipMatrixCompare &&
+      worldVer !== 0 &&
+      state.lastSyncedWorldVer === worldVer;
     this.lastSkinJointsSlice = undefined;
-    const skinSlot = isSkinned ? this.uploadSkinnedJoints(mesh as SkinnedMesh) : 0;
+    const skinSlot = isSkinned ? this.uploadSkinnedJoints(mesh as SkinnedMesh, meshEntry) : 0;
     const skinJointsSlice = isSkinned ? this.lastSkinJointsSlice : undefined;
     const mats = isMultiMat ? (mesh.material as Material[]) : [mesh.material as Material];
     const subCount = Math.max(1, meshEntry.record.submeshes.length);
-    const state = this.getOrCreateState(mesh);
     this.clearInstancedBatchIfActive(state);
-    state.lastSyncedWorldVer = 0;
     if (state.rows.length > subCount) {
       this.trimTrackedRows(state, subCount);
     }
@@ -2559,6 +2449,15 @@ export class ThreeDirectSceneSink {
     }
     if (state.rows.length > activeSubRow) {
       this.trimTrackedRows(state, activeSubRow);
+    }
+    if (!isMultiMat && subCount === 1) {
+      const row = state.rows[0];
+      if (!matrixUnchanged && row?.slabSlot !== undefined) {
+        this.noteSlabTransformChange(row.objFlags);
+      }
+      state.lastSyncedWorldVer = worldVer;
+    } else {
+      state.lastSyncedWorldVer = 0;
     }
   }
 
@@ -2750,6 +2649,7 @@ export class ThreeDirectSceneSink {
     this.recordMaterialFlags(matEntry);
 
     const state = this.getOrCreateState(mesh);
+    if (matEntry.transparent) this.markTransparentState(state);
     const parentElems = mesh.matrixWorld.elements;
     const matData = mesh._matricesTexture?.image?.data;
     const colData = mesh._colorsTexture?.image?.data;
@@ -2917,7 +2817,12 @@ export class ThreeDirectSceneSink {
     state.lastMixedParity = true;
   }
 
-  private syncInstancedMesh(mesh: InstancedMesh, assetEpoch: number): void {
+  private syncInstancedMesh(
+    mesh: InstancedMesh,
+    assetEpoch: number,
+    skipMatrixCompare = false,
+    worldVer = 0,
+  ): void {
     if (this.shouldSkipNonCameraLayer(mesh)) return;
     const geometry = mesh.geometry as BufferGeometry | undefined;
     const count = Math.max(0, mesh.count | 0);
@@ -2925,19 +2830,7 @@ export class ThreeDirectSceneSink {
     const rawMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
     const threeMat = this.activeOverrideMaterial ?? rawMat;
     if (threeMat === undefined || threeMat.visible === false) return;
-    if (this.shouldUseInstancedMorphedPath(mesh, geometry)) {
-      this.syncInstancedMorphedMesh(mesh, geometry, threeMat, count);
-      return;
-    }
-    if (
-      this.renderer.supportsScene4Bgl &&
-      Array.isArray(mesh.material) &&
-      geometry.groups.length > 1
-    ) {
-      this.syncMultiGroupInstancedMesh(mesh, geometry, mesh.material, count);
-      return;
-    }
-
+    if (this.syncSpecialInstancedMesh(mesh, geometry, threeMat, count)) return;
     const state = this.getOrCreateState(mesh);
     const meshEntry = this.resolveCachedSingleMesh(
       state,
@@ -2962,6 +2855,7 @@ export class ThreeDirectSceneSink {
     if (matEntry === undefined) return;
     this.recordMaterialReflectors(threeMat, matEntry);
     this.recordMaterialFlags(matEntry);
+    if (matEntry.transparent) this.markTransparentState(state);
 
     if (!this.renderer.supportsScene4Bgl) {
       this.prepareExpandedInstancedRows(state, count);
@@ -2969,14 +2863,37 @@ export class ThreeDirectSceneSink {
       state.lastMixedParity = false;
       return;
     }
-    if (this.supportsNativeInstancedBatches && !matEntry.transparent && count >= 2) {
+    const skipParentCompare =
+      skipMatrixCompare && worldVer !== 0 && state.lastSyncedWorldVer === worldVer;
+    if (this.supportsNativeInstancedBatches && count >= 2) {
       state.lastMixedParity = false;
-      this.syncInstancedBatch4BglMesh(mesh, state, meshEntry, matEntry, count);
+      this.syncInstancedBatch4BglMesh(mesh, state, meshEntry, matEntry, count, skipParentCompare);
+      state.lastSyncedWorldVer = worldVer;
       return;
     }
     this.prepareExpandedInstancedRows(state, count);
     this.syncInstanced4BglMesh(mesh, state, meshEntry, matEntry, count);
     state.lastMixedParity = false;
+  }
+
+  private syncSpecialInstancedMesh(
+    mesh: InstancedMesh,
+    geometry: BufferGeometry,
+    material: Material,
+    count: number,
+  ): boolean {
+    if (this.shouldUseInstancedMorphedPath(mesh, geometry)) {
+      this.syncInstancedMorphedMesh(mesh, geometry, material, count);
+      return true;
+    }
+    if (
+      !this.renderer.supportsScene4Bgl ||
+      !Array.isArray(mesh.material) ||
+      geometry.groups.length <= 1
+    )
+      return false;
+    this.syncMultiGroupInstancedMesh(mesh, geometry, mesh.material, count);
+    return true;
   }
 
   private clearInstancedBatchIfActive(state: TrackedMeshState): void {
@@ -3317,16 +3234,23 @@ export class ThreeDirectSceneSink {
     meshEntry: DirectMeshEntry,
     matEntry: DirectMaterialEntry,
     count: number,
+    skipParentCompare = false,
   ): void {
     if (state.rows.length > 1) this.trimTrackedRows(state, 1);
     this.liveObjectCount += 1;
     this.live4BglCount += 1;
     this.addSubmeshTriangles(meshEntry, 0, count);
 
-    const changes = syncInstanceAttributes(state, mesh);
+    const first = state.rows[0];
+    const useDynamicSlab =
+      this.activeStaticCapture === undefined && this.renderer.supportsScene4Bgl;
+    const changes = syncInstanceAttributes(
+      state,
+      mesh,
+      skipParentCompare || (useDynamicSlab && first?.slabSlot !== undefined),
+    );
     const layerMask = this.resolveRowLayerMask(mesh, matEntry);
     const flags = computeMeshFlags(mesh, matEntry);
-    const first = state.rows[0];
     const effectiveQueue = resolveEffectiveRowQueue(first, flags, matEntry.queue);
     const baseMetadataMatches =
       first !== undefined &&
@@ -3346,6 +3270,12 @@ export class ThreeDirectSceneSink {
     const refChanged = objRefVal !== state.lastObjectRefVal;
     const recvChanged = state.lastReceiveShadow !== recvShadow;
     if (baseMetadataMatches && !countChanged && changes === 0 && !refChanged && !recvChanged) {
+      if (useDynamicSlab) {
+        this.bindDynamicRowTransformSlab(first, mesh);
+        if (!skipParentCompare) {
+          this.noteSlabTransformChange(flags);
+        }
+      }
       return;
     }
 
@@ -3353,7 +3283,8 @@ export class ThreeDirectSceneSink {
     const colorsDirty = (changes & INSTANCE_COLORS) !== 0;
     const parentDirty = (changes & INSTANCE_PARENT) !== 0;
     const hadRow = first !== undefined;
-    const worldElems = !hadRow || parentDirty ? mesh.matrixWorld.elements : undefined;
+    const worldElems =
+      useDynamicSlab || (hadRow && !parentDirty) ? undefined : mesh.matrixWorld.elements;
     this.syncTrackedRow(
       state,
       0,
@@ -3365,7 +3296,12 @@ export class ThreeDirectSceneSink {
       effectiveQueue,
       0,
       worldElems,
+      0,
+      useDynamicSlab ? mesh : undefined,
     );
+    if (useDynamicSlab && (!hadRow || !skipParentCompare)) {
+      this.noteSlabTransformChange(flags);
+    }
     const row = state.rows[0] as TrackedRow;
     this.updateInstancedBatchBoundsAndPayload(
       mesh,
@@ -3703,10 +3639,14 @@ export class ThreeDirectSceneSink {
     skinSlot: number,
     world: ArrayLike<number> | undefined,
     worldOffset = 0,
+    bindSlabObj?: Object3D,
   ): void {
     state.velocityMeshRec = mesh.record;
     if (mat.stencilWrite) this.frameStencilRef = mat.stencilRef;
-    const isTransmission = mat.transmission > 0;
+    if ((flags & OBJ_FLAG_TRANSPARENT) !== 0) this.markTransparentState(state);
+    const isTransmission =
+      mat.transmission > 0 || (mat.steadySpecialMask & MAT_STEADY_TRANSMISSION) !== 0;
+    const useSlab = bindSlabObj !== undefined && this.activeStaticCapture === undefined;
     let row = state.rows[rowIdx];
     const effectiveQueue = resolveEffectiveRowQueue(row, flags, queue);
     if (
@@ -3723,17 +3663,22 @@ export class ThreeDirectSceneSink {
       )
     ) {
       row.isTransmission = isTransmission;
-      if (world !== undefined) this.syncRowTransform(row, world, worldOffset);
+      if (useSlab) {
+        this.bindDynamicRowTransformSlab(row, bindSlabObj);
+      } else {
+        if (row.slabSlot !== undefined) this.detachRowFromDynamicSlab(row);
+        if (world !== undefined) this.syncRowTransform(row, world, worldOffset);
+      }
       return;
     }
     if (skinSlot !== (row?.skinSlot ?? 0)) this.publishParams(state);
     if (((flags | (row?.objFlags ?? 0)) & OBJ_FLAG_CAST_SHADOW) !== 0) this.shadowCastersRevision++;
     const isNewRow = row === undefined;
     if (row === undefined) {
-      row = this.matrices.add({
+      const baseRow: TrackedRow = {
         world: this.matrices.empty,
         offset: 0,
-        slot: 0,
+        slot: -1,
         objectId: this.sceneSource.allocateObjectId(),
         meshId: mesh.record.meshId,
         materialId: mat.materialId,
@@ -3746,7 +3691,12 @@ export class ThreeDirectSceneSink {
         entityOrder: (state.threeId + rowIdx) & 0xffff,
         localBoundsMin: mesh.record.boundsMin,
         localBoundsMax: mesh.record.boundsMax,
-      });
+      };
+      row = useSlab
+        ? baseRow
+        : (this.matrices.add(
+            baseRow as unknown as KernelSceneMatrixSlot<Float64Array>,
+          ) as unknown as TrackedRow);
       state.rows[rowIdx] = row;
     } else {
       const keepInstancedBounds =
@@ -3765,9 +3715,22 @@ export class ThreeDirectSceneSink {
       }
     }
     this.upserts.push(row);
-    if (isNewRow || world !== undefined) {
-      this.stageTransform(row, world, worldOffset);
+    this.stageSlabOrStaticRow(row, useSlab ? bindSlabObj : undefined, isNewRow, world, worldOffset);
+  }
+
+  private stageSlabOrStaticRow(
+    row: TrackedRow,
+    slabOwner: Object3D | undefined,
+    isNewRow: boolean,
+    world: ArrayLike<number> | undefined,
+    worldOffset: number,
+  ): void {
+    if (slabOwner !== undefined) {
+      this.bindDynamicRowTransformSlab(row, slabOwner);
+      return;
     }
+    if (row.slabSlot !== undefined) this.detachRowFromDynamicSlab(row);
+    if (isNewRow || world !== undefined) this.stageTransform(row, world, worldOffset);
   }
 
   private acquireFallbackMatrix(): Float32Array {
@@ -3825,6 +3788,7 @@ export class ThreeDirectSceneSink {
       ...(matEntry.mirroredFrontFace ? { mirroredFrontFace: true } : {}),
       unlit: matEntry.unlit,
       fog: matEntry.fog,
+      toneMapped: matEntry.toneMapped,
       vertexColors: matEntry.vertexColors,
       flipYBaseColor: this.assets.shouldFlipYExternalBaseColor(matEntry.textures.mapTex),
       ...(primitiveTopology === undefined ? {} : { primitiveTopology }),
@@ -3897,16 +3861,19 @@ export class ThreeDirectSceneSink {
 
     this.transformCache.dispose();
     this.matrices.clear();
+    this.dynamicTransformSlab.clear();
+    this.slabDirtyTransforms = 0;
     this.retainedSceneRoot = undefined;
     this.lastReflectorScene = undefined;
     this.activeReflectors.clear();
     resetCollectedThreeLights(this.collectedLights);
     this.pendingShadowLights.length = 0;
     this.deferredSkinnedMeshes.length = 0;
+    this.deferredSkinnedSkipCmp.length = 0;
+    this.deferredSkinnedWorldVer.length = 0;
     this.frameUpdatedSkeletons.clear();
     this.frameSkinSlots.clear();
-    this.transparentSortPool.length = 0;
-    this.transparentSortScratch.length = 0;
+    this.transparentSort.clear();
     this.activeCameraMatrixWorld = undefined;
     this.activeCameraProjMatrix = undefined;
     this.activeOverrideMaterial = null;
@@ -3928,9 +3895,11 @@ export class ThreeDirectSceneSink {
       isUint32: rec.isUint32Index,
       layerMask: row.layerMask,
       worldElements:
-        instCount > 0
-          ? st.sourceObject.matrixWorld.elements
-          : row.world.subarray(row.offset, row.offset + 16),
+        boneCount > 0 && st.lastParamZ !== undefined && st.lastParamZ <= 0
+          ? identityElements
+          : instCount > 0 || row.slabSlot !== undefined
+            ? st.sourceObject.matrixWorld.elements
+            : row.world.subarray(row.offset, row.offset + 16),
       ...(st.lastSyncedWorldVer !== undefined ? { worldVersion: st.lastSyncedWorldVer } : {}),
       ...(instCount > 0
         ? {
@@ -3952,23 +3921,47 @@ export class ThreeDirectSceneSink {
     const epoch = this.frameEpoch;
     for (let i = 0; i < this.liveStates.length; i++) {
       const st = this.liveStates[i];
-      if (st === undefined || st.lastEpoch !== epoch || st.rows.length === 0) continue;
+      if (st === undefined || st.rows.length === 0) continue;
+      const aliveEpoch = st.staticGroup !== undefined ? st.staticGroup.lastEpoch : st.lastEpoch;
+      if (aliveEpoch !== epoch) continue;
+      if (st.staticGroup !== undefined && !st.staticGroup.lastVisible) continue;
       const cand = this.buildVelocityCandidate(st);
       if (cand !== undefined) out.push(cand);
     }
   }
 
   dispose(): void {
+    this.staticGroups = new WeakMap<Object3D, StaticGroupState>();
+    this.activeStaticCapture = undefined;
+    this.staticAuditProgress.cursor = 0;
+    this.staticAuditProgress.seen = 0;
+    this.staticAuditProgress.checked = 0;
     this.transformCache.dispose();
     this.params.length = 0;
     this.instancedBatches.length = 0;
     if (this.ownsSceneSource) {
       this.sceneSource.dispose();
     }
+    for (let i = 0; i < this.liveStates.length; i++) {
+      const st = this.liveStates[i];
+      if (st === undefined) continue;
+      for (let r = 0; r < st.rows.length; r++) {
+        const row = st.rows[r];
+        if (row?.slabSlot !== undefined) {
+          this.dynamicTransformSlab.free(row.slabSlot, row.slabOwner?.matrixWorld);
+          row.slabSlot = undefined;
+          row.slabOwner = undefined;
+        }
+      }
+    }
+    this.dynamicTransformSlab.clear();
+    this.slabDirtyTransforms = 0;
     this.stateById.length = 0;
     this.overflowStates.clear();
     this.liveStates.length = 0;
     this.deferredSkinnedMeshes.length = 0;
+    this.deferredSkinnedSkipCmp.length = 0;
+    this.deferredSkinnedWorldVer.length = 0;
     this.frameUpdatedSkeletons.clear();
     this.frameSkinSlots.clear();
     this.retainedSceneRoot = undefined;
@@ -3983,8 +3976,7 @@ export class ThreeDirectSceneSink {
     this.fallbackDraws.length = 0;
     this.fallbackMatPool.length = 0;
     this.fallbackMatCursor = 0;
-    this.transparentSortPool.length = 0;
-    this.transparentSortScratch.length = 0;
+    this.transparentSort.clear();
     this.batchedColorScratch = new Float32Array(0);
     this.activeCameraMatrixWorld = undefined;
     this.activeCameraProjMatrix = undefined;

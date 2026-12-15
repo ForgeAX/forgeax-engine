@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
 import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 
 const casterBiasFunction = readFileSync(
   new URL('../../../shader/src/common.wgsl', import.meta.url),

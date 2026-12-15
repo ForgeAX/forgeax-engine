@@ -118,6 +118,12 @@ interface AnimationErrorDetails {
     readonly maxAngle?: number;
   };
   readonly 'animation-solver-write-failed': { readonly entity: number; readonly cause: string };
+  readonly 'animation-states-invalid': { readonly reason: string };
+  readonly 'animation-rig-invalid': {
+    readonly reason: string;
+    readonly entity?: number;
+    readonly targetId?: string;
+  };
 }
 
 export type AnimationBindingErrorCode = keyof AnimationErrorDetails;
@@ -148,6 +154,11 @@ interface AnimationBlendErrorDetails {
     readonly index?: number;
   };
   readonly 'animation-mask-invalid': { readonly reason: string; readonly index?: number };
+  readonly 'animation-player-slot-invalid': {
+    readonly entity: number;
+    readonly reason: string;
+    readonly slot?: number;
+  };
   readonly 'animation-player-mask-length-mismatch': {
     readonly entity: number;
     readonly field: 'masks' | 'nodeMasks';

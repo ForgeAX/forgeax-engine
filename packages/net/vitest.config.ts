@@ -4,7 +4,8 @@ export default defineProject({
   test: {
     environment: 'node',
     name: '@forgeax/engine-net',
-    include: ['__tests__/**/*.test.ts'],
+    include: ['__tests__/**/*.test.ts', 'src/websocket/__tests__/**/*.test.ts'],
+    exclude: ['**/*.browser.test.ts'],
     typecheck: {
       enabled: true,
       tsconfig: './tsconfig.json',
@@ -13,7 +14,7 @@ export default defineProject({
       exclude: [
         'dist/**',
         '**/*.config.ts',
-        '__tests__/**',
+        '**/__tests__/**',
         'bench/**',
         '**/*.bench.ts',
       ],

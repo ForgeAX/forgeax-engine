@@ -1,7 +1,7 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import type { RhiCaps } from '@forgeax/engine-rhi';
 import { type AssetHandle, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { Instances } from '../components/instances';
 import { DynamicGeometryError } from '../dynamic-geometry';
 import { renderMaterialContext } from '../extract/material-context';

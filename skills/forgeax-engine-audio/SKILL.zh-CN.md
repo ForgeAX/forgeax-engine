@@ -7,13 +7,13 @@
 
 ForgeAX 跨 realm 的 ECS 音频，播放由 Host 所有。适用于 BGM/SFX、空间监听器与总线、Worker 音频传输，以及解码和清理诊断。
 
-> **玩法拥有 `AudioSource`；Host 拥有 `AudioContext`。** `@forgeax/engine-audio` 在所有执行层级产生相同的封闭音频意图；`@forgeax/engine-audio-webaudio` 在 Host realm 消费它们。
+> **玩法拥有 `AudioSource`；Host 拥有 `AudioContext`。** `@forgeax/engine-audio` 在所有执行层级产生相同的封闭音频意图；`@forgeax/engine-audio/webaudio` 在 Host realm 消费它们。
 
 ## 起步
 
 ```ts
 import { createApp } from '@forgeax/engine-app/browser';
-import { createHostAudioConsumer } from '@forgeax/engine-audio-webaudio';
+import { createHostAudioConsumer } from '@forgeax/engine-audio/webaudio';
 import {
   AUDIO_ENGINE_RESOURCE_KEY,
   AudioListener,
@@ -81,7 +81,7 @@ app.start().unwrap();
 
 `AudioClipAsset` 是 POD：缓冲字节或经过验证的 PCM16 流描述。播放接受资产所属方与 handle；所属方提供 revision。Host 按 owner/handle/revision 缓存，`sourceKey` 保留为来源信息。每次播放和音乐准备使用固定内容；编辑影响后续播放，不使已有声部失效。停止、实体替换和释放会隔离待完成解码。实现自定义传输时，保留 Host 发布拒绝反馈，使重播可以重新发布被拒绝的字节。
 
-默认预算不适合工程时，通过 `createHostAudioConsumer(engine, options)` 设置 Host 缓存预算；单位及拒绝行为由 `packages/audio-webaudio/README.md` 定义。总线设置在首次 Context 创建之前也生效。
+默认预算不适合工程时，通过 `createHostAudioConsumer(engine, options)` 设置 Host 缓存预算；单位及拒绝行为由 `packages/audio/src/webaudio/README.md` 定义。总线设置在首次 Context 创建之前也生效。
 
 通过 `backend.getState().lastError` 或 `app.execution.report().audio.lastError` 检查解码或 Context 恢复失败。消费 `.code`、`.expected`、`.hint`、`.detail`，不解析 message。
 
@@ -96,7 +96,7 @@ app.start().unwrap();
 | 契约 | 所属模块 |
 |:--|:--|
 | 组件、插件、意图联合、tick、backend 协议 | [`packages/audio/README.md`](../../packages/audio/README.md) |
-| Host 解码、缓存、节点实现 | [`packages/audio-webaudio/README.md`](../../packages/audio-webaudio/README.md) |
+| Host 解码、缓存、节点实现 | [`packages/audio/src/webaudio/README.md`](../../packages/audio/src/webaudio/README.md) |
 | App 执行选择及报告 | [`forgeax-engine-app`](../forgeax-engine-app/SKILL.zh-CN.md) |
 | 资产 GUID 加载 | [`forgeax-engine-assets`](../forgeax-engine-assets/SKILL.zh-CN.md) |
 
@@ -108,16 +108,16 @@ app.start().unwrap();
 
 ## Host 滤波与频谱控制
 
-使用 `webAudioPlugin(engine)` 和一个 Host `WebAudioEngine`，提供原生用户滤波及显式选择的频率分析。解码后，`setFilters` 拥有有序链；`createAnalyser` 准入 FFT 大小，`readFrequencyData` 将 dB 写入调用方复用的缓冲，暂停时也写入静音数据。这些原生控制保留在 Host。所有权、边界、失败和借用 Context 规则见[包契约](../../packages/audio-webaudio/README.md#source-controls-and-spectrum)。
+使用 `webAudioPlugin(engine)` 和一个 Host `WebAudioEngine`，提供原生用户滤波及显式选择的频率分析。解码后，`setFilters` 拥有有序链；`createAnalyser` 准入 FFT 大小，`readFrequencyData` 将 dB 写入调用方复用的缓冲，暂停时也写入静音数据。这些原生控制保留在 Host。所有权、边界、失败和借用 Context 规则见[包契约](../../packages/audio/src/webaudio/README.md#source-controls-and-spectrum)。
 
 ## 配置总线与长音频
 
-通过 `AudioBackend.configureBuses` 声明一个无环 parent/send 图，再将源 `bus` ID 路由进去。使用 Host 的 `WebAudioEngine.setBusEffects` 安装共享原生链；接受图之前读取其 Result 和 backend 状态。支持的 PCM16 WAV 在源 Meta 中设置 `importSettings.playback: 'stream'`，通过普通 GUID 加载。验证 Range 服务、`getStreamState` 和 `AudioState.streaming`；播放请求或活动源数量本身不是输出证据。边界、格式及恢复见 [Host 契约](../../packages/audio-webaudio/README.md#long-audio-through-source-meta-and-guid)。
+通过 `AudioBackend.configureBuses` 声明一个无环 parent/send 图，再将源 `bus` ID 路由进去。使用 Host 的 `WebAudioEngine.setBusEffects` 安装共享原生链；接受图之前读取其 Result 和 backend 状态。支持的 PCM16 WAV 在源 Meta 中设置 `importSettings.playback: 'stream'`，通过普通 GUID 加载。验证 Range 服务、`getStreamState` 和 `AudioState.streaming`；播放请求或活动源数量本身不是输出证据。边界、格式及恢复见 [Host 契约](../../packages/audio/src/webaudio/README.md#long-audio-through-source-meta-and-guid)。
 
-通过 `AppHostAdapter.createHostAudio` 安装共享 Host 图，包括没有 bootstrap 的本地 App。将解析后的 options 转给 `createHostAudioConsumer(engine, options)`，每次重建返回全新 consumer。玩法保留 `audioPlugin()`；生成的 `GameHost.audio` 指向同一 consumer 的 engine。旧 execution 字段在 0.7 失效；同时提供两字段会被拒绝。遵循[组装契约](../../packages/audio-webaudio/README.md#app-host-effect-assembly)。
+通过 `AppHostAdapter.createHostAudio` 安装共享 Host 图，包括没有 bootstrap 的本地 App。将解析后的 options 转给 `createHostAudioConsumer(engine, options)`，每次重建返回全新 consumer。玩法保留 `audioPlugin()`；生成的 `GameHost.audio` 指向同一 consumer 的 engine。旧 execution 字段在 0.7 失效；同时提供两字段会被拒绝。遵循[组装契约](../../packages/audio/src/webaudio/README.md#app-host-effect-assembly)。
 
 ## 量化分层音乐
 
 保存有界 `MusicScore`，包含 BPM、拍号、循环拍数和普通缓冲片段 GUID。通过公开 `loadMusicScore` 解析，再在 Host 音频工厂调用 `consumer.prepareMusic(requestId, preparedScore)`。每次重建为全新 consumer 准备。玩法通过 `AudioBackend.music` 在拍或小节边界发送完整 stem 增益向量，并消费 `AudioState.music.receipts`；scheduled 回执表示原生准入，applied 回执观察共同 Context 目标。Worker 命令只携带 POD 控制，不能准备编码字节或原生缓冲。
 
-后续 mix、cancel、pause、resume、tempo 控制使用返回的 epoch。迟到请求显式拒绝或移至下一边界。速度变化保留节拍相位并改变音高；不支持流式 stem 和时间拉伸。边界、目标回执、生命周期及普通公开示例见 [Audio 音乐契约](../../packages/audio/README.md#quantized-layered-music)和 [Host 传输契约](../../packages/audio-webaudio/README.md#native-musical-transport)。不要创建第二个 Context、时钟或逐 stem 游戏定时器。
+后续 mix、cancel、pause、resume、tempo 控制使用返回的 epoch。迟到请求显式拒绝或移至下一边界。速度变化保留节拍相位并改变音高；不支持流式 stem 和时间拉伸。边界、目标回执、生命周期及普通公开示例见 [Audio 音乐契约](../../packages/audio/README.md#quantized-layered-music)和 [Host 传输契约](../../packages/audio/src/webaudio/README.md#native-musical-transport)。不要创建第二个 Context、时钟或逐 stem 游戏定时器。

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { housing } from '../housing';
+import { housing } from '../build';
 import { measure } from '../measure';
 import { tessellate } from '../tessellate';
 import { validate } from '../validate';

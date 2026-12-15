@@ -1,4 +1,5 @@
 import * as SceneOwner from '@forgeax/engine-scene';
+
 // feat-20260709-component-vec-fields-and-field-transient-batch M1 / w1 + w2:
 //   w1: AC-07 transient exclusion tests for SpriteAnimation and VideoPlayer.
 //   w2: AC-08 round-trip + rebuild tests for SpriteAnimation and VideoPlayer.
@@ -11,8 +12,8 @@ import * as SceneOwner from '@forgeax/engine-scene';
 //   - currentFrame + accumDt ← spriteAnimationTickSystem (sprite-animation-tick.ts:255-256)
 //   - VideoPlayer.currentTime: NO ECS rebuild system (D-R2); playback head on host HTMLVideoElement
 
+import { VideoPlayer } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
-import { VideoPlayer } from '@forgeax/engine-graphics-extras';
 import { SpriteAnimation } from '@forgeax/engine-render/authoring';
 import type { SceneEntity } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';

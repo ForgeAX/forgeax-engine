@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Baked Irradiance Volume GI KernelRenderFeature (`@forgeax/engine-render-kernel`).
 // Gathers diffuse indirect irradiance D = E / pi from a cooked Catalog IrradianceVolume
 // through the shared octahedral + Chebyshev moment probe field sampler, with optional
@@ -116,285 +117,17 @@ const KERNEL_WGSL_STANDARD_GBUFFER = STANDARD_GBUFFER_WGSL.replace(
   '',
 );
 
-const WGSL_BAKED_VIEW_STRUCT = /* wgsl */ `
-struct BakedViewUniform {
-  inv_view_proj: mat4x4<f32>,
-  inv_view: mat4x4<f32>,
-  cam_pos_normal_mode: vec4<f32>,
-  gather_dims: vec4<u32>,
-  sky_color_intensity: vec4<f32>,
-  ground_color_env: vec4<f32>,
-  hemi_dir_pad: vec4<f32>,
-  env_sky_sh: array<vec4<f32>, 7>,
-};
+const WGSL_BAKED_VIEW_STRUCT = PIPELINE_WGSL_ASSETS['features__baked_field_feature/001'];
 
-fn decodeKernelGBufferNormal(raw: vec3<f32>, normal_mode: u32, inv_view: mat4x4<f32>) -> vec3<f32> {
-  if (normal_mode == 2u) {
-    let len2 = dot(raw, raw);
-    return select(vec3<f32>(0.0, 1.0, 0.0), raw * inverseSqrt(len2), len2 > 1e-10);
-  }
-  let vn = select(raw, raw * 2.0 - vec3<f32>(1.0), normal_mode == 1u);
-  let wn = (inv_view * vec4<f32>(vn, 0.0)).xyz;
-  let len2 = dot(wn, wn);
-  return select(vec3<f32>(0.0, 1.0, 0.0), wn * inverseSqrt(len2), len2 > 1e-10);
-}
-
-fn receiverWorldPosition(pixel: vec2<u32>, depth: f32, extent: vec2<u32>, inv_vp: mat4x4<f32>) -> vec3<f32> {
-  let uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(extent);
-  let p = inv_vp * vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), depth, 1.0);
-  return p.xyz / p.w;
-}
-`;
-
-const WGSL_BAKED_FIELD_SAMPLER = /* wgsl */ `
-struct IrradianceField {
-  originSpacing: vec4<f32>,
-  dimensionsCount: vec4<u32>,
-  bias: vec4<f32>,
-  levels: vec4<u32>,
-  window: array<vec4<i32>, 4>,
-  validMin: array<vec4<i32>, 4>,
-  validMax: array<vec4<i32>, 4>,
-};
-
-const IRRADIANCE_FIELD_PROBE_STRIDE = 144u;
-const IRRADIANCE_FIELD_PROBE_ACTIVE = 1u;
-const IRRADIANCE_FIELD_PROBE_INSIDE = 2u;
-const IRRADIANCE_FIELD_PROBE_RELOCATED = 3u;
-const IRRADIANCE_FIELD_CORNERS = 16u;
-
-@group(0) @binding(0) var<uniform> u_baked: BakedViewUniform;
-@group(0) @binding(1) var<uniform> irradianceField: IrradianceField;
-@group(0) @binding(2) var<storage, read> irradianceFieldProbes: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read> irradianceFieldMoments: array<vec2<f32>>;
-@group(0) @binding(4) var<storage, read> irradianceFieldMeta: array<vec4<u32>>;
-@group(0) @binding(5) var gbufferDepth: texture_depth_2d;
-
-fn fieldLinearId(gid: vec3<u32>, groups: vec3<u32>) -> u32 {
-  return gid.x + gid.y * groups.x * 64u;
-}
-
-fn irradianceFieldLevelScale(level: u32) -> f32 {
-  return f32(1u << level);
-}
-
-fn irradianceFieldProbeIndex(level: u32, cell: vec3<i32>) -> u32 {
-  let d = vec3<i32>(irradianceField.dimensionsCount.xyz);
-  let c = vec3<u32>(((cell % d) + d) % d);
-  let dims = irradianceField.dimensionsCount.xyz;
-  return level * irradianceField.levels.y + (c.z * dims.y + c.y) * dims.x + c.x;
-}
-
-fn irradianceFieldOctEncode(direction: vec3<f32>) -> vec2<f32> {
-  let n = direction / (abs(direction.x) + abs(direction.y) + abs(direction.z));
-  if (n.z >= 0.0) { return n.xy; }
-  return (vec2<f32>(1.0) - abs(n.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xy >= vec2<f32>(0.0));
-}
-
-struct IrradianceFieldTaps {
-  index: vec4<u32>,
-  weight: vec4<f32>,
-};
-
-fn irradianceFieldOctWrap(coordinate: vec2<i32>, size: i32) -> vec2<u32> {
-  var c = coordinate;
-  if (c.x < 0) { c = vec2<i32>(-c.x - 1, size - 1 - c.y); }
-  else if (c.x >= size) { c = vec2<i32>(2 * size - c.x - 1, size - 1 - c.y); }
-  if (c.y < 0) { c = vec2<i32>(size - 1 - c.x, -c.y - 1); }
-  else if (c.y >= size) { c = vec2<i32>(size - 1 - c.x, 2 * size - c.y - 1); }
-  return vec2<u32>(c);
-}
-
-fn irradianceFieldOctTaps(direction: vec3<f32>, size: u32) -> IrradianceFieldTaps {
-  let xy = (irradianceFieldOctEncode(direction) * 0.5 + vec2<f32>(0.5)) * f32(size) - vec2<f32>(0.5);
-  let base = vec2<i32>(floor(xy));
-  let f = xy - vec2<f32>(base);
-  var taps: IrradianceFieldTaps;
-  for (var tap = 0u; tap < 4u; tap++) {
-    let offset = vec2<i32>(i32(tap & 1u), i32(tap >> 1u));
-    let axis = select(vec2<f32>(1.0) - f, f, offset > vec2<i32>(0));
-    let c = irradianceFieldOctWrap(base + offset, i32(size));
-    taps.index[tap] = c.y * size + c.x;
-    taps.weight[tap] = axis.x * axis.y;
-  }
-  return taps;
-}
-
-fn irradianceFieldDiffuseOct(probe: u32, direction: vec3<f32>) -> vec4<f32> {
-  let taps = irradianceFieldOctTaps(direction, 8u);
-  let base = probe * IRRADIANCE_FIELD_PROBE_STRIDE;
-  var value = vec3<f32>(0.0);
-  var weight = 0.0;
-  for (var tap = 0u; tap < 4u; tap++) {
-    let stored = irradianceFieldProbes[base + taps.index[tap]];
-    if (!(taps.weight[tap] > 0.0) || !(stored.w > 0.0)) { continue; }
-    value += stored.xyz * taps.weight[tap];
-    weight += taps.weight[tap];
-  }
-  if (!(weight > 0.0)) { return vec4<f32>(0.0); }
-  return vec4<f32>(value / weight, 1.0);
-}
-
-fn irradianceFieldDepth(probe: u32, direction: vec3<f32>) -> vec2<f32> {
-  let taps = irradianceFieldOctTaps(direction, 8u);
-  var moments = vec2<f32>(0.0);
-  for (var tap = 0u; tap < 4u; tap++) {
-    moments += irradianceFieldMoments[probe * 64u + taps.index[tap]] * taps.weight[tap];
-  }
-  return moments;
-}
-
-fn irradianceFieldProbeOffset(state: vec4<u32>, spacing: f32) -> vec3<f32> {
-  return vec3<f32>(unpack2x16float(state.z), unpack2x16float(state.w).x) * spacing;
-}
-
-struct IrradianceFieldCorners {
-  values: array<vec3<f32>, 16>,
-  weights: array<f32, 16>,
-  valid: bool,
-};
-
-struct IrradianceFieldSupport {
-  unavailable: bool,
-  pendingRelocation: bool,
-};
-
-fn irradianceFieldLevelCorners(
-  corners: ptr<function, IrradianceFieldCorners>,
-  first: u32,
-  level: u32,
-  position: vec3<f32>,
-  normal: vec3<f32>,
-  viewDir: vec3<f32>,
-  normalClearance: bool,
-  support: ptr<function, IrradianceFieldSupport>,
-) -> f32 {
-  let scale = irradianceFieldLevelScale(level);
-  let spacing = irradianceField.originSpacing.w * scale;
-  let lo = irradianceField.validMin[level].xyz;
-  let hi = irradianceField.validMax[level].xyz - vec3<i32>(1);
-  if (any(hi < lo)) { return 0.0; }
-  let biased = position + (normal * irradianceField.bias.x + viewDir * irradianceField.bias.y) * scale;
-  let lightingPosition = position + normal * irradianceField.bias.x * scale * select(0.0, 1.0, normalClearance);
-  let q = clamp((lightingPosition - irradianceField.originSpacing.xyz) / spacing, vec3<f32>(lo), vec3<f32>(hi));
-  let base = vec3<i32>(min(floor(q), vec3<f32>(max(hi - vec3<i32>(1), lo))));
-  let f = q - vec3<f32>(base);
-  var total = 0.0;
-  for (var corner = 0u; corner < 8u; corner++) {
-    let offset = vec3<u32>(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
-    let cell = base + vec3<i32>(offset);
-    if (any(cell > hi)) { continue; }
-    let probe = irradianceFieldProbeIndex(level, cell);
-    let state = irradianceFieldMeta[probe];
-    let probePosition = irradianceField.originSpacing.xyz + vec3<f32>(cell) * spacing
-      + irradianceFieldProbeOffset(state, spacing);
-    let toProbe = probePosition - position;
-    if (dot(toProbe, normal) <= 0.0) { continue; }
-    let axis = select(vec3<f32>(1.0) - f, f, offset > vec3<u32>(0u));
-    let trilinear = axis.x * axis.y * axis.z;
-    if (!(trilinear > 0.0)) { continue; }
-    if (state.y != IRRADIANCE_FIELD_PROBE_ACTIVE) {
-      if (state.y == IRRADIANCE_FIELD_PROBE_RELOCATED && state.x == 0u) {
-        (*support).pendingRelocation = true;
-      } else if (state.y != IRRADIANCE_FIELD_PROBE_INSIDE) {
-        (*support).unavailable = true;
-      }
-      continue;
-    }
-    let value = irradianceFieldDiffuseOct(probe, normal);
-    if (!(value.w > 0.0)) { (*support).unavailable = true; continue; }
-    let fromProbe = biased - probePosition;
-    let dist = length(fromProbe);
-    let momentDirection = select(normal, fromProbe / dist, dist > 1e-6);
-    let moments = irradianceFieldDepth(probe, momentDirection);
-    let mean = moments.x;
-    let variance = abs(mean * mean - moments.y);
-    var visibility = 1.0;
-    if (dist > mean) {
-      let delta = dist - mean;
-      let chebyshev = variance / (variance + delta * delta);
-      visibility = chebyshev * chebyshev * chebyshev;
-    }
-    let weight = trilinear * visibility;
-    if (!(weight > 0.0)) { continue; }
-    (*corners).values[first + corner] = value.xyz;
-    (*corners).weights[first + corner] = weight;
-    total += weight;
-  }
-  return total;
-}
-
-fn irradianceFieldSupportedCorners(
-  corners: ptr<function, IrradianceFieldCorners>,
-  first: u32,
-  level: u32,
-  position: vec3<f32>,
-  normal: vec3<f32>,
-  viewDir: vec3<f32>,
-) -> f32 {
-  var support: IrradianceFieldSupport;
-  var normalClearance = false;
-  for (var stage = 0u; stage < 2u; stage++) {
-    let total = irradianceFieldLevelCorners(corners, first, level, position, normal, viewDir, normalClearance, &support);
-    if (stage != 0u) { return total; }
-    if (total > 0.0 || support.unavailable) { return total; }
-    if (support.pendingRelocation) { return 0.0; }
-    normalClearance = true;
-  }
-  return 0.0;
-}
-
-fn sampleIrradianceField(position: vec3<f32>, normal: vec3<f32>, viewDir: vec3<f32>) -> vec4<f32> {
-  if (irradianceField.levels.z != 0u) { return vec4<f32>(0.0); }
-  var corners: IrradianceFieldCorners;
-  for (var c = 0u; c < IRRADIANCE_FIELD_CORNERS; c++) {
-    corners.values[c] = vec3<f32>(0.0);
-    corners.weights[c] = 0.0;
-  }
-  let count = max(irradianceField.levels.x, 1u);
-  var level = count - 1u;
-  var alpha = 1.0;
-  for (var l = 0u; l + 1u < count; l++) {
-    let q = (position - irradianceField.originSpacing.xyz) / (irradianceField.originSpacing.w * irradianceFieldLevelScale(l));
-    let lo = vec3<f32>(irradianceField.validMin[l].xyz);
-    let hi = vec3<f32>(irradianceField.validMax[l].xyz - vec3<i32>(1));
-    let edge = min(q - lo, hi - q);
-    let t = min(edge.x, min(edge.y, edge.z));
-    if (!(t > 0.0)) { continue; }
-    level = l;
-    alpha = select(1.0, clamp(t / irradianceField.bias.w, 0.0, 1.0), irradianceField.bias.w > 0.0);
-    break;
-  }
-  let fine = irradianceFieldSupportedCorners(&corners, 0u, level, position, normal, viewDir);
-  var coarse = 0.0;
-  if (level + 1u < count && (alpha < 1.0 || !(fine > 0.0))) {
-    coarse = irradianceFieldSupportedCorners(&corners, 8u, level + 1u, position, normal, viewDir);
-  }
-  let wFine = select(0.0, alpha, fine > 0.0);
-  let wCoarse = select(0.0, select(1.0 - alpha, 1.0, !(fine > 0.0)), coarse > 0.0);
-  let total = wFine + wCoarse;
-  if (!(total > 0.0)) { return vec4<f32>(0.0); }
-  let sFine = select(0.0, wFine / (fine * total), fine > 0.0);
-  let sCoarse = select(0.0, wCoarse / (coarse * total), coarse > 0.0);
-  var sum = vec3<f32>(0.0);
-  var weightSum = 0.0;
-  for (var c = 0u; c < 8u; c++) {
-    let w = corners.weights[c] * sFine;
-    if (w > 0.0) { sum += corners.values[c] * w; weightSum += w; }
-  }
-  for (var c = 8u; c < 16u; c++) {
-    let w = corners.weights[c] * sCoarse;
-    if (w > 0.0) { sum += corners.values[c] * w; weightSum += w; }
-  }
-  if (!(weightSum > 0.0)) { return vec4<f32>(0.0); }
-  return vec4<f32>(max(sum / weightSum, vec3<f32>(0.0)), 1.0);
-}
-`;
+const WGSL_BAKED_FIELD_SAMPLER = PIPELINE_WGSL_ASSETS['features__baked_field_feature/002'];
 
 function buildNormalDecl(mode: BakedFieldGBufferMode): string {
   return mode === 'float'
     ? '@group(0) @binding(6) var gbufferNormal: texture_2d<f32>;'
-    : `${KERNEL_WGSL_STANDARD_GBUFFER}\n@group(0) @binding(6) var gbufferNormalPacked: texture_2d<u32>;`;
+    : PIPELINE_WGSL_ASSETS['features__baked_field_feature/003'].replaceAll(
+        '__FX_TPL_0__',
+        String(KERNEL_WGSL_STANDARD_GBUFFER),
+      );
 }
 
 function buildNormalDecodeSnippet(
@@ -434,29 +167,11 @@ export function buildBakedFieldGatherWgsl(mode: BakedFieldGBufferMode): string {
     'normal',
     'return',
   );
-  return /* wgsl */ `
-${WGSL_BAKED_VIEW_STRUCT}
-${WGSL_BAKED_FIELD_SAMPLER}
-${normalDecl}
-@group(0) @binding(7) var<storage, read_write> gathered: array<vec4<f32>>;
-
-@compute @workgroup_size(64)
-fn gatherBakedField(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
-  let i = fieldLinearId(gid, groups);
-  let size = u_baked.gather_dims.xy;
-  if (i >= size.x * size.y) { return; }
-  let extent = u_baked.gather_dims.zw;
-  let scale = select(1u, 2u, any(size != extent));
-  let pixel = min(vec2<u32>(i % size.x, i / size.x) * scale, extent - vec2<u32>(1u));
-  gathered[i] = vec4<f32>(0.0);
-  if (any(textureDimensions(gbufferDepth) != extent)) { return; }
-  let depth = textureLoad(gbufferDepth, vec2<i32>(pixel), 0);
-${decodeNormal}
-  let toView = u_baked.cam_pos_normal_mode.xyz - position;
-  let value = sampleIrradianceField(position, normal, toView / max(length(toView), 1e-8));
-  gathered[i] = select(vec4<f32>(0.0), vec4<f32>(value.xyz, 1.0), value.w > 0.0);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['features__baked_field_feature/004']
+    .replaceAll('__FX_TPL_0__', String(WGSL_BAKED_VIEW_STRUCT))
+    .replaceAll('__FX_TPL_1__', String(WGSL_BAKED_FIELD_SAMPLER))
+    .replaceAll('__FX_TPL_2__', String(normalDecl))
+    .replaceAll('__FX_TPL_3__', String(decodeNormal));
 }
 
 export function buildBakedFieldUpsampleWgsl(mode: BakedFieldGBufferMode): string {
@@ -477,54 +192,12 @@ export function buildBakedFieldUpsampleWgsl(mode: BakedFieldGBufferMode): string
     'sourceNormal',
     'continue',
   );
-  return /* wgsl */ `
-${WGSL_BAKED_VIEW_STRUCT}
-${WGSL_BAKED_FIELD_SAMPLER}
-${normalDecl}
-@group(0) @binding(7) var<storage, read> gatheredIn: array<vec4<f32>>;
-@group(0) @binding(8) var<storage, read_write> upsampled: array<vec4<f32>>;
-
-@compute @workgroup_size(64)
-fn upsampleBakedField(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
-  let i = fieldLinearId(gid, groups);
-  let extent = u_baked.gather_dims.zw;
-  if (i >= extent.x * extent.y) { return; }
-  upsampled[i] = vec4<f32>(0.0);
-  if (any(textureDimensions(gbufferDepth) != extent)) { return; }
-  let pixel = vec2<u32>(i % extent.x, i / extent.x);
-  let depth = textureLoad(gbufferDepth, vec2<i32>(pixel), 0);
-${decodePixelNormal}
-  let size = u_baked.gather_dims.xy;
-  let spacing = irradianceField.originSpacing.w;
-  let xy = clamp(vec2<f32>(pixel) * 0.5, vec2<f32>(0.0), vec2<f32>(size - vec2<u32>(1u)));
-  let base = vec2<u32>(min(floor(xy), vec2<f32>(max(size, vec2<u32>(2u)) - vec2<u32>(2u))));
-  let f = xy - vec2<f32>(base);
-  var sum = vec3<f32>(0.0);
-  var total = 0.0;
-  for (var tap = 0u; tap < 4u; tap++) {
-    let offset = vec2<u32>(tap & 1u, tap >> 1u);
-    let g = min(base + offset, size - vec2<u32>(1u));
-    let value = gatheredIn[g.y * size.x + g.x];
-    if (value.w == 0.0) { continue; }
-    let source = min(g * 2u, extent - vec2<u32>(1u));
-    let sourceDepth = textureLoad(gbufferDepth, vec2<i32>(source), 0);
-${decodeSourceNormal}
-    let axis = select(vec2<f32>(1.0) - f, f, offset > vec2<u32>(0u));
-    let plane = abs(dot(sourcePosition - position, normal)) / (0.25 * spacing);
-    let weight = axis.x * axis.y * exp(-plane * plane) * pow(max(dot(sourceNormal, normal), 0.0), 8.0);
-    if (!(weight > 0.0)) { continue; }
-    sum += value.xyz * weight;
-    total += weight;
-  }
-  if (total > 0.0) {
-    upsampled[i] = vec4<f32>(sum / total, 1.0);
-  } else {
-    let toView = u_baked.cam_pos_normal_mode.xyz - position;
-    let fallback = sampleIrradianceField(position, normal, toView / max(length(toView), 1e-8));
-    upsampled[i] = select(vec4<f32>(0.0), vec4<f32>(fallback.xyz, 1.0), fallback.w > 0.0);
-  }
-}
-`;
+  return PIPELINE_WGSL_ASSETS['features__baked_field_feature/005']
+    .replaceAll('__FX_TPL_0__', String(WGSL_BAKED_VIEW_STRUCT))
+    .replaceAll('__FX_TPL_1__', String(WGSL_BAKED_FIELD_SAMPLER))
+    .replaceAll('__FX_TPL_2__', String(normalDecl))
+    .replaceAll('__FX_TPL_3__', String(decodePixelNormal))
+    .replaceAll('__FX_TPL_4__', String(decodeSourceNormal));
 }
 
 function buildCompositeDecodeSurface(mode: BakedFieldGBufferMode): string {
@@ -594,79 +267,17 @@ function buildCompositeDecodeSurface(mode: BakedFieldGBufferMode): string {
 export function buildBakedFieldCompositeWgsl(mode: BakedFieldGBufferMode): string {
   const gbufBindings =
     mode === 'float'
-      ? `@group(0) @binding(3) var gbufferNormal: texture_2d<f32>;
-@group(0) @binding(4) var gbufferDiffuse: texture_2d<f32>;
-@group(0) @binding(5) var gbufferMetalRough: texture_2d<f32>;
-@group(0) @binding(6) var gbufferRoughness: texture_2d<f32>;`
-      : `${KERNEL_WGSL_STANDARD_GBUFFER}
-@group(0) @binding(3) var gbufferNormalPacked: texture_2d<u32>;
-@group(0) @binding(4) var gbufferAlbedoPacked: texture_2d<u32>;
-@group(0) @binding(5) var gbufferSpecularPacked: texture_2d<u32>;`;
+      ? PIPELINE_WGSL_ASSETS['features__baked_field_feature/006']
+      : PIPELINE_WGSL_ASSETS['features__baked_field_feature/007'].replaceAll(
+          '__FX_TPL_0__',
+          String(KERNEL_WGSL_STANDARD_GBUFFER),
+        );
   const decodeSurface = buildCompositeDecodeSurface(mode);
-  return /* wgsl */ `
-${WGSL_BAKED_VIEW_STRUCT}
-
-struct FullscreenOutput {
-  @builtin(position) position: vec4<f32>,
-};
-
-@vertex
-fn vs_ray_diffuse(@builtin(vertex_index) index: u32) -> FullscreenOutput {
-  let p = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
-  var out: FullscreenOutput;
-  out.position = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-  return out;
-}
-
-@group(0) @binding(0) var<uniform> u_baked: BakedViewUniform;
-@group(0) @binding(1) var<storage, read> irradianceOut: array<vec4<f32>>;
-@group(0) @binding(2) var gbufferDepth: texture_depth_2d;
-${gbufBindings}
-
-${KERNEL_WGSL_IBL_ENERGY_COMP}
-
-@fragment
-fn fs_ray_diffuse_reconstructed_replace(in: FullscreenOutput) -> @location(0) vec4<f32> {
-  let extent = textureDimensions(gbufferDepth);
-  if (arrayLength(&irradianceOut) != extent.x * extent.y) { return vec4<f32>(0.0); }
-  let pixel = vec2<u32>(in.position.xy);
-  if (pixel.x >= extent.x || pixel.y >= extent.y) { return vec4<f32>(0.0); }
-  let d = irradianceOut[pixel.y * extent.x + pixel.x];
-  if (d.w != 1.0 || !all(d.xyz >= vec3<f32>(0.0)) || !all(d.xyz < vec3<f32>(1e30))) {
-    return vec4<f32>(0.0);
-  }
-  let depth = textureLoad(gbufferDepth, vec2<i32>(pixel), 0);
-${decodeSurface}
-  let kd = eval_dielectric_diffuse_kd(f0_dielectric, dielectric_f90, roughness, metallic, ndotv);
-
-  let hemi_dir = u_baked.hemi_dir_pad.xyz;
-  let hemi_len = length(hemi_dir);
-  let hemi_up = select(vec3<f32>(0.0, 1.0, 0.0), hemi_dir / hemi_len, hemi_len > 1e-4);
-  let hemi = mix(u_baked.ground_color_env.rgb, u_baked.sky_color_intensity.rgb, dot(n, hemi_up) * 0.5 + 0.5);
-  let sky_i = max(u_baked.sky_color_intensity.w, 0.0);
-  var baseline_irr = hemi * sky_i;
-  if (u_baked.ground_color_env.w > 0.5 && u_baked.env_sky_sh[6].w > 0.5) {
-    let sh_lin = vec4<f32>(n, 1.0);
-    let sh_quad = n.xyzz * n.yzzx;
-    let sh_diff = n.x * n.x - n.y * n.y;
-    let sh_a = vec3<f32>(
-      dot(u_baked.env_sky_sh[0], sh_lin),
-      dot(u_baked.env_sky_sh[1], sh_lin),
-      dot(u_baked.env_sky_sh[2], sh_lin),
-    );
-    let sh_b = vec3<f32>(
-      dot(u_baked.env_sky_sh[3], sh_quad),
-      dot(u_baked.env_sky_sh[4], sh_quad),
-      dot(u_baked.env_sky_sh[5], sh_quad),
-    );
-    baseline_irr += max(sh_a + sh_b + u_baked.env_sky_sh[6].xyz * sh_diff, vec3<f32>(0.0));
-  }
-
-  let exposure = max(u_baked.hemi_dir_pad.w, 0.0);
-  let delta = (d.xyz - baseline_irr) * base * kd * ao * exposure;
-  return vec4<f32>(delta, 0.0);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['features__baked_field_feature/008']
+    .replaceAll('__FX_TPL_0__', String(WGSL_BAKED_VIEW_STRUCT))
+    .replaceAll('__FX_TPL_1__', String(gbufBindings))
+    .replaceAll('__FX_TPL_2__', String(KERNEL_WGSL_IBL_ENERGY_COMP))
+    .replaceAll('__FX_TPL_3__', String(decodeSurface));
 }
 
 interface BakedVolumeBuffers {

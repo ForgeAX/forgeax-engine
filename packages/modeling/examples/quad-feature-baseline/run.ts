@@ -8,9 +8,9 @@
 // closed (row-front-odd-count / no-perfect-matching). The 11-09 stamp of plate-grid3x4 (84 quads + 26 triangles) was the older
 // triangle-leftover output. QF_FALLBACK=split-3 passes the opt-in fallback that closes those faces all-quad.
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import { box, cylinder } from '../../src/brep/build.ts';
-import { housing } from '../../src/brep/housing.ts';
+import { housing } from '../../src/brep/build.ts';
 import { quadrangulate } from '../../src/brep/quad.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import type { EditMesh } from '../../src/mesh.ts';

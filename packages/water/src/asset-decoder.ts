@@ -87,6 +87,18 @@ function contribution<K extends WaterKind>(kind: K): AssetDecoderContribution<Wa
         }
         return ok(value.value as WaterPayload<K>);
       },
+      validate(input) {
+        const value = validateWaterRuntimeAsset(input);
+        if (!value.ok || value.value.kind !== kind)
+          return err(
+            new AssetError({
+              code: 'asset-parse-failed',
+              expected: value.ok ? `${kind} runtime payload` : value.error.expected,
+              hint: value.ok ? 'supply content matching its water asset kind' : value.error.hint,
+            }),
+          );
+        return ok(value.value as WaterPayload<K>);
+      },
       async decode({ envelope }) {
         const value = validateWaterRuntimeAsset(envelope.payload);
         if (!value.ok || value.value.kind !== kind)

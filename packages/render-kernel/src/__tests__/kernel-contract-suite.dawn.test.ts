@@ -32,7 +32,7 @@ interface ContractBackendHarness {
 async function createDawnHarness(): Promise<ContractBackendHarness> {
   const kernel = await createOwnedHeadlessKernel();
   return {
-    name: 'dawn-wgpu-wasm',
+    name: 'dawn-render-wasm',
     kernel,
     assets: kernel.assets,
     dispose() {
@@ -175,7 +175,7 @@ const BACKENDS: readonly {
   readonly create: () => Promise<ContractBackendHarness>;
 }[] = [
   {
-    label: 'dawn-wgpu-wasm',
+    label: 'dawn-render-wasm',
     available: () => true,
     create: createDawnHarness,
   },

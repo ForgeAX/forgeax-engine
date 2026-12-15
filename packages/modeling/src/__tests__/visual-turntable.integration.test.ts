@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateTurntable } from '../tools/visual-turntable';
+import { evaluateTurntable } from '../tools/visual-tools';
 import { plate } from './visual-fixture';
 
 const views = (options: { thin?: boolean; ring?: boolean }, azimuths = [0, 90, 180, 270]) =>

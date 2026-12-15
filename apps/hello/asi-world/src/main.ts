@@ -7,7 +7,7 @@ import { createApp } from '@forgeax/engine-app/browser';
 import { Update } from '@forgeax/engine-ecs';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-input';
 import { type AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { encodeTileBits } from '@forgeax/engine-graphics-extras';
+import { encodeTileBits } from '@forgeax/engine-geometry';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
 
 import { CAMERA_PROJECTION_ORTHOGRAPHIC } from '@forgeax/engine-render';

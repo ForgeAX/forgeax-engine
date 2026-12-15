@@ -1,15 +1,16 @@
 {
-  "contentKey": "7a664d11ea9c05b9f87331312bd8102f51cf2628c0e7b5d37804549d7ac87eb1",
+  "contentKey": "1029e17df12c18d264335dc3e6a29a864278e3a0b426ee49500a43101e6f2f49",
   "inputHashes": {
     "package.json": "0679c83cfa573475e56f85a3bd07b71b7cbadc3247d5f05894a39e2c997605c6",
     "scripts/source.json": "128ccf7fd6c51b59cf8337955ea86fc4cb2d8d2a556a8ffc004966c08b35efff",
-    "scripts/build-wasm.mjs": "c944aafda66beac353ed23948fb101b3e81a9860f08efe86dbd9b92280b5ae4b",
+    "scripts/build-wasm.mjs": "0026e3a40a1cdf095c5929e0e2d819b383537e6a569852f398917c8303fc326d",
+    "scripts/prepare-rapier-source.mjs": "bc21032163405647ec5432048856bfb89a7f1f18cb799023323a3eda81ed74c7",
     "scripts/native-init.js": "4b48c2123433d6fe079607b7527a12b5b3791be653fd76779ab4c5c814d6c732",
     "scripts/build-declarations.mjs": "12d720d5b612558e670259f51a9c62d0f722b9d28f5040da87779323050fd10c",
     "scripts/build-simd-payload.mjs": "886dfd41654a45f90c11ad7628a724ea42a6aec5cc570de5ec6e768f4c30422d",
-    "scripts/native-tests.Cargo.toml": "8559bc7db872eacad675b4799675a929923815f5d71d13eddd22ed440611df17",
-    "scripts/native-tests.Cargo.lock": "5b071a20157ce1187d18b5d053a3bb204227eff0e1638124141f79ad78203d61",
-    "src/__tests__/contact-point-velocity.native.rs": "9d7c8d07ff530cb0009d905749cec67de2312ed04360d45ac9e96338c0bfdb72",
+    "scripts/native-tests.Cargo.toml": "f8d74ad9d57a7bf997d483569036d83f919a81935a5af2c33c6409f9a0b9ce3a",
+    "scripts/native-tests.Cargo.lock": "50db2486bc3393e27617d248456cfe396605880c253990f7a59853c94ce93582",
+    "src/__tests__/contact-point-velocity.native.rs": "295079ce299dfc45645371e12c890f254e793ee4487ee57faa2669db58e32ac5",
     "scripts/bindings-2d.Cargo.toml": "1993dc2592b9ad0d44499d9d5f61b345cd9324349aeb6fd4842b8cd4f835a442",
     "scripts/Cargo-2d.lock": "120e7e9a19008a9ec7f067573f043a23469e2b8f70aab3539b0bb9ca8d01ae6c",
     "../../scripts/lib/rust-build-paths.mjs": "59fc4ccebbfb37947a44a6617073eebd411f3cd80e2aaf736f57d9552de3eb3a",
@@ -36,9 +37,9 @@
   "artifacts": {
     "LICENSE": "4c05555705e3efde601fb1252ae48f1d63992af8a8fb8947745b7fa834e8f519",
     "rapier-native.d.mts": "24af2f779a154d792bb1f0a7fb90d4f495b3e63b046d9a476f068e398806c3de",
-    "rapier-native.mjs": "d6ed29acea065d18703a19f482d4575462e2b3e5d45a4878ea06e7cabf7d3928",
+    "rapier-native.mjs": "0f29765e8f722be3d65c6064e97a805d1ebc96fd0575d68c19212db7766e7dbe",
     "rapier.d.mts": "1adc1c391c174f07861e64b4fad260f709b92cb4390c30011a1fbbfce0d54978",
     "rapier.mjs": "3f08a480f29d2c18098847b1b94d3c3c2cf8c097f74573a33c2cbced0fef5e5a",
-    "rapier.wasm": "2e4f0a1f21772094dc479036afa91e82684c3ef90ef8d8dfa4604eb014f80edf"
+    "rapier.wasm": "2f23e0b095a98a2ed88f080d9c1a018d4687b629f7f8a52b1a1f941f1e60a1da"
   }
 }

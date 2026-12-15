@@ -1,11 +1,12 @@
-import type { Buffer, RhiCaps, RhiDevice } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { AUTO_EXPOSURE_METER_WGSL } from '@forgeax/engine-shader';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
+import { createShaderModule, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_COPY_SRC,
   GPU_BUFFER_USAGE_STORAGE,
 } from '../gpu-usage';
+import type { Buffer, RhiDevice } from './test-rhi-types.fixture';
 
 const AUTO_EXPOSURE_HISTOGRAM_BYTES = 1024;
 const AUTO_EXPOSURE_STATE_BYTES = 32;

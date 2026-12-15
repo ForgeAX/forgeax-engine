@@ -1,14 +1,14 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import { box, cylinder } from '../../src/brep/build.ts';
 import {
   type ConstraintOrigin,
   type FeatureConstraint,
   inspectConstraints,
-} from '../../src/brep/feature-constraints.ts';
-import { filletBox } from '../../src/brep/fillet.ts';
+} from '../../src/brep/validate.ts';
+import { filletBox } from '../../src/brep/ops.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import {

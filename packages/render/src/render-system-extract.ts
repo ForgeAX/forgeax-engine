@@ -162,8 +162,8 @@ import {
 import { readRenderArrayView, routeWorldError } from '@forgeax/engine-ecs/projection';
 import { type Mat4, mat4, type Vec3, vec3 } from '@forgeax/engine-math';
 import { AssetGuid, type AssetGuid as AssetGuidBytes } from '@forgeax/engine-pack/guid';
-import { RhiError } from '@forgeax/engine-rhi';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
+import type { WaterGpuMeshDraw, WaterMeshLayoutRow } from '@forgeax/engine-scene/internal';
 import {
   DEFAULT_SPRITE_PARAM_SCHEMA,
   DEFAULT_STANDARD_PBR_PARAM_SCHEMA,
@@ -197,6 +197,7 @@ import {
   resolveMaterialTextureCoordinates,
   toShared,
 } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import {
   CubeCamera,
   cubeCameraUpdateIntentFromF32,
@@ -611,7 +612,7 @@ interface WaterMeshTilePayload {
   readonly drawKey: string;
   readonly bytes: Uint8Array;
   readonly coverageBytes: Uint8Array;
-  readonly layout: import('@forgeax/engine-water').WaterMeshLayoutReceipt;
+  readonly layout: WaterMeshLayoutRow;
   readonly transitionTargets: readonly Readonly<{
     readonly instanceIndex: number;
     readonly bodyGuid: string;
@@ -643,7 +644,7 @@ export interface RenderableSnapshot {
     }
   >;
   /** GPU-only tile and indirect outputs owned by the same-frame Water Feature. */
-  readonly waterGpuMesh?: import('./water/gpu-mesh-source').WaterGpuMeshDraw;
+  readonly waterGpuMesh?: WaterGpuMeshDraw;
   /** Receiver-owned WaterMesh draw roster carried by its single ECS owner row. */
   readonly waterMeshSource?: Readonly<
     WaterOwnerIdentity & {
@@ -659,7 +660,7 @@ export interface RenderableSnapshot {
             readonly mesh: MeshAsset;
             readonly localAabb: Float32Array;
             readonly instanceCount: number;
-            readonly gpu?: import('./water/gpu-mesh-source').WaterGpuMeshDraw;
+            readonly gpu?: WaterGpuMeshDraw;
           }
         >[];
       }>[];
@@ -764,7 +765,7 @@ export interface RenderableSnapshot {
    */
   readonly spriteInstances?: SpriteInstancesSnapshot;
   /** Static author membership. Dynamic joint facts belong to the fixed shared Skin root. */
-  readonly skinBinding?: import('./scene/skin-scene-inputs').SkinBindingInput;
+  readonly skinBinding?: import('./scene/skin-inputs').SkinBindingInput;
   /** Author request evaluated only by actual capsule-shadow demand. */
   readonly capsuleShadowRequested?: true;
   /** Present when the entity declares `Mobility static`: shadow caches skip observation. */
@@ -1243,7 +1244,15 @@ export interface WaterMeshOwnerRefresh extends WaterMeshSourceState {
   readonly ownerSources: readonly WaterMeshOwnerSource[];
 }
 
+export interface FailedMaterialSlot {
+  readonly entity: number;
+  readonly slot: number;
+  readonly materialHandle: number;
+}
+
 export interface ExtractedFrame {
+  /** Slots skipped during source extraction due to uncooked/missing material specialization. */
+  readonly failedMaterialSlots?: readonly FailedMaterialSlot[];
   /** Water renderable ownership refreshed from one extracted WaterSystem view. */
   readonly waterMeshOwnerRefreshes?: readonly WaterMeshOwnerRefresh[];
   readonly projectedDecals?: readonly import('./decals/extract').ProjectedDecalSnapshot[];
@@ -2854,6 +2863,7 @@ export interface PreparedExtractContext {
   readonly environmentGate?: EnvironmentFrameGate;
   readonly environmentLightingOnly?: boolean;
   readonly cameraSource?: EnvironmentCameraReader;
+  readonly isolateMaterialSlotFailures?: boolean;
 }
 
 /** The change-driven environment owner of a source's extraction. */
@@ -3100,6 +3110,7 @@ export function prepareExtractContext(
     ...(options.environmentGate === undefined ? {} : { environmentGate: options.environmentGate }),
     ...(options.environmentLightingOnly ? { environmentLightingOnly: true } : {}),
     ...(options.cameraSource === undefined ? {} : { cameraSource: options.cameraSource }),
+    ...(options.isolateMaterialSlotFailures ? { isolateMaterialSlotFailures: true } : {}),
   };
 }
 

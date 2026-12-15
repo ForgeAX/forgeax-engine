@@ -84,7 +84,9 @@ import {
   type DirectPlanarCaptureSpec,
   type DirectRenderPassContext,
   type DirectRenderTargetEntry,
+  hasNonAlphaOutputEffects,
   isCubeRenderTarget,
+  isDirectSwapchainLdrOptionsEligible,
   renderTargetMatchesEntry,
   resolveDirectPassContext,
   resolveDirectTextureFormat,
@@ -225,6 +227,8 @@ export interface DirectKernelHostOptions {
   /** Flip V when sampling external RenderTarget baseColor textures (WebGLRenderer bottom-left FBO convention). */
   readonly flipYRenderTargetBaseColor?: boolean | undefined;
   readonly outputFormat?: GPUTextureFormat | undefined;
+  /** Returns the physical swapchain pixel dimensions when the host surface size may differ from the 3D render target size. */
+  readonly getSurfaceSize?: (() => { readonly width: number; readonly height: number }) | undefined;
   readonly shadowMapSize?: number | undefined;
   readonly features?: readonly KernelRenderFeature<KernelStandardPipelineFrame>[] | undefined;
   readonly onDeviceLost?:
@@ -290,7 +294,10 @@ export class ThreeDirectKernelHost {
   private composerAoEnabled = false;
   private tslPost: DirectTslPostController | undefined;
   private tslPostFeatureEnabled = false;
-  private hasExternalFeatures = false;
+  private readonly externalFeatures = new Map<
+    string,
+    KernelRenderFeature<KernelStandardPipelineFrame>
+  >();
   private hdrFormat: GPUTextureFormat = 'rgba16float';
   private outputFormat: GPUTextureFormat = 'rgba8unorm';
   private headless = true;
@@ -315,6 +322,17 @@ export class ThreeDirectKernelHost {
   private temporalRenderScale = 1.0;
   private lastTemporalResetReason: TemporalViewResetReason | undefined;
   private lastSyncStats: DirectSceneSyncOutput['stats'] | undefined;
+  private lastFrameRenderCounts: { readonly calls: number; readonly triangles: number } = {
+    calls: 0,
+    triangles: 0,
+  };
+  private lastSubmitWasAsync = false;
+  private lastSubmittedAsyncFrameId = -1;
+  private cachedAsyncCountsFrameId = -1;
+  private cachedAsyncRenderCounts: { readonly calls: number; readonly triangles: number } = {
+    calls: 0,
+    triangles: 0,
+  };
   private nativeBackendNameValue: string | undefined;
   private nativeCompressionCaps:
     | {
@@ -386,6 +404,13 @@ export class ThreeDirectKernelHost {
     this.assetCache?.clearViewportDepthBindings();
     this.fogNodeCtrl?.clearLiveRefs();
     this.clearPrimaryShadowProxy();
+    try {
+      const purgeLazy = (globalThis as { readonly __forgeaxPurgeLazyImageCache?: () => unknown })
+        .__forgeaxPurgeLazyImageCache;
+      if (typeof purgeLazy === 'function') purgeLazy();
+    } catch {
+      // ignore
+    }
   }
 
   private ensureOpaqueDepthSnapshotForActivePass(): TextureId | undefined {
@@ -435,7 +460,13 @@ export class ThreeDirectKernelHost {
         existing.rt.width = shadowInfo.width;
         existing.rt.height = shadowInfo.height;
         existing.depthTex.image = { width: shadowInfo.width, height: shadowInfo.height, depth: 1 };
-        this.assetCache?.bindRenderTargetTexture(existing.depthTex, shadowInfo.textureId, true, 1);
+        this.assetCache?.bindRenderTargetTexture(
+          existing.depthTex,
+          shadowInfo.textureId,
+          true,
+          1,
+          true,
+        );
         existing.boundTextureId = shadowInfo.textureId;
       }
       return;
@@ -451,7 +482,7 @@ export class ThreeDirectKernelHost {
       depthBuffer: true,
       depthTexture: depthTex,
     });
-    this.assetCache?.bindRenderTargetTexture(depthTex, shadowInfo.textureId, true, 1);
+    this.assetCache?.bindRenderTargetTexture(depthTex, shadowInfo.textureId, true, 1, true);
     light.shadow.map = rt;
     this.primaryShadowProxy = {
       light,
@@ -677,7 +708,7 @@ export class ThreeDirectKernelHost {
     for (const feature of this.options.features ?? []) {
       const regRes = renderer.registerFeature(feature);
       if (!regRes.ok) throw regRes.error;
-      this.hasExternalFeatures = true;
+      this.externalFeatures.set(feature.name, feature);
     }
     if (renderer.supportsScene4Bgl) {
       const velCtrl = DirectSceneVelocityController.create(assetsApi, renderer.supportsCompute);
@@ -728,7 +759,11 @@ export class ThreeDirectKernelHost {
         const entry = this.assetCache?.ensureTexture(tex);
         return entry === undefined
           ? undefined
-          : { textureId: entry.textureId, isDepthTexture: entry.isDepthTexture };
+          : {
+              textureId: entry.textureId,
+              isDepthTexture: entry.isDepthTexture,
+              ...(entry.isReverseZDepth === true ? { isReverseZDepth: true } : {}),
+            };
       },
       (geo) => {
         const entry = this.assetCache?.ensureMesh(geo, false, false);
@@ -896,10 +931,11 @@ export class ThreeDirectKernelHost {
     const renderer = this.requireRenderer();
     const res = renderer.registerFeature(feature);
     if (!res.ok) throw res.error;
-    this.hasExternalFeatures = true;
+    this.externalFeatures.set(feature.name, feature);
   }
 
   unregisterFeature(name: string): boolean {
+    this.externalFeatures.delete(name);
     return this.requireRenderer().unregisterFeature(name);
   }
 
@@ -980,7 +1016,7 @@ export class ThreeDirectKernelHost {
   }
 
   private detectActiveTemporalMode(renderer: KernelStandardSceneRenderer): 'off' | 'taa' | 'tsr' {
-    if (!this.hasExternalFeatures) return 'off';
+    if (this.externalFeatures.size === 0) return 'off';
     if (typeof (renderer as { listFeatures?: unknown }).listFeatures !== 'function') {
       return 'off';
     }
@@ -1347,10 +1383,39 @@ export class ThreeDirectKernelHost {
   }
 
   lastFrameCounts(): { readonly calls: number; readonly triangles: number } {
-    return {
-      calls: this.lastSyncStats?.objectCount ?? 0,
-      triangles: this.lastSyncStats?.triangleCount ?? 0,
-    };
+    if (this.lastSubmitWasAsync) {
+      if (this.cachedAsyncCountsFrameId !== this.lastSubmittedAsyncFrameId) {
+        const statsRes = (
+          this.kernel as
+            | {
+                getThreadStats?: () => {
+                  ok: boolean;
+                  value?: {
+                    lastCompletedFrameId?: number;
+                    lastSceneDrawCount?: number;
+                    lastTriangleCount?: number;
+                  };
+                };
+              }
+            | undefined
+        )?.getThreadStats?.();
+        if (
+          statsRes?.ok &&
+          statsRes.value?.lastCompletedFrameId === this.lastSubmittedAsyncFrameId &&
+          statsRes.value.lastSceneDrawCount !== undefined
+        ) {
+          this.cachedAsyncRenderCounts = {
+            calls: statsRes.value.lastSceneDrawCount,
+            triangles: statsRes.value.lastTriangleCount ?? 0,
+          };
+          this.cachedAsyncCountsFrameId = this.lastSubmittedAsyncFrameId;
+        } else {
+          return this.lastFrameRenderCounts;
+        }
+      }
+      return this.cachedAsyncRenderCounts;
+    }
+    return this.lastFrameRenderCounts;
   }
 
   private ensureCanvasFrame(width: number, height: number): DirectCanvasFrame {
@@ -1630,6 +1695,7 @@ export class ThreeDirectKernelHost {
       clippingPlane: options.clippingPlane,
       toneMapping: options.toneMapping,
       toneMappingExposure: options.toneMappingExposure,
+      ...(options.honorMaterialToneMapped === true ? { honorMaterialToneMapped: true } : {}),
       sampleCount: 1,
       isRenderTarget: true,
     });
@@ -1658,27 +1724,197 @@ export class ThreeDirectKernelHost {
     return { capture, rawLayerMask };
   }
 
+  private isPostTonemapOverlayFeature(feature: {
+    readonly stage?: string | undefined;
+    readonly needsOutputDepth?: boolean | undefined;
+  }): boolean {
+    if (feature.needsOutputDepth === true) return false;
+    return (
+      feature.stage === 'before-present' ||
+      feature.stage === 'after-tonemap' ||
+      feature.stage === 'after-post'
+    );
+  }
+
+  private hasDepthConsumingExternalFeature(): boolean {
+    if (this.externalFeatures.size === 0) return false;
+    const renderer = this.standardRenderer;
+    if (
+      renderer !== undefined &&
+      typeof (renderer as { listFeatures?: unknown }).listFeatures === 'function'
+    ) {
+      const features = renderer.listFeatures();
+      for (let i = 0; i < features.length; i++) {
+        const f = features[i];
+        if (!f?.enabled) continue;
+        const external = this.externalFeatures.get(f.name);
+        if (external === undefined) continue;
+        const stage = external.stage ?? f.stage;
+        if (
+          !this.isPostTonemapOverlayFeature({
+            stage,
+            needsOutputDepth: external.needsOutputDepth,
+          })
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+    for (const f of this.externalFeatures.values()) {
+      if (f.enabled !== false && !this.isPostTonemapOverlayFeature(f)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private resolveForwardPrepassOverride(
     passCtx: DirectRenderPassContext,
     finalCamInput: KernelStandardCameraInput,
     options: DirectKernelRenderOptions,
   ): { readonly forwardPrepass?: false } {
+    const isMsaa = (passCtx.effectiveSampleCount ?? 1) > 1;
     const hasVolFog =
       passCtx.allowPostEffects &&
       options.volumetricFog !== undefined &&
       options.volumetricFog.length > 0;
-    const hasTslPost = passCtx.allowPostEffects && options.tslPostGraph !== undefined;
+    const tslPost = passCtx.allowPostEffects ? options.tslPostGraph : undefined;
+    // On single-sample Forward (`sampleCount === 1`), `standard-forward-opaque` already writes the
+    // full `mainDepth` before `standard-opaque-depth-snapshot` copies it for transparent
+    // `viewportDepthTexture` consumers, and before `fogNode`/`volumetricFog` (`after-transparent`)
+    // and `tslPost` (`before-post`). Enabling a separate Depth Prepass (`standard-scene-surface-data`)
+    // on 1x Forward doubles opaque draw calls on mobile TBDR GPUs without providing new depth data.
+    // MRT passes still need the depth seed for their separate G-Buffer draw.
     const needed =
-      hasTslPost ||
-      this.hasExternalFeatures ||
+      tslPost?.usesGBuffer === true ||
+      this.hasDepthConsumingExternalFeature() ||
       this.sceneVelocity?.isEnabled === true ||
       this.composerAoEnabled ||
       finalCamInput.ao?.enabled === true ||
       finalCamInput.motionBlur !== undefined ||
-      this.fogNodeEnabled ||
-      hasVolFog ||
-      this.assetCache?.usedViewportDepthThisFrame === true;
+      (isMsaa &&
+        (this.assetCache?.usedViewportDepthThisFrame === true ||
+          tslPost !== undefined ||
+          this.fogNodeEnabled ||
+          hasVolFog));
     return needed ? {} : { forwardPrepass: false };
+  }
+
+  private isPresentOverlayFeature(feature: {
+    readonly stage?: string | undefined;
+    readonly needsOutputDepth?: boolean | undefined;
+  }): boolean {
+    if (feature.needsOutputDepth === true) return false;
+    return feature.stage === 'before-present' || feature.stage === 'after-post';
+  }
+
+  private hasNonPresentOverlayExternalFeature(): boolean {
+    if (this.externalFeatures.size === 0) return false;
+    const renderer = this.standardRenderer;
+    if (
+      renderer !== undefined &&
+      typeof (renderer as { listFeatures?: unknown }).listFeatures === 'function'
+    ) {
+      const features = renderer.listFeatures();
+      for (let i = 0; i < features.length; i++) {
+        const f = features[i];
+        if (!f?.enabled) continue;
+        const external = this.externalFeatures.get(f.name);
+        if (external === undefined) continue;
+        const stage = external.stage ?? f.stage;
+        if (
+          !this.isPresentOverlayFeature({
+            stage,
+            needsOutputDepth: external.needsOutputDepth,
+          })
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+    for (const f of this.externalFeatures.values()) {
+      if (f.enabled !== false && !this.isPresentOverlayFeature(f)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private resolveSurfaceMatchesFrame(passCtx: DirectRenderPassContext): boolean {
+    if (this.headless) return true;
+    const getSurf = this.options.getSurfaceSize;
+    if (getSurf !== undefined) {
+      const surf = getSurf();
+      return (
+        Number.isFinite(surf.width) &&
+        Number.isFinite(surf.height) &&
+        Math.floor(surf.width) === passCtx.width &&
+        Math.floor(surf.height) === passCtx.height
+      );
+    }
+    const win = (
+      globalThis as {
+        readonly window?: {
+          readonly innerWidth?: number;
+          readonly innerHeight?: number;
+          readonly devicePixelRatio?: number;
+        };
+      }
+    ).window;
+    if (
+      win !== undefined &&
+      typeof win.innerWidth === 'number' &&
+      typeof win.innerHeight === 'number' &&
+      typeof win.devicePixelRatio === 'number' &&
+      win.innerWidth > 0 &&
+      win.innerHeight > 0 &&
+      win.devicePixelRatio > 0
+    ) {
+      const physW = Math.round(win.innerWidth * win.devicePixelRatio);
+      const physH = Math.round(win.innerHeight * win.devicePixelRatio);
+      return physW === passCtx.width && physH === passCtx.height;
+    }
+    return true;
+  }
+
+  private cameraNeedsIntermediateOutput(
+    camera: KernelStandardCameraInput,
+    usesTransmission: boolean,
+  ): boolean {
+    return (
+      camera.ao?.enabled === true ||
+      camera.bloom?.enabled === true ||
+      camera.fxaa === true ||
+      camera.motionBlur !== undefined ||
+      camera.colorLutTextureId !== undefined ||
+      camera.hasTransmission === true ||
+      usesTransmission ||
+      hasNonAlphaOutputEffects(camera.outputEffects)
+    );
+  }
+
+  private resolveDirectOutputOverride(
+    passCtx: DirectRenderPassContext,
+    finalCamInput: KernelStandardCameraInput,
+    options: DirectKernelRenderOptions,
+    sync: DirectSceneSyncOutput,
+    renderScale?: number | undefined,
+  ): { readonly directOutput?: true; readonly directNeedsPresentBlit?: true } {
+    if (passCtx.isOffscreen || passCtx.canvasFrame !== undefined) return {};
+    if ((passCtx.effectiveSampleCount ?? 1) > 1) return {};
+    if (!isDirectSwapchainLdrOptionsEligible(options, passCtx.isOffscreen)) return {};
+    if (renderScale !== undefined && renderScale < 0.999) return {};
+    if (this.fogNodeEnabled) return {};
+    if (this.hasNonPresentOverlayExternalFeature()) return {};
+    if (this.sceneVelocity?.isEnabled === true) return {};
+    if (this.composerAoEnabled) return {};
+    if (this.cameraNeedsIntermediateOutput(finalCamInput, sync.hasTransmission === true)) return {};
+    if (this.assetCache?.usedViewportColorThisFrame === true) return {};
+    return this.resolveSurfaceMatchesFrame(passCtx)
+      ? { directOutput: true }
+      : { directOutput: true, directNeedsPresentBlit: true };
   }
 
   private buildExternalSceneFrameInput(
@@ -1691,16 +1927,26 @@ export class ThreeDirectKernelHost {
     options: DirectKernelRenderOptions,
     skipShadowRender: boolean,
     renderScale?: number | undefined,
+    elapsedSeconds?: number | undefined,
   ) {
     const outputFields = buildDirectPassOutputFields(passCtx);
     const tslPost = passCtx.allowPostEffects ? options.tslPostGraph : undefined;
     const mrtGBuffer = tslPost?.usesGBuffer === true;
     const forwardPrepass = this.resolveForwardPrepassOverride(passCtx, finalCamInput, options);
+    const directOutput = this.resolveDirectOutputOverride(
+      passCtx,
+      finalCamInput,
+      options,
+      sync,
+      renderScale,
+    );
     return {
       width: passCtx.width,
       ...forwardPrepass,
+      ...directOutput,
       height: passCtx.height,
       ...(renderScale === undefined ? {} : { renderScale }),
+      ...(elapsedSeconds === undefined ? {} : { elapsedSeconds }),
       camera: finalCamInput,
       skylight: sync.skylight,
       ...(fogInput === undefined ? {} : { fog: fogInput }),
@@ -1754,6 +2000,7 @@ export class ThreeDirectKernelHost {
       clippingPlane: options.clippingPlane,
       toneMapping: options.toneMapping,
       toneMappingExposure: options.toneMappingExposure,
+      ...(options.honorMaterialToneMapped === true ? { honorMaterialToneMapped: true } : {}),
       sampleCount: passCtx.effectiveSampleCount,
       ao: undefined,
       bloom: tslPostActive ? undefined : options.bloom,
@@ -1895,6 +2142,26 @@ export class ThreeDirectKernelHost {
     };
   }
 
+  private resolveSceneFogInput(
+    renderer: KernelStandardSceneRenderer,
+    scene: Object3D,
+    camera: Camera,
+    passCtx: DirectRenderPassContext,
+  ): KernelStandardFogInput | undefined {
+    const fogNodeActive = this.syncFogNodeFeature(
+      renderer,
+      scene,
+      camera,
+      passCtx.allowPostEffects,
+    );
+    const rawSceneFogNode = (scene as { readonly fog?: unknown; readonly fogNode?: unknown })
+      .fogNode;
+    const suppressOffscreenFogNodeDiag = !passCtx.allowPostEffects && rawSceneFogNode != null;
+    return fogNodeActive
+      ? undefined
+      : extractDirectFogInput(scene, suppressOffscreenFogNodeDiag ? undefined : this.compatLedger);
+  }
+
   render(
     scene: Object3D,
     camera: Camera,
@@ -1906,8 +2173,9 @@ export class ThreeDirectKernelHost {
     const passCtx = this.resolvePassContext(options);
     this.activePassWidth = passCtx.width;
     this.activePassHeight = passCtx.height;
+    const frameElapsedSeconds = renderer.stats().framesSubmitted * 0.016;
     this.assetCache?.setFrameTime(
-      renderer.stats().framesSubmitted * 0.016,
+      frameElapsedSeconds,
       camera,
       passCtx.width,
       passCtx.height,
@@ -1947,6 +2215,7 @@ export class ThreeDirectKernelHost {
       sortObjects: options.sortObjects,
       transparentSort: options.transparentSort,
       preserveReflectors: passCtx.kind === 'reflector',
+      preserveOpaqueAlpha: !passCtx.isOffscreen && !tslPostActive && this.options.alpha === false,
       cameraLayerMask: camera.layers.mask >>> 0,
       ...(extraSyncLayerMask !== 0 ? { extraSyncLayerMask } : {}),
       skipEnvIrradianceFallback:
@@ -1989,21 +2258,7 @@ export class ThreeDirectKernelHost {
         options.userData,
       );
 
-      const fogNodeActive = this.syncFogNodeFeature(
-        renderer,
-        scene,
-        camera,
-        passCtx.allowPostEffects,
-      );
-      const rawSceneFogNode = (scene as { readonly fog?: unknown; readonly fogNode?: unknown })
-        .fogNode;
-      const suppressOffscreenFogNodeDiag = !passCtx.allowPostEffects && rawSceneFogNode != null;
-      const fogInput = fogNodeActive
-        ? undefined
-        : extractDirectFogInput(
-            scene,
-            suppressOffscreenFogNodeDiag ? undefined : this.compatLedger,
-          );
+      const fogInput = this.resolveSceneFogInput(renderer, scene, camera, passCtx);
       const bgFields = this.resolveSceneBackground(scene);
       this.syncComposerAoFeature(renderer, options.ao, tslPostActive, passCtx.allowPostEffects);
       this.syncVolumetricFogFeature(
@@ -2024,6 +2279,7 @@ export class ThreeDirectKernelHost {
         options,
         skipShadowRender,
         temporalPlan.renderScale,
+        frameElapsedSeconds,
       );
       const submitRes = usePipelinedAsync
         ? renderer.submitExternalSceneFrameAsync(frameInput)
@@ -2037,8 +2293,34 @@ export class ThreeDirectKernelHost {
       throw err;
     }
     this.recordSubmittedDisplay(passCtx, receipt.status);
-    this.lastSyncStats = sync.stats;
+    this.recordFrameRenderCounts(sync, receipt, usePipelinedAsync, renderer.supportsScene4Bgl);
     return { receipt, syncStats: sync.stats };
+  }
+
+  private recordFrameRenderCounts(
+    sync: DirectSceneSyncOutput,
+    receipt: FrameSubmitReceipt,
+    pipelined: boolean,
+    supportsScene4Bgl: boolean,
+  ): void {
+    this.lastSyncStats = sync.stats;
+    if (pipelined) {
+      this.lastSubmitWasAsync = true;
+      this.lastSubmittedAsyncFrameId = receipt.frameId;
+      this.lastFrameRenderCounts = {
+        calls: receipt.submittedSceneDrawCount ?? 0,
+        triangles: receipt.submittedTriangleCount ?? 0,
+      };
+    } else {
+      this.lastSubmitWasAsync = false;
+      this.lastFrameRenderCounts = {
+        calls:
+          (receipt.submittedSceneDrawCount ?? receipt.submittedDrawCount) +
+          (supportsScene4Bgl ? 0 : sync.fallbackDraws.length),
+        triangles:
+          receipt.submittedTriangleCount ?? (supportsScene4Bgl ? 0 : sync.stats.triangleCount),
+      };
+    }
   }
 
   private commitDirectTemporalPlan(temporalPlan: {
@@ -2134,8 +2416,17 @@ export class ThreeDirectKernelHost {
     return rb;
   }
 
-  registerEnvironmentCubemap(source: Texture, faceSize: number, rgba16fBytes: Uint8Array): void {
-    this.assetCache?.registerEnvironmentCubemap(source, faceSize, rgba16fBytes);
+  get supportsNativeEnvPrefilter(): boolean {
+    return this.standardRenderer?.supportsNativeEnvPrefilter === true;
+  }
+
+  registerEnvironmentCubemap(
+    source: Texture,
+    faceSize: number,
+    rgba16fBytes: Uint8Array,
+    blurSigma = 0,
+  ): void {
+    this.assetCache?.registerEnvironmentCubemap(source, faceSize, rgba16fBytes, blurSigma);
   }
 
   registerCubeRenderTargetFaces(
@@ -2447,7 +2738,7 @@ export class ThreeDirectKernelHost {
     this.clearPrimaryShadowProxy();
     this.tslPost = undefined;
     this.tslPostFeatureEnabled = false;
-    this.hasExternalFeatures = false;
+    this.externalFeatures.clear();
     this.sceneSink?.dispose();
     this.assetCache?.dispose();
     this.standardRenderer?.dispose();

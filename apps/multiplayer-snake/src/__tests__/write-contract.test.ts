@@ -1,5 +1,7 @@
+import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import {
+  createAuthorityCoordinator,
   createMemoryEndpointPair,
   createReplicaCoordinator,
   type NetSession,
@@ -10,12 +12,13 @@ import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it } from 'vitest';
-import { gridToWorldPosition, registerReplicaDerivation } from '../client';
+import { gridToWorldPosition, registerReplicaDerivation, snakeGlide } from '../client';
 import clientSource from '../client.ts?raw';
 import { createServerWorld } from '../server';
 import serverSource from '../server.ts?raw';
 import { encodeCommand } from '../shared/commands';
-import { GridPosition, Snake, SnakeSegment, snakeProfile } from '../shared/components';
+import { GridPosition, Networked, Snake, SnakeSegment, snakeProfile } from '../shared/components';
+import { SNAKE_MOVE_INTERVAL_SECONDS } from '../shared/rules';
 
 const disposals: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -53,7 +56,7 @@ describe('Snake replica write contract', () => {
   });
 
   it('waits for an accepted baseline before sending one join for the active epoch', () => {
-    const world = new World();
+    const world = new World({ assets: new AssetRegistry() });
     const replica = createReplicaCoordinator(world, snakeProfile);
     const stateTarget = { dataset: {}, textContent: '' } as unknown as HTMLElement;
     let joinCount = 0;
@@ -92,7 +95,7 @@ describe('Snake replica write contract', () => {
     const [authorityEndpoint, replicaEndpoint] = createMemoryEndpointPair();
     const authority = await createServerWorld(authorityEndpoint);
     disposals.push(() => authority.host.dispose());
-    const world = new World();
+    const world = new World({ assets: new AssetRegistry() });
     const context = await createWorldContext(world, [netPlugin({ endpoint: replicaEndpoint })]);
     disposals.push(() => context.fiber.dispose());
     const replica = createReplicaCoordinator(world, snakeProfile);
@@ -187,3 +190,43 @@ function countRenderEntities(world: World): number {
   for (const _row of query) count += 1;
   return count;
 }
+
+describe('Multiplayer Snake replica presentation', () => {
+  it('glides a head between accepted cells while the replicated cell steps', () => {
+    const authorityWorld = new World();
+    const head = authorityWorld
+      .spawn(
+        { component: Networked, data: { enabled: true } },
+        { component: Snake, data: { direction: 1, score: 0, playerNetworkId: 1 } },
+        { component: GridPosition, data: { x: 4, y: 8 } },
+      )
+      .unwrap();
+    const authority = createAuthorityCoordinator(authorityWorld, snakeProfile);
+    const world = new World({ assets: new AssetRegistry() });
+    const replica = createReplicaCoordinator(world, snakeProfile, snakeGlide);
+    const renderEntities = registerReplicaDerivation(world, replica);
+    const headX = () => {
+      const entity = [...renderEntities.values()][0];
+      if (entity === undefined) throw new Error('head was not derived');
+      return Number((world.get(entity, Transform).unwrap().pos as ArrayLike<number>)[0]);
+    };
+    const frame = () => {
+      world.update(SNAKE_MOVE_INTERVAL_SECONDS / 4).unwrap();
+      return headX();
+    };
+
+    replica.apply(authority.publish().unwrap()).unwrap();
+    // A first cell is shown at once.
+    expect(frame()).toBe(gridToWorldPosition(4, 8)[0]);
+    authorityWorld.set(head, GridPosition, { x: 5, y: 8 }).unwrap();
+    replica.apply(authority.publish().unwrap()).unwrap();
+    expect(replica.readComponent(1, GridPosition)).toMatchObject({ x: 5, y: 8 });
+    expect([frame(), frame(), frame(), frame(), frame()]).toEqual(
+      [-7.75, -7.5, -7.25, -7, -7].map((x) => expect.closeTo(x, 6)),
+    );
+    // A respawn further than one cell away does not sweep across the board.
+    authorityWorld.set(head, GridPosition, { x: 20, y: 8 }).unwrap();
+    replica.apply(authority.publish().unwrap()).unwrap();
+    expect(frame()).toBe(gridToWorldPosition(20, 8)[0]);
+  });
+});

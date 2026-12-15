@@ -1,11 +1,11 @@
 import { ok, type Result } from '@forgeax/engine-types';
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import { cylinder, extrude, revolve } from '../../src/brep/build.ts';
-import { loft } from '../../src/brep/loft.ts';
+import { loft } from '../../src/brep/build.ts';
 import { measure } from '../../src/brep/measure.ts';
-import { applyPattern, circularPattern } from '../../src/brep/pattern.ts';
-import { sweep } from '../../src/brep/sweep.ts';
-import { transformShape } from '../../src/brep/transform.ts';
+import { applyPattern, circularPattern } from '../../src/brep/build.ts';
+import { sweep } from '../../src/brep/build.ts';
+import { transformShape } from '../../src/brep/build.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { validate } from '../../src/brep/validate.ts';
 import type { P2, P3 } from '../../src/brep/vec.ts';

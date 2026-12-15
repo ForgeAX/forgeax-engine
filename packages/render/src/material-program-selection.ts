@@ -184,7 +184,7 @@ export interface MaterialProgramSelection {
 
 function materialProjectionForSelection(material: MaterialAsset, assets: AssetRegistry) {
   const projection = assets.getMaterialProjectionForPayload(material);
-  assertMaterialStaticSelection(material.staticSwitches, projection);
+  assertMaterialStaticSelection(material.staticSwitches, projection, undefined, material);
   return projection;
 }
 

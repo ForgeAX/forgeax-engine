@@ -1,6 +1,6 @@
 # @forgeax/engine-platform-native
 
-ForgeAX Layer 3 native platform adapter (`packages/platform-native`), parallel to `@forgeax/engine-platform-browser` and `@forgeax/engine-platform-wechat`.
+ForgeAX Layer 3 native platform adapter (`packages/platform-native`), parallel to `@forgeax/engine-platform/browser` and `@forgeax/engine-platform-wechat`.
 
 ## Architecture
 

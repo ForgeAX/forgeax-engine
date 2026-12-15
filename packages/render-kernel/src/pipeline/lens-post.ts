@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Shared `post-scene-color-half` downsample pass (`POST_SCENE_COLOR_HALF_WGSL`),
 // BarrelDistortion (`BARREL_DISTORTION_WGSL`), and LensFlare (guard-band prefilter,
 // Vogel-spiral disc bokeh, 8-ghost optical glare + optional Bloom fusion).
@@ -57,195 +58,61 @@ const LENS_FLARE_PARAMS_BYTES = 32 + LENS_FLARE_GHOST_COUNT * 16;
 const LENS_FLARE_BOKEH_TAPS = 64;
 const LENS_FLARE_GUARD_BAND = 1.25;
 
-const GROUP1_FULLSCREEN_VS = /* wgsl */ `
-struct Output {
-  @builtin(position) position: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-@vertex fn vs_main(@builtin(vertex_index) index: u32) -> Output {
-  let p = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
-  return Output(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
-}
-`;
+const GROUP1_FULLSCREEN_VS = PIPELINE_WGSL_ASSETS['lens_post/001'];
 
-const GROUP1_FULLSCREEN_HEADER = /* wgsl */ `${GROUP1_FULLSCREEN_VS}
-@group(1) @binding(0) var source: texture_2d<f32>;
-@group(1) @binding(1) var linearSampler: sampler;
-`;
+const GROUP1_FULLSCREEN_HEADER = PIPELINE_WGSL_ASSETS['lens_post/002'].replaceAll(
+  '__FX_TPL_0__',
+  String(GROUP1_FULLSCREEN_VS),
+);
 
-const GROUP1_FULLSCREEN_NOSAMPLER_HEADER = /* wgsl */ `${GROUP1_FULLSCREEN_VS}
-@group(1) @binding(0) var source: texture_2d<f32>;
-`;
+const GROUP1_FULLSCREEN_NOSAMPLER_HEADER = PIPELINE_WGSL_ASSETS['lens_post/003'].replaceAll(
+  '__FX_TPL_0__',
+  String(GROUP1_FULLSCREEN_VS),
+);
 
-const WGSL_CHROMATIC_ABERRATION = /* wgsl */ `
-struct Params {
-  redScale: f32,
-  greenScale: f32,
-  startOffset: f32,
-  _pad: f32,
-};
-${GROUP1_FULLSCREEN_HEADER}
-@group(1) @binding(2) var<uniform> params: Params;
-@fragment fn fs_main(input: Output) -> @location(0) vec4<f32> {
-  let center = textureLoad(source, vec2<i32>(input.position.xy), 0);
-  let lens = input.uv * 2.0 - 1.0;
-  let pull = sign(lens) * saturate(abs(lens) - params.startOffset);
-  let redUv = (lens - pull * params.redScale) * 0.5 + 0.5;
-  let greenUv = (lens - pull * params.greenScale) * 0.5 + 0.5;
-  return vec4<f32>(
-    textureSampleLevel(source, linearSampler, redUv, 0.0).r,
-    textureSampleLevel(source, linearSampler, greenUv, 0.0).g,
-    center.b,
-    center.a,
-  );
-}
-`;
+const WGSL_CHROMATIC_ABERRATION = PIPELINE_WGSL_ASSETS['lens_post/004'].replaceAll(
+  '__FX_TPL_0__',
+  String(GROUP1_FULLSCREEN_HEADER),
+);
 
-const WGSL_LENS_EFFECTS = /* wgsl */ `
-struct Params {
-  vignette: vec4<f32>,
-  grainIntensity: f32,
-  grainSize: f32,
-  frame: u32,
-  _pad: f32,
-  color: vec4<f32>,
-};
-${GROUP1_FULLSCREEN_NOSAMPLER_HEADER}
-@group(1) @binding(2) var<uniform> params: Params;
-fn grain_hash(pixel: vec2<u32>, frame: u32) -> f32 {
-  var h = (pixel.x * 1597334677u) ^ (pixel.y * 3812015801u) ^ (frame * 2798796415u);
-  h = (h ^ (h >> 16u)) * 2246822519u;
-  h = (h ^ (h >> 13u)) * 3266489917u;
-  h = h ^ (h >> 16u);
-  return f32(h & 0x00ffffffu) / 16777216.0;
-}
-@fragment fn fs_main(input: Output) -> @location(0) vec4<f32> {
-  let center = textureLoad(source, vec2<i32>(input.position.xy), 0);
-  var color = center.rgb;
-  let radius = length((input.uv - 0.5) * 2.0) / sqrt(2.0);
-  let vignette = smoothstep(params.vignette.y, params.vignette.y + params.vignette.z, radius);
-  color = mix(color, params.color.rgb, params.vignette.x * vignette);
-  if (params.grainIntensity > 0.0) {
-    let pixel = vec2<u32>(floor(input.position.xy / params.grainSize));
-    let noise = clamp(0.1 + grain_hash(pixel, params.frame), 0.0, 1.0);
-    color = mix(color, color + color * noise, params.grainIntensity);
-  }
-  return vec4<f32>(color, center.a);
-}
-`;
+const WGSL_LENS_EFFECTS = PIPELINE_WGSL_ASSETS['lens_post/005'].replaceAll(
+  '__FX_TPL_0__',
+  String(GROUP1_FULLSCREEN_NOSAMPLER_HEADER),
+);
 
 const WGSL_BARREL_DISTORTION = BARREL_DISTORTION_WGSL;
 
-const LENS_FLARE_COMMON = /* wgsl */ `${GROUP1_FULLSCREEN_HEADER}
-const GUARD_BAND: f32 = ${LENS_FLARE_GUARD_BAND};
-struct Params {
-  control: vec4<f32>,
-  tint: vec4<f32>,
-  ghosts: array<vec4<f32>, ${LENS_FLARE_GHOST_COUNT}>,
-};
-@group(1) @binding(2) var<uniform> params: Params;
-fn disc_mask(x: vec2<f32>) -> f32 {
-  let r = saturate(1.0 - dot(x, x));
-  return r * r;
-}
-`;
+const LENS_FLARE_COMMON = PIPELINE_WGSL_ASSETS['lens_post/006']
+  .replaceAll('__FX_TPL_0__', String(GROUP1_FULLSCREEN_HEADER))
+  .replaceAll('__FX_TPL_1__', String(LENS_FLARE_GUARD_BAND))
+  .replaceAll('__FX_TPL_2__', String(LENS_FLARE_GHOST_COUNT));
 
-const WGSL_LENS_FLARE_PREFILTER = /* wgsl */ `${LENS_FLARE_COMMON}
-@fragment fn fs_main(input: Output) -> @location(0) vec4<f32> {
-  let x = (input.uv * 2.0 - 1.0) * GUARD_BAND;
-  let sceneUv = x * 0.5 + 0.5;
-  if (any(sceneUv < vec2<f32>(0.0)) || any(sceneUv > vec2<f32>(1.0))) {
-    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-  }
-  let texel = 1.0 / vec2<f32>(textureDimensions(source));
-  var sum = vec3<f32>(0.0);
-  for (var j = 0u; j < 2u; j += 1u) {
-    for (var i = 0u; i < 2u; i += 1u) {
-      let offset = (vec2<f32>(f32(i), f32(j)) * 2.0 - 1.0) * texel;
-      let uv = clamp(sceneUv + offset, texel * 0.5, 1.0 - texel * 0.5);
-      let color = min(textureSampleLevel(source, linearSampler, uv, 0.0).rgb, vec3<f32>(65504.0));
-      let luminance = color.r + color.g + color.b;
-      sum += color * (max(luminance - params.control.x, 0.0) / max(luminance, 1e-4));
-    }
-  }
-  return vec4<f32>(sum * (disc_mask(x * 0.5) * 0.25), 1.0);
-}
-`;
+const WGSL_LENS_FLARE_PREFILTER = PIPELINE_WGSL_ASSETS['lens_post/007'].replaceAll(
+  '__FX_TPL_0__',
+  String(LENS_FLARE_COMMON),
+);
 
-const WGSL_LENS_FLARE_BLUR = /* wgsl */ `${LENS_FLARE_COMMON}
-@fragment fn fs_main(input: Output) -> @location(0) vec4<f32> {
-  let dimensions = vec2<f32>(textureDimensions(source));
-  let radius = params.control.y * dimensions.x / GUARD_BAND;
-  var sum = vec3<f32>(0.0);
-  for (var i = 0u; i < ${LENS_FLARE_BOKEH_TAPS}u; i += 1u) {
-    let r = sqrt((f32(i) + 0.5) / ${LENS_FLARE_BOKEH_TAPS}.0) * radius;
-    let theta = f32(i) * 2.39996323;
-    let uv = input.uv + vec2<f32>(cos(theta), sin(theta)) * r / dimensions;
-    sum += textureSampleLevel(source, linearSampler, uv, 0.0).rgb;
-  }
-  return vec4<f32>(sum / ${LENS_FLARE_BOKEH_TAPS}.0, 1.0);
-}
-`;
+const WGSL_LENS_FLARE_BLUR = PIPELINE_WGSL_ASSETS['lens_post/008']
+  .replaceAll('__FX_TPL_0__', String(LENS_FLARE_COMMON))
+  .replaceAll('__FX_TPL_1__', String(LENS_FLARE_BOKEH_TAPS))
+  .replaceAll('__FX_TPL_2__', String(LENS_FLARE_BOKEH_TAPS))
+  .replaceAll('__FX_TPL_3__', String(LENS_FLARE_BOKEH_TAPS));
 
-const LENS_FLARE_COMPOSITE_COMMON = /* wgsl */ `${GROUP1_FULLSCREEN_NOSAMPLER_HEADER}
-const GUARD_BAND: f32 = ${LENS_FLARE_GUARD_BAND};
-struct Params {
-  control: vec4<f32>,
-  tint: vec4<f32>,
-  ghosts: array<vec4<f32>, ${LENS_FLARE_GHOST_COUNT}>,
-};
-@group(1) @binding(2) var<uniform> params: Params;
-fn disc_mask(x: vec2<f32>) -> f32 {
-  let r = saturate(1.0 - dot(x, x));
-  return r * r;
-}
-fn sample_bokeh(uv: vec2<f32>) -> vec3<f32> {
-  let size = vec2<i32>(textureDimensions(source));
-  let p = uv * vec2<f32>(size) - 0.5;
-  let base = vec2<i32>(floor(p));
-  let f = fract(p);
-  let a = textureLoad(source, clamp(base, vec2<i32>(0), size - 1), 0).rgb;
-  let b = textureLoad(source, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), size - 1), 0).rgb;
-  let c = textureLoad(source, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), size - 1), 0).rgb;
-  let d = textureLoad(source, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), size - 1), 0).rgb;
-  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-fn ghost_radiance(uv: vec2<f32>) -> vec3<f32> {
-  let p = uv * 2.0 - 1.0;
-  let border = disc_mask(p) * disc_mask(p * 0.8);
-  if (border <= 0.0) {
-    return vec3<f32>(0.0);
-  }
-  var flare = vec3<f32>(0.0);
-  for (var i = 0u; i < ${LENS_FLARE_GHOST_COUNT}u; i += 1u) {
-    let ghost = params.ghosts[i];
-    if (abs(ghost.w) < 1e-4) {
-      continue;
-    }
-    let g = p / (ghost.w * 2.0 * GUARD_BAND) + 0.5;
-    if (any(g < vec2<f32>(0.0)) || any(g > vec2<f32>(1.0))) {
-      continue;
-    }
-    flare += ghost.rgb * sample_bokeh(g);
-  }
-  return flare * params.tint.rgb * border;
-}
-`;
+const LENS_FLARE_COMPOSITE_COMMON = PIPELINE_WGSL_ASSETS['lens_post/009']
+  .replaceAll('__FX_TPL_0__', String(GROUP1_FULLSCREEN_NOSAMPLER_HEADER))
+  .replaceAll('__FX_TPL_1__', String(LENS_FLARE_GUARD_BAND))
+  .replaceAll('__FX_TPL_2__', String(LENS_FLARE_GHOST_COUNT))
+  .replaceAll('__FX_TPL_3__', String(LENS_FLARE_GHOST_COUNT));
 
-const WGSL_LENS_FLARE_COMPOSITE = /* wgsl */ `${LENS_FLARE_COMPOSITE_COMMON}
-@fragment fn fs_main(input: Output) -> @location(0) vec4<f32> {
-  return vec4<f32>(min(ghost_radiance(input.uv), vec3<f32>(65504.0)), 0.0);
-}
-`;
+const WGSL_LENS_FLARE_COMPOSITE = PIPELINE_WGSL_ASSETS['lens_post/010'].replaceAll(
+  '__FX_TPL_0__',
+  String(LENS_FLARE_COMPOSITE_COMMON),
+);
 
-const WGSL_LENS_FLARE_WITH_BLOOM = /* wgsl */ `${LENS_FLARE_COMPOSITE_COMMON}
-@group(1) @binding(3) var bloom: texture_2d<f32>;
-@fragment fn fs_bloom(input: Output) -> @location(0) vec4<f32> {
-  let accumulated = textureLoad(bloom, vec2<i32>(input.position.xy), 0).rgb;
-  let radiance = accumulated * params.control.z + ghost_radiance(input.uv);
-  return vec4<f32>(min(radiance, vec3<f32>(65504.0)), 0.0);
-}
-`;
+const WGSL_LENS_FLARE_WITH_BLOOM = PIPELINE_WGSL_ASSETS['lens_post/011'].replaceAll(
+  '__FX_TPL_0__',
+  String(LENS_FLARE_COMPOSITE_COMMON),
+);
 
 const WGSL_FXAA_LINEAR_HDR = kernelFxaaShader(true);
 
@@ -351,7 +218,10 @@ function buildPortableGlareWgsl(
     ? STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeLutBloom
     : STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeBloom;
   if (entryPoint !== baseEntry) {
-    code = code.replace(`@fragment fn ${baseEntry}(`, `@fragment fn ${entryPoint}(`);
+    code = code.replace(
+      PIPELINE_WGSL_ASSETS['lens_post/012'].replaceAll('__FX_TPL_0__', String(baseEntry)),
+      PIPELINE_WGSL_ASSETS['lens_post/013'].replaceAll('__FX_TPL_0__', String(entryPoint)),
+    );
   }
   return code;
 }

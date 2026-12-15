@@ -2,14 +2,14 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { stepRetainedBytes } from '@forgeax/engine-assets-runtime/internal';
 import type { AudioBackend } from '@forgeax/engine-audio';
-import type { DebugDrawSource } from '@forgeax/engine-debug-draw';
 import { createWorldContext, type World } from '@forgeax/engine-ecs';
 import type { InputBackend } from '@forgeax/engine-input';
 import type { Platform } from '@forgeax/engine-platform';
 import type { Context, Fiber, Plugin } from '@forgeax/engine-plugin';
 import type { FrameReceipt, RenderError, Renderer, RenderFrameInput } from '@forgeax/engine-render';
-import { RhiError } from '@forgeax/engine-rhi';
+import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from './asset-runtime-catalog';
 import type { BrowserFrameCompleted, BrowserFrameSubmitted } from './browser-frame-signal';
 import { AppError, makeAppError } from './errors';

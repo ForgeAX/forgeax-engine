@@ -1,11 +1,4 @@
 import {
-  type BuildDdcInput,
-  DdcEntryStore,
-  DdcLifecycle,
-  ddcOutputDigest,
-  semanticBuildKey,
-} from '@forgeax/engine-ddc';
-import {
   ImporterRegistry,
   projectImportPack,
   publishImportedCatalogRows,
@@ -13,6 +6,13 @@ import {
   runImport,
 } from '@forgeax/engine-import';
 import { currentProjectionFor } from '@forgeax/engine-pack/build';
+import {
+  type BuildDdcInput,
+  DdcEntryStore,
+  DdcLifecycle,
+  ddcOutputDigest,
+  semanticBuildKey,
+} from '@forgeax/engine-pack/ddc';
 import {
   type Asset,
   createAssetPublication,

@@ -12,7 +12,7 @@ import {
   resolveCurveSpec,
   resolveDrawing,
   toView,
-} from '../index';
+} from '..';
 
 function svgOf(...args: Parameters<typeof drawingSvg>): string {
   const r = drawingSvg(...args);

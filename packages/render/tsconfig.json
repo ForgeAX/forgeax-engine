@@ -21,10 +21,10 @@
   "references": [
     { "path": "../assets-runtime" },
     { "path": "../codec" },
-    { "path": "../audio-webaudio" },
+    { "path": "../audio" },
     { "path": "../ecs" },
     { "path": "../geometry" },
-    { "path": "../graphics-extras" },
+    { "path": "../font" },
     { "path": "../input" },
     { "path": "../math" },
     { "path": "../pack" },
@@ -33,14 +33,11 @@
     { "path": "../plugin" },
     { "path": "../profiler" },
     { "path": "../render-kernel" },
-    { "path": "../rhi" },
     { "path": "../rhi-debug" },
     { "path": "../scene" },
     { "path": "../shader" },
     { "path": "../vite-plugin-shader" },
-    { "path": "../skinning" },
     { "path": "../types" },
-    {"path": "../terrain"},
-    { "path": "../water" }
+    { "path": "../terrain" }
   ]
 }

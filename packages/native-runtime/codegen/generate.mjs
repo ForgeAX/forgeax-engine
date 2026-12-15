@@ -238,6 +238,16 @@ function generateRustAbi() {
   }
   lines.push('');
 
+  const phys = schema.batchProtocols.physics;
+  if (phys) {
+    lines.push(`pub const PHYSICS_BATCH_MAGIC: [u8; 4] = *b"${phys.magic}";`);
+    lines.push(`pub const PHYSICS_BATCH_VERSION: u16 = ${phys.version};`);
+    for (const [k, v] of Object.entries(phys.opcodes)) {
+      lines.push(`pub const PHYSICS_OP_${k}: u16 = ${v};`);
+    }
+    lines.push('');
+  }
+
   const ev = schema.batchProtocols.events;
   lines.push(`pub const EVENT_BATCH_MAGIC: [u8; 4] = *b"${ev.magic}";`);
   lines.push(`pub const EVENT_BATCH_VERSION: u8 = ${ev.version};`);
@@ -665,7 +675,7 @@ function generateTsMeta() {
   const lines = [
     HEADER_BANNER,
     `export const FORGEAX_NATIVE_ABI_VERSION = ${schema.abiVersion} as const;`,
-    `export const FORGEAX_NATIVE_ABI_HASH = ${abiHashBigInt}n as const;`,
+    `export const FORGEAX_NATIVE_ABI_HASH = ${abiHashHex}n as const;`,
     `export const FORGEAX_NATIVE_ABI_HASH_HEX = '${abiHashHex}' as const;`,
     '',
     'export const HANDLE_TAG = {',
@@ -684,6 +694,16 @@ function generateTsMeta() {
     ...Object.entries(ui.opcodes).map(([k, v]) => `  ${k}: ${v},`),
     '} as const;',
     '',
+    ...(schema.batchProtocols.physics
+      ? [
+          `export const PHYSICS_BATCH_MAGIC = '${schema.batchProtocols.physics.magic}' as const;`,
+          `export const PHYSICS_BATCH_VERSION = ${schema.batchProtocols.physics.version} as const;`,
+          'export const PHYSICS_OP = {',
+          ...Object.entries(schema.batchProtocols.physics.opcodes).map(([k, v]) => `  ${k}: ${v},`),
+          '} as const;',
+          '',
+        ]
+      : []),
     `export const EVENT_BATCH_MAGIC = '${ev.magic}' as const;`,
     `export const EVENT_BATCH_VERSION = ${ev.version} as const;`,
     '/** Event kind names indexed by wire opcode; opcode 0 carries its own name. */',

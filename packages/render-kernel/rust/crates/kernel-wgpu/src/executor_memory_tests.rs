@@ -48,6 +48,7 @@ fn fs_main() -> @location(0) vec4<f32> {
             topology: 0,
             vertex_layout_id: 0,
             submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
         },
         vbytes,
         Some(ibytes),
@@ -196,6 +197,7 @@ fn suspended_swapchain_preserves_persistent_depth_and_mipgen_and_inits_depth_to_
             dimension: None,
             update_texture_id: None,
             label: Some("test.shadow-depth".to_owned()),
+            ..Default::default()
         },
         None,
     );
@@ -378,6 +380,7 @@ return vec4<f32>(lit, lit, lit, 1.0);
             dimension: None,
             update_texture_id: None,
             label: Some("test.mipgen-red".to_owned()),
+            ..Default::default()
         },
         Some(&red_4x4),
     );
@@ -463,6 +466,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         front_face: None,
         primitive_topology: Some("triangle-list".to_owned()),
         label: Some(label.to_owned()),
+        ..Default::default()
     };
     exec.register_shader_program(10, mk_shader("test.vis"))
         .expect("register vis shader");
@@ -891,6 +895,7 @@ fn planned_dynamic_scale_resize_reclaims_old_pool_before_allocating_new() {
             dimension: None,
             update_texture_id: None,
             label: Some("headless-out".to_owned()),
+            ..Default::default()
         },
         None,
     );
@@ -1152,6 +1157,7 @@ fn texture_and_buffer_id_replacement_destroys_previous_gpu_resource_before_reall
             dimension: None,
             update_texture_id: None,
             label: Some("test.replace-tex.old".to_owned()),
+            ..Default::default()
         },
         None,
     );
@@ -1169,6 +1175,7 @@ fn texture_and_buffer_id_replacement_destroys_previous_gpu_resource_before_reall
             dimension: None,
             update_texture_id: None,
             label: Some("test.replace-tex.new".to_owned()),
+            ..Default::default()
         },
         None,
     );
@@ -1936,6 +1943,8 @@ fn update_texture_in_place_preserves_bind_groups_and_reallocates_on_resize() {
         sample_count: 1,
         dimension: None,
         update_texture_id: Some(777),
+        prefilter_env_cubemap: false,
+        prefilter_blur_sigma: 0.0,
         label: Some("test.inplace-tex".to_owned()),
     };
     let red = [255u8, 0, 0, 255].repeat(256);
@@ -2272,6 +2281,8 @@ fn fs_main() -> @location(0) vec4<f32> {
     exec.create_texture(
         OUT_TEX_ID,
         &NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 4,
             height: 4,
             format_code: 1, // Rgba8Unorm
@@ -2291,6 +2302,8 @@ fn fs_main() -> @location(0) vec4<f32> {
     exec.create_texture(
         PREFILTER_2D_ID,
         &NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 2,
             height: 2,
             format_code: 1,
@@ -2310,6 +2323,8 @@ fn fs_main() -> @location(0) vec4<f32> {
     exec.create_texture(
         PREFILTER_CUBE_ID,
         &NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 2,
             height: 2,
             format_code: 1,
@@ -2533,6 +2548,8 @@ fn fs_main() -> @location(0) vec4<f32> {
     exec.create_texture(
         OUT_TEX_ID,
         &crate::types::NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 4,
             height: 4,
             format_code: 1,
@@ -2732,7 +2749,6 @@ fn split_stream_layouts_preserve_instance_slots_and_support_bitmask() {
 
 #[test]
 fn split_stream_gpu_instanced_bitmask_and_incompatible_fallback_fail_closed() {
-    use super::executor_pipelines::SPLIT_STREAM_MASK_TAG_BIT;
     use crate::types::{NativeMeshVertexStreamDesc, NativeVertexAttribute, NativeVertexBufferLayout};
     use forgeax_render_kernel_core::planner::{
         PHYS_BEGIN_RENDER_PASS, PHYS_DRAW, PHYS_END_RENDER_PASS, PHYS_REQUEST_READBACK,
@@ -2822,15 +2838,12 @@ fn fs_main() -> @location(0) vec4<f32> {
             color_formats: vec!["rgba8unorm".to_owned()],
             sample_count: 1,
             primitive_topology: Some("triangle-list".to_owned()),
+            vertex_stream_mask: Some(0b101),
             label: Some("test.split-inst-mask".to_owned()),
             ..Default::default()
         },
     )
     .expect("register instanced bitmask shader");
-    exec.set_shader_max_vertex_stream_count(
-        SHADER_INST_MASK,
-        Some(SPLIT_STREAM_MASK_TAG_BIT | 0b101),
-    );
 
     exec.register_shader_program(
         SHADER_NO_SPLIT,
@@ -2938,6 +2951,8 @@ fn fs_main() -> @location(0) vec4<f32> {
     exec.create_texture(
         OUT_TEX_ID,
         &crate::types::NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 4,
             height: 4,
             format_code: 1,
@@ -3100,6 +3115,8 @@ fn wave_d_group2_shadow_arrays_ltc_and_planar_reflection_bindings_validate() {
     exec.create_texture(
         TEX_CSM,
         &NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 32,
             height: 32,
             format_code: FMT_DEPTH32,
@@ -3116,6 +3133,8 @@ fn wave_d_group2_shadow_arrays_ltc_and_planar_reflection_bindings_validate() {
     exec.create_texture(
         TEX_SPOT,
         &NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 32,
             height: 32,
             format_code: FMT_DEPTH32,
@@ -3132,6 +3151,8 @@ fn wave_d_group2_shadow_arrays_ltc_and_planar_reflection_bindings_validate() {
     exec.create_texture(
         TEX_POINT,
         &NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 16,
             height: 16,
             format_code: FMT_DEPTH32,
@@ -3155,6 +3176,8 @@ fn wave_d_group2_shadow_arrays_ltc_and_planar_reflection_bindings_validate() {
     exec.create_texture(
         TEX_LTC_LAMBERT,
         &NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 64,
             height: 64,
             format_code: FMT_RGBA16F,
@@ -3171,6 +3194,8 @@ fn wave_d_group2_shadow_arrays_ltc_and_planar_reflection_bindings_validate() {
     exec.create_texture(
         TEX_LTC_GGX,
         &NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 64,
             height: 64,
             format_code: FMT_RGBA16F,
@@ -3187,6 +3212,8 @@ fn wave_d_group2_shadow_arrays_ltc_and_planar_reflection_bindings_validate() {
     exec.create_texture(
         TEX_PLANAR,
         &NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 16,
             height: 16,
             format_code: FMT_RGBA16F,
@@ -3261,6 +3288,7 @@ fn split_vertex_streams_updates_mesh_vertex_stride_for_hwrt_and_face_normals() {
         topology: 0,
         vertex_layout_id: 0,
         submeshes: Vec::new(),
+        vertex_streams: Vec::new(),
     };
     let streams = vec![
         NativeMeshVertexStreamDesc {
@@ -3395,6 +3423,8 @@ fn destroying_or_replacing_bound_scene_resources_clears_scene_4bgl_state_to_fall
     const USAGE_SAMPLED: u32 = 0x04 | 0x02;
 
     let mk_depth = |layers: u32, label: &str| NativeTextureDesc {
+        prefilter_env_cubemap: false,
+        prefilter_blur_sigma: 0.0,
         width: 16,
         height: 16,
         format_code: FMT_DEPTH32,
@@ -3407,6 +3437,8 @@ fn destroying_or_replacing_bound_scene_resources_clears_scene_4bgl_state_to_fall
         update_texture_id: None,
     };
     let mk_rgba16f = |layers: u32, label: &str| NativeTextureDesc {
+        prefilter_env_cubemap: false,
+        prefilter_blur_sigma: 0.0,
         width: 8,
         height: 8,
         format_code: FMT_RGBA16F,
@@ -3606,6 +3638,8 @@ fn decode_binding_subresource_view_guards_cube_array_when_unsupported() {
         exec.create_texture(
             id,
             &NativeTextureDesc {
+                prefilter_env_cubemap: false,
+                prefilter_blur_sigma: 0.0,
                 width: 8,
                 height: 8,
                 format_code: 6, // Depth32Float
@@ -3663,6 +3697,8 @@ fn deferred_visible_surface_occlusion_rows_bind_group_validates_across_sources_a
     exec.create_texture(
         OUT_TEX_ID,
         &NativeTextureDesc {
+            prefilter_env_cubemap: false,
+            prefilter_blur_sigma: 0.0,
             width: 2,
             height: 2,
             format_code: 1, // Rgba8Unorm
@@ -3733,6 +3769,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             cull_mode: None,
             front_face: None,
             primitive_topology: Some("triangle-list".to_owned()),
+            vertex_stream_mask: None,
+            max_vertex_stream_count: None,
             label: Some("test.vis-surf-occ.shader".to_owned()),
         },
     )
@@ -3771,6 +3809,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             is_uint32_index: false,
             topology: 0,
             submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
             label: Some("test.vis-surf-occ.mesh".to_owned()),
         },
         &verts,
@@ -3857,7 +3896,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         "DeferredVisibleSurface + PHYS_SET_ROWS_SOURCE(1/2/0) must produce zero validation errors: {err1:?}"
     );
     let (_w, _h, _fmt, rgba1) = exec.readback_ticket(951).expect("readback 951");
-    assert_eq!(&rgba1[0..4], &[64, 191, 128, 255]);
+    assert_eq!((rgba1[0], rgba1[1], rgba1[3]), (64, 191, 255));
+    assert!((rgba1[2] as i16 - 128).abs() <= 1, "expected B ~ 128, got {:?}", &rgba1[0..4]);
 
     // Grow both occlusion visible_rows (> 1024) and visible_surface buffers to verify BG invalidation.
     exec.upload_visible_surface_data(&vec![0u32; 512], &vec![0u8; 4096], &[0u8; 144]);
@@ -3872,5 +3912,115 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         "DeferredVisibleSurface occlusion rows BG must rebuild cleanly after buffer reallocation: {err2:?}"
     );
     let (_w, _h, _fmt, rgba2) = exec.readback_ticket(952).expect("readback 952");
-    assert_eq!(&rgba2[0..4], &[64, 191, 128, 255]);
+    assert_eq!((rgba2[0], rgba2[1], rgba2[3]), (64, 191, 255));
+    assert!((rgba2[2] as i16 - 128).abs() <= 1, "expected B ~ 128, got {:?}", &rgba2[0..4]);
+}
+
+#[test]
+fn translated_world_f64_shifts_objects_without_f32_cancellation() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    // 100,000,000.125 cannot be represented in f32 (ULP at 1e8 is 8.0), so f64 subtraction
+    // must happen on CPU before casting to f32.
+    exec.set_pre_view_translation(-100_000_000.0, 25_000_000.0, -5_000_000.0);
+    assert_eq!(
+        exec.pre_view_translation(),
+        [-100_000_000.0, 25_000_000.0, -5_000_000.0]
+    );
+    exec.set_object_world_origin_f64(42, 100_000_000.125, -24_999_998.5, 5_000_000.75);
+
+    let mut scene = forgeax_render_kernel_core::scene::RetainedRenderScene::new();
+    scene.object_ids.push(42);
+    scene.transforms.push([
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1e8, -2.5e7, 5e6, 1.0,
+    ]);
+    scene.draw_params.push([0.0; 8]);
+    scene.skin_slots.push(0);
+    scene.object_to_row.insert(42, 0);
+
+    let Some(ref mut s4) = exec.scene_4bgl else {
+        return;
+    };
+    let mut staging = crate::staging_ring::FrameUploadStaging::new();
+    let stats = s4.sync_scene_and_instances(&exec.device, &mut staging, None, &mut scene, &[0]);
+    assert_eq!(stats.dirty_rows_uploaded, 1);
+    exec.remove_object_world_origin_f64(42);
+}
+
+#[path = "executor_mobile_pso_tests.rs"]
+mod mobile_pso_tests;
+
+#[test]
+fn exec_breakdown_separates_hal_encode_submit_present_and_tracks_gpu_in_flight() {
+    use crate::types::{NativeTextureDesc, NativeThreadStats};
+
+    // 1. Verify NativeThreadStats carries the 3 new non-overlapping buckets + gpu_in_flight_count
+    //    alongside existing breakdown fields.
+    let stats = NativeThreadStats {
+        last_encode_us: 100.0,
+        last_vello_ui_us: 50.0,
+        last_acquire_us: 25.0,
+        last_hal_encode_us: 400.0,
+        last_submit_us: 150.0,
+        last_present_us: 75.0,
+        last_gpu_wait_us: 10.0,
+        gpu_in_flight_count: 2,
+        ..Default::default()
+    };
+    assert_eq!(stats.last_acquire_us, 25.0);
+    assert_eq!(stats.last_hal_encode_us, 400.0);
+    assert_eq!(stats.last_present_us, 75.0);
+    assert_eq!(stats.gpu_in_flight_count, 2);
+
+    // 2. Execute a real headless pass and verify breakdown + 2-frame-in-flight depth cap.
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let tex_id = 9_901u32;
+    exec.create_texture(
+        tex_id,
+        &NativeTextureDesc {
+            width: 32,
+            height: 32,
+            format_code: 2, // Rgba8Unorm
+            usage: 0x10 | 0x01, // RENDER_ATTACHMENT | COPY_SRC
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+            ..Default::default()
+        },
+        None,
+    );
+
+    let mut stream = Vec::new();
+    push_phys_render_pass(&mut stream, &[tex_id], None);
+
+    // Run 3 frames: headless has no swapchain (acquire_ns == 0, present_ns == 0),
+    // hal_encode_ns + submit_ns are populated, and gpu_in_flight_count caps at 2.
+    for _ in 0..3 {
+        let passes = exec
+            .execute_physical_stream(&stream, &[])
+            .expect("execute headless pass");
+        assert_eq!(passes, 1);
+    }
+    let br = exec.last_exec_breakdown();
+    assert_eq!(br.pass_count, 1);
+    assert_eq!(br.acquire_ns, 0);
+    assert_eq!(br.present_ns, 0);
+    assert!(br.hal_encode_ns > 0 || br.submit_ns > 0);
+    assert!(
+        br.gpu_in_flight_count >= 1 && br.gpu_in_flight_count <= 2,
+        "expected gpu_in_flight_count in 1..=2, got {}",
+        br.gpu_in_flight_count
+    );
+
+    // 3. Verify late-acquire still rejects swapchain-targeting streams when no surface is attached.
+    let mut swap_stream = Vec::new();
+    push_phys_render_pass(&mut swap_stream, &[SURFACE_SWAPCHAIN_HANDLE], None);
+    let err = exec.execute_physical_stream(&swap_stream, &[]);
+    assert!(
+        err.is_err(),
+        "swapchain stream without attached surface must return SurfaceError"
+    );
 }

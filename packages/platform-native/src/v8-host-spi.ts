@@ -19,6 +19,7 @@ import type {
   NativeWorkerHandle,
   NativeWorkerSpawnOptions,
 } from './spi.js';
+import { decodeBase64ToBytes } from './web-host/utils.js';
 
 export interface V8HostGlobals {
   readonly __forgeaxNative: ForgeaxNativeCAbiHost;
@@ -98,7 +99,44 @@ export function createV8HostSpi(
     },
   };
 
-  const httpRequest = host.httpRequest;
+  const bridgeHttpRequest = bridge.hasPlugin('forgeax.http')
+    ? async (req: NativeHttpRequest): Promise<NativeHttpResponse> => {
+        const res = await bridge.invoke<{
+          readonly status?: number;
+          readonly statusText?: string;
+          readonly headers?: Readonly<Record<string, string>>;
+          readonly bodyBase64?: string;
+          readonly url?: string;
+        }>(
+          'forgeax.http',
+          'request',
+          {
+            url: req.url,
+            ...(req.method ? { method: req.method } : {}),
+            ...(req.headers ? { headers: req.headers } : {}),
+          },
+          req.body,
+        );
+        if (!res.ok) {
+          throw new Error(res.error.message);
+        }
+        const payload = res.value;
+        const body =
+          typeof payload?.bodyBase64 === 'string' && payload.bodyBase64.length > 0
+            ? decodeBase64ToBytes(payload.bodyBase64)
+            : new Uint8Array(0);
+        return {
+          status: typeof payload?.status === 'number' ? payload.status : 0,
+          statusText: typeof payload?.statusText === 'string' ? payload.statusText : '',
+          headers: payload?.headers && typeof payload.headers === 'object' ? payload.headers : {},
+          body,
+          ...(typeof payload?.url === 'string' && payload.url.length > 0
+            ? { finalUrl: payload.url }
+            : {}),
+        };
+      }
+    : undefined;
+  const httpRequest = host.httpRequest ?? bridgeHttpRequest;
   const extensions = createNativeExtensionRegistry(native);
   const ioReadAssetCandidatesAsync = (
     native as unknown as {

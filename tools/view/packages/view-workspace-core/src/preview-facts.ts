@@ -1,4 +1,4 @@
-import type { EngineWorkspaceAssetBinding } from '@forgeax/engine/app';
+import type { EngineWorkspaceAssetBinding } from '@forgeax/engine/app/workspace';
 import type { WorkspaceAsset } from './contract.ts';
 
 export function boundPreviewInspection(asset: WorkspaceAsset, binding: EngineWorkspaceAssetBinding) {

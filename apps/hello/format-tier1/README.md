@@ -63,7 +63,7 @@ Every failure is machine-readable as `.code`, `.expected`, `.hint`, and `.detail
 <summary>Run the M6 recovery evidence locally</summary>
 
 ```sh
-pnpm --filter @forgeax/engine-ddc build
+pnpm --filter @forgeax/engine-pack/ddc build
 node scripts/forgeax/run-format-tier1-recovery.mjs --json
 node --test apps/hello/format-tier1/evidence/__tests__/recovery-scenarios.test.mjs
 ```

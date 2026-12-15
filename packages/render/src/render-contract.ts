@@ -3,23 +3,24 @@ import type { World } from '@forgeax/engine-ecs';
 import type { RenderReadLease } from '@forgeax/engine-ecs/projection';
 import type { Vec3 } from '@forgeax/engine-math';
 import type { ProfileFrameToken, Profiler } from '@forgeax/engine-profiler';
+import type { Result, TextureFormat } from '@forgeax/engine-types';
 import type {
-  BindGroupLayout,
-  Buffer,
-  Result,
   RhiCanvasSurfacePresentationProof,
   RhiCanvasTarget,
   RhiCaps,
-  RhiCommandEncoder,
-  RhiDevice,
   RhiError,
-  RenderPipeline as RhiRenderPipeline,
-  Sampler,
-  Texture,
-  TextureFormat,
-  TextureView,
-} from '@forgeax/engine-rhi';
-import type { SkinError } from '@forgeax/engine-skinning';
+} from '@forgeax/engine-types/internal/rhi';
+
+type BindGroupLayout = GPUBindGroupLayout;
+type Buffer = GPUBuffer;
+type RhiCommandEncoder = GPUCommandEncoder;
+type RhiDevice = GPUDevice;
+type RhiRenderPipeline = GPURenderPipeline;
+type Sampler = GPUSampler;
+type Texture = GPUTexture;
+type TextureView = GPUTextureView;
+
+import type { SkinError } from '@forgeax/engine-geometry/skinning';
 import type { AssetHandle, ImageError } from '@forgeax/engine-types';
 import type { CloudLayerInspection } from './cloud/inspection.js';
 import type { AmbientOcclusionData } from './components/ambient-occlusion.js';
@@ -449,27 +450,17 @@ interface RenderPipelineRuntime {
    * declared for topology inspection but do not allocate or copy anything.
    */
   readonly observationCaptureDomains?: readonly FrameObservationDomain[] | undefined;
-  /** Renderer-owned snapshot queue fed by the resolved linear-HDR scene color. */
-  readonly encodeFramebufferSnapshots?:
-    | ((
-        encoder: import('@forgeax/engine-rhi').RhiCommandEncoder,
-        source: import('./targets/framebuffer-snapshot.js').FramebufferSnapshotSource,
-      ) => void)
-    | undefined;
   /** Runtime-owned shader module factory used by built-in graph producers. */
   readonly shaderModuleFactory?: (
     device: RhiDevice,
     desc: { readonly label?: string | undefined; readonly code: string },
-  ) => Promise<Result<import('@forgeax/engine-rhi').ShaderModule, RhiError>>;
+  ) => Promise<Result<GPUShaderModule, RhiError>>;
   /** Immediate factory used by same-frame built-in producers after runtime warm-up. */
   readonly immediateShaderModuleFactory?: {
     createShaderModule(input: {
       readonly code: string;
       readonly label?: string | undefined;
-    }): import('@forgeax/engine-types').Result<
-      import('@forgeax/engine-rhi').ShaderModule,
-      RhiError
-    >;
+    }): import('@forgeax/engine-types').Result<GPUShaderModule, RhiError>;
   };
   readonly errorRegistry: { fire(error: RendererError): void };
   /** The installed overlay source; the `debug-overlay` pass reads its prepared outcome, never the source. */
@@ -633,10 +624,6 @@ export interface AtmosphereShaderSources {
  * and never reach into AssetRegistry or World.
  */
 export interface VolumetricFogFrameContext {
-  /** Per-frame accepted-owner footprint; omitted for near-plane/unknown projections. */
-  readonly compositeProjectedBounds?:
-    | import('./volume/composite-scissor').VolumeProjectedBounds
-    | undefined;
   readonly additional?: readonly {
     readonly densityTexture: Texture;
     readonly densityView: TextureView;
@@ -741,6 +728,12 @@ export interface Renderer {
     inputOwnership?: 'received',
     options?: PublishedMeshPreparationOptions,
   ): Promise<Result<PreparedPublishedMeshResidency, RenderPublicationError | MeshResidencyError>>;
+  /**
+   * Prepare what one live MeshRenderer entity draws with (its mesh, materials and their
+   * textures) before its first rendered frame, a Disabled entity included. Returns false when
+   * this renderer cannot prepare the entity ahead, and its first drawn frame prepares it.
+   */
+  prepareEntityResidency(world: World, entity: import('@forgeax/engine-ecs').EntityHandle): boolean;
   /** Prepare a live MeshAsset's GPU buffers before its first rendered frame. */
   prepareMeshResidency(
     world: World,
@@ -1435,7 +1428,7 @@ export interface RenderInspection {
   /** Detached logical allocation facts across graph generations. */
   readonly renderGraphGenerationAllocation?: RenderGraphGenerationAllocationInspection;
   /** Actual current-view Water pass dependencies and resource descriptors; no inferred backend policy. */
-  readonly waterGraph?: import('./water/capabilities').WaterRenderGraphInspection;
+  readonly waterGraph?: import('./water-inspection').WaterRenderGraphInspection;
   readonly reflectionProbes: ReflectionProbeInspection;
   /** Renderer-owned SSR dependency seam; consumer facts are projected from live owners. */
   readonly ssrDependencies: SsrDependenciesInspection;
@@ -1499,13 +1492,27 @@ export interface RenderInspection {
   readonly lodOcclusion?: LodOcclusionInspection;
   /** Cloth and flesh pose drawing; absent when no such entity has been seen. */
   readonly deformation?: import('./inspection-types').DeformationInspection;
+  /** Skin palette blend modes; absent when no skin is active. */
+  readonly skinning?: import('./inspection-types').SkinningInspection;
 }
 
 export interface RasterPassRequestInspection {
   readonly material: string;
   readonly requestedVariant: string | undefined;
-  readonly shader: import('./pipeline-spec-types').PipelineSpec['shader'];
-  readonly attachments: import('./pipeline-spec-types').PipelineSpec['attachments'];
+  readonly shader: {
+    readonly id: string;
+    readonly passKind: string;
+    readonly variantSet: string | undefined;
+    readonly vertexEntry?: string;
+    readonly fragmentEntry?: string;
+    readonly constants?: Readonly<Record<string, number>> | undefined;
+    readonly vertexConstants?: Readonly<Record<string, number>> | undefined;
+  };
+  readonly attachments: {
+    readonly colorFormats: readonly GPUTextureFormat[];
+    readonly depthFormat: GPUTextureFormat | undefined;
+    readonly sampleCount: 1 | 4;
+  };
   readonly layout: string | undefined;
   readonly waterInfoFormat: string | undefined;
   readonly preparing: boolean;
@@ -1825,6 +1832,18 @@ export interface RendererOptions {
   readonly publicationSource?: RenderPublicationIdentity;
   /** Producer-owned features installed by the renderer host. */
   readonly features?: readonly RenderFeature<unknown>[] | undefined;
+  /**
+   * Systems installed on the render World this renderer builds from a publication passed to
+   * `draw`, such as `installWaterRenderWorld` from `@forgeax/engine/water/scene`.
+   */
+  readonly receivedWorldSystems?:
+    | readonly import('./publication/received-scene').InstallReceivedWorldSystems[]
+    | undefined;
+  /**
+   * The water this renderer draws: `kernelWater` from `@forgeax/engine/water/render`. Without
+   * it the renderer draws no water surface and runs no water simulation feature.
+   */
+  readonly water?: import('./kernel/kernel-water').CreateKernelWater | undefined;
   /** Standard profile consumed by the single renderer-owned pipeline. */
   readonly standardProfile?: RenderProfile | undefined;
   /**

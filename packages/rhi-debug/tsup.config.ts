@@ -9,17 +9,17 @@ export default defineConfig({
   entry: [
     'src/index.ts',
     'src/browser.ts',
-    // WebGPU device adapter for replay and GPU test fixtures. No renderer imports it.
-    'src/webgpu-adapter/index.ts',
-    // Headless no-op device for structural tests of recording and device-taking code.
-    'src/null-adapter/index.ts',
+    'src/vite/index.ts',
     'src/protocol/gzip.ts',
     'src/protocol/gzip-node.ts',
   ],
   external: [
     '#tape-gzip',
+    'node:crypto',
+    'node:fs/promises',
+    'node:path',
     'node:zlib',
-    '@forgeax/engine-rhi',
+    'vite',
     '@forgeax/engine-types',
     '@forgeax/engine-platform',
     '@webgpu/types',

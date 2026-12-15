@@ -1,13 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
+import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
 import {
   composeShader,
   emit_reflection,
   parse,
   parseReflectionWire,
   validate,
-} from '../../../naga/src/index';
-import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
+} from '../../../shader-compiler/src/naga/index';
 import { brdfShaderImports } from './shader-library.fixture';
 
 const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');

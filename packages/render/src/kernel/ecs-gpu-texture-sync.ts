@@ -1,3 +1,4 @@
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 // One-shot GPU baking of `GpuTextureAsset` / `TextureGeneratorAsset` raster outputs onto
 // persistent `TextureId`s registered on `KernelStandardSceneRenderer` via `registerExternalTexture`.
 
@@ -57,41 +58,9 @@ const GPU_TEX_USAGE_STORAGE = 0x08;
 const GPU_BUF_USAGE_STORAGE = 0x80 | 0x04;
 const VOLUME_BYTES_PER_ROW_ALIGNMENT = 256;
 
-const FULLSCREEN_VERTEX_WGSL = /* wgsl */ `
-@vertex
-fn vs_generator(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-}
-`;
+const FULLSCREEN_VERTEX_WGSL = RENDER_WGSL_ASSETS['kernel__ecs_gpu_texture_sync/001'];
 
-const VOLUME_UNPACK_WGSL = /* wgsl */ `
-@group(0) @binding(0) var<storage, read> generatorVolume: array<u32>;
-@group(0) @binding(1) var<uniform> sliceInfo: vec4<u32>;
-
-@vertex
-fn vs_unpack(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-}
-
-@fragment
-fn fs_unpack(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  let x = u32(pos.x);
-  let y = u32(pos.y);
-  let width = sliceInfo.x;
-  let height = sliceInfo.y;
-  let z = sliceInfo.z;
-  let wordsPerRow = sliceInfo.w;
-  if (x >= width || y >= height) {
-    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-  }
-  let word = generatorVolume[(z * height + y) * wordsPerRow + (x >> 2u)];
-  let byteVal = (word >> ((x & 3u) * 8u)) & 0xffu;
-  let v = f32(byteVal) / 255.0;
-  return vec4<f32>(v, 0.0, 0.0, 1.0);
-}
-`;
+const VOLUME_UNPACK_WGSL = RENDER_WGSL_ASSETS['kernel__ecs_gpu_texture_sync/002'];
 
 /** Optional generic compute pass accepted alongside schema `TextureGenerationPass` variants. */
 interface TextureGenerationComputePassLike {
@@ -480,24 +449,9 @@ function buildVolumeRasterFallbackWgsl(computeWgsl: string): string | undefined 
   const trimmed = (computeIdx >= 0 ? computeWgsl.slice(0, computeIdx) : computeWgsl)
     .replace(/@group\(0\)\s*@binding\(0\)\s*var<storage[^>]*>[^;]*;/g, '')
     .replace(/@group\(0\)\s*@binding\(1\)\s*var<uniform>\s*generatorExtent[^;]*;/g, '');
-  return /* wgsl */ `
-${trimmed}
-struct VolumeSliceParams {
-  extent: vec3<u32>,
-  slice: u32,
-};
-@group(0) @binding(0) var<uniform> u_slice: VolumeSliceParams;
-
-${FULLSCREEN_VERTEX_WGSL}
-
-@fragment
-fn fs_volume_slice(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  let x = min(u32(pos.x), u_slice.extent.x - 1u);
-  let y = min(u32(pos.y), u_slice.extent.y - 1u);
-  let v = clamp(volumeValue(vec3<u32>(x, y, u_slice.slice), u_slice.extent), 0.0, 1.0);
-  return vec4<f32>(v, 0.0, 0.0, 1.0);
-}
-`;
+  return RENDER_WGSL_ASSETS['kernel__ecs_gpu_texture_sync/003']
+    .replaceAll('__FX_RTPL_0__', String(trimmed))
+    .replaceAll('__FX_RTPL_1__', String(FULLSCREEN_VERTEX_WGSL));
 }
 
 function parseWorkgroupSize(wgsl: string, entryName: string): readonly [number, number, number] {

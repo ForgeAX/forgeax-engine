@@ -16,3 +16,9 @@ export {
   standardGiFromLumenConfig,
 } from './gi-controller';
 export * from './kernel-render-host';
+export type {
+  CreateKernelWater,
+  KernelWater,
+  KernelWaterFrame,
+  KernelWaterHost,
+} from './kernel-water';

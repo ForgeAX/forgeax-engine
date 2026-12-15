@@ -7,14 +7,29 @@
   },
   "exclude": [],
   "references": [
-    { "path": "../assets-runtime" },
-    { "path": "../ddc" },
-    { "path": "../geometry" },
-    { "path": "../math" },
-    { "path": "../pack" },
-    { "path": "../scene" },
-    { "path": "../shader" },
-    { "path": "../types" },
-    { "path": "../tool-runtime" }
+    {
+      "path": "../assets-runtime"
+    },
+    {
+      "path": "../pack"
+    },
+    {
+      "path": "../geometry"
+    },
+    {
+      "path": "../math"
+    },
+    {
+      "path": "../scene"
+    },
+    {
+      "path": "../shader"
+    },
+    {
+      "path": "../types"
+    },
+    {
+      "path": "../tool-runtime"
+    }
   ]
 }

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { lstat, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { createHostStartup } from '@forgeax/engine-host';
+import { createHostStartup } from '@forgeax/engine-devkit/host';
 import { createToolApiPlugin } from '@forgeax/engine-plugin';
 import {
   type ArtifactRef,

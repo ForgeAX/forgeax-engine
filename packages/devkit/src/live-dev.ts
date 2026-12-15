@@ -1984,6 +1984,15 @@ function lookDriver(
     releaseCamera: async () => {
       await camera('simulation.observation?.release();');
     },
+    // The Renderer owns capture progress; a realm without renderer inspection has none to wait for.
+    pendingReflectionProbes: async () => {
+      const pending = await bridgeEval(
+        state,
+        "return simulation.execution.inspectRenderer?.({ fields: ['reflectionProbes'] }).then((read) => read.ok ? read.value.reflectionProbes.acceptedCount - read.value.reflectionProbes.activeCount : 0) ?? 0;",
+        5_000,
+      );
+      return typeof pending === 'number' && pending > 0 ? pending : 0;
+    },
     // The HDR observation waits for the next presented frame (30 s realm bound).
     luminance: async () =>
       (await bridgeCall(state, 'return simulation.observation.luminance();', 35_000)
@@ -2033,6 +2042,9 @@ function lookResponse(
       revision: status.revision,
       frameId: status.frameId,
       elapsedMs,
+      ...(look.pendingReflectionProbes === undefined
+        ? {}
+        : { pendingReflectionProbes: look.pendingReflectionProbes }),
       views: look.views.map(({ name, screenshot, width, height, luminance, samples }) => ({
         name,
         screenshot,

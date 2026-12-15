@@ -47,7 +47,6 @@
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*"
   },
@@ -60,6 +59,6 @@
     "@webgpu/types": "^0.1.74",
     "playwright": "^1.56.1",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*"
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

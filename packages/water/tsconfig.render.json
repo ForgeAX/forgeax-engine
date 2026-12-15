@@ -1,0 +1,21 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./dist/.render.tsbuildinfo"
+  },
+  "include": ["src/render.ts", "src/render/**/*.ts"],
+  "exclude": ["src/**/__tests__/**"],
+  "references": [
+    { "path": "." },
+    { "path": "../assets-runtime" },
+    { "path": "../ecs" },
+    { "path": "../geometry" },
+    { "path": "../physics" },
+    { "path": "../render" },
+    { "path": "../render-kernel" },
+    { "path": "../scene" },
+    { "path": "../shader" },
+    { "path": "../terrain" },
+    { "path": "../types" }
+  ]
+}

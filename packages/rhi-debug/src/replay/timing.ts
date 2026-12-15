@@ -1,8 +1,10 @@
-import type { Buffer, CommandBuffer, QuerySet, RhiCommandEncoder } from '@forgeax/engine-rhi';
+/// <reference types="@webgpu/types" />
+
 import { ok, type Result } from '@forgeax/engine-types';
 import { debugFailure, type RhiDebugError } from '../errors';
 import type { TapeIndex } from '../protocol/tape-index';
 import type { RhiCallEvent } from '../protocol/types';
+import { deviceTimestampPeriodNanoseconds, type RecordableGPUCommandEncoder } from '../ray-query';
 import { eventFailure, executeEvent, type ReplayExecutionContext } from './execute';
 import { isRetainedCreate } from './prefix';
 import { readReplayResource } from './readback';
@@ -11,7 +13,7 @@ import type { TimedInterval } from './timing-stats';
 import type { SteadyRestoreSummary } from './timing-steady';
 
 interface ReplayIsolation {
-  readonly segments: Map<string, CommandBuffer[]>;
+  readonly segments: Map<string, GPUCommandBuffer[]>;
 }
 
 function isEncoderDebugEvent(event: RhiCallEvent): boolean {
@@ -31,16 +33,24 @@ function splitEncoder(
 ): Result<void, RhiDebugError> {
   const encoder = context.table.require(cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
-  const finished = encoder.value.finish();
-  if (!finished.ok) return eventFailure(eventIndex, event, 'finish', finished.error);
-  const next = context.device.createCommandEncoder({});
-  if (!next.ok) return eventFailure(eventIndex, event, 'encode', next.error);
+  let finished: GPUCommandBuffer;
+  try {
+    finished = encoder.value.finish();
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'finish', cause);
+  }
+  let next: RecordableGPUCommandEncoder;
+  try {
+    next = context.device.createCommandEncoder({}) as RecordableGPUCommandEncoder;
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'encode', cause);
+  }
   const segments = isolation.segments.get(cmdHandleId) ?? [];
-  segments.push(finished.value);
+  segments.push(finished);
   isolation.segments.set(cmdHandleId, segments);
   return context.table.set(
     cmdHandleId,
-    { kind: 'command', value: next.value },
+    { kind: 'command', value: next },
     context.table.get(cmdHandleId)?.descriptor,
   );
 }
@@ -57,8 +67,11 @@ async function submitIsolated(
     const buffers = [...(isolation.segments.get(id) ?? []), last.value];
     isolation.segments.delete(id);
     for (const buffer of buffers) {
-      const submitted = context.queue.submit([buffer]);
-      if (!submitted.ok) return eventFailure(eventIndex, event, 'submit', submitted.error);
+      try {
+        context.queue.submit([buffer]);
+      } catch (cause) {
+        return eventFailure(eventIndex, event, 'submit', cause);
+      }
       await context.queue.onSubmittedWorkDone();
     }
   }
@@ -69,64 +82,49 @@ export interface PassTiming {
   readonly passIndex: number;
   readonly kind: 'render' | 'compute';
   readonly label: string | null;
-  /** Works recorded inside the pass, in order. */
   readonly workIndices: readonly number[];
-  /** GPU time between the pass's begin and end timestamps; null when never executed. */
   readonly gpuNanoseconds: number | null;
 }
 
 export interface FrameTiming {
   readonly passes: readonly PassTiming[];
-  /** Sum of every timed pass. */
   readonly totalGpuNanoseconds: number;
 }
 
-/** @internal Outcome of switching a session to steady replay. */
 export type SteadyEntry =
   | { readonly steady: true; readonly summary: SteadyRestoreSummary }
   | { readonly steady: false; readonly reason: string };
 
-/** @internal Session state a timing replay drives; `reset` re-prepares bootstrap resources. */
 export interface TimingHost {
   readonly context: ReplayExecutionContext;
   readonly index: TapeIndex;
   readonly retained: ReadonlySet<string>;
-  /** Start a replay from capture-start state: reload, or GPU-restore while steady. */
   reset(): Promise<Result<void, RhiDebugError>>;
-  /**
-   * Keep every bootstrap resource across replays and restore mutable bytes
-   * from pristine GPU copies, so replays need no CPU upload.
-   */
   enterSteady?(): Promise<Result<SteadyEntry, RhiDebugError>>;
   leaveSteady?(): Result<void, RhiDebugError>;
-  /** Keep a replay-owned resource across steady resets. */
   keep?(handleId: string): void;
+  replayTimedFrame?(
+    options: ReplayRunOptions,
+    signal?: AbortSignal,
+  ): Promise<Result<TimedReplay, RhiDebugError>>;
 }
 
 type PassBegin = Extract<RhiCallEvent, { kind: 'beginRenderPass' | 'beginComputePass' }>;
 
-/** @internal Options of one timed replay. */
 export interface ReplayRunOptions {
-  /** Submit and drain the queue around every timed pass; see `ReplayIsolation`. */
   readonly isolate?: boolean;
-  /** Events the replay leaves out; skipped passes report no interval. */
   readonly skip?: ReplaySkipPlan;
 }
 
-/** Why an executed pass has no usable interval in a replay. */
 export type MissingTimestampReason = 'unwritten' | 'zero' | 'inverted';
 
-/** @internal A pass the replay executed whose timestamps cannot form an interval. */
 export interface MissingTimestamp {
   readonly slot: number;
   readonly reason: MissingTimestampReason;
 }
 
-/** @internal One timed replay, aligned with `closedPasses(index)`. */
 export interface TimedReplay {
-  /** Pass interval in nanoseconds from the earliest timed begin; null when skipped or unwritten. */
   readonly intervals: readonly (TimedInterval | null)[];
-  /** Executed passes whose interval is null, with the reason. */
   readonly missing: readonly MissingTimestamp[];
 }
 
@@ -138,23 +136,14 @@ interface EventPlan {
   readonly splitAfter: ReadonlyMap<number, string>;
 }
 
-/** @internal Queries per replay-owned timestamp set. */
 export const QUERIES_PER_SET = 4096;
 const QUERY_RESOLVE_COPY_SRC = 0x200 | 0x4;
 const TIMING_ID = 'replay:timing';
 
-/** @internal Passes that have both a begin and an end on the tape; timing slots follow this order. */
 export function closedPasses(index: TapeIndex): TapeIndex['passes'] {
   return index.passes.filter((pass) => pass.endEventIndex !== undefined);
 }
 
-/**
- * Replay the whole frame once with replay-owned begin/end timestamps on every
- * closed pass. Recorded pass timestamps are replaced for this replay only;
- * their resolves then read unwritten queries, which affects no timed pass.
- * Times come from the replay device, so they rank passes rather than restate
- * the capture device's frame time.
- */
 export async function timeReplayPasses(
   host: TimingHost,
   signal?: AbortSignal,
@@ -169,7 +158,7 @@ export async function timeReplayPasses(
     return {
       passIndex: pass.passIndex,
       kind: pass.kind,
-      label: passLabel(host.context.tape, pass.beginEventIndex),
+      label: passLabel(host.context.tape, pass.beginEventIndex, host.index),
       workIndices: pass.workIndices,
       gpuNanoseconds: nanoseconds,
     };
@@ -177,12 +166,14 @@ export async function timeReplayPasses(
   return ok({ passes: timed, totalGpuNanoseconds: total });
 }
 
-/** @internal Reset, replay the frame once with timestamps on every executed pass, and read them. */
 export async function replayTimedFrame(
   host: TimingHost,
   options: ReplayRunOptions,
   signal?: AbortSignal,
 ): Promise<Result<TimedReplay, RhiDebugError>> {
+  if (host.replayTimedFrame !== undefined) {
+    return host.replayTimedFrame(options, signal);
+  }
   const { context } = host;
   const period = timestampPeriod(context);
   if (!period.ok) return period;
@@ -199,7 +190,6 @@ export async function replayTimedFrame(
   return ok(timedReplay(ticks.value, passes, skipped, period.value));
 }
 
-/** @internal Intervals and missing-timestamp reasons of one replay's resolved ticks. */
 export function timedReplay(
   ticks: BigUint64Array,
   passes: TapeIndex['passes'],
@@ -218,21 +208,17 @@ export function timedReplay(
   return { intervals: tickIntervals(ticks, passes, skipped, period), missing };
 }
 
-/** @internal Nanoseconds per timestamp tick, or a capability error without timestamp queries. */
 export function timestampPeriod(context: ReplayExecutionContext): Result<number, RhiDebugError> {
-  const period = context.device.caps.timestampPeriodNanoseconds;
-  if (!context.device.caps.timestampQuery || period === null)
+  const period = deviceTimestampPeriodNanoseconds(context.device);
+  if (period === null) {
     return debugFailure('replay-capability-mismatch', {
       stage: 'replay',
       cause: 'per-pass timing needs a replay device with the timestamp-query feature',
     });
+  }
   return ok(period);
 }
 
-/**
- * @internal Run every recorded event once, writing pass `slot`'s begin and
- * end timestamps to queries `2 * slot` and `2 * slot + 1` of `sets`.
- */
 export async function encodeTimedFrame(
   host: TimingHost,
   options: ReplayRunOptions,
@@ -304,7 +290,6 @@ async function runEvent(
   return splitEncoder(context, isolation, after, event, eventIndex);
 }
 
-/** @internal Pass intervals from raw ticks; unwritten (zero) or inverted pairs become null. */
 export function tickIntervals(
   ticks: BigUint64Array,
   passes: TapeIndex['passes'],
@@ -319,9 +304,11 @@ export function tickIntervals(
       : { begin, end };
   });
   let origin: bigint | undefined;
-  for (const interval of raw)
-    if (interval !== null && (origin === undefined || interval.begin < origin))
+  for (const interval of raw) {
+    if (interval !== null && (origin === undefined || interval.begin < origin)) {
       origin = interval.begin;
+    }
+  }
   return raw.map((interval) =>
     interval === null || origin === undefined
       ? null
@@ -332,7 +319,6 @@ export function tickIntervals(
   );
 }
 
-/** @internal Register timestamp query sets holding `queryCount` queries under `prefix`. */
 export function createQuerySets(
   context: ReplayExecutionContext,
   queryCount: number,
@@ -341,10 +327,14 @@ export function createQuerySets(
   const sets: string[] = [];
   for (let first = 0; first < queryCount; first += QUERIES_PER_SET) {
     const count = Math.min(QUERIES_PER_SET, queryCount - first);
-    const querySet = context.device.createQuerySet({ type: 'timestamp', count });
-    if (!querySet.ok) return timingFailure(`timestamp query set: ${querySet.error.hint}`);
+    let querySet: GPUQuerySet;
+    try {
+      querySet = context.device.createQuerySet({ type: 'timestamp', count });
+    } catch (cause) {
+      return timingFailure(`timestamp query set: ${String(cause)}`);
+    }
     const id = `${prefix}:set:${sets.length}`;
-    const registered = context.table.set(id, { kind: 'query-set', value: querySet.value });
+    const registered = context.table.set(id, { kind: 'query-set', value: querySet });
     if (!registered.ok) return registered;
     sets.push(id);
   }
@@ -362,38 +352,28 @@ function timedBegin(begin: PassBegin, sets: readonly string[], slot: number): Pa
   } as PassBegin;
 }
 
-/** @internal Encode and submit query-set resolution into `destination` at `baseOffset`. */
 export function resolveQuerySetsToBuffer(
   context: ReplayExecutionContext,
   sets: readonly string[],
   queryCount: number,
-  destination: Buffer,
+  destination: GPUBuffer,
   baseOffset = 0,
   label?: string,
 ): Result<void, RhiDebugError> {
   const { device, table } = context;
-  const encoder = device.createCommandEncoder(label === undefined ? {} : { label });
-  if (!encoder.ok) return timingFailure(`timestamp resolve encoder: ${encoder.error.hint}`);
-  const command: RhiCommandEncoder = encoder.value;
-  for (const [setIndex, id] of sets.entries()) {
-    const first = setIndex * QUERIES_PER_SET;
-    const count = Math.min(QUERIES_PER_SET, queryCount - first);
-    const querySet = table.get(id)?.resource.value as QuerySet;
-    const resolved = command.resolveQuerySet(
-      querySet,
-      0,
-      count,
-      destination,
-      baseOffset + first * 8,
-    );
-    if (!resolved.ok) return timingFailure(`timestamp resolve: ${resolved.error.hint}`);
+  try {
+    const command = device.createCommandEncoder(label === undefined ? {} : { label });
+    for (const [setIndex, id] of sets.entries()) {
+      const first = setIndex * QUERIES_PER_SET;
+      const count = Math.min(QUERIES_PER_SET, queryCount - first);
+      const querySet = table.get(id)?.resource.value as GPUQuerySet;
+      command.resolveQuerySet(querySet, 0, count, destination, baseOffset + first * 8);
+    }
+    device.queue.submit([command.finish()]);
+    return ok(undefined);
+  } catch (cause) {
+    return timingFailure(`timestamp resolve: ${String(cause)}`);
   }
-  const finished = command.finish();
-  if (!finished.ok) return timingFailure(`timestamp resolve finish: ${finished.error.hint}`);
-  const submitted = device.queue.submit([finished.value]);
-  return submitted.ok
-    ? ok(undefined)
-    : timingFailure(`timestamp resolve submit: ${submitted.error.hint}`);
 }
 
 async function resolveTicks(
@@ -403,29 +383,22 @@ async function resolveTicks(
 ): Promise<Result<BigUint64Array, RhiDebugError>> {
   const { device, table } = context;
   const size = Math.max(8, queryCount * 8);
-  const buffer = device.createBuffer({ size, usage: QUERY_RESOLVE_COPY_SRC });
-  if (!buffer.ok) return timingFailure(`timestamp resolve buffer: ${buffer.error.hint}`);
+  let buffer: GPUBuffer;
+  try {
+    buffer = device.createBuffer({ size, usage: QUERY_RESOLVE_COPY_SRC });
+  } catch (cause) {
+    return timingFailure(`timestamp resolve buffer: ${String(cause)}`);
+  }
   const bufferId = `${TIMING_ID}:resolve`;
-  const registered = table.set(
-    bufferId,
-    { kind: 'buffer', value: buffer.value as Buffer },
-    { desc: { size } },
-  );
+  const registered = table.set(bufferId, { kind: 'buffer', value: buffer }, { desc: { size } });
   if (!registered.ok) return registered;
-  const resolved = resolveQuerySetsToBuffer(context, sets, queryCount, buffer.value);
+  const resolved = resolveQuerySetsToBuffer(context, sets, queryCount, buffer);
   if (!resolved.ok) return resolved;
-  const read = await readReplayResource(
-    device,
-    table,
-    bufferId,
-    undefined,
-    context.createShaderModule,
-  );
+  const read = await readReplayResource(device, table, bufferId, undefined);
   if (!read.ok) return read;
   return ok(new BigUint64Array(read.value.bytes.slice(0, queryCount * 8).buffer));
 }
 
-/** @internal */
 export function timingFailure(cause: string): Result<never, RhiDebugError> {
   return debugFailure('readback-failed', { stage: 'readback', cause });
 }

@@ -151,7 +151,7 @@ describe('VFX per-Player parameters', () => {
 
   it('accepts material-style vector spellings in the effect parameter table', async () => {
     const alias = (await cookWith('vec3')).unwrap();
-    expect(alias.program.fingerprint ?? alias.fingerprint).toBeDefined();
+    expect(alias.fingerprint).toBeDefined();
     const bad = await cookWith('vec9');
     expect(bad.ok).toBe(false);
   });

@@ -144,7 +144,7 @@ export const DAWN_ORDINARY_EXCLUSIVE_FILES = new Set([
   'apps/learn-render/1.getting-started/4.textures/src/__tests__/textures-pixel.dawn.test.ts',
   'packages/devkit/src/tools/__tests__/model-surface-views.dawn.test.ts',
   'packages/modeling/examples/mech-gt/__tests__/s6a.case.dawn.test.ts',
-  'packages/render/src/__tests__/advanced-shallow-history.dawn.test.ts',
+  'packages/water/src/render/__tests__/advanced-shallow-history.dawn.test.ts',
   'packages/runtime/src/__tests__/shadow-receiver-plane.dawn.test.ts',
   'packages/runtime/src/__tests__/ssr-held-edge.dawn.test.ts',
   'packages/three/src/__tests__/webgl-pipeline.dawn.test.ts',

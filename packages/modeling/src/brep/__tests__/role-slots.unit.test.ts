@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { EditMesh } from '../../mesh';
 import { model } from '../../model';
-import { booleanSolids } from '../boolean';
+import * as exact from '..';
 import { box, cylinder } from '../build';
-import * as exact from '../index';
+import { booleanSolids } from '../ops';
 import { quadrangulate } from '../quad';
 import { tessellateSampled } from '../tessellate';
 import type { Shape } from '../types';

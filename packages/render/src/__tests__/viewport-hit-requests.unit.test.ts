@@ -1,4 +1,3 @@
-import type { RenderPipeline, RhiDevice, ShaderModule } from '@forgeax/engine-rhi';
 import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import { createViewportHitCapture } from '../assembly/viewport-hit-proxy';
@@ -27,11 +26,11 @@ function makeZeroCameraFallbackSnapshot(): CameraSnapshot {
 }
 
 it('compares and returns display frame IDs even when physical submission IDs lag', async () => {
-  const device = { caps: { backendKind: 'webgpu' } } as RhiDevice;
+  const device = { caps: { backendKind: 'webgpu' } } as unknown as GPUDevice;
   const requests = createViewportHitRequests({
     device: () => device,
     generation: () => 2,
-    shader: async () => ({}) as ShaderModule,
+    shader: async () => ({}) as unknown as GPUShaderModule,
     trackMeshes() {},
   });
   const frame = {
@@ -88,8 +87,8 @@ it.each([
   const device = {
     caps: { backendKind: 'webgpu' },
     createRenderPipelineAsync: vi.fn(),
-  } as unknown as RhiDevice;
-  const shader = vi.fn(async () => ({}) as ShaderModule);
+  } as unknown as unknown as GPUDevice;
+  const shader = vi.fn(async () => ({}) as unknown as GPUShaderModule);
   const requests = createViewportHitRequests({
     warmup,
     device: () => device,
@@ -108,7 +107,7 @@ it.each([
   expect(requests.collecting).toBe(warmup);
   expect(requests.collectingDraws).toBe(false);
   const capture = createViewportHitCapture(makeZeroCameraFallbackSnapshot(), true);
-  const pipeline = {} as RenderPipeline;
+  const pipeline = {} as unknown as GPURenderPipeline;
   capture.recordPipeline({ pipeline, state: undefined });
   capture.recordPipeline({ pipeline, state: {} });
   expect(capture.recipes).toHaveLength(1);

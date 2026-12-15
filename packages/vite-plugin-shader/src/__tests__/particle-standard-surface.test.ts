@@ -47,7 +47,7 @@ it('shares Standard surface evaluation without importing scene mesh or instance 
   expect(compiled.value.wgsl).toContain('evaluateStandardSurface');
   for (const name of ['mesh', 'mesh-inputs']) {
     const source = await readFile(
-      new URL(`../../../vfx-render/src/shaders/${name}.wgsl`, import.meta.url),
+      new URL(`../../../vfx/src/shaders/${name}.wgsl`, import.meta.url),
       'utf8',
     );
     for (const clustered of [false, true]) {

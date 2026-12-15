@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { createMaterialPackCooker } from '@forgeax/engine-shader-compiler';
 import { createParticleCodeNativeCookerFromRoots } from '@forgeax/engine-vfx-compiler';
-import { audioImporter } from '@forgeax/engine-audio-webaudio/audio-importer';
+import { audioImporter } from '@forgeax/engine-audio/importer';
 import { imageImporter } from '@forgeax/engine-image/image-importer';
 import { fbxImporter } from '@forgeax/engine-fbx';
 import { gltfImporter } from '@forgeax/engine-gltf';

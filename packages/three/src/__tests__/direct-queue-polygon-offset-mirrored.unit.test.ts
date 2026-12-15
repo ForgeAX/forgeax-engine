@@ -329,6 +329,7 @@ describe('Three.js direct Wave A fixes (DTL-P0-3, DTL-P0-1, V2P-P0-5)', () => {
 
       // Mutating polygonOffsetFactor / Units / flag in place invalidates cached raster structure.
       mat.polygonOffsetUnits = -6;
+      mat.needsUpdate = true;
       expect(
         existingMaterialStructureMatches(
           entry as DirectMaterialEntry,
@@ -347,6 +348,7 @@ describe('Three.js direct Wave A fixes (DTL-P0-3, DTL-P0-1, V2P-P0-5)', () => {
 
       // Disabling polygonOffset clears both depthBias fields.
       mat.polygonOffset = false;
+      mat.needsUpdate = true;
       harness.assets.beginFrameEpoch();
       const cleared = harness.assets.ensureMaterial(mat, false, 'triangle-list');
       const clearedInput = harness.materialInputsById.get(cleared?.materialId as MaterialId);

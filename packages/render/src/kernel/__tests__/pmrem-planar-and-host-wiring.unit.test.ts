@@ -32,6 +32,7 @@ import {
 import { Transform } from '@forgeax/engine-scene';
 import { IBL_PREFILTER_PMREM_WGSL } from '@forgeax/engine-shader';
 import type { AssetHandle, EquirectAsset } from '@forgeax/engine-types';
+import { KernelWaterSystems } from '@forgeax/engine-water/render';
 import { describe, expect, it, vi } from 'vitest';
 import { Camera, perspective } from '../../components/camera';
 import { CUBE_CAMERA_UPDATE_ONCE, CubeCamera } from '../../components/cube-camera';
@@ -411,15 +412,21 @@ function createHostTestHarness(opts?: {
     dispose: vi.fn(),
   } as unknown as KernelStandardSceneRenderer;
 
+  let water: KernelWaterSystems | undefined;
   const hostRes = KernelRenderHost.fromRenderer(renderer, {
     hdrFormat: opts?.rgba16floatRenderable === false ? 'rgba8unorm' : 'rgba16float',
     outputFormat: 'rgba8unorm',
     autoSyncEcsFeatures: opts?.autoSyncEcsFeatures ?? false,
+    water: (services) => {
+      water = new KernelWaterSystems(services);
+      return water;
+    },
   });
   if (!hostRes.ok) throw new Error(`Host creation failed: ${hostRes.error.message}`);
 
   return {
     host: hostRes.value,
+    water: () => water as KernelWaterSystems,
     renderer,
     rec,
     events,
@@ -1090,11 +1097,11 @@ describe('KernelRenderHost Capability Forwarding & TSR/DRS Orchestration', () =>
     expect(smaaRes.ok).toBe(true);
     const atmoRes = wgl.host.enableAtmosphereSky();
     expect(atmoRes.ok).toBe(true);
-    const waterInfoRes = wgl.host.enableWaterInfo();
+    const waterInfoRes = wgl.water().enableInfo();
     expect(waterInfoRes.ok).toBe(true);
-    const waterOceanRes = wgl.host.enableWaterOceanFft();
+    const waterOceanRes = wgl.water().enableOceanFft();
     expect(waterOceanRes.ok).toBe(true);
-    const waterFluidRes = wgl.host.enableWaterFluid();
+    const waterFluidRes = wgl.water().enableFluid();
     expect(waterFluidRes.ok).toBe(true);
     const waterAdvRes = wgl.host.enableWaterAdvanced();
     expect(waterAdvRes.ok).toBe(true);

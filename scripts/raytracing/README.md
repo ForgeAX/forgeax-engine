@@ -11,7 +11,7 @@ Lumen parity or an effort estimate**. The shared-material/PT reference is descri
 pnpm build:engine
 FORGEAX_RAY_EVIDENCE=/tmp/ray-evidence pnpm ci:graphics --probe dawn -- \
   pnpm exec vitest run --project dawn packages/render/src/__tests__/raytracing/query.dawn.test.ts
-cargo test --manifest-path packages/rhi-wgpu-native/Cargo.toml --features reference
+cargo test --manifest-path packages/render-kernel/rust/Cargo.toml -p forgeax-wgpu-ray-query --features reference
 ```
 
 `ci:graphics` is explicitly the Linux software diagnostic lane. On a qualified
@@ -20,7 +20,7 @@ requires a qualified native adapter; unsupported is a failure to qualify, never
 an implicit pass. On that machine:
 
 ```bash
-cargo run --release --manifest-path packages/rhi-wgpu-native/Cargo.toml \
+cargo run --release --manifest-path packages/render-kernel/rust/Cargo.toml -p forgeax-wgpu-ray-query \
   --features reference --bin ray-reference < native-input.json > native-result.json
 ```
 

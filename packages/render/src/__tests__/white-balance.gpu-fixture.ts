@@ -2,15 +2,15 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { halfFloat } from '@forgeax/engine-math';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   tapeDigest,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { assert, expect } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { packTonemapOutputUbo } from '../../../render-kernel/src/pipeline/output-effects';
 import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import {

@@ -565,6 +565,8 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
       const meshes: Mesh[] = [];
       for (let i = 0; i < 1000; i++) {
         const m = new Mesh(geo, mat);
+        // Keep the sync benchmark at 1,000 rows regardless of their camera coverage.
+        m.frustumCulled = false;
         m.position.set((i % 32) - 16, 0, Math.floor(i / 32) - 16);
         scene.add(m);
         meshes.push(m);

@@ -249,8 +249,8 @@ function captureFallbackMaterialFlags(
 
   capturedDesc?.prepare?.(frame, mockRes);
   // First uniform write is fallbackSceneUboBytes; second write is 44-float per-draw UBO where float[27] is packed material flags.
-  const drawUbo = writtenUniforms.find((arr) => arr.length === 44);
-  if (drawUbo === undefined) throw new Error('Expected 44-float fallback draw UBO');
+  const drawUbo = writtenUniforms.find((arr) => arr.length === 64 || arr.length === 44);
+  if (drawUbo === undefined) throw new Error('Expected 64-float fallback draw UBO');
   return drawUbo[27] ?? -1;
 }
 

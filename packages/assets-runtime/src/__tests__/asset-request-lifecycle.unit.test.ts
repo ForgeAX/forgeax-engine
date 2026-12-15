@@ -367,14 +367,15 @@ describe('asset dependency closure promotion', () => {
     const read = vi.fn(async (guid: string) => value(1, refs[guid] ?? []));
     const graph = new AssetGraph({ read });
     expect(await graph.load('ROOT')).toMatchObject({ ok: true });
+    // Siblings start together, so each level is read before the next one.
     expect(read.mock.calls.map(([guid]) => guid)).toEqual([
       'root',
       'a',
+      'self',
+      'shared',
       'b',
       'c',
       'd',
-      'shared',
-      'self',
     ]);
     expect(graph.snapshot()).toMatchObject({
       ready: ['a', 'b', 'c', 'd', 'root', 'self', 'shared'],
@@ -395,10 +396,7 @@ describe('asset dependency closure promotion', () => {
     graph.dispose();
   });
 
-  it.each([
-    false,
-    true,
-  ])('publishes no provisional member on failure with parallel roots %s', async (parallel) => {
+  it('publishes no provisional member on failure', async () => {
     let fails = true;
     const read = vi.fn(async (guid: string): Promise<Result<Value, AssetLoadError>> => {
       if (guid === 'missing' && fails)
@@ -411,7 +409,7 @@ describe('asset dependency closure promotion', () => {
       return value(1, guid === 'root' ? ['cycle', 'missing'] : guid === 'cycle' ? ['root'] : []);
     });
     const graph = new AssetGraph({ read });
-    const load = () => graph.load('root', undefined, undefined, parallel);
+    const load = () => graph.load('root');
     expect(await load()).toMatchObject({
       ok: false,
       error: {

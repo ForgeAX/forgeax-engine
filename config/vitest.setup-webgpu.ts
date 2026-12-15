@@ -24,7 +24,7 @@
 // inject spec constants such as `GPUBufferUsage` into globalThis.
 //
 // research §1 Finding 1.3 integration pattern:
-//   import { create, globals } from '@forgeax/engine-dawn-node'
+//   import { create, globals } from 'upstream-webgpu'
 //   Object.assign(globalThis, globals)         (inject GPUBufferUsage and other constants)
 //   globalThis.navigator.gpu = create([])     (empty flags array)
 //
@@ -70,155 +70,117 @@ let gpuRefCleanup: (() => void) | undefined;
 // Naming follows plan-strategy §7.2 — no abbreviation (no `td` / `devs`).
 const trackedDevices = new Set<GPUDevice>();
 
-// `FORGEAX_WEBGPU_NODE=wgpu-native` installs the opt-in native wgpu `GPU`
-// (`@forgeax/engine-rhi-wgpu-native`, Ray Query extension included) instead of dawn.node,
-// so the unchanged dawn fleet runs on the native device with the same device tracking.
-async function installWgpuNative(): Promise<void> {
-  const { installNavigatorGpu } = await import('../packages/rhi-wgpu-native/src/index');
-  const native = installNavigatorGpu();
-  if (!native.ok) {
-    throw new Error(
-      `[setup-webgpu] code: 'wgpu-native-binding-failed'; hint: ${native.error.hint}`,
-      { cause: native.error },
-    );
-  }
-  const gpu = native.value;
-  const originalRequestAdapter = gpu.requestAdapter.bind(gpu);
-  (gpu as { requestAdapter: typeof gpu.requestAdapter }).requestAdapter = async (...args) => {
-    const adapter = await originalRequestAdapter(...args);
-    if (adapter === null) return adapter;
-    const originalRequestDevice = adapter.requestDevice.bind(adapter);
-    (adapter as { requestDevice: typeof adapter.requestDevice }).requestDevice = async (
-      ...deviceArgs
-    ) => {
-      const device = await originalRequestDevice(...deviceArgs);
-      trackedDevices.add(device as unknown as GPUDevice);
-      return device;
-    };
-    return adapter;
-  };
-  gpuRefCleanup = () => {
-    delete (globalThis.navigator as { gpu?: unknown }).gpu;
-  };
-}
-
-if (process.env.FORGEAX_WEBGPU_NODE === 'wgpu-native') {
-  await installWgpuNative();
-} else
-  try {
-    // The workspace lockfile supplies the upstream Dawn Node prebuild.
-    const { create, globals } = await import('@forgeax/engine-dawn-node');
-    // Inject spec global constants (GPUBufferUsage / GPUTextureUsage / GPUMapMode, etc.).
-    Object.assign(globalThis as Record<string, unknown>, globals);
-    // Dawn's native binding otherwise fills omitted dynamic-buffer limits with
-    // the wgpu default (1,000,000), which lavapipe immediately clamps to its
-    // adapter limit and reports as a warning. Patch the binding prototype before
-    // creating the instance so every adapter returned to a test is normalized.
-    patchDawnAdapterPrototype(globals);
-    // Fallback globalThis.navigator placeholder (node has none by default).
-    if (!('navigator' in globalThis) || globalThis.navigator === undefined) {
-      Object.defineProperty(globalThis, 'navigator', {
-        value: {} as Navigator,
-        configurable: true,
-        writable: true,
-      });
-    }
-    // Match DevKit's replay provider. Quantization can round a short pass's
-    // begin and end to the same tick, hiding the pass from the timing test.
-    const options = ['disable-dawn-features=timestamp_quantization'];
-    if (process.env.FORGEAX_DAWN_WARP === '1') {
-      options.push(
-        'backend=d3d12',
-        'adapter=Microsoft Basic Render Driver',
-        'enable-dawn-features=d3d_skip_shader_optimizations',
-      );
-    }
-    const gpu = create(options);
-    // M2 t-010: shim requestAdapter -> requestDevice to collect every created GPUDevice.
-    // Wrapping at gpu.requestAdapter is the single chokepoint covering all *.dawn.test.ts
-    // entry paths (research §F-1/§F-2 — every test calls navigator.gpu.requestAdapter()).
-    // Tracking by device reference (not adapter) is required because requestAdapter returns
-    // a fresh proxy each call (M1 probe §5); adapter identity cannot be used for dedup.
-    const originalRequestAdapter = gpu.requestAdapter.bind(gpu);
-    (gpu as { requestAdapter: typeof gpu.requestAdapter }).requestAdapter = async (
-      ...adapterArgs: Parameters<typeof gpu.requestAdapter>
-    ) => {
-      const adapter = await originalRequestAdapter(...adapterArgs);
-      if (adapter) {
-        if (process.platform === 'win32') {
-          const info = adapter.info;
-          console.error(
-            '[setup-webgpu] adapter=',
-            JSON.stringify({
-              vendor: info.vendor,
-              architecture: info.architecture,
-              device: info.device,
-              description: info.description,
-            }),
-          );
-        }
-        const normalizedAdapter = normalizeDawnAdapter(adapter);
-        const originalRequestDevice = normalizedAdapter.requestDevice.bind(normalizedAdapter);
-        (
-          normalizedAdapter as { requestDevice: typeof normalizedAdapter.requestDevice }
-        ).requestDevice = async (
-          ...deviceArgs: Parameters<typeof normalizedAdapter.requestDevice>
-        ) => {
-          const device = await originalRequestDevice(
-            normalizeDawnDeviceDescriptor(normalizedAdapter, deviceArgs[0]),
-          );
-          trackedDevices.add(device);
-          if (process.env.FORGEAX_SETUP_DEBUG === '1') {
-            console.error('[setup-webgpu] tracked device count=', trackedDevices.size);
-          }
-          return device;
-        };
-        return normalizedAdapter;
-      }
-      return adapter;
-    };
-    Object.defineProperty(globalThis.navigator, 'gpu', {
-      value: gpu,
+try {
+  // The workspace lockfile supplies the upstream Dawn Node prebuild.
+  const { create, globals } = await import('upstream-webgpu');
+  // Inject spec global constants (GPUBufferUsage / GPUTextureUsage / GPUMapMode, etc.).
+  Object.assign(globalThis as Record<string, unknown>, globals);
+  // Dawn's native binding otherwise fills omitted dynamic-buffer limits with
+  // the wgpu default (1,000,000), which lavapipe immediately clamps to its
+  // adapter limit and reports as a warning. Patch the binding prototype before
+  // creating the instance so every adapter returned to a test is normalized.
+  patchDawnAdapterPrototype(globals);
+  // Fallback globalThis.navigator placeholder (node has none by default).
+  if (!('navigator' in globalThis) || globalThis.navigator === undefined) {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {} as Navigator,
       configurable: true,
       writable: true,
     });
-    // bug-20260612 dawn-only stub: pin getPreferredCanvasFormat to 'rgba8unorm' so the
-    // pre-existing dawn-node test fleet (MSAA target / FXAA dispatcher / urp-pipeline.ts:185-192
-    // / render-graph-primitives.ts:506 — all hardcoded rgba8unorm viewFormats) keeps using the
-    // rgba8unorm-based swap-chain + MSAA + FXAA fixture chain. Browser project (test:browser)
-    // does NOT load this setup file and validates the real Channel 2 BGRA path through the
-    // canvas helper unmodified. Plan §4 R-5 anticipated 'pipeline format mismatch ... one of
-    // the 8 callsites missed a rewrite'; rather than thread the M2 helper output into every dawn fixture
-    // (large blast radius), we narrow the dawn surface to RGBA. Dawn-node's actual return value
-    // varies per platform — patch is idempotent if it already returns 'rgba8unorm'.
-    (gpu as { getPreferredCanvasFormat: () => GPUTextureFormat }).getPreferredCanvasFormat = () =>
-      'rgba8unorm';
-    gpuRefCleanup = () => {
-      // R10 / chromium issue 387965810 mitigation: drop the reference at test teardown to
-      // mitigate node process not exiting.
-      delete (globalThis.navigator as { gpu?: unknown }).gpu;
-    };
-  } catch (err: unknown) {
-    // F-1 revision (D-P2): on dawn.node binding failure, rethrow in structured form — same
-    // approach as the silent-skip fix. AI users read reason / code in the vitest report to
-    // identify the root cause; raw err must not propagate through (charter proposition 4
-    // explicit failure).
-    const rawMessage = err instanceof Error ? err.message : String(err);
-    const platform = `${process.platform}-${process.arch}`;
-    const hint = `install the locked upstream webgpu prebuild for ${platform} with pnpm install --frozen-lockfile, then rerun pnpm test:dawn`;
-    // structured throw — single-line `throw new Error(...code: ...)` shape matches the
-    // plan-tasks w10 acceptanceCheck grep gate `throw\s+(new\s+)?Error\(.*code\s*:`.
-    // Embedding code: and hint: inside the error message literal (vitest reporter prints it
-    // directly) lets AI users identify the root cause by reading the message (charter
-    // proposition 4 explicit failure: same structured channel as the silent-skip fix).
-    // `{ cause: err }` propagates the original dawn.node exception for stack-trace debugging.
-    throw new Error(
-      `[setup-webgpu] code: 'dawn-binding-failed'; hint: ${hint}; raw: ${rawMessage}`,
-      {
-        cause: err,
-      },
+  }
+  // Match DevKit's replay provider. Quantization can round a short pass's
+  // begin and end to the same tick, hiding the pass from the timing test.
+  const options = ['disable-dawn-features=timestamp_quantization'];
+  if (process.env.FORGEAX_DAWN_WARP === '1') {
+    options.push(
+      'backend=d3d12',
+      'adapter=Microsoft Basic Render Driver',
+      'enable-dawn-features=d3d_skip_shader_optimizations',
     );
   }
+  const gpu = create(options);
+  // M2 t-010: shim requestAdapter -> requestDevice to collect every created GPUDevice.
+  // Wrapping at gpu.requestAdapter is the single chokepoint covering all *.dawn.test.ts
+  // entry paths (research §F-1/§F-2 — every test calls navigator.gpu.requestAdapter()).
+  // Tracking by device reference (not adapter) is required because requestAdapter returns
+  // a fresh proxy each call (M1 probe §5); adapter identity cannot be used for dedup.
+  const originalRequestAdapter = gpu.requestAdapter.bind(gpu);
+  (gpu as { requestAdapter: typeof gpu.requestAdapter }).requestAdapter = async (
+    ...adapterArgs: Parameters<typeof gpu.requestAdapter>
+  ) => {
+    const adapter = await originalRequestAdapter(...adapterArgs);
+    if (adapter) {
+      if (process.platform === 'win32') {
+        const info = adapter.info;
+        console.error(
+          '[setup-webgpu] adapter=',
+          JSON.stringify({
+            vendor: info.vendor,
+            architecture: info.architecture,
+            device: info.device,
+            description: info.description,
+          }),
+        );
+      }
+      const normalizedAdapter = normalizeDawnAdapter(adapter);
+      const originalRequestDevice = normalizedAdapter.requestDevice.bind(normalizedAdapter);
+      (
+        normalizedAdapter as { requestDevice: typeof normalizedAdapter.requestDevice }
+      ).requestDevice = async (
+        ...deviceArgs: Parameters<typeof normalizedAdapter.requestDevice>
+      ) => {
+        const device = await originalRequestDevice(
+          normalizeDawnDeviceDescriptor(normalizedAdapter, deviceArgs[0]),
+        );
+        trackedDevices.add(device);
+        if (process.env.FORGEAX_SETUP_DEBUG === '1') {
+          console.error('[setup-webgpu] tracked device count=', trackedDevices.size);
+        }
+        return device;
+      };
+      return normalizedAdapter;
+    }
+    return adapter;
+  };
+  Object.defineProperty(globalThis.navigator, 'gpu', {
+    value: gpu,
+    configurable: true,
+    writable: true,
+  });
+  // bug-20260612 dawn-only stub: pin getPreferredCanvasFormat to 'rgba8unorm' so the
+  // pre-existing dawn-node test fleet (MSAA target / FXAA dispatcher / urp-pipeline.ts:185-192
+  // / render-graph-primitives.ts:506 — all hardcoded rgba8unorm viewFormats) keeps using the
+  // rgba8unorm-based swap-chain + MSAA + FXAA fixture chain. Browser project (test:browser)
+  // does NOT load this setup file and validates the real Channel 2 BGRA path through the
+  // canvas helper unmodified. Plan §4 R-5 anticipated 'pipeline format mismatch ... one of
+  // the 8 callsites missed a rewrite'; rather than thread the M2 helper output into every dawn fixture
+  // (large blast radius), we narrow the dawn surface to RGBA. Dawn-node's actual return value
+  // varies per platform — patch is idempotent if it already returns 'rgba8unorm'.
+  (gpu as { getPreferredCanvasFormat: () => GPUTextureFormat }).getPreferredCanvasFormat = () =>
+    'rgba8unorm';
+  gpuRefCleanup = () => {
+    // R10 / chromium issue 387965810 mitigation: drop the reference at test teardown to
+    // mitigate node process not exiting.
+    delete (globalThis.navigator as { gpu?: unknown }).gpu;
+  };
+} catch (err: unknown) {
+  // F-1 revision (D-P2): on dawn.node binding failure, rethrow in structured form — same
+  // approach as the silent-skip fix. AI users read reason / code in the vitest report to
+  // identify the root cause; raw err must not propagate through (charter proposition 4
+  // explicit failure).
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const platform = `${process.platform}-${process.arch}`;
+  const hint = `install the locked upstream webgpu prebuild for ${platform} with pnpm install --frozen-lockfile, then rerun pnpm test:dawn`;
+  // structured throw — single-line `throw new Error(...code: ...)` shape matches the
+  // plan-tasks w10 acceptanceCheck grep gate `throw\s+(new\s+)?Error\(.*code\s*:`.
+  // Embedding code: and hint: inside the error message literal (vitest reporter prints it
+  // directly) lets AI users identify the root cause by reading the message (charter
+  // proposition 4 explicit failure: same structured channel as the silent-skip fix).
+  // `{ cause: err }` propagates the original dawn.node exception for stack-trace debugging.
+  throw new Error(`[setup-webgpu] code: 'dawn-binding-failed'; hint: ${hint}; raw: ${rawMessage}`, {
+    cause: err,
+  });
+}
 
 afterAll(async () => {
   try {

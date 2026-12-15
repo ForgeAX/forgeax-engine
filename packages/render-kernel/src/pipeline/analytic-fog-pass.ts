@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Dedicated Post-Opaque, Pre-Cloud/Pre-Transparent Opaque Fog Pass (`addOpaqueFogPasses`):
 //   - Restores `9f09ae2490~1:packages/render/src/pipeline/analytic-fog-pass.ts` and
 //     `7122a08ab8~1:packages/shader/src/analytic-fog.wgsl` on `KernelRenderGraph`
@@ -102,20 +103,7 @@ export const ATMOSPHERE_FAST_AERIAL_BLEND_STATE: GPUBlendState = Object.freeze({
 });
 
 /** Infinite Reverse-Z safe WGSL depth linearizer (`DTL-P0-6`): `inv_far = 0` when `far = Infinity`. */
-export const KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL = /* wgsl */ `
-fn kernel_linearize_reverse_z_depth(
-  d: f32,
-  near_z: f32,
-  inv_far: f32,
-  far_z: f32,
-  is_ortho: f32,
-) -> f32 {
-  if is_ortho > 0.5 {
-    return far_z - d * (far_z - near_z);
-  }
-  return near_z / max(d + (1.0 - d) * near_z * inv_far, 1e-7);
-}
-`;
+export const KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL = PIPELINE_WGSL_ASSETS['analytic_fog_pass/001'];
 
 /**
  * Infinite Reverse-Z safe CPU depth linearizer (`DTL-P0-6`).
@@ -163,201 +151,29 @@ export function forwardOpaqueFogSplit(input: ForwardOpaqueFogSplitInput): boolea
   );
 }
 
-const ANALYTIC_FOG_VIEW_AND_MATH_WGSL = /* wgsl */ `
-struct AnalyticFogView {
-  worldViewProj: mat4x4<f32>,
-  lightDir: vec3<f32>,
-  lightingChannels: u32,
-  lightColor: vec3<f32>,
-  viewportWidth: f32,
-  cameraPos: vec3<f32>,
-  viewportHeight: f32,
-  lightViewProj_A: mat4x4<f32>,
-  inverseViewProj: mat4x4<f32>,
-  _pad_shadow_temporal: array<vec4<f32>, 42>,
-  temporalProjection: vec4<f32>,
-  _pad_post_proj: array<vec4<f32>, 13>,
-  fogColorDensity: vec4<f32>,
-  fogHeightOpacity: vec4<f32>,
-  _pad_atmo: array<vec4<f32>, 7>,
-  fogSky: vec4<f32>,
-  _pad_tail: array<vec4<f32>, 6>,
-  surfaceMipBias: vec4<f32>,
-};
-
-struct FullscreenOutput {
-  @builtin(position) position: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-struct FogViewParams {
-  color: vec3<f32>,
-  density: f32,
-  heightFalloff: f32,
-  maxOpacity: f32,
-};
-
-struct FogRay {
-  origin: vec3<f32>,
-  direction: vec3<f32>,
-  distance: f32,
-};
-
-struct FogSample {
-  inscatter: vec3<f32>,
-  transmittance: f32,
-};
-
-${KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL}
-
-fn fullscreen_triangle(index: u32) -> FullscreenOutput {
-  let x = select(-1.0, 3.0, index == 1u);
-  let y = select(-1.0, 3.0, index == 2u);
-  var out: FullscreenOutput;
-  out.position = vec4<f32>(x, y, 0.0, 1.0);
-  out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
-  return out;
-}
-
-fn fogHeightIntegral(t: f32) -> f32 {
-  var integral = 1.0 - t * 0.5 + t * t / 6.0;
-  if abs(t) >= 0.001 {
-    integral = (1.0 - exp(-t)) / t;
-  }
-  return integral;
-}
-
-fn fogOpticalDepth(params: FogViewParams, ray: FogRay) -> f32 {
-  let rho = params.density * exp(clamp(-params.heightFalloff * ray.origin.y, -60.0, 60.0));
-  let t = clamp(params.heightFalloff * ray.direction.y * ray.distance, -60.0, 60.0);
-  return clamp(rho * ray.distance * fogHeightIntegral(t), 0.0, 80.0);
-}
-
-fn view_fog_starts_at_mirror(v: AnalyticFogView) -> bool {
-  return v.surfaceMipBias.w > 0.5;
-}
-
-fn mirror_fog_origin(v: AnalyticFogView, worldPos: vec3<f32>) -> vec3<f32> {
-  let m = v.worldViewProj;
-  let plane = vec4<f32>(m[0].w - m[0].z, m[1].w - m[1].z, m[2].w - m[2].z, m[3].w - m[3].z);
-  let eye = dot(plane, vec4<f32>(v.cameraPos, 1.0));
-  let surface = dot(plane, vec4<f32>(worldPos, 1.0));
-  let t = clamp(eye / min(eye - surface, -1e-20), 0.0, 1.0);
-  return mix(v.cameraPos, worldPos, t);
-}
-
-fn three_fog_opacity(v: AnalyticFogView, worldPos: vec3<f32>, rayLength: f32) -> f32 {
-  var depth = rayLength;
-  if v.temporalProjection.z < 0.5 && !view_fog_starts_at_mirror(v) {
-    depth = (v.worldViewProj * vec4<f32>(worldPos, 1.0)).w;
-  }
-  if v.fogHeightOpacity.y < 0.0 {
-    return -v.fogHeightOpacity.y * smoothstep(v.fogHeightOpacity.x, v.fogColorDensity.w, depth);
-  }
-  let scaled = v.fogColorDensity.w * depth;
-  return v.fogHeightOpacity.y * (1.0 - exp(-scaled * scaled));
-}
-
-fn height_fog_with_source(v: AnalyticFogView, worldPos: vec3<f32>, source: vec3<f32>) -> FogSample {
-  var origin = v.cameraPos;
-  if v.temporalProjection.z > 0.5 {
-    let forward = -normalize(vec3<f32>(v.worldViewProj[0].z, v.worldViewProj[1].z, v.worldViewProj[2].z));
-    origin = worldPos - forward * dot(worldPos - v.cameraPos, forward);
-  } else if view_fog_starts_at_mirror(v) {
-    origin = mirror_fog_origin(v, worldPos);
-  }
-  let delta = worldPos - origin;
-  let distance = length(delta);
-  if distance < 0.00001 {
-    return FogSample(vec3<f32>(0.0), 1.0);
-  }
-  if v.fogHeightOpacity.y < 0.0 || v.fogColorDensity.w < 0.0 {
-    let opacity = three_fog_opacity(v, worldPos, distance);
-    return FogSample(source * opacity, 1.0 - opacity);
-  }
-  let params = FogViewParams(
-    v.fogColorDensity.xyz,
-    v.fogColorDensity.w,
-    v.fogHeightOpacity.x,
-    v.fogHeightOpacity.y,
-  );
-  let opacity = params.maxOpacity * (1.0 - exp(-fogOpticalDepth(params, FogRay(origin, delta / distance, distance))));
-  return FogSample(source * opacity, 1.0 - opacity);
-}
-
-fn height_fog(v: AnalyticFogView, worldPos: vec3<f32>) -> FogSample {
-  if v.fogHeightOpacity.y == 0.0 {
-    return FogSample(vec3<f32>(0.0), 1.0);
-  }
-  var source = v.fogColorDensity.xyz;
-  let towards = worldPos - v.cameraPos;
-  let ray = towards / max(length(towards), 0.00001);
-  source += v.lightColor * pow(max(dot(ray, normalize(-v.lightDir)), 0.0), 8.0) * max(v.fogSky.y, 0.0);
-  return height_fog_with_source(v, worldPos, source);
-}
-
-@group(0) @binding(0) var<uniform> fog_view: AnalyticFogView;
-
-@vertex fn vs_main(@builtin(vertex_index) index: u32) -> FullscreenOutput {
-  return fullscreen_triangle(index);
-}
-
-fn fog_at_depth(position: vec2<f32>, size: vec2<u32>, depth: f32) -> vec4<f32> {
-  if depth <= 0.0 {
-    return vec4<f32>(0.0);
-  }
-  let uv = position / vec2<f32>(max(size, vec2<u32>(1u)));
-  let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-  let projected = fog_view.inverseViewProj * ndc;
-  let inv_w = select(1.0 / projected.w, 0.0, abs(projected.w) < 1e-7);
-  let fog = height_fog(fog_view, projected.xyz * inv_w);
-  return vec4<f32>(fog.inscatter, 1.0 - fog.transmittance);
-}
-`;
+const ANALYTIC_FOG_VIEW_AND_MATH_WGSL = PIPELINE_WGSL_ASSETS['analytic_fog_pass/002'].replaceAll(
+  '__FX_TPL_0__',
+  String(KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL),
+);
 
 /**
  * Single-sample standalone analytic fog shader (`vs_main`, `fs_main`), reading `@binding(1)`
  * `scene_depth: texture_depth_2d` (zero `texture_depth_multisampled_2d`, WebGL2-safe).
  */
-export const ANALYTIC_FOG_1X_WGSL = /* wgsl */ `
-${ANALYTIC_FOG_VIEW_AND_MATH_WGSL}
-@group(0) @binding(1) var scene_depth: texture_depth_2d;
-
-@fragment fn fs_main(input: FullscreenOutput) -> @location(0) vec4<f32> {
-  let size = textureDimensions(scene_depth);
-  let pixel = clamp(vec2<i32>(input.position.xy), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
-  return fog_at_depth(input.position.xy, size, textureLoad(scene_depth, pixel, 0));
-}
-`;
+export const ANALYTIC_FOG_1X_WGSL = PIPELINE_WGSL_ASSETS['analytic_fog_pass/003'].replaceAll(
+  '__FX_TPL_0__',
+  String(ANALYTIC_FOG_VIEW_AND_MATH_WGSL),
+);
 
 /**
  * 4x MSAA sample-frequency standalone analytic fog shader (`vs_main`, `fs_msaa`, `fs_resolve_depth`),
  * reading `@binding(2)` `scene_depth_msaa: texture_depth_multisampled_2d` with `@builtin(sample_index)`
  * BEFORE MSAA color resolve (compiled lazily only when `sampleCount === 4`).
  */
-export const ANALYTIC_FOG_MSAA_WGSL = /* wgsl */ `
-${ANALYTIC_FOG_VIEW_AND_MATH_WGSL}
-@group(0) @binding(2) var scene_depth_msaa: texture_depth_multisampled_2d;
-
-@fragment fn fs_msaa(
-  input: FullscreenOutput,
-  @builtin(sample_index) sample: u32,
-) -> @location(0) vec4<f32> {
-  let size = textureDimensions(scene_depth_msaa);
-  let pixel = clamp(vec2<i32>(input.position.xy), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
-  return fog_at_depth(input.position.xy, size, textureLoad(scene_depth_msaa, pixel, i32(sample)));
-}
-
-@fragment fn fs_resolve_depth(input: FullscreenOutput) -> @builtin(frag_depth) f32 {
-  let size = textureDimensions(scene_depth_msaa);
-  let pixel = clamp(vec2<i32>(input.position.xy), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
-  var depth = 0.0;
-  for (var sample = 0u; sample < textureNumSamples(scene_depth_msaa); sample++) {
-    depth = max(depth, textureLoad(scene_depth_msaa, pixel, i32(sample)));
-  }
-  return depth;
-}
-`;
+export const ANALYTIC_FOG_MSAA_WGSL = PIPELINE_WGSL_ASSETS['analytic_fog_pass/004'].replaceAll(
+  '__FX_TPL_0__',
+  String(ANALYTIC_FOG_VIEW_AND_MATH_WGSL),
+);
 
 function resolvePrimaryDirectionalLight(
   frame: KernelStandardPipelineFrame,
@@ -436,8 +252,14 @@ function packAnalyticFogMedium(out: Float32Array, frame: KernelStandardPipelineF
       out[288] = 0;
       out[289] = maxOp;
     } else {
-      out[287] = fog.density ?? 0;
-      out[288] = fog.heightFalloff ?? 0;
+      const falloff = fog.heightFalloff ?? 0;
+      const pvt = frame.camera.preViewTranslation;
+      const heightShift =
+        pvt !== undefined && falloff !== 0
+          ? Math.exp(Math.max(-60, Math.min(60, falloff * pvt[1])))
+          : 1;
+      out[287] = (fog.density ?? 0) * heightShift;
+      out[288] = falloff;
       out[289] = maxOp;
     }
     out[291] = frame.elapsedSeconds ?? 0;

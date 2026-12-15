@@ -1,7 +1,7 @@
 import { srgbChannelToLinear } from '@forgeax/engine/types';
 import { halfFloat } from '@forgeax/engine/math';
 import { World } from '@forgeax/engine-ecs';
-import type { TextureFormat } from '@forgeax/engine-rhi';
+import type { TextureFormat } from '@forgeax/engine-types';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import {
   ANTIALIAS_NONE,

@@ -1,12 +1,22 @@
 import { defineConfig } from 'tsup';
-import { baseTsupConfig } from '../../config/tsup.base';
+import { baseTsupConfig, esmChunkCleanup } from '../../config/tsup.base';
 
 export default defineConfig([
   {
     ...baseTsupConfig,
     platform: 'node',
+    plugins: esmChunkCleanup('host'),
     loader: { '.svg': 'text' },
+    splitting: true,
+    external: [/^@forgeax\/engine-devkit\//],
     entry: {
+      cli: 'src/cli.ts',
+      'preview/index': 'src/preview/index.ts',
+      'preview/material': 'src/preview/material.ts',
+      'preview/mesh': 'src/preview/mesh.ts',
+      'preview/vfx': 'src/preview/vfx.ts',
+      'preview/texture': 'src/preview/texture.ts',
+      'project/index': 'src/project/index.ts',
       index: 'src/index.ts',
       'desktop-platform': 'src/build/desktop-platform.ts',
       'build-process': 'src/build/build-process.ts',
@@ -16,12 +26,17 @@ export default defineConfig([
   },
   {
     ...baseTsupConfig,
-    platform: 'node',
-    loader: { '.svg': 'text' },
-    entry: ['src/cli.ts'],
-    // Preserve operation-owned imports in the published CLI. A single bundle
-    // hoists their external Vite/browser imports back into every control call.
+    platform: 'neutral',
+    outDir: 'dist/host',
     splitting: true,
-    banner: { js: '#!/usr/bin/env node' },
+    entry: {
+      index: 'src/host/index.ts',
+      frontend: 'src/host/frontend.ts',
+      backend: 'src/host/backend.ts',
+      protocol: 'src/host/protocol.ts',
+      transport: 'src/host/transport.ts',
+      platform: 'src/host/platform.ts',
+      'game-time': 'src/host/game-time.ts',
+    },
   },
 ]);

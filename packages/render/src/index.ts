@@ -426,6 +426,10 @@ export type {
   RenderFeatureViewContext,
 } from './features/types.js';
 export { glyphTextGeometry } from './glyph-geometry';
+export type {
+  RenderGraphGenerationAllocationInspection,
+  RenderGraphResourceAllocationInspection,
+} from './graph-types.js';
 export {
   type BarrelDistortionInspection,
   type BloomInspection,
@@ -592,6 +596,10 @@ export {
   type RenderPublicationIdentity,
 } from './publication/contract';
 export { createRenderPublisher, type RenderPublicationCandidate } from './publication/publisher';
+export type {
+  InstallReceivedWorldSystems,
+  ReceivedWorldSystems,
+} from './publication/received-scene';
 export {
   type RenderPublicationMessage,
   type RenderPublicationSide,
@@ -655,8 +663,6 @@ export {
   type ReflectionProbeAdmissionLimits,
   type ReflectionProbeFact,
   type ReflectionProbeInput,
-  ReflectionProbeProjection,
-  type ReflectionProbeProjectionSnapshot,
   type ReflectionProbeSelection,
   type ReflectionProbeSelectionResult,
   type SkylightSelection,
@@ -886,9 +892,14 @@ export {
   volumetricFogImportance,
 } from './volume/extract.js';
 export * from './volume/inspection.js';
-export {
-  inspectWaterRenderCapabilities,
-  type WaterRenderCapabilities,
-  type WaterRenderGraphInspection,
-} from './water/capabilities.js';
-export { waterGerstnerSurfaceBindings } from './water/surface-source.js';
+export type {
+  WaterFluidDescriptorInspection,
+  WaterGraphPassAccess,
+  WaterGraphPassInspection,
+  WaterGraphResourceDescriptor,
+  WaterGraphResourceInspection,
+  WaterInfoDescriptorInspection,
+  WaterInfoPublicationInspection,
+  WaterInfoSourceAvailability,
+  WaterRenderGraphInspection,
+} from './water-inspection.js';

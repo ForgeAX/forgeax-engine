@@ -1,6 +1,6 @@
-import { RAY_QUERY_FEATURE } from '@forgeax/engine-rhi';
 import { stripWgslComments } from '@forgeax/engine-types';
 import type { RhiCallEvent, Tape } from '../protocol/types';
+import { RAY_QUERY_FEATURE } from '../ray-query';
 import type { RhiCapsRecorded } from '../types';
 
 export const RECORDED_CAPABILITY_FEATURES = [
@@ -159,7 +159,7 @@ export function requiredReplayDescriptorFeatures(tape: Tape): ReadonlySet<GPUFea
  */
 export function replayDeviceRequest(
   tape: Tape,
-  adapterFeatures: ReadonlySet<GPUFeatureName>,
+  adapterFeatures: ReadonlySet<string>,
   adapterLimits: Readonly<Record<string, number>>,
 ): GPUDeviceDescriptor {
   const requiredFeatures: GPUFeatureName[] = RECORDED_CAPABILITY_FEATURES.filter(
@@ -175,9 +175,15 @@ export function replayDeviceRequest(
   // Acceleration structures only exist behind the Ray Query extension feature;
   // without it the fresh device reports caps.rayQuery unsupported.
   if (usesAccelerationStructures(tape)) requiredFeatures.push(RAY_QUERY_FEATURE as GPUFeatureName);
-  const limitEntries = Object.entries(adapterLimits).filter(
-    ([, value]) => Number.isFinite(value) && value >= 0,
-  );
+  const nonRequestableLimits = new Set(['minSubgroupSize', 'maxSubgroupSize']);
+  const limitEntries: [string, number][] = [];
+  for (const key in adapterLimits) {
+    if (nonRequestableLimits.has(key)) continue;
+    const value = adapterLimits[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      limitEntries.push([key, value]);
+    }
+  }
   const request: GPUDeviceDescriptor = {};
   if (requiredFeatures.length > 0) request.requiredFeatures = requiredFeatures;
   if (limitEntries.length > 0) {

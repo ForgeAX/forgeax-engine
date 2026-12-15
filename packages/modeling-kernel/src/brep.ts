@@ -1,4 +1,3 @@
-import { getModelingKernelWasm } from '@forgeax/modeling-kernel-wasm';
 import { textDecoder, textEncoder } from './ffi-codec';
 import { getNativeModelingExtensionRegistry } from './native-host';
 import type { RustNurbsCurve, RustNurbsSurface } from './nurbs';
@@ -11,6 +10,7 @@ import {
   WireEncoder,
 } from './protocol';
 import { type KernelResult, ok } from './result';
+import { getModelingKernelWasm } from './wasm-state';
 
 // ---- Wire Constants (matched with kernel-protocol/src/rpc/brep.rs) ----------
 

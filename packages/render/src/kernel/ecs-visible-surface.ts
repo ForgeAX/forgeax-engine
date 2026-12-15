@@ -4,6 +4,7 @@
 // strictly on committed GPU submission so rejected draws preserve prior-frame state.
 
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   type KernelStandardCameraInput,
   type KernelVisibleSurfaceData,
@@ -12,7 +13,6 @@ import {
   VISIBLE_SURFACE_TEMPORAL_VIEW_BYTES,
 } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, MorphWeights, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import { unpackGen, unpackSlot } from '@forgeax/engine-types';
 import { Instances } from '../components/instances';
 import { MeshFilter } from '../components/mesh-filter';

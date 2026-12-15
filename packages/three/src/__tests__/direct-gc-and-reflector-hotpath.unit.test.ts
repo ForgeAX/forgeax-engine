@@ -685,10 +685,10 @@ describe('ThreeDirectAssetCache FinalizationRegistry and reflector/morph hotpath
     expect(h.commits[0]?.instances[0]?.instanceCount).toBe(50);
     expect(h.commits[0]?.instances[0]?.flags).toBe(INSTANCES_FLAG_HAS_COLORS);
 
-    // Quiet second frame emits 0 upserts, 0 transforms, 0 setInstances
+    // Quiet second frame emits 0 upserts and 0 setInstances (Phase B streams dynamic slab
+    // transforms to Rust so kernel-core performs the 64-byte equality dirty filter natively).
     h.sink.syncScene(scene, { shadowMapEnabled: true, updateMatrices: true }).unwrap();
     expect(h.commits[1]?.upserts).toHaveLength(0);
-    expect(h.commits[1]?.transformIds).toHaveLength(0);
     expect(h.commits[1]?.instances).toHaveLength(0);
 
     // Shrinking to count=1 emits instanceCount=0 to clear the batch back to single instance
@@ -840,24 +840,22 @@ describe('ThreeDirectAssetCache FinalizationRegistry and reflector/morph hotpath
     const objectId = h.commits[0]?.instances[0]?.objectId;
 
     // Frame 2: hide InstancedMesh — must hibernate via layerMask/flags=0 upsert with
-    // zero removeObjects, zero transform dirtying, and zero OP_SET_INSTANCES churn.
+    // zero removeObjects and zero OP_SET_INSTANCES churn.
     inst.visible = false;
     h.sink.syncScene(scene, { shadowMapEnabled: true, updateMatrices: true }).unwrap();
     expect(h.commits.length).toBe(2);
     expect(h.commits[1]?.removed).toEqual([]);
     expect(h.commits[1]?.instances).toEqual([]);
-    expect(h.commits[1]?.transformIds).toEqual([]);
     expect(h.commits[1]?.upserts.length).toBe(1);
     expect(h.commits[1]?.upserts[0]?.objectId).toBe(objectId);
     expect(h.commits[1]?.upserts[0]?.layerMask).toBe(0);
     expect(h.commits[1]?.upserts[0]?.objFlags).toBe(0);
 
-    // Frame 3: still hidden — no-op delta (zero upserts/removes/instances).
+    // Frame 3: still hidden — no-op structural delta (zero upserts/removes/instances).
     h.sink.syncScene(scene, { shadowMapEnabled: true, updateMatrices: true }).unwrap();
     expect(h.commits.length).toBe(3);
     expect(h.commits[2]?.removed).toEqual([]);
     expect(h.commits[2]?.instances).toEqual([]);
-    expect(h.commits[2]?.transformIds).toEqual([]);
     expect(h.commits[2]?.upserts).toEqual([]);
 
     // Frame 4: show InstancedMesh again — restores layerMask/flags via 1 upsert while keeping
@@ -867,7 +865,6 @@ describe('ThreeDirectAssetCache FinalizationRegistry and reflector/morph hotpath
     expect(h.commits.length).toBe(4);
     expect(h.commits[3]?.removed).toEqual([]);
     expect(h.commits[3]?.instances).toEqual([]);
-    expect(h.commits[3]?.transformIds).toEqual([]);
     expect(h.commits[3]?.upserts.length).toBe(1);
     expect(h.commits[3]?.upserts[0]?.objectId).toBe(objectId);
     expect(h.commits[3]?.upserts[0]?.layerMask).toBe(1);

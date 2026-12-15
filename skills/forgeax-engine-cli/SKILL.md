@@ -18,7 +18,7 @@ game root as `pnpm exec forgeax <path> ... --json`. Exact flags come from
 | Step | Command | Notes |
 |:--|:--|:--|
 | Validate setup | `project check` | Node/pnpm, manifest, dependencies |
-| Unit/type checks | `pnpm test`, `pnpm typecheck` | `project test` runs the project test gate |
+| Unit/type checks | `pnpm test`, `pnpm typecheck` | `project test` runs the project test gate; rules and physics run in Node with `createGameTest` ([App skill](../forgeax-engine-app/SKILL.md)) |
 | Assets | `asset verify`, `asset list`, `asset inspect <guid>` | GUIDs, sidecars, Packs, closure |
 | Start live game | `dev start [--headless true] [--backend auto]` | Optional warm owner; headed by default |
 | Status | `dev status` | `phase`, `revision`, frame, unfinished eval; `stopped`/`unreachable` |
@@ -139,7 +139,9 @@ keep targeting the owner page while other pages play.
 For lighting, material, fog, post and camera work, keep one `dev start --headless true`
 owner and run `dev look --hide-ui true --json` after every edit; use `project play` only
 for gameplay acceptance. The look waits for the edited revision (`waitedMs`), the
-startup fade and two fresh frames, then captures in the owner's warm page: one view
+startup fade, the first capture of every `ReflectionProbe` (up to 30 s; a non-zero
+`pendingReflectionProbes` means glossy surfaces in the PNG still reflect the skylight
+alone) and two fresh frames, then captures in the owner's warm page: one view
 per `--viewports` (`WxH[,WxH...]`, headless only) x `--cameras` (fixed
 `{name?, position, target, up?, lens?}` poses, released afterwards). Each view
 returns its `name`, PNG path (`screenshot`) and pixel `width` and `height`. A look only
@@ -219,11 +221,11 @@ user's delivery target.
 |:--|:--|
 | Build an external forge.json game into static output | `forgeax project build --root <project> --base <url> --out-dir <dir> --json` |
 | Install Engine and its CLI | `npm install -g @forgeax/engine` |
-| Create from an Engine template or initialize an existing project | `forgeax project new [dir] --template empty\|game-3d` / `forgeax project init` / `forgeax project check` |
+| Create from an Engine template or initialize an existing project | `forgeax project new [dir] --template empty\|game-2d\|game-3d` / `forgeax project init` / `forgeax project check` |
 | Install/verify project-local Engine skills | `forgeax project skill install` / `forgeax project skill verify` |
 | Package a hosted Web ZIP including Engine runtime (large JSON documents zstd-stored; `--compress=false` keeps plain JSON) | `forgeax project package --format web-zip [--output release/game-web.zip] [--compress=false]` |
 | Build native WebView installers | `forgeax project package --format tauri --platform windows\|macos\|linux\|android\|ios --json` |
-| Build native desktop package | `forgeax project package --format native --json` |
+| Build a native desktop installer with the Engine's own Host: Windows x64 MSI (the default platform on every build host) or Apple Silicon DMG | `forgeax project package --format native --platform windows --publisher <name> --version <x.y.z> --node-dist <dir> --vc-runtime <dir> --json` / `forgeax project package --format native --platform macos --arch arm64 --bundle-id <reverse.dns.id> --version <x.y.z> --node-dist <dir> --json` |
 | Export a Tauri project for another host | `forgeax project package --format tauri --platform ios --prepare-only --json` |
 | Create a single-HTML offline candidate | `forgeax project package --format single-html --output release/game-offline.html --json` |
 | Browser compositor screenshot including Canvas and HTML/Shadow DOM | `forgeax project capture --backend auto --require-ui --output <png> --json` |
@@ -258,10 +260,16 @@ Check Android ELF and APK alignment for 16 KB pages before device acceptance.
 Native packages are under `artifacts/`; the result distinguishes prepared/built
 and leaves runtime acceptance `not-run`. Run the packaged desktop smoke separately
 (60 completed frames and Host cleanup); Android/iOS require device acceptance.
+An occluded WebView reports `visibility: hidden` and runs no scripts or frames.
+On macOS the smoke Host turns off WKWebView occlusion detection, so it runs in a
+locked or covered session (`native.occlusionIgnored` in the report); elsewhere,
+keep the window on screen.
+The macOS `native` format calls `/usr/bin/lipo`, `codesign` and `xcrun`, which
+require the Xcode licence to be accepted on the build host.
 See [DevKit Tauri contract](../../packages/devkit/README.md) for signing and output paths.
 
 > [!IMPORTANT]
-> `project new` requires an explicit template (`--template game-3d` or `--template empty`). Targets must be outside the Engine installation; its root/subdirectories return `project-target-inside-engine`. `project init` handles existing external projects.
+> `project new` requires an explicit template (`--template game-3d`, `--template game-2d` or `--template empty`). game-2d is a playable 2D platformer on 2D physics with Node gameplay tests and a browser playthrough. Targets must be outside the Engine installation; its root/subdirectories return `project-target-inside-engine`. `project init` handles existing external projects.
 
 > [!IMPORTANT]
 > game-3d copies a runnable third-person reference with scene content, visible objects/colliders, character/material/animation packs, and UI. Read its generated README before retaining, adapting, replacing, or removing content; update scene, runtime code, and pack references together.
@@ -562,6 +570,5 @@ When the host enables `profiler`, start a bounded capture (`profiler.startCaptur
 
 ### Further reading
 
-- State machine API: [`forgeax-engine-state`](../forgeax-engine-state/SKILL.md)
 - GPU frame capture & pass analysis: [`forgeax-engine-rhi-debug`](../forgeax-engine-rhi-debug/SKILL.md)
 - Remote protocol & error details: [`packages/remote/README.md`](../../packages/remote/README.md)

@@ -25,6 +25,7 @@ import {
   computeShadowAtlasLayout,
   resolveEffectiveShadowTileDim,
 } from '../pipeline/standard-renderer-resources.js';
+import type { KernelStandardMaterialInput } from '../pipeline/types.js';
 import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
@@ -597,7 +598,7 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       let wasmKernel: WasmWgpuRenderKernel | undefined;
       try {
         if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
-          const dawn = await import('@forgeax/engine-dawn-node');
+          const dawn = await import('upstream-webgpu');
           Object.defineProperty(globalThis, 'navigator', {
             value: { gpu: dawn.create([]) },
             configurable: true,
@@ -819,13 +820,19 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     try {
       const assign = renderer as unknown as {
         customShaders: Map<string, { shaderId: number }>;
-        assignCustomShadowQueue(key: string, transparent?: boolean): number | undefined;
+        assignCustomPassQueue(
+          input: KernelStandardMaterialInput,
+          transparent: boolean,
+        ): number | undefined;
       };
       const opaqueQueues = new Set<number>();
       for (let i = 0; i < 16; i++) {
         const key = `opaque-shadow-${i}`;
         assign.customShaders.set(key, { shaderId: 100 + i });
-        const q = assign.assignCustomShadowQueue(key, false);
+        const q = assign.assignCustomPassQueue(
+          { key, baseColor: [1, 1, 1, 1], customShadowShaderKey: key },
+          false,
+        );
         expect(q).toBeDefined();
         expect(q).toBeGreaterThanOrEqual(2350);
         expect(q).toBeLessThanOrEqual(2500);
@@ -839,7 +846,10 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       for (let i = 0; i < 16; i++) {
         const key = `trans-shadow-${i}`;
         assign.customShaders.set(key, { shaderId: 200 + i });
-        const q = assign.assignCustomShadowQueue(key, true);
+        const q = assign.assignCustomPassQueue(
+          { key, baseColor: [1, 1, 1, 1], customShadowShaderKey: key },
+          true,
+        );
         expect(q).toBeDefined();
         expect(q).toBeGreaterThanOrEqual(3900);
         expect(q).toBeLessThanOrEqual(3999);

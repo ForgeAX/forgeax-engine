@@ -1,7 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import WebSocket from 'ws';
-import { createHostWebSocketClient } from '@forgeax/engine-host/transport';
+import { createHostWebSocketClient } from '@forgeax/engine-devkit/host/transport';
 import { HTTP_BATCH_SIZE, SOURCE_OPEN_TOPIC, SOURCE_REPLY_SERVICE } from '../contract.ts';
 import { createWorkspaceRequest, VIEW_WORKSPACE_SERVICES } from '@forgeax/view/workspace/contract';
 import { bundlePackProgram, taskPackProgramSources } from './program-bundler.mjs';

@@ -7,7 +7,9 @@
 
 use crate::arena::FrameBumpArena;
 use crate::cull::CullRecord;
-use crate::draw_list::{emit_draw_renderers, DrawItem, DrawListStats, DrawRenderersArgs};
+use crate::draw_list::{
+    draw_primitive_triangles, emit_draw_renderers, DrawItem, DrawListStats, DrawRenderersArgs,
+};
 use crate::pso::PsoTable;
 use crate::scene::RetainedRenderScene;
 
@@ -321,6 +323,8 @@ pub struct PlanResultStats {
     pub submitted_pass_count: u32,
     pub merged_pass_count: u32,
     pub submitted_draw_count: u32,
+    pub submitted_scene_draw_count: u32,
+    pub submitted_triangle_count: u64,
     pub submitted_indirect_count: u32,
     pub pending_pipeline_count: u32,
     pub first_missing_object_id: u32,
@@ -543,11 +547,20 @@ pub(crate) fn plan_and_lower_frame(
                 }
                 pass_index += 1;
             }
-            CMD_RASTER_NATIVE_UI if word_len != 3 => return Err(PlanError::MalformedStream),
+            CMD_RASTER_NATIVE_UI if word_len != 3 && word_len != 4 => {
+                return Err(PlanError::MalformedStream);
+            }
             CMD_GENERATE_MIPS | CMD_REQUEST_READBACK | CMD_RASTER_NATIVE_UI => {
                 if word_len >= 2 {
                     let tex = input_cmds[cursor + 1];
                     if let Some(idx) = find_temp_idx(&temps, tex) {
+                        temps[idx].first_pass = temps[idx].first_pass.min(pass_index);
+                        temps[idx].last_pass = temps[idx].last_pass.max(pass_index);
+                    }
+                }
+                if opcode == CMD_RASTER_NATIVE_UI && word_len == 4 {
+                    let bg_tex = input_cmds[cursor + 3];
+                    if let Some(idx) = find_temp_idx(&temps, bg_tex) {
                         temps[idx].first_pass = temps[idx].first_pass.min(pass_index);
                         temps[idx].last_pass = temps[idx].last_pass.max(pass_index);
                     }
@@ -867,14 +880,19 @@ pub(crate) fn plan_and_lower_frame(
                         out_phys_cmds.push(0);
                         out_phys_cmds.push(0);
                         out_phys_cmds.push(0);
+                        draw_stats.submitted_triangles +=
+                            draw_primitive_triangles(mesh.topology, mesh.index_count, 1);
                     } else {
                         out_phys_cmds.push(cmd_header(PHYS_DRAW, 5));
                         out_phys_cmds.push(mesh.vertex_count);
                         out_phys_cmds.push(1);
                         out_phys_cmds.push(0);
                         out_phys_cmds.push(0);
+                        draw_stats.submitted_triangles +=
+                            draw_primitive_triangles(mesh.topology, mesh.vertex_count, 1);
                     }
                     draw_stats.submitted_draws += 1;
+                    draw_stats.submitted_scene_draws += 1;
                 }
             }
             CMD_END_RENDER_PASS => {
@@ -950,9 +968,16 @@ pub(crate) fn plan_and_lower_frame(
             }
             CMD_RASTER_NATIVE_UI => {
                 last_pass_sig = None;
-                out_phys_cmds.push(cmd_header(PHYS_RASTER_NATIVE_UI, 3));
-                out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 1])?);
-                out_phys_cmds.push(input_cmds[cursor + 2]);
+                if word_len == 4 {
+                    out_phys_cmds.push(cmd_header(PHYS_RASTER_NATIVE_UI, 4));
+                    out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 1])?);
+                    out_phys_cmds.push(input_cmds[cursor + 2]);
+                    out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 3])?);
+                } else {
+                    out_phys_cmds.push(cmd_header(PHYS_RASTER_NATIVE_UI, 3));
+                    out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 1])?);
+                    out_phys_cmds.push(input_cmds[cursor + 2]);
+                }
             }
             CMD_REQUEST_READBACK => {
                 last_pass_sig = None;
@@ -982,11 +1007,17 @@ pub(crate) fn plan_and_lower_frame(
                 out_phys_cmds.push(cmd_header(PHYS_DRAW, 5));
                 out_phys_cmds.extend_from_slice(&input_cmds[cursor + 1..cursor + 5]);
                 draw_stats.submitted_draws += 1;
+                draw_stats.submitted_scene_draws += 1;
+                draw_stats.submitted_triangles +=
+                    draw_primitive_triangles(0, input_cmds[cursor + 1], input_cmds[cursor + 2]);
             }
             CMD_RHI_DRAW_INDEXED => {
                 out_phys_cmds.push(cmd_header(PHYS_DRAW_INDEXED, 6));
                 out_phys_cmds.extend_from_slice(&input_cmds[cursor + 1..cursor + 6]);
                 draw_stats.submitted_draws += 1;
+                draw_stats.submitted_scene_draws += 1;
+                draw_stats.submitted_triangles +=
+                    draw_primitive_triangles(0, input_cmds[cursor + 1], input_cmds[cursor + 2]);
             }
             CMD_RHI_DRAW_INDIRECT => {
                 out_phys_cmds.push(cmd_header(PHYS_DRAW_INDIRECT, 3));
@@ -1032,6 +1063,8 @@ pub(crate) fn plan_and_lower_frame(
     }
 
     stats.submitted_draw_count = draw_stats.submitted_draws;
+    stats.submitted_scene_draw_count = draw_stats.submitted_scene_draws;
+    stats.submitted_triangle_count = draw_stats.submitted_triangles;
     stats.submitted_indirect_count = draw_stats.submitted_indirect;
     stats.pending_pipeline_count = draw_stats.pending_pipelines;
     stats.first_missing_object_id = draw_stats.first_missing_object_id;

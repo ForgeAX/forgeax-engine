@@ -56,7 +56,7 @@ const DOMAIN_DEPENDENCY = new Map([
   ...['ChildOf', 'Children', 'Name', 'Transform', 'scenePlugin', 'propagateTransforms'].map(
     (symbol) => [symbol, '@forgeax/engine-scene'],
   ),
-  ...['Skin', 'resolveSkinJoints'].map((symbol) => [symbol, '@forgeax/engine-skinning']),
+  ...['Skin', 'resolveSkinJoints'].map((symbol) => [symbol, '@forgeax/engine-geometry/skinning']),
   ...[
     'AnimationPlayer',
     'animationPlugin',
@@ -264,7 +264,7 @@ export function preflight(rootDirectory) {
       .sort()
       .map((channel) => [channel, rows.filter((row) => row.channel === channel).length]),
   );
-  const packageNames = ['scene', 'skinning', 'animation', 'render'];
+  const packageNames = ['scene', 'geometry', 'animation', 'render'];
   const packageChecks = packageNames.map((name) => {
     const path = join(root, 'packages', name, 'package.json');
     return {

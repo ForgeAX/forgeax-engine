@@ -6,7 +6,7 @@ import { baseTsupConfig } from '../../config/tsup.base';
 export default defineConfig({
   ...baseTsupConfig,
   entry: [
-    'src/index.ts',
+    'src/index.ts', 'src/debug-draw/index.ts',
     'src/authoring.ts',
     'src/debug-view/index.ts',
     'src/internal.ts',
@@ -27,7 +27,7 @@ export default defineConfig({
   // render-system-no-camera failure in real app consumers.
   external: [
     '@forgeax/engine-ecs',
-    '@forgeax/engine-graphics-extras',
+    '@forgeax/engine-assets-runtime',
     '@forgeax/engine-math',
     '@forgeax/engine-pack',
     '@forgeax/engine-render-kernel',

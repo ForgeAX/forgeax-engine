@@ -38,7 +38,10 @@ export interface NativeV8VitePlugin {
 export const DEFAULT_ZERO_WASM_STUBS: readonly string[] = [
   '../pkg/ui-native.mjs',
   '../pkg/basis_transcoder.mjs',
-  '../pkg/wgpu_wasm.js',
+  '../pkg/render_wasm.js',
+  '../pkg/rapier-native.mjs',
+  '../pkg/rapier.mjs',
+  '../pkg/rapier-simd.mjs',
 ];
 
 export interface ResolveForgeaxEngineRootOptions {
@@ -101,8 +104,50 @@ export function createDefaultEnginePackageAliases(
       engineRoot,
       'packages/runtime/dist/internal-backend-selection.mjs',
     ),
+    '@forgeax/engine/physics': resolve(engineRoot, 'packages/physics/dist/index.mjs'),
+    '@forgeax/engine/physics-rapier3d': resolve(
+      engineRoot,
+      'packages/physics-rapier3d/dist/index.mjs',
+    ),
+    '@forgeax/engine/physics-rapier3d/native': resolve(
+      engineRoot,
+      'packages/physics-rapier3d/dist/native.mjs',
+    ),
+    '@forgeax/engine/physics-rapier2d': resolve(
+      engineRoot,
+      'packages/physics-rapier2d/dist/index.mjs',
+    ),
+    '@forgeax/engine/physics-rapier2d/native': resolve(
+      engineRoot,
+      'packages/physics-rapier2d/dist/native.mjs',
+    ),
+    '@forgeax/engine-physics': resolve(engineRoot, 'packages/physics/dist/index.mjs'),
+    '@forgeax/engine-physics/rapier': resolve(engineRoot, 'packages/physics/dist/rapier.mjs'),
+    '@forgeax/engine-physics-rapier3d': resolve(
+      engineRoot,
+      'packages/physics-rapier3d/dist/index.mjs',
+    ),
+    '@forgeax/engine-physics-rapier3d/native': resolve(
+      engineRoot,
+      'packages/physics-rapier3d/dist/native.mjs',
+    ),
+    '@forgeax/engine-physics-rapier3d/wasm-runtime': resolve(
+      engineRoot,
+      'packages/physics-rapier3d/dist/native.mjs',
+    ),
+    '@forgeax/engine-physics-rapier2d': resolve(
+      engineRoot,
+      'packages/physics-rapier2d/dist/index.mjs',
+    ),
+    '@forgeax/engine-physics-rapier2d/native': resolve(
+      engineRoot,
+      'packages/physics-rapier2d/dist/native.mjs',
+    ),
+    '@forgeax/engine-physics-rapier2d/wasm-runtime': resolve(
+      engineRoot,
+      'packages/physics-rapier2d/dist/native.mjs',
+    ),
     '@forgeax/engine-codec': resolve(engineRoot, 'packages/codec/dist/index.mjs'),
-    '@forgeax/engine-rhi': resolve(engineRoot, 'packages/rhi/dist/index.mjs'),
     '@forgeax/engine-types': resolve(engineRoot, 'packages/types/dist/index.mjs'),
     '@forgeax/engine-platform': resolve(engineRoot, 'packages/platform/dist/index.mjs'),
     ...overrides,
@@ -168,7 +213,7 @@ export function createNativeV8ZeroNodePlugin(
     },
     load(id: string) {
       if (id.startsWith('\0zero-wasm-stub:')) {
-        return 'export default function() { throw new Error("WASM fallback disabled in Zero-Node V8 Host"); }';
+        return 'export const artifact = Object.freeze({ bytes: 0, sha256: "" }); export async function instantiate() { throw new Error("WASM fallback disabled in Zero-Node V8 Host"); } export default function() { throw new Error("WASM fallback disabled in Zero-Node V8 Host"); }';
       }
       return null;
     },

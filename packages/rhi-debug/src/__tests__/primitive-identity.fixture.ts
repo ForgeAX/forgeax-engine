@@ -1,7 +1,12 @@
-import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
+import {
+  attachGpuDeviceRecorder,
+  buildFrameModel,
+  decodeTape,
+  openReplay,
+  requestReplayBackend,
+} from '../index';
 import { readbackTexturePixels } from '../readback';
-import { replayDeviceRequest } from '../replay/device-request';
-import * as webgpu from '../webgpu-adapter/index';
+import { ambientGpu, requestRealGpuAdapter } from './helpers/real-gpu-device';
 
 function equal(actual: unknown, expected: unknown, label: string): void {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
@@ -30,36 +35,33 @@ struct Vertex {
 
 /** Real raster identity: draw-local primitive IDs, firstInstance, MASK and fresh replay. */
 export async function verifyPrimitiveIdentity() {
-  const recorder = attachRecorder(webgpu).unwrap();
-  const adapter = (await recorder.backend.rhi.requestAdapter()).unwrap();
-  if (!adapter.features.has('primitive-index')) {
-    (await recorder.dispose()).unwrap();
+  const adapter = await requestRealGpuAdapter();
+  if (!adapter.features?.has('primitive-index')) {
     return { status: 'unavailable' as const, reason: 'primitive-index' };
   }
-  const device = (await adapter.requestDevice({ requiredFeatures: ['primitive-index'] })).unwrap();
-  const shader = (await recorder.backend.createShaderModule(device, { code: SOURCE })).unwrap();
-  const texture = device
-    .createTexture({
-      label: 'visible-primitive-identity',
-      size: { width: 8, height: 8, depthOrArrayLayers: 1 },
-      format: 'rg32uint',
-      usage: 0x11,
-    })
-    .unwrap();
-  const view = device.createTextureView(texture, {}).unwrap();
-  const indices = device.createBuffer({ size: 24, usage: 0x18 }).unwrap();
-  device.queue.writeBuffer(indices, 0, new Uint32Array([0, 1, 2, 3, 4, 5])).unwrap();
-  const pipeline = device
-    .createRenderPipeline({
-      layout: 'auto',
-      vertex: { module: shader, entryPoint: 'vs', buffers: [] },
-      fragment: { module: shader, entryPoint: 'fs', targets: [{ format: 'rg32uint' }] },
-      primitive: { topology: 'triangle-list' },
-    })
-    .unwrap();
+  const device = await adapter.requestDevice({
+    requiredFeatures: ['primitive-index' as GPUFeatureName],
+  });
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
+  const shader = device.createShaderModule({ code: SOURCE });
+  const texture = device.createTexture({
+    label: 'visible-primitive-identity',
+    size: { width: 8, height: 8, depthOrArrayLayers: 1 },
+    format: 'rg32uint',
+    usage: 0x11,
+  });
+  const view = texture.createView({});
+  const indices = device.createBuffer({ size: 24, usage: 0x18 });
+  device.queue.writeBuffer(indices, 0, new Uint32Array([0, 1, 2, 3, 4, 5]));
+  const pipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shader, entryPoint: 'vs', buffers: [] },
+    fragment: { module: shader, entryPoint: 'fs', targets: [{ format: 'rg32uint' }] },
+    primitive: { topology: 'triangle-list' },
+  });
   const capture = recorder.captureFrame();
   (await recorder.frameBoundary()).unwrap();
-  const encoder = device.createCommandEncoder({}).unwrap();
+  const encoder = device.createCommandEncoder({});
   const pass = encoder.beginRenderPass({
     colorAttachments: [
       {
@@ -76,7 +78,7 @@ export async function verifyPrimitiveIdentity() {
   pass.setIndexBuffer(indices, 'uint32');
   pass.drawIndexed(3, 1, 3, 0, 9);
   pass.end();
-  device.queue.submit([encoder.finish().unwrap()]).unwrap();
+  device.queue.submit([encoder.finish()]);
   await device.queue.onSubmittedWorkDone();
   (await recorder.frameBoundary()).unwrap();
   const captured = (await capture).unwrap();
@@ -91,15 +93,8 @@ export async function verifyPrimitiveIdentity() {
   const resource = model.works[0]?.attachments?.colorViewHandleIds[0];
   if (resource === undefined) throw new Error('missing identity attachment');
 
-  const freshAdapter = (await webgpu.rhi.requestAdapter()).unwrap();
-  const descriptor = replayDeviceRequest(tape, freshAdapter.features, {});
-  const fresh = (await freshAdapter.requestDevice(descriptor)).unwrap();
-  const replay = (
-    await openReplay(tape, {
-      device: fresh,
-      createShaderModule: webgpu.createShaderModule,
-    })
-  ).unwrap();
+  const freshBackend = (await requestReplayBackend(tape, ambientGpu())).unwrap();
+  const replay = (await openReplay(tape, freshBackend)).unwrap();
   try {
     const before = (await replay.readResourceAtWork(resource, 0)).unwrap();
     const after = (await replay.readResourceAtWork(resource, 1)).unwrap();
@@ -113,7 +108,6 @@ export async function verifyPrimitiveIdentity() {
     equal(pixel(before.bytes, 1, 6), [0xf000000a, 0], 'first draw (1, 6)');
     equal(pixel(before.bytes, 6, 5), [0xf000000a, 1], 'first draw (6, 5)');
     equal(pixel(before.bytes, 3, 2), [0, 0], 'first draw (3, 2)');
-    // firstIndex selects the second source triangle, but the draw's primitive index restarts.
     equal(pixel(after.bytes, 6, 1), [0xf0000009, 0], 'second draw (6, 1)');
     equal(pixel(after.bytes, 6, 5), [0xf000000a, 1], 'second draw (6, 5)');
     equal([...after.bytes], [...live], 'live/fresh replay bytes');
@@ -128,5 +122,9 @@ export async function verifyPrimitiveIdentity() {
   } finally {
     (await replay.dispose()).unwrap();
     (await recorder.dispose()).unwrap();
+    freshBackend.dispose();
+    indices.destroy();
+    texture.destroy();
+    device.destroy();
   }
 }

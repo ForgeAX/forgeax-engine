@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { splitPlanarPolygon } from '../planar-split.ts';
 import type { P3 } from '../vec.ts';
+import { splitPlanarPolygon } from './helpers/planar-split';
 
 const TOL = 1e-7;
 // Unit square in the z = 0 plane, counter-clockwise seen from +z.

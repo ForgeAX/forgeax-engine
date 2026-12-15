@@ -5,7 +5,7 @@ import {
   createEngineWorkspaceRuntime,
   type EngineWorkspaceAsset,
   type EngineWorkspaceProjectLifecycle,
-} from '@forgeax/engine-app';
+} from '@forgeax/engine-app/workspace';
 import type { ArtifactRef, JsonValue, ToolTerminal } from '@forgeax/engine-tool-runtime';
 import { createBrowserCapture } from '../browser-capture.js';
 import { completeCommand, failToolRun, rejectCommand } from '../types.js';

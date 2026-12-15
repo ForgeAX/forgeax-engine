@@ -176,9 +176,7 @@ describe('Direct-kernel primary directional shadow map exposure & TSL compat', (
       expect(sun.shadow.map?.height).toBe(sun.shadow.map?.width);
       expect(sun.shadow.map?.depthTexture).toBeDefined();
       const graphInfo = renderer.getKernelSceneRenderer()?.inspectGraph();
-      expect(graphInfo?.passes.some((p) => p.name === 'standard-primary-shadow-extract')).toBe(
-        true,
-      );
+      expect(graphInfo?.passes.some((p) => p.name.startsWith('standard-shadow-csm'))).toBe(true);
 
       // Frame 2: swap placeholder TextureNode.value live to sun.shadow.map.depthTexture!
       if (sun.shadow.map?.depthTexture) {

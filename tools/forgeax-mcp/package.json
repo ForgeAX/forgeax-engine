@@ -14,12 +14,12 @@
     "@modelcontextprotocol/ext-apps": "1.7.5",
     "@modelcontextprotocol/sdk": "1.32.1",
     "@openai/mcp-extensions": "0.1.0",
-    "@forgeax/engine-host": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
     "ws": "^8.23.1",
     "vite": "8.3.5",
     "typescript": "6.0.3",
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "@forgeax/engine-devkit": "workspace:*"
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "2.3.1",

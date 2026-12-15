@@ -1,7 +1,7 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { buildGlyphMeshAsset, layoutGlyphText } from '@forgeax/engine-graphics-extras';
+import { buildGlyphMeshAsset, layoutGlyphText } from '@forgeax/engine-font';
 import { type FontAsset, type MeshAsset, TextError } from '@forgeax/engine-types';
 import { GlyphText } from './components/glyph-text';
 

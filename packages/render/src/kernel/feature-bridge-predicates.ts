@@ -57,7 +57,7 @@ export interface AdaptRenderFeatureOptions {
   /** Optional provider returning the current renderer device generation (defaults to `1`). */
   readonly getDeviceGeneration?: (() => number) | undefined;
   /** Optional physical RHI capabilities (e.g. `compute`/`storageBuffer` false on WebGL2). */
-  readonly caps?: Partial<import('@forgeax/engine-rhi').RhiCaps> | undefined;
+  readonly caps?: Partial<import('@forgeax/engine-types/internal/rhi').RhiCaps> | undefined;
   readonly onError?: ((error: unknown) => void) | undefined;
 }
 

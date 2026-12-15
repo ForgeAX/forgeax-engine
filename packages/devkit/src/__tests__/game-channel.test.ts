@@ -50,6 +50,9 @@ it('connects isolated frontend/source ports through the generated App options an
       resolve(root, '.forgeax/generated/execution-bootstrap.ts'),
       'utf8',
     );
+    // A project that does not declare `devkitAppOptions.water` never loads the water package.
+    expect(generated).not.toContain('@forgeax/engine/water');
+    expect(bootstrap).not.toContain('@forgeax/engine/water');
     const pluginStart = generated.indexOf('const appBootstrapPlugin =');
     const applyStart =
       generated.indexOf('async apply(ctx) {', pluginStart) + 'async apply(ctx) {'.length;

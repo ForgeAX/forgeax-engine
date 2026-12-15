@@ -5,8 +5,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cylinder } from '../../src/brep/build.ts';
-import { type Clearance, clearanceBetween } from '../../src/brep/query/clearance.ts';
-import { shapeLowerBound } from '../../src/brep/query/distance.ts';
+import { type Clearance, clearanceBetween } from '../../src/brep/query.ts';
+import { shapeLowerBound } from '../../src/brep/query.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { PART_PALETTE, paletteAt } from '../brep-kit/colors.ts';

@@ -39,10 +39,7 @@ const output = resolve(root, option('--out', 'shared-build-inputs'));
 const compiled = process.argv.includes('--compiled-shaders');
 const staging = join(output, '.build');
 const virtualEntry = 'virtual:forgeax/repo-build-inputs-entry';
-const sourceRoots = [
-  join(root, 'packages/shader/src'),
-  join(root, 'packages/vfx-render/src/shaders'),
-];
+const sourceRoots = [join(root, 'packages/shader/src'), join(root, 'packages/vfx/src/shaders')];
 
 function files(directory) {
   if (!statSync(directory).isDirectory()) return [];

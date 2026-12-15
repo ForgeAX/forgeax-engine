@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { createShaderModule, rhi as nullRhi } from '../null-adapter/index';
 import {
   concatParts,
   decodeTape,
@@ -12,7 +11,8 @@ import {
   TAPE_PREAMBLE_BYTES,
 } from '../protocol/codec';
 import type { Tape } from '../protocol/types';
-import { attachRecorder } from '../recorder/session';
+import { attachGpuDeviceRecorder } from '../recorder/gpu-device';
+import { createStubGpuDevice } from './helpers/stub-gpu-device';
 
 function blob(seed: number, size: number) {
   const bytes = new Uint8Array(size).map((_, i) => (i * 13 + seed) & 255);
@@ -36,7 +36,6 @@ describe('streamed tape container', () => {
     const whole = encodeTape(sample).unwrap();
     expect(parts.byteLength).toBe(whole.byteLength);
     expect(concatParts(parts.parts, parts.byteLength)).toEqual(whole);
-    // Payload parts borrow the blob buffers instead of copying them.
     expect(parts.parts.slice(1).map((part) => part.buffer)).toContain(
       sample.blobs[2]?.bytes.buffer,
     );
@@ -85,13 +84,11 @@ describe('streamed tape container', () => {
   });
 
   it('keeps the assembled capture valid after the recorder releases its pool', async () => {
-    const attachment = attachRecorder({ rhi: nullRhi, createShaderModule }).unwrap();
-    const device = (
-      await (await attachment.backend.rhi.requestAdapter()).unwrap().requestDevice()
-    ).unwrap();
+    const device = createStubGpuDevice();
+    const attachment = (await attachGpuDeviceRecorder(device)).unwrap();
     const pending = attachment.captureFrame();
     (await attachment.frameBoundary()).unwrap();
-    const buffer = device.createBuffer({ size: 256, usage: 8 | 4 }).unwrap();
+    const buffer = device.createBuffer({ size: 256, usage: 8 | 4 });
     device.queue.writeBuffer(buffer, 0, new Uint8Array(256).fill(9));
     (await attachment.frameBoundary()).unwrap();
     const captured = (await pending).unwrap();

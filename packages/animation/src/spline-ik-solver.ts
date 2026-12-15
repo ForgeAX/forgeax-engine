@@ -1,6 +1,6 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { quat, type Vec3Like, vec3 } from '@forgeax/engine-math';
-import type { PreparedPath } from '@forgeax/engine-path';
+import type { PreparedPath } from '@forgeax/engine-navigation/path';
 import { ChildOf } from '@forgeax/engine-scene';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { AnimationBindingError, SplineIKError } from './errors';

@@ -15,6 +15,7 @@ export const CONTENT_BROWSER_ACTIONS = Object.freeze({
   toggleFavorite: 'content-browser.favorite.toggle',
   toggleSourceGroup: 'content-browser.source-group.toggle',
   toggleDetailPanel: 'content-browser.detail-panel.toggle',
+  toggleEngineContent: 'content-browser.engine-content.toggle',
   togglePackExpansion: 'content-browser.pack.expand.toggle',
   showContextMenu: 'content-browser.context-menu.show',
   copyPath: 'content-browser.copy-path',

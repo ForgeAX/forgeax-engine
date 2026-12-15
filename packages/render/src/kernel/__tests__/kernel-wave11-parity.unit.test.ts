@@ -14,6 +14,7 @@ import {
 import { Transform, WaterBodyInstance } from '@forgeax/engine-scene';
 import { Terrain, terrainSurfaceHeight } from '@forgeax/engine-terrain';
 import { ok, type WaterBodyAsset } from '@forgeax/engine-types';
+import { kernelWater } from '@forgeax/engine-water/render';
 import { describe, expect, it } from 'vitest';
 import { Camera, perspective } from '../../components/camera';
 import { DirectionalLight } from '../../components/directional-light';
@@ -206,6 +207,7 @@ describeNative('Wave 11 parity on NativeRenderKernel (Metal GPU)', () => {
   it('renders animated ECS WaterBodyInstance surfaces and removes them cleanly on despawn', async () => {
     const kernel = createNativeRenderKernel({ width: 96, height: 96, headless: true }).unwrap();
     const host = createKernelRenderHost(kernel, {
+      water: kernelWater,
       headless: true,
       outputFormat: 'rgba8unorm',
     }).unwrap();

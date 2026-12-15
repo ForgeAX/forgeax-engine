@@ -29,7 +29,13 @@ const Target = defineComponent('ReplicaTargetView', {
   target: { type: 'shared<ReplicaSurface>' },
 });
 
+const Spin = defineComponent('ReplicaSpin', {
+  quat: { type: 'array<f32, 4>', default: new Float32Array([0, 0, 0, 1]) },
+});
+
 const DECLARED = [Pose, Flag, Link, Label, MeshRef] as unknown as readonly Component[];
+/** Pose mixes a fixed-size array with a scalar; Spin holds only a fixed-size array. */
+const PACKED = [Pose, Spin] as unknown as readonly Component[];
 const ASSET_OFFSET = 1000;
 
 /** Accepts every handle; the replica translates handles, it does not own assets. */
@@ -203,6 +209,49 @@ describe('World replica', () => {
     expect(resent.delta.sections[0]?.entities.length).toBe(2000);
   });
 
+  it('sends each fixed-size numeric array field of a section as one array', () => {
+    const source = new World();
+    const target = new World();
+    const a = source.spawn({ component: Pose, data: { pos: [1, 2, 3], speed: 4 } }).unwrap();
+    const b = source.spawn({ component: Pose, data: { pos: [5, 6, 7], speed: 8 } }).unwrap();
+    const c = source.spawn({ component: Spin, data: { quat: [0, 0, 0, 1] } }).unwrap();
+    const replicaSource = createWorldReplicaSource(source, PACKED);
+    const replica = createWorldReplica(target, PACKED);
+    const first = replicaSource.read();
+    replica.apply(first.delta).unwrap();
+    first.accept();
+
+    source.set(a, Pose, { pos: [9, 9, 9] }).unwrap();
+    source.set(b, Pose, { pos: [10, 11, 12], speed: 13 }).unwrap();
+    source.set(c, Spin, { quat: [0, 1, 0, 0] }).unwrap();
+    const { delta } = replicaSource.read();
+    const pose = delta.sections.find((section) => section.component === 0);
+    const spin = delta.sections.find((section) => section.component === 1);
+    // Rows keep only the other fields; a section of array fields only carries no rows.
+    expect(pose?.packed?.pos).toEqual(new Float32Array([9, 9, 9, 10, 11, 12]));
+    expect(pose?.values).toEqual([{ speed: 4 }, { speed: 13 }]);
+    expect(spin?.packed?.quat).toEqual(new Float32Array([0, 1, 0, 0]));
+    expect(spin?.values).toBeUndefined();
+
+    replica.apply(structuredClone(delta)).unwrap();
+    const local = (entity: EntityHandle) => replica.entity(entity) as EntityHandle;
+    expect(Array.from(target.get(local(a), Pose).unwrap().pos)).toEqual([9, 9, 9]);
+    expect(Array.from(target.get(local(b), Pose).unwrap().pos)).toEqual([10, 11, 12]);
+    expect(target.get(local(b), Pose).unwrap().speed).toBe(13);
+    expect(Array.from(target.get(local(c), Spin).unwrap().quat)).toEqual([0, 1, 0, 0]);
+  });
+
+  it('rejects a section whose packed fields do not match its rows', () => {
+    const source = new World();
+    source.spawn({ component: Spin, data: { quat: [0, 0, 0, 1] } }).unwrap();
+    const { delta } = createWorldReplicaSource(source, PACKED).read();
+    const spin = delta.sections.find((section) => section.component === 1);
+    if (spin?.packed === undefined) throw new Error('expected a packed Spin section');
+    spin.packed.quat = new Float32Array(3);
+    const applied = createWorldReplica(new World(), PACKED).apply(delta);
+    expect(applied.ok ? undefined : applied.error.code).toBe('replica-section-shape');
+  });
+
   it('resolves an asset reference once its asset arrives', () => {
     const source = new World({ assets: assetOwner('source') });
     const target = new World({ assets: assetOwner('target') });
@@ -219,6 +268,39 @@ describe('World replica', () => {
     held.set(7, 70);
     expect(replica.resolveReferences().unwrap()).toBe(0);
     expect(target.get(local, MeshRef).unwrap().mesh).toBe(70);
+  });
+
+  it('writes again only the deferred rows whose references gained a counterpart', () => {
+    const source = new World({ assets: assetOwner('source') });
+    const target = new World({ assets: assetOwner('target') });
+    const waiting = source.spawn({ component: MeshRef, data: { mesh: 7 } } as never).unwrap();
+    const arriving = source.spawn({ component: MeshRef, data: { mesh: 8 } } as never).unwrap();
+    const held = new Map<number, number>();
+    const replica = createWorldReplica(target, DECLARED, {
+      remapAsset: (handle) => held.get(handle) ?? 0,
+    });
+    const read = createWorldReplicaSource(source, DECLARED).read();
+    expect(replica.apply(read.delta).unwrap().pendingReferences).toBe(2);
+    // The receiver World's own edits, as a later reader of it would see them.
+    const edits = createWorldReplicaSource(target, DECLARED);
+    edits.read().accept();
+
+    held.set(8, 80);
+    expect(replica.resolveReferences().unwrap()).toBe(1);
+    const after = edits.read();
+    expect(after.delta.sections.map((section) => section.entities)).toEqual([
+      [replica.entity(arriving)],
+    ]);
+    after.accept();
+    expect(target.get(replica.entity(arriving) as EntityHandle, MeshRef).unwrap().mesh).toBe(80);
+
+    // Nothing new arrived: no row is written.
+    expect(replica.resolveReferences().unwrap()).toBe(1);
+    expect(edits.read().delta.sections).toEqual([]);
+
+    held.set(7, 70);
+    expect(replica.resolveReferences().unwrap()).toBe(0);
+    expect(target.get(replica.entity(waiting) as EntityHandle, MeshRef).unwrap().mesh).toBe(70);
   });
 
   it('withholds a row while it binds a process-local reference', () => {

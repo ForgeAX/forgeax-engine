@@ -9,6 +9,9 @@ export default defineProject({
     include: ['__tests__/**/*.test.ts', 'src/**/__tests__/**/*.test.ts'],
     environment: 'node',
     name: '@forgeax/engine-physics-rapier3d',
+    setupFiles: process.env.FORGEAX_TEST_PHYSICS_BACKEND
+      ? ['./src/__tests__/support/dual-backend.ts']
+      : [],
     typecheck: {
       enabled: true,
       tsconfig: './tsconfig.json',

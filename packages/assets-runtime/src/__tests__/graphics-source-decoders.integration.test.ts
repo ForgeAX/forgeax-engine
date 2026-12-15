@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
+import { videoContribution } from '@forgeax/engine-assets-runtime';
 import { fontContribution } from '@forgeax/engine-font';
-import { tilesetContribution, videoContribution } from '@forgeax/engine-graphics-extras';
+import { tilesetContribution } from '@forgeax/engine-geometry';
 import { textureContribution } from '@forgeax/engine-image';
 import { samplerContribution } from '@forgeax/engine-render';
 import {

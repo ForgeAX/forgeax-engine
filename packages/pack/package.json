@@ -75,7 +75,35 @@
       "node": "./dist/scriptable-pack-node.mjs",
       "default": null
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./ddc": {
+      "types": "./dist/ddc/index.d.ts",
+      "node": {
+        "import": "./dist/ddc/index.mjs"
+      },
+      "default": null
+    },
+    "./ddc/key": {
+      "types": "./dist/ddc/key.d.ts",
+      "node": {
+        "import": "./dist/ddc/key.mjs"
+      },
+      "default": null
+    },
+    "./ddc/entry-store": {
+      "types": "./dist/ddc/entry-store.d.ts",
+      "node": {
+        "import": "./dist/ddc/entry-store.mjs"
+      },
+      "default": null
+    },
+    "./ddc/errors": {
+      "types": "./dist/ddc/errors.d.ts",
+      "node": {
+        "import": "./dist/ddc/errors.mjs"
+      },
+      "default": null
+    }
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",

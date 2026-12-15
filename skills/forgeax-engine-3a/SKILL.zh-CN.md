@@ -74,7 +74,7 @@
 |:--|:--|:--|
 | 主光 | `DirectionalLight { direction, color, intensity, castShadow: true }`，仰角 20~40° | `castShadow` 默认 `false` |
 | 阴影 | `cascadeCount: 3–4`、`shadowDistance`、`shadowFilter: DirectionalShadowFilterValue.pcssMedium`、`contactShadowLength: 0.3` | 密集草丛/碎石设 `ShadowParticipation: { cast: false }` |
-| 天空与环境光 | `Atmosphere {}` + 无资产 `Skylight {}` | 环境光随太阳变化；可用 `dev look --samples` 把亮暗比控制在约 6:1~8:1（阴影死黑时提高 `Skylight.intensity`） |
+| 天空与环境光 | `Atmosphere {}` + 无资产 `Skylight {}` | 环境光即可见天空。用 `dev look --samples` 测量受光与阴影地面之比：默认值在 50° 太阳下约为 4:1。降低 `Skylight.intensity` 可得到更硬的阴影（0.5 约为 6:1；天空反射同步变暗） |
 | 相机 | `tonemap: TONEMAP_ACES_FILMIC`、`antialias: ANTIALIAS_TAA`（轻负载可用 `FXAA`/`SMAA`） | `far` 需覆盖远山网格 |
 | Bloom | `bloom: BLOOM_ENABLED, bloomThreshold: 1, bloomIntensity: 0.2–0.3` | 默认阈值容易整屏泛光 |
 | 大气雾 | 有 `Atmosphere` 时 `Fog.color` 保持接近黑色 | `Atmosphere` 下 `Fog.color` 为叠加光，亮色雾会把远处洗白 |

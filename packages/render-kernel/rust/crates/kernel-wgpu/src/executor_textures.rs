@@ -78,6 +78,10 @@ impl WgpuKernelExecutor {
         desc: &NativeTextureDesc,
         bytes: Option<&[u8]>,
     ) -> bool {
+        if desc.prefilter_env_cubemap {
+            self.create_texture(tex_id, desc, bytes);
+            return false;
+        }
         let format = decode_format_code(desc.format_code);
         let (bw, bh) = format.block_dimensions();
         let raw_w = desc.width.max(1);
@@ -94,8 +98,9 @@ impl WgpuKernelExecutor {
             | wgpu::TextureUsages::COPY_SRC;
 
         let reusable = self.textures.get(&tex_id).and_then(|existing| {
-            if existing.width == width
-                && existing.height == height
+            let dimensions_match = (existing.width == raw_w && existing.height == raw_h)
+                || (existing.width == width && existing.height == height);
+            if dimensions_match
                 && existing.format == format
                 && existing.samples == sample_count
                 && sample_count == 1
@@ -123,6 +128,279 @@ impl WgpuKernelExecutor {
         false
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "android",
+        target_os = "linux"
+    ))]
+    fn try_create_unaligned_compressed_texture_for_api<A: wgpu::hal::Api>(
+        device: &wgpu::Device,
+        desc: &wgpu::TextureDescriptor<'_>,
+    ) -> Option<wgpu::Texture> {
+        use wgpu::hal::Device as _;
+        let hal_desc = wgpu::hal::TextureDescriptor {
+            label: desc.label,
+            size: desc.size,
+            mip_level_count: desc.mip_level_count,
+            sample_count: desc.sample_count,
+            dimension: desc.dimension,
+            format: desc.format,
+            usage: wgpu::TextureUses::RESOURCE
+                | wgpu::TextureUses::COPY_DST
+                | wgpu::TextureUses::COPY_SRC,
+            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            view_formats: Vec::new(),
+        };
+        // The HAL device and the imported texture belong to the same wgpu device.
+        let hal_tex = unsafe {
+            let hal_dev = device.as_hal::<A>()?;
+            hal_dev.create_texture(&hal_desc).ok()?
+        };
+        Some(unsafe {
+            device.create_texture_from_hal::<A>(hal_tex, desc, wgpu::TextureUses::UNINITIALIZED)
+        })
+    }
+
+    fn try_create_unaligned_compressed_texture(
+        &self,
+        desc: &wgpu::TextureDescriptor<'_>,
+    ) -> Option<wgpu::Texture> {
+        let limits = self.device.limits();
+        if !self
+            .device
+            .features()
+            .contains(desc.format.required_features())
+            || desc.size.width > limits.max_texture_dimension_2d
+            || desc.size.height > limits.max_texture_dimension_2d
+            || desc.size.depth_or_array_layers > limits.max_texture_array_layers
+        {
+            return None;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Some(tex) = Self::try_create_unaligned_compressed_texture_for_api::<
+            wgpu::hal::api::Metal,
+        >(&self.device, desc)
+        {
+            return Some(tex);
+        }
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if let Some(tex) = Self::try_create_unaligned_compressed_texture_for_api::<
+            wgpu::hal::api::Vulkan,
+        >(&self.device, desc)
+        {
+            return Some(tex);
+        }
+        #[cfg(target_os = "android")]
+        if let Some(tex) = Self::try_create_unaligned_compressed_texture_for_api::<
+            wgpu::hal::api::Gles,
+        >(&self.device, desc)
+        {
+            return Some(tex);
+        }
+        None
+    }
+
+    /// Budget-aware maximum sampled texture dimension on constrained unified-memory iOS devices:
+    /// - Block-compressed (ASTC/BC/ETC2) and multi-layer 2D-Array textures stay capped at 512px.
+    /// - Single-layer uncompressed textures preserve up to 2048px while resident sampled VRAM is
+    ///   lightweight (`< 32 MiB`, e.g. menus, previews, 2D maps), and automatically tighten to
+    ///   512px once heavy 3D world residency reaches `>= 32 MiB`.
+    pub(super) fn mobile_sampled_texture_max_dim(
+        format: wgpu::TextureFormat,
+        _raw_w: u32,
+        _raw_h: u32,
+        layers: u32,
+        live_sampled_tex_bytes: u64,
+    ) -> u32 {
+        const MIB: u64 = 1024 * 1024;
+        let (bw, bh) = format.block_dimensions();
+        if bw > 1 || bh > 1 || layers > 1 {
+            return 512;
+        }
+        if live_sampled_tex_bytes < 32 * MIB {
+            return 2048;
+        }
+        512
+    }
+
+    #[inline]
+    fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
+        static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        LUT.get_or_init(|| {
+            let mut tbl = [0.0f32; 256];
+            for i in 0..256 {
+                let s = (i as f32) / 255.0;
+                tbl[i] = if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                };
+            }
+            tbl
+        })
+    }
+
+    #[inline]
+    fn linear_f32_to_srgb_u8(v: f32) -> u8 {
+        let clamped = v.clamp(0.0, 1.0);
+        let s = if clamped <= 0.0031308 {
+            clamped * 12.92
+        } else {
+            1.055 * clamped.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0 + 0.5) as u8
+    }
+
+    /// Caps oversized 2D / 2D-Array sampled textures on constrained unified-memory iOS devices
+    /// (e.g. 3.58 GB RAM / ~2.05 GiB Jetsam ceiling):
+    /// - Multi-mip block-compressed textures (ASTC/BC/ETC2, both 2D and mip-major 2D-Array):
+    ///   zero-copy leading-mip skip.
+    /// - Oversized non-RT `Rgba8Unorm*` textures: skip leading mips if pre-packed (2D or 2D-Array),
+    ///   or 2x2 box-downsample mip 0 in-place (gamma-correct linear averaging for `Rgba8UnormSrgb`).
+    pub(super) fn cap_mobile_sampled_texture<'a>(
+        format: wgpu::TextureFormat,
+        raw_w: u32,
+        raw_h: u32,
+        layers: u32,
+        mips: u32,
+        bytes: &'a [u8],
+        max_dim: u32,
+    ) -> (u32, u32, u32, std::borrow::Cow<'a, [u8]>) {
+        if max_dim == 0 || (raw_w <= max_dim && raw_h <= max_dim) || raw_w < 4 || raw_h < 4 {
+            return (raw_w, raw_h, mips, std::borrow::Cow::Borrowed(bytes));
+        }
+        let layer_count = layers.max(1) as usize;
+        let (bw, bh) = format.block_dimensions();
+        let block_bytes = format
+            .block_copy_size(None)
+            .unwrap_or_else(|| bytes_per_pixel(format));
+        if (bw > 1 || bh > 1) && mips > 1 {
+            let mut w = raw_w;
+            let mut h = raw_h;
+            let mut rem_mips = mips;
+            let mut off = 0usize;
+            while rem_mips > 1 && (w > max_dim || h > max_dim) {
+                let single_slice =
+                    (w.div_ceil(bw) * block_bytes) as usize * (h.div_ceil(bh) as usize);
+                let slice = single_slice.saturating_mul(layer_count);
+                if slice == 0 || off + slice >= bytes.len() {
+                    break;
+                }
+                off += slice;
+                w = (w >> 1).max(1);
+                h = (h >> 1).max(1);
+                rem_mips -= 1;
+            }
+            return (w, h, rem_mips, std::borrow::Cow::Borrowed(&bytes[off..]));
+        }
+        if matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+        ) {
+            let mip0_bytes = (raw_w as usize)
+                .saturating_mul(raw_h as usize)
+                .saturating_mul(4)
+                .saturating_mul(layer_count);
+            if mip0_bytes == 0 || bytes.len() < mip0_bytes {
+                return (raw_w, raw_h, mips, std::borrow::Cow::Borrowed(bytes));
+            }
+            // Pre-packed multi-mip RGBA8 (2D or mip-major 2D-Array): skip leading mips zero-copy.
+            if mips > 1 && bytes.len() > mip0_bytes {
+                let mut w = raw_w;
+                let mut h = raw_h;
+                let mut rem_mips = mips;
+                let mut off = 0usize;
+                while rem_mips > 1 && (w > max_dim || h > max_dim) {
+                    let slice = (w as usize)
+                        .saturating_mul(h as usize)
+                        .saturating_mul(4)
+                        .saturating_mul(layer_count);
+                    if slice == 0 || off + slice >= bytes.len() {
+                        break;
+                    }
+                    off += slice;
+                    w = (w >> 1).max(1);
+                    h = (h >> 1).max(1);
+                    rem_mips -= 1;
+                }
+                return (w, h, rem_mips, std::borrow::Cow::Borrowed(&bytes[off..]));
+            }
+            // Single-mip RGBA8 (2D or 2D-Array, with optional GPU mipgen): 2x2 box-downsample
+            // per layer until within cap. Use linear-space RGB averaging for sRGB textures so
+            // darks and micro-contrast are preserved instead of being lifted/washed out.
+            let is_srgb = format == wgpu::TextureFormat::Rgba8UnormSrgb;
+            let srgb_lut = if is_srgb {
+                Some(Self::srgb_u8_to_linear_lut())
+            } else {
+                None
+            };
+            let mut w = raw_w as usize;
+            let mut h = raw_h as usize;
+            let mut cur = bytes[..mip0_bytes].to_vec();
+            while (w as u32 > max_dim || h as u32 > max_dim) && w >= 2 && h >= 2 {
+                let nw = (w >> 1).max(1);
+                let nh = (h >> 1).max(1);
+                let src_layer_stride = w * h * 4;
+                let dst_layer_stride = nw * nh * 4;
+                let mut next = vec![0u8; dst_layer_stride * layer_count];
+                for layer in 0..layer_count {
+                    let src_base = layer * src_layer_stride;
+                    let dst_base = layer * dst_layer_stride;
+                    for y in 0..nh {
+                        let sy0 = y * 2;
+                        let sy1 = (sy0 + 1).min(h - 1);
+                        for x in 0..nw {
+                            let sx0 = x * 2;
+                            let sx1 = (sx0 + 1).min(w - 1);
+                            let i00 = src_base + (sy0 * w + sx0) * 4;
+                            let i10 = src_base + (sy0 * w + sx1) * 4;
+                            let i01 = src_base + (sy1 * w + sx0) * 4;
+                            let i11 = src_base + (sy1 * w + sx1) * 4;
+                            let di = dst_base + (y * nw + x) * 4;
+                            if let Some(lut) = srgb_lut {
+                                for c in 0..3 {
+                                    let avg = 0.25
+                                        * (lut[cur[i00 + c] as usize]
+                                            + lut[cur[i10 + c] as usize]
+                                            + lut[cur[i01 + c] as usize]
+                                            + lut[cur[i11 + c] as usize]);
+                                    next[di + c] = Self::linear_f32_to_srgb_u8(avg);
+                                }
+                                let a_sum = u16::from(cur[i00 + 3])
+                                    + u16::from(cur[i10 + 3])
+                                    + u16::from(cur[i01 + 3])
+                                    + u16::from(cur[i11 + 3]);
+                                next[di + 3] = ((a_sum + 2) >> 2) as u8;
+                            } else {
+                                for c in 0..4 {
+                                    let sum = u16::from(cur[i00 + c])
+                                        + u16::from(cur[i10 + c])
+                                        + u16::from(cur[i01 + c])
+                                        + u16::from(cur[i11 + c]);
+                                    next[di + c] = ((sum + 2) >> 2) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+                w = nw;
+                h = nh;
+                cur = next;
+            }
+            let nw = w as u32;
+            let nh = h as u32;
+            let max_mips = nw.max(nh).ilog2() + 1;
+            return (
+                nw,
+                nh,
+                mips.min(max_mips).max(1),
+                std::borrow::Cow::Owned(cur),
+            );
+        }
+        (raw_w, raw_h, mips, std::borrow::Cow::Borrowed(bytes))
+    }
+
     pub fn create_texture(
         &mut self,
         tex_id: u32,
@@ -131,15 +409,42 @@ impl WgpuKernelExecutor {
     ) {
         let format = decode_format_code(desc.format_code);
         let (bw, bh) = format.block_dimensions();
-        let raw_w = desc.width.max(1);
-        let raw_h = desc.height.max(1);
-        // WebGPU/wgpu requires block-compressed textures to have physical dimensions divisible by block size.
-        let width = raw_w.div_ceil(bw) * bw;
-        let height = raw_h.div_ceil(bh) * bh;
+        let mut raw_w = desc.width.max(1);
+        let mut raw_h = desc.height.max(1);
         let samples = desc.sample_count.max(1);
         let layers = desc.array_layer_count.max(1);
-        let mips = desc.mip_level_count.max(1);
+        let mut mips = desc.mip_level_count.max(1);
         let is_3d = desc.dimension.as_deref() == Some("3d");
+        let prefiltered_owned: Option<Vec<u8>> = if desc.prefilter_env_cubemap
+            && !is_3d
+            && layers == 6
+            && raw_w == raw_h
+            && format == wgpu::TextureFormat::Rgba16Float
+        {
+            if let Some(bytes) = initial_bytes {
+                let min_base = (raw_w as usize)
+                    .saturating_mul(raw_h as usize)
+                    .saturating_mul(6)
+                    .saturating_mul(8);
+                if bytes.len() >= min_base {
+                    let pmrem = crate::env_pmrem::prefilter_env_cubemap_rgba16f(
+                        bytes,
+                        raw_w,
+                        desc.prefilter_blur_sigma,
+                    );
+                    raw_w = pmrem.face_size;
+                    raw_h = pmrem.face_size;
+                    mips = pmrem.mip_count;
+                    Some(pmrem.data)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let sample_count = if is_3d { 1 } else { samples };
         let mut usage = wgpu::TextureUsages::from_bits_truncate(desc.usage)
             | wgpu::TextureUsages::TEXTURE_BINDING
@@ -147,6 +452,34 @@ impl WgpuKernelExecutor {
         if sample_count <= 1 {
             usage |= wgpu::TextureUsages::COPY_SRC;
         }
+        let raw_upload: Option<&[u8]> = prefiltered_owned.as_deref().or(initial_bytes);
+        let capped_owned: Option<std::borrow::Cow<'_, [u8]>> = if cfg!(target_os = "ios")
+            && !is_3d
+            && sample_count == 1
+            && !usage.intersects(
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING,
+            ) {
+            let live_sampled_bytes: u64 = self.textures.values().map(Self::tex_bytes).sum();
+            let max_dim = Self::mobile_sampled_texture_max_dim(
+                format,
+                raw_w,
+                raw_h,
+                layers,
+                live_sampled_bytes,
+            );
+            raw_upload.map(|bytes| {
+                let (cw, ch, cmips, cbytes) = Self::cap_mobile_sampled_texture(
+                    format, raw_w, raw_h, layers, mips, bytes, max_dim,
+                );
+                raw_w = cw;
+                raw_h = ch;
+                mips = cmips;
+                cbytes
+            })
+        } else {
+            None
+        };
+        let upload_bytes: Option<&[u8]> = capped_owned.as_deref().or(raw_upload);
         // Destroy any superseded texture sharing `tex_id` before allocating its replacement so
         // unified-memory GPUs do not hold both old and new surfaces simultaneously.
         let had_old_texture = if let Some(old) = self.textures.remove(&tex_id) {
@@ -169,11 +502,11 @@ impl WgpuKernelExecutor {
         if Self::should_sync_drain_before_rt_alloc(self.pending_destroy_bytes, usage, is_mobile) {
             self.drain_pending_destroys_for_rt_alloc();
         }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        let mut texture_desc = wgpu::TextureDescriptor {
             label: desc.label.as_deref().or(Some("kernel.tex")),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: raw_w,
+                height: raw_h,
                 depth_or_array_layers: layers,
             },
             mip_level_count: mips,
@@ -186,8 +519,30 @@ impl WgpuKernelExecutor {
             format,
             usage,
             view_formats: &[],
+        };
+        // Native compressed textures can use logical extents such as 512px with 6px
+        // blocks. Rounding the base extent changes normalized UVs and repeat seams.
+        let exact_texture = if format.is_compressed()
+            && (!raw_w.is_multiple_of(bw) || !raw_h.is_multiple_of(bh))
+            && !is_3d
+            && sample_count == 1
+            && !usage.intersects(
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::STORAGE_BINDING,
+            ) {
+            texture_desc.mip_level_count = mips.min(raw_w.max(raw_h).ilog2() + 1);
+            self.try_create_unaligned_compressed_texture(&texture_desc)
+        } else {
+            None
+        };
+        let texture = exact_texture.unwrap_or_else(|| {
+            texture_desc.size.width = raw_w.div_ceil(bw) * bw;
+            texture_desc.size.height = raw_h.div_ceil(bh) * bh;
+            crate::executor::create_traceable_texture(&self.device, &texture_desc)
         });
-        if let Some(bytes) = initial_bytes {
+        let width = texture.width();
+        let height = texture.height();
+        let mips = texture.mip_level_count();
+        if let Some(bytes) = upload_bytes {
             self.write_texture_mips(&texture, format, raw_w, raw_h, layers, mips, bytes);
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -245,7 +600,7 @@ impl WgpuKernelExecutor {
         } else {
             None
         };
-        let avg_linear_rgb = initial_bytes
+        let avg_linear_rgb = upload_bytes
             .map(|b| estimate_texture_avg_linear_rgb(format, raw_w, raw_h, b))
             .unwrap_or([1.0, 1.0, 1.0]);
         self.textures.insert(
@@ -440,20 +795,23 @@ impl WgpuKernelExecutor {
         if Self::should_sync_drain_before_rt_alloc(self.pending_destroy_bytes, usage, is_mobile) {
             self.drain_pending_destroys_for_rt_alloc();
         }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
+        let texture = crate::executor::create_traceable_texture(
+            &self.device,
+            &wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-        });
+        );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         if format.has_depth_aspect() && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
             self.clear_depth_texture_layers(&texture, format, 1, 0.0);
@@ -546,7 +904,10 @@ impl WgpuKernelExecutor {
             #[cfg(feature = "vello-gpu")]
             {
                 self.ui_compositor.retire_for_texture(tex_id);
-                let retire_backdrop = self.retained_vello_ui.as_ref().is_some_and(|ui| ui.tex_id == tex_id);
+                let retire_backdrop = self
+                    .retained_vello_ui
+                    .as_ref()
+                    .is_some_and(|ui| ui.tex_id == tex_id);
                 for slot in [&mut self.pending_vello_ui, &mut self.retained_vello_ui] {
                     if slot.as_ref().is_some_and(|ui| ui.tex_id == tex_id) {
                         if let Some(ui) = slot.take() {
@@ -712,3 +1073,7 @@ impl WgpuKernelExecutor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "executor_compressed_texture_tests.rs"]
+mod compressed_texture_tests;

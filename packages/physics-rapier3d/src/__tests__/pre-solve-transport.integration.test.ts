@@ -1,15 +1,29 @@
 import { expect, it } from 'vitest';
 import { createRapier3DPhysicsWorld } from '../rapier-physics-world-3d.js';
+import { loadRapier3D, type Rapier3DModule } from '../wasm-loader.js';
+import { activateTestPhysicsBackend, shouldRunNativePhysicsTests } from './support/dual-backend.js';
 
-it.each([
-  'scalar',
-  'simd',
-] as const)('retains incoming contact velocities through the generated %s WASM ABI', async (transport) => {
-  const module =
-    transport === 'scalar'
-      ? (await import('../../pkg/rapier.mjs')).default
-      : (await import('../../pkg/rapier-simd.mjs')).default;
-  await module.init();
+const TRANSPORTS = shouldRunNativePhysicsTests()
+  ? (['scalar', 'simd', 'native'] as const)
+  : (['scalar', 'simd'] as const);
+
+it.each(
+  TRANSPORTS,
+)('retains incoming contact velocities through the generated %s WASM ABI', async (transport) => {
+  let module: Rapier3DModule;
+  if (transport === 'native') {
+    activateTestPhysicsBackend('native');
+    const loaded = await loadRapier3D();
+    activateTestPhysicsBackend('wasm');
+    if ('code' in loaded) throw loaded;
+    module = loaded;
+  } else {
+    module =
+      transport === 'scalar'
+        ? (await import('../../pkg/rapier.mjs')).default
+        : (await import('../../pkg/rapier-simd.mjs')).default;
+    await module.init();
+  }
   const physics = createRapier3DPhysicsWorld(module);
   try {
     const raw = physics.raw;

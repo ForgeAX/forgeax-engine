@@ -14,7 +14,12 @@
   "exclude": [
     "src/**/__tests__/**",
     "src/caustics.ts",
-    "src/caustics/**"
+    "src/caustics/**",
+    "src/scene.ts",
+    "src/scene/**",
+    "src/render.ts",
+    "src/render/**",
+    "src/app.ts"
   ],
   "references": [
     {
@@ -31,6 +36,9 @@
     },
     {
       "path": "../physics"
+    },
+    {
+      "path": "../scene"
     },
     {
       "path": "../types"

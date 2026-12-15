@@ -1,4 +1,4 @@
-import type { TextureFormat } from '@forgeax/engine-rhi';
+import type { TextureFormat } from '@forgeax/engine-types';
 
 export const COLOR_VALUE_DOMAINS = ['linear-hdr', 'linear-ldr', 'display-encoded'] as const;
 export type ColorValueDomain = (typeof COLOR_VALUE_DOMAINS)[number];

@@ -259,22 +259,6 @@ export function intersect(a: ReadonlySet<number>, b: ReadonlySet<number>): Set<n
   return out;
 }
 
-/** @internal */
-export function overlapOf(shared: ReadonlySet<number>, voxel: number): SweepOverlap {
-  const sum: Tuple3 = [0, 0, 0];
-  for (const key of shared) {
-    const c = cellOf(key);
-    for (let d = 0; d < 3; d++) sum[d] = (sum[d] as number) + ((c[d] as number) + 0.5) * voxel;
-  }
-  const n = shared.size;
-  return {
-    count: n,
-    volume: n * voxel * voxel * voxel,
-    bounds: boundsOf(shared, voxel),
-    centroid: n === 0 ? null : (sum.map((s) => s / n) as Tuple3),
-  };
-}
-
 function sameLattice(a: SweptVolume, b: SweptVolume): Result<void, ModelingError> {
   if (a._voxel !== b._voxel) {
     return invalidArgument(
@@ -284,20 +268,6 @@ function sameLattice(a: SweptVolume, b: SweptVolume): Result<void, ModelingError
     );
   }
   return ok(undefined);
-}
-
-function boundsOf(cells: ReadonlySet<number>, voxel: number): readonly [Tuple3, Tuple3] | null {
-  if (cells.size === 0) return null;
-  const lo: Tuple3 = [Infinity, Infinity, Infinity];
-  const hi: Tuple3 = [-Infinity, -Infinity, -Infinity];
-  for (const key of cells) {
-    const c = cellOf(key);
-    for (let d = 0; d < 3; d++) {
-      lo[d] = Math.min(lo[d] as number, c[d] as number);
-      hi[d] = Math.max(hi[d] as number, (c[d] as number) + 1);
-    }
-  }
-  return [lo.map((x) => x * voxel) as Tuple3, hi.map((x) => x * voxel) as Tuple3];
 }
 
 /** @internal A part ready to sweep: its rest-frame distance field and rest box. */
@@ -829,22 +799,4 @@ function sweepCellsKeys(
     out.push(occupied.value);
   }
   return ok(out);
-}
-
-export function sweepCells(
-  r: Rig,
-  path: PosePath,
-  picked: readonly { part: ResolvedPart; source: SweepSource }[],
-  range: readonly [number, number],
-  options: PoseOptions & { readonly voxel: number },
-): Result<Set<number>[], ModelingError> {
-  const keyed = sweepCellsKeys(r, path, picked, range, options);
-  if (!keyed.ok) return keyed;
-  return ok(
-    keyed.value.map((keys) => {
-      const set = new Set<number>();
-      for (let i = 0; i < keys.length; i++) set.add(keys[i] as number);
-      return set;
-    }),
-  );
 }

@@ -11,7 +11,11 @@ import {
 import type { SceneRosterObservation } from '@forgeax/engine-scene/internal';
 import { err, ok } from '@forgeax/engine-types';
 import { AppLevelOwner } from './app-level-owner';
-import type { CandidateRenderHost, CandidateRenderSource } from './candidate-render-source';
+import {
+  type CandidateRenderHost,
+  type CandidateRenderSource,
+  PREPARED_MEMBERS_PER_STEP,
+} from './candidate-render-source';
 
 function createKernelLocalLevelRenderHost(renderer: Renderer, world: World): CandidateRenderHost {
   const isAlive = () => renderer.state() === 'alive';
@@ -65,7 +69,21 @@ function createKernelLocalLevelRenderHost(renderer: Renderer, world: World): Can
         inspect: status,
       };
       const prepareViews = (current: () => boolean): SourceViewPreparation => {
-        const generator = (function* () {})();
+        // Upload what the members draw with before activation, so their first frame only
+        // selects resident meshes, materials and textures.
+        const generator = (function* () {
+          let prepared = 0;
+          for (const entity of observation.members) {
+            if (
+              observation.isAuthorDisabled(entity) ||
+              !world.hasComponent(entity, MeshFilter) ||
+              !world.hasComponent(entity, MeshRenderer)
+            )
+              continue;
+            renderer.prepareEntityResidency(world, entity);
+            if (++prepared % PREPARED_MEMBERS_PER_STEP === 0) yield;
+          }
+        })();
         return Object.assign(generator, {
           isCurrent: () => !retired && isAlive() && current(),
           isObsolete: () => false,

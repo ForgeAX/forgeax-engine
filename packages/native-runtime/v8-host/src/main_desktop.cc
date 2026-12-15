@@ -2,6 +2,7 @@
 // Usage:
 //   forgeax-v8-host <entry.mjs> [--asset-root <dir>] [--data-root <dir>]
 //                   [--jitless] [--inspect[=<port>]] [--max-workers <N>]
+#include "desktop_http.h"
 #include "forgeax_native.h"
 #include "v8_host.h"
 
@@ -202,6 +203,11 @@ int main(int argc, char** argv) {
     config.base_dir = config.asset_root;
   }
 
+  std::shared_ptr<forgeax::v8host::V8Host::HostPostGate> active_post_gate;
+  forgeax::v8host::AttachDesktopHttpBridge(&config, [&active_post_gate]() {
+    return active_post_gate;
+  });
+
   std::string create_error;
   auto host = forgeax::v8host::V8Host::Create(config, &create_error);
   if (!host) {
@@ -209,6 +215,7 @@ int main(int argc, char** argv) {
     forgeax::v8host::ShutdownV8Process();
     return 1;
   }
+  active_post_gate = host->post_gate();
 
   g_active_host = host.get();
   std::signal(SIGINT, OnSignal);

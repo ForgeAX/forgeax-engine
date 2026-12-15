@@ -1,7 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaultBuildCacheRoot, resolveDdcRoot, resolveRuntimeDdcRoot } from '@forgeax/engine-ddc';
 import {
   canonicalScriptableSourcePath,
   commitImportPublication,
@@ -24,6 +23,11 @@ import {
   metaPathForGuid,
   RUNTIME_PACK_SUFFIX,
 } from '@forgeax/engine-pack/build';
+import {
+  defaultBuildCacheRoot,
+  resolveDdcRoot,
+  resolveRuntimeDdcRoot,
+} from '@forgeax/engine-pack/ddc';
 import { decodeMaterialProgramWire, validatePluginAsset } from '@forgeax/engine-pack/runtime';
 import { declaredPackAssets } from '@forgeax/engine-pack/scanner';
 import {

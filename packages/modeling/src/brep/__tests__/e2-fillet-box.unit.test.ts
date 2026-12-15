@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { filletBox } from '../fillet';
 import { measure } from '../measure';
+import { filletBox } from '../ops';
 import { tessellate } from '../tessellate';
 import { boundaryEdges } from './support';
 

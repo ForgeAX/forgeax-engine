@@ -137,6 +137,8 @@ impl WgpuKernelExecutor {
     ) {
         let rt_usage = if self.ray_query_supported() {
             wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC
+        } else if cfg!(all(feature = "rhi-debug", not(target_arch = "wasm32"))) {
+            wgpu::BufferUsages::COPY_SRC
         } else {
             wgpu::BufferUsages::empty()
         };
@@ -213,6 +215,7 @@ impl WgpuKernelExecutor {
                 vb,
                 ib,
                 vertex_count: desc.vertex_count,
+                vertex_pos_offset: 0,
                 vertex_stride,
                 raw_vertex_stride: vertex_stride,
                 index_count: desc.index_count,
@@ -241,6 +244,7 @@ impl WgpuKernelExecutor {
                 vb,
                 ib,
                 vertex_count: 0,
+                vertex_pos_offset: 0,
                 vertex_stride: 0,
                 raw_vertex_stride: 0,
                 index_count: 0,
@@ -304,9 +308,10 @@ impl WgpuKernelExecutor {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if rt_active {
-            mesh.rt_face_normals = compute_mesh_face_normals(
+            mesh.rt_face_normals = crate::scene_accel::compute_mesh_face_normals_at(
                 vertex_bytes,
                 mesh.vertex_count,
+                mesh.vertex_pos_offset,
                 mesh.vertex_stride,
                 mesh.rt_indices.as_deref(),
                 mesh.topology,
@@ -328,6 +333,8 @@ impl WgpuKernelExecutor {
     ) -> Result<(), NativeKernelError> {
         let rt_usage = if self.ray_query_supported() {
             wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC
+        } else if cfg!(all(feature = "rhi-debug", not(target_arch = "wasm32"))) {
+            wgpu::BufferUsages::COPY_SRC
         } else {
             wgpu::BufferUsages::empty()
         };
@@ -461,7 +468,7 @@ impl WgpuKernelExecutor {
             {
                 continue;
             }
-            let vb_size = (u64::from(mesh.vertex_count) * mesh.vertex_stride).min(mesh.vb.size());
+            let vb_size = mesh.vertex_pos_offset.saturating_add(u64::from(mesh.vertex_count) * mesh.vertex_stride).min(mesh.vb.size());
             let vb_copy = (vb_size + 3) & !3;
             if vb_copy == 0 || vb_copy > mesh.vb.size() {
                 continue;
@@ -534,9 +541,10 @@ impl WgpuKernelExecutor {
                         } else {
                             None
                         };
-                        mesh.rt_face_normals = compute_mesh_face_normals(
+                        mesh.rt_face_normals = crate::scene_accel::compute_mesh_face_normals_at(
                             vb_slice,
                             mesh.vertex_count,
+                            mesh.vertex_pos_offset,
                             mesh.vertex_stride,
                             idx.as_deref(),
                             mesh.topology,

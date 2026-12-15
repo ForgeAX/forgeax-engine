@@ -139,7 +139,7 @@ async function resolveProgramImport(
       specifier === '@forgeax/engine-tool-runtime'
     )
       return { url: import.meta.resolve('@forgeax/engine-tool-runtime'), identity };
-    if (specifier.startsWith('@forgeax/engine-host/'))
+    if (specifier.startsWith('@forgeax/engine-devkit/host/'))
       return { url: import.meta.resolve(specifier), identity };
     const url = resolveImport(
       specifier,

@@ -6,7 +6,7 @@
 
 `@forgeax/engine-net` owns the application-session vocabulary, replication
 packet schema, codec limits, and structured errors. WebSocket mechanics belong
-to `@forgeax/engine-net-websocket`; gameplay meaning belongs to the consumer.
+to the optional [WebSocket adapter](src/websocket/README.md); gameplay meaning belongs to the consumer.
 Reconnect, ACK ledger, resync, packet-loss recovery, and terminal cleanup are
 described by the public contract below.
 Socket-specific retry or automatic recovery remains a session policy concern;
@@ -59,10 +59,50 @@ when packet encoding succeeds. A failed publication consumes neither an identity
 nor a tick, epoch, sequence, or component baseline. Every candidate identity is
 established before any entity reference is projected.
 
-`createReplicaCoordinator(world, profile)` consumes validated data packets and
+`createReplicaCoordinator(world, profile, interpolation?)` consumes validated data packets and
 owns the replica projection. Endpoint attachment, disconnect, retry and resource
 accounting belong to `NetSession`. Unresolved cross-packet references are rejected
 before World mutation; a later baseline cannot revive a deferred write.
+
+## Replica presentation interpolation
+
+The replica World holds what the authority sent, so a value changes once per
+accepted packet. A replica can additionally present selected numeric fields
+between packets:
+
+```ts
+const smooth = defineReplicaInterpolation(profile, [
+  {
+    component: NetPose,
+    fields: { pos: 'linear', rot: 'rotation' },
+    seconds: 0.1, // the interval between changes, for example the publish interval
+    snapDistance: 10,
+  },
+]).unwrap();
+const replica = createReplicaCoordinator(world, profile, smooth);
+
+// Once per presented frame:
+replica.advance(world.getResource(Time).delta);
+const shown = replica.present(networkId, NetPose); // { pos: [x, y, z], rot: [x, y, z, w] }
+```
+
+- `readComponent` and the World are unchanged: they stay the authority's value.
+  `present` is derived from it and is what a renderer should place.
+- A newly accepted value is reached `seconds` after it arrives, starting from
+  the value last shown. A late packet holds the last value (there is no
+  extrapolation) and an early one retargets from where the blend is, so the
+  shown value does not jump or go back.
+- `linear` fields are numeric scalars or fixed-length numeric arrays.
+  `rotation` fields are unit quaternions, blended along the shorter arc and
+  renormalized.
+- A first value, a change between accepted values larger than `snapDistance`,
+  and the baseline of a new epoch are shown at once. Component removal, despawn
+  and `clear()` drop the presentation state.
+- The policy is local to the replica. It is not part of the profile fingerprint
+  or the wire format, and the authority does not know about it.
+- State is one pair of samples per replicated entity and interpolated component.
+  `advance` is constant time and `present` allocates nothing; the record it
+  returns is reused by the next read of the same row.
 
 ## Finite recovery policy
 
@@ -258,7 +298,7 @@ consumer after building the package closure:
 
 ```bash
 pnpm --filter @forgeax/engine-net exec vitest run --config vitest.config.ts
-pnpm --filter @forgeax/engine-net-websocket exec vitest run --config vitest.config.ts
+pnpm --filter @forgeax/engine-net exec vitest run --config vitest.config.ts
 node packages/net/__tests__/fixtures/peer-visibility-performance.mjs artifacts/g25 <baseline-sha>
 ```
 

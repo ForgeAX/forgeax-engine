@@ -1,5 +1,5 @@
-import { RhiError } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 
 /** Captured values of the accepted scene revision. */
 export interface VisibleSurfaceSource {

@@ -18,11 +18,11 @@ import type { EditMesh } from '../../src/mesh.ts';
 import { type Model, model } from '../../src/model.ts';
 import type { DesignedContact, InterferencePair } from '../../src/interference.ts';
 import { circle } from '../../src/recipes/common.ts';
-import { cycloidal } from '../../src/recipes/cam.ts';
+import { cycloidal } from '../../src/recipes/gear.ts';
 import { recipes } from '../../src/recipes/index.ts';
-import { escapementReleaseAngle } from '../../src/recipes/escapement.ts';
-import { ratchetPawlAngle } from '../../src/recipes/ratchet.ts';
-import { chainDrive, chainPlacements } from '../../src/recipes/sprocket.ts';
+import { escapementReleaseAngle } from '../../src/recipes/locking.ts';
+import { ratchetPawlAngle } from '../../src/recipes/locking.ts';
+import { chainDrive, chainPlacements } from '../../src/recipes/gear.ts';
 import { type Pose, rig, type Rig } from '../../src/rig.ts';
 import { sel } from '../../src/selectors.ts';
 

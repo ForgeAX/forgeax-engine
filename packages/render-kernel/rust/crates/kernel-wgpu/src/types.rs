@@ -69,10 +69,12 @@ mod wire_descriptors {
         pub topology: u8,
         #[serde(default)]
         pub submeshes: Vec<JsSubmeshDesc>,
+        #[serde(default)]
+        pub vertex_streams: Vec<JsMeshVertexStreamDesc>,
         pub label: Option<String>,
     }
 
-    #[derive(Debug, Clone, Deserialize)]
+    #[derive(Debug, Clone, Default, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct JsTextureDesc {
         pub width: u32,
@@ -91,6 +93,10 @@ mod wire_descriptors {
         pub dimension: Option<String>,
         #[serde(default)]
         pub update_texture_id: Option<u32>,
+        #[serde(default)]
+        pub prefilter_env_cubemap: bool,
+        #[serde(default)]
+        pub prefilter_blur_sigma: f32,
         pub label: Option<String>,
     }
 
@@ -345,6 +351,10 @@ mod wire_descriptors {
         pub front_face: Option<String>,
         #[serde(default)]
         pub primitive_topology: Option<String>,
+        #[serde(default)]
+        pub max_vertex_stream_count: Option<u32>,
+        #[serde(default)]
+        pub vertex_stream_mask: Option<u32>,
         pub label: Option<String>,
     }
 
@@ -423,6 +433,8 @@ pub struct NativeFrameReceipt {
     pub submitted_pass_count: u32,
     pub merged_pass_count: u32,
     pub submitted_draw_count: u32,
+    pub submitted_scene_draw_count: u32,
+    pub submitted_triangle_count: u64,
     pub submitted_indirect_count: u32,
     pub pending_pipeline_count: u32,
     pub first_missing_object_id: u32,
@@ -451,15 +463,24 @@ pub struct NativeThreadStats {
     pub total_sync_gpu_us: f64,
     pub total_encode_us: f64,
     pub total_vello_ui_us: f64,
+    pub total_acquire_us: f64,
+    pub total_hal_encode_us: f64,
     pub total_submit_us: f64,
+    pub total_present_us: f64,
     pub total_gpu_wait_us: f64,
     pub last_sync_gpu_us: f64,
     pub last_encode_us: f64,
     pub last_vello_ui_us: f64,
+    pub last_acquire_us: f64,
+    pub last_hal_encode_us: f64,
     pub last_submit_us: f64,
+    pub last_present_us: f64,
     pub last_gpu_wait_us: f64,
+    pub gpu_in_flight_count: u32,
     pub last_pass_count: u32,
     pub last_draw_count: u32,
+    pub last_scene_draw_count: u32,
+    pub last_triangle_count: u64,
     pub vello_ui_raster_count: u64,
     pub gpu_mesh_count: u32,
     pub gpu_texture_count: u32,
@@ -480,9 +501,12 @@ pub struct NativeThreadStats {
     pub texture_compression_bc: bool,
     pub texture_compression_etc2: bool,
     pub texture_compression_astc: bool,
+    pub timestamp_query: bool,
+    pub timestamp_period_ns: f32,
     pub max_texture_array_layers: u32,
     pub ray_query: bool,
     pub max_blas_primitive_count: u32,
+    pub supports_fused_native_ui_bg: bool,
     pub max_blas_geometry_count: u32,
     pub max_tlas_instance_count: u32,
     pub rt_blas_count: u32,

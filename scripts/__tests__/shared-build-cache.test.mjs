@@ -18,10 +18,10 @@ test('transferred shaders bind source, compiler, WASM, lockfile, profile and exa
     'packages/vite-plugin-shader/package.json',
     'packages/compiler/package.json',
     'packages/compiler/dist/index.js',
-    'packages/vfx-render/package.json',
-    'packages/wgpu-wasm/pkg/compiler.wasm',
+    'packages/vfx/package.json',
+    'packages/render-wasm/pkg/compiler.wasm',
     'packages/shader/src/main.wgsl',
-    'packages/vfx-render/src/shaders/main.wgsl',
+    'packages/vfx/src/shaders/main.wgsl',
     'pnpm-lock.yaml',
     'scripts/build-shared-inputs.mjs',
     'scripts/lib/shader-source-budget.mjs',
@@ -40,17 +40,17 @@ test('transferred shaders bind source, compiler, WASM, lockfile, profile and exa
     );
     originals.set(
       'packages/vite-plugin-shader/package.json',
-      '{"name":"@forgeax/engine-vite-plugin-shader","dependencies":{"@fixture/compiler":"workspace:*","@forgeax/engine-vfx-render":"workspace:*"}}',
+      '{"name":"@forgeax/engine-vite-plugin-shader","dependencies":{"@fixture/compiler":"workspace:*","@forgeax/engine-vfx":"workspace:*"}}',
     );
     originals.set('packages/compiler/package.json', '{"name":"@fixture/compiler"}');
     originals.set(
-      'packages/vfx-render/package.json',
-      '{"name":"@forgeax/engine-vfx-render","dependencies":{"@fixture/render":"workspace:*"}}',
+      'packages/vfx/package.json',
+      '{"name":"@forgeax/engine-vfx","dependencies":{"@fixture/render":"workspace:*"}}',
     );
     for (const [input, contents] of originals) write(input, contents);
     write('packages/render/package.json', '{"name":"@fixture/render"}');
     write('packages/render/dist/index.js', 'runtime render implementation');
-    write('packages/vfx-render/dist/index.js', 'runtime VFX implementation');
+    write('packages/vfx/dist/render/index.js', 'runtime VFX implementation');
     const profile = { pointShadows: true, hdrpSsao: true };
     const fingerprint = () => sharedShaderInputFingerprint(root, profile);
     const expected = fingerprint();
@@ -65,7 +65,7 @@ test('transferred shaders bind source, compiler, WASM, lockfile, profile and exa
     rmSync(join(root, shaderFixture));
     assert.equal(fingerprint(), expected);
     write('packages/render/dist/index.js', 'changed runtime render implementation');
-    write('packages/vfx-render/dist/index.js', 'changed runtime VFX implementation');
+    write('packages/vfx/dist/render/index.js', 'changed runtime VFX implementation');
     assert.equal(
       fingerprint(),
       expected,
@@ -86,10 +86,10 @@ test('transferred shaders bind source, compiler, WASM, lockfile, profile and exa
     assert.equal(fingerprint(), expected);
     write(
       'packages/compiler/package.json',
-      '{"name":"@fixture/compiler","dependencies":{"@forgeax/engine-vfx-render":"workspace:*"}}',
+      '{"name":"@fixture/compiler","dependencies":{"@forgeax/engine-vfx":"workspace:*"}}',
     );
     const compilerWithVfx = fingerprint();
-    write('packages/vfx-render/dist/index.js', 'changed executable VFX compiler dependency');
+    write('packages/vfx/dist/render/index.js', 'changed executable VFX compiler dependency');
     assert.notEqual(fingerprint(), compilerWithVfx, 'only the source-reader edge is excluded');
     const compilerWithChangedVfx = fingerprint();
     write('packages/render/dist/index.js', 'changed transitive VFX compiler dependency');
@@ -146,14 +146,14 @@ test('transferred shaders bind source, compiler, WASM, lockfile, profile and exa
     write('packages/unrelated/package.json', '{"name":"@fixture/unrelated"}');
     write('packages/unrelated/dist/index.js', 'unrelated output');
     assert.equal(fingerprint(), expected, 'other package builds do not invalidate compiler inputs');
-    for (const file of ['.gitignore', 'README.md', 'wgpu_wasm.d.ts', 'provenance.json']) {
-      write(`packages/wgpu-wasm/pkg/${file}`, '*');
+    for (const file of ['.gitignore', 'README.md', 'render_wasm.d.ts', 'provenance.json']) {
+      write(`packages/render-wasm/pkg/${file}`, '*');
       assert.equal(
         fingerprint(),
         expected,
         `${file} is packaging metadata, not executable compiler input`,
       );
-      rmSync(join(root, 'packages/wgpu-wasm/pkg', file));
+      rmSync(join(root, 'packages/render-wasm/pkg', file));
       assert.equal(fingerprint(), expected, 'artifact omission preserves executable identity');
     }
     write('packages/compiler/pkg/runtime-only.wasm', 'not a shader compiler input');

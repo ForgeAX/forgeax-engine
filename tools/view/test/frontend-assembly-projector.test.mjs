@@ -1,7 +1,7 @@
 import buildRevision from '../packages/viewer/src/build-identity.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createHostAssembly } from '@forgeax/engine-host/protocol';
+import { createHostAssembly } from '@forgeax/engine-devkit/host/protocol';
 import { Context } from '@forgeax/engine/plugin';
 import { resolveViewFrontendRoot } from '../packages/viewer/src/host/frontend.ts';
 import { createViewFrontendRoot } from '../packages/viewer/src/frontend-root.ts';

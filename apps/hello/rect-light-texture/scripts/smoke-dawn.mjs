@@ -68,7 +68,7 @@ function fail(message) {
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   fail(`dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
 }

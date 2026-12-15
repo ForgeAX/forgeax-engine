@@ -8,7 +8,7 @@ import type { Point2 } from '../primitives';
 import { region2d } from '../region2d';
 import { sel } from '../selectors';
 import { splitAlong } from '../surface';
-import { checkSurfaceQuality, D09_CLASSES, isoparm } from '../surface-quality';
+import { checkSurfaceQuality, D09_CLASSES, isoparm } from '../surface-analysis';
 
 /** Bicubic patch of z = f(x, y) over x0..x1, y in [-0.5, 0.5]; exact for cubic f. */
 function patch(x0: number, x1: number, f: (x: number, y: number) => number): NurbsSurface {

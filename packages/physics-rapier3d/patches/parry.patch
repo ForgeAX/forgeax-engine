@@ -2341,7 +2341,7 @@ index e6b57a0..303a72d 100644
                                  sub_detector.timestamp = new_timestamp;
                                  manifolds.push(manifold);
 diff --git a/src/query/contact_manifolds/contact_manifolds_composite_shape_shape.rs b/src/query/contact_manifolds/contact_manifolds_composite_shape_shape.rs
-index 8d8d78d..05611f5 100644
+index 8d8d78d..556f01a 100644
 --- a/src/query/contact_manifolds/contact_manifolds_composite_shape_shape.rs
 +++ b/src/query/contact_manifolds/contact_manifolds_composite_shape_shape.rs
 @@ -100,7 +100,7 @@ pub fn contact_manifolds_composite_shape_shape<ManifoldData, ContactData>(
@@ -2353,6 +2353,15 @@ index 8d8d78d..05611f5 100644
                      sub_detector.manifold_id = manifolds.len();
                      sub_detector.timestamp = new_timestamp;
                      if deformable {
+@@ -168,7 +168,7 @@ pub fn contact_manifolds_composite_shape_shape<ManifoldData, ContactData>(
+     #[cfg(feature = "parallel")]
+     {
+         let leaves: Vec<u32> = composite1.bvh().intersect_aabb(&ls_aabb2_1).collect();
+-        if leaves.len() >= PARALLEL_LEAVES {
++        if leaves.len() >= PARALLEL_LEAVES && rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 {
+             use rayon::prelude::*;
+             let fresh: Vec<bool> = leaves
+                 .iter()
 diff --git a/src/query/contact_manifolds/contact_manifolds_heightfield_composite_shape.rs b/src/query/contact_manifolds/contact_manifolds_heightfield_composite_shape.rs
 index 3e1a961..a9872ff 100644
 --- a/src/query/contact_manifolds/contact_manifolds_heightfield_composite_shape.rs

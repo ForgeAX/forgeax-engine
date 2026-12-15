@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 
 it('rasterizes the Default Lit, Subsurface Profile and Two Sided Foliage A-D words and leaves uncovered model IDs zero', async () => {
   const adapter = await navigator.gpu.requestAdapter();

@@ -1,24 +1,18 @@
-// Native Hardware Ray-Traced Lumen Screen-Probe GI, 3D World Radiance Cache Clipmap,
-// Bent-Normal Short-Range GTAO & Textured GGX Reflections KernelRenderFeature:
-//   Pass 1 (Compute): Half-res min/max HZB depth pyramid from G-Buffer depth
-//   Pass 2 (Compute, Ray Query): Budgeted 3D toroidal World Radiance Cache clipmap update
-//     (2 levels, 4096 probes, recursive previous-frame multi-bounce + on-screen HDR borrowing)
-//   Pass 3 (Compute): World Radiance Cache 8x8 oct -> 4-texel L1 SH pre-integration
-//   Pass 4 (Compute, Ray Query): 16x16 Screen-Probe placement + 8x8 oct radiance gather
-//     (HZB screen-space trace -> HWRT ray_query + RC multi-bounce -> RC fallback)
-//   Pass 5 (Compute): Screen-Probe 8x8 oct -> L1 SH projection
-//   Pass 6 (Compute): Depth-plane & normal-aware 3x3 Screen-Probe spatial filter
-//   Pass 7 (Compute): Half-res Screen-Probe bilateral interpolate (or Irradiance Field mode)
-//     + 6-direction Bent-Normal Short-Range GTAO + depth-reprojected temporal accumulation
-//   Pass 8 (Compute, Ray Query): Half-res Textured HZB + HWRT GGX reflections trace
-//   Pass 9 (Raster): Dual-reprojection temporal + roughness-adaptive spatial reflection denoiser
-//   Pass 10 (Raster): Full-res joint depth+normal bilateral upsample & PBR energy-conserving composite
+// Native Hardware Ray-Traced UE 5.8.1-grounded Lumen Screen-Probe GI, Sparse Indirection
+// 4-Clipmap World Radiance Cache, Multi-Mip Closest/Furthest HZB, Bent-Normal Short-Range GTAO,
+// Adaptive Screen Probes, Wave-Compacted HWRT with Sparse RC 2*sqrt(3)*CellSize Cutoff,
+// SH3 -> 6x6+2 Octahedral Irradiance, Mipmapped Rough Specular & GGX Reflections.
 
 import type { KernelAssetApi } from '../../contract.js';
-import { TEXTURE_FORMAT_RGBA16_FLOAT, type TextureFormatCode } from '../../dynamic-texture.js';
+import {
+  TEXTURE_FORMAT_R32_UINT,
+  TEXTURE_FORMAT_RGBA16_FLOAT,
+  type TextureFormatCode,
+} from '../../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
 import type { TemporalHistoryPool, TemporalHistorySlot } from '../../graph/temporal-history.js';
 import type {
+  KernelGraphBufferHandle,
   KernelGraphTextureHandle,
   KernelGraphTextureViewHandle,
   KernelPipelineTargets,
@@ -26,58 +20,55 @@ import type {
   KernelRenderFeatureStage,
   KernelRenderGraphBuilderLike,
 } from '../../graph/types.js';
-import type { BindingSetId, SamplerId, ShaderProgramId, TextureId } from '../../handles.js';
+import type {
+  BindingSetId,
+  BufferId,
+  SamplerId,
+  ShaderProgramId,
+  TextureId,
+} from '../../handles.js';
 import { kernelMat4Invert, kernelMat4Multiply } from '../math.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 import {
-  computeSnappedRcOrigin,
-  RC_CELL_SPACING_0,
-  RC_CELL_SPACING_1,
-  RC_OCT_HEIGHT,
-  RC_OCT_WIDTH,
-  RC_SH_HEIGHT,
-  RC_SH_WIDTH,
-  WGSL_LUMEN_RC_SH,
-  WGSL_LUMEN_RC_UPDATE,
-} from './lumen-radiance-cache.js';
-import {
+  HZB_MIP_COUNT,
+  SP_OCT_MIP_TILE,
   SP_OCT_RES,
   SP_TILE_SIZE,
   WGSL_LUMEN_COMPOSITE_V2,
   WGSL_LUMEN_GI_RESOLVE,
   WGSL_LUMEN_HZB_BUILD,
   WGSL_LUMEN_REFL_DENOISE,
+  WGSL_LUMEN_REFL_RESOLVE,
   WGSL_LUMEN_REFL_SPATIAL,
+  WGSL_LUMEN_REFL_TRACE_HWRT,
   WGSL_LUMEN_REFL_TRACE_V2,
+  WGSL_LUMEN_SHORT_RANGE_AO,
+  WGSL_LUMEN_SHORT_RANGE_AO_TEMPORAL,
+  WGSL_LUMEN_SP_ADAPTIVE_SPAWN,
+  WGSL_LUMEN_SP_COMPOSITE_OCT,
   WGSL_LUMEN_SP_FILTER_OCT,
-  WGSL_LUMEN_SP_FILTER_SH,
   WGSL_LUMEN_SP_GATHER,
+  WGSL_LUMEN_SP_OCT_MIP,
+  WGSL_LUMEN_SP_PLACE_UNIFORM,
   WGSL_LUMEN_SP_PROJECT_SH,
+  WGSL_LUMEN_SP_SETUP_INDIRECT,
+  WGSL_LUMEN_SP_TRACE_HWRT,
 } from './lumen-screen-probe-shaders.js';
+import {
+  addSparseRcGraphPasses,
+  beginSparseRcFrame,
+  createSparseRcResources,
+  destroySparseRcResources,
+  finishSparseRcFrame,
+  getSparseRcCurrIndirId,
+  importSparseRcHandles,
+  packAndUploadSparseRcUniforms,
+  resetSparseRcState,
+  type SparseRcGraphHandles,
+  type SparseRcResources,
+} from './lumen-sparse-rc-passes.js';
 
 export type LumenHwrtGiMode = 'off' | 'irradiance-field' | 'screen-probe';
-
-export interface LumenHwrtKernelFeatureOptions {
-  readonly name?: string | undefined;
-  readonly stage?: KernelRenderFeatureStage | undefined;
-  readonly hdrFormat?: GPUTextureFormat | undefined;
-  readonly historyPool: TemporalHistoryPool;
-  readonly giEnabled?: boolean | undefined;
-  readonly mode?: LumenHwrtGiMode | undefined;
-  readonly hardwareRayQuery?: boolean | undefined;
-  readonly reflectionsEnabled?: boolean | undefined;
-  readonly giIntensity?: number | undefined;
-  readonly reflectionsIntensity?: number | undefined;
-  readonly raysPerProbe?: 1 | 2 | 3 | 4 | undefined;
-  readonly maxDistance?: number | undefined;
-  readonly maxReflectionRoughness?: number | undefined;
-  readonly temporalAlpha?: number | undefined;
-  readonly bounceFill?: number | undefined;
-  readonly aoRadius?: number | undefined;
-  readonly aoIntensity?: number | undefined;
-  readonly skyColor?: readonly [number, number, number] | undefined;
-  readonly skyIntensity?: number | undefined;
-}
 
 export interface LumenHwrtRuntimeParams {
   readonly giEnabled?: boolean | undefined;
@@ -95,43 +86,109 @@ export interface LumenHwrtRuntimeParams {
   readonly aoIntensity?: number | undefined;
   readonly skyColor?: readonly [number, number, number] | undefined;
   readonly skyIntensity?: number | undefined;
+  readonly rcMaxProbes?: number | undefined;
+  readonly rcTraceBudget?: number | undefined;
+}
+
+export interface LumenHwrtKernelFeatureOptions extends LumenHwrtRuntimeParams {
+  readonly name?: string | undefined;
+  readonly stage?: KernelRenderFeatureStage | undefined;
+  readonly hdrFormat?: GPUTextureFormat | undefined;
+  readonly historyPool: TemporalHistoryPool;
 }
 
 export interface LumenHwrtKernelFeatureHandle {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
   setParams(params: LumenHwrtRuntimeParams): void;
   resetHistory(): void;
+  getRcStatsBufferId(): BufferId;
   dispose(): void;
 }
 
 const STORAGE_TEX_USAGE = 0x01 | 0x02 | 0x04 | 0x08 | 0x10; // COPY_SRC|COPY_DST|TEXTURE|STORAGE|RENDER
 const SCRATCH_STORAGE_USAGE = 0x04 | 0x08; // TEXTURE_BINDING | STORAGE_BINDING
+const STORAGE_BUF_USAGE = 0x80 | 0x08 | 0x04; // STORAGE | COPY_DST | COPY_SRC
+const INDIRECT_BUF_USAGE = 0x100 | STORAGE_BUF_USAGE;
 
-interface LumenShaderSet {
-  readonly hzb: ShaderProgramId;
-  readonly rcUpdate: ShaderProgramId;
-  readonly rcSh: ShaderProgramId;
-  readonly spGather: ShaderProgramId;
-  readonly spFilterOct: ShaderProgramId;
-  readonly spProject: ShaderProgramId;
-  readonly spFilter: ShaderProgramId;
-  readonly giResolve: ShaderProgramId;
-  readonly reflTrace: ShaderProgramId;
-  readonly reflDenoise: ShaderProgramId;
-  readonly reflSpatial: ShaderProgramId;
+type ComputeShaderKey =
+  | 'hzb'
+  | 'shortAo'
+  | 'shortAoTemporal'
+  | 'spPlace'
+  | 'spAdaptive'
+  | 'spGather'
+  | 'spSetupIndirect'
+  | 'spTraceHwrt'
+  | 'spComposite'
+  | 'spFilterOct'
+  | 'spProject'
+  | 'spOctMip'
+  | 'giResolve'
+  | 'reflTrace'
+  | 'reflTraceHwrt'
+  | 'reflResolve'
+  | 'reflDenoise'
+  | 'reflSpatial';
+
+const COMPUTE_SPECS: readonly (readonly [ComputeShaderKey, string, string])[] = [
+  ['hzb', WGSL_LUMEN_HZB_BUILD, 'hzb'],
+  ['shortAo', WGSL_LUMEN_SHORT_RANGE_AO, 'short-ao'],
+  ['shortAoTemporal', WGSL_LUMEN_SHORT_RANGE_AO_TEMPORAL, 'short-ao-temporal'],
+  ['spPlace', WGSL_LUMEN_SP_PLACE_UNIFORM, 'sp-place'],
+  ['spAdaptive', WGSL_LUMEN_SP_ADAPTIVE_SPAWN, 'sp-adaptive'],
+  ['spGather', WGSL_LUMEN_SP_GATHER, 'sp-gather'],
+  ['spSetupIndirect', WGSL_LUMEN_SP_SETUP_INDIRECT, 'sp-setup-indirect'],
+  ['spTraceHwrt', WGSL_LUMEN_SP_TRACE_HWRT, 'sp-trace-hwrt'],
+  ['spComposite', WGSL_LUMEN_SP_COMPOSITE_OCT, 'sp-composite'],
+  ['spFilterOct', WGSL_LUMEN_SP_FILTER_OCT, 'sp-filter-oct'],
+  ['spProject', WGSL_LUMEN_SP_PROJECT_SH, 'sp-project'],
+  ['spOctMip', WGSL_LUMEN_SP_OCT_MIP, 'sp-oct-mip'],
+  ['giResolve', WGSL_LUMEN_GI_RESOLVE, 'gi-resolve'],
+  ['reflTrace', WGSL_LUMEN_REFL_TRACE_V2, 'refl-trace'],
+  ['reflTraceHwrt', WGSL_LUMEN_REFL_TRACE_HWRT, 'refl-trace-hwrt'],
+  ['reflResolve', WGSL_LUMEN_REFL_RESOLVE, 'refl-resolve'],
+  ['reflDenoise', WGSL_LUMEN_REFL_DENOISE, 'refl-denoise'],
+  ['reflSpatial', WGSL_LUMEN_REFL_SPATIAL, 'refl-spatial'],
+];
+
+type LumenShaderSet = Readonly<Record<ComputeShaderKey, ShaderProgramId>> & {
   readonly composite: ShaderProgramId;
   readonly linearSampler: SamplerId;
-}
+};
+
+const SP_BUF_KEYS = [
+  'spCtrl',
+  'spIndirectArgs',
+  'spProbeHdr0',
+  'spProbeHdr1',
+  'spProbeSpeed',
+  'spAdaptiveHeader',
+  'spAdaptiveIndices',
+  'spAdaptiveTile',
+  'spRayMeta',
+  'spTraceRad',
+  'spHwrtRays',
+  'reflCtrl',
+  'reflIndirectArgs',
+  'reflHwrtRays',
+] as const;
+type SpBufferKey = (typeof SP_BUF_KEYS)[number];
+const ZERO_U32_4 = new Uint8Array(16);
 
 interface ProbeScratchAtlas {
+  hzbW: number;
+  hzbH: number;
   gridW: number;
   gridH: number;
+  atlasH: number;
+  maxAdaptive: number;
+  maxHwrtRays: number;
+  hzb: TextureId | 0;
   spOct: TextureId | 0;
   spOctFilt: TextureId | 0;
-  spHdr0: TextureId | 0;
-  spHdr1: TextureId | 0;
-  spShRaw: TextureId | 0;
-  spShFilt: TextureId | 0;
+  spIrr: TextureId | 0;
+  spOctMip: TextureId | 0;
+  bufs: Record<SpBufferKey, BufferId | 0>;
 }
 
 interface LumenMutableState {
@@ -152,177 +209,186 @@ interface LumenMutableState {
   skyIntensity: number | undefined;
   frameIndex: number;
   historyValid: boolean;
-  rcHistoryValid: boolean;
   probeGridW: number;
   probeGridH: number;
-  rcOrigin0: [number, number, number];
-  rcOrigin1: [number, number, number];
-  rcPrevOrigin0: [number, number, number];
-  rcPrevOrigin1: [number, number, number];
-  hasPrevRcOrigin: boolean;
+  probeAtlasH: number;
+  maxAdaptiveProbes: number;
+  maxSpHwrtRays: number;
 }
 
-interface LumenHistorySlots {
-  gi: TemporalHistorySlot | undefined;
-  giGeom: TemporalHistorySlot | undefined;
-  refl: TemporalHistorySlot | undefined;
-  reflMeta: TemporalHistorySlot | undefined;
-  rcOct: TemporalHistorySlot | undefined;
-  rcSh: TemporalHistorySlot | undefined;
-}
+type HistoryKey =
+  | 'gi'
+  | 'giGeom'
+  | 'roughSpec'
+  | 'refl'
+  | 'reflMeta'
+  | 'spOctHist'
+  | 'spHdr0'
+  | 'shortAo';
+type LumenHistorySlots = Record<HistoryKey, TemporalHistorySlot | undefined>;
+
+const HISTORY_NAMES: readonly (readonly [HistoryKey, string])[] = [
+  ['gi', 'gi-history'],
+  ['giGeom', 'gi-geom-history'],
+  ['roughSpec', 'rough-spec-history'],
+  ['refl', 'refl-history'],
+  ['reflMeta', 'refl-meta-history'],
+  ['spOctHist', 'sp-oct-hist'],
+  ['spHdr0', 'sp-hdr0-hist'],
+  ['shortAo', 'short-ao-history'],
+];
 
 function registerLumenShaders(
   assets: KernelAssetApi,
   name: string,
   hdrFormat: GPUTextureFormat,
 ): Result<LumenShaderSet, KernelError> {
-  const createdShaders: ShaderProgramId[] = [];
+  const created: ShaderProgramId[] = [];
+  const out = {} as Record<ComputeShaderKey, ShaderProgramId>;
   const cleanup = () => {
-    for (const id of createdShaders) assets.destroyShaderProgram(id);
+    for (const id of created) assets.destroyShaderProgram(id);
   };
-  const regCompute = (code: string, suffix: string): Result<ShaderProgramId, KernelError> => {
+  for (const [key, code, tag] of COMPUTE_SPECS) {
     const r = assets.registerShaderProgram({
       code,
       computeEntryPoint: 'cs_main',
       layoutFamilyId: 0,
-      label: `${name}.${suffix}`,
+      label: `${name}.${tag}`,
     });
-    if (r.ok) createdShaders.push(r.value);
-    return r;
-  };
-  const regRaster = (
-    code: string,
-    suffix: string,
-    fmt: GPUTextureFormat,
-  ): Result<ShaderProgramId, KernelError> => {
-    const r = assets.registerShaderProgram({
-      code,
-      vertexEntryPoint: 'vs_main',
-      fragmentEntryPoint: 'fs_main',
-      layoutFamilyId: 0,
-      colorFormats: [fmt],
-      label: `${name}.${suffix}`,
-    });
-    if (r.ok) createdShaders.push(r.value);
-    return r;
-  };
-
-  const fail = <T>(r: Result<T, KernelError>): Result<LumenShaderSet, KernelError> => {
+    if (!r.ok) {
+      cleanup();
+      return r;
+    }
+    created.push(r.value);
+    out[key] = r.value;
+  }
+  const comp = assets.registerShaderProgram({
+    code: WGSL_LUMEN_COMPOSITE_V2,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_main',
+    layoutFamilyId: 0,
+    colorFormats: [hdrFormat],
+    label: `${name}.composite`,
+  });
+  if (!comp.ok) {
     cleanup();
-    return r as Result<LumenShaderSet, KernelError>;
-  };
-
-  const hzb = regCompute(WGSL_LUMEN_HZB_BUILD, 'hzb');
-  if (!hzb.ok) return fail(hzb);
-  const rcUpdate = regCompute(WGSL_LUMEN_RC_UPDATE, 'rc-update');
-  if (!rcUpdate.ok) return fail(rcUpdate);
-  const rcSh = regCompute(WGSL_LUMEN_RC_SH, 'rc-sh');
-  if (!rcSh.ok) return fail(rcSh);
-  const spGather = regCompute(WGSL_LUMEN_SP_GATHER, 'sp-gather');
-  if (!spGather.ok) return fail(spGather);
-  const spFilterOct = regCompute(WGSL_LUMEN_SP_FILTER_OCT, 'sp-filter-oct');
-  if (!spFilterOct.ok) return fail(spFilterOct);
-  const spProject = regCompute(WGSL_LUMEN_SP_PROJECT_SH, 'sp-project');
-  if (!spProject.ok) return fail(spProject);
-  const spFilter = regCompute(WGSL_LUMEN_SP_FILTER_SH, 'sp-filter');
-  if (!spFilter.ok) return fail(spFilter);
-  const giResolve = regCompute(WGSL_LUMEN_GI_RESOLVE, 'gi-resolve');
-  if (!giResolve.ok) return fail(giResolve);
-  const reflTrace = regCompute(WGSL_LUMEN_REFL_TRACE_V2, 'refl-trace');
-  if (!reflTrace.ok) return fail(reflTrace);
-  const reflDenoise = regCompute(WGSL_LUMEN_REFL_DENOISE, 'refl-denoise');
-  if (!reflDenoise.ok) return fail(reflDenoise);
-  const reflSpatial = regCompute(WGSL_LUMEN_REFL_SPATIAL, 'refl-spatial');
-  if (!reflSpatial.ok) return fail(reflSpatial);
-  const composite = regRaster(WGSL_LUMEN_COMPOSITE_V2, 'composite', hdrFormat);
-  if (!composite.ok) return fail(composite);
-
-  const samplerRes = assets.createSampler({
+    return comp;
+  }
+  created.push(comp.value);
+  const samp = assets.createSampler({
     magFilter: 'linear',
     minFilter: 'linear',
+    mipmapFilter: 'linear',
     addressModeU: 'clamp-to-edge',
     addressModeV: 'clamp-to-edge',
     label: `${name}.linear`,
   });
-  if (!samplerRes.ok) return fail(samplerRes);
-
-  return ok({
-    hzb: hzb.value,
-    rcUpdate: rcUpdate.value,
-    rcSh: rcSh.value,
-    spGather: spGather.value,
-    spFilterOct: spFilterOct.value,
-    spProject: spProject.value,
-    spFilter: spFilter.value,
-    giResolve: giResolve.value,
-    reflTrace: reflTrace.value,
-    reflDenoise: reflDenoise.value,
-    reflSpatial: reflSpatial.value,
-    composite: composite.value,
-    linearSampler: samplerRes.value,
-  });
+  if (!samp.ok) {
+    cleanup();
+    return samp;
+  }
+  return ok({ ...out, composite: comp.value, linearSampler: samp.value });
 }
 
 function destroyLumenShaders(assets: KernelAssetApi, s: LumenShaderSet): void {
-  assets.destroyShaderProgram(s.hzb);
-  assets.destroyShaderProgram(s.rcUpdate);
-  assets.destroyShaderProgram(s.rcSh);
-  assets.destroyShaderProgram(s.spGather);
-  assets.destroyShaderProgram(s.spFilterOct);
-  assets.destroyShaderProgram(s.spProject);
-  assets.destroyShaderProgram(s.spFilter);
-  assets.destroyShaderProgram(s.giResolve);
-  assets.destroyShaderProgram(s.reflTrace);
-  assets.destroyShaderProgram(s.reflDenoise);
-  assets.destroyShaderProgram(s.reflSpatial);
+  for (const [key] of COMPUTE_SPECS) assets.destroyShaderProgram(s[key]);
   assets.destroyShaderProgram(s.composite);
   assets.destroySampler(s.linearSampler);
 }
 
-function destroyProbeScratch(assets: KernelAssetApi, atlas: ProbeScratchAtlas): void {
-  if (atlas.spOct !== 0) assets.destroyTexture(atlas.spOct);
-  if (atlas.spOctFilt !== 0) assets.destroyTexture(atlas.spOctFilt);
-  if (atlas.spHdr0 !== 0) assets.destroyTexture(atlas.spHdr0);
-  if (atlas.spHdr1 !== 0) assets.destroyTexture(atlas.spHdr1);
-  if (atlas.spShRaw !== 0) assets.destroyTexture(atlas.spShRaw);
-  if (atlas.spShFilt !== 0) assets.destroyTexture(atlas.spShFilt);
-  atlas.spOct = 0;
-  atlas.spOctFilt = 0;
-  atlas.spHdr0 = 0;
-  atlas.spHdr1 = 0;
-  atlas.spShRaw = 0;
-  atlas.spShFilt = 0;
-  atlas.gridW = 0;
-  atlas.gridH = 0;
+function emptySpBufs(): Record<SpBufferKey, BufferId | 0> {
+  return Object.fromEntries(SP_BUF_KEYS.map((k) => [k, 0])) as Record<SpBufferKey, BufferId | 0>;
+}
+
+function destroyProbeScratch(assets: KernelAssetApi, a: ProbeScratchAtlas): void {
+  for (const id of [a.hzb, a.spOct, a.spOctFilt, a.spIrr, a.spOctMip]) {
+    if (id !== 0) assets.destroyTexture(id);
+  }
+  for (const k of SP_BUF_KEYS) {
+    if (a.bufs[k] !== 0) assets.destroyBuffer(a.bufs[k] as BufferId);
+    a.bufs[k] = 0;
+  }
+  a.hzb = 0;
+  a.spOct = 0;
+  a.spOctFilt = 0;
+  a.spIrr = 0;
+  a.spOctMip = 0;
+  a.hzbW = 0;
+  a.hzbH = 0;
+  a.gridW = 0;
+  a.gridH = 0;
+  a.atlasH = 0;
 }
 
 function ensureProbeScratch(
   assets: KernelAssetApi,
   name: string,
-  atlas: ProbeScratchAtlas,
+  a: ProbeScratchAtlas,
+  hzbW: number,
+  hzbH: number,
   gridW: number,
   gridH: number,
 ): void {
-  if (atlas.gridW === gridW && atlas.gridH === gridH && atlas.spOct !== 0) return;
-  destroyProbeScratch(assets, atlas);
-  const mk = (w: number, h: number, tag: string): TextureId | 0 => {
+  const mkTex = (w: number, h: number, tag: string, mipLevelCount = 1): TextureId | 0 => {
     const r = assets.createTexture({
       width: Math.max(1, w),
       height: Math.max(1, h),
       format: TEXTURE_FORMAT_RGBA16_FLOAT as TextureFormatCode,
       usage: SCRATCH_STORAGE_USAGE,
+      ...(mipLevelCount > 1 ? { mipLevelCount } : {}),
       label: `${name}.${tag}`,
     });
     return r.ok ? r.value : 0;
   };
-  atlas.gridW = gridW;
-  atlas.gridH = gridH;
-  atlas.spOct = mk(gridW * SP_OCT_RES, gridH * SP_OCT_RES, 'sp-oct');
-  atlas.spOctFilt = mk(gridW * SP_OCT_RES, gridH * SP_OCT_RES, 'sp-oct-filt');
-  atlas.spHdr0 = mk(gridW, gridH, 'sp-hdr0');
-  atlas.spHdr1 = mk(gridW, gridH, 'sp-hdr1');
-  atlas.spShRaw = mk(gridW * 4, gridH, 'sp-sh-raw');
-  atlas.spShFilt = mk(gridW * 4, gridH, 'sp-sh-filt');
+  if (a.hzbW !== hzbW || a.hzbH !== hzbH || a.hzb === 0) {
+    if (a.hzb !== 0) assets.destroyTexture(a.hzb);
+    a.hzbW = hzbW;
+    a.hzbH = hzbH;
+    a.hzb = mkTex(hzbW, hzbH, 'hzb', HZB_MIP_COUNT);
+  }
+  if (a.gridW === gridW && a.gridH === gridH && a.spOct !== 0) return;
+  for (const id of [a.spOct, a.spOctFilt, a.spIrr, a.spOctMip]) {
+    if (id !== 0) assets.destroyTexture(id);
+  }
+  for (const k of SP_BUF_KEYS) {
+    if (a.bufs[k] !== 0) assets.destroyBuffer(a.bufs[k] as BufferId);
+  }
+  const adaptiveRows = Math.max(1, Math.ceil(gridH / 2));
+  const atlasH = gridH + adaptiveRows;
+  const uniformCount = gridW * gridH;
+  const maxAdaptive = gridW * adaptiveRows;
+  const totalProbes = gridW * atlasH;
+  const maxHwrtRays = totalProbes * 64;
+  a.gridW = gridW;
+  a.gridH = gridH;
+  a.atlasH = atlasH;
+  a.maxAdaptive = maxAdaptive;
+  a.maxHwrtRays = maxHwrtRays;
+  a.spOct = mkTex(gridW * SP_OCT_RES, atlasH * SP_OCT_RES, 'sp-oct');
+  a.spOctFilt = mkTex(gridW * SP_OCT_RES, atlasH * SP_OCT_RES, 'sp-oct-filt');
+  a.spIrr = mkTex(gridW * SP_OCT_RES, atlasH * SP_OCT_RES, 'sp-irr');
+  a.spOctMip = mkTex(gridW * SP_OCT_MIP_TILE, atlasH * SP_OCT_MIP_TILE, 'sp-oct-mip', 3);
+
+  const bufSpecs: readonly (readonly [SpBufferKey, number, number])[] = [
+    ['spCtrl', 64, STORAGE_BUF_USAGE],
+    ['spIndirectArgs', 64, INDIRECT_BUF_USAGE],
+    ['spProbeHdr0', totalProbes * 16, STORAGE_BUF_USAGE],
+    ['spProbeHdr1', totalProbes * 16, STORAGE_BUF_USAGE],
+    ['spProbeSpeed', totalProbes * 4, STORAGE_BUF_USAGE],
+    ['spAdaptiveHeader', uniformCount * 4, STORAGE_BUF_USAGE],
+    ['spAdaptiveIndices', uniformCount * 8, STORAGE_BUF_USAGE],
+    ['spAdaptiveTile', maxAdaptive * 4, STORAGE_BUF_USAGE],
+    ['spRayMeta', totalProbes * 64 * 4, STORAGE_BUF_USAGE],
+    ['spTraceRad', totalProbes * 64 * 16, STORAGE_BUF_USAGE],
+    ['spHwrtRays', maxHwrtRays * 48, STORAGE_BUF_USAGE],
+    ['reflCtrl', 64, STORAGE_BUF_USAGE],
+    ['reflIndirectArgs', 64, INDIRECT_BUF_USAGE],
+    ['reflHwrtRays', Math.max(1, hzbW * hzbH) * 48, STORAGE_BUF_USAGE],
+  ];
+  for (const [k, size, usage] of bufSpecs) {
+    const r = assets.createBuffer({ size: Math.max(64, size), usage, label: `${name}.${k}` });
+    a.bufs[k] = r.ok ? r.value : 0;
+  }
 }
 
 function resolveRenderDims(frame: KernelStandardPipelineFrame): { rw: number; rh: number } {
@@ -336,28 +402,18 @@ function resolveRenderDims(frame: KernelStandardPipelineFrame): { rw: number; rh
   };
 }
 
-function extractPrimarySun(frame: KernelStandardPipelineFrame): {
-  dx: number;
-  dy: number;
-  dz: number;
-  intensity: number;
-  r: number;
-  g: number;
-  b: number;
-} {
+function extractPrimarySun(frame: KernelStandardPipelineFrame) {
   const lights = frame.lights;
   if (lights !== undefined) {
     for (let i = 0; i < lights.length; i++) {
       const l = lights[i];
       if (l !== undefined && l.kind === 'directional' && l.direction !== undefined) {
-        const x = -l.direction[0];
-        const y = -l.direction[1];
-        const z = -l.direction[2];
-        const len = Math.hypot(x, y, z) || 1;
+        const [lx, ly, lz] = l.direction;
+        const len = Math.hypot(lx, ly, lz) || 1;
         return {
-          dx: x / len,
-          dy: y / len,
-          dz: z / len,
+          dx: -lx / len,
+          dy: -ly / len,
+          dz: -lz / len,
           intensity: l.intensity,
           r: l.color[0],
           g: l.color[1],
@@ -380,96 +436,33 @@ function extractPrimarySun(frame: KernelStandardPipelineFrame): {
   };
 }
 
-function packLumenRcOrigins(
-  camPos: readonly [number, number, number],
-  invView: Float32Array,
-  hasView: boolean,
-  state: LumenMutableState,
-  uboF32: Float32Array,
-): void {
-  // UE 5.8.1 LumenRadianceCache clipmap forward frustum bias: place 72% of Cascade 0/1 in front
-  // of the camera instead of wasting half the 3D probe grid behind the viewer.
-  let fx = 0;
-  let fy = 0;
-  let fz = 0;
-  if (hasView) {
-    const rx = -(invView[8] ?? 0);
-    const ry = -(invView[9] ?? 0);
-    const rz = -(invView[10] ?? 0);
-    const fl = Math.hypot(rx, ry, rz);
-    if (fl > 0.5) {
-      fx = rx / fl;
-      fy = ry / fl;
-      fz = rz / fl;
-    }
-  }
-  const fwd0 = RC_CELL_SPACING_0 * 4.5;
-  const fwd1 = RC_CELL_SPACING_1 * 3.5;
-  computeSnappedRcOrigin(
-    [camPos[0] + fx * fwd0, camPos[1] + fy * fwd0 * 0.35, camPos[2] + fz * fwd0],
-    RC_CELL_SPACING_0,
-    state.rcOrigin0,
-  );
-  computeSnappedRcOrigin(
-    [camPos[0] + fx * fwd1, camPos[1] + fy * fwd1 * 0.35, camPos[2] + fz * fwd1],
-    RC_CELL_SPACING_1,
-    state.rcOrigin1,
-  );
-  uboF32[96] = state.rcOrigin0[0];
-  uboF32[97] = state.rcOrigin0[1];
-  uboF32[98] = state.rcOrigin0[2];
-  uboF32[99] = RC_CELL_SPACING_0;
-
-  uboF32[100] = state.rcOrigin1[0];
-  uboF32[101] = state.rcOrigin1[1];
-  uboF32[102] = state.rcOrigin1[2];
-  uboF32[103] = RC_CELL_SPACING_1;
-
-  const prev0 = state.hasPrevRcOrigin ? state.rcPrevOrigin0 : state.rcOrigin0;
-  const prev1 = state.hasPrevRcOrigin ? state.rcPrevOrigin1 : state.rcOrigin1;
-  uboF32[104] = prev0[0];
-  uboF32[105] = prev0[1];
-  uboF32[106] = prev0[2];
-  uboF32[107] = state.rcHistoryValid && state.hasPrevRcOrigin ? 1 : 0;
-
-  uboF32[108] = prev1[0];
-  uboF32[109] = prev1[1];
-  uboF32[110] = prev1[2];
-  uboF32[111] = state.aoIntensity;
-}
-
-function packLumenCameraMatrices(
+function packLumenViewMatrices(
   frame: KernelStandardPipelineFrame,
   historyValid: boolean,
   prevUnjitteredVp: Float32Array,
-  invVpScratch: Float32Array,
-  invUnjitVpScratch: Float32Array,
-  clipToPrevScratch: Float32Array,
-  invViewScratch: Float32Array,
-  identityMat: Float32Array,
+  sc: readonly [Float32Array, Float32Array, Float32Array, Float32Array, Float32Array],
   uboF32: Float32Array,
 ): void {
-  // Jittered currVp matches G-Buffer depth/normal/HZB; unjittered prevUnjitteredVp and
-  // clipToPrevClip = prevUnjitVp * inv(currUnjitVp) match UE 5.8.1 View.ClipToPrevClip so
-  // stationary surfaces reproject with exact zero TAA-jitter drift.
+  const [invVp, invUnjit, clipToPrev, invView, identity] = sc;
   const currVp = frame.camera.viewProj;
-  const unjitteredVp = frame.camera.unjitteredViewProj ?? currVp;
-  kernelMat4Invert(currVp, invVpScratch);
+  const unjitVp = frame.camera.unjitteredViewProj ?? currVp;
+  kernelMat4Invert(currVp, invVp);
   if (historyValid) {
-    kernelMat4Invert(unjitteredVp, invUnjitVpScratch);
-    kernelMat4Multiply(prevUnjitteredVp, invUnjitVpScratch, clipToPrevScratch);
+    kernelMat4Invert(unjitVp, invUnjit);
+    kernelMat4Multiply(prevUnjitteredVp, invUnjit, clipToPrev);
   } else {
-    clipToPrevScratch.set(identityMat);
+    clipToPrev.set(identity);
   }
   if (frame.camera.view !== undefined && frame.camera.view.length >= 16) {
-    kernelMat4Invert(frame.camera.view, invViewScratch);
+    kernelMat4Invert(frame.camera.view, invView);
   } else {
-    invViewScratch.set(identityMat);
+    invView.set(identity);
   }
   uboF32.set(currVp, 0);
-  uboF32.set(invVpScratch, 16);
-  uboF32.set(historyValid ? prevUnjitteredVp : unjitteredVp, 32);
-  uboF32.set(invViewScratch, 48);
+  uboF32.set(invVp, 16);
+  uboF32.set(historyValid ? prevUnjitteredVp : unjitVp, 32);
+  uboF32.set(invView, 48);
+  uboF32.set(clipToPrev, 116);
 }
 
 function packLumenUniforms(
@@ -477,85 +470,62 @@ function packLumenUniforms(
   state: LumenMutableState,
   prevUnjitteredVp: Float32Array,
   prevCamPos: readonly [number, number, number],
-  invVpScratch: Float32Array,
-  invUnjitVpScratch: Float32Array,
-  clipToPrevScratch: Float32Array,
-  invViewScratch: Float32Array,
-  identityMat: Float32Array,
+  sc: readonly [Float32Array, Float32Array, Float32Array, Float32Array, Float32Array],
   uboF32: Float32Array,
 ): void {
-  packLumenCameraMatrices(
-    frame,
-    state.historyValid,
-    prevUnjitteredVp,
-    invVpScratch,
-    invUnjitVpScratch,
-    clipToPrevScratch,
-    invViewScratch,
-    identityMat,
-    uboF32,
-  );
-
-  uboF32[64] = frame.camera.position[0];
-  uboF32[65] = frame.camera.position[1];
-  uboF32[66] = frame.camera.position[2];
-  uboF32[67] = state.maxDistance;
+  packLumenViewMatrices(frame, state.historyValid, prevUnjitteredVp, sc, uboF32);
 
   const sun = extractPrimarySun(frame);
-  uboF32[68] = sun.dx;
-  uboF32[69] = sun.dy;
-  uboF32[70] = sun.dz;
-  uboF32[71] = sun.intensity;
-
-  uboF32[72] = sun.r;
-  uboF32[73] = sun.g;
-  uboF32[74] = sun.b;
-  uboF32[75] = state.bounceFill;
-
-  if (state.skyColor !== undefined && (state.skyIntensity ?? 1) > 0) {
-    uboF32[76] = state.skyColor[0];
-    uboF32[77] = state.skyColor[1];
-    uboF32[78] = state.skyColor[2];
-    uboF32[79] = state.skyIntensity ?? 1.0;
-  } else {
-    uboF32[76] = frame.fallbackAmbient[0];
-    uboF32[77] = frame.fallbackAmbient[1];
-    uboF32[78] = frame.fallbackAmbient[2];
-    uboF32[79] = frame.fallbackAmbient[3];
-  }
-
   const { rw, rh } = resolveRenderDims(frame);
   const nMode =
     frame.gbufferNormalMode === 'view-packed' ? 1 : frame.gbufferNormalMode === 'world' ? 2 : 0;
-  uboF32[80] = rw;
-  uboF32[81] = rh;
-  uboF32[82] = state.frameIndex;
-  uboF32[83] = nMode;
-
   const modeCode = state.mode === 'off' ? 0 : state.mode === 'irradiance-field' ? 1 : 2;
-  uboF32[84] = state.giIntensity;
-  uboF32[85] = state.raysPerProbe;
-  uboF32[86] = modeCode;
-  uboF32[87] = state.temporalAlpha;
+  const useSky = state.skyColor !== undefined && (state.skyIntensity ?? 1) > 0;
+  const sky = useSky && state.skyColor !== undefined ? state.skyColor : frame.fallbackAmbient;
 
-  uboF32[88] = state.reflectionsIntensity;
-  uboF32[89] = state.maxReflectionRoughness;
-  uboF32[90] = state.mode !== 'off' && state.reflectionsEnabled ? 1 : 0;
-  uboF32[91] = state.historyValid ? 1 : 0;
-
-  uboF32[92] = state.probeGridW;
-  uboF32[93] = state.probeGridH;
-  uboF32[94] = state.hardwareRayQuery ? 1 : 0;
-  uboF32[95] = state.aoRadius;
-
-  const hasView = frame.camera.view !== undefined && frame.camera.view.length >= 16;
-  packLumenRcOrigins(frame.camera.position, invViewScratch, hasView, state, uboF32);
-  uboF32[112] = state.historyValid ? prevCamPos[0] : frame.camera.position[0];
-  uboF32[113] = state.historyValid ? prevCamPos[1] : frame.camera.position[1];
-  uboF32[114] = state.historyValid ? prevCamPos[2] : frame.camera.position[2];
-  uboF32[115] = 0;
-  uboF32.set(clipToPrevScratch, 116);
+  const v4 = (off: number, x: number, y: number, z: number, w: number) => {
+    uboF32[off] = x;
+    uboF32[off + 1] = y;
+    uboF32[off + 2] = z;
+    uboF32[off + 3] = w;
+  };
+  const p = frame.camera.position;
+  const pp = state.historyValid ? prevCamPos : p;
+  v4(64, p[0], p[1], p[2], state.maxDistance);
+  v4(68, sun.dx, sun.dy, sun.dz, sun.intensity);
+  v4(72, sun.r, sun.g, sun.b, state.bounceFill);
+  v4(76, sky[0], sky[1], sky[2], useSky ? (state.skyIntensity ?? 1.0) : frame.fallbackAmbient[3]);
+  v4(80, rw, rh, state.frameIndex, nMode);
+  v4(84, state.giIntensity, state.raysPerProbe, modeCode, state.temporalAlpha);
+  v4(
+    88,
+    state.reflectionsIntensity,
+    state.maxReflectionRoughness,
+    state.mode !== 'off' && state.reflectionsEnabled ? 1 : 0,
+    state.historyValid ? 1 : 0,
+  );
+  v4(92, state.probeGridW, state.probeGridH, state.hardwareRayQuery ? 1 : 0, state.aoRadius);
+  v4(96, state.probeAtlasH, state.maxAdaptiveProbes, state.maxSpHwrtRays, 0);
+  uboF32.fill(0, 100, 111);
+  uboF32[111] = state.aoIntensity;
+  v4(112, pp[0], pp[1], pp[2], 0);
 }
+
+const RUNTIME_PARAM_KEYS = [
+  'hardwareRayQuery',
+  'reflectionsEnabled',
+  'giIntensity',
+  'reflectionsIntensity',
+  'raysPerProbe',
+  'maxDistance',
+  'maxReflectionRoughness',
+  'temporalAlpha',
+  'bounceFill',
+  'aoRadius',
+  'aoIntensity',
+  'skyColor',
+  'skyIntensity',
+] as const;
 
 function applyLumenRuntimeParams(state: LumenMutableState, params: LumenHwrtRuntimeParams): void {
   if (params.mode !== undefined) {
@@ -565,24 +535,17 @@ function applyLumenRuntimeParams(state: LumenMutableState, params: LumenHwrtRunt
     state.giEnabled = params.giEnabled;
     state.mode = params.giEnabled ? (state.mode === 'off' ? 'screen-probe' : state.mode) : 'off';
   }
-  if (params.hardwareRayQuery !== undefined) state.hardwareRayQuery = params.hardwareRayQuery;
-  if (params.reflectionsEnabled !== undefined) state.reflectionsEnabled = params.reflectionsEnabled;
-  if (params.giIntensity !== undefined) state.giIntensity = params.giIntensity;
-  if (params.reflectionsIntensity !== undefined) {
-    state.reflectionsIntensity = params.reflectionsIntensity;
+  const s = state as unknown as Record<string, unknown>;
+  const p = params as unknown as Record<string, unknown>;
+  for (const k of RUNTIME_PARAM_KEYS) {
+    if (p[k] !== undefined) s[k] = p[k];
   }
-  if (params.raysPerProbe !== undefined) state.raysPerProbe = params.raysPerProbe;
-  if (params.maxDistance !== undefined) state.maxDistance = params.maxDistance;
-  if (params.maxReflectionRoughness !== undefined) {
-    state.maxReflectionRoughness = params.maxReflectionRoughness;
-  }
-  if (params.temporalAlpha !== undefined) state.temporalAlpha = params.temporalAlpha;
-  if (params.bounceFill !== undefined) state.bounceFill = params.bounceFill;
-  if (params.aoRadius !== undefined) state.aoRadius = params.aoRadius;
-  if (params.aoIntensity !== undefined) state.aoIntensity = params.aoIntensity;
-  if (params.skyColor !== undefined) state.skyColor = params.skyColor;
-  if (params.skyIntensity !== undefined) state.skyIntensity = params.skyIntensity;
 }
+
+type HistPair = {
+  readonly read: KernelGraphTextureHandle;
+  readonly write: KernelGraphTextureHandle;
+};
 
 interface LumenGraphHandles {
   readonly srcColor: KernelGraphTextureHandle;
@@ -590,111 +553,81 @@ interface LumenGraphHandles {
   readonly gbufNormal: KernelGraphTextureHandle;
   readonly gbufDiffuse: KernelGraphTextureHandle;
   readonly gbufMetalRough: KernelGraphTextureHandle;
+  readonly sceneVelocity: KernelGraphTextureHandle;
   readonly hzb: KernelGraphTextureHandle;
-  readonly rcOctRead: KernelGraphTextureHandle;
-  readonly rcOctWrite: KernelGraphTextureHandle;
-  readonly rcShRead: KernelGraphTextureHandle;
-  readonly rcShWrite: KernelGraphTextureHandle;
+  readonly shortAoRaw: KernelGraphTextureHandle;
+  readonly rc: SparseRcGraphHandles;
+  readonly spBufs: Readonly<Record<SpBufferKey, KernelGraphBufferHandle>>;
+  readonly hist: Readonly<Record<HistoryKey, HistPair>>;
   readonly spOct: KernelGraphTextureHandle;
   readonly spOctFilt: KernelGraphTextureHandle;
-  readonly spHdr0: KernelGraphTextureHandle;
-  readonly spHdr1: KernelGraphTextureHandle;
-  readonly spShRaw: KernelGraphTextureHandle;
-  readonly spShFilt: KernelGraphTextureHandle;
-  readonly giHistRead: KernelGraphTextureHandle;
-  readonly giHistWrite: KernelGraphTextureHandle;
-  readonly giGeomRead: KernelGraphTextureHandle;
-  readonly giGeomWrite: KernelGraphTextureHandle;
+  readonly spIrr: KernelGraphTextureHandle;
+  readonly spOctMip: KernelGraphTextureHandle;
   readonly reflRaw: KernelGraphTextureHandle;
-  readonly reflHistRead: KernelGraphTextureHandle;
-  readonly reflHistWrite: KernelGraphTextureHandle;
-  readonly reflMetaRead: KernelGraphTextureHandle;
-  readonly reflMetaWrite: KernelGraphTextureHandle;
+  readonly reflRay: KernelGraphTextureHandle;
+  readonly reflResolved: KernelGraphTextureHandle;
   readonly reflFilt: KernelGraphTextureHandle;
   readonly outColor: KernelGraphTextureHandle;
 }
 
-function importLumenPersistentAtlases(
+function importLumenScratchAndHistory(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   name: string,
   ensureFrameResources: (frame: KernelStandardPipelineFrame) => void,
   slots: LumenHistorySlots,
   scratch: ProbeScratchAtlas,
 ): Result<
-  Pick<
-    LumenGraphHandles,
-    | 'rcOctRead'
-    | 'rcOctWrite'
-    | 'rcShRead'
-    | 'rcShWrite'
-    | 'spOct'
-    | 'spOctFilt'
-    | 'spHdr0'
-    | 'spHdr1'
-    | 'spShRaw'
-    | 'spShFilt'
-    | 'giHistRead'
-    | 'giHistWrite'
-    | 'giGeomRead'
-    | 'giGeomWrite'
-    | 'reflHistRead'
-    | 'reflHistWrite'
-    | 'reflMetaRead'
-    | 'reflMetaWrite'
-  >,
+  { readonly sc: KernelGraphTextureHandle[]; readonly hist: Record<HistoryKey, HistPair> },
   KernelError
 > {
-  const imp = (tag: string, pick: () => TextureId | 0) =>
-    builder.importTexture(`${name}.${tag}`, { format: 'rgba16float' }, (f) => {
-      ensureFrameResources(f);
-      return pick() as never;
-    });
-  const tags: readonly [string, () => TextureId | 0][] = [
-    ['rc-oct-read', () => slots.rcOct?.read ?? 0],
-    ['rc-oct-write', () => slots.rcOct?.write ?? 0],
-    ['rc-sh-read', () => slots.rcSh?.read ?? 0],
-    ['rc-sh-write', () => slots.rcSh?.write ?? 0],
+  const impTex = (tag: string, pick: () => TextureId | 0, mips = 1) =>
+    builder.importTexture(
+      `${name}.${tag}`,
+      mips > 1 ? { format: 'rgba16float', mipLevelCount: mips } : { format: 'rgba16float' },
+      (f) => {
+        ensureFrameResources(f);
+        return pick() as never;
+      },
+    );
+  const scSpecs: readonly (readonly [string, () => TextureId | 0, number?])[] = [
+    ['hzb', () => scratch.hzb, HZB_MIP_COUNT],
     ['sp-oct', () => scratch.spOct],
     ['sp-oct-filt', () => scratch.spOctFilt],
-    ['sp-hdr0', () => scratch.spHdr0],
-    ['sp-hdr1', () => scratch.spHdr1],
-    ['sp-sh-raw', () => scratch.spShRaw],
-    ['sp-sh-filt', () => scratch.spShFilt],
-    ['gi-hist-read', () => slots.gi?.read ?? 0],
-    ['gi-hist-write', () => slots.gi?.write ?? 0],
-    ['gi-geom-read', () => slots.giGeom?.read ?? 0],
-    ['gi-geom-write', () => slots.giGeom?.write ?? 0],
-    ['refl-hist-read', () => slots.refl?.read ?? 0],
-    ['refl-hist-write', () => slots.refl?.write ?? 0],
-    ['refl-meta-read', () => slots.reflMeta?.read ?? 0],
-    ['refl-meta-write', () => slots.reflMeta?.write ?? 0],
+    ['sp-irr', () => scratch.spIrr],
+    ['sp-oct-mip', () => scratch.spOctMip, 3],
   ];
-  const out: KernelGraphTextureHandle[] = [];
-  for (const [tag, pick] of tags) {
-    const r = imp(tag, pick);
+  const sc: KernelGraphTextureHandle[] = [];
+  for (const [tag, pick, mips] of scSpecs) {
+    const r = impTex(tag, pick, mips);
     if (!r.ok) return r;
-    out.push(r.value);
+    sc.push(r.value);
   }
-  return ok({
-    rcOctRead: out[0] as KernelGraphTextureHandle,
-    rcOctWrite: out[1] as KernelGraphTextureHandle,
-    rcShRead: out[2] as KernelGraphTextureHandle,
-    rcShWrite: out[3] as KernelGraphTextureHandle,
-    spOct: out[4] as KernelGraphTextureHandle,
-    spOctFilt: out[5] as KernelGraphTextureHandle,
-    spHdr0: out[6] as KernelGraphTextureHandle,
-    spHdr1: out[7] as KernelGraphTextureHandle,
-    spShRaw: out[8] as KernelGraphTextureHandle,
-    spShFilt: out[9] as KernelGraphTextureHandle,
-    giHistRead: out[10] as KernelGraphTextureHandle,
-    giHistWrite: out[11] as KernelGraphTextureHandle,
-    giGeomRead: out[12] as KernelGraphTextureHandle,
-    giGeomWrite: out[13] as KernelGraphTextureHandle,
-    reflHistRead: out[14] as KernelGraphTextureHandle,
-    reflHistWrite: out[15] as KernelGraphTextureHandle,
-    reflMetaRead: out[16] as KernelGraphTextureHandle,
-    reflMetaWrite: out[17] as KernelGraphTextureHandle,
-  });
+  const hist = {} as Record<HistoryKey, HistPair>;
+  for (const [k, tag] of HISTORY_NAMES) {
+    const rd = impTex(`${tag}-read`, () => slots[k]?.read ?? 0);
+    if (!rd.ok) return rd;
+    const wr = impTex(`${tag}-write`, () => slots[k]?.write ?? 0);
+    if (!wr.ok) return wr;
+    hist[k] = { read: rd.value, write: wr.value };
+  }
+  return ok({ sc, hist });
+}
+
+function importLumenVelocity(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  targets: KernelPipelineTargets,
+  name: string,
+  dummyVelocityTex: TextureId,
+): Result<KernelGraphTextureHandle, KernelError> {
+  const extraVel = targets.extras?.sceneVelocity;
+  if (extraVel !== undefined && (extraVel.format === 'r32uint' || extraVel.format === 'rg32uint')) {
+    return ok(extraVel);
+  }
+  return builder.importTexture(
+    `${name}.dummy-velocity`,
+    { format: 'r32uint', width: 1, height: 1 },
+    () => dummyVelocityTex as never,
+  );
 }
 
 function importLumenHandles(
@@ -705,19 +638,15 @@ function importLumenHandles(
   ensureFrameResources: (frame: KernelStandardPipelineFrame) => void,
   slots: LumenHistorySlots,
   scratch: ProbeScratchAtlas,
+  rc: SparseRcResources,
+  dummyVelocityTex: TextureId,
 ): Result<LumenGraphHandles | undefined, KernelError> {
   const gbufNormal = targets.extras?.gbufNormal;
   const gbufDiffuse = targets.extras?.gbufDiffuse;
   const gbufMetalRough = targets.extras?.gbufMetalRough;
   const depthSource = targets.extras?.gbufDepth ?? targets.sceneDepth;
-  if (
-    depthSource === undefined ||
-    gbufNormal === undefined ||
-    gbufDiffuse === undefined ||
-    gbufMetalRough === undefined
-  ) {
-    return ok(undefined);
-  }
+  if (!depthSource || !gbufNormal || !gbufDiffuse || !gbufMetalRough) return ok(undefined);
+
   const sceneScale =
     targets.sceneScale !== undefined && targets.sceneScale < 0.999
       ? Math.max(0.5, Math.min(1, targets.sceneScale))
@@ -725,29 +654,45 @@ function importLumenHandles(
   const srcColor = targets.currentColor ?? targets.sceneColor;
   const depthView = builder.view(depthSource, { aspect: 'depth-only' });
 
-  const hzbRes = builder.createTexture(`${name}.hzb`, {
-    format: 'rgba16float',
-    scale: sceneScale * 0.5,
-  });
-  if (!hzbRes.ok) return hzbRes;
-  const reflRawRes = builder.createTexture(`${name}.refl-raw`, {
-    format: 'rgba16float',
-    scale: sceneScale * 0.5,
-  });
-  if (!reflRawRes.ok) return reflRawRes;
-  const reflFiltRes = builder.createTexture(`${name}.refl-filt`, {
-    format: 'rgba16float',
-    scale: sceneScale * 0.5,
-  });
-  if (!reflFiltRes.ok) return reflFiltRes;
-  const outRes = builder.createTexture(`${name}.output`, {
-    format: hdrFormat,
-    ...(sceneScale < 0.999 ? { scale: sceneScale } : {}),
-  });
-  if (!outRes.ok) return outRes;
+  const velRes = importLumenVelocity(builder, targets, name, dummyVelocityTex);
+  if (!velRes.ok) return velRes;
+  const sceneVelocity = velRes.value;
 
-  const atlases = importLumenPersistentAtlases(builder, name, ensureFrameResources, slots, scratch);
-  if (!atlases.ok) return atlases;
+  const rcRes = importSparseRcHandles(builder, name, rc);
+  if (!rcRes.ok) return rcRes;
+
+  const fullScale = sceneScale < 0.999 ? sceneScale : undefined;
+  const transSpecs: readonly (readonly [string, GPUTextureFormat, number | undefined])[] = [
+    ['short-ao-raw', 'rgba16float', sceneScale * 0.5],
+    ['refl-raw', 'rgba16float', sceneScale * 0.5],
+    ['refl-ray', 'rgba16float', sceneScale * 0.5],
+    ['refl-resolved', 'rgba16float', fullScale],
+    ['refl-filt', 'rgba16float', fullScale],
+    ['output', hdrFormat, fullScale],
+  ];
+  const tr: KernelGraphTextureHandle[] = [];
+  for (const [tag, fmt, scale] of transSpecs) {
+    const r = builder.createTexture(`${name}.${tag}`, {
+      format: fmt,
+      ...(scale !== undefined ? { scale } : {}),
+    });
+    if (!r.ok) return r;
+    tr.push(r.value);
+  }
+
+  const spBufs = {} as Record<SpBufferKey, KernelGraphBufferHandle>;
+  for (const k of SP_BUF_KEYS) {
+    const r = builder.importBuffer(`${name}.${k}`, (f) => {
+      ensureFrameResources(f);
+      return scratch.bufs[k] as never;
+    });
+    if (!r.ok) return r;
+    spBufs[k] = r.value;
+  }
+
+  const impRes = importLumenScratchAndHistory(builder, name, ensureFrameResources, slots, scratch);
+  if (!impRes.ok) return impRes;
+  const { sc, hist } = impRes.value;
 
   return ok({
     srcColor,
@@ -755,455 +700,606 @@ function importLumenHandles(
     gbufNormal,
     gbufDiffuse,
     gbufMetalRough,
-    hzb: hzbRes.value,
-    reflRaw: reflRawRes.value,
-    reflFilt: reflFiltRes.value,
-    outColor: outRes.value,
-    ...atlases.value,
+    sceneVelocity,
+    hzb: sc[0] as KernelGraphTextureHandle,
+    shortAoRaw: tr[0] as KernelGraphTextureHandle,
+    rc: rcRes.value,
+    spBufs,
+    hist,
+    spOct: sc[1] as KernelGraphTextureHandle,
+    spOctFilt: sc[2] as KernelGraphTextureHandle,
+    spIrr: sc[3] as KernelGraphTextureHandle,
+    spOctMip: sc[4] as KernelGraphTextureHandle,
+    reflRaw: tr[1] as KernelGraphTextureHandle,
+    reflRay: tr[2] as KernelGraphTextureHandle,
+    reflResolved: tr[3] as KernelGraphTextureHandle,
+    reflFilt: tr[4] as KernelGraphTextureHandle,
+    outColor: tr[5] as KernelGraphTextureHandle,
   });
 }
 
-function addLumenGraphPasses(
+interface PassCtx {
+  readonly name: string;
+  readonly h: LumenGraphHandles;
+  readonly shaders: LumenShaderSet;
+  readonly rc: SparseRcResources;
+  readonly scratch: ProbeScratchAtlas;
+  readonly state: LumenMutableState;
+  readonly getUbo: () => { readonly offset: number; readonly length: number };
+}
+
+type SlotEntry =
+  | KernelGraphTextureHandle
+  | KernelGraphTextureViewHandle
+  | { readonly k: 'b'; readonly id: BufferId }
+  | { readonly k: 's'; readonly id: SamplerId }
+  | { readonly k: 'rt' };
+const bf = (id: BufferId): SlotEntry => ({ k: 'b', id });
+const sm = (id: SamplerId): SlotEntry => ({ k: 's', id });
+const RT: SlotEntry = { k: 'rt' };
+
+type PassResources = Parameters<
+  NonNullable<
+    Parameters<
+      KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addComputePass']
+    >[1]['prepare']
+  >
+>[1];
+
+function bindSeq(
+  res: PassResources,
+  ubo: { readonly offset: number; readonly length: number },
+  entries: readonly SlotEntry[],
+): BindingSetId {
+  const b = res.beginBindingSet();
+  b.bindUniformSlice(0, ubo.offset, ubo.length);
+  let slot = 1;
+  for (const e of entries) {
+    if ('k' in e) {
+      if (e.k === 'b') b.bindBuffer(slot++, e.id, 0);
+      else if (e.k === 's') b.bindSampler(slot++, e.id);
+      else {
+        res.bindSceneTlas(b, slot);
+        res.bindSceneRtInstances(b, slot + 1);
+        res.bindSceneRtTriangles(b, slot + 2);
+        slot += 3;
+      }
+    } else {
+      res.bindTexture(b, slot++, e);
+    }
+  }
+  return b.finish();
+}
+
+interface CompPassSpec {
+  readonly tag: string;
+  readonly shader: ShaderProgramId;
+  readonly texR?: readonly (KernelGraphTextureHandle | KernelGraphTextureViewHandle)[];
+  readonly texW?: readonly (KernelGraphTextureHandle | KernelGraphTextureViewHandle)[];
+  readonly bufR?: readonly KernelGraphBufferHandle[];
+  readonly bufW?: readonly KernelGraphBufferHandle[];
+  readonly beforeBind?: (frame: KernelStandardPipelineFrame, res: PassResources) => void;
+  readonly bind: () => readonly SlotEntry[];
+  readonly groups?: (frame: KernelStandardPipelineFrame) => readonly [number, number] | undefined;
+  readonly indirect?: () => BufferId | 0;
+}
+
+function addCompPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  name: string,
-  h: LumenGraphHandles,
-  shaders: LumenShaderSet,
-  state: LumenMutableState,
-  onPrepareUniforms: (
-    frame: KernelStandardPipelineFrame,
-    res: { writeUniform(b: Uint8Array): { readonly offset: number; readonly length: number } },
-  ) => { readonly offset: number; readonly length: number },
+  ctx: PassCtx,
+  specs: readonly CompPassSpec[],
+): Result<void, KernelError> {
+  for (const s of specs) {
+    let bg: BindingSetId | 0 = 0;
+    const r = builder.addComputePass(`${ctx.name}.${s.tag}`, {
+      ...(s.texR ? { textureReads: s.texR } : {}),
+      ...(s.texW ? { textureWrites: s.texW } : {}),
+      ...(s.bufR ? { bufferReads: s.bufR } : {}),
+      ...(s.bufW ? { bufferWrites: s.bufW } : {}),
+      prepare(frame, res) {
+        s.beforeBind?.(frame, res);
+        bg = bindSeq(res, ctx.getUbo(), s.bind());
+      },
+      encode(pass, frame) {
+        if (bg === 0) return;
+        if (s.indirect) {
+          const id = s.indirect();
+          if (id !== 0) pass.dispatchIndirect(s.shader, bg, id, 0);
+          return;
+        }
+        const g = s.groups?.(frame);
+        if (g !== undefined) pass.dispatch(s.shader, bg, 0, 0, g[0], g[1], 1);
+      },
+    });
+    if (!r.ok) return r;
+  }
+  return ok(undefined);
+}
+
+function halfGroups(frame: KernelStandardPipelineFrame): readonly [number, number] {
+  const { rw, rh } = resolveRenderDims(frame);
+  return [Math.ceil(((rw + 1) >>> 1) / 8), Math.ceil(((rh + 1) >>> 1) / 8)];
+}
+
+function addHzbAndShortAoPasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: PassCtx,
+  onPrepareUniforms: (frame: KernelStandardPipelineFrame, res: PassResources) => void,
+): Result<void, KernelError> {
+  const { h, shaders, scratch } = ctx;
+  const hzbMips = [0, 1, 2, 3].map((m) =>
+    builder.view(h.hzb, { baseMipLevel: m, mipLevelCount: 1 }),
+  );
+  return addCompPasses(builder, ctx, [
+    {
+      tag: 'hzb',
+      shader: shaders.hzb,
+      texR: [h.depthView],
+      texW: hzbMips,
+      bufW: [h.spBufs.spCtrl],
+      beforeBind: onPrepareUniforms,
+      bind: () => [h.depthView, ...hzbMips, bf(scratch.bufs.spCtrl as BufferId)],
+      groups: () => [Math.ceil(scratch.hzbW / 8), Math.ceil(scratch.hzbH / 8)],
+    },
+    {
+      tag: 'short-ao',
+      shader: shaders.shortAo,
+      texR: [h.depthView, h.hzb, h.gbufNormal],
+      texW: [h.shortAoRaw],
+      bind: () => [h.depthView, h.hzb, h.gbufNormal, h.shortAoRaw],
+      groups: halfGroups,
+    },
+    {
+      tag: 'short-ao-temporal',
+      shader: shaders.shortAoTemporal,
+      texR: [h.shortAoRaw, h.hist.shortAo.read, h.depthView, h.sceneVelocity],
+      texW: [h.hist.shortAo.write],
+      bind: () => [
+        h.shortAoRaw,
+        h.hist.shortAo.read,
+        h.depthView,
+        h.sceneVelocity,
+        h.hist.shortAo.write,
+      ],
+      groups: halfGroups,
+    },
+  ]);
+}
+
+function addScreenProbeTracePasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: PassCtx,
+): Result<void, KernelError> {
+  const { h, shaders, rc, scratch, state } = ctx;
+  const sb = h.spBufs;
+  const sp = (k: SpBufferKey) => bf(scratch.bufs[k] as BufferId);
+  const atlasG = () =>
+    state.mode === 'screen-probe' ? ([state.probeGridW, state.probeAtlasH] as const) : undefined;
+  return addCompPasses(builder, ctx, [
+    {
+      tag: 'sp-place',
+      shader: shaders.spPlace,
+      texR: [h.depthView, h.gbufNormal, h.hist.giGeom.read, h.sceneVelocity],
+      texW: [h.hist.spHdr0.write],
+      bufW: [sb.spProbeHdr0, sb.spProbeHdr1, sb.spProbeSpeed, sb.spAdaptiveHeader],
+      bind: () => [
+        h.depthView,
+        h.gbufNormal,
+        h.hist.giGeom.read,
+        h.sceneVelocity,
+        sp('spProbeHdr0'),
+        sp('spProbeHdr1'),
+        sp('spProbeSpeed'),
+        sp('spAdaptiveHeader'),
+        h.hist.spHdr0.write,
+      ],
+      groups: () =>
+        state.mode === 'screen-probe'
+          ? [Math.ceil(state.probeGridW / 8), Math.ceil(state.probeGridH / 8)]
+          : undefined,
+    },
+    {
+      tag: 'sp-adaptive',
+      shader: shaders.spAdaptive,
+      texR: [h.depthView, h.gbufNormal],
+      bufW: [
+        sb.spProbeHdr0,
+        sb.spProbeHdr1,
+        sb.spProbeSpeed,
+        sb.spCtrl,
+        sb.spAdaptiveHeader,
+        sb.spAdaptiveIndices,
+        sb.spAdaptiveTile,
+      ],
+      bind: () => [
+        h.depthView,
+        h.gbufNormal,
+        sp('spProbeHdr0'),
+        sp('spProbeHdr1'),
+        sp('spProbeSpeed'),
+        sp('spCtrl'),
+        sp('spAdaptiveHeader'),
+        sp('spAdaptiveIndices'),
+        sp('spAdaptiveTile'),
+      ],
+      groups: () =>
+        state.mode === 'screen-probe' ? [state.probeGridW, state.probeGridH] : undefined,
+    },
+    {
+      tag: 'sp-gather',
+      shader: shaders.spGather,
+      texR: [
+        h.depthView,
+        h.hzb,
+        h.gbufNormal,
+        h.srcColor,
+        h.gbufDiffuse,
+        h.hist.gi.read,
+        h.hist.giGeom.read,
+        h.sceneVelocity,
+        h.hist.spOctHist.read,
+        h.hist.spHdr0.read,
+        h.rc.finalIrr,
+        h.rc.finalRad,
+        h.rc.occ,
+      ],
+      bufR: [
+        sb.spProbeHdr0,
+        sb.spProbeHdr1,
+        sb.spProbeSpeed,
+        sb.spAdaptiveTile,
+        h.rc.ubo,
+        h.rc.indirCurr,
+        h.rc.meta,
+      ],
+      bufW: [sb.spCtrl, sb.spRayMeta, sb.spTraceRad, sb.spHwrtRays],
+      bind: () => [
+        h.depthView,
+        h.hzb,
+        h.gbufNormal,
+        h.srcColor,
+        h.gbufDiffuse,
+        h.hist.gi.read,
+        h.hist.giGeom.read,
+        h.sceneVelocity,
+        h.hist.spOctHist.read,
+        h.hist.spHdr0.read,
+        sp('spProbeHdr0'),
+        sp('spProbeHdr1'),
+        sp('spProbeSpeed'),
+        sp('spAdaptiveTile'),
+        sp('spCtrl'),
+        sp('spRayMeta'),
+        sp('spTraceRad'),
+        sp('spHwrtRays'),
+        bf(rc.buffers.ubo),
+        bf(getSparseRcCurrIndirId(rc)),
+        bf(rc.buffers.meta),
+        h.rc.finalIrr,
+        h.rc.finalRad,
+        h.rc.occ,
+        sm(shaders.linearSampler),
+      ],
+      groups: atlasG,
+    },
+    {
+      tag: 'sp-setup-indirect',
+      shader: shaders.spSetupIndirect,
+      bufW: [sb.spCtrl, sb.spIndirectArgs],
+      bind: () => [sp('spCtrl'), sp('spIndirectArgs')],
+      groups: () => [1, 1],
+    },
+    {
+      tag: 'sp-trace-hwrt',
+      shader: shaders.spTraceHwrt,
+      texR: [h.rc.finalIrr, h.rc.finalRad, h.rc.occ],
+      bufR: [
+        sb.spHwrtRays,
+        sb.spIndirectArgs,
+        sb.spProbeHdr0,
+        sb.spProbeHdr1,
+        h.rc.ubo,
+        h.rc.indirCurr,
+        h.rc.meta,
+      ],
+      bufW: [sb.spTraceRad],
+      bind: () => [
+        RT,
+        sp('spHwrtRays'),
+        sp('spIndirectArgs'),
+        sp('spProbeHdr0'),
+        sp('spProbeHdr1'),
+        sp('spTraceRad'),
+        bf(rc.buffers.ubo),
+        bf(getSparseRcCurrIndirId(rc)),
+        bf(rc.buffers.meta),
+        h.rc.finalIrr,
+        h.rc.finalRad,
+        h.rc.occ,
+        sm(shaders.linearSampler),
+      ],
+      indirect: () =>
+        state.mode === 'screen-probe' && state.hardwareRayQuery
+          ? (scratch.bufs.spIndirectArgs as BufferId)
+          : 0,
+    },
+    {
+      tag: 'sp-composite',
+      shader: shaders.spComposite,
+      bufR: [sb.spTraceRad, sb.spRayMeta, sb.spCtrl],
+      bufW: [sb.spProbeHdr1],
+      texW: [h.spOct],
+      bind: () => [sp('spTraceRad'), sp('spRayMeta'), sp('spCtrl'), sp('spProbeHdr1'), h.spOct],
+      groups: atlasG,
+    },
+  ]);
+}
+
+function addScreenProbeFilterAndIntegratePasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: PassCtx,
+): Result<void, KernelError> {
+  const { h, shaders, rc, scratch, state } = ctx;
+  const sb = h.spBufs;
+  const sp = (k: SpBufferKey) => bf(scratch.bufs[k] as BufferId);
+  const atlasG = () =>
+    state.mode === 'screen-probe' ? ([state.probeGridW, state.probeAtlasH] as const) : undefined;
+  const mipViews = [0, 1, 2].map((m) =>
+    builder.view(h.spOctMip, { baseMipLevel: m, mipLevelCount: 1 }),
+  );
+  const spRad = h.hist.spOctHist.write;
+  const filtSpecs: CompPassSpec[] = (
+    [
+      [h.spOct, h.spOctFilt],
+      [h.spOctFilt, h.spOct],
+      [h.spOct, h.hist.spOctHist.write],
+    ] as const
+  ).map(([inp, out], i) => ({
+    tag: `sp-filter-oct${i}`,
+    shader: shaders.spFilterOct,
+    texR: [inp],
+    bufR: [sb.spProbeHdr0, sb.spProbeHdr1, sb.spAdaptiveTile, sb.spCtrl],
+    texW: [out],
+    bind: () => [
+      inp,
+      sp('spProbeHdr0'),
+      sp('spProbeHdr1'),
+      sp('spAdaptiveTile'),
+      sp('spCtrl'),
+      out,
+    ],
+    groups: atlasG,
+  }));
+  return addCompPasses(builder, ctx, [
+    ...filtSpecs,
+    {
+      tag: 'sp-project',
+      shader: shaders.spProject,
+      texR: [spRad],
+      bufR: [sb.spProbeHdr1, sb.spCtrl],
+      texW: [h.spIrr],
+      bind: () => [spRad, sp('spProbeHdr1'), sp('spCtrl'), h.spIrr],
+      groups: atlasG,
+    },
+    {
+      tag: 'sp-oct-mip',
+      shader: shaders.spOctMip,
+      texR: [spRad],
+      bufR: [sb.spProbeHdr1, sb.spCtrl],
+      texW: mipViews,
+      bind: () => [spRad, sp('spProbeHdr1'), sp('spCtrl'), ...mipViews],
+      groups: atlasG,
+    },
+    {
+      tag: 'gi-resolve',
+      shader: shaders.giResolve,
+      texR: [
+        h.depthView,
+        h.gbufNormal,
+        h.spIrr,
+        h.rc.finalIrr,
+        h.rc.occ,
+        h.hist.gi.read,
+        h.hist.giGeom.read,
+        h.hist.shortAo.write,
+        h.sceneVelocity,
+        h.gbufMetalRough,
+        h.spOctMip,
+        h.hist.roughSpec.read,
+      ],
+      bufR: [
+        sb.spProbeHdr0,
+        sb.spProbeHdr1,
+        sb.spAdaptiveHeader,
+        sb.spAdaptiveIndices,
+        h.rc.ubo,
+        h.rc.indirCurr,
+        h.rc.meta,
+      ],
+      texW: [h.hist.gi.write, h.hist.giGeom.write, h.hist.roughSpec.write],
+      bind: () => [
+        h.depthView,
+        h.gbufNormal,
+        h.spIrr,
+        sp('spProbeHdr0'),
+        sp('spProbeHdr1'),
+        h.rc.finalIrr,
+        h.hist.gi.read,
+        h.hist.gi.write,
+        h.hist.giGeom.read,
+        h.hist.giGeom.write,
+        h.hist.shortAo.write,
+        h.sceneVelocity,
+        h.gbufMetalRough,
+        h.spOctMip,
+        sm(shaders.linearSampler),
+        h.hist.roughSpec.read,
+        h.hist.roughSpec.write,
+        bf(rc.buffers.ubo),
+        bf(getSparseRcCurrIndirId(rc)),
+        bf(rc.buffers.meta),
+        h.rc.occ,
+        sp('spAdaptiveHeader'),
+        sp('spAdaptiveIndices'),
+      ],
+      groups: (frame) => {
+        const { rw, rh } = resolveRenderDims(frame);
+        return [Math.ceil(rw / 8), Math.ceil(rh / 8)];
+      },
+    },
+  ]);
+}
+
+function addReflAndCompositePasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: PassCtx,
   onFrameComplete: (frame: KernelStandardPipelineFrame) => void,
 ): Result<void, KernelError> {
-  let uboOffset = 0;
-  let uboLength = 0;
-  let hzbBg: BindingSetId | 0 = 0;
-  let rcUpdBg: BindingSetId | 0 = 0;
-  let rcShBg: BindingSetId | 0 = 0;
-  let spGathBg: BindingSetId | 0 = 0;
-  let spProjBg: BindingSetId | 0 = 0;
-  let spFiltBg: BindingSetId | 0 = 0;
-  let giResBg: BindingSetId | 0 = 0;
-  let reflTrBg: BindingSetId | 0 = 0;
+  const { name, h, shaders, rc, scratch, state, getUbo } = ctx;
+  const sb = h.spBufs;
+  const sp = (k: SpBufferKey) => bf(scratch.bufs[k] as BufferId);
+  const fullGroups = (frame: KernelStandardPipelineFrame): readonly [number, number] => {
+    const { rw, rh } = resolveRenderDims(frame);
+    return [Math.ceil(rw / 8), Math.ceil(rh / 8)];
+  };
+  const geom3 = [h.depthView, h.gbufNormal, h.gbufMetalRough] as const;
+  const rcTex3 = [h.rc.finalIrr, h.rc.finalRad, h.rc.occ] as const;
+  const rcBuf3 = [h.rc.ubo, h.rc.indirCurr, h.rc.meta] as const;
+  const rcBind = () => [
+    bf(rc.buffers.ubo),
+    bf(getSparseRcCurrIndirId(rc)),
+    bf(rc.buffers.meta),
+    ...rcTex3,
+    sm(shaders.linearSampler),
+  ];
+  const r = addCompPasses(builder, ctx, [
+    {
+      tag: 'refl-trace',
+      shader: shaders.reflTrace,
+      texR: [
+        ...geom3,
+        h.hzb,
+        h.srcColor,
+        h.gbufDiffuse,
+        h.hist.gi.read,
+        h.hist.giGeom.read,
+        ...rcTex3,
+      ],
+      bufR: rcBuf3,
+      texW: [h.reflRaw, h.reflRay],
+      bufW: [sb.reflCtrl, sb.reflHwrtRays],
+      bind: () => [
+        h.depthView,
+        h.hzb,
+        h.gbufNormal,
+        h.gbufMetalRough,
+        h.srcColor,
+        h.gbufDiffuse,
+        h.hist.gi.read,
+        h.hist.giGeom.read,
+        ...rcBind(),
+        h.reflRaw,
+        h.reflRay,
+        sp('reflCtrl'),
+        sp('reflHwrtRays'),
+      ],
+      groups: halfGroups,
+    },
+    {
+      tag: 'refl-setup-indirect',
+      shader: shaders.spSetupIndirect,
+      bufW: [sb.reflCtrl, sb.reflIndirectArgs],
+      bind: () => [sp('reflCtrl'), sp('reflIndirectArgs')],
+      groups: () => [1, 1],
+    },
+    {
+      tag: 'refl-trace-hwrt',
+      shader: shaders.reflTraceHwrt,
+      texR: [h.rc.finalIrr, h.rc.occ],
+      bufR: [sb.reflCtrl, sb.reflHwrtRays, sb.reflIndirectArgs, ...rcBuf3],
+      texW: [h.reflRaw],
+      bind: () => [
+        RT,
+        sp('reflCtrl'),
+        sp('reflHwrtRays'),
+        bf(rc.buffers.ubo),
+        bf(getSparseRcCurrIndirId(rc)),
+        bf(rc.buffers.meta),
+        h.rc.finalIrr,
+        h.rc.occ,
+        sm(shaders.linearSampler),
+        h.reflRaw,
+      ],
+      indirect: () =>
+        state.mode !== 'off' && state.reflectionsEnabled && state.hardwareRayQuery
+          ? (scratch.bufs.reflIndirectArgs as BufferId)
+          : 0,
+    },
+    {
+      tag: 'refl-resolve',
+      shader: shaders.reflResolve,
+      texR: [h.reflRaw, h.reflRay, ...geom3],
+      texW: [h.reflResolved],
+      bind: () => [h.reflRaw, h.reflRay, ...geom3, h.reflResolved],
+      groups: fullGroups,
+    },
+    {
+      tag: 'refl-denoise',
+      shader: shaders.reflDenoise,
+      texR: [
+        h.reflResolved,
+        h.hist.refl.read,
+        h.hist.reflMeta.read,
+        ...geom3,
+        h.hist.giGeom.read,
+        h.sceneVelocity,
+      ],
+      texW: [h.hist.refl.write, h.hist.reflMeta.write],
+      bind: () => [
+        h.reflResolved,
+        h.hist.refl.read,
+        h.hist.reflMeta.read,
+        ...geom3,
+        h.hist.giGeom.read,
+        h.hist.refl.write,
+        h.hist.reflMeta.write,
+        h.sceneVelocity,
+      ],
+      groups: fullGroups,
+    },
+    {
+      tag: 'refl-spatial',
+      shader: shaders.reflSpatial,
+      texR: [h.hist.refl.write, h.hist.reflMeta.write, ...geom3],
+      texW: [h.reflFilt],
+      bind: () => [h.hist.refl.write, h.hist.reflMeta.write, ...geom3, h.reflFilt],
+      groups: fullGroups,
+    },
+  ]);
+  if (!r.ok) return r;
+
   let compBg: BindingSetId | 0 = 0;
-
-  // Pass 1: Half-res min/max HZB + UE 5.8.1 half-res Short-Range GTAO (packed in hzb.b)
-  const p1 = builder.addComputePass(`${name}.hzb`, {
-    textureReads: [h.depthView, h.gbufNormal],
-    textureWrites: [h.hzb],
-    prepare(frame, res) {
-      const slice = onPrepareUniforms(frame, res);
-      uboOffset = slice.offset;
-      uboLength = slice.length;
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, uboOffset, uboLength);
-      res.bindTexture(b, 1, h.depthView);
-      res.bindTexture(b, 2, h.gbufNormal);
-      res.bindTexture(b, 3, h.hzb);
-      hzbBg = b.finish();
-    },
-    encode(pass, frame) {
-      if (hzbBg === 0) return;
-      const { rw, rh } = resolveRenderDims(frame);
-      const hw = Math.max(1, (rw + 1) >>> 1);
-      const hh = Math.max(1, (rh + 1) >>> 1);
-      pass.dispatch(shaders.hzb, hzbBg, 0, 0, Math.ceil(hw / 8), Math.ceil(hh / 8), 1);
-    },
-  });
-  if (!p1.ok) return p1;
-
-  // Pass 2: 3D Toroidal World Radiance Cache HWRT Update (view-independent, unjittered)
-  const p2 = builder.addComputePass(`${name}.rc-update`, {
-    textureReads: [h.rcOctRead, h.rcShRead],
-    textureWrites: [h.rcOctWrite],
-    prepare(_frame, res) {
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, uboOffset, uboLength);
-      res.bindSceneTlas(b, 1);
-      res.bindSceneRtInstances(b, 2);
-      res.bindSceneRtTriangles(b, 3);
-      res.bindTexture(b, 4, h.rcOctRead);
-      res.bindTexture(b, 5, h.rcShRead);
-      res.bindTexture(b, 6, h.rcOctWrite);
-      rcUpdBg = b.finish();
-    },
-    encode(pass) {
-      if (rcUpdBg !== 0) pass.dispatch(shaders.rcUpdate, rcUpdBg, 0, 0, 256, 16, 1);
-    },
-  });
-  if (!p2.ok) return p2;
-
-  // Pass 3: World Radiance Cache SH1 Pre-Integration
-  const p3 = builder.addComputePass(`${name}.rc-sh`, {
-    textureReads: [h.rcOctWrite],
-    textureWrites: [h.rcShWrite],
-    prepare(_frame, res) {
-      const b = res.beginBindingSet();
-      res.bindTexture(b, 0, h.rcOctWrite);
-      res.bindTexture(b, 1, h.rcShWrite);
-      rcShBg = b.finish();
-    },
-    encode(pass) {
-      if (rcShBg !== 0) pass.dispatch(shaders.rcSh, rcShBg, 0, 0, 16, 4, 1);
-    },
-  });
-  if (!p3.ok) return p3;
-
-  // Pass 4: 16x16 Screen-Probe Placement + 8x8 Octahedral Gather
-  const p4 = builder.addComputePass(`${name}.sp-gather`, {
-    textureReads: [
-      h.depthView,
-      h.hzb,
-      h.gbufNormal,
-      h.srcColor,
-      h.rcShWrite,
-      h.rcOctWrite,
-      h.giHistRead,
-      h.gbufDiffuse,
-      h.giGeomRead,
-    ],
-    textureWrites: [h.spOct, h.spHdr0, h.spHdr1],
-    prepare(_frame, res) {
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, uboOffset, uboLength);
-      res.bindSceneTlas(b, 1);
-      res.bindSceneRtInstances(b, 2);
-      res.bindSceneRtTriangles(b, 3);
-      res.bindTexture(b, 4, h.depthView);
-      res.bindTexture(b, 5, h.hzb);
-      res.bindTexture(b, 6, h.gbufNormal);
-      res.bindTexture(b, 7, h.srcColor);
-      res.bindTexture(b, 8, h.rcShWrite);
-      res.bindTexture(b, 9, h.rcOctWrite);
-      res.bindTexture(b, 10, h.giHistRead);
-      b.bindSampler(11, shaders.linearSampler);
-      res.bindTexture(b, 12, h.spOct);
-      res.bindTexture(b, 13, h.spHdr0);
-      res.bindTexture(b, 14, h.spHdr1);
-      res.bindTexture(b, 15, h.gbufDiffuse);
-      res.bindTexture(b, 16, h.giGeomRead);
-      spGathBg = b.finish();
-    },
-    encode(pass) {
-      if (spGathBg !== 0) {
-        pass.dispatch(shaders.spGather, spGathBg, 0, 0, state.probeGridW, state.probeGridH, 1);
-      }
-    },
-  });
-  if (!p4.ok) return p4;
-
-  const filteredProbeRadiance = addLumenSpOctFilterPasses(builder, name, h, shaders, state, () => ({
-    offset: uboOffset,
-    length: uboLength,
-  }));
-  if (!filteredProbeRadiance.ok) return filteredProbeRadiance;
-  const spRadiance = filteredProbeRadiance.value;
-
-  // Pass 5: Screen-Probe Oct -> L1 SH Projection
-  const p5 = builder.addComputePass(`${name}.sp-project`, {
-    textureReads: [spRadiance, h.spHdr1],
-    textureWrites: [h.spShRaw],
-    prepare(_frame, res) {
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, uboOffset, uboLength);
-      res.bindTexture(b, 1, spRadiance);
-      res.bindTexture(b, 2, h.spHdr1);
-      res.bindTexture(b, 3, h.spShRaw);
-      spProjBg = b.finish();
-    },
-    encode(pass) {
-      if (spProjBg !== 0) {
-        pass.dispatch(
-          shaders.spProject,
-          spProjBg,
-          0,
-          0,
-          Math.ceil(state.probeGridW / 8),
-          Math.ceil(state.probeGridH / 8),
-          1,
-        );
-      }
-    },
-  });
-  if (!p5.ok) return p5;
-
-  // Pass 6: Depth-Plane & Normal-Aware 3x3 Screen-Probe Spatial Filter
-  const p6 = builder.addComputePass(`${name}.sp-filter`, {
-    textureReads: [h.spShRaw, h.spHdr0, h.spHdr1],
-    textureWrites: [h.spShFilt],
-    prepare(_frame, res) {
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, uboOffset, uboLength);
-      res.bindTexture(b, 1, h.spShRaw);
-      res.bindTexture(b, 2, h.spHdr0);
-      res.bindTexture(b, 3, h.spHdr1);
-      res.bindTexture(b, 4, h.spShFilt);
-      spFiltBg = b.finish();
-    },
-    encode(pass) {
-      if (spFiltBg !== 0) {
-        pass.dispatch(
-          shaders.spFilter,
-          spFiltBg,
-          0,
-          0,
-          Math.ceil(state.probeGridW / 8),
-          Math.ceil(state.probeGridH / 8),
-          1,
-        );
-      }
-    },
-  });
-  if (!p6.ok) return p6;
-
-  // Pass 7: Full-Res GI Bilateral Interpolate / Irradiance Field + Half-Res Short-Range AO + Temporal
-  const p7 = builder.addComputePass(`${name}.gi-resolve`, {
-    textureReads: [
-      h.depthView,
-      h.gbufNormal,
-      h.spShFilt,
-      h.spHdr0,
-      h.spHdr1,
-      h.rcShWrite,
-      h.rcOctWrite,
-      h.giHistRead,
-      h.giGeomRead,
-      h.hzb,
-    ],
-    textureWrites: [h.giHistWrite, h.giGeomWrite],
-    prepare(_frame, res) {
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, uboOffset, uboLength);
-      res.bindTexture(b, 1, h.depthView);
-      res.bindTexture(b, 2, h.gbufNormal);
-      res.bindTexture(b, 3, h.spShFilt);
-      res.bindTexture(b, 4, h.spHdr0);
-      res.bindTexture(b, 5, h.spHdr1);
-      res.bindTexture(b, 6, h.rcShWrite);
-      res.bindTexture(b, 7, h.giHistRead);
-      res.bindTexture(b, 8, h.giHistWrite);
-      res.bindTexture(b, 9, h.giGeomRead);
-      res.bindTexture(b, 10, h.giGeomWrite);
-      res.bindTexture(b, 11, h.rcOctWrite);
-      res.bindTexture(b, 12, h.hzb);
-      res.bindSceneTlas(b, 13);
-      giResBg = b.finish();
-    },
-    encode(pass, frame) {
-      if (giResBg === 0) return;
-      const { rw, rh } = resolveRenderDims(frame);
-      pass.dispatch(shaders.giResolve, giResBg, 0, 0, Math.ceil(rw / 8), Math.ceil(rh / 8), 1);
-    },
-  });
-  if (!p7.ok) return p7;
-
-  // Pass 8: Half-Res UE5 Lumen Reflections (GGX Trace + Screen-Probe Rough Specular)
-  const p8 = builder.addComputePass(`${name}.refl-trace`, {
-    textureReads: [
-      h.depthView,
-      h.hzb,
-      h.gbufNormal,
-      h.gbufMetalRough,
-      h.srcColor,
-      h.rcShWrite,
-      h.rcOctWrite,
-      spRadiance,
-      h.spHdr0,
-      h.spHdr1,
-      h.gbufDiffuse,
-      h.giHistRead,
-      h.spShFilt,
-      h.giGeomRead,
-    ],
-    textureWrites: [h.reflRaw],
-    prepare(_frame, res) {
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, uboOffset, uboLength);
-      res.bindSceneTlas(b, 1);
-      res.bindSceneRtInstances(b, 2);
-      res.bindSceneRtTriangles(b, 3);
-      res.bindTexture(b, 4, h.depthView);
-      res.bindTexture(b, 5, h.hzb);
-      res.bindTexture(b, 6, h.gbufNormal);
-      res.bindTexture(b, 7, h.gbufMetalRough);
-      res.bindTexture(b, 8, h.srcColor);
-      res.bindTexture(b, 9, h.rcShWrite);
-      res.bindTexture(b, 10, h.rcOctWrite);
-      b.bindSampler(11, shaders.linearSampler);
-      res.bindTexture(b, 12, h.reflRaw);
-      res.bindTexture(b, 13, spRadiance);
-      res.bindTexture(b, 14, h.spHdr0);
-      res.bindTexture(b, 15, h.spHdr1);
-      res.bindTexture(b, 16, h.gbufDiffuse);
-      res.bindTexture(b, 17, h.giHistRead);
-      res.bindTexture(b, 18, h.spShFilt);
-      res.bindTexture(b, 19, h.giGeomRead);
-      reflTrBg = b.finish();
-    },
-    encode(pass, frame) {
-      if (reflTrBg === 0) return;
-      const { rw, rh } = resolveRenderDims(frame);
-      const hw = Math.max(1, (rw + 1) >>> 1);
-      const hh = Math.max(1, (rh + 1) >>> 1);
-      pass.dispatch(shaders.reflTrace, reflTrBg, 0, 0, Math.ceil(hw / 8), Math.ceil(hh / 8), 1);
-    },
-  });
-  if (!p8.ok) return p8;
-
-  // Pass 9A & 9B: UE 5.8.1 Temporal (dual reprojection + YCoCg + NumFrames + M2) -> Post-Temporal Spatial
-  const p9 = addLumenReflDenoiserPasses(builder, name, h, shaders, () => ({
-    offset: uboOffset,
-    length: uboLength,
-  }));
-  if (!p9.ok) return p9;
-
-  // Pass 10: Full-Res Joint Bilateral Upsample & PBR Composite
-  const p10 = builder.addRasterPass(`${name}.composite`, {
-    reads: [
-      h.srcColor,
-      h.depthView,
-      h.gbufNormal,
-      h.gbufDiffuse,
-      h.gbufMetalRough,
-      h.giHistWrite,
-      h.reflFilt,
-    ],
+  const compInputs = [
+    h.srcColor,
+    h.depthView,
+    h.gbufNormal,
+    h.gbufDiffuse,
+    h.gbufMetalRough,
+    h.hist.gi.write,
+    h.reflFilt,
+    h.hist.roughSpec.write,
+  ] as const;
+  return builder.addRasterPass(`${name}.composite`, {
+    reads: compInputs,
     colorAttachments: [
       { target: h.outColor, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
     ],
     prepare(frame, res) {
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, uboOffset, uboLength);
-      res.bindTexture(b, 1, h.srcColor);
-      res.bindTexture(b, 2, h.depthView);
-      res.bindTexture(b, 3, h.gbufNormal);
-      res.bindTexture(b, 4, h.gbufDiffuse);
-      res.bindTexture(b, 5, h.gbufMetalRough);
-      res.bindTexture(b, 6, h.giHistWrite);
-      res.bindTexture(b, 7, h.reflFilt);
-      compBg = b.finish();
+      compBg = bindSeq(res, getUbo(), compInputs);
       onFrameComplete(frame);
     },
     encode(pass) {
       if (compBg !== 0) pass.drawFullscreen(shaders.composite, compBg);
-    },
-  });
-  return p10;
-}
-
-function addLumenSpOctFilterPasses(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  name: string,
-  h: LumenGraphHandles,
-  shaders: LumenShaderSet,
-  state: LumenMutableState,
-  getUbo: () => { readonly offset: number; readonly length: number },
-): Result<KernelGraphTextureHandle, KernelError> {
-  // UE 5.8.1 LumenScreenProbeFiltering.cpp defaults to three radiance filter passes.
-  let radiance = h.spOct;
-  let scratch = h.spOctFilt;
-  for (let passIndex = 0; passIndex < 3; passIndex++) {
-    const input = radiance;
-    const output = scratch;
-    let bindingSet: BindingSetId | 0 = 0;
-    const filter = builder.addComputePass(`${name}.sp-filter-oct${passIndex}`, {
-      textureReads: [input, h.spHdr0, h.spHdr1],
-      textureWrites: [output],
-      prepare(_frame, res) {
-        const ubo = getUbo();
-        const b = res.beginBindingSet();
-        b.bindUniformSlice(0, ubo.offset, ubo.length);
-        res.bindTexture(b, 1, input);
-        res.bindTexture(b, 2, h.spHdr0);
-        res.bindTexture(b, 3, h.spHdr1);
-        res.bindTexture(b, 4, output);
-        bindingSet = b.finish();
-      },
-      encode(pass) {
-        if (bindingSet !== 0)
-          pass.dispatch(
-            shaders.spFilterOct,
-            bindingSet,
-            0,
-            0,
-            state.probeGridW,
-            state.probeGridH,
-            1,
-          );
-      },
-    });
-    if (!filter.ok) return filter;
-    radiance = output;
-    scratch = input;
-  }
-  return ok(radiance);
-}
-
-function addLumenReflDenoiserPasses(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  name: string,
-  h: LumenGraphHandles,
-  shaders: LumenShaderSet,
-  getUbo: () => { readonly offset: number; readonly length: number },
-): Result<void, KernelError> {
-  let tempBg: BindingSetId | 0 = 0;
-  let spatBg: BindingSetId | 0 = 0;
-  const pTemp = builder.addComputePass(`${name}.refl-denoise`, {
-    textureReads: [
-      h.reflRaw,
-      h.reflHistRead,
-      h.reflMetaRead,
-      h.depthView,
-      h.gbufNormal,
-      h.gbufMetalRough,
-      h.giGeomRead,
-    ],
-    textureWrites: [h.reflHistWrite, h.reflMetaWrite],
-    prepare(_frame, res) {
-      const ubo = getUbo();
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, ubo.offset, ubo.length);
-      res.bindTexture(b, 1, h.reflRaw);
-      res.bindTexture(b, 2, h.reflHistRead);
-      res.bindTexture(b, 3, h.reflMetaRead);
-      res.bindTexture(b, 4, h.depthView);
-      res.bindTexture(b, 5, h.gbufNormal);
-      res.bindTexture(b, 6, h.gbufMetalRough);
-      res.bindTexture(b, 7, h.giGeomRead);
-      res.bindTexture(b, 8, h.reflHistWrite);
-      res.bindTexture(b, 9, h.reflMetaWrite);
-      tempBg = b.finish();
-    },
-    encode(pass, frame) {
-      if (tempBg === 0) return;
-      const { rw, rh } = resolveRenderDims(frame);
-      const hw = Math.max(1, (rw + 1) >>> 1);
-      const hh = Math.max(1, (rh + 1) >>> 1);
-      pass.dispatch(shaders.reflDenoise, tempBg, 0, 0, Math.ceil(hw / 8), Math.ceil(hh / 8), 1);
-    },
-  });
-  if (!pTemp.ok) return pTemp;
-  return builder.addComputePass(`${name}.refl-spatial`, {
-    textureReads: [h.reflHistWrite, h.reflMetaWrite, h.depthView, h.gbufNormal, h.gbufMetalRough],
-    textureWrites: [h.reflFilt],
-    prepare(_frame, res) {
-      const ubo = getUbo();
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, ubo.offset, ubo.length);
-      res.bindTexture(b, 1, h.reflHistWrite);
-      res.bindTexture(b, 2, h.reflMetaWrite);
-      res.bindTexture(b, 3, h.depthView);
-      res.bindTexture(b, 4, h.gbufNormal);
-      res.bindTexture(b, 5, h.gbufMetalRough);
-      res.bindTexture(b, 6, h.reflFilt);
-      spatBg = b.finish();
-    },
-    encode(pass, frame) {
-      if (spatBg === 0) return;
-      const { rw, rh } = resolveRenderDims(frame);
-      const hw = Math.max(1, (rw + 1) >>> 1);
-      const hh = Math.max(1, (rh + 1) >>> 1);
-      pass.dispatch(shaders.reflSpatial, spatBg, 0, 0, Math.ceil(hw / 8), Math.ceil(hh / 8), 1);
     },
   });
 }
@@ -1221,9 +1317,31 @@ export function createLumenHwrtKernelFeature(
   if (!shadersRes.ok) return shadersRes;
   const shaders = shadersRes.value;
 
+  const dummyVelRes = assets.createTexture(
+    {
+      width: 1,
+      height: 1,
+      format: TEXTURE_FORMAT_R32_UINT as TextureFormatCode,
+      usage: 0x04 | 0x02,
+      label: `${name}.dummy-velocity`,
+    },
+    new Uint8Array(4),
+  );
+  if (!dummyVelRes.ok) {
+    destroyLumenShaders(assets, shaders);
+    return dummyVelRes;
+  }
+  const dummyVelocityTex = dummyVelRes.value;
+  const rcRes = createSparseRcResources(assets, name, options.rcMaxProbes, options.rcTraceBudget);
+  if (!rcRes.ok) {
+    assets.destroyTexture(dummyVelocityTex);
+    destroyLumenShaders(assets, shaders);
+    return rcRes;
+  }
+  const rc = rcRes.value;
+
   const initMode: LumenHwrtGiMode =
     options.mode ?? (options.giEnabled === false ? 'off' : 'screen-probe');
-
   const state: LumenMutableState = {
     mode: initMode,
     giEnabled: initMode !== 'off',
@@ -1242,106 +1360,82 @@ export function createLumenHwrtKernelFeature(
     skyIntensity: options.skyIntensity,
     frameIndex: 0,
     historyValid: false,
-    rcHistoryValid: false,
     probeGridW: 1,
     probeGridH: 1,
-    rcOrigin0: [0, 0, 0],
-    rcOrigin1: [0, 0, 0],
-    rcPrevOrigin0: [0, 0, 0],
-    rcPrevOrigin1: [0, 0, 0],
-    hasPrevRcOrigin: false,
+    probeAtlasH: 2,
+    maxAdaptiveProbes: 1,
+    maxSpHwrtRays: 128,
   };
 
-  const slots: LumenHistorySlots = {
-    gi: undefined,
-    giGeom: undefined,
-    refl: undefined,
-    reflMeta: undefined,
-    rcOct: undefined,
-    rcSh: undefined,
-  };
+  const slots = Object.fromEntries(HISTORY_NAMES.map(([k]) => [k, undefined])) as LumenHistorySlots;
   const scratch: ProbeScratchAtlas = {
+    hzbW: 0,
+    hzbH: 0,
     gridW: 0,
     gridH: 0,
+    atlasH: 0,
+    maxAdaptive: 0,
+    maxHwrtRays: 0,
+    hzb: 0,
     spOct: 0,
     spOctFilt: 0,
-    spHdr0: 0,
-    spHdr1: 0,
-    spShRaw: 0,
-    spShFilt: 0,
+    spIrr: 0,
+    spOctMip: 0,
+    bufs: emptySpBufs(),
   };
 
   let hasPrevVp = false;
-  const uboF32 = new Float32Array(132); // 528 bytes (16B aligned)
+  const uboF32 = new Float32Array(132);
   const uboBytes = new Uint8Array(uboF32.buffer);
-  const invVpScratch = new Float32Array(16);
-  const invUnjitVpScratch = new Float32Array(16);
-  const clipToPrevScratch = new Float32Array(16);
-  const invViewScratch = new Float32Array(16);
+  const matScratch = [
+    new Float32Array(16),
+    new Float32Array(16),
+    new Float32Array(16),
+    new Float32Array(16),
+    new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+  ] as const;
   const prevUnjitteredVp = new Float32Array(16);
   const prevCamPos: [number, number, number] = [0, 0, 0];
-  const identityMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
   function ensureFrameResources(frame: KernelStandardPipelineFrame): void {
+    beginSparseRcFrame(rc.state);
     const { rw, rh } = resolveRenderDims(frame);
     const hw = Math.max(1, (rw + 1) >>> 1);
     const hh = Math.max(1, (rh + 1) >>> 1);
+    const hzbW = Math.max(8, hw);
+    const hzbH = Math.max(8, hh);
     const gridW = Math.max(1, Math.ceil(rw / SP_TILE_SIZE));
     const gridH = Math.max(1, Math.ceil(rh / SP_TILE_SIZE));
+    ensureProbeScratch(assets, name, scratch, hzbW, hzbH, gridW, gridH);
     state.probeGridW = gridW;
     state.probeGridH = gridH;
-    ensureProbeScratch(assets, name, scratch, gridW, gridH);
+    state.probeAtlasH = scratch.atlasH;
+    state.maxAdaptiveProbes = scratch.maxAdaptive;
+    state.maxSpHwrtRays = scratch.maxHwrtRays;
 
-    const giRes = historyPool.acquire(`${name}.gi-history`, {
-      width: rw,
-      height: rh,
-      format: 'rgba16float',
-      usage: STORAGE_TEX_USAGE,
-    });
-    const giGeomRes = historyPool.acquire(`${name}.gi-geom-history`, {
-      width: rw,
-      height: rh,
-      format: 'rgba16float',
-      usage: STORAGE_TEX_USAGE,
-    });
-    const rfRes = historyPool.acquire(`${name}.refl-history`, {
-      width: hw,
-      height: hh,
-      format: 'rgba16float',
-      usage: STORAGE_TEX_USAGE,
-    });
-    const rfMetaRes = historyPool.acquire(`${name}.refl-meta-history`, {
-      width: hw,
-      height: hh,
-      format: 'rgba16float',
-      usage: STORAGE_TEX_USAGE,
-    });
-    const rcOctRes = historyPool.acquire(`${name}.rc-oct`, {
-      width: RC_OCT_WIDTH,
-      height: RC_OCT_HEIGHT,
-      format: 'rgba16float',
-      usage: STORAGE_TEX_USAGE,
-    });
-    const rcShRes = historyPool.acquire(`${name}.rc-sh`, {
-      width: RC_SH_WIDTH,
-      height: RC_SH_HEIGHT,
-      format: 'rgba16float',
-      usage: STORAGE_TEX_USAGE,
-    });
-    slots.gi = giRes.ok ? giRes.value : undefined;
-    slots.giGeom = giGeomRes.ok ? giGeomRes.value : undefined;
-    slots.refl = rfRes.ok ? rfRes.value : undefined;
-    slots.reflMeta = rfMetaRes.ok ? rfMetaRes.value : undefined;
-    slots.rcOct = rcOctRes.ok ? rcOctRes.value : undefined;
-    slots.rcSh = rcShRes.ok ? rcShRes.value : undefined;
-    state.historyValid =
-      slots.gi?.historyValid === true &&
-      slots.giGeom?.historyValid === true &&
-      slots.refl?.historyValid === true &&
-      slots.reflMeta?.historyValid === true &&
-      hasPrevVp &&
-      state.frameIndex >= 3;
-    state.rcHistoryValid = slots.rcOct?.historyValid === true && slots.rcSh?.historyValid === true;
+    const dims: Record<HistoryKey, readonly [number, number]> = {
+      gi: [rw, rh],
+      giGeom: [rw, rh],
+      roughSpec: [rw, rh],
+      refl: [rw, rh],
+      reflMeta: [rw, rh],
+      spOctHist: [gridW * SP_OCT_RES, scratch.atlasH * SP_OCT_RES],
+      spHdr0: [gridW, gridH],
+      shortAo: [hw, hh],
+    };
+    let allValid = hasPrevVp && state.frameIndex >= 3;
+    for (const [k, tag] of HISTORY_NAMES) {
+      const [width, height] = dims[k];
+      const r = historyPool.acquire(`${name}.${tag}`, {
+        width,
+        height,
+        format: 'rgba16float',
+        usage: STORAGE_TEX_USAGE,
+      });
+      slots[k] = r.ok ? r.value : undefined;
+      if (slots[k]?.historyValid !== true) allValid = false;
+    }
+    state.historyValid = allValid;
   }
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
@@ -1370,50 +1464,80 @@ export function createLumenHwrtKernelFeature(
         ensureFrameResources,
         slots,
         scratch,
+        rc,
+        dummyVelocityTex,
       );
       if (!handlesRes.ok) return handlesRes;
       const h = handlesRes.value;
       if (h === undefined) return ok(undefined);
 
-      const passRes = addLumenGraphPasses(
-        builder,
+      let uboOffset = 0;
+      let uboLength = 0;
+      const ctx: PassCtx = {
         name,
         h,
         shaders,
+        rc,
+        scratch,
         state,
-        (frame, res) => {
-          ensureFrameResources(frame);
-          packLumenUniforms(
-            frame,
-            state,
-            prevUnjitteredVp,
-            prevCamPos,
-            invVpScratch,
-            invUnjitVpScratch,
-            clipToPrevScratch,
-            invViewScratch,
-            identityMat,
-            uboF32,
-          );
-          return res.writeUniform(uboBytes);
-        },
-        (frame) => {
-          prevUnjitteredVp.set(frame.camera.unjitteredViewProj ?? frame.camera.viewProj);
-          prevCamPos[0] = frame.camera.position[0];
-          prevCamPos[1] = frame.camera.position[1];
-          prevCamPos[2] = frame.camera.position[2];
-          hasPrevVp = true;
-          state.rcPrevOrigin0[0] = state.rcOrigin0[0];
-          state.rcPrevOrigin0[1] = state.rcOrigin0[1];
-          state.rcPrevOrigin0[2] = state.rcOrigin0[2];
-          state.rcPrevOrigin1[0] = state.rcOrigin1[0];
-          state.rcPrevOrigin1[1] = state.rcOrigin1[1];
-          state.rcPrevOrigin1[2] = state.rcOrigin1[2];
-          state.hasPrevRcOrigin = true;
-          state.frameIndex += 1;
-        },
-      );
-      if (!passRes.ok) return passRes;
+        getUbo: () => ({ offset: uboOffset, length: uboLength }),
+      };
+
+      const p1 = addHzbAndShortAoPasses(builder, ctx, (frame, res) => {
+        ensureFrameResources(frame);
+        if (scratch.bufs.reflCtrl !== 0) {
+          assets.writeBuffer(scratch.bufs.reflCtrl as BufferId, 0, ZERO_U32_4);
+        }
+        packLumenUniforms(frame, state, prevUnjitteredVp, prevCamPos, matScratch, uboF32);
+        packAndUploadSparseRcUniforms(assets, rc, frame.camera.position, state.mode !== 'off');
+        const slice = res.writeUniform(uboBytes);
+        uboOffset = slice.offset;
+        uboLength = slice.length;
+      });
+      if (!p1.ok) return p1;
+
+      const pRc = addSparseRcGraphPasses(builder, {
+        name,
+        rc,
+        h: h.rc,
+        depthView: h.depthView,
+        gbufNormal: h.gbufNormal,
+        linearSampler: shaders.linearSampler,
+        getLumenUbo: ctx.getUbo,
+        getProbeGrid: () => ({ w: state.probeGridW, h: state.probeGridH }),
+      });
+      if (!pRc.ok) return pRc;
+
+      const pTr = addScreenProbeTracePasses(builder, ctx);
+      if (!pTr.ok) return pTr;
+
+      const pInt = addScreenProbeFilterAndIntegratePasses(builder, ctx);
+      if (!pInt.ok) return pInt;
+
+      const pEnd = addReflAndCompositePasses(builder, ctx, (frame) => {
+        prevUnjitteredVp.set(frame.camera.unjitteredViewProj ?? frame.camera.viewProj);
+        prevCamPos[0] = frame.camera.position[0];
+        prevCamPos[1] = frame.camera.position[1];
+        prevCamPos[2] = frame.camera.position[2];
+        hasPrevVp = true;
+        finishSparseRcFrame(rc.state);
+        state.frameIndex += 1;
+      });
+      if (!pEnd.ok) return pEnd;
+
+      targets.setExtra?.('lumenDirectScene', h.srcColor);
+      targets.setExtra?.('lumenHzb', h.hist.shortAo.write);
+      targets.setExtra?.('lumenGiHistory', h.hist.gi.write);
+      targets.setExtra?.('lumenGiGeom', h.hist.giGeom.write);
+      targets.setExtra?.('lumenReflHistory', h.reflFilt);
+      targets.setExtra?.('lumenRoughSpec', h.hist.roughSpec.write);
+      targets.setExtra?.('lumenSpOct', h.hist.spOctHist.write);
+      targets.setExtra?.('lumenRcSh', h.rc.finalIrr);
+      targets.setExtra?.('lumenRcOct', h.rc.finalRad);
+      targets.setExtra?.('lumenRcOcc', h.rc.occ);
+      targets.setExtraBuffer?.('lumenRcParams', h.rc.ubo, () => rc.buffers.ubo);
+      targets.setExtraBuffer?.('lumenRcIndir', h.rc.indirCurr, () => getSparseRcCurrIndirId(rc));
+      targets.setExtraBuffer?.('lumenRcMeta', h.rc.meta, () => rc.buffers.meta);
       targets.setCurrentColor?.(h.outColor);
       return ok(undefined);
     },
@@ -1428,24 +1552,18 @@ export function createLumenHwrtKernelFeature(
       hasPrevVp = false;
       state.frameIndex = 0;
       state.historyValid = false;
-      state.rcHistoryValid = false;
-      state.hasPrevRcOrigin = false;
-      historyPool.invalidate(`${name}.gi-history`);
-      historyPool.invalidate(`${name}.gi-geom-history`);
-      historyPool.invalidate(`${name}.refl-history`);
-      historyPool.invalidate(`${name}.refl-meta-history`);
-      historyPool.invalidate(`${name}.rc-oct`);
-      historyPool.invalidate(`${name}.rc-sh`);
+      resetSparseRcState(rc.state);
+      for (const [, tag] of HISTORY_NAMES) historyPool.invalidate(`${name}.${tag}`);
+    },
+    getRcStatsBufferId(): BufferId {
+      return rc.buffers.stats;
     },
     dispose(): void {
       destroyLumenShaders(assets, shaders);
+      destroySparseRcResources(assets, rc);
+      assets.destroyTexture(dummyVelocityTex);
       destroyProbeScratch(assets, scratch);
-      historyPool.release(`${name}.gi-history`);
-      historyPool.release(`${name}.gi-geom-history`);
-      historyPool.release(`${name}.refl-history`);
-      historyPool.release(`${name}.refl-meta-history`);
-      historyPool.release(`${name}.rc-oct`);
-      historyPool.release(`${name}.rc-sh`);
+      for (const [, tag] of HISTORY_NAMES) historyPool.release(`${name}.${tag}`);
     },
   });
 }

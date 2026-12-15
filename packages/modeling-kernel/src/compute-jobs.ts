@@ -1,4 +1,3 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import { RustEditMesh } from './edit-mesh';
 import {
   BinWriter,
@@ -9,6 +8,7 @@ import {
 import type { RustFullOpError } from './ops-ext-jobs';
 import { invokeModelingRpc, invokeModelingRpcRaw, prependU64, WireEncoder } from './protocol';
 import { err, KernelError, type KernelResult, ok } from './result';
+import type { ModelingKernelWasmExports } from './wasm-state';
 
 function requireWasm(): KernelResult<ModelingKernelWasmExports> {
   const wasm = requireKernelWasm('compute jobs');

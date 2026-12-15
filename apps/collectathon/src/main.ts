@@ -1,6 +1,7 @@
-import { GameState, wireStates } from './state-lifecycle';
+import { GameState } from './game-phase';
+import { wireStates } from './state-lifecycle';
 
-export { GameState } from './state-lifecycle';
+export { GameState } from './game-phase';
 
 import {
   configureRuntimeAssetCatalog,
@@ -17,16 +18,17 @@ import type { AssetHandle } from '@forgeax/engine-types';
 // at dev time, mirroring apps/hello/fbx-skin).
 //
 // GameState four-state machine (Title / Play / Win / Lose) runs through the
-// App-owned state plugin. M2 fills the Play state: ground + light + camera +
+// game's World resource. M2 fills the Play state: ground + light + camera +
 // the player parent/child pair, with player-move / player-anim systems gated to
-// run only in Play (inState runIf).
+// run only in Play during the lifetime of the run.
 
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createApp } from '@forgeax/engine-app/browser';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { AudioListener, audioPlugin } from '@forgeax/engine-audio';
-import { webAudioPlugin } from '@forgeax/engine-audio-webaudio';
+import { webAudioPlugin } from '@forgeax/engine-audio/webaudio';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { skinningPlugin } from '@forgeax/engine-geometry/skinning';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import physics3d from '@forgeax/engine-physics-rapier3d';
 import {
@@ -37,8 +39,6 @@ import {
   TONEMAP_REINHARD_EXTENDED,
 } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { skinningPlugin } from '@forgeax/engine-skinning';
-import { getState, setNextStateForce } from '@forgeax/engine-state';
 import { createHUD } from './hud';
 
 import { loadAudioCues } from './systems/audio-cue';
@@ -49,14 +49,7 @@ import { CAMERA_OFFSET_Y, CAMERA_OFFSET_Z, cameraLookAtQuat } from './systems/pl
 
 // Four-state machine for game lifecycle: Title -> Play -> Win/Lose -> Title.
 
-// Title -> Play is two deferred setNextState hops (F-08): force-Title applies +
-// queues Play on update 1, Play applies + spawnCamera on update 2. bootstrap()
-// pumps world.update(delta).unwrap() up to this bound before app.start() so a Camera exists
-// before the first frame draw (R-12). The bound is well above 2 so it drives the
-// transition to completion without risking an unbounded loop if a future state
-// rewire changes the hop count. Declared at module scope (not inside bootstrap)
-// because bootstrap is awaited at import time -- a const after its use would hit
-// the temporal dead zone.
+// Complete startup before the first draw, with a bounded update count.
 const BOOT_TRANSITION_PUMP_LIMIT = 8;
 
 // humanoid.fbx GUIDs (reused from apps/hello/fbx-skin per D-3). Scene + the run
@@ -154,15 +147,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
     if (fontRes.ok) fontHandle = fontRes.value;
   }
 
-  // Camera: spawned ONCE for the app lifetime (not state-scoped). Like the audio
-  // emitters above, it carries no per-run gameplay state. Scoping it to Play
-  // (despawnOnExit) used to recreate it on every replay, but a Win/Lose -> Title
-  // -> Play hop is two deferred setNextState frames (F-08): the old camera is
-  // despawned on Play exit, and the new one is not spawned until Play re-enters,
-  // so the unconditional frame-loop draw hit `render-system-no-camera` for those
-  // in-between frames (a black flash on replay). The boot pump fixes the FIRST
-  // entry only -- it runs before app.start() and cannot re-pump mid-loop. A
-  // lifetime camera survives every replay, so there is never a camera-less frame.
+  // The camera belongs to the App and remains available between Play runs.
   const camera = spawnCamera(world);
   wireStates(app, assets, sceneHandle, runClip, debugEnabled, hud, cues, fontHandle, camera);
 
@@ -172,21 +157,9 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   // it never mutates the World.
   installSmokeHook(world);
 
-  // Boot into Title, then drive Title->Play to completion BEFORE app.start()
-  // (R-12 fix). The default state is already 'Title', so the force variant is
-  // needed to run the Title OnEnter (reset scoreboard + advance to Play). The
-  // app frame loop (createApp) already calls renderer.draw(world) every frame,
-  // so the demo must NOT register its own draw -- a second draw is redundant and
-  // doubled the boot-window errors. But the built-in draw is unconditional, and
-  // setNextState defers one frame each (F-08): Title OnEnter queues Play, Play
-  // OnEnter spawns the Camera. So a plain start() would draw ~3 frames with no
-  // Camera and fire `render-system-no-camera` each. Instead, pump world.update(delta)
-  // here until Play is live (Camera + full scene spawned) so the very first
-  // frame the loop draws already has a Camera.
-  void setNextStateForce(world, GameState, 'Title');
+  // Complete the initial run setup before the first drawn frame.
   for (let i = 0; i < BOOT_TRANSITION_PUMP_LIMIT; i++) {
-    const s = getState(world, GameState);
-    if (s.ok && s.value === 'Play') break;
+    if (world.getResource(GameState).current === 'Play') break;
     world.update(1 / 60).unwrap();
   }
   app.start();

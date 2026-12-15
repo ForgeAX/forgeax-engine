@@ -22,7 +22,7 @@ Declare project settings in a build configuration plugin providing `devkitAppOpt
 
 ## Render and recovery route
 
-The app host follows `RenderScene -> Standard Pipeline -> DeviceScope -> FrameReceipt`. For system ordering, use exported tokens (`PhysicsSync`/`PhysicsSimulation` around fixed motion, `InputFrameStartScan` before camera input, `WaterSceneReconcile`/`WaterBuoyancy` when using Water). Keep the same `defineSystem` token for registration and removal.
+The app host follows `RenderScene -> Standard Pipeline -> DeviceScope -> FrameReceipt`. For system ordering, use exported tokens (`PhysicsSync`/`PhysicsSimulation` around fixed motion, `InputFrameStartScan` before camera input, `WaterSceneReconcile`/`WaterBuoyancy` from `@forgeax/engine/water/scene` when using Water). Keep the same `defineSystem` token for registration and removal.
 
 Renderer recovery follows `renderer.state() -> renderer.inspect() -> renderer.recover() -> FrameReceipt`:
 - App only admits frames while the renderer is `alive`. Under `device-lost` / `recovering`, World update freezes when co-located or waits for a replacement Render Worker.
@@ -161,7 +161,7 @@ For terminology and the public context boundary, use
 [`declarative feature plan`](../../packages/render/src/features/plan.ts).
 For the runtime host contract, use
 [`packages/runtime/README.md`](../../packages/runtime/README.md). For code-first
-GPU particles, use [`packages/vfx-render/README.md`](../../packages/vfx-render/README.md).
+GPU particles, use [`packages/vfx/src/render/README.md`](../../packages/vfx/src/render/README.md).
 
 ## Frame-loop contract
 
@@ -223,10 +223,32 @@ Pointer-lock FPS / mouse look (reference: `templates/game-3d/assets/camera/camer
   gate for about one second after a loss instead of relying on the refusal.
 - A refusal is `app-pointer-lock-failed`, recoverable: the game keeps running unlocked
   and the next click retries. Never route it to a fatal handler.
+- Hover and click on world entities: add `Pickable` from `@forgeax/engine/runtime/picking` to the entity (or the root of a model) and read the `PointerTargets` resource in a system ordered `after: [PointerTargetSet]`. Each pointer reports `entity`, `held` and the one-frame facts `entered`, `left`, `pressed`, `released`, `clicked`; do not rebuild that memory from `pick` and mouse buttons. A cursor game must close the lock gate first, because a locked cursor points at nothing. See [Pointer targets](../../packages/runtime/src/picking/README.md#pointer-targets).
 - A game crosshair must admit touch gameplay as well as pointer lock; touch mode
   does not acquire a mouse pointer lock.
+- A third-person orbit needs no camera math of its own: `@forgeax/engine/scene` exports
+  `integratePointerLook`, `cameraRelativeMove`, `orbitClearDistance` and `stepOrbitFollow`.
+  Pass them `movementDelta`, the follow target and a physics ray, then write the result
+  with `setTransformLookAt` ("Camera rigs" in `packages/scene/README.md`).
 - Desktop touch overlays (look pad, virtual stick) must not cover the canvas under the
   cursor, or they swallow the locking click; hide them unless the last pointer was touch.
+- Declare controls once as actions: `yield installInputMap(world, map)` in the Engine
+  plugin, then read `input.action(name)` / `input.getVector(...)`. Bind keys by position
+  (`{ type: 'code', code: 'KeyW' }`), gamepads, and on-screen controls
+  (`virtualAxis`, `virtualButton`). UI writes those through `gameHost.virtualControls`
+  (`setAxis`, `addAxis`, `setButton`, `reset`); no port protocol is needed
+  ("On-screen controls" in `packages/input/README.md`).
+- World state for the HUD and UI commands for the World go through one typed
+  channel: `defineGameChannel<State, Command>(name, { command: guard })` in a shared
+  file, `channel.publish(host.port).set(state)` in the Engine plugin (call every
+  frame; it posts only on change) and `channel.subscribe(host.presentationPort ?? host.port)`
+  in the UI plugin. Do not hand-write `postMessage` shapes
+  ("Game channel" in `packages/app/README.md`).
+- Persist progress through `gameHost.saves` with a declared format:
+  `defineGameSaveFormat<Data>({ version, schema, migrations })`, then
+  `format.read(host.saves, slot)` / `format.write(host.saves, slot, data)`. Raise
+  `version` and add `migrations[previous]` whenever the stored shape changes
+  ("Game saves and save formats" in `packages/app/README.md`).
 
 Read `INPUT_SNAPSHOT_RESOURCE_KEY` inside an `Update` system (`input.keyboard.downCode('KeyW')` / `input.keyboard.down(...)`, `input.mouse.*`), and compose optional capability packages such as physics and audio as native Cordis plugins (`inject`, `provide`, `ctx.effect` cleanup) installed via `createApp(..., { plugins })` or `app.pluginContext.plugin(...)`. See [`app-takeoff.ts`](../../packages/engine/examples/app-takeoff.ts) for verified input and plugin wiring.
 
@@ -251,6 +273,29 @@ report, tolerance, and structured error diagnostics. The schema is
 
 App does not define record/schema/component state or restore policy. Preview and
 Remote only consume the summary through existing read/eval paths. Expose only the summary; restore/replay actions and raw World, Rapier, or Web Audio objects stay out of transport.
+
+## Gameplay tests without a browser
+
+`createGameTest({ plugins })` builds a World with the scene hierarchy, the
+input scan and the plugins you pass, and no renderer, window or assets. It is the
+same World, schedules and plugin realm a running game uses, so a rule written as
+a system or a `world` / `physics` plugin runs unchanged.
+
+See [the verified gameplay test](../../packages/engine/examples/game-test.ts) for
+installing a game plugin and Rapier, pressing a key, advancing 60 fixed steps,
+checking the player's position, and disposing the test World.
+
+| Member | Meaning |
+|:--|:--|
+| `world`, `context` | The World and its plugin realm (`context.plugin(...)` adds more) |
+| `input` | Scripted input: `press`, `release`, `setButton`, `addMovement`, `addWheel` |
+| `step(frames = 1)` | Runs that many updates of exactly one fixed step; a failed update throws |
+| `dispose()` | Disposes every plugin in reverse order |
+
+Run these with `pnpm test` or `forgeax project test`. They cover rules and
+simulation only. Plugins that need a canvas, loaded assets, UI or audio are not
+activated by it, and pixels, loading and browser input still need `project play`
+and `dev verify`; a passing gameplay test never replaces those.
 
 ## Plugin asset authoring
 

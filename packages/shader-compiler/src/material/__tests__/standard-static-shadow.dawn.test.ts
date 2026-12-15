@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { decodeTangentFrame32, encodeTangentFrame32 } from '@forgeax/engine-geometry';
-import type { ShaderReflectionBoundGlobal } from '@forgeax/engine-naga';
 import { expect, it } from 'vitest';
 import type { CompileResult } from '../../compile';
+import type { ShaderReflectionBoundGlobal } from '../../naga/index.js';
 import type { MaterialCookedPass } from '../cook';
 import { materialVertexInputs } from '../cook';
 import { cookStaticShadow, OPAQUE_SWITCHES } from './standard-static-shadow.fixture';

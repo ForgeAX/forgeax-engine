@@ -1,8 +1,8 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { defineComponent, World } from '@forgeax/engine/ecs';
+import { SkinJointPathUnresolvedError } from '@forgeax/engine/geometry/skinning';
 import { SceneInstance } from '@forgeax/engine/render';
 import { ChildOf, Children } from '@forgeax/engine/scene';
-import { SkinJointPathUnresolvedError } from '@forgeax/engine/skinning';
 import type { SceneAsset } from '@forgeax/engine/types';
 import { defineFeature } from '../../lab/feature';
 

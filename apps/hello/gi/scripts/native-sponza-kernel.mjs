@@ -14,7 +14,7 @@
 
 import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -25,8 +25,10 @@ import {
   CAMERA_EXPOSURE_MODE_MANUAL,
   Camera as CameraComponent,
   DirectionalLight,
+  isViewportOutputMode,
   Skylight,
   TONEMAP_UE_FILMIC,
+  VIEWPORT_OUTPUT_MODES,
 } from '@forgeax/engine-render';
 import { KernelRenderHost } from '@forgeax/engine-render/kernel';
 import { createPublicationAssets } from '@forgeax/engine-runtime/internal/asset-publication';
@@ -92,8 +94,33 @@ const outDir = resolve(
   option('out', resolve(tmpdir(), `forgeax-sponza-kernel-${process.pid}-${Date.now()}`)),
 );
 const screenshotName = option('screenshot-name', 'sponza-kernel-hwrt.png');
+const debugViewArg = option('debug-view', 'lit');
+if (!isViewportOutputMode(debugViewArg)) {
+  throw new RangeError(
+    `Unsupported --debug-view=${debugViewArg}; expected one of: ${VIEWPORT_OUTPUT_MODES.join(', ')}`,
+  );
+}
+const initialDebugView = debugViewArg;
+const rhiCaptureArg = option('rhi-capture', '');
+const rhiCapturePath = rhiCaptureArg ? resolve(rhiCaptureArg) : null;
 
 const TSR_SCALE_STEPS = [1.0, 0.75, 0.5];
+const CURATED_DEBUG_VIEWS = [
+  'lit',
+  'indirect-gi',
+  'reflections',
+  'screen-probes',
+  'radiance-cache',
+  'radiance-cache-surface',
+  'radiance-cache-atlas',
+  'gi-history',
+  'velocity',
+  'base-color',
+  'world-normal',
+  'roughness',
+  'depth',
+  'overview',
+];
 
 function percentile(sorted, p) {
   if (sorted.length === 0) return 0;
@@ -198,11 +225,8 @@ function setupKernelAndHost(SPONZA) {
     throw new Error(`KernelRenderHost.create failed: ${hostRes.error.message}`);
   }
   const host = hostRes.value;
-  const skyRes = host.enableAtmosphereSky({
-    sunIntensity: 0.55,
-    exposureScale: 0.26,
-    turbidity: 1.8,
-  });
+  // UE 5.8.1 USkyAtmosphereComponent defaults, coupled automatically to Sponza's primary DirectionalLight.
+  const skyRes = host.enableAtmosphereSky();
   if (!skyRes.ok) {
     console.warn(`[sponza-kernel] atmosphere sky unavailable: ${skyRes.error.message}`);
   }
@@ -220,6 +244,10 @@ function setupKernelAndHost(SPONZA) {
   const autoExpRes = host.enableAutoExposure();
   if (!autoExpRes.ok) {
     console.warn(`[sponza-kernel] AutoExposure unavailable: ${autoExpRes.error.message}`);
+  }
+  if (initialDebugView !== 'lit') {
+    host.setViewportOutputMode(initialDebugView);
+    console.log(`[sponza-kernel] viewportOutput=${initialDebugView}`);
   }
   return {
     kernel,
@@ -244,13 +272,10 @@ function enableLumenIfSupported(host, initStats, SPONZA) {
     reflectionsEnabled: reflectionsInit,
     mode: initialMode,
     hardwareRayQuery: hardwareRtInit,
-    raysPerProbe,
     giIntensity: 0.85,
     reflectionsIntensity: 1.0,
-    bounceFill: 0.15,
     aoRadius: 0.55,
     aoIntensity: 0.6,
-    temporalAlpha: 0.08,
     skyColor: [SPONZA.environment[0], SPONZA.environment[1], SPONZA.environment[2]],
     skyIntensity: 0.78,
     maxDistance: 60.0,
@@ -293,10 +318,86 @@ function extraCommandForKey(code) {
   return undefined;
 }
 
+function setDebugView(host, state, debugUi, nextMode) {
+  state.debugView = nextMode;
+  host.setViewportOutputMode(nextMode);
+  debugUi?.showToast(`View: ${nextMode}`, 2200);
+  console.log(`[sponza-kernel] viewportOutput=${nextMode}`);
+}
+
+function cycleDebugView(host, state, debugUi, delta) {
+  const idx = CURATED_DEBUG_VIEWS.indexOf(state.debugView);
+  const nextIdx =
+    idx < 0
+      ? delta >= 0
+        ? 0
+        : CURATED_DEBUG_VIEWS.length - 1
+      : (idx + delta + CURATED_DEBUG_VIEWS.length) % CURATED_DEBUG_VIEWS.length;
+  setDebugView(host, state, debugUi, CURATED_DEBUG_VIEWS[nextIdx] ?? 'lit');
+}
+
+function triggerInteractiveRhiCapture(kernel, state, debugUi) {
+  if (state.rhiCaptureBusy) return;
+  const outputPath = join(outDir, `capture-f${state.frameIndex}.rhitape`);
+  state.rhiCaptureBusy = true;
+  state.rhiCaptureStatus = 'RHI capturing…';
+  void kernel
+    .captureRhiFrame({ frames: 1, outputPath })
+    .then((res) => {
+      state.rhiCaptureBusy = false;
+      if (!res.ok) {
+        state.rhiCaptureStatus = 'RHI capture failed';
+        debugUi?.showToast(`RHI capture failed: ${res.error.message}`);
+        console.warn(`[sponza-kernel] F12 rhi capture failed: ${res.error.message}`);
+        return;
+      }
+      const val = res.value;
+      const savedPath = val.kind === 'rhi-tape' ? val.path : outputPath;
+      const byteCount = val.kind === 'rhi-tape' ? val.bytes : val.bytes.byteLength;
+      const shortDigest = val.digest.slice(0, 19);
+      state.rhiCaptureStatus = `RHI ${basename(savedPath)} (${shortDigest})`;
+      debugUi?.showToast(
+        `RHI Tape: ${basename(savedPath)} (${(byteCount / 1024).toFixed(1)} KiB · ${shortDigest})`,
+      );
+      console.log(
+        `[sponza-kernel] captured F12 rhitape: path=${savedPath} bytes=${byteCount} digest=${val.digest}`,
+      );
+    })
+    .catch((err) => {
+      state.rhiCaptureBusy = false;
+      state.rhiCaptureStatus = 'RHI capture failed';
+      const msg = err?.message ?? String(err);
+      debugUi?.showToast(`RHI capture failed: ${msg}`);
+      console.warn(`[sponza-kernel] F12 rhi capture error: ${msg}`);
+    });
+}
+
+function applyDebugCommand(cmd, ctx) {
+  const { kernel, host, debugUi, state } = ctx;
+  if (cmd === 'cycle-debug-view') {
+    cycleDebugView(host, state, debugUi, 1);
+    return true;
+  }
+  if (cmd === 'cycle-debug-view-prev') {
+    cycleDebugView(host, state, debugUi, -1);
+    return true;
+  }
+  if (cmd === 'reset-debug-view') {
+    setDebugView(host, state, debugUi, 'lit');
+    return true;
+  }
+  if (cmd === 'capture-rhi-frame') {
+    triggerInteractiveRhiCapture(kernel, state, debugUi);
+    return true;
+  }
+  return false;
+}
+
 function applyCommand(cmd, ctx) {
   const { kernel, world, cameraEntity, lumenHandle, tsrHandle, autoExpHandle, state, defaultCamera } =
     ctx;
   if (!cmd) return;
+  if (applyDebugCommand(cmd, ctx)) return;
   if (cmd === 'off' || cmd === 'irradiance-field' || cmd === 'screen-probe') {
     state.mode = cmd;
     syncLumenParams(lumenHandle, state);
@@ -325,6 +426,7 @@ function applyCommand(cmd, ctx) {
     state.roam = createRoamCamera(defaultCamera);
     state.autoOrbit = false;
     tsrHandle?.resetHistory();
+    autoExpHandle?.resetHistory();
   } else if (cmd === 'toggle-orbit') {
     state.autoOrbit = !state.autoOrbit;
   } else if (cmd === 'toggle-fullscreen' && !headless) {
@@ -362,8 +464,9 @@ function processInteractiveWindowEvents(ctx) {
   if (consumed.closeRequested || consumed.pressed.includes('Escape')) {
     return { alive: false, look };
   }
+  const shiftHeld = state.heldKeys.has('ShiftLeft') || state.heldKeys.has('ShiftRight');
   for (const key of consumed.pressed) {
-    const cmd = commandForKey(key) ?? extraCommandForKey(key);
+    const cmd = commandForKey(key, { shiftKey: shiftHeld }) ?? extraCommandForKey(key);
     if (cmd) state.pendingCommands.push(cmd);
   }
   return { alive: true, look };
@@ -387,6 +490,9 @@ function updateAndPaintHud(debugUi, host, autoExpHandle, state, pose, nowMs, sta
   debugUi.update(
     {
       mode: state.mode,
+      debugView: state.debugView,
+      rhiCaptureBusy: state.rhiCaptureBusy,
+      rhiCaptureStatus: state.rhiCaptureStatus,
       hardwareRayTracing: state.hardwareRayTracing,
       rayQuerySupported: state.rayQuerySupported,
       reflections: state.reflections,
@@ -421,6 +527,7 @@ async function saveCaptureCase(rb, state, pose, debugUi, bgra) {
     height: rb.height,
     tsrScale: state.tsrScale,
     mode: state.mode,
+    debugView: state.debugView,
     hardwareRayTracing: state.hardwareRayTracing,
     reflections: state.reflections,
     automaticExposure: state.automaticExposure,
@@ -432,7 +539,7 @@ async function saveCaptureCase(rb, state, pose, debugUi, bgra) {
   console.log(`[sponza-kernel] captured F9 case: ${caseDir}`);
 }
 
-function buildSummary(finalStats, frameTimesMs, totalStartMs, state, readbackSaved) {
+function buildSummary(finalStats, frameTimesMs, totalStartMs, state, readbackSaved, rhiCapture) {
   const sorted = [...frameTimesMs].sort((a, b) => a - b);
   const medianMs = percentile(sorted, 0.5);
   const p95Ms = percentile(sorted, 0.95);
@@ -461,6 +568,7 @@ function buildSummary(finalStats, frameTimesMs, totalStartMs, state, readbackSav
     backendName: finalStats.backendName,
     rayQuery: finalStats.rayQuery === true,
     mode: state.mode,
+    debugView: state.debugView,
     giEnabled: state.mode !== 'off',
     hardwareRayTracing: state.hardwareRayTracing,
     reflectionsEnabled: state.reflections,
@@ -472,8 +580,30 @@ function buildSummary(finalStats, frameTimesMs, totalStartMs, state, readbackSav
     gpuMemoryMiB: Number(((finalStats.gpuMemoryBytes ?? 0) / (1024 * 1024)).toFixed(2)),
     screenshotSaved: readbackSaved,
     screenshotPath: readbackSaved ? resolve(outDir, screenshotName) : null,
+    rhiCapture,
     outDir,
   };
+}
+
+async function finishHeadlessRhiCapture(capturePromise, outputPath) {
+  if (!capturePromise) return null;
+  const res = await capturePromise;
+  if (!res.ok) {
+    console.warn(`[sponza-kernel] headless rhi capture failed: ${res.error.message}`);
+    return { ok: false, path: outputPath, error: res.error.message };
+  }
+  const val = res.value;
+  if (val.kind === 'rhi-tape') {
+    console.log(
+      `[sponza-kernel] captured rhitape: path=${val.path} bytes=${val.bytes} digest=${val.digest}`,
+    );
+    return { ok: true, path: val.path, bytes: val.bytes, digest: val.digest };
+  }
+  await writeFile(outputPath, val.bytes);
+  console.log(
+    `[sponza-kernel] captured rhitape: path=${outputPath} bytes=${val.bytes.byteLength} digest=${val.digest}`,
+  );
+  return { ok: true, path: outputPath, bytes: val.bytes.byteLength, digest: val.digest };
 }
 
 async function initOptionalDebugUi(state, showStartupCover) {
@@ -542,8 +672,16 @@ async function pumpStartupCoverWhileLoading(kernel, host, debugUi, state, startu
   return true;
 }
 
-function observeStartupFrameReadiness(startup, debugUi, kernel, state, frameIndex, drawStartedMs) {
-  if (!startup?.loading) return;
+function observeStartupFrameReadiness(
+  startup,
+  debugUi,
+  kernel,
+  autoExpHandle,
+  state,
+  frameIndex,
+  drawStartedMs,
+) {
+  if (!startup?.loading && state.startupGiReady) return;
   const statsRes = kernel.getThreadStats();
   const blasReady =
     state.mode === 'off' ||
@@ -553,6 +691,11 @@ function observeStartupFrameReadiness(startup, debugUi, kernel, state, frameInde
       (statsRes.value.rtBlasCount ?? 0) > 0 &&
       (statsRes.value.rtTlasInstanceCount ?? 0) > 0);
   const giReady = blasReady && frameIndex >= (state.mode === 'off' ? 1 : 6);
+  if (giReady && !state.startupGiReady) {
+    state.startupGiReady = true;
+    autoExpHandle?.resetHistory();
+  }
+  if (!startup?.loading) return;
   startup.observeFrame(
     {
       presentationReady: frameIndex >= 1,
@@ -630,6 +773,10 @@ function createInitialRunnerState(kernel, initStats, defaultCamera) {
     scaleFactor: initialScale,
     fullscreen: false,
     mode: initialMode,
+    debugView: initialDebugView,
+    frameIndex: 0,
+    rhiCaptureBusy: false,
+    rhiCaptureStatus: '',
     hardwareRayTracing: hardwareRtInit,
     rayQuerySupported: initStats.rayQuery === true,
     reflections: reflectionsInit,
@@ -640,7 +787,87 @@ function createInitialRunnerState(kernel, initStats, defaultCamera) {
     roam: createRoamCamera(defaultCamera),
     displayFps: 60.0,
     displayMaxGapMs: 16.7,
+    startupGiReady: false,
   };
+}
+
+function computeFrameDeltaSeconds(frameIndex, t0, prevFrameMs) {
+  if (headless || frameIndex === 0) return 1 / 60;
+  return Math.min(0.1, Math.max(1 / 240, (t0 - prevFrameMs) / 1000));
+}
+
+function resetStartupHistory(showStartupCover, lumenHandle, tsrHandle, autoExpHandle) {
+  if (!showStartupCover) return;
+  lumenHandle?.resetHistory();
+  tsrHandle?.resetHistory();
+  autoExpHandle?.resetHistory();
+}
+
+async function runFrameLoop(ctx, cameraTransform, startup, aliveDuringStartup, outputIsBgra) {
+  const { kernel, host, world, cameraEntity, lumenHandle, autoExpHandle, debugUi, state } = ctx;
+  let readbackSaved = false;
+  let rhiCaptureInfo = null;
+  let nextCaseTicket = 9100;
+  const frameTimesMs = [];
+  const recentWindowMs = [];
+  const totalStartMs = performance.now();
+
+  let prevFrameMs = performance.now();
+  let elapsedSeconds = 0;
+  for (let i = 0; aliveDuringStartup && i < frames; i++) {
+    const t0 = performance.now();
+    state.frameIndex = i;
+    const frameDeltaSeconds = computeFrameDeltaSeconds(i, t0, prevFrameMs);
+    prevFrameMs = t0;
+    elapsedSeconds = headless ? i / 60 : elapsedSeconds + frameDeltaSeconds;
+
+    const ev = headless ? { alive: true, look: { x: 0, y: 0 } } : processInteractiveWindowEvents(ctx);
+    if (!ev.alive) break;
+    while (state.pendingCommands.length > 0) applyCommand(state.pendingCommands.shift(), ctx);
+
+    state.roam = state.autoOrbit
+      ? { ...state.roam, yaw: state.roam.yaw + 0.35 * frameDeltaSeconds }
+      : advanceRoamCamera(state.roam, state.heldKeys, frameDeltaSeconds, ev.look);
+    const pose = roamCameraPose(state.roam);
+    world.set(cameraEntity, Transform, cameraTransform(pose)).unwrap();
+    world.update(frameDeltaSeconds).unwrap();
+    propagateTransforms(world).unwrap();
+    updateAndPaintHud(debugUi, host, autoExpHandle, state, pose, t0, startup);
+
+    const wantFinal = headless && i === frames - 1;
+    const wantCase = state.pendingCaptureCase;
+    const ticketId = wantFinal ? 9001 : wantCase ? nextCaseTicket++ : undefined;
+    state.pendingCaptureCase = false;
+    const headlessRhiCapturePromise =
+      wantFinal && rhiCapturePath
+        ? kernel.captureRhiFrame({ frames: 1, outputPath: rhiCapturePath })
+        : null;
+
+    const renderRes = host.renderWorld(world, {
+      width: state.curWidth,
+      height: state.curHeight,
+      deltaSeconds: frameDeltaSeconds,
+      elapsedSeconds,
+      mrtGBuffer: lumenHandle !== null,
+      renderScale: state.tsrScale,
+      ...(ticketId === undefined ? {} : { readbackTicketId: ticketId }),
+    });
+    if (!renderRes.ok) throw new Error(`renderWorld failed at frame ${i}: ${renderRes.error.message}`);
+    observeStartupFrameReadiness(startup, debugUi, kernel, autoExpHandle, state, i, t0);
+
+    if (
+      await handleFrameReadback(host, ticketId, wantFinal, wantCase, state, pose, debugUi, outputIsBgra)
+    ) {
+      readbackSaved = true;
+    }
+    if (headlessRhiCapturePromise) {
+      rhiCaptureInfo = await finishHeadlessRhiCapture(headlessRhiCapturePromise, rhiCapturePath);
+    }
+    const dt = performance.now() - t0;
+    recordFrameTiming(recentWindowMs, frameTimesMs, state, dt, i);
+    if (!headless && dt < 4) await delay(1);
+  }
+  return { readbackSaved, rhiCaptureInfo, frameTimesMs, totalStartMs };
 }
 
 async function main() {
@@ -677,15 +904,12 @@ async function main() {
     scenePromise,
   );
   const { world, cameraEntity } = await scenePromise;
-  if (showStartupCover) {
-    lumenHandle?.resetHistory();
-    tsrHandle?.resetHistory();
-    autoExpHandle?.resetHistory();
-  }
+  resetStartupHistory(showStartupCover, lumenHandle, tsrHandle, autoExpHandle);
   startup?.finish('scene-setup');
   startup?.beginSceneFrames();
   const ctx = {
     kernel,
+    host,
     world,
     cameraEntity,
     lumenHandle,
@@ -696,60 +920,30 @@ async function main() {
     defaultCamera: SPONZA.camera,
   };
 
-  let readbackSaved = false;
-  let nextCaseTicket = 9100;
-  const frameTimesMs = [];
-  const recentWindowMs = [];
-  const totalStartMs = performance.now();
   await mkdir(outDir, { recursive: true });
-
-  for (let i = 0; aliveDuringStartup && i < frames; i++) {
-    const t0 = performance.now();
-    const ev = headless ? { alive: true, look: { x: 0, y: 0 } } : processInteractiveWindowEvents(ctx);
-    if (!ev.alive) break;
-    while (state.pendingCommands.length > 0) applyCommand(state.pendingCommands.shift(), ctx);
-
-    state.roam = state.autoOrbit
-      ? { ...state.roam, yaw: state.roam.yaw + 0.35 * (1 / 60) }
-      : advanceRoamCamera(state.roam, state.heldKeys, 1 / 60, ev.look);
-    const pose = roamCameraPose(state.roam);
-    world.set(cameraEntity, Transform, cameraTransform(pose)).unwrap();
-    world.update(1 / 60).unwrap();
-    propagateTransforms(world).unwrap();
-    updateAndPaintHud(debugUi, host, autoExpHandle, state, pose, t0, startup);
-
-    const wantFinal = headless && i === frames - 1;
-    const wantCase = state.pendingCaptureCase;
-    const ticketId = wantFinal ? 9001 : wantCase ? nextCaseTicket++ : undefined;
-    state.pendingCaptureCase = false;
-
-    const renderRes = host.renderWorld(world, {
-      width: state.curWidth,
-      height: state.curHeight,
-      deltaSeconds: 1 / 60,
-      elapsedSeconds: i / 60,
-      mrtGBuffer: lumenHandle !== null,
-      renderScale: state.tsrScale,
-      ...(ticketId === undefined ? {} : { readbackTicketId: ticketId }),
-    });
-    if (!renderRes.ok) throw new Error(`renderWorld failed at frame ${i}: ${renderRes.error.message}`);
-    observeStartupFrameReadiness(startup, debugUi, kernel, state, i, t0);
-
-    if (
-      await handleFrameReadback(host, ticketId, wantFinal, wantCase, state, pose, debugUi, outputIsBgra)
-    ) {
-      readbackSaved = true;
-    }
-    const dt = performance.now() - t0;
-    recordFrameTiming(recentWindowMs, frameTimesMs, state, dt, i);
-    if (!headless && dt < 4) await delay(1);
+  if (headless && rhiCapturePath) {
+    await mkdir(dirname(rhiCapturePath), { recursive: true });
   }
+  const { readbackSaved, rhiCaptureInfo, frameTimesMs, totalStartMs } = await runFrameLoop(
+    ctx,
+    cameraTransform,
+    startup,
+    aliveDuringStartup,
+    outputIsBgra,
+  );
 
   startup?.stop('stopped');
   startup?.dispose();
   kernel.flush();
   const finalStats = kernel.getThreadStats().unwrap();
-  const summary = buildSummary(finalStats, frameTimesMs, totalStartMs, state, readbackSaved);
+  const summary = buildSummary(
+    finalStats,
+    frameTimesMs,
+    totalStartMs,
+    state,
+    readbackSaved,
+    rhiCaptureInfo,
+  );
   await writeFile(resolve(outDir, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
   console.log(`[sponza-kernel] summary=${JSON.stringify(summary)}`);
   debugUi?.dispose();

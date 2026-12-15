@@ -45,6 +45,12 @@ import { ok, type Result } from '@forgeax/engine-types';
 import type { CommandError, CommandResult } from '../types.js';
 import { completeCommand, failCommand, rejectCommand } from '../types.js';
 import {
+  RHI_DIFF_OPTION_PROPERTIES,
+  type RhiDiffInput,
+  type RhiDiffOutput,
+  runDiffOperation,
+} from './diff.js';
+import {
   RHI_TIMING_OPTION_PROPERTIES,
   type RhiTimingInput,
   type RhiTimingOutput,
@@ -162,6 +168,7 @@ export interface RhiReadOutput {
 
 export const RHI_READ_LIMIT = 64;
 
+export type { RhiDiffInput, RhiDiffOutput, RhiDiffPassEntry } from './diff.js';
 export type { RhiTimingInput, RhiTimingOutput } from './timing.js';
 export type {
   HostLoadPhase,
@@ -181,6 +188,7 @@ interface RhiOperationContracts {
   readonly 'rhi.inspect': readonly [RhiInspectInput, RhiInspectOutput];
   readonly 'rhi.read': readonly [RhiReadInput, RhiReadOutput];
   readonly 'rhi.timing': readonly [RhiTimingInput, RhiTimingOutput];
+  readonly 'rhi.diff': readonly [RhiDiffInput, RhiDiffOutput];
 }
 
 export type RhiDebugOperationName = keyof RhiOperationContracts;
@@ -242,6 +250,11 @@ export interface RhiDebugOperationContext extends RhiTimingHostHooks {
    * last frame. Hosts that cannot run a WebGPU kernel omit it.
    */
   readonly tapeFromKernelJournal?: (journal: Uint8Array) => Promise<CommandResult<Uint8Array>>;
+  readonly openReplaySession?: (
+    tapeBytes: Uint8Array,
+    tape: V7Tape,
+    operation: RhiDebugOperationName,
+  ) => Promise<CommandResult<OpenedReplayLease> | undefined>;
   readonly createReplayBackend?: (tape: V7Tape) => Promise<CommandResult<ReplayBackendLease>>;
   /** Writes `rhi.read` PNG previews; hosts without a filesystem omit it. */
   readonly writeFile?: (path: string, bytes: Uint8Array) => Promise<CommandResult<string>>;
@@ -470,6 +483,29 @@ export const RHI_DEBUG_OPERATION_MANIFEST: RhiDebugOperationManifest = {
       ),
       recoveryCodes: [...replayRecovery, 'timing-timeout', 'timing-input-invalid', 'gpu-busy'],
     },
+    {
+      name: 'rhi.diff',
+      summary:
+        'Replay a candidate ArtifactRef and a `compare` baseline tape, align passes by label and occurrence, and report per-pass pixel MAE, percentiles, luminance ratio, non-finite counts, and optional diff heatmaps to localize the first diverging pass.',
+      inputSchema: artifactSchema({ compare: artifactRefSchema, ...RHI_DIFF_OPTION_PROPERTIES }, [
+        'compare',
+      ]),
+      outputSchema: artifactSchema(
+        {
+          baseline: artifactRefSchema,
+          summary: OPEN_OBJ,
+          passes: { type: 'array', items: OPEN_OBJ },
+          table: STR,
+        },
+        ['baseline', 'summary', 'passes', 'table'],
+      ),
+      recoveryCodes: [
+        ...replayRecovery,
+        'label-invalid',
+        'diff-input-invalid',
+        'artifact-write-failed',
+      ],
+    },
   ],
 };
 
@@ -493,7 +529,7 @@ export function recoverRhiDebugError(error: RhiDebugError): string {
   return `${error.hint}: ${detail}`;
 }
 
-function coreError(error: RhiDebugError): CommandError {
+export function coreError(error: RhiDebugError): CommandError {
   return {
     code: error.code,
     expected: error.expected,
@@ -618,7 +654,9 @@ function inspectStructure(
 async function readTape(
   reference: ArtifactRef,
   context: RhiDebugOperationContext,
-): Promise<CommandResult<{ artifact: ArtifactRef; tape: V7Tape; byteLength: number }>> {
+): Promise<
+  CommandResult<{ artifact: ArtifactRef; tape: V7Tape; bytes: Uint8Array; byteLength: number }>
+> {
   const admitted = validateArtifactRef(reference);
   if (!admitted.ok) return admitted;
   const artifact = admitted.value;
@@ -647,7 +685,12 @@ async function readTape(
   }
   const decoded = decodeTape(tapeBytes);
   return decoded.ok
-    ? completeCommand({ artifact, tape: decoded.value, byteLength: bytes.value.byteLength })
+    ? completeCommand({
+        artifact,
+        tape: decoded.value,
+        bytes: tapeBytes,
+        byteLength: bytes.value.byteLength,
+      })
     : rejectCommand(coreError(decoded.error));
 }
 
@@ -689,6 +732,12 @@ export async function runRhiDebugOperation(
       return runRead(input as RhiReadInput, context);
     case 'rhi.timing':
       return runTimingOperation(input as RhiTimingInput, context, {
+        validateArtifactRef,
+        coreError,
+        openTapeReplay: (artifact) => openTapeReplay(artifact, context, name),
+      });
+    case 'rhi.diff':
+      return runDiffOperation(input as RhiDiffInput, context, {
         validateArtifactRef,
         coreError,
         openTapeReplay: (artifact) => openTapeReplay(artifact, context, name),
@@ -780,7 +829,21 @@ async function openTapeReplay(
 > {
   const read = await readTape(artifact, context);
   if (!read.ok) return read;
-  const { tape } = read.value;
+  const { tape, bytes: tapeBytes } = read.value;
+  if (context.openReplaySession !== undefined) {
+    const direct = await context.openReplaySession(tapeBytes, tape, operation);
+    if (direct !== undefined) {
+      if (!direct.ok) return direct;
+      const timing = operation === 'rhi.timing' ? direct.value : undefined;
+      return completeCommand({
+        ...read.value,
+        session: direct.value.session,
+        close: direct.value.close,
+        adapterInfo: timing?.adapterInfo,
+        timestampQuantization: timing?.timestampQuantization,
+      });
+    }
+  }
   if (context.createReplayBackend === undefined)
     return failCommand(
       'replay-backend-unavailable',

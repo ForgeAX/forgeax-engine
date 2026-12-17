@@ -1,5 +1,5 @@
-import type { ShaderModule } from '@forgeax/engine/rhi';
 import { ShaderRegistry, type ShaderRegistryDevice } from '@forgeax/engine/shader';
+import { ok } from '@forgeax/engine/types';
 import { defineFeature } from '../../lab/feature';
 
 const MANIFEST = {
@@ -27,9 +27,7 @@ export default defineFeature({
     const device: ShaderRegistryDevice = {
       createShaderModule({ code }) {
         created.push(code);
-        return { ok: true, value: {} as ShaderModule } as ReturnType<
-          ShaderRegistryDevice['createShaderModule']
-        >;
+        return ok({} as GPUShaderModule);
       },
     };
     const registry = new ShaderRegistry({

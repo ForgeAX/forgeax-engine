@@ -3,7 +3,7 @@ import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import { dirname, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
-import { writePackageArchive } from './sdk-lib.mjs';
+import { writePackageArchive } from './engine-package-lib.mjs';
 
 const execute = promisify(execFile);
 // Product budget, not an assumed registry limit. npm transports tarballs as

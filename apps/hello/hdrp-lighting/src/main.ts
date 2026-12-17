@@ -77,8 +77,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   // Step 1: createApp -- one-screen takeoff.
   const appRes = await createApp(
     target,
-    {
-      standardProfile: {
+    { standardProfile: {
         ...DEFAULT_STANDARD_PROFILE,
         renderPath: FALSIFY === 'force-forward' ? 'forward' : 'deferred',
         lightCount: 256,

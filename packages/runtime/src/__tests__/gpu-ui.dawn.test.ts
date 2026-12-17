@@ -7,7 +7,7 @@ import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { required } from '../../../ui-blitz/src/__tests__/fixture.js';
 import { createBlitzUi, gpuShaders, type UiWasmHost } from '../../../ui-blitz/src/index.js';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { readUiFrame } from './cpu-ui.fixture';
 import { createDisplayP3Scene, pixelAt } from './display-p3.fixture';
 import { offscreenCanvas } from './hdr-evidence.fixture';
@@ -83,7 +83,7 @@ it('keeps real GPU UI on one Renderer through UI-only, 3D composition and scene 
             return frame;
           },
         },
-        rhiInstrumentation: {
+        deviceFaults: {
           beforeSubmit: () => {
             submissions++;
             return undefined;
@@ -247,7 +247,7 @@ it('keeps real GPU UI drawable when scene shader initialization fails', {
       surface.canvas,
       {
         ui: { kind: 'sparse-strips', shaders: gpuShaders, paint: (time) => ui.paintGpu(time) },
-        rhiInstrumentation: {
+        deviceFaults: {
           beforeSubmit: () => {
             submissions++;
             return undefined;

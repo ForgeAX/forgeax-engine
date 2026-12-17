@@ -8,7 +8,15 @@ import {
   type World,
 } from '@forgeax/engine-ecs';
 import { PhysicsError, type RigidBodyType } from '@forgeax/engine-types';
+import { CollisionEventLog, type CollisionEventRecord } from './collision-event.js';
+import {
+  addCollisionPair,
+  removeCollisionPair,
+  snapshotCollisionPairs,
+  writebackCollisionPairs,
+} from './collision-pairs.js';
 import type { CharacterControllerData } from './components.js';
+import type { QueryFilter } from './scene-query.js';
 import type { PhysicsWasmHost } from './wasm-host.js';
 
 /** dt upper bound (plan-strategy D-4): skip step if dt exceeds this. */
@@ -241,3 +249,175 @@ export class RapierCharacterControllers<C extends NativeController> extends Map<
     );
   }
 }
+
+/** Shared collision-pair and event ledger used by both Rapier 2D and 3D worlds. */
+export class RapierCollisionLedger<E extends Omit<CollisionEventRecord, 'sequence'>> {
+  readonly pairs = new Map<number, Set<number>>();
+  private readonly events = new CollisionEventLog<E>();
+  /**
+   * Fixed steps whose records stay readable. A world driven by an ECS World keeps one
+   * update's worth; a world stepped directly keeps everything for its owner to drain.
+   */
+  retainSteps = Number.POSITIVE_INFINITY;
+
+  addPair(a: number, b: number): boolean {
+    return addCollisionPair(this.pairs, a, b);
+  }
+
+  removePair(a: number, b: number, pruneEmpty = false): boolean {
+    return removeCollisionPair(this.pairs, a, b, pruneEmpty);
+  }
+
+  hasPair(a: number, b: number): boolean {
+    return this.pairs.get(a)?.has(b) === true;
+  }
+
+  push(event: E): void {
+    this.events.push(event);
+  }
+
+  beginStep(): void {
+    this.events.beginStep(this.retainSteps);
+  }
+
+  eventsAfter(sequence: number): readonly (E & CollisionEventRecord)[] {
+    return this.events.after(sequence);
+  }
+
+  drain(): (E & CollisionEventRecord)[] {
+    return this.events.drain();
+  }
+
+  removeEvents(withdrawn: (event: E) => boolean): void {
+    this.events.remove(withdrawn);
+  }
+
+  getPairs(): Map<number, Set<number>> {
+    return snapshotCollisionPairs(this.pairs);
+  }
+
+  writeback(world: World, component: Component): void {
+    writebackCollisionPairs(this.pairs, world, component);
+  }
+
+  removeEntity(entity: number): void {
+    const own = this.pairs.get(entity);
+    if (own) {
+      for (const other of own) this.pairs.get(other)?.delete(entity);
+      this.pairs.delete(entity);
+    }
+  }
+
+  clear(): void {
+    this.pairs.clear();
+    this.events.clear();
+  }
+}
+
+interface RapierBodyDescLike {
+  setCanSleep(value: boolean): unknown;
+  setLinearDamping(value: number): unknown;
+  setAngularDamping(value: number): unknown;
+  setGravityScale(value: number): unknown;
+  setAdditionalMass(value: number): unknown;
+  setCcdEnabled(value: boolean): unknown;
+}
+
+interface RapierBodyDescFactory<D extends RapierBodyDescLike> {
+  fixed(): D;
+  dynamic(): D;
+  kinematicPositionBased(): D;
+}
+
+/** Configure dimension-neutral RigidBodyDesc policy shared by Rapier 2D and 3D. */
+export function configureRapierRigidBodyDesc<F extends RapierBodyDescFactory<RapierBodyDescLike>>(
+  factory: F,
+  rigidBody: PhysicsRigidBodyConfig,
+): { readonly desc: ReturnType<F['fixed']>; readonly bodyType: RigidBodyType } {
+  const bodyType: RigidBodyType =
+    rigidBody.type === 1 ? 'dynamic' : rigidBody.type === 2 ? 'kinematic' : 'static';
+  const desc = (
+    bodyType === 'static'
+      ? factory.fixed()
+      : bodyType === 'dynamic'
+        ? factory.dynamic()
+        : factory.kinematicPositionBased()
+  ) as ReturnType<F['fixed']>;
+  desc.setCanSleep(rigidBody.canSleep ?? true);
+  desc.setLinearDamping(rigidBody.linearDamping);
+  desc.setAngularDamping(rigidBody.angularDamping);
+  desc.setGravityScale(rigidBody.gravityScale);
+  if (bodyType === 'dynamic' && rigidBody.mass > 0) desc.setAdditionalMass(rigidBody.mass);
+  if (rigidBody.ccdEnabled) desc.setCcdEnabled(true);
+  return { desc, bodyType };
+}
+
+export function definePhysicsCollisionSyncSystem<
+  W extends {
+    writebackCollidingEntities(world: World, component: Component): void;
+    finalizeDerivedFixedStep?: () => void;
+  },
+>(
+  name: string,
+  after: System<readonly []>,
+  writebackSet: SystemSet | undefined,
+  collidingComponent: Component,
+  getWorld: (world: World) => W | undefined,
+): System<readonly []> {
+  return defineSystem({
+    ...(writebackSet === undefined ? {} : { sets: [writebackSet] }),
+    name,
+    queries: [],
+    after: [after],
+    fn: (world) => {
+      const pw = getWorld(world);
+      if (!pw) return;
+      pw.writebackCollidingEntities(world, collidingComponent);
+      pw.finalizeDerivedFixedStep?.();
+    },
+  });
+}
+
+export function pruneMissingEntityRecords(
+  entities: ReadonlyMap<number, unknown>,
+  active: ReadonlySet<number>,
+  removeEntity: (entity: number) => void,
+): void {
+  for (const entity of entities.keys()) {
+    if (!active.has(entity)) removeEntity(entity);
+  }
+}
+
+/**
+ * Native form of a scene-query filter, or the name of its invalid field. Colliders without an
+ * owning entity (internal or retired) are never reported.
+ */
+export function rapierQueryFilter<C extends { parent(): { userData?: unknown } | null }>(
+  filter: QueryFilter | undefined,
+):
+  | {
+      readonly flags: number;
+      readonly groups: number | undefined;
+      readonly predicate: (collider: C) => boolean;
+    }
+  | string {
+  const groups = filter?.groups;
+  if (groups !== undefined && !(Number.isInteger(groups) && groups >= 0 && groups <= 0xffffffff))
+    return 'filter.groups';
+  const excluded = filter?.excludeEntities;
+  if (excluded !== undefined && !Array.isArray(excluded)) return 'filter.excludeEntities';
+  const set = excluded !== undefined && excluded.length > 0 ? new Set(excluded) : undefined;
+  return {
+    // QueryFilterFlags.EXCLUDE_SENSORS
+    flags: filter?.includeSensors === true ? 0 : 8,
+    groups,
+    predicate: (collider) => {
+      const owner = collider.parent()?.userData;
+      return typeof owner === 'number' && set?.has(owner) !== true;
+    },
+  };
+}
+
+export * from './fxp1/index.js';
+export * from './fxp1-binary.js';
+export * from './fxp1-host.js';

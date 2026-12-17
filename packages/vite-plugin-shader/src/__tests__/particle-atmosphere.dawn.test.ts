@@ -17,7 +17,7 @@ it.each([
 ])('validates atmospheric transport in the real %s particle module', async (name) => {
   const engine = await loadEngineShaderEntries();
   const source = await readFile(
-    new URL(`../../../vfx-render/src/shaders/${name}.wgsl`, import.meta.url),
+    new URL(`../../../vfx/src/shaders/${name}.wgsl`, import.meta.url),
     'utf8',
   );
   const compiled = (

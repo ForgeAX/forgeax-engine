@@ -1,6 +1,13 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import {
+  Skin,
+  SkinAssetUnresolvedError,
+  SkinJointPathUnresolvedError,
+  skeletonContribution,
+  skinContribution,
+} from '@forgeax/engine-geometry/skinning';
+import {
   ChildOf,
   Children,
   Name,
@@ -8,13 +15,6 @@ import {
   Transform,
   worldDespawnScene,
 } from '@forgeax/engine-scene';
-import {
-  Skin,
-  SkinAssetUnresolvedError,
-  SkinJointPathUnresolvedError,
-  skeletonContribution,
-  skinContribution,
-} from '@forgeax/engine-skinning';
 import type { Asset, SceneEntity } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';

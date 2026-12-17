@@ -1,6 +1,6 @@
 import type { ToolCommandDeclaration } from '@forgeax/engine-tool-runtime';
 import { expectTypeOf } from 'vitest';
-import type { ToolCatalogEntry } from '../catalog.js';
+import type { ToolCatalogEntry } from '../client.js';
 
 type Identity = {
   readonly id: string;

@@ -1,11 +1,16 @@
-import type { BindGroup, RenderPipeline, RhiDevice, Texture } from '@forgeax/engine-rhi';
+/// <reference types="@webgpu/types" />
+
 import { ok, type Result } from '@forgeax/engine-types';
 import { debugFailure, type RhiDebugError } from './errors';
+import { unwrapGpuDevice } from './internal/unwrap-gpu-handle';
 import { readbackSingleTextureSlice } from './readback';
-import type { CreateShaderModuleFn } from './recorder/core';
 
 function readbackFailure(cause: string): Result<never, RhiDebugError> {
   return debugFailure('readback-failed', { stage: 'readback', cause });
+}
+
+function errorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
 }
 
 export function isDepth32FloatCopySource(
@@ -43,87 +48,89 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 `;
 }
 
+async function checkShaderCompilation(module: GPUShaderModule): Promise<string | undefined> {
+  if (typeof module.getCompilationInfo !== 'function') return undefined;
+  try {
+    const info = await module.getCompilationInfo();
+    const firstError = info.messages.find((m) => m.type === 'error');
+    return firstError?.message;
+  } catch {
+    return undefined;
+  }
+}
+
 async function depthBlitBindings(
-  device: RhiDevice,
-  source: Texture,
+  device: GPUDevice,
+  source: GPUTexture,
   mipLevel: number,
   arrayLayer: number,
-  createShaderModule: CreateShaderModuleFn,
   arrayed: boolean,
   isCancelled?: () => boolean,
-): Promise<Result<{ pipeline: RenderPipeline; bindGroup: BindGroup }, RhiDebugError>> {
-  const sourceView = device.createTextureView(source, {
-    dimension: arrayed ? '2d-array' : '2d',
-    aspect: 'depth-only',
-  });
-  if (!sourceView.ok)
-    return readbackFailure(`depth readback source view creation failed: ${sourceView.error.code}`);
-
-  const layout = device.createBindGroupLayout({
-    entries: [
-      {
-        binding: 0,
-        visibility: 0x2,
-        texture: {
-          sampleType: 'depth',
-          viewDimension: arrayed ? '2d-array' : '2d',
-          multisampled: false,
+): Promise<Result<{ pipeline: GPURenderPipeline; bindGroup: GPUBindGroup }, RhiDebugError>> {
+  try {
+    const sourceView = source.createView({
+      dimension: arrayed ? '2d-array' : '2d',
+      aspect: 'depth-only',
+    });
+    const layout = device.createBindGroupLayout({
+      entries: [
+        {
+          binding: 0,
+          visibility: 0x2,
+          texture: {
+            sampleType: 'depth',
+            viewDimension: arrayed ? '2d-array' : '2d',
+            multisampled: false,
+          },
         },
+      ],
+    });
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout] });
+    const shader = device.createShaderModule({
+      code: depthBlitShader(arrayed, mipLevel, arrayLayer),
+      label: 'rhi-debug-depth-readback',
+    });
+    const compileError = await checkShaderCompilation(shader);
+    if (compileError !== undefined) {
+      return readbackFailure(`depth readback shader failed: ${compileError}`);
+    }
+    if (isCancelled?.()) return readbackFailure('depth snapshot was cancelled');
+    const pipeline = device.createRenderPipeline({
+      layout: pipelineLayout,
+      vertex: { module: shader, entryPoint: 'vs_main', buffers: [] },
+      fragment: {
+        module: shader,
+        entryPoint: 'fs_main',
+        targets: [{ format: 'rgba32float' }],
       },
-    ],
-  });
-  if (!layout.ok)
-    return readbackFailure(`depth readback bind group layout failed: ${layout.error.code}`);
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
-  if (!pipelineLayout.ok)
-    return readbackFailure(`depth readback pipeline layout failed: ${pipelineLayout.error.code}`);
-  const shader = await createShaderModule(device, {
-    code: depthBlitShader(arrayed, mipLevel, arrayLayer),
-    label: 'rhi-debug-depth-readback',
-  });
-  if (!shader.ok) return readbackFailure(`depth readback shader failed: ${shader.error.code}`);
-  if (isCancelled?.()) return readbackFailure('depth snapshot was cancelled');
-  const pipeline = device.createRenderPipeline({
-    layout: pipelineLayout.value,
-    vertex: { module: shader.value, entryPoint: 'vs_main', buffers: [] },
-    fragment: {
-      module: shader.value,
-      entryPoint: 'fs_main',
-      targets: [{ format: 'rgba32float' }],
-    },
-    primitive: { topology: 'triangle-list' },
-  });
-  if (!pipeline.ok)
-    return readbackFailure(`depth readback pipeline failed: ${pipeline.error.code}`);
-  const bindGroup = device.createBindGroup({
-    layout: layout.value,
-    entries: [{ binding: 0, resource: { kind: 'textureView', value: sourceView.value } }],
-  });
-  if (!bindGroup.ok)
-    return readbackFailure(`depth readback bind group failed: ${bindGroup.error.code}`);
-  return ok({ pipeline: pipeline.value, bindGroup: bindGroup.value });
+      primitive: { topology: 'triangle-list' },
+    });
+    const bindGroup = device.createBindGroup({
+      layout,
+      entries: [{ binding: 0, resource: sourceView }],
+    });
+    return ok({ pipeline, bindGroup });
+  } catch (cause) {
+    return readbackFailure(`depth readback setup failed: ${errorMessage(cause)}`);
+  }
 }
 
 export async function readbackDepthTexture(
-  device: RhiDevice,
-  source: Texture,
+  rawDevice: GPUDevice,
+  source: GPUTexture,
   width: number,
   height: number,
   mipLevel: number,
   arrayLayer: number,
-  createShaderModule: CreateShaderModuleFn,
   arrayed: boolean,
   isCancelled?: () => boolean,
-  /** The descriptor admits depth32float COPY_SRC; other depth formats stay rasterized. */
   copySource = false,
 ): Promise<Result<Uint8Array, RhiDebugError>> {
-  let output: Texture | undefined;
+  const device = unwrapGpuDevice(rawDevice);
+  let output: GPUTexture | undefined;
   try {
     if (isCancelled?.()) return readbackFailure('depth snapshot was cancelled');
-    if (
-      copySource &&
-      (device.caps.backendKind === 'webgpu' || device.caps.backendKind === 'wgpu-native')
-    ) {
+    if (copySource) {
       return await readbackSingleTextureSlice(device, 'depth-source', source, width, height, {
         aspect: 'depth-only',
         bytesPerBlock: 4,
@@ -137,13 +144,12 @@ export async function readbackDepthTexture(
       source,
       mipLevel,
       arrayLayer,
-      createShaderModule,
       arrayed,
       isCancelled,
     );
     if (!bindings.ok) return bindings;
 
-    const outputResult = device.createTexture({
+    output = device.createTexture({
       size: { width, height, depthOrArrayLayers: 1 },
       format: 'rgba32float',
       dimension: '2d',
@@ -151,20 +157,12 @@ export async function readbackDepthTexture(
       sampleCount: 1,
       usage: 0x11,
     });
-    if (!outputResult.ok)
-      return readbackFailure(`depth readback output texture failed: ${outputResult.error.code}`);
-    output = outputResult.value;
-    const outputView = device.createTextureView(output, { dimension: '2d' });
-    if (!outputView.ok)
-      return readbackFailure(`depth readback output view failed: ${outputView.error.code}`);
-
-    const encoderResult = device.createCommandEncoder({});
-    if (!encoderResult.ok)
-      return readbackFailure(`depth readback encoder failed: ${encoderResult.error.code}`);
-    const pass = encoderResult.value.beginRenderPass({
+    const outputView = output.createView({ dimension: '2d' });
+    const encoder = device.createCommandEncoder({});
+    const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
-          view: outputView.value,
+          view: outputView,
           loadOp: 'clear',
           storeOp: 'store',
           clearValue: { r: 0, g: 0, b: 0, a: 1 },
@@ -175,15 +173,8 @@ export async function readbackDepthTexture(
     pass.setBindGroup(0, bindings.value.bindGroup);
     pass.draw(3, 1, 0, 0);
     pass.end();
+    device.queue.submit([encoder.finish()]);
 
-    const finished = encoderResult.value.finish();
-    if (!finished.ok)
-      return readbackFailure(`depth readback finish failed: ${finished.error.code}`);
-    const submitted = device.queue.submit([finished.value]);
-    if (!submitted.ok)
-      return readbackFailure(
-        `depth readback submit failed: ${submitted.error.code}: ${submitted.error.hint}`,
-      );
     const read = await readbackSingleTextureSlice(device, 'depth-output', output, width, height, {
       bytesPerBlock: 16,
       isCancelled,
@@ -196,8 +187,8 @@ export async function readbackDepthTexture(
     }
     return ok(bytes);
   } catch (cause) {
-    return readbackFailure(`depth readback failed: ${String(cause)}`);
+    return readbackFailure(`depth readback failed: ${errorMessage(cause)}`);
   } finally {
-    if (output !== undefined) device.destroyTexture(output);
+    output?.destroy();
   }
 }

@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'tsup';
 import { baseTsupConfig } from '../../config/tsup.base';
@@ -43,6 +44,20 @@ export default defineConfig([
           ),
         ),
       );
+      // Emit upstream Draco Web WASM/JS decoder assets referenced by DRACOLoader's import.meta.url fallback.
+      const dracoAssets = [
+        'draco_decoder.wasm',
+        'draco_wasm_wrapper.js',
+        'draco_decoder.js',
+        'gltf/draco_wasm_wrapper.js',
+        'gltf/draco_decoder.wasm',
+      ];
+      for (const rel of dracoAssets) {
+        const src = resolveAddon(`three/examples/jsm/libs/draco/${rel}`);
+        const dst = fileURLToPath(new URL(`./dist/addons/libs/draco/${rel}`, import.meta.url));
+        mkdirSync(dirname(dst), { recursive: true });
+        cpSync(src, dst);
+      }
     },
     external: [/^@forgeax\/engine-/],
     noExternal: [/^three(?:\/|$)/],

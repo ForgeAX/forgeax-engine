@@ -1,3 +1,4 @@
+import { type TimberJointKind, timberJoint } from '../../src/__tests__/helpers/recipe-timber-joint.ts';
 // Member-level timber pictures: one dou block, one gong arm, the four- and five-puzuo bracket sets in
 // three-quarter and front views, and the through and blind mortise-and-tenon joints apart and
 // assembled. The recipes build with Y up; the kit draws Z up, so a model point (x, y, z) is shown
@@ -23,8 +24,6 @@ import {
   caiFen,
   dougong,
   type RecipePart,
-  type TimberJointKind,
-  timberJoint,
 } from '../../src/recipes/index.ts';
 import type { ViewSpec } from '../brep-kit/camera.ts';
 import { type RGB, toPng } from '../brep-kit/image.ts';

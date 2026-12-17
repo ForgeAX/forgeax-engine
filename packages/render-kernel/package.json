@@ -13,13 +13,18 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
-    "./hot-path": {
-      "types": "./dist/hot-path.d.ts",
-      "import": "./dist/hot-path.mjs"
-    },
     "./native": {
       "types": "./dist/desktop/index.d.ts",
       "import": "./dist/desktop/index.mjs"
+    },
+    "./native-cabi": {
+      "types": "./dist/native-cabi.d.ts",
+      "import": "./dist/native-cabi.mjs"
+    },
+    "./kernel-module-runtime": {
+      "types": "./dist/kernel-module-packaged.d.ts",
+      "forgeax-native": "./dist/kernel-module-native.mjs",
+      "default": "./dist/kernel-module-packaged.mjs"
     },
     "./package.json": "./package.json"
   },
@@ -27,29 +32,23 @@
     "dist",
     "src",
     "!src/**/__tests__/**",
-    "wasm",
     "README.md"
   ],
   "scripts": {
-    "build": "node scripts/ensure-wasm.mjs && tsup",
-    "build:wasm": "bash ./build-wasm.sh",
-    "build:native": "node scripts/build-native-addon.mjs",
-    "build:native:win": "node scripts/build-native-addon.mjs --target win32-x64",
-    "pack:native:win": "node scripts/windows-artifact.mjs pack",
-    "probe:native:win": "node scripts/probe-windows-artifact.mjs",
+    "build": "tsup",
     "test": "vitest run",
     "test:rust": "cargo test --manifest-path rust/Cargo.toml"
   },
   "dependencies": {
-    "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-types": "workspace:*"
+    "@forgeax/engine-native-runtime": "workspace:*",
+    "@forgeax/engine-render-wasm": "workspace:*",
+    "@forgeax/engine-rhi-debug": "workspace:*",
+    "@forgeax/engine-shader": "workspace:*",
+    "@forgeax/engine-types": "workspace:*",
+    "@webgpu/types": "^0.1.74"
   },
   "devDependencies": {
-    "@forgeax/engine-dawn-node": "workspace:*",
-    "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-null": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
-    "@webgpu/types": "^0.1.74"
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   },
   "forgeax": {
     "metrics": {

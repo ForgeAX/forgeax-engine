@@ -549,6 +549,18 @@ impl RawResourceAccess for Buffer {
 }
 
 impl Buffer {
+    /// Returns the size of this buffer in bytes.
+    #[cfg(feature = "trace")]
+    pub fn size(&self) -> wgt::BufferAddress {
+        self.size
+    }
+
+    /// Returns the usage flags of this buffer.
+    #[cfg(feature = "trace")]
+    pub fn usage(&self) -> wgt::BufferUsages {
+        self.usage
+    }
+
     pub(crate) fn check_destroyed(
         &self,
         guard: &SnatchGuard,
@@ -1487,6 +1499,12 @@ impl Texture {
             views: Mutex::new(rank::TEXTURE_VIEWS, WeakVec::new()),
             bind_groups: Mutex::new(rank::TEXTURE_BIND_GROUPS, WeakVec::new()),
         }
+    }
+
+    /// Returns the descriptor of this texture.
+    #[cfg(feature = "trace")]
+    pub fn desc(&self) -> &wgt::TextureDescriptor<String, Vec<wgt::TextureFormat>> {
+        &self.desc
     }
 
     /// Checks that the given texture usage contains the required texture usage,

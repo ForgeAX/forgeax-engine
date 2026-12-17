@@ -9,7 +9,7 @@ import { activateExecutionRoot, gameHostPlugin, type App } from '@forgeax/engine
 import { createApp } from '@forgeax/engine-app/browser';
 import type { GameHost } from '@forgeax/engine-app';
 import { AudioSource, audioPlugin } from '@forgeax/engine-audio';
-import { webAudioPlugin } from '@forgeax/engine-audio-webaudio';
+import { webAudioPlugin } from '@forgeax/engine-audio/webaudio';
 import type { PluginProgramEntry, PluginPrograms } from '@forgeax/engine-plugin';
 import { defineToolCommandContract, type ToolCommandContract } from '@forgeax/engine-tool-runtime';
 import type { EntityHandle } from '@forgeax/engine-ecs';
@@ -17,7 +17,7 @@ import type { PluginAssetDefinition } from '@forgeax/engine-types';
 import type { InputBackend } from '@forgeax/engine-input';
 import { Camera, MeshRenderer, SceneInstance } from '@forgeax/engine-render';
 import { sceneEntity, Transform, worldResolveSceneEntity } from '@forgeax/engine-scene';
-import { skinningPlugin } from '@forgeax/engine-skinning';
+import { skinningPlugin } from '@forgeax/engine-geometry/skinning';
 import { createDevImportTransport } from '@forgeax/engine-runtime';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';

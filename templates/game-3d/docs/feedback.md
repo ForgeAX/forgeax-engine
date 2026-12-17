@@ -1,16 +1,5 @@
-# Game Feedback
+# Game Feedback (Optional)
 
-Record confirmed Engine, SDK, template, build, asset, runtime, or browser issues
-encountered while developing this game. This file and the root `README.md` are
-shipped unchanged in the Web ZIP. Keep credentials and private URLs out of it.
-
-```markdown
-### YYYY-MM-DD — Short issue title
-
-- Scope: Engine | SDK | template | build | asset | runtime | browser
-- Reproduction: exact command or smallest user-visible sequence
-- Expected: what should happen
-- Actual: what happened
-- Evidence: log, screenshot, URL, or commit path
-- Status: open | workaround | fixed | blocked
-```
+Optional notes for Engine, build, asset, or browser issues encountered during development.
+If kept, this file is included unchanged in `forgeax project package --format web-zip`
+alongside `README.md` (it may also be deleted safely). Keep credentials and private URLs out of it.

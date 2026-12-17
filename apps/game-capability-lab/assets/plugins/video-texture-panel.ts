@@ -3,8 +3,8 @@ import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 
 import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { VideoPlayer, VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-graphics-extras';
-import type { VideoSourceProvider } from '@forgeax/engine-graphics-extras';
+import { VideoPlayer, VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-assets-runtime';
+import type { VideoSourceProvider } from '@forgeax/engine-assets-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 const BUILTIN_QUAD = createPrimitiveMesh('quad').unwrap();

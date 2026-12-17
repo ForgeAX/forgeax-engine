@@ -8,7 +8,7 @@ import {
   STANDARD_PHYSICAL_TEXTURE_FIELDS,
   standardMaterialParameterEnabled,
 } from '@forgeax/engine-types';
-import { isCanonicalStandardPbrMaterialShader } from './pbr-pipeline';
+import { isCanonicalStandardPbrMaterialShader } from './pbr-shader-ids';
 
 /**
  * Parameter families the engine-owned Standard root compiles without. Its fixed

@@ -1,13 +1,14 @@
 import { type Component, Disabled, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import {
+  createArchetypeReader,
   createStateProjection,
   readRenderArrayView,
   type StateProjection,
+  type StateProjectionBatch,
 } from '@forgeax/engine-ecs/projection';
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import {
   CharacterController,
-  type CharacterSynchronization,
   Collider,
   type ColliderData,
   ColliderShapeValue,
@@ -16,27 +17,19 @@ import {
   type MoveAndSlideOptions,
   PhysicsError,
   RigidBody,
-  RigidBodyTypeValue,
   rigidBodyTypeFromF32,
   snapshotCollider,
 } from '@forgeax/engine-physics';
 import {
   PHYSICS_DT_MAX,
   type PhysicsRigidBodyConfig,
-  rapierBodyTypeToString,
   STATIC_RIGID_BODY_DEFAULTS,
 } from '@forgeax/engine-physics/rapier';
 import { ChildOf } from '@forgeax/engine-scene';
-import { type RigidBodyType, unpackSlot } from '@forgeax/engine-types';
+import type { RigidBodyType } from '@forgeax/engine-types';
 import type { ColliderDesc } from '../pkg/rapier.mjs';
 import type { DerivedBodyRecord } from './derived-candidate-records.js';
-import {
-  isFiniteVec3,
-  isMeshColliderShape,
-  type RapierRigidBody,
-  toRapierQuat,
-  toRapierVec3,
-} from './physics-entity-records.js';
+import { isMeshColliderShape, toRapierQuat, toRapierVec3 } from './physics-entity-records.js';
 import type { Rapier3DModule } from './wasm-loader.js';
 
 export { PHYSICS_DT_MAX };
@@ -62,12 +55,22 @@ export interface PhysicsSyncQuery extends Iterable<PhysicsSyncQueryRow> {
   at(entity: EntityHandle): PhysicsSyncQueryRow | undefined;
 }
 
+export interface PhysicsSyncArchetypeFlags {
+  readonly hasRigidBody: boolean;
+  readonly hasCollider: boolean;
+  readonly hasCharacterController: boolean;
+  readonly hasDisabled: boolean;
+  readonly hasChildOf: boolean;
+  readonly hasTransform: boolean;
+}
+
 export interface PhysicsSyncState {
   readonly world: World;
   readonly transformComponent: Component;
   readonly globalTransformComponent: Component;
   readonly queries: readonly PhysicsSyncQuery[];
   readonly projection: StateProjection;
+  readonly readArchetype: (entity: EntityHandle) => PhysicsSyncArchetypeFlags | undefined;
   readonly accepted: Map<number, PhysicsSyncDescriptor>;
 }
 
@@ -305,8 +308,66 @@ export function createPhysicsSyncState(
       ],
       [Collider, RigidBody],
     ),
+    readArchetype: createArchetypeReader(world, (has) => ({
+      hasRigidBody: has(RigidBody),
+      hasCollider: has(Collider),
+      hasCharacterController: has(CharacterController),
+      hasDisabled: has(Disabled),
+      hasChildOf: has(ChildOf),
+      hasTransform: has(transformComponent),
+    })),
     accepted: new Map(),
   };
+}
+
+/** True when any non-Transform component changed or membership mutated in this batch. */
+export function hasNonTransformProjectionChange(
+  batch: StateProjectionBatch,
+  transformComponent: Component,
+  globalTransformComponent: Component,
+): boolean {
+  if (batch.membershipChanged) return true;
+  const changed = batch.changedComponents;
+  for (let i = 0; i < changed.length; i++) {
+    const component = changed[i];
+    if (component !== transformComponent && component !== globalTransformComponent) return true;
+  }
+  return false;
+}
+
+function anyConfigComponentChanged(projection: StateProjection, entity: EntityHandle): boolean {
+  return (
+    projection.changed(entity, RigidBody) ||
+    projection.changed(entity, Collider) ||
+    projection.changed(entity, CharacterController) ||
+    projection.changed(entity, ChildOf) ||
+    projection.changed(entity, Disabled)
+  );
+}
+
+/**
+ * True when a root, non-disabled dynamic body kept its archetype, physics
+ * config, and authored scale so Transform-only writes need no full reconcile.
+ */
+export function matchesUnchangedRootDynamic(
+  state: PhysicsSyncState,
+  entity: EntityHandle,
+  previous: PhysicsSyncDescriptor,
+  configChanged: boolean,
+): boolean {
+  if (configChanged && anyConfigComponentChanged(state.projection, entity)) return false;
+  const layout = state.readArchetype(entity);
+  if (layout === undefined || !layout.hasRigidBody || !layout.hasTransform) return false;
+  if (layout.hasDisabled || layout.hasChildOf) return false;
+  if ((previous.collider !== undefined) !== layout.hasCollider) return false;
+  if (previous.hasCharacterController !== layout.hasCharacterController) return false;
+  const scale = readRenderArrayView(state.world, entity, state.transformComponent, 'scale');
+  if (scale === undefined) return false;
+  return (
+    scale[0] === previous.transform.scale.x &&
+    scale[1] === previous.transform.scale.y &&
+    scale[2] === previous.transform.scale.z
+  );
 }
 
 /** Exact authored pose key used to reject stale asynchronous solver output. */
@@ -429,50 +490,6 @@ export function authoredColliderDescription(
 
 function invalidOption(field: string, value: unknown, expected: string, hint?: string): never {
   throw PhysicsError.fromDetail(expected, { code: 'invalid-body-config', field, value }, hint);
-}
-
-/** Borrow the existing per-entity sync receipt without accepting the global cursor. */
-export function characterSynchronizationSource(
-  entity: number,
-  character: CharacterSynchronization,
-  body: RapierRigidBody | undefined,
-  state: PhysicsSyncState | undefined,
-  rapier: Rapier3DModule,
-) {
-  if (!body)
-    throw PhysicsError.fromDetail('a registered character body', {
-      code: 'body-not-found',
-      entity,
-    });
-  if (!isFiniteVec3(character.position) || typeof character.grounded !== 'boolean')
-    invalidOption('character', character, 'a finite character center and boolean grounded state');
-  const handle = entity as EntityHandle;
-  const row = findSyncQueryRow(state, handle);
-  if (!state || !row?.has(state.transformComponent) || !row.has(CharacterController))
-    invalidOption(
-      'CharacterController',
-      entity,
-      'a live CharacterController registered with physics systems',
-    );
-  if (!row.has(Collider))
-    throw PhysicsError.fromDetail('an authored character Collider', {
-      code: 'collider-not-found',
-      entity,
-    });
-  const index = unpackSlot(entity),
-    accepted = state.accepted.get(index),
-    previous = accepted?.entity === handle ? accepted : undefined;
-  const current = readPhysicsSyncDescriptor(row, state, previous);
-  if (
-    body.bodyType() !== rapier.RigidBodyType.KinematicPositionBased ||
-    current?.rigidBody.type !== RigidBodyTypeValue.kinematic
-  )
-    throw PhysicsError.fromDetail('an authored kinematic character', {
-      code: 'controller-requires-kinematic',
-      entity,
-      bodyType: rapierBodyTypeToString(rapier, body.bodyType()),
-    });
-  return { state, handle, index, previous };
 }
 
 /** Validate call policy before any native preparation or character mutation. */

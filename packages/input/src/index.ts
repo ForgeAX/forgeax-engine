@@ -44,7 +44,6 @@ export type {
 export {
   createGamepadFeedback,
   GAMEPAD_FEEDBACK_CAPACITY,
-  GAMEPAD_FEEDBACK_MAX_DURATION_MS,
 } from './gamepad-feedback';
 export { diffGamepadFrame } from './gamepad-frame';
 export type {
@@ -74,7 +73,14 @@ export type {
   PointerSample,
   PointerType,
   VirtualAxisSample,
+  VirtualControls,
   VirtualJoystickConfig,
+  XrControllerInputSample,
+  XrHandInputSample,
+  XrInputHand,
+  XrInputReader,
+  XrInputSample,
+  XrPoseSnapshot,
 } from './input-snapshot';
 export { createInputSnapshot, snapshotFromSample } from './input-snapshot';
 export * from './resources';

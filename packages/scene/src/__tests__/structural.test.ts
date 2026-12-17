@@ -20,7 +20,7 @@ describe('SceneInstance structure characterization', () => {
     // former numeric/mount implementation.
     expect(snapshot.lines).toBeLessThan(1700);
     // The new engine-internal resumable entry shares the existing synchronous algorithm.
-    expect(snapshot.exportedFunctions).toBe(24);
+    expect(snapshot.exportedFunctions).toBe(15);
     expect(snapshot.hasStatePayload).toBe(false);
     expect(snapshot.hasWorldStateWeakMap).toBe(false);
   });

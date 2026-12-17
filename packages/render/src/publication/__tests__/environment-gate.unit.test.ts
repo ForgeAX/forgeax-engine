@@ -21,9 +21,9 @@ import {
 import * as environmentExtraction from '../../extract/world-environment';
 import { Materials } from '../../materials';
 import { setActiveCamera } from '../../systems/active-camera';
+import type { RenderPublicationMetadata } from '../contract';
 import { createRenderPublisher } from '../publisher';
-import { RenderPublicationReceiver } from '../receiver';
-import { renderPublicationTransfers } from '../record';
+import { decodeRenderPublication, renderPublicationTransfers } from '../record';
 
 vi.mock('../../extract/world-environment', async (importOriginal) => {
   const original = await importOriginal<typeof import('../../extract/world-environment')>();
@@ -64,16 +64,17 @@ function session() {
     )
     .unwrap();
   world.update(1 / 60).unwrap();
-  const receiver = new RenderPublicationReceiver(identity);
+  let acceptedMetadata: RenderPublicationMetadata | undefined;
   const frame = () => {
     const candidate = publisher.prepare(world.getResource(Time).elapsed).unwrap();
     const sent = structuredClone(candidate.message, {
       transfer: renderPublicationTransfers(candidate.message),
     });
     candidate.accept();
-    const accepted = receiver.accept(sent);
+    const accepted = decodeRenderPublication(sent, acceptedMetadata);
     if (!accepted.ok) throw accepted.error;
-    const metadata = accepted.value.packet.metadata;
+    const metadata = accepted.value.metadata;
+    acceptedMetadata = metadata;
     const returned = structuredClone(renderPublicationTransfers(sent), {
       transfer: renderPublicationTransfers(sent),
     });
@@ -89,7 +90,6 @@ function session() {
     frame,
     dispose() {
       publisher.dispose();
-      receiver.dispose();
     },
   };
 }

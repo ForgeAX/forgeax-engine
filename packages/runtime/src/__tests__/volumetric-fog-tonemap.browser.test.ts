@@ -14,13 +14,14 @@ import {
   VolumetricFog,
   VolumetricFogSamplingValue,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { verifyAnalyticFogMsaa } from './analytic-fog-msaa.fixture';
 import { compactTape } from './compact-tape.fixture';
 import { testAssets } from './helpers/runtime-assets';

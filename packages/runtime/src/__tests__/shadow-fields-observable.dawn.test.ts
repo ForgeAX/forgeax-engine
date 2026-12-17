@@ -32,7 +32,7 @@ import type { MaterialAsset } from '@forgeax/engine-types';
 import { afterAll, describe, expect, it } from 'vitest';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { validateDirectionalLightData } from '../../../render/src/components/light-helpers';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { drawPublished } from './draw-published';
 
 const LIGHTWEIGHT_DAWN = process.env.FORGEAX_DAWN_LIGHTWEIGHT === '1';
@@ -58,7 +58,9 @@ afterAll(() => URL.revokeObjectURL(ENGINE_MANIFEST_URL));
 
 describe('M3 Dawn candidate admission', () => {
   it('requires accepted production candidate to preserve the requested PCSS profile', async () => {
-    const module = (await import('../../../render/src/render-pipeline')) as Record<string, unknown>;
+    const module = (await import(
+      '../../../render/src/assembly/directional-shadow-inspection'
+    )) as Record<string, unknown>;
     const resolver = module.resolveDirectionalShadowBackendAdmission;
     expect(typeof resolver).toBe('function');
     const result = (
@@ -112,6 +114,8 @@ describe('M3 Dawn candidate admission', () => {
 // Helper types
 interface WriteCapture {
   f32: Float32Array;
+  u32: Uint32Array;
+  kind: 'legacy-view-ubo' | 'kernel-view-ubo';
 }
 
 async function composedStandardPbr(): Promise<string> {
@@ -328,18 +332,6 @@ async function renderConfig(
 ): Promise<Uint8Array> {
   let sd: GPUDevice | undefined;
   let rt: GPUTexture | undefined;
-  const _s = globalThis.navigator.gpu.requestAdapter.bind(globalThis.navigator.gpu);
-  globalThis.navigator.gpu.requestAdapter = async (opts) => {
-    const ra = await _s(opts);
-    if (!ra) return ra;
-    const ord = ra.requestDevice.bind(ra);
-    ra.requestDevice = async (desc) => {
-      const dev = await ord(desc);
-      if (!sd) sd = dev;
-      return dev;
-    };
-    return ra;
-  };
   const ens = (d: GPUDevice, f: GPUTextureFormat): GPUTexture => {
     if (rt) return rt;
     rt = d.createTexture({
@@ -372,19 +364,21 @@ async function renderConfig(
 
   let renderer: Renderer | undefined;
   try {
-    try {
-      const host = await constructRuntimeRendererHost(
-        mc,
-        {},
-        {
-          shaderManifestUrl: ENGINE_MANIFEST_URL,
+    const host = await constructRuntimeRendererHost(
+      mc,
+      {
+        gpuDeviceObserver: {
+          deviceCreated(dev) {
+            if (!sd) sd = dev;
+          },
         },
-      );
-      if (!host.ok) throw host.error;
-      renderer = host.value.renderer;
-    } finally {
-      globalThis.navigator.gpu.requestAdapter = _s;
-    }
+      },
+      {
+        shaderManifestUrl: ENGINE_MANIFEST_URL,
+      },
+    );
+    if (!host.ok) throw host.error;
+    renderer = host.value.renderer;
     if (renderer === undefined) throw new Error('renderer not initialized');
     if (renderer.inspect().state !== 'alive') throw new Error('renderer not alive');
     if (sd === undefined) throw new Error('device not initialized');
@@ -420,10 +414,28 @@ async function renderConfig(
     const pixels = await readback(dev, rt);
     return pixels;
   } finally {
-    renderer?.dispose();
+    await renderer?.dispose();
     rt?.destroy();
-    sd?.destroy();
   }
+}
+
+function writeBufferBytes(
+  data: BufferSource | SharedArrayBuffer,
+  dataOffset?: number,
+  size?: number,
+): Uint8Array {
+  if (ArrayBuffer.isView(data)) {
+    const bpe =
+      'BYTES_PER_ELEMENT' in data && typeof data.BYTES_PER_ELEMENT === 'number'
+        ? data.BYTES_PER_ELEMENT
+        : 1;
+    const start = data.byteOffset + (dataOffset ?? 0) * bpe;
+    const length = size === undefined ? data.byteLength - (dataOffset ?? 0) * bpe : size * bpe;
+    return new Uint8Array(data.buffer, start, Math.max(0, length));
+  }
+  const start = dataOffset ?? 0;
+  const length = size === undefined ? data.byteLength - start : size;
+  return new Uint8Array(data, start, Math.max(0, length));
 }
 
 async function renderConfigWithSpy(
@@ -436,46 +448,19 @@ async function renderConfigWithSpy(
   let sd: GPUDevice | undefined;
   let rt: GPUTexture | undefined;
   const captured: WriteCapture[] = [];
+  const stagingBytes = new WeakMap<GPUBuffer, Uint8Array>();
 
-  const _s = globalThis.navigator.gpu.requestAdapter.bind(globalThis.navigator.gpu);
-  globalThis.navigator.gpu.requestAdapter = async (opts) => {
-    const ra = await _s(opts);
-    if (!ra) return ra;
-    const ord = ra.requestDevice.bind(ra);
-    ra.requestDevice = async (desc) => {
-      const dev = await ord(desc);
-      if (!sd) {
-        sd = dev;
-        const orig = dev.queue.writeBuffer.bind(dev.queue);
-        const spy = (
-          buf: GPUBuffer,
-          off: number,
-          data: BufferSource | SharedArrayBuffer,
-          ...rest: readonly unknown[]
-        ): void => {
-          const view = data as ArrayBufferView & { length?: number; BYTES_PER_ELEMENT?: number };
-          const nb = view.byteLength ?? (view.length ?? 0) * (view.BYTES_PER_ELEMENT ?? 4);
-          // feat-20260625 w25: the View UBO grew 592 -> 784 B (148 -> 196 f32)
-          // when the spot lightViewProj array folded into its tail. The
-          // directional fields this test reads live in floats [0..148); capture
-          // that leading window from the now-784 B view write.
-          if (buf.label === 'pbr-view-ubo' && nb >= 784 && off === 0) {
-            const copy = new Float32Array(148);
-            if (data instanceof Float32Array) copy.set(data.subarray(0, 148));
-            else if (ArrayBuffer.isView(data)) {
-              const sf32 = new Float32Array(data.buffer, data.byteOffset, 148);
-              copy.set(sf32);
-            }
-            captured.push({ f32: copy });
-          }
-          (orig as (...a: readonly unknown[]) => void)(buf, off, data, ...rest);
-        };
-        (dev.queue as unknown as { writeBuffer: typeof spy }).writeBuffer = spy;
-      }
-      return dev;
-    };
-    return ra;
+  const captureKernelView = (bytes: Uint8Array) => {
+    if (bytes.byteLength < 1536) return;
+    const copy = new Float32Array(384);
+    new Uint8Array(copy.buffer).set(bytes.subarray(0, 1536));
+    captured.push({
+      f32: copy,
+      u32: new Uint32Array(copy.buffer),
+      kind: 'kernel-view-ubo',
+    });
   };
+
   const ens = (d: GPUDevice, f: GPUTextureFormat): GPUTexture => {
     if (rt) return rt;
     rt = d.createTexture({
@@ -508,19 +493,90 @@ async function renderConfigWithSpy(
 
   let renderer: Renderer | undefined;
   try {
-    try {
-      const host = await constructRuntimeRendererHost(
-        mc,
-        {},
-        {
-          shaderManifestUrl: ENGINE_MANIFEST_URL,
+    const host = await constructRuntimeRendererHost(
+      mc,
+      {
+        gpuDeviceObserver: {
+          deviceCreated(dev) {
+            if (sd) return;
+            sd = dev;
+            const origWrite = dev.queue.writeBuffer.bind(dev.queue);
+            const spyWrite = (
+              buf: GPUBuffer,
+              off: number,
+              data: BufferSource | SharedArrayBuffer,
+              dataOffset?: number,
+              size?: number,
+            ): void => {
+              const bytes = writeBufferBytes(data, dataOffset, size);
+              if (buf.label === 'pbr-view-ubo' && bytes.byteLength >= 784 && off === 0) {
+                const copy = new Float32Array(148);
+                new Uint8Array(copy.buffer).set(bytes.subarray(0, 148 * 4));
+                captured.push({
+                  f32: copy,
+                  u32: new Uint32Array(copy.buffer),
+                  kind: 'legacy-view-ubo',
+                });
+              } else if (
+                (buf.label === 'kernel.frame-uniform-ring' ||
+                  buf.label === 'kernel.4bgl.view-ring') &&
+                bytes.byteLength >= 1536 &&
+                off === 0
+              ) {
+                captureKernelView(bytes);
+              } else if (
+                buf.label === 'kernel.frame-upload.fallback' ||
+                buf.label === 'kernel.frame-upload.burst'
+              ) {
+                const needed = off + bytes.byteLength;
+                let mirror = stagingBytes.get(buf);
+                if (mirror === undefined || mirror.byteLength < needed) {
+                  const next = new Uint8Array(needed);
+                  if (mirror !== undefined) next.set(mirror);
+                  mirror = next;
+                  stagingBytes.set(buf, mirror);
+                }
+                mirror.set(bytes, off);
+              }
+              (origWrite as (...a: readonly unknown[]) => void)(buf, off, data, dataOffset, size);
+            };
+            (dev.queue as unknown as { writeBuffer: typeof spyWrite }).writeBuffer = spyWrite;
+
+            const origEncoder = dev.createCommandEncoder.bind(dev);
+            dev.createCommandEncoder = (descriptor?: GPUCommandEncoderDescriptor) => {
+              const encoder = origEncoder(descriptor);
+              const origCopy = encoder.copyBufferToBuffer.bind(encoder);
+              encoder.copyBufferToBuffer = (
+                source: GPUBuffer,
+                sourceOffset: number,
+                destination: GPUBuffer,
+                destinationOffset: number,
+                copySize: number,
+              ) => {
+                if (
+                  (destination.label === 'kernel.frame-uniform-ring' ||
+                    destination.label === 'kernel.4bgl.view-ring') &&
+                  destinationOffset === 0 &&
+                  copySize >= 1536
+                ) {
+                  const staged = stagingBytes.get(source);
+                  if (staged !== undefined && sourceOffset + 1536 <= staged.byteLength) {
+                    captureKernelView(staged.subarray(sourceOffset, sourceOffset + 1536));
+                  }
+                }
+                return origCopy(source, sourceOffset, destination, destinationOffset, copySize);
+              };
+              return encoder;
+            };
+          },
         },
-      );
-      if (!host.ok) throw host.error;
-      renderer = host.value.renderer;
-    } finally {
-      globalThis.navigator.gpu.requestAdapter = _s;
-    }
+      },
+      {
+        shaderManifestUrl: ENGINE_MANIFEST_URL,
+      },
+    );
+    if (!host.ok) throw host.error;
+    renderer = host.value.renderer;
     if (renderer === undefined) throw new Error('renderer not initialized');
     if (renderer.inspect().state !== 'alive') throw new Error('renderer not alive');
     if (sd === undefined) throw new Error('device not initialized');
@@ -537,9 +593,8 @@ async function renderConfigWithSpy(
     await dev.queue.onSubmittedWorkDone();
     return { pixels: new Uint8Array(0), captured };
   } finally {
-    renderer?.dispose();
+    await renderer?.dispose();
     rt?.destroy();
-    sd?.destroy();
   }
 }
 
@@ -552,7 +607,7 @@ describe('M6 shadow fields observability', () => {
     expect(wgsl).toContain('directionalShadowFilter');
   });
 
-  // --- Gate B: UBO spy — slots [126]=depthBias, [127]=normalBias, [128]=filter profile ---
+  // --- Gate B: UBO spy — depthBias, normalBias, and filter profile ---
   it('View UBO slots [126]=depthBias, [127]=normalBias, [128]=filter profile', async () => {
     if (typeof globalThis.navigator?.gpu?.requestAdapter !== 'function') return;
     const { captured } = await renderConfigWithSpy(true, 0.123, 0.456, 3);
@@ -560,10 +615,13 @@ describe('M6 shadow fields observability', () => {
     expect(vw.length).toBeGreaterThan(0);
     const last = vw[vw.length - 1];
     if (last === undefined) throw new Error('no view UBO write captured');
-    const f32 = last.f32;
-    expect(Math.abs((f32[126] ?? Number.NaN) - 0.123)).toBeLessThan(0.001);
-    expect(Math.abs((f32[127] ?? Number.NaN) - 0.456)).toBeLessThan(0.001);
-    expect(f32[128]).toBe(2);
+    const depthBias = last.kind === 'kernel-view-ubo' ? last.f32[111] : last.f32[126];
+    const normalBias = last.kind === 'kernel-view-ubo' ? last.f32[177] : last.f32[127];
+    const filterProfile =
+      last.kind === 'kernel-view-ubo' ? (last.u32[180] ?? 0) & 0xf : last.f32[128];
+    expect(Math.abs((depthBias ?? Number.NaN) - 0.123)).toBeLessThan(0.001);
+    expect(Math.abs((normalBias ?? Number.NaN) - 0.456)).toBeLessThan(0.001);
+    expect(filterProfile).toBe(2);
   }, 60000);
 
   // --- Gate D: pcf5 maps to the accepted profile carrier ---
@@ -574,7 +632,9 @@ describe('M6 shadow fields observability', () => {
     expect(vw9.length).toBeGreaterThan(0);
     const last9 = vw9[vw9.length - 1];
     if (last9 === undefined) throw new Error('no view UBO write captured');
-    expect(last9.f32[128]).toBe(3);
+    const filterProfile =
+      last9.kind === 'kernel-view-ubo' ? (last9.u32[180] ?? 0) & 0xf : last9.f32[128];
+    expect(filterProfile).toBe(3);
   }, 60000);
 
   // --- Gate D: Directional filter validation ---
@@ -634,7 +694,8 @@ describe('M6 shadow fields observability', () => {
     expect(viewWrites.length).toBeGreaterThan(0);
     const last = viewWrites[viewWrites.length - 1];
     if (last === undefined) throw new Error('no view UBO write captured');
-    expect(last.f32[124]).toBe(0);
+    const cascadeCount = last.kind === 'kernel-view-ubo' ? last.u32[115] : last.f32[124];
+    expect(cascadeCount).toBe(0);
   }, 60000);
 
   // --- Gate F: distinct map sizes (independent shadow proof) ---

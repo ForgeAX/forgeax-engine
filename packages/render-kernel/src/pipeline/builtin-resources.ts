@@ -56,7 +56,18 @@ export class BuiltinResources {
       layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
       vertexBufferLayouts: layout,
       colorFormats: format === undefined ? [] : [format],
-      depthFormat: 'depth32float',
+      ...(format === undefined
+        ? {
+            depthStencil: {
+              format: 'depth32float',
+              depthWriteEnabled: true,
+              depthCompare: 'greater-equal',
+              depthBias: 0,
+              depthBiasSlopeScale: 0,
+              depthBiasClamp: 0,
+            },
+          }
+        : { depthFormat: 'depth32float' }),
       ...(topology === undefined ? {} : { primitiveTopology: topology }),
       label,
     });
@@ -68,11 +79,13 @@ export class BuiltinResources {
     label: string,
     stages: Pick<KernelShaderProgramDesc, 'vertexEntryPoint' | 'fragmentEntryPoint'>,
     blendMode?: KernelBlendMode,
+    bindGroupLayouts?: KernelShaderProgramDesc['bindGroupLayouts'],
   ): ShaderProgramId {
     return this.shader({
       code,
       ...stages,
       layoutFamilyId: 0,
+      ...(bindGroupLayouts === undefined ? {} : { bindGroupLayouts }),
       colorFormats: [format],
       ...(blendMode === undefined ? {} : { blendMode }),
       label,

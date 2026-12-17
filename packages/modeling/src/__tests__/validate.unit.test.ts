@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { faceArea } from '../geom';
+import { faceArea, orient2d, orient3d } from '../geom';
 import { type Model, model } from '../model';
-import { orient2d, orient3d } from '../predicates';
 import { sel } from '../selectors';
 
 function issues(m: Model, code: string) {

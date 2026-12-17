@@ -1,6 +1,6 @@
-import * as naga from '@forgeax/engine-naga';
 import { afterEach, expect, it, vi } from 'vitest';
 import { getShaderCompilerFingerprint } from '../compiler-fingerprint.js';
+import * as naga from '../naga/index.js';
 
 afterEach(() => vi.restoreAllMocks());
 

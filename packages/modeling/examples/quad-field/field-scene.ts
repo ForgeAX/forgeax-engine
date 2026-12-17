@@ -1,8 +1,8 @@
 // Cross-field pictures: shaded surface, one cross tick per triangle, feature edges and singularities,
 // drawn through the brep-kit rasterizer.
 
-import type { CrossField } from '../../src/quad/field';
-import { diagonal, faceAreas, headOf, vec } from '../../src/quad/trimesh';
+import type { CrossField } from '../../src/quad/remesh';
+import { diagonal, faceAreas, headOf, vec } from '../../src/quad/__tests__/helpers/trimesh';
 import type { P3 } from '../brep-kit/scene.ts';
 import {
   type Image,

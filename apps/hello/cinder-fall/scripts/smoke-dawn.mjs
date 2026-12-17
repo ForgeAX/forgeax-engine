@@ -88,13 +88,13 @@ phase('engine-imports');
 
 const { World } = await import('@forgeax/engine-ecs');
 const { mat4, quat, vec3 } = await import('@forgeax/engine-math');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 
 const { createApp } = await import('@forgeax/engine-app');
 const { GlobalTransform, Transform, scenePlugin } = await import('@forgeax/engine-scene');
 const { loadVfxGpuEffect, ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } = await import('@forgeax/engine-vfx');
-const { createCameraProvider, createVfxRuntimeHost } = await import('@forgeax/engine-vfx-render');
+const { createCameraProvider, createVfxRuntimeHost } = await import('@forgeax/engine-vfx/render');
 
 const cameraPosition = [0, 4.9, 10.0];
 const cameraTarget = [0, 3.8, 0];
@@ -131,11 +131,10 @@ const host = createVfxRuntimeHost({
   providers: [createCameraProvider({ available: () => true })],
 });
 phase('renderer-construct');
-const constructed = await constructRuntimeRendererHost(
-  shim.mockCanvas,
-  { features: [host.feature] },
-  { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) },
-);
+const constructed = await createKernelCompatRenderer(shim.mockCanvas, {
+  features: [host.feature],
+  bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(distRoot, 'shaders/manifest.json')) },
+});
 if (!constructed.ok) throw constructed.error;
 const { renderer, assets } = constructed.value;
 const world = new World({ assets, time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 4 } });
@@ -210,7 +209,7 @@ let lastReceipt;
 phase('frame-loop');
 for (let frame = 0; frame < FRAMES; frame += 1) {
   world.update(1 / 60).unwrap();
-  const receipt = await drawReadyFrame(renderer, { source: lease });
+  const receipt = await drawReadyFrame(renderer, { source: lease }, undefined, { stageTimeoutMs: 45_000, timeoutMs: 90_000 });
   drawCount += 1;
   lastReceipt = receipt;
   if (frame % 10 === 0) console.log(`[cinder-fall-dawn] frame=${frame + 1}/${FRAMES}`);

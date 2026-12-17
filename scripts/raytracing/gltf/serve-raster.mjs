@@ -3,10 +3,10 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import { gltfImporter } from '../../../packages/gltf/dist/index.mjs';
 import { imageImporter } from '../../../packages/image/dist/image-importer.mjs';
+import { vitePluginRhiDebug } from '../../../packages/rhi-debug/dist/vite/index.mjs';
 import { createMaterialPackCooker } from '../../../packages/shader-compiler/dist/index.mjs';
 import { createStandaloneRuntimeAssetBinding } from '../../../packages/types/dist/index.mjs';
 import { pluginPack, reloadAssetHost } from '../../../packages/vite-plugin-pack/dist/index.mjs';
-import { vitePluginRhiDebug } from '../../../packages/vite-plugin-rhi-debug/dist/index.mjs';
 import { forgeaxShader } from '../../../packages/vite-plugin-shader/dist/index.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));

@@ -65,7 +65,7 @@ const FOX_META_PATH = resolve(repoRoot, 'forgeax-engine-assets/khronos-gltf-samp
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(
     `[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -110,7 +110,11 @@ let sharedDevice;
 // demanded draw. FALSIFY
 // anchor: freeze the published joint matrices -> distinctness collapses and
 // the resumed frame uploads nothing -> probe red.
-const SKIN_INPUT_LABELS = new Set(['gpu-scene-shared-inputs', 'skin-task-data']);
+const SKIN_INPUT_LABELS = new Set([
+  'gpu-scene-shared-inputs',
+  'skin-task-data',
+  'kernel.4bgl.skin-joints',
+]);
 const skinPaletteWritesDawn = [];
 const fnv1a32Dawn = (bytes, start, end) => {
   let h = 0x811c9dc5;
@@ -220,7 +224,7 @@ const mockCanvas = {
 // --- 3. Engine + Fox.glb pipeline -----------------------------------------------
 
 const { createWorldContext, ENTITY_NULL_RAW, World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { SceneInstance } = await import('@forgeax/engine-render');
 const {
   AnimationPlayer,
@@ -232,7 +236,7 @@ const {
 } = await import('@forgeax/engine-animation');
 const { Camera, DirectionalLight, renderComponentsPlugin } = await import('@forgeax/engine-render');
 const { ChildOf, scenePlugin, Transform } = await import('@forgeax/engine-scene');
-const { Skin, skinningPlugin } = await import('@forgeax/engine-skinning');
+const { Skin, skinningPlugin } = await import('@forgeax/engine-geometry/skinning');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
 const { gltfDocToSceneAsset, meshIrToMeshAsset, parseGlb, toMaterialAsset } = await import(
   '@forgeax/engine-gltf'
@@ -246,7 +250,11 @@ process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
 let renderer;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas, {
+    width: WIDTH,
+    height: HEIGHT,
+    bundler: { shaderManifestUrl: MANIFEST_URL },
+  });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var hostAssets = constructed.value.assets;
@@ -687,7 +695,9 @@ const stablePaletteStart = skinPaletteWritesDawn.length;
 await renderM22Frames(2);
 const stableWrites = skinPaletteWritesDawn.slice(stablePaletteStart);
 const stablePaletteWrites = stableWrites.filter(
-  (write) => write.bufferLabel === 'gpu-scene-shared-inputs',
+  (write) =>
+    write.bufferLabel === 'gpu-scene-shared-inputs' ||
+    write.bufferLabel === 'kernel.4bgl.skin-joints',
 ).length;
 const stableTaskScratchWrites = stableWrites.filter(
   (write) => write.bufferLabel === 'skin-task-data',

@@ -17,11 +17,10 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
   summarizePasses,
   type V7RhiCallEvent,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -263,7 +262,9 @@ export async function verifyOutline(
       const directionalViews = new Set(
         cachedModel.works.flatMap((work) =>
           work.bindings.flatMap((binding) =>
-            binding.groupIndex === 0 && binding.binding === 3 && binding.resourceId !== null
+            ((binding.groupIndex === 0 && (binding.binding === 3 || binding.binding === 8)) ||
+              (binding.groupIndex === 2 && binding.binding === 2)) &&
+            binding.resourceId !== null
               ? [binding.resourceId]
               : [],
           ),
@@ -406,13 +407,8 @@ export async function verifyOutline(
       work.pipeline.shaders.some((shader) => shader.source?.includes('var expanded: texture_2d')),
     );
     if (work === undefined) throw new Error('missing outline composite work');
-    const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const device = (
-      await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-    ).unwrap();
-    const replay = (
-      await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-    ).unwrap();
+    const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+    const replay = (await openReplay(tape, device)).unwrap();
     try {
       const passes = summarizePasses(model);
       const stages = [
@@ -500,12 +496,7 @@ export async function verifyOutline(
       },
       { compression: 'gzip' },
     ).unwrap();
-    const falsifier = (
-      await openReplay(decodeTape(missing).unwrap(), {
-        device,
-        createShaderModule: webgpu.createShaderModule,
-      })
-    ).unwrap();
+    const falsifier = (await openReplay(decodeTape(missing).unwrap(), device)).unwrap();
     try {
       const inspect = (await falsifier.inspectWork(work.workIndex, ['pixels'])).unwrap();
       if (inspect.attachment === undefined) throw new Error('missing falsifier pixels');
@@ -521,7 +512,7 @@ export async function verifyOutline(
     } finally {
       (await falsifier.dispose()).unwrap();
     }
-    webgpu._internal_getRawDevice(device)?.destroy();
+    device.dispose();
     expect(errors, JSON.stringify(errors)).toEqual([]);
     await save(
       'report.json',

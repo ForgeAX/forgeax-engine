@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 // bevy-shadow-biases Dawn smoke. Renders the shared scene through the Bevy
 // key states and falsifies each live control from pixels:
@@ -40,9 +40,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(dawn.canvas, { standardProfile: SHADOW_BIAS_PROFILE }, {
+  const hostResult = await createKernelCompatRenderer(dawn.canvas, { standardProfile: SHADOW_BIAS_PROFILE, bundler: {
     shaderManifestUrl: processShaderManifestUrl(resolve(here, '..', 'dist', 'shaders', 'manifest.json')),
-  });
+  } });
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } finally {

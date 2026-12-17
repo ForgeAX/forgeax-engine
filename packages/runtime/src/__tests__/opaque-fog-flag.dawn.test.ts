@@ -1,15 +1,12 @@
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
-import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { verifyAnalyticFogMsaa } from './analytic-fog-msaa.fixture';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
-import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import {
   expectedWallPixel,
   rayDistance,
@@ -27,7 +24,6 @@ import {
  * after the opaque fog pass and keeps its unlit colour, while its fogged twin
  * at the same depth and the far wall still receive exponential fog.
  */
-const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
 const RED = [1, 0, 0] as const;
 const CUBE_DISTANCE = 10;
 const CUBE_OFFSET = 1.5;
@@ -72,11 +68,7 @@ it('opaque renderState.fog:false skips analytic fog on the forward path', {
   timeout: 180_000,
 }, async () => {
   const target = offscreenCanvas(TRANSLUCENT_FOG_SIZE);
-  const built = await constructRuntimeRendererHost(
-    target.canvas,
-    { rhi: webgpu.rhi },
-    { shaderManifestUrl: manifestUrl },
-  );
+  const built = await createKernelCompatRenderer(target.canvas);
   if (!built.ok) throw new Error(JSON.stringify(built.error));
   const host = built.value;
   try {
@@ -104,5 +96,5 @@ it('opaque renderState.fog:false skips analytic fog on the forward path', {
 it(
   'fogs each covered MSAA sample, preserves empty sky, and composes FXAA for 60 completed frames',
   { timeout: 180_000 },
-  () => verifyAnalyticFogMsaa(manifestUrl),
+  () => verifyAnalyticFogMsaa(),
 );

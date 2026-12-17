@@ -1,15 +1,18 @@
 import {
   createRhiDebugError,
+  encodeTape,
   type InspectField,
   openReplay,
   type ReadbackSubresource,
   type ReplayReadbackResult,
   type ReplaySession,
+  RHITAPE_MIME,
   type RhiDebugError,
   replayDeviceRequest,
+  usesAccelerationStructures,
   type V7Tape,
+  type WorkInspection,
 } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, disposeDevice, rhi } from '@forgeax/engine-rhi-webgpu';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { createContext, useContext } from 'react';
 import type { InspectWork, ViewerArtifactRef, ViewerModel } from './viewer-model';
@@ -86,16 +89,6 @@ export function viewerNoWebGpuError(): RhiDebugError {
   };
 }
 
-function backendError(error: { readonly code: string; readonly hint: string }): RhiDebugError {
-  if (error.code === 'adapter-unavailable' || error.code === 'rhi-not-available') {
-    return viewerNoWebGpuError();
-  }
-  return createRhiDebugError('readback-failed', {
-    stage: 'readback',
-    cause: `${error.code}: ${error.hint}`,
-  });
-}
-
 function unavailableReplay(error: RhiDebugError): ViewerReplay {
   // Keep an unavailable backend as a shell capability while retaining the
   // structured core error on the replay for readback/inspection recovery.
@@ -141,31 +134,204 @@ function activeReplay(session: ReplaySession, releaseBackend: () => void): Viewe
   };
 }
 
-export async function openViewerReplay(tape: V7Tape): Promise<ViewerReplay> {
+const REPLAY_PROXY_OPEN = '/__forgeax-debug/replay/open';
+const REPLAY_PROXY_INSPECT_WORK = '/__forgeax-debug/replay/inspect-work';
+const REPLAY_PROXY_READ_RESOURCE = '/__forgeax-debug/replay/read-resource';
+const REPLAY_PROXY_CLOSE = '/__forgeax-debug/replay/close';
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  if (base64.length === 0) return new Uint8Array(0);
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function hydrateReadback(value: unknown): ReplayReadbackResult {
+  const read = value as Omit<ReplayReadbackResult, 'bytes'> & {
+    readonly bytes: string | Uint8Array;
+  };
+  return {
+    ...read,
+    bytes: typeof read.bytes === 'string' ? base64ToUint8Array(read.bytes) : read.bytes,
+  };
+}
+
+function hydrateWorkInspection(value: unknown): WorkInspection {
+  const inspection = value as WorkInspection;
+  const attachment =
+    inspection.attachment === undefined ? undefined : hydrateReadback(inspection.attachment);
+  const outputs = inspection.outputs?.map((output) =>
+    output.result.ok ? { ...output, result: ok(hydrateReadback(output.result.value)) } : output,
+  );
+  return {
+    ...inspection,
+    attachment,
+    ...(outputs === undefined ? {} : { outputs }),
+  };
+}
+
+function proxyRequestError(cause: unknown): RhiDebugError {
+  return createRhiDebugError('readback-failed', {
+    stage: 'readback',
+    cause: cause instanceof Error ? cause.message : String(cause),
+  });
+}
+
+async function postProxyJson<T>(
+  url: string,
+  payload: unknown,
+  hydrate: (value: unknown) => T,
+  signal?: AbortSignal,
+): Promise<Result<T, RhiDebugError>> {
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      ...(signal === undefined ? {} : { signal }),
+    });
+    const body = (await response.json()) as
+      | { readonly ok: true; readonly value: unknown }
+      | { readonly ok: false; readonly error: RhiDebugError };
+    if (body.ok) return ok(hydrate(body.value));
+    return err(body.error ?? proxyRequestError(`proxy request failed (${response.status})`));
+  } catch (cause) {
+    return err(proxyRequestError(cause));
+  }
+}
+
+function resolveTapeBytes(tape: V7Tape, rawBytes?: Uint8Array): Uint8Array | null {
+  if (rawBytes !== undefined) return rawBytes;
+  if (typeof encodeTape !== 'function') return null;
+  const encoded = encodeTape(tape);
+  return encoded.ok ? encoded.value : null;
+}
+
+export async function openRemoteProxyReplay(
+  tape: V7Tape,
+  rawBytes?: Uint8Array,
+): Promise<ViewerReplay | null> {
+  if (typeof fetch !== 'function') return null;
+  const bytes = resolveTapeBytes(tape, rawBytes);
+  if (bytes === null) return null;
+
+  let response: Response;
+  try {
+    response = await fetch(REPLAY_PROXY_OPEN, {
+      method: 'POST',
+      headers: { 'Content-Type': RHITAPE_MIME ?? 'application/x-forgeax-rhitape' },
+      body: bytes.slice().buffer,
+    });
+  } catch {
+    return null;
+  }
+  if (!response.ok) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    return null;
+  }
+  const opened = parsed as { readonly sessionId?: unknown; readonly provider?: unknown };
+  if (
+    typeof opened.sessionId !== 'string' ||
+    (opened.provider !== 'wgpu-native' && opened.provider !== 'dawn')
+  ) {
+    return null;
+  }
+  const { sessionId, provider } = opened;
+  let disposal: Promise<void> | undefined;
+  return {
+    session: null,
+    error: null,
+    capability: { kind: 'webgpu', message: `Native replay proxy ready (${provider})` },
+    inspectWork: (workIndex, fields, signal) =>
+      postProxyJson(
+        REPLAY_PROXY_INSPECT_WORK,
+        { sessionId, workIndex, fields },
+        hydrateWorkInspection,
+        signal,
+      ),
+    readResource: (resourceId, subresource, signal) =>
+      postProxyJson(
+        REPLAY_PROXY_READ_RESOURCE,
+        { sessionId, resourceId, subresource },
+        hydrateReadback,
+        signal,
+      ),
+    dispose: () =>
+      (disposal ??= (async () => {
+        try {
+          await fetch(REPLAY_PROXY_CLOSE, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sessionId }),
+          });
+        } catch {
+          // Ignore network errors while tearing down a closed or reloaded dev server.
+        }
+      })()),
+  };
+}
+
+async function requestBrowserDevice(tape: V7Tape): Promise<Result<GPUDevice, RhiDebugError>> {
   if (typeof navigator === 'undefined' || navigator.gpu === undefined) {
-    return unavailableReplay(viewerNoWebGpuError());
+    return err(viewerNoWebGpuError());
+  }
+  let adapter: GPUAdapter | null;
+  try {
+    adapter = await navigator.gpu.requestAdapter();
+  } catch (cause) {
+    return err(proxyRequestError(cause));
+  }
+  if (adapter === null) return err(viewerNoWebGpuError());
+  try {
+    const device = await adapter.requestDevice(
+      replayDeviceRequest(
+        tape,
+        adapter.features,
+        adapter.limits as unknown as Readonly<Record<string, number>>,
+      ),
+    );
+    return ok(device);
+  } catch (cause) {
+    return err(proxyRequestError(cause));
+  }
+}
+
+export async function openViewerReplay(tape: V7Tape, rawBytes?: Uint8Array): Promise<ViewerReplay> {
+  let proxyAttempt: Promise<ViewerReplay | null> | undefined;
+  const tryProxy = () => (proxyAttempt ??= openRemoteProxyReplay(tape, rawBytes));
+  const needsRayQuery =
+    typeof usesAccelerationStructures === 'function' && usesAccelerationStructures(tape);
+  if (needsRayQuery) {
+    const remote = await tryProxy();
+    if (remote !== null) return remote;
   }
 
-  const adapter = await rhi.requestAdapter();
-  if (!adapter.ok) return unavailableReplay(backendError(adapter.error));
-
-  const device = await adapter.value.requestDevice(
-    replayDeviceRequest(tape, adapter.value.features, adapter.value.limits),
-  );
-  if (!device.ok) return unavailableReplay(backendError(device.error));
+  const deviceResult = await requestBrowserDevice(tape);
+  if (!deviceResult.ok) {
+    return (await tryProxy()) ?? unavailableReplay(deviceResult.error);
+  }
+  const device = deviceResult.value;
 
   try {
-    const session = await openReplay(tape, {
-      device: device.value,
-      createShaderModule,
-    });
+    const session = await openReplay(tape, device);
     if (!session.ok) {
-      disposeDevice(device.value);
+      device.destroy();
+      if (session.error.code === 'replay-capability-mismatch') {
+        const remote = await tryProxy();
+        if (remote !== null) return remote;
+      }
       return unavailableReplay(session.error);
     }
-    return activeReplay(session.value, () => disposeDevice(device.value));
+    return activeReplay(session.value, () => device.destroy());
   } catch (cause) {
-    disposeDevice(device.value);
+    device.destroy();
     throw cause;
   }
 }

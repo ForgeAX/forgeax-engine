@@ -1,10 +1,9 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { verifyLensFlare } from './lens-flare.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -43,20 +42,17 @@ it.each(
       getCurrentTexture: () => target,
     }),
   };
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = kernelDeviceRecorder();
   const host = renderValue(
-    await constructRuntimeRendererHost(
-      canvas,
-      {
-        rhi: recorder.backend.rhi,
-        standardProfile: {
-          ...DEFAULT_STANDARD_PROFILE,
-          renderPath,
-          outputContract: portable ? 'standard-output-v1' : 'standard-output-v2',
-        },
+    await createKernelCompatRenderer(canvas as unknown as HTMLCanvasElement, {
+      gpuDeviceObserver: recording.observer,
+      standardProfile: {
+        ...DEFAULT_STANDARD_PROFILE,
+        renderPath,
+        outputContract: portable ? 'standard-output-v1' : 'standard-output-v2',
       },
-      { shaderManifestUrl: manifestUrl },
-    ),
+      bundler: { shaderManifestUrl: manifestUrl },
+    }),
   );
   const directory = `artifacts/lens-flare/dawn-${renderPath}${portable ? '-portable' : ''}${whiteBalance ? '-wb' : ''}`;
   mkdirSync(directory, { recursive: true });
@@ -68,7 +64,7 @@ it.each(
     });
     await verifyLensFlare(
       host.renderer,
-      recorder,
+      recording.recorder,
       (name, bytes) => {
         writeFileSync(`${directory}/${name}`, bytes);
       },
@@ -82,6 +78,6 @@ it.each(
   } finally {
     renderValue(await host.renderer.dispose());
     target?.destroy();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
   }
 });

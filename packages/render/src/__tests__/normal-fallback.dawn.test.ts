@@ -1,38 +1,60 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
 import { expect, it } from 'vitest';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import { GPU_SHADER_STAGE_COMPUTE } from '../gpu-stage';
+import {
+  GPU_TEXTURE_USAGE_COPY_DST,
+  GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+} from '../gpu-texture-usage';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_COPY_SRC,
   GPU_BUFFER_USAGE_MAP_READ,
   GPU_BUFFER_USAGE_STORAGE,
 } from '../gpu-usage';
-import { texelFallbackDescriptor, writeTexelFallback } from '../ibl/skylight-bind-group';
+
+const FALLBACK_BYTES_PER_ROW = 256;
 
 it('samples the actual renderer fallback payload as an exactly neutral tangent normal', async () => {
   const owner = readFileSync(
-    resolve(process.cwd(), 'packages/render/src/assembly/webgpu-ready.ts'),
+    resolve(process.cwd(), 'packages/render-kernel/src/pipeline/standard-renderer-resources.ts'),
     'utf8',
   );
-  const payloadStart = owner.indexOf('const fallbackNormalTexel =');
-  const viewStart = owner.indexOf('const fallbackNormalTextureView =');
-  const construction = owner.slice(payloadStart, owner.indexOf(');', viewStart));
-  const format = construction.match(/'normal',\s*'([^']+)'/)?.[1];
+  const payloadStart = owner.indexOf('const defaultFlatNormalTexel =');
+  const createEnd = owner.indexOf('standard.default-flat-normal', payloadStart);
+  const construction = owner.slice(payloadStart, createEnd);
+  const formatMatch = construction.match(/format:\s*TEXTURE_FORMAT_(RGBA8_UNORM|RGBA16_FLOAT)/);
+  const format =
+    formatMatch?.[1] === 'RGBA16_FLOAT'
+      ? ('rgba16float' as const)
+      : formatMatch?.[1] === 'RGBA8_UNORM'
+        ? ('rgba8unorm' as const)
+        : undefined;
   if (format !== 'rgba8unorm' && format !== 'rgba16float')
     throw new Error('Unexpected normal fallback format');
   const payloadSource = construction.slice(
     0,
-    construction.indexOf('const fallbackNormalTextureView ='),
+    construction.indexOf('const defaultFlatNormalTexture ='),
   );
-  const texel = new Function(`${payloadSource}; return fallbackNormalTexel;`)() as Uint16Array;
+  const texel = new Function(`${payloadSource}; return defaultFlatNormalTexel;`)() as
+    | Uint8Array
+    | Uint16Array;
   const source = readFileSync(
     resolve(process.cwd(), 'packages/shader/src/tbn.wgsl'),
     'utf8',
   ).replace(/^#define_import_path.*$/gm, '');
   const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-  const descriptor = texelFallbackDescriptor('normal-fallback-probe', format);
+  const descriptor = {
+    label: 'normal-fallback-probe',
+    size: { width: 1, height: 1, depthOrArrayLayers: 1 },
+    mipLevelCount: 1,
+    sampleCount: 1,
+    dimension: '2d' as const,
+    format,
+    usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
+    viewFormats: [],
+  };
   const texture = device.createTexture(descriptor).unwrap();
   const view = device.createTextureView(texture, {}).unwrap();
   const sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' }).unwrap();
@@ -43,7 +65,17 @@ it('samples the actual renderer fallback payload as an exactly neutral tangent n
     .createBuffer({ size: 16, usage: GPU_BUFFER_USAGE_MAP_READ | GPU_BUFFER_USAGE_COPY_DST })
     .unwrap();
   try {
-    writeTexelFallback(device.queue, texture, descriptor, texel).unwrap();
+    const rawBytes = new Uint8Array(texel.buffer, texel.byteOffset, texel.byteLength);
+    const padded = new Uint8Array(FALLBACK_BYTES_PER_ROW);
+    padded.set(rawBytes, 0);
+    device.queue
+      .writeTexture(
+        { texture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+        padded,
+        { offset: 0, bytesPerRow: FALLBACK_BYTES_PER_ROW, rowsPerImage: 1 },
+        { width: 1, height: 1, depthOrArrayLayers: 1 },
+      )
+      .unwrap();
     const module = createShaderModuleImmediate(device, {
       code: `${source}
 @group(0) @binding(0) var normalTexture: texture_2d<f32>;

@@ -1,11 +1,8 @@
 import { defineResource, World } from '@forgeax/engine-ecs';
 import { definePackageId } from '@forgeax/engine-pack/source';
-import {
-  buildWaterPackOutputs,
-  WATER_SYSTEM_RESOURCE,
-  WaterSystem,
-  type WaterZoneAsset,
-} from '@forgeax/engine-water';
+import { WaterRenderSource } from '@forgeax/engine-scene/internal';
+import { buildWaterPackOutputs, WaterSystem, type WaterZoneAsset } from '@forgeax/engine-water';
+import { createWaterRenderSource } from '@forgeax/engine-water/internal';
 import { expect, it } from 'vitest';
 import { waterMeshTestAssets } from '../../__tests__/water-mesh-assets.fixture';
 import { worldRenderResources } from '../../publication/resource-scope';
@@ -34,11 +31,11 @@ const point = (inputKey: number, x: number, z: number) => ({
 
 it('admits a non-Water World without treating a diagnostic namesake as Water', () => {
   const world = new World();
-  world.insertResource(defineResource<string>('WaterSystem'), 'independent owner');
+  world.insertResource(defineResource<string>('WaterRenderSource'), 'independent owner');
   expect(() =>
     requireWaterMaterialConsumers(worldRenderResources(world), material(24)),
   ).not.toThrow();
-  expect(world.hasResource(WATER_SYSTEM_RESOURCE)).toBe(false);
+  expect(world.hasResource(WaterRenderSource)).toBe(false);
 });
 const zone: WaterZoneAsset = {
   kind: 'water-zone',
@@ -149,7 +146,7 @@ it.each([
       expect(water.acceptWaterMeshView(guid('6'), 'main', candidate.publicationGeneration)).toBe(
         true,
       );
-    world.insertResource(WATER_SYSTEM_RESOURCE, water);
+    world.insertResource(WaterRenderSource, createWaterRenderSource(water));
     const scope = worldRenderResources(world);
     const candidateMaterial = { ...material(24), materialHandle: scope.handleForGuid(guid('1')) };
     expect(() => requireWaterMaterialConsumers(scope, candidateMaterial)).toThrow(

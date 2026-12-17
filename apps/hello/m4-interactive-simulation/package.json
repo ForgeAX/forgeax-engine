@@ -14,7 +14,7 @@
       "id": "hello-m4-interactive-simulation",
       "script": "smoke",
       "domains": ["Simulation and media implementations", "World and host contract", "Inspection, debugging, and development bridges"],
-      "packages": ["@forgeax/engine-physics", "@forgeax/engine-physics-rapier2d", "@forgeax/engine-physics-rapier3d", "@forgeax/engine-audio", "@forgeax/engine-audio-webaudio"],
+      "packages": ["@forgeax/engine-physics", "@forgeax/engine-physics-rapier2d", "@forgeax/engine-physics-rapier3d", "@forgeax/engine-audio"],
       "risks": ["baseline", "behavioral", "lifecycle", "cleanup", "fault", "recovery"],
       "phaseInputs": ["baseline", "behavioral", "lifecycle", "cleanup", "recovery"],
       "evidence": {

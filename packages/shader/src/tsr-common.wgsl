@@ -111,7 +111,8 @@ fn tsrHdrWeightY(luma: f32, exposure: f32) -> f32 {
 fn tsrLuma4(c: vec3<f32>) -> f32 { return 2.0*c.g + c.r + c.b; }
 fn tsrHdrWeight4(c: vec3<f32>, exposure: f32) -> f32 { return tsrHdrWeightY(tsrLuma4(c), exposure); }
 fn tsrLinearToGcs(c: vec3<f32>) -> vec3<f32> {
-  let safe = clamp(c, vec3<f32>(0.0), vec3<f32>(TSR_MAX_HALF));
+  let finite = select(vec3<f32>(0.0), c, c == c);
+  let safe = clamp(finite, vec3<f32>(0.0), vec3<f32>(TSR_MAX_HALF));
   return safe / (safe + vec3<f32>(TSR_GCS_SCALE));
 }
 fn tsrGcsToLinear(g: vec3<f32>) -> vec3<f32> {

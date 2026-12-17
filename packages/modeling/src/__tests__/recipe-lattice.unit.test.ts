@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { LATTICE_PATTERNS, type LatticePattern, latticePattern } from '../recipes/lattice';
+import { LATTICE_PATTERNS, type LatticePattern, latticePattern } from './helpers/recipe-lattice';
 
 const SEED = 7;
 

@@ -1,18 +1,65 @@
-import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { World } from '@forgeax/engine-ecs';
-import type { TextureAsset } from '@forgeax/engine-types';
-import { disposeDevice } from '../../../rhi-wgpu/src/device';
-import * as wgpu from '../../../rhi-wgpu/src/index';
-import { GpuResidencyCache } from '../device/gpu-residency';
-import { worldRenderResources } from '../publication/resource-scope';
+import { selectTranscodeTarget, transcodeTexturePacked } from '@forgeax/engine-codec';
+import {
+  deriveTextureLayout,
+  mipDimension,
+  type TextureAsset,
+  textureFormatBlock,
+} from '@forgeax/engine-types';
+import * as wgpu from './kernel-webgl2-rhi.fixture';
+import { disposeDevice, uploadPackedKernelTexture } from './kernel-webgl2-rhi.fixture';
 import { readbackTexture } from './ktx2-gpu-readback.fixture';
+import type { RhiDevice, Texture } from './test-rhi-types.fixture';
 import { compressedTextureSources } from './webgl-compressed-texture-data.fixture';
+
+function skipTextureMips(texture: TextureAsset, levels: number): TextureAsset {
+  if (
+    levels <= 0 ||
+    texture.skippableMips !== true ||
+    texture.encoding !== undefined ||
+    texture.mips.kind !== 'packed' ||
+    texture.shape.viewDimension === '3d'
+  )
+    return texture;
+  const { width, height } = texture.shape.extent;
+  const block = textureFormatBlock(texture.format);
+  let skip = Math.min(levels, texture.mips.levelCount - 1);
+  while (
+    skip > 0 &&
+    (mipDimension(width, skip) % block.blockWidth !== 0 ||
+      mipDimension(height, skip) % block.blockHeight !== 0)
+  )
+    skip -= 1;
+  if (skip === 0) return texture;
+  const layout = deriveTextureLayout(texture);
+  if (!layout.ok) return texture;
+  const { levels: chain, byteLength } = layout.value;
+  const first = chain[skip];
+  if (first === undefined || texture.data.byteLength !== byteLength) return texture;
+  const extent = { width: first.width, height: first.height };
+  return {
+    ...texture,
+    shape:
+      texture.shape.viewDimension === '2d'
+        ? { viewDimension: '2d', extent }
+        : {
+            viewDimension: '2d-array',
+            extent: { ...extent, layers: texture.shape.extent.layers },
+          },
+    mips: { kind: 'packed', levelCount: texture.mips.levelCount - skip },
+    data: texture.data.subarray(first.byteOffset, byteLength),
+  };
+}
 
 const COMPRESSION_FEATURES = [
   'texture-compression-astc',
   'texture-compression-etc2',
   'texture-compression-bc',
 ] as const;
+
+function uploadResidentTexture(device: RhiDevice, asset: TextureAsset): Texture {
+  deriveTextureLayout(asset).unwrap();
+  return uploadPackedKernelTexture(device, asset);
+}
 
 /** Actual devices grant one advertised family at a time; caps are never replaced. */
 export async function verifyWebGlCompressedTextures(textureMipSkip?: number) {
@@ -33,30 +80,43 @@ export async function verifyWebGlCompressedTextures(textureMipSkip?: number) {
     const device = (
       await actual.requestDevice({ requiredFeatures: feature ? [feature] : [] })
     ).unwrap();
-    const store = new GpuResidencyCache(undefined, { textureMipSkip });
-    store.configureGpuDevice(device, undefined, device.caps);
+    const ownedTextures: Texture[] = [];
     try {
       if (device.caps.backendKind !== 'wgpu-webgl2') throw new Error('Actual WebGL2 required');
       if (feature && !device.features.has(feature))
         throw new Error('Requested feature was not granted');
-      const assets = new AssetRegistry();
-      const world = new World({ assets });
+      const transcodeCaps = {
+        bc: device.features.has('texture-compression-bc'),
+        astc: device.features.has('texture-compression-astc'),
+        etc2: device.features.has('texture-compression-etc2'),
+      };
       for (const source of compressedTextureSources) {
-        const texture: TextureAsset = {
-          kind: 'texture',
+        const target = selectTranscodeTarget(
+          { model: 'uastc-ldr', srgb: true, channels: 'rgba' },
+          transcodeCaps,
+        );
+        const packed = await transcodeTexturePacked({
           encoding: source.encoding,
           data: source.data,
-          shape: { viewDimension: '2d', extent: { width: 17, height: 9 } },
-          format: 'rgba8unorm-srgb',
+          target,
+        });
+        if (!packed.ok) throw new Error(JSON.stringify(packed.error));
+        const transcoded: TextureAsset = {
+          kind: 'texture',
+          data: packed.value.data,
+          shape: {
+            viewDimension: '2d',
+            extent: { width: packed.value.width, height: packed.value.height },
+          },
+          format: packed.value.format,
           colorSpace: 'srgb',
-          mips: { kind: 'packed', levelCount: 5 },
+          mips:
+            packed.value.levels.length > 1
+              ? { kind: 'packed', levelCount: packed.value.levels.length }
+              : { kind: 'none' },
           skippableMips: textureMipSkip !== undefined,
         };
-        const handle = assets.create(texture).unwrap();
-        const scope = worldRenderResources(world);
-        store.prepareTextureData(handle, texture, scope);
-        await store.waitTextureData(handle, scope);
-        const derived = store.prepareTextureData(handle, texture, scope).unwrap();
+        const derived = skipTextureMips(transcoded, textureMipSkip ?? 0);
         const expectedPrefix =
           feature === 'texture-compression-astc'
             ? 'astc'
@@ -67,13 +127,18 @@ export async function verifyWebGlCompressedTextures(textureMipSkip?: number) {
                 : 'rgba8';
         if (!derived.format.startsWith(expectedPrefix))
           throw new Error(`Unexpected physical selection: ${feature}: ${derived.format}`);
-        store.ensureResident(handle, texture, scope).unwrap();
-        const gpu = store._getTextureGpuTexture(handle, scope);
-        if (!gpu) throw new Error('Missing physical GPU texture');
+        const gpu = uploadResidentTexture(device, derived);
+        ownedTextures.push(gpu);
         let maxError = 0;
         const levels = derived.mips.kind === 'packed' ? derived.mips.levelCount : 1;
         for (let mip = 0; mip < levels; mip++) {
-          const bytes = await readbackTexture(device, derived, gpu, wgpu.createShaderModule, mip);
+          const bytes = await readbackTexture(
+            device,
+            derived,
+            { handle: gpu },
+            wgpu.createShaderModule,
+            mip,
+          );
           const expected = [180, 90, 45, 173];
           for (let i = 0; i < bytes.length; i++)
             maxError = Math.max(maxError, Math.abs((bytes[i] ?? 0) - (expected[i % 4] ?? 0)));
@@ -93,7 +158,7 @@ export async function verifyWebGlCompressedTextures(textureMipSkip?: number) {
       }
       await device.queue.onSubmittedWorkDone();
     } finally {
-      store.destroyAll();
+      for (const tex of ownedTextures) device.destroyTexture(tex);
       disposeDevice(device);
       canvas.remove();
     }

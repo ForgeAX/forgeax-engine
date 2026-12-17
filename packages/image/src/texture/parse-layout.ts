@@ -18,6 +18,9 @@ export function parseTextureShape(value: unknown): TextureShape | undefined {
   if (value.viewDimension === '2d-array' && positiveInteger(layers) && depth === undefined) {
     return { viewDimension: '2d-array', extent: { width, height, layers } };
   }
+  if (value.viewDimension === 'cube' && layers === 6 && width === height && depth === undefined) {
+    return { viewDimension: 'cube', extent: { width, height, layers: 6 } };
+  }
   if (value.viewDimension === '3d' && positiveInteger(depth) && layers === undefined) {
     return { viewDimension: '3d', extent: { width, height, depth } };
   }

@@ -71,11 +71,9 @@ impl ServoRestyleDamage {
             damage |= E::compute_layout_damage(old, new);
         }
 
-        let mut any_style_changed = !damage.is_empty();
-        // FIXME(emilio): Differentiate between reset and inherited
-        // properties here, and set `reset_only` appropriately so the
-        // optimization to skip the cascade in those cases applies.
-        let mut reset_only = !any_style_changed;
+        let inherited_changed = old.inherited_style_structs_changed(new);
+        let mut any_style_changed = !damage.is_empty() || inherited_changed;
+        let mut reset_only = !inherited_changed;
 
         let old_custom_props = old.custom_properties();
         let new_custom_props = new.custom_properties();
@@ -172,14 +170,33 @@ fn augmented_restyle_damage_rebuild_stacking_context(
 }
 
 fn compute_damage(old: &ComputedValues, new: &ComputedValues) -> ServoRestyleDamage {
+    // Bit 8 (0x100) marks an actual stacking-context topology change when combined with
+    // higher-severity cumulative flags (`RELAYOUT` / `RECALCULATE_OVERFLOW`), allowing
+    // layout/transform-only updates to skip rebuilding stacking contexts and paint trees.
+    const STACKING_CONTEXT_CHANGED_BIT: ServoRestyleDamage =
+        ServoRestyleDamage::from_bits_retain(0b_0000_0001_0000_0000);
     // Damage flags higher up the if-else chain imply damage flags lower down the if-else chain,
     // so we can skip the diffing process for later flags if an earlier flag is true
     if augmented_restyle_damage_rebuild_box(old, new) {
-        ServoRestyleDamage::RELAYOUT
+        let mut dmg = ServoRestyleDamage::RELAYOUT;
+        if augmented_restyle_damage_rebuild_stacking_context(old, new)
+            || old.get_box().has_transform_or_perspective()
+                != new.get_box().has_transform_or_perspective()
+            || old.get_effects().filter.0.is_empty() != new.get_effects().filter.0.is_empty()
+            || old.get_effects().backdrop_filter.0.is_empty()
+                != new.get_effects().backdrop_filter.0.is_empty()
+        {
+            dmg |= STACKING_CONTEXT_CHANGED_BIT;
+        }
+        dmg
     } else if restyle_damage_recalculate_overflow(old, new) {
-        ServoRestyleDamage::RECALCULATE_OVERFLOW
+        let mut dmg = ServoRestyleDamage::RECALCULATE_OVERFLOW;
+        if augmented_restyle_damage_rebuild_stacking_context(old, new) {
+            dmg |= STACKING_CONTEXT_CHANGED_BIT;
+        }
+        dmg
     } else if augmented_restyle_damage_rebuild_stacking_context(old, new) {
-        ServoRestyleDamage::REBUILD_STACKING_CONTEXT
+        ServoRestyleDamage::REBUILD_STACKING_CONTEXT | STACKING_CONTEXT_CHANGED_BIT
     } else if restyle_damage_repaint(old, new) {
         ServoRestyleDamage::REPAINT
     } else {

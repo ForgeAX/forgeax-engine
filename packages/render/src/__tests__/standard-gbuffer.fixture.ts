@@ -1,7 +1,7 @@
-import type { RhiDevice, Texture } from '@forgeax/engine-rhi';
-import { createShaderModuleImmediate } from '@forgeax/engine-rhi-webgpu';
+import { createShaderModuleImmediate } from '../../../../scripts/test/webgpu-test-harness';
 import gbuffer from '../../../shader/src/standard-gbuffer.wgsl?raw';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_STORAGE } from '../gpu-usage';
+import type { RhiDevice, Texture } from './test-rhi-types.fixture';
 
 export const gbufferSource = gbuffer;
 

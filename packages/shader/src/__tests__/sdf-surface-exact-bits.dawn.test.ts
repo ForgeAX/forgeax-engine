@@ -1,11 +1,11 @@
 import { expect, it } from 'vitest';
-import { runSurfaceBufferWork } from '../../../render/src/__tests__/raytracing/sdf-surface-intersection.fixture';
 import {
   assessExactBits,
   exactBitCases,
   exactBitInput,
   exactBitVariants,
 } from './sdf-surface-exact-bits.fixture';
+import { runSurfaceBufferWork } from './sdf-surface-intersection.fixture';
 
 for (const variant of exactBitVariants()) {
   it(`keeps private bit failures separate from exact zero: ${variant.name}`, async () => {

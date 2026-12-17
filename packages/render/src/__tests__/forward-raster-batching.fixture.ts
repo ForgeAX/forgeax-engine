@@ -1,15 +1,13 @@
-import { RenderGraphBuilder } from '@forgeax/engine-render-graph';
-import type { RhiCommandEncoder } from '@forgeax/engine-rhi';
-import { createShaderModuleImmediate } from '@forgeax/engine-rhi-webgpu';
-import { expect, vi } from 'vitest';
-import { skyboxScenePipelineSpec } from '../assembly/webgpu-ready-passes';
-import { nativeDeviceFixture } from './native-device-fixture';
+import {
+  KernelRenderGraphBuilder,
+  type WasmWgpuKernelModule,
+  WasmWgpuRenderKernel,
+} from '@forgeax/engine-render-kernel';
+import { ensureReady } from '@forgeax/engine-render-wasm';
+import { decodeTape, kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
+import { expect } from 'vitest';
 
-export async function verifyRasterBatchPixels(sampleCount: 1 | 4): Promise<void> {
-  const { device, native } = await nativeDeviceFixture();
-  native.pushErrorScope('validation');
-  const module = createShaderModuleImmediate(device, {
-    code: `
+const BATCH_TEST_WGSL = /* wgsl */ `
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   let p = array<vec2f, 3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3));
   return vec4f(p[i], 0.75, 1);
@@ -18,184 +16,192 @@ export async function verifyRasterBatchPixels(sampleCount: 1 | 4): Promise<void>
   let p = array<vec2f, 3>(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3));
   return vec4f(p[i], 0.5, 1);
 }
+struct OpaqueOut {
+  @location(0) color: vec4f,
+  @builtin(sample_mask) mask: u32,
+};
 @fragment fn sky() -> @location(0) vec4f { return vec4f(0,0,1,1); }
-@fragment fn opaque() -> @location(0) vec4f { return vec4f(1,0,0,1); }
+@fragment fn opaque() -> OpaqueOut { return OpaqueOut(vec4f(1,0,0,1), 3u); }
 @fragment fn transparent() -> @location(0) vec4f { return vec4f(0,1,0,0.5); }
-`,
-  }).unwrap();
-  const sky = skyboxScenePipelineSpec(sampleCount, 'depth32float', 'rgba8unorm');
-  expect(sky.renderState).toMatchObject({ depthWriteEnabled: false, depthCompare: 'always' });
-  if (
-    sky.renderState?.depthCompare === undefined ||
-    sky.renderState.depthWriteEnabled === undefined
-  )
-    throw new Error('scene sky must publish explicit depth state');
-  const skyDepthCompare = sky.renderState.depthCompare;
-  const skyDepthWrite = sky.renderState.depthWriteEnabled;
-  const pipelines = ['sky', 'opaque', 'transparent'].map((entryPoint, i) =>
-    device
-      .createRenderPipeline({
-        layout: 'auto',
-        vertex: { module, entryPoint: i === 2 ? 'translucent' : 'vertex', buffers: [] },
-        fragment: {
-          module,
-          entryPoint,
-          targets: [
+`;
+
+interface CapturedBeginRenderPass {
+  readonly kind: 'beginRenderPass';
+  readonly desc: {
+    readonly label?: string;
+    readonly colorAttachments?: readonly ({ readonly storeOp?: string } | null)[];
+  };
+  readonly colorAttachmentResolveTargetHandleIds?: readonly (string | null | undefined)[];
+}
+
+export async function verifyRasterBatchPixels(sampleCount: 1 | 4): Promise<void> {
+  const module = (await ensureReady()) as unknown as WasmWgpuKernelModule;
+  const recording = kernelDeviceRecorder();
+  const kernel = await WasmWgpuRenderKernel.createForCanvas(module, null, 'webgpu', {
+    gpuDeviceObserver: recording.observer,
+  });
+  const assets = kernel.assets;
+  if (assets === undefined) throw new Error('missing kernel.assets');
+
+  const deviceErrors: string[] = [];
+  const offError = kernel.onDeviceError((message) => deviceErrors.push(message));
+  try {
+    const shaders = (['sky', 'opaque', 'transparent'] as const).map((entryPoint, i) =>
+      assets
+        .registerShaderProgram({
+          code: BATCH_TEST_WGSL,
+          vertexEntryPoint: i === 2 ? 'translucent' : 'vertex',
+          fragmentEntryPoint: entryPoint,
+          layoutFamilyId: 0,
+          colorTargets: [
             {
               format: 'rgba8unorm',
               ...(i === 2
                 ? {
-                    blend: {
+                    blendState: {
                       color: {
-                        operation: 'add' as const,
-                        srcFactor: 'src-alpha' as const,
-                        dstFactor: 'one-minus-src-alpha' as const,
+                        operation: 'add',
+                        srcFactor: 'src-alpha',
+                        dstFactor: 'one-minus-src-alpha',
                       },
                       alpha: {
-                        operation: 'add' as const,
-                        srcFactor: 'one' as const,
-                        dstFactor: 'one-minus-src-alpha' as const,
+                        operation: 'add',
+                        srcFactor: 'one',
+                        dstFactor: 'one-minus-src-alpha',
                       },
                     },
                   }
                 : {}),
             },
           ],
-        },
-        primitive: { topology: 'triangle-list' },
-        multisample: { count: sampleCount, mask: i === 1 ? 3 : 0xffffffff },
-        depthStencil: {
+          sampleCount,
+          depthStencil: {
+            format: 'depth32float',
+            depthCompare: i === 0 ? 'always' : 'greater',
+            depthWriteEnabled: i === 1,
+          },
+          label: `test.forward-raster-batching.${entryPoint}.s${sampleCount}`,
+        })
+        .unwrap(),
+    );
+
+    const results: Uint8Array[] = [];
+    for (const separated of [true, false]) {
+      const graph = new KernelRenderGraphBuilder<undefined>();
+      const color = graph
+        .createTexture('scene', {
+          width: 8,
+          height: 8,
+          format: 'rgba8unorm',
+          sampleCount,
+        })
+        .unwrap();
+      const resolved = graph
+        .createTexture('resolved', {
+          width: 8,
+          height: 8,
+          format: 'rgba8unorm',
+        })
+        .unwrap();
+      const depth = graph
+        .createTexture('depth', {
+          width: 8,
+          height: 8,
           format: 'depth32float',
-          depthCompare: i === 0 ? skyDepthCompare : 'greater',
-          depthWriteEnabled: i === 0 ? skyDepthWrite : i === 1,
-        },
-      })
-      .unwrap(),
-  );
-  const results: Uint8Array[] = [];
-  for (const separated of [true, false]) {
-    const graph = new RenderGraphBuilder<{ encoder: RhiCommandEncoder }>();
-    const color = graph
-      .createTexture('scene', { size: { width: 8, height: 8 }, format: 'rgba8unorm', sampleCount })
-      .unwrap();
-    const resolved = graph
-      .createTexture('resolved', { size: { width: 8, height: 8 }, format: 'rgba8unorm' })
-      .unwrap();
-    const depth = graph
-      .createTexture('depth', {
-        size: { width: 8, height: 8 },
-        format: 'depth32float',
-        sampleCount,
-      })
-      .unwrap();
-    const colorView = graph.view(color).unwrap(),
-      resolvedView = graph.view(resolved).unwrap(),
-      depthView = graph.view(depth).unwrap();
-    const readback = device.createBuffer({ size: 256 * 8, usage: 9 }).unwrap();
-    const buffer = graph
-      .importBuffer('readback', { size: 256 * 8, usage: 9 }, () => readback)
-      .unwrap();
-    for (const [i, name] of ['sky', 'opaque', 'transparent'].entries())
-      graph
-        .addRasterPass(name, {
-          accesses: [
-            { resource: colorView, usage: 'color-attachment' },
-            ...(sampleCount === 4
-              ? [{ resource: resolvedView, usage: 'color-attachment' as const }]
-              : []),
-            { resource: depthView, usage: 'depth-stencil-write' },
-          ],
-          colorAttachments: [
-            {
-              view: colorView,
-              ...(sampleCount === 4 ? { resolveTarget: resolvedView } : {}),
+          sampleCount,
+        })
+        .unwrap();
+
+      for (const [i, name] of (['sky', 'opaque', 'transparent'] as const).entries()) {
+        const shader = shaders[i];
+        if (shader === undefined) throw new Error('every scene stage requires its shader');
+        const attachResolve = sampleCount === 4 && (!separated || i === 2);
+        graph
+          .addRasterPass(name, {
+            colorAttachments: [
+              {
+                target: color,
+                ...(attachResolve ? { resolveTarget: resolved } : {}),
+                loadOp: i === 0 ? 'clear' : 'load',
+                storeOp: 'store',
+                clearColor: [0, 0, 0, 0],
+              },
+            ],
+            depthAttachment: {
+              target: depth,
+              clearDepth: 0,
               loadOp: i === 0 ? 'clear' : 'load',
               storeOp: 'store',
-              clearValue: [0, 0, 0, 0],
             },
-          ],
-          depthStencilAttachment: {
-            view: depthView,
-            depthClearValue: 0,
-            depthLoadOp: i === 0 ? 'clear' : 'load',
-            depthStoreOp: 'store',
-          },
-          encodeDirect(pass) {
-            const pipeline = pipelines[i];
-            if (pipeline === undefined) throw new Error('every scene stage requires its pipeline');
-            pass.setPipeline(pipeline);
-            pass.draw(3);
-            // The following logical writer must start with a full viewport/scissor.
-            pass.setViewport(0, 0, 1, 1, 0, 1);
-            pass.setScissorRect(0, 0, 1, 1);
-          },
-        })
-        .unwrap();
-    graph
-      .addCopyPass('read', {
-        accesses: [
-          { resource: sampleCount === 4 ? resolvedView : colorView, usage: 'copy-src' },
-          { resource: buffer, usage: 'copy-dst' },
-        ],
-        encodeDirect(encoder, _frame, resources) {
-          encoder.copyTextureToBuffer(
-            { texture: resources.texture(sampleCount === 4 ? resolved : color).unwrap() },
-            { buffer: readback, bytesPerRow: 256, rowsPerImage: 8 },
-            { width: 8, height: 8, depthOrArrayLayers: 1 },
-          );
-        },
-      })
-      .unwrap();
-    const compiled = graph.compile({ device, surfaceSize: { width: 8, height: 8 } }).unwrap();
-    try {
-      const encoder = device.createCommandEncoder().unwrap();
-      const begin = vi.spyOn(encoder, 'beginRenderPass');
-      const boundaries: string[] = [];
-      // Materialize native boundaries without changing resolve placement,
-      // shaders, attachments or the logical workload.
-      const runner = separated
-        ? Object.assign((_pass: unknown, encode: () => void) => encode(), {
-            requiresPassBoundary: () => true,
+            encode(pass) {
+              pass.drawFullscreen(shader, 0);
+              // The following logical writer must start with a full viewport/scissor.
+              pass.setViewport(0, 0, 1, 1, 0, 1);
+              pass.setScissor(0, 0, 1, 1);
+            },
           })
-        : undefined;
-      compiled
-        .execute({ encoder }, runner, {
-          begin(pass) {
-            if (pass.kind === 'raster') boundaries.push(pass.name);
-            return undefined;
-          },
+          .unwrap();
+        if (separated && i < 2) {
+          // Materialize native pass boundaries without changing resolve placement,
+          // shaders, attachments or the logical workload.
+          graph.addComputePass(`separate-boundary-${i}`, { encode() {} }).unwrap();
+        }
+      }
+
+      const ticketId = separated ? 901 : 902;
+      graph
+        .addReadbackPass('read', {
+          source: sampleCount === 4 ? resolved : color,
+          ticketId,
         })
         .unwrap();
-      expect(begin).toHaveBeenCalledTimes(separated ? 3 : 1);
-      expect(boundaries).toEqual(
+
+      const compiled = graph.compile({ surfaceSize: { width: 8, height: 8 } }).unwrap();
+      const info = compiled.inspect();
+      expect(info.rasterBatches.map((batch) => batch.name)).toEqual(
         separated ? ['sky', 'opaque', 'transparent'] : ['sky + opaque + transparent'],
       );
-      expect(
-        begin.mock.calls.reduce(
-          (count, [d]) =>
-            count +
-            Array.from(d.colorAttachments).filter((a) => a?.resolveTarget !== undefined).length,
-          0,
-        ),
-      ).toBe(sampleCount === 4 ? 1 : 0);
-      device.queue.submit([encoder.finish().unwrap()]).unwrap();
-      await device.queue.onSubmittedWorkDone();
-      const mapped = (await readback.mapAsync(1)).unwrap();
-      const pixels = new Uint8Array(mapped.getMappedRange().unwrap()).slice();
-      mapped.unmap();
+      kernel.setPassLabels(['', ...info.passes.map((p) => p.name)]);
+
+      const capture = recording.recorder.captureFrame();
+      (await recording.recorder.frameBoundary()).unwrap();
+      compiled.execute(kernel, undefined).unwrap();
+      const pixels = (await kernel.readbackTicket(ticketId)).unwrap().pixels.slice();
+      (await recording.recorder.frameBoundary()).unwrap();
+
+      const captured = (await capture).unwrap();
+      const tape = decodeTape(captured.bytes).unwrap();
+      const renderPasses = tape.events.filter(
+        (event): event is CapturedBeginRenderPass & typeof event =>
+          event.kind === 'beginRenderPass',
+      );
+      expect(renderPasses).toHaveLength(separated ? 3 : 1);
+      const resolveCount = renderPasses.reduce(
+        (count, pass) =>
+          count +
+          (pass.colorAttachmentResolveTargetHandleIds ?? []).filter(
+            (id): id is string => typeof id === 'string',
+          ).length,
+        0,
+      );
+      expect(resolveCount).toBe(sampleCount === 4 ? 1 : 0);
+
       results.push(pixels);
-      for (let y = 0; y < 8; y++)
+      for (let y = 0; y < 8; y++) {
         for (let x = 0; x < 8; x++) {
-          const offset = y * 256 + x * 4;
+          const offset = (y * 8 + x) * 4;
           expect(Array.from(pixels.subarray(offset, offset + 4))).toEqual(
             sampleCount === 4 ? [128, 64, 64, 255] : [255, 0, 0, 255],
           );
         }
-    } finally {
-      (await compiled.retire()).unwrap();
-      device.destroyBuffer(readback).unwrap();
+      }
     }
+
+    expect(results[1]).toEqual(results[0]);
+    expect(deviceErrors).toEqual([]);
+  } finally {
+    offError();
+    kernel.dispose();
+    await recording.dispose();
   }
-  expect(results[1]).toEqual(results[0]);
-  expect(await native.popErrorScope()).toBeNull();
 }

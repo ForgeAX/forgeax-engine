@@ -1,9 +1,9 @@
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { region2d } from '../region2d';
-import { type Stamp, stamp } from '../stamp';
 import { textRegion } from '../text';
-import { bakeTrimSheet, type TrimRegion, trimSheet } from '../trim';
+import { type Stamp, stamp } from './helpers/stamp';
+import { bakeTrimSheet, type TrimRegion, trimSheet } from './helpers/trim';
 
 const SLOW = { timeout: 120_000 };
 

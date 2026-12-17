@@ -16,12 +16,12 @@ import {
   standardSurfaceParameters,
   type WaterZoneAsset,
 } from '@forgeax/engine-types';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import {
   buildWaterPackOutputs,
   WaterSystem,
   waterAssetDecoderContributions,
-} from '@forgeax/engine-water';
-import { describe, expect, it, onTestFinished } from 'vitest';
+} from '../../../water/src/index';
 import { AssetRegistry } from '../asset-registry';
 import { createCatalogSource } from '../catalog-source';
 import { runtimeAssets } from '../internal/runtime-assets';
@@ -136,6 +136,33 @@ async function cookedRuntimeBody(source: Asset): Promise<Asset> {
 }
 
 describe('water source and Registry integration', () => {
+  it('admits water content only while the water decoder that validates it is installed', () => {
+    const assets = new AssetRegistry();
+    onTestFinished(() => assets.dispose());
+    const refused = {
+      ok: false,
+      error: {
+        code: 'asset-invalid-value',
+        expected: 'an installed decoder that validates kind "water-zone"',
+      },
+    };
+    expect(assets.create(zone)).toMatchObject(refused);
+
+    const leases = [];
+    for (const contribution of waterAssetDecoderContributions)
+      leases.push(assets.installDecoder(contribution.kind, contribution.decoder));
+    const handle = assets.create(zone).unwrap();
+    expect(assets.read(handle).unwrap()).toMatchObject({ kind: 'water-zone', lodScale: 1 });
+    expect(assets.create({ ...zone, tileSizeM: Number.NaN })).toMatchObject({
+      ok: false,
+      error: { code: 'asset-parse-failed' },
+    });
+
+    for (const lease of leases) lease.dispose();
+    expect(assets.update(handle, { lodScale: 2 })).toMatchObject(refused);
+    expect(assets.read(handle).unwrap()).toMatchObject({ lodScale: 1 });
+  });
+
   it('resolves a child material through its root for a WaterBody surface slot', async () => {
     const assets = new AssetRegistry();
     installWater(assets);
@@ -401,7 +428,6 @@ describe('water source and Registry integration', () => {
     installWater(assets);
     const waveGuid = '019a0000-0000-7000-8000-000000000110';
     const missingMaterialGuid = '019a0000-0000-7000-8000-000000000111';
-    const brushGuid = '019a0000-0000-7000-8000-000000000112';
     const terrainGuid = '019a0000-0000-7000-8000-000000000113';
     const terrainGuidByKey = new Map<string, string>();
     const terrainDerivedGuid = (key: string) => {
@@ -515,33 +541,6 @@ describe('water source and Registry integration', () => {
             artifacts: {},
             payload: sourceBody,
           },
-          {
-            guid: brushGuid,
-            kind: 'water-brush-recipe',
-            refs: [bodyGuid, terrainGuid],
-            artifacts: {},
-            payload: {
-              kind: 'water-brush-recipe',
-              baseTerrainGuid: terrainGuid,
-              sourceBodyGuids: [bodyGuid],
-              orderedActors: ['river/main'],
-              terrainCapture: {
-                worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-                boundsXZ: { minM: [-0.5, -0.5], maxM: [7.5, 7.5] },
-                resolutionPx: [8, 8],
-                layerNameToIndex: { water: 0 },
-              },
-              curves: [],
-              textures: [],
-              outputTerrainSourceKey: 'terrain/derived',
-              rules: {
-                falloff: { type: 'smooth', widthM: 2, strength: 1 },
-                blend: { type: 'alpha', alpha: 1 },
-                heightRules: { mode: 'offset', offsetM: 0, velocityMPerSec: 0 },
-                weightRules: { layer: 'water', value: 1, blend: 'replace' },
-              },
-            },
-          },
         ],
         { sourcePath: 'water-r0.pack.ts', sourceRevision: String(revision), packageUrl },
       );
@@ -584,10 +583,6 @@ describe('water source and Registry integration', () => {
           section.material,
         ]),
       ]),
-    });
-    expect(assets.catalogEntry(brushGuid)).toMatchObject({
-      kind: 'water-brush-recipe',
-      refs: expect.arrayContaining([bodyGuid, terrainGuid]),
     });
     const handle = (await assets.load(bodyGuid, 'water-body')).unwrap();
     const first = assets.read(handle).unwrap() as Extract<Asset, { kind: 'water-body' }>;

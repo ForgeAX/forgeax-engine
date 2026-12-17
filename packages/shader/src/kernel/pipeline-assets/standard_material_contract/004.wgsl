@@ -1,0 +1,1 @@
+  @location(__FX_TPL_0__) world_t: vec4<f32>,

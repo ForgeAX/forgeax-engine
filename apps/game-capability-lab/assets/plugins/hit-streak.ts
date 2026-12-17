@@ -1,9 +1,8 @@
 import { GameProjectileSimulationOrder, GameChargeShotOrder } from "../../src/system-order";
 import { defineSystem } from "@forgeax/engine-ecs";
 import { FixedTime, FixedUpdate, defineComponent, type EntityHandle, type World } from '@forgeax/engine-ecs';
-import { inState } from '@forgeax/engine-state';
 import type { HudHandle } from './hud';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 
 const STREAK_WINDOW_SECONDS = 1.65;
 const MAX_STREAK_HITS = 8;
@@ -50,7 +49,7 @@ function label(snapshot: Pick<HitStreakSnapshot, 'hits' | 'multiplier' | 'elapse
 export function installHitStreakSystem(ctx: HitStreakSystemContext): void {
   const systemToken1 = defineSystem({
     name: 'game-hit-streak',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     after: [GameChargeShotOrder],
     before: [GameProjectileSimulationOrder],
     queries: [],

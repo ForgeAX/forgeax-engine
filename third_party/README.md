@@ -2,7 +2,7 @@
 
 | Source | Maintenance repository | Consumer |
 |:--|:--|:--|
-| `wgpu/` | Expanded `wgpu` source, based on `gfx-rs/wgpu` | `packages/rhi-wgpu-native` and `packages/wgpu-wasm` |
+| `wgpu/` | Expanded `wgpu` source, based on `gfx-rs/wgpu` | `packages/render-kernel`, `packages/native-runtime`, and `packages/render-wasm` |
 | `blitz/` | `ForgeaXGame/blitz`, based on DioxusLabs/Blitz | `packages/ui-blitz` |
 | [Rapier/Parry source patches](../packages/physics-rapier3d/patches/) | Fixed official source revisions; no maintenance repository | `packages/physics-rapier3d` |
 
@@ -14,7 +14,7 @@ binding-array corrections, capability-gated SM 6.10 hit-vertex return and option
 Agility factory configuration. Texture tracking preserves the first child usage
 when a parent first admits a subresource, independently of its final usage.
 It does not include the draft Metal Ray Query fixes.
-Browser and WeChat `wgpu-wasm` use the same pinned wgpu 30 source as native hosts.
+Browser and WeChat `render-wasm` use the same pinned wgpu 30 source as native hosts.
 Its WebGL repair preserves copies across index/non-index buffer roles with a bounded
 CPU byte transfer where WebGL forbids direct `copyBufferSubData`. Same-role and
 native copies retain the driver copy path. This is a buffer-copy fallback, not a

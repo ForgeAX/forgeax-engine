@@ -11,8 +11,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { prepareBrowserGlueAsset } from '../../packages/wgpu-wasm/scripts/prepare-browser-glue.mjs';
-import { verifyProvenance } from '../../packages/wgpu-wasm/scripts/provenance.mjs';
+import { prepareBrowserGlueAsset } from '../../packages/render-wasm/scripts/prepare-browser-glue.mjs';
+import { verifyProvenance } from '../../packages/render-wasm/scripts/provenance.mjs';
 import {
   projectSharedShader,
   reusableSharedShader,
@@ -21,6 +21,26 @@ import {
 
 export const coreBaseShaderDirectory =
   'packages/vite-plugin-shader/dist/engine-inputs/ci/base-ssao';
+
+export function restoreCoreModelingKernelWasm(root, extracted) {
+  const sourceDist = join(extracted, 'packages/modeling-kernel/dist');
+  if (
+    !existsSync(join(sourceDist, 'modeling_kernel.wasm')) ||
+    !existsSync(join(sourceDist, 'provenance.json'))
+  ) {
+    return false;
+  }
+  execFileSync(
+    process.execPath,
+    [
+      join(root, 'packages/modeling-kernel/scripts/ensure-dist-wasm.mjs'),
+      '--from-core-dist',
+      sourceDist,
+    ],
+    { cwd: root, stdio: 'inherit' },
+  );
+  return true;
+}
 
 export function assertCoreSource(root, extracted, { sourceRevision } = {}) {
   if (sourceRevision !== undefined && !/^[a-f0-9]{40}$/.test(sourceRevision))
@@ -53,14 +73,14 @@ export function assertCoreSource(root, extracted, { sourceRevision } = {}) {
 /** Native source equality does not imply independently rebuilt bundle-byte equality. */
 export async function restoreCoreCompiler(root, extracted) {
   assertCoreSource(root, extracted);
-  const source = join(extracted, 'packages/wgpu-wasm/pkg');
+  const source = join(extracted, 'packages/render-wasm/pkg');
   await verifyProvenance({ pkgDirectory: source });
-  const target = join(root, 'packages/wgpu-wasm/pkg');
+  const target = join(root, 'packages/render-wasm/pkg');
   rmSync(target, { recursive: true, force: true });
   cpSync(source, target, { recursive: true });
   await prepareBrowserGlueAsset(
-    join(target, 'wgpu_wasm.js'),
-    join(root, 'packages/wgpu-wasm/dist/wgpu_wasm_glue.bytes'),
+    join(target, 'render_wasm.js'),
+    join(root, 'packages/render-wasm/dist/render_wasm_glue.bytes'),
   );
 }
 
@@ -126,13 +146,13 @@ async function main() {
     const prepareCompiler = process.argv.includes('--prepare-compiler');
     if (compilerOnly || prepareCompiler) await restoreCoreCompiler(root, staging);
     if (prepareCompiler || process.argv.includes('--build-packages')) {
+      restoreCoreModelingKernelWasm(root, staging);
       execFileSync(
         process.execPath,
         [
           'scripts/build-packages.mjs',
           '--target=@forgeax/engine-runtime',
           '--target=@forgeax/engine-vite-plugin-shader',
-          '--target=@forgeax/engine-rhi-wgpu',
         ],
         { cwd: root, stdio: 'inherit' },
       );

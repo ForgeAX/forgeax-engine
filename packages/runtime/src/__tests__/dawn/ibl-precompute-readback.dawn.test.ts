@@ -1,70 +1,27 @@
-import { worldRenderResources } from '../../../../render/src/publication/resource-scope';
-import { testAssets } from '../helpers/runtime-assets';
-// Read the actual cube, the published Sky SH coefficients, and the specular products.
-
+// Read back the actual Dawn GPU PMREM cubemap, 2D prefilter atlas, and published
+// Sky SH coefficients produced by the production EcsEnvironmentSync + RenderKernel pipeline.
 import { World } from '@forgeax/engine-ecs';
-import type { RhiDevice, Texture } from '@forgeax/engine-rhi';
-import { _internal_getRawDevice, createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
-import { ShaderRegistry } from '@forgeax/engine-shader';
-import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import type { EquirectAsset, TextureFormat } from '@forgeax/engine-types';
+import { createBoxGeometry } from '@forgeax/engine-geometry';
+import {
+  Camera,
+  Materials,
+  MeshFilter,
+  MeshRenderer,
+  Skylight,
+  TONEMAP_NONE,
+} from '@forgeax/engine-render';
+import { EcsEnvSync } from '@forgeax/engine-render/kernel';
+import { Transform } from '@forgeax/engine-scene';
+import { type EquirectAsset, ok, type TextureFormat } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
-import { describe, expect, it } from 'vitest';
-import { DeviceScope } from '../../../../render/src/device/device-scope';
-import { GpuResidencyCache } from '../../../../render/src/device/gpu-residency';
-import { publishIblProgramDeclarations } from '../../../../render/src/ibl/IblPipelineCache';
+import { assert, describe, expect, it } from 'vitest';
+import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
+import { constructRuntimeRendererHost } from '../../internal-renderer-host-shim';
+import { offscreenCanvas } from '../hdr-evidence.fixture';
 import { shaderManifestUrl } from '../shader-manifest-url.fixture';
 
-const mockCaps = {
-  backendKind: 'webgpu' as const,
-  compute: true,
-  timestampQuery: false,
-  timestampPeriodNanoseconds: null,
-  indirectDrawing: false,
-  textureCompressionBc: false,
-  textureCompressionEtc2: false,
-  textureCompressionAstc: false,
-  multiDrawIndirect: false,
-  pushConstants: false,
-  textureBindingArray: false,
-  samplerAliasing: false,
-  firstInstanceIndirect: false,
-  storageBuffer: true,
-  storageTexture: false,
-  rgba16floatRenderable: true,
-  rg11b10ufloatRenderable: false,
-  float32Filterable: false,
-  textureImport: false,
-  externalTexture: false,
-  maxColorAttachments: 8,
-};
-
-// feat-20260601-device/gpu-residency-extraction M1 (D-3 falsifiable anchor): a
-// single store._uploadCubemapFromEquirect(world, srcHandle, srcPod) returns the
-// cube handle, and store.getCubemapGpuTexture(cubeHandle, worldRenderResources(world)) reads it back -- the
-// projection preserves the managed source identity; its device products live
-// under the same resource scope.
-
-async function publishIblProgramsForDawn(scope: DeviceScope): Promise<void> {
-  const registry = new ShaderRegistry({
-    manifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()),
-    programCompiler: (await prepareShaderProgramCompiler()).unwrap(),
-  });
-  (await registry.loadManifest()).unwrap();
-  const entries = [...registry.entries()];
-  const read = (role: 'iblEquirect' | 'iblPrefilter' | 'iblBrdfLut') => {
-    const entry = entries.find((entry) => entry.role === role);
-    if (entry === undefined) throw new Error(`Missing published IBL program: ${role}`);
-    return entry;
-  };
-  publishIblProgramDeclarations(scope, {
-    equirectToCube: read('iblEquirect'),
-    prefilter: read('iblPrefilter'),
-    brdfLut: read('iblBrdfLut'),
-  });
-}
-
 const dawnReady = typeof navigator !== 'undefined' && navigator.gpu !== undefined;
+const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
 
 function makeWhiteEquirect(): EquirectAsset {
   // 4x2 rgba16float, all 1.0 (HDR white). 16-bit float 1.0 = 0x3C00 = 15360.
@@ -85,9 +42,13 @@ function makeWhiteEquirect(): EquirectAsset {
   };
 }
 
-/** Raw resource conversion is confined to this Dawn readback boundary. */
-function rawTexture(texture: Texture): GPUTexture {
-  return texture as unknown as GPUTexture;
+function f16ToF32(u16: number): number {
+  const sign = (u16 & 0x8000) >> 15;
+  const exp = (u16 & 0x7c00) >> 10;
+  const frac = u16 & 0x03ff;
+  if (exp === 0) return (sign ? -1 : 1) * 2 ** -14 * (frac / 1024);
+  if (exp === 0x1f) return frac ? Number.NaN : (sign ? -1 : 1) * Number.POSITIVE_INFINITY;
+  return (sign ? -1 : 1) * 2 ** (exp - 15) * (1 + frac / 1024);
 }
 
 async function readbackRgba16f(
@@ -96,11 +57,10 @@ async function readbackRgba16f(
   arrayLayer: number,
   mipLevel: number,
 ): Promise<{ values: number[]; rawBytes: number[] }> {
-  // Read one pixel from (0,0) of (face=arrayLayer, mip=mipLevel).
   const bytesPerRow = 256;
   const buffer = device.createBuffer({
     size: bytesPerRow,
-    usage: 0x0001 | 0x0008, // MAP_READ | COPY_DST
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
   const encoder = device.createCommandEncoder({ label: 'ibl-readback' });
   encoder.copyTextureToBuffer(
@@ -109,19 +69,12 @@ async function readbackRgba16f(
     { width: 1, height: 1, depthOrArrayLayers: 1 },
   );
   device.queue.submit([encoder.finish()]);
-  await buffer.mapAsync(0x0001 /* MAP_READ */);
+  await buffer.mapAsync(GPUMapMode.READ);
   const range = buffer.getMappedRange();
   const raw = new Uint8Array(range.slice(0));
   const dv = new DataView(raw.buffer);
   buffer.unmap();
-  const f16ToF32 = (u16: number) => {
-    const sign = (u16 & 0x8000) >> 15;
-    const exp = (u16 & 0x7c00) >> 10;
-    const frac = u16 & 0x03ff;
-    if (exp === 0) return (sign ? -1 : 1) * 2 ** -14 * (frac / 1024);
-    if (exp === 0x1f) return frac ? Number.NaN : (sign ? -1 : 1) * Number.POSITIVE_INFINITY;
-    return (sign ? -1 : 1) * 2 ** (exp - 15) * (1 + frac / 1024);
-  };
+  buffer.destroy();
   return {
     values: [
       f16ToF32(dv.getUint16(0, true)),
@@ -143,10 +96,6 @@ interface TextureReadbackSpec {
   readonly identity: string;
 }
 
-/**
- * Submit all subresource copies before mapping any staging buffer. This keeps
- * the readback observational: no producer pass is interrupted by a map/wait.
- */
 async function assertFiniteTextureRgba16f(
   device: GPUDevice,
   spec: TextureReadbackSpec,
@@ -169,7 +118,7 @@ async function assertFiniteTextureRgba16f(
       const buffer = device.createBuffer({
         label: `${spec.label}-readback-face${face}-mip${mip}`,
         size: rowPitch * height,
-        usage: 0x0001 | 0x0008,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       });
       encoder.copyTextureToBuffer(
         { texture: spec.texture, mipLevel: mip, origin: { x: 0, y: 0, z: face } },
@@ -180,7 +129,7 @@ async function assertFiniteTextureRgba16f(
     }
   }
   device.queue.submit([encoder.finish()]);
-  await Promise.all(parts.map((part) => part.buffer.mapAsync(0x0001)));
+  await Promise.all(parts.map((part) => part.buffer.mapAsync(GPUMapMode.READ)));
   try {
     for (const part of parts) {
       const raw = new Uint8Array(part.buffer.getMappedRange()).slice();
@@ -208,15 +157,6 @@ async function assertFiniteTextureRgba16f(
   }
 }
 
-function f16ToF32(u16: number): number {
-  const sign = (u16 & 0x8000) >> 15;
-  const exp = (u16 & 0x7c00) >> 10;
-  const frac = u16 & 0x03ff;
-  if (exp === 0) return (sign ? -1 : 1) * 2 ** -14 * (frac / 1024);
-  if (exp === 0x1f) return frac ? Number.NaN : (sign ? -1 : 1) * Number.POSITIVE_INFINITY;
-  return (sign ? -1 : 1) * 2 ** (exp - 15) * (1 + frac / 1024);
-}
-
 async function loadPhysicalGuidEquirect(): Promise<EquirectAsset> {
   const fs = await import('node:fs');
   const path = await import('node:path');
@@ -234,9 +174,6 @@ async function loadPhysicalGuidEquirect(): Promise<EquirectAsset> {
   const digest = crypto.createHash('sha256').update(data).digest('hex');
   const expected = '391ac77feea42745a6ae6b12d4da46bed90e8af4721525f4def0882c10cd8084';
   if (digest !== expected) throw new Error(`physical HDR body hash mismatch: ${digest}`);
-  console.error(
-    `[ibl-diagnostic] ${JSON.stringify({ sourceGuid: guid, bodyPath, bodySha256: digest, width: 1600, height: 800, format: 'rgba16float', deviceGeneration: 0 })}`,
-  );
   return {
     kind: 'equirect',
     width: 1600,
@@ -247,119 +184,181 @@ async function loadPhysicalGuidEquirect(): Promise<EquirectAsset> {
   };
 }
 
-describe('t51 (M3.5) -- dawn IBL 4-pass non-zero readback', () => {
+describe('t51 (M3.5) -- dawn IBL precompute non-zero finite readback', () => {
   it.skipIf(!dawnReady)(
-    'publishes finite Sky SH and nonzero equirect, PMREM and BRDF output',
+    'publishes finite Sky SH and nonzero equirect PMREM cube, 2D atlas and lit IBL output',
     async () => {
-      const adapterResult = await rhi.requestAdapter();
-      if (!adapterResult.ok) throw adapterResult.error;
-      const deviceResult = await adapterResult.value.requestDevice();
-      if (!deviceResult.ok) throw deviceResult.error;
-      const rhiDevice: RhiDevice = deviceResult.value;
-      const rawDevice = _internal_getRawDevice(rhiDevice);
-      if (rawDevice === undefined) {
-        throw new Error('Dawn IBL readback requires the RHI WebGPU raw-device test boundary');
-      }
+      let pmremCube: GPUTexture | undefined;
+      let pmremCubeMips = 1;
+      let pmremCubeSize = 0;
+      let pmremAtlas: GPUTexture | undefined;
+      let pmremAtlasWidth = 0;
+      let pmremAtlasHeight = 0;
+      let capturedRawDevice: GPUDevice | undefined;
 
-      const store = new GpuResidencyCache();
-      const scope = DeviceScope.create(0, 'ibl-dawn-test');
-      await publishIblProgramsForDawn(scope);
-      store.bindDeviceScope(scope);
-      const world = new World();
-      const equirect =
-        process.env.FORGEAX_IBL_REAL_SOURCE === '1'
-          ? await loadPhysicalGuidEquirect()
-          : makeWhiteEquirect();
-      const equirectHandle = testAssets(world).create(equirect).unwrap();
-
-      // The production path receives the opaque RhiDevice and the same
-      // Result-returning shader factory used by the WebGPU backend. Raw GPU
-      // access remains confined to readback below.
-      store.configureGpuDevice(rhiDevice, undefined, mockCaps);
-      store.configureIblDevice(rhiDevice, createShaderModule);
-
-      // Single call returns the cube handle (D-3 single-call contract). The
-      // projection method is @internal (private) after feat-20260630 M2 / w11;
-      // the dawn test reaches it through the store internals.
-      const result = await store._uploadCubemapFromEquirect(
-        worldRenderResources(world),
-        equirectHandle,
-        equirect,
+      const target = offscreenCanvas(64);
+      const constructed = await constructRuntimeRendererHost(
+        target.canvas,
+        {
+          gpuDeviceObserver: {
+            deviceCreated(raw) {
+              capturedRawDevice = raw;
+              const originalCreateTexture = raw.createTexture.bind(raw);
+              raw.createTexture = (desc: GPUTextureDescriptor) => {
+                const label = desc.label ?? '';
+                const isEnvCube = label.startsWith('ecs.env-pmrem.') && !label.includes('-2d.');
+                const isEnvAtlas = label.startsWith('ecs.env-pmrem-2d.');
+                const patched =
+                  isEnvCube || isEnvAtlas
+                    ? { ...desc, usage: desc.usage | GPUTextureUsage.COPY_SRC }
+                    : desc;
+                const tex = originalCreateTexture(patched);
+                const size = desc.size as GPUExtent3DDictStrict | readonly number[];
+                const w = Array.isArray(size) ? size[0] : (size as GPUExtent3DDictStrict).width;
+                const h = Array.isArray(size) ? size[1] : (size as GPUExtent3DDictStrict).height;
+                if (isEnvCube) {
+                  pmremCube = tex;
+                  pmremCubeMips = desc.mipLevelCount ?? 1;
+                  pmremCubeSize = w;
+                } else if (isEnvAtlas) {
+                  pmremAtlas = tex;
+                  pmremAtlasWidth = w;
+                  pmremAtlasHeight = h;
+                }
+                return tex;
+              };
+            },
+          },
+        },
+        { shaderManifestUrl: manifestUrl },
       );
-      expect(result.ok).toBe(true);
-      if (!result.ok) return;
+      assert(constructed.ok, constructed.ok ? undefined : String(constructed.error));
+      const { renderer, assets } = constructed.value;
+      const rawDevice = capturedRawDevice;
+      assert(rawDevice);
+      rawDevice.pushErrorScope('validation');
+      let validationPopped = false;
+      try {
+        const world = new World({ assets });
+        const equirect =
+          process.env.FORGEAX_IBL_REAL_SOURCE === '1'
+            ? await loadPhysicalGuidEquirect()
+            : makeWhiteEquirect();
+        const equirectHandle = assets.create(equirect).unwrap();
+        const boxHandle = assets.create(createBoxGeometry(1.5, 1.5, 1.5).unwrap()).unwrap();
+        const whiteMat = assets
+          .create(Materials.standard({ baseColor: [1, 1, 1, 1], roughness: 0.5, metallic: 0 }))
+          .unwrap();
+        world
+          .spawn(
+            { component: Transform, data: { pos: [0, 0, 3.5] } },
+            {
+              component: Camera,
+              data: {
+                fov: Math.PI / 3,
+                aspect: 1,
+                near: 0.1,
+                far: 50,
+                antialias: 0,
+                bloom: 0,
+                tonemap: TONEMAP_NONE,
+                clearColor: [0, 0, 0, 1],
+              },
+            },
+          )
+          .unwrap();
+        world
+          .spawn({ component: Skylight, data: { equirect: equirectHandle, intensity: 1 } })
+          .unwrap();
+        world
+          .spawn(
+            { component: Transform, data: {} },
+            { component: MeshFilter, data: { assetHandle: boxHandle } },
+            { component: MeshRenderer, data: { materials: [whiteMat] } },
+          )
+          .unwrap();
 
-      const cubeHandle = result.value;
-      const cubeTexture = store.getCubemapGpuTexture(cubeHandle, worldRenderResources(world));
-      expect(cubeTexture).toBeDefined();
-      if (cubeTexture === undefined) return;
+        // 1) Verify published Sky SH polynomial coefficients via EcsEnvSync
+        const envSync = new EcsEnvSync();
+        let nextTexId = 1;
+        const binding = envSync.sync(
+          world,
+          {
+            createTexture: () => ok(nextTexId++ as never),
+            destroyTexture: () => {},
+            registerShaderProgram: () => ok(1 as never),
+            createSampler: () => ok(1 as never),
+          } as never,
+          {
+            installKernelFeature: () => ok(undefined),
+            setFeatureEnabled: () => true,
+          },
+        );
+        const packed = binding.envSkySh;
+        assert(packed, 'EcsEnvironmentSync must publish Sky SH coefficients');
+        expect(packed.length).toBe(28);
+        expect(packed.every(Number.isFinite)).toBe(true);
+        if (process.env.FORGEAX_IBL_REAL_SOURCE === '1') {
+          expect(packed[3]).toBeGreaterThan(0);
+        } else {
+          for (let i = 0; i < packed.length; i++)
+            expect(packed[i]).toBeCloseTo(i === 3 || i === 7 || i === 11 ? 1 : 0, 3);
+        }
 
-      // feat-20260612 M3 / w11 (1c76c1b9): GpuResidencyCache handle maps now
-      // hold the GpuTexture wrapper (`{handle, isDestroyed, destroy()}`).
-      // dawn-node `copyTextureToBuffer` consumes the raw GPUTexture handle,
-      // so the wrapper unwrap goes via `.handle` here. The IBL cache slots
-      // below still hold raw textures (the ibl/IblPipelineCache wrapping is
-      // OOS for this feat -- D-8 / OOS-10).
-      const cubeRaw = rawTexture(cubeTexture.handle);
+        // 2) Render through real Dawn host and read back actual GPU PMREM cube & 2D atlas
+        const lease = renderer.attach(world);
+        assert(lease.ok);
+        world.update(1 / 60).unwrap();
+        await drawReadyFrame(renderer, { source: lease.value });
 
-      // (a) equirect-to-cube face 0 center pixel != 0
-      const cubePx = await readbackRgba16f(rawDevice, cubeRaw, 0, 0);
-      expect(cubePx.values.some((c) => c !== 0)).toBe(true);
-      await assertFiniteTextureRgba16f(rawDevice, {
-        label: 'base-cube',
-        texture: cubeRaw,
-        width: Math.min(equirect.width, equirect.height),
-        height: Math.min(equirect.width, equirect.height),
-        faces: 6,
-        mipLevels: 1,
-        identity: 'cubemap-source',
-      });
+        assert(pmremCube, 'Dawn renderer must upload the PMREM RGBA16F cubemap');
+        const cubePx = await readbackRgba16f(rawDevice, pmremCube, 0, 0);
+        expect(cubePx.values.some((c) => c !== 0)).toBe(true);
+        await assertFiniteTextureRgba16f(rawDevice, {
+          label: 'pmrem-cube',
+          texture: pmremCube,
+          width: pmremCubeSize,
+          height: pmremCubeSize,
+          faces: 6,
+          mipLevels: pmremCubeMips,
+          identity: 'ecs.env-pmrem',
+        });
 
-      const cache = store.getCubemapIbl(Number(cubeHandle), worldRenderResources(world));
-      if (cache === undefined) throw new Error('missing source IBL output');
-      const { skySh, prefilterTexture: prefTex, brdfLutTexture: brdfTex } = cache;
-      const coefficients = rhiDevice.createBuffer({ size: 112, usage: 0x08 | 0x01 }).unwrap();
-      const encoder = rhiDevice.createCommandEncoder().unwrap();
-      encoder.copyBufferToBuffer(skySh, 0, coefficients, 0, 112);
-      rhiDevice.queue.submit([encoder.finish().unwrap()]).unwrap();
-      const mapped = (await coefficients.mapAsync(1)).unwrap();
-      const packed = new Float32Array(mapped.getMappedRange().unwrap().slice(0));
-      mapped.unmap();
-      rhiDevice.destroyBuffer(coefficients).unwrap();
-      expect(packed.length).toBe(28);
-      expect(packed.every(Number.isFinite)).toBe(true);
-      if (process.env.FORGEAX_IBL_REAL_SOURCE === '1') {
-        expect(packed[3]).toBeGreaterThan(0);
-      } else {
-        for (let i = 0; i < packed.length; i++)
-          expect(packed[i]).toBeCloseTo(i === 3 || i === 7 || i === 11 ? 1 : 0, 3);
+        assert(pmremAtlas, 'Dawn renderer must upload the 2D CubeUV prefilter atlas');
+        const prefPx = await readbackRgba16f(rawDevice, pmremAtlas, 0, 0);
+        expect(prefPx.values.some((c) => c !== 0)).toBe(true);
+        await assertFiniteTextureRgba16f(rawDevice, {
+          label: 'prefilter-atlas',
+          texture: pmremAtlas,
+          width: pmremAtlasWidth,
+          height: pmremAtlasHeight,
+          faces: 1,
+          mipLevels: 1,
+          identity: 'ecs.env-pmrem-2d',
+        });
+
+        // 3) Verify lit PBR surface receives non-zero IBL irradiance from the white equirect
+        assert(renderer.requestObservation);
+        assert(renderer.requestObservation(['final-display']).ok);
+        const drawn = renderer.draw({ source: lease.value });
+        assert(drawn.ok);
+        assert((await drawn.value.completed).ok);
+        const observed = await renderer.observe(drawn.value, { include: ['final-display'] });
+        assert(observed.ok);
+        const image = observed.value.observations?.find((o) => o.domain === 'final-display');
+        assert(image);
+        const centerOffset = 32 * image.metadata.bytesPerRow + 32 * 4;
+        expect(image.bytes[centerOffset]).toBeGreaterThan(100);
+        expect(image.bytes[centerOffset + 1]).toBeGreaterThan(100);
+        expect(image.bytes[centerOffset + 2]).toBeGreaterThan(100);
+
+        expect(await rawDevice.popErrorScope()).toBeNull();
+        validationPopped = true;
+      } finally {
+        if (!validationPopped) await rawDevice.popErrorScope();
+        await renderer.dispose();
+        target.destroy();
       }
-
-      const prefRaw = rawTexture(prefTex);
-      const prefPx = await readbackRgba16f(rawDevice, prefRaw, 0, 0);
-      expect(prefPx.values.some((c) => c !== 0)).toBe(true);
-      await assertFiniteTextureRgba16f(rawDevice, {
-        label: 'prefilter',
-        texture: prefRaw,
-        width: 384,
-        height: 512,
-        faces: 1,
-        mipLevels: 1,
-        identity: 'ibl-prefilter-atlas',
-      });
-
-      const brdfRaw = rawTexture(brdfTex);
-      const brdfPx = await readbackRgba16f(rawDevice, brdfRaw, 0, 0);
-      expect(brdfPx.values.some((c) => c !== 0)).toBe(true);
-      await assertFiniteTextureRgba16f(rawDevice, {
-        label: 'brdf-lut',
-        texture: brdfRaw,
-        width: 256,
-        height: 256,
-        faces: 1,
-        mipLevels: 1,
-        identity: 'ibl-brdf-lut',
-      });
     },
     60_000,
   );

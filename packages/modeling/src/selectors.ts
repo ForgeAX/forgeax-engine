@@ -3,7 +3,6 @@ import { maxOf } from './arrays';
 import { TriangleBvh } from './compute/bvh';
 import { cos, hypot3, sin } from './dmath';
 import { invalidArgument, type ModelingError, modelingError, modelingFailure } from './errors';
-import { occlusionFaces } from './face-triangles';
 import {
   type Axis,
   axisVector,
@@ -17,6 +16,7 @@ import {
   type SignedAxis,
   sub,
   type Tuple3,
+  triangulateLoop,
 } from './geom';
 import {
   EDGE_SEAM,
@@ -28,8 +28,187 @@ import {
   partRole,
 } from './mesh';
 import { faceVertexSet, indexRoot } from './mesh-topology';
-import { faceThickness } from './thickness';
-import { edgeLoop, edgeRing } from './walk';
+import { faceThickness } from './surface-analysis';
+
+const TRIANGLE = [0, 1, 2] as const;
+
+/** Local corner indices in export order. Triangular source faces need no position projection. */
+export function localFaceTriangles(
+  mesh: EditMesh,
+  loop: readonly number[],
+  domain: 'vertex' | 'half-edge',
+): readonly number[] | undefined {
+  return loop.length === 3
+    ? TRIANGLE
+    : triangulateLoop(
+        loop.map((id) => mesh.position(domain === 'vertex' ? id : (mesh.hVert[id] as number))),
+      );
+}
+
+/** Flat half-edge triples. Voxel and remesh use the original fan for self-overlapping loops. */
+export function faceTriangleHalves(mesh: EditMesh, face: number, fan: true): number[];
+export function faceTriangleHalves(mesh: EditMesh, face: number, fan?: false): number[] | undefined;
+export function faceTriangleHalves(
+  mesh: EditMesh,
+  face: number,
+  fan = false,
+): number[] | undefined {
+  const halves = mesh.faceHalves(face);
+  if (halves.length === 3) return halves;
+  const local = triangulateLoop(halves.map((h) => mesh.position(mesh.hVert[h] as number)));
+  if (local !== undefined) {
+    for (let i = 0; i < local.length; i++) local[i] = halves[local[i] as number] as number;
+    return local;
+  }
+  if (!fan) return undefined;
+  const result: number[] = [];
+  for (let i = 1; i + 1 < halves.length; i++)
+    result.push(halves[0] as number, halves[i] as number, halves[i + 1] as number);
+  return result;
+}
+
+/** Face-ordered occlusion snapshot. With role filtering, all source faces still set the view bounds. */
+export function occlusionFaces(
+  mesh: EditMesh,
+  faces: readonly number[],
+  blocking?: readonly PartRole[],
+) {
+  const positions: number[] = [],
+    indices: number[] = [],
+    triangleFace: number[] = [];
+  const lo: Tuple3 = [Infinity, Infinity, Infinity],
+    hi: Tuple3 = [-Infinity, -Infinity, -Infinity];
+  // Dense shared meshes retain one position per referenced vertex. Sparse face sets append directly.
+  const shared =
+    blocking?.length !== 0 && mesh.vertexHighWater <= faces.length * 2
+      ? new Int32Array(mesh.vertexHighWater)
+      : undefined;
+  let admittedCorners = 0;
+  for (const f of faces) {
+    const vertices = mesh.faceVertices(f);
+    const tri =
+      blocking === undefined || blocking.includes(partRole(mesh, f))
+        ? localFaceTriangles(mesh, vertices, 'vertex')
+        : undefined;
+    if (!tri && blocking === undefined) continue;
+    const base = positions.length / 3;
+    for (let k = 0; k < vertices.length; k++) {
+      const v = vertices[k] as number;
+      const offset = 3 * v;
+      const x = mesh.pos[offset] as number,
+        y = mesh.pos[offset + 1] as number,
+        z = mesh.pos[offset + 2] as number;
+      lo[0] = Math.min(lo[0], x);
+      lo[1] = Math.min(lo[1], y);
+      lo[2] = Math.min(lo[2], z);
+      hi[0] = Math.max(hi[0], x);
+      hi[1] = Math.max(hi[1], y);
+      hi[2] = Math.max(hi[2], z);
+      if (!tri) continue;
+      if (shared) {
+        const index = shared[v] as number;
+        if (index > 0) {
+          vertices[k] = index - 1;
+          continue;
+        }
+        // Diagnostics identify the position in the original face stream before compaction.
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+          const axis = !Number.isFinite(x) ? 0 : !Number.isFinite(y) ? 1 : 2;
+          throw new RangeError(`position value ${3 * (admittedCorners + k) + axis} is not finite`);
+        }
+        vertices[k] = positions.length / 3;
+        shared[v] = (vertices[k] as number) + 1;
+      }
+      positions.push(x, y, z);
+    }
+    if (!tri) continue;
+    admittedCorners += vertices.length;
+    for (const i of tri) indices.push(shared ? (vertices[i] as number) : base + i);
+    if (blocking !== undefined) for (let i = 0; i < tri.length; i += 3) triangleFace.push(f);
+  }
+  return { positions, indices, triangleFace, lo, hi };
+}
+
+/** Number of triangles in polygon fans, independent of cut and corner data. */
+export function triangleCount(mesh: EditMesh, faces: readonly number[] = mesh.faces()): number {
+  let count = 0;
+  for (const f of faces) count += (mesh.fLen[f] as number) - 2;
+  return count;
+}
+
+export interface Crossing {
+  readonly face: number;
+  readonly entry: number;
+  readonly exit: number;
+}
+
+/**
+ * Walk the edge ring through `seed`: across every even-sided face the ring leaves
+ * by the opposite edge; odd-sided faces, boundaries and the start edge end it.
+ */
+export function edgeRing(
+  mesh: EditMesh,
+  seed: number,
+): { edges: Set<number>; crossings: Crossing[] } {
+  const edges = new Set<number>([seed]);
+  const crossings: Crossing[] = [];
+  for (const start of [seed * 2, seed * 2 + 1]) {
+    let h = start;
+    for (;;) {
+      const f = mesh.hFace[h] as number;
+      if (f === NONE) break;
+      const n = mesh.fLen[f] as number;
+      if (n % 2 !== 0) break;
+      let o = h;
+      for (let i = 0; i < n / 2; i++) o = mesh.hNext[o] as number;
+      if (crossings.some((c) => c.face === f)) break;
+      crossings.push({ face: f, entry: h, exit: o });
+      if (edges.has(o >> 1)) break;
+      edges.add(o >> 1);
+      h = o ^ 1;
+    }
+  }
+  return { edges, crossings };
+}
+
+/**
+ * Walk the edge loop through `seed`: at every vertex with exactly four edges the
+ * loop continues along the edge that shares no face with the incoming one; other
+ * valences, boundaries and the start edge end it.
+ */
+export function edgeLoop(mesh: EditMesh, seed: number): Set<number> {
+  const edges = new Set<number>([seed]);
+  for (const start of [seed * 2, seed * 2 + 1]) {
+    let h = start;
+    for (;;) {
+      const next = straightAcross(mesh, h);
+      if (next === NONE || edges.has(next >> 1)) break;
+      edges.add(next >> 1);
+      h = next;
+    }
+  }
+  return edges;
+}
+
+/**
+ * The half-edge leaving the end vertex of `h` straight across from `h`: around an
+ * interior vertex the outgoing halves follow twin(prev(out)); at valence four the
+ * continuation is two steps from the incoming edge. Boundary vertices and other
+ * valences return NONE.
+ */
+function straightAcross(mesh: EditMesh, h: number): number {
+  const first = h ^ 1;
+  const ring = [first];
+  let out = first;
+  for (;;) {
+    if ((mesh.hFace[out] as number) === NONE) return NONE;
+    out = (mesh.hPrev[out] as number) ^ 1;
+    if (out === first) break;
+    ring.push(out);
+    if (ring.length > 4) return NONE;
+  }
+  return ring.length === 4 ? (ring[2] as number) : NONE;
+}
 
 export type Domain = 'face' | 'edge' | 'vert';
 
@@ -139,10 +318,10 @@ type Evaluate = (mesh: EditMesh) => number[];
 
 // ---- Binary codec for SelectorAst (FXSL v1) -----------------------------------------------
 
-const FXSL_MAGIC = 0x4c535846; // "FXSL" little-endian
-const FXSL_VERSION = 1;
+export const FXSL_MAGIC = 0x4c535846; // "FXSL" little-endian
+export const FXSL_VERSION = 1;
 
-const OP = {
+export const FXSL_OP = {
   all: 1,
   tag: 2,
   createdBy: 3,
@@ -178,14 +357,13 @@ const OP = {
   minus: 42,
 } as const;
 
-const DOMAINS: readonly Domain[] = ['face', 'edge', 'vert'];
-const SIGNED_AXES: readonly SignedAxis[] = ['+x', '-x', '+y', '-y', '+z', '-z'];
-const AXES: readonly Axis[] = ['x', 'y', 'z'];
-const HIT_RULES: readonly HitRule[] = ['all', 'centroid', 'any'];
-const INCLUSIONS: readonly Inclusion[] = ['touching', 'contained'];
+export const FXSL_DOMAINS: readonly Domain[] = ['face', 'edge', 'vert'];
+export const FXSL_SIGNED_AXES: readonly SignedAxis[] = ['+x', '-x', '+y', '-y', '+z', '-z'];
+export const FXSL_AXES: readonly Axis[] = ['x', 'y', 'z'];
+export const FXSL_HIT_RULES: readonly HitRule[] = ['all', 'centroid', 'any'];
+export const FXSL_INCLUSIONS: readonly Inclusion[] = ['touching', 'contained'];
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
 
 class ByteWriter {
   private buf = new Uint8Array(128);
@@ -238,68 +416,18 @@ class ByteWriter {
   }
 }
 
-class ByteReader {
-  private readonly buf: Uint8Array;
-  private readonly view: DataView;
-  private pos = 0;
-
-  constructor(buf: Uint8Array) {
-    this.buf = buf;
-    this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  }
-
-  get remaining(): number {
-    return this.buf.byteLength - this.pos;
-  }
-
-  u8(): number | undefined {
-    if (this.remaining < 1) return undefined;
-    return this.buf[this.pos++];
-  }
-
-  u32(): number | undefined {
-    if (this.remaining < 4) return undefined;
-    const v = this.view.getUint32(this.pos, true);
-    this.pos += 4;
-    return v;
-  }
-
-  f64(): number | undefined {
-    if (this.remaining < 8) return undefined;
-    const v = this.view.getFloat64(this.pos, true);
-    this.pos += 8;
-    return v;
-  }
-
-  vec3(): Tuple3 | undefined {
-    const x = this.f64();
-    const y = this.f64();
-    const z = this.f64();
-    if (x === undefined || y === undefined || z === undefined) return undefined;
-    return [x, y, z];
-  }
-
-  str(): string | undefined {
-    const len = this.u32();
-    if (len === undefined || this.remaining < len) return undefined;
-    const slice = this.buf.subarray(this.pos, this.pos + len);
-    this.pos += len;
-    return textDecoder.decode(slice);
-  }
-}
-
 function writeAstNode(w: ByteWriter, ast: SelectorAst): Result<void, ModelingError> {
   switch (ast.op) {
     case 'all':
-      w.u8(OP.all);
-      w.u8(DOMAINS.indexOf(ast.domain));
+      w.u8(FXSL_OP.all);
+      w.u8(FXSL_DOMAINS.indexOf(ast.domain));
       return ok(undefined);
     case 'tag':
-      w.u8(OP.tag);
+      w.u8(FXSL_OP.tag);
       w.str(ast.name);
       return ok(undefined);
     case 'createdBy':
-      w.u8(OP.createdBy);
+      w.u8(FXSL_OP.createdBy);
       w.str(ast.label);
       if (ast.role === undefined) {
         w.u8(0);
@@ -309,116 +437,116 @@ function writeAstNode(w: ByteWriter, ast: SelectorAst): Result<void, ModelingErr
       }
       return ok(undefined);
     case 'material':
-      w.u8(OP.material);
+      w.u8(FXSL_OP.material);
       w.str(ast.slot);
       return ok(undefined);
     case 'mirrored':
-      w.u8(OP.mirrored);
+      w.u8(FXSL_OP.mirrored);
       return ok(undefined);
     case 'facing':
-      w.u8(OP.facing);
-      w.u8(SIGNED_AXES.indexOf(ast.axis));
+      w.u8(FXSL_OP.facing);
+      w.u8(FXSL_SIGNED_AXES.indexOf(ast.axis));
       w.f64(ast.degrees);
       return ok(undefined);
     case 'extreme':
-      w.u8(OP.extreme);
-      w.u8(SIGNED_AXES.indexOf(ast.axis));
+      w.u8(FXSL_OP.extreme);
+      w.u8(FXSL_SIGNED_AXES.indexOf(ast.axis));
       return ok(undefined);
     case 'inBox':
-      w.u8(OP.inBox);
+      w.u8(FXSL_OP.inBox);
       w.vec3(ast.min);
       w.vec3(ast.max);
-      w.u8(HIT_RULES.indexOf(ast.by));
+      w.u8(FXSL_HIT_RULES.indexOf(ast.by));
       return ok(undefined);
     case 'side':
-      w.u8(OP.side);
+      w.u8(FXSL_OP.side);
       w.vec3(ast.point);
       w.vec3(ast.normal);
-      w.u8(HIT_RULES.indexOf(ast.by));
+      w.u8(FXSL_HIT_RULES.indexOf(ast.by));
       return ok(undefined);
     case 'near':
-      w.u8(OP.near);
+      w.u8(FXSL_OP.near);
       w.vec3(ast.point);
       w.u32(ast.count);
       return ok(undefined);
     case 'thin':
-      w.u8(OP.thin);
+      w.u8(FXSL_OP.thin);
       w.f64(ast.maxWidth);
       return ok(undefined);
     case 'dihedral':
-      w.u8(OP.dihedral);
+      w.u8(FXSL_OP.dihedral);
       w.u8(ast.compare === '>' ? 0 : 1);
       w.f64(ast.degrees);
       return ok(undefined);
     case 'meshBoundary':
-      w.u8(OP.meshBoundary);
+      w.u8(FXSL_OP.meshBoundary);
       return ok(undefined);
     case 'parallel':
-      w.u8(OP.parallel);
-      w.u8(AXES.indexOf(ast.axis));
+      w.u8(FXSL_OP.parallel);
+      w.u8(FXSL_AXES.indexOf(ast.axis));
       w.f64(ast.degrees);
       return ok(undefined);
     case 'perpendicular':
-      w.u8(OP.perpendicular);
-      w.u8(AXES.indexOf(ast.axis));
+      w.u8(FXSL_OP.perpendicular);
+      w.u8(FXSL_AXES.indexOf(ast.axis));
       w.f64(ast.degrees);
       return ok(undefined);
     case 'concave':
-      w.u8(OP.concave);
+      w.u8(FXSL_OP.concave);
       return ok(undefined);
     case 'sharp':
-      w.u8(OP.sharp);
+      w.u8(FXSL_OP.sharp);
       return ok(undefined);
     case 'seam':
-      w.u8(OP.seam);
+      w.u8(FXSL_OP.seam);
       return ok(undefined);
     case 'not':
-      w.u8(OP.not);
-      w.u8(DOMAINS.indexOf(ast.domain));
+      w.u8(FXSL_OP.not);
+      w.u8(FXSL_DOMAINS.indexOf(ast.domain));
       return writeAstNode(w, ast.src);
     case 'largest':
-      w.u8(OP.largest);
+      w.u8(FXSL_OP.largest);
       return writeAstNode(w, ast.src);
     case 'smallest':
-      w.u8(OP.smallest);
+      w.u8(FXSL_OP.smallest);
       return writeAstNode(w, ast.src);
     case 'grow':
-      w.u8(OP.grow);
+      w.u8(FXSL_OP.grow);
       w.u32(ast.steps);
       return writeAstNode(w, ast.src);
     case 'shrink':
-      w.u8(OP.shrink);
+      w.u8(FXSL_OP.shrink);
       w.u32(ast.steps);
       return writeAstNode(w, ast.src);
     case 'connected':
-      w.u8(OP.connected);
+      w.u8(FXSL_OP.connected);
       w.u8(ast.across === 'any' ? 0 : 1);
       return writeAstNode(w, ast.src);
     case 'toEdges':
-      w.u8(OP.toEdges);
-      w.u8(INCLUSIONS.indexOf(ast.include));
+      w.u8(FXSL_OP.toEdges);
+      w.u8(FXSL_INCLUSIONS.indexOf(ast.include));
       return writeAstNode(w, ast.src);
     case 'boundary':
-      w.u8(OP.boundary);
+      w.u8(FXSL_OP.boundary);
       return writeAstNode(w, ast.src);
     case 'toVerts':
-      w.u8(OP.toVerts);
-      w.u8(INCLUSIONS.indexOf(ast.include));
+      w.u8(FXSL_OP.toVerts);
+      w.u8(FXSL_INCLUSIONS.indexOf(ast.include));
       return writeAstNode(w, ast.src);
     case 'toFaces':
-      w.u8(OP.toFaces);
+      w.u8(FXSL_OP.toFaces);
       return writeAstNode(w, ast.src);
     case 'loop':
-      w.u8(OP.loop);
+      w.u8(FXSL_OP.loop);
       return writeAstNode(w, ast.src);
     case 'ring':
-      w.u8(OP.ring);
+      w.u8(FXSL_OP.ring);
       return writeAstNode(w, ast.src);
     case 'and':
     case 'or':
     case 'minus': {
-      w.u8(ast.op === 'and' ? OP.and : ast.op === 'or' ? OP.or : OP.minus);
-      w.u8(DOMAINS.indexOf(ast.domain));
+      w.u8(ast.op === 'and' ? FXSL_OP.and : ast.op === 'or' ? FXSL_OP.or : FXSL_OP.minus);
+      w.u8(FXSL_DOMAINS.indexOf(ast.domain));
       const a = writeAstNode(w, ast.a);
       if (!a.ok) return a;
       return writeAstNode(w, ast.b);
@@ -428,180 +556,6 @@ function writeAstNode(w: ByteWriter, ast: SelectorAst): Result<void, ModelingErr
         op: 'custom',
         description: ast.description,
       });
-  }
-}
-
-function decodeError(reason: string): Result<never, ModelingError> {
-  return invalidArgument(`valid FXSL v1 selector bytes: ${reason}`, {
-    reason,
-  });
-}
-
-function readAstNode(r: ByteReader): Result<SelectorAst, ModelingError> {
-  const code = r.u8();
-  if (code === undefined) return decodeError('unexpected end of input');
-  switch (code) {
-    case OP.all: {
-      const d = r.u8();
-      const domain = d === undefined ? undefined : DOMAINS[d];
-      return domain === undefined ? decodeError('invalid domain') : ok({ op: 'all', domain });
-    }
-    case OP.tag: {
-      const name = r.str();
-      return name === undefined ? decodeError('invalid tag name') : ok({ op: 'tag', name });
-    }
-    case OP.createdBy: {
-      const label = r.str();
-      const hasRole = r.u8();
-      if (label === undefined || (hasRole !== 0 && hasRole !== 1))
-        return decodeError('invalid createdBy');
-      if (hasRole === 0) return ok({ op: 'createdBy', label });
-      const role = r.str();
-      return role === undefined
-        ? decodeError('invalid createdBy role')
-        : ok({ op: 'createdBy', label, role });
-    }
-    case OP.material: {
-      const slot = r.str();
-      return slot === undefined
-        ? decodeError('invalid material slot')
-        : ok({ op: 'material', slot });
-    }
-    case OP.mirrored:
-      return ok({ op: 'mirrored' });
-    case OP.facing: {
-      const a = r.u8();
-      const axis = a === undefined ? undefined : SIGNED_AXES[a];
-      const degrees = r.f64();
-      return axis === undefined || degrees === undefined
-        ? decodeError('invalid facing')
-        : ok({ op: 'facing', axis, degrees });
-    }
-    case OP.extreme: {
-      const a = r.u8();
-      const axis = a === undefined ? undefined : SIGNED_AXES[a];
-      return axis === undefined ? decodeError('invalid extreme') : ok({ op: 'extreme', axis });
-    }
-    case OP.inBox: {
-      const min = r.vec3();
-      const max = r.vec3();
-      const b = r.u8();
-      const by = b === undefined ? undefined : HIT_RULES[b];
-      return min === undefined || max === undefined || by === undefined
-        ? decodeError('invalid inBox')
-        : ok({ op: 'inBox', min, max, by });
-    }
-    case OP.side: {
-      const point = r.vec3();
-      const normal = r.vec3();
-      const b = r.u8();
-      const by = b === undefined ? undefined : HIT_RULES[b];
-      return point === undefined || normal === undefined || by === undefined
-        ? decodeError('invalid side')
-        : ok({ op: 'side', point, normal, by });
-    }
-    case OP.near: {
-      const point = r.vec3();
-      const count = r.u32();
-      return point === undefined || count === undefined
-        ? decodeError('invalid near')
-        : ok({ op: 'near', point, count });
-    }
-    case OP.thin: {
-      const maxWidth = r.f64();
-      return maxWidth === undefined ? decodeError('invalid thin') : ok({ op: 'thin', maxWidth });
-    }
-    case OP.dihedral: {
-      const c = r.u8();
-      const degrees = r.f64();
-      if ((c !== 0 && c !== 1) || degrees === undefined) return decodeError('invalid dihedral');
-      return ok({ op: 'dihedral', compare: c === 0 ? '>' : '<', degrees });
-    }
-    case OP.meshBoundary:
-      return ok({ op: 'meshBoundary' });
-    case OP.parallel:
-    case OP.perpendicular: {
-      const a = r.u8();
-      const axis = a === undefined ? undefined : AXES[a];
-      const degrees = r.f64();
-      if (axis === undefined || degrees === undefined) return decodeError('invalid axis angle op');
-      return ok({ op: code === OP.parallel ? 'parallel' : 'perpendicular', axis, degrees });
-    }
-    case OP.concave:
-      return ok({ op: 'concave' });
-    case OP.sharp:
-      return ok({ op: 'sharp' });
-    case OP.seam:
-      return ok({ op: 'seam' });
-    case OP.not: {
-      const d = r.u8();
-      const domain = d === undefined ? undefined : DOMAINS[d];
-      if (domain === undefined) return decodeError('invalid not domain');
-      const src = readAstNode(r);
-      return src.ok ? ok({ op: 'not', domain, src: src.value }) : src;
-    }
-    case OP.largest:
-    case OP.smallest:
-    case OP.boundary:
-    case OP.toFaces:
-    case OP.loop:
-    case OP.ring: {
-      const src = readAstNode(r);
-      if (!src.ok) return src;
-      const op =
-        code === OP.largest
-          ? 'largest'
-          : code === OP.smallest
-            ? 'smallest'
-            : code === OP.boundary
-              ? 'boundary'
-              : code === OP.toFaces
-                ? 'toFaces'
-                : code === OP.loop
-                  ? 'loop'
-                  : 'ring';
-      return ok({ op, src: src.value });
-    }
-    case OP.grow:
-    case OP.shrink: {
-      const steps = r.u32();
-      if (steps === undefined) return decodeError('invalid grow/shrink steps');
-      const src = readAstNode(r);
-      return src.ok ? ok({ op: code === OP.grow ? 'grow' : 'shrink', steps, src: src.value }) : src;
-    }
-    case OP.connected: {
-      const a = r.u8();
-      if (a !== 0 && a !== 1) return decodeError('invalid connected across');
-      const src = readAstNode(r);
-      return src.ok
-        ? ok({ op: 'connected', across: a === 0 ? 'any' : 'smooth', src: src.value })
-        : src;
-    }
-    case OP.toEdges:
-    case OP.toVerts: {
-      const inc = r.u8();
-      const include = inc === undefined ? undefined : INCLUSIONS[inc];
-      if (include === undefined) return decodeError('invalid inclusion');
-      const src = readAstNode(r);
-      return src.ok
-        ? ok({ op: code === OP.toEdges ? 'toEdges' : 'toVerts', include, src: src.value })
-        : src;
-    }
-    case OP.and:
-    case OP.or:
-    case OP.minus: {
-      const d = r.u8();
-      const domain = d === undefined ? undefined : DOMAINS[d];
-      if (domain === undefined) return decodeError('invalid set op domain');
-      const a = readAstNode(r);
-      if (!a.ok) return a;
-      const b = readAstNode(r);
-      if (!b.ok) return b;
-      const op = code === OP.and ? 'and' : code === OP.or ? 'or' : 'minus';
-      return ok({ op, domain, a: a.value, b: b.value });
-    }
-    default:
-      return decodeError(`unknown opcode ${code}`);
   }
 }
 
@@ -622,32 +576,6 @@ export function encodeSelectorAst(
   const written = writeAstNode(w, ast);
   if (!written.ok) return written;
   return ok(w.finish());
-}
-
-/** Decode FXSL v1 selector bytes back into a pure-data SelectorAst and cardinality. */
-export function decodeSelectorAst(
-  bytes: Uint8Array,
-): Result<{ readonly ast: SelectorAst; readonly cardinality: Cardinality }, ModelingError> {
-  const r = new ByteReader(bytes);
-  const magic = r.u32();
-  if (magic !== FXSL_MAGIC) return decodeError('invalid magic');
-  const version = r.u8();
-  if (version !== FXSL_VERSION) return decodeError(`unsupported version ${version}`);
-  const cKind = r.u8();
-  let cardinality: Cardinality;
-  if (cKind === 0) {
-    cardinality = { kind: 'nonEmpty' };
-  } else if (cKind === 1 || cKind === 2) {
-    const count = r.u32();
-    if (count === undefined) return decodeError('missing cardinality count');
-    cardinality = { kind: cKind === 1 ? 'exactly' : 'atLeast', count };
-  } else {
-    return decodeError('invalid cardinality kind');
-  }
-  const ast = readAstNode(r);
-  if (!ast.ok) return ast;
-  if (r.remaining !== 0) return decodeError(`trailing ${r.remaining} bytes`);
-  return ok({ ast: ast.value, cardinality });
 }
 
 /** Whether an AST contains only serializable built-in nodes (no custom JS closures). */
@@ -1490,6 +1418,16 @@ export const faceSel = {
   hidden(): FaceSelector {
     return new Selector('face', 'hidden()', (mesh) => hiddenFaces(mesh));
   },
+  /**
+   * Faces that lie wholly inside another closed part: the points just outside the face at its
+   * centroid and near each corner are all enclosed by a closed connected part the face does
+   * not belong to (ray-crossing parity). Stricter than `hidden()`: a face that is merely
+   * covered, or seen only through a gap, is not selected, so deleting the selection cannot
+   * change what any view shows. Open parts enclose nothing.
+   */
+  enclosed(): FaceSelector {
+    return new Selector('face', 'enclosed()', (mesh) => enclosedFaces(mesh));
+  },
 };
 
 /** Edge selector constructors. */
@@ -1612,6 +1550,200 @@ const OCCLUSION_DIRECTIONS: readonly Tuple3[] = (() => {
 const OCCLUSION_FACING = 0.15;
 /** Ray origin lift off the face, over the model's bounding diagonal. */
 const OCCLUSION_LIFT = 1e-5;
+
+/** Parity ray for `enclosed()`: skewed off every axis and diagonal so it does not run along faces of boxes. */
+const ENCLOSURE_RAY: Tuple3 = normalize([0.8017, 0.5345, 0.2673]);
+/** Barycentric margin of the surface-meets-face test, so a face that only touches a shell is kept. */
+const ENCLOSURE_MARGIN = 1e-7;
+
+function enclosedFaces(mesh: EditMesh): number[] {
+  const faces = mesh.faces();
+  const { positions, indices, lo, hi } = occlusionFaces(mesh, faces);
+  if (indices.length === 0) return [];
+  // Connected parts over shared vertices; a part with a boundary edge is open and encloses nothing.
+  const parent = Int32Array.from({ length: mesh.vertexHighWater }, (_, i) => i);
+  const find = (a: number) => indexRoot(parent, a);
+  for (const f of faces) {
+    const vertices = mesh.faceVertices(f);
+    const root = find(vertices[0] as number);
+    for (let k = 1; k < vertices.length; k++) parent[find(vertices[k] as number)] = root;
+  }
+  const partOf = (f: number) => find(mesh.faceVertices(f)[0] as number);
+  const open = new Set<number>();
+  for (const e of mesh.edges()) {
+    const f = mesh.hFace[e * 2] as number;
+    const g = mesh.hFace[e * 2 + 1] as number;
+    if (f === NONE && g !== NONE) open.add(partOf(g));
+    else if (g === NONE && f !== NONE) open.add(partOf(f));
+  }
+  // Triangles and bounds per closed part. The count below visits every triangle of a candidate part:
+  // stepping a nearest-hit query along the ray would drop one of two coincident faces (a cab standing
+  // on a body's deck meets it at the same distance), and one dropped crossing flips the parity.
+  const shells = new Map<number, { triangles: number[]; lo: Tuple3; hi: Tuple3 }>();
+  /** First triangle and triangle count of each face in the snapshot. */
+  const span = new Map<number, readonly [number, number]>();
+  let triangle = 0;
+  for (const f of faces) {
+    const part = partOf(f);
+    // The snapshot skips a face it cannot triangulate: its part has a hole for the parity count and encloses nothing.
+    const local = localFaceTriangles(mesh, mesh.faceVertices(f), 'vertex');
+    if (local === undefined) {
+      open.add(part);
+      continue;
+    }
+    let shell = shells.get(part);
+    if (shell === undefined) {
+      shell = {
+        triangles: [],
+        lo: [Infinity, Infinity, Infinity],
+        hi: [-Infinity, -Infinity, -Infinity],
+      };
+      shells.set(part, shell);
+    }
+    span.set(f, [triangle, local.length / 3]);
+    for (let i = 0; i < local.length; i += 3) shell.triangles.push(triangle++);
+    for (const v of mesh.faceVertices(f))
+      for (let k = 0; k < 3; k++) {
+        const x = mesh.pos[3 * v + k] as number;
+        if (x < (shell.lo[k] as number)) shell.lo[k] = x;
+        if (x > (shell.hi[k] as number)) shell.hi[k] = x;
+      }
+  }
+  for (const part of open) shells.delete(part);
+  const lift = OCCLUSION_LIFT * Math.max(1e-9, hypot3(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]));
+  const [dx, dy, dz] = ENCLOSURE_RAY;
+  const at = (i: number, k: number) => positions[3 * (indices[i] as number) + k] as number;
+  /** Crossings of the parity ray from `o` with one shell (Moeller-Trumbore, forward hits only). */
+  const crossings = (o: readonly number[], triangles: readonly number[]): number => {
+    let count = 0;
+    for (const t of triangles) {
+      const i = 3 * t;
+      const ax = at(i, 0),
+        ay = at(i, 1),
+        az = at(i, 2);
+      const e1x = at(i + 1, 0) - ax,
+        e1y = at(i + 1, 1) - ay,
+        e1z = at(i + 1, 2) - az;
+      const e2x = at(i + 2, 0) - ax,
+        e2y = at(i + 2, 1) - ay,
+        e2z = at(i + 2, 2) - az;
+      const hx = dy * e2z - dz * e2y,
+        hy = dz * e2x - dx * e2z,
+        hz = dx * e2y - dy * e2x;
+      const det = e1x * hx + e1y * hy + e1z * hz;
+      if (Math.abs(det) < 1e-300) continue;
+      const sx = (o[0] as number) - ax,
+        sy = (o[1] as number) - ay,
+        sz = (o[2] as number) - az;
+      const u = (sx * hx + sy * hy + sz * hz) / det;
+      if (u < 0 || u > 1) continue;
+      const qx = sy * e1z - sz * e1y,
+        qy = sz * e1x - sx * e1z,
+        qz = sx * e1y - sy * e1x;
+      const v = (dx * qx + dy * qy + dz * qz) / det;
+      if (v < 0 || u + v > 1) continue;
+      if ((e2x * qx + e2y * qy + e2z * qz) / det > 0) count++;
+    }
+    return count;
+  };
+  /** Whether the segment p to q meets the triangle a, b, c (ends and rims included, with a small margin). */
+  const meets = (
+    p: readonly number[],
+    q: readonly number[],
+    a: readonly number[],
+    b: readonly number[],
+    c: readonly number[],
+  ): boolean => {
+    const sx = (q[0] as number) - (p[0] as number),
+      sy = (q[1] as number) - (p[1] as number),
+      sz = (q[2] as number) - (p[2] as number);
+    const e1x = (b[0] as number) - (a[0] as number),
+      e1y = (b[1] as number) - (a[1] as number),
+      e1z = (b[2] as number) - (a[2] as number);
+    const e2x = (c[0] as number) - (a[0] as number),
+      e2y = (c[1] as number) - (a[1] as number),
+      e2z = (c[2] as number) - (a[2] as number);
+    const hx = sy * e2z - sz * e2y,
+      hy = sz * e2x - sx * e2z,
+      hz = sx * e2y - sy * e2x;
+    const det = e1x * hx + e1y * hy + e1z * hz;
+    if (Math.abs(det) < 1e-300) return false;
+    const tx = (p[0] as number) - (a[0] as number),
+      ty = (p[1] as number) - (a[1] as number),
+      tz = (p[2] as number) - (a[2] as number);
+    const u = (tx * hx + ty * hy + tz * hz) / det;
+    if (u < -ENCLOSURE_MARGIN || u > 1 + ENCLOSURE_MARGIN) return false;
+    const qx = ty * e1z - tz * e1y,
+      qy = tz * e1x - tx * e1z,
+      qz = tx * e1y - ty * e1x;
+    const v = (sx * qx + sy * qy + sz * qz) / det;
+    if (v < -ENCLOSURE_MARGIN || u + v > 1 + ENCLOSURE_MARGIN) return false;
+    const t = (e2x * qx + e2y * qy + e2z * qz) / det;
+    return t >= -ENCLOSURE_MARGIN && t <= 1 + ENCLOSURE_MARGIN;
+  };
+  const corner = (i: number): Tuple3 => [at(i, 0), at(i, 1), at(i, 2)];
+  return faces.filter((f) => {
+    const own = partOf(f);
+    const tris = span.get(f);
+    if (tris === undefined) return false;
+    const n = faceNormal(mesh, f);
+    const c = faceCentroid(mesh, f);
+    const o = [c[0] + n[0] * lift, c[1] + n[1] * lift, c[2] + n[2] * lift];
+    // The face, lifted off its own surface, as triangles with their bounds.
+    const mine: Tuple3[] = [];
+    const flo = [Infinity, Infinity, Infinity];
+    const fhi = [-Infinity, -Infinity, -Infinity];
+    for (let i = 3 * tris[0]; i < 3 * (tris[0] + tris[1]); i++) {
+      const p: Tuple3 = [at(i, 0) + n[0] * lift, at(i, 1) + n[1] * lift, at(i, 2) + n[2] * lift];
+      mine.push(p);
+      for (let k = 0; k < 3; k++) {
+        if ((p[k] as number) < (flo[k] as number)) flo[k] = p[k] as number;
+        if ((p[k] as number) > (fhi[k] as number)) fhi[k] = p[k] as number;
+      }
+    }
+    for (const [part, shell] of shells) {
+      if (part === own) continue;
+      // Wholly inside this shell: the face's bounds lie in the shell's, one point of the face is inside it,
+      // and the shell's surface nowhere meets the face. Sampling the centroid and corners alone took a wide
+      // ledge whose samples all stood under walls while the floor between them was in view.
+      if (
+        [0, 1, 2].some(
+          (k) =>
+            (flo[k] as number) < (shell.lo[k] as number) ||
+            (fhi[k] as number) > (shell.hi[k] as number),
+        )
+      )
+        continue;
+      if (crossings(o, shell.triangles) % 2 === 0) continue;
+      let cut = false;
+      for (const t of shell.triangles) {
+        const [a, b, d] = [corner(3 * t), corner(3 * t + 1), corner(3 * t + 2)];
+        if (
+          [0, 1, 2].some(
+            (k) =>
+              Math.max(a[k] as number, b[k] as number, d[k] as number) <
+                (flo[k] as number) - lift ||
+              Math.min(a[k] as number, b[k] as number, d[k] as number) > (fhi[k] as number) + lift,
+          )
+        )
+          continue;
+        for (let j = 0; j < mine.length && !cut; j += 3) {
+          const [p, q, r] = [mine[j] as Tuple3, mine[j + 1] as Tuple3, mine[j + 2] as Tuple3];
+          cut =
+            meets(a, b, p, q, r) ||
+            meets(b, d, p, q, r) ||
+            meets(d, a, p, q, r) ||
+            meets(p, q, a, b, d) ||
+            meets(q, r, a, b, d) ||
+            meets(r, p, a, b, d);
+        }
+        if (cut) break;
+      }
+      if (!cut) return true;
+    }
+    return false;
+  });
+}
 
 function hiddenFaces(mesh: EditMesh): number[] {
   const faces = mesh.faces();

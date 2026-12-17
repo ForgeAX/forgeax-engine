@@ -30,7 +30,6 @@ describe('explicit Browser Pack preparation', () => {
     'packages/ui-blitz/src/__tests__/dom.browser.test.ts',
     'packages/ui-blitz/src/__tests__/range.browser.test.ts',
     'packages/ui-blitz/src/__tests__/select.browser.test.ts',
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
   ];
 
   function rootsFor(files: string[], entry = 'vitest.mjs') {

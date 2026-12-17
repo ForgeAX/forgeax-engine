@@ -1,102 +1,84 @@
-import type { Buffer } from '@forgeax/engine-rhi';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import { ok } from '@forgeax/engine-types';
 import { expect, vi } from 'vitest';
 import {
-  attachRecorder,
+  attachGpuDeviceRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   readbackTexturePixels,
+  requestReplayBackend,
 } from '../index';
-import { wrap } from '../recorder';
+import { instrumentGpuDevice } from '../recorder';
+import { ambientGpu, requestRealGpuDevice } from './helpers/real-gpu-device';
 
 /** Real GPU regression: array/mip seeds exceed one staging batch. */
 export async function verifySnapshotMemory() {
-  const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-  const sourceDevice = (await adapter.requestDevice()).unwrap();
-  const createBuffer = sourceDevice.createBuffer.bind(sourceDevice);
-  const destroyBuffer = sourceDevice.destroyBuffer.bind(sourceDevice);
-  const staging = new Map<Buffer, number>();
-  let currentBytes = 0,
-    peakBytes = 0;
-  Object.defineProperty(sourceDevice, 'createBuffer', {
+  const device = await requestRealGpuDevice();
+  const rawCreateBuffer = device.createBuffer.bind(device);
+  const staging = new Map<GPUBuffer, number>();
+  let currentBytes = 0;
+  let peakBytes = 0;
+  Object.defineProperty(device, 'createBuffer', {
     configurable: true,
-    value: (desc: Parameters<typeof createBuffer>[0]) => {
-      const result = createBuffer(desc);
-      if (result.ok && desc.usage === 9 && desc.size !== undefined) {
-        staging.set(result.value, desc.size);
+    writable: true,
+    value: (desc: GPUBufferDescriptor) => {
+      const buf = rawCreateBuffer(desc);
+      if (desc.usage === 9 && desc.size !== undefined) {
+        staging.set(buf, desc.size);
         currentBytes += desc.size;
         peakBytes = Math.max(peakBytes, currentBytes);
+        const origDestroy = buf.destroy.bind(buf);
+        Object.defineProperty(buf, 'destroy', {
+          configurable: true,
+          writable: true,
+          value: () => {
+            currentBytes -= staging.get(buf) ?? 0;
+            staging.delete(buf);
+            origDestroy();
+            return undefined;
+          },
+        });
       }
-      return result;
+      return buf;
     },
   });
-  Object.defineProperty(sourceDevice, 'destroyBuffer', {
-    configurable: true,
-    value: (buffer: Buffer) => {
-      currentBytes -= staging.get(buffer) ?? 0;
-      staging.delete(buffer);
-      return destroyBuffer(buffer);
-    },
-  });
-  const recorder = attachRecorder({
-    ...webgpu,
-    rhi: {
-      ...webgpu.rhi,
-      requestAdapter: async () => ok({ ...adapter, requestDevice: async () => ok(sourceDevice) }),
-    },
-  }).unwrap();
-  const device = (
-    await (await recorder.backend.rhi.requestAdapter()).unwrap().requestDevice()
-  ).unwrap();
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
   const textures = Array.from({ length: 3 }, (_, i) => {
-    const texture = device
-      .createTexture({
-        size: { width: 2048, height: 1024, depthOrArrayLayers: 2 },
-        mipLevelCount: 3,
-        format: 'rgba8unorm',
-        usage: 6,
-      })
-      .unwrap();
-    device.queue
-      .writeTexture(
-        { texture, mipLevel: 2, origin: { x: 0, y: 0, z: 1 } },
-        new Uint8Array([31 + i * 63, 17, 93, 255]),
-        {},
-        { width: 1, height: 1 },
-      )
-      .unwrap();
+    const texture = device.createTexture({
+      size: { width: 2048, height: 1024, depthOrArrayLayers: 2 },
+      mipLevelCount: 3,
+      format: 'rgba8unorm',
+      usage: 6,
+    });
+    device.queue.writeTexture(
+      { texture, mipLevel: 2, origin: { x: 0, y: 0, z: 1 } },
+      new Uint8Array([31 + i * 63, 17, 93, 255]),
+      {},
+      { width: 1, height: 1 },
+    );
     return texture;
   });
-  const target = device
-    .createTexture({ size: { width: 3, height: 1 }, format: 'rgba8unorm', usage: 17 })
-    .unwrap();
-  const targetView = device.createTextureView(target, {}).unwrap();
-  const layout = device
-    .createBindGroupLayout({
-      entries: textures.map((_, binding) => ({
-        binding,
-        visibility: 2,
-        texture: { sampleType: 'float' as const, viewDimension: '2d-array' as const },
-      })),
-    })
-    .unwrap();
-  const group = device
-    .createBindGroup({
-      layout,
-      entries: textures.map((texture, binding) => ({
-        binding,
-        resource: {
-          kind: 'textureView' as const,
-          value: device.createTextureView(texture, { dimension: '2d-array' }).unwrap(),
-        },
-      })),
-    })
-    .unwrap();
-  const shader = (
-    await recorder.backend.createShaderModule(device, {
-      code: `
+  const target = device.createTexture({
+    size: { width: 3, height: 1 },
+    format: 'rgba8unorm',
+    usage: 17,
+  });
+  const targetView = target.createView({});
+  const layout = device.createBindGroupLayout({
+    entries: textures.map((_, binding) => ({
+      binding,
+      visibility: 2,
+      texture: { sampleType: 'float' as const, viewDimension: '2d-array' as const },
+    })),
+  });
+  const group = device.createBindGroup({
+    layout,
+    entries: textures.map((texture, binding) => ({
+      binding,
+      resource: texture.createView({ dimension: '2d-array' }),
+    })),
+  });
+  const shader = device.createShaderModule({
+    code: `
     @group(0) @binding(0) var a: texture_2d_array<f32>;
     @group(0) @binding(1) var b: texture_2d_array<f32>;
     @group(0) @binding(2) var c: texture_2d_array<f32>;
@@ -108,17 +90,14 @@ export async function verifySnapshotMemory() {
       if (p.x < 2.0) {return textureLoad(b,vec2i(0),1,2);}
       return textureLoad(c,vec2i(0),1,2);
     }`,
-    })
-  ).unwrap();
-  const pipeline = device
-    .createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
-      vertex: { module: shader, entryPoint: 'vs', buffers: [] },
-      fragment: { module: shader, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
-    })
-    .unwrap();
+  });
+  const pipeline = device.createRenderPipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+    vertex: { module: shader, entryPoint: 'vs', buffers: [] },
+    fragment: { module: shader, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
+  });
   const draw = () => {
-    const encoder = device.createCommandEncoder({}).unwrap();
+    const encoder = device.createCommandEncoder({});
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
@@ -133,15 +112,16 @@ export async function verifySnapshotMemory() {
     pass.setBindGroup(0, group);
     pass.draw(3);
     pass.end();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
   };
   let retired = false;
   const retire = () => {
     if (retired) return;
     retired = true;
-    for (const texture of textures) device.destroyTexture(texture).unwrap();
-    device.destroyTexture(target).unwrap();
+    for (const texture of textures) texture.destroy();
+    target.destroy();
   };
+  let freshBackend: Awaited<ReturnType<typeof requestReplayBackend>> | undefined;
   try {
     const rejected = recorder.captureFrame({ byteBudget: 66_060_299 });
     expect((await recorder.frameBoundary()).ok).toBe(false);
@@ -153,27 +133,23 @@ export async function verifySnapshotMemory() {
     expect(currentBytes).toBe(0);
     draw();
     await device.queue.onSubmittedWorkDone();
-    const first = await readbackTexturePixels(sourceDevice, target, 3, 1);
+    const first = await readbackTexturePixels(device, target, 3, 1);
     expect([...first]).toEqual([31, 17, 93, 255, 94, 17, 93, 255, 157, 17, 93, 255]);
-    // Only this view belongs to the upload; unrelated backing bytes and later
-    // caller mutation must not enter the captured blob.
     const backing = new Uint8Array([255, 0, 0, 255, 7, 211, 19, 255, 0, 0, 255, 255]);
-    device.queue
-      .writeTexture(
-        {
-          texture: textures[0] as NonNullable<(typeof textures)[0]>,
-          mipLevel: 2,
-          origin: { x: 0, y: 0, z: 1 },
-        },
-        backing.subarray(4, 8),
-        {},
-        { width: 1, height: 1 },
-      )
-      .unwrap();
+    device.queue.writeTexture(
+      {
+        texture: textures[0] as NonNullable<(typeof textures)[0]>,
+        mipLevel: 2,
+        origin: { x: 0, y: 0, z: 1 },
+      },
+      backing.subarray(4, 8),
+      {},
+      { width: 1, height: 1 },
+    );
     backing.fill(0);
     draw();
     await device.queue.onSubmittedWorkDone();
-    const second = await readbackTexturePixels(sourceDevice, target, 3, 1);
+    const second = await readbackTexturePixels(device, target, 3, 1);
     expect([...second]).toEqual([7, 211, 19, 255, 94, 17, 93, 255, 157, 17, 93, 255]);
     (await recorder.frameBoundary()).unwrap();
     const captured = (await pending).unwrap();
@@ -181,10 +157,8 @@ export async function verifySnapshotMemory() {
     const tape = decodeTape(captured.bytes).unwrap();
     const model = buildFrameModel(tape);
     expect(model.works).toHaveLength(2);
-    const fresh = (await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-    const replay = (
-      await openReplay(tape, { device: fresh, createShaderModule: webgpu.createShaderModule })
-    ).unwrap();
+    freshBackend = await requestReplayBackend(tape, ambientGpu());
+    const replay = (await openReplay(tape, freshBackend.unwrap())).unwrap();
     try {
       for (const [i, expected] of [first, second].entries()) {
         const work = model.works[i];
@@ -206,13 +180,15 @@ export async function verifySnapshotMemory() {
   } finally {
     retire();
     (await recorder.dispose()).unwrap();
+    if (freshBackend?.ok) freshBackend.value.dispose();
+    device.destroy();
   }
 }
 
 export async function verifyCancelledSnapshotHash() {
-  const recorder = wrap(webgpu.rhi, webgpu.createShaderModule);
-  const device = (await (await recorder.requestAdapter()).unwrap().requestDevice()).unwrap();
-  const buffer = device.createBuffer({ size: 16, usage: 0x80 | 0x0c }).unwrap();
+  const device = await requestRealGpuDevice();
+  const recorder = instrumentGpuDevice(device);
+  const buffer = device.createBuffer({ size: 16, usage: 0x80 | 0x0c });
   let release!: () => void;
   let started!: () => void;
   const pending = new Promise<void>((resolve) => {
@@ -243,8 +219,9 @@ export async function verifyCancelledSnapshotHash() {
   } finally {
     release();
     spy.mockRestore();
-    device.destroyBuffer(buffer).unwrap();
+    buffer.destroy();
     recorder.transitionToError();
     recorder.disposeError();
+    device.destroy();
   }
 }

@@ -2,11 +2,10 @@
 resolver = "2"
 members = [
     "crates/kernel-core",
-    "crates/kernel-wasm",
     "crates/kernel-wgpu",
-]
-exclude = [
-    "crates/kernel-napi",
+    "crates/rhi-tape-recorder",
+    "crates/rhi-tape-replayer",
+    "crates/wgpu-ray-query",
 ]
 
 [profile.release]

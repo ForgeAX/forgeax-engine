@@ -67,6 +67,7 @@ const expectedCodes = [
   'skin-demand-missing',
   'material-skin-attr-missing',
   'transmission-capability-missing',
+  'material-domain-mismatch',
   'material-sampled-texture-budget-exceeded',
   'render-feature-registration-conflict',
   'render-feature-stage-failed',

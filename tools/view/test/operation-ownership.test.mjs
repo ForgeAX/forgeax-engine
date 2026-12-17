@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { startView } from '../src/bootstrap.ts';
 import { createViewProductPlan } from '@forgeax/view-viewer/catalog/shared';
 import { VIEW_PRODUCT_BACKEND_CATALOG } from '@forgeax/view-viewer/catalog/backend';
-import { createBackendHost } from '@forgeax/engine-host/backend';
+import { createBackendHost } from '@forgeax/engine-devkit/host/backend';
 import { ViewWorkspaceClient } from '../packages/view-workspace-core/src/client.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));

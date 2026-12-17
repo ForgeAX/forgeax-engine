@@ -6,7 +6,7 @@ import {
   type WaterSceneStatus,
   waterSceneSnapshot,
   waterSceneZoneSnapshot,
-} from '@forgeax/engine/runtime';
+} from '@forgeax/engine/water/scene';
 import type {
   AssetHandle,
   MaterialAsset,

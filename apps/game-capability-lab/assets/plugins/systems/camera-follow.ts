@@ -2,12 +2,10 @@ import { defineSystem } from "@forgeax/engine-ecs";
 import { FixedUpdate, Time, Update, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
 import { quat } from '@forgeax/engine-runtime';
-import { inState } from '@forgeax/engine-state';
 import { orbitPose, ORBIT_INITIAL_PITCH, ORBIT_INITIAL_YAW, ORBIT_RADIUS } from '../camera-orbit';
 import type { VideoTexturePanel } from '../video-texture-panel';
-import type { WorldScoreTextHandle } from '../world-score-text';
 import { CameraRig, GameplayInput, PlayerMotion } from '../components/gameplay';
-import { GameState } from '../gameplay-state';
+import { isPlaying } from '../gameplay-state';
 import { GAME_DEFAULT_GAMEPLAY_CONFIG } from '../resources/gameplay';
 
 export type CameraFollowSystemContext = {
@@ -16,7 +14,6 @@ export type CameraFollowSystemContext = {
   readonly camera: EntityHandle;
   readonly getMode: () => 'topdown' | 'orbit' | 'fps' | 'pan';
   readonly applyPanCamera: () => void;
-  readonly worldScoreText: WorldScoreTextHandle | undefined;
   readonly videoTexturePanel: VideoTexturePanel | undefined;
 };
 
@@ -24,7 +21,7 @@ export type CameraFollowSystemContext = {
 export function installCameraFollowSystem(ctx: CameraFollowSystemContext): void {
   const systemToken1 = defineSystem({
     name: 'game-camera-follow',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     after: [FixedUpdate],
     queries: [],
     fn: () => {
@@ -61,7 +58,6 @@ export function installCameraFollowSystem(ctx: CameraFollowSystemContext): void 
         ctx.world.set(ctx.camera, CameraRig, { followX, followZ });
         ctx.world.set(ctx.camera, Transform, { pos: [followX, config.camera.topDownY, followZ], quat: config.camera.topQuaternion });
       }
-      ctx.worldScoreText?.step(dt, ctx.camera);
       ctx.videoTexturePanel?.step(ctx.camera);
     },
   });

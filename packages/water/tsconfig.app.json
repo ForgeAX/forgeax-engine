@@ -1,0 +1,26 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./dist/.app.tsbuildinfo"
+  },
+  "include": [
+    "src/app.ts"
+  ],
+  "exclude": [
+    "src/**/__tests__/**"
+  ],
+  "references": [
+    {
+      "path": "."
+    },
+    {
+      "path": "./tsconfig.scene.json"
+    },
+    {
+      "path": "./tsconfig.render.json"
+    },
+    {
+      "path": "../render"
+    }
+  ]
+}

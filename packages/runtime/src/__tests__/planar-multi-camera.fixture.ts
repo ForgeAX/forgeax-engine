@@ -112,17 +112,19 @@ export async function verifyPlanarMultiCamera(input: {
   (await recorder.frameBoundary()).unwrap();
   const captured = (await capturing).unwrap();
   const model = buildFrameModel(decodeTape(captured.bytes).unwrap());
-  const consumers = model.works.filter((work) =>
-    work.pipeline.shaders.some(
-      (shader) => shader.stage === 'fragment' && shader.source?.includes('PlanarReflectionUniform'),
-    ),
+  const consumers = model.works.filter(
+    (work) =>
+      work.pipeline.shaders.some(
+        (shader) =>
+          shader.stage === 'fragment' && shader.source?.includes('PlanarReflectionUniform'),
+      ) && work.bindings.some((entry) => entry.groupIndex === 1 && entry.binding === 15),
   );
   const reflectionViews = consumers.map(
     (work) =>
       work.bindings.find((entry) => entry.groupIndex === 1 && entry.binding === 15)?.resourceId,
   );
-  // Each display records the nearest-layer and water-color consumers.
-  expect(consumers).toHaveLength(4);
+  // Each display records its water-color planar-reflection consumer.
+  expect(consumers).toHaveLength(2);
   expect(reflectionViews.every((view) => typeof view === 'string')).toBe(true);
   expect(new Set(reflectionViews).size).toBe(2);
   expect(

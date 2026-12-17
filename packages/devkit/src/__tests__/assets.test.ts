@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { compressZstd } from '@forgeax/engine-codec/encode';
 import { ImporterRegistry, runImport } from '@forgeax/engine-import';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
+import { createToolRuntime } from '@forgeax/engine-tool-runtime';
 import { describe, expect, it } from 'vitest';
 import {
   assetAddCommand,
@@ -13,8 +14,7 @@ import {
 } from '../assets.js';
 import { writeDistManifest } from '../dist.js';
 import { DEFAULT_IMPORTERS } from '../importers.js';
-import { createPackAuthoringContributions } from '../tools/contributions.js';
-import { runLibraryTool } from '../tools/execution.js';
+import { createPackAuthoringContributions } from '../tools/pack-contributions.js';
 import { installPackAuthorDependencies } from './fixtures/pack-author-dependencies.js';
 
 async function fixture(): Promise<string> {
@@ -279,10 +279,11 @@ describe('asset commands', () => {
       }),
     );
     const contributions = createPackAuthoringContributions(root);
+    const runtime = createToolRuntime(contributions);
     const run = (id: string, input: Record<string, unknown>) => {
       const contribution = contributions.find(({ descriptor }) => descriptor.id === id);
       if (contribution === undefined) throw new Error(`Missing Pack contribution ${id}`);
-      return runLibraryTool(contribution, { root: resolve(root, 'missing'), ...input });
+      return runtime.run(contribution, { root: resolve(root, 'missing'), ...input }).terminal;
     };
     expect(await run('asset.list', { type: 'texture', limit: 1 })).toMatchObject({
       outcome: 'succeeded',

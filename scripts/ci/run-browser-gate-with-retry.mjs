@@ -88,12 +88,12 @@ const retryPatterns = Object.freeze({
     // The browser-to-Node WebSocket contract crosses the Vitest command
     // boundary. Retry only its one observed close-event timeout; a different
     // WebSocket test, event, or assertion remains a hard failure.
-    /packages\/net-websocket\/__tests__\/endpoint-contract\.browser\.test\.ts[\s\S]*emits peer-disconnected event on close[\s\S]*Timed out waiting for 1 peer-disconnected event\(s\)/,
+    /packages\/net\/src\/websocket\/__tests__\/endpoint-contract\.browser\.test\.ts[\s\S]*emits peer-disconnected event on close[\s\S]*Timed out waiting for 1 peer-disconnected event\(s\)/,
     // The connector replacement contract crosses the same browser command
     // boundary, and a contended headed runner can delay its listener close
     // event past the bounded poll window. Retry only this exact replacement
     // case; a different connector assertion remains a hard failure.
-    /packages\/net-websocket\/__tests__\/connector-contract\.browser\.test\.ts[\s\S]*delivers ordered bytes and exposes a new PeerId after replacement[\s\S]*Timed out waiting for listener peer-disconnected event/,
+    /packages\/net\/src\/websocket\/__tests__\/connector-contract\.browser\.test\.ts[\s\S]*delivers ordered bytes and exposes a new PeerId after replacement[\s\S]*Timed out waiting for listener peer-disconnected event/,
   ],
   'vitest-dawn': [
     // A loaded native Dawn runner can terminate one Vitest worker after the
@@ -113,6 +113,12 @@ const retryPatterns = Object.freeze({
     /capture (?:off|on) failed before materializing v7 tape:[\s\S]*"code":"capture-timeout"/,
     /capture\/live-readback threw:[\s\S]*"code":"capture-snapshot-failed"[\s\S]*"stage":"snapshot"[\s\S]*A valid external Instance reference no longer exists/,
     /transient WebGPU external Instance loss/,
+  ],
+  'view-integration': [
+    // Chrome reports the exit of its own GPU process (`DEBUG=pw:browser`) before the
+    // page observes the device loss that follows. Retry only when the browser's
+    // report precedes that loss; a device loss alone stays red on the first attempt.
+    /GPU process exited unexpectedly: exit_code=\d+[\s\S]*A valid external Instance reference no longer exists/,
   ],
   benchmark: [
     /\[multithreaded benchmark\] browser readiness timeout; runner instability:/,
@@ -141,13 +147,13 @@ function parseArgs(argv) {
   const separator = argv.indexOf('--');
   if (separator !== 1 || separator === argv.length - 1) {
     throw new Error(
-      'usage: run-browser-gate-with-retry.mjs --mode=<vitest|vitest-dawn|benchmark|multithread-smoke|rhi-debug> -- <command>',
+      'usage: run-browser-gate-with-retry.mjs --mode=<vitest|vitest-dawn|benchmark|multithread-smoke|rhi-debug|view-integration> -- <command>',
     );
   }
   const modeArgument = argv[0];
   if (!modeArgument.startsWith('--mode=')) {
     throw new Error(
-      'the retry mode must use --mode=<vitest|vitest-dawn|benchmark|multithread-smoke|rhi-debug>',
+      'the retry mode must use --mode=<vitest|vitest-dawn|benchmark|multithread-smoke|rhi-debug|view-integration>',
     );
   }
   const mode = modeArgument.slice('--mode='.length);

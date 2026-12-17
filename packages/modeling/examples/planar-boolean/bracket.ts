@@ -1,5 +1,5 @@
 import type { Result } from '@forgeax/engine-types';
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import { box, extrude } from '../../src/brep/build.ts';
 import { measure } from '../../src/brep/measure.ts';
 import { makeFrame } from '../../src/brep/surfaces.ts';

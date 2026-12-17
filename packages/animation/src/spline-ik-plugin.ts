@@ -9,7 +9,7 @@ import {
 } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { type Mat4, mat4 } from '@forgeax/engine-math';
-import { Path, PathAxis, type PreparedPath, preparePath } from '@forgeax/engine-path';
+import { Path, PathAxis, type PreparedPath, preparePath } from '@forgeax/engine-navigation/path';
 import type { Plugin } from '@forgeax/engine-plugin';
 import {
   ChildOf,
@@ -17,8 +17,8 @@ import {
   PropagateTransformsFixed,
   Transform,
 } from '@forgeax/engine-scene';
+import { SplineIKError } from './errors';
 import { SkeletonPose } from './skeleton-pose';
-import { SplineIKError } from './spline-ik-errors';
 import { createSplineIKSolver, type SplineIKSolver } from './spline-ik-solver';
 import {
   AnimationGraphEvaluation,

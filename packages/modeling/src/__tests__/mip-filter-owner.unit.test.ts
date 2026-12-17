@@ -29,7 +29,7 @@ describe('one mip filter (R6: mipChain owns every texel mip chain)', () => {
     expect(owners).toEqual([]);
 
     const textureSource = readFileSync(join(SRC, 'texture.ts'), 'utf8');
-    expect(textureSource).toContain("from '@forgeax/modeling-kernel'");
+    expect(textureSource).toMatch(/from '@forgeax\/modeling-kernel(?:\/poly)?'/);
     expect(textureSource).toContain('rustTexMipChain');
     expect(textureSource).toContain('rustTexPackFloat32');
   });

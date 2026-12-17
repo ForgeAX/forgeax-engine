@@ -5,8 +5,8 @@ import { atmosphereImageError, fullAtmosphereCases } from './atmosphere-full.fix
 it('matches full physical atmosphere on actual WebGL2, including opaque and blended AP, caching and real context recovery', {
   timeout: 180_000,
 }, async () => {
-  const reference = await fullAtmosphereCases('webgpu');
-  const actual = await fullAtmosphereCases('wgpu-webgl2');
+  const reference = await fullAtmosphereCases('webgpu', { stageTimeoutMs: 45_000 });
+  const actual = await fullAtmosphereCases('wgpu-webgl2', { stageTimeoutMs: 45_000 });
   const evidence = [];
   for (const key of [
     'day',

@@ -16,7 +16,21 @@ const OOS = [
   { id: 'OOS-2', scope: 'live RPC inspect, WS replay, and replay cache', paths: ['packages/rhi-debug/src', 'packages/remote/src'], tokens: ['inspectAt', 'LRUReplayCache', 'LiveReplayCache'] },
   { id: 'OOS-3', scope: 'v2-v6 readers and converters', paths: ['packages/rhi-debug/src'], tokens: ['convertTapeV2', 'convertTapeV3', 'SUPPORTED_TAPE_VERSIONS'] },
   { id: 'OOS-4', scope: 'legacy CLI, public subpaths, and compatibility aliases', paths: ['packages/rhi-debug/package.json', 'packages/rhi-debug/src/index.ts'], tokens: ['./cli', './capture-browser', 'buildViewerModel', 'buildViewModel'] },
-  { id: 'OOS-5', scope: 'UI, compiler, and host dependencies in core or game production', paths: ['packages/rhi-debug/src', 'apps/hello/cube/src'], tokens: ['@codemirror/', 'dockview', '@forgeax/engine-naga', 'from \'react\'', 'node:fs', 'node:path'] },
+  {
+    id: 'OOS-5',
+    scope: 'UI, compiler, and host dependencies in core or game production',
+    paths: ['packages/rhi-debug/src', 'apps/hello/cube/src'],
+    excludePrefixes: ['packages/rhi-debug/src/vite/'],
+    tokens: [
+      '@codemirror/',
+      'dockview',
+      '@forgeax/engine-shader-compiler',
+      '@forgeax/engine-naga',
+      "from 'react'",
+      'node:fs',
+      'node:path',
+    ],
+  },
   { id: 'OOS-6', scope: 'InstanceData, MaterialAsset, authoring, override, and writeback', paths: ['packages/rhi-debug/src'], tokens: ['InstanceData', 'MaterialAsset', 'materialProvenance', 'writeTape', 'liveEngineMutation'] },
   { id: 'OOS-7', scope: 'multi-frame, performance history, and cross-backend product surfaces', paths: ['packages/rhi-debug/src'], tokens: ['PerformanceHistory', 'perPixelHistory', 'CrossBackendComparison'] },
   { id: 'OOS-8', scope: 'second model, readback, parser, or identity owner', paths: ['packages/rhi-debug/src'], tokens: ['buildViewerModel', 'buildViewModel', 'SecondReadbackOwner', 'TapeParserOwner'] },
@@ -58,6 +72,8 @@ function filesFor(root, paths) {
 function scan(root, rule) {
   const matches = [];
   for (const path of filesFor(root, rule.paths)) {
+    const rel = relative(root, path).replaceAll('\\', '/');
+    if (rule.excludePrefixes?.some((prefix) => rel.startsWith(prefix))) continue;
     const text = readFileSync(path, 'utf8');
     for (const token of rule.tokens) {
       const index = text.indexOf(token);

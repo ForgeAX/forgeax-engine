@@ -1,6 +1,6 @@
 {
   "id": "template-empty",
-  "name": "\u6700\u5c0f\u5de5\u7a0b",
+  "name": "Empty Game",
   "schemaVersion": "3.0.0",
   "assetLibraries": ["@forgeax/engine/content"],
   "roots": {

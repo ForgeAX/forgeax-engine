@@ -8,8 +8,8 @@ import {
   lumpy,
 } from '../../../examples/quad-field/models';
 import { alignedPositionField } from '../../../examples/quad-flow/aligned-field';
-import { solveIntegerOffsets } from '../integer-flow';
-import type { TriMesh } from '../trimesh';
+import { solveIntegerOffsets } from '../remesh';
+import type { TriMesh } from './helpers/trimesh';
 
 function solve(mesh: TriMesh, flowDisabled = false) {
   const result = solveIntegerOffsets(alignedPositionField(mesh), { flowDisabled, maxCapacity: 64 });

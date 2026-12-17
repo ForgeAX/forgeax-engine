@@ -16,7 +16,7 @@ import { expect, it } from 'vitest';
 import { surfaceEvidenceGuid } from '../../../../apps/preview/src/surface-standard-evidence-identity';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { createDevImportTransport } from '../dev-import-transport';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 

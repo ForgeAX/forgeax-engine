@@ -1,8 +1,8 @@
 import { type Renderer, RendererOperationError, type RendererState } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executionBootstrapHostPlugin } from '../execution/bootstrap-entry';
-import { workerEngineProfile } from '../internal/worker-engine-profile';
+import { constructWorkerRendererHost } from '../execution/worker-renderer-host';
+import { engineProfile } from '../internal/engine-profile';
 import { workerSelection } from './execution-fixtures';
 
 type RendererEventListener = Parameters<Renderer['subscribe']>[0];
@@ -40,10 +40,14 @@ const mocks = vi.hoisted(() => {
   };
 });
 
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', () => ({
-  constructRuntimeRendererHost: vi.fn(async () => ({
-    ok: true,
-    value: { renderer: mocks.renderer, assets: {}, featureHost: {} },
+vi.mock('../execution/worker-renderer-host', () => ({
+  constructWorkerRendererHost: vi.fn(async () => ({
+    architecture: 'kernel' as const,
+    renderer: mocks.renderer,
+    assets: {},
+    featureHost: {},
+    debugDrawHost: undefined,
+    initialization: Promise.resolve({ ok: true, value: undefined }),
   })),
 }));
 vi.mock('../execution/bootstrap-entry', () => ({
@@ -54,14 +58,14 @@ vi.mock('../execution/bootstrap-entry', () => ({
   }),
   executionBootstrapHostPlugin: vi.fn(() => ({ name: 'bootstrap', inject: [], apply: () => {} })),
 }));
-vi.mock('../assets-runtime-assembly', () => ({
+vi.mock('../asset-runtime-catalog', () => ({
   createAssetRuntimeAssembly: vi.fn(() => ({
     ok: true,
     value: { registry: {}, dispose: vi.fn() },
   })),
 }));
 vi.mock('../renderer-plugin', () => ({ createRenderFeatureHost: vi.fn(() => ({})) }));
-vi.mock('../internal/worker-engine-profile', () => ({ workerEngineProfile: vi.fn(() => ({})) }));
+vi.mock('../internal/engine-profile', () => ({ engineProfile: vi.fn(() => ({})) }));
 vi.mock('@forgeax/engine-ecs', async (importOriginal) => {
   const original = await importOriginal<typeof import('@forgeax/engine-ecs')>();
   return {
@@ -211,9 +215,8 @@ describe('M4 / m4_t1 — Engine Worker frame admission fences device loss', () =
   });
 
   it('fences Host surface replies by World and request, retaining the live bootstrap getter', async () => {
-    const resolveCanvas = vi
-      .mocked(constructRuntimeRendererHost)
-      .mock.calls.at(-1)?.[1]?.resolveRecoveryCanvas;
+    const resolveCanvas = vi.mocked(constructWorkerRendererHost).mock.calls.at(-1)?.[0]
+      ?.rendererOptions.resolveRecoveryCanvas;
     expect(resolveCanvas).toBeTypeOf('function');
     if (resolveCanvas === undefined) return;
     const host = vi.mocked(executionBootstrapHostPlugin).mock.calls.at(-1)?.[0];
@@ -260,9 +263,8 @@ describe('M4 / m4_t1 — Engine Worker frame admission fences device loss', () =
   });
 
   it('abandons an aborted Host surface request and cannot adopt its late reply', async () => {
-    const resolveCanvas = vi
-      .mocked(constructRuntimeRendererHost)
-      .mock.calls.at(-1)?.[1]?.resolveRecoveryCanvas;
+    const resolveCanvas = vi.mocked(constructWorkerRendererHost).mock.calls.at(-1)?.[0]
+      ?.rendererOptions.resolveRecoveryCanvas;
     expect(resolveCanvas).toBeTypeOf('function');
     if (resolveCanvas === undefined) return;
     const host = vi.mocked(executionBootstrapHostPlugin).mock.calls.at(-1)?.[0];
@@ -582,7 +584,7 @@ describe('M4 / m4_t1 — Engine Worker frame admission fences device loss', () =
         expect.objectContaining({ kind: 'frame-complete', frameId: 7 }),
       ),
     );
-    const backend = vi.mocked(workerEngineProfile).mock.calls.at(-1)?.[0].audio;
+    const backend = vi.mocked(engineProfile).mock.calls.at(-1)?.[0].audio;
     expect(backend?.getState()).toMatchObject({ contextState: 'running', activeSourceCount: 3 });
   });
 

@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DdcEntryStore } from '@forgeax/engine-ddc';
+import { DdcEntryStore } from '@forgeax/engine-pack/ddc';
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 import { expect, it, onTestFinished } from 'vitest';

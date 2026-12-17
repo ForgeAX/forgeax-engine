@@ -1,20 +1,20 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import type { RhiDevice } from '@forgeax/engine-rhi';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   readbackTexturePixels,
 } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-webgpu';
 import type { MaterialRenderState, Result } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
+import * as backend from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { materialColorTarget, materialDepthStencil } from '../material-render-state';
 import { Materials } from '../materials';
-import { buildPipelineForMaterialShader } from '../pipeline-builder';
 import { pipelineRenderState } from '../render-system-extract';
+import type { RhiDevice } from './test-rhi-types.fixture';
 
 function value<T>(result: Result<T, { readonly hint: string }>): T {
   if (!result.ok) throw new Error(result.error.hint);
@@ -94,26 +94,27 @@ it('captures a four-panel material raster demo from the real GPU', async () => {
       if (forward === undefined) throw new Error('missing forward material pass');
       const immediate = recorder.backend.createShaderModuleImmediate;
       if (immediate === undefined) throw new Error('missing immediate shader factory');
+      const resolvedState = pipelineRenderState(forward.renderState as MaterialRenderState);
+      const module = value(
+        immediate(device, { label: `material-raster-demo-${draws}`, code: source }),
+      );
       const pipeline = value(
-        buildPipelineForMaterialShader(
-          `material-raster-demo-${draws}`,
-          { source, paramSchema: [] },
-          {
-            device,
-            pipelineLayout: layout,
-            vertexBuffers: [],
-            colorFormat: 'rgba8unorm',
-            colorFormats: ['rgba8unorm'],
-            depthFormat: 'depth32float',
-            shaderModuleFactory: { createShaderModule: (desc) => immediate(device, desc) },
+        device.createRenderPipeline({
+          label: `material-raster-demo-${draws}`,
+          layout,
+          vertex: { module, entryPoint: 'vs_main', buffers: [] },
+          fragment: {
+            module,
+            entryPoint: 'fs_main',
+            targets: [materialColorTarget('rgba8unorm', resolvedState)],
           },
-          pipelineRenderState(forward.renderState as MaterialRenderState),
-          undefined,
-          'vs_main',
-          'fs_main',
-          undefined,
-          'forward',
-        ),
+          primitive: {
+            topology: 'triangle-list',
+            cullMode: resolvedState?.cullMode ?? 'back',
+            frontFace: resolvedState?.frontFace ?? 'ccw',
+          },
+          depthStencil: materialDepthStencil('depth32float', resolvedState),
+        }),
       );
       pass.setPipeline(pipeline);
       pass.draw(6, 1, 0, 0);

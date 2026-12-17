@@ -1,120 +1,162 @@
-import { World } from '@forgeax/engine/ecs';
 import {
-  addTypedOutputTransformPass,
-  addTypedScenePass,
-  createRenderPipelineTarget,
-  importRenderPipelineSurface,
-  type RenderPipeline,
-} from '@forgeax/engine/render/authoring';
+  CMD_BEGIN_RENDER_PASS,
+  CMD_DRAW_FULLSCREEN,
+  compileKernelRenderPipeline,
+  createPipelineTargets,
+  FrameRecorder,
+  type KernelRenderFeature,
+  type KernelRenderPipeline,
+  ok,
+  type ShaderProgramId,
+} from '@forgeax/engine/render-kernel';
 import { CheckList, defineFeature } from '../../lab/feature';
-import { spawnCamera, spawnStage } from '../../lab/stage';
+import { spawnStage } from '../../lab/stage';
 
 const SCENE_PASS = 'lab-custom-scene';
+const OUTPUT_PASS = 'lab-custom-output';
+const OUTPUT_FEATURE = 'lab-output-transform';
 
-const pipeline: RenderPipeline = {
-  build({ graph, observationCaptureDomains }, topology) {
-    const color = createRenderPipelineTarget(graph, 'lab-color', {
-      format: 'rgba16float',
-      size: 'surface',
-    });
-    if (!color.ok) return color;
-    const depth = createRenderPipelineTarget(graph, 'lab-depth', {
-      format: 'depth32float-stencil8',
-      size: 'surface',
-    });
-    if (!depth.ok) return depth;
-    const scene = addTypedScenePass(graph, {
-      name: SCENE_PASS,
-      color: color.value,
-      depth: depth.value,
-      selector: { LightMode: ['Forward'] },
-      colorClearValues: [[1, 0, 1, 1]],
-    });
-    if (!scene.ok) return scene;
-    const surface = importRenderPipelineSurface(graph, topology);
-    if (!surface.ok) return surface;
-    return addTypedOutputTransformPass(graph, color.value, surface.value.storage, {
-      outputOnly: true,
-      observationCaptureDomains,
+interface CustomPipelineFrame {
+  readonly outputShader: ShaderProgramId;
+}
+
+const outputFeature: KernelRenderFeature<CustomPipelineFrame> = {
+  name: OUTPUT_FEATURE,
+  stage: 'before-present',
+  install(builder, targets) {
+    return builder.addRasterPass(OUTPUT_PASS, {
+      reads: [targets.sceneColor],
+      colorAttachments: [
+        {
+          target: targets.outputTarget,
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearColor: [0, 0, 0, 1],
+        },
+      ],
+      encode(pass, frame) {
+        pass.drawFullscreen(frame.outputShader, 0);
+      },
     });
   },
 };
+
+const pipeline: KernelRenderPipeline<CustomPipelineFrame> = {
+  name: 'lab-custom-kernel-pipeline',
+  build(builder, features) {
+    const color = builder.createTexture('lab-color', { format: 'rgba16float' });
+    if (!color.ok) return color;
+    const depth = builder.createTexture('lab-depth', { format: 'depth32float-stencil8' });
+    if (!depth.ok) return depth;
+    const surface = builder.importSurface('lab-surface', { format: 'bgra8unorm' });
+    if (!surface.ok) return surface;
+
+    const scene = builder.addRasterPass(SCENE_PASS, {
+      colorAttachments: [
+        {
+          target: color.value,
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearColor: [1, 0, 1, 1],
+        },
+      ],
+      depthAttachment: {
+        target: depth.value,
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearDepth: 0,
+      },
+      encode: () => undefined,
+    });
+    if (!scene.ok) return scene;
+
+    const targets = createPipelineTargets({
+      sceneColor: color.value,
+      sceneDepth: depth.value,
+      outputTarget: surface.value,
+    });
+    const installed = builder.installFeatures('before-present', features, targets);
+    if (!installed.ok) return installed;
+    return ok(undefined);
+  },
+};
+
+function countOpcode(words: Uint32Array, expected: number): number {
+  let count = 0;
+  let cursor = 0;
+  while (cursor < words.length) {
+    const header = words[cursor] ?? 0;
+    const len = header >>> 16;
+    if (len === 0) break;
+    if ((header & 0xffff) === expected) count += 1;
+    cursor += len;
+  }
+  return count;
+}
 
 export default defineFeature({
   title: 'Custom RenderPipeline',
   catalog: 'Custom RenderPipeline',
   kind: 'probe',
   summary:
-    'createRenderer(canvas, { pipeline }) installs a construction-time RenderPipeline from @forgeax/engine/render/authoring: a typed scene pass into its own target plus the output transform. Submission stays renderer-owned; App does not forward this option.',
+    'compileKernelRenderPipeline() compiles a declarative KernelRenderPipeline and stage-ordered KernelRenderFeature from @forgeax/engine/render-kernel: a custom scene pass into its own HDR color/depth targets plus an output transform pass.',
   expect:
-    'All checks pass on a hidden canvas: the renderer builds the custom graph (its scene pass and present are recorded, no Standard post stages), the receipt completes, and the observed final image is the magenta clear from the custom pass.',
+    'All checks pass: the pipeline compiles cleanly, inspect() records the custom scene and output passes with a RAW color dependency and no Standard bloom stage, and FrameRecorder captures both raster passes and the fullscreen output draw.',
   async setup({ world, frames }) {
     spawnStage(world);
     await frames(1);
     return {
       async checks() {
         const checks = new CheckList();
-        const [{ createRenderer }, { forgeaxBundlerAdapter }] = await Promise.all([
-          import('@forgeax/engine/runtime'),
-          import('virtual:forgeax/bundler'),
-        ]);
-        const canvas = document.createElement('canvas');
-        canvas.width = 64;
-        canvas.height = 64;
-        const created = await createRenderer(canvas, { pipeline }, forgeaxBundlerAdapter());
+        const compiled = compileKernelRenderPipeline(pipeline, [outputFeature], {
+          surfaceSize: { width: 64, height: 64 },
+        });
         checks.ok(
-          'createRenderer with pipeline ok',
-          created.ok,
-          created.ok ? undefined : created.error.message,
+          'compileKernelRenderPipeline ok',
+          compiled.ok,
+          compiled.ok ? undefined : compiled.error.message,
         );
-        if (!created.ok) return checks.items;
-        const renderer = created.value;
-        const own = new World();
-        spawnCamera(own);
-        const lease = renderer.attach(own);
-        checks.ok('attach ok', lease.ok, lease.ok ? undefined : lease.error.code);
-        if (lease.ok) {
-          const input = { source: lease.value };
-          own.update(1 / 60);
-          renderer.draw(input);
-          renderer.requestObservation?.(['final-display']);
-          own.update(1 / 60);
-          const drawn = renderer.draw(input);
-          checks.ok('draw ok', drawn.ok, drawn.ok ? undefined : drawn.error.code);
-          if (drawn.ok) {
-            const completed = await drawn.value.completed;
-            checks.ok(
-              'receipt completed',
-              completed.ok,
-              completed.ok ? undefined : completed.error.code,
-            );
-            const passes = renderer.inspect().perFramePassNames;
-            checks
-              .ok('custom scene pass recorded', passes.includes(SCENE_PASS), passes.join(','))
-              .ok(
-                'no Standard bloom stage',
-                !passes.some((name) => name.includes('bloom')),
-                passes.join(','),
-              );
-            const observed = await renderer.observe(drawn.value, { include: ['final-display'] });
-            const final = observed.ok ? observed.value.observations?.[0] : undefined;
-            checks.ok(
-              'final image observed',
-              final !== undefined,
-              observed.ok ? 'no observation' : observed.error.code,
-            );
-            if (final !== undefined) {
-              const offset = final.metadata.bytesPerRow * 32 + 32 * 4;
-              const [c0 = 0, c1 = 0, c2 = 0] = final.bytes.subarray(offset, offset + 3);
-              checks.ok(
-                'pixel is the magenta clear',
-                c0 > 200 && c1 < 60 && c2 > 200,
-                `bytes=${c0},${c1},${c2} format=${final.metadata.format}`,
-              );
-            }
-          }
-        }
-        await renderer.dispose();
+        if (!compiled.ok) return checks.items;
+
+        const info = compiled.value.inspect();
+        const passes = info.passes.map((entry) => entry.name);
+        const hasColorRaw = info.dependencies.some(
+          (dep) =>
+            dep.kind === 'RAW' &&
+            dep.resource === 'lab-color' &&
+            dep.fromPass === SCENE_PASS &&
+            dep.toPass === OUTPUT_PASS,
+        );
+        checks
+          .ok('custom scene pass recorded', passes.includes(SCENE_PASS), passes.join(','))
+          .ok('custom output pass recorded', passes.includes(OUTPUT_PASS), passes.join(','))
+          .ok(
+            'no Standard bloom stage',
+            !passes.some((name) => name.includes('bloom')),
+            passes.join(','),
+          )
+          .ok(
+            'feature installed at before-present',
+            info.installedFeatures.some(
+              (feat) => feat.name === OUTPUT_FEATURE && feat.stage === 'before-present',
+            ),
+            JSON.stringify(info.installedFeatures),
+          )
+          .ok('RAW dependency on lab-color', hasColorRaw, JSON.stringify(info.dependencies));
+
+        const recorder = new FrameRecorder();
+        compiled.value.record(recorder, { outputShader: 1 as ShaderProgramId });
+        checks
+          .equal(
+            'two raster passes recorded',
+            countOpcode(recorder.commandSlice, CMD_BEGIN_RENDER_PASS),
+            2,
+          )
+          .equal(
+            'fullscreen output draw recorded',
+            countOpcode(recorder.commandSlice, CMD_DRAW_FULLSCREEN),
+            1,
+          );
         return checks.items;
       },
     };

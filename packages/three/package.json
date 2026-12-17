@@ -344,6 +344,14 @@
       "types": "./dist/addons/loaders/KTX2Loader.d.ts",
       "import": "./dist/addons/loaders/KTX2Loader.mjs"
     },
+    "./addons/loaders/DRACOLoader.js": {
+      "types": "./dist/addons/loaders/DRACOLoader.d.ts",
+      "import": "./dist/addons/loaders/DRACOLoader.mjs"
+    },
+    "./addons/libs/meshopt_decoder.module.js": {
+      "types": "./dist/addons/libs/meshopt_decoder.module.d.ts",
+      "import": "./dist/addons/libs/meshopt_decoder.module.mjs"
+    },
     "./addons/loaders/EXRLoader.js": {
       "types": "./dist/addons/loaders/EXRLoader.d.ts",
       "import": "./dist/addons/loaders/EXRLoader.mjs"
@@ -642,14 +650,12 @@
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-render-kernel": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@types/three": "0.187.0",
     "three": "0.187.0",
     "@forgeax/engine-assets-runtime": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
     "@forgeax/engine-codec": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*"
@@ -681,6 +687,7 @@
   },
   "devDependencies": {
     "@forgeax/engine": "workspace:*",
+    "@forgeax/engine-render-wasm": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "esbuild": "0.28.2"
   }

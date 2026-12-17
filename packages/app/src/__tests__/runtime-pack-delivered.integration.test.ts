@@ -14,7 +14,7 @@ import { materialRecordFixture } from '../../../assets-runtime/src/__tests__/fix
 import { compressZstd } from '../../../codec/src/encode/index.js';
 import { normaliseForPack } from '../../../import/src/import-runner.js';
 import { meshAssetOutputProducer } from '../../../import/src/scriptable-pack-output-producers.js';
-import { createAssetRuntimeAssembly } from '../assets-runtime-assembly.js';
+import { createAssetRuntimeAssembly } from '../asset-runtime-catalog';
 import { assembleRuntimePacks } from '../runtime-packs.js';
 
 const meshGuid = '01900000-0000-7000-8000-000000000951';

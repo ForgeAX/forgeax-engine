@@ -1,80 +1,98 @@
-import { RenderGraphBuilder } from '@forgeax/engine/render-graph';
-import type { RhiCommandEncoder } from '@forgeax/engine/rhi';
-import { type RhiNullDevice, rhi } from '@forgeax/engine/rhi-null';
+import {
+  type BufferId,
+  CMD_COPY_BUFFER,
+  CMD_DISPATCH,
+  CMD_RHI_DRAW_INDIRECT,
+  FrameRecorder,
+  KernelRenderGraphBuilder,
+  type ShaderProgramId,
+} from '@forgeax/engine/render-kernel';
 import { defineFeature } from '../../lab/feature';
+
+interface TypedGraphFrame {
+  readonly seedBuffer: BufferId;
+  readonly indirectBuffer: BufferId;
+  readonly computeShader: ShaderProgramId;
+}
+
+function countRecordedOpcodes(words: Uint32Array): Map<number, number> {
+  const counts = new Map<number, number>();
+  let cursor = 0;
+  while (cursor < words.length) {
+    const header = words[cursor] ?? 0;
+    const opcode = header & 0xffff;
+    const len = header >>> 16;
+    if (len === 0) break;
+    counts.set(opcode, (counts.get(opcode) ?? 0) + 1);
+    cursor += len;
+  }
+  return counts;
+}
 
 export default defineFeature({
   title: 'Typed RenderGraph',
   catalog: 'Typed RenderGraph',
   kind: 'headless',
   summary:
-    'RenderGraphBuilder declares a typed buffer, texture and view plus copy/compute/raster passes, compiles an immutable graph, and records it on the RhiNull device.',
+    'KernelRenderGraphBuilder declares typed imported buffers, a transient texture and subresource view plus copy-buffer/compute/raster passes, compiles an immutable graph, and records bytecode into FrameRecorder.',
   expect:
-    'All checks pass: compile succeeds, inspect() lists the three passes with their kinds, execute records every pass on one encoder, a duplicate pass name is refused, and retire() succeeds.',
+    'All checks pass: compile succeeds, inspect() lists the three passes with their kinds, record() emits copy/dispatch/draw-indirect opcodes into one FrameRecorder, and a duplicate pass name is refused.',
   async run(checks) {
-    const adapter = await rhi.requestAdapter();
-    if (!adapter.ok) return void checks.ok('requestAdapter ok', false, adapter.error.code);
-    const created = await adapter.value.requestDevice();
-    if (!created.ok) return void checks.ok('requestDevice ok', false, created.error.code);
-    const device = created.value as RhiNullDevice;
-
-    const graph = new RenderGraphBuilder<{ readonly encoder: RhiCommandEncoder }>();
-    const data = graph.createBuffer('data', { size: 16 });
+    const graph = new KernelRenderGraphBuilder<TypedGraphFrame>();
+    const seedSrc = graph.importBuffer('seed-src', (frame) => frame.seedBuffer);
+    const data = graph.importBuffer('data', (frame) => frame.indirectBuffer);
     const color = graph.createTexture('color', {
       format: 'rgba8unorm',
-      size: { width: 4, height: 4 },
+      width: 4,
+      height: 4,
     });
-    checks.ok('typed resources declared', data.ok && color.ok);
-    if (!data.ok || !color.ok) return;
-    const view = graph.view(color.value, { label: 'color.view' });
-    if (!view.ok) return void checks.ok('texture view declared', false, view.error.code);
+    checks.ok('typed resources declared', seedSrc.ok && data.ok && color.ok);
+    if (!seedSrc.ok || !data.ok || !color.ok) return;
+    const view = graph.view(color.value, { baseMipLevel: 0, mipLevelCount: 1 });
 
-    const seed = graph.addCopyPass('seed', {
-      accesses: [{ resource: data.value, usage: 'copy-dst' }],
-      encode: ({ encoder, resources }) => {
-        const buffer = resources.buffer(data.value);
-        if (buffer.ok) encoder.clearBuffer(buffer.value);
-      },
+    const seed = graph.addCopyBufferPass('seed', {
+      source: seedSrc.value,
+      destination: data.value,
+      byteLength: 16,
     });
     const simulate = graph.addComputePass('simulate', {
-      accesses: [{ resource: data.value, usage: 'storage-read-write' }],
-      encode: ({ pass }) => pass.dispatchWorkgroups(1),
+      bufferWrites: [data.value],
+      textureWrites: [color.value],
+      encode: (pass, frame) => pass.dispatch(frame.computeShader, 0, 0, 0, 1),
     });
     const draw = graph.addRasterPass('draw', {
-      accesses: [
-        { resource: data.value, usage: 'indirect-read' },
-        { resource: view.value, usage: 'color-attachment' },
-      ],
-      colorAttachments: [{ view: view.value, loadOp: 'clear', storeOp: 'store' }],
-      encode: ({ pass, resources }) => {
-        const args = resources.buffer(data.value);
-        if (args.ok) pass.drawIndirect(args.value, 0);
+      bufferReads: [data.value],
+      colorAttachments: [{ target: view, loadOp: 'load', storeOp: 'store' }],
+      encode: (pass, _frame, resources) => {
+        pass.drawIndirect(resources.buffer(data.value), 0);
       },
     });
     checks.ok('copy/compute/raster passes declared', seed.ok && simulate.ok && draw.ok);
 
-    const duplicate = graph.addComputePass('simulate', { accesses: [], encode: () => undefined });
+    const duplicate = graph.addComputePass('simulate', { encode: () => undefined });
     checks.ok('duplicate pass name refused', !duplicate.ok);
-    if (!duplicate.ok) checks.equal('duplicate code', duplicate.error.code, 'duplicate-pass-name');
+    if (!duplicate.ok)
+      checks.equal('duplicate code', duplicate.error.code, 'kernel-handle-invalid');
 
-    const compiled = graph.compile({ device, surfaceSize: { width: 4, height: 4 } });
+    const compiled = graph.compile({ surfaceSize: { width: 4, height: 4 } });
     if (!compiled.ok) return void checks.ok('compile ok', false, compiled.error.code);
     checks.ok('compile ok', true);
     const passes = compiled.value.inspect().passes.map((pass) => `${pass.name}:${pass.kind}`);
-    checks.equal('inspect() pass kinds', passes, ['seed:copy', 'simulate:compute', 'draw:raster']);
+    checks.equal('inspect() pass kinds', passes, [
+      'seed:copy-buffer',
+      'simulate:compute',
+      'draw:raster',
+    ]);
 
-    const encoder = device.createCommandEncoder({ label: 'typed-graph' });
-    if (!encoder.ok) return void checks.ok('encoder created', false, encoder.error.code);
-    const executed = compiled.value.execute({ encoder: encoder.value });
-    checks.ok('execute ok', executed.ok, executed.ok ? undefined : executed.error.code);
-    checks.ok('encoder.finish ok', encoder.value.finish().ok);
-    checks.equal('recorded GPU passes', device.framePassNames, ['simulate', 'draw']);
-    checks.equal(
-      'one dispatch and one draw',
-      [device.totalDispatchCount, device.totalDrawCount],
-      [1, 1],
-    );
-    const retired = await compiled.value.retire();
-    checks.ok('retire ok', retired.ok);
+    const recorder = new FrameRecorder();
+    compiled.value.record(recorder, {
+      seedBuffer: 1 as BufferId,
+      indirectBuffer: 2 as BufferId,
+      computeShader: 1 as ShaderProgramId,
+    });
+    const opcodes = countRecordedOpcodes(recorder.commandSlice);
+    checks.equal('copy-buffer recorded once', opcodes.get(CMD_COPY_BUFFER), 1);
+    checks.equal('compute dispatch recorded once', opcodes.get(CMD_DISPATCH), 1);
+    checks.equal('draw-indirect recorded once', opcodes.get(CMD_RHI_DRAW_INDIRECT), 1);
   },
 });

@@ -1,13 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { booleanSolids } from '../boolean';
 import { box, cylinder } from '../build';
-import {
-  constraintsOfFace,
-  deriveFeatureConstraints,
-  inspectConstraints,
-} from '../feature-constraints';
-import { filletBox } from '../fillet';
+import { booleanSolids, filletBox } from '../ops';
 import type { Shape } from '../types';
+import { constraintsOfFace, deriveFeatureConstraints, inspectConstraints } from '../validate';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!r.ok) throw new Error(JSON.stringify(r.error));

@@ -1,5 +1,5 @@
 import { defaultAssetDecoderContributions } from '@forgeax/engine';
-import { videoContribution } from '@forgeax/engine/graphics-extras';
+import { videoContribution } from '@forgeax/engine/assets-runtime';
 import { SCRIPTABLE_PACK_ASSET_KINDS } from '@forgeax/engine/pack/source';
 import type { VideoAsset } from '@forgeax/engine/types';
 import { defineFeature } from '../../lab/feature';

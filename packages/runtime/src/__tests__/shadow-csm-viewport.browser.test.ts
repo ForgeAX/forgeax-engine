@@ -3,8 +3,10 @@
 // packages/render/src/__tests__/shadow-partial-cache.dawn.test.ts.
 
 import { describe, expect, it } from 'vitest';
-import { projectDirectionalShadowInspection } from '../../../render/src/assembly/directional-shadow-inspection';
-import { resolveDirectionalShadowBackendAdmission } from '../../../render/src/render-pipeline';
+import {
+  projectDirectionalShadowInspection,
+  resolveDirectionalShadowBackendAdmission,
+} from '../../../render/src/assembly/directional-shadow-inspection';
 
 describe('M3 Browser backend admission', () => {
   it('admits WebGL2 PCSS without changing the cascade layer contract', () => {

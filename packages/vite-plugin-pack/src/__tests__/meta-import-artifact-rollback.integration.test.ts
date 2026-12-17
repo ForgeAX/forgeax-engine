@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DdcEntryStore, DdcLifecycle } from '@forgeax/engine-ddc';
 import { imageImporter } from '@forgeax/engine-image/image-importer';
 import {
   commitImportPublication,
@@ -16,6 +15,7 @@ import {
   calculateCatalogDelta,
   currentProjectionFor,
 } from '@forgeax/engine-pack/build';
+import { DdcEntryStore, DdcLifecycle } from '@forgeax/engine-pack/ddc';
 import type { PackIndexEntry } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it } from 'vitest';
 import { prepareMetaImport, startMetaImport as stageMetaImport } from '../dev/meta-import.js';

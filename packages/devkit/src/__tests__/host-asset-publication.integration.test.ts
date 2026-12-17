@@ -1,8 +1,8 @@
 import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createBackendHost } from '@forgeax/engine-host/backend';
-import { createHostAssembly } from '@forgeax/engine-host/protocol';
+import { createBackendHost } from '@forgeax/engine-devkit/host/backend';
+import { createHostAssembly } from '@forgeax/engine-devkit/host/protocol';
 import { createServer, type ViteDevServer } from 'vite';
 import { expect, it } from 'vitest';
 import {

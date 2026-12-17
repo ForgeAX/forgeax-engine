@@ -1,0 +1,18 @@
+export {
+  computeEyeProjectionMatrices,
+  createXrLabRig,
+  evaluateFittsLawRingTrials,
+  type FittsLawUiEntities,
+  type HandHrtfMultiviewEntities,
+  type MrPassthroughTableEntities,
+  spawnFittsLawUiScene,
+  spawnHandHrtfMultiviewScene,
+  spawnMrPassthroughTableScene,
+  spawnVirtualPitScene,
+  spawnWorkbench3duiScene,
+  stepXrLabFrame,
+  type VirtualPitEntities,
+  type Workbench3duiEntities,
+  type XrLabRig,
+  type XrLabSceneId,
+} from './xr-lab-world.js';

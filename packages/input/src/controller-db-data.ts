@@ -17,7 +17,7 @@
 import bundledControllerDb from '../vendor/gamecontrollerdb.txt';
 
 /** The vendored gamecontrollerdb.txt contents, inlined at build time. */
-export const BUNDLED_CONTROLLER_DB: string = bundledControllerDb as string;
+const BUNDLED_CONTROLLER_DB: string = bundledControllerDb as string;
 
 /** Default loader used by the backend when no override is supplied (D-13). */
 export function loadBundledControllerDb(): Promise<string> {

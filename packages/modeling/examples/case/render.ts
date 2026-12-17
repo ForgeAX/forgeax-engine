@@ -347,8 +347,10 @@ export async function createCaseRenderer(options: {
   readonly checker?: TextureAsset;
   /** Camera near plane in metres; default 0.01. */
   readonly near?: number;
-  /** RHI backend to render through (for example an RHI Debug recorder's `backend.rhi`). */
-  readonly rhi?: NonNullable<Parameters<typeof constructRuntimeRendererHost>[1]>['rhi'];
+  /** Receives the renderer's GPUDevice, for example to attach an RHI Debug recorder. */
+  readonly gpuDeviceObserver?: NonNullable<
+    Parameters<typeof constructRuntimeRendererHost>[1]
+  >['gpuDeviceObserver'];
 }): Promise<CaseRenderer> {
   const { width: WIDTH, height: HEIGHT } = options;
   const manifest = await buildEngineShaderManifest();
@@ -403,7 +405,9 @@ export async function createCaseRenderer(options: {
   try {
     host = await constructRuntimeRendererHost(
       canvas,
-      options.rhi === undefined ? {} : { rhi: options.rhi },
+      options.gpuDeviceObserver === undefined
+        ? {}
+        : { gpuDeviceObserver: options.gpuDeviceObserver },
       { shaderManifestUrl: manifestUrl },
     );
   } finally {

@@ -1,14 +1,7 @@
+import { selectReflectionProbe } from '@forgeax/engine-render';
 import { describe, expect, it } from 'vitest';
-import {
-  REFLECTION_PROBE_IBL_STAGES,
-  selectReflectionProbe,
-} from '@forgeax/engine-render';
 
 describe('ReflectionProbe Browser paired evidence contract', () => {
-  it('keeps PMREM stages ordered before local sampling publication', () => {
-    expect(REFLECTION_PROBE_IBL_STAGES).toEqual(['raw', 'filtered', 'publish']);
-  });
-
   it('selects a box candidate inside and Skylight outside', () => {
     const fact = {
       entityKey: 4,

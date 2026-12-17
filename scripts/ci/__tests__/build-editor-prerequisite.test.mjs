@@ -22,7 +22,7 @@ test('contract declares the source-only payload, toolchain, provenance, and fail
   assert.equal(contract.sourceOnly, true);
   assert.deepEqual(Object.keys(contract.payloadClasses), [
     'engine-dist',
-    'wgpu-wasm',
+    'render-wasm',
     'fbx-wasm',
     'wasm-codec',
   ]);
@@ -61,7 +61,7 @@ test('contract check and manifest digests are deterministic without a wasm toolc
   const input = {
     engineSha: 'a'.repeat(40),
     recursivePins: [{ path: 'forgeax-engine-assets', pin: 'b'.repeat(40) }],
-    payloadClasses: ['engine-dist', 'wgpu-wasm'],
+    payloadClasses: ['engine-dist', 'render-wasm'],
     recipeDigest: checked.recipeDigest,
     lockfileDigest: 'c'.repeat(64),
     toolchain: { node: '22.22.3', pnpm: '12.10.1', rust: '1.93.0', wasmPack: '0.14.0' },
@@ -99,7 +99,7 @@ test('recipe inputs cover every source-build entry and Emscripten bootstrap scri
   const contract = loadContract();
   const recipeInputs = new Set(contract.recipeInputs);
   for (const path of [
-    'packages/wgpu-wasm/build.sh',
+    'packages/render-wasm/build.sh',
     'packages/fbx/scripts/fetch-ufbx.mjs',
     'packages/fbx/scripts/build-wasm.mjs',
     'packages/codec/scripts/build-wasm.mjs',
@@ -118,13 +118,13 @@ test('canonical arguments normalize payload order and preserve the exact SHA ass
     '--engine-sha',
     sha,
     '--payload-classes',
-    'wgpu-wasm,engine-dist,fbx-wasm,wgpu-wasm',
+    'render-wasm,engine-dist,fbx-wasm,render-wasm',
     '--output',
     'out',
   ]);
   assert.equal(parsed.sourceOnly, true);
   assert.equal(parsed.engineSha, sha);
-  assert.deepEqual(parsed.payloadClasses, ['engine-dist', 'fbx-wasm', 'wgpu-wasm']);
+  assert.deepEqual(parsed.payloadClasses, ['engine-dist', 'fbx-wasm', 'render-wasm']);
   assert.equal(parsed.output, resolve('out'));
   assert.throws(
     () => parseArgs(['--engine-sha', sha, '--payload-classes', 'engine-dist', '--output', 'out']),
@@ -161,17 +161,17 @@ test('Editor action keeps the source-only contract while Engine CI owns its fast
   const nextJob = workflow.indexOf('\n  app-shard-0:', coreStart);
   const coreBuild = workflow.slice(coreStart, nextJob);
   assert.doesNotMatch(coreBuild, /build-editor-prerequisite\.mjs/);
-  assert.match(coreBuild, /uses: \.\/\.github\/actions\/prepare-wgpu-wasm/);
+  assert.match(coreBuild, /uses: \.\/\.github\/actions\/prepare-render-wasm/);
   assert.match(coreBuild, /uses: \.\/\.github\/actions\/prepare-fbx-wasm/);
   assert.match(coreBuild, /uses: \.\/\.github\/actions\/prepare-codec-wasm/);
   assert.match(coreBuild, /Build package JavaScript once/);
   assert.match(coreBuild, /Stage core artifact classes[\s\S]*packages\/\*\/dist/);
-  assert.match(coreBuild, /for source in[^\n]*packages\/preview\/assets\/canonical-kit/);
-  assert.match(coreBuild, /engineDistPaths = \[[\s\S]*'packages\/preview\/assets\/canonical-kit'/);
+  assert.match(coreBuild, /for source in[^\n]*packages\/devkit\/assets\/canonical-kit/);
+  assert.match(coreBuild, /engineDistPaths = \[[\s\S]*'packages\/devkit\/assets\/canonical-kit'/);
   assert.ok(
     JSON.parse(
       readFileSync(resolve(ENGINE_ROOT, 'scripts/ci/build-artifact-contract.json'), 'utf8'),
-    ).artifactClasses['engine-dist'].fileClasses.includes('packages/preview/assets/canonical-kit'),
+    ).artifactClasses['engine-dist'].fileClasses.includes('packages/devkit/assets/canonical-kit'),
   );
   assert.match(coreBuild, /Bind core artifact to the checked-out Engine source/);
   assert.match(action, /build-editor-prerequisite\.mjs/);

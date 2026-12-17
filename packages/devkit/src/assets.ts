@@ -5,24 +5,43 @@ import { decodeDocumentText } from '@forgeax/engine-codec';
 import { runCliFbx } from '@forgeax/engine-fbx/cli-fbx';
 import { bakeFont } from '@forgeax/engine-font/cli-font';
 import { runCliGltf } from '@forgeax/engine-gltf/cli-gltf';
-import { directPackCookInput } from '@forgeax/engine-import';
+import { createSceneAssetOutputProducer, directPackCookInput } from '@forgeax/engine-import';
 import { importMeshFile } from '@forgeax/engine-mesh-io';
 import { decodeCatalogWire } from '@forgeax/engine-pack';
 import { createFileSystemPackAuthoringGateway } from '@forgeax/engine-pack/build';
 import { inspectOfflineAsset } from '@forgeax/engine-pack/cli-asset';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
-import { type ScanInventory, type ScanOptions, scanInventory } from '@forgeax/engine-pack/scanner';
+import {
+  type ScanInventory,
+  type ScanOptions,
+  type ScriptablePackSourceDeclaration,
+  scanInventory,
+} from '@forgeax/engine-pack/scanner';
 import { validateMeta } from '@forgeax/engine-pack/schema';
-import { projectDirectPackJson } from '@forgeax/engine-pack/source';
+import {
+  executePackBuild,
+  projectDirectPackJson,
+  projectScriptablePackSceneComponents,
+  resolvePackParameterValues,
+} from '@forgeax/engine-pack/source';
+import {
+  createLazyScriptablePackDefinition,
+  createScriptablePackModuleExecutorPool,
+  createScriptablePackSourceSnapshot,
+  type ScriptablePackModuleExecutorPool,
+  type ScriptablePackPackageBinding,
+  type ScriptablePackSourceSnapshot,
+} from '@forgeax/engine-pack/source-node';
 import {
   createMaterialPackCooker,
   createTextureGeneratorPackCooker,
 } from '@forgeax/engine-shader-compiler';
-import { isValidAssetGuidString, ok } from '@forgeax/engine-types';
+import { err, isValidAssetGuidString, ok, type SceneAsset } from '@forgeax/engine-types';
 import { createParticleCodeNativeCookerFromRoots } from '@forgeax/engine-vfx-compiler';
 import { createDefaultCloudCookers } from './cloud-cookers.js';
 import { verifyDist } from './dist.js';
+import { projectEngineSourceOptions } from './engine-binding.js';
 import { isFilesystemPathWithin } from './filesystem-path.js';
 import { DEFAULT_IMPORTERS } from './importers.js';
 import { commandError, readProjectFacts } from './project.js';
@@ -369,11 +388,89 @@ function messageOf(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
 
-/** Dry-cook direct declarations from the same inventory used for reference verification. */
+interface AssetCheckFailure {
+  pack: string;
+  key: string;
+  kind: string;
+  message: string;
+}
+
+async function checkScriptableScenePack(
+  declaration: ScriptablePackSourceDeclaration,
+  pack: string,
+  host: {
+    readonly sourceSnapshot: ScriptablePackSourceSnapshot;
+    readonly executors: ScriptablePackModuleExecutorPool;
+    readonly packageBinding?: ScriptablePackPackageBinding;
+  },
+): Promise<{
+  readonly checked: number;
+  readonly skipped: boolean;
+  readonly failures: AssetCheckFailure[];
+}> {
+  if (declaration.definition.plugins === true) return { checked: 0, skipped: true, failures: [] };
+  const definition = createLazyScriptablePackDefinition({
+    sourcePath: declaration.sourcePath,
+    definition: declaration.definition,
+    sourceClosure: declaration.sourceClosure,
+    sourceSnapshot: host.sourceSnapshot,
+    executors: host.executors,
+    ...(host.packageBinding === undefined ? {} : { packageBinding: host.packageBinding }),
+  });
+  const values =
+    'parameters' in definition ? resolvePackParameterValues(definition, {}) : undefined;
+  if (values !== undefined && !values.ok) {
+    return {
+      checked: 0,
+      skipped: false,
+      failures: [{ pack, key: '<parameters>', kind: 'pack', message: messageOf(values.error) }],
+    };
+  }
+  let blocked = false;
+  const built = await executePackBuild(definition, {
+    packageId: definition.packageId,
+    async readByGuid() {
+      blocked = true;
+      return err({ code: 'project-check-read-deferred' });
+    },
+    ...(values === undefined ? {} : { values: values.value }),
+  });
+  if (blocked) return { checked: 0, skipped: true, failures: [] };
+  if (!built.ok) {
+    return {
+      checked: 0,
+      skipped: false,
+      failures: [{ pack, key: '<build>', kind: 'pack', message: messageOf(built.error) }],
+    };
+  }
+  const sceneProducer = createSceneAssetOutputProducer(
+    projectScriptablePackSceneComponents(definition.sceneComponents),
+  );
+  const failures: AssetCheckFailure[] = [];
+  let checked = 0;
+  for (const [sourceKey, output] of Object.entries(built.value)) {
+    if (output.kind !== 'scene' || !('entities' in output)) continue;
+    const guid = AssetGuid.format(AssetGuid.derive(definition.packageId, sourceKey));
+    const produced = await sceneProducer.produce({
+      guid,
+      sourceKey,
+      asset: output as SceneAsset,
+    });
+    if (!produced.ok) {
+      failures.push({ pack, key: sourceKey, kind: 'scene', message: messageOf(produced.error) });
+    } else {
+      checked++;
+    }
+  }
+  return { checked, skipped: checked === 0 && failures.length === 0, failures };
+}
+
+/** Dry-cook direct declarations and validate ScriptablePack scene outputs offline. */
 export async function checkProjectAssets(
   projectRoot: string,
   roots: readonly string[],
   inventory: ScanInventory,
+  options: { readonly sourceSnapshot?: ScriptablePackSourceSnapshot } = {},
 ) {
   const cookers = new Map<string, NativeCooker>(
     createDefaultCloudCookers().map((cooker) => [cooker.key, cooker]),
@@ -384,46 +481,89 @@ export async function checkProjectAssets(
     ['particle-effect', () => createParticleCodeNativeCookerFromRoots(roots)],
   ]);
   const skipped: string[] = [];
-  const failures: { pack: string; key: string; kind: string; message: string }[] = [];
+  const failures: AssetCheckFailure[] = [];
   let checked = 0;
-  for (const path of [...inventory.declarations.keys()].sort()) {
-    if (!roots.some((root) => isFilesystemPathWithin(root, path))) continue;
-    const declaration = inventory.declarations.get(path);
-    const pack = relative(projectRoot, path);
-    if (declaration?.format === 'pack.ts') skipped.push(pack);
-    if (declaration?.format !== 'pack.json' || declaration.value.format !== 'direct') continue;
-    for (const asset of projectDirectPackJson(declaration.value).assets) {
-      try {
-        let cooker = cookers.get(asset.kind);
-        if (cooker === undefined) {
-          cooker = factories.get(asset.kind)?.();
-          if (cooker === undefined) continue;
-          cookers.set(asset.kind, cooker);
+  let executors: ScriptablePackModuleExecutorPool | undefined;
+  let scriptableHost:
+    | {
+        readonly sourceSnapshot: ScriptablePackSourceSnapshot;
+        readonly executors: ScriptablePackModuleExecutorPool;
+        readonly packageBinding?: ScriptablePackPackageBinding;
+      }
+    | undefined;
+  try {
+    for (const path of [...inventory.declarations.keys()].sort()) {
+      if (!roots.some((root) => isFilesystemPathWithin(root, path))) continue;
+      const declaration = inventory.declarations.get(path);
+      const pack = relative(projectRoot, path);
+      if (declaration?.format === 'pack.ts') {
+        if (declaration.definition.plugins === true) {
+          skipped.push(pack);
+          continue;
         }
-        await cooker.cook(directPackCookInput(asset, path));
-        checked++;
-      } catch (cause) {
-        failures.push({ pack, key: asset.sourceKey, kind: asset.kind, message: messageOf(cause) });
+        if (scriptableHost === undefined) {
+          const engineOptions = await projectEngineSourceOptions(projectRoot);
+          executors = createScriptablePackModuleExecutorPool({
+            maxWorkers: 1,
+            maxTasksPerWorker: 16,
+          });
+          scriptableHost = {
+            sourceSnapshot: options.sourceSnapshot ?? createScriptablePackSourceSnapshot(),
+            executors,
+            ...(engineOptions.packageBinding === undefined
+              ? {}
+              : { packageBinding: engineOptions.packageBinding }),
+          };
+        }
+        const report = await checkScriptableScenePack(declaration, pack, scriptableHost);
+        checked += report.checked;
+        failures.push(...report.failures);
+        if (report.skipped) skipped.push(pack);
+        continue;
+      }
+      if (declaration?.format !== 'pack.json' || declaration.value.format !== 'direct') continue;
+      for (const asset of projectDirectPackJson(declaration.value).assets) {
+        try {
+          let cooker = cookers.get(asset.kind);
+          if (cooker === undefined) {
+            cooker = factories.get(asset.kind)?.();
+            if (cooker === undefined) continue;
+            cookers.set(asset.kind, cooker);
+          }
+          await cooker.cook(directPackCookInput(asset, path));
+          checked++;
+        } catch (cause) {
+          failures.push({
+            pack,
+            key: asset.sourceKey,
+            kind: asset.kind,
+            message: messageOf(cause),
+          });
+        }
       }
     }
+  } finally {
+    await executors?.dispose();
   }
   return { checked, skipped, failures };
 }
 
 export async function checkProjectSources(facts: ProjectFacts) {
   try {
-    const scanned = await scanProjectSources(facts, projectSourceRoots(facts));
+    const sourceSnapshot = createScriptablePackSourceSnapshot();
+    const scanned = await scanProjectSources(facts, projectSourceRoots(facts), { sourceSnapshot });
     if (!scanned.ok) return rejectCommand(projectSourceFailure(scanned.error));
     const roots = facts.assetRoots.map((root) => resolve(facts.root, root));
     const { checked, skipped, failures } = await checkProjectAssets(
       facts.root,
       roots,
       scanned.value,
+      { sourceSnapshot },
     );
     if (failures.length > 0)
       return fail(
         'project-assets-invalid',
-        'every authored material and particle-effect to cook offline',
+        'every authored asset and scene Pack to pass offline validation',
         'Fix the listed assets (see detail.failures) and rerun project check; dev start would fail on the same rows.',
         { checked, failures },
       );

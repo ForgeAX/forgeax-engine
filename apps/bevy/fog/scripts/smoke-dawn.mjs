@@ -28,7 +28,7 @@ const TEMPORAL_SETTLE_FRAMES = 34;
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (error) {
   console.error('[smoke-dawn] unavailable: webgpu import failed: ' + (error instanceof Error ? error.message : String(error)));
   process.exit(1);
@@ -167,8 +167,7 @@ const { Transform } = await import('@forgeax/engine-scene');
 const fogScene = JSON.parse(readFileSync(resolve(appRoot, 'src/fog-scene.json'), 'utf8'));
 const appResult = await createApp(
   mockCanvas,
-  {
-    platform: createSmokePlatform(mockCanvas),
+  { platform: createSmokePlatform(mockCanvas),
     standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,
       volumetricFog: { quality: 'high', depth: 64, tileSize: 4 },

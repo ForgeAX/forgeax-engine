@@ -29,7 +29,6 @@ results, not a requirement to repeat every past experiment.
 | Prepare independent native contacts on Android | Multi-touch |
 | WASM growth, native completion or resources not retiring | Memory diagnosis |
 | Slow frames, host contention, UI/scene CPU and GPU attribution | Performance |
-| Reusable Engine optimization techniques or offline CPU/GPU and A/B analysis | [Engine performance](../forgeax-engine-performance/SKILL.md) |
 | Repeatable walk/run/jump and camera rotation with completed-frame timing | Gameplay benchmark |
 | HTML/CSS layout, glyphs, controls and GPU UI parity | Blitz |
 | Joystick, run, jump, camera and input cancellation | Mobile game |
@@ -41,51 +40,9 @@ results, not a requirement to repeat every past experiment.
 | Decide what a result proves and publish evidence | Verification |
 | Check official authorities or dated qualification | Sources |
 
-## Keep the actual game authoritative
+## Quick start & workflow
 
-Confirm `compileType: "game"`, the project path on the DevTools machine, AppID
-and intended target. Reuse supplied values. Read the installed official skill
-version, check its status, and resolve actual login/client setup through its UI.
-For a QR that needs the user, show the real image and send an explicit input
-notification; a progress image alone can be missed.
-
-Build through the owning Engine/DevKit producer. Preserve the complete matched
-WASM/glue/provenance and artifact inventory. A successful import, preview upload,
-fixture or standalone GL fence cannot substitute for the ordinary
-App/World/Catalog path and completed Renderer scene frames.
-
-Choose the cheapest environment that reproduces the failure. A Mac browser
-using hardware WebGL can accelerate owner fixes; an official simulator checks
-its native Host, and a phone checks its own runtime/driver. A phone-only failure
-needs direct phone evidence without an unchanged simulator detour. Record the
-actual target and backend on every result. Honor the user's current priority.
-
-Default iteration is an owner regression, then the complete ordinary game in the
-official simulator, then the phone. Shared CPU work, Bundle validation and startup
-logic should be reproduced locally before another long phone cycle. Once that
-simulator path is healthy, use the phone for native download/network, device GPU,
-touch, lifecycle and final FPS evidence; simulator throughput cannot qualify a
-phone's budget. If a failure is already proven phone-only, retain that simulator
-control and diagnose the failing target directly.
-
-Rendering failures without a named startup/asset cause follow
-[forgeax-engine-rhi-debug](../forgeax-engine-rhi-debug/SKILL.md): capture the
-failing frame and inspect its work/resources before speculative shader changes.
-For performance, first establish host headroom and a repeatable workload;
-separate correctness capture, intrusive profiling and uninstrumented acceptance.
-
-Keep one owned simulator active and close it when unused. Preserve other sessions'
-projects and phone activity. Observe foreground before native input and stop when
-the target changes. Match input coordinates to a reviewed current screenshot.
-
-Turn reproduced owner failures into narrow regressions; reuse unchanged builds
-and assets. Keep commands, source identity, actual interactions, completed frames,
-original failures and reviewed screenshots together. Publish only sanitized
-results with accessible image links. Account state, AppIDs, device identities,
-QR images and raw logs remain outside tracked sources.
-
-Extend the owning diagnostic entrypoint when evidence is missing. Keep collection,
-bounded transport, cleanup, tests and interpretation together in this directory;
-graduate a successful temporary probe into that path before relying on it again.
-Do not make routine investigations depend on generated-chunk edits or private
-globals. Keep unavailable capabilities and incomplete reports visible.
+1. Build the WeChat Mini Game bundle from the game root via the Engine CLI (`pnpm exec forgeax help project package --json` for target flags) so the WASM/glue/asset bundle closure stays aligned.
+2. Confirm `compileType: "game"`, the project path, AppID, and target in WeChat DevTools (using Tencent's installed `wechatide-skill` for official DevTools CLI operations).
+3. Debug in the cheapest environment that reproduces the issue: desktop browser WebGL for gameplay/logic, WeChat simulator for native Host/UI/bundle startup, and a real device for GPU drivers, touch, network and frame-rate checks.
+4. For rendering defects without an obvious startup/asset error, capture a frame with [forgeax-engine-rhi-debug](../forgeax-engine-rhi-debug/SKILL.md). Keep AppIDs, account state, QR images and raw logs out of tracked sources.

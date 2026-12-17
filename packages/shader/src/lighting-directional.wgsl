@@ -8,6 +8,9 @@
 #ifdef SHEEN_AVAILABLE
 #import forgeax_pbr::sheen::{SheenLayer, evaluateDirectSheen}
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+#import forgeax_pbr::clearcoat::{ClearcoatLayer, evaluateClearcoatDirect, evaluateClearcoatDirectFromTerms}
+#endif
 
 // Directional BRDF and layered CSM receiver. Native CSM shares a bounded
 // caster-depth budget with authored normal offsets, then compares the receiver
@@ -442,6 +445,9 @@ fn evalDirectionalNoShadowLobes(
 #ifdef SHEEN_AVAILABLE
   sheen : SheenLayer,
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+  clearcoat : ClearcoatLayer,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
@@ -497,8 +503,22 @@ fn evalDirectionalNoShadowLobes(
   return eyeDirectLobes(l, nDotL, diffuse, specular, view.lightColor, F0, vDotH);
 #else
   let transmitted = transmission * thinSurfaceTransmission(signedNDotL, viewDotLight);
-  return DirectLobes((diffuse + specular) * view.lightColor * nDotL + transmitted * view.lightColor,
-    diffuse * view.lightColor * nDotL, specular * view.lightColor * nDotL + transmitted * view.lightColor);
+  var baseDiffuseLit = diffuse * view.lightColor * nDotL;
+  var baseSpecularLit = specular * view.lightColor * nDotL + transmitted * view.lightColor;
+#ifdef CLEARCOAT_AVAILABLE
+  if (clearcoat.factor > 0.0) {
+    let ccSignedNoL = dot(clearcoat.normal, l);
+    let ccNoL = max(ccSignedNoL, 0.0);
+    var cc = evaluateClearcoatDirect(clearcoat, viewDir, l, 1.0);
+    if (view.sunSourceRadius > 0.0) {
+      let ccDisc = sunDiscSpecularTerms(ccSignedNoL, dot(clearcoat.normal, viewDir), viewDotLight, view.sunSourceRadius, max(clearcoat.alpha, 0.0004));
+      cc = evaluateClearcoatDirectFromTerms(clearcoat, ccNoL, ccDisc.x, ccDisc.y, ccDisc.z);
+    }
+    baseDiffuseLit = baseDiffuseLit * cc.baseScale;
+    baseSpecularLit = baseSpecularLit * cc.baseScale + view.lightColor * cc.coatSpecular;
+  }
+#endif
+  return DirectLobes(baseDiffuseLit + baseSpecularLit, baseDiffuseLit, baseSpecularLit);
 #endif
 #endif
 }
@@ -523,6 +543,9 @@ fn evalDirectionalNoShadow(
 #ifdef SHEEN_AVAILABLE
     SheenLayer(),
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+    ClearcoatLayer(),
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
@@ -535,7 +558,7 @@ fn directionalCascadeBlend(layer: u32, count: u32, viewDepth: f32) -> f32 {
   let split = view.splitPlanes[layer].x;
   let width = split * view.cascadeBlend;
   if (layer + 1u >= count || !(width > 0.0)) { return 0.0; }
-  return clamp(1.0 - (split - viewDepth) / width, 0.0, 1.0);
+  return smoothstep(0.0, 1.0, 1.0 - (split - viewDepth) / width);
 }
 
 #ifdef DIRECTIONAL_PCSS_AVAILABLE
@@ -713,7 +736,7 @@ fn evalDirectionalVolumeShadowFactor(
   if (blendWidth <= 0.0) {
     return current;
   }
-  let blend = clamp(1.0 - (view.splitPlanes[layer].x - viewDepth) / blendWidth, 0.0, 1.0);
+  let blend = smoothstep(0.0, 1.0, 1.0 - (view.splitPlanes[layer].x - viewDepth) / blendWidth);
   let next = _sampleShadowForCascade(worldPos, layer + 1u, vec3<f32>(0.0), lightDirection, 0u, vec2<f32>(0.0));
   return mix(current, next, blend);
 }

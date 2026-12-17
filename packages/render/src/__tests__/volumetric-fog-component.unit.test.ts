@@ -1,11 +1,6 @@
 import type { EntityHandle } from '@forgeax/engine-ecs';
 import { describe, expect, it } from 'vitest';
-import {
-  type VolumetricFogAuthoring,
-  VolumetricFogSamplingValue,
-  validateVolumetricFog,
-  volumetricFogSamplingLane,
-} from '../volume/component';
+import { type VolumetricFogAuthoring, validateVolumetricFog } from '../volume/component';
 
 const density = {
   guid: 'density-guid',
@@ -132,12 +127,5 @@ describe('VolumetricFog authoring contract', () => {
     expect(!bounds.ok && bounds.error.code).toBe('volume-invalid-bounds');
     const anisotropy = validateVolumetricFog({ ...uniform, anisotropy: 1 });
     expect(!anisotropy.ok && anisotropy.error.code).toBe('volume-invalid-parameters');
-  });
-
-  it('packs uniform into its own shader lane above every textured mode', () => {
-    expect(VolumetricFogSamplingValue.uniform).toBe(3);
-    expect(
-      (['noise', 'density', 'density-albedo', 'uniform'] as const).map(volumetricFogSamplingLane),
-    ).toEqual([0, 1, 2, 3]);
   });
 });

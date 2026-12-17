@@ -1,9 +1,8 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
-import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import type { Tape } from '../protocol/types';
 import { openReplay, type ReplayBackend, type ReplayBenchmarkOptions } from '../replay/session';
 import { matchPasses } from '../replay/timing-compare';
+import { compileStubShaderModule, createStubGpuDevice } from './helpers/stub-gpu-device';
 
 function computePass(id: string, label: string): Tape['events'] {
   return [
@@ -32,50 +31,37 @@ const tape: Tape = {
   blobs: [{ hash: 'payload', bytes: new Uint8Array([1, 2, 3, 4]), compression: 'none' }],
 };
 
-/** Fills a mapped timestamp readback; the default leaves every query unwritten (zero). */
 type TickFill = (ticks: BigUint64Array) => void;
 
-/** A null device that claims timestamps; mapped readbacks hold `fill`'s ticks. */
-async function timestampBackend(
-  onCreateBuffer?: (desc: { readonly usage?: number | undefined }) => void,
+function timestampBackend(
+  onCreateBuffer?: (desc: GPUBufferDescriptor) => void,
   fill?: TickFill,
-): Promise<ReplayBackend> {
-  const adapter = await rhi.requestAdapter();
-  if (!adapter.ok) throw new Error(adapter.error.hint);
-  const device = await adapter.value.requestDevice();
-  if (!device.ok) throw new Error(device.error.hint);
-  const gpu = device.value;
-  vi.spyOn(gpu, 'caps', 'get').mockReturnValue({
-    ...gpu.caps,
-    timestampQuery: true,
-    timestampPeriodNanoseconds: 1,
+): ReplayBackend {
+  const gpu = createStubGpuDevice({
+    features: ['timestamp-query'],
+    timestampPeriod: 1,
   });
-  const createQuerySet = gpu.createQuerySet.bind(gpu);
-  vi.spyOn(gpu, 'createQuerySet').mockImplementation((desc) =>
-    createQuerySet({ ...desc, type: 'occlusion' }),
-  );
   const createBuffer = gpu.createBuffer.bind(gpu);
   vi.spyOn(gpu, 'createBuffer').mockImplementation((desc) => {
     onCreateBuffer?.(desc);
     const created = createBuffer(desc);
-    if (created.ok) mapToTicks(created.value, desc.size ?? 0, fill);
+    if ((desc.usage & 0x01) !== 0) mapToTicks(created, desc.size ?? 0, fill);
     return created;
   });
-  return { device: gpu, createShaderModule };
+  return { device: gpu, createShaderModule: compileStubShaderModule };
 }
 
-/** The null device cannot map; each map of a readback buffer gets freshly filled ticks. */
-function mapToTicks(buffer: object, size: number, fill: TickFill | undefined): void {
-  Object.defineProperty(buffer, 'mapAsync', {
-    value: async () => {
-      const range = new ArrayBuffer(size);
-      fill?.(new BigUint64Array(range, 0, Math.floor(size / 8)));
-      return ok({ getMappedRange: () => ok(range), unmap: () => undefined });
-    },
-  });
+function mapToTicks(buffer: GPUBuffer, size: number, fill: TickFill | undefined): void {
+  let latestRange = new ArrayBuffer(size);
+  buffer.mapAsync = async () => {
+    latestRange = new ArrayBuffer(size);
+    fill?.(new BigUint64Array(latestRange, 0, Math.floor(size / 8)));
+    return undefined;
+  };
+  buffer.getMappedRange = () => latestRange;
+  buffer.unmap = () => undefined;
 }
 
-/** Every begin/end query pair gets an interval of `duration()` ticks, passes back to back. */
 function sequentialTicks(duration: (pair: number) => number): TickFill {
   return (ticks) => {
     let clock = 1000n;
@@ -95,12 +81,13 @@ interface TraceOptions extends ReplayBenchmarkOptions {
 async function traceReplay(options: TraceOptions) {
   const trace: string[] = [];
   const { skipLabel, fill, ...benchmark } = options;
-  const backend = await timestampBackend(() => trace.push('buffer'), fill);
+  const backend = timestampBackend(() => trace.push('buffer'), fill);
   const queue = backend.device.queue;
   const submit = queue.submit.bind(queue);
   vi.spyOn(queue, 'submit').mockImplementation((buffers) => {
-    trace.push(`submit:${buffers.length}`);
-    return submit(buffers);
+    const list = [...buffers];
+    trace.push(`submit:${list.length}`);
+    return submit(list);
   });
   const done = queue.onSubmittedWorkDone.bind(queue);
   vi.spyOn(queue, 'onSubmittedWorkDone').mockImplementation(() => {
@@ -128,13 +115,11 @@ async function traceReplay(options: TraceOptions) {
   }
 }
 
-/** Tape-replay submissions only: from the recorded queue write up to the timestamp resolve buffer. */
 function frameSubmissions(trace: readonly string[]): string[] {
   const tail = trace.slice(trace.indexOf('write'));
   return tail.slice(0, tail.indexOf('buffer'));
 }
 
-/** Steps after the first recorded queue write, up to the next write, wait or buffer creation. */
 function replaySubmissions(trace: readonly string[]): string[] {
   const tail = trace.slice(trace.indexOf('write'));
   const end = tail.findIndex(
@@ -143,8 +128,8 @@ function replaySubmissions(trace: readonly string[]): string[] {
   return end < 0 ? tail : tail.slice(0, end);
 }
 
-describe('replay GPU benchmark', () => {
-  it('submits the frame once without isolation and waits for each readback when reloading', async () => {
+describe('replay pass benchmark', () => {
+  it('submits the recorded frame as one command buffer when reloading', async () => {
     const { trace, result } = await traceReplay({ restore: 'reload' });
     expect(frameSubmissions(trace)).toEqual(['write', 'submit:1']);
     expect(result).toMatchObject({ warmup: 0, repeat: 1, isolate: false });
@@ -157,18 +142,13 @@ describe('replay GPU benchmark', () => {
     const { trace, result } = await traceReplay({ repeat: 6 });
     expect(result.restore).toMatchObject({ mode: 'steady', pipelineDepth: 4 });
     expect(result.base.samples).toHaveLength(6);
-    // frame submit, then its timestamp resolve; no wait sits between replays.
     expect(replaySubmissions(trace)).toEqual(['write', 'submit:1', 'submit:1']);
     expect(trace.includes('wait')).toBe(false);
-    // two timestamp banks and their staging buffers once, plus the tape's own
-    // per-frame buffer (created by an event, not bootstrap) once per replay.
     expect(trace.filter((step) => step === 'buffer')).toHaveLength(4 + 6);
   });
 
   it('isolates every pass in its own submission and drains the queue after each', async () => {
     const { trace, result } = await traceReplay({ isolate: true });
-    // before pass 0 | pass 0 | between | pass 1 | after pass 1, each followed by a wait;
-    // the recorded queue write still precedes all of them.
     expect(frameSubmissions(trace)).toEqual([
       'write',
       ...Array.from({ length: 5 }, () => ['submit:1', 'wait']).flat(),
@@ -230,7 +210,6 @@ describe('replay GPU benchmark', () => {
       skipLabel: '^shadow$',
       fill: sequentialTicks(() => 100),
     });
-    // skipping shadow removes its 100 ticks from the union every round.
     expect(result.ablated?.delta.union.p50).toBe(100);
     expect(result.ablated?.unionVerdict).toMatchObject({ significant: true, ci: { low: 100 } });
   });
@@ -256,13 +235,13 @@ describe('replay GPU benchmark', () => {
       ],
     };
     const usages: number[] = [];
-    const backend = await timestampBackend((desc) => usages.push(desc.usage ?? 0));
+    const backend = timestampBackend((desc) => usages.push(desc.usage ?? 0));
     const copies = vi.fn();
     const createEncoder = backend.device.createCommandEncoder.bind(backend.device);
     vi.spyOn(backend.device, 'createCommandEncoder').mockImplementation((desc) => {
       const encoder = createEncoder(desc);
-      if (encoder.ok && desc?.label === 'rhi-debug:steady-restore')
-        vi.spyOn(encoder.value, 'copyBufferToBuffer').mockImplementation(copies);
+      if (desc?.label === 'rhi-debug:steady-restore')
+        vi.spyOn(encoder, 'copyBufferToBuffer').mockImplementation(copies);
       return encoder;
     });
     const replay = (await openReplay(seeded, backend)).unwrap();
@@ -272,7 +251,6 @@ describe('replay GPU benchmark', () => {
       steady: { buffers: 1, textures: 0, bytes: 16, unrestored: [] },
     });
     expect(copies).toHaveBeenCalledTimes(4);
-    // the seeded buffer gains COPY_SRC | COPY_DST once and is never re-created per replay.
     expect(usages.filter((usage) => usage === (0x80 | 0x4 | 0x8))).toHaveLength(1);
     (await replay.dispose()).unwrap();
   });
@@ -294,7 +272,7 @@ describe('replay GPU benchmark', () => {
         events.at(-1) as Tape['events'][number],
       ],
     };
-    const replay = (await openReplay(destroying, await timestampBackend())).unwrap();
+    const replay = (await openReplay(destroying, timestampBackend())).unwrap();
     const result = (await replay.benchmarkPasses({ warmup: 0, repeat: 1 })).unwrap();
     expect(result.restore).toMatchObject({ mode: 'reload', pipelineDepth: 0 });
     expect(result.restore.fallbackReason).toMatch(/destroys bootstrap resource buf:boot/);
@@ -302,7 +280,7 @@ describe('replay GPU benchmark', () => {
   });
 
   it('rejects a benchmark without measured replays', async () => {
-    const backend = await timestampBackend();
+    const backend = timestampBackend();
     const replay = (await openReplay(tape, backend)).unwrap();
     const result = await replay.benchmarkPasses({ repeat: 0 });
     expect(result.ok).toBe(false);
@@ -321,15 +299,14 @@ describe('replay comparison', () => {
       };
     };
     const baseline = (
-      await openReplay(tape, await timestampBackend(undefined, tagged('A', 100)))
+      await openReplay(tape, timestampBackend(undefined, tagged('A', 100)))
     ).unwrap();
     const candidate = (
-      await openReplay(tape, await timestampBackend(undefined, tagged('B', 150)))
+      await openReplay(tape, timestampBackend(undefined, tagged('B', 150)))
     ).unwrap();
     const result = (
       await baseline.compareWith(candidate, { warmup: 0, repeat: 8, pipelineDepth: 1 })
     ).unwrap();
-    // depth 1 maps once per replay; chunks of 2 replays run A B, B A, A B, B A.
     expect(order.join('')).toBe('AABBBBAAAABBBBAA');
     expect(result).toMatchObject({ repeat: 8, chunk: 2, isolate: false });
     expect(result.baseline.restore.mode).toBe('steady');
@@ -346,7 +323,7 @@ describe('replay comparison', () => {
   });
 
   it('refuses to compare a session with itself', async () => {
-    const replay = (await openReplay(tape, await timestampBackend())).unwrap();
+    const replay = (await openReplay(tape, timestampBackend())).unwrap();
     expect((await replay.compareWith(replay)).ok).toBe(false);
     (await replay.dispose()).unwrap();
   });

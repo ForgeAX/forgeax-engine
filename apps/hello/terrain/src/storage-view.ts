@@ -2,7 +2,7 @@ import type { App } from '@forgeax/engine-app';
 import { createMeshBuilder } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/source';
-import { createBrowserFileStore, createBrowserRecordStore } from '@forgeax/engine-platform-browser';
+import { createBrowserFileStore, createBrowserRecordStore } from '@forgeax/engine-platform/browser';
 import { Camera, Materials, MeshFilter, MeshRenderer, perspective } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { terrainHeight } from '@forgeax/engine-terrain';

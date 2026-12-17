@@ -24,6 +24,11 @@ struct WaterWaveResult {
   compression: f32,
 };
 
+struct WaterWaveShading {
+  wave: WaterWaveResult,
+  slopeVariance: f32,
+};
+
 struct WaterMeshTileVertex {
   position: vec3<f32>,
   waveRelativeXZ: vec2<f32>,
@@ -450,11 +455,20 @@ fn evaluateWaterWavesForward(bodyIndex: u32, tileOffsetXZ: vec2<f32>, depthM: f3
 }
 
 fn evaluateWaterWavesAtAttenuation(bodyIndex: u32, tileOffsetXZ: vec2<f32>, attenuation: f32, timeSeconds: f32) -> WaterWaveResult {
+  return evaluateWaterWaveShading(bodyIndex, tileOffsetXZ, attenuation, timeSeconds, vec2<f32>(0.0), vec2<f32>(0.0)).wave;
+}
+
+fn evaluateWaterWaveShading(
+  bodyIndex: u32, tileOffsetXZ: vec2<f32>, attenuation: f32, timeSeconds: f32,
+  pixelDxXZ: vec2<f32>, pixelDyXZ: vec2<f32>,
+) -> WaterWaveShading {
   let body = waterBodyData[bodyIndex];
+  let filterSlopes = any(pixelDxXZ != vec2<f32>(0.0)) || any(pixelDyXZ != vec2<f32>(0.0));
   var displacement = vec3<f32>(0.0);
   var velocity = vec3<f32>(0.0);
   var waveNormal = vec3<f32>(0.0);
   var horizontalGradient = vec3<f32>(0.0);
+  var slopeVariance = 0.0;
   for (var waveIndex = body.waveRange.x; waveIndex < body.waveRange.x + body.waveRange.y; waveIndex += 1u) {
     let wave = waterGerstnerWaves[waveIndex];
     let direction = wave.directionAmplitude.xy;
@@ -471,13 +485,27 @@ fn evaluateWaterWavesAtAttenuation(bodyIndex: u32, tileOffsetXZ: vec2<f32>, atte
     let wka = amplitude * k;
     horizontalGradient += gpuQ * wka * cosine * vec3<f32>(direction.x * direction.x, direction.x * direction.y, direction.y * direction.y);
     let solveNormalZ = cosine * wave.steepnessKOmegaGpuQ.x * clamp((wave.directionAmplitude.z * 50.0) / max(wave.directionAmplitude.w, 0.000001), 0.0, 1.0);
-    waveNormal += vec3<f32>(sine * wka * direction.x, solveNormalZ, sine * wka * direction.y);
+    var resolvedWeight = 1.0;
+    if (filterSlopes) {
+      let cyclesPerPixel = k * max(abs(dot(pixelDxXZ, direction)), abs(dot(pixelDyXZ, direction))) / 6.283185307179586;
+      // Smoothly transfer slope energy near the pixel's Nyquist limit.
+      resolvedWeight = 1.0 - smoothstep(0.25, 0.65, cyclesPerPixel);
+      slopeVariance += 0.5 * wka * wka * (1.0 - resolvedWeight * resolvedWeight);
+    }
+    waveNormal += vec3<f32>(sine * wka * direction.x, solveNormalZ, sine * wka * direction.y) * resolvedWeight;
   }
   let normal = normalize(vec3<f32>(waveNormal.x, 1.0 - waveNormal.y, waveNormal.z));
   // 1 - the minimum eigenvalue of the horizontal Gerstner Jacobian.
   let compression = max(0.0, 0.5 * (horizontalGradient.x + horizontalGradient.z
     + length(vec2<f32>(horizontalGradient.x - horizontalGradient.z, 2.0 * horizontalGradient.y))));
-  return WaterWaveResult(displacement, normal, velocity, compression);
+  return WaterWaveShading(WaterWaveResult(displacement, normal, velocity, compression), slopeVariance);
+}
+
+fn waterRoughnessWithSlopeVariance(roughness: f32, slopeVariance: f32) -> f32 {
+  if (slopeVariance <= 0.0) { return roughness; }
+  let alpha = roughness * roughness;
+  // Isotropic approximation for the existing GGX PMREM, which takes perceptual roughness.
+  return sqrt(sqrt(min(1.0, alpha * alpha + slopeVariance)));
 }
 
 fn evaluateWaterWaveTemporalVelocity(bodyIndex: u32, tileOffsetXZ: vec2<f32>, depthM: f32) -> vec3<f32> {

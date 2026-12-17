@@ -1,5 +1,5 @@
+import { VideoPlayer } from '@forgeax/engine-assets-runtime';
 import type { Component, World } from '@forgeax/engine-ecs';
-import { VideoPlayer } from '@forgeax/engine-graphics-extras';
 import {
   Camera,
   DirectionalLight,

@@ -46,9 +46,10 @@ function must<T>(value: T | undefined | null, label: string): T {
   return value;
 }
 
-function createSkinHarness(): {
+function createSkinHarness(supportsScene4Bgl = true): {
   readonly sink: ThreeDirectSceneSink;
   readonly skinUploads: RecordedSkinUpload[];
+  readonly rendererSkinUploads: RecordedSkinUpload[];
   readonly commits: RecordedCommit[];
   readonly resetFrameLog: () => void;
 } {
@@ -57,6 +58,7 @@ function createSkinHarness(): {
   let nextObjectId = 1;
   let sceneRevision = 0;
   const skinUploads: RecordedSkinUpload[] = [];
+  const rendererSkinUploads: RecordedSkinUpload[] = [];
   const commits: RecordedCommit[] = [];
 
   const sceneSource = {
@@ -80,7 +82,13 @@ function createSkinHarness(): {
         setInstanceParams(params: readonly SceneInstanceParams[]) {
           for (const p of params) rec.params.push({ ...p });
         },
-        setSkinJoints() {},
+        setSkinJoints(slotOffset: number, jointMatrices: Float32Array, jointCount?: number) {
+          const count = jointCount ?? Math.floor(jointMatrices.length / 16);
+          skinUploads.push({
+            slotOffset,
+            joints: Float32Array.from(jointMatrices.subarray(0, count * 16)),
+          });
+        },
       };
       cb(writer);
       commits.push(rec);
@@ -102,7 +110,7 @@ function createSkinHarness(): {
   const meshRecords = new Map<string, Record<string, unknown>>();
   const matRecords = new Map<string, Record<string, unknown>>();
   const renderer = {
-    supportsScene4Bgl: true,
+    supportsScene4Bgl,
     supportsShaderRegister: true,
     createSceneSource: () => ok(sceneSource),
     ensureMesh(input: {
@@ -146,7 +154,7 @@ function createSkinHarness(): {
     removeMesh() {},
     removeMaterial() {},
     setSkinJoints(slotOffset: number, joints: Float32Array) {
-      skinUploads.push({ slotOffset, joints: Float32Array.from(joints) });
+      rendererSkinUploads.push({ slotOffset, joints: Float32Array.from(joints) });
     },
   } as unknown as KernelStandardSceneRenderer;
 
@@ -155,9 +163,11 @@ function createSkinHarness(): {
   return {
     sink,
     skinUploads,
+    rendererSkinUploads,
     commits,
     resetFrameLog() {
       skinUploads.length = 0;
+      rendererSkinUploads.length = 0;
     },
   };
 }
@@ -234,8 +244,9 @@ describe('ThreeDirectSceneSink uploadSkinnedJoints fast paths', () => {
     expect(Array.from(upload.joints)).toEqual(Array.from(computeReferenceJoints(mesh)));
   });
 
-  it('Tier 2: attached bindMode (identity bindMatrix, affine world^-1 bindMatrixInverse) matches oracle', () => {
-    const { sink, skinUploads } = createSkinHarness();
+  it('Tier 2: attached bindMode (identity bindMatrix) uses world-space joints on 4-BGL and affine bindInv oracle on fallback', () => {
+    // 4-BGL world-space fast path: uploads raw boneMatrices directly (world * world^-1 cancels).
+    const { sink, skinUploads } = createSkinHarness(true);
     const scene = new Scene();
     const { root, bones } = createBoneChain(6);
     const skeleton = new Skeleton(bones);
@@ -255,11 +266,23 @@ describe('ThreeDirectSceneSink uploadSkinnedJoints fast paths', () => {
     expect(res.ok).toBe(true);
     expect(skinUploads).toHaveLength(1);
     const upload = must(skinUploads[0], 'upload 0');
-    expectFloatArrayClose(upload.joints, computeReferenceJoints(mesh), 1e-5);
+    const rawBones = must(skeleton.boneMatrices, 'boneMatrices');
+    expectFloatArrayClose(upload.joints, rawBones.subarray(0, 6 * 16), 1e-5);
+
+    // Fallback (non-4-BGL) exercises writeAffineBindInvJoints and matches oracle bit-for-bit.
+    const fb = createSkinHarness(false);
+    expect(fb.sink.syncScene(scene, { shadowMapEnabled: false, updateMatrices: true }).ok).toBe(
+      true,
+    );
+    expectFloatArrayClose(
+      must(fb.rendererSkinUploads[0], 'fb upload 0').joints,
+      computeReferenceJoints(mesh),
+      1e-5,
+    );
   });
 
   it('Tier 2 fallback: handles non-affine projective bone matrix accurately inside affine bindInv path', () => {
-    const { sink, skinUploads } = createSkinHarness();
+    const { sink, rendererSkinUploads } = createSkinHarness(false);
     const scene = new Scene();
     const { root, bones } = createBoneChain(2);
     const skeleton = new Skeleton(bones);
@@ -283,8 +306,8 @@ describe('ThreeDirectSceneSink uploadSkinnedJoints fast paths', () => {
 
     const res = sink.syncScene(scene, { shadowMapEnabled: false, updateMatrices: true });
     expect(res.ok).toBe(true);
-    expect(skinUploads).toHaveLength(1);
-    const upload = must(skinUploads[0], 'upload 0');
+    expect(rendererSkinUploads).toHaveLength(1);
+    const upload = must(rendererSkinUploads[0], 'upload 0');
     expectFloatArrayClose(upload.joints, computeReferenceJoints(mesh), 1e-5);
   });
 
@@ -343,7 +366,7 @@ describe('ThreeDirectSceneSink uploadSkinnedJoints fast paths', () => {
     expectFloatArrayClose(upload.joints, computeReferenceJoints(meshA), 1e-5);
   });
 
-  it('Tier 0: shared Skeleton with distinct world positions deduplicates skeleton.update() but allocates distinct skinSlots', () => {
+  it('Tier 0: shared Skeleton with distinct non-identity bind matrices deduplicates skeleton.update() but allocates distinct skinSlots', () => {
     const { sink, skinUploads, commits } = createSkinHarness();
     const scene = new Scene();
     const { root, bones } = createBoneChain(3);
@@ -358,27 +381,20 @@ describe('ThreeDirectSceneSink uploadSkinnedJoints fast paths', () => {
     meshA.position.set(5, 0, 0);
     meshB.position.set(-15, 3, 7);
     meshA.add(root);
-    meshA.bind(skeleton);
-    meshB.bind(skeleton);
+    meshA.bind(skeleton, new Matrix4().makeTranslation(1, 0, 0));
+    meshB.bind(skeleton, new Matrix4().makeTranslation(2, 0, 0));
     must(bones[1], 'bone 1').rotation.x = 0.5;
     scene.add(meshA, meshB);
 
     const res = sink.syncScene(scene, { shadowMapEnabled: false, updateMatrices: true });
     expect(res.ok).toBe(true);
     expect(updateSpy).toHaveBeenCalledTimes(1);
-    expect(skinUploads).toHaveLength(2);
+    expect(skinUploads).toHaveLength(1);
+    const bulkUpload = must(skinUploads[0], 'joint palette').joints;
     expect(commits[0]?.upserts[0]?.skinSlot).toBe(1);
     expect(commits[0]?.upserts[1]?.skinSlot).toBe(4);
-    expectFloatArrayClose(
-      must(skinUploads[0], 'upload 0').joints,
-      computeReferenceJoints(meshA),
-      1e-5,
-    );
-    expectFloatArrayClose(
-      must(skinUploads[1], 'upload 1').joints,
-      computeReferenceJoints(meshB),
-      1e-5,
-    );
+    expectFloatArrayClose(bulkUpload.subarray(0, 3 * 16), computeReferenceJoints(meshA), 1e-5);
+    expectFloatArrayClose(bulkUpload.subarray(3 * 16), computeReferenceJoints(meshB), 1e-5);
   });
 
   it('Cross-frame invalidation: clears per-frame caches so updated bone pose uploads fresh on next frame', () => {
@@ -441,20 +457,122 @@ describe('ThreeDirectSceneSink uploadSkinnedJoints fast paths', () => {
 
     const res = sink.syncScene(scene, { shadowMapEnabled: false, updateMatrices: true });
     expect(res.ok).toBe(true);
-    expect(skinUploads).toHaveLength(2);
+    expect(skinUploads).toHaveLength(1);
+    const bulkUpload = must(skinUploads[0], 'joint palette').joints;
     expect(commits[0]?.upserts).toHaveLength(3);
     expect(commits[0]?.upserts[0]?.skinSlot).toBe(1);
     expect(commits[0]?.upserts[1]?.skinSlot).toBe(5);
     expect(commits[0]?.upserts[2]?.skinSlot).toBe(1);
     expectFloatArrayClose(
-      must(skinUploads[0], 'upload 0').joints,
-      computeReferenceJoints(smallA),
+      bulkUpload.subarray(0, 4 * 16),
+      must(skelSmall.boneMatrices, 'small skeleton matrices'),
       1e-5,
     );
     expectFloatArrayClose(
-      must(skinUploads[1], 'upload 1').joints,
-      computeReferenceJoints(big),
+      bulkUpload.subarray(4 * 16),
+      must(skelBig.boneMatrices, 'large skeleton matrices'),
       1e-5,
     );
+  });
+
+  it('Steady-state 4-BGL SkinnedMesh skips redundant renderer.setSkinJoints and per-frame publishParams', () => {
+    const { sink, skinUploads, rendererSkinUploads, commits, resetFrameLog } =
+      createSkinHarness(true);
+    const scene = new Scene();
+    const { root, bones } = createBoneChain(3);
+    const skeleton = new Skeleton(bones);
+    const mesh = new SkinnedMesh(createSkinnedGeometry(), new MeshStandardMaterial());
+    mesh.receiveShadow = true;
+    mesh.add(root);
+    mesh.bind(skeleton);
+    scene.add(mesh);
+
+    const r1 = sink.syncScene(scene, { shadowMapEnabled: true, updateMatrices: true });
+    expect(r1.ok).toBe(true);
+    expect(rendererSkinUploads).toHaveLength(0);
+    expect(skinUploads).toHaveLength(1);
+    expect(commits[0]?.params).toHaveLength(1);
+    expect(commits[0]?.params[0]?.objectParamZ).toBeUndefined();
+
+    resetFrameLog();
+    must(bones[1], 'bone 1').rotation.y = 0.35;
+    const r2 = sink.syncScene(scene, { shadowMapEnabled: true, updateMatrices: true });
+    expect(r2.ok).toBe(true);
+    expect(rendererSkinUploads).toHaveLength(0);
+    expect(skinUploads).toHaveLength(1);
+    expect(commits[1]?.params).toHaveLength(0);
+
+    // Toggling receiveShadow must republish updated paramZ (0 -> -1 for world-space skinning)
+    resetFrameLog();
+    mesh.receiveShadow = false;
+    const r3 = sink.syncScene(scene, { shadowMapEnabled: true, updateMatrices: true });
+    expect(r3.ok).toBe(true);
+    expect(commits[2]?.params).toHaveLength(1);
+    expect(commits[2]?.params[0]?.objectParamZ).toBe(-1);
+  });
+
+  it('Non-4-BGL fallback still forwards per-skeleton joints to renderer.setSkinJoints', () => {
+    const { sink, skinUploads, rendererSkinUploads } = createSkinHarness(false);
+    const scene = new Scene();
+    const { root, bones } = createBoneChain(3);
+    const skeleton = new Skeleton(bones);
+    const mesh = new SkinnedMesh(createSkinnedGeometry(), new MeshStandardMaterial());
+    mesh.add(root);
+    mesh.bind(skeleton);
+    scene.add(mesh);
+
+    const res = sink.syncScene(scene, { shadowMapEnabled: false, updateMatrices: true });
+    expect(res.ok).toBe(true);
+    expect(skinUploads).toHaveLength(0);
+    expect(rendererSkinUploads).toHaveLength(1);
+    expectFloatArrayClose(
+      must(rendererSkinUploads[0], 'fallback upload').joints,
+      computeReferenceJoints(mesh),
+      1e-5,
+    );
+  });
+
+  it('Steady single-material SkinnedMesh fast path updates moved transforms and preserves exact skinnedObjectCount on skinSlot shift', () => {
+    const { sink, commits, resetFrameLog } = createSkinHarness(true);
+    const scene = new Scene();
+    const { root: rootA, bones: bonesA } = createBoneChain(3);
+    const skelA = new Skeleton(bonesA);
+    const meshA = new SkinnedMesh(createSkinnedGeometry(), new MeshStandardMaterial());
+    meshA.add(rootA);
+    meshA.bind(skelA);
+    meshA.position.set(1, 0, 0);
+    scene.add(meshA);
+
+    // Frame 1: initial row creation
+    const r1 = sink.syncScene(scene, { shadowMapEnabled: true, updateMatrices: true });
+    expect(r1.ok).toBe(true);
+    if (!r1.ok) return;
+    expect(r1.value.skinnedObjectCount).toBe(1);
+    expect(commits[0]?.upserts).toHaveLength(1);
+
+    // Frame 2: steady fast path with moved mesh (no upsert, transform updated cleanly)
+    resetFrameLog();
+    meshA.position.set(4, 2, -1);
+    const r2 = sink.syncScene(scene, { shadowMapEnabled: true, updateMatrices: true });
+    expect(r2.ok).toBe(true);
+    if (!r2.ok) return;
+    expect(r2.value.skinnedObjectCount).toBe(1);
+    expect(commits[1]?.upserts).toHaveLength(0);
+    expect(commits[1]?.params).toHaveLength(0);
+
+    // Frame 3: prepend a new SkinnedMesh so meshA's skinSlot shifts (1 -> 4); bailout must keep skinnedObjectCount exact
+    resetFrameLog();
+    const { root: rootB, bones: bonesB } = createBoneChain(3);
+    const skelB = new Skeleton(bonesB);
+    const meshB = new SkinnedMesh(createSkinnedGeometry(), new MeshStandardMaterial());
+    meshB.add(rootB);
+    meshB.bind(skelB);
+    scene.children.unshift(meshB);
+    meshB.parent = scene;
+    const r3 = sink.syncScene(scene, { shadowMapEnabled: true, updateMatrices: true });
+    expect(r3.ok).toBe(true);
+    if (!r3.ok) return;
+    expect(r3.value.skinnedObjectCount).toBe(2);
+    expect(commits[2]?.upserts.some((u) => u.skinSlot === 4)).toBe(true);
   });
 });

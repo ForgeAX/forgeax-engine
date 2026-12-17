@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
@@ -13,7 +13,7 @@ import {
   replayTimingSummary,
 } from '../../../../apps/hello/gi/scripts/gi-comparison.mjs';
 import { summarizeTimings } from '../../../../apps/hello/gi/scripts/gi-dawn.mjs';
-import { indirectMetrics, writePfm } from '../../../../apps/hello/gi/scripts/gi-metrics.mjs';
+import { indirectMetrics } from '../../../../apps/hello/gi/scripts/gi-metrics.mjs';
 
 test('unmeasured replay timestamps stay explicit rather than becoming zero-cost passes', () => {
   const passes = [
@@ -38,7 +38,7 @@ test('overlapping pass timings preserve coverage separately from repeated durati
     [10, 30],
   ].map(([begin, end], executionIndex) => ({
     status: 'measured',
-    passName: `irradiance-${executionIndex}`,
+    passName: `lumen-gi-${executionIndex}`,
     passKind: 'compute',
     executionIndex,
     measurementSource: 'pass-boundary',
@@ -132,79 +132,12 @@ test('temporal raster coverage preserves dark geometry, padded rows and bounded 
 });
 
 test('a gather control cannot silently accept duplicate selectors', () => {
-  assert.throws(
-    () => optionReader(['--gather', 'irradiance-field', '--gather', 'exact']),
-    /duplicate/,
-  );
-  const option = optionReader(['--gather', 'exact', '--capture']);
-  assert.equal(option('gather'), 'exact');
+  assert.throws(() => optionReader(['--gather', 'lumen-hwrt', '--gather', 'off']), /duplicate/);
+  const option = optionReader(['--gather', 'lumen-hwrt', '--capture']);
+  assert.equal(option('gather'), 'lumen-hwrt');
   assert.equal(option('size', '512'), '512');
   assert.throws(() => option('capture'), /missing value/);
   assert.throws(() => optionReader(['--size', '--capture'])('size'), /missing value/);
-});
-
-test('gallery rejects absent lanes and mismatched sampling windows', () => {
-  const root = mkdtempSync(resolve(tmpdir(), 'gi-gallery-contract-'));
-  const script = new URL('../../../../apps/hello/gi/scripts/gi-gallery.mjs', import.meta.url);
-  const run = () =>
-    spawnSync(
-      process.execPath,
-      [script.pathname, '--root', root, '--scenes', 'sponza', '--lanes', 'exact,irradiance-field'],
-      { encoding: 'utf8' },
-    );
-  try {
-    assert.notEqual(run().status, 0);
-    const make = (lane, frames, ratio = 1, seed = 47) => {
-      const dir = resolve(root, lane);
-      mkdirSync(dir, { recursive: true });
-      const rgb = Float32Array.from([1, 1, 1]);
-      for (const part of ['reference', 'reference-indirect', 'direct', lane, `${lane}-indirect`])
-        writePfm(resolve(dir, `sponza-${part}.pfm`), rgb, 1, 1);
-      writeFileSync(
-        resolve(dir, 'report.json'),
-        JSON.stringify({
-          provenance: { commit: 'same-source' },
-          settings: {
-            gather: lane,
-            size: 1,
-            frames,
-            samples: 256,
-            bounces: 7,
-            receiver: 'diffuse',
-            warmup: 256,
-            reflections: false,
-            seed,
-          },
-          scenes: [
-            {
-              id: 'sponza',
-              metrics: {
-                coverageSha256: 'same-geometric-mask',
-                totalRatio: 1,
-                all: { ratio, relativeRmse: 0 },
-              },
-            },
-          ],
-        }),
-      );
-    };
-    make('exact', 64);
-    assert.notEqual(run().status, 0);
-    make('irradiance-field', 32);
-    const mismatch = run();
-    assert.notEqual(mismatch.status, 0);
-    assert.match(mismatch.stderr, /unmatched source, window or reference coverage/);
-    make('irradiance-field', 64);
-    assert.equal(run().status, 0);
-    make('irradiance-field', 64, 1, 101);
-    assert.notEqual(run().status, 0);
-    make('irradiance-field', 64, 0.899);
-    const badEnergy = run();
-    assert.equal(badEnergy.status, 1);
-    assert.match(badEnergy.stderr, /energy gate failed/);
-  } finally {
-    rmSync(root, { recursive: true });
-  }
 });
 
 test('procedural reference needs no asset checkout and never borrows a parent commit', () => {

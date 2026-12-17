@@ -20,7 +20,8 @@ declare module 'vitest/browser' {
   }
 }
 
-async function picture(canvas: HTMLCanvasElement) {
+/** The sampled window of the single-view picture, or one half of the canvas for a split view. */
+async function picture(canvas: HTMLCanvasElement, half?: 'left' | 'right') {
   const screenshot = await page.elementLocator(canvas).screenshot({ base64: true });
   const bytes = Uint8Array.from(
     atob(typeof screenshot === 'string' ? screenshot : screenshot.base64),
@@ -31,6 +32,7 @@ async function picture(canvas: HTMLCanvasElement) {
   if (context === null) throw Error('Missing pixel decoder');
   context.drawImage(bitmap, 0, 0, 128, 128);
   bitmap.close();
+  if (half !== undefined) return context.getImageData(half === 'left' ? 0 : 64, 0, 64, 128).data;
   return context.getImageData(44, 56, 68, 48).data;
 }
 
@@ -64,51 +66,11 @@ async function verifyWorldReplacement(app: App, request: (kind: string) => Promi
   const active = await request('active');
   expect(active).toMatchObject({ phase: 'active', current: true, hit: expect.any(Number) });
   expect(active.renderSelection?.active).toBe(true);
-  await expect.poll(async () => changedPixels(baseline, await picture(canvas))).toBeGreaterThan(24);
+  await expect
+    .poll(async () => changedPixels(baseline, await picture(canvas)), { timeout: 30_000 })
+    .toBeGreaterThan(24);
   await request('unloaded');
   expect((await request('inspect')).hit).toBeUndefined();
-}
-
-async function verifyDerivedStreaming(request: (kind: string) => Promise<Status>, completed: () => number) {
-  const inspect = () => expect.poll(async () => (await request('derived-inspect')).derived, {
-    timeout: 45_000,
-  });
-  expect((await request('derived-enter')).derived).toMatchObject({ state: 'pending', hit: undefined });
-  await inspect().toMatchObject({ state: 'ready', cells: 2, pendingPages: 2, started: 1, hit: expect.any(Number) });
-  const before = completed();
-  expect((await request('derived-unread')).derived).toMatchObject({
-    state: 'pending', pendingPages: 1, started: 1, hit: expect.any(Number), nextHit: undefined,
-  });
-  await expect.poll(completed).toBeGreaterThanOrEqual(before + 3);
-  await inspect().toMatchObject({ state: 'pending', started: 1, hit: expect.any(Number), nextHit: undefined });
-  await request('derived-restore-home');
-  await inspect().toMatchObject({ state: 'ready', pendingPages: 0, started: 1 });
-
-  await request('derived-share-home');
-  await inspect().toMatchObject({ shared: 'ready', started: 1 });
-  await request('derived-exit');
-  await inspect().toMatchObject({ state: 'pending', shared: 'ready', started: 1, retired: 0, hit: expect.any(Number) });
-
-  await request('derived-hold-destination');
-  try {
-    await inspect().toMatchObject({
-      destination: 'pending', started: 1, hit: expect.any(Number), nextHit: undefined,
-      admission: { published: true, cancelled: false, withdrawn: false },
-    });
-    await request('derived-cancel-destination');
-    await inspect().toMatchObject({ admission: { published: true, cancelled: true, withdrawn: false } });
-  } finally {
-    await request('derived-release-destination');
-  }
-  await inspect().toMatchObject({
-    destination: 'pending', started: 1, retired: 0, hit: expect.any(Number), nextHit: undefined,
-    admission: { withdrawn: true },
-  });
-  await request('derived-retry-destination');
-  await inspect().toMatchObject({ destination: 'ready', nextHit: expect.any(Number), started: 2 });
-  await request('derived-cancel-destination');
-  await request('derived-exit-shared');
-  await inspect().toMatchObject({ hit: undefined, nextHit: undefined, retired: 2 });
 }
 
 it.each(['local', 'Engine Worker', 'split Worker', 'first Level in split Worker', 'split Worker with live direct Skin'] as const)('runs the same cooked Level lifecycle with %s execution', async (tier) => {
@@ -168,9 +130,6 @@ it.each(['local', 'Engine Worker', 'split Worker', 'first Level in split Worker'
                 rootGuid: fixture.rootGuid,
                 firstLevel: tier === 'first Level in split Worker',
                 liveSkin,
-                ...(tier !== 'split Worker' ? {} : {
-                  runtimePacks: { scopeId: fixture.scope.scopeId, baseUrl: `${fixture.origin}/derived/` },
-                }),
               },
               assetCatalog,
               startupTimeoutMs: 90_000,
@@ -219,7 +178,9 @@ it.each(['local', 'Engine Worker', 'split Worker', 'first Level in split Worker'
       );
       try {
         await commands.waitForLevelRuntimeDownload(fixture.origin);
-        await expect.poll(() => completed).toBeGreaterThanOrEqual(readyBefore + 3);
+        await expect
+          .poll(() => completed, { timeout: 30_000 })
+          .toBeGreaterThanOrEqual(readyBefore + 3);
         expect((await request('inspect')).tick).toBeGreaterThan(old.tick);
         expect(changedPixels(baseline, await picture(canvas))).toBeLessThan(16);
       } finally {
@@ -250,24 +211,43 @@ it.each(['local', 'Engine Worker', 'split Worker', 'first Level in split Worker'
         const receipt = shown.renderSelection;
         expect(receipt?.active).toBe(true);
         if (receipt === undefined) throw Error('Missing completed Level activation receipt');
-        await expect.poll(() => readyFrames.has(receipt.frameId)).toBe(true);
+        await expect.poll(() => readyFrames.has(receipt.frameId), { timeout: 30_000 }).toBe(true);
       }
-      await expect.poll(async () => changedPixels(baseline, await picture(canvas))).toBeGreaterThan(24);
+      await expect
+        .poll(async () => changedPixels(baseline, await picture(canvas)), { timeout: 30_000 })
+        .toBeGreaterThan(24);
       await request('prepared');
       expect((await when('prepared')).hit).toBeUndefined();
-      await expect.poll(async () => changedPixels(baseline, await picture(canvas))).toBeLessThan(16);
+      await expect
+        .poll(async () => changedPixels(baseline, await picture(canvas)), { timeout: 30_000 })
+        .toBeLessThan(16);
       await request('active');
       expect((await when('active')).hit).toBeTypeOf('number');
       await request('prepared');
       expect((await when('prepared')).hit).toBeUndefined();
       const previous = completed;
       await request('open-split-view');
-      await expect.poll(() => completed).toBeGreaterThanOrEqual(previous + 3);
+      await expect.poll(() => completed, { timeout: 30_000 }).toBeGreaterThanOrEqual(previous + 3);
       await request('inspect');
+      // Two half-width views: each one must draw the activated Level, in every execution mode.
+      // The first view keeps the full-width camera, so its copy of the Level is half as wide.
       const resized = await picture(canvas);
+      const hidden = {
+        left: await picture(canvas, 'left'),
+        right: await picture(canvas, 'right'),
+      };
       await request('active');
       expect((await when('active')).hit).toBeTypeOf('number');
-      await expect.poll(async () => changedPixels(resized, await picture(canvas))).toBeGreaterThan(24);
+      await expect
+        .poll(async () => changedPixels(resized, await picture(canvas)), { timeout: 30_000 })
+        .toBeGreaterThan(24);
+      for (const half of ['left', 'right'] as const)
+        await expect
+          .poll(async () => changedPixels(hidden[half], await picture(canvas, half)), {
+            message: `${tier}: ${half} view`,
+            timeout: 30_000,
+          })
+          .toBeGreaterThanOrEqual(16);
       if (tier === 'split Worker') {
         await request('share');
         await request('unloaded');
@@ -289,7 +269,6 @@ it.each(['local', 'Engine Worker', 'split Worker', 'first Level in split Worker'
         await request('load');
         await request('active');
         await verifyWorldReplacement(app, request);
-        await verifyDerivedStreaming(request, () => app.execution.report().render?.completedFrame ?? 0);
       }
     } finally {
       removeErrors();

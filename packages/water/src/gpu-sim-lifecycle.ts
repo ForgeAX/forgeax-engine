@@ -9,18 +9,6 @@ import { safeInt } from './validation-schema.js';
 
 const nonnegInt = safeInt();
 
-export function freezeTree<T>(value: T): T {
-  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
-    for (const child of Object.values(value)) freezeTree(child);
-    Object.freeze(value);
-  }
-  return value;
-}
-
-export function immutableClone<T>(value: T): T {
-  return freezeTree(structuredClone(value));
-}
-
 export const copy2 = (value: Vec2): Vec2 => Object.freeze([value[0], value[1]]);
 export const copy3 = (value: Vec3): Vec3 => Object.freeze([value[0], value[1], value[2]]);
 

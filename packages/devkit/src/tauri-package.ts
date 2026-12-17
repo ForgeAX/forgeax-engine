@@ -8,7 +8,7 @@ import { verifyDist, writeDistManifest } from './dist.js';
 import { buildProject } from './host.js';
 import { commandError } from './project.js';
 import type { CommandResult, PackageOptions, ProjectFacts, TauriPlatform } from './types.js';
-import { completeCommand, failCommand } from './types.js';
+import { completeCommand, failCommand, hasForbiddenPackageOption } from './types.js';
 
 export const TAURI_PLATFORMS = ['windows', 'macos', 'linux', 'android', 'ios'] as const;
 
@@ -100,7 +100,7 @@ async function planTauriPackage(
     platform === undefined ||
     !TAURI_PLATFORMS.includes(platform) ||
     (options.prepareOnly !== undefined && typeof options.prepareOnly !== 'boolean') ||
-    options.compress !== undefined
+    hasForbiddenPackageOption('tauri', options)
   )
     return failCommand(
       'tauri-package-options-invalid',

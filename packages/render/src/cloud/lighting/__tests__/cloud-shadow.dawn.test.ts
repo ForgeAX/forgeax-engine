@@ -2,8 +2,8 @@
 import { expect, it } from 'vitest';
 import { compileShader } from '../../../../../shader-compiler/src/compile';
 import { loadEngineShaderEntries } from '../../../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries';
-import { VIEW_UNIFORM_BYTES } from '../../../record/view-ubo';
-import { cloudRendererProgram } from '../../authoring/renderer-program';
+import { cloudMediumModule } from '../../authoring/renderer-program';
+import { CLOUD_FRAME, cloudShadowWgsl } from '../../kernel-wgsl';
 import { cookedCloudShadowProjection } from '../shadow';
 import { cloudShadowSpatialLayout } from '../shadow-spatial-layout';
 
@@ -226,7 +226,6 @@ it('renders the production 2x2 BSM filter in encoding space with empty texels', 
 });
 
 it('renders cooked shadow columns with fractional midpoints independently of camera entry limits', async () => {
-  const engine = await loadEngineShaderEntries();
   const map = cookedCloudShadowProjection(
     {
       directionToLight: [Math.sqrt(1 - 0.01 ** 2), 0.01, 0],
@@ -243,7 +242,7 @@ it('renders cooked shadow columns with fractional midpoints independently of cam
     5000,
     10_000,
   );
-  const program = cloudRendererProgram(
+  const mediumModule = cloudMediumModule(
     `
 fn evaluateCloudMedium(context: CloudMediumContext, parameters: CloudParameters) -> CloudMediumSample {
   return CloudMediumSample(0.000001, vec3f(0.0), vec3f(0.0), 1.0);
@@ -251,17 +250,24 @@ fn evaluateCloudMedium(context: CloudMediumContext, parameters: CloudParameters)
     {},
     {},
   );
-  // Exercise the unchanged production camera interval alongside actual fs_shadow.
-  const compiled = await compileShader(
-    `${program}
-@group(2) @binding(0) var<storage, read_write> cameraInterval: array<f32>;
+  // Exercise the unchanged production camera interval alongside actual kernel cloudShadowWgsl.
+  const wgsl = `${cloudShadowWgsl('program', mediumModule)}
+@group(1) @binding(0) var<storage, read_write> cameraInterval: array<f32>;
 @compute @workgroup_size(1) fn camera_probe() {
-  let interval = renderer_interval(vec3f(0.0), vec3f(0.0,1.0,0.0), 200000.0);
-  cameraInterval[0] = interval.x; cameraInterval[1] = interval.y;
-}`,
-    { id: 'cloud-shadow-coverage-test.wgsl', imports: engine.imports },
+  let interval = cloud_shell_interval(
+    cloud_planet_position(vec3f(0.0)),
+    vec3f(0.0, 1.0, 0.0),
+    CLOUD_PLANET_RADIUS_METERS,
+    cloud.layer.x,
+    cloud.layer.y,
+    cloud.layer.z,
+    cloud.layer.w,
+    false,
+    0.0,
+    200000.0,
   );
-  if (!compiled.ok) throw compiled.error;
+  cameraInterval[0] = interval.x; cameraInterval[1] = interval.y;
+}`;
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('No Dawn GPU adapter');
   if (process.env.FORGEAX_CLOUD_REQUIRE_HARDWARE === '1')
@@ -274,21 +280,23 @@ fn evaluateCloudMedium(context: CloudMediumContext, parameters: CloudParameters)
     return value;
   };
   try {
-    const module = device.createShaderModule({ code: compiled.value.wgsl });
+    const module = device.createShaderModule({ code: wgsl });
     expect(
       (await module.getCompilationInfo()).messages.filter((message) => message.type === 'error'),
     ).toEqual([]);
     const pipeline = await device.createRenderPipelineAsync({
       layout: 'auto',
       vertex: { module, entryPoint: 'vs_main' },
-      fragment: { module, entryPoint: 'fs_shadow', targets: [{ format: 'rgba32float' }] },
+      fragment: { module, entryPoint: 'fs_main', targets: [{ format: 'rgba32float' }] },
     });
     const cameraPipeline = await device.createComputePipelineAsync({
       layout: 'auto',
       compute: { module, entryPoint: 'camera_probe' },
     });
-    const view = buffer(VIEW_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
-    const uniform = buffer(256, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    const uniform = buffer(
+      CLOUD_FRAME.floats * 4,
+      GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    );
     const camera = buffer(8, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
     const readback = buffer(2304, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
     const texture = device.createTexture({
@@ -296,29 +304,24 @@ fn evaluateCloudMedium(context: CloudMediumContext, parameters: CloudParameters)
       format: 'rgba32float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
     });
-    resources.push(texture);
-    const params = new Float32Array(64);
-    params.set([5000, 10000, 1, 200000], 0);
-    params[11] = -1;
-    params.set(map.origin, 24);
-    params.set(
-      map.right.map((value) => (value * map.extentMeters) / 2),
-      28,
-    );
-    params.set(
-      map.up.map((value) => (value * map.extentMeters) / 2),
-      32,
-    );
-    params.set(
-      map.directionToLight.map((value) => -value),
-      36,
-    );
-    params[39] = map.depthMeters;
+    const dummy = device.createTexture({
+      size: [1, 1],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    resources.push(texture, dummy);
+    const dummyView = dummy.createView();
+    const dummySampler = device.createSampler();
+    const params = new Float32Array(CLOUD_FRAME.floats);
+    params.set([5000, 10000, 1, 200000], CLOUD_FRAME.layer);
+    params.set([0, 0, -1, 0], CLOUD_FRAME.optical);
+    params.set([...map.origin, map.extentMeters], CLOUD_FRAME.mapOrigin);
+    params.set([...map.right, map.depthMeters], CLOUD_FRAME.mapRight);
+    params.set([...map.up, 0], CLOUD_FRAME.mapUp);
+    params.set([...map.directionToLight, 1], CLOUD_FRAME.mapDirection);
     const sampleBudget = 64.4;
-    params.set([sampleBudget, 1, 0, 1], 40);
+    params.set([1, 1, sampleBudget, 1], CLOUD_FRAME.mapSettings);
     device.queue.writeBuffer(uniform, 0, params);
-    const bindUniform = (layout: GPUBindGroupLayout) =>
-      device.createBindGroup({ layout, entries: [{ binding: 2, resource: { buffer: uniform } }] });
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginRenderPass({
       colorAttachments: [{ view: texture.createView(), loadOp: 'clear', storeOp: 'store' }],
@@ -328,19 +331,31 @@ fn evaluateCloudMedium(context: CloudMediumContext, parameters: CloudParameters)
       0,
       device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: { buffer: view } }],
+        entries: [
+          { binding: 0, resource: { buffer: uniform } },
+          { binding: 1, resource: dummyView },
+          { binding: 2, resource: dummyView },
+          { binding: 3, resource: dummyView },
+          { binding: 4, resource: dummyView },
+          { binding: 5, resource: dummySampler },
+        ],
       }),
     );
-    pass.setBindGroup(1, bindUniform(pipeline.getBindGroupLayout(1)));
     pass.draw(3);
     pass.end();
     const compute = encoder.beginComputePass();
     compute.setPipeline(cameraPipeline);
-    compute.setBindGroup(1, bindUniform(cameraPipeline.getBindGroupLayout(1)));
     compute.setBindGroup(
-      2,
+      0,
       device.createBindGroup({
-        layout: cameraPipeline.getBindGroupLayout(2),
+        layout: cameraPipeline.getBindGroupLayout(0),
+        entries: [{ binding: 0, resource: { buffer: uniform } }],
+      }),
+    );
+    compute.setBindGroup(
+      1,
+      device.createBindGroup({
+        layout: cameraPipeline.getBindGroupLayout(1),
         entries: [{ binding: 0, resource: { buffer: camera } }],
       }),
     );

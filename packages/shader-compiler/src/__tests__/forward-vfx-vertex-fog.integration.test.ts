@@ -9,11 +9,11 @@ import { MATERIAL_WGSL_PROFILE } from '../material/profile';
 import { prepareShaderProgramCompiler } from '../program-template';
 
 const shaderRoot = fileURLToPath(new URL('../../../shader/src', import.meta.url));
-const vfxRoot = fileURLToPath(new URL('../../../vfx-render/src/shaders', import.meta.url));
+const vfxRoot = fileURLToPath(new URL('../../../vfx/src/shaders', import.meta.url));
 const files = (await collectMaterialSources([shaderRoot, vfxRoot], [shaderRoot, vfxRoot])).engine;
 const imports = Object.fromEntries(files.map((file) => [file.moduleId, file.source]));
 const declarations = JSON.parse(
-  readFileSync(new URL('../../../vfx-render/package.json', import.meta.url), 'utf8'),
+  readFileSync(new URL('../../../vfx/package.json', import.meta.url), 'utf8'),
 ).forgeax.materialPrograms as Record<string, Omit<MaterialProgram, 'module'>>;
 const compiler = (await prepareShaderProgramCompiler()).unwrap();
 const colors = files.filter(
@@ -34,7 +34,6 @@ it.each(colors)('compiles and certifies the actual VFX vertex fog writer $module
         CLUSTER_FORWARD_AVAILABLE: false,
         EXTENDED_LIGHTING_AVAILABLE: false,
         PROJECTOR_AVAILABLE: false,
-        PROBE_BLEND_AVAILABLE: false,
         TRANSMISSION_AVAILABLE: false,
         REFLECTION_FALLBACK_AVAILABLE: false,
         ALPHA_MASK: false,

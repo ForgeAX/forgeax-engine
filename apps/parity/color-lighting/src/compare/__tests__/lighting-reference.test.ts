@@ -65,7 +65,7 @@ describe('lighting comparison reference contract', () => {
   it('keeps the native WebGL cookie map on the shadow-coordinate path', () => {
     expect(referenceSource).toContain('renderer.shadowMap.enabled = true');
     expect(referenceSource).toContain('light.castShadow = false');
-    expect(referenceSource).toContain('light.shadow.aspect = asset.width / asset.height');
+    expect(referenceSource).toContain('light.shadow.aspect = asset.shape.extent.width / asset.shape.extent.height');
     expect(referenceSource).toContain('receiverMesh.receiveShadow = true');
     expect(referenceSource).toContain('const lightColor = plainSpot ? spot.iesColor : spot.cookieColor;');
     expect(buildLightingReferenceEvidence('cookie').adapters[0]?.source).not.toContain('three/src/nodes/lighting/SpotLightNode.js');

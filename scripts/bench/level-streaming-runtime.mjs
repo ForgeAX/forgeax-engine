@@ -6,12 +6,8 @@ import { runtimeAssets } from '../../packages/assets-runtime/dist/internal.mjs';
 import { World } from '../../packages/ecs/dist/index.mjs';
 import { vec3 } from '../../packages/math/dist/index.mjs';
 import physics3d, { RapierPhysicsWorld3D } from '../../packages/physics-rapier3d/dist/index.mjs';
-import {
-  constructRendererHost,
-  loadRhiPack,
-} from '../../packages/render/dist/construct-renderer.mjs';
-import * as webgpu from '../../packages/rhi-webgpu/dist/index.mjs';
-import { ok, textureFormatBlock } from '../../packages/types/dist/index.mjs';
+import { createKernelCompatRenderer } from '../../packages/runtime/dist/index.mjs';
+import { textureFormatBlock } from '../../packages/types/dist/index.mjs';
 import {
   installBenchmarkWorld,
   registerBenchmarkVocabulary,
@@ -100,15 +96,50 @@ function textureBytes(descriptor) {
   }
   return bytes;
 }
-/** Diagnostic observations only; no alternate native resource authority. */
-function observeDevice(device, events, phase, surfaceTextures) {
+/**
+ * Diagnostic observations of the renderer's WebGPU device only; no alternate native resource
+ * authority. Records every object creation with its phase and the bytes of live buffers and
+ * textures, released by their `destroy()`.
+ */
+export function observeDevice(device, events, phase, surfaceTextures) {
   const live = new Map(),
     restore = [];
   let bytes = 0;
+  const record = (kind, label, begin, extra) =>
+    events.push({
+      phase: phase(),
+      kind,
+      label,
+      ...extra,
+      beginMs: begin,
+      ms: performance.now() - begin,
+    });
+  const track = (resource, size) => {
+    live.set(resource, size);
+    bytes += size;
+    const destroy = resource.destroy;
+    resource.destroy = function () {
+      if (live.delete(resource)) bytes -= size;
+      return destroy.call(this);
+    };
+  };
+  const observeViews = (texture) => {
+    const createView = texture.createView;
+    texture.createView = function (...args) {
+      const begin = performance.now();
+      const view = createView.apply(this, args);
+      record(
+        'createTextureView',
+        args[0]?.label,
+        begin,
+        surfaceTextures?.has(texture) ? { presentationSurface: true } : {},
+      );
+      return view;
+    };
+  };
   const createNames = [
     'createBuffer',
     'createTexture',
-    'createTextureView',
     'createSampler',
     'createBindGroup',
     'createRenderBundleEncoder',
@@ -126,21 +157,11 @@ function observeDevice(device, events, phase, surfaceTextures) {
     device[name] = function (...args) {
       const begin = performance.now();
       const result = original.apply(this, args);
-      const event = {
-        phase: phase(),
-        kind: name,
-        label: args[0]?.label,
-        ...(name === 'createTextureView' && surfaceTextures?.has(args[0])
-          ? { presentationSurface: true }
-          : {}),
-        beginMs: begin,
-        ms: performance.now() - begin,
-      };
-      events.push(event);
-      if (result?.ok && (name === 'createBuffer' || name === 'createTexture')) {
-        const size = name === 'createBuffer' ? args[0].size : textureBytes(args[0]);
-        live.set(result.value, size);
-        bytes += size;
+      record(name, args[0]?.label, begin);
+      if (name === 'createBuffer') track(result, args[0].size);
+      if (name === 'createTexture') {
+        track(result, textureBytes(args[0]));
+        observeViews(result);
       }
       return result;
     };
@@ -148,52 +169,16 @@ function observeDevice(device, events, phase, surfaceTextures) {
       device[name] = original;
     });
   }
-  const raw = webgpu._internal_getRawDevice(device);
-  const shader = raw.createShaderModule;
-  raw.createShaderModule = function (...args) {
-    const begin = performance.now(),
-      result = shader.apply(this, args);
-    events.push({
-      phase: phase(),
-      kind: 'nativeShaderModule',
-      label: args[0]?.label,
-      beginMs: begin,
-      ms: performance.now() - begin,
-    });
-    return result;
-  };
-  restore.push(() => {
-    raw.createShaderModule = shader;
-  });
   const upload = device.queue.writeTexture;
   device.queue.writeTexture = function (...args) {
     const begin = performance.now(),
       result = upload.apply(this, args);
-    events.push({
-      phase: phase(),
-      kind: 'textureUpload',
-      beginMs: begin,
-      ms: performance.now() - begin,
-    });
+    record('textureUpload', undefined, begin);
     return result;
   };
   restore.push(() => {
     device.queue.writeTexture = upload;
   });
-  for (const name of ['destroyBuffer', 'destroyTexture']) {
-    const original = device[name];
-    device[name] = function (resource) {
-      const result = original.call(this, resource);
-      if (result.ok && live.has(resource)) {
-        bytes -= live.get(resource);
-        live.delete(resource);
-      }
-      return result;
-    };
-    restore.push(() => {
-      device[name] = original;
-    });
-  }
   return {
     snapshot: () => ({ logicalBytes: bytes, resources: live.size }),
     close: () => {
@@ -316,25 +301,33 @@ export async function runLevelStreamingRuntime(host) {
       });
     }
   };
+  // The renderer's device comes from navigator.gpu; observe the one it requests.
+  const gpu = globalThis.navigator?.gpu;
+  const requestAdapter = gpu?.requestAdapter;
   try {
+    requireFact(typeof requestAdapter === 'function', 'WebGPU is unavailable');
+    gpu.requestAdapter = async function (...args) {
+      const adapter = await requestAdapter.apply(this, args);
+      if (adapter === null) return adapter;
+      const requestDevice = adapter.requestDevice;
+      adapter.requestDevice = async function (...descriptors) {
+        const actual = await requestDevice.apply(this, descriptors);
+        if (device !== undefined && device !== actual)
+          failure ??= Error('unexpected device replacement during qualification');
+        device ??= actual;
+        observation ??= observeDevice(actual, report.native, () => phase, host.surfaceTextures);
+        return actual;
+      };
+      return adapter;
+    };
     const assembly = unwrapResult(
-      await constructRendererHost(
+      await createKernelCompatRenderer(
         canvas,
-        {},
-        { shaderManifestUrl },
-        loadRhiPack(webgpu, {
-          resolveSurfaceDevice(actual) {
-            requireFact(
-              device === undefined || device === actual,
-              'unexpected device replacement during qualification',
-            );
-            device = actual;
-            observation ??= observeDevice(actual, report.native, () => phase, host.surfaceTextures);
-            return ok(actual);
-          },
-        }),
+        shaderManifestUrl === undefined ? {} : { bundler: { shaderManifestUrl } },
       ),
     );
+    unwrapResult(await assembly.initialization);
+    requireFact(observation !== undefined, "the renderer's device was not observed");
     renderer = assembly.renderer;
     const readyFrames = new Map();
     const draw = renderer.draw.bind(renderer);
@@ -470,23 +463,20 @@ export async function runLevelStreamingRuntime(host) {
       const ecs = world.memoryStats(),
         records = runtimeAssets(assets).inspect();
       const native = observation.snapshot();
-      const gpu = renderer.inspect({ fields: ['renderScene'] }).renderScene.gpu;
+      const inspection = renderer.inspect({ fields: ['renderScene', 'deviceMemory'] });
+      const gpu = inspection.renderScene.gpu;
       requireFact(
         gpu.status === 'resident' || gpu.status === 'inactive',
-        'Scene CPU table ownership is unconfirmed',
+        'Scene table ownership is unconfirmed',
       );
-      const sceneTableBytes =
-        gpu.status === 'resident'
-          ? Object.values(gpu.tables).reduce((sum, table) => sum + table.bytes, 0)
-          : 0;
-      const logicalBytes =
-        sourceOwnedMemoryBytes(ecs, records) + native.logicalBytes + sceneTableBytes;
+      // The kernel keeps its scene tables in device buffers, which `native` already counts.
+      const logicalBytes = sourceOwnedMemoryBytes(ecs, records) + native.logicalBytes;
       const row = {
         phase: label,
         logicalBytes,
         heap,
         populations,
-        sceneTableBytes,
+        kernelBytes: inspection.deviceMemory?.kernelBytes,
         ecs,
         records,
         native,
@@ -641,6 +631,7 @@ export async function runLevelStreamingRuntime(host) {
         report.failures.push({ phase: 'renderer-dispose', message: result.error.message });
     }
     observation?.close();
+    if (typeof requestAdapter === 'function') gpu.requestAdapter = requestAdapter;
   }
   return qualifyRuntimeReport(report, profile);
 }

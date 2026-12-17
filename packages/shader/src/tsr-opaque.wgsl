@@ -8,7 +8,9 @@ fn tsr_measure_opaque(@builtin(global_invocation_id) id: vec3<u32>) {
   let size = textureDimensions(opaqueGuide);
   if (any(id.xy >= size)) { return; }
   let pixel = vec2<i32>(id.xy);
+  let maxScene = max(vec2<i32>(textureDimensions(scene)) - vec2<i32>(1), vec2<i32>(0));
+  let scenePixel = clamp(pixel, vec2<i32>(0), maxScene);
   let exposure = tsrExposure(opaqueParams.x);
-  let gluma = tsrFlickerLuma(textureLoad(scene, pixel, 0).rgb * exposure);
+  let gluma = tsrFlickerLuma(textureLoad(scene, scenePixel, 0).rgb * exposure);
   textureStore(opaqueGuide, pixel, vec4<f32>(gluma, 0.0, 0.0, 1.0));
 }

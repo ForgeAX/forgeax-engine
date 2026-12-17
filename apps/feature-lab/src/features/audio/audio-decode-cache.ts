@@ -1,5 +1,5 @@
 import { type AudioPlayOptions, createAudioIntentBackend } from '@forgeax/engine/audio';
-import { createHostAudioConsumer, WebAudioEngine } from '@forgeax/engine/audio-webaudio';
+import { createHostAudioConsumer, WebAudioEngine } from '@forgeax/engine/audio/webaudio';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { spawnCamera } from '../../lab/stage';
 import { makeWav, sleep, traceAudioGraph, waitFor } from './support/webaudio';

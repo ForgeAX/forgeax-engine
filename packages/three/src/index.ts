@@ -20,6 +20,12 @@ export {
   type ThreeSceneSourceSyncOptions,
 } from './direct/direct-scene-source';
 export {
+  markStaticDirty,
+  type StaticAuditMode,
+  setStatic,
+  setStaticAuditMode,
+} from './direct/direct-static-contract';
+export {
   syncTransformBindings,
   type TransformBinding,
   type TransformBindingAuthority,

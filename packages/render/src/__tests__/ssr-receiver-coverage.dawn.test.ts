@@ -1,9 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { halfFloat } from '@forgeax/engine-math';
-import type { Texture } from '@forgeax/engine-rhi';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
 import { expect, it } from 'vitest';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
@@ -17,8 +16,26 @@ import {
   GPU_BUFFER_USAGE_MAP_READ,
   GPU_BUFFER_USAGE_UNIFORM,
 } from '../gpu-usage';
-import { VIEW_UNIFORM_BYTES, writeSsrQualityLanes } from '../record/view-ubo';
 import { gbufferSource, writePackedNormals } from './standard-gbuffer.fixture';
+import type { Texture } from './test-rhi-types.fixture';
+
+/** Matches `struct View` byte size in `packages/shader/src/common.wgsl`. */
+const VIEW_UNIFORM_BYTES = 1408;
+
+function writeSsrQualityLanes(
+  viewPayload: Float32Array,
+  quality?: { readonly quality?: 'low' | 'medium' | 'high'; readonly resolutionScale?: number },
+  phase = 0,
+  inlineSsr = false,
+): void {
+  const tier = quality?.quality ?? 'high';
+  const multiRay = !inlineSsr && phase > 0 && tier === 'high';
+  const steps = tier === 'low' || multiRay ? 8 : 16;
+  viewPayload[324] = quality?.resolutionScale ?? 1;
+  viewPayload[325] = steps;
+  viewPayload[326] = multiRay ? 4 : 1;
+  viewPayload[327] = phase;
+}
 
 // The trace publishes reflection radiance weighted by 1 / (1 + luminance)
 // (Unreal SSRTReflections); compose inverts it after filtering. These probes

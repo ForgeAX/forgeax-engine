@@ -9,7 +9,6 @@ import {
   compileKernelRenderPipeline,
   createKernelStandardPipeline,
   createPipelineTargets,
-  createRenderKernel,
   type KernelRenderFeature,
   type KernelRenderPipeline,
   type KernelStandardFrameInput,
@@ -22,6 +21,13 @@ import {
   ok,
   packKernelMeshVertices,
 } from '../index.js';
+import {
+  computeShadowAtlasLayout,
+  resolveEffectiveShadowTileDim,
+} from '../pipeline/standard-renderer-resources.js';
+import type { KernelStandardMaterialInput } from '../pipeline/types.js';
+import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 function makeBoxGeometry(
   halfX: number,
@@ -588,61 +594,29 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
         nativeKernel.dispose();
       }
 
-      // --- 2. Dawn WebGPU (WasmRenderKernel + RhiScene4BglState + RHI Debug Capture) ---
-      let dawnDevice: import('@forgeax/engine-rhi').RhiDevice | undefined;
-      let dawnShaderFactory: import('../contract.js').KernelCreateShaderModuleImmediate | undefined;
-      let getCapturedFrameModel: (() => unknown) | undefined;
+      // --- 2. Dawn WebGPU (the WASM kernel on its own device) ---
+      let wasmKernel: WasmWgpuRenderKernel | undefined;
       try {
         if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
-          const dawn = await import('@forgeax/engine-dawn-node');
-          const gpu = dawn.create([]);
+          const dawn = await import('upstream-webgpu');
           Object.defineProperty(globalThis, 'navigator', {
-            value: { gpu },
+            value: { gpu: dawn.create([]) },
             configurable: true,
             writable: true,
           });
         }
-        const webgpu = await import('@forgeax/engine-rhi-webgpu');
-        const rhiDebug = await import('@forgeax/engine-rhi-debug');
-        const attached = rhiDebug
-          .attachRecorder({
-            rhi: webgpu.webgpuRhi,
-            createShaderModule: webgpu.createShaderModule,
-            createShaderModuleImmediate: webgpu.createShaderModuleImmediate,
-          })
-          .unwrap();
-        const adapterRes = await attached.backend.rhi.requestAdapter();
-        if (adapterRes.ok) {
-          const devRes = await adapterRes.value.requestDevice();
-          if (devRes.ok) {
-            dawnDevice = devRes.value;
-            dawnShaderFactory = attached.backend.createShaderModuleImmediate;
-            getCapturedFrameModel = () => {
-              const cap = attached.controller.captureNextFrame();
-              return cap;
-            };
-          }
-        }
+        wasmKernel = await createOwnedHeadlessKernel();
       } catch {
-        // Dawn optional when unavailable
+        // Dawn is optional for this native-only test.
       }
 
-      if (dawnDevice !== undefined && dawnShaderFactory !== undefined) {
-        const wasmKernel = (
-          await createRenderKernel({
-            device: dawnDevice,
-            createShaderModuleImmediate: dawnShaderFactory,
-            backend: 'wasm',
-          })
-        ).unwrap();
-        expect(wasmKernel.supportsScene4Bgl).toBe(true);
+      if (wasmKernel !== undefined) {
         const dawnRenderer = KernelStandardSceneRenderer.create(wasmKernel, {
           headless: true,
           shadowMapSize: 512,
         }).unwrap();
         try {
           registerAssetsAndFeatures(dawnRenderer, wasmKernel.assets);
-          getCapturedFrameModel?.();
           dawnRenderer.renderFrame(buildSceneFrame('aces', 201, 0.04)).unwrap();
           const dawnRb = (await dawnRenderer.readbackTicket(201)).unwrap();
           expect(dawnRb.width).toBe(W);
@@ -812,5 +786,189 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       true,
     );
     expect(ok(true).ok).toBe(true);
+  });
+
+  it('honors 2048 directional shadowMapSize with 2x1 atlas layout and allocates >12 custom shadow queues', async () => {
+    const dir2048 = [
+      {
+        id: 1,
+        kind: 'directional' as const,
+        direction: [0, -1, 0] as const,
+        color: [1, 1, 1] as const,
+        intensity: 1,
+        castShadow: true,
+        shadowMapSize: 2048,
+      },
+    ];
+    expect(resolveEffectiveShadowTileDim(dir2048, 1024, false)).toBe(2048);
+    expect(resolveEffectiveShadowTileDim(dir2048, 1024, true)).toBe(1024);
+
+    const layout2 = computeShadowAtlasLayout(2, false, 2048);
+    expect(layout2).toEqual({
+      cols: 2,
+      rows: 1,
+      tileDim: 2048,
+      width: 4096,
+      height: 2048,
+    });
+
+    if (!isNativeRenderKernelAvailable()) return;
+    const { kernel, renderer } = createNativeStandardSceneRenderer({
+      width: 64,
+      height: 64,
+    }).unwrap();
+    try {
+      const assign = renderer as unknown as {
+        customShaders: Map<string, { shaderId: number }>;
+        assignCustomPassQueue(
+          input: KernelStandardMaterialInput,
+          transparent: boolean,
+        ): number | undefined;
+      };
+      const opaqueQueues = new Set<number>();
+      for (let i = 0; i < 16; i++) {
+        const key = `opaque-shadow-${i}`;
+        assign.customShaders.set(key, { shaderId: 100 + i });
+        const q = assign.assignCustomPassQueue(
+          { key, baseColor: [1, 1, 1, 1], customShadowShaderKey: key },
+          false,
+        );
+        expect(q).toBeDefined();
+        expect(q).toBeGreaterThanOrEqual(2350);
+        expect(q).toBeLessThanOrEqual(2500);
+        opaqueQueues.add(q as number);
+      }
+      expect(opaqueQueues.size).toBe(16);
+      expect(opaqueQueues.has(2491)).toBe(true);
+      expect(opaqueQueues.has(2350)).toBe(true);
+
+      const transQueues = new Set<number>();
+      for (let i = 0; i < 16; i++) {
+        const key = `trans-shadow-${i}`;
+        assign.customShaders.set(key, { shaderId: 200 + i });
+        const q = assign.assignCustomPassQueue(
+          { key, baseColor: [1, 1, 1, 1], customShadowShaderKey: key },
+          true,
+        );
+        expect(q).toBeDefined();
+        expect(q).toBeGreaterThanOrEqual(3900);
+        expect(q).toBeLessThanOrEqual(3999);
+        transQueues.add(q as number);
+      }
+      expect(transQueues.size).toBe(16);
+      expect(transQueues.has(3990)).toBe(true);
+      expect(transQueues.has(3900)).toBe(true);
+    } finally {
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('registers optional standard shaders lazily and releases only materialized shaders on dispose', () => {
+    const registered: { readonly id: number; readonly label: string }[] = [];
+    const destroyed: number[] = [];
+    let nextShaderId = 1;
+    let rejectTonemap = false;
+    const assets = {
+      createSampler: () => ok(1),
+      destroySampler: () => {},
+      createTexture: () => ok(1),
+      destroyTexture: () => {},
+      createDynamicTexture: () => ok(1),
+      destroyDynamicTexture: () => {},
+      createBuffer: () => ok(1),
+      destroyBuffer: () => {},
+      registerShaderProgram: (desc: { readonly label?: string }) => {
+        if (rejectTonemap && desc.label === 'standard.tonemap-output') {
+          return kernelErr(
+            'kernel-budget-exceeded',
+            'test.lazy-shaders',
+            'available program',
+            'retry creation',
+          );
+        }
+        const id = nextShaderId++;
+        registered.push({ id, label: desc.label ?? '' });
+        return ok(id);
+      },
+      destroyShaderProgram: (id: number) => {
+        destroyed.push(id);
+      },
+    };
+    const kernel = {
+      backendKind: 'webgpu',
+      supportsScene4Bgl: () => true,
+      supportsDepth32FloatStencil8: () => true,
+      supportsRg11b10ufloatRenderable: () => true,
+      assets,
+    } as unknown as Parameters<typeof KernelStandardSceneRenderer.create>[0];
+
+    // Atomic rollback on failed construction must still release every eager shader.
+    rejectTonemap = true;
+    const failed = KernelStandardSceneRenderer.create(kernel, { outputFormat: 'bgra8unorm' });
+    expect(failed.ok).toBe(false);
+    expect(registered.length).toBeGreaterThan(1);
+    expect([...destroyed].sort((a, b) => a - b)).toEqual(
+      registered.map((r) => r.id).sort((a, b) => a - b),
+    );
+
+    registered.length = 0;
+    destroyed.length = 0;
+    rejectTonemap = false;
+
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      outputFormat: 'bgra8unorm',
+    }).unwrap();
+    // Only minimal core shaders are registered eagerly; deferred and WebGL2 fallback shaders stay lazy.
+    expect(registered.map((r) => r.label)).toEqual([
+      'standard.present-blit',
+      'standard.ui-overlay',
+      'standard.debug-lines',
+      'standard.tonemap-output',
+    ]);
+
+    const internal = renderer as unknown as {
+      resources: {
+        shaders: Record<string, number>;
+        materialPrograms: Record<string, number>;
+      };
+      resolveFrameShaders(
+        directTargetOutput: boolean,
+        directMergedPass: boolean,
+        activeSceneFormats: readonly GPUTextureFormat[],
+        forceWitnessRgba8: boolean,
+        hasColorLut: boolean,
+        useAeTex: boolean,
+      ): Record<string, number>;
+    };
+
+    // Overlaying frame shaders must not trigger untouched lazy shader getters.
+    const overlaid = internal.resolveFrameShaders(false, false, [], true, false, false);
+    expect(overlaid.tonemapOutput).toBeGreaterThan(0);
+    expect(registered.some((r) => r.label.includes('deferred'))).toBe(false);
+    expect(registered.some((r) => r.label.includes('uniform-pbr'))).toBe(false);
+
+    // Accessing a shared lazy shader via both materialPrograms and shaders registers it once.
+    const pbrOpaqueA = internal.resources.materialPrograms.pbrOpaque;
+    const pbrOpaqueB = internal.resources.shaders.pbrForwardOpaque;
+    expect(pbrOpaqueA).toBeGreaterThan(0);
+    expect(pbrOpaqueB).toBe(pbrOpaqueA);
+    expect(registered.filter((r) => r.label === 'standard.4bgl-pbr-opaque')).toHaveLength(1);
+
+    // Wave A optional shaders (colorless/paired MSAA depth resolve, MSAA HZB seed, compact Deferred
+    // GBuffer) remain lazy at startup and materialize cleanly on demand before disposal.
+    expect(registered.some((r) => r.label.includes('depth-resolve-msaa'))).toBe(false);
+    expect(registered.some((r) => r.label.includes('hzb-seed-msaa'))).toBe(false);
+    expect(registered.some((r) => r.label.includes('deferred-gbuffer-compact'))).toBe(false);
+    expect(internal.resources.shaders.depthResolveMsaa).toBeGreaterThan(0);
+    expect(internal.resources.shaders.depthResolveMsaaSurface).toBeGreaterThan(0);
+    expect(internal.resources.shaders.hzbSeedMsaa).toBeGreaterThan(0);
+    expect(internal.resources.shaders.deferredGbufferCompact).toBeGreaterThan(0);
+    expect(internal.resources.shaders.deferredGbufferCompactChannels).toBeGreaterThan(0);
+
+    renderer.dispose();
+    expect([...destroyed].sort((a, b) => a - b)).toEqual(
+      registered.map((r) => r.id).sort((a, b) => a - b),
+    );
   });
 });

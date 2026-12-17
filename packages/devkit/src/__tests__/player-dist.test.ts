@@ -328,15 +328,7 @@ describe('player distribution', () => {
 
   it('stores player JSON documents as zstd frames by default', async () => {
     const source = await fixture('./', false);
-    const library = 'assets/pipeline-library-a1b2.json';
-    await writeFile(resolve(source.root, library), '{"recipes":[]}');
-    const manifest: DistManifest = {
-      ...source.manifest,
-      artifacts: [
-        ...source.manifest.artifacts,
-        { path: library, mediaType: 'application/json', bytes: 14, sha256: sha('{"recipes":[]}') },
-      ],
-    };
+    const manifest: DistManifest = source.manifest;
     const roots: string[] = [];
     try {
       const plain = await prepareDist(source.root, manifest, { compressDocuments: false });
@@ -344,12 +336,7 @@ describe('player distribution', () => {
       const player = await prepareDist(source.root, manifest);
       roots.push(player.root);
       expect(await verifyDist(player.root)).toEqual({ ok: true, value: player.manifest });
-      for (const path of [
-        'pack-index.json',
-        'shaders/manifest.json',
-        'assets/main.pack.json',
-        library,
-      ]) {
+      for (const path of ['pack-index.json', 'shaders/manifest.json', 'assets/main.pack.json']) {
         const stored = new Uint8Array(await readFile(resolve(player.root, path)));
         expect([...stored.subarray(0, 4)]).toEqual([0x28, 0xb5, 0x2f, 0xfd]);
         const text = await decodeDocumentText(stored);

@@ -1,40 +1,22 @@
-// @forgeax/engine-rhi-debug/src/recorder/device -- device proxy owner.
+// @forgeax/engine-rhi-debug/src/recorder/device -- direct GPUDevice instrumentation owner.
 
 /// <reference types="@webgpu/types" />
 
+import {
+  deriveGpuDeviceCapabilitiesSync,
+  type RecordedDeviceCapabilities,
+  recordReplayCapabilities,
+} from '../capabilities';
+import { bufferWriteRange } from '../internal/buffer-write-range';
+import { textureCopyOrigin } from '../internal/texture-copy-layout';
 import type {
-  BindGroupDescriptor,
-  BindGroupLayoutDescriptor,
-  Blas,
   BlasDescriptor,
-  Buffer,
-  BufferDescriptor,
-  CommandBuffer,
-  CommandEncoderDescriptor,
-  ComputePipeline,
-  ComputePipelineDescriptor,
-  ExternalTexture,
-  ExternalTextureDescriptor,
-  ExternalTextureSource,
-  PipelineLayoutDescriptor,
-  PipelineLibrary,
-  QuerySet,
-  QuerySetDescriptor,
-  RenderPipeline,
-  RenderPipelineDescriptor,
-  RhiCommandEncoder,
-  RhiDevice,
-  RhiQueue,
-  RhiRenderPipelineOps,
-  SamplerDescriptor,
-  Texture,
-  TextureDescriptor,
-  TextureViewDescriptor,
-  Tlas,
+  GPUBlas,
+  GPUTlas,
+  RecordableGPUCommandEncoder,
+  RecordableGPUDevice,
   TlasDescriptor,
-} from '@forgeax/engine-rhi';
-import { bufferWriteRange, RhiError, textureCopyOrigin } from '@forgeax/engine-rhi';
-import { err as makeErr, ok as makeOk, type Result } from '@forgeax/engine-types';
+} from '../ray-query';
 import { projectTextureExtent, textureBlockLayout } from '../texel-layout';
 import type {
   HandleId,
@@ -42,16 +24,18 @@ import type {
   RhiCallEvent,
   RhiCallEventWriteTexture,
 } from '../types';
-
-import type { RecorderDevice, RecorderInternal } from './core';
+import { RecorderBootstrap } from './bootstrap';
 import {
   allocHandleId,
+  type DebugGpuRecorder,
   ensureTextureCreateEvent,
   getHandleId,
   invalidateTinyTextureShadow,
   isDepthOrStencilFormat,
   promoteBufferUsage,
   pushEvent,
+  type RecorderInternal,
+  RecorderState,
   registerHandle,
   shouldRecord,
   storeOwnedBlob,
@@ -60,54 +44,25 @@ import {
   TEXTURE_USAGE_COPY_SRC,
 } from './core';
 import { createCommandEncoderProxy, observeIdleResourceMutations } from './encoder';
+import { createRecorderLifecycle } from './lifecycle';
 import { createRenderBundleProxy } from './pass';
 
 const UNKNOWN_EXTERNAL = 'externalTexture:unknown' as HandleId;
 const RGBA8_BYTES = 4;
 
-async function recordImportTexture(
-  s: RecorderInternal,
-  realDevice: RhiDevice,
-  texture: GPUTexture,
-): Promise<Result<Texture, RhiError>> {
-  const res = await realDevice.importTexture(texture);
-  if (!res.ok) return res;
-  const size = {
-    width: texture.width,
-    height: texture.height,
-    depthOrArrayLayers: texture.depthOrArrayLayers,
-  };
-  const event: RhiCallEvent = {
-    kind: 'createTexture',
-    handleId: '' as HandleId,
-    desc: {
-      ...(texture.label === '' ? {} : { label: texture.label }),
-      size,
-      mipLevelCount: texture.mipLevelCount,
-      sampleCount: texture.sampleCount,
-      dimension: texture.dimension,
-      format: texture.format,
-      usage: texture.usage | TEXTURE_USAGE_COPY_SRC | TEXTURE_USAGE_COPY_DST,
-    },
-  };
-  const resource = res.value as object;
-  const handleId = registerHandle(s, resource, 'texture', event);
-  if ((texture.usage & TEXTURE_USAGE_COPY_SRC) !== 0) {
-    s.descriptorTable.set(handleId, {
-      kind: 'texture',
-      size,
-      format: texture.format,
-      mipLevelCount: texture.mipLevelCount,
-      usage: texture.usage,
-      resource,
-    });
+type AnyFn = (...args: unknown[]) => unknown;
+
+function runInside<T>(s: RecorderInternal, fn: () => T): T {
+  s._insideRecorder += 1;
+  try {
+    return fn();
+  } finally {
+    s._insideRecorder -= 1;
   }
-  pushEvent(s, event);
-  return res;
 }
 
 function readExternalPixels(
-  source: ExternalTextureSource,
+  source: HTMLVideoElement | VideoFrame,
 ): { width: number; height: number; pixels: Uint8ClampedArray } | undefined {
   const { width, height } =
     typeof VideoFrame !== 'undefined' && source instanceof VideoFrame
@@ -123,79 +78,27 @@ function readExternalPixels(
   return { width, height, pixels: ctx.getImageData(0, 0, width, height).data };
 }
 
-function recordImportExternalTexture(
+function wrapPipeline<T extends GPURenderPipeline | GPUComputePipeline>(
   s: RecorderInternal,
-  realDevice: RhiDevice,
-  proxy: RhiDevice,
-  queue: RhiQueue,
-  desc: ExternalTextureDescriptor,
-): Result<ExternalTexture, RhiError> {
-  const res = realDevice.importExternalTexture(desc);
-  if (!res.ok || !shouldRecord(s)) return res;
-  const frame = readExternalPixels(desc.source);
-  if (frame === undefined) return res;
-  const { width, height, pixels } = frame;
-  const tex = proxy.createTexture({
-    label: `rhi-debug:external-snapshot:${desc.label ?? 'video'}`,
-    size: { width, height },
-    format: 'rgba8unorm',
-    usage: 0x04,
-  });
-  if (!tex.ok) return res;
-  queue.writeTexture(
-    { texture: tex.value },
-    pixels,
-    { bytesPerRow: width * RGBA8_BYTES, rowsPerImage: height },
-    { width, height },
-  );
-  const view = proxy.createTextureView(tex.value, {});
-  if (!view.ok) {
-    proxy.destroyTexture(tex.value);
-    return res;
-  }
-  const viewId = s.textureViewHandleMap.get(view.value);
-  if (viewId !== undefined) {
-    s.handleMap.set(res.value as object, { handleId: viewId });
-    const pending = s.pendingExternalBindings.get(res.value as object);
-    s.pendingExternalBindings.delete(res.value as object);
-    for (const { event, index } of pending ?? []) {
-      if (event.kind !== 'createBindGroup') continue;
-      (event.resourceHandleIds as HandleId[])[index] = viewId;
-      const entry = event.entries[index];
-      if (entry !== undefined) (entry as { resourceKind: string }).resourceKind = 'textureView';
-      if (s.bootstrapCreates.get(event.handleId) === event)
-        s.bootstrapCreates.set(event.handleId, event);
-      if (!s.events.includes(event)) pushEvent(s, event);
-    }
-  }
-  s.frameEndReleases.push(() => {
-    proxy.destroyTexture(tex.value);
-  });
-  return res;
-}
-
-function wrapPipeline<T extends RenderPipeline | ComputePipeline>(
-  state: RecorderInternal,
   pipeline: T,
   pipelineHandleId: HandleId,
 ): T {
-  // Preserve native pipeline identity: renderer-owned command paths may pass
-  // the opaque handle directly to WebGPU, which rejects a JavaScript Proxy.
-  const operation = (pipeline as T & Partial<RhiRenderPipelineOps>).getBindGroupLayout;
-  if (operation === undefined) return pipeline;
+  const operation = (pipeline as Partial<GPUPipelineBase>).getBindGroupLayout;
+  if (typeof operation !== 'function') return pipeline;
   const getLayout = operation.bind(pipeline);
   Object.defineProperty(pipeline, 'getBindGroupLayout', {
     configurable: true,
+    writable: true,
     value: (index: number) => {
-      const layout = getLayout(index);
-      const event = {
-        kind: 'getBindGroupLayout' as const,
+      const layout = runInside(s, () => getLayout(index));
+      const event: RhiCallEvent = {
+        kind: 'getBindGroupLayout',
         handleId: '' as HandleId,
         pipelineHandleId,
         index,
       };
-      registerHandle(state, layout, 'bindGroupLayout', event);
-      pushEvent(state, event);
+      registerHandle(s, layout, 'bindGroupLayout', event);
+      pushEvent(s, event);
       return layout;
     },
   });
@@ -207,601 +110,68 @@ function stripStageModule<T extends { module: unknown; constants?: unknown }>(st
   return constants === undefined ? fields : { ...fields, constants };
 }
 
-export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): RhiDevice {
-  const proxiedQueue = createQueueProxy(s, realDevice.queue);
-  const pipelineLibrary = realDevice.pipelineLibrary;
-  const findRenderState = pipelineLibrary?.findRenderState?.bind(pipelineLibrary);
-  const collect = pipelineLibrary?.collect?.bind(pipelineLibrary);
-  const selectRender = pipelineLibrary?.selectRender?.bind(pipelineLibrary);
-  const selectCompute = pipelineLibrary?.selectCompute?.bind(pipelineLibrary);
-
-  const layoutHandleId = (layout: RenderPipelineDescriptor['layout']): HandleId =>
-    typeof layout === 'string' ? 'layout:auto' : getHandleId(s, layout as object, 'pipelineLayout');
-
-  const recordCreated = <T extends object>(
-    res: Result<T, RhiError>,
-    prefix: Parameters<typeof registerHandle>[2],
-    event: RhiCallEvent,
-  ): Result<T, RhiError> => {
-    if (!res.ok) return res;
-    registerHandle(s, res.value, prefix, event);
-    pushEvent(s, event);
-    return res;
-  };
-
-  const recordDestroyed = <T extends object>(
-    resource: T,
-    destroy: () => Result<void, RhiError>,
-    kind: 'destroyBuffer' | 'destroyTexture' | 'destroyQuerySet' | 'destroyBlas' | 'destroyTlas',
-    onRetire?: (hId: HandleId) => void,
-  ): Result<void, RhiError> => {
-    const hId = s.handleMap.get(resource)?.handleId;
-    const res = destroy();
-    if (res.ok && hId !== undefined) {
-      onRetire?.(hId);
-      pushEvent(s, { kind, handleId: hId });
-      s.bootstrapCreates.retire(hId);
-    }
-    return res;
-  };
-
-  const captureRenderPipeline = (
-    desc: RenderPipelineDescriptor,
-  ): Extract<RhiCallEvent, { kind: 'createRenderPipeline' }> => {
-    const event: Extract<RhiCallEvent, { kind: 'createRenderPipeline' }> = {
-      kind: 'createRenderPipeline',
-      handleId: '' as HandleId,
-      desc: {
-        ...(desc.label === undefined ? {} : { label: desc.label }),
-        vertex: stripStageModule(desc.vertex),
-        primitive: desc.primitive,
-        depthStencil: desc.depthStencil,
-        multisample: desc.multisample,
-        ...(desc.fragment === undefined ? {} : { fragment: stripStageModule(desc.fragment) }),
-      },
-      layoutHandleId: layoutHandleId(desc.layout),
-      vertexShaderModuleHandleId:
-        desc.vertex === undefined
-          ? undefined
-          : getHandleId(s, desc.vertex.module as object, 'shaderModule'),
-      fragmentShaderModuleHandleId:
-        desc.fragment === undefined
-          ? undefined
-          : getHandleId(s, desc.fragment.module as object, 'shaderModule'),
-    };
-    return { ...event, desc: structuredClone(event.desc) };
-  };
-  const captureComputePipeline = (
-    desc: ComputePipelineDescriptor,
-  ): Extract<RhiCallEvent, { kind: 'createComputePipeline' }> => {
-    const event: Extract<RhiCallEvent, { kind: 'createComputePipeline' }> = {
-      kind: 'createComputePipeline',
-      handleId: '' as HandleId,
-      desc: {
-        ...(desc.label === undefined ? {} : { label: desc.label }),
-        compute: JSON.parse(JSON.stringify(desc.compute)),
-      },
-      layoutHandleId: layoutHandleId(desc.layout),
-      computeShaderModuleHandleId: getHandleId(s, desc.compute.module as object, 'shaderModule'),
-    };
-    return { ...event, desc: structuredClone(event.desc) };
-  };
-  const recordComputePipeline = (
-    pipeline: ComputePipeline,
-    event: Extract<RhiCallEvent, { kind: 'createComputePipeline' }>,
-  ): Result<ComputePipeline, RhiError> => {
-    const pipelineId = registerHandle(s, pipeline as object, 'computePipeline', event);
-    pushEvent(s, event);
-    return makeOk(wrapPipeline(s, pipeline, pipelineId));
-  };
-  const recordRenderPipeline = (
-    pipeline: RenderPipeline,
-    event: Extract<RhiCallEvent, { kind: 'createRenderPipeline' }>,
-  ): Result<RenderPipeline, RhiError> => {
-    const pipelineId = registerHandle(s, pipeline as object, 'renderPipeline', event, realDevice);
-    pushEvent(s, event);
-    return makeOk(wrapPipeline(s, pipeline, pipelineId));
-  };
-
-  const wrapSelectResult = <T extends RenderPipeline | ComputePipeline>(
-    result: Result<T | undefined, RhiError> | Promise<Result<T | undefined, RhiError>>,
-    recordFn: (pipeline: T) => Result<T, RhiError>,
-  ) => {
-    const record = (value: Result<T | undefined, RhiError>) =>
-      !value.ok || value.value === undefined || s.handleMap.has(value.value as object)
-        ? value
-        : recordFn(value.value);
-    // forgeax-async-whitelist: dom-native - preserve selected native completion through capture.
-    return 'ok' in result ? record(result) : result.then(record);
-  };
-
-  const wrapAsyncPipeline =
-    <D, T extends RenderPipeline | ComputePipeline>(
-      create: (desc: D) => Result<T, RhiError> | Promise<Result<T, RhiError>>,
-      capture: (desc: D) => RhiCallEvent,
-      recordFn: (pipeline: T, event: never) => Result<T, RhiError>,
-    ) =>
-    (desc: D): Result<T, RhiError> | Promise<Result<T, RhiError>> => {
-      try {
-        const completion = create.call(realDevice, desc);
-        const event = capture(desc);
-        // forgeax-async-whitelist: dom-native - preserve backend pipeline completion through capture.
-        const record = (result: Result<T, RhiError>) =>
-          result.ok ? recordFn(result.value, event as never) : result;
-        return 'ok' in completion ? record(completion) : completion.then(record);
-      } catch (cause) {
-        return Promise.reject(cause);
-      }
-    };
-
-  // Debug records the recipe selected by the fast path as well as native misses.
-  // Materializing diagnostic events is confined to this opt-in recorder.
-  const recordedLibrary: PipelineLibrary | undefined =
-    pipelineLibrary === undefined
-      ? undefined
-      : selectRender === undefined && selectCompute === undefined
-        ? pipelineLibrary
-        : {
-            ...(pipelineLibrary.pendingRuntimeCompilation === undefined
-              ? {}
-              : {
-                  pendingRuntimeCompilation: () => pipelineLibrary.pendingRuntimeCompilation?.(),
-                }),
-            ...(findRenderState === undefined
-              ? {}
-              : {
-                  findRenderState: (dependencies, matches) =>
-                    findRenderState(dependencies, matches),
-                }),
-            ...(collect === undefined ? {} : { collect: () => collect() }),
-            inspect: (options) => pipelineLibrary.inspect(options),
-            export: (limits, options) => pipelineLibrary.export(limits, options),
-            prepare: (manifest, options) => pipelineLibrary.prepare(manifest, options),
-            ...(selectRender === undefined
-              ? {}
-              : {
-                  selectRender: (state, dependencies, completed) =>
-                    wrapSelectResult(selectRender(state, dependencies, completed), (pipeline) =>
-                      recordRenderPipeline(
-                        pipeline,
-                        captureRenderPipeline({
-                          ...state.value,
-                          layout: dependencies.layout,
-                          vertex: {
-                            ...(state.value.vertex as object),
-                            module: dependencies.vertex,
-                          },
-                          ...(dependencies.fragment === undefined
-                            ? {}
-                            : {
-                                fragment: {
-                                  ...(state.value.fragment as object),
-                                  module: dependencies.fragment,
-                                },
-                              }),
-                        } as RenderPipelineDescriptor),
-                      ),
-                    ),
-                }),
-            ...(selectCompute === undefined
-              ? {}
-              : {
-                  selectCompute: (state, dependencies, completed) =>
-                    wrapSelectResult(selectCompute(state, dependencies, completed), (pipeline) =>
-                      recordComputePipeline(
-                        pipeline,
-                        captureComputePipeline({
-                          ...state.value,
-                          layout: dependencies.layout,
-                          compute: {
-                            ...(state.value.compute as object),
-                            module: dependencies.compute,
-                          },
-                        } as ComputePipelineDescriptor),
-                      ),
-                    ),
-                }),
-          };
-
-  // Expose the real RhiDevice for standalone createShaderModule calls.
-  // engine-rhi-webgpu's createShaderModule uses RAW_DEVICE_MAP (WeakMap)
-  // to reverse-lookup the GPUDevice. The proxy is a different JS object
-  // from the RhiDevice that makeRhiDevice registered, so WeakMap.get(proxy)
-  // returns undefined and createShaderModule returns shader-compile-failed.
-  // The _realDevice property lets callers pass the real RhiDevice directly.
-  const d: RecorderDevice = {
-    ...(recordedLibrary === undefined ? {} : { pipelineLibrary: recordedLibrary }),
-    _realDevice: realDevice,
-
-    get adapterInfo() {
-      return realDevice.adapterInfo;
-    },
-    get caps() {
-      return realDevice.caps;
-    },
-    get features() {
-      return realDevice.features;
-    },
-    get limits() {
-      return realDevice.limits;
-    },
-    probeTextureFormatCapability() {
-      return realDevice.probeTextureFormatCapability();
-    },
-    get queue() {
-      return proxiedQueue;
-    },
-    get lost() {
-      return realDevice.lost;
-    },
-
-    createBuffer(desc: BufferDescriptor) {
-      // COPY_SRC promotion (D-5): every recorded resource must be readable
-      // back via copyBufferToBuffer so snapshotResource can capture its GPU
-      // bytes at frame-header time. Promote the live resource's usage too,
-      // not just the recorded event — a buffer created without COPY_SRC is
-      // an invalid copy source on the real device. Mappable buffers are
-      // skipped (MAP_READ|COPY_SRC is invalid) — they are staging buffers,
-      // never snapshot targets.
-      const promotedUsage = promoteBufferUsage(desc.usage ?? 0);
-      const res = realDevice.createBuffer({ ...desc, usage: promotedUsage });
-      if (!res.ok) return res;
-      const event: RhiCallEvent = {
-        kind: 'createBuffer',
-        handleId: '' as HandleId,
-        desc: {
-          ...(desc.label === undefined ? {} : { label: desc.label }),
-          size: desc.size ?? 0,
-          usage: promotedUsage,
-          mappedAtCreation: desc.mappedAtCreation,
-        },
-      };
-      const bufResource = res.value as object;
-      const bufHandleId = registerHandle(s, bufResource, 'buffer', event);
-      s.descriptorTable.set(bufHandleId, {
-        kind: 'buffer',
-        size: desc.size ?? 0,
-        usage: promotedUsage,
-        resource: bufResource,
-      });
-      if (realDevice.caps.backendKind === 'wgpu-webgl2' && (promotedUsage & 0x10) !== 0) {
-        // wgpu's GLES copy path returns zero bytes for INDEX buffers even
-        // while the same buffers draw correctly. Keep only this debug-owned
-        // seed shadow; unknown mapped or GPU-written contents stay unseeded.
-        let shadow: Uint8Array | null = null;
-        if (!desc.mappedAtCreation) {
-          try {
-            shadow = new Uint8Array(desc.size ?? 0);
-          } catch {
-            // A very large buffer may have no available CPU shadow memory.
-          }
-        }
-        s.indexBufferShadow.set(bufHandleId, shadow);
-      }
-      pushEvent(s, event);
-      return res;
-    },
-
-    createTexture(desc: TextureDescriptor) {
-      // Snapshot promotion (D-5): a texture needs COPY_SRC for GPU readback
-      // and COPY_DST for queue.writeTexture bootstrap seeding. Promote the
-      // live resource's usage as well as the recorded event's so replay can
-      // restore the captured color bytes on a fresh device.
-      // MSAA textures are never snapshotted, and on WebGL2 any usage beyond
-      // RENDER_ATTACHMENT moves them off the multisampled renderbuffer path
-      // onto a glow texStorage2DMultisample panic.
-      const webgl2Multisampled =
-        realDevice.caps.backendKind === 'wgpu-webgl2' && (desc.sampleCount ?? 1) > 1;
-      const promotedUsage = webgl2Multisampled
-        ? (desc.usage ?? 0)
-        : (desc.usage ?? 0) |
-          TEXTURE_USAGE_COPY_SRC |
-          TEXTURE_USAGE_COPY_DST |
-          (isDepthOrStencilFormat(desc.format) ? TEXTURE_USAGE_BINDING : 0) |
-          (desc.format === 'depth32float' ? 0x10 : 0);
-      const res = realDevice.createTexture({ ...desc, usage: promotedUsage });
-      if (!res.ok) return res;
-      const event: RhiCallEvent = {
-        kind: 'createTexture',
-        handleId: '' as HandleId,
-        desc: {
-          ...(desc.label === undefined ? {} : { label: desc.label }),
-          size: desc.size ?? { width: 1, height: 1 },
-          mipLevelCount: desc.mipLevelCount,
-          sampleCount: desc.sampleCount,
-          dimension: desc.dimension,
-          format: desc.format ?? ('bgra8unorm' as GPUTextureFormat),
-          usage: promotedUsage,
-          viewFormats: desc.viewFormats,
-          textureBindingViewDimension: desc.textureBindingViewDimension,
-        },
-      };
-      const texResource = res.value as object;
-      const texHandleId = registerHandle(s, texResource, 'texture', event);
-      s.descriptorTable.set(texHandleId, {
-        kind: 'texture',
-        size: desc.size ?? { width: 1, height: 1 },
-        format: desc.format ?? ('bgra8unorm' as GPUTextureFormat),
-        ...(desc.sampleCount !== undefined ? { sampleCount: desc.sampleCount } : {}),
-        ...(desc.mipLevelCount !== undefined ? { mipLevelCount: desc.mipLevelCount } : {}),
-        usage: promotedUsage,
-        ...(desc.textureBindingViewDimension === undefined
-          ? {}
-          : { textureBindingViewDimension: desc.textureBindingViewDimension }),
-        resource: texResource,
-      });
-      pushEvent(s, event);
-      return res;
-    },
-
-    nativeDevice() {
-      return realDevice.nativeDevice();
-    },
-
-    importTexture(texture: GPUTexture) {
-      return recordImportTexture(s, realDevice, texture);
-    },
-
-    importExternalTexture(desc) {
-      return recordImportExternalTexture(s, realDevice, d, proxiedQueue, desc);
-    },
-
-    createTextureView(texture: Texture, desc: TextureViewDescriptor) {
-      const res = realDevice.createTextureView(texture, desc);
-      if (!res.ok) return res;
-      const srcId = getHandleId(s, texture as object, 'texture');
-      const textureError = ensureTextureCreateEvent(s, texture as object, srcId, desc.format);
-      if (textureError !== undefined) {
-        return makeErr(
-          RhiError.runtimeFailure(
-            'texture-view creation to remain representable in the capture graph',
-            textureError.hint,
-            {
-              error: {
-                code: textureError.code,
-                message:
-                  'cause' in textureError.detail ? textureError.detail.cause : textureError.hint,
-                name: 'RhiDebugError',
-              },
-            },
-          ),
-        );
-      }
-      const viewId = registerHandle(s, res.value as object, 'textureView');
-      s.textureViewHandleMap.set(res.value, viewId);
-
-      const event: RhiCallEvent = {
-        kind: 'createTextureView',
-        sourceHandleId: srcId,
-        resultHandleId: viewId,
-        desc: {
-          format: desc.format,
-          dimension: desc.dimension,
-          usage: desc.usage,
-          aspect: desc.aspect,
-          baseMipLevel: desc.baseMipLevel,
-          mipLevelCount: desc.mipLevelCount,
-          baseArrayLayer: desc.baseArrayLayer,
-          arrayLayerCount: desc.arrayLayerCount,
-        },
-      };
-      s.bootstrapCreates.set(viewId, event);
-      pushEvent(s, event);
-      return res;
-    },
-
-    createSampler(desc?: SamplerDescriptor | undefined) {
-      return recordCreated(realDevice.createSampler(desc), 'sampler', {
-        kind: 'createSampler',
-        handleId: '' as HandleId,
-        desc: desc as Partial<GPUSamplerDescriptor> | undefined,
-      });
-    },
-
-    createBindGroupLayout(desc: BindGroupLayoutDescriptor) {
-      return recordCreated(realDevice.createBindGroupLayout(desc), 'bindGroupLayout', {
-        kind: 'createBindGroupLayout',
-        handleId: '' as HandleId,
-        desc: { label: desc.label, entries: desc.entries ?? [] },
-      });
-    },
-
-    createBindGroup(desc: BindGroupDescriptor) {
-      const res = realDevice.createBindGroup(desc);
-      if (!res.ok) return res;
-      const layoutId = getHandleId(s, desc.layout as object, 'bindGroupLayout');
-      const resourceHandleIds: HandleId[] = [];
-      const unresolvedExternal: { key: object; index: number }[] = [];
-      const entries = Array.from(desc.entries).map((e, index) => {
-        const r = e.resource;
-        const entry: {
-          binding: number;
-          resourceKind: RhiBindResourceKind;
-          bufferOffset?: number;
-          bufferSize?: number;
-        } = { binding: e.binding, resourceKind: r.kind };
-        if (r.kind === 'buffer') {
-          resourceHandleIds.push(getHandleId(s, r.value.buffer as object, 'buffer'));
-          if (r.value.offset !== undefined) entry.bufferOffset = r.value.offset;
-          if (r.value.size !== undefined) entry.bufferSize = r.value.size;
-        } else if (r.kind === 'externalTexture') {
-          const viewId = s.handleMap.get(r.value as object)?.handleId;
-          if (viewId === undefined) {
-            resourceHandleIds.push(UNKNOWN_EXTERNAL);
-            unresolvedExternal.push({ key: r.value as object, index });
-          } else {
-            entry.resourceKind = 'textureView';
-            resourceHandleIds.push(viewId);
-          }
-        } else {
-          const prefix = r.kind === 'accelerationStructure' ? 'tlas' : r.kind;
-          resourceHandleIds.push(getHandleId(s, r.value as object, prefix));
-        }
-        return entry;
-      });
-      const event: RhiCallEvent = {
-        kind: 'createBindGroup',
-        handleId: '' as HandleId,
-        layoutHandleId: layoutId,
-        entries,
-        resourceHandleIds,
-      };
-      for (const { key, index } of unresolvedExternal) {
-        const pending = s.pendingExternalBindings.get(key) ?? [];
-        pending.push({ event, index });
-        s.pendingExternalBindings.set(key, pending);
-      }
-      registerHandle(s, res.value as object, 'bindGroup', event);
-      pushEvent(s, event);
-      return res;
-    },
-
-    createPipelineLayout(desc: PipelineLayoutDescriptor) {
-      const res = realDevice.createPipelineLayout(desc);
-      if (!res.ok) return res;
-      return recordCreated(res, 'pipelineLayout', {
-        kind: 'createPipelineLayout',
-        handleId: '' as HandleId,
-        bglHandleIds: Array.from(desc.bindGroupLayouts).map((bgl) =>
-          getHandleId(s, bgl as object, 'bindGroupLayout'),
-        ),
-      });
-    },
-
-    createRenderPipeline(desc: RenderPipelineDescriptor) {
-      const res = realDevice.createRenderPipeline(desc);
-      return res.ok ? recordRenderPipeline(res.value, captureRenderPipeline(desc)) : res;
-    },
-    ...(realDevice.createRenderPipelineAsync === undefined
-      ? {}
-      : {
-          createRenderPipelineAsync: wrapAsyncPipeline(
-            realDevice.createRenderPipelineAsync,
-            captureRenderPipeline,
-            recordRenderPipeline,
-          ),
-        }),
-
-    createComputePipeline(desc: ComputePipelineDescriptor) {
-      const result = realDevice.createComputePipeline(desc);
-      return result.ok ? recordComputePipeline(result.value, captureComputePipeline(desc)) : result;
-    },
-    ...(realDevice.createComputePipelineAsync === undefined
-      ? {}
-      : {
-          createComputePipelineAsync: wrapAsyncPipeline(
-            realDevice.createComputePipelineAsync,
-            captureComputePipeline,
-            recordComputePipeline,
-          ),
-        }),
-
-    createQuerySet(desc: QuerySetDescriptor) {
-      return recordCreated(realDevice.createQuerySet(desc), 'querySet', {
-        kind: 'createQuerySet',
-        handleId: '' as HandleId,
-        desc: {
-          ...(desc.label === undefined ? {} : { label: desc.label }),
-          type: desc.type ?? 'occlusion',
-          count: desc.count ?? 0,
-        },
-      });
-    },
-
-    createBlas(desc: BlasDescriptor) {
-      return recordCreated(realDevice.createBlas(desc), 'blas', {
-        kind: 'createBlas',
-        handleId: '' as HandleId,
-        desc: JSON.parse(JSON.stringify(desc)),
-      });
-    },
-    createTlas(desc: TlasDescriptor) {
-      return recordCreated(realDevice.createTlas(desc), 'tlas', {
-        kind: 'createTlas',
-        handleId: '' as HandleId,
-        desc: JSON.parse(JSON.stringify(desc)),
-      });
-    },
-    destroyBlas(blas: Blas) {
-      return recordDestroyed(blas as object, () => realDevice.destroyBlas(blas), 'destroyBlas');
-    },
-    destroyTlas(tlas: Tlas) {
-      return recordDestroyed(tlas as object, () => realDevice.destroyTlas(tlas), 'destroyTlas');
-    },
-
-    destroyBuffer(buf: Buffer) {
-      return recordDestroyed(
-        buf as object,
-        () => realDevice.destroyBuffer(buf),
-        'destroyBuffer',
-        (hId) => {
-          s.descriptorTable.delete(hId);
-          s.indexBufferShadow.delete(hId);
-        },
-      );
-    },
-
-    destroyQuerySet(querySet: QuerySet) {
-      return recordDestroyed(
-        querySet as object,
-        () => realDevice.destroyQuerySet(querySet),
-        'destroyQuerySet',
-      );
-    },
-
-    destroyTexture(tex: Texture) {
-      return recordDestroyed(
-        tex as object,
-        () => realDevice.destroyTexture(tex),
-        'destroyTexture',
-        (hId) => {
-          s.descriptorTable.delete(hId);
-          s.tinyTextureShadow.delete(hId);
-        },
-      );
-    },
-
-    createRenderBundleEncoder(desc) {
-      const result = realDevice.createRenderBundleEncoder(desc);
-      return result.ok ? makeOk(createRenderBundleProxy(s, result.value)) : result;
-    },
-
-    createCommandEncoder(desc?: CommandEncoderDescriptor | undefined) {
-      const res = realDevice.createCommandEncoder(desc);
-      if (!res.ok) return res;
-      // Idle fast-path: return the real (un-proxied) encoder when not
-      // recording. One gate here elides the proxy wrapper AND every
-      // beginRenderPass/draw/setBindGroup/copy* call that would otherwise
-      // route through proxyCmdEncoder + proxyRenderPass only to be dropped
-      // by the pushEvent gate. Safe because a frame body runs synchronously
-      // in one rAF callback: createCommandEncoder -> passes -> queue.submit
-      // all observe the same recorder state (arm() only fires between frames),
-      // so an idle-created encoder's whole frame is consistently un-recorded,
-      // matching the now-gated queue.submit which skips its handle lookup.
-      if (!shouldRecord(s)) {
-        // Ray Query builds and WebGL2 INDEX writes change a later capture's
-        // starting state; other idle encoders keep the direct fast path.
-        return realDevice.caps.rayQuery.supported || s.indexBufferShadow.size > 0
-          ? makeOk(observeIdleResourceMutations(s, res.value))
-          : res;
-      }
-      const cmdId = allocHandleId('commandEncoder');
-      pushEvent(s, {
-        kind: 'createCommandEncoder',
-        cmdHandleId: cmdId,
-        desc: desc as Partial<GPUCommandEncoderDescriptor> | undefined,
-      });
-      const proxyEnc = createCommandEncoderProxy(s, res.value, cmdId);
-      return makeOk(proxyEnc as RhiCommandEncoder) as Result<
-        RhiCommandEncoder,
-        import('@forgeax/engine-rhi').RhiError
-      >;
-    },
-  };
-  return d;
+function layoutHandleId(
+  s: RecorderInternal,
+  layout: GPUPipelineLayout | GPUAutoLayoutMode,
+): HandleId {
+  return typeof layout === 'string' ? 'layout:auto' : getHandleId(s, layout, 'pipelineLayout');
 }
 
-function rawBytes(data: ArrayBufferView | ArrayBuffer): Uint8Array {
+function captureRenderPipeline(
+  s: RecorderInternal,
+  desc: GPURenderPipelineDescriptor,
+): Extract<RhiCallEvent, { kind: 'createRenderPipeline' }> {
+  const event: Extract<RhiCallEvent, { kind: 'createRenderPipeline' }> = {
+    kind: 'createRenderPipeline',
+    handleId: '' as HandleId,
+    desc: {
+      ...(desc.label === undefined ? {} : { label: desc.label }),
+      vertex: {
+        ...stripStageModule(desc.vertex),
+        buffers: Array.from(desc.vertex.buffers ?? []),
+      },
+      primitive: desc.primitive,
+      depthStencil: desc.depthStencil,
+      multisample: desc.multisample,
+      ...(desc.fragment === undefined
+        ? {}
+        : {
+            fragment: {
+              ...stripStageModule(desc.fragment),
+              targets: Array.from(desc.fragment.targets),
+            },
+          }),
+    },
+    layoutHandleId: layoutHandleId(s, desc.layout),
+    vertexShaderModuleHandleId:
+      desc.vertex === undefined ? undefined : getHandleId(s, desc.vertex.module, 'shaderModule'),
+    fragmentShaderModuleHandleId:
+      desc.fragment === undefined
+        ? undefined
+        : getHandleId(s, desc.fragment.module, 'shaderModule'),
+  };
+  return { ...event, desc: structuredClone(event.desc) };
+}
+
+function captureComputePipeline(
+  s: RecorderInternal,
+  desc: GPUComputePipelineDescriptor,
+): Extract<RhiCallEvent, { kind: 'createComputePipeline' }> {
+  const { module: _module, ...computeFields } = desc.compute;
+  const event: Extract<RhiCallEvent, { kind: 'createComputePipeline' }> = {
+    kind: 'createComputePipeline',
+    handleId: '' as HandleId,
+    desc: {
+      ...(desc.label === undefined ? {} : { label: desc.label }),
+      compute: computeFields as unknown as GPUProgrammableStage,
+    },
+    layoutHandleId: layoutHandleId(s, desc.layout),
+    computeShaderModuleHandleId: getHandleId(s, desc.compute.module, 'shaderModule'),
+  };
+  return { ...event, desc: structuredClone(event.desc) };
+}
+
+function rawBytes(data: BufferSource | SharedArrayBuffer): Uint8Array {
   return ArrayBuffer.isView(data)
     ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
     : new Uint8Array(data);
@@ -812,7 +182,7 @@ function isTinyTextureLayoutEligible(
   extent: ReturnType<typeof projectTextureExtent>,
   copy: ReturnType<typeof projectTextureExtent>,
   block: ReturnType<typeof textureBlockLayout>,
-  destination: Parameters<RhiQueue['writeTexture']>[0],
+  destination: GPUTexelCopyTextureInfo,
 ): boolean {
   const origin = textureCopyOrigin(destination.origin);
   return (
@@ -839,12 +209,12 @@ function isTinyTextureLayoutEligible(
 
 function rememberTinyTextureUpload(
   s: RecorderInternal,
-  destination: Parameters<RhiQueue['writeTexture']>[0],
-  data: Parameters<RhiQueue['writeTexture']>[1],
-  dataLayout: Parameters<RhiQueue['writeTexture']>[2],
-  copySize: Parameters<RhiQueue['writeTexture']>[3],
+  destination: GPUTexelCopyTextureInfo,
+  data: BufferSource | SharedArrayBuffer,
+  dataLayout: GPUTexelCopyBufferLayout,
+  copySize: GPUExtent3DStrict,
 ): void {
-  const handleId = s.handleMap.get(destination.texture as object)?.handleId;
+  const handleId = s.handleMap.get(destination.texture)?.handleId;
   if (handleId === undefined) return;
   const entry = s.descriptorTable.get(handleId);
   const extent = projectTextureExtent(entry?.size);
@@ -871,44 +241,606 @@ function rememberTinyTextureUpload(
   s.tinyTextureShadow.set(handleId, tight);
 }
 
-function createQueueProxy(s: RecorderInternal, realQueue: RhiQueue): RhiQueue {
-  return {
-    writeBuffer(
-      buffer: Buffer,
-      bufferOffset: number,
-      data: ArrayBufferView | ArrayBuffer,
-      dataOffset?: number,
-      size?: number,
-    ) {
-      const recording = shouldRecord(s);
-      const shadowId = s.handleMap.get(buffer as object)?.handleId;
-      const shadow = shadowId === undefined ? undefined : s.indexBufferShadow.get(shadowId);
-      if (!recording && shadow === undefined)
-        return realQueue.writeBuffer(buffer, bufferOffset, data, dataOffset, size);
-      const raw = rawBytes(data);
-      const range = bufferWriteRange(data, dataOffset, size);
-      if (!range.ok) return range;
-      const sz = range.value.byteLength;
-      const slice = raw.slice(range.value.byteOffset, range.value.byteOffset + sz);
-      const result = realQueue.writeBuffer(buffer, bufferOffset, data, dataOffset, size);
-      if (!result.ok) return result;
-      if (shadowId !== undefined && s.indexBufferShadow.has(shadowId)) {
-        if (shadow !== null && shadow !== undefined && bufferOffset + sz <= shadow.byteLength)
-          shadow.set(slice, bufferOffset);
-        else if (bufferOffset === 0 && sz === s.descriptorTable.get(shadowId)?.size)
-          s.indexBufferShadow.set(shadowId, slice);
-        else s.indexBufferShadow.set(shadowId, null);
+function hookDestroy(
+  s: RecorderInternal,
+  resource: { destroy?: () => void },
+  kind: 'destroyBuffer' | 'destroyTexture' | 'destroyQuerySet' | 'destroyBlas' | 'destroyTlas',
+  onRetire?: (hId: HandleId) => void,
+): void {
+  if (typeof resource.destroy !== 'function') return;
+  const originalDestroy = resource.destroy.bind(resource);
+  let destroyed = false;
+  Object.defineProperty(resource, 'destroy', {
+    configurable: true,
+    writable: true,
+    value: () => {
+      if (s._insideRecorder > 0) {
+        originalDestroy();
+        return;
       }
-      if (recording) {
-        const hId = getHandleId(s, buffer as object, 'buffer');
-        const dataHash = storeOwnedBlob(s, slice.buffer as ArrayBuffer);
-        pushEvent(s, { kind: 'writeBuffer', handleId: hId, bufferOffset, dataHash, size: sz });
+      const hId = s.handleMap.get(resource)?.handleId;
+      runInside(s, () => originalDestroy());
+      if (!destroyed && hId !== undefined) {
+        destroyed = true;
+        onRetire?.(hId);
+        if (!s._skipRecord) pushEvent(s, { kind, handleId: hId });
+        s.bootstrapCreates.retire(hId);
       }
-      return result;
     },
-    writeTexture(destination, data, dataLayout, copySize) {
+  });
+}
+
+function hookTextureMethods(s: RecorderInternal, texture: GPUTexture): void {
+  if (typeof texture.createView === 'function') {
+    const originalCreateView = texture.createView.bind(texture);
+    Object.defineProperty(texture, 'createView', {
+      configurable: true,
+      writable: true,
+      value: (desc?: GPUTextureViewDescriptor) => {
+        if (s._skipRecord || s._insideRecorder > 0) return originalCreateView(desc);
+        const view = runInside(s, () => originalCreateView(desc));
+        const srcId = getHandleId(s, texture, 'texture');
+        const textureError = ensureTextureCreateEvent(s, texture, srcId, desc?.format);
+        if (textureError !== undefined) {
+          throw new Error(textureError.hint);
+        }
+        const viewId = registerHandle(s, view, 'textureView');
+        s.textureViewHandleMap.set(view, viewId);
+        const event: RhiCallEvent = {
+          kind: 'createTextureView',
+          sourceHandleId: srcId,
+          resultHandleId: viewId,
+          desc: {
+            format: desc?.format,
+            dimension: desc?.dimension,
+            usage: (desc as { usage?: number } | undefined)?.usage,
+            aspect: desc?.aspect,
+            baseMipLevel: desc?.baseMipLevel,
+            mipLevelCount: desc?.mipLevelCount,
+            baseArrayLayer: desc?.baseArrayLayer,
+            arrayLayerCount: desc?.arrayLayerCount,
+          },
+        };
+        s.bootstrapCreates.set(viewId, event);
+        pushEvent(s, event);
+        return view;
+      },
+    });
+  }
+  hookDestroy(s, texture, 'destroyTexture', (hId) => {
+    s.descriptorTable.delete(hId);
+    s.tinyTextureShadow.delete(hId);
+  });
+}
+
+function classifyBindGroupEntry(
+  s: RecorderInternal,
+  binding: number,
+  resource: GPUBindingResource,
+  index: number,
+  unresolvedExternal: { key: object; index: number }[],
+): {
+  readonly entry: {
+    binding: number;
+    resourceKind: RhiBindResourceKind;
+    bufferOffset?: number;
+    bufferSize?: number;
+  };
+  readonly handleId: HandleId;
+} {
+  if (
+    typeof resource === 'object' &&
+    resource !== null &&
+    'buffer' in resource &&
+    typeof (resource as GPUBufferBinding).buffer === 'object' &&
+    (resource as GPUBufferBinding).buffer !== null
+  ) {
+    const bufBinding = resource as GPUBufferBinding;
+    return {
+      entry: {
+        binding,
+        resourceKind: 'buffer',
+        ...(bufBinding.offset === undefined ? {} : { bufferOffset: bufBinding.offset }),
+        ...(bufBinding.size === undefined ? {} : { bufferSize: bufBinding.size }),
+      },
+      handleId: getHandleId(s, bufBinding.buffer, 'buffer'),
+    };
+  }
+  const obj = resource as object;
+  if (s.externalTextures.has(obj)) {
+    const viewId = s.handleMap.get(obj)?.handleId;
+    if (viewId === undefined) {
+      unresolvedExternal.push({ key: obj, index });
+      return { entry: { binding, resourceKind: 'externalTexture' }, handleId: UNKNOWN_EXTERNAL };
+    }
+    return { entry: { binding, resourceKind: 'textureView' }, handleId: viewId };
+  }
+  const known = s.handleMap.get(obj);
+  if (known !== undefined) {
+    if (known.kind === 'buffer') {
+      return { entry: { binding, resourceKind: 'buffer' }, handleId: known.handleId };
+    }
+    if (known.kind === 'sampler') {
+      return { entry: { binding, resourceKind: 'sampler' }, handleId: known.handleId };
+    }
+    if (known.kind === 'tlas') {
+      return {
+        entry: { binding, resourceKind: 'accelerationStructure' },
+        handleId: known.handleId,
+      };
+    }
+    if (known.kind === 'texture' && typeof (obj as GPUTexture).createView === 'function') {
+      const view = (obj as GPUTexture).createView();
+      return {
+        entry: { binding, resourceKind: 'textureView' },
+        handleId: getHandleId(s, view, 'textureView'),
+      };
+    }
+    return { entry: { binding, resourceKind: 'textureView' }, handleId: known.handleId };
+  }
+  return {
+    entry: { binding, resourceKind: 'textureView' },
+    handleId: getHandleId(s, obj, 'textureView'),
+  };
+}
+
+function recordExternalTextureSnapshot(
+  s: RecorderInternal,
+  device: RecordableGPUDevice,
+  external: GPUExternalTexture,
+  desc: GPUExternalTextureDescriptor,
+): void {
+  if (!shouldRecord(s)) return;
+  const frame = readExternalPixels(desc.source);
+  if (frame === undefined) return;
+  const { width, height, pixels } = frame;
+  const tex = device.createTexture({
+    label: `rhi-debug:external-snapshot:${desc.label ?? 'video'}`,
+    size: { width, height },
+    format: 'rgba8unorm',
+    usage: 0x04,
+  });
+  device.queue.writeTexture(
+    { texture: tex },
+    pixels,
+    { bytesPerRow: width * RGBA8_BYTES, rowsPerImage: height },
+    { width, height },
+  );
+  const view = tex.createView({});
+  const viewId = s.textureViewHandleMap.get(view);
+  if (viewId !== undefined) {
+    s.handleMap.set(external, { handleId: viewId, kind: 'textureView' });
+    const pending = s.pendingExternalBindings.get(external);
+    s.pendingExternalBindings.delete(external);
+    for (const { event, index } of pending ?? []) {
+      if (event.kind !== 'createBindGroup') continue;
+      (event.resourceHandleIds as HandleId[])[index] = viewId;
+      const entry = event.entries[index];
+      if (entry !== undefined) (entry as { resourceKind: string }).resourceKind = 'textureView';
+      if (s.bootstrapCreates.get(event.handleId) === event) {
+        s.bootstrapCreates.set(event.handleId, event);
+      }
+      if (!s.events.includes(event)) pushEvent(s, event);
+    }
+  }
+  s.frameEndReleases.push(() => {
+    tex.destroy();
+  });
+}
+
+export interface InstrumentGpuDeviceOptions {
+  readonly surface?: GPUCanvasContext | undefined;
+  readonly recordedCaps?: RecordedDeviceCapabilities | undefined;
+}
+
+export function instrumentGpuDevice(
+  device: RecordableGPUDevice,
+  options: InstrumentGpuDeviceOptions = {},
+): DebugGpuRecorder {
+  const deviceCapabilities = options.recordedCaps ?? deriveGpuDeviceCapabilitiesSync(device);
+  const s: RecorderInternal = {
+    state: RecorderState.Idle,
+    requestedFrames: 0,
+    recordedFrames: 0,
+    events: [],
+    blobPool: new Map(),
+    handleMap: new WeakMap(),
+    textureViewHandleMap: new WeakMap(),
+    externalTextures: new WeakSet(),
+    pendingExternalBindings: new WeakMap(),
+    bootstrapCreates: new RecorderBootstrap(),
+    snapshotSeededHandles: new Set(),
+    omittedSeeds: new Set(),
+    snapshotGeneration: 0,
+    snapshotProgress: undefined,
+    descriptorTable: new Map(),
+    tinyTextureShadow: new Map(),
+    _skipRecord: false,
+    _insideRecorder: 0,
+    frameIdx: 0,
+    bootstrap: true,
+    recordedCaps: {
+      canvasFormat: 'bgra8unorm',
+      canvasColorSpace: 'srgb',
+      ...recordReplayCapabilities(deviceCapabilities),
+    },
+    deviceCapabilities,
+    canvasConfiguration: undefined,
+    valid: true,
+    capturedDevice: device,
+    frameEndReleases: [],
+    deferredAccelerationStructureBuilds: [],
+  };
+
+  const restores: (() => void)[] = [];
+  const install = (
+    target: object,
+    key: string,
+    record: (direct: AnyFn, ...args: unknown[]) => unknown,
+  ): void => {
+    const original = (target as Record<string, unknown>)[key];
+    if (typeof original !== 'function') return;
+    const hasOwn = Object.hasOwn(target, key);
+    const ownDesc = hasOwn ? Object.getOwnPropertyDescriptor(target, key) : undefined;
+    const direct: AnyFn = (original as AnyFn).bind(target);
+    Object.defineProperty(target, key, {
+      configurable: true,
+      writable: true,
+      value: (...args: unknown[]) =>
+        s._skipRecord || s._insideRecorder > 0 ? direct(...args) : record(direct, ...args),
+    });
+    restores.push(() => {
+      if (hasOwn && ownDesc !== undefined) Object.defineProperty(target, key, ownDesc);
+      else delete (target as Record<string, unknown>)[key];
+    });
+  };
+
+  install(device, 'createBuffer', (direct, rawDesc) => {
+    const desc = rawDesc as GPUBufferDescriptor;
+    const promotedUsage = promoteBufferUsage(desc.usage ?? 0);
+    const buffer = runInside(s, () => direct({ ...desc, usage: promotedUsage })) as GPUBuffer;
+    const event: RhiCallEvent = {
+      kind: 'createBuffer',
+      handleId: '' as HandleId,
+      desc: {
+        ...(desc.label === undefined ? {} : { label: desc.label }),
+        size: desc.size ?? 0,
+        usage: promotedUsage,
+        mappedAtCreation: desc.mappedAtCreation,
+      },
+    };
+    const handleId = registerHandle(s, buffer, 'buffer', event);
+    s.descriptorTable.set(handleId, {
+      kind: 'buffer',
+      size: desc.size ?? 0,
+      usage: promotedUsage,
+      resource: buffer,
+    });
+    hookDestroy(s, buffer, 'destroyBuffer', (hId) => {
+      s.descriptorTable.delete(hId);
+    });
+    pushEvent(s, event);
+    return buffer;
+  });
+
+  install(device, 'createTexture', (direct, rawDesc) => {
+    const desc = rawDesc as GPUTextureDescriptor & {
+      readonly textureBindingViewDimension?: GPUTextureViewDimension;
+    };
+    const promotedUsage =
+      (desc.usage ?? 0) |
+      TEXTURE_USAGE_COPY_SRC |
+      TEXTURE_USAGE_COPY_DST |
+      (isDepthOrStencilFormat(desc.format) ? TEXTURE_USAGE_BINDING : 0) |
+      (desc.format === 'depth32float' ? 0x10 : 0);
+    const texture = runInside(s, () => direct({ ...desc, usage: promotedUsage })) as GPUTexture;
+    const event: RhiCallEvent = {
+      kind: 'createTexture',
+      handleId: '' as HandleId,
+      desc: {
+        ...(desc.label === undefined ? {} : { label: desc.label }),
+        size: desc.size ?? { width: 1, height: 1 },
+        mipLevelCount: desc.mipLevelCount,
+        sampleCount: desc.sampleCount,
+        dimension: desc.dimension,
+        format: desc.format ?? 'bgra8unorm',
+        usage: promotedUsage,
+        viewFormats: desc.viewFormats === undefined ? undefined : Array.from(desc.viewFormats),
+        textureBindingViewDimension: desc.textureBindingViewDimension,
+      },
+    };
+    const texHandleId = registerHandle(s, texture, 'texture', event);
+    s.descriptorTable.set(texHandleId, {
+      kind: 'texture',
+      size: desc.size ?? { width: 1, height: 1 },
+      format: desc.format ?? 'bgra8unorm',
+      ...(desc.sampleCount !== undefined ? { sampleCount: desc.sampleCount } : {}),
+      ...(desc.mipLevelCount !== undefined ? { mipLevelCount: desc.mipLevelCount } : {}),
+      usage: promotedUsage,
+      ...(desc.textureBindingViewDimension === undefined
+        ? {}
+        : { textureBindingViewDimension: desc.textureBindingViewDimension }),
+      resource: texture,
+    });
+    hookTextureMethods(s, texture);
+    pushEvent(s, event);
+    return texture;
+  });
+
+  install(device, 'createSampler', (direct, rawDesc) => {
+    const desc = rawDesc as GPUSamplerDescriptor | undefined;
+    const sampler = runInside(s, () => direct(desc)) as GPUSampler;
+    const event: RhiCallEvent = {
+      kind: 'createSampler',
+      handleId: '' as HandleId,
+      desc,
+    };
+    registerHandle(s, sampler, 'sampler', event);
+    pushEvent(s, event);
+    return sampler;
+  });
+
+  install(device, 'createShaderModule', (direct, rawDesc) => {
+    const desc = rawDesc as GPUShaderModuleDescriptor;
+    const module = runInside(s, () => direct(desc)) as GPUShaderModule;
+    const event: RhiCallEvent = {
+      kind: 'createShaderModule',
+      handleId: '' as HandleId,
+      wgslCode: desc.code,
+    };
+    registerHandle(s, module, 'shaderModule', event);
+    pushEvent(s, event);
+    return module;
+  });
+
+  install(device, 'createBindGroupLayout', (direct, rawDesc) => {
+    const desc = rawDesc as GPUBindGroupLayoutDescriptor;
+    const layout = runInside(s, () => direct(desc)) as GPUBindGroupLayout;
+    const event: RhiCallEvent = {
+      kind: 'createBindGroupLayout',
+      handleId: '' as HandleId,
+      desc: { label: desc.label, entries: Array.from(desc.entries ?? []) },
+    };
+    registerHandle(s, layout, 'bindGroupLayout', event);
+    pushEvent(s, event);
+    return layout;
+  });
+
+  install(device, 'createPipelineLayout', (direct, rawDesc) => {
+    const desc = rawDesc as GPUPipelineLayoutDescriptor;
+    const layout = runInside(s, () => direct(desc)) as GPUPipelineLayout;
+    const event: RhiCallEvent = {
+      kind: 'createPipelineLayout',
+      handleId: '' as HandleId,
+      bglHandleIds: Array.from(desc.bindGroupLayouts, (bgl) =>
+        bgl === null || bgl === undefined
+          ? ('bindGroupLayout:null' as HandleId)
+          : getHandleId(s, bgl, 'bindGroupLayout'),
+      ),
+    };
+    registerHandle(s, layout, 'pipelineLayout', event);
+    pushEvent(s, event);
+    return layout;
+  });
+
+  install(device, 'createBindGroup', (direct, rawDesc) => {
+    const desc = rawDesc as GPUBindGroupDescriptor;
+    const bindGroup = runInside(s, () => direct(desc)) as GPUBindGroup;
+    const layoutId = getHandleId(s, desc.layout, 'bindGroupLayout');
+    const resourceHandleIds: HandleId[] = [];
+    const unresolvedExternal: { key: object; index: number }[] = [];
+    const entries = Array.from(desc.entries).map((e, index) => {
+      const classified = classifyBindGroupEntry(
+        s,
+        e.binding,
+        e.resource,
+        index,
+        unresolvedExternal,
+      );
+      resourceHandleIds.push(classified.handleId);
+      return classified.entry;
+    });
+    const event: RhiCallEvent = {
+      kind: 'createBindGroup',
+      handleId: '' as HandleId,
+      layoutHandleId: layoutId,
+      entries,
+      resourceHandleIds,
+    };
+    for (const { key, index } of unresolvedExternal) {
+      const pending = s.pendingExternalBindings.get(key) ?? [];
+      pending.push({ event, index });
+      s.pendingExternalBindings.set(key, pending);
+    }
+    registerHandle(s, bindGroup, 'bindGroup', event);
+    pushEvent(s, event);
+    return bindGroup;
+  });
+
+  const recordRenderPipeline = (
+    pipeline: GPURenderPipeline,
+    event: Extract<RhiCallEvent, { kind: 'createRenderPipeline' }>,
+  ): GPURenderPipeline => {
+    const pipelineId = registerHandle(s, pipeline, 'renderPipeline', event, device);
+    pushEvent(s, event);
+    return wrapPipeline(s, pipeline, pipelineId);
+  };
+
+  const recordComputePipeline = (
+    pipeline: GPUComputePipeline,
+    event: Extract<RhiCallEvent, { kind: 'createComputePipeline' }>,
+  ): GPUComputePipeline => {
+    const pipelineId = registerHandle(s, pipeline, 'computePipeline', event, device);
+    pushEvent(s, event);
+    return wrapPipeline(s, pipeline, pipelineId);
+  };
+
+  install(device, 'createRenderPipeline', (direct, rawDesc) => {
+    const desc = rawDesc as GPURenderPipelineDescriptor;
+    const event = captureRenderPipeline(s, desc);
+    const pipeline = runInside(s, () => direct(desc)) as GPURenderPipeline;
+    return recordRenderPipeline(pipeline, event);
+  });
+
+  install(device, 'createRenderPipelineAsync', (direct, rawDesc) => {
+    const desc = rawDesc as GPURenderPipelineDescriptor;
+    try {
+      const event = captureRenderPipeline(s, desc);
+      const completion = runInside(s, () => direct(desc)) as Promise<GPURenderPipeline>;
+      return completion.then((pipeline) => recordRenderPipeline(pipeline, event));
+    } catch (cause) {
+      return Promise.reject(cause);
+    }
+  });
+
+  install(device, 'createComputePipeline', (direct, rawDesc) => {
+    const desc = rawDesc as GPUComputePipelineDescriptor;
+    const event = captureComputePipeline(s, desc);
+    const pipeline = runInside(s, () => direct(desc)) as GPUComputePipeline;
+    return recordComputePipeline(pipeline, event);
+  });
+
+  install(device, 'createComputePipelineAsync', (direct, rawDesc) => {
+    const desc = rawDesc as GPUComputePipelineDescriptor;
+    try {
+      const event = captureComputePipeline(s, desc);
+      const completion = runInside(s, () => direct(desc)) as Promise<GPUComputePipeline>;
+      return completion.then((pipeline) => recordComputePipeline(pipeline, event));
+    } catch (cause) {
+      return Promise.reject(cause);
+    }
+  });
+
+  install(device, 'createQuerySet', (direct, rawDesc) => {
+    const desc = rawDesc as GPUQuerySetDescriptor;
+    const querySet = runInside(s, () => direct(desc)) as GPUQuerySet;
+    const event: RhiCallEvent = {
+      kind: 'createQuerySet',
+      handleId: '' as HandleId,
+      desc: {
+        ...(desc.label === undefined ? {} : { label: desc.label }),
+        type: desc.type ?? 'occlusion',
+        count: desc.count ?? 0,
+      },
+    };
+    registerHandle(s, querySet, 'querySet', event);
+    hookDestroy(s, querySet, 'destroyQuerySet');
+    pushEvent(s, event);
+    return querySet;
+  });
+
+  install(device, 'importExternalTexture', (direct, rawDesc) => {
+    const desc = rawDesc as GPUExternalTextureDescriptor;
+    const external = runInside(s, () => direct(desc)) as GPUExternalTexture;
+    s.externalTextures.add(external);
+    recordExternalTextureSnapshot(s, device, external, desc);
+    return external;
+  });
+
+  install(device, 'createBlas', (direct, rawDesc) => {
+    const desc = rawDesc as BlasDescriptor;
+    const blas = runInside(s, () => direct(desc)) as GPUBlas;
+    const event: RhiCallEvent = {
+      kind: 'createBlas',
+      handleId: '' as HandleId,
+      desc: structuredClone(desc),
+    };
+    registerHandle(s, blas, 'blas', event);
+    hookDestroy(s, blas, 'destroyBlas');
+    pushEvent(s, event);
+    return blas;
+  });
+
+  install(device, 'createTlas', (direct, rawDesc) => {
+    const desc = rawDesc as TlasDescriptor;
+    const tlas = runInside(s, () => direct(desc)) as GPUTlas;
+    const event: RhiCallEvent = {
+      kind: 'createTlas',
+      handleId: '' as HandleId,
+      desc: structuredClone(desc),
+    };
+    registerHandle(s, tlas, 'tlas', event);
+    hookDestroy(s, tlas, 'destroyTlas');
+    pushEvent(s, event);
+    return tlas;
+  });
+
+  install(device, 'createRenderBundleEncoder', (direct, rawDesc) => {
+    const desc = rawDesc as GPURenderBundleEncoderDescriptor;
+    const real = runInside(s, () => direct(desc)) as GPURenderBundleEncoder;
+    return createRenderBundleProxy(s, real);
+  });
+
+  install(device, 'createCommandEncoder', (direct, rawDesc) => {
+    const desc = rawDesc as GPUCommandEncoderDescriptor | undefined;
+    const realEnc = runInside(s, () => direct(desc)) as RecordableGPUCommandEncoder;
+    if (!shouldRecord(s)) {
+      return typeof realEnc.buildAccelerationStructures === 'function'
+        ? observeIdleResourceMutations(s, realEnc)
+        : realEnc;
+    }
+    const cmdId = allocHandleId('commandEncoder');
+    pushEvent(s, {
+      kind: 'createCommandEncoder',
+      cmdHandleId: cmdId,
+      desc,
+    });
+    return createCommandEncoderProxy(s, realEnc, cmdId);
+  });
+
+  const queue = device.queue;
+  if (queue !== undefined && queue !== null) {
+    install(
+      queue,
+      'writeBuffer',
+      (direct, rawBuf, rawBufOffset, rawData, rawDataOffset, rawSize) => {
+        const buffer = rawBuf as GPUBuffer;
+        const bufferOffset = rawBufOffset as number;
+        const data = rawData as BufferSource | SharedArrayBuffer;
+        const dataOffset = rawDataOffset as number | undefined;
+        const size = rawSize as number | undefined;
+        if (!shouldRecord(s)) {
+          return runInside(s, () =>
+            size !== undefined
+              ? direct(buffer, bufferOffset, data, dataOffset, size)
+              : dataOffset !== undefined
+                ? direct(buffer, bufferOffset, data, dataOffset)
+                : direct(buffer, bufferOffset, data),
+          );
+        }
+        const range = bufferWriteRange(data, dataOffset, size);
+        if (!range.ok) throw range.error;
+        const slice = rawBytes(data).slice(
+          range.value.byteOffset,
+          range.value.byteOffset + range.value.byteLength,
+        );
+        const res = runInside(s, () =>
+          size !== undefined
+            ? direct(buffer, bufferOffset, data, dataOffset, size)
+            : dataOffset !== undefined
+              ? direct(buffer, bufferOffset, data, dataOffset)
+              : direct(buffer, bufferOffset, data),
+        );
+        const hId = getHandleId(s, buffer, 'buffer');
+        const dataHash = storeOwnedBlob(s, slice.buffer as ArrayBuffer);
+        pushEvent(s, {
+          kind: 'writeBuffer',
+          handleId: hId,
+          bufferOffset,
+          dataHash,
+          size: range.value.byteLength,
+        });
+        return res;
+      },
+    );
+
+    install(queue, 'writeTexture', (direct, rawDst, rawData, rawLayout, rawSize) => {
+      const destination = rawDst as GPUTexelCopyTextureInfo;
+      const data = rawData as BufferSource | SharedArrayBuffer;
+      const dataLayout = rawLayout as GPUTexelCopyBufferLayout;
+      const copySize = rawSize as GPUExtent3DStrict;
       if (shouldRecord(s)) {
-        const hId = getHandleId(s, destination.texture as object, 'texture');
+        const hId = getHandleId(s, destination.texture, 'texture');
         const dataHash = storeOwnedBlob(s, rawBytes(data).slice().buffer as ArrayBuffer);
         pushEvent(s, {
           kind: 'writeTexture',
@@ -927,13 +859,17 @@ function createQueueProxy(s: RecorderInternal, realQueue: RhiQueue): RhiQueue {
           size: copySize,
         } as RhiCallEventWriteTexture);
       }
-      const result = realQueue.writeTexture(destination, data, dataLayout, copySize);
-      if (result.ok) rememberTinyTextureUpload(s, destination, data, dataLayout, copySize);
-      return result;
-    },
-    copyExternalImageToTexture(source, destination, copySize) {
+      const res = runInside(s, () => direct(destination, data, dataLayout, copySize));
+      rememberTinyTextureUpload(s, destination, data, dataLayout, copySize);
+      return res;
+    });
+
+    install(queue, 'copyExternalImageToTexture', (direct, rawSrc, rawDst, rawSize) => {
+      const source = rawSrc as GPUCopyExternalImageSourceInfo;
+      const destination = rawDst as GPUCopyExternalImageDestInfo;
+      const copySize = rawSize as GPUExtent3DStrict;
       if (shouldRecord(s)) {
-        const hId = getHandleId(s, destination.texture as object, 'texture');
+        const hId = getHandleId(s, destination.texture, 'texture');
         pushEvent(s, {
           kind: 'copyExternalImageToTexture',
           source: { origin: source.origin, flipY: source.flipY },
@@ -948,28 +884,122 @@ function createQueueProxy(s: RecorderInternal, realQueue: RhiQueue): RhiQueue {
           copySize,
         });
       }
-      const result = realQueue.copyExternalImageToTexture(source, destination, copySize);
-      if (result.ok) invalidateTinyTextureShadow(s, destination.texture as object);
-      return result;
-    },
-    submit(commandBuffers: readonly CommandBuffer[]) {
+      const res = runInside(s, () => direct(source, destination, copySize));
+      invalidateTinyTextureShadow(s, destination.texture);
+      return res;
+    });
+
+    install(queue, 'submit', (direct, rawCommandBuffers) => {
+      const commandBuffers = Array.from(rawCommandBuffers as Iterable<GPUCommandBuffer>);
       if (shouldRecord(s)) {
-        pushEvent(s, {
-          kind: 'submit',
-          cmdHandleIds: commandBuffers.map((cb) => getHandleId(s, cb as object, 'commandBuffer')),
-        });
+        const cmdHandleIds = commandBuffers.map((cb) => getHandleId(s, cb, 'commandEncoder'));
+        pushEvent(s, { kind: 'submit', cmdHandleIds });
       }
-      return realQueue.submit(commandBuffers);
+      return runInside(s, () => direct(commandBuffers));
+    });
+  }
+
+  const surface = options.surface;
+  if (surface !== undefined) {
+    const readSurfaceConfig = () =>
+      (
+        surface as GPUCanvasContext & {
+          getConfiguration?: () => GPUCanvasConfigurationOut | GPUCanvasConfiguration | null;
+        }
+      ).getConfiguration?.() ?? undefined;
+    const recordSurfaceConfig = (requested?: GPUCanvasConfiguration) => {
+      const reported = readSurfaceConfig();
+      const format = requested?.format ?? reported?.format;
+      if (format === undefined) return;
+      const colorSpace = reported?.colorSpace ?? requested?.colorSpace;
+      s.canvasConfiguration = {
+        canvasFormat: format,
+        canvasColorSpace: colorSpace === 'display-p3' ? 'display-p3' : 'srgb',
+      };
+    };
+    recordSurfaceConfig();
+    install(surface, 'configure', (direct, rawConfig) => {
+      const config = rawConfig as GPUCanvasConfiguration;
+      const res = runInside(s, () => direct(config));
+      recordSurfaceConfig(config);
+      return res;
+    });
+    const seenSurfaceTextures = new WeakSet<object>();
+    install(surface, 'getCurrentTexture', (direct) => {
+      const texture = runInside(s, () => direct()) as GPUTexture;
+      if (texture !== null && typeof texture === 'object' && !seenSurfaceTextures.has(texture)) {
+        seenSurfaceTextures.add(texture);
+        hookTextureMethods(s, texture);
+      }
+      return texture;
+    });
+  }
+
+  let unhooked = false;
+  return {
+    device,
+    ...createRecorderLifecycle(s),
+    lookupPipeline(ownerDevice, pipeline) {
+      const entry = s.handleMap.get(pipeline);
+      if (entry === undefined || entry.device !== ownerDevice) return undefined;
+      return s.bootstrapCreates.get(entry.handleId)?.kind === 'createRenderPipeline'
+        ? entry.handleId
+        : undefined;
     },
-    onSubmittedWorkDone: () => realQueue.onSubmittedWorkDone(),
-    ...(realQueue.holdCompletions === undefined
-      ? {}
-      : { holdCompletions: () => realQueue.holdCompletions?.() ?? (() => {}) }),
-    ...(realQueue.onSubmittedWorkDoneUnheld === undefined
-      ? {}
-      : {
-          onSubmittedWorkDoneUnheld: () =>
-            realQueue.onSubmittedWorkDoneUnheld?.() ?? realQueue.onSubmittedWorkDone(),
-        }),
+    recordCanvasConfiguration(configuration) {
+      s.canvasConfiguration = { ...configuration };
+    },
+    resetForDeviceLoss() {
+      s.state = RecorderState.Idle;
+      s.requestedFrames = 0;
+      s.recordedFrames = 0;
+      s.events = [];
+      s.blobPool = new Map();
+      s.handleMap = new WeakMap();
+      s.textureViewHandleMap = new WeakMap();
+      s.externalTextures = new WeakSet();
+      s.pendingExternalBindings = new WeakMap();
+      s.bootstrapCreates = new RecorderBootstrap();
+      s.descriptorTable = new Map();
+      s.tinyTextureShadow = new Map();
+      s.snapshotSeededHandles = new Set();
+      s.omittedSeeds = new Set();
+      s.snapshotGeneration += 1;
+      s.snapshotProgress = undefined;
+      s.frameIdx = 0;
+      s.bootstrap = true;
+      s.valid = true;
+      s.frameEndReleases = [];
+      s.deferredAccelerationStructureBuilds = [];
+    },
+    valid() {
+      return s.valid;
+    },
+    bootstrapCreatesSize() {
+      return s.bootstrapCreates.size;
+    },
+    bootstrapEvents() {
+      return Array.from(s.bootstrapCreates.values());
+    },
+    descriptorTable() {
+      return s.descriptorTable;
+    },
+    pushExternalEvent(event: RhiCallEvent) {
+      pushEvent(s, event);
+    },
+    pushExternalCreateEvent(resource: object, prefix: string, event: RhiCallEvent): HandleId {
+      const cloned = structuredClone(event);
+      const id = registerHandle(s, resource, prefix, cloned);
+      pushEvent(s, cloned);
+      return id;
+    },
+    unhook() {
+      if (unhooked) return;
+      unhooked = true;
+      for (let i = restores.length - 1; i >= 0; i -= 1) {
+        restores[i]?.();
+      }
+      restores.length = 0;
+    },
   };
 }

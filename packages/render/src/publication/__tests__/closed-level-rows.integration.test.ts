@@ -10,7 +10,7 @@ import { prepareExtractContext } from '../../render-system-extract';
 import { prepareMeshSourceSteps } from '../../scene/prepared-mesh-source';
 import { encodeClosedLevelRows, sameClosedLevelRows } from '../closed-level-rows';
 import { createRenderPublisher } from '../publisher';
-import { decodeClosedLevelRows, RenderPublicationReceiver } from '../receiver';
+import { decodeClosedLevelRows } from '../receiver';
 
 function complete<T>(iterator: Generator<void, T>): T {
   for (let next = iterator.next(); ; next = iterator.next()) if (next.done) return next.value;
@@ -23,7 +23,6 @@ it('decodes transferred inactive rows without advancing the ordinary frame or em
   const world = new World({ assets });
   const identity = { source: 'closed-level', epoch: 1 };
   const publisher = createRenderPublisher(world, assets, identity);
-  const receiver = new RenderPublicationReceiver(identity);
   try {
     const mesh = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
     const resident = world
@@ -51,10 +50,8 @@ it('decodes transferred inactive rows without advancing the ordinary frame or em
     );
     world.update(1 / 60).unwrap();
     const first = publisher.prepare(0).unwrap();
-    const firstMessage = structuredClone(first.message);
     first.accept();
-    const before = receiver.accept(firstMessage).unwrap();
-    expect(before.frame.renderables.map((row) => row.entityKey)).toEqual([resident]);
+    expect([...first.packet.upserts]).toEqual([resident, 0]);
 
     const roster = { members, authorDisabled: new Set<typeof resident>(), isCurrent: () => true };
     complete(prepareSceneTransformsSteps(world, roster)).unwrap();
@@ -119,20 +116,16 @@ it('decodes transferred inactive rows without advancing the ordinary frame or em
     expect(prepared.map((row) => row.instances?.transforms[12])).toEqual([4, 7]);
     expect(prepared.every((row) => row.assetHandle === mesh)).toBe(true);
     expect(members.every((entity) => world.hasComponent(entity, Disabled))).toBe(true);
-    expect(before.resources.revision).toBe(first.packet.revision);
 
     world.set(resident, Transform, { pos: [12, 0, 0] }).unwrap();
     world.update(1 / 60).unwrap();
     const next = publisher.prepare(1 / 60).unwrap();
-    const nextMessage = structuredClone(next.message);
     next.accept();
-    const continued = receiver.accept(nextMessage).unwrap();
-    expect(continued.packet.base).toBe(first.packet.revision);
-    expect([...continued.packet.transformEntities]).toEqual([resident]);
-    expect(continued.scene.rows.lookup(resident)?.snapshot.transform.world[12]).toBe(12);
-    for (const entity of members) expect(continued.scene.rows.lookup(entity)).toBeUndefined();
+    const continued = next.packet;
+    expect(continued.base).toBe(first.packet.revision);
+    expect([...continued.transformEntities]).toEqual([resident]);
+    expect(continued.transforms[12]).toBe(12);
   } finally {
-    receiver.dispose();
     publisher.dispose();
     assets.dispose();
   }

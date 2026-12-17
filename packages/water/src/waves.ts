@@ -21,11 +21,13 @@ import { snapshotWaterBakedQueryGrid } from './contracts.js';
 import { transformPoint } from './mesh-transforms.js';
 import { requireWaterValue } from './required-value.js';
 import {
+  asRecord,
   finite,
   finiteVec,
   gpuFinite,
   gpuPositive,
   nonnegative,
+  positive,
   sha256Hex,
   u32,
 } from './validation-schema.js';
@@ -237,6 +239,22 @@ function fixedBodyHeightSource(
   });
 }
 
+export function validWaterWaveSource(value: unknown): value is WaterWaveSource {
+  const wave = asRecord(value);
+  return (
+    wave !== undefined &&
+    finiteVec(wave.directionXZ, 2) &&
+    Math.hypot(...wave.directionXZ) > 0 &&
+    positive(wave.wavelengthM) &&
+    nonnegative(wave.amplitudeM) &&
+    finite(wave.steepness)
+  );
+}
+
+export function waterWaveAmplitudeBound(waves: readonly WaterWaveSource[]): number {
+  return waves.reduce((sum, wave) => sum + wave.amplitudeM, 0);
+}
+
 const validCookedWave = (w: CookedGerstnerWave): boolean =>
   [
     ...w.directionXZ,
@@ -279,7 +297,7 @@ export function cookGerstnerWaveSet(
       );
     waves.push(cooked);
   }
-  const amplitudeBound = waves.reduce((sum, wave) => sum + wave.maxHeightM, 0);
+  const amplitudeBound = waterWaveAmplitudeBound(waves);
   if (asset.maxWaveHeightM < amplitudeBound)
     return invalid(
       'maxWaveHeightM at least the sum of wave amplitudes',
@@ -435,16 +453,9 @@ export function buildPreparedWaterWaveUploadBody(
 }
 
 function cookWave(wave: WaterWaveSource): CookedGerstnerWave | undefined {
+  if (!validWaterWaveSource(wave)) return undefined;
   const magnitude = Math.hypot(wave.directionXZ[0], wave.directionXZ[1]);
-  if (
-    !(magnitude > 0) ||
-    !finite(magnitude) ||
-    !(wave.wavelengthM > 0) ||
-    !finite(wave.wavelengthM) ||
-    !nonnegative(wave.amplitudeM) ||
-    !finite(wave.steepness)
-  )
-    return undefined;
+  if (!finite(magnitude)) return undefined;
   const kPerM = (Math.PI * 2) / wave.wavelengthM;
   const cooked: CookedGerstnerWave = {
     directionXZ: [wave.directionXZ[0] / magnitude, wave.directionXZ[1] / magnitude],
@@ -913,7 +924,7 @@ function writeU32(view: DataView, base: number, values: readonly number[]): void
   for (let i = 0; i < values.length; i++) view.setUint32(base + i * 4, values[i] as number, true);
 }
 
-export function packWaterBodyData(rows: readonly WaterBodyData[]): Uint8Array {
+function packWaterBodyData(rows: readonly WaterBodyData[]): Uint8Array {
   const bytes = new Uint8Array(rows.length * WATER_BODY_DATA_STRIDE_BYTES);
   const view = new DataView(bytes.buffer);
   rows.forEach((row, index) => {
@@ -953,7 +964,7 @@ export function packWaterBodyData(rows: readonly WaterBodyData[]): Uint8Array {
   return bytes;
 }
 
-export function packCookedGerstnerWaves(waves: readonly CookedGerstnerWave[]): Uint8Array {
+function packCookedGerstnerWaves(waves: readonly CookedGerstnerWave[]): Uint8Array {
   const bytes = new Uint8Array(waves.length * WATER_GERSTNER_WAVE_STRIDE_BYTES);
   const view = new DataView(bytes.buffer);
   waves.forEach((w, index) => {

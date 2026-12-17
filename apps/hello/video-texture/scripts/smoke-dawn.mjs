@@ -25,9 +25,6 @@
 // Exit codes:
 //   0 = green (structural chain survived)
 //   1 = red (crash / draw error)
-import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
-
 const SMOKE_DURATION_MS = Number.parseInt(process.env.SMOKE_DURATION_MS ?? '5000', 10);
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
 
@@ -35,14 +32,12 @@ const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 1
 const WIDTH = 200;
 const HEIGHT = 150;
 
-const here = dirname(fileURLToPath(import.meta.url));
-
 // --- 1. dawn.node binding setup ----------------------------------------------
 
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(
     `[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -126,27 +121,20 @@ const mockCanvas = {
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import { readShaderManifestText } from '../../../../scripts/lib/shader-manifest.mjs';
 
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer, perspective } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 
-const { VideoPlayer } = await import('@forgeax/engine-graphics-extras');
+const { VideoPlayer } = await import('@forgeax/engine-assets-runtime');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
-
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const MANIFEST_URL = URL.createObjectURL(
-  new Blob([readShaderManifestText(MANIFEST_PATH)], { type: 'application/json' }),
-);
-process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

@@ -1,5 +1,6 @@
-import type { RhiCaps, RhiDevice } from '@forgeax/engine-rhi';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { describe, expect, it } from 'vitest';
+import type { RhiDevice } from '../../__tests__/test-rhi-types.fixture';
 import { deriveExtendedLightingCapability } from '../extended-lighting/resources';
 
 const device = {
@@ -12,7 +13,7 @@ const device = {
     samplerAliasing: true,
   } as RhiCaps,
   limits: {
-    maxSampledTexturesPerShaderStage: 27,
+    maxSampledTexturesPerShaderStage: 28,
     maxTextureDimension2D: 4096,
     maxTextureArrayLayers: 32,
     maxUniformBuffersPerShaderStage: 12,
@@ -44,13 +45,13 @@ describe('extended lighting capability admission', () => {
   it('rejects the topology when the sampled-texture limit is below the shader contract', () => {
     const limited = {
       ...device,
-      limits: { ...device.limits, maxSampledTexturesPerShaderStage: 26 },
+      limits: { ...device.limits, maxSampledTexturesPerShaderStage: 27 },
     } as RhiDevice;
 
     expect(deriveExtendedLightingCapability(limited)).toEqual({
       admitted: false,
       topology: 'extendedLighting',
-      reason: 'maxSampledTexturesPerShaderStage 26 < 27',
+      reason: 'maxSampledTexturesPerShaderStage 27 < 28',
     });
   });
 });

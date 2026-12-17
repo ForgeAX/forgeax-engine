@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
+import { openDawnCanvas } from '../../scripts/dawn-readback.mjs';
 // bevy-easing headless dawn smoke — reproduces the app's easing World in node-dawn and asserts
 // (1) the scene renders + moves and (2) the eased cube's motion is genuinely smoothstep-eased:
 // at a normalized time u, the eased cube's x equals easedX(u) = lerp(x0,x1,smoothstep(u)) while
@@ -39,76 +40,7 @@ const WIDTH = testQuality.viewport.width;
 const HEIGHT = testQuality.viewport.height;
 
 // --- dawn.node binding setup ---
-let create;
-let globals;
-try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
-} catch (err) {
-  console.error(`[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-Object.assign(globalThis, globals);
-if (!('navigator' in globalThis) || globalThis.navigator === undefined) {
-  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });
-}
-let gpu;
-try {
-  gpu = create([]);
-} catch (err) {
-  console.error(`[smoke] FAIL - dawn-node create([]) failed: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu, configurable: true, writable: true });
-gpu.getPreferredCanvasFormat = () => 'rgba8unorm';
-
-let sharedDevice;
-const originalRequestAdapter = globalThis.navigator.gpu.requestAdapter.bind(globalThis.navigator.gpu);
-globalThis.navigator.gpu.requestAdapter = async (opts) => {
-  const rawAdapter = await originalRequestAdapter(opts);
-  if (rawAdapter === null) return rawAdapter;
-  const originalRequestDevice = rawAdapter.requestDevice.bind(rawAdapter);
-  rawAdapter.requestDevice = async (desc) => {
-    const dev = await originalRequestDevice(desc);
-    if (!sharedDevice) sharedDevice = dev;
-    return dev;
-  };
-  return rawAdapter;
-};
-
-// --- mock canvas + offscreen render target ---
-let renderTarget;
-function ensureRenderTarget(device, format) {
-  if (renderTarget) return renderTarget;
-  renderTarget = device.createTexture({
-    size: { width: WIDTH, height: HEIGHT, depthOrArrayLayers: 1 },
-    format,
-    usage: 0x10 | 0x01,
-    viewFormats: ['rgba8unorm-srgb'],
-  });
-  return renderTarget;
-}
-const mockCanvas = {
-  width: WIDTH,
-  height: HEIGHT,
-  getContext(kind) {
-    if (kind !== 'webgpu') return null;
-    return {
-      configure(desc) {
-        ensureRenderTarget(desc.device, desc.format ?? 'rgba8unorm');
-      },
-      unconfigure() {},
-      getCurrentTexture() {
-        if (!renderTarget) {
-          if (!sharedDevice) throw new Error('no shared device captured');
-          ensureRenderTarget(sharedDevice, 'rgba8unorm');
-        }
-        return renderTarget;
-      },
-    };
-  },
-  addEventListener() {},
-  removeEventListener() {},
-};
+const dawn = await openDawnCanvas(WIDTH, HEIGHT);
 
 // --- build the easing World via the shared SSOT builder ---
 const { World } = await import('@forgeax/engine-ecs');
@@ -125,14 +57,14 @@ const MANIFEST_URL = processShaderManifestUrl(MANIFEST_PATH);
 
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const hostResult = await createKernelCompatRenderer(dawn.canvas);
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } catch (err) {
   console.error(`[smoke] FAIL - createRenderer threw: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 } finally {
-  globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
+  dawn.release();
 }
 console.log(`[bevy-easing] backend=${rendererBackend(renderer)}`);
 
@@ -155,30 +87,6 @@ function moverXs() {
     else out.linear = position;
   }
   return out;
-}
-
-// --- readback helper ---
-const bytesPerPixel = 4;
-const bytesPerRow = Math.ceil((WIDTH * bytesPerPixel) / 256) * 256;
-async function capture(device) {
-  await device.queue.onSubmittedWorkDone();
-  const readbackBuffer = device.createBuffer({ size: bytesPerRow * HEIGHT, usage: 0x01 | 0x08 });
-  const enc = device.createCommandEncoder();
-  enc.copyTextureToBuffer(
-    { texture: renderTarget },
-    { buffer: readbackBuffer, bytesPerRow, rowsPerImage: HEIGHT },
-    { width: WIDTH, height: HEIGHT, depthOrArrayLayers: 1 },
-  );
-  device.queue.submit([enc.finish()]);
-  await readbackBuffer.mapAsync(0x01);
-  const raw = new Uint8Array(readbackBuffer.getMappedRange().slice(0));
-  readbackBuffer.unmap();
-  readbackBuffer.destroy();
-  const tight = new Uint8Array(WIDTH * HEIGHT * 4);
-  for (let y = 0; y < HEIGHT; y++) {
-    tight.set(raw.subarray(y * bytesPerRow, y * bytesPerRow + WIDTH * 4), y * WIDTH * 4);
-  }
-  return tight;
 }
 
 // --- ease-correctness probe: place at u=0.25 and u=0.75, read x, compare to closed-form ---
@@ -206,10 +114,10 @@ for (let i = 0; i < SMOKE_MIN_FRAMES; i++) {
   const r = await drawSmokeFrame(renderer, world);
   if (!r.ok) console.error(`[smoke] draw frame ${i} error: ${r.error.code}`);
   framesObserved++;
-  if (i === CAPTURE_EARLY) earlyFrame = await capture(sharedDevice);
-  if (i === CAPTURE_LATE) lateFrame = await capture(sharedDevice);
+  if (i === CAPTURE_EARLY) earlyFrame = await dawn.pixels();
+  if (i === CAPTURE_LATE) lateFrame = await dawn.pixels();
 }
-const device = sharedDevice;
+const device = dawn.device;
 if (!device) {
   console.error('[smoke] FAIL - no shared device captured for readback');
   process.exit(1);

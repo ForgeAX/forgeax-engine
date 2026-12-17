@@ -15,6 +15,7 @@ it('shares CanvasTarget authoring through resize, validation, Dawn submission an
   const renderer = new WebGPURenderer({
     canvas: surface.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     },
   });

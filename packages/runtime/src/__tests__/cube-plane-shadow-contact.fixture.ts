@@ -15,7 +15,7 @@ import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { luminanceRgba16f } from './contact-shadow.fixture';
 
 interface SceneCase {

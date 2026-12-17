@@ -69,6 +69,10 @@ export const TEXTURE_FORMAT_ETC2_RGB8_UNORM = 35;
 export const TEXTURE_FORMAT_ETC2_RGB8_UNORM_SRGB = 36;
 export const TEXTURE_FORMAT_ASTC_6X6_UNORM = 37;
 export const TEXTURE_FORMAT_ASTC_6X6_UNORM_SRGB = 38;
+export const TEXTURE_FORMAT_DEPTH32_FLOAT_STENCIL8 = 39;
+export const TEXTURE_FORMAT_R32_UINT = 40;
+export const TEXTURE_FORMAT_RG32_UINT = 41;
+export const TEXTURE_FORMAT_RGBA32_UINT = 42;
 
 export type TextureFormatCode =
   | typeof TEXTURE_FORMAT_RGBA8_UNORM
@@ -108,7 +112,11 @@ export type TextureFormatCode =
   | typeof TEXTURE_FORMAT_ETC2_RGB8_UNORM
   | typeof TEXTURE_FORMAT_ETC2_RGB8_UNORM_SRGB
   | typeof TEXTURE_FORMAT_ASTC_6X6_UNORM
-  | typeof TEXTURE_FORMAT_ASTC_6X6_UNORM_SRGB;
+  | typeof TEXTURE_FORMAT_ASTC_6X6_UNORM_SRGB
+  | typeof TEXTURE_FORMAT_DEPTH32_FLOAT_STENCIL8
+  | typeof TEXTURE_FORMAT_R32_UINT
+  | typeof TEXTURE_FORMAT_RG32_UINT
+  | typeof TEXTURE_FORMAT_RGBA32_UINT;
 
 const CODE_TO_GPU_FORMAT: Readonly<Record<number, GPUTextureFormat>> = {
   [TEXTURE_FORMAT_RGBA8_UNORM]: 'rgba8unorm',
@@ -149,6 +157,10 @@ const CODE_TO_GPU_FORMAT: Readonly<Record<number, GPUTextureFormat>> = {
   [TEXTURE_FORMAT_ETC2_RGB8_UNORM_SRGB]: 'etc2-rgb8unorm-srgb',
   [TEXTURE_FORMAT_ASTC_6X6_UNORM]: 'astc-6x6-unorm',
   [TEXTURE_FORMAT_ASTC_6X6_UNORM_SRGB]: 'astc-6x6-unorm-srgb',
+  [TEXTURE_FORMAT_DEPTH32_FLOAT_STENCIL8]: 'depth32float-stencil8',
+  [TEXTURE_FORMAT_R32_UINT]: 'r32uint',
+  [TEXTURE_FORMAT_RG32_UINT]: 'rg32uint',
+  [TEXTURE_FORMAT_RGBA32_UINT]: 'rgba32uint',
 };
 
 const GPU_FORMAT_TO_CODE: Readonly<Partial<Record<GPUTextureFormat, TextureFormatCode>>> = {
@@ -190,6 +202,10 @@ const GPU_FORMAT_TO_CODE: Readonly<Partial<Record<GPUTextureFormat, TextureForma
   'etc2-rgb8unorm-srgb': TEXTURE_FORMAT_ETC2_RGB8_UNORM_SRGB,
   'astc-6x6-unorm': TEXTURE_FORMAT_ASTC_6X6_UNORM,
   'astc-6x6-unorm-srgb': TEXTURE_FORMAT_ASTC_6X6_UNORM_SRGB,
+  'depth32float-stencil8': TEXTURE_FORMAT_DEPTH32_FLOAT_STENCIL8,
+  r32uint: TEXTURE_FORMAT_R32_UINT,
+  rg32uint: TEXTURE_FORMAT_RG32_UINT,
+  rgba32uint: TEXTURE_FORMAT_RGBA32_UINT,
 };
 
 export interface TextureFormatBlockLayout {
@@ -236,9 +252,13 @@ const FORMAT_BYTES_PER_PIXEL: Readonly<Partial<Record<GPUTextureFormat, number>>
   rgb10a2unorm: 4,
   rg16float: 4,
   r32float: 4,
+  r32uint: 4,
+  rg32uint: 8,
+  rgba32uint: 16,
   depth32float: 4,
   depth24plus: 4,
   'depth24plus-stencil8': 4,
+  'depth32float-stencil8': 8,
   rgba16float: 8,
   rg32float: 8,
   rgba32float: 16,

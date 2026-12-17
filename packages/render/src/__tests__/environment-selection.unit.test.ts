@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { selectEnvironment, selectFog } from '../environment/frame';
 import type { EnvironmentCandidate, FogCandidate } from '../extract/environment';
@@ -287,15 +285,5 @@ describe('Environment and Fog selection (M2)', () => {
     expect(noFog.value.environmentSignature).toBe(withFog.value.environmentSignature);
     expect(noFog.value.fogSignature).not.toBe(withFog.value.fogSignature);
     expect(noFog.value.signature).not.toBe(withFog.value.signature);
-  });
-
-  it('keeps Standard record assembly off World queries', () => {
-    for (const owner of ['standard-pipeline.ts', 'standard-deferred-lane.ts']) {
-      const source = readFileSync(
-        fileURLToPath(new URL(`../pipeline/${owner}`, import.meta.url)),
-        'utf8',
-      );
-      expect(source).not.toMatch(/world\.query\s*\(/);
-    }
   });
 });

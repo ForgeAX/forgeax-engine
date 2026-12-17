@@ -2,10 +2,9 @@ import { GameProjectileSimulationOrder } from "../../../src/system-order";
 import { defineSystem } from "@forgeax/engine-ecs";
 import { FixedUpdate, type ComponentData, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { ParticleEffectPlayer } from '@forgeax/engine-vfx';
-import { inState } from '@forgeax/engine-state';
 import { AttackPresentation, ChargeShot, Projectile, PROJECTILE_ALLEGIANCE_PLAYER } from '../components/gameplay';
 import type { GameplayVfx } from '../gameplay-vfx';
-import { GameState } from '../gameplay-state';
+import { isPlaying } from '../gameplay-state';
 
 export const ATTACK_CHARGE_SECONDS = 0.9;
 
@@ -117,7 +116,7 @@ export function createAttackPresentation(options: {
       installed = true;
       const systemToken1 = defineSystem({
         name: 'game-attack-presentation',
-        runIf: inState(GameState, 'Play'),
+        runIf: isPlaying,
         after: [GameProjectileSimulationOrder],
         queries: [],
         fn: () => {

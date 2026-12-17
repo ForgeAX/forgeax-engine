@@ -54,7 +54,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 // --- 1. dawn.node binding setup ---
 let create, globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(`[smoke] FAIL - dawn.node import: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
@@ -129,7 +129,7 @@ const mockCanvas = {
 const { World } = await import('@forgeax/engine-ecs');
 const { Transform } = await import('@forgeax/engine-scene');
 const { MeshFilter, DirectionalLight } = await import('@forgeax/engine-render');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { MeshRenderer, Camera } = await import('@forgeax/engine-render');
 const { fbxImporter } = await import('@forgeax/engine-fbx');
 
@@ -151,7 +151,7 @@ function manifestExists(p) {
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, MANIFEST_URL ? { shaderManifestUrl: MANIFEST_URL } : {});
+  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: MANIFEST_URL ? { shaderManifestUrl: MANIFEST_URL } : {} });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

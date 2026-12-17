@@ -23,6 +23,10 @@ interface Entry {
   readonly candidate: LevelCandidate;
   readonly observe: ObserveCandidate | undefined;
   target: LevelTarget;
+  /** Lower runs first among Levels that have work. */
+  priority: number;
+  /** An active Level was observed with stale Views: its preparation is work until current. */
+  refreshViews: boolean;
 }
 interface EntryWork {
   readonly entry: Entry;
@@ -34,6 +38,7 @@ interface VisualExchange {
   readonly finish: (result: Result<void, LevelCandidateError>) => void;
   changes: readonly VisualLevelChange[] | undefined;
   refused: { readonly cause: unknown } | undefined;
+  done: boolean;
 }
 
 function preparesOnlySceneSource(phase: LevelCandidatePhase): boolean {
@@ -52,6 +57,8 @@ function preparesOnlySceneSource(phase: LevelCandidatePhase): boolean {
 }
 export interface AppLevelCandidate {
   target(target: LevelTarget): Result<void, LevelCandidateError>;
+  /** Orders this Level's work against the others; lower runs first. Starts at 0. */
+  prioritize(priority: number): void;
   inspect(): LevelCandidateStatus;
   readonly phase: LevelCandidatePhase;
   readonly members: LevelCandidate['members'];
@@ -62,7 +69,9 @@ export class AppLevelOwner {
   readonly service: AppLevelService;
   private readonly entries = new Map<AppLevelCandidate, Entry>();
   private qualificationCursor = this.entries.values();
-  private exchange: VisualExchange | undefined;
+  /** Exchanges run one at a time in arrival order; the first is the one at the boundary. */
+  private readonly exchanges: VisualExchange[] = [];
+  private readonly exchangeMembers = new Set<Entry>();
   private closed = false;
   private boundary: SystemToken | undefined;
   private participationGranted = false;
@@ -143,8 +152,18 @@ export class AppLevelOwner {
         entry.target = target;
         return ok(undefined);
       },
+      prioritize: (priority) => {
+        entry.priority = priority;
+      },
     };
-    const entry: Entry = { candidate, handle, observe, target: 'prepared' };
+    const entry: Entry = {
+      candidate,
+      handle,
+      observe,
+      target: 'prepared',
+      priority: 0,
+      refreshViews: false,
+    };
     this.entries.set(handle, entry);
     return ok(handle);
   }
@@ -152,18 +171,21 @@ export class AppLevelOwner {
   private scheduleVisualExchange(
     members: LevelExchangeMembers,
   ): Result<Promise<Result<void, LevelCandidateError>>, LevelCandidateError> {
-    if (this.closed || this.exchange !== undefined)
-      return err(new LevelCandidateError({ reason: 'busy', phase: 'prepared' }));
+    if (this.closed) return err(new LevelCandidateError({ reason: 'closed', phase: 'prepared' }));
     const moves: VisualExchange['moves'][number][] = [];
     for (const { candidate, active } of members) {
       const entry = this.entries.get(candidate);
       if (entry === undefined)
         return err(new LevelCandidateError({ reason: 'closed', phase: 'prepared' }));
+      // A Level takes part in one exchange at a time.
+      if (this.exchangeMembers.has(entry))
+        return err(new LevelCandidateError({ reason: 'busy', phase: 'prepared' }));
       moves.push({ entry, active });
     }
+    for (const { entry } of moves) this.exchangeMembers.add(entry);
     return ok(
       new Promise((finish) => {
-        this.exchange = { moves, finish, changes: undefined, refused: undefined };
+        this.exchanges.push({ moves, finish, changes: undefined, refused: undefined, done: false });
       }),
     );
   }
@@ -172,7 +194,11 @@ export class AppLevelOwner {
     exchange: VisualExchange,
     result: Result<void, LevelCandidateError>,
   ): void {
-    this.exchange = undefined;
+    if (exchange.done) return;
+    exchange.done = true;
+    const at = this.exchanges.indexOf(exchange);
+    if (at >= 0) this.exchanges.splice(at, 1);
+    for (const { entry } of exchange.moves) this.exchangeMembers.delete(entry);
     exchange.finish(result);
   }
 
@@ -221,7 +247,7 @@ export class AppLevelOwner {
     changes: readonly VisualLevelChange[],
     receipts: readonly (void | LevelRenderSelection)[],
   ): void {
-    if (this.exchange !== exchange) return;
+    if (exchange.done) return;
     for (const [index, { entry, active }] of exchange.moves.entries()) {
       changes[index]?.commit(receipts[index] || undefined);
       entry.target = active ? 'active' : 'prepared';
@@ -230,7 +256,7 @@ export class AppLevelOwner {
   }
 
   private advanceVisualExchange(): boolean {
-    const exchange = this.exchange;
+    const exchange = this.exchanges[0];
     if (exchange === undefined) return false;
     this.participationGranted = false;
     if (exchange.changes === undefined) this.beginVisualExchange(exchange);
@@ -250,7 +276,7 @@ export class AppLevelOwner {
   }
 
   private exchanging(entry: Entry): boolean {
-    return this.exchange?.moves.some((move) => move.entry === entry) === true;
+    return this.exchangeMembers.has(entry);
   }
 
   /** A frame that can publish a picture grants one fixed-boundary participation transaction. */
@@ -260,15 +286,10 @@ export class AppLevelOwner {
 
   stopRequests(): void {
     this.service.stop();
-    if (this.exchange !== undefined)
+    for (const exchange of [...this.exchanges])
       this.finishVisualExchange(
-        this.exchange,
-        err(
-          new LevelCandidateError({
-            reason: 'closed',
-            phase: 'prepared',
-          }),
-        ),
+        exchange,
+        err(new LevelCandidateError({ reason: 'closed', phase: 'prepared' })),
       );
   }
 
@@ -319,10 +340,14 @@ export class AppLevelOwner {
         (status.phase !== 'capture-begin' &&
           status.phase !== 'prepared' &&
           status.phase !== 'failed')
-      )
-        progressing ??= work;
-      queued ??= work;
+      ) {
+        if (progressing === undefined || entry.priority < progressing.entry.priority)
+          progressing = work;
+      } else if (queued === undefined || entry.priority < queued.entry.priority) queued = work;
     }
+    // The more urgent Level runs; between equals, the one already under way.
+    if (progressing !== undefined && queued !== undefined)
+      return queued.entry.priority < progressing.entry.priority ? queued : progressing;
     return progressing ?? queued ?? this.viewMaintenanceEntry();
   }
   private requestedWork(entry: Entry): EntryWork | undefined {
@@ -331,6 +356,14 @@ export class AppLevelOwner {
     if (status.cleanupFailure !== undefined) return undefined;
     switch (status.phase) {
       case 'active':
+        // What is on screen comes before anything still being prepared. The source stays
+        // active meanwhile: only a request changes participation.
+        if (!entry.refreshViews || entry.target !== 'active') return undefined;
+        if (!entry.candidate.viewsStale()) {
+          entry.refreshViews = false;
+          return undefined;
+        }
+        break;
       case 'activating':
       case 'reverting-activation':
       case 'deactivating':
@@ -368,13 +401,15 @@ export class AppLevelOwner {
     return undefined;
   }
   private sourcePreparationEntry(except: Entry): EntryWork | undefined {
+    let best: EntryWork | undefined;
     for (const entry of this.entries.values()) {
       if (entry === except || entry.target === 'unloaded') continue;
+      if (best !== undefined && entry.priority >= best.entry.priority) continue;
       const status = entry.candidate.workStatus();
       if (status.pending === undefined && preparesOnlySceneSource(status.phase))
-        return { entry, status };
+        best = { entry, status };
     }
-    return undefined;
+    return best;
   }
   step(grantMs = DEFAULT_LEVEL_WORK_SLICE_MS): void {
     if (this.closed || (this.entries.size === 0 && !this.service.hasCacheRetirement)) return;
@@ -399,14 +434,12 @@ export class AppLevelOwner {
     if (next.done) return;
     const { candidate, observe, target } = next.value;
     if (this.exchanging(next.value)) return;
-    if (
-      observe === undefined ||
-      target === 'unloaded' ||
-      (candidate.phase !== 'prepared' && candidate.phase !== 'active')
-    )
+    if (target === 'unloaded' || (candidate.phase !== 'prepared' && candidate.phase !== 'active'))
       return;
     const status = candidate.inspect();
-    if (!status.current) observe(ok(status));
+    if (status.current) return;
+    if (candidate.phase === 'active' && status.reusableSource) next.value.refreshViews = true;
+    observe?.(ok(status));
   }
   private runScheduledWork(grantMs: number, now: () => number, start: number): void {
     const canContinue = () => now() - start < grantMs;

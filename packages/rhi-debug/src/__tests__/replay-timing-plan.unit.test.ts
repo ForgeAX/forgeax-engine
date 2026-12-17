@@ -69,4 +69,64 @@ describe('planReplaySkip', () => {
     const plan = planReplaySkip(tape, index, {}).unwrap();
     expect(plan.events.size).toBe(0);
   });
+
+  it('resolves generic kernel-compute-pass and kernel-raster-pass labels via their pipeline label', () => {
+    const nativeEvents: Tape['events'] = [
+      { kind: 'createCommandEncoder', cmdHandleId: 'cmd:1', desc: {} },
+      {
+        kind: 'beginComputePass',
+        cmdHandleId: 'cmd:1',
+        passHandleId: 'pass:0',
+        desc: { label: 'kernel-compute-pass' },
+      },
+      { kind: 'setComputePipeline', passHandleId: 'pass:0', pipelineHandleId: 'cp:1' },
+      { kind: 'dispatchWorkgroups', passHandleId: 'pass:0', x: 1, y: 1, z: 1 },
+      { kind: 'endComputePass', passHandleId: 'pass:0' },
+      {
+        kind: 'beginRenderPass',
+        cmdHandleId: 'cmd:1',
+        passHandleId: 'pass:1',
+        desc: { label: 'kernel-raster-pass', colorAttachments: [] },
+        colorAttachmentViewHandleIds: [],
+      },
+      { kind: 'setPipeline', passHandleId: 'pass:1', pipelineHandleId: 'rp:2' },
+      {
+        kind: 'draw',
+        passHandleId: 'pass:1',
+        vertexCount: 3,
+        instanceCount: 1,
+        firstVertex: 0,
+        firstInstance: 0,
+      },
+      { kind: 'endRenderPass', passHandleId: 'pass:1' },
+      { kind: 'finish', cmdHandleId: 'cmd:1' },
+      { kind: 'submit', cmdHandleIds: ['cmd:1'] },
+    ];
+    const nativeTape: Tape = {
+      header: { formatVersion: 7, rhiCaps: {}, eventCount: nativeEvents.length, blobCount: 0 },
+      bootstrap: [
+        {
+          handleId: 'cp:1',
+          kind: 'pipeline',
+          create: { desc: { label: 'kernel.lumen-hwrt.sp-gather.compute' } },
+          initialData: [],
+        },
+        {
+          handleId: 'rp:2',
+          kind: 'pipeline',
+          create: { desc: { label: 'standard.4bgl-pbr-opaque.pso.5' } },
+          initialData: [],
+        },
+      ],
+      events: nativeEvents,
+      blobs: [],
+    };
+    const nativeIndex = buildTapeIndex(nativeTape);
+    const plan = planReplaySkip(nativeTape, nativeIndex, { passLabel: 'sp-gather' }).unwrap();
+    expect(plan.passIndices).toEqual([0]);
+    const planRaster = planReplaySkip(nativeTape, nativeIndex, {
+      passLabel: '4bgl-pbr-opaque',
+    }).unwrap();
+    expect(planRaster.passIndices).toEqual([1]);
+  });
 });

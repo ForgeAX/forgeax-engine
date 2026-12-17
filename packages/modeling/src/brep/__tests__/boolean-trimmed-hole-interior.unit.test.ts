@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { booleanSolids } from '../boolean.ts';
-import { cylinder } from '../build.ts';
-import { transformShape } from '../transform.ts';
+import { cylinder, transformShape } from '../build.ts';
+import { booleanSolids } from '../ops.ts';
 import type { Shape } from '../types.ts';
 import { validate } from '../validate.ts';
 

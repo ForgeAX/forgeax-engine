@@ -34,12 +34,14 @@ import { TONEMAP_SHADER_MODE } from '@forgeax/engine-shader';
  * to a switch-able string literal (e.g. RenderSystem dispatch / inspector
  * snapshot rendering).
  */
-export type CameraProjection = 'perspective' | 'orthographic';
+export type CameraProjection = 'perspective' | 'orthographic' | 'asymmetric-fov';
 
 /** Numeric encoding of perspective projection (schema value for `projection`). */
 export const CAMERA_PROJECTION_PERSPECTIVE = 0;
 /** Numeric encoding of orthographic projection (schema value for `projection`). */
 export const CAMERA_PROJECTION_ORTHOGRAPHIC = 1;
+/** Numeric encoding of asymmetric tangent frustum projection (OpenXR `XrFovf`). */
+export const CAMERA_PROJECTION_ASYMMETRIC_FOV = 2;
 
 /** Closed public exposure authoring contract shared by all camera routes. */
 export type CameraExposure =
@@ -248,7 +250,9 @@ export function validateCameraColorGrading(
  * no silent exception).
  */
 export function cameraProjectionFromF32(value: number): CameraProjection {
-  return value === CAMERA_PROJECTION_ORTHOGRAPHIC ? 'orthographic' : 'perspective';
+  if (value === CAMERA_PROJECTION_ORTHOGRAPHIC) return 'orthographic';
+  if (value === CAMERA_PROJECTION_ASYMMETRIC_FOV) return 'asymmetric-fov';
+  return 'perspective';
 }
 
 /**
@@ -387,11 +391,6 @@ export const ANTIALIAS_MSAA_FXAA = 6;
 /** Both native four-sample coverage modes share attachment and resolve ownership. */
 export function isMultisampleAntialias(value: string | undefined): value is 'msaa' | 'msaa-fxaa' {
   return value === 'msaa' || value === 'msaa-fxaa';
-}
-
-/** Spatial FXAA output selection, including the native MSAA combination. */
-export function isFxaaAntialias(value: string | undefined): value is 'fxaa' | 'msaa-fxaa' {
-  return value === 'fxaa' || value === 'msaa-fxaa';
 }
 
 /** The shared scene-data and jitter demand of the two temporal resolvers. */

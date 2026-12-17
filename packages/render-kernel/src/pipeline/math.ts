@@ -1,8 +1,47 @@
 // Allocation-explicit matrix and mesh packing for the unified RenderKernel pipeline.
 // Follows AGENTS.md required-output convention (never defaults `out = new Float32Array(...)`).
 
-/** Column-major WebGPU [0, 1] NDC perspective projection matrix. */
+/** Column-major WebGPU Reverse-Z [1, 0] NDC perspective projection matrix (near -> 1, far -> 0). */
 export function kernelMat4Perspective(
+  fovYRad: number,
+  aspect: number,
+  near: number,
+  far: number,
+  out: Float32Array,
+): Float32Array;
+export function kernelMat4Perspective(
+  out: Float32Array,
+  fovYRad: number,
+  aspect: number,
+  near: number,
+  far: number,
+): Float32Array;
+export function kernelMat4Perspective(
+  a0: number | Float32Array,
+  a1: number,
+  a2: number,
+  a3: number,
+  a4: number | Float32Array,
+): Float32Array {
+  const outFirst = typeof a0 !== 'number';
+  const fovYRad = outFirst ? a1 : a0;
+  const aspect = outFirst ? a2 : a1;
+  const near = outFirst ? a3 : a2;
+  const far = outFirst ? (a4 as number) : a3;
+  const out = outFirst ? a0 : (a4 as Float32Array);
+  const f = 1.0 / Math.tan(fovYRad * 0.5);
+  const nf = 1.0 / (far - near);
+  out.fill(0, 0, 16);
+  out[0] = f / Math.max(aspect, 1e-5);
+  out[5] = f;
+  out[10] = near * nf;
+  out[11] = -1;
+  out[14] = far * near * nf;
+  return out;
+}
+
+/** Column-major WebGPU Standard-Z [0, 1] NDC perspective projection matrix (for shadow maps). */
+export function kernelMat4PerspectiveStandard(
   fovYRad: number,
   aspect: number,
   near: number,
@@ -20,7 +59,7 @@ export function kernelMat4Perspective(
   return out;
 }
 
-/** Column-major WebGPU [0, 1] NDC orthographic projection matrix. */
+/** Column-major WebGPU Standard-Z [0, 1] NDC orthographic projection matrix (for shadow maps). */
 export function kernelMat4Ortho(
   left: number,
   right: number,
@@ -44,13 +83,130 @@ export function kernelMat4Ortho(
   return out;
 }
 
+/** Column-major WebGPU Reverse-Z [1, 0] NDC orthographic projection matrix (near -> 1, far -> 0). */
+export function kernelMat4OrthoReverseZ(
+  left: number,
+  right: number,
+  bottom: number,
+  top: number,
+  near: number,
+  far: number,
+  out: Float32Array,
+): Float32Array {
+  const rl = 1 / (right - left);
+  const tb = 1 / (top - bottom);
+  const nf = 1 / (far - near);
+  out.fill(0, 0, 16);
+  out[0] = 2 * rl;
+  out[5] = 2 * tb;
+  out[10] = nf;
+  out[12] = -(right + left) * rl;
+  out[13] = -(top + bottom) * tb;
+  out[14] = far * nf;
+  out[15] = 1;
+  return out;
+}
+
+/**
+ * Precomputes UE-style `InvDeviceZToWorldZTransform` + `ScreenToViewSpace` coefficients from a
+ * column-major 4x4 projection matrix in float64 precision, writing 8 floats (2 `vec4<f32>`) into
+ * `out[offset..offset+7]`:
+ *
+ * - `out[offset + 0..3]` (`invDeviceZToViewZ`):
+ *   - Perspective: `(0, 0, c0, c1)` where `1 / z_view = c0 * (1 - d) + c1 * d`
+ *     (`c0 = -P22 / P32`, `c1 = (P23 - P22) / P32`). Both terms share the same sign on both
+ *     Forward-Z and Reverse-Z `[0, 1]` depth buffers, avoiding `O(1/near)` cancellation.
+ *   - Orthographic: `(P33 / P22, -P32 / P22, 0, 0)` where `z_view = V0 * d + V1`.
+ * - `out[offset + 4..7]` (`screenToViewSpace`):
+ *   `(scaleX, scaleY, biasX, biasY)` mapping top-left UV `(u, v) in [0, 1]^2` to:
+ *   - Perspective: `viewPos.xy = (uv * scale + bias) * z_view` (supports asymmetric/TAA frustums).
+ *   - Orthographic: `viewPos.xy = uv * scale + bias`.
+ */
+export function packViewUnprojectParams(
+  proj: Float32Array | undefined,
+  out: Float32Array,
+  offset = 0,
+): Float32Array {
+  if (proj === undefined || proj.length < 16) {
+    // Default ~55 deg RH WebGPU [0, 1] perspective fallback (near = 0.1, far = 1000).
+    const invF = 0.52;
+    out[offset] = 0;
+    out[offset + 1] = 0;
+    out[offset + 2] = -10.0;
+    out[offset + 3] = -0.001;
+    out[offset + 4] = -2 * invF;
+    out[offset + 5] = 2 * invF;
+    out[offset + 6] = invF;
+    out[offset + 7] = -invF;
+    return out;
+  }
+
+  const p00 = proj[0] ?? 1;
+  const p11 = proj[5] ?? 1;
+  const p20 = proj[8] ?? 0;
+  const p21 = proj[9] ?? 0;
+  const p22 = proj[10] ?? -1;
+  const p23 = proj[11] ?? -1;
+  const p30 = proj[12] ?? 0;
+  const p31 = proj[13] ?? 0;
+  const p32 = proj[14] ?? -0.1;
+  const p33 = proj[15] ?? 0;
+
+  const invP00 = Math.abs(p00) > 1e-6 ? 1 / p00 : 1;
+  const invP11 = Math.abs(p11) > 1e-6 ? 1 / p11 : 1;
+
+  if (Math.abs(p23) > 1e-6 && Math.abs(p33) < 1e-6) {
+    // Perspective projection: w_clip = p23 * z_view.
+    const invP32 = Math.abs(p32) > 1e-12 ? 1 / p32 : -10;
+    out[offset] = 0;
+    out[offset + 1] = 0;
+    out[offset + 2] = -p22 * invP32;
+    out[offset + 3] = (p23 - p22) * invP32;
+    out[offset + 4] = 2 * p23 * invP00;
+    out[offset + 5] = -2 * p23 * invP11;
+    out[offset + 6] = (-p23 - p20) * invP00;
+    out[offset + 7] = (p23 - p21) * invP11;
+    return out;
+  }
+
+  // Orthographic projection: w_clip = p33.
+  const wClip = Math.abs(p33) > 1e-6 ? p33 : 1;
+  const invP22 = Math.abs(p22) > 1e-6 ? 1 / p22 : -1;
+  out[offset] = wClip * invP22;
+  out[offset + 1] = -p32 * invP22;
+  out[offset + 2] = 0;
+  out[offset + 3] = 0;
+  out[offset + 4] = 2 * wClip * invP00;
+  out[offset + 5] = -2 * wClip * invP11;
+  out[offset + 6] = (-wClip - p30) * invP00;
+  out[offset + 7] = (wClip - p31) * invP11;
+  return out;
+}
+
 /** Column-major right-handed look-at view matrix. */
 export function kernelMat4LookAt(
   eye: readonly [number, number, number],
   target: readonly [number, number, number],
   up: readonly [number, number, number],
   out: Float32Array,
+): Float32Array;
+export function kernelMat4LookAt(
+  out: Float32Array,
+  eye: readonly [number, number, number],
+  target: readonly [number, number, number],
+  up: readonly [number, number, number],
+): Float32Array;
+export function kernelMat4LookAt(
+  a0: readonly [number, number, number] | Float32Array,
+  a1: readonly [number, number, number],
+  a2: readonly [number, number, number],
+  a3: readonly [number, number, number] | Float32Array,
 ): Float32Array {
+  const outFirst = a0 instanceof Float32Array && a0.length >= 16;
+  const eye = (outFirst ? a1 : a0) as readonly [number, number, number];
+  const target = (outFirst ? a2 : a1) as readonly [number, number, number];
+  const up = (outFirst ? a3 : a2) as readonly [number, number, number];
+  const out = (outFirst ? a0 : a3) as Float32Array;
   let zx = eye[0] - target[0];
   let zy = eye[1] - target[1];
   let zz = eye[2] - target[2];
@@ -109,11 +265,32 @@ function writeViewBasis(
 }
 
 /** Column-major 4x4 matrix multiply (`out = a * b`). */
+function isAllZeroMat4(m: ArrayLike<number>): boolean {
+  for (let i = 0; i < 16; i++) {
+    if ((m[i] ?? 0) !== 0) return false;
+  }
+  return true;
+}
+
 export function kernelMat4Multiply(
   a: ArrayLike<number>,
   b: ArrayLike<number>,
   out: Float32Array,
+): Float32Array;
+export function kernelMat4Multiply(
+  out: Float32Array,
+  a: ArrayLike<number>,
+  b: ArrayLike<number>,
+): Float32Array;
+export function kernelMat4Multiply(
+  m0: ArrayLike<number> | Float32Array,
+  m1: ArrayLike<number>,
+  m2: ArrayLike<number> | Float32Array,
 ): Float32Array {
+  const outFirst = m0 instanceof Float32Array && isAllZeroMat4(m0) && !isAllZeroMat4(m2);
+  const a = outFirst ? m1 : m0;
+  const b = outFirst ? m2 : m1;
+  const out = (outFirst ? m0 : m2) as Float32Array;
   for (let c = 0; c < 4; c++) {
     const b0 = b[c * 4] as number;
     const b1 = b[c * 4 + 1] as number;
@@ -202,6 +379,28 @@ export function kernelMat4Invert(m: ArrayLike<number>, out: Float32Array): Float
   out[14] = (m31 * b01 - m30 * b03 - m32 * b00) * det;
   out[15] = (m20 * b03 - m21 * b01 + m22 * b00) * det;
   return out;
+}
+
+/**
+ * Derives the aligned DRS internal resolution matching `packages/render/src/pipeline/render-extent.ts`
+ * (`AXIS_ALIGNMENT = 8`), so scene color, depth, velocity, DoF, jitter, and TSR share one exact lattice.
+ */
+export function resolveRenderScaledExtent(
+  surfaceWidth: number,
+  surfaceHeight: number,
+  renderScale: number | undefined,
+): { readonly width: number; readonly height: number } {
+  const w = Math.max(1, surfaceWidth | 0);
+  const h = Math.max(1, surfaceHeight | 0);
+  if (renderScale === undefined || renderScale >= 0.999) {
+    return { width: w, height: h };
+  }
+  const s = Math.max(0.5, Math.min(1, renderScale));
+  if (w < 8 || h < 8) return { width: w, height: h };
+  return {
+    width: Math.max(8, Math.floor((w * s) / 8) * 8),
+    height: Math.max(8, Math.floor((h * s) / 8) * 8),
+  };
 }
 
 /** Packs separate position/normal/uv/tangent streams into 12-float (48B) standard kernel vertices. */
@@ -524,5 +723,14 @@ export function packKernelSkinnedMeshChannels(
     tangents,
     skinIndices,
     skinWeights,
+  );
+}
+
+export function hasPositiveLightRadiance(lt: {
+  readonly intensity: number;
+  readonly color: readonly [number, number, number];
+}): boolean {
+  return (
+    lt.intensity > 0 && ((lt.color[0] ?? 0) > 0 || (lt.color[1] ?? 0) > 0 || (lt.color[2] ?? 0) > 0)
   );
 }

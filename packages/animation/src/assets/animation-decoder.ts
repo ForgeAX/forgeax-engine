@@ -12,7 +12,7 @@ import {
   err,
   ok,
 } from '@forgeax/engine-types';
-import { AnimationPlaybackError } from '../playback-errors';
+import { AnimationPlaybackError } from '../errors';
 import { isAnimationTargetId } from '../target-id';
 import { validateAnimationTimeline } from '../timeline';
 

@@ -130,4 +130,80 @@ describe('checkProjectAssets', () => {
     expect(failure?.message).toContain('vfx-shader-invalid');
     expect(failure?.message).toMatch(/lineNum=\d+/);
   });
+
+  it('validates ScriptablePack scene outputs with built-in components and flags unregistered custom components early', async () => {
+    const root = await mkdtemp(resolve(tmpdir(), 'forgeax-scene-pack-check-'));
+    temporary.push(root);
+    await mkdir(resolve(root, 'assets'));
+    const packPath = resolve(root, 'assets/scene.pack.ts');
+
+    const writeScenePack = (extraComponent: string, sceneComponentsDecl = '') =>
+      writeFile(
+        packPath,
+        [
+          'export default {',
+          "  schemaVersion: '2.0.0',",
+          '  packageId: new Uint8Array(16).fill(9),',
+          sceneComponentsDecl,
+          '  build() {',
+          '    return {',
+          '      ok: true,',
+          '      value: {',
+          "        'scene/main': {",
+          "          kind: 'scene',",
+          '          entities: {',
+          '            camera: {',
+          '              components: {',
+          "                Name: { value: 'Main Camera' },",
+          '                Transform: { pos: [0, 1, 5] },',
+          '                Camera: { fov: 1.0 },',
+          '                DirectionalLight: { intensity: 4 },',
+          '                PointLight: { intensity: 1 },',
+          '                Skylight: {},',
+          '                Atmosphere: {},',
+          extraComponent,
+          '              },',
+          '            },',
+          '          },',
+          '        },',
+          '      },',
+          '    };',
+          '  },',
+          '};',
+          '',
+        ].join('\n'),
+      );
+
+    await writeScenePack('');
+    expect(await check(root, ['assets'])).toEqual({
+      checked: 1,
+      skipped: [],
+      failures: [],
+    });
+
+    await writeScenePack('                UnregisteredQuestBeacon: { radius: 5 },');
+    const missing = await check(root, ['assets']);
+    expect(missing.checked).toBe(0);
+    expect(missing.skipped).toEqual([]);
+    expect(missing.failures).toMatchObject([
+      {
+        pack: 'assets/scene.pack.ts',
+        key: 'scene/main',
+        kind: 'scene',
+      },
+    ]);
+    expect(missing.failures[0]?.message).toContain(
+      'ScriptablePack scene component UnregisteredQuestBeacon is missing from sceneComponents',
+    );
+
+    await writeScenePack(
+      '                UnregisteredQuestBeacon: { radius: 5 },',
+      "  sceneComponents: [{ name: 'UnregisteredQuestBeacon', fields: { radius: 'f32' } }],",
+    );
+    expect(await check(root, ['assets'])).toEqual({
+      checked: 1,
+      skipped: [],
+      failures: [],
+    });
+  });
 });

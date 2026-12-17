@@ -1,7 +1,7 @@
 import type { Context, Fiber } from '@forgeax/engine-plugin';
 import type {} from '@forgeax/engine/devkit';
 import type { DevKitHostBinding } from '@forgeax/engine/devkit';
-import type { HostRootDescriptor } from '@forgeax/engine-host/protocol';
+import type { HostRootDescriptor } from '@forgeax/engine-devkit/host/protocol';
 import type { ToolJsonSchema, ToolSchema } from '@forgeax/engine-tool-runtime';
 import type { ViewWorkspaceBroker } from '@forgeax/view-workspace-core/broker';
 import { VIEW_WORKSPACE_TAB_ID } from '@forgeax/view-workspace-core/contract';
@@ -13,7 +13,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
-import { createHostAssembly } from '@forgeax/engine-host/protocol';
+import { createHostAssembly } from '@forgeax/engine-devkit/host/protocol';
 import { defineTool, toolJsonSchema } from '@forgeax/engine-tool-runtime';
 import { disposePluginFiber, inspectPluginFiber, registerTools, startNativePlugin } from '@forgeax/engine-plugin';
 import { createViewProductPlan, viewFrontendRoot, VIEW_FRONTEND_MODULE, VIEW_WORKSPACE_CORE } from '@forgeax/view-viewer/catalog/shared';

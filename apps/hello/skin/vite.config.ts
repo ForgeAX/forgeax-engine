@@ -36,11 +36,28 @@ const assetRoots = [
   resolve(here, 'assets/skeletal-motion.pack.ts'),
   resolve(here, 'assets/finish-flag.pack.ts'),
   resolve(here, 'assets/jelly-block.pack.ts'),
+  resolve(here, 'assets/deformables.pack.ts'),
 ];
 const runtimeBinding = createStandaloneRuntimeAssetBinding('hello-skin');
 
+/**
+ * A showcase mode serves one page and builds no plugin programs, yet Vite's dependency scan still
+ * reads every page in this directory. Left unresolved, the programs module fails that scan, no
+ * dependency is bundled ahead of the first request, and a cold server answers the page with
+ * "Outdated Optimize Dep" while it bundles them late. The scan only needs the import to resolve.
+ */
+const PROGRAMS = 'virtual:forgeax/plugin-programs/engine';
+const programsAbsentInShowcase = {
+  name: 'hello-skin:programs-absent-in-showcase',
+  resolveId: (id: string) => (id === PROGRAMS ? `\0${PROGRAMS}` : undefined),
+  load: (id: string) =>
+    id === `\0${PROGRAMS}`
+      ? 'export const createPrograms = () => { throw new Error("showcase modes build no plugin programs"); };'
+      : undefined,
+};
+
 export default defineConfig(async ({ mode }) => {
-  const flagOnly = mode === 'finish-flag' || mode === 'jelly-block';
+  const flagOnly = mode === 'finish-flag' || mode === 'jelly-block' || mode === 'deformables';
   const inventory = flagOnly
     ? undefined
     : await discoverPluginAssets({ root: here, assetRoots: ['assets'] });
@@ -72,7 +89,7 @@ export default defineConfig(async ({ mode }) => {
               pack,
             }),
           ]
-        : []),
+        : [programsAbsentInShowcase]),
     ],
     server: {
       fs: {
@@ -91,6 +108,7 @@ export default defineConfig(async ({ mode }) => {
               main: resolve(here, 'index.html'),
               jellyBlock: resolve(here, 'jelly-block.html'),
               finishFlag: resolve(here, 'finish-flag.html'),
+              deformables: resolve(here, 'deformables.html'),
               skeletalMotion: resolve(here, 'skeletal-motion.html'),
               skeletalMotionWorker: resolve(here, 'skeletal-motion-worker.html'),
               'skeletal-motion-bootstrap': resolve(here, 'src/skeletal-motion-worker-bootstrap.ts'),

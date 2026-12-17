@@ -254,7 +254,11 @@ impl BaseDocument {
             } else {
                 Importance::Normal
             };
-            block.extend(source.drain(), importance);
+            let mut updates =
+                style::properties::declaration_block::SourcePropertyDeclarationUpdate::default();
+            if block.prepare_for_update(&source, importance, &mut updates) {
+                block.update(source.drain(), importance, &mut updates);
+            }
         }
 
         let mut css = CssStringWriter::new();

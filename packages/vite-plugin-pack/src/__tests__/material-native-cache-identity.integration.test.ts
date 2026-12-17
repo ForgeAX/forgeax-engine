@@ -9,8 +9,8 @@ import { err, type MaterialAsset, ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 
 const native = vi.hoisted(() => ({ fingerprint: 'sha256-native-a', valid: true }));
-vi.mock('@forgeax/engine-naga', async (original) => ({
-  ...(await original<typeof import('@forgeax/engine-naga')>()),
+vi.mock('@forgeax/engine-shader-compiler/naga', async (original) => ({
+  ...(await original<typeof import('@forgeax/engine-shader-compiler/naga')>()),
   getCompilerFingerprint: async () =>
     native.valid ? ok(native.fingerprint) : err(new Error('invalid native provenance')),
 }));

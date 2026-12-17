@@ -33,7 +33,7 @@ if (process.platform === 'linux' && process.env.LP_NUM_THREADS === undefined)
   process.env.LP_NUM_THREADS = '4';
 const { create, globals } = await import(
   resolve(root, 'node_modules/.pnpm/node_modules/webgpu/index.js')
-).catch(() => import('@forgeax/engine-dawn-node'));
+).catch(() => import('upstream-webgpu'));
 Object.assign(globalThis, globals);
 const normalize = await import(resolve(root, 'scripts/ci/normalize-dawn-device-limits.mjs'));
 normalize.patchDawnAdapterPrototype(globals);
@@ -46,7 +46,6 @@ Object.defineProperty(globalThis.navigator, 'gpu', {
 });
 
 const debug = await import(resolve(root, 'packages/rhi-debug/dist/index.mjs'));
-const gpu = await import(resolve(root, 'packages/rhi-webgpu/dist/index.mjs'));
 
 let peakRss = 0;
 let peakHeap = 0;
@@ -77,14 +76,9 @@ const modelTimed = await timed(() => debug.buildFrameModel(tape));
 const model = modelTimed.value;
 const blobBytes = tape.blobs.reduce((sum, blob) => sum + blob.bytes.byteLength, 0);
 
-const adapter = unwrap(await gpu.rhi.requestAdapter(), 'adapter');
-const device = unwrap(
-  await adapter.requestDevice(debug.replayDeviceRequest(tape, adapter.features, adapter.limits)),
-  'device',
-);
-const opened = await timed(() =>
-  debug.openReplay(tape, { device, createShaderModule: gpu.createShaderModule }),
-);
+const backend = unwrap(await debug.requestReplayBackend(tape, globalThis.navigator.gpu), 'backend');
+const device = backend.gpuDevice;
+const opened = await timed(() => debug.openReplay(tape, backend));
 const replay = unwrap(opened.value, 'openReplay');
 
 const lastWork = model.works.length - 1;

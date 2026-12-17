@@ -77,8 +77,9 @@ playback uses the same player, target IDs, channels, and update system.
 
 The existing target binding cache assigns dense joint indices. Evaluation reuses
 numeric accumulators and output vectors through those indices, with independent
-scratch for nested calls. Each player starts a new accumulator generation; absent
-channels retain their current Transform values. World still receives at most one
+scratch for nested calls. Each player starts a new accumulator generation; on a
+player without a rig, absent channels retain their current Transform values
+(a rig resets them to its reference pose; see [Rigs](#rigs-layers-and-the-additive-rule)). World still receives at most one
 changed Transform write per target, with f32 and signed-zero comparisons. Scratch
 retains no component or asset objects; diagnostic and property maps remain local.
 
@@ -126,14 +127,18 @@ clips and inline JSON arrays still decode unchanged.
 ## TypeScript-first animation control
 
 > [!IMPORTANT]
-> TypeScript is the primary animation-control language. ForgeAX does not require
-> or provide a native animation FSM, transition-condition language, or controller
-> asset. An FSM used by a game is a specialization of ordinary TypeScript control
-> code; it must not become the mandatory execution or authoring boundary.
+> TypeScript is the primary animation-control language. ForgeAX does not require a
+> native animation FSM, transition-condition language, or controller asset. The
+> Engine owns the transition *mechanism* (rig inertialization and layer actions);
+> `defineAnimationStates` is an optional plain-data helper over that mechanism.
+> An FSM used by a game, including that helper, is a specialization of ordinary
+> TypeScript control code; it must not become the mandatory execution or
+> authoring boundary.
 
 | Concern | Owner |
 |:--|:--|
-| Which clips play, conditional selection and transition policy | Typed game components and ordinary Update systems |
+| Which clips play, conditional selection and transition policy | Typed game components and ordinary Update systems, optionally through `defineAnimationStates` |
+| Transition mechanism: inertialization, layer actions and priority | `Rig.transition`, `Rig.play`, `Rig.stop` |
 | Reusable control code, configuration and clip GUID references | Existing PluginAsset / Pack program compilation and native plugin lifecycle |
 | Playback clocks, weights, sampling and pose output | AnimationPlayer and the existing animation schedule |
 
@@ -152,9 +157,8 @@ conditional gameplay control flow.
 
 Shared transition, phase-sync, BlendSpace or mask mechanisms must be justified
 and verified by their playback result independently of a control-language choice.
-This policy does not claim those mechanisms are all delivered, or that code is
-inherently faster. No additional animation-controller asset or parallel registry
-is needed to make TypeScript control reusable.
+Phase sync is not delivered. No additional animation-controller asset or parallel
+registry is needed to make TypeScript control reusable.
 
 ## BlendSpace weights and target masks
 
@@ -202,8 +206,9 @@ are transient: Scene collection omits them, and the existing PluginAsset control
 program recreates bindings from its reusable configuration. Masks add no asset kind.
 Synchronized normalized phase remains ordinary code: write `times[i] = phase *
 clip.duration` with `speeds[i] = 0`, or equivalent `nodeTimes`/`nodeSpeeds` before
-graph evaluation. Marker-based synchronization and reference-pose/additive layer
-semantics are separate capabilities.
+graph evaluation. Marker-based synchronization is a separate capability; reference
+poses, layers and additive blending are described under
+[Rigs](#rigs-layers-and-the-additive-rule).
 
 `AnimationBlendErrorCode` is the closed error vocabulary for invalid layouts,
 mask definitions and mask-column lengths. Compile/sample failures return a
@@ -212,6 +217,247 @@ Mask validation precedes clock and pose writes for the affected player.
 
 See the visual `animation-blending` Feature Lab case, the playback integration
 regression for effect checks.
+
+## Rigs, layers and the additive rule
+
+`bindRig(world, player, definition?)` compiles the player's bound Transform
+targets into a parent-first joint list and captures their current local
+Transforms as the **reference pose**. Bind after `bindAnimationTargets` and
+before the first evaluation, so the reference is the authored rest pose. A rig
+is derived runtime state: `AnimationPlayer` keeps clocks and weights, joint
+`Transform` rows stay the pose authority. `getRig(world, player)` returns the
+live rig; `rig.dispose()` returns the player to unbound playback. A target-set
+change refreshes the joint list on the next step; joints seen before keep their
+first reference.
+
+Each step a rig-bound player evaluates one Float64 pose buffer and commits it once:
+
+| # | Stage | Contract |
+|:--|:--|:--|
+| 1 | Base layer | Unlayered slots blend as unbound playback does. Joints with no channel take the reference pose. |
+| 2 | Upper layers | `definition.layers`, in order. A slot joins layer `k` through `AnimationPlayer.layers[i] = k`. |
+| 3 | Commit | One changed-only local Transform write per joint after Float32 rounding. |
+
+The rig evaluates every step, including steps with no active slot. Root motion,
+timeline events, morph weights and property tracks keep their existing paths.
+
+| Layer field | Meaning |
+|:--|:--|
+| `mode: 'override'` | Per joint, the slots' full poses (reference where a clip has no channel) average by `weight × mask`; the layer blends toward that average with alpha `min(1, Σ weight × mask)`. One slot at weight 1 with a mask is an action slot; scale its weight to fade it. |
+| `mode: 'additive'` | Each slot adds its delta from its own pose at `referenceTime` (default 0), scaled by `weight × mask`: translation adds, rotation pre-multiplies `sample × conj(reference)`, scale multiplies `1 + w(sample/reference − 1)`. |
+| `space: 'local'` | Rotations compose in each joint's parent space. |
+| `space: 'model'` | Rotations compose in character space and convert back parent-first, so an upper-body layer keeps its model-space direction when the hips turn. Translation and scale stay local. |
+
+AimOffset is a `createBlendSpace2D` whose weights drive several slots in one
+model-space additive layer. `AnimationPlayer.layers` is empty (all base) or has
+one entry per slot; it needs a rig and direct playback, and an undeclared layer
+fails with `animation-player-slot-invalid`.
+
+```ts
+import { bindRig } from '@forgeax/engine/animation';
+
+bindRig(world, player, {
+  layers: [
+    { name: 'upper', mode: 'override', space: 'model' },
+    { name: 'aim', mode: 'additive', space: 'model' },
+  ],
+}).unwrap();
+world.set(player, AnimationPlayer, {
+  clips: [run, reload, aimUp, aimCenter],
+  times: [t, reloadTime, 0, 0],
+  weights: [1, 1, aimWeights[0], aimWeights[1]],
+  speeds: [1, 1, 0, 0],
+  masks: [none, upperBody, none, none],
+  layers: [0, 1, 2, 2],
+}).unwrap();
+```
+
+### Transitions, actions and the state table
+
+`rig.transition(seconds)` inertializes the next evaluation (Bollo's quintic, as
+in Unreal's `CalcInertialFloat`). The rig records, per joint, the offset from the
+last committed pose to the new stage output (translation vector, rotation axis
+and angle, scale) and the source velocity from the last two committed poses.
+The offset then decays with value, velocity and acceleration reaching zero
+together. Velocity pointing away from zero is clamped so the pose never
+overshoots, and a fast approach shortens the curve. The curve starts at the
+last committed step, so position and velocity continue across the switch. Only
+the new source is sampled: interrupting a transition costs nothing extra, and
+retriggering a clip restarts it rather than playing a second copy. The
+root-motion joint is excluded.
+
+Inertialization does not align gait phase (keep walk/run in one blend space),
+and it looks wrong between very different poses such as lying and standing;
+author a transition clip there.
+
+| Call | Effect |
+|:--|:--|
+| `rig.play(layer, clip, { duration = 0.2, priority = 0, loop = true, speed, weight, time, mask })` | Makes `clip` the only slot of `layer` (`'base'` or a declared name) and requests a transition. `ok(false)` while a higher priority plays there. A one-shot (`loop: false`) clamps at its end. |
+| `rig.stop(layer, { duration = 0.2 })` | Removes the layer's slots, releases its priority and requests a transition. |
+| `AnimationPlayer.loops` | Empty: every slot follows `looping`. Otherwise one entry per slot: 0 clamps, 1 loops. |
+
+An action slot is an override layer with a mask: `play` it with `loop: false` and
+`stop` it when done; ending and interruption go through the same transition.
+
+`defineAnimationStates({ initial, states, transitions })` compiles plain data.
+A state names a clip and optionally a layer, `loop`, `speed` and mask. A
+transition names `from` (or `'*'`), `to`, `duration`, `priority` and conditions
+from a closed set:
+
+- `{ parameter, op: '>' | '<' | '==', value }`
+- `{ trigger }`
+- `{ timeRemaining }`
+
+The compiled table's `start(world, rig)` enters the initial state. Its
+`step(world, rig, current, { parameters, triggers })` fires the first matching
+transition through `rig.play` and returns the new state name. Keep that name in
+your own component. Leaving an upper-layer state for another layer stops the old
+layer. Invalid tables fail with `animation-states-invalid`.
+
+### Sockets
+
+`definition.sockets` declares `{ name, joint, translation?, rotation?, scale? }`.
+Binding spawns each socket as an ordinary entity parented to its joint with that
+local offset; `rig.socket(name)` returns it. Parent attachments to the socket:
+Scene propagation is the only producer of world transforms, so a socket and its
+joint move in the same step. Code that needs a socket's world transform before
+propagation reads Scene's `readPresentationWorldMatrix`. `rig.dispose()`
+despawns the sockets, and ECS despawn rules apply to anything parented to them.
+
+### Two-bone IK and LookAt
+
+Both run after transitions and before the commit, in rig model space: the
+player's local space through the rig's joint hierarchy. Convert world points
+with the inverse of the player's world matrix. Both solvers are absolute: a
+request is solved from the evaluated pose every step until cleared, so
+transitions and layers below them need no special handling.
+
+`definition.limbs` declares `{ name, upper, lower, end, hingeAxis? }`. The three
+joints must be consecutive rig joints. `rig.setLimbTarget(name, { position,
+weight?, pole?, rotation? })` solves the limb in closed form:
+
+- Bone lengths are kept, and a target beyond reach straightens the limb toward it.
+- The middle joint bends toward `pole` when one is given. Otherwise it uses the
+  hinge axis cached from the reference pose in the upper joint's frame, so a limb
+  never flips side, even when nearly straight.
+- Declare `hingeAxis` (upper joint's local frame) when the reference pose is
+  straight. The middle joint then bends toward `direction × hingeAxis`.
+- `rotation` sets the end joint's model rotation. Without it, the end keeps its
+  local rotation.
+- `undefined` clears the request.
+
+`definition.lookAt` declares:
+
+- `chain`: an ancestor line such as spine, neck and head, with weights. Each
+  joint takes its share of the turn, and the last reaches the full turn.
+- `forward` and `up` in model space. The reference head faces `forward`.
+- `yawLimit` and `pitchLimit` in radians, up to π/2.
+- `halflife` (default 0.1 s) and `rate` (default 2π rad/s).
+
+`rig.setLookAtTarget({ position, weight? })` turns the head toward the target,
+clamped to the cone. The turn follows a critically damped spring that stops at
+its goal and never exceeds `rate`. A target behind the character, or
+`undefined`, returns the gaze to the animated direction at the same bounded
+rate. The existing `createIKSolver` remains the entity-space solver for longer
+chains.
+
+### Foot placement and lock
+
+Placement runs between LookAt and the limbs it drives. `definition.feet`
+declares `{ name, limb }` per foot, naming a declared limb whose end joint is the
+ankle. `definition.pelvis` names the joint that lowers so the lower foot can
+reach; it must be an ancestor of every foot limb. The ankle's reference-pose
+height above the model origin is its height on flat ground.
+
+`rig.setFootPlacement({ ground, ...options })` turns placement on, and
+`undefined` turns it off. The pelvis then returns to its animated height on the
+same spring. `ground` is a `RigGroundQuery`, `cast(ray, hit)`, over Float64Arrays:
+
+- `ray` holds a world origin, a unit direction and a maximum distance.
+- On a hit, write the distance and unit normal into `hit` and return true.
+
+`physicsGroundQuery(world, { exclude?, filterMask? })` adapts the World's physics
+raycast. Exclude the character's own collider.
+
+Each step, every foot casts along the player's down axis, from `maxStep` above
+its flat-ground contact to `maxStep` below it. The cast uses the player's current
+simulation transform, not the previous step's or the interpolated one. The foot's
+limb then targets the ground under it, keeping the animated lift. The ankle tilts
+toward the ground normal, up to `tiltLimit`, and the tilt fades out as the foot
+lifts.
+
+| Option | Default | Meaning |
+|:--|:--|:--|
+| `weight` | 1 | Blend from the animated foot to the placed one |
+| `maxStep` | 0.5 | Highest step up or down, in model units |
+| `tiltLimit` | 0.6 | Largest ankle tilt in radians, up to π/2 |
+| `pelvisHalflife` | 0.08 | Critically damped pelvis spring, in seconds |
+| `lock` | true | Hold planted feet at their world position |
+| `lockHeight` | 0.03 | Lift at or below which a slow foot plants |
+| `lockSpeed` | 0.25 | Highest world speed, m/s, at which a foot plants |
+| `releaseDuration` | 0.15 | Inertialized transition when a lock releases |
+
+A planted foot stays at its world position while the body moves. It releases
+when the animation lifts it above twice `lockHeight` or the leg would
+overextend. The release starts an inertialized transition, so the foot
+returns to the animation without a pop. While placement is on, its feet replace
+their limbs' own `setLimbTarget` requests.
+
+### Joint groups
+
+`definition.groups` declares `{ name, roots }`. A group is every rig joint in the
+subtree of each root. `rig.setGroupEnabled(name, false)` stops sampling the group's
+joints for every layer. They hold the pose they had after the layers on their last
+sampled step. Transitions and stage 4 still apply on top of the held pose, so a
+held head keeps following LookAt, and procedural offsets do not accumulate.
+`setGroupEnabled(name, true)` resumes sampling on the next step. Use
+`rig.transition` if the resumed pose should blend in. `rig.sampledJoints` counts the
+joints sampled per step.
+
+Groups are declared rather than inferred. A joint without skin weight can still
+carry a prop attached at run time, so the rig never drops one on its own. The
+importer separately removes unweighted joints from each skin's palette (see the
+skinning README). Typical groups are fingers, face and helper bones on distant
+characters.
+
+### Detail tiers
+
+Add `AnimationLod` to a rig-bound player to evaluate it less often as it gets
+smaller on screen. Each frame the player gets a tier from `screenFraction`
+(projected height over view height) and `shadowVisible`:
+
+| Tier | When | Evaluates | Runs |
+|:--|:--|:--|:--|
+| 0 | fraction ≥ 0.25 | every frame | layers, LookAt, feet, limbs |
+| 1 | ≥ 0.08 | every 2nd frame | same; groups with `heldFromTier: 1` held |
+| 2 | ≥ 0.02 | every 4th frame | layers and limbs; feet released |
+| 3 | > 0 | every 8th frame | base layer only |
+| `ANIMATION_TIER_SHADOW` | off screen, shadow in view | `shadowRate` (4) | base layer only |
+| `ANIMATION_TIER_HIDDEN` | neither | never | nothing |
+
+`thresholds`, `rates` and `hysteresis` (a ±10% band) override the defaults.
+Clocks, events and root motion advance every frame at every tier. A skipped
+frame leaves the joints untouched, and the next evaluation samples at the current
+time with the elapsed step, so a character re-entering the view shows its
+current pose at once. A group declared with `heldFromTier` stops sampling from
+that tier, like `setGroupEnabled(name, false)`. Call
+`requestAnimationLodRefresh(world)` after a camera cut to evaluate every
+player once at full detail. `animationLodStats(world)` reports evaluated and
+skipped players and the count per tier for the last step.
+
+The app profile installs the runtime's `animationVisibilityPlugin`, which
+writes `screenFraction` and `shadowVisible` before playback from every
+display camera and every shadow-casting directional or spot light. Its sphere is
+centred on the root joint with the reference pose's reach times `boundsScale`
+(1.25). The inputs are last frame's transforms, so the tier follows the view one
+frame late. Without the plugin, a game writes both fields itself.
+
+### Additive graph branches
+
+The graph `add` node uses the same additive rule for every player: clips under an
+additive branch add their delta from time 0 at their effective weight. On a
+player without a rig a delta applies only where the base wrote that channel,
+because there is no reference to add onto.
 
 ## Playback and diagnostics
 
@@ -437,6 +683,7 @@ Workers: transport clips as POD and bind at the component/object owner.
 | `solver.solve(worldTarget, { weight?, pole? })` | Read current local pose and ancestors; write local rotations; return actual residual, reached and iteration count. A world-space pole selects the bend of a three-joint analytical limb. Weight is [0,1]; unreachable targets remain a bounded result. |
 | `createSkeletonRetargeter(world, { pairs, rootTranslationScale? })` | Capture both reference poses before animation. First pair names the roots; 1..256 unique target joints; the compiled source and target hierarchies must be disjoint. Names are never inferred. |
 | `retargeter.retarget(weight?)` | Transfer source model-space rotation delta onto target reference global rotation, then convert through current target parent. Preserve target bone positions/scales. Optional explicit root-motion scale transfers source root translation delta. |
+| Extensions (both calls and `retargetAnimationClip`) | `alignReference: true` turns each target reference bone onto its source bone's model direction, so an A-pose target follows a T-pose source; a joint without a single mapped child (an end or a fork) keeps its parent's turn. `chains: [{ source, target }]` maps parent-to-child runs of different joint counts by normalized reference length, interpolating the source rotation deltas. `rootTranslationScale: 'hip-height'` scales root translation by the ratio of the two roots' reference heights (+Y). `feet: [{ source, target }]` pins each mapped target foot, by a two-bone solve on its parent and grandparent, to the source foot's offset from the root times that ratio. |
 
 Run these calls in an Update system **after `advanceAnimationPlayer` and before
 `propagateTransforms`**. Apply partial-weight overlays to a freshly evaluated
@@ -452,8 +699,8 @@ publishes a normalized target rotation independently of the preceding target pos
 Procedural motion requires explicit mesh bounds covering it.
 
 These are bounded limb/chain IK and mapped FK retargeting. They do not claim
-full-body constraints, automatic humanoid mapping, chain
-resampling or the entire Unreal IK Rig toolset.
+full-body constraints, automatic humanoid mapping or the entire Unreal IK Rig
+toolset. Mappings stay explicit: chains and feet name entities, never names.
 
 ### Offline retargeting
 
@@ -649,7 +896,7 @@ the current base. This ordering does not depend on Render extraction.
 For manual integration call `restoreBase()` before sampling this frame's base,
 then `solve(preparedPath, controls)` and let Scene propagate. Every solve stages
 all output and validates before publishing the chain. Failure returns the
-closed union in [spline-ik-errors.ts](src/spline-ik-errors.ts). The managed plugin
+closed union in [errors.ts](src/errors.ts). The managed plugin
 throws a structured system failure by default; `onError` may observe rejected
 controllers without writing their staged pose. Unexpected system failure
 follows the existing World recovery contract.

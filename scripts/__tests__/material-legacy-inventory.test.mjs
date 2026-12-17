@@ -75,13 +75,11 @@ describe('material legacy surface inventory', () => {
     const deletedPaths = [
       'packages/vite-plugin-pack/src/ddc-lifecycle-assembly.ts',
       'packages/vite-plugin-pack/src/material/cook-finalizer.ts',
+      'packages/shader-compiler/src/material/native-cooker.ts',
     ];
     for (const path of deletedPaths) {
       await expect(access(join(root, path))).rejects.toThrow();
     }
-    await expect(
-      access(join(root, 'packages/shader-compiler/src/material/native-cooker.ts')),
-    ).resolves.toBeUndefined();
     await expect(
       access(join(root, 'packages/pack/src/evidence/material-cook.ts')),
     ).resolves.toBeUndefined();

@@ -20,11 +20,11 @@ import { testPlatform } from './platform-fixture';
 
 import type { World } from '@forgeax/engine-ecs';
 import type { RenderError, Renderer, RendererOptions } from '@forgeax/engine-render';
-import type { RhiError } from '@forgeax/engine-rhi/errors';
 import { createRenderer, type EngineEnvironmentError } from '@forgeax/engine-runtime';
 import type { Result } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { describe, expectTypeOf, it } from 'vitest';
-import type { AssetRuntimeAssemblyError } from '../assets-runtime-assembly';
+import type { AssetRuntimeAssemblyError } from '../asset-runtime-catalog';
 import { createApp as createBrowserApp } from '../browser';
 import {
   type App,

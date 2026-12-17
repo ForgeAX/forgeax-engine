@@ -1,6 +1,6 @@
 // Hole-boundary metrics of a quadrangulated shape, measured on the emitted mesh in 3D.
-import { pcurvePoint } from '../../src/brep/curves.ts';
-import { faceLoops } from '../../src/brep/faces.ts';
+import { pcurvePoint } from '../../src/brep/surfaces.ts';
+import { faceLoops } from '../../src/brep/__tests__/helpers/faces';
 import type { QuadResult } from '../../src/brep/quad.ts';
 import { surfacePoint } from '../../src/brep/surfaces.ts';
 import type { Shape } from '../../src/brep/types.ts';

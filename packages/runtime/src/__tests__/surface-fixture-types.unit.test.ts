@@ -3,11 +3,9 @@ import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
 const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
-const fixtureFiles = [
-  'packages/runtime/src/__tests__/material-publication.fixture.ts',
-  'packages/runtime/src/__tests__/surface-standard-pipeline.runtime-fixture.ts',
-  'packages/runtime/src/__tests__/surface-msaa-edge-oracle.ts',
-].map((relativePath) => `${repositoryRoot}/${relativePath}`);
+const fixtureFiles = ['packages/runtime/src/__tests__/surface-msaa-edge-oracle.ts'].map(
+  (relativePath) => `${repositoryRoot}/${relativePath}`,
+);
 
 function formatDiagnostics(diagnostics: readonly ts.Diagnostic[]): string[] {
   return diagnostics.map((diagnostic) => {

@@ -1,8 +1,23 @@
 import type { AtmosphereParameters } from '../extract/environment';
 
+export type AtmosphereOptics = Pick<
+  AtmosphereParameters,
+  | 'planetRadius'
+  | 'atmosphereHeight'
+  | 'rayleighScattering'
+  | 'rayleighScaleHeight'
+  | 'mieScattering'
+  | 'mieAbsorption'
+  | 'mieScaleHeight'
+  | 'absorption'
+  | 'absorptionPeakHeight'
+  | 'absorptionHalfWidth'
+  | 'transmittanceMinLightElevationDegrees'
+>;
+
 /** UE's ground illuminance reference: 500 m above the pole, 15 left-endpoint samples. */
 export function groundSolarTransmittance(
-  atmosphere: AtmosphereParameters,
+  atmosphere: AtmosphereOptics,
   directionToLight: ArrayLike<number>,
   outgoing = false,
 ): readonly [number, number, number] {
@@ -42,7 +57,7 @@ let last:
   | undefined;
 
 function integrateGroundSolar(
-  atmosphere: AtmosphereParameters,
+  atmosphere: AtmosphereOptics,
   mu: number,
 ): readonly [number, number, number] {
   const radius = atmosphere.planetRadius + 500;

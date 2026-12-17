@@ -2302,17 +2302,69 @@ pub(super) fn encode_render_pass(
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
-    // We automatically keep extending command buffers over time, and because
-    // we want to insert a command buffer _before_ what we're about to record,
-    // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    let is_metal = device.backend() == wgt::Backend::Metal;
+    let coalesce_in_open_cb = is_metal
+        && occlusion_query_set.is_none()
+        && timestamp_writes.is_none()
+        && !base.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                ArcRenderCommand::DrawIndirect { .. }
+                    | ArcRenderCommand::MultiDrawIndirectCount { .. }
+                    | ArcRenderCommand::WriteTimestamp { .. }
+                    | ArcRenderCommand::BeginOcclusionQuery { .. }
+                    | ArcRenderCommand::BeginPipelineStatisticsQuery { .. }
+                    | ArcRenderCommand::ExecuteBundle(_)
+            )
+        })
+        && (!parent_state.texture_memory_actions.has_discards()
+            || (!color_attachments.iter().flatten().any(|att| {
+                parent_state
+                    .texture_memory_actions
+                    .has_discard_for(&att.view.parent)
+                    || att.resolve_target.as_ref().is_some_and(|r| {
+                        parent_state
+                            .texture_memory_actions
+                            .has_discard_for(&r.parent)
+                    })
+            }) && !depth_stencil_attachment.as_ref().is_some_and(|att| {
+                parent_state
+                    .texture_memory_actions
+                    .has_discard_for(&att.view.parent)
+            }) && !base.commands.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    ArcRenderCommand::SetBindGroup {
+                        bind_group: Some(bg),
+                        ..
+                    } if bg.texture_init_actions.iter().any(|act| {
+                        parent_state
+                            .texture_memory_actions
+                            .has_discard_for(&act.texture)
+                    })
+                )
+            })));
+
+    // On backends that require explicit pre-pass barriers (or passes with queries,
+    // indirect validation, or pending discard init fixups), isolate the pass in its
+    // own HAL command buffer so a Pre Pass can be swapped ahead of it. On Metal
+    // (where HAL resource transitions are no-ops) passes without pre-pass work stay
+    // in the single open MTLCommandBuffer instead of splitting 2 CBs per render pass.
+    let raw_encoder = if coalesce_in_open_cb {
+        parent_state
+            .raw_encoder
+            .open_if_closed()
+            .map_pass_err(pass_scope)?
+    } else {
+        parent_state
+            .raw_encoder
+            .close_if_open()
+            .map_pass_err(pass_scope)?;
+        parent_state
+            .raw_encoder
+            .open_pass(base.label.as_deref())
+            .map_pass_err(pass_scope)?
+    };
 
     let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
         let mut pending_query_resets = QueryResetMap::new();
@@ -2713,12 +2765,43 @@ pub(super) fn encode_render_pass(
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        if !coalesce_in_open_cb {
+            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        }
         (trackers, pending_discard_init_fixups, pending_query_resets)
     };
 
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
+
+    let has_indirect_validation =
+        device.indirect_validation.is_some() && !indirect_draw_validation_batcher.is_empty();
+    let has_discard_fixups = !pending_discard_init_fixups.is_empty();
+
+    // Only merge `scope` into `tracker` before opening a Pre Pass when `pending_discard_init_fixups`
+    // is empty. When discard fixups exist, `fixup_discarded_surfaces` MUST run first so subsequent
+    // scope barriers transition from the post-clear layout rather than a stale pre-clear state.
+    if !has_discard_fixups {
+        tracker.buffers.set_from_usage_scope(&scope.buffers);
+        tracker.textures.set_from_usage_scope(&scope.textures);
+
+        let has_barriers = !is_metal
+            && (tracker.buffers.has_pending_transitions()
+                || tracker.textures.has_pending_transitions());
+        let needs_pre_pass =
+            !pending_query_resets.is_empty() || has_indirect_validation || has_barriers;
+
+        if !needs_pre_pass {
+            tracker.buffers.clear_transitions();
+            tracker.textures.clear_transitions();
+            return Ok(());
+        }
+    }
+
+    debug_assert!(
+        !coalesce_in_open_cb,
+        "coalesced Metal render pass unexpectedly required a pre-pass"
+    );
 
     {
         let transit = encoder
@@ -2728,37 +2811,55 @@ pub(super) fn encode_render_pass(
             ))
             .map_pass_err(pass_scope)?;
 
-        fixup_discarded_surfaces(
-            pending_discard_init_fixups.into_iter(),
-            transit,
-            &mut tracker.textures,
-            device,
-            parent_state.snatch_guard,
-        );
+        if has_discard_fixups {
+            fixup_discarded_surfaces(
+                pending_discard_init_fixups.into_iter(),
+                transit,
+                &mut tracker.textures,
+                device,
+                parent_state.snatch_guard,
+            );
+        }
 
         pending_query_resets
             .reset_queries(transit, parent_state.snatch_guard)
             .map_pass_err(pass_scope)?;
 
-        CommandEncoder::insert_barriers_from_scope(
-            transit,
-            tracker,
-            &scope,
-            parent_state.snatch_guard,
-        );
-
-        if let Some(ref indirect_validation) = device.indirect_validation {
-            indirect_validation
-                .draw
-                .inject_validation_pass(
-                    device,
-                    parent_state.snatch_guard,
-                    parent_state.indirect_draw_validation_resources,
-                    parent_state.temp_resources,
+        if has_discard_fixups {
+            if is_metal {
+                tracker.buffers.set_from_usage_scope(&scope.buffers);
+                tracker.textures.set_from_usage_scope(&scope.textures);
+                tracker.buffers.clear_transitions();
+                tracker.textures.clear_transitions();
+            } else {
+                CommandEncoder::insert_barriers_from_scope(
                     transit,
-                    indirect_draw_validation_batcher,
-                )
-                .map_pass_err(pass_scope)?;
+                    tracker,
+                    &scope,
+                    parent_state.snatch_guard,
+                );
+            }
+        } else if is_metal {
+            tracker.buffers.clear_transitions();
+            tracker.textures.clear_transitions();
+        } else {
+            CommandEncoder::drain_barriers(transit, tracker, parent_state.snatch_guard);
+        }
+
+        if has_indirect_validation {
+            if let Some(ref indirect_validation) = device.indirect_validation {
+                indirect_validation
+                    .draw
+                    .inject_validation_pass(
+                        device,
+                        parent_state.snatch_guard,
+                        parent_state.indirect_draw_validation_resources,
+                        parent_state.temp_resources,
+                        transit,
+                        indirect_draw_validation_batcher,
+                    )
+                    .map_pass_err(pass_scope)?;
+            }
         }
     }
 

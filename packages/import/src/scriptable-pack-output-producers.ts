@@ -44,10 +44,12 @@ import type {
   TextureAsset,
   TilesetAsset,
   VideoAsset,
+  WorldAsset,
 } from '@forgeax/engine-types';
 import {
   builtinAssetKinds,
   canonicalJson,
+  collectWaterAssetReferences,
   deriveTextureLayout,
   err,
   ImportError,
@@ -56,9 +58,9 @@ import {
   ok,
   sha256,
   validateTextureGenerator,
-  waterBodyReferenceLayout,
 } from '@forgeax/engine-types';
 import { encodeMeshDistanceFieldProduct } from './distance-field-cooker.js';
+import { BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS } from './generated/builtin-scene-components.js';
 import { defined, errorMessage, isRecord, mergeUniqueRefs, parseAssetGuid } from './pack-value.js';
 import {
   type AssetOutputInput,
@@ -666,7 +668,7 @@ function ordinaryPodProduct(input: AssetOutputInput): AssetOutputProduct {
   const asset = input.asset;
   switch (asset.kind) {
     case 'cloth':
-    case 'soft-body':
+    case 'flesh':
       return {
         payload: asset,
         refs: [ref(parseAssetGuid(asset.meshGuid), 'meshGuid')],
@@ -711,7 +713,6 @@ function ordinaryPodProduct(input: AssetOutputInput): AssetOutputProduct {
     case 'water-body':
     case 'water-zone':
     case 'water-wave-set':
-    case 'water-brush-recipe':
     case 'water-simulation-recipe':
     case 'gpu-texture':
     case 'texture-generator':
@@ -725,75 +726,13 @@ function ordinaryPodProduct(input: AssetOutputInput): AssetOutputProduct {
         | SkeletonAsset
         | RenderPipelineAsset
         | SubsurfaceProfileAsset
-        | NavigationMeshAsset;
+        | NavigationMeshAsset
+        // A world names its cell Scenes as data, not as references: loading the manifest must
+        // not load the cells.
+        | WorldAsset;
       return jsonProduct(pod);
     }
   }
-}
-
-export type WaterReferenceEntry = readonly [
-  guid: string,
-  expectedKind: string,
-  field: string,
-  arrayIndex?: number,
-];
-
-function collectSimulationWaterReferences(
-  value: Record<string, unknown>,
-  add: (guid: unknown, expectedKind: string, field: string, index?: number) => void,
-  addArray: (guids: unknown, expectedKind: string, field: string) => void,
-  runtimeOnly: boolean,
-): void {
-  addArray(value.materialGuids, 'material', 'materialGuids');
-  addArray(value.textureGuids, 'texture', 'textureGuids');
-  if (runtimeOnly && value.system === 'fluid-simulation')
-    add(value.impulseNoiseGuid, 'texture', 'impulseNoiseGuid');
-  if (runtimeOnly && value.system !== 'water-advanced') return;
-  const { shallowStageConfig, riverBakeConfig, oceanPatchConfig } = value;
-  if (isRecord(shallowStageConfig))
-    addArray(shallowStageConfig.materialGuids, 'material', 'shallowStageConfig.materialGuids');
-  if (isRecord(riverBakeConfig))
-    add(riverBakeConfig.sourceBodyGuid, 'water-body', 'riverBakeConfig.sourceBodyGuid');
-  if (
-    isRecord(oceanPatchConfig) &&
-    (!runtimeOnly || oceanPatchConfig.algorithm === 'ocean-spectrum-fft/2')
-  )
-    add(oceanPatchConfig.noiseTextureGuid, 'texture', 'oceanPatchConfig.noiseTextureGuid');
-}
-
-/** Shared water asset reference walker used by both reference-kind validation and output production. */
-export function collectWaterReferences(
-  asset: unknown,
-  runtimeOnly = false,
-): readonly WaterReferenceEntry[] {
-  if (!isRecord(asset)) return [];
-  const entries: WaterReferenceEntry[] = [];
-  const add = (guid: unknown, kind: string, field: string, index?: number) => {
-    if (typeof guid === 'string')
-      entries.push(index === undefined ? [guid, kind, field] : [guid, kind, field, index]);
-  };
-  const addArray = (guids: unknown, kind: string, field: string) => {
-    if (Array.isArray(guids))
-      for (const [index, guid] of guids.entries()) add(guid, kind, field, index);
-  };
-  if (asset.kind === 'water-body') {
-    for (const [field, kind] of waterBodyReferenceLayout().registry) {
-      if (field === 'riverSegmentMeshGuids') addArray(asset[field], kind, field);
-      else if (field === 'collision.meshGuid')
-        add(isRecord(asset.collision) ? asset.collision.meshGuid : undefined, kind, field);
-      else add(asset[field], kind, field);
-    }
-  } else if (asset.kind === 'water-zone') {
-    add(asset.farMaterialGuid, 'material', 'farMaterialGuid');
-  } else if (asset.kind === 'water-brush-recipe') {
-    add(asset.baseTerrainGuid, 'terrain', 'baseTerrainGuid');
-    addArray(asset.sourceBodyGuids, 'water-body', 'sourceBodyGuids');
-    addArray(asset.curves, 'texture', 'curves');
-    addArray(asset.textures, 'texture', 'textures');
-  } else if (asset.kind === 'water-simulation-recipe') {
-    collectSimulationWaterReferences(asset, add, addArray, runtimeOnly);
-  }
-  return entries;
 }
 
 async function waterProduct(asset: AssetOutputInput['asset']): Promise<AssetOutputProduct> {
@@ -802,8 +741,8 @@ async function waterProduct(asset: AssetOutputInput['asset']): Promise<AssetOutp
   const valid = runtime.ok ? runtime : cookWaterAsset(asset);
   if (!valid.ok) throw new TypeError(valid.error.expected);
   const admitted = valid.value;
-  const refs = collectWaterReferences(admitted, true).map(([guid, , field, index]) =>
-    ref(guid, field, index),
+  const refs = collectWaterAssetReferences(admitted, { runtimeOnly: true }).map(
+    ([guid, , field, index]) => ref(guid, field, index),
   );
   return jsonProduct(admitted, refs);
 }
@@ -855,17 +794,22 @@ export const textureAssetOutputProducer = createSafeProducer(
   textureProduct,
 );
 
+export { BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS } from './generated/builtin-scene-components.js';
+
 export function createSceneAssetOutputProducer(
   sceneComponents: readonly ScriptablePackSceneComponent[] = [],
 ): AssetOutputProducer {
-  const schemas = new Map(
-    sceneComponents.map((component) => [component.name, component.fields] as const),
-  );
-  return createSafeProducer('scene', 'scene-pack/4', (input) => sceneProduct(input, schemas));
+  const schemas = new Map([
+    ...BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS.map(
+      (component) => [component.name, component.fields] as const,
+    ),
+    ...sceneComponents.map((component) => [component.name, component.fields] as const),
+  ]);
+  return createSafeProducer('scene', 'scene-pack/5', (input) => sceneProduct(input, schemas));
 }
 
 export function createPreExternalizedSceneAssetOutputProducer(): AssetOutputProducer {
-  return createSafeProducer('scene', 'scene-pack/4', preExternalizedSceneProduct);
+  return createSafeProducer('scene', 'scene-pack/5', preExternalizedSceneProduct);
 }
 
 export function createAssetOutputProducerRegistry(

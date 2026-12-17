@@ -37,12 +37,24 @@ import {
   VisibilityStateValue,
 } from '@forgeax/engine/render';
 import {
-  publishWaterRiverBake,
+  decodeWaterRiverBake,
+  prepareWaterRiverBake,
   WATER_SYSTEM_RESOURCE,
+  type WaterAdvancedRecipe,
+  type WaterAdvancedSimulation,
+  type WaterAdvancedTextureReadback,
+  type WaterOceanPatchTextureReadback,
+  WaterQueryFlags,
+  type WaterSystem,
+  waterAdvancedOutputNames,
+  waterOceanPatchOutputNames,
+} from '@forgeax/engine/water';
+import {
+  publishWaterRiverBake,
   WaterBuoyancy,
   WaterSceneReconcile,
   waterSceneSnapshot,
-} from '@forgeax/engine/runtime';
+} from '@forgeax/engine/water/scene';
 import {
   Transform,
   WaterBodyInstance,
@@ -57,19 +69,6 @@ import type {
   AssetPublicationEnvelope,
   WaterAdvancedSimulationSource,
 } from '@forgeax/engine/types';
-import {
-  decodeWaterRiverBake,
-  prepareWaterRiverBake,
-  type WaterAdvancedRecipe,
-  type WaterAdvancedSimulation,
-  type WaterAdvancedTextureReadback,
-  type WaterBakedQueryGrid,
-  type WaterOceanPatchTextureReadback,
-  WaterQueryFlags,
-  type WaterSystem,
-  waterAdvancedOutputNames,
-  waterOceanPatchOutputNames,
-} from '@forgeax/engine/water';
 import { createWaterCameraControls } from '../../camera-controls';
 import { dressWaterMuseum } from '../../museum-presentation';
 import { dressWaterStage, stageRuntimePanel } from '../../presentation';
@@ -79,6 +78,7 @@ import { arrangeWaterSettings, waterQualityControl } from '../../settings-panel'
 import { waterStageNavigation } from '../../stage-catalog';
 import { WATER_R7_BAKE_PACKAGE, WATER_R7_PACKAGE, WATER_R7_SCOPE } from './identity';
 import { loadBakeContent, saveBakeContent } from './storage';
+import { appWater } from '@forgeax/engine/water/app';
 import './style.css';
 import '../../settings-panel.css';
 
@@ -157,6 +157,7 @@ async function main() {
     await createApp(
       canvas,
       {
+        water: appWater,
         // The accepted 249-observation 64² River + 128² FFT roster is
         // 17,629,184 aligned bytes per flight. Reserve for at most four overlapping
         // retained flights; no roster may allocate before this aggregate cap.
@@ -817,31 +818,26 @@ async function main() {
           revision: assets.revision(gridTextureHandle).unwrap(),
           asset: assets.read(gridTextureHandle).unwrap(),
         };
-        let grid: WaterBakedQueryGrid;
-        if (metadata.version === 'water-river-bake/2') {
-          normalTextureHandle = (await assets.load(metadata.normalTextureGuid, 'texture')).unwrap();
-          const normalTextureSource = assets.source(normalTextureHandle).unwrap();
-          if (!normalTextureSource)
-            throw new Error(
-              'Loaded River Bake solver-normal texture has no Runtime source identity',
-            );
-          const loadedNormal = {
-            kind: 'loaded-texture-asset' as const,
-            handle: normalTextureHandle,
-            guid: normalTextureSource.guid,
-            revision: assets.revision(normalTextureHandle).unwrap(),
-            asset: assets.read(normalTextureHandle).unwrap(),
-          };
-          grid = decodeWaterRiverBake(recipe, {
-            version: 'water-river-bake/2',
-            grid: loadedGrid,
-            normal: loadedNormal,
-          }).unwrap();
-        } else
-          grid = decodeWaterRiverBake(recipe, {
-            version: 'water-river-bake/1',
-            grid: loadedGrid,
-          }).unwrap();
+        if (metadata.version !== 'water-river-bake/2')
+          throw new Error(`Unsupported River Bake metadata version: ${metadata.version}`);
+        normalTextureHandle = (await assets.load(metadata.normalTextureGuid, 'texture')).unwrap();
+        const normalTextureSource = assets.source(normalTextureHandle).unwrap();
+        if (!normalTextureSource)
+          throw new Error(
+            'Loaded River Bake solver-normal texture has no Runtime source identity',
+          );
+        const loadedNormal = {
+          kind: 'loaded-texture-asset' as const,
+          handle: normalTextureHandle,
+          guid: normalTextureSource.guid,
+          revision: assets.revision(normalTextureHandle).unwrap(),
+          asset: assets.read(normalTextureHandle).unwrap(),
+        };
+        const grid = decodeWaterRiverBake(recipe, {
+          version: 'water-river-bake/2',
+          grid: loadedGrid,
+          normal: loadedNormal,
+        }).unwrap();
         const snapshot = waterSceneSnapshot(world, body.entity);
         if (!snapshot) return;
         const published = normalTextureHandle

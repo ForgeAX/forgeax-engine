@@ -6,12 +6,12 @@ import { type InputBackend, ownedInputBackendPlugin } from '@forgeax/engine-inpu
 import { Context, type Plugin } from '@forgeax/engine-plugin';
 import type { Renderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
+import { appWater } from '@forgeax/engine-water/app';
 import { describe, expect, it } from 'vitest';
 import { assembledEngineProfile } from '../app-assembly';
-import type { AssetRuntimeAssembly } from '../assets-runtime-assembly';
-import { mainEngineProfile } from '../internal/main-engine-profile';
+import type { AssetRuntimeAssembly } from '../asset-runtime-catalog';
+import { engineProfile } from '../internal/engine-profile';
 import { remoteServerPlugin } from '../internal/remote-server-plugin';
-import { workerEngineProfile } from '../internal/worker-engine-profile';
 import { ownedRendererPlugin } from '../renderer-plugin';
 
 interface PluginMetadata {
@@ -94,13 +94,11 @@ describe('Engine built-in plugin profiles', () => {
     'host',
     'worker',
   ] as const)('forwards fixed animation cadence into the %s World profile', async (realm) => {
-    const options = {
-      renderer,
-      input,
-      audio,
-      animation: { cadence: 'fixed' as const },
-    };
-    const profile = realm === 'host' ? mainEngineProfile(options) : workerEngineProfile(options);
+    const profile = engineProfile(
+      realm === 'host'
+        ? { renderer, input, animation: { cadence: 'fixed' as const } }
+        : { input, audio, animation: { cadence: 'fixed' as const } },
+    );
     const assets = new AssetRegistry();
     const world = new World({ assets, time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 4 } });
     const context = await createWorldContext(
@@ -137,32 +135,40 @@ describe('Engine built-in plugin profiles', () => {
   });
 
   it('keeps browser-main capabilities in one acyclic declared graph', () => {
-    const profile = mainEngineProfile({
-      renderer,
-      assetAssembly,
-      input,
-      inputMap: [],
-    });
-    expect(profile.map((plugin) => metadata(plugin).name)).toEqual([
+    const roster = [
       'renderer',
       'render-components',
       'asset-registry',
       'assets-world',
       'input-backend',
       'scene',
-      'water-scene',
       'animation',
-      'state',
+      'animation-visibility',
       'input',
       'input-map',
-    ]);
+    ];
+    const profile = engineProfile({ renderer, assetAssembly, input, inputMap: [] });
+    // Water is an addon: absent unless the App is given `appWater`, then installed after Scene.
+    expect(profile.map((plugin) => metadata(plugin).name)).toEqual(roster);
     expectDag(profile, ['world']);
+    const withWater = engineProfile({
+      renderer,
+      assetAssembly,
+      input,
+      inputMap: [],
+      water: appWater,
+    });
+    expect(withWater.map((plugin) => metadata(plugin).name)).toEqual([
+      ...roster.slice(0, roster.indexOf('scene') + 1),
+      'water-scene',
+      ...roster.slice(roster.indexOf('scene') + 1),
+    ]);
+    expectDag(withWater, ['world']);
   });
 
   it('keeps Worker and assembled selections acyclic without copying App wiring', () => {
     expectDag(
-      workerEngineProfile({
-        renderer,
+      engineProfile({
         assetAssembly,
         input,
         audio,

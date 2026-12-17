@@ -1,5 +1,5 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
-import { loadModelingKernel, sel } from '@forgeax/engine/modeling';
+import { loadModelingKernelPoly, sel } from '@forgeax/engine/modeling/poly';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import type { MeshAsset } from '@forgeax/engine/types';
 // Case C-001 (Modeling Studio) is the acceptance asset; the Lab renders the same recipe.
@@ -44,7 +44,7 @@ export default defineFeature({
   expect:
     'ON: the default crate (0.8 x 0.5 x 0.5 m): gray body, a green recessed panel band around the sides, an orange lid plate with rivets, dark metal handles and hinge, crisp creases. OFF: the same build with width 1.1, height 0.65, depth 0.6: a visibly larger crate with the same band, lid plate and parts in the same places.',
   async setup({ world, hud }) {
-    await loadModelingKernel();
+    await loadModelingKernelPoly();
     const sceneAssets = world.assets;
     if (!(sceneAssets instanceof AssetRegistry))
       throw new Error('Scene requires its runtime asset owner');

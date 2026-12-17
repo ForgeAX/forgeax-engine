@@ -31,7 +31,7 @@ Standard HDR、单采样 Camera、Atmosphere、DirectionalLight、每 World 一�
 
 opt-in 色散 Water producer 的 surface transport 使用当前原生浸没 union 和迎流边界水平速度，flux divergence 驱动相同深度解析、零 DC 波模式。下落物入水体积独立；复合原生几何先 union 再求边界法线，保留 receiver-qualified buoyancy。捕获 flux/projected rate/wave state 证明船首起源、双向传播、停后衰减，非零泡沫不足证明航行。见 [Render](../../packages/render/README.md#advanced-water-producer-entry)。
 
-实时原生编译看 renderer.inspect().pipelineLibrary.pending，Worker host 用 execution.inspectRenderer({fields:['pipelineLibrary']})。行含完整 recipe、语义 SHA-256、shader digest、native request origin/stage/elapsed。preload 区分精确 startup/background 成员、缺失、未解析索引；runtime origin 不等于漏 recipe，unidentified 指覆盖缺口。frame reason 只给首个 producer blocker。准备屏障不能取得未写 Canvas texture；pending receipt 不证明游戏仍渲染。
+准备屏障不能取得未写 Canvas texture；pending receipt 不证明游戏仍渲染。
 
 多视图 preparation barrier 属完整物理帧：一个 view pending 就 hold capture/scene/compositor/Surface UI 编码，ready 同级不能发布局部图。先查 pending receipt/真实 tape，再改 shader/管线。见[准备语义](../../packages/render/README.md#preparing-hidden-loadout-pipelines)。
 
@@ -55,7 +55,7 @@ producer history 共用 persistent outputs 和 submit/abort 边界：writer 前�
 
 shallow rigid capture 消费 Physics 已接受 native primitive snapshot 与 held MeshAsset 字段；prior pose 复用 submission owner，f32 上传前共用 grid-relative origin。步末 fraction 1 与 solver substep 无关。在 WaterSystem 当前 ComputeLocation 表面高度、identity rotation 用 Physics native OBB query 选择完整 component。完整 Y size 必须为创作 rigidMeshCollisions.overlapThicknessCells × 实际 X cell size，无隐式厚度；向 Physics 传完整边长，仅其转换一次 half extent。保持 raw-empty-only held mesh bounds fallback 和显式 component-bounds identity；native geometry 被过滤不能触发 fallback。field scalar 取已接受 transform 最小轴 scale，坐标用完整 inverse。
 
-v2 visual FFT child 复用 World OceanPatch feature，但 noise revision/scratch/visualNormal 与 residual history 分开。完整 child pass roster 提交后，仅 parent generation、child revision、noise revision、size、device 全匹配才能在 held/paused/collision-pending 帧保留 target allocation。新 revision/device 丢资源，不能把 neutral visual texture 标 current。暂停中 child revision 变仍在 held clock 执行 visual producer，匹配 completion 后才 current。见[v2 生命周期](../../packages/render/src/water/advanced-feature.ts)。
+v2 visual FFT child 复用 World OceanPatch feature，但 noise revision/scratch/visualNormal 与 residual history 分开。完整 child pass roster 提交后，仅 parent generation、child revision、noise revision、size、device 全匹配才能在 held/paused/collision-pending 帧保留 target allocation。新 revision/device 丢资源，不能把 neutral visual texture 标 current。暂停中 child revision 变仍在 held clock 执行 visual producer，匹配 completion 后才 current。见v2 生命周期。
 
 WaterInfo input wire v6 携 detached GPU WaterMesh、已接受 WaveSet readiness、source loader 精确 owner-qualified availability，Body 独立。Prepared Water 仅等待 pending dependency；failed/missing/incompatible 明确。metadata 不能代替反射 shader 的真实 WaterInfo target/descriptor；producer/receiver 拒旧版本。shared builtin roster 注册，publication 选择 Feature 可选 source adapter、保留 publisher lifetime；WaterInfo adapter 发 v6 DTO，不发 renderer frame。本地 capture 保精确资产版本和 renderer view/device/graph facts，plan 先 resolve 捕获 revision。共享 fluid impulse noise residency 消费已验证 captured TextureAsset 和 owner scope，不能把释放的 extraction snapshot 经 live exact-version 重解析。
 
@@ -81,7 +81,7 @@ RenderFeature plan 明确用 ok({pendingSource:{resource,reason},work:[]}) 等 i
 |:--|:--|:--|
 | Camera | Transform+Camera；fov 垂直弧度严格 (0,PI)，角度 ×PI/180；near0.1/far2000，aspect 随 Canvas | 每 World 一 active Camera，多余报 render-system-multi-camera；同时多视图用 CameraView |
 | Sun | DirectionalLight.direction 必填，intensity lux 默认1，castShadow false，无需 Transform | 任意数量，首 castShadow（否则首个）拥 CSM/View sun lane，其余独立 loop、无阴影、不计 lightCount；Atmosphere 要恰一盏 |
-| 本地光 | Transform+PointLight/SpotLight，强度 candela、range Infinity、Point decay2、Spot direction 和 inner/outerConeDeg60 | lightCount 整数1..1024，默认1024，同 cluster；超限按(kind,world,entity)留前者并警告一次、不拒帧；point shadow 另需组件和 shader entry |
+| 本地光 | Transform+PointLight/SpotLight，强度 candela（距离 d 米处的表面受光为 intensity/d²；先定天空、Skylight 和相机曝光，因为合适的灯值取决于它们，再从低值调灯；模板曝光下 60 会让 1-2 米处的表面过曝成白）、range Infinity、Point decay2、Spot direction 和 inner/outerConeDeg60 | lightCount 整数1..1024，默认1024，同 cluster；超限按(kind,world,entity)留前者并警告一次、不拒帧；point shadow 另需组件和 shader entry |
 | 环境 | Skylight{color,intensity} 或 equirect IBL，groundColor 加 Three hemisphere | 无光/Skylight 的 Standard 为黑 |
 | 天空 | Pack 生成线性 HDR EquirectAsset，绑 SkyboxBackground/Skylight | 同资产供背景/IBL，物理空气用 Atmosphere |
 | Mesh | Transform+MeshFilter{assetHandle}+MeshRenderer{materials:[handle]} | assets.load(guid,'mesh'|'material') 获取 handle |
@@ -90,7 +90,7 @@ RenderFeature plan 明确用 ok({pendingSource:{resource,reason},work:[]}) 等 i
 
 sRGB hex 用 math.color.linearRgb(0xRRGGBB)，同 THREE.Color；definePack 参数默认必须字面线性 [r,g,b]，裸 tuple 已线性。Skylight 是辐亮度非辐照度，同 Unreal SkyLight；Three Hemisphere/Ambient 强度 I 对应 I/π。Atmosphere 下 ambient 随太阳的天空 radiance；无 Atmosphere 且无 equirect 时，纯色 Skylight 会向全方向辐射常量 `color * intensity`（默认 `color` 为纯白 `[1,1,1]`），同 intensity 下比物理天空亮 5–10 倍——移除 Atmosphere 时须同步下调独立 `Skylight.intensity`（约 0.2–0.4 并带天空色温）与 `DirectionalLight.intensity`（约 2–4）避免场景泛白。Three ambient 固定。
 
-光先 castShadow:true，再 DirectionalShadowFilterValue.<label>，实体用 ShadowParticipation 排除。Standard renderPath 默认 forward；auto 按设备 storage、6 MRT、基础 Deferred attachment byte budget 选 Deferred，否则 Forward；相机/效果不改变此默认，recover 按新设备重选，inspect.profile.renderPath 报具体路径。显式 forward/deferred 保准入。Diffuse GI（`irradiance-field` / `screen-probe`，目前属实验性特性）需 Deferred；CapsuleShadow 在 WebGL2 Forward 可用 cooked screen-data。Deferred 保后续 Forward-only opaque pass，stock AO 用其之前 GBuffer；全场景 SceneData consumer 仍要完整 producer 覆盖。雾/大气/体积/自定义 pass 按需读；解释不清黑帧先 RHI Debug。
+光先 castShadow:true，再 DirectionalShadowFilterValue.<label>，实体用 ShadowParticipation 排除。Standard renderPath 默认 forward；auto 按设备 storage、6 MRT、基础 Deferred attachment byte budget 选 Deferred，否则 Forward；相机/效果不改变此默认，recover 按新设备重选，inspect.profile.renderPath 报具体路径。显式 forward/deferred 保准入。全局光照唯一权威入口为 RenderKernel `LumenHwrt`（`StandardProfile.gi: { mode: 'lumen-hwrt', gather?: 'screen-probe' | 'irradiance-field', ... }` 或 `{ mode: 'off' }`），需原生 Rust wgpu + `EXPERIMENTAL_RAY_QUERY` + 场景 TLAS；在浏览器 WebGPU / WebGL2 / Dawn 等无硬件光追环境会显式回退到 `effectiveMode: 'off'`（不编译光追 shader、不冒充 HWRT），通过 `renderer.inspect().gi` 与 `host.getFeatureDiagnostics().gi` 上报 `requestedMode`/`effectiveMode`/`fallbackReason`/`active`/`activePasses`，直接光与环境光正常出帧。CapsuleShadow 在 WebGL2 Forward 可用 cooked screen-data。Deferred 保后续 Forward-only opaque pass，stock AO 用其之前 GBuffer；全场景 SceneData consumer 仍要完整 producer 覆盖。雾/大气/体积/自定义 pass 按需读；解释不清黑帧先 RHI Debug。
 
 > [!IMPORTANT]
 > RenderPipeline.build 只声明 typed topology。Renderer 独占 compile、LKG 替换、execute、retire、finish() 和每帧一次 queue.submit()。
@@ -123,7 +123,7 @@ WebGL2 Forward 完整大气用 fragment LUT、既有 integer Cluster RGB transpo
 
 ## 雾与半透明
 
-Fog.mode：exp 默认（density/height falloff，无 start distance）、exp2（Three FogExp2）、linear（near/far，Three Fog）；后二者用 view depth，可迁移 Three 值。opaque 原地 analytic-fog 在 transmission/translucent 前；每 blended writer 通过 translucent_fog/对应 blend composition View copy 在自身 depth 加雾。不能后置 fog/先合粒子。见[合成契约](../../packages/render/README.md#fog-and-translucency)，用 tape 证明 fog 先于透明 work、正确 translucentViewOffset(...)。Forward MSAA 在原4x color producer 各 sample depth 同 kernel，平均 display resolve；Water late nearest-color gather 跨 underwater translucency 保留 opaque sample ID。
+Fog.mode：exp 默认（density/height falloff，无 start distance；默认值是很淡的远景雾，density 约 0.001/米、heightFalloff 约 0.014；几十米内可见的地面雾从 density 0.02-0.05、heightFalloff 0.3-0.8 起调；Fog 的 color 取接近地平线的颜色；Fog 颜色固定，不受局部光照亮）、exp2（Three FogExp2）、linear（near/far，Three Fog）；后二者用 view depth，可迁移 Three 值。opaque 原地 analytic-fog 在 transmission/translucent 前；每 blended writer 通过 translucent_fog/对应 blend composition View copy 在自身 depth 加雾。不能后置 fog/先合粒子。见[合成契约](../../packages/render/README.md#fog-and-translucency)，用 tape 证明 fog 先于透明 work、正确 translucentViewOffset(...)。Forward MSAA 在原4x color producer 各 sample depth 同 kernel，平均 display resolve；Water late nearest-color gather 跨 underwater translucency 保留 opaque sample ID。
 
 Water SSR 借既有 temporal color owner：有 main TAA 用其 color，否则 DoF 后、MotionBlur/Bloom 前 color-only HDR snapshot。ScreenSpaceReflection.waterTemporal 用 WaterSsrTemporalValue.auto（默认，仅无 main TAA 自己 resolve）、always/off。Water MSAA 真 Forward4x opaque producer，完整 SLW/SSR raster1x，匹配 opaque normal/velocity/legal depth。
 
@@ -150,25 +150,16 @@ Camera.transparency:TRANSPARENCY_WEIGHTED_BLENDED 对符合 draw 用 oit-accumul
 | 太阳光束（穿过树叶、地形、云边） | LightShafts，HDR、TAA/TSR 前 |
 | Skybox | SkyboxBackground |
 | 立体三布局 | 透视 Camera+StereoCamera |
-| ray GI 屏外 rough/glossy 反射 | Deferred diffuseGi:{gather,reflections:{}} 默认0.4/0.1、ibl:false；任意 gather。exact 追两 lobe；irradiance-field/screen-probe 高于 trace threshold 读 cache，低于 Global SDF→Card 追踪并去噪（hit-distance reprojection、同 reflector rejection、3x3 variance clamp、8-frame cap、edge-stop，irradiance-field.reflection-temporal/.reflection-denoise）。SSR 优先、world 补 miss；[Lite](../../packages/render/README.md#lite-reflections-world-traced-specular-indirect) |
+| 全局光照与硬件光追反射（`LumenHwrt`） | `StandardProfile.gi: { mode: 'lumen-hwrt', gather?: 'screen-probe' \| 'irradiance-field', reflectionsEnabled?, giIntensity?, reflectionsIntensity?, raysPerProbe?, maxDistance?, ... }` 或 `{ mode: 'off' }`；贯通 `EngineConfiguration.settings.rendering.gi`、`createRenderer({ standardProfile })`、`renderer.setProfile(...)` 与 `createKernelRenderer({ gi })`，同场景可直接切换开关。需原生 Rust wgpu + `EXPERIMENTAL_RAY_QUERY` + TLAS；无 HWRT 环境诚实回退 `effectiveMode: 'off'` 并经 `renderer.inspect().gi` / `host.getFeatureDiagnostics().gi` 输出结构化诊断。[全局光照（Lumen HWRT）](../../packages/render/README.md#global-illumination-lumen-hwrt) |
 | CubeCamera/ReflectionProbe | 同组件+单 Renderer receipt |
 | target source/readback | createRenderTargetTextureSource+receipt-bound observe |
 | 冻结本帧区域供后材质 | requestFramebufferSnapshot(target,{region,camera?})，2D rgba16float、tonemap 前 HDR；observe(receipt,{framebufferSnapshots})；[契约](../../packages/render/README.md#framebuffer-region-snapshot) |
 | 3D/array target | shape:'3d'或'2d-array'+depthOrArrayLayers，每 layer 一 Camera.target writer/targetLayer，requestTargetReadback(target,{layer})；[分层](../../packages/render/README.md#layered-targets-3d-and-2d-array) |
 | Standard 线性阶段/相机效果 | companion+Standard output plan+普通 Feature |
 | 编码输出尾效果 | createFullscreenRenderFeature+createRenderer({features})，仅保持空间位置 |
-| Diffuse GI | diffuseGi.gather exact/irradiance-field，Deferred、IBL off；exact MASK coverage 在 shared candidate pool 跑3 GPU-driven indirect round，coverage header overflow 非零代表 pool 耗尽/无效样本，不是场景耗尽；[契约](../../packages/render/README.md#irradiance-field-diffuse-gi-lumen-lite) |
 | 改 pass topology | RenderPipeline.build |
 | Feature 写 scene color/depth | createRenderFeatureTarget+staging.addGraphicsPass |
-| GI world traversal | 自动；inspect.diffuseGi.traversal/traversalFallback/acceleration，screen-probe 看 field.*；irradiance-field.world-acceleration pass。两路原地编辑；Ray Query blasBuilt/tlasBuilt/bytesBuilt 记成本：move 仅 TLAS、add 每新 mesh 一 BLAS、material 无；[契约](../../packages/render/README.md#world-traversal-seam-global-sdf-or-hardware-ray-query) |
-| 静态光烘焙、无逐帧追踪 | createIrradianceVolumeCooker()（render/internal NativeCooker、exact integrator，rebake 保留 GUID）cook irradiance-volume、发 Catalog，再 diffuseGi:{gather:'baked',volume:<guid>,resolution}，Deferred/IBL off；inspect.volume，仅 baked-field.*，动态只接收不贡献；[契约](../../packages/render/README.md#baked-irradiance-volume-build-time-light-bake) |
-| Lumen-Lite Screen Probe | gather:'screen-probe'、probes、shared field，Deferred/IBL off/compute；inspect.diffuseGi、screen-probe.* timing；[契约](../../packages/render/README.md#screen-probe-diffuse-gi) |
-| 大世界随相机 probe | field.clipmap:{levels,dimensions} 或 DiffuseGiTierScene.clipmapDimensions，probeBudget 分层，滚动仅重追暴露 slab；inspect.probes.clipmap；[契约](../../packages/render/README.md#camera-following-probe-clipmap) |
-| GI 质量 low/medium/high/epic | resolveDiffuseGiTier(tier,scene,inspect.capabilities)，展开 .profile，fallback.reason 为数据；[档位](../../packages/render/README.md#quality-tiers) |
-| irradiance field 移/删/加/改材质 | 无需调用；容量内原地改 Cards/Global SDF box/近 probe，overflow 或 handedness flip 重建；非 field 变化跳重投影，skin/morph 排除；field/exact global.cards 渐进按 cards.budget tile/frame；inspect.edits；[动态](../../packages/render/README.md#dynamic-content) |
-| 超 cards.maxCaptureBytes/多 GI view | 两 traversal 按距离/屏尺寸流式 residency，inspect.residency resident/pending/evicted；views[i].diffuseGi.share 平分 probe/capture/relight，各 field memory；[驻留](../../packages/render/README.md#card-residency) |
 | compute 产 vertex/index/indirect | staging.addComputePass/addGraphicsPass，共 prepared refs |
-| RHI 后端/能力 | [RHI](../forgeax-engine-rhi/SKILL.zh-CN.md) |
 | 帧捕获/重放 | [RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
 
 pending readback ticket 保留 format/mip extent/layer/device generation。resize 仍可读匹配 accepted image；无物理匹配时 observe 返回 render-target-operation-failed、不做非法 copy，换尺寸要新 ticket。已提交 copy 保原 receipt。见[target/probe 生命周期](../../packages/render/README.md#target-and-probe-lifecycle-index)。
@@ -496,7 +487,7 @@ prepare 建 GPU program/binding/buffer ref；contribute 在 compute 和后续 gr
 - 缺 capability 结构化错误或明确 fallback，不能静默非法 compute。
 - 一 Renderer 消费一 source World，cache 归 Renderer；source epoch/full entity/device-target generation 保替换退役。
 
-prepared-compute VFX 见[VFX](../forgeax-engine-vfx/SKILL.zh-CN.md)，builder/error 见[RenderGraph](../../packages/render-graph/README.md)。
+prepared-compute VFX 见[VFX](../forgeax-engine-vfx/SKILL.zh-CN.md)，builder/error 见RenderGraph。
 
 ## Points/Lines 主 pass
 

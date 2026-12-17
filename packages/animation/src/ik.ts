@@ -2,9 +2,9 @@ import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { quat, type Vec3, type Vec3Like, vec3 } from '@forgeax/engine-math';
 import { ChildOf } from '@forgeax/engine-scene';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { AnimationBindingError, type AnimationError } from './errors';
 import { compileIKLimits, type IKJointLimit } from './ik-limits';
 import { SkeletonPose, solverFailure } from './skeleton-pose';
-import { AnimationBindingError, type AnimationError } from './solver-errors';
 
 const IDENTITY_QUAT = [0, 0, 0, 1] as const;
 

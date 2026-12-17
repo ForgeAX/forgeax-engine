@@ -6,10 +6,12 @@ import {
   replayDeviceRequest,
   summarizeFrame,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
-import { CLUSTER_LIGHT_VIEW_SLOT } from '../../../render/src/environment/bindings';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+
+const CLUSTER_LIGHT_VIEW_SLOT = 30;
+
 import { luminanceRgba16f } from './contact-shadow.fixture';
 import { IES_TEST_SIZE, localIesProfile } from './ies-local-lights.fixture';
 
@@ -21,22 +23,44 @@ export async function verifyLocalIesReplay(
 ) {
   const decoded = decodeTape(tape.bytes).unwrap();
   const model = buildFrameModel(decoded);
-  const work = model.works.find((candidate) =>
+  const legacyWork = model.works.find((candidate) =>
     candidate.pipeline.shaders.some(
       (shader) =>
         shader.stage === 'fragment' &&
+        !shader.source?.includes('struct SceneObjectGpu') &&
         (name.startsWith('deferred')
           ? shader.entryPoint === 'fs_standard_deferred'
           : shader.source?.includes('iesProfileFactor')),
     ),
   );
+  const kernelWork =
+    legacyWork ??
+    model.works
+      .filter(
+        (candidate) =>
+          (candidate.attachments?.colorViewHandleIds.length ?? 0) > 0 &&
+          candidate.pipeline.shaders.some(
+            (shader) => shader.stage === 'fragment' && shader.source?.includes('sampleIesTexture'),
+          ),
+      )
+      .at(-1);
+  const work = kernelWork;
   if (work === undefined) throw new Error('missing IES Standard lighting work');
+  const isKernel = legacyWork === undefined;
   const table = work.bindings.find(
-    (binding) => binding.groupIndex === 0 && binding.binding === CLUSTER_LIGHT_VIEW_SLOT,
+    (binding) =>
+      binding.groupIndex === (isKernel ? 2 : 0) &&
+      binding.binding === (isKernel ? 1 : CLUSTER_LIGHT_VIEW_SLOT),
   );
-  const ies = work.bindings.find((binding) => binding.groupIndex === 0 && binding.binding === 11);
+  const modifiers = isKernel
+    ? work.bindings.find((binding) => binding.groupIndex === 2 && binding.binding === 12)
+    : undefined;
+  const ies = work.bindings.find(
+    (binding) =>
+      binding.groupIndex === (isKernel ? 2 : 0) && binding.binding === (isKernel ? 10 : 11),
+  );
   const output = work.attachments?.colorViewHandleIds[0];
-  if (!table?.resourceId || !ies?.resourceId || !output)
+  if (!table?.resourceId || !ies?.resourceId || !output || (isKernel && !modifiers?.resourceId))
     throw new Error('missing IES work bindings');
   const view = model.resources.find((resource) => resource.resourceId === ies.resourceId)
     ?.descriptor as {
@@ -73,7 +97,10 @@ export async function verifyLocalIesReplay(
         {
           resourceId: table.resourceId,
           workIndex: work.workIndex,
-          subresource: { offset: (table.bufferOffset ?? 0) + (table.dynamicOffset ?? 0), size: 96 },
+          subresource: {
+            offset: (table.bufferOffset ?? 0) + (table.dynamicOffset ?? 0),
+            size: isKernel ? 64 : 96,
+          },
         },
         {
           resourceId: view.sourceHandleId,
@@ -81,16 +108,45 @@ export async function verifyLocalIesReplay(
           subresource: { arrayLayer: 0, mipLevel: 0 },
         },
         { resourceId: output, workIndex: work.workIndex },
+        ...(isKernel && modifiers?.resourceId
+          ? [
+              {
+                resourceId: modifiers.resourceId,
+                workIndex: work.workIndex,
+                subresource: {
+                  offset: (modifiers.bufferOffset ?? 0) + (modifiers.dynamicOffset ?? 0),
+                  size: 128,
+                },
+              },
+            ]
+          : []),
       ])
     )
       .unwrap()
       .map((result) => result.unwrap());
-    const [slot, profile, attachment] = reads;
+    const [slot, profile, attachment, modifierRead] = reads;
     if (slot === undefined || profile === undefined || attachment === undefined)
       throw new Error('missing IES replay readback');
-    const metadata = new Uint32Array(slot.bytes.buffer, slot.bytes.byteOffset, 24);
-    expect((metadata[16] ?? -1) & 0xff).toBe(name.includes('-point-') ? 0 : 2);
-    expect(metadata[18]).toBe(0);
+    const metadata = new Uint32Array(
+      slot.bytes.buffer,
+      slot.bytes.byteOffset,
+      Math.floor(slot.bytes.byteLength / 4),
+    );
+    if (isKernel) {
+      // SceneLightGpu: flags_meta.x at word 12 (1 = point, 3 = rect);
+      // SceneLightModifier[1]: slices.x at word 16 + 12 = 28 (slice + 1).
+      expect(metadata[12]).toBe(name.includes('-point-') ? 1 : 3);
+      if (modifierRead === undefined) throw new Error('missing kernel light modifier readback');
+      const modWords = new Uint32Array(
+        modifierRead.bytes.buffer,
+        modifierRead.bytes.byteOffset,
+        Math.floor(modifierRead.bytes.byteLength / 4),
+      );
+      expect(modWords[28]).toBe(1);
+    } else {
+      expect((metadata[16] ?? -1) & 0xff).toBe(name.includes('-point-') ? 0 : 2);
+      expect(metadata[18]).toBe(0);
+    }
     expect(profile.width).toBe(256);
     expect(profile.height).toBe(128);
     expect(equalBytes(profile.bytes, localIesProfile('upper').data)).toBe(true);

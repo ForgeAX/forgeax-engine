@@ -1,7 +1,7 @@
 import { connectMcpHost } from './host-transport';
 import { APP_VERSION, VIEW_TITLE, TRANSPORT_TOOL, SOURCE_OPEN_TOPIC, SOURCE_REPLY_SERVICE } from '../contract';
-import type { HostTransportClient } from '@forgeax/engine-host/transport';
-import { writeBrowserClipboard } from '@forgeax/engine-host/platform';
+import type { HostTransportClient } from '@forgeax/engine-devkit/host/transport';
+import { writeBrowserClipboard } from '@forgeax/engine-devkit/host/platform';
 import { z } from 'zod/v4';
 import { App } from '@modelcontextprotocol/ext-apps';
 import { installNetworkRuntime } from './network-runtime';

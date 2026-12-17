@@ -15,7 +15,7 @@ import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { testAssets } from './helpers/runtime-assets';
 
 it('retains the same ground shadow when its caster moves behind the camera', async () => {
@@ -23,11 +23,9 @@ it('retains the same ground shadow when its caster moves behind the camera', asy
   const size = testQuality.squareSize;
   canvas.width = canvas.height = size;
   document.body.append(canvas);
-  const host = await constructRuntimeRendererHost(
-    canvas,
-    {},
-    { shaderManifestUrl: '/shaders/manifest.json' },
-  );
+  const host = await createKernelCompatRenderer(canvas, {
+    bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+  });
   if (!host.ok) throw host.error;
   const { renderer } = host.value;
   const world = new World();

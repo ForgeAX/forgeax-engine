@@ -20,7 +20,7 @@ function defined<T>(value: T | undefined): T {
   return value;
 }
 
-import { createAssetRuntimeAssembly } from '../assets-runtime-assembly.js';
+import { createAssetRuntimeAssembly } from '../asset-runtime-catalog';
 import { assembleRuntimePacks } from '../runtime-packs.js';
 
 async function fixture(

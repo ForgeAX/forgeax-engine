@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { OIT_SIZE, verifyOit, verifyOitFog } from './oit.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 
@@ -39,8 +39,8 @@ it.each([
   timeout: 180_000,
 }, async (options) => {
   const surface = dawnCanvas();
-  const constructed = await constructRuntimeRendererHost(surface.canvas, undefined, {
-    shaderManifestUrl: manifestUrl,
+  const constructed = await createKernelCompatRenderer(surface.canvas, {
+    bundler: { shaderManifestUrl: manifestUrl },
   });
   if (!constructed.ok) throw new Error(JSON.stringify(constructed.error));
   const host = constructed.value;
@@ -64,8 +64,8 @@ it.each([
   timeout: 180_000,
 }, async (options) => {
   const surface = dawnCanvas();
-  const constructed = await constructRuntimeRendererHost(surface.canvas, undefined, {
-    shaderManifestUrl: manifestUrl,
+  const constructed = await createKernelCompatRenderer(surface.canvas, {
+    bundler: { shaderManifestUrl: manifestUrl },
   });
   if (!constructed.ok) throw new Error(JSON.stringify(constructed.error));
   const host = constructed.value;

@@ -1,11 +1,6 @@
 import type { ArrayRangesChange } from '@forgeax/engine-ecs/projection';
 import { describe, expect, it } from 'vitest';
-import {
-  type InstanceCollectionSnapshot,
-  InstanceProjectionStore,
-  instancePreviousPairing,
-  planInstanceUpload,
-} from '../instances';
+import { InstanceProjectionStore } from '../instances';
 
 function projected<T>(value: T): Exclude<T, Error> {
   if (value instanceof Error) throw value;
@@ -114,106 +109,5 @@ describe('instance row projection', () => {
     expect(failed).toBeInstanceOf(Error);
     column.write(4, 1);
     expect(step(store, world, column).revision).toBe(first.revision + 1);
-  });
-});
-
-describe('instance upload plan', () => {
-  const generations = new Uint32Array([1, 2, 3, 4]);
-  const subject = (
-    revision: number,
-    dirtyRanges?: InstanceCollectionSnapshot['dirtyRanges'],
-  ): InstanceCollectionSnapshot => ({
-    collectionId: 1 as InstanceCollectionSnapshot['collectionId'],
-    revision,
-    count: 4,
-    transforms: new Float32Array(64),
-    generations,
-    ...(dirtyRanges === undefined ? {} : { dirtyRanges }),
-  });
-
-  it('pairs only the immediately preceding revision by ordinal', () => {
-    const current = subject(5, [{ start: 1, end: 2 }]);
-    expect(instancePreviousPairing(current, undefined)).toBe('none');
-    expect(instancePreviousPairing(current, current)).toBe('none');
-    expect(instancePreviousPairing(current, subject(4))).toBe('prior');
-    expect(instancePreviousPairing(current, subject(3))).toBe('unpaired');
-  });
-
-  it('uploads dirty rows plus the rows whose previous matrix is stale', () => {
-    const current = subject(5, [{ start: 3, end: 4 }]);
-    const plan = planInstanceUpload({
-      activeIsNew: false,
-      resident: { uploadedRevision: 4, uploadedMotionRows: [{ start: 1, end: 2 }] },
-      current,
-      pairing: 'prior',
-      window: { start: 0, end: 4 },
-    });
-    expect(plan.ranges).toEqual([
-      { start: 1, end: 2 },
-      { start: 3, end: 4 },
-    ]);
-    expect(plan.motionRows).toEqual([{ start: 3, end: 4 }]);
-  });
-
-  it('settles the previous lane without changing the current collection revision', () => {
-    const current = subject(5, [{ start: 3, end: 4 }]);
-    const plan = planInstanceUpload({
-      activeIsNew: false,
-      resident: {
-        uploadedRevision: 5,
-        uploadedMotionRows: [
-          { start: 1, end: 2 },
-          { start: 3, end: 4 },
-        ],
-      },
-      current,
-      pairing: 'none',
-      window: { start: 2, end: 4 },
-    });
-    expect(plan).toEqual({ ranges: [{ start: 1, end: 2 }], motionRows: [] });
-    expect(
-      planInstanceUpload({
-        activeIsNew: false,
-        resident: { uploadedRevision: 5, uploadedMotionRows: [] },
-        current,
-        pairing: 'none',
-        window: { start: 2, end: 4 },
-      }).ranges,
-    ).toEqual([]);
-  });
-
-  it('clips to a chunk window and rewrites everything without proof', () => {
-    const current = subject(5, [{ start: 3, end: 4 }]);
-    const chunk = planInstanceUpload({
-      activeIsNew: false,
-      resident: { uploadedRevision: 4, uploadedMotionRows: [] },
-      current,
-      pairing: 'no-previous-lane',
-      window: { start: 2, end: 4 },
-    });
-    expect(chunk.ranges).toEqual([{ start: 1, end: 2 }]);
-    for (const resident of [
-      { uploadedRevision: 3, uploadedMotionRows: [] },
-      { uploadedRevision: 4 },
-    ]) {
-      expect(
-        planInstanceUpload({
-          activeIsNew: false,
-          resident,
-          current,
-          pairing: 'prior',
-          window: { start: 0, end: 4 },
-        }).ranges,
-      ).toEqual([{ start: 0, end: 4 }]);
-    }
-    expect(
-      planInstanceUpload({
-        activeIsNew: true,
-        resident: { uploadedRevision: 4, uploadedMotionRows: [] },
-        current,
-        pairing: 'prior',
-        window: { start: 0, end: 4 },
-      }).ranges,
-    ).toEqual([{ start: 0, end: 4 }]);
   });
 });

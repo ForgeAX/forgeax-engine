@@ -168,9 +168,16 @@ export async function readStoredArtifact(
   entry = false,
   observe?: (response: BundleTransferObservation) => void,
 ): Promise<Result<Uint8Array, PackageReadFailure | AssetArtifactError>> {
+  // A browser passes the requests for one URL through its HTTP cache one at a time, and each
+  // waits for its own round trip when the host asks for revalidation. Entries of one Bundle are
+  // read together and each answers to its own digest, so they skip that cache.
   const window =
     entry && range !== undefined
-      ? { ...init, headers: { range: `bytes=${range.offset}-${range.offset + range.length - 1}` } }
+      ? {
+          ...init,
+          cache: 'no-store' as const,
+          headers: { range: `bytes=${range.offset}-${range.offset + range.length - 1}` },
+        }
       : init;
   const read = await readPackage(
     fetcher,

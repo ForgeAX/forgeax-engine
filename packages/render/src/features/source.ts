@@ -1,8 +1,6 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
 import { type Asset, AssetError, err, ok, type Result } from '@forgeax/engine-types';
-import { prepareCloudShadowView } from '../cloud/lighting/shadow';
-import { createCloudFeatureFrameContext } from '../cloud/reconstruction/frame-context';
 import { stereoEyeCameras } from '../components/stereo-camera';
 import { type RenderError, RenderFeatureStageFailedError } from '../errors/render';
 import type { ExtractedFrame } from '../render-system-extract';
@@ -82,37 +80,25 @@ export function renderFeatureSourceContext(
   for (const camera of frame.cameras) {
     if (camera.view?.enabled === false) continue;
     if (camera.stereo === undefined) {
-      views.push(renderSourceView(camera, frame, viewFacts, graphResources));
+      views.push(renderSourceView(camera, viewFacts, graphResources));
       continue;
     }
     for (const eye of stereoEyeCameras(camera))
-      views.push(renderSourceView(eye, frame, viewFacts, graphResources));
+      views.push(renderSourceView(eye, viewFacts, graphResources));
   }
   return { ...options, world, frameNumber, views, visibilitySnapshot: frame.visibilitySnapshot };
 }
 
 function renderSourceView(
   camera: NonNullable<RenderFeatureExtractView['selectedCamera']>,
-  frame: ExtractedFrame,
   viewFacts: Parameters<typeof renderFeatureSourceContext>[4],
   graphResources: RenderFeatureExtractView['graphResources'],
 ): RenderFeatureExtractView {
   const view = viewFacts?.(camera);
-  const cloud = frame.cloudLayer;
   return {
     ...renderFeatureCameraView(camera),
     ...(graphResources === undefined ? {} : { graphResources }),
-    frame:
-      cloud === undefined
-        ? view === undefined
-          ? {}
-          : { view }
-        : createCloudFeatureFrameContext(
-            prepareCloudShadowView(cloud, camera.position),
-            view,
-            frame.environment,
-            frame.lights.directional,
-          ),
+    frame: view === undefined ? {} : { view },
   };
 }
 
@@ -193,57 +179,4 @@ export function renderFeatureSourceFailure(error: RenderError): RenderFeatureSou
     ...(error.cause === undefined ? {} : { cause: sourceFailureDiagnostic(error.cause) }),
     ...(typeof error.stack === 'string' ? { stack: error.stack } : {}),
   };
-}
-export function restoreRenderFeatureSourceFailure(
-  failure: RenderFeatureSourceFailure,
-): RenderError {
-  if (failure.code === 'render-feature-stage-failed') {
-    const detail = failure.detail as import('../errors/render').RenderFeatureStageFailedDetail;
-    const error = new RenderFeatureStageFailedError(
-      detail.featureIdentity,
-      detail.order,
-      'extract',
-      detail.recovery,
-      detail.cause,
-    );
-    if (failure.stack !== undefined) error.stack = failure.stack;
-    return error;
-  }
-  // The existing Feature failure policy consumes the source-owned code and diagnostic fields.
-  return Object.assign(new Error(failure.message), {
-    name: failure.name,
-    code: failure.code,
-    expected: failure.expected,
-    hint: failure.hint,
-    ...('detail' in failure ? { detail: failure.detail } : {}),
-    ...('cause' in failure ? { cause: failure.cause } : {}),
-    ...(failure.stack === undefined ? {} : { stack: failure.stack }),
-  }) as RenderError;
-}
-
-export function isRenderFeatureSourceFailure(value: unknown): value is RenderFeatureSourceFailure {
-  if (value === null || typeof value !== 'object') return false;
-  const row = value as Partial<RenderFeatureSourceFailure>;
-  if (
-    typeof row.name !== 'string' ||
-    typeof row.message !== 'string' ||
-    typeof row.code !== 'string' ||
-    row.code.length === 0 ||
-    typeof row.expected !== 'string' ||
-    typeof row.hint !== 'string' ||
-    (row.stack !== undefined && typeof row.stack !== 'string')
-  )
-    return false;
-  if (row.code !== 'render-feature-stage-failed') return true;
-  const detail = row.detail as
-    | Partial<import('../errors/render').RenderFeatureStageFailedDetail>
-    | undefined;
-  return (
-    detail !== null &&
-    typeof detail === 'object' &&
-    typeof detail.featureIdentity === 'string' &&
-    Number.isSafeInteger(detail.order) &&
-    detail.stage === 'extract' &&
-    ['next-frame', 'renderer-recover', 'registration'].includes(detail.recovery ?? '')
-  );
 }

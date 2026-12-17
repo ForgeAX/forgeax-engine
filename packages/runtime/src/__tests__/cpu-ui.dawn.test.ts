@@ -4,7 +4,7 @@ import { World } from '@forgeax/engine-ecs';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { beforeAll, expect, it } from 'vitest';
 import { createBlitzUi, type UiWasmHost } from '../../../ui-blitz/src/index.js';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { readUiFrame, verifyCpuUiComposition, verifyCpuUiFailure } from './cpu-ui.fixture';
 import { encodeRgbaPng, offscreenCanvas } from './hdr-evidence.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
@@ -70,21 +70,18 @@ it('composes real Blitz WASM at the WeChat DPR3 physical extent while retaining 
     rejectManifest = reject;
   });
   let byteLength: number | undefined;
-  const host = await constructRuntimeRendererHost(
-    surface.canvas,
-    {
-      ui: {
-        kind: 'rgba',
-        paint(time, outputWidth, outputHeight) {
-          expect([outputWidth, outputHeight]).toEqual([width, height]);
-          const pixels = ui.paint(time);
-          byteLength = pixels?.byteLength;
-          return pixels;
-        },
+  const host = await createKernelCompatRenderer(surface.canvas as never, {
+    ui: {
+      kind: 'rgba',
+      paint(time, outputWidth, outputHeight) {
+        expect([outputWidth, outputHeight]).toEqual([width, height]);
+        const pixels = ui.paint(time);
+        byteLength = pixels?.byteLength;
+        return pixels;
       },
     },
-    { shaderManifestUrl: '/dpr3-deferred.json', readShaderManifest: () => deferred },
-  );
+    bundler: { shaderManifestUrl: '/dpr3-deferred.json', readShaderManifest: () => deferred },
+  });
   if (!host.ok) throw host.error;
   const renderer = host.value.renderer;
   const world = new World();

@@ -4,7 +4,7 @@ import {
   decodeTape,
   openReplay,
 } from '../../../packages/rhi-debug/dist/index.mjs';
-import * as gpu from '../../../packages/rhi-webgpu/dist/index.mjs';
+import * as gpu from '../../../packages/rhi-debug/dist/webgpu-adapter/index.mjs';
 import { renderGltf } from './render.mjs';
 
 const status = document.querySelector('#status'),

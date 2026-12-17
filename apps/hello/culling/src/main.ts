@@ -17,8 +17,7 @@ import { World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
 
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
@@ -37,7 +36,7 @@ bootstrap(canvas).catch((err: unknown) => {
 });
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
-  const constructed = await constructRuntimeRendererHost(target, {}, forgeaxBundlerAdapter());
+  const constructed = await createKernelCompatRenderer(target, { bundler: forgeaxBundlerAdapter() });
   if (!constructed.ok) throw constructed.error;
   const renderer = constructed.value.renderer;
   const assets = constructed.value.assets;

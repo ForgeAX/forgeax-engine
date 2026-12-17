@@ -1,7 +1,7 @@
 /// <reference types="@webgpu/types" />
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
 import compositeModule from '../../../shader/src/volume/volume-composite.wgsl?raw';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 
 // The shipped volume composite upsamples a coarse resolved image whose texels
 // were each integrated to the scene depth of one pixel: the pixel containing

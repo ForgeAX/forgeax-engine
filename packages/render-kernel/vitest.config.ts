@@ -8,6 +8,7 @@ export default defineProject({
     exclude: [
       '**/node_modules/**',
       '**/dist/**',
+      'scripts/**',
       '**/*.browser.test.ts',
       '**/*.browser-no-webgpu.test.ts',
       '**/*.dawn.test.ts',

@@ -121,19 +121,10 @@ describe('lowpoly', () => {
     m.box({ size: [1, 1, 1], tag: 'a' });
     m.box({ size: [1, 1, 1], center: [1, 1, 0], tag: 'edge' });
     m.box({ size: [1, 1, 1], center: [6, 0, 0], tag: 'far' });
-    const mesh = m.editMesh;
-    const steel = mesh.nameIndex(mesh.materialNames, 'steel');
-    const paint = mesh.nameIndex(mesh.materialNames, 'paint');
-    const far = mesh.tagIndex('far', false);
-    const edge = mesh.tagIndex('edge', false);
-    let edgeFaces = 0;
-    for (const f of mesh.faces()) {
-      if (mesh.hasTag(f, far)) mesh.fMaterial[f] = steel;
-      if (mesh.hasTag(f, edge)) {
-        mesh.fMaterial[f] = paint;
-        edgeFaces++;
-      }
-    }
+    m.assign(sel.tag('far'), 'steel');
+    m.assign(sel.tag('edge'), 'paint');
+    const steel = m.editMesh.materialNames.indexOf('steel');
+    const edgeFaces = m.count(sel.tag('edge'));
     expect(m.lowpoly(undefined, { targetFaces: 200, union: { voxelSize: 0.1 } }).status).toBe('ok');
     const info = lowpolyInfo(m);
     expect(info).toMatchObject({

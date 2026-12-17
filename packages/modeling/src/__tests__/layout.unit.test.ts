@@ -11,7 +11,7 @@ import {
 } from '../layout';
 import { model } from '../model';
 import { type NurbsSurface, nurbs } from '../nurbs';
-import { isoparm, measureEdge } from '../surface-quality';
+import { isoparm, measureEdge } from '../surface-analysis';
 
 const unwrap = <T>(r: { ok: true; value: T } | { ok: false; error: Error }): T => {
   if (!r.ok) throw r.error;

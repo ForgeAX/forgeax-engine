@@ -3,9 +3,9 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { filletBox } from '../../src/brep/fillet.ts';
+import { filletBox } from '../../src/brep/ops.ts';
 import type { Shape } from '../../src/brep/types.ts';
-import { constrainedFaceField } from '../../src/quad/constrained-field.ts';
+import { constrainedFaceField } from '../../src/quad/remesh.ts';
 import {
   contactSheet,
   drawLegend,

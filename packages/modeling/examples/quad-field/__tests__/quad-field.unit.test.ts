@@ -4,8 +4,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { type CrossFieldOptions, crossField } from '../../../src/quad/cross-field';
-import { featureEdges, type TriMesh, triTopology } from '../../../src/quad/trimesh';
+import { type CrossFieldOptions, crossField } from '../../../src/quad/__tests__/helpers/cross-field';
+import { featureEdges, type TriMesh, triTopology } from '../../../src/quad/__tests__/helpers/trimesh';
 import { contactSheet, type Image, type RGB, type SheetCell, toPng } from '../../brep-kit/index.ts';
 import { COLORS, renderField } from '../field-scene';
 import { bracket, brepSphere, brepTorus, chamferBox, flangedTee, lumpy } from '../models';

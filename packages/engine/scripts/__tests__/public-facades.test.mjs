@@ -10,14 +10,33 @@ const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../.
 
 describe('public engine facades', () => {
   it('forwards default only for physical targets that declare one', async () => {
-    const members = await publicEngineMembers(repositoryRoot, ['ddc', 'physics', 'physics-rapier3d', 'physics-rapier2d', 'types']);
+    const members = await publicEngineMembers(repositoryRoot, ['pack', 'physics', 'physics-rapier3d', 'physics-rapier2d', 'types']);
     const facades = publicEngineFacades(members);
     const rapier3d = facades.find(({ source }) => source === '@forgeax/engine-physics-rapier3d');
     const types = facades.find(({ source }) => source === '@forgeax/engine-types');
 
     expect(rapier3d?.hasDefault).toBe(true);
     expect(types?.hasDefault).toBe(false);
-    expect(facades.find(({ source }) => source === '@forgeax/engine-ddc')?.hasDefault).toBe(false);
+    expect(facades.find(({ source }) => source === '@forgeax/engine-pack/ddc')?.hasDefault).toBe(false);
+  });
+
+  it('loads tool subpaths through the installed Engine and shares the Host protocol identity', async () => {
+    const source = `
+      import assert from 'node:assert/strict';
+      import { GameProjectSchema } from '@forgeax/engine/devkit/project';
+      import { HostAssemblyError as aggregate } from '@forgeax/engine/devkit/host';
+      import { HostAssemblyError as protocol } from '@forgeax/engine/devkit/host/protocol';
+      import material, { materialPreview } from '@forgeax/engine/devkit/preview/material';
+      import { semanticDdcKey } from '@forgeax/engine/pack/ddc';
+      assert.equal(aggregate, protocol);
+      assert.equal(material.name, 'forgeax-preview-material');
+      assert.equal(materialPreview.descriptor.id, 'asset.material.preview');
+      assert.equal(typeof semanticDdcKey, 'function');
+      assert.equal(GameProjectSchema.safeParse({}).success, false);
+    `;
+    await promisify(execFile)(process.execPath, ['--input-type=module', '-e', source], {
+      cwd: resolve(repositoryRoot, 'packages/engine'),
+    });
   });
 
   it('emits declarations for nested user-facing facade imports', async () => {

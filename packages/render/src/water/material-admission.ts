@@ -1,6 +1,5 @@
+import { WaterRenderSource } from '@forgeax/engine-scene/internal';
 import type { ShaderEntryPointReads } from '@forgeax/engine-types';
-import type { WaterError, WaterSystem } from '@forgeax/engine-water';
-import { WATER_SYSTEM_RESOURCE } from '@forgeax/engine-water';
 import { type MaterialProgramInputs, waterProgramEntryPoints } from '../material-program-inputs';
 import type { RenderResourceScope } from '../publication/resource-scope';
 import type { MaterialSnapshot } from '../render-system-extract';
@@ -14,7 +13,7 @@ export function waterMaterialReadsBakedSource(inputs: MaterialProgramInputs | un
 }
 
 export function requireWaterBodyBakedSources(
-  water: WaterSystem,
+  water: Pick<WaterRenderSource, 'hasBakedQueryGrid'>,
   sources: readonly Readonly<{ guid: string; generation: number }>[],
   inputs: readonly MaterialProgramInputs[],
 ): void {
@@ -27,7 +26,7 @@ export function requireWaterBodyBakedSources(
         'a current-generation Baked source for every Body sampled by the candidate Water material',
       hint: 'publish the Body Baked grid, then retry the material replacement',
       detail: { bodyGuid: source.guid, bodyGeneration: source.generation },
-    } satisfies WaterError;
+    };
   }
 }
 
@@ -60,10 +59,10 @@ export function requireWaterMaterialConsumers(
   const inputs = Object.values(material.materialProgramInputs ?? {});
   if (
     !inputs.some(waterMaterialReadsBakedSource) ||
-    scope.world?.hasResource(WATER_SYSTEM_RESOURCE) !== true
+    scope.world?.hasResource(WaterRenderSource) !== true
   )
     return;
-  const water = scope.world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE);
+  const water = scope.world.getResource(WaterRenderSource);
   const guid =
     material.materialHandle === undefined
       ? undefined

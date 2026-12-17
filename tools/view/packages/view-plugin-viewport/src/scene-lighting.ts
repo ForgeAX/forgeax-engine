@@ -1,4 +1,4 @@
-import type { ScenePreviewLightingState, ScenePreviewLightingUpdate } from '@forgeax/engine/app';
+import type { ScenePreviewLightingState, ScenePreviewLightingUpdate } from '@forgeax/engine/app/workspace';
 import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
 import { VIEW_WORKSPACE_TAB_ID, type WorkspaceState } from '@forgeax/view-workspace-core/contract';
 import { subscribeLocale } from './i18n/index.ts';

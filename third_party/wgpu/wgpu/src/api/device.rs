@@ -420,6 +420,24 @@ impl Device {
         }
     }
 
+    /// Wraps a `GPUExternalTexture` that the caller imported with
+    /// `GPUDevice.importExternalTexture` on the `GpuDevice` this `Device` wraps, so it can be
+    /// bound with [`BindingResource::ExternalTexture`]. The browser expires the handle; a bind
+    /// group that uses it must be created and used before that happens.
+    #[cfg(webgpu)]
+    #[must_use]
+    pub fn create_external_texture_from_webgpu_handle(
+        &self,
+        external_texture: webgpu::GpuExternalTexture,
+    ) -> ExternalTexture {
+        ExternalTexture {
+            inner: self
+                .inner
+                .as_webgpu()
+                .wrap_imported_external_texture(external_texture),
+        }
+    }
+
     /// Returns the underlying [`webgpu::GpuDevice`] handle if this `Device`
     /// is on the WebGPU backend, otherwise `None`.
     #[cfg(webgpu)]
@@ -670,6 +688,68 @@ impl Device {
     ) -> Option<impl Deref<Target = A::Device> + WasmNotSendSync> {
         let device = self.inner.as_core_opt()?;
         unsafe { device.context.device_as_hal::<A>(device) }
+    }
+
+    /// Installs, replaces, or clears a custom `wgpu-core` trace sink on this device,
+    /// returning any previously installed trace sink.
+    ///
+    /// Returns `None` without installing `trace` if this device is not backed by `wgpu-core`.
+    #[cfg(all(wgpu_core, feature = "trace"))]
+    pub fn set_trace(
+        &self,
+        trace: Option<Box<dyn wgc::device::trace::Trace + Send + Sync + 'static>>,
+    ) -> Option<Box<dyn wgc::device::trace::Trace + Send + Sync + 'static>> {
+        let device = self.inner.as_core_opt()?;
+        device.set_trace(trace)
+    }
+
+    /// Enumerates all live (non-destroyed) buffers belonging to this `wgpu-core` device,
+    /// returning temporary trace-alias [`Buffer`] handles paired with the `NonZeroUsize` value
+    /// of their `wgpu-core` `PointerId`.
+    ///
+    /// Dropping the returned [`Buffer`] handles releases only their temporary hub alias IDs and
+    /// does not unmap, trace-drop, or invalidate the caller's live buffers.
+    #[cfg(all(wgpu_core, feature = "trace"))]
+    #[must_use]
+    pub fn live_buffers_for_trace(&self) -> alloc::vec::Vec<(core::num::NonZeroUsize, Buffer)> {
+        let Some(device) = self.inner.as_core_opt() else {
+            return alloc::vec::Vec::new();
+        };
+        device
+            .live_buffers_for_trace()
+            .into_iter()
+            .map(|(ptr_id, inner, size, usage)| {
+                let buffer = Buffer {
+                    inner,
+                    map_context: Arc::new(Mutex::new(MapContext::new(None))),
+                    size,
+                    usage,
+                };
+                (ptr_id, buffer)
+            })
+            .collect()
+    }
+
+    /// Enumerates all live (non-destroyed) native textures belonging to this `wgpu-core` device,
+    /// returning temporary trace-alias [`Texture`] handles paired with the `NonZeroUsize` value
+    /// of their `wgpu-core` `PointerId`.
+    ///
+    /// Dropping the returned [`Texture`] handles releases only their temporary hub alias IDs and
+    /// does not destroy or invalidate the caller's live textures.
+    #[cfg(all(wgpu_core, feature = "trace"))]
+    #[must_use]
+    pub fn live_textures_for_trace(&self) -> alloc::vec::Vec<(core::num::NonZeroUsize, Texture)> {
+        let Some(device) = self.inner.as_core_opt() else {
+            return alloc::vec::Vec::new();
+        };
+        device
+            .live_textures_for_trace()
+            .into_iter()
+            .map(|(ptr_id, inner, descriptor)| {
+                let texture = Texture { inner, descriptor };
+                (ptr_id, texture)
+            })
+            .collect()
     }
 
     /// Destroy this device.

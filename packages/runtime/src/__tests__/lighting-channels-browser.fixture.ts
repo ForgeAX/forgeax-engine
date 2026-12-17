@@ -1,8 +1,8 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { commands, page } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import {
   CHANNEL_SIZE,
   type ChannelReceiver,
@@ -43,13 +43,12 @@ export async function runChannelBrowserCase(
   canvas.width = canvas.height = CHANNEL_SIZE;
   document.body.append(canvas);
   const recorder = attachRecorder(webgpu).unwrap();
-  const loss =
-    mode === 'publication' && receiver === 'rigid' ? channelHostLoss(recorder) : undefined;
+  const loss = mode === 'publication' && receiver === 'rigid' ? channelHostLoss() : undefined;
   const identity = { source: 'lighting-channels-browser', epoch: 1 };
   const host = renderValue(
     await constructRuntimeRendererHost(canvas, {
       rhi: recorder.backend.rhi,
-      ...(loss === undefined ? {} : { rhiInstrumentation: loss.instrumentation }),
+      ...(loss === undefined ? {} : { deviceFaults: loss.deviceFaults }),
       ...(mode === 'publication' ? { publicationSource: identity } : {}),
     }),
   );

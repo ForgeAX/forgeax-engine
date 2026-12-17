@@ -1,14 +1,20 @@
-import type { MeshAsset } from '@forgeax/engine-types';
-import { err, ok, type Result } from '@forgeax/engine-types';
+import { err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import {
   type KernelResult,
   type RustFfDomainOutcome,
   type RustFfErrorPayload,
+  rustFfCheckSurfaceQuality,
   rustFfCurvatureComb,
   rustFfCurvatureShading,
+  rustFfCurveFairness,
+  rustFfHighlightLines,
+  rustFfInflectionRanges,
+  rustFfIsoparm,
+  rustFfMeasureEdge,
   rustFfSurfaceField,
   rustFfZebraStripes,
-} from '@forgeax/modeling-kernel';
+  rustMeshFaceThickness,
+} from '@forgeax/modeling-kernel/poly';
 import { overlayMesh } from './diagnostics';
 import { atan2, cos, sin } from './dmath';
 import {
@@ -17,9 +23,16 @@ import {
   type ModelingErrorCode,
   modelingError,
 } from './errors';
-import { cross, dot, sub, type Tuple3, normalize as unit } from './geom';
-import { kernelErrorToModelingError } from './mesh-store-rust';
-import type { NurbsCurve, NurbsSurface } from './nurbs';
+import { cross, dot, length as norm, sub, type Tuple3, normalize as unit } from './geom';
+import type { EditMesh } from './mesh';
+import {
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+  syncTsToRust,
+} from './mesh-store-rust';
+import type { Continuity, NurbsCurve, NurbsSurface, PatchSide } from './nurbs';
+import type { Point2 } from './primitives';
+import type { Coverage, Issue } from './report';
 
 /**
  * Surface-quality views: zebra stripes, Gaussian and mean curvature
@@ -295,3 +308,754 @@ export function curvatureComb(
 ): Result<CurvatureComb, ModelingError> {
   return unwrapFf(rustFfCurvatureComb(curve, options));
 }
+
+/**
+ * Which highlight lines to extract. `reflection`: the zebra's stripe borders, the lines
+ * where the reflected view ray's angle around the stripe axis is a multiple of `width`
+ * (`refine` is unused). `isophote`: the view-independent lines where the angle between the
+ * patch normal (dS/du x dS/dv) and `direction` is a multiple of `step` degrees, so
+ * n · direction = cos(k · step). `section`: planes cut p · normal = origin + k · step
+ * with distances in meters. `weld`: largest distance between line ends chained across patch
+ * boundaries, meters (default 1e-6 x the diagonal of the patches' bounding box).
+ */
+export type HighlightOptions = (
+  | ({ readonly field: 'reflection' } & ZebraOptions)
+  | {
+      readonly field: 'isophote';
+      readonly direction: Tuple3;
+      /** Angle between neighbouring isophotes, degrees, in (0, 90]. */
+      readonly step: number;
+    }
+  | {
+      readonly field: 'section';
+      readonly normal: Tuple3;
+      /** Distance between neighbouring planes, meters (> 0). */
+      readonly step: number;
+      /** Plane offset of level 0 along `normal`, meters (default 0). */
+      readonly origin?: number;
+    }
+) & {
+  readonly weld?: number;
+};
+
+export interface HighlightLine {
+  /** Cubic least-squares fit of the traced points. */
+  readonly curve: NurbsCurve;
+  /** The line's level: degrees for reflection/isophote, plane offset in meters for section. */
+  readonly level: number;
+  /** Indices of the patches the line crosses, in the order it crosses them. */
+  readonly patches: readonly number[];
+}
+
+/** A traced point: exactly on the level, with its patch, parameters and normal. @internal */
+export interface HighlightPoint {
+  readonly p: Tuple3;
+  readonly n: Tuple3;
+  readonly patch: number;
+  readonly u: number;
+  readonly v: number;
+  /** Whether the point lies on a side of its patch. */
+  readonly side: boolean;
+}
+
+/** A traced highlight line, chained across patches. @internal */
+export interface HighlightTrace {
+  readonly level: number;
+  readonly points: readonly HighlightPoint[];
+}
+
+const POLE = 5;
+const POLE_COS = cos((POLE * Math.PI) / 180);
+
+function __highlight_lines_invalid(
+  expected: string,
+  detail: Record<string, unknown>,
+): ModelingError {
+  return modelingError('model-invalid-argument', expected, detail);
+}
+
+function __highlight_lines_ffErrorToModelingError(error: RustFfErrorPayload): ModelingError {
+  return modelingError(
+    error.code as ModelingErrorCode,
+    error.expected || error.message,
+    error.detail,
+    error.hint ?? undefined,
+  );
+}
+
+function __highlight_lines_unwrapFf<T>(
+  res: KernelResult<RustFfDomainOutcome<T>>,
+): Result<T, ModelingError> {
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) return err(__highlight_lines_ffErrorToModelingError(res.value.error));
+  return ok(res.value.value);
+}
+
+/** @internal */
+export interface Field {
+  /** Scalar per point and normal (NaN where the field is undefined). */
+  readonly value: (p: Tuple3, n: Tuple3) => number;
+  /** The field in line spacings, used to measure joint jumps. */
+  readonly coordinate: (p: Tuple3, n: Tuple3) => number;
+  /** The level values crossing (lo, hi]: [level index, value][]. */
+  readonly levels: (lo: number, hi: number) => [number, number][];
+  /** Reported value per level index: degrees, or meters for section. */
+  readonly step: number;
+  /** Reported value at level index zero (0 for reflection/isophote, origin for section). */
+  readonly origin: number;
+  /** Value range of a branch cut (cells spanning more than half of it are skipped). */
+  readonly period: number;
+}
+
+function isophoteFieldOf(
+  options: Extract<HighlightOptions, { readonly field: 'isophote' }>,
+): Result<Field, ModelingError> {
+  const step = options.step;
+  if (!(Number.isFinite(step) && step > 0 && step <= 90))
+    return err(__highlight_lines_invalid('isophote step is in (0, 90] degrees', { step }));
+  const d = options.direction;
+  const length = Array.isArray(d) && d.every(Number.isFinite) ? norm(d) : 0;
+  if (!(length > 0))
+    return err(
+      __highlight_lines_invalid('isophote direction is a nonzero vector', { direction: d }),
+    );
+  const direction: Tuple3 = [d[0] / length, d[1] / length, d[2] / length];
+  const table: [number, number][] = [];
+  for (let k = 1; k * step < 180; k++) table.push([k, cos((k * step * Math.PI) / 180)]);
+  return ok({
+    value: (_p, n) => dot(n, direction),
+    coordinate: (_p, n) =>
+      (atan2(norm(cross(n, direction)), dot(n, direction)) * 180) / Math.PI / step,
+    levels: (lo, hi) => table.filter(([, c]) => lo < c && c <= hi),
+    step,
+    origin: 0,
+    period: Number.POSITIVE_INFINITY,
+  });
+}
+
+function sectionFieldOf(
+  options: Extract<HighlightOptions, { readonly field: 'section' }>,
+): Result<Field, ModelingError> {
+  const step = options.step;
+  if (!(Number.isFinite(step) && step > 0))
+    return err(
+      __highlight_lines_invalid('section step is a positive finite distance in meters', { step }),
+    );
+  const n = options.normal;
+  const scale =
+    Array.isArray(n) && n.length === 3 && n.every(Number.isFinite)
+      ? Math.max(Math.abs(n[0] as number), Math.abs(n[1] as number), Math.abs(n[2] as number))
+      : 0;
+  if (!(scale > 0))
+    return err(
+      __highlight_lines_invalid('section normal is a nonzero finite vector', { normal: n }),
+    );
+  const scaled: Tuple3 = [n[0] / scale, n[1] / scale, n[2] / scale];
+  const length = norm(scaled);
+  const normal: Tuple3 = [scaled[0] / length, scaled[1] / length, scaled[2] / length];
+  const origin = options.origin ?? 0;
+  if (!Number.isFinite(origin))
+    return err(
+      __highlight_lines_invalid('section origin is a finite plane offset in meters', { origin }),
+    );
+  const levels = (lo: number, hi: number): [number, number][] => {
+    const first = Math.floor((lo - origin) / step) + 1;
+    const last = Math.floor((hi - origin) / step);
+    const out: [number, number][] = [];
+    if (!Number.isFinite(first) || !Number.isFinite(last)) return out;
+    for (let k = first; k <= last; k++) out.push([k, origin + k * step]);
+    return out;
+  };
+  return ok({
+    value: (p) => dot(p, normal),
+    coordinate: (p) => (dot(p, normal) - origin) / step,
+    levels,
+    step,
+    origin,
+    period: Number.POSITIVE_INFINITY,
+  });
+}
+
+/** The scalar field of a highlight view (see `HighlightOptions`). @internal */
+export function fieldOf(options: HighlightOptions): Result<Field, ModelingError> {
+  if (options.field === 'reflection') {
+    const reflection = reflectionPhase(options);
+    if (!reflection.ok) return reflection;
+    const { phase, axial } = reflection.value;
+    const value = (p: Tuple3, n: Tuple3) => (axial(p, n) > POLE_COS ? Number.NaN : phase(p, n));
+    const levels = (lo: number, hi: number): [number, number][] => {
+      const out: [number, number][] = [];
+      for (let k = Math.floor(lo) + 1; k <= hi; k++) out.push([k, k]);
+      return out;
+    };
+    return ok({
+      value,
+      coordinate: value,
+      levels,
+      step: options.width ?? 4,
+      origin: 0,
+      period: reflection.value.period,
+    });
+  }
+  if (options.field === 'isophote') return isophoteFieldOf(options);
+  if (options.field === 'section') return sectionFieldOf(options);
+  return err(
+    __highlight_lines_invalid("field is 'reflection', 'isophote' or 'section'", {
+      field: (options as { readonly field?: unknown }).field,
+    }),
+  );
+}
+
+/** Extract the highlight lines of `surfaces` as fitted curves (see `HighlightOptions`). */
+export function highlightLines(
+  surfaces: readonly NurbsSurface[],
+  options: HighlightOptions,
+): Result<{ readonly lines: readonly HighlightLine[] }, ModelingError> {
+  const checked = fieldOf(options);
+  if (!checked.ok) return checked;
+  const res = __highlight_lines_unwrapFf(rustFfHighlightLines(surfaces, options));
+  if (!res.ok) return res;
+  return ok({ lines: res.value });
+}
+
+/**
+ * Surface-quality checks: continuity along the shared edges of NURBS
+ * patches, control-net density, and the fairness of feature curves. Everything is
+ * measured on the exact evaluated geometry and reported with its location.
+ */
+export type { Continuity, PatchSide };
+
+/**
+ * What makes a patch a transition: `kind` 'blend' a fillet or blend band, 'corner' a quad of
+ * a setback corner fill; `continuity` what it holds at its contact edges (the blend's or
+ * corner's continuity option, default G1).
+ */
+export interface PatchTransition {
+  readonly kind: 'blend' | 'corner';
+  readonly continuity: 'G1' | 'G2';
+  /**
+   * Largest gap its contact edges hold (a blend's fit target, `tolerance / 2`): the position
+   * limit there when tighter than its class's, so a fit that stopped short is a finding.
+   */
+  readonly gap?: number;
+}
+
+/** One seam of a surface call, as `m.diagnostics().surfaces` and the surface diagnostic report it. */
+export interface SurfaceSeam {
+  /** The owner patch (emitted first, its points are the seam's) and its side. */
+  readonly a: string;
+  readonly sideA: PatchSide;
+  /** The other patch, which emits the owner's points along its side. */
+  readonly b: string;
+  /** `b`'s side, or `trimK`: the seam runs along `b`'s trim K (a blend's contact). */
+  readonly sideB: PatchSide | `trim${number}`;
+  /** Largest distance between the owner's seam points and `b`'s own side (measureEdge's gap), m. */
+  readonly gap: number;
+  /** Largest positional merge between the two patches' vertices, m (0: the seam joins by identity alone). */
+  readonly weldMove: number;
+  /** Where that merge happened. */
+  readonly weldAt?: Tuple3;
+}
+
+export interface NamedSurface {
+  readonly name: string;
+  readonly surface: NurbsSurface;
+  /**
+   * Designed S-shapes: inflections allowed on this patch's isoparms running along u
+   * (`u`) or along v (`v`), for example 1 in v for a wheel-arch flare. Overrides the
+   * global `fairness.maxInflections` for this patch only; spikes and the rate still apply.
+   */
+  readonly inflections?: { readonly u?: number; readonly v?: number };
+  /**
+   * A transition patch, whose edges are of class 'blend' (see `PatchTransition`), and so are
+   * the trim edges along it: corner quads' edges to other corner quads (the spokes) require at
+   * most G1, the designed interior continuity; a `G1` blend band declares its contact edges
+   * tangent breaks for highlight lines. A blend band's net counts only across it for density.
+   */
+  readonly transition?: PatchTransition;
+  /**
+   * Boundary loops of the regions trimmed away, in the normalized domain ([0, 1] x [0, 1]):
+   * their edges are sampled too, as class 'trim' (class 'blend' along a transition patch).
+   */
+  readonly trims?: readonly (readonly Point2[])[];
+  /**
+   * The seams this patch owns (it was emitted first in its `m.surface` call): each shared
+   * side pair with its measured gap and largest positional weld move.
+   */
+  readonly seams?: readonly SurfaceSeam[];
+  /**
+   * The tessellation criteria this patch was meshed with (`m.surface` `chord` in meters and
+   * `angle` in degrees; defaults 0.001 and 12): the analytic bake bounds how far a ray bake of that
+   * tessellation may differ from the exact patch (BK63).
+   */
+  readonly chord?: number;
+  readonly angle?: number;
+}
+
+/** Which limits an edge is judged by: patch sides, edges of a transition patch, trim edges. */
+export type EdgeClass = 'primary' | 'blend' | 'trim';
+
+/** Per-class limits: gap (m), kink (degrees), curvature and curvature-rate jumps relative to the larger side. */
+export interface EdgeLimits {
+  readonly position?: number;
+  readonly angle?: number;
+  readonly curvatureRatio?: number;
+  readonly rateRatio?: number;
+}
+
+/**
+ * Surface-quality limits: G2 edges between primary and secondary surfaces 0.01 mm / 0.1 degree / 2 %
+ * (G3 rate within 10 %), fillet edges 5 % with no G3 requirement, trim edges as primary.
+ */
+export const D09_CLASSES: Readonly<Record<EdgeClass, Required<EdgeLimits>>> = {
+  primary: { position: 1e-5, angle: 0.1, curvatureRatio: 0.02, rateRatio: 0.1 },
+  blend: { position: 1e-5, angle: 0.1, curvatureRatio: 0.05, rateRatio: Number.POSITIVE_INFINITY },
+  trim: { position: 1e-5, angle: 0.1, curvatureRatio: 0.02, rateRatio: 0.1 },
+};
+
+/**
+ * A styling feature line. `continuity`, when given, is what the shared edges lying on
+ * it must reach: `G0` tags them a designed break (a crease, later blended), `G1` or
+ * `G2` a smooth crossing. Every feature line is checked for fairness.
+ */
+export interface FeatureLine {
+  readonly name: string;
+  readonly curve: NurbsCurve;
+  readonly continuity?: Continuity;
+  /**
+   * Designed S-curves: normalized parameter ranges `[t0, t1]` (0 to 1 along the curve)
+   * that each hold one designed inflection. An inflection in a range is reported as
+   * `designed`; a second one there, or any outside every range, still fails.
+   */
+  readonly inflections?: readonly (readonly [number, number])[];
+}
+
+export interface FairnessOptions {
+  /** Curvature samples along each curve (default 256, 16 to 4096). */
+  readonly samples?: number;
+  /** Inflections allowed per curve (default 0). */
+  readonly maxInflections?: number;
+  /**
+   * A curvature spike is a local peak that rises above both neighbouring valleys by
+   * more than `spike` times the curve's median curvature (at least 1 / length) and is
+   * narrower than a fifth of the curve, or one of three or more maxima that each stand
+   * that far above their troughs, which is a ripple of any wavelength (default 0.5).
+   */
+  readonly spike?: number;
+  /** Largest curvature rate |dk/ds|, 1/m^2 (per scene; default none). */
+  readonly maxCurvatureRate?: number;
+  /**
+   * Largest rate ratio |dk/ds| x length / max curvature, dimensionless (default 15): a
+   * quarter ellipse of axis ratio 3.3 reaches 8, a fair arc under 1, a densely
+   * interpolated noisy trace over 50. Near-straight curves (max curvature x length below
+   * 0.05, a sagitta of about a hundredth of the length) count as straight (ratio 0).
+   */
+  readonly maxRateRatio?: number;
+}
+
+export interface SurfaceQualityOptions {
+  /** G0: largest gap along a shared edge, meters (default 1e-5, the D09 primary limit). */
+  readonly position?: number;
+  /** G1: largest kink across a shared edge, degrees (default 0.1, the D09 primary limit). */
+  readonly angle?: number;
+  /**
+   * G2: largest jump of the cross-edge normal curvature, 1/m. Default per scene: 5 % of
+   * the larger of the two curvatures, at least 0.01.
+   */
+  readonly curvature?: number;
+  /** Floor of the per-scene G2 limit, 1/m (default 0.01; ignored with `curvature`). */
+  readonly curvatureFloor?: number;
+  /**
+   * G3: largest jump of the cross-edge curvature rate dk/ds relative to the larger side
+   * (default 0.1, floor 0.01 1/m^2).
+   */
+  readonly rate?: number;
+  /**
+   * Limits per edge class, overriding the ones above for that class (`D09_CLASSES` holds the
+   * surface-quality values): 'primary' patch sides, 'blend' edges of a transition patch,
+   * 'trim' edges along a trim loop.
+   */
+  readonly classes?: Partial<Readonly<Record<EdgeClass, EdgeLimits>>>;
+  /** Continuity a shared edge must reach unless a feature line on it says otherwise (default G1). */
+  readonly continuity?: Continuity;
+  /** Sides closer than this are adjacent and get measured (default 1e-3 m, at least 10 x position). */
+  readonly adjacency?: number;
+  /**
+   * Reach (m) within which a side facing another patch's side across an open gap is paired with
+   * it and measured, so a seam left open wider than `adjacency` fails its position limit with
+   * its real gap (default 0.1 m; at most `adjacency` turns the search off). Only partners that
+   * lie across the side, near its tangent plane and with no nearer side between count.
+   */
+  readonly reach?: number;
+  /** Samples per patch side (default 16, 2 to 256). */
+  readonly samples?: number;
+  /**
+   * Control net limit: [longer direction, shorter direction] (default [8, 6]); a blend
+   * transition's net is judged across only (its shorter direction).
+   */
+  readonly maxNet?: readonly [number, number];
+  readonly fairness?: FairnessOptions;
+  /**
+   * Interior isoparms per direction checked for fairness on every patch (default 5, at
+   * 1/6 ... 5/6 of the domain; 0 turns the check off). A panel whose control net ripples
+   * shows inflections, spikes or a high rate ratio on them (`surface-fairness`).
+   */
+  readonly isoparms?: number;
+  /** Highlight-line audit options (`highlightLines`). */
+  readonly highlights?: HighlightOptions;
+}
+
+export interface SurfaceDensity {
+  readonly name: string;
+  /** Control points along u and v. */
+  readonly net: readonly [number, number];
+  readonly pass: boolean;
+}
+
+/** Where the largest deviation of one measure occurs: side parameter (normalized) and point. */
+export interface Worst {
+  readonly value: number;
+  readonly t: number;
+  readonly point: Tuple3;
+}
+
+export interface ContinuityEdge {
+  readonly a: string;
+  /** `a`'s side, or 'trim' for an edge along `a`'s trim loop number `trim`. */
+  readonly sideA: PatchSide | 'trim';
+  readonly trim?: number;
+  readonly b: string;
+  readonly sideB: PatchSide;
+  /** Normalized parameter range of the shared part along `a`'s side. */
+  readonly range: readonly [number, number];
+  readonly samples: number;
+  /** Samples left out at a run-out tip (a transition band under 1 % of its widest station). */
+  readonly skipped: number;
+  /** Largest gap (m), kink (degrees) and cross-edge curvature jump (1/m). */
+  readonly gap: Worst;
+  readonly angle: Worst;
+  readonly curvature: Worst;
+  /** Largest jump of the cross-edge curvature rate (1/m^2), measured where the edge is G2. */
+  readonly rate: Worst;
+  readonly class: EdgeClass;
+  readonly achieved: Continuity | 'none';
+  readonly required: Continuity;
+  /** The feature line that sets `required`, when one runs along the edge. */
+  readonly feature?: string;
+  /** True when that feature line declares a designed break (G0). */
+  readonly designedBreak: boolean;
+  readonly pass: boolean;
+}
+
+export interface CurvePlace {
+  readonly t: number;
+  readonly point: Tuple3;
+}
+
+export interface CurveFairness {
+  readonly name: string;
+  readonly length: number;
+  readonly maxCurvature: number;
+  /** Inflections the line does not declare (see `FeatureLine.inflections`). */
+  readonly inflections: readonly CurvePlace[];
+  /** Inflections inside the line's declared ranges, one per range. */
+  readonly designed: readonly CurvePlace[];
+  readonly spikes: readonly (CurvePlace & {
+    readonly curvature: number;
+    readonly prominence: number;
+  })[];
+  /** Largest |dk/ds| (1/m^2), its ratio to max curvature / length, and where it occurs. */
+  readonly curvatureRate: number;
+  readonly rateRatio: number;
+  readonly rateAt: CurvePlace;
+  readonly pass: boolean;
+}
+
+export type SurfaceQualityCode =
+  | 'surface-density'
+  | 'surface-continuity'
+  | 'curve-inflection'
+  | 'curve-spike'
+  | 'curve-curvature-rate'
+  | 'surface-fairness'
+  | 'highlight'
+  | 'nothing-checked';
+
+export interface SurfaceQualityReport {
+  readonly pass: boolean;
+  readonly thresholds: {
+    readonly position: number;
+    readonly angle: number;
+    /** Absolute G2 limit, or undefined for the per-scene default. */
+    readonly curvature?: number;
+    readonly rate: number;
+    readonly classes: Partial<Readonly<Record<EdgeClass, EdgeLimits>>>;
+    readonly continuity: Continuity;
+    readonly adjacency: number;
+    readonly reach: number;
+    readonly maxNet: readonly [number, number];
+    readonly maxInflections: number;
+    readonly spike: number;
+    readonly maxCurvatureRate?: number;
+    readonly maxRateRatio: number;
+  };
+  readonly surfaces: readonly SurfaceDensity[];
+  readonly edges: readonly ContinuityEdge[];
+  readonly curves: readonly CurveFairness[];
+  /** Each failing measure; `detail.subject` is the surface, edge (`a:side|b:side`) or curve id. */
+  readonly issues: readonly Issue<SurfaceQualityCode>[];
+  readonly coverage: Coverage<SurfaceQualityCode>;
+}
+
+export interface SurfaceQualityInput {
+  readonly surfaces?: readonly NamedSurface[];
+  readonly curves?: readonly FeatureLine[];
+}
+
+/** Worst cross-edge deviations along one known pair of sides (`measureEdge`). */
+export interface EdgeResidual {
+  /** Largest gap, meters. */
+  readonly gap: number;
+  /** Largest kink between the cross-edge tangents, degrees. */
+  readonly angle: number;
+  /** Largest jump of the cross-edge normal curvature, 1/m, and relative to the larger side (at least 0.01 1/m). */
+  readonly curvature: number;
+  readonly curvatureRatio: number;
+  /** Largest jump of the cross-edge curvature rate dk/ds, 1/m^2, and relative (at least 0.01 1/m^2): G3. */
+  readonly rate: number;
+  readonly rateRatio: number;
+  readonly samples: number;
+}
+
+function __surface_quality_invalid(
+  expected: string,
+  detail: Record<string, unknown>,
+): ModelingError {
+  return modelingError('model-invalid-argument', expected, detail);
+}
+
+function __surface_quality_ffErrorToModelingError(error: RustFfErrorPayload): ModelingError {
+  return modelingError(
+    error.code as ModelingErrorCode,
+    error.expected || error.message,
+    error.detail,
+    error.hint ?? undefined,
+  );
+}
+
+function __surface_quality_unwrapFf<T>(
+  res: KernelResult<RustFfDomainOutcome<T>>,
+): Result<T, ModelingError> {
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) return err(__surface_quality_ffErrorToModelingError(res.value.error));
+  return ok(res.value.value);
+}
+
+function unwrapOrThrow<T>(res: KernelResult<RustFfDomainOutcome<T>>): T {
+  const out = __surface_quality_unwrapFf(res);
+  if (!out.ok) throw out.error;
+  return out.value;
+}
+
+function checkInflectionShape(line: FeatureLine): ModelingError | undefined {
+  if (line.inflections === undefined) return undefined;
+  if (!Array.isArray(line.inflections))
+    return __surface_quality_invalid('inflections are ranges [t0, t1] with 0 <= t0 < t1 <= 1', {
+      name: line.name,
+      inflections: line.inflections,
+    });
+  for (const r of line.inflections) {
+    if (!Array.isArray(r) || r.length !== 2 || typeof r[0] !== 'number' || typeof r[1] !== 'number')
+      return __surface_quality_invalid('inflections are ranges [t0, t1] with 0 <= t0 < t1 <= 1', {
+        name: line.name,
+        inflections: line.inflections,
+      });
+  }
+  return undefined;
+}
+
+function validateQualityFairnessInts(
+  fairness: FairnessOptions | undefined,
+): ModelingError | undefined {
+  if (fairness === undefined) return undefined;
+  if (
+    fairness.samples !== undefined &&
+    (!Number.isInteger(fairness.samples) || fairness.samples < 16 || fairness.samples > 4096)
+  )
+    return __surface_quality_invalid('fairness samples is an integer from 16 to 4096', {
+      samples: fairness.samples,
+    });
+  if (
+    fairness.maxInflections !== undefined &&
+    (!Number.isInteger(fairness.maxInflections) || fairness.maxInflections < 0)
+  )
+    return __surface_quality_invalid('maxInflections is a non-negative integer', {
+      maxInflections: fairness.maxInflections,
+    });
+  return undefined;
+}
+
+function validateSurfaceInflections(entry: NamedSurface): ModelingError | undefined {
+  const inf = entry.inflections;
+  if (inf === undefined) return undefined;
+  if (inf.u !== undefined && (!Number.isInteger(inf.u) || inf.u < 0))
+    return __surface_quality_invalid('inflections.u is a non-negative integer', {
+      surface: entry.name,
+      inflections: inf,
+    });
+  if (inf.v !== undefined && (!Number.isInteger(inf.v) || inf.v < 0))
+    return __surface_quality_invalid('inflections.v is a non-negative integer', {
+      surface: entry.name,
+      inflections: inf,
+    });
+  return undefined;
+}
+
+function validateQualityClasses(
+  classes: SurfaceQualityOptions['classes'],
+): ModelingError | undefined {
+  if (classes === undefined) return undefined;
+  if (typeof classes !== 'object' || classes === null)
+    return __surface_quality_invalid('classes maps primary, blend or trim to edge limits', {
+      classes,
+    });
+  for (const key of Object.keys(classes)) {
+    if (key !== 'primary' && key !== 'blend' && key !== 'trim')
+      return __surface_quality_invalid('edge class is primary, blend or trim', { class: key });
+  }
+  return undefined;
+}
+
+function validateQualityEntries(input: SurfaceQualityInput): ModelingError | undefined {
+  const surfaces = input.surfaces ?? [];
+  const curves = input.curves ?? [];
+  const names = new Set<string>();
+  const all = [...surfaces, ...curves];
+  for (let index = 0; index < all.length; index++) {
+    const entry = all[index];
+    if (typeof entry?.name !== 'string' || entry.name.length === 0 || names.has(entry.name))
+      return __surface_quality_invalid('every surface and curve has a unique non-empty name', {
+        index,
+      });
+    names.add(entry.name);
+  }
+  for (const surface of surfaces) {
+    const badInf = validateSurfaceInflections(surface);
+    if (badInf !== undefined) return badInf;
+  }
+  for (const curve of curves) {
+    const badInf = checkInflectionShape(curve);
+    if (badInf !== undefined) return badInf;
+  }
+  return undefined;
+}
+
+/** The exact isoparm of `s` at normalized `f` across direction `along` ('u' runs along u, v fixed). */
+export function isoparm(s: NurbsSurface, along: 'u' | 'v', f: number): NurbsCurve {
+  return unwrapOrThrow(rustFfIsoparm(s, along, f));
+}
+
+/**
+ * Measure the edge between `a`'s `sideA` and `b`'s `sideB`: each sample of `a`'s side is
+ * paired with the closest point of `b`'s side (no adjacency guess), and the worst gap,
+ * kink, curvature jump and curvature-rate jump are reported.
+ */
+export function measureEdge(
+  a: NurbsSurface,
+  sideA: PatchSide,
+  b: NurbsSurface,
+  sideB: PatchSide,
+  samples = 32,
+): Result<EdgeResidual, ModelingError> {
+  return __surface_quality_unwrapFf(rustFfMeasureEdge(a, sideA, b, sideB, samples));
+}
+
+/** A feature line's designed inflection ranges, checked. */
+export function inflectionRanges(
+  line: FeatureLine,
+): Result<readonly (readonly [number, number])[], ModelingError> {
+  const bad = checkInflectionShape(line);
+  if (bad !== undefined) return err(bad);
+  return __surface_quality_unwrapFf(rustFfInflectionRanges(line));
+}
+
+/** Arc length, curvature and fairness facts of one feature curve. */
+export function curveFairness(
+  line: FeatureLine,
+  options: FairnessOptions = {},
+): Result<CurveFairness, ModelingError> {
+  const bad = checkInflectionShape(line);
+  if (bad !== undefined) return err(bad);
+  return __surface_quality_unwrapFf(rustFfCurveFairness(line, options));
+}
+
+/**
+ * Check a surface model: control-net density of every patch, continuity along every
+ * shared edge (G0 gap, G1 kink, G2 cross-edge curvature jump, against what the edge
+ * requires), and the fairness of every feature line.
+ */
+export function checkSurfaceQuality(
+  input: SurfaceQualityInput,
+  options: SurfaceQualityOptions = {},
+): Result<SurfaceQualityReport, ModelingError> {
+  const entryErr = validateQualityEntries(input);
+  if (entryErr !== undefined) return err(entryErr);
+  const classesErr = validateQualityClasses(options.classes);
+  if (classesErr !== undefined) return err(classesErr);
+  const fairnessErr = validateQualityFairnessInts(options.fairness);
+  if (fairnessErr !== undefined) return err(fairnessErr);
+  if (options.highlights !== undefined) {
+    const hlErr = fieldOf(options.highlights);
+    if (!hlErr.ok) return hlErr;
+  }
+  return __surface_quality_unwrapFf(rustFfCheckSurfaceQuality(input, options));
+}
+
+/**
+ * Compute exact wall thickness `(face -> distance)` directly on a live `RustEditMeshStore`
+ * without mirroring into TypeScript.
+ */
+export function faceThicknessOnRustStore(
+  store: RustEditMeshStore,
+  maxWidth: number,
+  minimum = 1e-12,
+): Map<number, number> {
+  if (!(maxWidth > 0)) return new Map<number, number>();
+  const res = rustMeshFaceThickness(store.rustMesh, maxWidth, minimum);
+  if (!res.ok) throw kernelErrorToModelingError(res.error);
+  return res.value;
+}
+
+/**
+ * Distance from each face centroid to the nearest other face along the reversed
+ * face normal, up to `maxWidth` (absent beyond it). Only faces the ray leaves through
+ * their back count, except walls of another part whose solid contains the start
+ * (overlapping parts); hits within `minimum` are the face's own contact (a part resting
+ * within tolerance) and are ignored.
+ */
+export function faceThickness(
+  mesh: EditMesh,
+  maxWidth: number,
+  minimum = 1e-12,
+): Map<number, number> {
+  if (!(maxWidth > 0)) return new Map<number, number>();
+  const srcFaces = mesh.faces();
+  if (srcFaces.length === 0) return new Map<number, number>();
+  const synced = syncTsToRust(mesh);
+  if (!synced.ok) throw synced.error;
+  const store = synced.value;
+  try {
+    const raw = faceThicknessOnRustStore(store, maxWidth, minimum);
+    if (srcFaces.length === mesh.faceHighWater) return raw;
+    const mapped = new Map<number, number>();
+    for (const [rf, distance] of raw) {
+      const orig = srcFaces[rf];
+      if (orig !== undefined) mapped.set(orig, distance);
+    }
+    return mapped;
+  } finally {
+    store.dispose();
+  }
+}
+
+export { sideParameters } from './nurbs';

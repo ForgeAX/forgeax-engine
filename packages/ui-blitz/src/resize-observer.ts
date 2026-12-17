@@ -17,6 +17,7 @@ interface ResizeEntry {
 
 interface ResizeObservers {
   readonly ResizeObserver: typeof ResizeObserver;
+  collectTargetIds(out: Set<bigint>): void;
   flush(): void;
   dispose(): void;
 }
@@ -27,6 +28,7 @@ export function createResizeObservers(
 ): ResizeObservers {
   const active = new Set<UiResizeObserver>();
   let lastFlushedLayoutVersion = -1;
+  let lastFlushedLayoutEpoch = -1;
   let lastFlushedPixelRatio = -1;
   let hasUnmeasuredTargets = false;
 
@@ -57,11 +59,11 @@ export function createResizeObservers(
       active.delete(this);
     }
 
-    gather(): ResizeEntry[] {
+    gather(batchedMetrics?: Map<bigint, Float64Array>): ResizeEntry[] {
       const entries: ResizeEntry[] = [];
       const pixelRatio = getPixelRatio();
       for (const [target, observation] of this.targets) {
-        const entry = measure(target, pixelRatio);
+        const entry = measure(target, pixelRatio, batchedMetrics?.get(target.coreId));
         const size =
           observation.box === 'border-box'
             ? entry.borderBoxSize[0]
@@ -77,6 +79,10 @@ export function createResizeObservers(
       return entries;
     }
 
+    collectTargetIds(out: Set<bigint>): void {
+      for (const target of this.targets.keys()) out.add(target.coreId);
+    }
+
     deliver(entries: ResizeEntry[]): void {
       if (entries.length && active.has(this)) this.callback(entries, this);
     }
@@ -84,13 +90,22 @@ export function createResizeObservers(
 
   return {
     ResizeObserver: UiResizeObserver as unknown as typeof ResizeObserver,
+    collectTargetIds(out: Set<bigint>): void {
+      for (const observer of active) observer.collectTargetIds(out);
+    },
     flush(): void {
       if (active.size === 0) return;
       const pixelRatio = getPixelRatio();
-      const layoutVersion = dom.read('ResizeObserver', (core) => {
-        const fastCore = core as unknown as { layout_version?: () => number };
-        return typeof fastCore.layout_version === 'function' ? fastCore.layout_version() : -1;
-      });
+      const layoutEpoch = dom.layoutMutationEpoch;
+      if (
+        !hasUnmeasuredTargets &&
+        layoutEpoch === lastFlushedLayoutEpoch &&
+        pixelRatio === lastFlushedPixelRatio
+      ) {
+        return;
+      }
+      lastFlushedLayoutEpoch = layoutEpoch;
+      const layoutVersion = dom.getCoreLayoutVersion();
       if (
         !hasUnmeasuredTargets &&
         layoutVersion >= 0 &&
@@ -102,7 +117,29 @@ export function createResizeObservers(
       hasUnmeasuredTargets = false;
       lastFlushedLayoutVersion = layoutVersion;
       lastFlushedPixelRatio = pixelRatio;
-      const deliveries = Array.from(active, (observer) => [observer, observer.gather()] as const);
+      let batchedMetrics: Map<bigint, Float64Array> | undefined;
+      const uniqueIds = new Set<bigint>();
+      for (const observer of active) observer.collectTargetIds(uniqueIds);
+      // Pre-fetch active promoted canvas rects in the same single native batch call so
+      // `syncPromotedCanvases` hits the shared per-layout-version geometry cache in O(1).
+      const activeCanvases = dom.activeCanvases();
+      for (const canvas of activeCanvases) {
+        uniqueIds.add(canvas.coreId);
+      }
+      if (uniqueIds.size > 0) {
+        const shared = dom.getBatchedGeometry(Array.from(uniqueIds), pixelRatio);
+        if (shared !== undefined) {
+          batchedMetrics = new Map();
+          for (const id of uniqueIds) {
+            const full = shared.get(id);
+            if (full !== undefined) batchedMetrics.set(id, full.subarray(0, 7));
+          }
+        }
+      }
+      const deliveries = Array.from(
+        active,
+        (observer) => [observer, observer.gather(batchedMetrics)] as const,
+      );
       for (const [observer, entries] of deliveries) {
         try {
           observer.deliver(entries);
@@ -117,13 +154,16 @@ export function createResizeObservers(
   };
 }
 
-function measure(target: UiElement, pixelRatio: number): ResizeEntry {
-  const fast = target.realm.read('ResizeObserver', (core) => {
-    const fastCore = core as unknown as { resize_box_metrics?: (id: bigint) => Float64Array };
-    return typeof fastCore.resize_box_metrics === 'function'
-      ? fastCore.resize_box_metrics(target.coreId)
-      : undefined;
-  });
+function measure(target: UiElement, pixelRatio: number, precomputed?: Float64Array): ResizeEntry {
+  const fast =
+    precomputed !== undefined
+      ? precomputed
+      : target.realm.read('ResizeObserver', (core) => {
+          const fastCore = core as unknown as { resize_box_metrics?: (id: bigint) => Float64Array };
+          return typeof fastCore.resize_box_metrics === 'function'
+            ? fastCore.resize_box_metrics(target.coreId)
+            : undefined;
+        });
   let x: number;
   let y: number;
   let width: number;

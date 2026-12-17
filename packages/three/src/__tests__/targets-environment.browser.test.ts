@@ -164,8 +164,13 @@ it('writes HDR offscreen, resolves MSAA, samples in order, clears, resizes and r
     const pixels = displayPixels(oriented),
       top = (SIZE * 32 + 64) * 4,
       bottom = (SIZE * 96 + 64) * 4;
-    expect(pixels[top]).toBeGreaterThan(pixels[bottom] ?? 0);
-    expect(pixels[top + 2]).toBeLessThan(pixels[bottom + 2] ?? 0);
+    expect(pixels[top + 2]).toBeGreaterThan(pixels[bottom + 2] ?? 0);
+    expect(pixels[top]).toBeLessThan(pixels[bottom] ?? 0);
+    target.texture.flipY = true;
+    await readyFrames(renderer, scene, view);
+    const flipped = displayPixels(await renderer.captureFrame(scene, view));
+    expect(flipped[top]).toBeGreaterThan(flipped[bottom] ?? 0);
+    expect(flipped[top + 2]).toBeLessThan(flipped[bottom + 2] ?? 0);
   } finally {
     renderer.setRenderTarget(null);
     target.dispose();

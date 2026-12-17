@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // ensure-wasm.mjs — postinstall best-effort hydration of the codec pkg/ WASM.
-// Thin config over scripts/lib/ensure-wasm-lib.mjs (shared with -fbx, -wgpu-wasm).
+// Thin config over scripts/lib/ensure-wasm-lib.mjs (shared with -fbx, -render-wasm).
 //
-// Why no compile fallback here (matches -wgpu-wasm + -fbx): the basis_universal
+// Why no compile fallback here (matches -render-wasm + -fbx): the basis_universal
 // encoder is a multi-minute -O3 emcc compile; doing it inside `bun install`
 // would block every dependency install for minutes with no progress. The
 // compile fallback lives in Studio's setup.ts (fetch → build:wasm, with

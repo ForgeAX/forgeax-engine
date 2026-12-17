@@ -24,7 +24,6 @@ import {
 } from 'three';
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js';
 import { RectAreaLightTexturesLib } from 'three/addons/lights/RectAreaLightTexturesLib.js';
-import { evaluateProbeReference, type ProbeReferenceResult } from './probe-reference';
 
 export const LIGHTING_REFERENCE_WIDTH = 760;
 export const LIGHTING_REFERENCE_HEIGHT = 540;
@@ -36,12 +35,11 @@ const COOKIE_REFERENCE_SIZE = 1024;
 const IES_REFERENCE_MAP_WIDTH = 1024;
 export type CookieAssetVariant = 'quadrants' | 'opaque-white';
 
-export type LightingReferenceMode = 'rect' | 'ies' | 'cookie' | 'probe';
+export type LightingReferenceMode = 'rect' | 'ies' | 'cookie';
 export type LightingReferenceKind =
   | 'three-r184-native-webgl2-rect-area-plus-finite-range-adapter'
   | 'three-r184-native-webgpu-ies-rotational-symmetric-plus-type-c-analytic'
   | 'three-r184-native-webgl2-spot-cookie-plus-rgba-analytic'
-  | 'three-r184-lightprobe-sh9-not-native-local-volume'
   | 'three-r184-native-webgpu-spot-ies-cookie-shadow-combined'
   | 'three-r184-native-webgpu-recovery-lighting-baseline';
 
@@ -148,11 +146,6 @@ export interface LightingReferenceEvidence {
     readonly profileVariant: 'type-c-asymmetric-standalone' | 'rotationally-symmetric-compare';
   };
   readonly cookie?: { readonly samples: readonly CookieReferenceSample[]; readonly nativePath: 'three-r184-WebGL2-SpotLight-map' | 'three-r184-WebGPU-SpotLight-map' };
-  readonly probe?: {
-    readonly objects: readonly ProbeReferenceResult[];
-    readonly nativePath: 'three-r184-LightProbe-SH9';
-    readonly localVolumeSupport: 'not-native';
-  };
 }
 
 export interface ReferenceRenderReceipt {
@@ -325,9 +318,7 @@ export async function createLightingSceneManifest(
     ? 'three-r184-native-webgpu-ies-rotational-symmetric-plus-type-c-analytic'
     : mode === 'cookie'
       ? 'three-r184-native-webgl2-spot-cookie-plus-rgba-analytic'
-      : mode === 'probe'
-        ? 'three-r184-lightprobe-sh9-not-native-local-volume'
-        : 'three-r184-native-webgl2-rect-area-plus-finite-range-adapter';
+      : 'three-r184-native-webgl2-rect-area-plus-finite-range-adapter';
   const adapterProvenance = referenceAdapters(mode);
   return {
     ies,
@@ -382,7 +373,7 @@ export async function createLightingSceneManifest(
         cookieTextureSha256: await sha256Hex(cookie.data),
       },
       referenceKind,
-      three: { revision: 'r184', backend: mode === 'ies' ? 'webgpu' : mode === 'rect' || mode === 'cookie' || mode === 'probe' ? 'webgl2' : 'none' },
+      three: { revision: 'r184', backend: mode === 'ies' ? 'webgpu' : mode === 'rect' || mode === 'cookie' ? 'webgl2' : 'none' },
       adapterProvenance,
       exactProductHead: productHead,
     },
@@ -397,10 +388,6 @@ function referenceAdapters(mode: LightingReferenceMode): ReferenceAdapterProvena
   if (mode === 'cookie') return [
     { adapterId: 'three-r184-spot-light-map', implementation: 'three-native', backend: 'webgl2', source: 'three/src/lights/SpotLight.js + three/src/renderers/shaders/ShaderChunk/lights_fragment_begin.glsl.js', independentOfForgeaxKernel: true, semanticScope: 'native RGB projection; a fixed 256² product projection is sampled and RGBA alpha is folded into a dense 1024² reference RGB because Three ignores map alpha' },
     { adapterId: 'rgba-cookie-analytic-reference', implementation: 'analytic-reference', backend: 'cpu', source: 'parity-owned RGBA projection oracle', independentOfForgeaxKernel: true, semanticScope: 'alpha, aspect, roll, cone edge, backface' },
-  ];
-  if (mode === 'probe') return [
-    { adapterId: 'three-r184-light-probe', implementation: 'three-native', backend: 'webgl2', source: 'three/src/lights/LightProbe.js', independentOfForgeaxKernel: true, semanticScope: 'final SH9 rendering, no local-volume selection' },
-    { adapterId: 'finite-volume-probe-analytic-reference', implementation: 'analytic-reference', backend: 'cpu', source: 'parity-owned finite-volume numeric oracle', independentOfForgeaxKernel: true, semanticScope: 'strict active, scaled q, Q, alpha, C, S, SH_preblend, true E_sky residual' },
   ];
   return [{ adapterId: 'three-r184-rect-area-light-plus-product-range', implementation: 'three-native', backend: 'webgl2', source: 'three/src/lights/RectAreaLight.js + parity-owned finite-range fragment adapter', independentOfForgeaxKernel: true, semanticScope: 'native LTC geometry and BRDF with the product finite-range factor applied in the independent reference shader' }];
 }
@@ -429,14 +416,6 @@ export function buildLightingReferenceEvidence(mode: LightingReferenceMode, comp
     ];
     const samples = samplePoints.map(([x, y, z]) => evaluateCookieReference({ point: [x, y, z], aspect: COOKIE_SOURCE_WIDTH / COOKIE_SOURCE_HEIGHT, rollDeg: 22 }));
     return { referenceKind: 'three-r184-native-webgl2-spot-cookie-plus-rgba-analytic', adapters, falsifiers: ['cookie-rgb-projection', 'cookie-alpha', 'cookie-aspect', 'cookie-roll', 'cookie-cone-edge', 'cookie-backface'], cookie: { samples, nativePath: 'three-r184-WebGL2-SpotLight-map' } };
-  }
-  if (mode === 'probe') {
-    const probes = [
-      { identity: 'probe-red', position: [-2.7, 0, 0] as const, radius: 4.2, irradiance: [18 / 0.28209479177387814, 0.12 / 0.28209479177387814, 0.04 / 0.28209479177387814, ...new Array<number>(24).fill(0)] },
-      { identity: 'probe-blue', position: [2.7, 0, 0] as const, radius: 4.2, irradiance: [0.04 / 0.28209479177387814, 0.2 / 0.28209479177387814, 18 / 0.28209479177387814, ...new Array<number>(24).fill(0)] },
-    ];
-    const objects = Array.from({ length: 9 }, (_, index) => evaluateProbeReference({ objectKey: `probe-object-${index}`, position: [-4 + index, -0.05, 0], normal: [0, 0, 1], skyIrradiance: [0.176, 0.224, 0.336] }, probes));
-    return { referenceKind: 'three-r184-lightprobe-sh9-not-native-local-volume', adapters, falsifiers: ['probe-strict-active-boundary', 'probe-scaled-q', 'probe-sky-residual', 'probe-no-full-sky-add', 'probe-no-local-volume-in-three'], probe: { objects, nativePath: 'three-r184-LightProbe-SH9', localVolumeSupport: 'not-native' } };
   }
   return { referenceKind: 'three-r184-native-webgl2-rect-area-plus-finite-range-adapter', adapters, falsifiers: ['rect-single-sided', 'rect-finite-range'] };
 }
@@ -825,59 +804,6 @@ export function renderThreeRectReference(
 }
 
 const THREE_SH_L00_IRRADIANCE = 0.886227;
-const FORGEAX_SH_BAND_SCALE_TO_THREE = [1 / Math.PI, 3 / (2 * Math.PI), 4 / Math.PI] as const;
-
-export function buildThreeLightProbeSh(result: ProbeReferenceResult): number[] {
-  const coefficients = Array.from(result.SH_preblend, (value, index) => {
-    const band = index < 3 ? 0 : index < 12 ? 1 : 2;
-    return value * FORGEAX_SH_BAND_SCALE_TO_THREE[band];
-  });
-  coefficients[0] = (coefficients[0] ?? 0) + result.trueE_skyResidual[0] / THREE_SH_L00_IRRADIANCE;
-  coefficients[1] = (coefficients[1] ?? 0) + result.trueE_skyResidual[1] / THREE_SH_L00_IRRADIANCE;
-  coefficients[2] = (coefficients[2] ?? 0) + result.trueE_skyResidual[2] / THREE_SH_L00_IRRADIANCE;
-  return coefficients;
-}
-
-export function renderThreeProbeReference(
-  canvas: HTMLCanvasElement,
-  results: readonly ProbeReferenceResult[],
-  manifest: LightingSceneManifest,
-): ReferenceRenderReceipt {
-  if (results.length !== 9) throw new Error('probe reference requires nine object-specific results');
-  const renderer = new WebGLRenderer({ canvas, antialias: manifest.camera.antialias !== 'none' });
-  configureRenderer(renderer, canvas, manifest);
-  renderer.autoClear = false;
-  const clearColor = manifest.camera.clearColor;
-  const background = toneMappedBackgroundLinear(clearColor, manifest.exposure.value);
-  renderer.setClearColor(new Color().setRGB(background[0], background[1], background[2], LinearSRGBColorSpace), clearColor[3]);
-  renderer.clear();
-  const camera = setupCamera(manifest, canvas.width / canvas.height);
-  const material = new MeshStandardMaterial({
-    color: materialColor(manifest.materials.probe.baseColor, manifest.materials.colorSpace),
-    metalness: manifest.materials.probe.metallic,
-    roughness: manifest.materials.probe.roughness,
-  });
-  const sphereRadius = manifest.geometry.probeRow.radius;
-  for (const result of results) {
-    const scene = new Scene();
-    // Match HANDLE_SPHERE / BUILTIN_SPHERE's representation: the builtin is
-    // a unit sphere and ForgeAX applies the authored radius through Transform
-    // scale. Keeping that split also preserves the same f32 multiplication
-    // point at the vertex stage instead of baking radius into Three's CPU
-    // geometry attributes.
-    const sphere = new Mesh(new SphereGeometry(1, 16, 12), material);
-    sphere.scale.setScalar(sphereRadius);
-    sphere.position.set(result.position[0], result.position[1], result.position[2]);
-    const probe = new LightProbe();
-    probe.sh.fromArray(buildThreeLightProbeSh(result));
-    scene.add(sphere, probe);
-    // Keep depth across the per-object scenes. Each LightProbe is intentionally
-    // isolated to its receiver, but the receivers still share one physical
-    // depth buffer just like the product's single World render.
-    renderer.render(scene, camera);
-  }
-  return { backend: 'webgl2', referenceKind: 'three-r184-lightprobe-sh9-not-native-local-volume', rendered: true };
-}
 
 function createIesReferenceMap(profile: IesProfileAsset, spot: LightingSceneManifest['lighting']['spot']): any {
   const profileView = new DataView(profile.data.buffer, profile.data.byteOffset, profile.data.byteLength);

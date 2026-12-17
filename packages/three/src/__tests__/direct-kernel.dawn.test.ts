@@ -208,7 +208,7 @@ function sampleRgba(
 }
 
 describe('Three.js Direct-to-RenderKernel mode (Dawn WebGPU)', () => {
-  it('renders PBR + Unlit + InstancedMesh directly on Dawn WebGPU via WasmRenderKernel with zero ECS', {
+  it('renders PBR + Unlit + InstancedMesh directly on Dawn WebGPU via WasmWgpuRenderKernel with zero ECS', {
     timeout: 60000,
   }, async () => {
     const renderer = new WebGPURenderer({
@@ -284,7 +284,7 @@ describe('Three.js Direct-to-RenderKernel mode (Dawn WebGPU)', () => {
     timeout: 120000,
   }, async () => {
     const directDawnResult = await runModeBenchmark(
-      'direct-kernel (Dawn WebGPU / WasmRenderKernel)',
+      'direct-kernel (Dawn WebGPU / WasmWgpuRenderKernel)',
       async () => ({
         renderer: new WebGPURenderer({
           forgeax: { mode: 'direct-kernel', headless: true, shadowMapSize: 512 },

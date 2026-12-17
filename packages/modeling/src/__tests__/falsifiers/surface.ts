@@ -1,5 +1,5 @@
-import * as brep from '../../brep/index';
-import * as api from '../../index';
+import * as api from '../..';
+import * as brep from '../../brep';
 
 // The judging surface, derived from the built export namespaces rather than a hand-kept list.
 // A name is a judge when it reads as a check, measurement, report, gauge or quality verdict.

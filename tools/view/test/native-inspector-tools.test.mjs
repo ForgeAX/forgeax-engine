@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createBackendHost } from '@forgeax/engine-host';
+import { createBackendHost } from '@forgeax/engine-devkit/host';
 import workspacePlugin from '@forgeax/view-workspace-core/backend';
 import { createInspectorRequest, viewInspectorBackendPlugin } from '../packages/view-plugin-plugins/src/runtime.ts';
 

@@ -16,7 +16,6 @@ import {
 } from '@forgeax/modeling-kernel';
 import { maxOf, minOf, pushAll } from './arrays';
 import { BAKE_CHECKS, type BakeCheck } from './bake-checks';
-import { fromBase64, toBase64 } from './base64';
 import {
   type AtlasBleedReport,
   type AtlasGrid,
@@ -37,6 +36,7 @@ import {
   emissiveScale,
   finishBake,
   finishBakeWithFilter,
+  fromBase64,
   gridOf,
   mapRustBakeError,
   type PreparedBake,
@@ -45,6 +45,7 @@ import {
   resolveBakeCagePlan,
   resolveBakeCagePlanMeshes,
   runBakeJobMeshes,
+  toBase64,
   tsBakeBackend,
   unpackStackTuple,
 } from './compute/bake-ts';
@@ -91,16 +92,20 @@ import type { Tuple3 } from './geom';
 import type { LowpolyOptions } from './lowpoly';
 import type { TextureReference, TextureSink } from './materials';
 import type { CornerChannelName } from './mesh';
-import { decodeFxemToRustStore, type RustEditMeshStore } from './mesh-store-rust';
+import {
+  decodeFxemToRustStore,
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+} from './mesh-store-rust';
 import { Model, model } from './model';
 import { isCanonicalStore } from './model-rust-jobs';
 import { canExportInRust, encodeRustStoreFxem } from './model-rust-queries';
+import type { ValidationCode, ValidationReport } from './model-validation';
 import type { OpDiagnostic } from './ops';
 import type { Issue } from './report';
 import { sel } from './selectors';
 import { mipChain, packFloat32Texture, r16Texture } from './texture';
 import { defaultProtectMip } from './uv';
-import type { ValidationCode, ValidationReport } from './validate';
 
 export {
   type AtlasBleedReport,
@@ -202,7 +207,7 @@ export function dilateAtlas(options: DilateAtlasOptions): Result<DilateAtlasResu
     frame,
   });
   if (!res.ok) {
-    return err(modelingError('model-internal', res.error.reason, { field: res.error.field }));
+    return err(kernelErrorToModelingError(res.error));
   }
   const textures: Record<string, TextureAsset> = {};
   for (let i = 0; i < entries.length; i++) {
@@ -1550,7 +1555,7 @@ export interface BakeCookInput {
 
 /**
  * The `modeling-bake` NativeCooker: decodes a `bakeSources` entry, runs the bake job on
- * the TS backend (one run per distinct base, detail and settings; later maps of the
+ * the bundled Rust/WASM kernel (one run per distinct base, detail and settings; later maps of the
  * same bake reuse it) and returns the map as an ordinary texture payload. An optional
  * row executor shares bakeMapsParallel's exact kernel and returns asynchronously;
  * that path retains the per-cooker map memo, while job ByteCache reuse stays serial. A failed bake
@@ -2150,7 +2155,7 @@ function runRustCorrespondPrepared(
     analyticNeedRay: prepared.analytic?.needRay === true,
     overrides,
   });
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
   const out = res.value.value;
   if (!work.spend(out.workUnits)) return err(work.failure as ModelingError);
@@ -2347,7 +2352,7 @@ export function evaluateBakeMaps(
   const rustEvalParams = buildRustBakeParams(evalParams, rust.detailSlots, built.value.resampleTex);
   const remaining = Math.max(0, work.budget - work.units);
   const res = rustBakeEvalFull(rust.baker.handle, rustEvalParams, remaining);
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
   const ev = res.value.value;
   if (!work.spend(ev.workUnits)) return err(work.failure as ModelingError);

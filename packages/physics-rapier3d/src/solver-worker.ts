@@ -6,12 +6,8 @@ import {
   type PhysicsSolverTask,
 } from '@forgeax/engine-physics';
 import { err, ok } from '@forgeax/engine-types';
-import {
-  castNativeRay,
-  isolationKey,
-  readBodyDynamics,
-  toRapierVec3,
-} from './physics-entity-records.js';
+import { isRigidDynamic } from './body-type.js';
+import { castNativeRay, readBodyDynamics, toRapierVec3 } from './physics-entity-records.js';
 import { loadRapier3D } from './wasm-loader.js';
 
 export interface RapierSolverWorkerRequest {
@@ -28,7 +24,6 @@ export interface RapierSolverWorkerRequest {
     readonly handle: number;
   }[];
   readonly tasks: readonly PhysicsSolverTask[];
-  readonly isolatedBodyPairs: readonly (readonly [number, number])[];
 }
 
 export interface RapierSolverWorkerResponse {
@@ -87,7 +82,8 @@ export async function runRapierSolverWorker(
       if (!reading) return undefined;
       const body = nativeBody(input.entity),
         identity = bodies.get(input.entity);
-      return body?.isDynamic() &&
+      return body &&
+        isRigidDynamic(body) &&
         identity?.generation === input.generation &&
         input.fixedStep === request.solveStep
         ? body
@@ -190,18 +186,7 @@ export async function runRapierSolverWorker(
       }
       reading = false;
       raw.timestep = request.deltaSeconds;
-      const isolated = new Set(request.isolatedBodyPairs.map(([a, b]) => isolationKey(a, b)));
-      raw.step(
-        queue,
-        isolated.size === 0
-          ? undefined
-          : {
-              filterContactPair: (_a: number, _b: number, a: number, b: number) =>
-                isolated.has(isolationKey(a, b)) ? null : rapier.SolverFlags.COMPUTE_IMPULSES,
-              filterIntersectionPair: (_a: number, _b: number, a: number, b: number) =>
-                !isolated.has(isolationKey(a, b)),
-            },
-      );
+      raw.step(queue);
       raw.forEachRigidBody(
         (body: { resetForces(wake: boolean): void; resetTorques(wake: boolean): void }) => {
           body.resetForces(false);

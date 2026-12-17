@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gitHttpEnvironment } from '../lib/git-http-environment.mjs';
 import { hasExpandedSource } from '../lib/source-repository.mjs';
+import { cleanRetiredModelingSubmoduleCheckout } from './prepare-pnpm-workspace.mjs';
 
 export function prepareSourceCheckout(root = process.cwd(), path = 'third_party/wgpu') {
   if (!['third_party/wgpu', 'third_party/blitz', 'packages/modeling'].includes(path)) {
@@ -21,7 +23,15 @@ export function prepareSourceCheckout(root = process.cwd(), path = 'third_party/
       );
     return result.stdout.trim();
   };
-  const pin = checked(['ls-tree', 'HEAD', '--', path]).match(/^160000 commit ([a-f0-9]{40})\t/);
+  const sourceEntry = checked(['ls-tree', 'HEAD', '--', path]);
+  // Reused runners can retain nested Git metadata from the former Modeling submodule.
+  if (path === 'packages/modeling' && sourceEntry.startsWith('040000 tree ')) {
+    if (!existsSync(resolve(root, path, entry)))
+      throw new Error(`expanded-source-missing: ${path}/${entry}`);
+    cleanRetiredModelingSubmoduleCheckout(root);
+    return { path, status: 'expanded' };
+  }
+  const pin = sourceEntry.match(/^160000 commit ([a-f0-9]{40})\t/);
   if (!pin) throw new Error(`[source-checkout] missing gitlink: ${path}`);
   checked(['submodule', 'sync', '--', path]);
   checked(['submodule', 'update', '--init', '--depth=1', '--', path]);

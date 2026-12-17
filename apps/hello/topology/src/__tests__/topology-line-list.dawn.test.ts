@@ -1,0 +1,95 @@
+import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { World } from '@forgeax/engine-ecs';
+import {
+  createBoxGeometry,
+  createWireframeGeometry,
+} from '@forgeax/engine-geometry';
+import { Camera, MeshFilter, MeshRenderer, perspective } from '@forgeax/engine-render';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
+import { Transform } from '@forgeax/engine-scene';
+import { describe, expect, it } from 'vitest';
+
+describe('hello-topology line-list pipeline', () => {
+  it('routes public wireframe output to a non-indexed line-list draw', async () => {
+    const sourceResult = createBoxGeometry(1.4, 1.4, 1.4);
+    expect(sourceResult.ok).toBe(true);
+    if (!sourceResult.ok) return;
+    const geometryResult = createWireframeGeometry(sourceResult.value);
+    expect(geometryResult.ok).toBe(true);
+    if (!geometryResult.ok) return;
+    const geometry = geometryResult.value;
+    const submesh = geometry.submeshes[0];
+    expect(submesh).toBeDefined();
+    if (submesh === undefined) return;
+    expect(submesh.topology).toBe('line-list');
+    expect(submesh.indexCount).toBe(0);
+    expect(geometry.indices).toBeUndefined();
+
+    // The kernel reports the device it creates; its pipelines are created on that device.
+    const pipelineDescriptors: Array<{ readonly topology?: string | undefined }> = [];
+    const hostResult = await createKernelCompatRenderer(null, {
+      width: 64,
+      height: 64,
+      gpuDeviceObserver: {
+        deviceCreated(device: GPUDevice) {
+          const create = device.createRenderPipeline.bind(device);
+          device.createRenderPipeline = (descriptor) => {
+            pipelineDescriptors.push({ topology: descriptor.primitive?.topology });
+            return create(descriptor);
+          };
+          const createAsync = device.createRenderPipelineAsync.bind(device);
+          device.createRenderPipelineAsync = (descriptor) => {
+            pipelineDescriptors.push({ topology: descriptor.primitive?.topology });
+            return createAsync(descriptor);
+          };
+        },
+      },
+    });
+    if (!hostResult.ok) throw hostResult.error;
+
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const attached = hostResult.value.renderer.attach(world);
+    expect(attached.ok).toBe(true);
+    if (!attached.ok) return;
+    const meshHandle = assets.create(geometry).unwrap();
+    const materialHandle = assets.create({
+      kind: 'material',
+      passes: [{
+        name: 'Forward',
+        program: { module: 'forgeax::default-unlit' },
+        renderState: { tags: { LightMode: 'Forward' }, queue: 2000 },
+      }],
+      values: { baseColor: [0.1, 0.9, 1.0] },
+    }).unwrap();
+    const meshEntity = world.spawn(
+      { component: Transform, data: { quat: [0, 0, 0, 1] } },
+      { component: MeshFilter, data: { assetHandle: meshHandle } },
+      { component: MeshRenderer, data: { materials: [materialHandle] } },
+    );
+    expect(meshEntity.ok).toBe(true);
+    if (!meshEntity.ok) return;
+    const cameraEntity = world.spawn(
+      { component: Transform, data: { pos: [0, 0, 4], quat: [0, 0, 0, 1] } },
+      { component: Camera, data: perspective({ fov: Math.PI / 4, aspect: 1 }) },
+    );
+    expect(cameraEntity.ok).toBe(true);
+    if (!cameraEntity.ok) return;
+    for (let warmup = 0; warmup < 4; warmup += 1) {
+    expect(world.update(1 / 60).ok).toBe(true);
+      const warmupFrame = hostResult.value.renderer.draw({ source: attached.value });
+      expect(warmupFrame.ok).toBe(true);
+      await Promise.resolve();
+    }
+    expect(world.update(1 / 60).ok).toBe(true);
+    const frame = hostResult.value.renderer.draw({ source: attached.value });
+    expect(frame.ok).toBe(true);
+    expect(pipelineDescriptors).toEqual(
+      expect.arrayContaining([{ topology: 'line-list' }]),
+    );
+    expect(hostResult.value.renderer.inspect().perFramePassNames).toContain(
+      'standard-forward-opaque',
+    );
+    await hostResult.value.renderer.dispose();
+  });
+});

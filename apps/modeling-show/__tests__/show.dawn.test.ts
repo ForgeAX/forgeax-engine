@@ -71,7 +71,6 @@ function preparationEvidence(stage: DawnStage) {
   const inspection = () => {
     try {
       return renderer.inspect({
-        runtimeRequests: true,
         fields: [
           'state',
           'profile',
@@ -80,8 +79,6 @@ function preparationEvidence(stage: DawnStage) {
           'featureGraph',
           'featureDiagnostics',
           'renderScene',
-          'pipelineLibrary',
-          'backgroundPipelineLibraryState',
           'ssrDependencies',
           'standardLighting',
           'renderGraphGenerationAllocation',

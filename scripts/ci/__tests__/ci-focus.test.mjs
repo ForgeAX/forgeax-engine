@@ -541,11 +541,6 @@ test('source-only CI planner Focus skips package preparation and keeps every ass
     assert.deepEqual(plan.args, ['--test', selector]);
     assert.equal(focusBuildArgs(plan), undefined);
   }
-  const sdkCandidate = 'scripts/forgeax/__tests__/sdk-candidate-native-inputs.test.mjs';
-  assert.deepEqual(focusPlan('node', sdkCandidate), {
-    args: ['--test', sdkCandidate],
-    sourceOnly: true,
-  });
   assert.deepEqual(
     focusBuildArgs(focusPlan('node', 'scripts/ci/__tests__/rapier-release-payload.test.mjs')),
     ['scripts/build.mjs', '--packages-only'],
@@ -588,9 +583,8 @@ test('pure CPU unit owners do not cook unused Engine profiles', () => {
   for (const selector of [
     '@forgeax/engine-content',
     'packages/content/src/__tests__/content.test.ts',
-    '@forgeax/engine-naga',
     '@forgeax/engine-shader-compiler',
-    'packages/naga/src/__tests__/compose-import-reachability.unit.test.ts',
+    'packages/shader-compiler/src/__tests__/compose-import-reachability.unit.test.ts',
     'packages/shader-compiler/src/__tests__/frozen.unit.test.ts',
   ]) {
     const plan = focusPlan('unit', selector);

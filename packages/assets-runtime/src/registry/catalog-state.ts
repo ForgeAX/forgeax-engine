@@ -1,4 +1,3 @@
-import { err, ok, type Result } from '@forgeax/engine-rhi';
 import type {
   AssetLoadError,
   AssetPublicationEnvelope,
@@ -8,7 +7,13 @@ import type {
   CatalogRevisionPoint,
   RuntimeAssetBinding,
 } from '@forgeax/engine-types';
-import { AssetError, checkCatalogRevisionContinuity } from '@forgeax/engine-types';
+import {
+  AssetError,
+  checkCatalogRevisionContinuity,
+  err,
+  ok,
+  type Result,
+} from '@forgeax/engine-types';
 import type { CatalogSource } from '../catalog-source';
 import { freezeRuntimePayload } from '../internal/asset-data';
 import { type RuntimeCatalogRow, validateRuntimeRow } from '../internal/validate-runtime-row';

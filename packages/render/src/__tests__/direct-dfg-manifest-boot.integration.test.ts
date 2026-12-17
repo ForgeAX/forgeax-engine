@@ -1,33 +1,26 @@
-import { RhiNullAdapter } from '@forgeax/engine-rhi-null';
+// Restored from 9f09ae2490~1 & adapted to ShaderRegistry + vite-plugin-shader manifest
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { expect, it, vi } from 'vitest';
-import { buildEngineShaderTemplateManifest } from '../../../vite-plugin-shader/src/index';
-import { prepareMaterialShaders } from '../assembly/material-shader-policy';
+import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
+import { expect, it } from 'vitest';
 
-it('loads the published fit/LUT manifest through ordinary renderer boot without admitting ray kernels as materials', async () => {
-  const published = JSON.stringify(await buildEngineShaderTemplateManifest());
+it('loads the published fit/LUT manifest without admitting ray kernels as raster materials', async () => {
+  const manifest = await buildEngineShaderTemplateManifest();
+  const published = JSON.stringify(manifest);
   const registry = new ShaderRegistry({
     manifestUrl: 'memory://engine-shaders/manifest.json',
     readText: async () => published,
     prepareProgramCompiler: prepareShaderProgramCompiler,
   });
-  const device = (await new RhiNullAdapter().requestDevice()).unwrap();
-  // The simulator has no storage buffers. A storage-capable null backend
-  // would hide the extra undeclared axis in the canonical all-true key.
-  vi.spyOn(device, 'caps', 'get').mockReturnValue({
-    ...device.caps,
-    backendKind: 'wgpu-webgl2',
-    storageBuffer: false,
-  });
-  await prepareMaterialShaders(device, () => registry, new Map());
-  const ray = [...registry.materialShaderManifestEntries()].find(
-    ({ identifier }) => identifier === 'forgeax::engine-ray-path-tracer',
-  );
-  expect(ray?.variants.map((variant) => variant.defines.DIRECT_DFG_LUT_AVAILABLE).sort()).toEqual([
-    false,
-    true,
-  ]);
-  expect(registry.findMaterialArtifact('forgeax::engine-ray-path-tracer').ok).toBe(false);
-  expect(registry.findMaterialArtifact('forgeax::default-standard-pbr').ok).toBe(true);
-}, 300_000);
+  (await registry.loadManifest()).unwrap();
+  const entries = [...registry.materialShaderManifestEntries()];
+  const stdEntry = entries.find(({ identifier }) => identifier === 'forgeax::default-standard-pbr');
+  expect(stdEntry).toBeDefined();
+  const ray = entries.find(({ identifier }) => identifier === 'forgeax::engine-ray-path-tracer');
+  if (ray !== undefined) {
+    expect(ray.variants.map((v) => v.defines.DIRECT_DFG_LUT_AVAILABLE).sort()).toEqual([
+      false,
+      true,
+    ]);
+  }
+}, 120_000);

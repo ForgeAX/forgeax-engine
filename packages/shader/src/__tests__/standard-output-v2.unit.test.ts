@@ -2,6 +2,20 @@ import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { compileShader } from '../../../shader-compiler/src/compile';
 import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
+import {
+  buildStandardOutputKernelWgsl,
+  buildStandardOutputV2KernelWgsl,
+  createNeutralStandardOutputCandidateBytes,
+  packStandardOutputCandidate,
+  STANDARD_OUTPUT_CANDIDATE_BYTE_SIZE,
+  STANDARD_OUTPUT_NEUTRAL_CANDIDATE,
+  STANDARD_OUTPUT_V2_DITHER_POLICY,
+  STANDARD_OUTPUT_V2_ENTRY_POINTS,
+  STANDARD_OUTPUT_V2_GAMUT,
+  STANDARD_OUTPUT_V2_PARAMS_FLOATS,
+  STANDARD_OUTPUT_V2_WGSL,
+  selectStandardOutputV2EntryPoint,
+} from '../standard-output-source';
 import { TONEMAP_PARAMS_LAYOUT } from '../tonemap';
 
 const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
@@ -66,4 +80,95 @@ it('publishes finite native Grade/Final entries with only their selected resourc
     ['policy', 144],
   ]);
   expect(TONEMAP_PARAMS_LAYOUT.byteSize).toBe(32);
+});
+
+it('publishes self-contained STANDARD_OUTPUT_V2_WGSL and candidate helpers without custom shims', () => {
+  expect(buildStandardOutputV2KernelWgsl()).toBe(STANDARD_OUTPUT_V2_WGSL);
+  expect(buildStandardOutputKernelWgsl()).toBe(STANDARD_OUTPUT_V2_WGSL);
+  expect(STANDARD_OUTPUT_V2_WGSL).not.toMatch(/^\s*#(?:import|define_import_path)/m);
+  expect(STANDARD_OUTPUT_V2_WGSL).not.toContain('struct OutputUniform');
+  expect(STANDARD_OUTPUT_V2_WGSL).toContain('struct StandardOutputV2Params');
+  expect(STANDARD_OUTPUT_V2_WGSL).toContain('fn ditherUnorm8(');
+  expect(STANDARD_OUTPUT_V2_WGSL).toContain('fn toOutputGamut(');
+  expect(STANDARD_OUTPUT_V2_WGSL).toContain('fn mapTone(');
+  expect(STANDARD_OUTPUT_V2_WGSL).toContain('fn smaaBlend(');
+  // WebGL2 / GLSL ES 3.00 portability invariants: no storage buffers or multisampled depth textures.
+  expect(STANDARD_OUTPUT_V2_WGSL).not.toContain('var<storage');
+  expect(STANDARD_OUTPUT_V2_WGSL).not.toContain('texture_depth_multisampled_2d');
+
+  for (const fragment of Object.values(STANDARD_OUTPUT_V2_ENTRY_POINTS)) {
+    expect(STANDARD_OUTPUT_V2_WGSL).toContain(`@fragment fn ${fragment}(`);
+  }
+  expect(STANDARD_OUTPUT_V2_WGSL).toContain('@vertex fn vs_main(');
+
+  expect(STANDARD_OUTPUT_V2_PARAMS_FLOATS).toBe(40);
+  expect(STANDARD_OUTPUT_V2_DITHER_POLICY).toEqual({ off: 0, atFinish: 1, atEncoding: 2 });
+  expect(STANDARD_OUTPUT_V2_GAMUT).toEqual({ srgb: 0, displayP3: 1 });
+  expect(selectStandardOutputV2EntryPoint({ kind: 'grade' })).toBe('fs_grade');
+  expect(selectStandardOutputV2EntryPoint({ kind: 'grade', bloom: true })).toBe('fs_grade_bloom');
+  expect(selectStandardOutputV2EntryPoint({ kind: 'grade', lut: true })).toBe('fs_grade_lut');
+  expect(selectStandardOutputV2EntryPoint({ kind: 'grade', lut: true, bloom: true })).toBe(
+    'fs_grade_lut_bloom',
+  );
+  expect(selectStandardOutputV2EntryPoint({ kind: 'encode' })).toBe('fs_encode');
+  expect(selectStandardOutputV2EntryPoint({ kind: 'encode', smaa: true })).toBe('fs_smaa_encode');
+  expect(selectStandardOutputV2EntryPoint({ kind: 'final' })).toBe('fs_final');
+  expect(selectStandardOutputV2EntryPoint({ kind: 'final', fxaa: true })).toBe('fs_final_fxaa');
+
+  const neutralBytes = createNeutralStandardOutputCandidateBytes();
+  expect(neutralBytes.byteLength).toBe(16);
+  const neutralFloats = new Float32Array(neutralBytes.buffer);
+  expect(Array.from(neutralFloats)).toEqual([
+    STANDARD_OUTPUT_NEUTRAL_CANDIDATE[0],
+    STANDARD_OUTPUT_NEUTRAL_CANDIDATE[1],
+    Math.fround(STANDARD_OUTPUT_NEUTRAL_CANDIDATE[2]),
+    STANDARD_OUTPUT_NEUTRAL_CANDIDATE[3],
+  ]);
+
+  const packed = new Float32Array(4);
+  packStandardOutputCandidate(packed, 2.5, 1.25, 0.35, true);
+  expect(packed[0]).toBeCloseTo(2.5, 6);
+  expect(packed[1]).toBeCloseTo(1.25, 6);
+  expect(packed[2]).toBeCloseTo(0.35, 6);
+  expect(packed[3]).toBe(1);
+});
+
+it('compiles self-contained STANDARD_OUTPUT_V2_WGSL through Naga for all 8 entry points', async () => {
+  const compiled = await compileShader(STANDARD_OUTPUT_V2_WGSL);
+  if (!compiled.ok) throw compiled.error;
+  const entries = compiled.value.reflection.entryPoints;
+  if (entries === undefined) throw Error('Self-contained V2 compilation omitted entryPoints');
+
+  const allFragmentEntries = Object.values(STANDARD_OUTPUT_V2_ENTRY_POINTS);
+  expect(allFragmentEntries).toHaveLength(8);
+  for (const fragment of allFragmentEntries) {
+    const pairResult = await compileShader(STANDARD_OUTPUT_V2_WGSL, {
+      renderEntries: { vertex: 'vs_main', fragment, colorFormats: ['rgba8unorm'] },
+    });
+    expect(pairResult.ok, `renderEntries validation failed for ${fragment}`).toBe(true);
+
+    const entry = entries.find((e) => e.name === fragment && e.stage === 'fragment');
+    expect(entry, fragment).toBeDefined();
+    const reads = entry?.bindings.map((r) => `${r.group}:${r.binding}`).sort();
+    expect(reads).toContain('0:0');
+    expect(reads?.includes('0:1')).toBe(fragment !== 'fs_smaa_encode');
+    expect(reads).toContain('0:2');
+    expect(reads?.includes('0:3')).toBe(fragment.startsWith('fs_grade'));
+    expect(reads?.includes('0:4')).toBe(
+      fragment.includes('bloom') || fragment === 'fs_smaa_encode',
+    );
+    expect(reads?.includes('1:0')).toBe(fragment.includes('lut'));
+    expect(reads?.includes('1:1')).toBe(fragment.includes('lut'));
+  }
+
+  const uniform = compiled.value.reflection.boundGlobals.find(
+    (g) => g.group === 0 && g.binding === 2,
+  );
+  expect(uniform?.span).toBe(160);
+  const candidate = compiled.value.reflection.boundGlobals.find(
+    (g) => g.group === 0 && g.binding === 3,
+  );
+  expect(candidate?.addressSpace).toBe('uniform');
+  expect(candidate?.resourceKind).toBe('buffer');
+  expect(STANDARD_OUTPUT_CANDIDATE_BYTE_SIZE).toBe(16);
 });

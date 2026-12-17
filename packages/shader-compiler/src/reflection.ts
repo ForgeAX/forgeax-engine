@@ -1,11 +1,5 @@
 // reflection.ts — strict shader-reflection/3 reader and derived-interface check.
 
-import {
-  parseReflectionWithBindings,
-  type ShaderReflection,
-  type ShaderReflectionBoundGlobal,
-  type ShaderReflectionMember,
-} from '@forgeax/engine-naga';
 import type {
   BindGroupLayoutDescriptor,
   DerivedMaterialInterface,
@@ -13,6 +7,12 @@ import type {
   Result as MaterialResult,
 } from '@forgeax/engine-types';
 import { createMaterialError, err, MATERIAL_NUMERIC_LAYOUT, ok } from '@forgeax/engine-types';
+import {
+  parseReflectionWithBindings,
+  type ShaderReflection,
+  type ShaderReflectionBoundGlobal,
+  type ShaderReflectionMember,
+} from './naga/index.js';
 
 /**
  * Parse the BGL JSON string emitted by naga emit_reflection.
@@ -21,7 +21,7 @@ import { createMaterialError, err, MATERIAL_NUMERIC_LAYOUT, ok } from '@forgeax/
  * projection remains only as a downstream layout convenience; old raw arrays
  * and material-shaped projections are rejected by the Naga reader.
  *
- * Input = the @forgeax/engine-naga output format (byte-for-byte aligned with
+ * Input = the @forgeax/engine-shader-compiler/naga output format (byte-for-byte aligned with
  * @forgeax/engine-types.BindGroupLayoutDescriptor: label / entries / the 5 mutually
  * exclusive sub-dictionaries buffer / sampler / texture / storageTexture);
  * on failure throws SyntaxError, which the caller wraps as

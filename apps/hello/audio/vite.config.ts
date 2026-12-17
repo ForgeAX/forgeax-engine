@@ -1,10 +1,10 @@
 import { defineConfig } from 'vite';
-import { vitePluginRhiDebug } from '@forgeax/engine-vite-plugin-rhi-debug';
+import { vitePluginRhiDebug } from '@forgeax/engine-rhi-debug/vite';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { pluginPack, reloadAssetHost } from '@forgeax/engine-vite-plugin-pack';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
-import { audioImporter } from '@forgeax/engine-audio-webaudio/audio-importer';
+import { audioImporter } from '@forgeax/engine-audio/importer';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 import { optionalAssetPack } from '../../shared/src/optional-asset-pack.js';
 

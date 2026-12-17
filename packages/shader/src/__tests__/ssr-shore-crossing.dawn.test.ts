@@ -93,7 +93,8 @@ async function trace(
       [size, size],
     );
   }
-  const viewData = new Float32Array(352);
+  // The shared View includes a trailing lightFunctionAtlas vec4, unused by this probe.
+  const viewData = new Float32Array(1424 / Float32Array.BYTES_PER_ELEMENT);
   viewData.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1 / (FAR - NEAR), 0, 0, 0, FAR / (FAR - NEAR), 1]);
   // temporalProjection (orthographic), previous camera, then ssrParams: a
   // 4 m reach, THICKNESS metres, roughness cut 0.6, mode 1.

@@ -16,8 +16,21 @@ struct View {
   temporalPreviousViewProj : mat4x4<f32>, temporalProjection : vec4<f32>, temporalPreviousCameraPos : vec4<f32>,
 };
 
+#ifdef VOLUME_KERNEL_PIPELINE
+struct VolumeShadowArrayParams {
+  // x: hasDirShadow (0|1), y: dirCascadeCount, z: hasSpotShadow (0|1), w: spotLayerCount
+  counts : vec4<f32>,
+  // Spot shadow tile index [0..3] -> spotShadowMap array layer index (< 0 means unshadowed)
+  spotLayers : vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> view : View;
+@group(0) @binding(1) var shadowMap : texture_depth_2d_array;
+@group(0) @binding(2) var shadowSampler : sampler_comparison;
+#else
 @group(0) @binding(3) var shadowMap : texture_depth_2d_array;
 @group(0) @binding(4) var shadowSampler : sampler_comparison;
+#endif
 
 struct VolumeParams {
   bounds_min : vec4<f32>,
@@ -40,6 +53,15 @@ struct ClusterUniform {
 };
 
 struct VolumeSet { scene : VolumeParams, members : array<VolumeParams, 11>, };
+#ifdef VOLUME_KERNEL_PIPELINE
+@group(0) @binding(3) var<uniform> volume_set : VolumeSet;
+var<private> volume_params : VolumeParams;
+@group(0) @binding(4) var volume_froxel : texture_storage_2d_array<rgba8unorm, write>;
+@group(0) @binding(5) var<storage, read> light_data : array<DirectLightSlot>;
+@group(0) @binding(6) var<uniform> cluster_uniform : ClusterUniform;
+@group(0) @binding(7) var<uniform> shadow_params : VolumeShadowArrayParams;
+@group(0) @binding(8) var spotShadowMap : texture_depth_2d_array;
+#else
 @group(0) @binding(5) var<uniform> volume_set : VolumeSet;
 var<private> volume_params : VolumeParams;
 @group(0) @binding(6) var volume_froxel : texture_storage_2d_array<rgba8unorm, write>;
@@ -47,6 +69,7 @@ var<private> volume_params : VolumeParams;
 @group(0) @binding(8) var<uniform> cluster_uniform : ClusterUniform;
 @group(0) @binding(9) var spotShadowMap : texture_depth_2d_array;
 @group(0) @binding(0) var<uniform> view : View;
+#endif
 
 fn reconstruct_world(uv : vec2<f32>, depth : f32) -> vec3<f32> {
   // WebGPU NDC depth is already [0, 1]; only XY needs the [-1, 1] remap.
@@ -78,6 +101,34 @@ fn camera_view_depth(world_position : vec3<f32>) -> f32 {
   return select(max(clip.w, 0.0), max(orthographic_depth, 0.0), view.temporalProjection.z >= 0.5);
 }
 
+#ifdef VOLUME_KERNEL_PIPELINE
+fn sample_shadow_2d_array_pcf(
+  tex : texture_depth_2d_array,
+  samp : sampler_comparison,
+  tile_uv : vec2<f32>,
+  layer : i32,
+  ref_depth : f32,
+  half_width : i32,
+) -> f32 {
+  let dims = max(vec2<f32>(textureDimensions(tex, 0)), vec2<f32>(1.0));
+  let texel = vec2<f32>(1.0) / dims;
+  let uv_lo = texel * 0.5;
+  let uv_hi = vec2<f32>(1.0) - texel * 0.5;
+  let center_uv = clamp(tile_uv, uv_lo, uv_hi);
+  let hw = clamp(half_width, 0i, 2i);
+  var lit = 0.0;
+  var samples = 0.0;
+  for (var dy : i32 = -hw; dy <= hw; dy = dy + 1i) {
+    for (var dx : i32 = -hw; dx <= hw; dx = dx + 1i) {
+      let sample_uv = clamp(center_uv + vec2<f32>(f32(dx), f32(dy)) * texel, uv_lo, uv_hi);
+      lit = lit + textureSampleCompareLevel(tex, samp, sample_uv, layer, ref_depth);
+      samples = samples + 1.0;
+    }
+  }
+  return lit / max(samples, 1.0);
+}
+#endif
+
 fn volume_cascade(world_position : vec3<f32>, view_depth : f32) -> f32 {
   if (view.cascadeCount < 1.0) { return 1.0; }
   let count = u32(max(view.cascadeCount, 1.0));
@@ -97,6 +148,20 @@ fn volume_cascade(world_position : vec3<f32>, view_depth : f32) -> f32 {
   let projected = clip.xyz / max(abs(clip.w), 1e-5);
   let tile_uv = vec2<f32>(projected.x * 0.5 + 0.5, -projected.y * 0.5 + 0.5);
   if (!(tile_uv.x >= 0.0 && tile_uv.x <= 1.0 && tile_uv.y >= 0.0 && tile_uv.y <= 1.0 && projected.z >= 0.0 && projected.z <= 1.0)) { return 1.0; }
+#ifdef VOLUME_KERNEL_PIPELINE
+  if (shadow_params.counts.x < 0.5 || layer >= textureNumLayers(shadowMap)) { return 1.0; }
+  let filter_profile = clamp(u32(round(view.directionalShadowFilter.x)), 1u, 6u);
+  let half_width = select(
+    select(select(1i, 2i, filter_profile == 3u), 0i, filter_profile == 1u),
+    1i,
+    filter_profile >= 4u,
+  );
+  // Reverse-Z comparison (CompareFunction::Greater): add positive depthBias.
+  let ref_depth = projected.z + view.depthBias;
+  return sample_shadow_2d_array_pcf(
+    shadowMap, shadowSampler, tile_uv, i32(layer), ref_depth, half_width,
+  );
+#else
   let shadow_size = vec2<f32>(textureDimensions(shadowMap, 0));
   let filter_profile = clamp(u32(round(view.directionalShadowFilter.x)), 1u, 6u);
   if (filter_profile == 6u) {
@@ -117,6 +182,7 @@ fn volume_cascade(world_position : vec3<f32>, view_depth : f32) -> f32 {
     shadowMap, shadowSampler, tile_uv, i32(layer), 1.0 / shadow_size, projected.z,
     0.0, view.depthBias, 1.0, volume_kernel,
   );
+#endif
 }
 
 fn shadowAtlasTile(light : DirectLightSlot) -> i32 {
@@ -160,11 +226,26 @@ fn spot_shadow_visibility_at(world_position : vec3<f32>) -> f32 {
   if (any(local_uv < vec2<f32>(0.0)) || any(local_uv > vec2<f32>(1.0)) || projected.z < 0.0 || projected.z > 1.0) {
     return 1.0;
   }
+#ifdef VOLUME_KERNEL_PIPELINE
+  if (shadow_params.counts.z < 0.5) { return 1.0; }
+  let raw_layer = shadow_params.spotLayers[tile];
+  if (raw_layer < 0.0) { return 1.0; }
+  let spot_layer = u32(round(raw_layer));
+  if (spot_layer >= textureNumLayers(spotShadowMap)) { return 1.0; }
+  let pcf_width = i32(max((light.metadata.x >> 8u) & 0xffu, 1u));
+  let half_width = clamp((pcf_width - 1i) / 2i, 0i, 2i);
+  // Reverse-Z comparison (CompareFunction::Greater): add positive spot bias.
+  let ref_depth = projected.z + light.auxiliary.x;
+  return sample_shadow_2d_array_pcf(
+    spotShadowMap, shadowSampler, local_uv, i32(spot_layer), ref_depth, half_width,
+  );
+#else
   let shadow_size = vec2<f32>(textureDimensions(spotShadowMap, 0));
   return sample_shadow_2d_punctual(
     spotShadowMap, shadowSampler, local_uv, i32(tile), 1.0 / shadow_size, projected.z + light.auxiliary.x,
-    f32(max(light.metadata.x >> 8u, 1u)), local_uv * shadow_size, vec2<f32>(1.0),
+    f32(max((light.metadata.x >> 8u) & 0xffu, 1u)), local_uv * shadow_size, vec2<f32>(1.0),
   );
+#endif
 }
 
 fn shadow_visibility_at(world_position : vec3<f32>) -> f32 {

@@ -1,7 +1,9 @@
 import { loadRapier3D } from '@forgeax/engine-physics-rapier3d';
 import { expect, it } from 'vitest';
 import type { TempContactManifold } from '../pkg/rapier.mjs';
+import { describeDualBackend } from '../src/__tests__/support/dual-backend.js';
 
+describeDualBackend('native-default-event-hooks.test.ts', () => {
 type Mode = 'constant' | 'default' | 'reject' | 'getter-error' | 'raw-absent-this';
 async function replay(mode: Mode, sensor = false) {
   const R = await loadRapier3D();
@@ -50,7 +52,8 @@ async function replay(mode: Mode, sensor = false) {
     const pipeline = world.physicsPipeline.raw;
     const original = pipeline.stepWithEvents.bind(pipeline);
     pipeline.stepWithEvents = (...args: unknown[]) => {
-      args[11] = undefined;
+      // RawSoftBodySet is inserted before the event queue, so hookObject is argument 12.
+      args[12] = undefined;
       return original(...args);
     };
   }
@@ -157,4 +160,6 @@ it('direct raw callbacks retain execution with an absent this argument', async (
   const raw = await replay('raw-absent-this');
   expect(raw.calls).toBe(ordinary.calls);
   expect(raw.rows).toEqual(ordinary.rows);
+});
+
 });

@@ -5,8 +5,7 @@ import { resolve } from 'node:path';
 import { createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { ok } from '@forgeax/engine-types';
 import { ParticleEffectPlayer, VFX_PARTICLE_CORE_LAYOUT, vfxParticleCoreField } from '@forgeax/engine-vfx';
-import { decodeTape, buildFrameModel, openReplay, replayDeviceRequest, tapeDigest, readbackImage, toRgba8 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { decodeTape, buildFrameModel, openReplay, requestReplayBackend, tapeDigest, readbackImage, toRgba8 } from '@forgeax/engine-rhi-debug';
 import { fieldGuid } from '../src/field-guids.ts';
 import { initialPosition, dt } from './field-oracle.mjs';
 
@@ -110,13 +109,12 @@ export async function runFieldLifecycle(context) {
     const core = update.bindings.find(binding => binding.binding === 0);
     const field = update.bindings.find(binding => binding.binding === 17);
     assert(core?.resourceId && field?.resourceId);
-    const adapter = unwrap(await webgpu.rhi.requestAdapter());
-    const replayDevice = unwrap(await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits)));
-    const nativeReplayDevice = unwrap(replayDevice.nativeDevice());
+    const replayDevice = unwrap(await requestReplayBackend(tape, navigator.gpu));
+    const nativeReplayDevice = replayDevice.gpuDevice;
     assert.notEqual(nativeReplayDevice, device, 'replay uses a fresh physical device');
     let replay;
     try {
-      replay = unwrap(await openReplay(tape, { device: replayDevice, createShaderModule: webgpu.createShaderModule }));
+      replay = unwrap(await openReplay(tape, replayDevice));
       const read = unwrap(await replay.readResourceAtWork(core.resourceId, update.workIndex));
       writeFileSync(resolve(output, 'replacement-121-core.bin'), read.bytes);
       const data = new DataView(read.bytes.buffer, read.bytes.byteOffset, read.bytes.byteLength);

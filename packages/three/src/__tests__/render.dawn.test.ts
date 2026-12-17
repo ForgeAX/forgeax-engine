@@ -13,7 +13,7 @@ it('submits 60 compatibility frames and replays them on a fresh Dawn device', {
   const target = offscreenCanvas(SIZE);
   const renderer = new WebGPURenderer({
     canvas: target.canvas as unknown as OffscreenCanvas,
-    forgeax: { bundler: { shaderManifestUrl: url } },
+    forgeax: { headless: true, bundler: { shaderManifestUrl: url } },
   });
   try {
     await verifyRender(renderer);

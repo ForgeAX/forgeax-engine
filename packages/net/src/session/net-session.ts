@@ -50,7 +50,7 @@ export interface NetSessionClock {
   readonly schedule: (delayMs: number, callback: () => void) => { cancel(): void };
 }
 
-export type NetSessionResourceCounts = NetRecoverySnapshot['ownedResources'];
+type NetSessionResourceCounts = NetRecoverySnapshot['ownedResources'];
 
 export interface NetSessionConfig {
   readonly endpoint?: NetEndpoint;
@@ -276,6 +276,10 @@ export class NetSession {
     )
       this.#setRecovering();
     this.#clearTransportState(false);
+    this.#resetSequence();
+  }
+
+  #resetSequence(): void {
     this.#sequence = 0;
     this.#acknowledgedSequence = 0;
   }
@@ -315,7 +319,7 @@ export class NetSession {
     }
     this.#pendingConnect = undefined;
     if (this.#state.kind !== 'recovering') {
-      if (result.ok) result.value.close();
+      result.value.close();
       return;
     }
     this.#endpoint?.close();
@@ -323,8 +327,7 @@ export class NetSession {
     this.#lastError = undefined;
     // The first connector opens epoch zero; only an announced session resumes.
     if (this.#sessionAnnounced) this.#epoch += 1;
-    this.#sequence = 0;
-    this.#acknowledgedSequence = 0;
+    this.#resetSequence();
     this.#clearPublications();
     // Keep the replacement endpoint's first message behind one receive tick.
     // A connector may deliver peer-connected and the fresh baseline in the

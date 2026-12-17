@@ -21,13 +21,11 @@ describe('tool library reference', () => {
     }
   });
 
-  it('keeps one drawing per tool and no orphan files', () => {
+  it('keeps one drawing per tool', () => {
     const drawings = readdirSync(IMAGES)
       .filter((f) => f.endsWith('.svg'))
       .map((f) => f.slice(0, -4));
     expect(drawings.sort()).toEqual(rows.map((r) => r.id).sort());
-    const renders = readdirSync(join(IMAGES, 'render')).map((f) => f.replace(/\.png$/, ''));
-    for (const id of renders) expect(rows.some((r) => r.id === id)).toBe(true);
   });
 
   it('states the counts the table holds', () => {
@@ -41,9 +39,12 @@ describe('tool library reference', () => {
     expect(Number(header[4])).toBe(count('Not done: phase 2'));
   });
 
-  it('links every render that ships', () => {
-    for (const f of readdirSync(join(IMAGES, 'render'))) {
-      expect(DOC).toContain(`images/tool-library/render/${f}`);
+  it('ships exactly the documented tool renders', () => {
+    const links = [...DOC.matchAll(/\]\(images\/tool-library\/render\/(T-[\w-]+)\.png\)/g)];
+    for (const [, id] of links) {
+      expect(rows.some((row) => row.id === id)).toBe(true);
     }
+    const renders = readdirSync(join(IMAGES, 'render'));
+    expect(renders.sort()).toEqual(links.map(([, id]) => `${id}.png`).sort());
   });
 });

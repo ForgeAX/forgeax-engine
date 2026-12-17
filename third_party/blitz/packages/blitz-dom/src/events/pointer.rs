@@ -252,10 +252,21 @@ pub fn touch_action_pan_axes(doc: &BaseDocument, node_id: NodeId) -> (bool, bool
                 allow_y &= touch_action.intersects(pan_y_flags);
             }
 
-            let scrolls_x = matches!(style.clone_overflow_x(), Overflow::Scroll | Overflow::Auto)
-                && node.final_layout().scroll_width() > 0.0;
-            let scrolls_y = matches!(style.clone_overflow_y(), Overflow::Scroll | Overflow::Auto)
-                && node.final_layout().scroll_height() > 0.0;
+            let (sub_scrolls_x, sub_scrolls_y) = node
+                .subdoc()
+                .map(|sub| {
+                    let (_, max) = sub
+                        .inner()
+                        .scroll_state(crate::scrolling::ScrollTarget::Viewport, false);
+                    (max.x > 0.0, max.y > 0.0)
+                })
+                .unwrap_or((false, false));
+            let scrolls_x = (matches!(style.clone_overflow_x(), Overflow::Scroll | Overflow::Auto)
+                && node.final_layout().scroll_width() > 0.0)
+                || sub_scrolls_x;
+            let scrolls_y = (matches!(style.clone_overflow_y(), Overflow::Scroll | Overflow::Auto)
+                && node.final_layout().scroll_height() > 0.0)
+                || sub_scrolls_y;
             done_x |= scrolls_x;
             done_y |= scrolls_y;
 

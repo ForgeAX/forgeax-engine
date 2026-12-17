@@ -7,7 +7,7 @@ import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
 import { Camera } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { loadVfxGpuEffect, ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY, type VfxGpuEffectAsset } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 
 const HIT_VFX_PACKAGE_NAMESPACE = (() => {
   const parsed = PackageId.parse('019fb264-1000-7000-8000-000000000010');

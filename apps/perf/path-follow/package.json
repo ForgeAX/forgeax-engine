@@ -13,7 +13,6 @@
   "dependencies": {
     "@forgeax/engine-app": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
-    "@forgeax/engine-path": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
@@ -24,15 +23,16 @@
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/apps-shared": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
-    "@forgeax/engine-physics-rapier3d": "workspace:*"
+    "@forgeax/engine-physics-rapier3d": "workspace:*",
+    "@forgeax/engine-navigation": "workspace:*"
   },
   "devDependencies": {
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "vite": "8.3.5",
-    "@forgeax/engine-devkit": "workspace:*"
+    "@forgeax/engine-devkit": "workspace:*",
+    "@forgeax/engine-rhi-debug": "workspace:*"
   },
   "forgeax": {
     "metrics": {

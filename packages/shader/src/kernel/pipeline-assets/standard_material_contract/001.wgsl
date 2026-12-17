@@ -1,0 +1,1 @@
+@location(__FX_TPL_0__) provided in vertex buffers

@@ -1,30 +1,30 @@
 // Main-thread App assembly is loaded after the browser selects its execution realm.
 import { type AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { type AudioBackend, createAudioIntentBackend } from '@forgeax/engine-audio';
-import type { DebugDrawSource } from '@forgeax/engine-debug-draw';
 import { createWorldContext, World, worldPlugin } from '@forgeax/engine-ecs';
 import type { InputBackend } from '@forgeax/engine-input';
 import { PHYSICS_STARTUP_OPTIONS } from '@forgeax/engine-physics';
 import type { Platform } from '@forgeax/engine-platform';
-import { createBrowserPlatform } from '@forgeax/engine-platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine-platform/browser';
 import type { Context, Fiber, Plugin } from '@forgeax/engine-plugin';
 import { createProfiler } from '@forgeax/engine-profiler';
 import type { Renderer } from '@forgeax/engine-render';
-import type { RendererHostAssembly } from '@forgeax/engine-render/internal/construct-renderer';
+import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
+import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
 import type { CaptureFrameOptions, RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import * as engineRuntimeModule from '@forgeax/engine-runtime';
 import { createDevImportTransport, EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   type BuildAppArgs,
   buildApp,
   createFrameInspectionRef,
   type FrameInspectionRef,
+  makeLocalExecutionControl,
   type PluginProjectionBridge,
   startRemoteServer,
 } from './app-assembly';
-import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from './assets-runtime-assembly';
+import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from './asset-runtime-catalog';
 import type { BrowserExecutionContext } from './browser';
 import {
   publishBrowserFrameCompleted,
@@ -37,37 +37,35 @@ import {
   refreshCanvasDeviceLimit,
   syncCanvasDrawingBuffer,
 } from './canvas-sizing';
-import type { ConfiguredAppOptions } from './configuration-host';
+import type { ConfiguredAppOptions } from './configuration-core';
 import { AppError, makeAppError } from './errors';
 import {
   activateExecutionRoot,
-  createExecutionReport,
   executionBootstrapHostPlugin,
   type PreparedExecutionBootstrap,
   prepareBootstrapEntry,
-  selectExecutionWorkers,
-  unavailableExecutionCapabilities,
 } from './execution';
 import { createBrowserTaskPool } from './execution/browser-task-worker';
-import { createLocalExecutionControl, type LocalExecutionControl } from './execution/control';
+import type { LocalExecutionControl } from './execution/control';
 import { RENDER_HOST_FIELDS, rendererStartupFields } from './execution/protocol';
 import { createAppHostAudio } from './host-audio';
+import { engineProfile } from './internal/engine-profile';
 import { attachInputAuto, type InputAttachHandle } from './internal/input-attach';
-import { mainEngineProfile } from './internal/main-engine-profile';
+import { createKernelDeviceRecorder } from './internal/kernel-device-recorder';
 import { remoteServerPlugin } from './internal/remote-server-plugin';
 import {
   createRhiCapture,
-  createRhiInstrumentation,
-  mergeRhiInstrumentation,
   type RhiCapture,
   subscribeRhiCaptureSubmitted,
 } from './internal/rhi-capture';
+import { constructKernelBrowserRendererHost } from './kernel-compat-browser-host';
 import { levelServicePlugin } from './levels/level-service';
 import { stageLocalAppLevels } from './levels/local-app-levels';
-import { createRenderFeatureHost, type RenderFeatureHost } from './renderer-plugin';
+import type { RenderFeatureHost } from './renderer-plugin';
 import type {
   App,
   AppHostAdapter,
+  AppWater,
   BrowserRemoteBridgeAdapter,
   BundlerOptions,
   CanvasAppError,
@@ -186,8 +184,10 @@ export async function createLocalBrowserApp(
     return fiber;
   };
   const pluginPrograms = preparedExecutionBootstrap?.pluginPrograms ?? opts?.pluginPrograms;
-  const profile = mainEngineProfile({
+  const water = appWaterFor(opts, preparedExecutionBootstrap);
+  const profile = engineProfile({
     renderer,
+    ...(water === undefined ? {} : { water }),
     assetAssembly,
     pluginPrograms,
     runtimePacks: runtimePacks.options,
@@ -198,6 +198,7 @@ export async function createLocalBrowserApp(
     input: inputBackend,
     inputDispose: inputHandle?.cleanup,
     inputMap: opts?.inputMap,
+    pointerSurfaceSize: () => canvas,
     onDebugDrawReady: (value) => {
       debugDraw = value;
     },
@@ -240,6 +241,7 @@ export async function createLocalBrowserApp(
     world,
     frameInspection,
     audioBackend,
+    renderer,
   );
 
   // Remote eval server auto-start (deferred until World is available).
@@ -419,12 +421,12 @@ function rendererOptionsFor(
   return {
     ...rendererStartupFields(opts, RENDER_HOST_FIELDS),
     ...rendererStartupFields(opts, [
-      'rhi',
       'profiler',
       'standardProfile',
       'viewportOutput',
       'featureTextureReadbackBudgetBytes',
-      'rhiInstrumentation',
+      'gpuDeviceObserver',
+      'deviceFaults',
       'shadowWorkload',
       'gpuPassTiming',
       'captureReflectionFallbackReadback',
@@ -451,11 +453,8 @@ interface RhiDebugHost {
   readonly global: RhiDebugGlobal;
 }
 
-/** Route renderer options through an attached recorder and expose its capture. */
-function adoptRhiDebugRecorder(
-  rendererOpts: import('@forgeax/engine-render').RendererOptions,
-  attachment: RecorderAttachment,
-): RhiDebugHost {
+/** Expose the capture entry of an attached recorder. */
+function rhiDebugHostFor(attachment: RecorderAttachment): RhiDebugHost {
   const capture = createRhiCapture(attachment);
   const global: RhiDebugGlobal = {
     async captureFrame(options, onSubmitted) {
@@ -468,13 +467,6 @@ function adoptRhiDebugRecorder(
       }
     },
   };
-  Object.assign(rendererOpts, {
-    rhi: attachment.backend.rhi,
-    rhiInstrumentation: mergeRhiInstrumentation(
-      createRhiInstrumentation(attachment),
-      rendererOpts.rhiInstrumentation,
-    ),
-  });
   markRendererBootstrapStage('rhi-debug-attached');
   return { attachment, capture, global };
 }
@@ -497,57 +489,95 @@ interface BrowserRendererHost {
   readonly assets: AssetRegistry | undefined;
 }
 
-// createRenderer failures resolve as Result.err(EngineEnvironmentError)
-// (AC-01 / research section 2.2): rhi pack load failure or all WebGPU
-// channels unavailable forward the original EngineEnvironmentError instance
-// verbatim to preserve the .detail.webgpuError surface. Any other unexpected
-// throw is also forwarded to keep the contract honest (AI users walk the union
-// discriminant rather than parse error.message strings).
-async function constructBrowserRendererHost(
+interface BrowserRendering extends BrowserRendererHost {
+  readonly assetAssembly: AssetRuntimeAssembly | undefined;
+  readonly rhiDebug: RhiDebugHost | undefined;
+}
+
+async function constructKernelBrowserHostWithBootstrap(
   canvas: HTMLCanvasElement,
   rendererOpts: import('@forgeax/engine-render').RendererOptions,
   bundler: BundlerOptions | undefined,
   preparedExecutionBootstrap: PreparedExecutionBootstrap | undefined,
+  assets: AssetRegistry | undefined,
   canvasPixelRatio: number | undefined,
+  water: AppWater | undefined,
+  gpuDeviceObserver?: Parameters<typeof constructKernelBrowserRendererHost>[4],
 ): Promise<Result<BrowserRendererHost, EngineEnvironmentError>> {
-  try {
-    markRendererBootstrapStage('renderer-host-start');
-    const constructed = await constructRuntimeRendererHost(canvas, rendererOpts, bundler);
-    if (!constructed.ok) throw constructed.error;
-    const initialized = await constructed.value.initialization;
-    if (!initialized.ok) {
-      constructed.value.renderer.dispose();
-      throw initialized.error;
-    }
-    const renderer = constructed.value.renderer;
-    if (rendererOpts.standardProfile?.quality === undefined)
-      await preparedExecutionBootstrap?.configureRenderer?.(renderer);
-    refreshCanvasDeviceLimit(canvas, renderer, canvasPixelRatio);
-    const host: BrowserRendererHost = {
-      renderer,
-      debugDrawHost: constructed.value.debugDrawHost,
-      featureHost: createRenderFeatureHost(constructed.value.featureHost),
-      assets: constructed.value.assets,
-    };
-    markRendererBootstrapStage('renderer-initialized');
-    return ok(host);
-  } catch (e: unknown) {
+  markRendererBootstrapStage('renderer-host-start');
+  const host = await constructKernelBrowserRendererHost(
+    canvas,
+    rendererOpts,
+    bundler,
+    assets,
+    gpuDeviceObserver,
+    water?.kernel,
+  );
+  if (!host.ok) {
     markRendererBootstrapStage('renderer-host-failed', {
-      message: e instanceof Error ? e.message : String(e),
+      message: host.error.message,
     });
-    if (e instanceof EngineEnvironmentError) return err(e);
-    const detail = e instanceof Error ? e : new Error(String(e));
+    return host;
+  }
+  try {
+    if (rendererOpts.standardProfile?.quality === undefined) {
+      await preparedExecutionBootstrap?.configureRenderer?.(host.value.renderer);
+    }
+    refreshCanvasDeviceLimit(canvas, host.value.renderer, canvasPixelRatio);
+    markRendererBootstrapStage('renderer-initialized');
+    return host;
+  } catch (cause: unknown) {
+    await host.value.renderer.dispose();
+    markRendererBootstrapStage('renderer-host-failed', {
+      message: cause instanceof Error ? cause.message : String(cause),
+    });
+    if (cause instanceof EngineEnvironmentError) return err(cause);
+    const detail = cause instanceof Error ? cause : new Error(String(cause));
     return err(
-      new EngineEnvironmentError('renderer construction failed', {
+      new EngineEnvironmentError('kernel compat renderer bootstrap failed', {
         webgpuError: detail,
       }),
     );
   }
 }
 
-interface BrowserRendering extends BrowserRendererHost {
-  readonly assetAssembly: AssetRuntimeAssembly | undefined;
-  readonly rhiDebug: RhiDebugHost | undefined;
+type GpuDeviceObserver = NonNullable<
+  import('@forgeax/engine-render').RendererOptions['gpuDeviceObserver']
+>;
+
+/** The App recorder sees the device first, then the observer the host passed in. */
+function observeBoth(
+  recorder: GpuDeviceObserver | undefined,
+  host: GpuDeviceObserver | undefined,
+): GpuDeviceObserver | undefined {
+  if (recorder === undefined || host === undefined) return recorder ?? host;
+  return {
+    async deviceCreated(device) {
+      await recorder.deviceCreated(device);
+      await host.deviceCreated(device);
+    },
+    frameSubmitted() {
+      recorder.frameSubmitted?.();
+      host.frameSubmitted?.();
+    },
+    deviceRetired(reason) {
+      recorder.deviceRetired?.(reason);
+      host.deviceRetired?.(reason);
+    },
+    // Where no device exists either side may ask for the journal; both then read the same one.
+    ...(recorder.journalBudgetBytes === undefined && host.journalBudgetBytes === undefined
+      ? {}
+      : {
+          journalBudgetBytes: Math.max(
+            recorder.journalBudgetBytes ?? 0,
+            host.journalBudgetBytes ?? 0,
+          ),
+        }),
+    journalCreated(read) {
+      recorder.journalCreated?.(read);
+      host.journalCreated?.(read);
+    },
+  };
 }
 
 /** Renderer realm: renderer options, optional recorder, renderer host and asset runtime. */
@@ -561,17 +591,27 @@ async function constructBrowserRendering(
   // The host explicitly supplies this optional capability. Tool adapters own
   // the decision to make it available; renderer lifecycle remains here.
   let rhiDebug: RhiDebugHost | undefined;
-  if (bundler?.attachRhiRecorder !== undefined) {
-    const attachment = await bundler.attachRhiRecorder(rendererOpts);
-    rhiDebug = adoptRhiDebugRecorder(rendererOpts, attachment);
-  }
-  const host = await constructBrowserRendererHost(
+  // A kernel that owns its device is recorded at the WebGPU device it reports: its own, or on
+  // WebGL2 its WebGPU twin's. On WebGL2 with no WebGPU on the host the capture is the kernel's
+  // call journal.
+  const deviceRecorder =
+    bundler?.attachGpuDeviceRecorder !== undefined
+      ? createKernelDeviceRecorder(
+          () => canvas.getContext('webgpu') ?? undefined,
+          bundler.attachGpuDeviceRecorder,
+        )
+      : undefined;
+  const host = await constructKernelBrowserHostWithBootstrap(
     canvas,
     rendererOpts,
     bundler,
     preparedExecutionBootstrap,
+    opts?.assets,
     opts?.canvasPixelRatio,
+    appWaterFor(opts, preparedExecutionBootstrap),
+    observeBoth(deviceRecorder?.observer, rendererOpts.gpuDeviceObserver),
   );
+  if (deviceRecorder?.attached() === true) rhiDebug = rhiDebugHostFor(deviceRecorder.attachment);
   if (!host.ok) {
     releaseRhiDebugHost(rhiDebug);
     return err(host.error);
@@ -677,6 +717,14 @@ function browserHostServicePlugins(
   return plugins;
 }
 
+/** Water, like the user plugins, comes from the local options or from the prepared bootstrap. */
+function appWaterFor(
+  opts: CreateAppOptions | undefined,
+  preparedExecutionBootstrap: PreparedExecutionBootstrap | undefined,
+): AppWater | undefined {
+  return preparedExecutionBootstrap === undefined ? opts?.water : preparedExecutionBootstrap.water;
+}
+
 /** User plugins come from the local options, or from the prepared bootstrap module. */
 function browserUserPlugins(
   canvas: HTMLCanvasElement,
@@ -686,12 +734,16 @@ function browserUserPlugins(
   inputBackend: InputBackend | undefined,
 ): readonly Plugin[] {
   if (preparedExecutionBootstrap === undefined) return opts?.plugins ?? [];
+  opts?.bindLocalConfigurationRenderer?.(renderer);
   return [
     executionBootstrapHostPlugin(
       {
         canvas,
         drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }),
         renderTargets: renderer,
+        ...(opts?.configurationControl === undefined
+          ? {}
+          : { configuration: opts.configurationControl }),
         ...(opts?.execution?.bootstrapPort === undefined
           ? {}
           : { port: opts.execution.bootstrapPort }),
@@ -773,27 +825,14 @@ function createBrowserExecutionControl(
   world: World,
   frameInspection: FrameInspectionRef,
   audioBackend: AudioBackend | undefined,
+  renderer: Renderer,
 ): LocalExecutionControl {
-  return createLocalExecutionControl(
-    executionContext === undefined
-      ? createExecutionReport(
-          unavailableExecutionCapabilities('local assembly'),
-          selectExecutionWorkers({
-            workers: { engine: false },
-            capabilities: unavailableExecutionCapabilities('local assembly'),
-          }).unwrap(),
-          world.execution,
-        )
-      : createExecutionReport(
-          executionContext.capabilities,
-          executionContext.selection,
-          world.execution,
-        ),
-    {
-      ...(audioBackend === undefined ? {} : { audio: () => audioBackend.getState() }),
-      world: () => world.execution,
-      frame: () => frameInspection.current(),
-    },
+  return makeLocalExecutionControl(
+    world,
+    audioBackend,
+    frameInspection,
+    executionContext,
+    renderer,
   );
 }
 

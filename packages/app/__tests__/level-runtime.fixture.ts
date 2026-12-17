@@ -14,11 +14,10 @@ import {
   perspective,
 } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import type { Level, LevelService } from '@forgeax/engine-app';
 import type { LevelRenderSelection } from '../src/levels/candidate-render-source';
 import { LEVEL_STREAMING_SOURCE_COMPONENTS } from '../src/levels/source-preflight';
-import type { installDerivedStreamingFixture } from './world-streaming-derived.fixture';
 
 export interface LevelFixtureStatus {
   phase?: string;
@@ -29,7 +28,6 @@ export interface LevelFixtureStatus {
   error?: string;
   failure?: string;
   cleanupFailure?: string;
-  derived?: ReturnType<ReturnType<typeof installDerivedStreamingFixture>['request']>['derived'];
   renderSelection?: LevelRenderSelection | undefined;
 }
 

@@ -32,7 +32,6 @@ const STANDARD_COVERAGE_UNUSED_AXES = [
   'ATMOSPHERE_AVAILABLE',
   'CLUSTER_FORWARD_AVAILABLE',
   'EXTENDED_LIGHTING_AVAILABLE',
-  'PROBE_BLEND_AVAILABLE',
   'PROJECTOR_AVAILABLE',
   'REFLECTION_FALLBACK_AVAILABLE',
   'FORWARD_INLINE_SSR',
@@ -90,12 +89,6 @@ export const VARIANT_PERMUTATION_RULES: readonly VariantPermutationRule[] = [
     value: false,
     when: { EXTENDED_LIGHTING_AVAILABLE: false },
     reason: 'the atmosphere sampled-texture limit is above the extended-lighting limit',
-  },
-  {
-    axis: 'PROBE_BLEND_AVAILABLE',
-    value: false,
-    when: { STORAGE_BUFFER_AVAILABLE: false },
-    reason: STORAGE_REQUIRED,
   },
   {
     axis: 'EXTENDED_LIGHTING_AVAILABLE',
@@ -260,12 +253,6 @@ export const VARIANT_PERMUTATION_RULES: readonly VariantPermutationRule[] = [
   {
     axis: 'DIRECTIONAL_SHADOW_SIMPLE',
     value: false,
-    when: { PROBE_BLEND_AVAILABLE: true, LEAN_LIGHTING: true },
-    reason: 'probe-blend draws retain full lighting on the simple receiver (publication budget)',
-  },
-  {
-    axis: 'DIRECTIONAL_SHADOW_SIMPLE',
-    value: false,
     when: { STORAGE_BUFFER_AVAILABLE: false },
     reason: 'the no-storage lane keeps the general receiver (publication budget)',
   },
@@ -293,7 +280,6 @@ export const VARIANT_PERMUTATION_RULES: readonly VariantPermutationRule[] = [
       { ALPHA_MASK: true },
       { VISIBLE_SURFACE_AVAILABLE: true },
       { TRANSMISSION_AVAILABLE: true },
-      { PROBE_BLEND_AVAILABLE: true },
       { STORAGE_BUFFER_AVAILABLE: false },
       { CLIPPING_PLANES: true },
       { LOD_DITHER: true },

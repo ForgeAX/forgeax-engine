@@ -1,6 +1,10 @@
 import {
+  ACESFilmicToneMapping,
   AdditiveBlending,
+  ArrayCamera,
   BoxGeometry,
+  Color,
+  CubeCamera,
   DataTexture,
   DataUtils,
   DirectionalLight,
@@ -10,12 +14,17 @@ import {
   Matrix4,
   MeshStandardMaterial,
   NoToneMapping,
+  OrthographicCamera,
   PerspectiveCamera,
+  RenderTarget,
   RGBAFormat,
   Scene,
   Texture,
   Vector2,
+  Vector3,
   Vector4,
+  WebGLCoordinateSystem,
+  WebGPUCoordinateSystem,
 } from 'three/src/Three.Core.js';
 import {
   abs,
@@ -73,6 +82,7 @@ import {
   auditDirectMaterialCold,
   DirectCompatibilityLedger,
 } from '../direct/direct-compat-ledger';
+import { captureDirectCubeEnvironment } from '../direct/direct-cube-capture';
 import {
   packDirectNodeSurfaceExtraParams,
   prepareDirectNodeSurface,
@@ -131,6 +141,251 @@ describe('RenderPipeline TSL Fn/PassTextureNode graph discovery', () => {
     expect(calls[0]?.post.fxaa).toBe(true);
     expect(calls[1]?.scene).toBe(mainScene);
     pipeline.dispose();
+  });
+
+  it('recompiles cached TSL post plan when renderer.toneMapping changes without toggling needsUpdate', () => {
+    const mainScene = new Scene();
+    const camera = new PerspectiveCamera(60, 16 / 9, 0.1, 100);
+    const scenePass = pass(mainScene, camera);
+    const colorTex = scenePass.getTextureNode('output');
+    const output = Fn(() => vec4(colorTex.sample(screenUV).rgb, 1))();
+
+    const plans: unknown[] = [];
+    const fakeRenderer = {
+      toneMapping: NoToneMapping,
+      [renderThreePostProcessing](_scene: unknown, _cam: unknown, post: ThreePostProcessing) {
+        plans.push(post.tslPostGraph);
+      },
+    } as unknown as WebGPURenderer & { toneMapping: number };
+
+    const pipeline = new RenderPipeline(fakeRenderer, output);
+    pipeline.outputColorTransform = true;
+    pipeline.render();
+    pipeline.render();
+    expect(plans).toHaveLength(2);
+    expect(plans[0]).toBeDefined();
+    expect(plans[1]).toBe(plans[0]);
+
+    fakeRenderer.toneMapping = ACESFilmicToneMapping;
+    pipeline.render();
+    expect(plans).toHaveLength(3);
+    expect(plans[2]).toBeDefined();
+    expect(plans[2]).not.toBe(plans[0]);
+    pipeline.dispose();
+  });
+
+  it('compiles a raw passthrough TSL post graph for bare pass(scene, camera) when outputColorTransform is false', () => {
+    const mainScene = new Scene();
+    const camera = new PerspectiveCamera(60, 16 / 9, 0.1, 100);
+    const scenePass = pass(mainScene, camera);
+
+    const posts: ThreePostProcessing[] = [];
+    const fakeRenderer = {
+      toneMapping: ACESFilmicToneMapping,
+      [renderThreePostProcessing](_scene: unknown, _cam: unknown, post: ThreePostProcessing) {
+        posts.push(post);
+      },
+    } as unknown as WebGPURenderer;
+
+    const pipeline = new RenderPipeline(fakeRenderer, scenePass);
+    pipeline.outputColorTransform = false;
+    pipeline.render();
+    const planBare = posts[0]?.tslPostGraph;
+    expect(planBare).toBeDefined();
+    expect(planBare?.outputColorTransform).toBe(false);
+    expect(planBare?.passes).toHaveLength(1);
+    const pass0 = planBare?.passes[0];
+    expect(pass0?.kind).toBe('wgsl-builder');
+    expect(pass0?.inputs).toEqual([{ kind: 'scene-color' }]);
+    if (pass0?.kind === 'wgsl-builder') {
+      expect(pass0.wgsl).not.toContain('linearToSRGB');
+      expect(pass0.wgsl).not.toContain('aces');
+    }
+
+    // Bare PassTextureNode('output') also preserves raw linear output when outputColorTransform=false.
+    pipeline.outputNode = scenePass.getTextureNode('output');
+    pipeline.render();
+    expect(posts[1]?.tslPostGraph?.outputColorTransform).toBe(false);
+    expect(posts[1]?.tslPostGraph?.passes).toHaveLength(1);
+
+    // Restoring outputColorTransform=true returns to the fast native standard-tonemap path.
+    pipeline.outputColorTransform = true;
+    pipeline.render();
+    expect(posts[2]?.tslPostGraph).toBeUndefined();
+    pipeline.dispose();
+  });
+
+  it('maps WebGPUCoordinateSystem CubeCamera faces to standard WebGPU +X/-X/+Y/-Y/+Z/-Z without swapping +X and -X', async () => {
+    const size = 4;
+    const rt = new RenderTarget(size, size, { type: HalfFloatType });
+    const cubeCam = new CubeCamera(0.1, 100, rt);
+    const envScene = new Scene();
+
+    const capturedViewDirs: Vector3[] = [];
+    let lastCam: PerspectiveCamera | undefined;
+    let registeredCubeBytes: Uint8Array | undefined;
+    let registeredReadbackFaces: readonly Uint16Array[] | undefined;
+    const invVp = new Matrix4();
+    const vp = new Matrix4();
+    const unprojectDir = (cam: PerspectiveCamera, ndcX: number, ndcY: number): Vector3 => {
+      vp.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+      invVp.copy(vp).invert();
+      const p0 = new Vector4(ndcX, ndcY, 0, 1).applyMatrix4(invVp);
+      const p1 = new Vector4(ndcX, ndcY, 1, 1).applyMatrix4(invVp);
+      return new Vector3(
+        p1.x / p1.w - p0.x / p0.w,
+        p1.y / p1.w - p0.y / p0.w,
+        p1.z / p1.w - p0.z / p0.w,
+      ).normalize();
+    };
+
+    const fakeHost = {
+      render(_scene: unknown, cam: PerspectiveCamera) {
+        lastCam = cam;
+        capturedViewDirs.push(unprojectDir(cam, 0, 0));
+      },
+      async readRenderTargetPixelsAsync() {
+        const cam = lastCam as PerspectiveCamera;
+        const px = new Uint16Array(size * size * 4);
+        for (let y = 0; y < size; y++) {
+          const ndcY = 1 - ((y + 0.5) / size) * 2;
+          for (let x = 0; x < size; x++) {
+            const ndcX = ((x + 0.5) / size) * 2 - 1;
+            const d = unprojectDir(cam, ndcX, ndcY);
+            const idx = (y * size + x) * 4;
+            // Encode directional RGB in [0, 1] so every face & (u, v) axis is uniquely testable.
+            px[idx] = DataUtils.toHalfFloat(d.x * 0.5 + 0.5);
+            px[idx + 1] = DataUtils.toHalfFloat(d.y * 0.5 + 0.5);
+            px[idx + 2] = DataUtils.toHalfFloat(d.z * 0.5 + 0.5);
+            px[idx + 3] = DataUtils.toHalfFloat(1);
+          }
+        }
+        return px;
+      },
+      registerCubeRenderTargetFaces(
+        _target: unknown,
+        _size: number,
+        faces: readonly Uint16Array[],
+      ) {
+        registeredReadbackFaces = faces;
+      },
+      registerEnvironmentCubemap(_tex: unknown, _faceSize: number, bytes: Uint8Array) {
+        registeredCubeBytes = new Uint8Array(bytes);
+      },
+    };
+
+    await captureDirectCubeEnvironment(
+      fakeHost as never,
+      cubeCam,
+      envScene,
+      new Color(0, 0, 0),
+      1,
+      false,
+    );
+
+    const expectedCenters = [
+      [1, 0, 0],
+      [-1, 0, 0],
+      [0, 1, 0],
+      [0, -1, 0],
+      [0, 0, 1],
+      [0, 0, -1],
+    ] as const;
+    expect(capturedViewDirs).toHaveLength(6);
+    for (let f = 0; f < 6; f++) {
+      const got = capturedViewDirs[f] as Vector3;
+      const want = expectedCenters[f] as readonly [number, number, number];
+      expect(got.x).toBeCloseTo(want[0], 4);
+      expect(got.y).toBeCloseTo(want[1], 4);
+      expect(got.z).toBeCloseTo(want[2], 4);
+    }
+
+    expect(registeredCubeBytes).toBeDefined();
+    const u16 = new Uint16Array(
+      (registeredCubeBytes as Uint8Array).buffer,
+      (registeredCubeBytes as Uint8Array).byteOffset,
+      (registeredCubeBytes as Uint8Array).byteLength / 2,
+    );
+    const webgpuFaceDir = (face: number, u: number, v: number): Vector3 => {
+      if (face === 0) return new Vector3(1, -v, -u).normalize();
+      if (face === 1) return new Vector3(-1, -v, u).normalize();
+      if (face === 2) return new Vector3(u, 1, v).normalize();
+      if (face === 3) return new Vector3(u, -1, -v).normalize();
+      if (face === 4) return new Vector3(u, -v, 1).normalize();
+      return new Vector3(-u, -v, -1).normalize();
+    };
+    const faceStride = size * size * 4;
+    for (let f = 0; f < 6; f++) {
+      for (let y = 0; y < size; y++) {
+        const v = ((y + 0.5) / size) * 2 - 1;
+        for (let x = 0; x < size; x++) {
+          const u = ((x + 0.5) / size) * 2 - 1;
+          const want = webgpuFaceDir(f, u, v);
+          const idx = f * faceStride + (y * size + x) * 4;
+          const gx = DataUtils.fromHalfFloat(u16[idx] ?? 0) * 2 - 1;
+          const gy = DataUtils.fromHalfFloat(u16[idx + 1] ?? 0) * 2 - 1;
+          const gz = DataUtils.fromHalfFloat(u16[idx + 2] ?? 0) * 2 - 1;
+          expect(gx).toBeCloseTo(want.x, 2);
+          expect(gy).toBeCloseTo(want.y, 2);
+          expect(gz).toBeCloseTo(want.z, 2);
+        }
+      }
+    }
+    expect(registeredReadbackFaces).toHaveLength(6);
+    const readbackCenter = (faceIdx: number): [number, number, number] => {
+      const f = registeredReadbackFaces?.[faceIdx] as Uint16Array;
+      // Average the 4 center pixels of the 4x4 face to get the face view direction.
+      const pts = [(1 * size + 1) * 4, (1 * size + 2) * 4, (2 * size + 1) * 4, (2 * size + 2) * 4];
+      let x = 0;
+      let y = 0;
+      let z = 0;
+      for (const p of pts) {
+        x += DataUtils.fromHalfFloat(f[p] ?? 0) * 2 - 1;
+        y += DataUtils.fromHalfFloat(f[p + 1] ?? 0) * 2 - 1;
+        z += DataUtils.fromHalfFloat(f[p + 2] ?? 0) * 2 - 1;
+      }
+      const len = Math.hypot(x, y, z) || 1;
+      return [x / len, y / len, z / len];
+    };
+    const expectedReadbackCenters = [
+      [-1, 0, 0],
+      [1, 0, 0],
+      [0, 1, 0],
+      [0, -1, 0],
+      [0, 0, 1],
+      [0, 0, -1],
+    ] as const;
+    for (let f = 0; f < 6; f++) {
+      const got = readbackCenter(f);
+      const want = expectedReadbackCenters[f] as readonly [number, number, number];
+      expect(got[0]).toBeCloseTo(want[0], 2);
+      expect(got[1]).toBeCloseTo(want[1], 2);
+      expect(got[2]).toBeCloseTo(want[2], 2);
+    }
+
+    rt.dispose();
+  });
+
+  it('preserves varyings.positionLocal in forgeax_tsl_position when both positionNode mutates and fragment reads positionLocal', () => {
+    const mat = new MeshStandardNodeMaterial();
+    const uOffset = uniform(new Vector3(12, 3, -7));
+    // Fragment reads positionLocal (promoting it to varyings.positionLocal), while positionNode
+    // mutates positionLocal in-place (the exact pattern used by instanced car_prius x_paint).
+    mat.colorNode = Fn(() => vec3(positionLocal.y.clamp(0, 1), 0.5, 0.5))();
+    mat.positionNode = Fn(() => {
+      positionLocal.assign(positionLocal.add(uOffset));
+      return positionLocal;
+    })();
+
+    const plan = prepareDirectNodeSurface(mat, false);
+    expect(plan).toBeDefined();
+    const wgsl = plan?.wgsl ?? '';
+    const fnStart = wgsl.indexOf('fn forgeax_tsl_position(');
+    expect(fnStart).toBeGreaterThanOrEqual(0);
+    const fnBody = wgsl.slice(fnStart, wgsl.indexOf('\n}', fnStart) + 2);
+    expect(fnBody).toContain('varyings.positionLocal = position;');
+    expect(fnBody).toContain('return ForgeaxTslVsPos(varyings.positionLocal,');
+    expect(fnBody).not.toContain('return ForgeaxTslVsPos(positionLocal,');
   });
 });
 
@@ -313,17 +568,30 @@ describe('Direct-kernel IBL flipY, planar ReflectorNode, and compiled TSL Render
     const compiled = compileDirectTslPostGraph(out, true, ledger);
     expect(compiled).toBeDefined();
 
+    // Wave E promoted iridescence, displacementMap, and vertexNode to first-class supported channels.
+    const promotedLedger = new DirectCompatibilityLedger();
     auditDirectMaterialCold(
       {
         name: 'CarPaint',
         type: 'MeshPhysicalMaterial',
         iridescence: 0.8,
-        bumpMap: new Texture(),
+        displacementMap: new Texture(),
         isNodeMaterial: true,
         vertexNode: {},
       },
+      promotedLedger,
+    );
+    expect(promotedLedger.snapshot().totalIssueBuckets).toBe(0);
+
+    auditDirectMaterialCold(
+      {
+        name: 'LegacyUnsupported',
+        type: 'MeshPhysicalMaterial',
+        dispersion: 0.5,
+        isNodeMaterial: true,
+        geometryNode: {},
+      },
       ledger,
-      () => false,
     );
     auditDirectGeometryCold(
       {
@@ -347,11 +615,10 @@ describe('Direct-kernel IBL flipY, planar ReflectorNode, and compiled TSL Render
 
     const report = ledger.snapshot();
     expect(report.droppedBuckets).toBeGreaterThanOrEqual(2);
-    expect(report.degradedBuckets).toBeGreaterThanOrEqual(4);
+    expect(report.degradedBuckets).toBeGreaterThanOrEqual(3);
     expect(report.issues.some((i) => i.code === 'secondary-pass-node-dropped')).toBe(true);
     expect(report.issues.some((i) => i.code === 'instanced-buffer-attribute')).toBe(true);
     expect(report.issues.some((i) => i.code === 'unsupported-physical-channel')).toBe(true);
-    expect(report.issues.some((i) => i.code === 'unsupported-map')).toBe(true);
     expect(report.issues.some((i) => i.code === 'unhandled-node-slot')).toBe(true);
     expect(
       report.issues.some(
@@ -677,5 +944,184 @@ describe('Direct-kernel IBL flipY, planar ReflectorNode, and compiled TSL Render
     sun.shadow.autoUpdate = true;
     const auto = evaluateDirectShadowUpdates(collected, true, true, pending);
     expect(auto).toEqual({ skipShadowRender: false, forceRevisionBump: false });
+  });
+
+  it('remaps copied WebGL [-1,1] projectionMatrix to WebGPU [0,1] across Perspective, Orthographic, ArrayCamera, and Reflector while leaving valid WebGPU/custom matrices untouched', () => {
+    const canvas = { width: 1280, height: 720 } as unknown as HTMLCanvasElement;
+    const renderer = new WebGPURenderer({
+      canvas,
+      forgeax: { headless: true },
+    });
+    const sync = (
+      renderer as unknown as {
+        syncCameraCoordinateSystem: (
+          camera: PerspectiveCamera | OrthographicCamera | ArrayCamera,
+        ) => void;
+      }
+    ).syncCameraCoordinateSystem.bind(renderer);
+
+    // 1. PerspectiveCamera (prisonShipV2 scenario: artCamera already WebGPU, projectionMatrix copied from unrendered WebGL gameCamera).
+    const gameCam = new PerspectiveCamera(60, 16 / 9, 0.1, 9000);
+    gameCam.setViewOffset(1280, 720, 12, -8, 1280, 720);
+    expect(gameCam.coordinateSystem).toBe(WebGLCoordinateSystem);
+
+    const artCam = new PerspectiveCamera(60, 16 / 9, 0.1, 9000);
+    sync(artCam);
+    expect(artCam.coordinateSystem).toBe(WebGPUCoordinateSystem);
+
+    const refGpuCam = new PerspectiveCamera(60, 16 / 9, 0.1, 9000);
+    refGpuCam.coordinateSystem = WebGPUCoordinateSystem;
+    refGpuCam.setViewOffset(1280, 720, 12, -8, 1280, 720);
+
+    // Overwrite artCam.projectionMatrix with WebGL [-1,1] matrix (m[14] ~ -0.2 instead of -0.1).
+    artCam.projectionMatrix.copy(gameCam.projectionMatrix);
+    artCam.projectionMatrixInverse.copy(gameCam.projectionMatrixInverse);
+    expect(artCam.projectionMatrix.elements[14]).toBeCloseTo(-0.20000222, 6);
+
+    sync(artCam);
+    for (let i = 0; i < 16; i++) {
+      expect(artCam.projectionMatrix.elements[i]).toBeCloseTo(
+        refGpuCam.projectionMatrix.elements[i] as number,
+        5,
+      );
+      expect(artCam.projectionMatrixInverse.elements[i]).toBeCloseTo(
+        refGpuCam.projectionMatrixInverse.elements[i] as number,
+        4,
+      );
+    }
+    // Strictly idempotent: repeated sync never double-transforms a WebGPU matrix.
+    const snapPersp = Array.from(artCam.projectionMatrix.elements);
+    sync(artCam);
+    sync(artCam);
+    expect(Array.from(artCam.projectionMatrix.elements)).toEqual(snapPersp);
+
+    // 2. OrthographicCamera: copied WebGL [-1,1] matrix remapped cleanly and idempotently.
+    const glOrtho = new OrthographicCamera(-20, 20, 15, -15, -10, 190);
+    const gpuOrtho = new OrthographicCamera(-20, 20, 15, -15, -10, 190);
+    sync(gpuOrtho);
+    const refGpuOrtho = new OrthographicCamera(-20, 20, 15, -15, -10, 190);
+    refGpuOrtho.coordinateSystem = WebGPUCoordinateSystem;
+    refGpuOrtho.updateProjectionMatrix();
+
+    gpuOrtho.projectionMatrix.copy(glOrtho.projectionMatrix);
+    gpuOrtho.projectionMatrixInverse.copy(glOrtho.projectionMatrixInverse);
+    sync(gpuOrtho);
+    for (let i = 0; i < 16; i++) {
+      expect(gpuOrtho.projectionMatrix.elements[i]).toBeCloseTo(
+        refGpuOrtho.projectionMatrix.elements[i] as number,
+        6,
+      );
+      expect(gpuOrtho.projectionMatrixInverse.elements[i]).toBeCloseTo(
+        refGpuOrtho.projectionMatrixInverse.elements[i] as number,
+        5,
+      );
+    }
+    const snapOrtho = Array.from(gpuOrtho.projectionMatrix.elements);
+    sync(gpuOrtho);
+    expect(Array.from(gpuOrtho.projectionMatrix.elements)).toEqual(snapOrtho);
+
+    // 3. ArrayCamera: sub-cameras get both initial WebGPU update and copied-WebGL remap.
+    const subA = new PerspectiveCamera(50, 1, 0.5, 500);
+    const subB = new PerspectiveCamera(50, 1, 0.5, 500);
+    const arrayCam = new ArrayCamera([subA, subB]);
+    sync(arrayCam);
+    expect(subA.coordinateSystem).toBe(WebGPUCoordinateSystem);
+    expect(subB.coordinateSystem).toBe(WebGPUCoordinateSystem);
+    expect(subB.projectionMatrix.elements[14]).toBeCloseTo(-(500 * 0.5) / (500 - 0.5), 5);
+    const glSubSrc = new PerspectiveCamera(50, 1, 0.5, 500);
+    subB.projectionMatrix.copy(glSubSrc.projectionMatrix);
+    sync(arrayCam);
+    expect(subB.projectionMatrix.elements[14]).toBeCloseTo(-(500 * 0.5) / (500 - 0.5), 5);
+
+    // 4. Negative controls: oblique Reflector clip matrix, reversed-Z, and infinite-far stay untouched.
+    const obliqueCam = new PerspectiveCamera(60, 16 / 9, 0.1, 9000);
+    obliqueCam.coordinateSystem = WebGPUCoordinateSystem;
+    obliqueCam.updateProjectionMatrix();
+    obliqueCam.projectionMatrix.elements[2] = 0.08;
+    obliqueCam.projectionMatrix.elements[6] = -0.22;
+    obliqueCam.projectionMatrix.elements[10] = -(9000 + 0.1) / (9000 - 0.1);
+    obliqueCam.projectionMatrix.elements[14] = -(2 * 9000 * 0.1) / (9000 - 0.1);
+    const snapOblique = Array.from(obliqueCam.projectionMatrix.elements);
+    sync(obliqueCam);
+    expect(Array.from(obliqueCam.projectionMatrix.elements)).toEqual(snapOblique);
+
+    const revZCam = new PerspectiveCamera(60, 16 / 9, 0.1, 9000);
+    revZCam.coordinateSystem = WebGPUCoordinateSystem;
+    revZCam.updateProjectionMatrix();
+    revZCam.projectionMatrix.elements[10] = 0.1 / (9000 - 0.1);
+    revZCam.projectionMatrix.elements[14] = (9000 * 0.1) / (9000 - 0.1);
+    const snapRevZ = Array.from(revZCam.projectionMatrix.elements);
+    sync(revZCam);
+    expect(Array.from(revZCam.projectionMatrix.elements)).toEqual(snapRevZ);
+
+    const infFarCam = new PerspectiveCamera(60, 16 / 9, 0.1, 9000);
+    infFarCam.coordinateSystem = WebGPUCoordinateSystem;
+    infFarCam.updateProjectionMatrix();
+    infFarCam.projectionMatrix.elements[10] = -1;
+    infFarCam.projectionMatrix.elements[14] = -0.1;
+    const snapInf = Array.from(infFarCam.projectionMatrix.elements);
+    sync(infFarCam);
+    expect(Array.from(infFarCam.projectionMatrix.elements)).toEqual(snapInf);
+
+    // 5. Reflector update path receives already-normalized WebGPU matrix even after WebGL copy.
+    const observedM14: number[] = [];
+    const fakeReflectorBase = {
+      target: { updateWorldMatrix: vi.fn() },
+      updateBefore: ({ camera }: { camera: PerspectiveCamera }) => {
+        observedM14.push(camera.projectionMatrix.elements[14] as number);
+      },
+    };
+    const fakeHost = {
+      resolveSceneReflectors: () => new Map([[fakeReflectorBase, {}]]),
+    };
+    artCam.projectionMatrix.copy(gameCam.projectionMatrix);
+    (
+      renderer as unknown as {
+        updateDirectReflectors: (host: unknown, scene: Scene, camera: PerspectiveCamera) => void;
+      }
+    ).updateDirectReflectors(fakeHost, new Scene(), artCam);
+    expect(observedM14).toHaveLength(1);
+    expect(observedM14[0]).toBeCloseTo(refGpuCam.projectionMatrix.elements[14] as number, 5);
+
+    void renderer.dispose();
+  });
+
+  it('plumbs GTAO thickness from RenderPipeline outputNode into ThreePostProcessing.ao.thickness', () => {
+    const scene = new Scene();
+    const camera = new PerspectiveCamera(50, 16 / 9, 0.1, 100);
+    const scenePass = pass(scene, camera);
+    const fakeGtaoNode = {
+      type: 'GTAONode',
+      isGTAONode: true,
+      radius: { value: 0.95 },
+      thickness: { value: 0.45 },
+      scale: { value: 1.65 },
+      samples: { value: 12 },
+      resolutionScale: 0.5,
+      textureNode: scenePass,
+    };
+    const captured: { post?: ThreePostProcessing } = {};
+    const fakeRenderer = {
+      toneMapping: ACESFilmicToneMapping,
+      toneMappingExposure: 1.0,
+      [renderThreePostProcessing](
+        _scene: Scene,
+        _camera: PerspectiveCamera,
+        post: ThreePostProcessing,
+      ) {
+        captured.post = post;
+      },
+    } as unknown as WebGPURenderer;
+    const pipe = new RenderPipeline(fakeRenderer, {
+      inputNode: scenePass,
+      textureNode: fakeGtaoNode,
+    });
+    pipe.render();
+    expect(captured.post?.ao).toBeDefined();
+    expect(captured.post?.ao?.radius).toBeCloseTo(0.95, 5);
+    expect(captured.post?.ao?.thickness).toBeCloseTo(0.45, 5);
+    expect(captured.post?.ao?.intensity).toBeCloseTo(1.65, 5);
+    expect(captured.post?.ao?.samples).toBe(12);
+    expect(captured.post?.ao?.downsample).toBe(true);
   });
 });

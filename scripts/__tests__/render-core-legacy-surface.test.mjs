@@ -30,9 +30,9 @@ const LEGACY_SURFACE = [
 ];
 
 const OWNER_FILES = [
-  'packages/render/src/assembly/factory.ts',
+  'packages/render/src/kernel/kernel-render-host.ts',
   'packages/render/src/authoring.ts',
-  'packages/render/src/construct-renderer.ts',
+  'packages/runtime/src/createKernelCompatRenderer.ts',
   'packages/runtime/src/createRenderer.ts',
   'packages/app/src/app-assembly.ts',
 ];

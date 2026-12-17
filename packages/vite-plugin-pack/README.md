@@ -154,7 +154,7 @@ a valid ScriptablePack GUID.
 The ordered durable matrix is `plugin`, `mesh`, `material`, `scene`, `texture`, `texture-generator`,
 `gpu-texture`, `equirect`, `sampler`, `font`, `render-pipeline`, `tileset`,
 `video`, `skeleton`, `skin`, `animation-clip`, `animation-graph`, `audio`,
-`cloth`, `soft-body`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
+`cloth`, `flesh`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
 `water-zone`, `water-wave-set`, `water-brush-recipe`, and `water-simulation-recipe`; its SSOT is
 `SCRIPTABLE_PACK_ASSET_KINDS` in `@forgeax/engine-pack`.
 `texture-generator` publishes its cooked GPU program through the ordinary Pack

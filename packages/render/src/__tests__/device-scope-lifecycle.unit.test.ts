@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  adoptBackendDevice,
   DeviceScope,
   type LifecycleResourceSpec,
   LifecycleTransaction,
@@ -41,23 +40,6 @@ describe('DeviceScope lifecycle transaction', () => {
 
     expect(order).toEqual(['buffer', 'device']);
     expect(scope.state).toBe('disposed');
-  });
-
-  it('adopts backend device retirement only when the backend supplies a disposer', () => {
-    const device = { id: 'device' };
-    const scope = DeviceScope.create(3, 'renderer');
-    const retired: unknown[] = [];
-    adoptBackendDevice(scope, device, (value) => {
-      retired.push(value);
-    });
-    expect(scope.resourceDelta()).toBe(1);
-    scope.dispose();
-    expect(retired).toEqual([device]);
-
-    const unmanaged = DeviceScope.create(4, 'renderer');
-    adoptBackendDevice(unmanaged, {}, undefined);
-    expect(unmanaged.resourceDelta()).toBe(0);
-    unmanaged.dispose();
   });
 
   it('does not retain a late LUT resource after recovery disposal', async () => {

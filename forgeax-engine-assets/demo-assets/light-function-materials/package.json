@@ -1,0 +1,21 @@
+{
+  "name": "@forgeax-assets/light-function-materials",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Standalone domain: 'light-function' MaterialAsset and MaterialChildAsset packs for ForgeaX.",
+  "files": ["assets", "README.md"],
+  "exports": {
+    "./package.json": "./package.json",
+    "./references": "./assets/identity.ts"
+  },
+  "peerDependencies": {
+    "@forgeax/engine": "*"
+  },
+  "forgeax": {
+    "library": {
+      "assetRoot": "assets"
+    }
+  }
+}

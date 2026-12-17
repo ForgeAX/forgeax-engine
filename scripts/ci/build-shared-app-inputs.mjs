@@ -13,7 +13,7 @@ import {
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
-import { verifyProvenance } from '../../packages/wgpu-wasm/scripts/provenance.mjs';
+import { verifyProvenance } from '../../packages/render-wasm/scripts/provenance.mjs';
 import { admitShaderSourceBudget } from '../lib/shader-source-budget.mjs';
 import {
   reusableSharedShader,
@@ -131,7 +131,7 @@ const preparedShader =
       )
     : null;
 
-const { audioImporter } = await import('@forgeax/engine-audio-webaudio/audio-importer');
+const { audioImporter } = await import('@forgeax/engine-audio/importer');
 const { gltfImporter } = await import('@forgeax/engine-gltf');
 const { imageImporter } = await import('@forgeax/engine-image/image-importer');
 const { pluginPack } = await import('@forgeax/engine-vite-plugin-pack');
@@ -191,7 +191,7 @@ rmSync(staging, { recursive: true, force: true });
 // Two source-valid Rust builds can differ bytewise; consumers must use this
 // producer's bytes before checking the unchanged shader input fingerprint.
 await verifyProvenance();
-cpSync(join(root, 'packages/wgpu-wasm/pkg'), join(output, 'compiler'), { recursive: true });
+cpSync(join(root, 'packages/render-wasm/pkg'), join(output, 'compiler'), { recursive: true });
 
 const inventory = files(output)
   .map((path) => relative(root, path).replaceAll('\\', '/'))

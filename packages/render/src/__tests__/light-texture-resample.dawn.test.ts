@@ -1,17 +1,16 @@
 import { parseKtx2, transcodeKtx2 } from '@forgeax/engine-codec';
 import { basisEncode } from '@forgeax/engine-codec/encode';
-import type { Buffer, RhiDevice, Texture } from '@forgeax/engine-rhi';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   replayDeviceRequest,
   type V7Tape as Tape,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_COPY_SRC,
@@ -19,7 +18,6 @@ import {
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
 } from '../gpu-texture-usage';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_MAP_READ } from '../gpu-usage';
-import { prepareLightTextureSliceResample } from '../prepare/extended-lighting/light-texture-resample';
 import {
   COOKIE_MIP_LEVEL_COUNT,
   COOKIE_SLICE_CAPACITY,
@@ -29,6 +27,8 @@ import { prepareCookieProjection } from '../prepare/extended-lighting/spot-modif
 import { loadBuiltLightTextureResamplePrograms } from './light-texture-resample-admitted.dawn.fixture';
 import { consumePublishedResampleMips } from './light-texture-resample-compute-consumer.fixture';
 import { expectedLightTextureF32Levels } from './light-texture-resample-reference';
+import { prepareLightTextureSliceResample } from './light-texture-resample-runner.fixture';
+import type { Buffer, RhiDevice, Texture } from './test-rhi-types.fixture';
 
 const BC7 = 'bc7-rgba-unorm-srgb';
 const READBACK_ROW_ALIGNMENT = 256;

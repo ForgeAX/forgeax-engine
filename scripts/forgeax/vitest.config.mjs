@@ -5,9 +5,8 @@ export default {
   test: {
     environment: 'node',
     include: [
-      'scripts/forgeax/__tests__/sdk-lib.test.mjs',
-      'scripts/forgeax/__tests__/sdk-candidate.test.mjs',
-      'scripts/forgeax/__tests__/sdk-effects-cookbook.test.mjs',
+      'scripts/forgeax/__tests__/engine-package-lib.test.mjs',
+      'scripts/forgeax/__tests__/engine-effects-cookbook.test.mjs',
     ],
     testTimeout: 30000,
   },

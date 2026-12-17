@@ -47,8 +47,8 @@ describe('VideoAsset POD shape (M1 baseline)', () => {
       switch (ordinaryAssetKind) {
         case 'cloth':
           return 'cloth';
-        case 'soft-body':
-          return 'soft-body';
+        case 'flesh':
+          return 'flesh';
         case 'mesh':
           return 'mesh';
         case 'texture':
@@ -89,6 +89,8 @@ describe('VideoAsset POD shape (M1 baseline)', () => {
               case 'navigation-mesh':
               case 'terrain':
                 return 'TerrainAsset';
+              case 'world':
+                return 'world';
               case 'particle-effect':
                 return 'particle-effect';
               case 'water-body':
@@ -97,8 +99,6 @@ describe('VideoAsset POD shape (M1 baseline)', () => {
                 return 'water-zone';
               case 'water-wave-set':
                 return 'water-wave-set';
-              case 'water-brush-recipe':
-                return 'water-brush-recipe';
               case 'water-simulation-recipe':
                 return 'water-simulation-recipe';
             }

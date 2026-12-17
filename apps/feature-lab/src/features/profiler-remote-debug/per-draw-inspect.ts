@@ -21,8 +21,10 @@ export default defineFeature({
         checks: (): FeatureCheck[] => [{ name: 'record frame', ok: false, detail: recorded }],
       };
     }
-    const session = await openReplay(recorded.tape, await freshReplayBackend());
+    const backend = await freshReplayBackend(recorded.tape);
+    const session = await openReplay(recorded.tape, backend);
     if (!session.ok) {
+      backend.dispose();
       const code = session.error.code;
       return { checks: (): FeatureCheck[] => [{ name: 'openReplay', ok: false, detail: code }] };
     }
@@ -36,6 +38,7 @@ export default defineFeature({
         : await session.value.readResourceAtWork(binding.resourceId, 0);
     const outOfRange = await session.value.inspectWork(99, ['pixels']);
     await session.value.dispose();
+    backend.dispose();
     return {
       checks(): FeatureCheck[] {
         if (!inspected.ok)

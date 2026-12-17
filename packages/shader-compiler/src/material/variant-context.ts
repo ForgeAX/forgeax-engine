@@ -26,7 +26,6 @@ export function lowerMaterialVariantContext(
     // Standard local lights use the same membership and records through storage
     // buffers or an integer texture, including WebGL2 and uniform fallback.
     CLUSTER_FORWARD_AVAILABLE: true,
-    PROBE_BLEND_AVAILABLE: context.capability !== 'uniform-fallback',
     // Cooked Standard writers consume the same storage-capable lighting
     // domain as builtin writers, including rect lights and projector cookies.
     EXTENDED_LIGHTING_AVAILABLE:

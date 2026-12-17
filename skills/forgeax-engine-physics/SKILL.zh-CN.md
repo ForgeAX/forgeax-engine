@@ -48,10 +48,13 @@ Socket 引用必须为存活后代且排除 root。world force center 保留 hie
 | `RigidBody` | physics | 组件 | `type`（`RigidBodyTypeValue.{dynamic,static,kinematic}`）、`mass` 等参数。 |
 | `Collider` | physics | 组件 | `shape`（见 `ColliderShapeValue`）、尺寸、普通 `mesh` 共享引用。 |
 | `CollidingEntities` | physics | 只读组件 | 当前帧接触该实体的实体。 |
+| `collisionEvents(after)` | physics | `PhysicsWorld` / `PhysicsWorld2D` 方法 | 实体接触与 sensor 重叠的 started/stopped 记录；传回上次处理的 `sequence`，每个读者恰好看到每条记录一次。 |
 | `CharacterController` | physics | 组件 | offset、slope、autostep、snap；角度为度，`grounded` 为 Engine 写入的布尔值。 |
 | `PhysicsWorld.moveAndSlide` | physics | 方法，3D `Vec3` / 2D `Vec2` | 解析 `desiredDelta` 碰撞，再写 `Transform`、`grounded`。 |
-| `PhysicsWorld` | physics | 3D resource 接口 | 后端实现 `step()`、`ensureBody`、`moveAndSlide`、`writebackDynamicBodies()`；只写醒着的 dynamic body，姿态不变不重写。 |
-| `PhysicsWorld2D` | physics | 2D resource 接口 | 等价 2D 接口；`moveAndSlide` 接受并返回 `Vec2`。 |
+| `Deformable` | physics | 组件 | 与 `Transform` 和 `Cloth`/`Flesh`（`@forgeax/engine/scene`）配合的可选 ECS 变形物理组件；消费资产上的 `pinnedNodes`/`anchors`/`physics` 并在 `physicsWriteback` 回写局部姿态。 |
+| `PhysicsWorld` | physics | 3D resource 接口 | 后端实现 `step()`、`ensureBody`、`moveAndSlide`、`writebackDynamicBodies()`；只写醒着的 dynamic body，姿态不变不重写。Rapier 0.36.1 可选暴露 ECS 变形体交互（`*Deformable*`，探测 `inspectPhysicsCapabilities(...).deformable`）与底层 SoftBody 构造（探测 `.softBody`）。 |
+| `PhysicsWorld2D` | physics | 2D resource 接口 | 等价 2D 接口；`moveAndSlide` 接受并返回 `Vec2`。`castShape` / `overlapShape` 接受 `[x, y]` 与角度，沿用 3D `QueryFilter`（地面探测、拾取、墙检测）。`Joint` 组件在 2D 可用（anchor 与 slider axis 位于 XY 平面；`getJointStatus` / `getJointErrors`）。 |
+| `mergeGridRectangles(columns, rows, solid)` | physics | 函数 | tile grid 合并为少量矩形：每个矩形生成一个 static box，而非每 tile 一个 collider。 |
 | `RigidBodyTypeValue` / `ColliderShapeValue` | physics | 枚举常量和 `*FromF32` 缩窄函数 | 类型安全组件枚举。 |
 | `createRapier3DPhysicsWorld` | rapier3d | 异步函数 | 手动构建 3D PhysicsWorld，`createApp` 内部也使用。 |
 | `createRapier2DPhysicsWorld` | rapier2d | 异步函数 | 手动构建 2D PhysicsWorld。 |
@@ -176,7 +179,7 @@ app.start();
 - 组件字段/默认值、枚举及缩窄函数：Physics README 的 Component Schemas / Enum Constants。
 - 三阶段顺序与提前返回：Physics README 的 Three-Phase Tick Pipeline；`packages/physics-rapier3d/src/rapier-physics-world-3d.ts`。
 - Resource 接口：`packages/physics/src/physics-world.ts`。
-- `CollisionEvent` / `CollisionEventPayload`：`packages/physics/src/collision-event.ts`。
+- 接触/触发开始与结束：`PhysicsWorld.collisionEvents(after)` 返回 `{ type, entityA, entityB, sequence }` 记录；读者保存已处理的最后一个 `sequence` 并在下次传回。见 Physics README 的 Contact and trigger changes。
 - CharacterController schema 与 moveAndSlide 参数：Physics README 的 Character Movement。
 - 封闭错误联合：`packages/types/src/index.ts`；AGENTS 的 Error model。
 - WASM 实现：`packages/physics-rapier2d/src/`、`packages/physics-rapier3d/src/`。

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { accept, type ContractEntry, checkAccept, type GateResult } from '../tools/visual-accept';
+import { accept, type ContractEntry, checkAccept, type GateResult } from '../tools/visual-tools';
 
 const contract: ContractEntry[] = [
   { level: 'L0', part: 'body', gates: ['silhouette', 'validate'] },

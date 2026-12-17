@@ -65,7 +65,7 @@ export function tickElapsed(progress: GameProgress, dt: number): GameProgress {
 
 /**
  * Replace the World's GameProgress with a fresh scoreboard for a `total`-Core
- * level (AC-11 replay reset). Called from the Title OnEnter hook so a
+ * level (AC-11 replay reset). Called from the Title phase so a
  * Win/Lose -> Title -> Play replay starts clean: insertResource overwrites the
  * old object (no in-place mutation of a possibly-referenced run state), so score
  * / health / elapsed all return to their initial values. Pairs with the

@@ -13,8 +13,8 @@
     { "path": "../math" },
     { "path": "../pack" },
     { "path": "../types" },
-    { "path": "../skinning" },
+    { "path": "../geometry" },
     { "path": "../animation" },
-    { "path": "../picking" }
+    { "path": "../runtime" }
   ]
 }

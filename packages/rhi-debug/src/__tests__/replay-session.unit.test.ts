@@ -1,32 +1,17 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it, vi } from 'vitest';
 import type { Tape } from '../protocol/types';
 import type { ReplayBackend } from '../replay/session';
 import { openReplay } from '../replay/session';
+import { compileStubShaderModule, createStubGpuDevice } from './helpers/stub-gpu-device';
 
 function makeWorkTape(): Tape {
   return {
     header: { formatVersion: 7, rhiCaps: {}, eventCount: 7, blobCount: 0 },
     bootstrap: [],
     events: [
-      {
-        kind: 'createCommandEncoder',
-        cmdHandleId: 'encoder:1',
-        desc: {},
-      },
-      {
-        kind: 'beginComputePass',
-        cmdHandleId: 'encoder:1',
-        passHandleId: 'pass:1',
-        desc: {},
-      },
-      {
-        kind: 'dispatchWorkgroups',
-        passHandleId: 'pass:1',
-        x: 1,
-        y: 1,
-        z: 1,
-      },
+      { kind: 'createCommandEncoder', cmdHandleId: 'encoder:1', desc: {} },
+      { kind: 'beginComputePass', cmdHandleId: 'encoder:1', passHandleId: 'pass:1', desc: {} },
+      { kind: 'dispatchWorkgroups', passHandleId: 'pass:1', x: 1, y: 1, z: 1 },
       { kind: 'endComputePass', passHandleId: 'pass:1' },
       { kind: 'finish', cmdHandleId: 'encoder:1' },
       { kind: 'submit', cmdHandleIds: ['encoder:1'] },
@@ -36,12 +21,11 @@ function makeWorkTape(): Tape {
   };
 }
 
-async function makeBackend(): Promise<ReplayBackend> {
-  const adapter = await rhi.requestAdapter();
-  if (!adapter.ok) throw new Error(adapter.error.hint);
-  const device = await adapter.value.requestDevice();
-  if (!device.ok) throw new Error(device.error.hint);
-  return { device: device.value, createShaderModule };
+function makeBackend(features?: readonly string[]): ReplayBackend {
+  return {
+    device: createStubGpuDevice(features === undefined ? undefined : { features }),
+    createShaderModule: compileStubShaderModule,
+  };
 }
 
 describe('ReplaySession', () => {
@@ -82,7 +66,7 @@ describe('ReplaySession', () => {
       upload(12),
       textureUpload,
     ];
-    const backend = await makeBackend();
+    const backend = makeBackend();
     const writes = vi.spyOn(backend.device.queue, 'writeBuffer');
     const textureWrites = vi.spyOn(backend.device.queue, 'writeTexture');
     const tape: Tape = {
@@ -146,24 +130,19 @@ describe('ReplaySession', () => {
         },
       ],
     };
-    const opened = await openReplay(tape, await makeBackend());
+    const opened = await openReplay(tape, makeBackend());
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
     try {
       const inspected = await opened.value.inspectWork(0);
       expect(inspected.ok, JSON.stringify(inspected)).toBe(true);
     } finally {
-      opened.value.dispose();
+      await opened.value.dispose();
     }
   });
 
   it('does not require unused recorded optional capabilities', async () => {
-    const backend = await makeBackend();
-    vi.spyOn(backend.device, 'caps', 'get').mockReturnValue({
-      ...backend.device.caps,
-      firstInstanceIndirect: false,
-      rg11b10ufloatRenderable: false,
-    });
+    const backend = makeBackend([]);
     const result = await openReplay(
       {
         ...makeWorkTape(),
@@ -194,11 +173,7 @@ describe('ReplaySession', () => {
     'drawIndirect',
     'drawIndexedIndirect',
   ] as const)('requires captured firstInstanceIndirect support for %s', async (kind) => {
-    const backend = await makeBackend();
-    vi.spyOn(backend.device, 'caps', 'get').mockReturnValue({
-      ...backend.device.caps,
-      firstInstanceIndirect: false,
-    });
+    const backend = makeBackend([]);
     const events: Tape['events'] = [
       { kind: 'createBuffer', handleId: 'buffer:indirect', desc: { size: 20, usage: 0x100 } },
       { kind: 'createCommandEncoder', cmdHandleId: 'encoder:1', desc: {} },
@@ -243,11 +218,7 @@ describe('ReplaySession', () => {
   });
 
   it('requires captured RG11B10Float rendering support for a render attachment', async () => {
-    const backend = await makeBackend();
-    vi.spyOn(backend.device, 'caps', 'get').mockReturnValue({
-      ...backend.device.caps,
-      rg11b10ufloatRenderable: false,
-    });
+    const backend = makeBackend([]);
     const result = await openReplay(
       {
         header: {
@@ -305,7 +276,7 @@ describe('ReplaySession', () => {
         ],
         blobs: [],
       },
-      await makeBackend(),
+      makeBackend([]),
     );
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.code).toBe('replay-capability-mismatch');
@@ -361,14 +332,14 @@ describe('ReplaySession', () => {
       events: makeWorkTape().events,
       blobs: [],
     };
-    const result = await openReplay(tape, await makeBackend());
+    const result = await openReplay(tape, makeBackend());
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect((await result.value.inspectWork(0)).ok).toBe(true);
   });
 
   it('replays a work index on a caller-provided fresh backend', async () => {
-    const result = await openReplay(makeWorkTape(), await makeBackend());
+    const result = await openReplay(makeWorkTape(), makeBackend());
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
@@ -383,7 +354,7 @@ describe('ReplaySession', () => {
   });
 
   it('returns selected-work facts for every inspection selector', async () => {
-    const result = await openReplay(makeWorkTape(), await makeBackend());
+    const result = await openReplay(makeWorkTape(), makeBackend());
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
@@ -409,7 +380,7 @@ describe('ReplaySession', () => {
         ...tape.events.slice(3),
       ],
     };
-    const result = await openReplay(withSecondWork, await makeBackend());
+    const result = await openReplay(withSecondWork, makeBackend());
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 
@@ -425,7 +396,7 @@ describe('ReplaySession', () => {
   });
 
   it('returns a structured terminal error after dispose and keeps the session closed', async () => {
-    const result = await openReplay(makeWorkTape(), await makeBackend());
+    const result = await openReplay(makeWorkTape(), makeBackend());
     expect(result.ok).toBe(true);
     if (!result.ok) return;
 

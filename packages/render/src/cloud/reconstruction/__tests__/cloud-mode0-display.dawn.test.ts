@@ -2,7 +2,8 @@ import { writeFile } from 'node:fs/promises';
 import { expect, it } from 'vitest';
 import { compileShader } from '../../../../../shader-compiler/src/compile';
 import { loadEngineShaderEntries } from '../../../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries';
-import { VIEW_UNIFORM_BYTES } from '../../../record/view-ubo';
+
+const VIEW_UNIFORM_BYTES = 1408;
 
 it('renders Mode 0 transport, rejecting sky history in front of opaque silhouettes', async () => {
   const engine = await loadEngineShaderEntries();

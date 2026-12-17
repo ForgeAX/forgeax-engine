@@ -16,15 +16,14 @@ import type {
 import type {
   CaptureFrameOptions,
   EncodedTape,
-  RecordableBackend,
   RecorderAttachment,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import CanvasTarget from 'three/src/renderers/common/CanvasTarget.js';
 import type Color4 from 'three/src/renderers/common/Color4.js';
 import type { RenderItem } from 'three/src/renderers/common/Renderer.js';
 import type { WebGPURendererParameters as UpstreamParameters } from 'three/src/renderers/webgpu/WebGPURenderer.js';
 import {
+  type BufferGeometry,
   type Camera,
   Color,
   type ColorRepresentation,
@@ -52,18 +51,23 @@ import { captureDirectCubeEnvironment } from './direct/direct-cube-capture';
 import {
   type DirectKernelHostOptions,
   type DirectKernelInspectResult,
+  type DirectPlanarCaptureSpec,
   ThreeDirectKernelHost,
 } from './direct/direct-renderer-host';
+import type { DirectTslPostGraphPlan } from './direct/direct-tsl-post-compiler';
 import { filteredEnvironmentTexture } from './environment-source';
 import { invalid, ThreeCompatibilityError, unsupported } from './errors';
 import type { ThreeGpuAdapterInfo } from './host/contract';
 import { formatRhiAdapterInfo, THREE_HOST_ADAPTER_INFO } from './host/internal';
 import {
+  type ContextNodeLike,
+  resolveContextNodeOutput,
   resolveThreeOutputEffects,
   type ThreeOutputEffects,
   type ThreeOutputEffectsOptions,
 } from './output-effects';
 import {
+  disposeThreePostProcessing,
   getDirectCompatibilityLedger,
   renderThreePostProcessing,
   type ThreePostProcessing,
@@ -90,16 +94,18 @@ export interface WebGPURendererParameters extends Omit<UpstreamParameters, 'canv
     readonly kernel?: RenderKernelExecutionTarget;
     /** Optional scriptable pipeline features installed on KernelStandardSceneRenderer. */
     readonly kernelFeatures?: readonly KernelRenderFeature<KernelStandardPipelineFrame>[];
+    /** Prepares external display layers before the default framebuffer is rendered. */
+    readonly prepareDisplayFrame?: () => void;
     /** Optional headless target override. */
     readonly headless?: boolean;
     /** Optional swapchain/output surface format (e.g. 'bgra8unorm' on Metal/DX12). */
     readonly outputFormat?: GPUTextureFormat;
+    /** Optional callback returning physical swapchain dimensions when 3D render extent may differ. */
+    readonly getSurfaceSize?: DirectKernelHostOptions['getSurfaceSize'];
     /** Optional shadow map resolution. */
     readonly shadowMapSize?: number;
     /** Opt-in RHI debug recorder attachment (defaults to false for zero per-frame overhead). */
     readonly rhiDebug?: boolean;
-    /** Default: the browser WebGPU backend. An explicit backend is never silently replaced. */
-    readonly backend?: RecordableBackend;
     /**
      * Android-only backend admission policy when `backend` is omitted (ignored on non-Android).
      * `WebGPURenderer` defaults to `'permissive'`; `WebGLRenderer` defaults to `'conservative'`.
@@ -215,8 +221,122 @@ const ALLOWED_RENDERER_PARAMS = new Set([
   'trackTimestamp',
 ]);
 
+/** Bytes of kernel calls a WebGL2 renderer without WebGPU keeps for an RHI Debug capture. */
+const KERNEL_JOURNAL_BUDGET_BYTES = 64 * 1024 * 1024;
+
 function notReady(subject: string, hint: string): ThreeCompatibilityError {
   return new ThreeCompatibilityError('renderer-not-ready', subject, hint);
+}
+
+type SyncableCamera = Camera & {
+  readonly isPerspectiveCamera?: boolean;
+  readonly isOrthographicCamera?: boolean;
+  readonly isArrayCamera?: boolean;
+  readonly near?: number;
+  readonly far?: number;
+  readonly cameras?: readonly Camera[];
+  updateProjectionMatrix?: () => void;
+};
+
+function isCopiedWebGLPerspectiveDepthRow(
+  near: number,
+  far: number,
+  invDepth: number,
+  m10: number,
+  m11: number,
+  m14: number,
+  m15: number,
+): boolean {
+  if (near <= 0 || Math.abs(m11 + 1) > 1e-6 || Math.abs(m15) > 1e-6) return false;
+  const gl10 = -(far + near) * invDepth;
+  const gl14 = -(2 * far * near) * invDepth;
+  return (
+    Math.abs(m14 - gl14) <= 1e-4 * Math.abs(gl14) &&
+    Math.abs(m10 - gl10) <= 1e-4 * (1 + Math.abs(gl10))
+  );
+}
+
+function isCopiedWebGLOrthoDepthRow(
+  near: number,
+  far: number,
+  invDepth: number,
+  m10: number,
+  m11: number,
+  m14: number,
+  m15: number,
+): boolean {
+  if (Math.abs(m11) > 1e-6 || Math.abs(m15 - 1) > 1e-6) return false;
+  const gl10 = -2 * invDepth;
+  const gl14 = -(far + near) * invDepth;
+  return (
+    Math.abs(m10 - gl10) <= 1e-4 * Math.abs(gl10) &&
+    Math.abs(m14 - gl14) <= 1e-4 * (1 + Math.abs(gl14))
+  );
+}
+
+/**
+ * Remaps a standard WebGL `[-1, 1]` NDC-Z projection matrix in place to WebGPU `[0, 1]`
+ * when a camera already tagged with `WebGPUCoordinateSystem` had its `projectionMatrix`
+ * overwritten from an unrendered WebGL camera (e.g. `artCam.projectionMatrix.copy(gameCam.projectionMatrix)`).
+ * Strictly validates both Z-row entries (`m[10]`, `m[14]`) and excludes oblique/custom projections
+ * so valid WebGPU, reversed-Z, infinite-far, and Reflector oblique matrices are never modified.
+ */
+function remapCopiedWebGLProjectionToWebGPU(camera: SyncableCamera): void {
+  const near = camera.near;
+  const far = camera.far;
+  if (
+    typeof near !== 'number' ||
+    typeof far !== 'number' ||
+    !Number.isFinite(near) ||
+    !Number.isFinite(far) ||
+    far <= near
+  ) {
+    return;
+  }
+  const m = camera.projectionMatrix.elements;
+  const m2 = m[2] as number;
+  const m3 = m[3] as number;
+  const m6 = m[6] as number;
+  const m7 = m[7] as number;
+  if (Math.abs(m2) > 1e-6 || Math.abs(m6) > 1e-6 || Math.abs(m3) > 1e-6 || Math.abs(m7) > 1e-6) {
+    return;
+  }
+  const m10 = m[10] as number;
+  const m11 = m[11] as number;
+  const m14 = m[14] as number;
+  const m15 = m[15] as number;
+  const invDepth = 1 / (far - near);
+  const isWebGLDepthRow =
+    camera.isPerspectiveCamera === true
+      ? isCopiedWebGLPerspectiveDepthRow(near, far, invDepth, m10, m11, m14, m15)
+      : camera.isOrthographicCamera === true
+        ? isCopiedWebGLOrthoDepthRow(near, far, invDepth, m10, m11, m14, m15)
+        : false;
+  if (!isWebGLDepthRow) return;
+  m[2] = 0.5 * (m2 + m3);
+  m[6] = 0.5 * (m6 + m7);
+  m[10] = 0.5 * (m10 + m11);
+  m[14] = 0.5 * (m14 + m15);
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+}
+
+function syncCameraProjectionForCoordinateSystem(
+  camera: SyncableCamera,
+  coord: CoordinateSystem,
+): void {
+  if (camera.coordinateSystem !== coord) {
+    camera.coordinateSystem = coord;
+    if (typeof camera.updateProjectionMatrix === 'function') {
+      camera.updateProjectionMatrix();
+    }
+  } else if (coord === WebGPUCoordinateSystem) {
+    remapCopiedWebGLProjectionToWebGPU(camera);
+  }
+  if (camera.isArrayCamera === true && camera.cameras !== undefined) {
+    for (const sub of camera.cameras) {
+      syncCameraProjectionForCoordinateSystem(sub as SyncableCamera, coord);
+    }
+  }
 }
 
 function resolveRendererDomElement(
@@ -299,6 +419,9 @@ export class WebGPURenderer {
   private outputEffects?: WeakMap<Camera, ThreeOutputEffects>;
   private directVolumetricFog?: WeakMap<Scene, readonly ThreeVolumetricFogOptions[]>;
   private inDirectReflectorPass = false;
+  private activeDirectReflectorScene: Object3D | null = null;
+  private activeDirectReflectorBounces = false;
+  private pendingPlanarCaptures: DirectPlanarCaptureSpec[] = [];
 
   [configureOutputEffects](camera: Camera, options: ThreeOutputEffectsOptions | null): void {
     const next = options === null ? undefined : resolveThreeOutputEffects(options);
@@ -376,6 +499,7 @@ export class WebGPURenderer {
   toneMapping: ToneMapping = NoToneMapping;
   toneMappingExposure = 1;
   outputColorSpace: string = SRGBColorSpace;
+  contextNode: ContextNodeLike | null = null;
   readonly executionMode: ThreeExecutionMode = 'direct-kernel';
   readonly androidBackendPolicy: AndroidBackendPolicy;
   /** Lightweight backend descriptor for r187 `three/webgpu` callers inspecting `renderer.backend`. */
@@ -399,6 +523,8 @@ export class WebGPURenderer {
   private recorder: RecorderAttachment | undefined;
   private readonly initializing: Promise<void>;
   private directHost: ThreeDirectKernelHost | undefined;
+  private readonly prepareDisplayFrame: (() => void) | undefined;
+  private preparingDisplayFrame = false;
   private disposed = false;
   private disposing: Promise<void> | undefined;
   private captureAbort: AbortController | undefined;
@@ -417,17 +543,22 @@ export class WebGPURenderer {
     calls: 0,
     render: { frame: 0, calls: 0, frameCalls: 0, drawCalls: 0, triangles: 0, points: 0, lines: 0 },
     compute: { calls: 0, frameCalls: 0 },
-    memory: { geometries: 0, textures: 0, programs: 0, renderTargets: 0, total: 0 },
+    memory: {
+      geometries: 0,
+      textures: 0,
+      programs: 0,
+      renderTargets: 0,
+      total: 0,
+    },
     programs: [] as unknown[],
     reset(): void {
-      this.calls = 0;
-      this.render.calls = 0;
+      // Per Three.js WebGPURenderer Info.js, reset() clears per-frame counters only;
+      // monotonic lifetime counters (`calls`, `render.calls`, `compute.calls`) persist.
       this.render.frameCalls = 0;
       this.render.drawCalls = 0;
       this.render.triangles = 0;
       this.render.points = 0;
       this.render.lines = 0;
-      this.compute.calls = 0;
       this.compute.frameCalls = 0;
     },
   };
@@ -439,6 +570,11 @@ export class WebGPURenderer {
     this.info.render.frame += 1;
     this.info.render.calls += 1;
     this.info.render.frameCalls += 1;
+    const counts = this.directRenderCounts();
+    if (counts !== undefined) {
+      this.info.render.drawCalls += counts.calls;
+      this.info.render.triangles += counts.triangles;
+    }
   }
 
   private validateConstructorParameters(parameters: WebGPURendererParameters): void {
@@ -457,6 +593,7 @@ export class WebGPURenderer {
 
   constructor(parameters: WebGPURendererParameters = {}) {
     this.validateConstructorParameters(parameters);
+    this.prepareDisplayFrame = parameters.forgeax?.prepareDisplayFrame;
     this.alpha = parameters.alpha ?? true;
     this.clearAlpha = this.alpha ? 0 : 1;
     this.depth = parameters.depth ?? true;
@@ -476,6 +613,28 @@ export class WebGPURenderer {
       parameters.forgeax?.renderer?.androidBackendPolicy ??
       'permissive';
     const owner = this;
+    Object.defineProperties(this.info.memory, {
+      geometries: {
+        enumerable: true,
+        get: () => owner.directHost?.memoryStats().geometries ?? 0,
+      },
+      textures: {
+        enumerable: true,
+        get: () => owner.directHost?.memoryStats().textures ?? 0,
+      },
+      programs: {
+        enumerable: true,
+        get: () => owner.directHost?.memoryStats().programs ?? 0,
+      },
+      renderTargets: {
+        enumerable: true,
+        get: () => owner.directHost?.memoryStats().renderTargets ?? 0,
+      },
+      total: {
+        enumerable: true,
+        get: () => owner.directHost?.memoryStats().total ?? 0,
+      },
+    });
     this.backend = {
       get isWebGPUBackend(): boolean {
         return owner.backendIsWebGPU;
@@ -513,54 +672,75 @@ export class WebGPURenderer {
     void this.initializing.catch(() => undefined);
   }
 
-  private async resolveDirectBackendForInit(
+  /**
+   * The renderer's own kernel: it creates its device and presents to the canvas. RHI Debug
+   * records the WebGPU device, on WebGL2 the kernel's WebGPU twin, or its journal when the host
+   * has no WebGPU.
+   */
+  private async resolveOwningKernelForInit(
     options: WebGPURendererParameters['forgeax'],
-    forceWgpuFallback = false,
-  ): Promise<{
-    readonly rhi: RecordableBackend['rhi'];
-    readonly kind: 'injected' | 'webgpu' | 'wgpu-webgl2';
-  }> {
-    let rawPack: RecordableBackend;
-    let kind: 'injected' | 'webgpu' | 'wgpu-webgl2';
-    if (!forceWgpuFallback && options?.backend !== undefined) {
-      rawPack = options.backend;
-      kind = 'injected';
-    } else if (
-      forceWgpuFallback ||
-      isAndroidHost() ||
-      (options?.renderer?.renderBackend ?? 'auto') !== 'auto'
+    canvas: HTMLCanvasElement | OffscreenCanvas | undefined,
+    forceWebGl2 = false,
+  ): Promise<NonNullable<DirectKernelHostOptions['owningKernel']>> {
+    // The kernel binds a DOM or Worker canvas only.
+    if (
+      canvas !== undefined &&
+      !(typeof HTMLCanvasElement !== 'undefined' && canvas instanceof HTMLCanvasElement) &&
+      !(typeof OffscreenCanvas !== 'undefined' && canvas instanceof OffscreenCanvas)
     ) {
-      const { loadBackendPack } = await import('@forgeax/engine-runtime/internal/renderer-host');
-      const selection = await loadBackendPack(
-        {
-          ...(options?.renderer?.renderBackend === undefined
-            ? {}
-            : { renderBackend: options.renderer.renderBackend }),
-          androidBackendPolicy: this.androidBackendPolicy,
-        },
-        forceWgpuFallback ? 'wgpu-webgl2' : undefined,
+      throw notReady(
+        'WebGPURenderer canvas',
+        'pass an HTMLCanvasElement or OffscreenCanvas, set forgeax.headless for a renderer without a canvas surface, or supply forgeax.createCanvasTarget',
       );
-      if (!selection.ok) throw selection.error;
-      rawPack = selection.value as unknown as RecordableBackend;
-      kind = selection.kind;
-      this.backendIsWebGPU = kind !== 'wgpu-webgl2';
-      this.backendGraphicsApi = kind === 'wgpu-webgl2' ? 'WebGL 2' : 'WebGPU';
-    } else {
-      rawPack = webgpu;
-      kind = 'webgpu';
-      this.backendIsWebGPU = true;
-      this.backendGraphicsApi = 'WebGPU';
     }
-    if (options?.rhiDebug !== false) {
-      const { attachRecorder } = await import('@forgeax/engine-rhi-debug');
-      const attached = attachRecorder(rawPack).unwrap();
-      if (this.recorder !== undefined) {
-        await this.recorder.dispose();
-      }
-      this.recorder = attached;
-      return { rhi: attached.backend.rhi, kind };
+    const selection = await import('@forgeax/engine-runtime/internal/backend-selection');
+    const loadedModule = await selection.loadKernelWasmModule();
+    if (!loadedModule.ok) {
+      throw notReady(
+        'WebGPURenderer kernel',
+        `the render-wasm kernel payload could not be loaded: ${loadedModule.reason}`,
+      );
     }
-    return { rhi: rawPack.rhi, kind };
+    const module = loadedModule.module;
+    const backend = forceWebGl2
+      ? 'webgl2'
+      : await selection.selectKernelDeviceBackend({
+          renderBackend: options?.renderer?.renderBackend,
+          androidBackendPolicy: this.androidBackendPolicy,
+        });
+    // On WebGPU the recorder is attached unless the caller opts out; WebGL2 records only on
+    // an explicit request, because its twin repeats every kernel call.
+    const record = backend === 'webgpu' ? options?.rhiDebug !== false : options?.rhiDebug === true;
+    this.backendIsWebGPU = backend === 'webgpu';
+    this.backendGraphicsApi = backend === 'webgpu' ? 'WebGPU' : 'WebGL 2';
+    return {
+      module: module as NonNullable<DirectKernelHostOptions['owningKernel']>['module'],
+      backend,
+      ...(record
+        ? {
+            gpuDeviceObserver: {
+              deviceCreated: async (device: GPUDevice) => {
+                const { attachGpuDeviceRecorder } = await import('@forgeax/engine-rhi-debug');
+                const surface =
+                  (canvas?.getContext('webgpu') as GPUCanvasContext | null | undefined) ??
+                  undefined;
+                const attached = await attachGpuDeviceRecorder(
+                  device,
+                  surface === undefined ? {} : { surface },
+                );
+                if (this.recorder !== undefined) await this.recorder.dispose();
+                this.recorder = attached.unwrap();
+              },
+              journalBudgetBytes: KERNEL_JOURNAL_BUDGET_BYTES,
+              journalCreated: async (read) => {
+                const { createKernelJournalRecorder } = await import('@forgeax/engine-rhi-debug');
+                if (this.recorder !== undefined) await this.recorder.dispose();
+                this.recorder = createKernelJournalRecorder(read);
+              },
+            },
+          }
+        : {}),
+    };
   }
 
   private async initializeDirectKernel(
@@ -568,24 +748,27 @@ export class WebGPURenderer {
     explicitCanvas: HTMLCanvasElement | OffscreenCanvas | undefined,
     format: 'rgba16float' | 'rgba8unorm',
   ): Promise<void> {
-    let selectedKind: 'injected' | 'webgpu' | 'wgpu-webgl2' = 'webgpu';
-    let directRhi: RecordableBackend['rhi'] | undefined;
-    if (options?.kernel === undefined && options?.createCanvasTarget === undefined) {
-      const resolved = await this.resolveDirectBackendForInit(options);
-      selectedKind = resolved.kind;
-      directRhi = resolved.rhi;
+    let owningKernel: DirectKernelHostOptions['owningKernel'];
+    const headless = options?.headless ?? explicitCanvas === undefined;
+    const bootstraps = options?.kernel === undefined && options?.createCanvasTarget === undefined;
+    if (bootstraps) {
+      owningKernel = await this.resolveOwningKernelForInit(
+        options,
+        headless ? undefined : explicitCanvas,
+      );
     }
     const makeHost = () =>
       new ThreeDirectKernelHost({
         kernel: options?.kernel,
-        rhi: directRhi,
-        recorder: this.recorder,
+        owningKernel,
         canvas: explicitCanvas,
         presentCanvas: options?.presentCanvas,
         createCanvasTarget: options?.createCanvasTarget,
         alpha: this.alpha,
-        headless: options?.headless ?? explicitCanvas === undefined,
+        headless,
+        flipYRenderTargetBaseColor: this.coordinateSystem !== WebGPUCoordinateSystem,
         outputFormat: options?.outputFormat ?? (format === 'rgba16float' ? 'rgba8unorm' : format),
+        getSurfaceSize: options?.getSurfaceSize,
         shadowMapSize: options?.shadowMapSize,
         features: options?.kernelFeatures,
         onDeviceLost: (info) =>
@@ -597,31 +780,40 @@ export class WebGPURenderer {
       await host.init();
     } catch (error) {
       host.dispose();
-      const canFallback =
-        options?.kernel === undefined &&
-        options?.createCanvasTarget === undefined &&
-        options?.backend === undefined &&
-        selectedKind === 'webgpu' &&
-        (options?.renderer?.renderBackend ?? 'auto') === 'auto' &&
-        isAndroidHost();
-      if (!canFallback) {
-        if (this.recorder !== undefined) {
-          (await this.recorder.dispose()).unwrap();
+      const selection = await import('@forgeax/engine-runtime/internal/backend-selection');
+      if (
+        owningKernel !== undefined &&
+        selection.mayRetryKernelOnWebGl2(
+          options?.renderer?.renderBackend,
+          owningKernel.backend,
+          error instanceof Error ? error.message : String(error),
+        )
+      ) {
+        owningKernel = await this.resolveOwningKernelForInit(
+          options,
+          headless ? undefined : explicitCanvas,
+          true,
+        );
+        if (owningKernel !== undefined) {
+          host = makeHost();
+          try {
+            await host.init();
+          } catch (retryError) {
+            host.dispose();
+            throw retryError;
+          }
+          if (this.disposed) {
+            host.dispose();
+            return;
+          }
+          this.directHost = host;
+          return;
         }
-        throw error;
       }
-      const fallback = await this.resolveDirectBackendForInit(options, true);
-      directRhi = fallback.rhi;
-      host = makeHost();
-      try {
-        await host.init();
-      } catch (fallbackError) {
-        host.dispose();
-        if (this.recorder !== undefined) {
-          (await this.recorder.dispose()).unwrap();
-        }
-        throw fallbackError;
+      if (this.recorder !== undefined) {
+        (await this.recorder.dispose()).unwrap();
       }
+      throw error;
     }
     if (this.disposed) {
       host.dispose();
@@ -672,13 +864,20 @@ export class WebGPURenderer {
     return this.getOutputBufferType();
   }
   get currentToneMapping(): ToneMapping {
-    return this.renderTarget === null ? this.toneMapping : NoToneMapping;
+    if (this.renderTarget !== null) return NoToneMapping;
+    return this.contextNode != null
+      ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
+          .toneMapping
+      : this.toneMapping;
   }
   get currentColorSpace(): string {
-    return (
-      this.renderTarget?.texture.colorSpace ||
-      (this.renderTarget === null ? this.outputColorSpace : 'srgb-linear')
-    );
+    if (this.renderTarget !== null) {
+      return this.renderTarget.texture.colorSpace || 'srgb-linear';
+    }
+    return this.contextNode != null
+      ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
+          .outputColorSpace
+      : this.outputColorSpace;
   }
   get isOutputTarget(): boolean {
     return this.renderTarget === null;
@@ -726,25 +925,40 @@ export class WebGPURenderer {
       invalid('CanvasTarget size/pixelRatio').unwrap();
     }
     this.validateCanvasViewport(target, size.x, size.y);
-    if (
-      target.getScissorTest() &&
-      !this.withinCanvas(target.getScissor(this.canvasRectangle), target)
-    ) {
-      invalid('Renderer scissor: a positive rectangle within the canvas').unwrap();
+    if (target.getScissorTest()) {
+      const scissor = target.getScissor(this.canvasRectangle);
+      if (!this.clampWithinCanvas(scissor, target)) {
+        invalid('Renderer scissor: a positive rectangle within the canvas').unwrap();
+      }
+      target.setScissor(scissor);
     }
   }
 
-  private withinCanvas(rectangle: Vector4, target = this.canvasTarget): boolean {
+  private clampWithinCanvas(rectangle: Vector4, target = this.canvasTarget): boolean {
     const size = target.getSize(this.canvasSize);
-    return (
-      rectangle.toArray().every(Number.isFinite) &&
-      rectangle.x >= 0 &&
-      rectangle.y >= 0 &&
-      rectangle.z > 0 &&
-      rectangle.w > 0 &&
-      rectangle.x + rectangle.z <= size.x &&
-      rectangle.y + rectangle.w <= size.y
-    );
+    if (
+      !Number.isFinite(rectangle.x) ||
+      !Number.isFinite(rectangle.y) ||
+      !Number.isFinite(rectangle.z) ||
+      !Number.isFinite(rectangle.w) ||
+      rectangle.z <= 0 ||
+      rectangle.w <= 0 ||
+      rectangle.x <= -1 ||
+      rectangle.y <= -1 ||
+      rectangle.x >= size.x ||
+      rectangle.y >= size.y ||
+      rectangle.x + rectangle.z - size.x >= 1 ||
+      rectangle.y + rectangle.w - size.y >= 1
+    ) {
+      return false;
+    }
+    const clampedX = Math.max(0, rectangle.x);
+    const clampedY = Math.max(0, rectangle.y);
+    const clampedZ = Math.min(rectangle.z - (clampedX - rectangle.x), size.x - clampedX);
+    const clampedW = Math.min(rectangle.w - (clampedY - rectangle.y), size.y - clampedY);
+    if (clampedZ <= 0 || clampedW <= 0) return false;
+    rectangle.set(clampedX, clampedY, clampedZ, clampedW);
+    return true;
   }
 
   private validateCanvasViewport(target: CanvasTarget, width: number, height: number): void {
@@ -756,7 +970,7 @@ export class WebGPURenderer {
     if ((viewport.minDepth ?? 0) !== 0 || (viewport.maxDepth ?? 1) !== 1) {
       unsupported('Viewport depth ranges require native per-draw depth state').unwrap();
     }
-    if (!this.withinCanvas(viewport, target) || width <= 0 || height <= 0) {
+    if (!this.clampWithinCanvas(viewport, target) || width <= 0 || height <= 0) {
       invalid('Renderer viewport: a positive rectangle within the canvas').unwrap();
     }
   }
@@ -955,6 +1169,10 @@ export class WebGPURenderer {
     this.directHost?.clearCompatibilityDiagnostics();
   }
 
+  [disposeThreePostProcessing](plan: DirectTslPostGraphPlan): void {
+    this.directHost?.evictTslPostPlan(plan);
+  }
+
   [renderThreePostProcessing](scene: Object3D, camera: Camera, post: ThreePostProcessing): void {
     if (this.environmentFailure !== undefined) throw this.environmentFailure;
     if (this.pendingEnvironmentOps > 0) return;
@@ -991,6 +1209,26 @@ export class WebGPURenderer {
     };
   }
 
+  private resolveCanvasPixelRectangle(
+    rectangle: Vector4,
+    width: number,
+    height: number,
+    ratio: number,
+    cssHeight: number,
+  ): readonly [number, number, number, number] {
+    const x = Math.max(0, Math.min(width - 1, Math.round(rectangle.x * ratio)));
+    const y = Math.max(
+      0,
+      Math.min(height - 1, Math.round((cssHeight - rectangle.y - rectangle.w) * ratio)),
+    );
+    return [
+      x,
+      y,
+      Math.max(1, Math.min(width - x, Math.round(rectangle.z * ratio))),
+      Math.max(1, Math.min(height - y, Math.round(rectangle.w * ratio))),
+    ];
+  }
+
   private resolveCanvasScissorRectangle(
     width: number,
     height: number,
@@ -1000,17 +1238,18 @@ export class WebGPURenderer {
   ): readonly [number, number, number, number] | undefined {
     if (!this.canvasTarget.getScissorTest()) return undefined;
     const sc = this.canvasTarget.getScissor(new Vector4());
-    if (sc.x < vp.x || sc.y < vp.y || sc.x + sc.z > vp.x + vp.z || sc.y + sc.w > vp.y + vp.w) {
+    const eps = 1e-4;
+    if (
+      sc.x < vp.x - eps ||
+      sc.y < vp.y - eps ||
+      sc.x + sc.z > vp.x + vp.z + eps ||
+      sc.y + sc.w > vp.y + vp.w + eps
+    ) {
       unsupported('Clearing with a scissor box outside the viewport is unsupported').unwrap();
     }
     const fullSc = sc.x === 0 && sc.y === 0 && sc.z === cssSize.x && sc.w === cssSize.y;
     if (fullSc) return undefined;
-    return [
-      Math.max(0, Math.round(sc.x * ratio)),
-      Math.max(0, Math.round((cssSize.y - sc.y - sc.w) * ratio)),
-      Math.max(1, Math.min(width, Math.round(sc.z * ratio))),
-      Math.max(1, Math.min(height, Math.round(sc.w * ratio))),
-    ];
+    return this.resolveCanvasPixelRectangle(sc, width, height, ratio, cssSize.y);
   }
 
   private resolveDirectViewRectangles(
@@ -1027,14 +1266,9 @@ export class WebGPURenderer {
     const cssSize = this.canvasTarget.getSize(this.canvasSize);
     const vp = this.canvasTarget.getViewport(this.canvasRectangle);
     const fullVp = vp.x === 0 && vp.y === 0 && vp.z === cssSize.x && vp.w === cssSize.y;
-    const viewport: readonly [number, number, number, number] | undefined = fullVp
+    const viewport = fullVp
       ? undefined
-      : [
-          Math.round(vp.x * ratio),
-          Math.round((cssSize.y - vp.y - vp.w) * ratio),
-          Math.max(1, Math.round(vp.z * ratio)),
-          Math.max(1, Math.round(vp.w * ratio)),
-        ];
+      : this.resolveCanvasPixelRectangle(vp, width, height, ratio, cssSize.y);
     const scissor = this.resolveCanvasScissorRectangle(width, height, ratio, cssSize, vp);
     return { viewport, scissor };
   }
@@ -1058,28 +1292,29 @@ export class WebGPURenderer {
     host: ThreeDirectKernelHost,
     scene: Object3D,
     camera: Camera,
-  ): void {
-    if (this.renderTarget !== null || this.inDirectReflectorPass) return;
+  ): readonly DirectPlanarCaptureSpec[] | undefined {
+    if (this.renderTarget !== null || this.inDirectReflectorPass) return undefined;
     const reflectors = host.resolveSceneReflectors(scene);
-    if (reflectors.size === 0) return;
-    if (camera.coordinateSystem !== WebGPUCoordinateSystem) {
-      camera.coordinateSystem = WebGPUCoordinateSystem;
-      if (
-        'updateProjectionMatrix' in camera &&
-        typeof camera.updateProjectionMatrix === 'function'
-      ) {
-        camera.updateProjectionMatrix();
-      }
-    }
+    if (reflectors.size === 0) return undefined;
+    this.syncCameraCoordinateSystem(camera);
     if (camera.parent === null) camera.updateMatrixWorld();
+    this.pendingPlanarCaptures = [];
     this.inDirectReflectorPass = true;
+    this.activeDirectReflectorScene = scene;
+    this.activeDirectReflectorBounces = false;
     try {
       for (const [reflectorBase, material] of reflectors) {
+        this.activeDirectReflectorBounces =
+          (reflectorBase as { readonly bounces?: boolean }).bounces === true;
         reflectorBase.target.updateWorldMatrix(true, false);
         reflectorBase.updateBefore({ scene, camera, renderer: this, material });
       }
+      return this.pendingPlanarCaptures.length > 0 ? this.pendingPlanarCaptures : undefined;
     } finally {
       this.inDirectReflectorPass = false;
+      this.activeDirectReflectorScene = null;
+      this.activeDirectReflectorBounces = false;
+      this.pendingPlanarCaptures = [];
     }
   }
 
@@ -1102,9 +1337,19 @@ export class WebGPURenderer {
     }
   }
 
-  private resolveDirectSampleCount(): 1 | 4 {
+  private resolveDirectSampleCount(post?: ThreePostProcessing): 1 | 4 {
     if (this.renderTarget !== null) {
       return this.renderTarget.samples > 1 ? 4 : 1;
+    }
+    const tslPost = post?.tslPostGraph;
+    if (tslPost !== undefined) {
+      const liveSamples = tslPost.primaryPassOptions?.samples;
+      if (typeof liveSamples === 'number') {
+        return liveSamples > 1 ? 4 : 1;
+      }
+      if (tslPost.primarySampleCount !== undefined) {
+        return tslPost.primarySampleCount;
+      }
     }
     return this.samples === 4 ? 4 : 1;
   }
@@ -1115,6 +1360,7 @@ export class WebGPURenderer {
       ao: post.ao && {
         enabled: true,
         radius: post.ao.radius,
+        ...(post.ao.thickness === undefined ? {} : { thickness: post.ao.thickness }),
         intensity: post.ao.intensity,
         samples: post.ao.samples,
       },
@@ -1133,6 +1379,7 @@ export class WebGPURenderer {
     scene: Object3D,
     camera: Camera,
     post?: ThreePostProcessing,
+    planarCaptures?: readonly DirectPlanarCaptureSpec[],
   ) {
     const size = this.canvasTarget.getDrawingBufferSize(this.canvasSize);
     const width = size.x;
@@ -1142,6 +1389,10 @@ export class WebGPURenderer {
       this.validateDirectRenderTarget(this.renderTarget);
     }
     const camFx = this.outputEffects?.get(camera);
+    const contextOut =
+      this.renderTarget === null && post?.toneMapping === undefined && this.contextNode != null
+        ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
+        : undefined;
     return {
       width,
       height,
@@ -1153,23 +1404,26 @@ export class WebGPURenderer {
       viewport: rects.viewport,
       scissor: rects.scissor,
       clippingPlane: this.resolveDirectClippingPlane(),
-      toneMapping: post?.toneMapping ?? this.toneMapping,
+      toneMapping: post?.toneMapping ?? contextOut?.toneMapping ?? this.toneMapping,
       toneMappingExposure: post?.toneMappingExposure ?? this.toneMappingExposure,
+      ...(contextOut?.honorMaterialToneMapped === true ? { honorMaterialToneMapped: true } : {}),
       shadowMapEnabled: this.shadowMap.enabled,
       shadowMapAutoUpdate: this.shadowMap.autoUpdate || this.shadowMap.needsUpdate,
+      shadowMapType: this.shadowMap.type,
       updateMatrices: true,
       renderTarget: this.renderTarget,
       activeCubeFace: this.activeCubeFace,
       activeMipmapLevel: this.activeMipmapLevel,
       sortObjects: this.sortObjects,
       isReflectorPass: this.inDirectReflectorPass,
+      ...(planarCaptures !== undefined && planarCaptures.length > 0 ? { planarCaptures } : {}),
       transparentSort: this.transparentSort as
         | ((
             a: { id: number; z: number; renderOrder: number; groupOrder: number },
             b: { id: number; z: number; renderOrder: number; groupOrder: number },
           ) => number)
         | null,
-      sampleCount: this.resolveDirectSampleCount(),
+      sampleCount: this.resolveDirectSampleCount(post),
       fxaa: post?.fxaa ?? camFx?.fxaa,
       outputEffects: mergeDirectOutputEffects(
         camFx,
@@ -1183,16 +1437,7 @@ export class WebGPURenderer {
 
   private syncCameraCoordinateSystem(camera: Camera): void {
     const coord = this.coordinateSystem;
-    if (camera.coordinateSystem === coord) return;
-    camera.coordinateSystem = coord;
-    const arrayCam = camera as Camera & { isArrayCamera?: boolean; cameras?: readonly Camera[] };
-    if (arrayCam.isArrayCamera === true && arrayCam.cameras !== undefined) {
-      for (const sub of arrayCam.cameras) sub.coordinateSystem = coord;
-    }
-    const updatable = camera as Camera & { updateProjectionMatrix?: () => void };
-    if (typeof updatable.updateProjectionMatrix === 'function') {
-      updatable.updateProjectionMatrix();
-    }
+    syncCameraProjectionForCoordinateSystem(camera as SyncableCamera, coord);
   }
 
   private renderDirectScene(scene: Object3D, camera: Camera, post?: ThreePostProcessing): void {
@@ -1200,8 +1445,45 @@ export class WebGPURenderer {
     this.ensureDisplayCanvas();
     this.syncCameraCoordinateSystem(camera);
     this.sceneCallback(scene, camera, 'onBeforeRender');
-    this.updateDirectReflectors(host, scene, camera);
-    host.render(scene, camera, this.buildDirectRenderOptions(host, scene, camera, post));
+    this.syncCameraCoordinateSystem(camera);
+    if (
+      this.inDirectReflectorPass &&
+      scene === this.activeDirectReflectorScene &&
+      !this.activeDirectReflectorBounces &&
+      this.renderTarget !== null &&
+      host.canQueueSameFramePlanarCapture(this.renderTarget, this.activeMipmapLevel)
+    ) {
+      const cap = host.preparePlanarCapture(
+        scene,
+        camera,
+        this.buildDirectRenderOptions(host, scene, camera, post),
+        this.pendingPlanarCaptures.length,
+      );
+      if (cap !== undefined) {
+        this.pendingPlanarCaptures.push(cap);
+        this.sceneCallback(scene, camera, 'onAfterRender');
+        return;
+      }
+    }
+    if (
+      this.prepareDisplayFrame !== undefined &&
+      this.renderTarget === null &&
+      !this.inDirectReflectorPass &&
+      !this.preparingDisplayFrame
+    ) {
+      this.preparingDisplayFrame = true;
+      try {
+        this.prepareDisplayFrame();
+      } finally {
+        this.preparingDisplayFrame = false;
+      }
+    }
+    const planarCaptures = this.updateDirectReflectors(host, scene, camera);
+    const submitted = host.render(
+      scene,
+      camera,
+      this.buildDirectRenderOptions(host, scene, camera, post, planarCaptures),
+    );
     if (this.shadowMap.needsUpdate) this.shadowMap.needsUpdate = false;
     this.recordRenderCallInfo();
     const frameId = host.framesSubmitted;
@@ -1214,7 +1496,8 @@ export class WebGPURenderer {
     this.directReceipt = {
       frameId,
       deviceGeneration: 1,
-      presentation: 'ready',
+      // Producer-derived: a submission still waiting on pipelines has not drawn the scene.
+      presentation: submitted.receipt.status === 'ready' ? 'ready' : 'pending',
       get completed() {
         completedPromise ??= host.waitForGPU().then(
           () => ({ ok: true as const, value: undefined }),
@@ -1233,8 +1516,9 @@ export class WebGPURenderer {
     this.ensureDisplayCanvas();
     this.syncCameraCoordinateSystem(camera);
     this.sceneCallback(scene, camera, 'onBeforeRender');
-    this.updateDirectReflectors(host, scene, camera);
-    const opts = this.buildDirectRenderOptions(host, scene, camera);
+    this.syncCameraCoordinateSystem(camera);
+    const planarCaptures = this.updateDirectReflectors(host, scene, camera);
+    const opts = this.buildDirectRenderOptions(host, scene, camera, undefined, planarCaptures);
     const res = await host.renderAndReadback(scene, camera, opts);
     this.recordRenderCallInfo();
     this.sceneCallback(scene, camera, 'onAfterRender');
@@ -1322,7 +1606,7 @@ export class WebGPURenderer {
       receipt,
       observe: async (request) => {
         const wantDisplay = request?.include?.includes('final-display') === true;
-        if (wantDisplay && host !== undefined && host.isReady) {
+        if (wantDisplay && host?.isReady) {
           const rb = await host.readbackLastDisplay();
           if (rb !== undefined) {
             return {
@@ -1489,9 +1773,10 @@ export class WebGPURenderer {
   }
 
   getContext(): GPUCanvasContext {
-    this.readyDirect();
+    const host = this.readyDirect();
     const context = this.domElement.getContext('webgpu');
     if (context === null) {
+      if (host.nativeBackendName !== undefined) return null as unknown as GPUCanvasContext;
       return unsupported('Renderer.getContext requires a WebGPU canvas').unwrap();
     }
     return context as GPUCanvasContext;
@@ -1649,18 +1934,27 @@ export class WebGPURenderer {
     await this.readyDirect().waitForGPU();
   }
 
-  compile(_scene: Object3D, _camera: Camera, _targetScene: Scene | null = null): void {
+  compile(scene: Object3D, camera: Camera, targetScene: Scene | null = null): void {
     this.assertNotCapturing();
+    const size = this.canvasTarget.getDrawingBufferSize(this.canvasSize);
+    this.directHost?.compileScene(scene, camera, size.x, size.y, targetScene);
   }
 
   async compileAsync(
-    _scene: Object3D,
-    _camera: Camera,
-    _targetScene: Scene | null = null,
+    scene: Object3D,
+    camera: Camera,
+    targetScene: Scene | null = null,
   ): Promise<void> {
     this.assertNotCapturing();
     await this.init();
-    await this.readyDirect().waitForGPU();
+    const host = this.readyDirect();
+    const size = this.canvasTarget.getDrawingBufferSize(this.canvasSize);
+    const syncedFullScene = host.compileScene(scene, camera, size.x, size.y, targetScene);
+    if (syncedFullScene) {
+      await host.waitForGPU();
+    } else {
+      await host.waitForPendingShaders();
+    }
   }
 
   compute(computeNodes: unknown, _dispatchSize: number | readonly number[] | null = null): void {
@@ -1703,6 +1997,10 @@ export class WebGPURenderer {
 
   hasUploadedTexture(texture: Texture | null | undefined): boolean {
     return this.directHost?.hasUploadedTexture(texture) ?? false;
+  }
+
+  hasUploadedGeometry(geometry: BufferGeometry | null | undefined): boolean {
+    return this.directHost?.hasUploadedGeometry(geometry) ?? false;
   }
 
   setOpaqueSort(_method: ((a: RenderItem, b: RenderItem) => number) | null): void {

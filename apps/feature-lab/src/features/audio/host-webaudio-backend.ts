@@ -1,7 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 
 import { AUDIO_ENGINE_RESOURCE_KEY, AudioSource, audioPlugin } from '@forgeax/engine/audio';
-import { webAudioPlugin } from '@forgeax/engine/audio-webaudio';
+import { webAudioPlugin } from '@forgeax/engine/audio/webaudio';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { spawnCamera } from '../../lab/stage';
 import { busOfSource, busTopology, makeWav, traceAudioGraph, waitFor } from './support/webaudio';

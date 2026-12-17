@@ -2,7 +2,69 @@ import { writeFile } from 'node:fs/promises';
 import { expect, it } from 'vitest';
 import { compileShader } from '../../../../../shader-compiler/src/compile';
 import { loadEngineShaderEntries } from '../../../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries';
-import { createCloudMode0BlueNoisePixels } from '../../tracing/blue-noise';
+
+const BLUE_NOISE_WIDTH = 128;
+const BLUE_NOISE_SLICES = 64;
+const BLUE_NOISE_SLICE_LENGTH = BLUE_NOISE_WIDTH * BLUE_NOISE_WIDTH;
+const BLUE_NOISE_HEIGHT = BLUE_NOISE_WIDTH * BLUE_NOISE_SLICES;
+
+/** Original scalar field. Remove low frequencies in XY and T, then rank each slice to uniform R8. */
+function createCloudMode0BlueNoisePixels(): Uint8Array {
+  const white = new Uint8Array(BLUE_NOISE_WIDTH * BLUE_NOISE_HEIGHT);
+  let seed = 0x5ac7aac5;
+  for (let index = 0; index < white.length; index++) {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    white[index] = seed >>> 24;
+  }
+
+  const spatial = new Int16Array(white.length);
+  const mask = BLUE_NOISE_WIDTH - 1;
+  for (let frame = 0; frame < BLUE_NOISE_SLICES; frame++) {
+    const start = frame * BLUE_NOISE_SLICE_LENGTH;
+    for (let y = 0; y < BLUE_NOISE_WIDTH; y++) {
+      for (let x = 0; x < BLUE_NOISE_WIDTH; x++) {
+        const index = start + y * BLUE_NOISE_WIDTH + x;
+        const left = start + y * BLUE_NOISE_WIDTH + ((x - 1) & mask);
+        const right = start + y * BLUE_NOISE_WIDTH + ((x + 1) & mask);
+        const above = start + ((y - 1) & mask) * BLUE_NOISE_WIDTH + x;
+        const below = start + ((y + 1) & mask) * BLUE_NOISE_WIDTH + x;
+        spatial[index] =
+          4 * (white[index] ?? 0) -
+          (white[left] ?? 0) -
+          (white[right] ?? 0) -
+          (white[above] ?? 0) -
+          (white[below] ?? 0);
+      }
+    }
+  }
+
+  const result = new Uint8Array(white.length);
+  const score = new Int16Array(BLUE_NOISE_SLICE_LENGTH);
+  const rank = new Uint16Array(BLUE_NOISE_SLICE_LENGTH);
+  for (let frame = 0; frame < BLUE_NOISE_SLICES; frame++) {
+    const cycle = frame & ~7;
+    const start = frame * BLUE_NOISE_SLICE_LENGTH;
+    const previous = (cycle + ((frame - 1) & 7)) * BLUE_NOISE_SLICE_LENGTH;
+    const next = (cycle + ((frame + 1) & 7)) * BLUE_NOISE_SLICE_LENGTH;
+    for (let index = 0; index < BLUE_NOISE_SLICE_LENGTH; index++) {
+      score[index] =
+        2 * (spatial[start + index] ?? 0) -
+        (spatial[previous + index] ?? 0) -
+        (spatial[next + index] ?? 0);
+      rank[index] = index;
+    }
+    rank.sort(
+      (a, b) =>
+        (score[a] ?? 0) - (score[b] ?? 0) || (white[start + a] ?? 0) - (white[start + b] ?? 0),
+    );
+    for (let index = 0; index < BLUE_NOISE_SLICE_LENGTH; index++) {
+      result[start + (rank[index] ?? 0)] = index >>> 6;
+    }
+  }
+  return result;
+}
 
 it('compiles the actual Mode 0 adapters and loads FP32 meter textures without float32 filtering', async () => {
   const engine = await loadEngineShaderEntries();

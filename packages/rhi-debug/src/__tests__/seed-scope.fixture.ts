@@ -1,28 +1,33 @@
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
-import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
+import {
+  attachGpuDeviceRecorder,
+  buildFrameModel,
+  decodeTape,
+  openReplay,
+  requestReplayBackend,
+} from '../index';
+import { ambientGpu, requestRealGpuDevice } from './helpers/real-gpu-device';
 
 /** A seed scope drops large resources' initial bytes; the tape still replays what the frame writes. */
 export async function verifySeedScope() {
-  const recorder = attachRecorder(webgpu).unwrap();
-  const device = (
-    await (await recorder.backend.rhi.requestAdapter()).unwrap().requestDevice()
-  ).unwrap();
+  const device = await requestRealGpuDevice();
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
   const sizes = [256, 4096];
   const buffers = sizes.map((size, index) => {
-    const buffer = device.createBuffer({ size, usage: 0x0c }).unwrap();
-    device.queue.writeBuffer(buffer, 0, new Uint8Array(size).fill(index + 7)).unwrap();
+    const buffer = device.createBuffer({ size, usage: 0x0c });
+    device.queue.writeBuffer(buffer, 0, new Uint8Array(size).fill(index + 7));
     return buffer;
   });
-  const target = device.createBuffer({ size: 512, usage: 0x0c }).unwrap();
+  const target = device.createBuffer({ size: 512, usage: 0x0c });
+  let freshBackend: Awaited<ReturnType<typeof requestReplayBackend>> | undefined;
   try {
     await device.queue.onSubmittedWorkDone();
     const captured = recorder.captureFrame({ seed: { maxResourceBytes: 1024 } });
     (await recorder.frameBoundary()).unwrap();
-    const encoder = device.createCommandEncoder({}).unwrap();
+    const encoder = device.createCommandEncoder({});
     for (const [index, buffer] of buffers.entries())
       encoder.copyBufferToBuffer(buffer, 0, target, index * 256, 256);
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     await device.queue.onSubmittedWorkDone();
     (await recorder.frameBoundary()).unwrap();
     const tape = decodeTape((await captured).unwrap().bytes).unwrap();
@@ -41,12 +46,9 @@ export async function verifySeedScope() {
     expect(buildFrameModel(tape).unseededResources).toContainEqual(
       expect.objectContaining({ resourceId: big[0]?.handleId, omitted: true }),
     );
-    const freshDevice = (
-      await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice()
-    ).unwrap();
-    const replay = (
-      await openReplay(tape, { device: freshDevice, createShaderModule: webgpu.createShaderModule })
-    ).unwrap();
+    freshBackend = await requestReplayBackend(tape, ambientGpu());
+    const backend = freshBackend.unwrap();
+    const replay = (await openReplay(tape, backend)).unwrap();
     try {
       const source = small[0]?.handleId;
       if (source === undefined) throw new Error('missing seeded buffer');
@@ -56,7 +58,9 @@ export async function verifySeedScope() {
       (await replay.dispose()).unwrap();
     }
   } finally {
-    for (const buffer of [...buffers, target]) device.destroyBuffer(buffer).unwrap();
+    for (const buffer of [...buffers, target]) buffer.destroy();
     (await recorder.dispose()).unwrap();
+    if (freshBackend?.ok) freshBackend.value.dispose();
+    device.destroy();
   }
 }

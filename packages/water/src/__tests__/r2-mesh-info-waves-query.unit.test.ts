@@ -7,10 +7,9 @@ import * as bodySpline from '../body-spline.js';
 import { snapshotWaterBakedQueryLineage } from '../contracts.js';
 import {
   buildWaterMeshView,
+  buildWaterWaveUploadPlan,
   createWaterInfoContext,
   decodeWaterInfoGroundHeight,
-  decodeWaterInfoHeight,
-  decodeWaterInfoVelocity,
   evaluateGerstnerWavesCpuFull,
   evaluateGerstnerWavesCpuSimple,
   queryWaterBodySnapshot,
@@ -23,7 +22,6 @@ import {
   WaterQueryFlags,
   WaterSystem,
   type WaterZoneAsset,
-  waterInfoWorldToUv,
   waterWaveDepthAttenuation,
 } from '../index.js';
 import { buildWaterPackOutputs } from '../pack-cook.js';
@@ -211,8 +209,9 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
     expect(snapshot.asset.geometrySnapshot?.collisionDescriptor).toBeNull();
     const geometryHash = waterRiverBakeGeometryProjectionHash(snapshot.asset);
     expect(geometryHash).toMatch(/^[0-9a-f]{64}$/);
+    const matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
     const lineage = {
-      version: 'water-river-bake/1' as const,
+      version: 'water-river-bake/2' as const,
       textureGuid: guid('1'),
       textureRevision: 8,
       sourceRecipeGuid: guid('2'),
@@ -224,6 +223,13 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
       frameId: 4,
       deviceGeneration: 5,
       graphGeneration: 6,
+      normalTextureGuid: guid('8'),
+      normalTextureRevision: 9,
+      normalTextureFormat: 'rgba16float' as const,
+      normalBasis: 'lattice-axis0-axis1-up/1' as const,
+      sourceWorldMatrixM: matrix,
+      sourceGeometryProjectionHash: requiredFixtureValue(geometryHash),
+      sourceFrame: { generation: 2, sequence: 3, step: 4, timeSeconds: 1.5 },
     };
     const samples = new Float32Array(3 * 3 * 4);
     for (let index = 0; index < 9; index += 1) samples.set([0.5, 1.25, 0.75, -0.25], index * 4);
@@ -247,28 +253,16 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
         grid: candidate,
       });
 
-    const matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-    const lineageV2 = {
-      ...lineage,
-      version: 'water-river-bake/2' as const,
-      normalTextureGuid: guid('8'),
-      normalTextureRevision: 9,
-      normalTextureFormat: 'rgba16float' as const,
-      normalBasis: 'lattice-axis0-axis1-up/1' as const,
-      sourceWorldMatrixM: matrix,
-      sourceGeometryProjectionHash: requiredFixtureValue(geometryHash),
-      sourceFrame: { generation: 2, sequence: 3, step: 4, timeSeconds: 1.5 },
-    };
     for (const sourceFrame of [
-      { ...lineageV2.sourceFrame, generation: 3 },
-      { ...lineageV2.sourceFrame, sequence: 4 },
-      { ...lineageV2.sourceFrame, step: 0 },
+      { ...lineage.sourceFrame, generation: 3 },
+      { ...lineage.sourceFrame, sequence: 4 },
+      { ...lineage.sourceFrame, step: 0 },
     ])
-      expect(snapshotWaterBakedQueryLineage({ ...lineageV2, sourceFrame })).toBeUndefined();
+      expect(snapshotWaterBakedQueryLineage({ ...lineage, sourceFrame })).toBeUndefined();
     expect(
       publish({
         ...grid,
-        lineage: { ...lineageV2, sourceFrame: { ...lineageV2.sourceFrame, step: 0 } },
+        lineage: { ...lineage, sourceFrame: { ...lineage.sourceFrame, step: 0 } },
       } as never),
     ).toMatchObject({ ok: false, error: { code: 'query-data-unavailable' } });
 
@@ -279,19 +273,8 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
       }),
     ).toMatchObject({
       ok: false,
-      error: { code: 'query-data-unavailable', detail: { publication: 'live-capture' } },
+      error: { code: 'query-data-unavailable' },
     });
-
-    expect(publish({ ...grid, lineage: { ...lineage, textureGuid: '' } } as never).ok).toBe(true);
-    expect(
-      system.bakedQueryGrid(guid('4'), snapshot.sceneGeneration)?.grid.lineage,
-    ).toBeUndefined();
-    expect(
-      publish({ ...grid, lineage: { ...lineage, graphGeneration: undefined } } as never).ok,
-    ).toBe(true);
-    expect(
-      system.bakedQueryGrid(guid('4'), snapshot.sceneGeneration)?.grid.lineage,
-    ).toBeUndefined();
 
     expect(publish({ ...grid, lineage: undefined } as never).ok).toBe(true);
     expect(
@@ -299,21 +282,6 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
     ).toBeUndefined();
 
     expect(publish(grid).ok).toBe(true);
-    const durableV1 = system.publishBakedQueryGrid(guid('4'), snapshot.sceneGeneration, {
-      kind: 'durable-pack',
-      enabled: true,
-      componentValid: true,
-      dataValid: true,
-      grid: { ...grid, samples: new Float32Array(samples.length).fill(8) },
-    });
-    expect(durableV1).toMatchObject({
-      ok: false,
-      error: {
-        code: 'query-data-unavailable',
-        detail: { publication: 'durable-pack', lineageVersion: 'water-river-bake/1' },
-      },
-    });
-    expect(system.bakedQueryGrid(guid('4'), snapshot.sceneGeneration)?.grid.samples[0]).toBe(0.5);
     lineage.textureGuid = '';
     lineage.textureRevision = -1;
     originXZ[0] = 100;
@@ -1840,13 +1808,8 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
       blurRadius: 3,
       slice: 2,
     });
-    expect(waterInfoWorldToUv(context, [10, -5])).toEqual([0.5, 0.5]);
-    expect(waterInfoWorldToUv(context, [100, 100])).toEqual([1, 1]);
     const pixel = [0.75, 0.25, 0.5, 0.5] as const;
-    expect(decodeWaterInfoVelocity(pixel, 4)).toEqual([2, -2]);
     expect(decodeWaterInfoGroundHeight(pixel, context)).toBe(-1);
-    expect(decodeWaterInfoHeight(pixel, context)).toBe(3);
-    expect(decodeWaterInfoHeight([0, 0, 0, 0], context)).toBe(-12.56);
     expect(
       createWaterInfoContext(
         {
@@ -2040,7 +2003,10 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
       previousTimeSeconds: 0,
       heightSource: { kind: 'fixed' as const },
     };
-    const upload = () => system.buildWaveUploadPlan(() => context).unwrap();
+    const upload = () =>
+      buildWaterWaveUploadPlan(
+        system.snapshots().map((snap) => buildWaterWaveUploadBody(snap, context).unwrap()),
+      ).unwrap();
     const first = upload();
     const query = {
       positionM: [0, 0, 0] as const,
@@ -2083,15 +2049,15 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
       hasWaves: true,
       query: { waveInfo: { heightM: 0.25 } },
     });
-    expect(upload().waves[0]).toBe(first.waves[0]);
+    expect(upload().waves[0]).toEqual(first.waves[0]);
     const firstWave = waveSet.waves[0];
     assert(firstWave);
     firstWave.amplitudeM = 0.125;
     expect(surface(system.queryBody(guid('4'), query))).toEqual(surface(firstQuery));
-    expect(upload().waves[0]).toBe(first.waves[0]);
+    expect(upload().waves[0]).toEqual(first.waves[0]);
     available = false;
     expect(system.refreshDependencies(guid('4'), ['query'])).toEqual({ ok: true, value: false });
-    expect(upload().waves[0]).toBe(first.waves[0]);
+    expect(upload().waves[0]).toEqual(first.waves[0]);
     available = true;
     expect(system.refreshDependencies(guid('4'), ['query']).unwrap()).toBe(true);
     const refreshed = upload();
@@ -2114,7 +2080,7 @@ describe('water R2 mesh, WaterInfo, waves, and body query', () => {
     expect(
       system.hotReloadBody(guid('4'), 'invalid', { ...packed.body, maxWaveHeightM: -1 }).ok,
     ).toBe(false);
-    expect(upload().waves[0]).toBe(refreshed.waves[0]);
+    expect(upload().waves[0]).toEqual(refreshed.waves[0]);
     expect(selectView().candidates[0]?.query?.waveInfo?.heightM).toBe(0.125);
     const reloaded = system.hotReloadBody(guid('4'), 'v2', packed.body).unwrap();
     expect(reloaded.sceneGeneration).toBeGreaterThan(snapshot.sceneGeneration);

@@ -1,12 +1,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { createOitScene, OIT_SIZE } from '../../../runtime/src/__tests__/oit.fixture';
 import { shaderManifestUrl } from '../../../runtime/src/__tests__/shader-manifest-url.fixture';
-import { constructRuntimeRendererHost } from '../../../runtime/src/renderer-host';
+import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim';
 
 const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
 
@@ -90,15 +91,35 @@ it.each([
           const captureName = `${captureDirectory}/${options.renderPath}-msaa${options.msaa ? 4 : 1}-${transparent ? 'members' : 'empty'}`;
           writeFileSync(`${captureName}.rhitape`, encoded.bytes);
           writeFileSync(`${captureName}.json`, JSON.stringify(passes, null, 2));
-          const selected = passes.filter((pass) =>
-            pass.label?.split(' + ').includes('transparent'),
+          const isDedicatedTransparentPass = (label: string | undefined) => {
+            const parts = label?.split(' + ') ?? [];
+            return parts.includes('standard-forward-transparent') || parts.includes('transparent');
+          };
+          const dedicatedTransparent = passes.filter((pass) =>
+            isDedicatedTransparentPass(pass.label),
           );
-          expect(selected).toHaveLength(transparent || options.msaa ? 1 : 0);
-          if (transparent) expect(selected[0]?.blendedWorks).toBe(1);
-          else if (options.msaa) {
-            // A physical scene pass can also own opaque work; empty transparency adds no blend draws.
-            expect(selected[0]?.blendedWorks).toBe(0);
-            expect(selected[0]?.resolves.some((view) => view !== null)).toBe(true);
+          const mergedOpaquePassLabel =
+            options.renderPath === 'forward'
+              ? 'standard-forward-opaque'
+              : 'standard-deferred-forward-opaque';
+          const hasMergedOpaquePass =
+            !options.msaa && passes.some((pass) => pass.label === mergedOpaquePassLabel);
+          const sceneBlendedWorks = passes
+            .filter(
+              (pass) =>
+                isDedicatedTransparentPass(pass.label) ||
+                (!options.msaa && pass.label === mergedOpaquePassLabel),
+            )
+            .reduce((sum, pass) => sum + pass.blendedWorks, 0);
+          if (!transparent) {
+            expect(dedicatedTransparent).toHaveLength(0);
+            expect(sceneBlendedWorks).toBe(0);
+          } else {
+            expect(sceneBlendedWorks).toBe(1);
+            if (options.msaa || !hasMergedOpaquePass) {
+              expect(dedicatedTransparent).toHaveLength(1);
+              expect(dedicatedTransparent[0]?.blendedWorks).toBe(1);
+            }
           }
           if (options.msaa)
             expect(

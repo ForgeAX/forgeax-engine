@@ -1,5 +1,8 @@
 import type { NativeWindowEvent } from './index.js';
 
+const WHEEL_LINE_CSS_PIXELS = 40;
+const PINCH_WHEEL_SCALE = 100;
+
 /** Structural input port implemented by Blitz. Coordinates at this boundary are logical pixels. */
 export interface NativeWindowUiInput {
   pointer(event: {
@@ -61,6 +64,32 @@ function dispatchImeInput(
   return true;
 }
 
+function dispatchWheelOrPinchInput(
+  input: NativeWindowUiInput,
+  event: NativeWindowEvent,
+  pixelRatio: number,
+  x: number,
+  y: number,
+): boolean {
+  const pinch = event.kind === 'pointer-pinch';
+  const magnification = event.magnification ?? 0;
+  if (pinch && (!Number.isFinite(magnification) || magnification <= -1 || magnification === 0)) {
+    return false;
+  }
+  const deltaScale = event.wheelLines ? WHEEL_LINE_CSS_PIXELS : 1 / pixelRatio;
+  return input.wheel({
+    x,
+    y,
+    deltaX: pinch ? 0 : -(event.dx ?? 0) * deltaScale,
+    // Follow browser pinch events: a Ctrl-modified wheel with logarithmic zoom.
+    deltaY: pinch ? -Math.log1p(magnification) * PINCH_WHEEL_SCALE : -(event.dy ?? 0) * deltaScale,
+    ...(event.shiftKey ? { shiftKey: true } : {}),
+    ...(pinch || event.ctrlKey ? { ctrlKey: true } : {}),
+    ...(event.altKey ? { altKey: true } : {}),
+    ...(event.metaKey ? { metaKey: true } : {}),
+  });
+}
+
 function dispatchPointerInput(
   input: NativeWindowUiInput,
   event: NativeWindowEvent,
@@ -72,17 +101,8 @@ function dispatchPointerInput(
   }
   const x = event.x / pixelRatio;
   const y = event.y / pixelRatio;
-  if (event.kind === 'pointer-wheel') {
-    return input.wheel({
-      x,
-      y,
-      deltaX: -(event.dx ?? 0) / pixelRatio,
-      deltaY: -(event.dy ?? 0) / pixelRatio,
-      ...(event.shiftKey ? { shiftKey: true } : {}),
-      ...(event.ctrlKey ? { ctrlKey: true } : {}),
-      ...(event.altKey ? { altKey: true } : {}),
-      ...(event.metaKey ? { metaKey: true } : {}),
-    });
+  if (event.kind === 'pointer-wheel' || event.kind === 'pointer-pinch') {
+    return dispatchWheelOrPinchInput(input, event, pixelRatio, x, y);
   }
   if (event.kind !== 'pointer-move' && event.button !== 'left') return false;
   const phase =
@@ -120,6 +140,7 @@ export function dispatchNativeWindowUiInput(
     case 'pointer-up':
     case 'pointer-move':
     case 'pointer-wheel':
+    case 'pointer-pinch':
       return dispatchPointerInput(input, event, pixelRatio);
     default:
       return false;

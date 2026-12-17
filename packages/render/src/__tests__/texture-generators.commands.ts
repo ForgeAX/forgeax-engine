@@ -10,12 +10,12 @@ import waterImpulsePack from '../../../content/assets/water/impulse-noise.pack';
 import waterSurfacePack from '../../../content/assets/water/surface-textures.pack';
 import waterVolumePack from '../../../content/assets/water/volume-noise.pack';
 import { CONTENT_SOURCE_KEYS } from '../../../content/src/ids';
-import { getCompilerFingerprint } from '../../../naga/src/index';
 import {
   TEXTURE_GENERATOR_VERTEX_ENTRY,
   TEXTURE_GENERATOR_VERTEX_SOURCE,
 } from '../../../shader/src/texture-generator-source';
 import { compileShader } from '../../../shader-compiler/src/index';
+import { getCompilerFingerprint } from '../../../shader-compiler/src/naga/index';
 import { createTextureGeneratorPackCooker } from '../../../shader-compiler/src/texture-generator-cooker';
 
 export const textureGeneratorFixtureSources = [

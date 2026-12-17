@@ -7,7 +7,6 @@ import { Context } from '@forgeax/engine-plugin';
 import { Collider, ColliderShapeValue, CollidingEntities, RigidBody, RigidBodyTypeValue, type PhysicsWorld } from '@forgeax/engine-physics';
 import { MeshRenderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { registerStatesPlugin } from '@forgeax/engine-state';
 import {
   projectSentinelAvailability,
   readSentinelEncounterReadiness,
@@ -67,7 +66,7 @@ describe('sentinel ranged threat owner', () => {
 
   it('refuses player impacts on dormant Sentinel and admits them after awakening', () => {
     const world = new World();
-    registerStatesPlugin(world);
+
     installGameplayState({ context: new Context(), world, reset: () => {} });
     const collision = defineSystem({ name: 'physicsCollisionSync', queries: [], fn: () => {} });
     const movement = defineSystem({ name: 'game-player-movement', queries: [], after: [collision], fn: () => {} });
@@ -218,7 +217,7 @@ describe('sentinel ranged threat owner', () => {
 
   it('holds the installed cadence on the same Sentinel-plus-two-cover readiness projected to inspection', () => {
     const world = new World({ time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 1 } });
-    registerStatesPlugin(world);
+
     installGameplayState({ context: new Context(), world, reset: () => {} });
     installDefaultGameplayConfig(world, {
       playerY: 0.75,

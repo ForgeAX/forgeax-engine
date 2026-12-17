@@ -1,6 +1,6 @@
 // @forgeax/engine-physics — physics interface package barrel.
 //
-// ECS component schemas (RigidBody / Collider / CollisionEvent),
+// ECS component schemas (RigidBody / Collider / CollidingEntities),
 // PhysicsWorld Resource interface, PhysicsErrorCode union.
 //
 // Dependencies: @forgeax/engine-ecs (Component / event token),
@@ -10,22 +10,25 @@
 export type { PhysicsErrorCode, PhysicsErrorDetail } from '@forgeax/engine-types';
 export { PHYSICS_ERROR_HINTS, PhysicsError } from '@forgeax/engine-types';
 export { inspectPhysicsCapabilities, type PhysicsCapabilities } from './capabilities.js';
-export type { CollisionEventPayload } from './collision-event.js';
-export { CollisionEvent } from './collision-event.js';
+export { type CharacterMotorIntent, stepCharacterMotor } from './character-motor.js';
+export type { CollisionEventRecord } from './collision-event.js';
 export * from './collision-pairs.js';
 export type {
   CharacterControllerData,
   ColliderData,
   ColliderShape,
   ColliderSnapshot,
+  DeformableData,
   RigidBodyType,
 } from './components.js';
 export {
   CharacterController,
+  CharacterMotor,
   Collider,
   ColliderShapeValue,
   CollidingEntities,
   colliderShapeFromF32,
+  Deformable,
   RigidBody,
   RigidBodyTypeValue,
   readCharacterController,
@@ -35,10 +38,17 @@ export {
   validateAdditionalSolverIterations,
 } from './components.js';
 export type * from './contact-query.js';
+export type {
+  DeformableError,
+  DeformableErrorCode,
+  DeformableStatus,
+} from './deformable-status.js';
 export * from './derived-physics.js';
 export * from './fixed-dynamics.js';
+export * from './grid-rectangles.js';
+export * from './joint.js';
+export * from './joint-manager.js';
 export * from './managed-joints.js';
-export * from './pair-isolation.js';
 export { PhysicsWorld2DResource, PhysicsWorldResource } from './physics-world';
 export type {
   CharacterSynchronization,
@@ -53,8 +63,55 @@ export type {
   SphereSweepHit,
 } from './physics-world.js';
 export * from './plugin-factory.js';
-export * from './shape-query.js';
+export {
+  type ClosestPointHit,
+  collisionLayers,
+  type PhysicsQueryError,
+  type PhysicsQueryResult,
+  type PhysicsSceneQueries,
+  type QueryFilter,
+  type QueryHit,
+  type QueryPose,
+  type QueryShape,
+} from './scene-query.js';
+export type {
+  PhysicsSceneQueries2D,
+  QueryHit2D,
+  QueryPose2D,
+  QueryShape2D,
+} from './scene-query-2d.js';
 export * from './simulation-control.js';
+export type {
+  SoftBodyAnisotropicWeave,
+  SoftBodyCellModelName,
+  SoftBodyClearKinematicTargetsDesc,
+  SoftBodyClearKinematicTargetsInput,
+  SoftBodyClothDesc,
+  SoftBodyCreateResult,
+  SoftBodyCuboidDesc,
+  SoftBodyImpulseDesc,
+  SoftBodyImpulseInput,
+  SoftBodyKinematicTargetsDesc,
+  SoftBodyKinematicTargetsInput,
+  SoftBodyMaterialDesc,
+  SoftBodyParticleHit,
+  SoftBodyParticleImpulsesDesc,
+  SoftBodyParticleImpulsesInput,
+  SoftBodyParticleSnapshot,
+  SoftBodyParticlesResult,
+  SoftBodyPickQuery,
+  SoftBodyRef,
+  SoftBodyShiftDesc,
+  SoftBodySolverName,
+  SoftBodySpringCoefficients,
+  SoftBodyTearEventSnapshot,
+  SoftBodyTearEventsResult,
+  SoftBodyTetrahedraDesc,
+  SoftBodyTopologyResult,
+  SoftBodyTopologySnapshot,
+  SoftBodyTrimeshDesc,
+  SoftBodyVoidResult,
+} from './soft-body.js';
 export * from './solver-options.js';
 export * from './solver-participant.js';
 export {

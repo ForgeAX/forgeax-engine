@@ -1,13 +1,13 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, posix, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import type { ExecutionWorker, ExecutionWorkersOptions } from '@forgeax/engine-app';
 import { PACK_PROGRAM_WORKER_SOURCE } from '@forgeax/engine-pack/runtime-browser';
-import { moduleResolve } from 'import-meta-resolve';
 import MagicString from 'magic-string';
 import ts from 'typescript';
 import { normalizePath, type Plugin, type Rollup, searchForWorkspaceRoot } from 'vite';
+import { browserDependencyScanEntries, runtimeDependencyEntries } from '../engine-binding.js';
 import {
   literalMarkerSpans,
   moduleSpecifierEdits,
@@ -84,36 +84,7 @@ export interface EngineCapabilityMeta {
   readonly reference?: string;
 }
 
-/** Browser entrypoints of the Engine closure; Node-only exports never enter Vite's scan. */
-export async function runtimeDependencyEntries(manifest: string): Promise<string[]> {
-  const seen = new Set<string>();
-  const entries: string[] = [];
-  const conditions = new Set(['browser', 'import', 'default']);
-  async function visit(path: string): Promise<void> {
-    if (seen.has(path)) return;
-    seen.add(path);
-    const { name, dependencies = {} } = JSON.parse(await readFile(path, 'utf8')) as {
-      readonly name: string;
-      readonly dependencies?: Readonly<Record<string, string>>;
-    };
-    try {
-      entries.push(
-        normalizePath(fileURLToPath(moduleResolve(name, pathToFileURL(path), conditions))),
-      );
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw cause;
-    }
-    for (const dependency of Object.keys(dependencies))
-      if (dependency.startsWith('@forgeax/engine-'))
-        await visit(require.resolve(`${dependency}/package.json`, { paths: [dirname(path)] }));
-  }
-  await visit(manifest);
-  return entries;
-}
-
-export async function browserDependencyScanEntries(manifest: string): Promise<string[]> {
-  return ['**/*.html', 'execution-bootstrap.ts', ...(await runtimeDependencyEntries(manifest))];
-}
+export { browserDependencyScanEntries, runtimeDependencyEntries };
 
 const staticPackTaskUrlPrefix = 'virtual:forgeax/static-pack-task-url:';
 export const staticPackEntryUrlPrefix = 'forgeax-pack-task:///';
@@ -129,6 +100,17 @@ export function staticPackTaskUrlSpecifier(path: string): string {
  * the player's own module graph, so startup loads bundled Engine chunks rather
  * than one public facade file per capability; programs still use the facades.
  */
+function normalizeRapierWasmGlue(code: string, id: string): { code: string; map: null } | null {
+  const cleanId = normalizePath(id.split('?')[0] ?? id);
+  if (!/\/pkg\/rapier(?:-simd)?\.mjs$/.test(cleanId)) return null;
+  const pattern = /new URL\(\s*(['"])rapier_wasm(?:2d|3d)_bg\.wasm\1\s*,\s*import\.meta\.url\s*\)/g;
+  if (!pattern.test(code)) return null;
+  const replacement = cleanId.endsWith('/rapier-simd.mjs')
+    ? 'void 0'
+    : 'new URL("./rapier.wasm", import.meta.url)';
+  return { code: code.replace(pattern, replacement), map: null };
+}
+
 export function executionWorkerEntries(
   runtimeImports: readonly string[] = PACK_PROGRAM_ENGINE_IMPORTS,
   delivery: 'browser' | 'native' = 'browser',
@@ -525,6 +507,8 @@ export function loadImport(specifier) {
         await admitModuleResources(code, id);
         return null;
       }
+      const rapierGlue = normalizeRapierWasmGlue(code, id);
+      if (rapierGlue !== null) return rapierGlue;
       if (id === '\0vite/preload-helper.js') {
         // Vite owns DOM CSS loading, URL resolution, CSP and error events. The
         // same graph also runs without a document: there, keep native import

@@ -18,12 +18,6 @@ function waterReferences(
     case 'water-zone':
       if (asset.farMaterialGuid) refs.push({ guid: asset.farMaterialGuid, kind: 'material' });
       break;
-    case 'water-brush-recipe':
-      refs.push({ guid: asset.baseTerrainGuid, kind: 'terrain' });
-      append(asset.sourceBodyGuids, 'water-body');
-      append(asset.curves, 'texture');
-      append(asset.textures, 'texture');
-      break;
     case 'water-simulation-recipe': {
       const advanced = asset.system === 'water-advanced' ? asset : undefined;
       append(asset.materialGuids, 'material');
@@ -93,6 +87,18 @@ function contribution<K extends WaterKind>(kind: K): AssetDecoderContribution<Wa
         }
         return ok(value.value as WaterPayload<K>);
       },
+      validate(input) {
+        const value = validateWaterRuntimeAsset(input);
+        if (!value.ok || value.value.kind !== kind)
+          return err(
+            new AssetError({
+              code: 'asset-parse-failed',
+              expected: value.ok ? `${kind} runtime payload` : value.error.expected,
+              hint: value.ok ? 'supply content matching its water asset kind' : value.error.hint,
+            }),
+          );
+        return ok(value.value as WaterPayload<K>);
+      },
       async decode({ envelope }) {
         const value = validateWaterRuntimeAsset(envelope.payload);
         if (!value.ok || value.value.kind !== kind)
@@ -108,16 +114,14 @@ function contribution<K extends WaterKind>(kind: K): AssetDecoderContribution<Wa
   };
 }
 
-export const waterBodyContribution = contribution('water-body');
-export const waterZoneContribution = contribution('water-zone');
-export const waterWaveSetContribution = contribution('water-wave-set');
-export const waterBrushRecipeContribution = contribution('water-brush-recipe');
-export const waterSimulationRecipeContribution = contribution('water-simulation-recipe');
+const waterBodyContribution = contribution('water-body');
+const waterZoneContribution = contribution('water-zone');
+const waterWaveSetContribution = contribution('water-wave-set');
+const waterSimulationRecipeContribution = contribution('water-simulation-recipe');
 
 export const waterAssetDecoderContributions = Object.freeze([
   waterBodyContribution,
   waterZoneContribution,
   waterWaveSetContribution,
-  waterBrushRecipeContribution,
   waterSimulationRecipeContribution,
 ] as const);

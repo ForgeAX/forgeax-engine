@@ -51,10 +51,10 @@ import { WATER_SURFACE_RUNTIME_WGSL } from './water-surface.js';
 const compileParticleShader = createShaderProgramCompiler();
 
 /** The single public cooked-program ABI. */
-export const PARTICLE_CODE_PROGRAM_FORMAT = 'forgeax-vfx-program-5' as const;
-export const PARTICLE_CODE_PROGRAM_ARTIFACT_KEY = 'particle-effect/program.json' as const;
+const PARTICLE_CODE_PROGRAM_FORMAT = 'forgeax-vfx-program-5' as const;
+const PARTICLE_CODE_PROGRAM_ARTIFACT_KEY = 'particle-effect/program.json' as const;
 
-export const PARTICLE_CODE_PRELUDE_MODULE_ID = 'forgeax_vfx::prelude' as const;
+const PARTICLE_CODE_PRELUDE_MODULE_ID = 'forgeax_vfx::prelude' as const;
 
 const VFX_CONTEXT_FIELDS = `  delta: f32,
   tick: u32,
@@ -69,7 +69,7 @@ const VFX_CONTEXT_FIELDS = `  delta: f32,
   world_time_fract: f32,`;
 
 /** Program v3 prelude generated from the Core layout. */
-export const PARTICLE_CODE_PRELUDE = `#define_import_path forgeax_vfx::prelude
+const PARTICLE_CODE_PRELUDE = `#define_import_path forgeax_vfx::prelude
 struct VfxParticle {
 ${VFX_PARTICLE_CORE_LAYOUT.fields.map((field) => `  ${field.name}: ${field.type},`).join('\n')}
 }
@@ -136,7 +136,7 @@ fn vfx_integrate(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
 `;
 
 /** Small v3-only default module for smoke fixtures and tooling examples. */
-export const PARTICLE_CODE_DEFAULT_MODULE = `#import forgeax_vfx::prelude::{VfxParticle, VfxSpawnContext, VfxUpdateContext, vfx_integrate}
+const PARTICLE_CODE_DEFAULT_MODULE = `#import forgeax_vfx::prelude::{VfxParticle, VfxSpawnContext, VfxUpdateContext, vfx_integrate}
 fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {
   (*particle).position = vec3<f32>(0.0, 0.0, 0.0);
   (*particle).velocity = vec3<f32>(0.0, 0.8, 0.0);
@@ -1875,6 +1875,17 @@ async function compileEmitterV3(
   parameters?: ParticleEffectSourceV3['parameters'],
 ): Promise<Result<VfxGpuEmitterProgram, ParticleCodeCookError>> {
   const moduleId = emitter.program.module;
+  const invalidShader = (
+    expected: string,
+    hint: string,
+    cause?: Pick<ParticleCodeCompileError['detail'], 'cause' | 'causeCode'>,
+  ) =>
+    err(
+      compileError('vfx-shader-invalid', emitter.id, expected, hint, {
+        module: moduleId,
+        ...cause,
+      }),
+    );
   const module = resolveEmitterModule(modules, moduleId);
   if (module === undefined) {
     return err(
@@ -1929,14 +1940,9 @@ async function compileEmitterV3(
     emitter.waterGridEmission !== undefined &&
     !authoredDataInterfaces.some((entry) => entry.kind === 'water-surface')
   ) {
-    return err(
-      compileError(
-        'vfx-shader-invalid',
-        emitter.id,
-        'a vfx:water-surface Data Interface import for waterGridEmission',
-        'add #import forgeax_vfx::data::water_surface to the emitter module and recook',
-        { module: moduleId },
-      ),
+    return invalidShader(
+      'a vfx:water-surface Data Interface import for waterGridEmission',
+      'add #import forgeax_vfx::data::water_surface to the emitter module and recook',
     );
   }
 
@@ -1949,14 +1955,9 @@ async function compileEmitterV3(
     dataInterfaces.some((entry) => entry.kind === 'force-fields') !==
     (emitter.forceFields !== undefined)
   ) {
-    return err(
-      compileError(
-        'vfx-shader-invalid',
-        emitter.id,
-        'forceFields and the force_fields DI import to be declared together',
-        'declare both the bounded source fields and forgeax_vfx::data::force_fields import, or remove both',
-        { module: moduleId },
-      ),
+    return invalidShader(
+      'forceFields and the force_fields DI import to be declared together',
+      'declare both the bounded source fields and forgeax_vfx::data::force_fields import, or remove both',
     );
   }
   const imports = {
@@ -2003,14 +2004,9 @@ async function compileEmitterV3(
         .filter((name): name is string => name !== undefined)
         .every((name) => new RegExp(`\\bfn\\s+${name}\\s*\\(`).test(entryCode));
       if (!customHook || !validState || !validCommands || !validHooks)
-        return err(
-          compileError(
-            'vfx-shader-invalid',
-            emitter.id,
-            'authored pool hooks, persistent custom f32 state and declared command parameters',
-            'Declare and implement the pool acquire/control hooks and their bounded state',
-            { module: moduleId },
-          ),
+        return invalidShader(
+          'authored pool hooks, persistent custom f32 state and declared command parameters',
+          'Declare and implement the pool acquire/control hooks and their bounded state',
         );
       poolRuntime = createGpuSlotAllocatorRuntime(emitter.pool, emitter.capacity);
     }
@@ -2028,24 +2024,19 @@ async function compileEmitterV3(
     },
   );
   if (!compiled.ok) {
-    return err(
-      compileError(
-        'vfx-shader-invalid',
-        emitter.id,
-        'WGSL hooks that compose and validate against the managed Program v3 ABI',
-        'inspect causeCode, repair the WGSL module/import, and recook',
-        {
-          module: moduleId,
-          causeCode: compiled.error.code,
-          cause: {
-            message: compiled.error.message,
-            hint: compiled.error.hint,
-            lineNum: compiled.error.lineNum,
-            linePos: compiled.error.linePos,
-            detail: compiled.error.detail,
-          },
+    return invalidShader(
+      'WGSL hooks that compose and validate against the managed Program v3 ABI',
+      'inspect causeCode, repair the WGSL module/import, and recook',
+      {
+        causeCode: compiled.error.code,
+        cause: {
+          message: compiled.error.message,
+          hint: compiled.error.hint,
+          lineNum: compiled.error.lineNum,
+          linePos: compiled.error.linePos,
+          detail: compiled.error.detail,
         },
-      ),
+      },
     );
   }
   const validatePortableStorageBindings = () => {
@@ -2078,21 +2069,16 @@ async function compileEmitterV3(
               ),
             );
       if (storageBindings > 8)
-        return err(
-          compileError(
-            'vfx-shader-invalid',
-            emitter.id,
-            'at most eight compute storage bindings on the portable managed storage path',
-            'split custom/event work into another emitter rather than exceeding the guaranteed WebGPU limit',
-            {
-              module: moduleId,
-              cause: {
-                storageBindings,
-                bindings: storageEntries,
-                entryPoints: compiled.value.reflection.entryPoints,
-              },
+        return invalidShader(
+          'at most eight compute storage bindings on the portable managed storage path',
+          'split custom/event work into another emitter rather than exceeding the guaranteed WebGPU limit',
+          {
+            cause: {
+              storageBindings,
+              bindings: storageEntries,
+              entryPoints: compiled.value.reflection.entryPoints,
             },
-          ),
+          },
         );
     }
 
@@ -2209,14 +2195,10 @@ async function compileEmitterV3(
     imports: {},
   });
   if (!validatedBatch.ok)
-    return err(
-      compileError(
-        'vfx-shader-invalid',
-        emitter.id,
-        'a valid managed multi-instance compute program',
-        'repair the managed job ABI compiler before recooking',
-        { module: moduleId, causeCode: validatedBatch.error.code, cause: validatedBatch.error },
-      ),
+    return invalidShader(
+      'a valid managed multi-instance compute program',
+      'repair the managed job ABI compiler before recooking',
+      { causeCode: validatedBatch.error.code, cause: validatedBatch.error },
     );
   return ok({
     ...program,

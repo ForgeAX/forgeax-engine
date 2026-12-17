@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { model, type StandardMaterialOptions } from '@forgeax/engine-modeling';
 // @ts-expect-error built output of a sibling package, no declaration beside the .mjs path
-import { attachRecorder, buildFrameModel, decodeTape } from '../../../../rhi-debug/dist/index.mjs';
+import { attachGpuDeviceRecorder, buildFrameModel, decodeTape } from '../../../../rhi-debug/dist/index.mjs';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
 import { CASE_FOV, createCaseRenderer, type Rgb } from '../../case/render';
@@ -47,8 +47,8 @@ describe.skipIf(!READY)('C-600 turret asset: RHI Debug capture of the close fram
       slotColors[slot] = [linear(s.baseColor[0]), linear(s.baseColor[1]), linear(s.baseColor[2])] as unknown as Rgb;
     }
     slotColors.Default = [0.5, 0.52, 0.55];
-    // @ts-expect-error built output of a sibling package, no declaration beside the .mjs path
-    const recorder = CAPTURE ? attachRecorder(await import('../../../../rhi-webgpu/dist/index.mjs')).unwrap() : undefined;
+    // RHI Debug attaches to the device the renderer's kernel creates.
+    let recorder: Awaited<ReturnType<typeof attachGpuDeviceRecorder>>['value'] | undefined;
     const renderer = await createCaseRenderer({
       width: WIDTH,
       height: HEIGHT,
@@ -58,7 +58,15 @@ describe.skipIf(!READY)('C-600 turret asset: RHI Debug capture of the close fram
       far: 400,
       ambientIrradiance: TURRET_AMBIENT,
       ...(NEAR === undefined ? {} : { near: NEAR }),
-      ...(recorder === undefined ? {} : { rhi: recorder.backend.rhi }),
+      ...(CAPTURE
+        ? {
+            gpuDeviceObserver: {
+              async deviceCreated(device: GPUDevice) {
+                recorder = (await attachGpuDeviceRecorder(device)).unwrap();
+              },
+            },
+          }
+        : {}),
       materials: slotMaterials as never,
     });
     try {

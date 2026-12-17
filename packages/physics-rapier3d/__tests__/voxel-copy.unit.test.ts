@@ -1,7 +1,11 @@
 import { beforeAll, expect, it } from 'vitest';
-import R from '../pkg/rapier.mjs';
+import { loadRapier3D } from '../src/wasm-loader.js';
+import { describeDualBackend } from '../src/__tests__/support/dual-backend.js';
 
-beforeAll(async () => { await R.init(); });
+describeDualBackend('voxel-copy', () => {
+// biome-ignore lint/suspicious/noExplicitAny: dual-backend Rapier module
+let R: any;
+beforeAll(async () => { const loaded = await loadRapier3D(); if ('code' in loaded) throw loaded; R = loaded; });
 const size = {x: 1, y: 1, z: 1}, zero = {x: 0, y: 0, z: 0};
 const occupied = (collider: any) => {
   collider.clearShapeCache(); const result = [];
@@ -92,4 +96,6 @@ it('copies the latest shared voxel root and detaches only the edited instance', 
   } finally {
     world.free();
   }
+});
+
 });

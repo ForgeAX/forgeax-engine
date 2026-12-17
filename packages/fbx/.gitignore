@@ -5,7 +5,7 @@ src/native/ufbx.c
 # build output
 dist/
 
-# Zero-binary invariant (mirrors packages/wgpu-wasm/.gitignore): the emcc
+# Zero-binary invariant (mirrors packages/render-wasm/.gitignore): the emcc
 # output pair (fbx-wasm.wasm binary + its fbx-wasm.mjs glue) is NOT committed
 # -- both are machine-generated together by `pnpm build:wasm` (needs the
 # Emscripten emcc toolchain). Rebuild locally / in CI, never check in. pkg/

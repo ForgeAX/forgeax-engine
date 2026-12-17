@@ -1,15 +1,28 @@
 import { describe, expect, it, vi } from 'vitest';
 import { World } from '@forgeax/engine-ecs';
 import { Context } from '@forgeax/engine-plugin';
-import { registerStatesPlugin } from '@forgeax/engine-state';
 import { installGameplayState } from '../assets/plugins/gameplay-state';
 
 function installState(world: World, options: Omit<Parameters<typeof installGameplayState>[0], 'context' | 'world'>) {
-  registerStatesPlugin(world);
+
   return installGameplayState({ context: new Context(), world, ...options });
 }
 
 describe('game-default victory replay lifecycle', () => {
+  it('keeps requests local to their World and rejects invalid input without replacing a valid request', () => {
+    const a = new World();
+    const b = new World();
+    const first = installState(a, { reset: vi.fn() });
+    const second = installState(b, { reset: vi.fn() });
+    first.requestVictory();
+    expect(first.requestInvalid()).toBe('invalid-variant');
+    b.update(1 / 60).unwrap();
+    expect(first.snapshot().phase).toBe('Play');
+    a.update(1 / 60).unwrap();
+    expect(first.snapshot().phase).toBe('Victory');
+    expect(second.snapshot().phase).toBe('Play');
+  });
+
   it('preserves counterattack Defeat precedence when it follows extraction Victory in one frame', () => {
     const world = new World();
     const state = installState(world, { reset: vi.fn() });

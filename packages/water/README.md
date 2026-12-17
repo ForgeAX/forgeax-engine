@@ -27,8 +27,11 @@ Engine Content. Start by editing the XZ shoreline corners, wave amplitudes or
 base height. Keep the Body and WaveSet's `maxWaveHeightM` in sync when
 increasing amplitude. Keep the opaque bed below the lowest wave and size the
 zone to cover the shoreline.
+The example's build root declares `devkitAppOptions.water: true`, which makes the
+generated App install water (see [App entry](#app-entry)).
 When copying into an existing game, keep its manifest and camera, include the
-Pack in its asset roots and add the water actors to the scene it already mounts.
+Pack in its asset roots, declare `water: true` in its build root's `devkitAppOptions`
+and add the water actors to the scene it already mounts.
 Use a distinct Package ID for each independently authored copy in one project.
 
 Add interactions once the initial scene renders. Read [surface queries](#wave-and-query-contracts)
@@ -37,10 +40,10 @@ for floating bodies, and [local fluid](#local-fluid-simulation) for simulated
 fluid around moving objects.
 
 Water owns `WATER_SYSTEM_RESOURCE`, `WATER_BUOYANCY_RESOURCE` and
-`WATER_VISUAL_CONTACTS_RESOURCE`. Runtime installs those exact ECS tokens;
+`WATER_VISUAL_CONTACTS_RESOURCE`. The [Scene plugin](#scene-plugin) installs those exact ECS tokens;
 Render and game consumers import the same tokens to read their typed facts.
 Their names are diagnostic labels, and a same-named independent token does not
-select or replace Water state. Runtime keeps its scene status token and schedule
+select or replace Water state. The Scene plugin keeps its scene status token and schedule
 assembly; Physics owns the fixed sync, simulation and completed writeback phases.
 
 Immutable mesh dependencies retain their selected storage and typed-array kind
@@ -98,8 +101,8 @@ interactive pool apps demonstrate the stock and custom paths respectively.
 
 `waterGerstnerSurfaceSource(world.identity, bodySnapshot)` returns a read-only
 `gerstner-fixed/1` source identity and accepted WaveSet digest, without copying
-wave state or a clock. Render's `waterGerstnerSurfaceBindings` creates a
-declarative feature binding for a cooked `water-frame/3` program. The receiving
+wave state or a clock. `waterGerstnerSurfaceBindings` from
+`@forgeax/engine/water/render` creates a declarative feature binding for a cooked `water-frame/3` program. The receiving
 view qualifies the actual native deformation branch, Body/Zone generations,
 WaveSet digest, frame and device before binding the existing Water buffers.
 The initial model is a fixed-height/depth Lake or Ocean with native Gerstner
@@ -172,6 +175,13 @@ Disabling WaveFoam restores the existing static/no-simulation material path.
   and use `pow(clamp(age / lifetime, 0, 1), power)` afterward. A zero-lifetime
   direct impulse draws once even when that frame has no solver callback. Splash
   lifetimes must be positive; nonfinite and negative lifetimes are rejected.
+- With a render Worker, gameplay still calls `enqueueImpulse` on its own World's water
+  system. Each frame the Water Scene plugin moves those impulses onto the engine-owned
+  `WaterFluidImpulseStream` component of the simulation entity, which is replicated; the
+  render Worker's water system enqueues the ones it has not applied. The stream keeps a
+  frame's impulses whole and up to 16 from earlier frames, so a render Worker that applies
+  several source frames as one delta can lose the oldest of the earlier ones. An impulse lands
+  in the first frame the render Worker prepares after the delta that carries it.
 - Queued inputs become active only after complete graph submission. Every active
   outer frame redraws all current records, then ages them by the full outer delta,
   retaining only `lifetime > elapsed - startOffset`. Catch-up never ages per step.
@@ -321,6 +331,43 @@ frame is submitted; discard retries them, pause holds them, and reset/retirement
 clears them. Future inputs wait for their native time. This linear approximation
 does not establish nonlinear impact, cavity or breaking-wave fidelity.
 
+On the kernel renderer this model runs on the ocean FFT feature as a spectral step:
+each mode turns exactly through its finite-depth frequency at `referenceDepthM` and
+decays at `waveDampingPerSecond`; an impulse is the profile
+`v (1 - r^2 / 2R^2) exp(-r^2 / 2R^2)` scaled by `entryWaveMultiplier`, entered with
+its age. The query region is copied to one r32float tile, read back and passed to
+`acceptQueryReadback`. The waves of up to two receivers are evolved beside the
+complete field, and such a receiver's plane leaves its own waves out; other planes
+equal the complete plane. A receiver field is released once its last impulse has
+decayed by exp(-12). A further receiver that sends an impulse has no field: frames
+that query it are reported `readback-unavailable` with the renderer issue
+`query-receiver-waves-unsupported`. A `periodic` boundary wraps the field. An
+`absorbing` boundary damps heights and rates in a band of `widthM` along the domain
+edge, by `exp(-dampingPerSecond dt d^2)` per step with d rising from 0 at the band's
+inner edge to 1 at the domain edge; it is applied in physical space, which costs two
+more transforms of the state per step (four while a second receiver field is in use).
+A band shorter than the waves reflects them, so make it at least a wavelength wide.
+With `foam.emissionPerSecond` above zero the field keeps foam per cell in [0, 1]: each
+second a cell steeper than `slopeThreshold` gains `emissionPerSecond` and every cell
+keeps `exp(-decayPerSecond)`. It is published as the `foam` output; a surface material
+that names it as `waterShallowFoamTexture`, beside the same patch as
+`waterShallowNormalTexture`, adds it to its foam coverage. A `WaterShallowCollider`
+body with a cuboid, sphere, capsule, cylinder or cone collider is a wave source: it
+presses the surface down by its draft below `baseHeightM`, in the profile of an
+impulse whose radius is the mean of its horizontal half extents. Each frame the
+depression is carried from where the body was to where it is, scaled by
+`surfaceTransportMultiplier`, and with full displacement deepened by the change of
+draft, scaled by `entryWaveMultiplier`. At most eight bodies, two impulses each within
+the 64 of a frame; the rest are reported as `collider-sources-ignored`. These waves are
+in the whole field only, so a queried receiver that is also such a body meets them.
+On the water surface this field, its heights and its foam are drawn only inside the
+patch domain; outside it the surface is as without the patch.
+A version 2 recipe's `visualNormalDetailFft` runs as a second, wind-spectrum field of
+its own feature and is published as `visualNormal`. A surface material whose
+`waterVisualNormalDetail` switch is on and whose `NormalDetailTex` names it adds that
+normal over the whole body, tiled at `normalDomainSizeM`. Source slabs are not
+produced there.
+
 `WaterShallowCollider.dispersiveMotion` explicitly selects full entry displacement
 or conservative facing-boundary transport; see the [Scene source contract](../scene/README.md#saved-water-displacement-source).
 The optional recipe `entryWaveMultiplier` defaults to 1. A finite nonnegative
@@ -353,6 +400,42 @@ creating an owner; `WaterSystem` owns the lifecycle and Render owns GPU resource
 - `createAdvancedSimulation(recipe, bodyGuid)` binds shallow simulation to the
   current mounted Body generation. Its WaterBody/River stage profiles, impacts,
   source/sink boxes, frame inputs and capture requests belong to that owner.
+  The kernel renderer steps it on the shallow solver of the fluid feature
+  (`kernel.water-fluid`), one grid per simulation, and the Body's surface reads
+  that grid's field. A frame's stage list maps onto the solver as follows:
+  `River Source and Sink`, `Pre Sim` and `Distribute Overlap Volume` are
+  the source, sink, impact and non-negative depth handling inside each step; the
+  five core stages of a substep are one solver step, counted by `Advect Water`
+  and run with its `deltaSeconds`; `Post Sim`, `Compute Normals`, `Foam` and
+  the presentation stages are the field pass. All stages of a frame are reported
+  submitted together. A source box holds the surface inside its XZ footprint at
+  or above the top of the box, and its velocity replaces the footprint's
+  velocity, or accelerates it with `additiveVelocity`; a sink removes depth at
+  `sinkDissipationPerSecond`. An impact lowers or raises the surface within its
+  radius by its vertical travel in the frame, at most half the radius. The grid
+  sits on the world texel lattice: a moving centre scrolls it by whole texels and
+  water stays where it is in the world. With `rigidMeshCollisions` enabled, each
+  entity with an enabled `WaterShallowCollider`, a `Collider` and a world
+  transform displaces water as an upright column over the world bounds of its
+  collider (an ellipse for a sphere): water is pushed out from under the part
+  below the surface and returns when the body leaves, and volume is kept. At most
+  eight bodies; hull and mesh colliders are not taken (`colliders-ignored`). The
+  body's velocity is not given to the water, and `accurate`,
+  `useWaterHeightForCollision`, collision groups and the distance-field path are
+  not read. A recipe with `waterInfoRequired` is bound each frame to the
+  terrain bed of its Body (`ready` once the Zone's WaterInfo or the Body's
+  bathymetry is available, `pending` until then); the binding describes that
+  bed, an 8-bit depth encoding from 4 m above to 60 m below the Body's level,
+  and its `targetFormat` and `zoneGeneration` are nominal. A bake request with
+  a valid capture adds one pass to the frame that writes the pair on the grid's
+  lattice, RGBA16F: grid = surface height above the rest level (the ground
+  where dry), depth, world X and Z velocity at the cell centre; normal = the
+  surface normal as (along X, along Z, up). The pixels are read back with that
+  frame and given to `acceptReadbacks`; without a capture, or when the copy
+  fails, the request ends `water-advanced-bake-unavailable`. Only
+  `normalRtFormat: 'rgba16float'` is produced. Not yet on the kernel renderer:
+  stage captures (`requestStageCapture`) and the named output textures of
+  `waterAdvancedOutputNames`.
 - `prepareWaterRiverBake` consumes a completed current River capture and creates
   ordinary recipe plus grid and direct solver-normal texture Pack outputs. The
   `/2` recipe includes both texture GUIDs in its ordinary closure and identifies
@@ -508,7 +591,7 @@ Synchronous River uses only the configured velocity pontoon; its acceleration
 and horizontal drag multiply accepted body mass, while angular acceleration
 multiplies the actual world inertia tensor. Async shore-push logic is separate.
 
-Read runtime `WaterBuoyancy` for current full per-point numerical traces and
+Read `WATER_BUOYANCY_RESOURCE` for current full per-point numerical traces and
 admitted `forceEvents`. `splashWakeEvents` publishes only after the named step
 completes writeback/collision synchronization; VFX consumes it subsequently.
 Each immutable event retains the query time, fixed delta, root generation and
@@ -587,11 +670,148 @@ original projection; unknown labels and modified geometry still fail validation.
 The capability report, its device/renderer facts and Brush Terrain manifest
 publish version 2; the Water Pack producer identity is `water-runtime/2`.
 
+## Scene plugin
+
+`@forgeax/engine/water/scene` owns Water's place in a running World: `waterScenePlugin`
+reconciles the water components into one `WaterSystem`, schedules contact probes and
+buoyancy around Physics, and leases the water asset decoders from the World's registry
+for as long as it is installed. A registry without that lease refuses water content,
+because the decoders carry the payload validation. `installWaterRenderWorld` does the same reconcile for a
+render World that receives its rows by publication. An App installs both when it is given
+`appWater` (see "App entry"), so game code imports this entry only to read state (`waterSceneSnapshot`,
+`WATER_SCENE_STATUS_RESOURCE`) or to order its own systems. The library entry
+`@forgeax/engine/water` stays free of the plugin's Scene, Terrain and Plugin
+dependencies, so cookers and tools can import it alone.
+
+## Render entry
+
+`@forgeax/engine/water/render` owns how Water is drawn and simulated on the GPU: the
+single-layer surface draws, the WaterInfo, local fluid and ocean FFT features, the
+underwater feature and the capability report `inspectWaterRenderCapabilities`. A
+renderer receives all of it through one option, `water: kernelWater`, on
+`createRenderer`, `createKernelCompatRenderer` or a kernel render host. An App given
+`appWater` and a DevKit native Host of a project that declares water pass it, so game
+code names this entry only when it builds a renderer itself or reads the capability
+report. A renderer built without the
+option draws no water surface and runs no water simulation; water components in the
+World are then ignored by rendering and the three water rows are absent from its
+feature diagnostics.
+
+Render does not depend on this package. Its frame extraction and publication read the
+WaterMesh draws, body identities and material dependencies through one Scene-owned
+resource, `WaterRenderSource`, which both Scene installs provide beside
+`WATER_SYSTEM_RESOURCE` and remove with it. A World without a water install has no such
+resource, and its extraction does no water work.
+
+## App entry
+
+`@forgeax/engine/water/app` exports `appWater`, the one value an App takes to have water:
+`createApp(canvas, { water: appWater })`, or `water: appWater` in the object an execution
+bootstrap returns. It carries the Scene plugin, `kernelWater`, the source features an
+Engine Worker publishes to a render Worker, and the received-World reconcile. A DevKit
+project declares water with `devkitAppOptions.water: true` in a build root, and every App
+DevKit generates for it passes `appWater`. An App without it never loads this package.
+
+### Local fluid assembly
+
+The Scene plugin reconciles `WaterFluidSimulation` components
+into the Scene-local `WaterSystem.fluid` owner. It resolves the specified Body
+generation, saved recipe version and the recipe's ordinary `impulseNoiseGuid`
+dependency; there is no game-side noise loader or parallel RT registry.
+The component's explicit `waveFoamCenterM` joins the same input snapshot as the
+solver transform. Water retains its submitted outer-frame history; Render derives
+the material mapping from that producer rather than a second authored mapping.
+`WaterSceneStatus.waterFluidFailures` reports source-owned, code-discriminated
+admission failures. Render extracts one frame-shared simulation and acknowledges
+queued inputs only after complete graph submission. CPU query and buoyancy
+inputs do not acquire visual RT data. See [Local Fluid Simulation](#local-fluid-simulation).
+
+### River Native collision lifecycle
+
+The Scene plugin keeps a source-owned River's accepted Water snapshot and Native collision
+paired. A saved collision disable or re-enable commits only after the matching
+Native receipt publishes; an empty retirement receipt is required to accept a
+disable, and preparation/admission failures leave the previous River active for
+retry. A material or source-version rebind with unchanged collision geometry
+and full Scene matrix retains the accepted Bake and Native receipt. Replacing
+the River with another Water Body kind requires removing `WaterBodyInstance`,
+waiting for Native source retirement, and then mounting the replacement. See
+[Scene and material status](#scene-and-material-status).
+
+Durable cold Bake admission requires a loaded `/2` recipe with both its exact
+grid and direct solver-normal textures. Each loaded texture's handle, GUID,
+AssetRegistry revision and value must agree with the recipe pair; the normal
+descriptor also retains its accepted format and basis. The source Body GUID,
+collision-geometry projection and complete Scene matrix must match the current
+River. A historical source Body generation remains valid across a generation
+bump when that geometry and matrix are unchanged; a live capture must match its
+captured Body generation and `sourceFrame`. `/1` remains readable but cannot
+authorize cold publication. Worker completion is supported, while
+feature-texture readback and River Bake publication remain pending because
+those bytes stay receiver-local; capture requests return structured unavailable
+errors. These lineage checks qualify Bake inputs, while visual and selected R8
+acceptance remain separate gates.
+
+`publishWaterRiverBake` captures the exact loaded solver-normal texture version
+with its decoded `/2` grid. `waterSceneRiverBakeNormalTexture` exposes it only
+after that paired Bake becomes the accepted query source; the last accepted
+texture stays readable while a replacement waits for its Native receipt.
+The Scene plugin disposes accepted and candidate texture snapshots when their Bake or
+Water Scene is retired.
+
+### Fixed-step buoyancy
+
+Gameplay systems use the exported `WaterSceneReconcile`, `WaterContactProbes`,
+`WaterBuoyancy` and `WaterBuoyancyCompletion` ordering tokens for the installed
+Water boundaries. These are the same source-owned sets the plugin schedules;
+diagnostic system names do not provide ordering identity. Register application
+systems with `defineSystem`, retain that token for removal, and order fixed
+motion through Physics's `PhysicsSync` and `PhysicsSimulation` tokens.
+
+The plugin installs `waterBuoyancy` after
+`physicsSyncBackend` and before `physicsStepSimulation`. `WaterPontoonSet`
+binds one ordinary dynamic root body to relative centers or live descendant
+sockets. Physics owns mass, COM, inertia, native point forces and the last
+completed sensor roster; Water owns candidate queries and the synchronous
+source formulas. Presentation matrices never supply a force application point.
+Relative anchors retain signed scale. Socket world centers include the
+descendant hierarchy, while coefficient inputs use the immediate-parent-local
+socket position. The root itself is not a descendant socket.
+An enabled participant without Physics reports `buoyancy-physics-unsupported`.
+Participant cache and disabled wet-state lifetimes are defined in the Water contract.
+
+`WaterBuoyancy.asyncEnabled`, `WaterPontoonSet.useAsyncPath` and an available
+Worker solver select async Water. Physics imports the solver module
+(`dist/water-buoyancy-solver.mjs`) by URL inside its Worker, so that file is built
+self-contained: an application bundler may copy or inline it without resolving imports. The same fixed-step owner submits detached
+Water inputs before integration and consumes completed outputs after
+`physicsCollisionSync`. It validates task/root/source generations before
+publishing state or events, retains cancelled native readers until acknowledgement,
+and exposes bounded current/next/alpha selection in `WaterBuoyancyState.async`.
+The backend results clock owns the cutoff; wave query time remains a separate
+input. The synchronous path remains available per participant. Explicit gameplay
+motion commands run after Physics sync and before `waterBuoyancy`, so the force
+snapshot observes the accepted reset/launch pose.
+Changing one root to synchronous cancels only that root's pending tasks. The
+shared solver stays alive while any enabled root opts into async and is released
+when no enabled async roots remain, independently of their query order.
+
+Read `WATER_BUOYANCY_RESOURCE` (`WaterBuoyancyState`) for the complete point
+traces and admitted force events. `splashWakeEvents` publish only after
+`physicsCollisionSync` confirms the exact step and root generation. A VFX
+consumer keeps the event's completed source step and specified Water body
+generation. See the
+[R4–R5 app](../../apps/water/r5-gpu-mesh-async-pontoons/README.md).
+
+> [!IMPORTANT]
+> A render tape establishes submitted GPU work and resources. It cannot prove
+> buoyancy forces or sensor candidates; retain the full fixed-step traces too.
+
 ## Scene and material status
 
 `WaterBodyInstance` and `WaterZoneInstance` are reconciled from live Scene entities. A body snapshot is keyed by Scene entity identity and records its source asset GUID separately, along with the world matrix in meters. Body spline points remain actor-local. A Zone asset GUID may have only one live Zone actor; duplicates are reported as ambiguous and do not bind.
 
-Runtime pairs collision-enable changes on a live source-owned River with the matching Native collision publication. A saved disable stages an empty collision candidate and commits the new Water source only after Native publishes its empty receipt; a failed preparation or admission keeps the accepted River source and collision intact for retry. Re-enabling follows the same pair-before-commit rule. Material-only or source-version reloads retain the accepted Bake and Native receipt when the collision geometry and full Scene matrix are unchanged. To replace a source-owned River with another Water Body kind, remove its `WaterBodyInstance`, wait for Native source retirement, then mount the replacement; a direct kind replacement is refused while the River owns Native collision.
+The Scene plugin pairs collision-enable changes on a live source-owned River with the matching Native collision publication. A saved disable stages an empty collision candidate and commits the new Water source only after Native publishes its empty receipt; a failed preparation or admission keeps the accepted River source and collision intact for retry. Re-enabling follows the same pair-before-commit rule. Material-only or source-version reloads retain the accepted Bake and Native receipt when the collision geometry and full Scene matrix are unchanged. To replace a source-owned River with another Water Body kind, remove its `WaterBodyInstance`, wait for Native source retirement, then mount the replacement; a direct kind replacement is refused while the River owns Native collision.
 
 Spline metadata has four independent curve defaults: width `20.48 m`, depth `1.5 m`, velocity `1.28 m/s`, and audio intensity `1`. Authored sources may persist `spline.metadataDefaults`; omitted defaults resolve to these engine defaults. Interior metadata insertion uses stable curve interpolation. Geometry insertion preserves the existing Hermite path by splitting endpoint tangents across each new key span. Append inherits the last point, while fixup fills absent curve values from their corresponding defaults, clamps width/depth to a `0.000001 m` floor, and assigns sequential input keys. Changing a default propagates only to points nearly equal to the old default (length-curve tolerance expressed in meters); nearly equal old/new defaults are a no-op. `migrateLegacyWaterSplineMetadataDefaults(..., '2.0.0')` is the explicit schema-2 migration path: it records the four defaults and repairs the legacy width `0.008 m` and zero-depth sentinels. Ordinary source validation does not apply this migration and requires each spline input key to equal its point index.
 

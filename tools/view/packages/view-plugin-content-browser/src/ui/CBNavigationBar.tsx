@@ -3,35 +3,30 @@ import { IconButton, MenuDropdown, Toolbar } from '@forgeax/view-components';
 import { useCallback, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import { useTranslation } from '../i18n/useTranslation';
 import { CONTENT_BROWSER_ACTIONS } from '../schema.ts';
-import { normalizePathInput } from './format';
+import { LIBRARIES_ROOT_PATH, normalizePathInput, parentFolderPath } from './format';
+import type { CBFolder } from './types';
 
-function immediateChildren(allDirs: readonly string[], path: string): { name: string; path: string }[] {
-  const prefix = path ? `${path}/` : '';
-  const depth = path ? path.split('/').length : 0;
-  const out: { name: string; path: string }[] = [];
-  for (const dir of allDirs) {
-    if (path && dir === path) continue;
-    if (!dir.startsWith(prefix)) continue;
-    if (dir.split('/').length !== depth + 1) continue;
-    out.push({ name: dir.split('/').pop() ?? dir, path: dir });
-  }
-  return out.sort((a, b) => a.name.localeCompare(b.name));
+function immediateChildren(folders: readonly CBFolder[], path: string): { name: string; path: string }[] {
+  return folders
+    .filter((folder) => parentFolderPath(folder.path, folder.librarySpecifier) === path)
+    .map((folder) => ({ name: folder.name, path: folder.path }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function LevelChevron({
   levelPath,
-  activeNextSeg,
-  allDirs,
+  activeNextPath,
+  folders,
   onNavigate,
   label,
 }: {
   levelPath: string;
-  activeNextSeg: string | null;
-  allDirs: readonly string[];
+  activeNextPath: string | null;
+  folders: readonly CBFolder[];
   onNavigate: (path: string) => void;
   label: string;
 }) {
-  const children = immediateChildren(allDirs, levelPath);
+  const children = immediateChildren(folders, levelPath);
   if (children.length === 0) {
     return (
       <span className="cb-crumb-chevron" aria-hidden="true">
@@ -60,7 +55,7 @@ function LevelChevron({
           id: child.path,
           label: child.name,
           icon: <Folder size={14} />,
-          buttonProps: child.name === activeNextSeg ? { 'data-active': '' } : undefined,
+          buttonProps: child.path === activeNextPath ? { 'data-active': '' } : undefined,
           onSelect: () => onNavigate(child.path),
         }))}
       />
@@ -68,10 +63,57 @@ function LevelChevron({
   );
 }
 
+interface BreadcrumbSegment {
+  label: string;
+  path: string;
+  parentPath: string;
+  parentLabel: string;
+}
+
+function buildBreadcrumbs(
+  currentPath: string,
+  projectLabel: string,
+  librariesLabel: string,
+  folders: readonly CBFolder[],
+): { rootLabel: string; rootPath: string; segments: BreadcrumbSegment[] } {
+  if (currentPath === LIBRARIES_ROOT_PATH) {
+    return { rootLabel: librariesLabel, rootPath: LIBRARIES_ROOT_PATH, segments: [] };
+  }
+  const activeFolder = folders.find((entry) => entry.path === currentPath);
+  if (activeFolder?.librarySpecifier) {
+    const specifier = activeFolder.librarySpecifier;
+    const segments: BreadcrumbSegment[] = [{
+      label: specifier,
+      path: specifier,
+      parentPath: LIBRARIES_ROOT_PATH,
+      parentLabel: librariesLabel,
+    }];
+    if (currentPath !== specifier) {
+      const rest = currentPath.slice(specifier.length + 1).split('/').filter(Boolean);
+      for (let index = 0; index < rest.length; index++) {
+        const path = `${specifier}/${rest.slice(0, index + 1).join('/')}`;
+        const parentPath = index === 0 ? specifier : `${specifier}/${rest.slice(0, index).join('/')}`;
+        const parentLabel = index === 0 ? specifier : rest[index - 1]!;
+        segments.push({ label: rest[index]!, path, parentPath, parentLabel });
+      }
+    }
+    return { rootLabel: librariesLabel, rootPath: LIBRARIES_ROOT_PATH, segments };
+  }
+  const rawSegments = currentPath ? currentPath.split('/').filter(Boolean) : [];
+  const segments: BreadcrumbSegment[] = rawSegments.map((segment, index) => ({
+    label: segment,
+    path: rawSegments.slice(0, index + 1).join('/'),
+    parentPath: rawSegments.slice(0, index).join('/'),
+    parentLabel: index === 0 ? projectLabel : (rawSegments[index - 1] ?? projectLabel),
+  }));
+  return { rootLabel: projectLabel, rootPath: '', segments };
+}
+
 export function CBNavigationBar({
   currentPath,
   projectLabel,
-  allDirs,
+  librariesLabel,
+  folders,
   canGoBack,
   canGoForward,
   refreshDisabled,
@@ -82,7 +124,8 @@ export function CBNavigationBar({
 }: {
   currentPath: string;
   projectLabel: string;
-  allDirs: readonly string[];
+  librariesLabel: string;
+  folders: readonly CBFolder[];
   canGoBack: boolean;
   canGoForward: boolean;
   refreshDisabled: boolean;
@@ -92,7 +135,7 @@ export function CBNavigationBar({
   onNavigate: (path: string) => void;
 }) {
   const { t } = useTranslation();
-  const segments = currentPath ? currentPath.split('/').filter(Boolean) : [];
+  const { rootLabel, rootPath, segments } = buildBreadcrumbs(currentPath, projectLabel, librariesLabel, folders);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
 
@@ -185,32 +228,29 @@ export function CBNavigationBar({
                 className={segments.length ? 'cb-crumb-item' : 'cb-crumb-item cb-crumb-current'}
                 aria-current={segments.length === 0 ? 'page' : undefined}
                 data-action={CONTENT_BROWSER_ACTIONS.navigate}
-                onClick={(event) => stopAndNavigate(event, '')}
+                onClick={(event) => stopAndNavigate(event, rootPath)}
               >
-                {projectLabel}
+                {rootLabel}
               </button>
               {segments.map((segment, index) => {
-                const path = segments.slice(0, index + 1).join('/');
-                const parentPath = segments.slice(0, index).join('/');
-                const parentLabel = index === 0 ? projectLabel : (segments[index - 1] ?? projectLabel);
                 const isCurrent = index === segments.length - 1;
                 return (
-                  <span className="cb-crumb-segment" key={path}>
+                  <span className="cb-crumb-segment" key={segment.path}>
                     <LevelChevron
-                      levelPath={parentPath}
-                      activeNextSeg={segment}
-                      allDirs={allDirs}
+                      levelPath={segment.parentPath}
+                      activeNextPath={segment.path}
+                      folders={folders}
                       onNavigate={onNavigate}
-                      label={t('contentBrowser.actions.openSubfolders', { name: parentLabel })}
+                      label={t('contentBrowser.actions.openSubfolders', { name: segment.parentLabel })}
                     />
                     <button
                       type="button"
                       className={isCurrent ? 'cb-crumb-item cb-crumb-current' : 'cb-crumb-item'}
                       aria-current={isCurrent ? 'page' : undefined}
                       data-action={CONTENT_BROWSER_ACTIONS.navigate}
-                      onClick={(event) => stopAndNavigate(event, path)}
+                      onClick={(event) => stopAndNavigate(event, segment.path)}
                     >
-                      {segment}
+                      {segment.label}
                     </button>
                   </span>
                 );

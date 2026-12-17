@@ -1,20 +1,3 @@
-// m3-2 -- portal-activate condition unit tests (TDD red before m3-6 spawn-portal
-// + m3-8 portal-activate.ts impl).
-//
-// The portal-activate system per-frame: (1) flips the Portal's active flag once
-// every Core is collected, (2) when active AND the player overlaps the Portal
-// sensor, requests setNextState(GameState, 'Win'). The setNextState call + the
-// CollidingEntities read are runtime seams (human/sandbox). The pure decision
-// logic -- and what AC-16 (win path) + the boundary case "inactive Portal has no
-// response" demand a gate on -- is:
-//
-//   - shouldActivatePortal(progress): score === total gate (same allCollected
-//     fact, surfaced as the portal's own decision name for grep locality)
-//   - shouldWin(portalActive, playerOnPortal): Win iff active AND arrived
-//
-// These tests fail until apps/collectathon/src/systems/portal-activate.ts
-// exports them.
-
 import { describe, expect, it } from 'vitest';
 
 import { createGameProgress } from '../resources';

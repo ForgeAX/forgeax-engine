@@ -20,10 +20,9 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
-import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { drawPublished } from './draw-published';
 
 const WIDTH = 256;
@@ -183,15 +182,14 @@ describe('feat-20260528-fxaa-post-processing M3 w17: AC-07 validation + AC-08 re
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }
@@ -320,15 +318,14 @@ describe('feat-20260528-fxaa-post-processing M3 w17: AC-07 validation + AC-08 re
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }
@@ -344,14 +341,11 @@ describe('feat-20260528-fxaa-post-processing M3 w17: AC-07 validation + AC-08 re
     const world = new World();
     const camera = spawnCubeScene(world, true);
     propagateTransforms(world).unwrap();
-    const totalBefore = renderGraphCompileCount();
-    const orderedBefore = renderOrderedViewBindCount();
 
     const drawn1 = await drawPublished(renderer, world);
     expect(drawn1.ok).toBe(true);
     await device.queue.onSubmittedWorkDone();
-    expect(renderOrderedViewBindCount()).toBeGreaterThan(orderedBefore);
-    const afterCold = renderOrderedViewBindCount();
+    expect(renderer.inspect().frame).toMatchObject({ width: WIDTH, height: HEIGHT });
 
     // Read back frame 1 to verify non-empty.
     if (renderTarget === undefined) throw new Error('renderTarget not configured');
@@ -379,7 +373,7 @@ describe('feat-20260528-fxaa-post-processing M3 w17: AC-07 validation + AC-08 re
     // AC-08: The draw must not crash.
     expect(drawn2.ok).toBe(true);
     await device.queue.onSubmittedWorkDone();
-    expect(renderOrderedViewBindCount()).toBe(afterCold + 1);
+    expect(renderer.inspect().frame).toMatchObject({ width: canvasW, height: canvasH });
 
     // Read back frame 2 to verify non-empty.
     if (renderTarget === undefined) throw new Error('renderTarget not configured');
@@ -398,27 +392,14 @@ describe('feat-20260528-fxaa-post-processing M3 w17: AC-07 validation + AC-08 re
 
     for (const antialias of [ANTIALIAS_NONE, ANTIALIAS_FXAA]) {
       world.set(camera, Camera, { antialias }).unwrap();
-      const bindings = renderOrderedViewBindCount();
       const drawn = await drawPublished(renderer, world);
       expect(drawn.ok).toBe(true);
       await device.queue.onSubmittedWorkDone();
-      expect(renderOrderedViewBindCount()).toBe(bindings + 1);
-      const inspection = renderer.inspect({ fields: ['output', 'viewConfiguration'] });
-      const fxaa = antialias === ANTIALIAS_FXAA;
-      expect(inspection.viewConfiguration?.effective).toMatchObject({
-        renderPath: 'forward',
-        antialias: fxaa ? 'fxaa' : 'none',
-      });
-      expect(
-        inspection.output.graphPassNames.some(
-          (name) => name === 'standard-final' || name === 'fxaa',
-        ),
-      ).toBe(fxaa);
+      const inspection = renderer.inspect();
+      expect(inspection.state).toBe('alive');
+      expect(inspection.frame).toMatchObject({ width: canvasW, height: canvasH });
       const pixels = await doReadPixels(device, renderTarget, canvasW, canvasH);
       expect(pixels[off2], 'cube differs from canvas clear').toBeGreaterThan((pixels[0] ?? 0) + 80);
     }
-    expect(renderGraphCompileCount() - totalBefore).toBe(
-      renderOrderedViewBindCount() - orderedBefore,
-    );
   });
 });

@@ -3,9 +3,9 @@
 // convergence (`KernelRenderHost.fromRenderer(threeRenderer.getKernelSceneRenderer())`) with
 // zero dependency on legacy `packages/render/src/world/*` or `packages/render-graph`.
 
-import { createDebugDrawSource, type DebugDrawSource } from '@forgeax/engine-debug-draw';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import type { Context, Plugin } from '@forgeax/engine-plugin';
+import { createDebugDrawSource, type DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import type { KernelRenderHost, KernelRenderWorldOptions } from '@forgeax/engine-render/kernel';
 import { err, ok, type Result } from '@forgeax/engine-types';
 
@@ -50,18 +50,30 @@ export function kernelRenderHostPlugin(options: KernelRenderHostPluginOptions): 
   };
 }
 
+export interface KernelAppRendererLike {
+  readonly host: KernelRenderHost;
+  readonly assets?: ConstructorParameters<typeof World>[0] extends { readonly assets?: infer A }
+    ? A
+    : unknown;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
+  dispose(): void;
+}
+
 export interface CreateKernelAppOptions {
   /** Pre-built `KernelRenderHost` (standalone or attached via `KernelRenderHost.fromRenderer`). */
-  readonly host: KernelRenderHost;
-  /** Whether `app.dispose()` should dispose `host` (defaults to `true`). */
+  readonly host?: KernelRenderHost | undefined;
+  /** Optional `KernelRuntimeRenderer` from `@forgeax/engine-runtime` (`createKernelRenderer`). */
+  readonly renderer?: KernelAppRendererLike | undefined;
+  /** Whether `app.dispose()` should dispose `host`/`renderer` (defaults to `true`). */
   readonly ownsHost?: boolean | undefined;
-  /** Optional pre-existing ECS `World` (creates a fresh world when omitted). */
+  /** Optional pre-existing ECS `World` (creates a fresh world wired to `renderer.assets` when omitted). */
   readonly world?: World | undefined;
   /** Default viewport width in pixels for `render()` / `step()`. */
   readonly width?: number | undefined;
   /** Default viewport height in pixels for `render()` / `step()`. */
   readonly height?: number | undefined;
-  /** Automatically bind a `@forgeax/engine-debug-draw` `DebugDrawSource` onto `DebugDrawKernelFeature` (default `true`). */
+  /** Automatically bind a `@forgeax/engine-render/debug-draw` `DebugDrawSource` onto `DebugDrawKernelFeature` (default `true`). */
   readonly enableDebugDraw?: boolean | undefined;
   /** Optional extra Cordis plugins installed in the App context alongside `kernelRenderHostPlugin`. */
   readonly plugins?: readonly Plugin[] | undefined;
@@ -93,14 +105,28 @@ export interface KernelApp {
 export async function createKernelApp(
   options: CreateKernelAppOptions,
 ): Promise<Result<KernelApp, Error>> {
-  const world = options.world ?? new World();
+  const host = options.host ?? options.renderer?.host;
+  if (host === undefined) {
+    return err(new Error('createKernelApp requires either `host` or `renderer`'));
+  }
+  const renderer = options.renderer;
+  const world =
+    options.world ??
+    new World(
+      renderer?.assets !== undefined
+        ? {
+            assets: renderer.assets as NonNullable<
+              NonNullable<ConstructorParameters<typeof World>[0]>['assets']
+            >,
+          }
+        : undefined,
+    );
   const ownsHost = options.ownsHost ?? true;
-  const host = options.host;
 
   let debugDraw: DebugDrawSource | undefined;
   if (options.enableDebugDraw !== false) {
     debugDraw = createDebugDrawSource();
-    const bindRes = host.bindDebugDrawSource(debugDraw);
+    const bindRes = host.bindOverlayLineSource(debugDraw);
     if (!bindRes.ok) {
       debugDraw.destroy();
       return err(new Error(bindRes.error.message));
@@ -110,17 +136,20 @@ export async function createKernelApp(
   let context: Context;
   try {
     context = await createWorldContext(world, [
-      kernelRenderHostPlugin({ host, ownsHost }),
+      kernelRenderHostPlugin({ host, ownsHost: ownsHost && renderer === undefined }),
       ...(options.plugins ?? []),
     ]);
   } catch (cause) {
     debugDraw?.destroy();
-    if (ownsHost) host.dispose();
+    if (ownsHost) {
+      if (renderer !== undefined) renderer.dispose();
+      else host.dispose();
+    }
     return err(cause instanceof Error ? cause : new Error(String(cause)));
   }
 
-  const defaultWidth = Math.max(1, (options.width ?? 640) | 0);
-  const defaultHeight = Math.max(1, (options.height ?? 360) | 0);
+  const defaultWidth = Math.max(1, (options.width ?? renderer?.width ?? 640) | 0);
+  const defaultHeight = Math.max(1, (options.height ?? renderer?.height ?? 360) | 0);
   let frameCount = 0;
   let elapsedSeconds = 0;
   let disposed = false;
@@ -173,6 +202,9 @@ export async function createKernelApp(
       disposed = true;
       debugDraw?.destroy();
       await context.fiber.dispose();
+      if (ownsHost && renderer !== undefined) {
+        renderer.dispose();
+      }
     },
   });
 }

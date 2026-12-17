@@ -12,7 +12,7 @@ const view = resolve(root, 'tools/view');
 const requireEngine = createRequire(resolve(root, 'packages/engine/package.json'));
 const requireView = createRequire(resolve(view, 'package.json'));
 const paths = {};
-for (const name of ['@forgeax/engine', '@forgeax/engine-host', '@forgeax/engine-plugin']) {
+for (const name of ['@forgeax/engine', '@forgeax/engine-devkit', '@forgeax/engine-plugin']) {
   const engine = await realpath(requireEngine.resolve(`${name}/package.json`));
   const consumer = await realpath(requireView.resolve(`${name}/package.json`));
   assert.equal(consumer, engine, `View must resolve ${name} to the selected Engine instance`);
@@ -47,7 +47,7 @@ await context.fiber.dispose();
 const graph = JSON.parse(await readFile(resolve(view, 'dist/viewer/panel-graph.json')));
 assert.ok(graph.modules.length > 0, 'the served panel graph must contain actual chunks');
 const forbidden = graph.modules.filter((path) =>
-  /(?:packages\/(?:plugin|host|ecs)\/|engine-(?:plugin|host|ecs)[@/])/.test(path),
+  /(?:packages\/(?:plugin|devkit|ecs)\/|engine-(?:plugin|devkit|ecs)[@/])/.test(path),
 );
 assert.deepEqual(forbidden, [], 'static panels must not contain identity-sensitive Engine modules');
 const native = JSON.parse(await readFile(resolve(view, 'dist/build-revision.json')));

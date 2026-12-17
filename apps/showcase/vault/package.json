@@ -1,0 +1,51 @@
+{
+  "name": "@forgeax/app-showcase-vault",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "forgeax": {
+    "startupTimeoutMs": 300000,
+    "frameTimeoutMs": 120000,
+    "buildMemoryClass": "heavy",
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "Procedural showcase without a fixed release size budget."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "The industrial turbine hall is measured separately on a recorded GPU."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "No standalone numerical benchmark."
+      },
+      "gate": {
+        "enabled": true,
+        "command": "pnpm --filter @forgeax/app-showcase-vault smoke:browser"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "Maintained concept-art showcase."
+      }
+    }
+  },
+  "scripts": {
+    "dev": "forgeax dev start",
+    "build": "forgeax project build",
+    "preview": "forgeax project preview",
+    "check": "forgeax project engine use-local ../../.. && forgeax project check",
+    "typecheck": "tsc --noEmit",
+    "smoke:browser": "forgeax project play scripts/smoke.mjs --release --dist dist --viewports 384x216 --timeout-ms 600000 --json"
+  },
+  "dependencies": {
+    "@forgeax/engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.40",
+    "playwright": "1.63.0",
+    "typescript": "6.0.3"
+  },
+  "license": "Apache-2.0",
+  "description": "An industrial turbine hall and vault interior with procedurally modeled pump machinery, baked surfaces, volumetric haze and planar floor reflections."
+}

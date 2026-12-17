@@ -1,4 +1,4 @@
 import { mountViewApplication } from './application';
-import { createBrowserFrontendPlatform } from '@forgeax/engine-host/platform';
+import { createBrowserFrontendPlatform } from '@forgeax/engine-devkit/host/platform';
 
 mountViewApplication(createBrowserFrontendPlatform());

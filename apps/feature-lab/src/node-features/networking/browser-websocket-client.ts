@@ -2,7 +2,7 @@ import type { PeerId } from '@forgeax/engine/net';
 import {
   connectWebSocketClientEndpoint,
   createWebSocketConnector,
-} from '@forgeax/engine/net-websocket/browser';
+} from '@forgeax/engine/net/websocket';
 import { defineFeature } from '../../lab/feature';
 import { listen, pollUntil } from './support/socket';
 

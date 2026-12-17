@@ -108,12 +108,13 @@ describe('byte stability of infinite creases', () => {
         m.subdivide(undefined, { levels: 1, scheme: 'simple' });
         const mesh = m.editMesh;
         const edges = mesh.edges();
+        const eFlags = m.store.views().eFlags;
         if (kind === 'all') m.markSharp(sel.edges.all());
-        if (kind === 'loop') for (const e of faceLoop(mesh, 5)) mesh.eFlags[e] = EDGE_SHARP;
-        if (kind === 'dart') mesh.eFlags[edges[3] as number] = EDGE_SHARP;
+        if (kind === 'loop') for (const e of faceLoop(mesh, 5)) eFlags[e] = EDGE_SHARP;
+        if (kind === 'dart') eFlags[edges[3] as number] = EDGE_SHARP;
         if (kind === 'open') {
-          mesh.removeFace(mesh.faces()[7] as number);
-          mesh.eFlags[edges[9] as number] = EDGE_SHARP;
+          m.store.removeFace(mesh.faces()[7] as number);
+          m.store.views().eFlags[edges[9] as number] = EDGE_SHARP;
         }
         const r = m.subdivide(undefined, { levels: 3, boundary });
         out.push(

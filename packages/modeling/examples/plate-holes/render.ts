@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import { box, cylinder } from '../../src/brep/build.ts';
 import { measure } from '../../src/brep/measure.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';

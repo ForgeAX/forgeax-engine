@@ -2,9 +2,8 @@ import { encodePng } from '@forgeax/engine-image/png';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { buildFrameModel, openReplay, tapeDigest } from '@forgeax/engine-rhi-debug';
-import { rhi, createShaderModule } from '@forgeax/engine-rhi-webgpu';
-import { verifyDemoCapture, requestReplayDeviceForTape } from '../../../../shared/scripts/rhi-debug-verify.mjs';
+import { buildFrameModel, openReplay, requestReplayBackend, tapeDigest } from '@forgeax/engine-rhi-debug';
+import { verifyDemoCapture } from '../../../../shared/scripts/rhi-debug-verify.mjs';
 
 
 const appDir = resolve(import.meta.dirname, '..');
@@ -48,9 +47,8 @@ assert.ok(gbuffer.some((work) => model.resources.find((resource) =>
   'AO reads depth written by this frame');
 assert.ok(calc.pipeline.shaders.some((s) => s.source?.includes('gtaoVisibility')), 'Production GTAO shader is captured');
 for (const binding of [0, 4, 5]) assert.ok(calc.bindings.some((b) => b.binding === binding), `Missing AO input ${binding}`);
-const adapter = (await rhi.requestAdapter()).unwrap();
-const device = (await requestReplayDeviceForTape(adapter, tape)).unwrap();
-const replay = (await openReplay(tape, { device, createShaderModule })).unwrap();
+const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+const replay = (await openReplay(tape, device)).unwrap();
 const evidence = [];
 try {
   for (const work of [calc, blur]) {

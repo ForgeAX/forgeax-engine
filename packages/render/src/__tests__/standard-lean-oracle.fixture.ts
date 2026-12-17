@@ -47,8 +47,8 @@ export function validateStandardLeanRoster<T extends Pick<StandardSelection, 'de
   for (const waves of [false, true]) {
     for (const rgba16 of [false, true]) {
       for (const [ssr, total, clipped, generalShadow] of [
-        [false, 640, 256, 32],
-        [true, 96, 32, 8],
+        [false, 352, 128, 32],
+        [true, 56, 16, 8],
       ] as const) {
         const lane = lean.filter(
           ({ defines }) =>

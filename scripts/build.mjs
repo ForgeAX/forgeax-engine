@@ -10,13 +10,8 @@ import { pathToFileURL } from 'node:url';
 import {
   buildCanonicalKit,
   publishCanonicalKit,
-} from '../packages/preview/scripts/build-canonical-kit.mjs';
+} from '../packages/devkit/scripts/build-canonical-kit.mjs';
 import { readPnpmVersion } from './forgeax/pnpm-version.mjs';
-import {
-  sdkCoreBuildRoot,
-  seedSdkDeclarations,
-  seedSdkPackageBuilds,
-} from './forgeax/sdk-shader-inputs.mjs';
 import { runnerResources, shaderProducerHeapSize } from './lib/runner-resources.mjs';
 
 const root = resolve('.');
@@ -41,12 +36,11 @@ if (process.argv.includes('--compiled-shaders'))
   throw new Error(
     'Use node scripts/forgeax/prepare-shader-release-inputs.mjs --build for an explicit compiled publication',
   );
-// A missing required source submodule otherwise surfaces as module-resolution noise
+// A missing required workspace package otherwise surfaces as module-resolution noise
 // deep inside the package stage.
 if (!existsSync(join(root, 'packages/modeling/package.json'))) {
   console.error(
-    '[build] build-source-module-missing: modeling submodule missing: run bun fx setup ' +
-      '(or git submodule update --init packages/modeling)',
+    '[build] build-source-module-missing: packages/modeling/package.json missing in workspace checkout',
   );
   process.exit(1);
 }
@@ -57,7 +51,7 @@ const packageFactsPath = join(root, 'node_modules/.cache/forgeax-build/package-f
 const canonicalKitOutput =
   process.env.FORGEAX_CANONICAL_KIT_OUTPUT ??
   resolve(root, 'node_modules/.cache/forgeax-build/canonical-kit');
-const canonicalKitPackageRoot = resolve(root, 'packages/preview/assets/canonical-kit');
+const canonicalKitPackageRoot = resolve(root, 'packages/devkit/assets/canonical-kit');
 mkdirSync(resolve(summaryPath, '..'), { recursive: true });
 
 const summary = {
@@ -180,19 +174,6 @@ async function writeEngineBuildProvenance() {
 persist();
 if (clean) await runStage('clean', process.execPath, ['scripts/clean-build-outputs.mjs']);
 
-const coreBuildInput = process.env.FORGEAX_SDK_CORE_INPUT;
-const reuseSdkBuild = process.argv.includes('--reuse-core-build');
-if (reuseSdkBuild && (mode !== 'engine' || !coreBuildInput))
-  throw new Error('--reuse-core-build requires the admitted PR Core archive and the Engine build');
-const sdkCore = reuseSdkBuild ? sdkCoreBuildRoot(root, coreBuildInput) : null;
-if (sdkCore !== null) {
-  seedSdkPackageBuilds(root, sdkCore);
-  await runStage('restore-modeling-kernel', process.execPath, [
-    'packages/modeling-kernel-wasm/scripts/ensure-dist-wasm.mjs',
-    '--from-core-dist',
-    join(sdkCore, 'packages/modeling-kernel-wasm/dist'),
-  ]);
-}
 await runStage(
   'packages',
   process.execPath,
@@ -206,9 +187,6 @@ await runStage(
     FORGEAX_REPO_ROOT: root,
     FORGEAX_PACKAGE_FACTS_PATH: packageFactsPath,
     FORGEAX_CANONICAL_KIT_OUTPUT: canonicalKitOutput,
-    ...(sdkCore === null
-      ? {}
-      : { FORGEAX_THREE_PROGRAM_INPUT: join(sdkCore, 'packages/three/dist') }),
   },
 );
 await ensureCanonicalKitStage();
@@ -230,7 +208,6 @@ async function buildTypes() {
 
 // The Engine build can start declarations immediately. The full build shares
 // its summary with the app child and records declarations after app output.
-if (sdkCore !== null) seedSdkDeclarations(root, sdkCore);
 const engineTypes = mode === 'engine' ? buildTypes() : null;
 
 let sharedManifest;

@@ -26,7 +26,7 @@ VFX 在唯一的 `RenderScene -> Standard Pipeline -> DeviceScope -> FrameReceip
 4. 普通 DevKit 游戏已经为每个执行域安装一个 VFX 装配，直接使用。显式独立装配时，创建一个 `createVfxRuntimeHost({ camera })`，附加各个 `{ world, assets }`，并通过负责的 App/Renderer 装配注册 `host.feature`。SDK 游戏中不要再增加第二个宿主。
 5. 用 `loadVfxGpuEffect` 按 GUID 加载，分配共享的 `ParticleEffectAsset` 引用，再生成 `ParticleEffectPlayer`。
 
-作者 ABI 与生命周期见 [`packages/vfx/README.md`](../../packages/vfx/README.md)，反射和 cook 错误见 [`packages/vfx-compiler/README.md`](../../packages/vfx-compiler/README.md)，GPU/渲染所有权见 [`packages/vfx-render/README.md`](../../packages/vfx-render/README.md)。
+作者 ABI 与生命周期见 [`packages/vfx/README.md`](../../packages/vfx/README.md)，反射和 cook 错误见 [`packages/vfx-compiler/README.md`](../../packages/vfx-compiler/README.md)，GPU/渲染所有权见 [`packages/vfx/src/render/README.md`](../../packages/vfx/src/render/README.md)。
 
 一次性爆发（火花、命中闪光、敌人消散；Three.js 加法混合 `Points`/`Sprite`，Godot `GPUParticles3D.one_shot`）不需要额外 API：设置发射器 `schedule: { rate: 0, bursts: [{ time: 0, count }] }` 和 `blend: 'additive'` 的 billboard 渲染器，每次爆发生成一个 `ParticleEffectPlayer`（不同 `seed` 可产生变化），在最后一次调度出生及其粒子拖尾结束后销毁。复用效果保留其创作时的爆发时刻、循环和局部变换约定；资产名称不意味着只有短闪光。适配前检查时间线，游戏命中反馈仍须同步。经授权的源码或参数适配可以改变调度并重新 cook，但必须保留稳定身份和来源信息。完整文件见效果配方的配方 5。
 
@@ -39,11 +39,11 @@ Player 每个 World 帧只推进一次：`vfx-gpu-runtime` 的 Update 系统在 
 
 按结构化错误码分支，使用 `detail` 和 `hint`。未知源码字段必须拒绝。Batch B 支持可执行的 billboard 高级字段，以及独立的 ribbon、trail、beam 拓扑；不增加 CPU 回退、运行时编译、原始作者 bindings、CPU 粒子镜像、游戏回读、图创作或 VFX RPC。
 
-静态场景碰撞：导入 `forgeax_vfx::data::scene_sdf`，给 `createVfxRuntimeHost({ camera, sceneSdf: { read(world) } })` 提供固定 World 范围和明确预算。通过 Import 在普通 Mesh GUID 上 cook 几何场；采样可见性数据不能作为碰撞依据。Renderer 拥有保留的场景投影、共享、图生产及 fence 退役。受限响应、近似误差与结构化不可用结果遵循[宿主契约](../../packages/vfx-render/README.md#managed-scene-sdf-collision)。修改碰撞着色器前先用 RHI Debug 检查真实的生产者与消费者工作；单独重放成功不能证明碰撞质量。
+静态场景碰撞：导入 `forgeax_vfx::data::scene_sdf`，给 `createVfxRuntimeHost({ camera, sceneSdf: { read(world) } })` 提供固定 World 范围和明确预算。通过 Import 在普通 Mesh GUID 上 cook 几何场；采样可见性数据不能作为碰撞依据。Renderer 拥有保留的场景投影、共享、图生产及 fence 退役。受限响应、近似误差与结构化不可用结果遵循[宿主契约](../../packages/vfx/src/render/README.md#managed-scene-sdf-collision)。修改碰撞着色器前先用 RHI Debug 检查真实的生产者与消费者工作；单独重放成功不能证明碰撞质量。
 
 编辑器或工具检查：用 `isVfxGpuEffectAsset` 缩窄 registry payload，再通过 `describeVfxGpuEffect` 投影。不可变描述符拥有发射器树、时间线、依赖及 executable/partial/unavailable 的真实能力状态，不暴露编译器对象或原始 WGSL 字节。
 
-水驱动 GPU 粒子：声明 `waterGridEmission` 并导入 `forgeax_vfx::data::water_surface`。`scanCellCapacity` 限制检查的网格数量，`maximumEmissionPerCell` 和 `maxParticlesPerFrame` 限制网格追加路径；`maxParticlesPerFrame` 为零仍保留显式 schedule bursts。源码、WGSL 模块、材质、纹理应放在普通 Pack 中，参考 R8 [`coast.pack.ts`](../../apps/water/r8-integration-acceptance/assets/coast.pack.ts)。Render 绑定匹配且经过 generation 校验的 grid/solver-normal 对，拥有图和 fence 生命周期，见 [`water-surface` 契约](../../packages/vfx-render/README.md#water-surface-grid-emission)。
+水驱动 GPU 粒子：声明 `waterGridEmission` 并导入 `forgeax_vfx::data::water_surface`。`scanCellCapacity` 限制检查的网格数量，`maximumEmissionPerCell` 和 `maxParticlesPerFrame` 限制网格追加路径；`maxParticlesPerFrame` 为零仍保留显式 schedule bursts。源码、WGSL 模块、材质、纹理应放在普通 Pack 中，参考 R8 [`coast.pack.ts`](../../apps/water/r8-integration-acceptance/assets/coast.pack.ts)。Render 绑定匹配且经过 generation 校验的 grid/solver-normal 对，拥有图和 fence 生命周期，见 [`water-surface` 契约](../../packages/vfx/src/render/README.md#water-surface-grid-emission)。
 
 R8 半透明水球 billboard：使用 `shading: { kind: 'translucent-water-sphere' }`，并匹配当前四个 `materialInputs`：`subsurfaceGainOpacity`、`waterSphereShading`、`waterSphereFlattenSphere`、`waterSphereProjection`。噪声偏移 SphereMask 坐标；alpha 为 `Mask * 0.25 * ParticleAlpha`，法线细节共享 TexCoord4 噪声 UV。Engine UV 投影和稳定 id/seed 随机性属于适配，不保证与 Niagara 映射或序列一致。选中材质实例没有覆盖，继承 scale 1、strength 0.5。上述四个自定义通道的 `.x/.y/.z/.w` 编码共享随机偏移、padding、hardness 50 和 radius 0.5。UE 的 128x128 repeat 是 VF PseudoRandom 数学周期，不是伪随机纹理。见[完整作者契约](../../packages/vfx/README.md#water-grid-emission-and-translucent-sphere-billboards)；单有源码声明不能证明材质 cook 或运行时输出。
 
@@ -82,4 +82,4 @@ Browser 与 Dawn 都必须通过：Null 结构成功不能证明 compute 验证�
 
 ## 捕获视面
 
-哪些 Feature 录入捕获视面（目前为平面镜；probe/cube 后续支持）由每个 Feature 的 `RenderFeature.capture` 指定：`'display-only'`（默认）、`'all'`，或 `{ faces: ['planar' | 'probe' | 'cube'] }`。GPU 粒子声明 `'all'`，会在每个录制视面再绘制一次，成本为每个视面按其分辨率增加一次粒子 draw。可通过 `createGpuParticleFeature({ capture: 'display-only' })` 退出。后处理保持 display-only。见 `packages/vfx-render/README.md`。
+哪些 Feature 录入捕获视面（目前为平面镜；probe/cube 后续支持）由每个 Feature 的 `RenderFeature.capture` 指定：`'display-only'`（默认）、`'all'`，或 `{ faces: ['planar' | 'probe' | 'cube'] }`。GPU 粒子声明 `'all'`，会在每个录制视面再绘制一次，成本为每个视面按其分辨率增加一次粒子 draw。可通过 `createGpuParticleFeature({ capture: 'display-only' })` 退出。后处理保持 display-only。见 `packages/vfx/src/render/README.md`。

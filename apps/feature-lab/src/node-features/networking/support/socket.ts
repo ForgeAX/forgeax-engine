@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import type { EndpointEvent, NetEndpoint } from '@forgeax/engine/net';
-import { listenWebSocketEndpoint } from '@forgeax/engine/net-websocket/node';
+import { listenWebSocketEndpoint } from '@forgeax/engine/net/websocket/node';
 
 export async function freePort(): Promise<number> {
   const server = createServer();

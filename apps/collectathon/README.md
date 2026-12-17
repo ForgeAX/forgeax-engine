@@ -19,7 +19,7 @@ Grep the **anchor** term to land in the owning file.
 
 | # | Capability | Anchor (grep) | File |
 |:--|:--|:--|:--|
-| 1 | One-line bootstrap + four-state game lifecycle | `createApp` / `defineState` | `src/main.ts` |
+| 1 | One-line bootstrap + four-state game lifecycle | `createApp` / `installGamePhases` | `src/main.ts` |
 | 2 | Third-person KCC movement + follow camera | `player-move` | `src/systems/player-move.ts` |
 | 3 | Skinned humanoid + animation crossfade (`weights[]`) | `player-anim` | `src/systems/player-anim.ts` |
 | 4 | Player parent/child separation (KCC parent + Skin child) | `spawnPlayer` | `src/spawn/spawn-player.ts` |
@@ -45,8 +45,7 @@ Supporting SSOTs: `src/resources.ts` (GameProgress scoreboard), `src/components.
 - **One semantic domain per file + per system** (AC-20). System names are
   `domain-behavior` (`player-move`, `core-collect`, `guardian-ai`, `hud-sync`,
   `audio-cue`) so an LLM grepping a behavior lands in exactly one file.
-- **State-scoped entities** (`despawnOnExit`): every Play-state entity auto-
-  despawns on Play exit, so a Win/Lose -> Title -> Play replay starts clean.
+- **Each Play run owns its entities and systems.** Leaving Play removes them so replay starts clean.
 
 ## Asset license posture (layered, AC-19)
 
@@ -84,9 +83,7 @@ Supporting SSOTs: `src/resources.ts` (GameProgress scoreboard), `src/components.
   frames after Play entry; visual capture must wait for completion.
   The upload is Chromium-gated (WebKit lacks the rgba16float
   attachment the IBL precompute needs).
-- **The four-state machine boots via `setNextStateForce('Title')`.** The default
-  state is already `Title`, so a plain `setNextState('Title')` is a same-state
-  no-op and the Title OnEnter (which advances to Play) never fires.
+- **Each run has a World-owned phase.** The first update resets the scoreboard on Title. The next update enters Play.
 - **Dawn smoke covers the structural scene.** It does not validate the full
   browser level startup or gameplay. Browser rendering and asset transport have
   focused Engine and template tests; this app has no separate browser boot gate.
@@ -96,14 +93,7 @@ Supporting SSOTs: `src/resources.ts` (GameProgress scoreboard), `src/components.
 A `pnpm dev` playthrough originally exposed three startup failures. Their fixes
 established these startup invariants:
 
-- **`render-system-no-camera` is gone - boot now pumps Title->Play before the
-  first draw.** The camera spawns in Play's OnEnter, but `setNextState` defers
-  one frame each (F-08), so the unconditional frame-loop draw used to run ~2-3
-  frames with no Camera and fire `render-system-no-camera`. `main.ts` now pumps
-  `world.update()` until Play is live BEFORE `app.start()`, so a Camera exists on
-  frame 1. Also: do NOT `app.registerUpdate(() => renderer.draw(world))` - the
-  `createApp` frame loop already draws; a second draw is redundant. Locked by
-  `src/__tests__/boot-regression.test.ts`.
+- **The camera persists across runs.** Bootstrap spawns it before starting the frame loop and enters Play before the first draw.
 - **`channel-leaf-mismatch` is gone - the humanoid run clip is channel-stripped.**
   humanoid.fbx's run clip carries animation channels targeting the FBX scene's
   `Camera` / `Light 1` nodes, absent from the player Skin. `spawn-player.ts`
@@ -113,7 +103,7 @@ established these startup invariants:
   fixed.** debug-draw (dev-default-on, `?debug=0` to disable) never actually
   rendered in the browser and leaked vertices unbounded, because the engine
   debug-draw browser path had never executed. Three fixes, all in
-  `packages/runtime` + `packages/debug-draw` (human-authorized): (1) the
+  `packages/runtime` + `packages/render/src/debug-draw` (human-authorized): (1) the
   debug-draw-glue tsup entry split made `attachDebugOverlayPass` a no-op stub so
   `DebugDraw.flush()` never ran - merged into the main barrel; (2)
   `createDebugDrawOnReady` hardcoded `bgra8unorm` instead of the swap-chain

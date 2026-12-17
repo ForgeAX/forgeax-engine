@@ -407,6 +407,7 @@ pub fn recalc_style_at<E, D, F>(
     // those operations and compute the propagated restyle hint (unless we're
     // not processing invalidations, in which case don't need to propagate it
     // and must avoid clearing it).
+    #[cfg(feature = "gecko")]
     debug_assert!(
         flags.for_animation_only() || !data.hint.has_animation_hint(),
         "animation restyle hint should be handled during \
@@ -567,7 +568,16 @@ where
                 PseudoElementResolution::IfApplicable,
             );
 
-            resolver.cascade_styles_with_default_parents(cascade_inputs)
+            let anim_only_replacement = (flags & !RestyleHint::for_animations()).is_empty();
+            let reuse = if anim_only_replacement {
+                data.styles
+                    .primary
+                    .as_deref()
+                    .map(|p| (p, &data.styles.pseudos))
+            } else {
+                None
+            };
+            resolver.cascade_styles_with_default_parents_opt_reuse(cascade_inputs, reuse)
         },
         CascadeOnly => {
             // Skipping full matching, load cascade inputs from previous values.

@@ -248,6 +248,30 @@ function updateAutoWorldTransform(
 
 const MAX_DENSE_NODE_ID = 262_144;
 
+function manualMatrixElementsDiffer(
+  saved: ArrayLike<number>,
+  elements: ArrayLike<number>,
+): boolean {
+  return (
+    saved[12] !== elements[12] ||
+    saved[13] !== elements[13] ||
+    saved[14] !== elements[14] ||
+    saved[0] !== elements[0] ||
+    saved[5] !== elements[5] ||
+    saved[10] !== elements[10] ||
+    saved[1] !== elements[1] ||
+    saved[2] !== elements[2] ||
+    saved[4] !== elements[4] ||
+    saved[6] !== elements[6] ||
+    saved[8] !== elements[8] ||
+    saved[9] !== elements[9] ||
+    saved[3] !== elements[3] ||
+    saved[7] !== elements[7] ||
+    saved[11] !== elements[11] ||
+    saved[15] !== elements[15]
+  );
+}
+
 export class DirectTransformCache {
   private readonly slotById: (number | undefined)[] = [];
   private readonly overflowSlots = new Map<number, number>();
@@ -335,16 +359,29 @@ export class DirectTransformCache {
     parentWorldVer: number,
     parentChanged: boolean,
   ): boolean {
-    page.trs[local * TRS_STRIDE] = Number.NaN;
-    const manualLocalChanged =
-      obj.matrixWorldAutoUpdate !== false &&
-      this.manualLocalMatrixChanged(page, local, obj.matrix.elements);
+    const tBase = local * TRS_STRIDE;
+    // Recompose from TRS if this object later switches back to automatic matrices.
+    if (!Number.isNaN(page.trs[tBase])) page.trs[tBase] = Number.NaN;
+    const autoWorld = obj.matrixWorldAutoUpdate !== false;
+    let manualLocalChanged = false;
+    if (autoWorld) {
+      const elements = obj.matrix.elements;
+      const saved = page.manualLocal[local];
+      if (saved !== undefined) {
+        if (manualMatrixElementsDiffer(saved, elements)) {
+          for (let k = 0; k < 16; k++) saved[k] = elements[k] as number;
+          manualLocalChanged = true;
+        }
+      } else {
+        manualLocalChanged = this.manualLocalMatrixChanged(page, local, elements);
+      }
+    }
     if (!manualLocalChanged && !parentChanged && !obj.matrixWorldNeedsUpdate) {
       this.lastWorldVer = meta[mBase + 3] as number;
       return false;
     }
     propagateFallbackWorld(obj, parent);
-    if (obj.matrixWorldAutoUpdate !== false) {
+    if (autoWorld) {
       const fast = obj as FastTransformObject3D;
       if (fast.isCamera === true || fast.isSkinnedMesh === true) {
         this.updateDerivedWorldMatrices(obj);
@@ -443,6 +480,17 @@ export class DirectTransformCache {
     meta[mBase + 3] = nextVer;
     this.lastWorldVer = nextVer;
     return true;
+  }
+
+  /** Returns the positive world-matrix version if `obj` was auto-synced at `epoch`, else 0. */
+  getTrackedWorldVer(obj: Object3D, epoch: number): number {
+    if (!obj.matrixAutoUpdate || obj.matrixWorldAutoUpdate === false) return 0;
+    const id = obj.id;
+    const slot = id >= 0 && id < MAX_DENSE_NODE_ID ? this.slotById[id] : this.overflowSlots.get(id);
+    if (slot === undefined) return 0;
+    const page = this.pages[slot >>> PAGE_SHIFT] as TransformPage;
+    const mBase = (slot & PAGE_MASK) * META_STRIDE;
+    return page.meta[mBase] === epoch ? (page.meta[mBase + 3] as number) : 0;
   }
 
   /**

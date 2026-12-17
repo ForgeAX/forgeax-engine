@@ -24,7 +24,7 @@ import type {
 } from '@forgeax/engine-types';
 import { materialPassLightMode, materialProgramUsesSkin } from '@forgeax/engine-types';
 import { runtimeMaterialShaderIdForMaterial } from './material-resource';
-import { isCanonicalStandardPbrMaterialShader } from './pbr-pipeline';
+import { isCanonicalStandardPbrMaterialShader } from './pbr-shader-ids';
 import type { RenderProfile } from './render-contract';
 import type { MaterialSceneIndexProgramKey, MaterialSnapshot } from './render-system-extract';
 
@@ -41,7 +41,7 @@ export function sourceMaterialProgramDemand(
   if (profile === undefined) return undefined;
   return {
     deferred: profile.renderPath !== 'forward',
-    ray: profile.diffuseGi !== undefined || profile.probePlacement !== undefined,
+    ray: profile.gi?.mode === 'lumen-hwrt',
     sceneIndex: profile.renderPath !== 'forward',
   };
 }
@@ -184,7 +184,7 @@ export interface MaterialProgramSelection {
 
 function materialProjectionForSelection(material: MaterialAsset, assets: AssetRegistry) {
   const projection = assets.getMaterialProjectionForPayload(material);
-  assertMaterialStaticSelection(material.staticSwitches, projection);
+  assertMaterialStaticSelection(material.staticSwitches, projection, undefined, material);
   return projection;
 }
 

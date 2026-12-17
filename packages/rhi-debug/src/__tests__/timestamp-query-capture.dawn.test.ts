@@ -1,9 +1,9 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
 import { decodeTape } from '../protocol/codec';
 import { validateTape } from '../protocol/validation';
-import { wrap } from '../recorder';
+import { instrumentGpuDevice } from '../recorder';
 import { assembleTape } from '../recorder/assemble';
+import { requestRealGpuDevice } from './helpers/real-gpu-device';
 import { recordedFrame } from './recorded-frame.fixture';
 
 describe('timestamp query capture ownership', () => {
@@ -12,19 +12,18 @@ describe('timestamp query capture ownership', () => {
     'compute',
     'empty-compute',
   ] as const)('retains a pre-capture QuerySet for %s passes', async (kind) => {
-    const recorded = wrap(rhi, createShaderModule);
-    const adapter = (await recorded.requestAdapter()).unwrap();
-    const device = (
-      await adapter.requestDevice({ requiredFeatures: ['timestamp-query'] })
-    ).unwrap();
-    const querySet = device.createQuerySet({ type: 'timestamp', count: 2 }).unwrap();
-    const target = device
-      .createTexture({ size: { width: 4, height: 4 }, format: 'rgba8unorm', usage: 0x10 })
-      .unwrap();
-    const view = device.createTextureView(target, {}).unwrap();
+    const device = await requestRealGpuDevice({ requiredFeatures: ['timestamp-query'] });
+    const recorded = instrumentGpuDevice(device);
+    const querySet = device.createQuerySet({ type: 'timestamp', count: 2 });
+    const target = device.createTexture({
+      size: { width: 4, height: 4 },
+      format: 'rgba8unorm',
+      usage: 0x10,
+    });
+    const view = target.createView({});
     try {
       recorded.arm(1);
-      const encoder = device.createCommandEncoder().unwrap();
+      const encoder = device.createCommandEncoder();
       const timestampWrites = { querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 };
       if (kind === 'render')
         encoder
@@ -33,9 +32,8 @@ describe('timestamp query capture ownership', () => {
             timestampWrites,
           })
           .end();
-      else if (kind === 'compute') encoder.beginComputePass({ timestampWrites }).end();
-      else encoder.encodeEmptyComputePass({ timestampWrites });
-      device.queue.submit([encoder.finish().unwrap()]).unwrap();
+      else encoder.beginComputePass({ timestampWrites }).end();
+      device.queue.submit([encoder.finish()]);
       await device.queue.onSubmittedWorkDone();
       recorded.onFrameEnd();
       const tape = recordedFrame(recorded);
@@ -55,8 +53,9 @@ describe('timestamp query capture ownership', () => {
       expect(decoded.bootstrap.some((row) => row.kind === 'query-set')).toBe(true);
       expect(validateTape(decoded).ok).toBe(true);
     } finally {
-      device.destroyQuerySet(querySet).unwrap();
-      device.destroyTexture(target).unwrap();
+      querySet.destroy();
+      target.destroy();
+      device.destroy();
     }
   });
 });

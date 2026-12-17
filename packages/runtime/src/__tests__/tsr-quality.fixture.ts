@@ -1,5 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { halfFloat } from '@forgeax/engine-math';
 import type { FrameReceipt, Renderer } from '@forgeax/engine-render';
 import {
   Camera,
@@ -11,7 +12,9 @@ import {
 } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
-import { unhalf } from '../../../render/src/__tests__/tsr-feedback';
+
+const unhalf = (bits: number): number => halfFloat.f16ToF32(bits);
+
 import { testAssets } from './helpers/runtime-assets';
 
 export const TSR_QUALITY_SIZE = 128;

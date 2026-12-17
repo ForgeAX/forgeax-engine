@@ -4,7 +4,7 @@ import {
   type AttributeKey,
   CANONICAL_ATTRIBUTE_KEYS,
   defaultFormatForKey,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/geometry';
 // @forgeax/engine-runtime - Vertex attribute layout SSOT (14-key closed set
 // to GPUVertexBufferLayout derived function).
 //
@@ -694,7 +694,7 @@ export class VertexAttributePackError extends AssetError {
   }
 }
 
-export interface VertexLayoutProjectionMaskError {
+interface VertexLayoutProjectionMaskError {
   readonly code: 'vertex-layout-mask-invalid';
   readonly expected: string;
   readonly hint: string;

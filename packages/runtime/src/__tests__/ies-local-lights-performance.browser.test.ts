@@ -1,6 +1,6 @@
 import { it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { measureLocalIes } from './ies-local-lights-performance.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
@@ -15,7 +15,7 @@ it.skipIf(import.meta.env.IES_PERF !== '1')(
         const canvas = document.createElement('canvas');
         canvas.width = canvas.height = 512;
         document.body.append(canvas);
-        const host = renderValue(await constructRuntimeRendererHost(canvas, { gpuPassTiming: {} }));
+        const host = renderValue(await createKernelCompatRenderer(canvas, { gpuPassTiming: {} }));
         try {
           const result = await measureLocalIes(host.renderer, kind, count);
           await commands.writeFile(

@@ -1,0 +1,49 @@
+{
+  "name": "@forgeax/ui-bench",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Same-HTML Browser DOM vs ForgeAX Engine UI differential oracle, attribute matrix, and game UI stress scenarios.",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:browser": "vitest run --config vitest.browser.config.ts"
+  },
+  "forgeax": {
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "developer differential benchmark workbench; package bundle size is tracked on @forgeax/engine-ui and @forgeax/engine-ui-blitz"
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "workbench hosts 83 tag probes and 24 multi-mode stress harnesses with per-scenario frame telemetry"
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "interactive and browser-differential UI suite; micro-benchmarks run inside dedicated scenario sweeps"
+      },
+      "gate": {
+        "enabled": true,
+        "command": "pnpm --filter @forgeax/ui-bench test"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "not a spike app"
+      }
+    }
+  },
+  "dependencies": {
+    "@forgeax/engine-types": "workspace:*",
+    "@forgeax/engine-ui": "workspace:*",
+    "@forgeax/engine-ui-blitz": "workspace:*"
+  },
+  "devDependencies": {
+    "vite": "8.3.5",
+    "vitest": "4.1.12"
+  }
+}

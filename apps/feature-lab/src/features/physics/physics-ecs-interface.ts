@@ -3,7 +3,6 @@ import {
   CharacterController,
   Collider,
   CollidingEntities,
-  CollisionEvent,
   PHYSICS_ERROR_HINTS,
   PhysicsError,
   PhysicsWorldResource,
@@ -19,7 +18,7 @@ export default defineFeature({
   summary:
     'registerPhysicsComponents installs RigidBody, Collider, CharacterController and CollidingEntities with schema defaults. The interface package ships no solver: a World with only the components has no PhysicsWorld resource.',
   expect:
-    'All checks pass: the four components resolve by name, spawn defaults match the documented schema, CollisionEvent is the named event token, and no PhysicsWorld exists without a backend.',
+    'All checks pass: the four components resolve by name, spawn defaults match the documented schema, and no PhysicsWorld exists without a backend.',
   run(checks) {
     const world = new World();
     const release = registerPhysicsComponents(world);
@@ -55,7 +54,6 @@ export default defineFeature({
       45,
     );
     checks.equal('CharacterController.grounded starts false', controller.grounded, false);
-    checks.equal('CollisionEvent token', CollisionEvent, '__CollisionEvent__');
     checks.ok(
       'CollidingEntities is a component token',
       typeof CollidingEntities === 'object' && CollidingEntities !== null,

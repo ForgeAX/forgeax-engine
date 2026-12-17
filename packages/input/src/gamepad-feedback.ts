@@ -33,7 +33,7 @@ export interface GamepadFeedbackResult {
   readonly detail?: string;
 }
 export const GAMEPAD_FEEDBACK_CAPACITY = 32;
-export const GAMEPAD_FEEDBACK_MAX_DURATION_MS = 10_000;
+const GAMEPAD_FEEDBACK_MAX_DURATION_MS = 10_000;
 const inRange = (n: number, min: number, max: number, openMin = false) =>
   Number.isFinite(n) && (openMin ? n > min : n >= min) && n <= max;
 const safeIntAtLeast = (n: number, min: number) => Number.isSafeInteger(n) && n >= min;

@@ -7,14 +7,20 @@
     "outDir": "./dist",
     "rootDir": "./src",
     "tsBuildInfoFile": "./dist/.tsbuildinfo",
-    "types": ["@types/node", "@webgpu/types"]
+    "types": [
+      "@types/node",
+      "@webgpu/types"
+    ]
   },
-  "include": ["src/**/*"],
+  "include": [
+    "src/**/*"
+  ],
   "references": [
-    { "path": "../rhi" },
-    { "path": "../rhi-null" },
-    { "path": "../rhi-webgpu" },
-    { "path": "../rhi-wgpu" },
-    { "path": "../types" }
+    {
+      "path": "../platform"
+    },
+    {
+      "path": "../types"
+    }
   ]
 }

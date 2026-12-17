@@ -1,5 +1,5 @@
 // ensure-wasm-lib.mjs — shared postinstall provisioning for the three WASM
-// packages (@forgeax/engine-wgpu-wasm, -fbx, -codec).
+// packages (@forgeax/engine-render-wasm, -fbx, -codec).
 //
 // Every one of them ships its pkg/ WASM as a content-keyed GitHub Release asset
 // (NOT committed; zero-binary invariant) and hydrates it on install. The logic

@@ -4,7 +4,10 @@ import { test } from 'node:test';
 import { isRhiOwnedRawHandle } from '../render-consumer-inventory.mjs';
 
 test('raw-handle exclusion is path- and token-scoped', () => {
-  assert.equal(isRhiOwnedRawHandle('packages/rhi-webgpu/src/device.ts', 'rawDevice'), true);
+  assert.equal(
+    isRhiOwnedRawHandle('packages/rhi-debug/src/webgpu-adapter/device.ts', 'rawDevice'),
+    true,
+  );
   assert.equal(isRhiOwnedRawHandle('apps/hello/debug-draw/src/main.ts', 'rawDevice'), true);
   assert.equal(isRhiOwnedRawHandle('apps/hello/cube/scripts/smoke-dawn.mjs', 'rawDevice'), true);
   assert.equal(

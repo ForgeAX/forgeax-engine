@@ -1,24 +1,24 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { waitForNpmPublications } from '../sdk-lib.mjs';
+import { waitForNpmPublications } from '../engine-package-lib.mjs';
 
 test('registry propagation beyond twenty minutes retains exact-byte admission', async () => {
   let clock = 0;
   let corrupt = false;
   const item = {
-    name: '@forgeax/engine-sdk',
+    name: '@forgeax/engine',
     version: '1.2.3',
     integrity: `sha512-${createHash('sha512').update('sealed-bytes').digest('base64')}`,
   };
   const fetchImpl = async (input) => {
     const url = String(input);
     if (clock < 26 * 60_000) return new Response(null, { status: 404 });
-    if (url.endsWith('/%40forgeax%2Fengine-sdk/1.2.3'))
+    if (url.endsWith('/%40forgeax%2Fengine/1.2.3'))
       return Response.json({
         dist: { integrity: item.integrity, tarball: 'https://registry.npmjs.org/fixture.tgz' },
       });
-    if (url.endsWith('/%40forgeax%2Fengine-sdk'))
+    if (url.endsWith('/%40forgeax%2Fengine'))
       return Response.json({
         versions: { [item.version]: { dist: { integrity: item.integrity } } },
       });

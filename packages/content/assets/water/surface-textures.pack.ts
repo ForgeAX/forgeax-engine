@@ -67,6 +67,20 @@ const recipes: Readonly<Record<string, Recipe>> = {
       raster('water_field_normal', 'fieldNormal', ['foam-normal'], 'field'),
     ],
   },
+  'surf-foam': {
+    values: { seed: 619 },
+    outputs: { 'surf-foam': output(512, 'srgb') },
+    transient: { relief: { shape: shape(512), format: 'rgba16float' } },
+    passes: [
+      raster('water_surf_foam', 'surfFoamRelief', ['relief']),
+      {
+        kind: 'raster',
+        program: { module: 'forgeax::water_surf_foam', fragmentEntry: 'surfFoamMask' },
+        reads: { reliefTexture: { kind: 'local', name: 'relief' } },
+        writes: ['surf-foam'],
+      },
+    ],
+  },
   river: {
     values: {
       strength: 4,

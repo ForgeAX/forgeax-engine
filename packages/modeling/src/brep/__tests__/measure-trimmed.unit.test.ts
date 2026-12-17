@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { ModelingError } from '../../errors';
-import { ShapeAssembler } from '../assembler';
 import { cone, cylinder, revolve, sphere, torus } from '../build';
 import { measure, measureTrimmedFace } from '../measure';
 import type { Frame, Shape } from '../types';
 import type { P3 } from '../vec';
+import { ShapeAssembler } from './helpers/assembler';
 
 type Maybe<T> = { ok: true; value: T } | { ok: false; error: ModelingError };
 const TAU = 2 * Math.PI;

@@ -1,4 +1,4 @@
-import { emit_reflection, parse, validate } from '@forgeax/engine/naga';
+import { emit_reflection, parse, validate } from '@forgeax/engine/shader-compiler/naga';
 import { defineFeature } from '../../lab/feature';
 
 const GOOD = `struct Params { tint: vec4<f32> };

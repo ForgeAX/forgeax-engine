@@ -1,26 +1,22 @@
-import { RenderGraphBuilder } from '@forgeax/engine-render-graph';
-import type { BindGroup, BindGroupLayout, RhiDevice, ShaderModule } from '@forgeax/engine-rhi';
+import { expect, it } from 'vitest';
 import {
   createShaderModule as createWebGpuShader,
   requestAdapter as webgpuAdapter,
-} from '@forgeax/engine-rhi-webgpu';
-import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
-import {
-  createShaderModule,
-  ensureReady,
-  requestAdapter as webglAdapter,
-} from '../../../rhi-wgpu/src/index';
+} from '../../../../scripts/test/webgpu-test-harness';
 import common from '../../../shader/src/common.wgsl?raw';
 import fxaa from '../../../shader/src/fxaa.wgsl?raw';
 import outputEncoding from '../../../shader/src/output-encoding.wgsl?raw';
 import smaaBlend from '../../../shader/src/smaa-blend.wgsl?raw';
 import toneMapping from '../../../shader/src/tone-mapping.wgsl?raw';
 import tonemap from '../../../shader/src/tonemap.wgsl?raw';
-import { createPostProcessParamsOwner } from '../assembly/post-process-params';
-import { RhiErrorListenerRegistry } from '../lifecycle';
-import { createRenderPipelineTarget, type RenderPipelineFrame } from '../render-pipeline';
-import { addTypedOutputTransformPass } from '../typed-render-graph-primitives';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
+import {
+  createShaderModule,
+  disposeDevice as disposeWebGlDevice,
+  ensureReady,
+  requestAdapter as webglAdapter,
+} from './kernel-webgl2-rhi.fixture';
+import type { BindGroupLayout, RhiDevice, ShaderModule } from './test-rhi-types.fixture';
 
 async function open(kind: 'webgl' | 'webgpu') {
   const canvas = document.createElement('canvas');
@@ -31,6 +27,7 @@ async function open(kind: 'webgl' | 'webgpu') {
   return {
     device,
     close: () => {
+      if (kind === 'webgl') disposeWebGlDevice(device);
       canvas.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
       canvas.remove();
     },
@@ -72,7 +69,7 @@ function fixture(w: number, h: number, transpose = false): Uint8Array {
 }
 async function read(
   device: RhiDevice,
-  texture: import('@forgeax/engine-rhi').Texture,
+  texture: import('./test-rhi-types.fixture').Texture,
   w: number,
   h: number,
   mipLevel = 0,
@@ -229,6 +226,21 @@ it('Output Transform preserves the backend pixel grid and scaled/mip attachment 
       device = host.device;
     try {
       const module = await shader(device, tonemap);
+      const emptyLayout: BindGroupLayout = device.createBindGroupLayout({ entries: [] }).unwrap();
+      const emptyGroup = device.createBindGroup({ layout: emptyLayout, entries: [] }).unwrap();
+      const group1Layout = device
+        .createBindGroupLayout({
+          entries: [
+            { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
+            { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
+            { binding: 2, visibility: 2, buffer: { type: 'uniform' } },
+          ],
+        })
+        .unwrap();
+      const linearSampler = device
+        .createSampler({ minFilter: 'linear', magFilter: 'linear' })
+        .unwrap();
+
       for (const [w, h, mip, format] of [
         [257, 193, 0, 'rgba8unorm'],
         [131, 97, 0, 'rgba8unorm'],
@@ -254,130 +266,105 @@ it('Output Transform preserves the backend pixel grid and scaled/mip attachment 
             } else data.set([x % 256, y, 73, 255], (y * iw + x) * 4);
           }
         const input = device.createTexture({ size: [iw, ih], format, usage: 0x06 }).unwrap();
-        const owner = createPostProcessParamsOwner(
-          { device, errorRegistry: new RhiErrorListenerRegistry() },
-          () => {},
-        );
-        const id = 'forgeax::standard::output-transform';
+        const output = device
+          .createTexture({
+            size: [w * 2 ** mip, h * 2 ** mip],
+            format,
+            mipLevelCount: mip + 1,
+            usage: 0x11,
+          })
+          .unwrap();
+        const thumbnail = device.createTexture({ size: [1, 1], format, usage: 0x11 }).unwrap();
+        const mainParamsBuf = device.createBuffer({ size: 32, usage: 0x48 }).unwrap();
+        const thumbParamsBuf = device.createBuffer({ size: 32, usage: 0x48 }).unwrap();
+
         const bytes = new Uint8Array(32);
         new DataView(bytes.buffer).setFloat32(0, 1, true);
-        owner.registerBuiltinPostProcess(id, {
-          source: 'output',
-          params: { byteSize: 32, defaultValue: bytes },
-        });
+        const mainParams = bytes.slice();
+        new DataView(mainParams.buffer).setFloat32(24, w, true);
+        new DataView(mainParams.buffer).setFloat32(28, h, true);
+        const thumbParams = bytes.slice();
+        new DataView(thumbParams.buffer).setFloat32(24, 1, true);
+        new DataView(thumbParams.buffer).setFloat32(28, 1, true);
+
         device.queue
           .writeTexture({ texture: input }, data, { bytesPerRow: iw * bytesPerPixel }, [iw, ih, 1])
           .unwrap();
-        const graph = new RenderGraphBuilder<RenderPipelineFrame>();
-        const inputHandle = graph
-          .importTexture(
-            'source',
-            { size: { width: iw, height: ih }, format, usage: 0x06 },
-            () => input,
-          )
-          .unwrap();
-        const inputTarget = {
-          texture: inputHandle,
-          view: graph.view(inputHandle).unwrap(),
-          format,
-          sampleCount: 1 as const,
-        };
-        const output = createRenderPipelineTarget(
-          graph,
-          'destination',
-          {
-            size: { width: w * 2 ** mip, height: h * 2 ** mip },
-            format,
-            mipLevelCount: mip + 1,
-          },
-          { baseMipLevel: mip, mipLevelCount: 1 },
-        ).unwrap();
-        addTypedOutputTransformPass(graph, inputTarget, output, {
-          fragmentEntryPoint: 'fs_present',
-        }).unwrap();
-        const thumbnail = createRenderPipelineTarget(graph, 'thumbnail', {
-          size: { width: 1, height: 1 },
-          format,
-        }).unwrap();
-        addTypedOutputTransformPass(graph, inputTarget, thumbnail, {
-          name: 'present-thumbnail',
-          fragmentEntryPoint: 'fs_present',
-        }).unwrap();
-        let thumbTexture: import('@forgeax/engine-rhi').Texture | undefined;
-        // Both draws read one shader with distinct extents in a single native submit.
-        let outputTexture: import('@forgeax/engine-rhi').Texture | undefined;
-        graph
-          .addCopyPass('readback-access', {
-            accesses: [
-              { resource: output.view, usage: 'copy-src' },
-              { resource: thumbnail.view, usage: 'copy-src' },
-            ],
-            encode: ({ resources }) => {
-              outputTexture = resources.texture(output.texture).unwrap();
-              thumbTexture = resources.texture(thumbnail.texture).unwrap();
-            },
+        device.queue.writeBuffer(mainParamsBuf, 0, mainParams).unwrap();
+        device.queue.writeBuffer(thumbParamsBuf, 0, thumbParams).unwrap();
+
+        const pipeline = device
+          .createRenderPipeline({
+            layout: device
+              .createPipelineLayout({ bindGroupLayouts: [emptyLayout, group1Layout] })
+              .unwrap(),
+            vertex: { module, entryPoint: 'vs_main', buffers: [] },
+            fragment: { module, entryPoint: 'fs_present', targets: [{ format }] },
+            primitive: { topology: 'triangle-list' },
           })
           .unwrap();
-        const compiled = graph
-          .compile({ device, surfaceSize: { width: 911, height: 503 } })
+        const inputView = device.createTextureView(input, {}).unwrap();
+        const mainGroup = device
+          .createBindGroup({
+            layout: group1Layout,
+            entries: [
+              { binding: 0, resource: { kind: 'textureView', value: inputView } },
+              { binding: 1, resource: { kind: 'sampler', value: linearSampler } },
+              { binding: 2, resource: { kind: 'buffer', value: { buffer: mainParamsBuf } } },
+            ],
+          })
           .unwrap();
-        const empty = device.createBindGroupLayout({ entries: [] }).unwrap();
-        const encoder = device.createCommandEncoder().unwrap();
-        const frame = {
-          encoder,
-          targetW: 911,
-          targetH: 503,
-          postProcessParams: new Map([[id, bytes]]),
-          runtime: {
-            device,
-            errorRegistry: {
-              fire: (error: unknown) => {
-                throw error;
-              },
-            },
-            lookupPostProcess: owner.lookup,
-            getPostProcessParamsBuffer: owner.getBuffer,
-            getPostProcessPipeline: (_id: string, layout: BindGroupLayout) =>
-              device
-                .createRenderPipeline({
-                  layout: device
-                    .createPipelineLayout({ bindGroupLayouts: [empty, layout] })
-                    .unwrap(),
-                  vertex: { module, entryPoint: 'vs_main', buffers: [] },
-                  fragment: { module, entryPoint: 'fs_present', targets: [{ format }] },
-                  primitive: { topology: 'triangle-list' },
-                })
-                .unwrap(),
-          },
-        } as unknown as RenderPipelineFrame;
-        // Observe production bindings without repairing the pass in the fixture.
-        // Older WebGPU implementations require even empty explicit layout slots.
-        const boundGroups: number[] = [];
-        const original = encoder.beginRenderPass.bind(encoder);
-        encoder.beginRenderPass = (descriptor) => {
-          const pass = original(descriptor);
-          const bind = pass.setBindGroup.bind(pass);
-          pass.setBindGroup = (
-            ...args: [number, BindGroup, (readonly number[] | Uint32Array)?, number?, number?]
-          ) => {
-            boundGroups.push(args[0]);
-            Reflect.apply(bind, pass, args);
-          };
-          return pass;
-        };
+        const thumbGroup = device
+          .createBindGroup({
+            layout: group1Layout,
+            entries: [
+              { binding: 0, resource: { kind: 'textureView', value: inputView } },
+              { binding: 1, resource: { kind: 'sampler', value: linearSampler } },
+              { binding: 2, resource: { kind: 'buffer', value: { buffer: thumbParamsBuf } } },
+            ],
+          })
+          .unwrap();
+
         try {
-          owner.beginRecording();
-          compiled.execute(frame).unwrap();
-          expect(boundGroups).toContain(0);
-          expect(boundGroups).toContain(1);
+          const encoder = device.createCommandEncoder().unwrap();
+          const p1 = encoder.beginRenderPass({
+            colorAttachments: [
+              {
+                view: device
+                  .createTextureView(output, { baseMipLevel: mip, mipLevelCount: 1 })
+                  .unwrap(),
+                loadOp: 'clear',
+                storeOp: 'store',
+                clearValue: { r: 0, g: 0, b: 0, a: 0 },
+              },
+            ],
+          });
+          p1.setPipeline(pipeline);
+          p1.setBindGroup(0, emptyGroup);
+          p1.setBindGroup(1, mainGroup);
+          p1.draw(3);
+          p1.end();
+
+          const p2 = encoder.beginRenderPass({
+            colorAttachments: [
+              {
+                view: device.createTextureView(thumbnail, {}).unwrap(),
+                loadOp: 'clear',
+                storeOp: 'store',
+                clearValue: { r: 0, g: 0, b: 0, a: 0 },
+              },
+            ],
+          });
+          p2.setPipeline(pipeline);
+          p2.setBindGroup(0, emptyGroup);
+          p2.setBindGroup(1, thumbGroup);
+          p2.draw(3);
+          p2.end();
+
           device.queue.submit([encoder.finish().unwrap()]).unwrap();
-          if (outputTexture === undefined) throw new Error('declared output was not resolved');
-          owner.finishRecording();
-          if (thumbTexture === undefined)
-            throw new Error('missing thumbnail for second output transform');
           if (!half)
-            expect(Array.from(await read(device, thumbTexture, 1, 1))).toEqual([128, 96, 73, 255]);
-          const result = await read(device, outputTexture, w, h, mip, bytesPerPixel);
+            expect(Array.from(await read(device, thumbnail, 1, 1))).toEqual([128, 96, 73, 255]);
+          const result = await read(device, output, w, h, mip, bytesPerPixel);
           if (half) {
             // Equal grids retain exact source texels, including every binary16 bit.
             expect(
@@ -407,9 +394,11 @@ it('Output Transform preserves the backend pixel grid and scaled/mip attachment 
           );
           expect([...bytes.slice(24)], 'camera params remain unchanged').toEqual(Array(8).fill(0));
         } finally {
-          await compiled.retire();
           device.destroyTexture(input).unwrap();
-          owner.dispose();
+          device.destroyTexture(output).unwrap();
+          device.destroyTexture(thumbnail).unwrap();
+          device.destroyBuffer(mainParamsBuf).unwrap();
+          device.destroyBuffer(thumbParamsBuf).unwrap();
         }
       }
     } finally {

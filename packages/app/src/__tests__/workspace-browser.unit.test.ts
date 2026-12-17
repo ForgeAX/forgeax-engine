@@ -689,7 +689,8 @@ describe('workspace browser plugin lifecycle', () => {
               previewOwner: childOwner,
             });
             await new Promise((resolve) => setTimeout(resolve, 40));
-            childClock.mockReturnValue(11_001);
+            // Cold-start captures (readyCompleted === undefined) allow a 30s budget.
+            childClock.mockReturnValue(31_001);
             const rejectedChild = await stalledChild;
             expect(rejectedChild).toMatchObject({
               ok: false,

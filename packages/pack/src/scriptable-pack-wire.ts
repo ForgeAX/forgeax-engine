@@ -5,6 +5,8 @@ import type {
   PackParameterValue,
   ScriptablePackDefinition,
 } from './pack-authoring.js';
+import type { CapturedJsonInputs } from './scriptable-pack-json-input.js';
+import type { SnapshotTranspileText } from './scriptable-pack-transpile-text.js';
 
 const definitionFields = [
   'schemaVersion',
@@ -28,6 +30,24 @@ export interface ScriptablePackPackageBinding {
   readonly root: string;
 }
 
+export interface ScriptablePackLoadTask {
+  readonly kind: 'load';
+  readonly sourcePath: string;
+  readonly compileRoot: string;
+  readonly loadId: number;
+  readonly sources?: Readonly<Record<string, string>> | undefined;
+  readonly jsonInputs?: CapturedJsonInputs | undefined;
+  readonly transpiles?: readonly SnapshotTranspileText[] | undefined;
+  /** Metadata loads compile only the statically imported closure. */
+  readonly staticOnly?: boolean;
+  readonly packageBinding?: ScriptablePackPackageBinding;
+}
+
+export interface SerializedScriptablePackBuildContext {
+  readonly packageId: readonly number[];
+  readonly values?: Readonly<Record<string, unknown>>;
+}
+
 export interface StructuredFailure {
   readonly name?: unknown;
   readonly code?: unknown;
@@ -39,7 +59,9 @@ export interface StructuredFailure {
 }
 
 /** Preserve structured diagnostics across either direction of the worker port. */
-export function projectFailure(value: object): StructuredFailure {
+export function projectFailure(value: unknown, describePrimitive = false): unknown {
+  if (value === null || typeof value !== 'object')
+    return describePrimitive ? { message: String(value) } : value;
   const failure = value as Record<string, unknown>;
   return {
     name: failure.name,
@@ -49,7 +71,7 @@ export function projectFailure(value: object): StructuredFailure {
     hint: failure.hint,
     detail: failure.detail,
     message: failure.message,
-  };
+  } satisfies StructuredFailure;
 }
 
 export function projectPackParameters(parameters: readonly PackParameterDefinition[]) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CAI_GRADES, CUN_METERS, caiFen } from '../recipes/caifen';
+import { CAI_GRADES, CUN_METERS, caiFen } from '../recipes/dougong';
 
 describe('caiFen', () => {
   it.each(

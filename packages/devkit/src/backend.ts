@@ -4,15 +4,19 @@ import { access, readFile, realpath, symlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { type BackendHost, createBackendHost, type HostAssembly } from '@forgeax/engine-host';
-import { attachHostWebSocketServer } from '@forgeax/engine-host/transport';
+import {
+  type BackendHost,
+  createBackendHost,
+  type HostAssembly,
+} from '@forgeax/engine-devkit/host';
+import { attachHostWebSocketServer } from '@forgeax/engine-devkit/host/transport';
+import { GameProjectSchema } from '@forgeax/engine-devkit/project';
 import {
   type Context,
   type Plugin,
   type PluginPrograms,
   startPluginAsset,
 } from '@forgeax/engine-plugin';
-import { GameProjectSchema } from '@forgeax/engine-project';
 import {
   defineToolCommandContract,
   operationCommandPath,

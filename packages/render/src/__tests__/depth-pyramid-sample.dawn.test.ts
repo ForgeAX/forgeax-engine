@@ -1,9 +1,31 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
 import { expect, it } from 'vitest';
-import { buildDepthPyramidPlan } from '../depth-pyramid/plan';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import { GPU_SHADER_STAGE_COMPUTE } from '../gpu-stage';
+
+function buildDepthPyramidPlan(extent: { readonly width: number; readonly height: number }) {
+  const levels: Array<{ readonly level: number; readonly width: number; readonly height: number }> =
+    [];
+  let current = { width: extent.width, height: extent.height };
+  let level = 0;
+  while (true) {
+    levels.push({ level, ...current });
+    if (current.width === 1 && current.height === 1) break;
+    current = {
+      width: Math.max(1, Math.floor(current.width / 2)),
+      height: Math.max(1, Math.floor(current.height / 2)),
+    };
+    level += 1;
+  }
+  return {
+    extent,
+    format: 'r32float' as const,
+    mipLevelCount: levels.length,
+    levels,
+  };
+}
+
 import { GPU_TEXTURE_USAGE_TEXTURE_BINDING } from '../gpu-texture-usage';
 import {
   GPU_BUFFER_USAGE_COPY_DST,

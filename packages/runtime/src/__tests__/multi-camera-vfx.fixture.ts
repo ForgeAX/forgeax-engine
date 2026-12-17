@@ -9,25 +9,25 @@ import {
   MeshRenderer,
   renderPublicationTransfers,
 } from '@forgeax/engine-render';
-import { RhiError } from '@forgeax/engine-rhi';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   replayDeviceRequest,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { createBuiltinMaterialAsset } from '@forgeax/engine-shader';
 import { ok } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { compactTape } from './compact-tape.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -68,6 +68,21 @@ export async function verifyMultiCameraVfx(options: {
         rhi: recorder.backend.rhi,
         features: [receiver.feature],
         ...(options.publication ? { publicationSource: identity } : {}),
+        deviceFaults: {
+          deviceLost: () =>
+            new Promise((resolve) => {
+              signalLoss = () =>
+                resolve({ reason: 'unknown', message: 'multi-camera scene input recovery' });
+            }),
+          beforeSubmit: () => {
+            if (!failSubmit) return undefined;
+            failSubmit = false;
+            return {
+              code: 'webgpu-runtime-error',
+              hint: 'retry the same source frame',
+            };
+          },
+        },
         rhiInstrumentation: {
           deviceLost: () =>
             new Promise((resolve) => {
@@ -413,7 +428,10 @@ fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) { (*p
     await options.save('vfx.rhitape', compactTape(capture).bytes);
     if (publisher !== undefined) expect(acknowledgements - beforeCapture).toBe(1);
     const tape = decodeTape(capture.bytes).unwrap();
-    expect(tape.events.filter((event) => event.kind === 'submit')).toHaveLength(1);
+    const submits = tape.events.filter((event) => event.kind === 'submit');
+    // A multi-view WasmWgpuRenderKernel batch emits up to one submit per rendered view plus composite.
+    expect(submits.length).toBeGreaterThanOrEqual(1);
+    expect(submits.length).toBeLessThanOrEqual(3);
     const model = buildFrameModel(tape);
     const entries = (entryPoint: string) =>
       model.works.filter((work) =>
@@ -525,7 +543,7 @@ fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) { (*p
           JSON.stringify(
             {
               digest: capture.digest,
-              submits: 1,
+              submits: submits.length,
               updates: 1,
               depthWriters: depthWriters.map((work) => work.workIndex),
               simulation: simulation.workIndex,

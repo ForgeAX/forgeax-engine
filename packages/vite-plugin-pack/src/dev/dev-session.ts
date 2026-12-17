@@ -4,10 +4,9 @@ import type {
   RuntimeScopeStatus,
 } from '@forgeax/engine-types';
 import {
-  createPluginPackFailure,
-  PLUGIN_PACK_FAILURE_STAGES,
+  failureStage,
+  normalizePluginPackFailure,
   type PluginPackFailure,
-  type PluginPackFailureStage,
   projectFailureCause,
 } from '../errors.js';
 import type { ProductionSession } from '../production/session.js';
@@ -68,34 +67,13 @@ export interface DevSession {
   close(): Promise<void>;
 }
 
-function failureStage(error: unknown): PluginPackFailureStage {
-  const stage =
-    typeof error === 'object' && error !== null && 'detail' in error
-      ? (error as { detail?: { stage?: unknown } }).detail?.stage
-      : undefined;
-  return (PLUGIN_PACK_FAILURE_STAGES as readonly unknown[]).includes(stage)
-    ? (stage as PluginPackFailureStage)
-    : 'scan';
-}
-
 function asFailure(error: unknown, subject: string): PluginPackFailure {
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    'expected' in error &&
-    'hint' in error &&
-    'detail' in error
-  ) {
-    return error as PluginPackFailure;
-  }
   const stage = failureStage(error);
-  return createPluginPackFailure({
+  return normalizePluginPackFailure(error, {
     code: `${stage}-failed`,
     expected: 'a dev session startup or rebuild that produces an accepted snapshot',
     hint: 'inspect the diagnostic, repair the source or watcher, rebuild, verify, and retry',
     detail: { stage, subject },
-    cause: error,
   });
 }
 

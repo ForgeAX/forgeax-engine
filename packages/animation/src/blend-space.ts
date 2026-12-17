@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { AnimationBlendError } from './blend-errors';
+import { AnimationBlendError } from './errors';
 
 type SpaceError = AnimationBlendError<'animation-blend-space-invalid'>;
 const invalid = (field: SpaceError['detail']['field'], reason: string, index?: number) =>

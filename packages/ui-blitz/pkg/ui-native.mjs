@@ -1,5 +1,5 @@
 import { sha256 } from '@noble/hashes/sha2.js';
-const artifact = {"bytes":17204377,"sha256":"f27660cc7954bd373c9485bcbbe91a8bd9af1713d155fbace64197ee85535674"};
+const artifact = {"bytes":17578722,"sha256":"3bc6a38cbd902d7a68016e874962d68c246355a8823478e335f6ecb81ee66ac5"};
 /* @ts-self-types="./ui_blitz.d.ts" */
 
 export class UiDocument {
@@ -18,6 +18,13 @@ export class UiDocument {
     free() {
         const ptr = this.__destroy_into_raw();
         wasm.__wbg_uidocument_free(ptr, 0);
+    }
+    /**
+     * @returns {bigint}
+     */
+    active_modal() {
+        const ret = wasm.uidocument_active_modal(this.__wbg_ptr);
+        return BigInt.asUintN(64, ret);
     }
     /**
      * @param {Uint8Array} font
@@ -75,6 +82,21 @@ export class UiDocument {
         var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]);
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * Resolves layout once and packs 14 `f64` values per requested element:
+     * `[pad_l, pad_t, content_w, content_h, border_w, border_h, vertical,
+     *   layer_x, layer_y, layer_w, layer_h, layer_border_radius, viewport_w, viewport_h]`.
+     * @param {BigUint64Array} ids
+     * @returns {Float64Array}
+     */
+    batch_geometry(ids) {
+        const ptr0 = passArray64ToWasm0(ids, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.uidocument_batch_geometry(this.__wbg_ptr, ptr0, len0);
+        var v2 = getArrayF64FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
+        return v2;
     }
     /**
      * @param {bigint} id
@@ -438,6 +460,15 @@ export class UiDocument {
         return v1;
     }
     /**
+     * Whether the document requires an immediate frame tick (dirty DOM/style or actively
+     * interpolating non-plateau animation/transition/scroll).
+     * @returns {boolean}
+     */
+    needs_clock_tick() {
+        const ret = wasm.uidocument_needs_clock_tick(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * @param {string} html
      * @param {number} width
      * @param {number} height
@@ -456,6 +487,15 @@ export class UiDocument {
         this.__wbg_ptr = ret[0];
         UiDocumentFinalization.register(this, this.__wbg_ptr, this);
         return this;
+    }
+    /**
+     * Earliest host timestamp in milliseconds at which an active animation/transition exits its
+     * current constant plateau or delay window (`f64::INFINITY` when completely idle).
+     * @returns {number}
+     */
+    next_animation_wake_ms() {
+        const ret = wasm.uidocument_next_animation_wake_ms(this.__wbg_ptr);
+        return ret;
     }
     /**
      * @param {bigint} id
@@ -616,6 +656,33 @@ export class UiDocument {
         }
     }
     /**
+     * In-place removal of an inline CSS property (or shorthand's longhands), returning its
+     * previous canonical CSSOM value.
+     * @param {bigint} id
+     * @param {string} property
+     * @returns {string}
+     */
+    remove_style_prop(id, property) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(property, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.uidocument_remove_style_prop(this.__wbg_ptr, id, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
      * @param {bigint} id
      */
     reset_form(id) {
@@ -625,8 +692,6 @@ export class UiDocument {
         }
     }
     /**
-     * Returns `[padLeft, padTop, contentWidth, contentHeight, borderWidth, borderHeight, isVertical]`
-     * in one native call after resolving layout at most once per dirty revision.
      * @param {bigint} id
      * @returns {Float64Array}
      */
@@ -1040,6 +1105,28 @@ export class UiDocument {
         }
     }
     /**
+     * In-place `PropertyDeclarationBlock` mutation with lazy `style` attribute serialization.
+     * Returns `Ok(true)` if the declaration block actually changed.
+     * @param {bigint} id
+     * @param {string} property
+     * @param {string} value
+     * @param {string} priority
+     * @returns {boolean}
+     */
+    set_style_prop(id, property, value, priority) {
+        const ptr0 = passStringToWasm0(property, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(value, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passStringToWasm0(priority, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.uidocument_set_style_prop(this.__wbg_ptr, id, ptr0, len0, ptr1, len1, ptr2, len2);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
+    }
+    /**
      * @param {bigint} id
      * @param {string} text
      */
@@ -1095,6 +1182,17 @@ export class UiDocument {
     }
     /**
      * @param {bigint} id
+     * @returns {boolean}
+     */
+    show_modal(id) {
+        const ret = wasm.uidocument_show_modal(this.__wbg_ptr, id);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
+    }
+    /**
+     * @param {bigint} id
      * @param {string} message
      */
     show_validation_message(id, message) {
@@ -1103,6 +1201,31 @@ export class UiDocument {
         const ret = wasm.uidocument_show_validation_message(this.__wbg_ptr, id, ptr0, len0);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * @param {bigint} id
+     * @param {string} property
+     * @returns {string}
+     */
+    style_priority(id, property) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(property, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.uidocument_style_priority(this.__wbg_ptr, id, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
         }
     }
     /**

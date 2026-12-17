@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import type { EngineWorkspacePreview } from '@forgeax/engine-app';
+import type { EngineWorkspacePreview } from '@forgeax/engine-app/workspace';
 import { type CatalogSource, createCatalogSource } from '@forgeax/engine-assets-runtime';
 import type { RuntimePackContent } from '@forgeax/engine-import';
 import { createRuntimePackPublication } from '@forgeax/engine-pack/runtime';

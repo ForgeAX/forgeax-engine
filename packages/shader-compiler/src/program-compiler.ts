@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { serialize } from 'node:v8';
 import { threadId } from 'node:worker_threads';
-import { composeShader } from '@forgeax/engine-naga';
 import { ok } from '@forgeax/engine-types';
 import {
   type CompileOptions,
@@ -11,6 +10,7 @@ import {
   compileShaderWithComposition,
 } from './compile.js';
 import { freezeCompilerValue } from './frozen.js';
+import { composeShader } from './naga/index.js';
 import { canonicalizePortableWgsl } from './wgsl-compat.js';
 
 let nextCompilerInstance = 0;
@@ -41,14 +41,20 @@ function createLengthHasher() {
   };
 }
 
+const METADATA_BYTES_CACHE = new WeakMap<CompileResult, number>();
+
 function resultMetadataBytes(value: CompileResult): number {
-  return Buffer.byteLength(
+  const cached = METADATA_BYTES_CACHE.get(value);
+  if (cached !== undefined) return cached;
+  const bytes = Buffer.byteLength(
     JSON.stringify({
       ...value,
       wgsl: '',
       manifestEntry: { ...value.manifestEntry, wgsl: '' },
     }),
   );
+  METADATA_BYTES_CACHE.set(value, bytes);
+  return bytes;
 }
 
 function invocationIdentity(
@@ -84,6 +90,27 @@ type CachedProgram =
       readonly wgslBytes: number;
     };
 
+const IMPORT_DEFINE_PRESENCE = new Map<string, Map<string, boolean>>();
+const MAX_IMPORT_DEFINE_PRESENCE_SOURCES = 256;
+
+function importTextContains(text: string, name: string): boolean {
+  let table = IMPORT_DEFINE_PRESENCE.get(text);
+  if (table === undefined) {
+    if (IMPORT_DEFINE_PRESENCE.size >= MAX_IMPORT_DEFINE_PRESENCE_SOURCES) {
+      const oldest = IMPORT_DEFINE_PRESENCE.keys().next().value;
+      if (oldest !== undefined) IMPORT_DEFINE_PRESENCE.delete(oldest);
+    }
+    table = new Map();
+    IMPORT_DEFINE_PRESENCE.set(text, table);
+  }
+  let present = table.get(name);
+  if (present === undefined) {
+    present = text.includes(name);
+    table.set(name, present);
+  }
+  return present;
+}
+
 // Keep the source closure's selectors and the compiler-owned color projection.
 // Malformed unused selectors still reach the real compiler's rejection path.
 function referencedDefines(
@@ -91,13 +118,14 @@ function referencedDefines(
   imports: Readonly<Record<string, string>>,
   defines: Readonly<Record<string, boolean>>,
 ): Record<string, boolean> {
-  const sources = [source, ...Object.values(imports)];
+  const importTexts = Object.values(imports);
   return Object.fromEntries(
     Object.entries(defines).filter(
       ([name, value]) =>
         typeof value !== 'boolean' ||
         name === 'VERTEX_COLOR_AVAILABLE' ||
-        sources.some((text) => text.includes(name)),
+        source.includes(name) ||
+        importTexts.some((text) => importTextContains(text, name)),
     ),
   );
 }
@@ -228,9 +256,7 @@ export function createShaderProgramCompiler(): typeof compileShader {
     counters.compositions++;
     const entry: CachedProgram = {
       kind: 'composition',
-      value: composeShader(source, imports, defines, canonicalizePortableWgsl).then(
-        canonicalizePortableWgsl,
-      ),
+      value: composeShader(source, imports, defines, canonicalizePortableWgsl),
       bytes: inputBytes,
     };
     retain(key, entry);

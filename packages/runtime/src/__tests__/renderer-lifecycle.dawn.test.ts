@@ -1,0 +1,44 @@
+import { World } from '@forgeax/engine-ecs';
+import { describe, expect, it } from 'vitest';
+import { requireRenderer } from './renderer-test-utils';
+
+/** A renderer without a canvas draws into a target its kernel owns. */
+function canvas(): null {
+  return null;
+}
+
+const manifest = `data:application/json,${encodeURIComponent(JSON.stringify({ entries: [] }))}`;
+
+describe('renderer lifecycle', () => {
+  it('reports ready inspection without an asynchronous ready property', async () => {
+    const renderer = await requireRenderer(canvas(), {}, { shaderManifestUrl: manifest });
+    expect(renderer.inspect().state).toBe('alive');
+    expect(renderer).not.toHaveProperty('ready');
+    renderer.dispose();
+  });
+
+  it('uses releaseSurface and restoreSurface as Result boundaries', async () => {
+    const renderer = await requireRenderer(canvas(), {}, { shaderManifestUrl: manifest });
+    const released = renderer.releaseSurface();
+    expect(released.ok).toBe(true);
+    expect(renderer.inspect().surface).toBe('released');
+    const restored = renderer.restoreSurface();
+    expect(restored.ok).toBe(true);
+    expect(renderer.inspect().surface).toBe('available');
+    renderer.dispose();
+  });
+
+  it('attaches, updates, draws, and rejects a frame after disposal', async () => {
+    const renderer = await requireRenderer(canvas(), {}, { shaderManifestUrl: manifest });
+    const world = new World();
+    const attached = renderer.attach(world);
+    expect(attached.ok).toBe(true);
+    if (!attached.ok) return;
+    expect(world.update().ok).toBe(true);
+    const frame = renderer.draw({ source: attached.value });
+    expect(frame.ok).toBe(true);
+    renderer.dispose();
+    expect(renderer.inspect().state).toBe('disposed');
+    expect(renderer.draw({ source: attached.value }).ok).toBe(false);
+  });
+});

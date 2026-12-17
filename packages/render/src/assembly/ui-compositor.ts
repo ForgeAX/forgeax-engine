@@ -1,48 +1,64 @@
-import { allocateRenderPassGeneration, encodeNativeRenderPass } from '@forgeax/engine-render-graph';
-import type {
-  BindGroup,
-  BindGroupLayout,
-  RenderPipeline,
-  RhiCommandEncoder,
-  RhiDevice,
-  RhiRenderPassEncoder,
-  ShaderModule,
-  Texture,
-  TextureFormat,
-  TextureView,
-} from '@forgeax/engine-rhi';
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 import { RendererContractFailureError } from '../errors/render';
 import { type OutputColorSpace, renderOutputGamutWgsl } from '../output-color-space';
 import type { RendererOptions } from '../render-contract';
-import type {
-  SurfaceUiEncodeOutcome,
-  SurfaceUiFailed,
-  SurfaceUiFailureCode,
-  SurfaceUiOutcome,
-} from '../world/surface-ui';
 import { bglTex, bgView, createFullscreenRenderPipeline, getOrInit, STAGE_F } from './bgl-helpers';
 import { createGpuUiRaster, type UiRetire } from './gpu-ui-raster';
 
-const SOURCE = `
-${renderOutputGamutWgsl()}
-struct Vertex { @builtin(position) position: vec4f, @location(0) uv: vec2f }
-@vertex fn vertex(@builtin(vertex_index) i: u32) -> Vertex {
-  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
-  return Vertex(vec4f(p * 2.0 - 1.0, 0.0, 1.0), vec2f(p.x, 1.0 - p.y));
+export type SurfaceUiFailureCode =
+  | 'ui-paint-extent-mismatch'
+  | 'ui-paint-invalid-bytes'
+  | 'ui-raster-failed'
+  | 'ui-device-operation-failed';
+
+export interface SurfaceUiFailed {
+  readonly kind: 'failed';
+  readonly frame: number;
+  readonly code: SurfaceUiFailureCode;
+  readonly detail: string;
 }
-@group(0) @binding(0) var picture: texture_2d<f32>;
-fn pixel(input: Vertex) -> vec4f {
-  return textureLoad(picture, vec2i(input.uv * vec2f(textureDimensions(picture))), 0);
+
+export type SurfaceUiOutcome =
+  | {
+      readonly kind: 'painted' | 'retained';
+      readonly frame: number;
+      readonly generation: number;
+    }
+  | SurfaceUiFailed;
+
+export type SurfaceUiEncodeOutcome = { readonly kind: 'encoded' } | SurfaceUiFailed;
+
+export interface UiCompositorHandle {
+  readonly output: GPUTexture | undefined;
+  readonly generation: number;
+  recover(nextDevice: GPUDevice): Promise<void>;
+  prepare(
+    frame: number,
+    timeMs: number,
+    nextWidth: number,
+    nextHeight: number,
+    colorSpace: OutputColorSpace,
+    capture: boolean,
+  ): SurfaceUiOutcome;
+  encode(
+    frame: number,
+    encoder: GPUCommandEncoder,
+    surface: GPUTexture,
+    clear: boolean,
+    nativePassNames?: string[],
+  ): SurfaceUiEncodeOutcome;
+  dispose(): void;
 }
-@fragment fn srgb(input: Vertex) -> @location(0) vec4f { return pixel(input); }
-@fragment fn display_p3(input: Vertex) -> @location(0) vec4f {
-  let premultiplied = pixel(input);
-  let color = premultiplied.rgb / max(premultiplied.a, 0.000001);
-  let linear = select(pow((color + 0.055) / 1.055, vec3f(2.4)), color / 12.92, color <= vec3f(0.04045));
-  let p3 = max(LINEAR_SRGB_TO_LINEAR_DISPLAY_P3 * linear, vec3f(0.0));
-  let encoded = select(1.055 * pow(p3, vec3f(1.0 / 2.4)) - 0.055, 12.92 * p3, p3 <= vec3f(0.0031308));
-  return vec4f(encoded * premultiplied.a, premultiplied.a);
-}`;
+
+let nextPassGeneration = 1;
+function allocateRenderPassGeneration(): number {
+  return nextPassGeneration++;
+}
+
+const SOURCE = RENDER_WGSL_ASSETS['assembly__ui_compositor/001'].replaceAll(
+  '__FX_RTPL_0__',
+  String(renderOutputGamutWgsl()),
+);
 
 function failureDetail(cause: unknown): string {
   if (cause instanceof RendererContractFailureError) return cause.detail.cause;
@@ -52,12 +68,12 @@ function failureDetail(cause: unknown): string {
 /** Document data has no GPU authority; raster and composition belong to Renderer. */
 export async function createUiCompositor(options: {
   readonly source: NonNullable<RendererOptions['ui']>;
-  readonly device: RhiDevice;
-  readonly format: TextureFormat;
-  readonly createShaderModule: (device: RhiDevice, source: string) => Promise<ShaderModule>;
+  readonly device: GPUDevice;
+  readonly format: GPUTextureFormat;
+  readonly createShaderModule: (device: GPUDevice, source: string) => Promise<GPUShaderModule>;
   /** Releases `release` once the GPU work that may still read the resource completed. */
   readonly retire: UiRetire;
-}) {
+}): Promise<UiCompositorHandle> {
   let device = options.device;
   let module = await options.createShaderModule(device, SOURCE);
   const raster =
@@ -69,20 +85,20 @@ export async function createUiCompositor(options: {
           retire: options.retire,
         })
       : undefined;
-  let layout: BindGroupLayout | undefined;
-  let texture: Texture | undefined;
-  let binding: BindGroup | undefined;
+  let layout: GPUBindGroupLayout | undefined;
+  let texture: GPUTexture | undefined;
+  let binding: GPUBindGroup | undefined;
   let width = 0;
   let height = 0;
   let pixels: Uint8Array | undefined;
   let uploaded = false;
-  const pipelines = new Map<OutputColorSpace, RenderPipeline>();
+  const pipelines = new Map<OutputColorSpace, GPURenderPipeline>();
   let color: OutputColorSpace | undefined;
-  let layerPipeline: RenderPipeline | undefined;
+  let layerPipeline: GPURenderPipeline | undefined;
   let preparedFrame: number | undefined;
   let generation = 0;
-  let output: { texture: Texture; view: TextureView; binding: BindGroup } | undefined;
-  let presentPipeline: RenderPipeline | undefined;
+  let output: { texture: GPUTexture; view: GPUTextureView; binding: GPUBindGroup } | undefined;
+  let presentPipeline: GPURenderPipeline | undefined;
   let disposed = false;
 
   function retireTexture(): void {
@@ -91,15 +107,14 @@ export async function createUiCompositor(options: {
     texture = undefined;
     binding = undefined;
     if (retired !== undefined && raster === undefined)
-      options.retire(owner, () => owner.destroyTexture(retired).unwrap());
+      options.retire(owner, () => retired.destroy());
   }
 
   function retireOutput(): void {
     const retired = output;
     const owner = device;
     output = undefined;
-    if (retired !== undefined)
-      options.retire(owner, () => owner.destroyTexture(retired.texture).unwrap());
+    if (retired !== undefined) options.retire(owner, () => retired.texture.destroy());
   }
 
   function resize(nextWidth: number, nextHeight: number): void {
@@ -176,30 +191,24 @@ export async function createUiCompositor(options: {
         uploaded = false;
       }
       if (changed !== null) {
-        // The source may recycle its WASM buffer after this call. Retain one
-        // owned image so device recovery can reupload an otherwise clean UI.
         pixels ??= new Uint8Array(changed.byteLength);
         pixels.set(changed);
         uploaded = false;
       }
       if (pixels !== undefined && !uploaded) {
-        texture ??= device
-          .createTexture({
-            label: 'screen-ui-pixels',
-            size: { width, height, depthOrArrayLayers: 1 },
-            format: 'rgba8unorm',
-            usage: 0x02 | 0x04,
-            textureBindingViewDimension: '2d',
-          })
-          .unwrap();
-        device.queue
-          .writeTexture(
-            { texture },
-            pixels,
-            { bytesPerRow: width * 4, rowsPerImage: height },
-            { width, height, depthOrArrayLayers: 1 },
-          )
-          .unwrap();
+        texture ??= device.createTexture({
+          label: 'screen-ui-pixels',
+          size: { width, height, depthOrArrayLayers: 1 },
+          format: 'rgba8unorm',
+          usage: 0x02 | 0x04,
+          textureBindingViewDimension: '2d',
+        } as GPUTextureDescriptor);
+        device.queue.writeTexture(
+          { texture },
+          pixels as BufferSource,
+          { bytesPerRow: width * 4, rowsPerImage: height },
+          { width, height, depthOrArrayLayers: 1 },
+        );
         uploaded = true;
       }
     } catch (cause) {
@@ -208,16 +217,16 @@ export async function createUiCompositor(options: {
     return changed !== null;
   }
 
-  function pictureLayout(): BindGroupLayout {
-    layout ??= device.createBindGroupLayout({ entries: [bglTex(0, STAGE_F)] }).unwrap();
+  function pictureLayout(): GPUBindGroupLayout {
+    layout ??= device.createBindGroupLayout({ entries: [bglTex(0, STAGE_F)] });
     return layout;
   }
 
-  function pictureBinding(view: TextureView): BindGroup {
-    return device.createBindGroup({ layout: pictureLayout(), entries: [bgView(0, view)] }).unwrap();
+  function pictureBinding(view: GPUTextureView): GPUBindGroup {
+    return device.createBindGroup({ layout: pictureLayout(), entries: [bgView(0, view)] });
   }
 
-  function createPipeline(colorSpace: OutputColorSpace, blend: boolean): RenderPipeline {
+  function createPipeline(colorSpace: OutputColorSpace, blend: boolean): GPURenderPipeline {
     const factor = {
       operation: 'add',
       srcFactor: 'one',
@@ -225,7 +234,7 @@ export async function createUiCompositor(options: {
     } as const;
     return createFullscreenRenderPipeline(device, {
       label: blend ? 'screen-ui-composite' : 'screen-ui-present',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [pictureLayout()] }).unwrap(),
+      layout: device.createPipelineLayout({ bindGroupLayouts: [pictureLayout()] }),
       module,
       vertexEntry: 'vertex',
       fragmentEntry: colorSpace === 'srgb' ? 'srgb' : 'display_p3',
@@ -235,35 +244,31 @@ export async function createUiCompositor(options: {
           ...(blend ? { blend: { color: factor, alpha: factor } } : {}),
         },
       ],
-    }).unwrap();
+    });
   }
 
   function prepareCommands(colorSpace: OutputColorSpace, capture: boolean): void {
     if (texture !== undefined) {
       layerPipeline = getOrInit(pipelines, colorSpace, () => createPipeline(colorSpace, true));
-      binding ??= pictureBinding(
-        device.createTextureView(texture, { format: 'rgba8unorm' }).unwrap(),
-      );
+      binding ??= pictureBinding(texture.createView({ format: 'rgba8unorm' }));
     } else {
       layerPipeline = undefined;
     }
     const changeOutput = capture !== (output !== undefined);
     if (capture && output === undefined) {
       presentPipeline ??= createPipeline('srgb', false);
-      const allocated = device
-        .createTexture({
-          label: 'screen-ui-output',
-          format: options.format,
-          size: { width, height, depthOrArrayLayers: 1 },
-          usage: 0x10 | 0x04 | 0x01,
-          textureBindingViewDimension: '2d',
-        })
-        .unwrap();
+      const allocated = device.createTexture({
+        label: 'screen-ui-output',
+        format: options.format,
+        size: { width, height, depthOrArrayLayers: 1 },
+        usage: 0x10 | 0x04 | 0x01,
+        textureBindingViewDimension: '2d',
+      } as GPUTextureDescriptor);
       try {
-        const view = device.createTextureView(allocated, { format: options.format }).unwrap();
+        const view = allocated.createView({ format: options.format });
         output = { texture: allocated, view, binding: pictureBinding(view) };
       } catch (cause) {
-        device.destroyTexture(allocated);
+        allocated.destroy();
         throw cause;
       }
     } else if (!capture && output !== undefined) {
@@ -274,13 +279,13 @@ export async function createUiCompositor(options: {
     color = colorSpace;
   }
 
-  function drawLayer(pass: RhiRenderPassEncoder): void {
+  function drawLayer(pass: GPURenderPassEncoder): void {
     if (binding === undefined || layerPipeline === undefined) return;
     pass.setPipeline(layerPipeline);
     pass.setBindGroup(0, binding);
     pass.draw(3);
   }
-  function present(pass: RhiRenderPassEncoder): void {
+  function present(pass: GPURenderPassEncoder): void {
     if (output === undefined || presentPipeline === undefined)
       throw new Error('Missing prepared UI output');
     pass.setPipeline(presentPipeline);
@@ -295,7 +300,7 @@ export async function createUiCompositor(options: {
     get generation(): number {
       return generation;
     },
-    async recover(nextDevice: RhiDevice): Promise<void> {
+    async recover(nextDevice: GPUDevice): Promise<void> {
       const nextModule = await options.createShaderModule(nextDevice, SOURCE);
       if (disposed) return;
       preparedFrame = undefined;
@@ -337,8 +342,8 @@ export async function createUiCompositor(options: {
     },
     encode(
       frame: number,
-      encoder: RhiCommandEncoder,
-      surface: Texture,
+      encoder: GPUCommandEncoder,
+      surface: GPUTexture,
       clear: boolean,
       nativePassNames?: string[],
     ): SurfaceUiEncodeOutcome {
@@ -352,49 +357,37 @@ export async function createUiCompositor(options: {
       const first = nativePassNames?.length ?? 0;
       try {
         raster?.encode(encoder);
-        const surfaceView = device.createTextureView(surface, { format: options.format }).unwrap();
-        const context = { encoder, nativePassNames };
-        encodeNativeRenderPass(
-          context,
-          {
-            name: 'screen-ui-composite',
-            kind: 'raster',
-            descriptor: {
-              label: 'screen-ui-composite',
-              colorAttachments: [
-                {
-                  view: output?.view ?? surfaceView,
-                  loadOp: clear ? 'clear' : 'load',
-                  storeOp: 'store',
-                  clearValue: { r: 0, g: 0, b: 0, a: 1 },
-                },
-              ],
-            },
-            encode: drawLayer,
-          },
-          0,
-        );
-        if (output !== undefined)
-          encodeNativeRenderPass(
-            context,
+        const surfaceView = surface.createView({ format: options.format });
+        const compositePass = encoder.beginRenderPass({
+          label: 'screen-ui-composite',
+          colorAttachments: [
             {
-              name: 'screen-ui-present',
-              kind: 'raster',
-              descriptor: {
-                label: 'screen-ui-present',
-                colorAttachments: [
-                  {
-                    view: surfaceView,
-                    loadOp: 'clear',
-                    storeOp: 'store',
-                    clearValue: { r: 0, g: 0, b: 0, a: 1 },
-                  },
-                ],
-              },
-              encode: present,
+              view: output?.view ?? surfaceView,
+              loadOp: clear ? 'clear' : 'load',
+              storeOp: 'store',
+              clearValue: { r: 0, g: 0, b: 0, a: 1 },
             },
-            1,
-          );
+          ],
+        });
+        drawLayer(compositePass);
+        compositePass.end();
+        nativePassNames?.push('screen-ui-composite');
+        if (output !== undefined) {
+          const presentPass = encoder.beginRenderPass({
+            label: 'screen-ui-present',
+            colorAttachments: [
+              {
+                view: surfaceView,
+                loadOp: 'clear',
+                storeOp: 'store',
+                clearValue: { r: 0, g: 0, b: 0, a: 1 },
+              },
+            ],
+          });
+          present(presentPass);
+          presentPass.end();
+          nativePassNames?.push('screen-ui-present');
+        }
       } catch (cause) {
         if (nativePassNames !== undefined) nativePassNames.length = first;
         return { kind: 'failed', frame, code: 'ui-raster-failed', detail: failureDetail(cause) };

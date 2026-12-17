@@ -19,7 +19,7 @@ import {
   worldDespawnScene,
   worldInstantiateScene,
 } from '@forgeax/engine-scene';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { type SceneAsset } from '@forgeax/engine-types';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
@@ -126,14 +126,12 @@ export async function bootstrap(canvas: HTMLCanvasElement): Promise<void> {
   };
 
   try {
-    const host = await constructRuntimeRendererHost(
-      canvas,
-      {},
-      {
+    const host = await createKernelCompatRenderer(canvas, {
+      bundler: {
         ...forgeaxBundlerAdapter(),
         importTransport: createRuntimeAssetImportTransport(runtimeBinding),
       },
-    );
+    });
     if (!host.ok) throw host.error;
     const { renderer, assets } = host.value;
     configureRuntimeAssetCatalog(assets, runtimeBinding);

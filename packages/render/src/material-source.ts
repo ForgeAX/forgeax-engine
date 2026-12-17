@@ -1,5 +1,5 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
-import { type Asset, AssetError, err, ok, type Result } from '@forgeax/engine-types';
+import type { Asset } from '@forgeax/engine-types';
 import type { RenderResourceScope } from './publication/resource-scope';
 
 /** Exact CPU source closure of an accepted material, shared by all of its consumers. */
@@ -72,100 +72,6 @@ export function materialSourceMatchesCurrent(
   source: MaterialSourceSnapshot,
 ): boolean {
   return source.assets.every((asset) => scope.assetRevision(asset.handle) === asset.revision);
-}
-
-const scopes = new WeakMap<
-  MaterialSourceSnapshot,
-  WeakMap<RenderResourceScope, RenderResourceScope>
->();
-
-/** Residency and recording read the same accepted source, including retired dependency handles. */
-export function materialSourceScope(
-  scope: RenderResourceScope,
-  source: MaterialSourceSnapshot | undefined,
-  resolveVersion?: (handle: number, revision: number) => Asset | undefined,
-): RenderResourceScope {
-  if (source === undefined) return scope;
-  return (
-    scopes.get(source)?.get(scope) ?? installMaterialSourceScope(scope, source, resolveVersion)
-  );
-}
-
-/** The complete scope's closures refer only to its accepted assets and owner. */
-function installMaterialSourceScope(
-  scope: RenderResourceScope,
-  source: MaterialSourceSnapshot,
-  resolveVersion: ((handle: number, revision: number) => Asset | undefined) | undefined,
-): RenderResourceScope {
-  type SourceAsset = MaterialSourceSnapshot['assets'][number];
-  let single: SourceAsset | undefined;
-  const assets = source.assets.length > 1 ? new Map<number, SourceAsset>() : undefined;
-  let guids: Map<string, number> | undefined;
-  let complete = true;
-  for (const entry of source.assets) {
-    let asset = entry;
-    if (asset.value === undefined) {
-      const resolved = resolveVersion?.(asset.handle, asset.revision);
-      const fallback =
-        resolved === undefined ? scope.resolveAsset(asset.handle, asset.revision) : undefined;
-      const value = resolved ?? (fallback?.ok === true ? fallback.value : undefined);
-      if (value === undefined) complete = false;
-      else asset = { ...asset, value };
-    }
-    if (assets === undefined) single = asset;
-    else assets.set(asset.handle, asset);
-    if (asset.source !== undefined) {
-      guids ??= new Map();
-      guids.set(asset.source.guid.toLowerCase(), asset.handle);
-    }
-  }
-  const rowFor = (handle: number) => (single?.handle === handle ? single : assets?.get(handle));
-  const fixed: RenderResourceScope = {
-    ...scope,
-    resolveAsset: <T extends Asset>(handle: number, revision?: number): Result<T, AssetError> => {
-      const asset = rowFor(handle);
-      if (asset === undefined) return scope.resolveAsset<T>(handle, revision);
-      if (revision !== undefined && revision !== asset.revision)
-        return err(
-          new AssetError({
-            code: 'asset-reference-invalid',
-            expected: 'the accepted material source revision',
-            hint: 'read the material and its dependencies from their accepted source closure',
-          }),
-        );
-      if (asset.value === undefined) {
-        return err(
-          new AssetError({
-            code: 'asset-reference-invalid',
-            expected: 'the retained exact material source payload',
-            hint: 'retain every material source version before preparing its bindings',
-          }),
-        );
-      }
-      return ok(asset.value as T);
-    },
-    assetRevision: (handle) => rowFor(handle)?.revision ?? scope.assetRevision(handle),
-    handleForGuid: (guid) => guids?.get(guid.toLowerCase()) ?? scope.handleForGuid(guid),
-    sourceForAsset: (handle) => rowFor(handle)?.source ?? scope.sourceForAsset(handle),
-    lookupAsset: <T extends Asset>(guid: string): T | undefined => {
-      const handle = guids?.get(guid.toLowerCase());
-      if (handle === undefined) return scope.lookupAsset<T>(guid);
-      const row = rowFor(handle);
-      if (row === undefined) return undefined;
-      if (row.value !== undefined) return row.value as T;
-      return undefined;
-    },
-  };
-  if (complete) {
-    // Source lookup can reenter; publish into the current owner table.
-    let owners = scopes.get(source);
-    if (owners === undefined) {
-      owners = new WeakMap();
-      scopes.set(source, owners);
-    }
-    owners.set(scope, fixed);
-  }
-  return fixed;
 }
 
 export function materialSourceReferences(source: MaterialSourceSnapshot): MaterialSourceReferences {

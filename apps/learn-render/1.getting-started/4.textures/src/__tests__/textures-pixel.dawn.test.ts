@@ -48,7 +48,7 @@ import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { Transform } from '@forgeax/engine-scene';
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 
@@ -152,13 +152,11 @@ describe('learn-render section 1.4 textures pixel-readback (AC-08f / AC-08g / AC
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        { shaderManifestUrl: ENGINE_MANIFEST_URL },
-      );
+      host = await createKernelCompatRenderer(mockCanvas, {
+        bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }

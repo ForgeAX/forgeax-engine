@@ -1,15 +1,18 @@
 // biome-ignore-all lint/style/noNonNullAssertion: fixed-size fixtures indexed under noUncheckedIndexedAccess
 import { describe, expect, it } from 'vitest';
 import { mulberry32 } from '../../__tests__/support/fuzz';
-import { curvePoint, curveTangent, pcurveFor, pcurvePoint } from '../curves';
 import {
+  curvePoint,
+  curveTangent,
   makeFrame,
+  pcurvePoint,
   surfaceDerivatives,
   surfaceInverse,
   surfaceNormal,
   surfacePoint,
 } from '../surfaces';
 import type { Curve, Surface } from '../types';
+import { pcurveFor } from './helpers/pcurve-for';
 
 type AnalyticSurface = Exclude<Surface, { kind: 'nurbs' }>;
 

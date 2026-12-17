@@ -1,14 +1,91 @@
 import type { FrameReceipt, FrameReceiptObservation, Renderer } from '@forgeax/engine-render';
-import type {
-  RendererHostAssembly,
-  RendererLegacyHostAdapter,
-} from '@forgeax/engine-render/internal/construct-renderer';
-import type { Buffer, RhiQueue } from '@forgeax/engine-rhi';
+import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
 import type { FrameModel, V7Tape } from '@forgeax/engine-rhi-debug';
-import type {
-  ClusterWorkFrameIdentity,
-  ClusterWorkObservation,
-} from '../../../../render/src/record/cluster-work-conformance';
+import type { Buffer, RhiQueue } from '../test-rhi-types.fixture';
+
+interface ClusterWorkFrameIdentity {
+  readonly graphGeneration: number;
+  readonly recordFrameNumber: number;
+  readonly textureIdentity: number;
+}
+
+type ClusterWorkObservation =
+  | { readonly status: 'unavailable'; readonly reason: string }
+  | {
+      readonly status: 'observed';
+      readonly frameNumber: number;
+      readonly viewEntityKey: number;
+      readonly deviceGeneration: number;
+      readonly graphGeneration: number;
+      readonly clusterTransportGeneration: number;
+      readonly clusterUsedRows: number;
+      readonly clusterRowBytes: number;
+      readonly transport: string;
+      readonly scope: string;
+      readonly packedLightSlots: number;
+      readonly acceptedWriteBytes: number;
+      readonly writeSucceeded: boolean;
+      readonly errorCode: string | undefined;
+      readonly invocations: number;
+    };
+
+export interface ForwardGtaoFrameTrace {
+  readonly recordFrameNumber: number;
+  readonly recordStatus: string;
+  readonly observationFrameId: number | undefined;
+  readonly deviceGeneration: number;
+  readonly graphGeneration: number;
+  readonly viewEntityKey: number;
+  readonly clusterTransportGeneration: number;
+  readonly clusterWork: ClusterWorkObservation | undefined;
+  readonly receipt?:
+    | {
+        readonly publicReceiptFrameId: number;
+        readonly deviceGeneration: number;
+        readonly presentation: FrameReceipt['presentation'];
+        readonly completion: string;
+      }
+    | undefined;
+  readonly graphTargetCopy?:
+    | {
+        readonly targetName: string;
+        readonly recordFrameNumber: number;
+        readonly encoded: boolean;
+        readonly reason: string | undefined;
+        readonly expectedIdentity?: ClusterWorkFrameIdentity | undefined;
+        readonly actualIdentity?: ClusterWorkFrameIdentity | undefined;
+      }
+    | undefined;
+}
+
+interface GraphTargetCaptureRequest {
+  readonly name: string;
+  readonly buffer: Buffer;
+  readonly bytesPerRow: number;
+  readonly width: number;
+  readonly height: number;
+  readonly expected: {
+    readonly format: string;
+    readonly width: number;
+    readonly height: number;
+    readonly usage: number;
+    readonly identity: ClusterWorkFrameIdentity;
+  };
+}
+
+interface GraphTargetSnapshot {
+  readonly descriptor: {
+    readonly format: string;
+    readonly width: number;
+    readonly height: number;
+    readonly size: { readonly width: number; readonly height: number };
+    readonly usage: number;
+    readonly sample: number;
+  };
+  readonly graphGeneration: number;
+  readonly textureIdentity: number;
+  readonly recordFrameNumber?: number | undefined;
+}
 
 const GPU_TEXTURE_USAGE_COPY_SRC = 0x01;
 const GPU_BUFFER_USAGE_MAP_READ = 0x01;
@@ -18,24 +95,20 @@ export type ForwardGtaoTargetName =
   | 'ssao-calc'
   | 'ssao-raw'
   | 'ssao-blurred'
+  | 'gtao-calc'
+  | 'gtao-resolve'
   | 'standard-scene-surface-normal'
   | 'ssr-forward-normal'
   | 'gbuffer-normal-roughness'
   | 'standard-cluster-tables';
 type ForwardGtaoCaptureTargetName = Exclude<ForwardGtaoTargetName, 'standard-cluster-tables'>;
 
-export type ForwardGtaoCaptureHost = RendererHostAssembly['debugDrawHost'] &
-  Pick<
-    RendererLegacyHostAdapter,
-    | 'getCurrentGraphTarget'
-    | 'requestGraphTargetCapture'
-    | 'cancelGraphTargetCapture'
-    | 'clusterWorkFrameTraceForConformance'
-  >;
-
-export type ForwardGtaoFrameTrace = NonNullable<
-  ReturnType<RendererLegacyHostAdapter['clusterWorkFrameTraceForConformance']>
->;
+export type ForwardGtaoCaptureHost = RendererHostAssembly['debugDrawHost'] & {
+  getCurrentGraphTarget(name: string): GraphTargetSnapshot | undefined;
+  requestGraphTargetCapture(request: GraphTargetCaptureRequest): void;
+  cancelGraphTargetCapture(requestOrName: string | GraphTargetCaptureRequest): void;
+  clusterWorkFrameTraceForConformance(frameId?: number): ForwardGtaoFrameTrace | undefined;
+};
 export type ForwardGtaoPresentation = FrameReceipt['presentation'];
 
 export interface ForwardGtaoCompletedReceipt {
@@ -463,6 +536,19 @@ function descriptorLabel(
   return typeof desc.label === 'string' ? desc.label : undefined;
 }
 
+function descriptorFormat(
+  descriptor: FrameModel['resources'][number]['descriptor'],
+): string | undefined {
+  if (descriptor === null || typeof descriptor !== 'object' || Array.isArray(descriptor)) {
+    return undefined;
+  }
+  if (!('desc' in descriptor)) return undefined;
+  const desc = descriptor.desc;
+  if (desc === null || typeof desc !== 'object' || Array.isArray(desc)) return undefined;
+  if (!('format' in desc)) return undefined;
+  return typeof desc.format === 'string' ? desc.format : undefined;
+}
+
 function isStandardMainWork(work: FrameModel['works'][number]): boolean {
   return (
     work.pipeline.status === 'available' &&
@@ -470,7 +556,8 @@ function isStandardMainWork(work: FrameModel['works'][number]): boolean {
       (shader) =>
         shader.stage === 'fragment' &&
         ['fs_main', 'fs_opaque', 'fs_transparent'].includes(shader.entryPoint ?? '') &&
-        shader.source?.includes('sampleStandardAmbientOcclusion') === true,
+        (shader.source?.includes('sampleStandardAmbientOcclusion') === true ||
+          shader.source?.includes('t_ssao_mask') === true),
     )
   );
 }
@@ -504,9 +591,16 @@ export function recordedClusterOwnerWrite(
 ): ForwardGtaoRecordedOwnerWrite {
   const resourceKind = transport === 'storage-buffer' ? 'buffer' : 'texture';
   const label = transport === 'storage-buffer' ? 'hdrp-light-data' : 'standard-cluster-tables';
-  const namedResources = model.resources.filter(
-    (resource) => resource.kind === resourceKind && descriptorLabel(resource.descriptor) === label,
-  );
+  const namedResources = model.resources.filter((resource) => {
+    if (resource.kind !== resourceKind) return false;
+    const resLabel = descriptorLabel(resource.descriptor);
+    if (resLabel === label) return true;
+    return (
+      transport === 'cpu-texture' &&
+      resLabel === 'kernel.dynamic-tex' &&
+      descriptorFormat(resource.descriptor) === 'rgba32uint'
+    );
+  });
   const mainWorks = model.works.filter(isStandardMainWork);
   const boundResources = namedResources.filter((resource) => {
     const boundIds = new Set([resource.resourceId]);
@@ -787,7 +881,7 @@ export async function captureForwardGtaoTarget(
     }),
   );
   let receipt: ForwardGtaoCompletedReceipt | undefined;
-  let request: Parameters<RendererLegacyHostAdapter['requestGraphTargetCapture']>[0] | undefined;
+  let request: GraphTargetCaptureRequest | undefined;
   try {
     request = {
       name,

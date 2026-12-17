@@ -1,16 +1,115 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
 import { readFile, writeFile } from 'node:fs/promises';
-import { create as createDawn, globals as dawnGlobals } from '@forgeax/engine-dawn-node';
+import { create as createDawn, globals as dawnGlobals } from 'upstream-webgpu';
 import { PNG } from 'pngjs';
-import { buildFrameModel, decodeTape, openReplay, replayDeviceRequest } from '@forgeax/engine-rhi-debug';
-import {
-  createShaderModule as createNullShaderModule,
-  rhi as nullRhi,
-} from '@forgeax/engine-rhi-null';
-import { createShaderModule, disposeDevice, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel, decodeTape, openReplay, requestReplayBackend } from '@forgeax/engine-rhi-debug';
 import { teardownDawnInstance } from '../../../../scripts/lib/dawn-teardown.mjs';
 
+function createStructuralReplayStubDevice() {
+  const noopPass = {
+    setPipeline() {},
+    setBindGroup() {},
+    setVertexBuffer() {},
+    setIndexBuffer() {},
+    draw() {},
+    drawIndexed() {},
+    drawIndirect() {},
+    drawIndexedIndirect() {},
+    dispatchWorkgroups() {},
+    dispatchWorkgroupsIndirect() {},
+    setViewport() {},
+    setScissorRect() {},
+    setBlendConstant() {},
+    setStencilReference() {},
+    beginOcclusionQuery() {},
+    endOcclusionQuery() {},
+    executeBundles() {},
+    pushDebugGroup() {},
+    popDebugGroup() {},
+    insertDebugMarker() {},
+    end() {},
+  };
+  return {
+    features: new Set([
+      'bgra8unorm-storage',
+      'clip-distances',
+      'depth-clip-control',
+      'depth32float-stencil8',
+      'dual-source-blending',
+      'float32-blendable',
+      'float32-filterable',
+      'indirect-first-instance',
+      'rg11b10ufloat-renderable',
+      'shader-f16',
+      'subgroups',
+      'texture-compression-astc',
+      'texture-compression-bc',
+      'texture-compression-etc2',
+      'timestamp-query',
+    ]),
+    limits: {
+      maxColorAttachments: 8,
+      maxSampledTexturesPerShaderStage: 64,
+      maxSamplersPerShaderStage: 16,
+      maxStorageBuffersPerShaderStage: 16,
+      maxStorageTexturesPerShaderStage: 8,
+      maxUniformBuffersPerShaderStage: 12,
+    },
+    queue: {
+      submit() {},
+      writeBuffer() {},
+      writeTexture() {},
+      onSubmittedWorkDone: async () => undefined,
+    },
+    createBuffer: (desc) => ({
+      size: desc.size,
+      usage: desc.usage,
+      destroy() {},
+      mapAsync: async () => undefined,
+      getMappedRange: () => new ArrayBuffer(desc.size),
+      unmap() {},
+    }),
+    createTexture: (desc) => ({
+      width: Array.isArray(desc.size) ? (desc.size[0] ?? 1) : desc.size.width,
+      height: Array.isArray(desc.size) ? (desc.size[1] ?? 1) : (desc.size.height ?? 1),
+      depthOrArrayLayers: Array.isArray(desc.size) ? (desc.size[2] ?? 1) : (desc.size.depthOrArrayLayers ?? 1),
+      mipLevelCount: desc.mipLevelCount ?? 1,
+      sampleCount: desc.sampleCount ?? 1,
+      dimension: desc.dimension ?? '2d',
+      format: desc.format,
+      usage: desc.usage,
+      createView: () => ({}),
+      destroy() {},
+    }),
+    createSampler: () => ({}),
+    createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createBindGroup: () => ({}),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createQuerySet: () => ({ destroy() {} }),
+    createCommandEncoder: () => ({
+      beginRenderPass: () => noopPass,
+      beginComputePass: () => noopPass,
+      copyBufferToBuffer() {},
+      copyBufferToTexture() {},
+      copyTextureToBuffer() {},
+      copyTextureToTexture() {},
+      clearBuffer() {},
+      resolveQuerySet() {},
+      pushDebugGroup() {},
+      popDebugGroup() {},
+      insertDebugMarker() {},
+      finish: () => ({}),
+    }),
+    createRenderBundleEncoder: () => ({ ...noopPass, finish: () => ({}) }),
+    pushErrorScope() {},
+    popErrorScope: async () => null,
+    destroy() {},
+  };
+}
 
 const [artifactPath, livePngPath] = process.argv.slice(2);
 if (artifactPath === undefined) {
@@ -21,10 +120,6 @@ const decoded = decodeTape(new Uint8Array(await readFile(artifactPath)));
 if (!decoded.ok) throw new Error(`decodeTape failed: ${decoded.error.code} (${decoded.error.hint})`);
 const tape = decoded.value;
 const model = buildFrameModel(tape);
-// A real hello-cube frame contains depth-only shadow draws and compute
-// dispatches before the first colour attachment. Cross-backend pixel replay
-// must select an attachment-bearing render work, not merely the first draw
-// opcode (which has no readable colour target).
 const workIndex = model.works.findIndex((work) => {
   if (!work.kind.startsWith('draw')) return false;
   const pass = model.passes.find((candidate) => candidate.passIndex === work.passIndex);
@@ -51,24 +146,14 @@ Object.defineProperty(globalThis.navigator, 'gpu', {
   writable: true,
 });
 dawnGpu.getPreferredCanvasFormat = () => 'rgba8unorm';
-let dawnDevice;
+let dawnBackend;
 try {
-  const dawnAdapterResult = await webgpuRhi.requestAdapter();
-  if (!dawnAdapterResult.ok) {
-    throw new Error(`Dawn adapter failed: ${dawnAdapterResult.error.code} (${dawnAdapterResult.error.hint})`);
+  const backendResult = await requestReplayBackend(tape, dawnGpu);
+  if (!backendResult.ok) {
+    throw new Error(`Dawn backend failed: ${backendResult.error.code} (${backendResult.error.hint})`);
   }
-  const dawnAdapter = dawnAdapterResult.value;
-  const dawnDeviceResult = await dawnAdapter.requestDevice(
-    replayDeviceRequest(tape, dawnAdapter.features, dawnAdapter.limits),
-  );
-  if (!dawnDeviceResult.ok) {
-    throw new Error(`Dawn device failed: ${dawnDeviceResult.error.code} (${dawnDeviceResult.error.hint})`);
-  }
-  dawnDevice = dawnDeviceResult.value;
-  const dawnReplayResult = await openReplay(tape, {
-    device: dawnDeviceResult.value,
-    createShaderModule,
-  });
+  dawnBackend = backendResult.value;
+  const dawnReplayResult = await openReplay(tape, dawnBackend);
   if (!dawnReplayResult.ok) {
     throw new Error(`Dawn openReplay failed: ${dawnReplayResult.error.code} (${dawnReplayResult.error.hint}): ${JSON.stringify(dawnReplayResult.error.detail)}`);
   }
@@ -120,33 +205,23 @@ try {
   }
   if (!(await dawnReplayResult.value.dispose()).ok) throw new Error('Dawn replay dispose failed');
 
-  const nullAdapterResult = await nullRhi.requestAdapter();
-  if (!nullAdapterResult.ok) throw new Error(`null adapter failed: ${nullAdapterResult.error.code}`);
-  const nullAdapter = nullAdapterResult.value;
-  const nullDeviceResult = await nullAdapter.requestDevice(
-    replayDeviceRequest(tape, nullAdapter.features, nullAdapter.limits),
-  );
-  if (!nullDeviceResult.ok) throw new Error(`null device failed: ${nullDeviceResult.error.code}`);
-  const nullReplayResult = await openReplay(tape, {
-    device: nullDeviceResult.value,
-    createShaderModule: createNullShaderModule,
-  });
+  const stubDevice = createStructuralReplayStubDevice();
+  const nullReplayResult = await openReplay(tape, stubDevice);
   if (!nullReplayResult.ok) {
-    throw new Error(`null openReplay failed: ${nullReplayResult.error.code} (${nullReplayResult.error.hint}): ${JSON.stringify(nullReplayResult.error.detail)}`);
+    throw new Error(`stub openReplay failed: ${nullReplayResult.error.code} (${nullReplayResult.error.hint}): ${JSON.stringify(nullReplayResult.error.detail)}`);
   }
   const nullInspection = await nullReplayResult.value.inspectWork(workIndex);
   if (!nullInspection.ok) {
-    throw new Error(`null replay inspectWork(${workIndex}) failed: ${nullInspection.error.code} (${nullInspection.error.hint})`);
+    throw new Error(`stub replay inspectWork(${workIndex}) failed: ${nullInspection.error.code} (${nullInspection.error.hint})`);
   }
-  if (!(await nullReplayResult.value.dispose()).ok) throw new Error('null replay dispose failed');
+  if (!(await nullReplayResult.value.dispose()).ok) throw new Error('stub replay dispose failed');
 
   console.log(
-    `[m7-backend] same-scene cross-backend replay: PASS (browser .rhitape -> Dawn pixel readback + null structural replay; events=${tape.events.length}, works=${model.works.length}, frameMarks=${frameMarkCount}, dawnRt=${dawnReadback.width}x${dawnReadback.height}, dawnLitBytes=${dawnLitBytes}, livePixelDelta=${livePixelDelta === undefined ? 'not-requested' : livePixelDelta.toFixed(5)})`,
+    `[m7-backend] same-scene cross-backend replay: PASS (browser .rhitape -> Dawn pixel readback + stub structural replay; events=${tape.events.length}, works=${model.works.length}, frameMarks=${frameMarkCount}, dawnRt=${dawnReadback.width}x${dawnReadback.height}, dawnLitBytes=${dawnLitBytes}, livePixelDelta=${livePixelDelta === undefined ? 'not-requested' : livePixelDelta.toFixed(5)})`,
   );
-
 } finally {
   await teardownDawnInstance(
-    dawnDevice === undefined ? [] : [{ destroy: () => disposeDevice(dawnDevice), queue: dawnDevice.queue }],
+    dawnBackend === undefined ? [] : [dawnBackend.gpuDevice],
     () => {
       if (globalThis.navigator.gpu === dawnGpu) delete globalThis.navigator.gpu;
       dawnGpu = undefined;

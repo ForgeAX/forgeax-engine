@@ -2,10 +2,12 @@ import { AssetGuid } from '@forgeax/engine-pack/guid';
 import {
   CONTENT_MESH_NAMES,
   CONTENT_PACKAGE_IDS,
+  CONTENT_SOUND_NAMES,
   CONTENT_SOURCE_KEYS,
   CONTENT_WATER_MATERIAL_NAMES,
   CONTENT_WATER_TEXTURE_NAMES,
   type ContentMeshName,
+  type ContentSoundName,
   type ContentWaterTextureName,
   contentGuid,
   contentWaterTextureGuid,
@@ -46,6 +48,15 @@ export const EngineContent = Object.freeze({
   materials: Object.freeze({
     default: text(CONTENT_PACKAGE_IDS.materials, CONTENT_SOURCE_KEYS.defaultMaterial),
   }),
+  /** Audio clips for `createSoundCuePlayer`; load them with kind `'audio'`. */
+  sounds: Object.freeze(
+    Object.fromEntries(
+      CONTENT_SOUND_NAMES.map((name) => [
+        name,
+        text(CONTENT_PACKAGE_IDS.sounds, CONTENT_SOURCE_KEYS.sound(name)),
+      ]),
+    ) as Record<ContentSoundName, string>,
+  ),
   water: Object.freeze({
     materials: Object.freeze(
       Object.fromEntries(

@@ -3,21 +3,18 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { createServer as createTcpServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type EntityHandle, World } from '@forgeax/engine-ecs';
+import { World } from '@forgeax/engine-ecs';
 import { halfFloat } from '@forgeax/engine-math';
 import { decodeMaterialProgramWire } from '@forgeax/engine-pack/runtime';
 import {
   Camera,
   DynamicResolution,
   type FrameReceipt,
-  LightProbe,
   PointLight,
   type Renderer,
   type RenderFrameInput,
 } from '@forgeax/engine-render';
-import type { RhiDevice } from '@forgeax/engine-rhi';
-import { attachRecorder, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
-import * as captureWebgpu from '@forgeax/engine-rhi-webgpu';
+import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import {
@@ -27,8 +24,13 @@ import {
 import { createServer, loadConfigFromFile } from 'vite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as captureWebgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { createDevImportTransport } from '../dev-import-transport';
-import { constructRuntimeRendererHost, type RendererHostAssembly } from '../renderer-host';
+import {
+  constructRuntimeRendererHost,
+  type RendererHostAssembly,
+} from '../internal-renderer-host-shim';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 import {
   assertMaterialPayload,
@@ -47,6 +49,7 @@ import {
   SURFACE_PIXEL_EPSILON,
   SURFACE_WIDTH,
 } from './surface-standard-pipeline.runtime-fixture';
+import type { RhiDevice } from './test-rhi-types.fixture';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const EVIDENCE_SOURCE_SHA = execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -385,18 +388,18 @@ class SurfaceDawnDeviceObserver {
 
   /** The renderer-owned device-loss seam, raced against a test-injected loss. */
   deviceLost(
-    device: RhiDevice,
+    device: RhiDevice | undefined,
     recorder: RecorderAttachment | undefined,
   ): Promise<SurfaceDeviceLoss> {
-    return Promise.race([
-      device.lost,
-      new Promise<SurfaceDeviceLoss>((resolveLost) => {
-        this.injectDeviceLoss = resolveLost;
-      }),
-    ]).then((info) => {
-      recorder?.deviceLost();
-      return info;
+    const injected = new Promise<SurfaceDeviceLoss>((resolveLost) => {
+      this.injectDeviceLoss = resolveLost;
     });
+    return (device === undefined ? injected : Promise.race([device.lost, injected])).then(
+      (info) => {
+        recorder?.deviceLost();
+        return info;
+      },
+    );
   }
 
   private observeRenderPass(descriptor: GPURenderPassDescriptor): void {
@@ -707,29 +710,6 @@ function surfaceTimelineFrameTime(frame: number, laneParity: boolean): number {
   return frame >= SURFACE_TIMELINE.active[0] ? 2.5 : pausedTime;
 }
 
-function setSurfaceProbeIrradiance(
-  world: World,
-  layout: SurfaceWorldLayout,
-  irradiance: readonly [Float32Array, Float32Array],
-): void {
-  world
-    .set(layout.probeDomains[0].entity, LightProbe, { irradiance: irradiance[0], radius: 1.0 })
-    .unwrap();
-  world
-    .set(layout.probeDomains[1].entity, LightProbe, { irradiance: irradiance[1], radius: 1.0 })
-    .unwrap();
-}
-
-/** Lane parity swaps the two probe domains' irradiance, then restores it. */
-function applyTimelineProbeEdits(run: SurfaceDawnRun, frame: number): void {
-  if (!run.laneParity) return;
-  const [first, second] = run.layout.probeDomains;
-  if (frame === SURFACE_TIMELINE.swapProbes)
-    setSurfaceProbeIrradiance(run.world, run.layout, [second.irradiance, first.irradiance]);
-  else if (frame === SURFACE_TIMELINE.restoreProbes)
-    setSurfaceProbeIrradiance(run.world, run.layout, [first.irradiance, second.irradiance]);
-}
-
 function timelineDynamicInputFrame(
   dynamicInput: SurfaceDynamicInput,
   frame: number,
@@ -788,7 +768,6 @@ class SurfaceTimelineEvidence {
   readonly laneReceiptsByFrame = new Map<number, SurfaceSubmissionReceipt>();
   readonly laneArtifactsByFrame = new Map<number, SurfaceArtifactInspection>();
   readonly laneGpuDrivenByFrame = new Map<number, SurfaceGpuDrivenInspection>();
-  readonly laneProbeRecordsByFrame = new Map<number, readonly string[]>();
 
   async record(
     run: SurfaceDawnRun,
@@ -830,14 +809,6 @@ class SurfaceTimelineEvidence {
     this.laneReceiptsByFrame.set(frame, submission);
     const laneInspection = renderer.inspect();
     this.laneGpuDrivenByFrame.set(frame, laneInspection.renderScene.gpuDriven);
-    this.laneProbeRecordsByFrame.set(
-      frame,
-      Object.freeze(
-        (laneInspection.renderScene.probeBlend?.records ?? [])
-          .filter((record) => record.accepted)
-          .map((record) => JSON.stringify(record.shPreblend)),
-      ),
-    );
     const selectedArtifact = laneInspection.renderScene.gpuDriven.surfaceArtifact;
     if (selectedArtifact === undefined) {
       throw new Error(`surface-standard: frame ${frame} selected artifact unavailable`);
@@ -857,7 +828,6 @@ async function runSurfaceTimeline(
   const evidence = new SurfaceTimelineEvidence();
   for (let frame = 0; frame < SURFACE_TIMELINE.totalFrames; frame += 1) {
     const frameTime = surfaceTimelineFrameTime(frame, run.laneParity);
-    applyTimelineProbeEdits(run, frame);
     renderer.setSurfaceDynamicInput(timelineDynamicInputFrame(dynamicInput, frame, frameTime));
     const finalCapture =
       frame === SURFACE_TIMELINE.totalFrames - 1 ? recorder?.captureFrame() : undefined;
@@ -1055,61 +1025,30 @@ function requireLaneRois(evidence: SurfaceTimelineEvidence): SurfaceLaneRois {
   return { coldDirect, gpuAfterDirect, directAfterGpu };
 }
 
-function expectLaneProbeRecords(evidence: SurfaceTimelineEvidence): void {
-  const { laneProbeRecordsByFrame } = evidence;
-  expect(laneProbeRecordsByFrame.get(SURFACE_TIMELINE.swappedProbes)).not.toEqual(
-    laneProbeRecordsByFrame.get(SURFACE_TIMELINE.directRestored),
-  );
-  expect(laneProbeRecordsByFrame.get(SURFACE_TIMELINE.restoredProbes)).toEqual(
-    laneProbeRecordsByFrame.get(SURFACE_TIMELINE.directRestored),
-  );
-  // Medium artifacts carry the ProbeBlend ABI through the surface receipt;
-  // the inspection projection intentionally omits that receipt detail and
-  // therefore keeps variantSet absent for this authored Surface route.
+function expectLaneArtifactVariantSet(evidence: SurfaceTimelineEvidence): void {
+  // The inspection projection omits surface receipt variantSet for this authored Surface route.
   expect(
     evidence.laneArtifactsByFrame.get(SURFACE_TIMELINE.swappedProbes)?.variantSet,
   ).toBeUndefined();
 }
 
-/** Swapped probe domains change the fixed physical ROI; direct and restored match GPU. */
+/** Direct and restored fixed physical ROIs match GPU. */
 function expectLanePhysicalRois(evidence: SurfaceTimelineEvidence): void {
-  const { lanePhysicalRoisByFrame, laneProbeRecordsByFrame } = evidence;
+  const { lanePhysicalRoisByFrame } = evidence;
   const directPhysical = lanePhysicalRoisByFrame.get(SURFACE_TIMELINE.directRestored);
   const gpuPhysical = lanePhysicalRoisByFrame.get(SURFACE_TIMELINE.gpu);
-  const swappedPhysical = lanePhysicalRoisByFrame.get(SURFACE_TIMELINE.swappedProbes);
   const restoredPhysical = lanePhysicalRoisByFrame.get(SURFACE_TIMELINE.restoredProbes);
-  if (
-    directPhysical === undefined ||
-    gpuPhysical === undefined ||
-    swappedPhysical === undefined ||
-    restoredPhysical === undefined
-  ) {
+  if (directPhysical === undefined || gpuPhysical === undefined || restoredPhysical === undefined) {
     throw new Error('surface-standard: fixed physical ROI evidence unavailable');
   }
   for (let index = 0; index < directPhysical.length; index += 1) {
     const directPixels = directPhysical[index];
     const gpuPixels = gpuPhysical[index];
-    const swappedPixels = swappedPhysical[index];
     const restoredPixels = restoredPhysical[index];
-    if (
-      directPixels === undefined ||
-      gpuPixels === undefined ||
-      swappedPixels === undefined ||
-      restoredPixels === undefined
-    ) {
+    if (directPixels === undefined || gpuPixels === undefined || restoredPixels === undefined) {
       throw new Error(`surface-standard: physical ROI ${index} unavailable`);
     }
     expect(roiPixelDistance(directPixels, gpuPixels)).toBeLessThanOrEqual(SURFACE_PIXEL_EPSILON);
-    expect(
-      roiPixelDistance(swappedPixels, gpuPixels),
-      JSON.stringify({
-        index,
-        swappedPixels: [...swappedPixels],
-        gpuPixels: [...gpuPixels],
-        swappedRecords: laneProbeRecordsByFrame.get(SURFACE_TIMELINE.swappedProbes),
-        gpuRecords: laneProbeRecordsByFrame.get(SURFACE_TIMELINE.gpu),
-      }),
-    ).toBeGreaterThan(SURFACE_PIXEL_EPSILON);
     expect(roiPixelDistance(restoredPixels, gpuPixels)).toBeLessThanOrEqual(SURFACE_PIXEL_EPSILON);
   }
 }
@@ -1195,7 +1134,7 @@ function expectSurfaceLaneParity(
   expectLaneFrameOrder(evidence, msaaEdgeEvidence);
   expectDirectInstanceBases(evidence);
   const rois = requireLaneRois(evidence);
-  expectLaneProbeRecords(evidence);
+  expectLaneArtifactVariantSet(evidence);
   expectLanePhysicalRois(evidence);
   logLaneRedGate(run, evidence, dynamicInput, rois);
   expectLaneRoiParity(rois);
@@ -1242,13 +1181,6 @@ function expectFinalGpuDrivenFrame(observed: SurfaceRenderInspection): void {
     JSON.stringify(gpuChannels),
   ).toBe(true);
   expect(gpuChannels.every((channel) => channel.residualDrawCount === 0)).toBe(true);
-  const probeRecords = observed.renderScene.probeBlend?.records.filter((record) => record.accepted);
-  expect(probeRecords?.length).toBeGreaterThanOrEqual(2);
-  expect(new Set(probeRecords?.map((record) => record.objectKey)).size).toBe(probeRecords?.length);
-  expect(probeRecords?.every((record) => record.generation >= 0)).toBe(true);
-  expect(new Set(probeRecords?.map((record) => JSON.stringify(record.shPreblend))).size).toBe(
-    probeRecords?.length,
-  );
   expect(observed.perFramePassNames.some((name) => name.toLowerCase().includes('shadow'))).toBe(
     true,
   );
@@ -1342,18 +1274,15 @@ async function collectSurfacePublicationRecords(
 const SURFACE_PROFILE_CASES = [
   { renderPath: 'forward', ssao: false, antialias: 0, bloom: 0 },
   { renderPath: 'deferred', ssao: false, antialias: 0, bloom: 0 },
-  { renderPath: 'forward', ssao: false, antialias: 0, bloom: 0, probe: true },
-  { renderPath: 'deferred', ssao: false, antialias: 0, bloom: 0, probe: true },
   { renderPath: 'deferred', ssao: true, antialias: 0, bloom: 0 },
   {
     renderPath: 'forward',
     ssao: false,
     antialias: 0,
     bloom: 0,
-    noProbes: true,
     geometryLane: 'direct',
   },
-  { renderPath: 'deferred', ssao: false, antialias: 0, bloom: 0, noProbes: true },
+  { renderPath: 'deferred', ssao: false, antialias: 0, bloom: 0 },
   { renderPath: 'forward', ssao: false, antialias: 2, bloom: 0 },
   { renderPath: 'deferred', ssao: true, antialias: 1, bloom: 1 },
   { renderPath: 'deferred', ssao: true, antialias: 3, bloom: 1 },
@@ -1365,21 +1294,12 @@ type SurfaceProfileCase = (typeof SURFACE_PROFILE_CASES)[number];
 /** Forward/Deferred profile matrix state shared across its ordered combinations. */
 class SurfaceProfileMatrix {
   readonly run: SurfaceDawnRun;
-  readonly surfaceProbe: EntityHandle;
   readonly deferredParity: { id: string; maxError: number }[] = [];
-  probesRemoved = false;
   forwardRois: readonly (readonly number[])[] | undefined;
   forwardPixels: Uint8Array | undefined;
-  withoutProbePixels: Uint8Array | undefined;
 
   constructor(run: SurfaceDawnRun) {
     this.run = run;
-    this.surfaceProbe = run.world
-      .spawn(
-        { component: Transform, data: {} },
-        { component: LightProbe, data: { irradiance: new Float32Array(27), radius: 20 } },
-      )
-      .unwrap();
   }
 
   async render(
@@ -1409,18 +1329,6 @@ class SurfaceProfileMatrix {
     originalProfile: SurfaceRenderInspection['profile'],
   ): void {
     const { world, renderer, layout } = this.run;
-    const irradiance = new Float32Array(27);
-    if ('probe' in combination) irradiance.set([64, 32, 16]);
-    if ('noProbes' in combination && !this.probesRemoved) {
-      for (const entity of [
-        this.surfaceProbe,
-        ...layout.probeDomains.map((domain) => domain.entity),
-      ]) {
-        world.despawn(entity).unwrap();
-      }
-      this.probesRemoved = true;
-    }
-    if (!this.probesRemoved) world.set(this.surfaceProbe, LightProbe, { irradiance }).unwrap();
     propagateTransforms(world).unwrap();
     if ('scale' in combination) {
       world
@@ -1470,10 +1378,7 @@ class SurfaceProfileMatrix {
     if (capture !== undefined && recorder !== undefined && captureRoot !== undefined) {
       (await recorder.frameBoundary()).unwrap();
       const tape = (await capture).unwrap();
-      const directory = resolve(
-        captureRoot,
-        `${combination.renderPath}-ssao${combination.ssao}-probe${'probe' in combination}-empty${this.probesRemoved}`,
-      );
+      const directory = resolve(captureRoot, `${combination.renderPath}-ssao${combination.ssao}`);
       mkdirSync(directory, { recursive: true });
       writeFileSync(resolve(directory, 'frame.rhitape'), tape.bytes);
       writeFileSync(
@@ -1548,24 +1453,10 @@ class SurfaceProfileMatrix {
 
   private compareUnfilteredImage(combination: SurfaceProfileCase, lit: Uint8Array): void {
     const rois = SURFACE_CASES.map((_, index) => samplePresentedRoi(lit, index));
-    if (combination.renderPath === 'forward' && !('probe' in combination))
-      this.withoutProbePixels = lit;
-    if ('probe' in combination) this.expectProbeConsumption(combination, lit);
     if (combination.renderPath === 'forward') {
       this.forwardRois = rois;
       this.forwardPixels = lit;
     } else this.expectForwardDeferredParity(lit, rois);
-  }
-
-  private expectProbeConsumption(combination: SurfaceProfileCase, lit: Uint8Array): void {
-    const withoutProbePixels = this.withoutProbePixels;
-    if (withoutProbePixels === undefined) throw new Error('missing probe baseline');
-    for (const index of [0, 1, 2, 3]) {
-      expect(
-        cellInteriorDelta(lit, withoutProbePixels, index),
-        `${SURFACE_CASES[index]?.id}: ${combination.renderPath} must consume SH`,
-      ).toBeGreaterThan(0.01);
-    }
   }
 
   private expectForwardDeferredParity(lit: Uint8Array, rois: readonly SurfaceRoi[]): void {
@@ -1611,33 +1502,6 @@ function expectStationaryMotionSample(values: DataView, index: number): void {
       `${SURFACE_CASES[index]?.id}: stationary motion`,
     ).toBeLessThan(0.001);
   }
-}
-
-// The rusted iron center is a pure metal and correctly has no diffuse SH.
-// Inspect each cell's interior, including its authored nonmetal corrosion.
-function cellInteriorDelta(lit: Uint8Array, baseline: Uint8Array, index: number): number {
-  let delta = 0;
-  const centerX = Math.floor(((index + 0.5) * SURFACE_WIDTH) / SURFACE_CASES.length);
-  for (
-    let y = SURFACE_HEIGHT / 2 - Math.floor((SURFACE_HEIGHT * 64) / 540);
-    y < SURFACE_HEIGHT / 2 + Math.floor((SURFACE_HEIGHT * 64) / 540);
-    y++
-  ) {
-    for (
-      let x = centerX - Math.floor(SURFACE_WIDTH / 20);
-      x < centerX + Math.floor(SURFACE_WIDTH / 20);
-      x++
-    ) {
-      for (let channel = 0; channel < 3; channel++) {
-        const byte = y * BYTES_PER_ROW + x * 4 + channel;
-        delta = Math.max(
-          delta,
-          Math.abs((lit[byte] ?? Number.NaN) - (baseline[byte] ?? Number.NaN)) / 255,
-        );
-      }
-    }
-  }
-  return delta;
 }
 
 // Inject the backend loss signal, replace the real Dawn device, and
@@ -1770,6 +1634,9 @@ describe('Standard Surface runtime Dawn publication', () => {
       dawnCanvas,
       {
         ...(captureRecorder === undefined ? {} : { rhi: captureRecorder.backend.rhi }),
+        deviceFaults: {
+          deviceLost: () => observer.deviceLost(undefined, captureRecorder),
+        },
         rhiInstrumentation: {
           deviceLost: (lostDevice) => observer.deviceLost(lostDevice, captureRecorder),
         },

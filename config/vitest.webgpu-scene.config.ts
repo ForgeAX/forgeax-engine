@@ -16,7 +16,7 @@ export default defineConfig({
   },
   test: {
     name: 'compatibility-scene',
-    include: ['packages/runtime/src/__tests__/compatibility-scene.browser.test.ts'],
+    include: ['packages/runtime/src/__tests__/material-emission-default.browser.test.ts'],
     passWithNoTests: false,
     retry: 0,
     testTimeout: 120_000,

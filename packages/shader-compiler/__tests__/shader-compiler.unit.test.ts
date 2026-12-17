@@ -888,14 +888,14 @@ describe('ShaderError 5 top-level surface fields (MVP-2.3)', () => {
   it('initFailed shape: lineNum / linePos are undefined (cold start path has no source location)', () => {
     const e = initFailed({
       message: 'wasm-pack init() rejected',
-      hint: 'rerun bash packages/wgpu-wasm/build.sh',
+      hint: 'rerun bash packages/render-wasm/build.sh',
       reason: 'fetch failed',
     });
     expect(e.code).toBe('compiler-init-failed');
     expect(e.lineNum).toBeUndefined();
     expect(e.linePos).toBeUndefined();
     expect(e.message).toBe('wasm-pack init() rejected');
-    expect(e.hint).toBe('rerun bash packages/wgpu-wasm/build.sh');
+    expect(e.hint).toBe('rerun bash packages/render-wasm/build.sh');
     if (e.detail?.code === 'compiler-init-failed') {
       expect(e.detail.reason).toBe('fetch failed');
     } else {
@@ -1216,7 +1216,6 @@ beforeAll(async () => {
     'forgeax_pbr::tbn': TBN,
     'forgeax_pbr::lighting_directional': LIGHTING_DIRECTIONAL,
     'forgeax_pbr::lighting_punctual': LIGHTING_PUNCTUAL,
-    'forgeax_pbr::lighting_probe': readSrc('lighting-probe.wgsl'),
     'forgeax_pbr::sky_sh_polynomial': readSrc('sky-sh-polynomial.wgsl'),
     'forgeax_pbr::standard_lighting': readSrc('standard-lighting.wgsl'),
     'forgeax_pbr::gbuffer': readSrc('standard-gbuffer.wgsl'),
@@ -1226,6 +1225,7 @@ beforeAll(async () => {
     'forgeax_depth_pyramid::sample': readSrc('depth-pyramid-sample.wgsl'),
     'forgeax_ssr::ray': readSrc('ssr-ray.wgsl'),
     'forgeax_pbr::lighting_spot_modifiers': readSrc('lighting-spot-modifiers.wgsl'),
+    'forgeax_pbr::lighting_light_function': readSrc('lighting-light-function.wgsl'),
     'forgeax_pbr::lighting_ies_profile': readSrc('lighting-ies-profile.wgsl'),
     'forgeax_pbr::lighting_rect_area': readSrc('lighting-rect-area.wgsl'),
     'forgeax_pbr::lighting_attenuation': LIGHTING_ATTENUATION,

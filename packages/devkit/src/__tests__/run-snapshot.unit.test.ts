@@ -788,7 +788,7 @@ it('keeps the generated wgpu binding in the published snapshot despite wasm-pack
     const project = join(directory, 'project');
     const dependency = join(directory, 'dependency');
     const manifest = JSON.parse(
-      await readFile(new URL('../../../wgpu-wasm/package.json', import.meta.url), 'utf8'),
+      await readFile(new URL('../../../render-wasm/package.json', import.meta.url), 'utf8'),
     );
     await mkdir(join(project, 'node_modules/@forgeax'), { recursive: true });
     await mkdir(join(dependency, 'dist'), { recursive: true });
@@ -802,7 +802,7 @@ it('keeps the generated wgpu binding in the published snapshot despite wasm-pack
     // links under a second Windows junction namespace.
     for (const name of Object.keys(manifest.dependencies ?? {})) {
       const installed = await realpath(
-        fileURLToPath(new URL(`../../../wgpu-wasm/node_modules/${name}`, import.meta.url)),
+        fileURLToPath(new URL(`../../../render-wasm/node_modules/${name}`, import.meta.url)),
       );
       const link = join(dependency, 'node_modules', name);
       await mkdir(dirname(link), { recursive: true });
@@ -813,16 +813,16 @@ it('keeps the generated wgpu binding in the published snapshot despite wasm-pack
       'package.json': '{"type":"module"}',
       'README.md': 'Generated binding',
       'provenance.json': '{}',
-      'wgpu_wasm.js': 'export const binding = "snapshot-owned";',
-      'wgpu_wasm.d.ts': 'export declare const binding: string;',
-      'wgpu_wasm_bg.wasm': 'generated payload',
-      'wgpu_wasm_bg.wasm.d.ts': 'export {};',
+      'render_wasm.js': 'export const binding = "snapshot-owned";',
+      'render_wasm.d.ts': 'export declare const binding: string;',
+      'render_wasm_bg.wasm': 'generated payload',
+      'render_wasm_bg.wasm.d.ts': 'export {};',
     };
     for (const [name, content] of Object.entries(payload))
       await writeFile(join(dependency, 'pkg', name), content);
     await writeFile(
       join(dependency, 'dist/index.mjs'),
-      'export { binding } from "../pkg/wgpu_wasm.js";',
+      'export { binding } from "../pkg/render_wasm.js";',
     );
     await symlink(dependency, join(project, 'node_modules', manifest.name), 'junction');
     const snapshot = await createRunSnapshot(project, join(directory, 'snapshot'));

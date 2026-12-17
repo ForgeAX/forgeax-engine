@@ -26,7 +26,7 @@ import {
   VolumetricFog,
 } from '@forgeax/engine-render';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
-import { Skin, skinningPlugin } from '@forgeax/engine-skinning';
+import { Skin, skinningPlugin } from '@forgeax/engine-geometry/skinning';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { deriveOfficialScenePose } from './scene-pose';
 import { spawnVolumetricSpot } from './spot-demo';

@@ -17,10 +17,10 @@
       "source": "packages/*/dist",
       "build": "packageBuild"
     },
-    "wgpu-wasm": {
+    "render-wasm": {
       "required": true,
-      "source": "packages/wgpu-wasm/pkg",
-      "build": ["pnpm", "--filter", "@forgeax/engine-wgpu-wasm", "run", "build:wasm"]
+      "source": "packages/render-wasm/pkg",
+      "build": ["pnpm", "--filter", "@forgeax/engine-render-wasm", "run", "build:wasm"]
     },
     "fbx-wasm": {
       "required": false,
@@ -36,7 +36,7 @@
   "toolchainInputs": {
     "node": ".nvmrc",
     "pnpm": ".pnpm-version",
-    "rust": "packages/wgpu-wasm/rust-toolchain.toml",
+    "rust": "packages/render-wasm/rust-toolchain.toml",
     "wasmPackVersion": "0.14.0",
     "emscripten": "scripts/ci/emscripten-no-xz.lock.json",
     "ufbx": "packages/fbx/scripts/ufbx-source.lock.json",
@@ -48,7 +48,7 @@
     ".github/actions/editor-prerequisite-build/action.yml",
     "scripts/build.mjs",
     "scripts/build-packages.mjs",
-    "packages/wgpu-wasm/build.sh",
+    "packages/render-wasm/build.sh",
     "packages/physics-rapier3d/scripts/source.json",
     "packages/physics-rapier3d/scripts/build-wasm.mjs",
     "packages/physics-rapier3d/scripts/bindings.Cargo.toml",

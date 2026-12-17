@@ -1,4 +1,4 @@
-import * as naga from '@forgeax/engine-naga';
+import * as naga from '@forgeax/engine-shader-compiler/naga';
 import { afterEach, expect, it, vi } from 'vitest';
 import { cookParticleCodeEffect } from '../code-program.js';
 

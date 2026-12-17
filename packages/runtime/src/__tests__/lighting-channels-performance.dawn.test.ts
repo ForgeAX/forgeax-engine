@@ -17,12 +17,10 @@ import {
   SpotLight,
 } from '@forgeax/engine-render';
 import { summarizeGpuPassTimingIntervals } from '@forgeax/engine-render/internal';
-import { ok } from '@forgeax/engine-rhi';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
@@ -48,16 +46,11 @@ function nativeOuterProbe() {
   let ticks: readonly string[] | null = null;
   let previousEnd = 0n;
   return {
-    instrumentation: {
-      resolveSurfaceDevice(device: import('@forgeax/engine-rhi').RhiDevice) {
-        const raw = webgpu._internal_getRawDevice(device);
-        if (raw === undefined) throw new Error('missing native timing device');
-        if (native !== undefined) {
-          if (native !== raw) throw new Error('unexpected performance device replacement');
-          return ok(device);
-        }
+    observer: {
+      deviceCreated(raw: GPUDevice) {
+        if (native !== undefined) throw new Error('unexpected performance device replacement');
         native = raw;
-        if (!raw.features.has('timestamp-query')) return ok(device);
+        if (!raw.features.has('timestamp-query')) return;
         query = raw.createQuerySet({ type: 'timestamp', count: 2 });
         resolved = raw.createBuffer({
           size: 16,
@@ -116,7 +109,6 @@ function nativeOuterProbe() {
           after.copyBufferToBuffer(resolved, 0, readback, 0, 16);
           savedSubmit([before.finish(), ...commands, after.finish()]);
         };
-        return ok(device);
       },
     },
     begin() {
@@ -248,11 +240,12 @@ it.skipIf(process.env.LIGHTING_CHANNEL_PERF !== '1')(
       const profiler = createProfiler();
       const outer = nativeOuterProbe();
       const host = renderValue(
-        await constructRuntimeRendererHost(
-          target.canvas,
-          { gpuPassTiming: {}, profiler, rhiInstrumentation: outer.instrumentation },
-          { shaderManifestUrl: manifest },
-        ),
+        await createKernelCompatRenderer(target.canvas as unknown as HTMLCanvasElement, {
+          gpuPassTiming: {},
+          profiler,
+          gpuDeviceObserver: outer.observer,
+          bundler: { shaderManifestUrl: manifest },
+        }),
       );
       const renderer = host.renderer;
       const world = new World();

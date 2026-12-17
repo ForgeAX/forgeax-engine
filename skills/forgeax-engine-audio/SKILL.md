@@ -9,50 +9,15 @@ description: >-
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
-> **Gameplay owns `AudioSource`; the Host owns `AudioContext`.** `@forgeax/engine-audio` produces the same closed audio intents in every execution tier. `@forgeax/engine-audio-webaudio` consumes them in the Host realm.
+> **Gameplay owns `AudioSource`; the Host owns `AudioContext`.** `@forgeax/engine/audio` produces the same closed audio intents in every execution tier. `@forgeax/engine/audio/webaudio` consumes them in the Host realm.
 
 ## Takeoff
 
-```ts
-import { createApp } from '@forgeax/engine-app/browser';
-import { createHostAudioConsumer } from '@forgeax/engine-audio-webaudio';
-import {
-  AUDIO_ENGINE_RESOURCE_KEY,
-  AudioListener,
-  AudioSource,
-  audioPlugin,
-  type AudioBackend,
-  type AudioClipAsset,
-} from '@forgeax/engine-audio';
-
-const created = await createApp(canvas, { plugins: [audioPlugin()] }, {
-  createHostAudio: options => createHostAudioConsumer(undefined, options),
-});
-if (!created.ok) throw created.error;
-const app = created.value;
-
-const loaded = await app.renderer.assets.load(clipGuid, 'audio');
-if (!loaded.ok) throw loaded.error;
-const clip = loaded.value;
-
-app.world.spawn({
-  component: AudioSource,
-  data: {
-    clip,
-    playing: true,
-    loop: true,
-    volume: 0.8,
-    spatialBlend: 0,
-    bus: 'music',
-  },
-}).unwrap();
-
-const backend = app.world.getResource(AUDIO_ENGINE_RESOURCE_KEY);
-backend.setBusVolume('music', 0.3);
-app.start().unwrap();
-```
+Pass `plugins: [audioPlugin()]` and `AppHostAdapter.createHostAudio: (options) => createHostAudioConsumer(undefined, options)` to browser `createApp`, load a clip with `assets.load(clipGuid, 'audio')`, spawn an entity with `AudioSource` (`clip`, `playing`, `loop`, `volume`, `spatialBlend`, `bus`), and control buses through `world.getResource(AUDIO_ENGINE_RESOURCE_KEY)`. See the compiled example in [`audio-playback.ts`](../../packages/engine/examples/audio-playback.ts).
 
 Attach `Transform` to spatial `AudioSource` entities and `AudioListener` to the camera entity. Scene propagation supplies the emitter position and normalized local -Z direction; changed poses reach pending decode and paused panners through the same POD path. Configure `coneInnerAngle`, `coneOuterAngle` and `coneOuterGain` on the source for directional gain. Without a source transform, spatial playback uses the origin and -Z. The plugin runs listener sync after transform propagation and sends position, forward, and up as nine numeric scalars.
+
+For one-shot game sounds (footsteps, jump, pickup, UI feedback) use a cue instead of re-arming `AudioSource.playing`: `createSoundCuePlayer(world, audio, assets, clips, { pitchVariation, cooldownSeconds, maxVoices })` and call `cue.play()` or `cue.play([x, y, z])` where the event happens. The cue alternates clips, drops triggers inside its cooldown and reuses at most `maxVoices` sources. `EngineContent.sounds` from `@forgeax/engine/content` is a starter set (`jump`, `land`, `step-1..3`, `pickup`, `confirm`, `cancel`, `hit`, `error`). Verify through `audio.getActiveSourceCount()` in a game read, as `templates/game-3d/scripts/sound-playthrough.mjs` does. See "Sound cues" in `packages/audio/README.md`.
 
 ## Realm contract
 
@@ -83,7 +48,7 @@ Attach `Transform` to spatial `AudioSource` entities and `AudioListener` to the 
 
 `AudioClipAsset` is POD: buffered bytes or a validated PCM16 stream descriptor. Playback takes the asset owner and handle; the owner supplies its revision. The Host caches by owner/handle/revision, keeping `sourceKey` as provenance. Each play and music preparation uses fixed content; edits affect subsequent plays without invalidating existing voices. Stop, entity replacement and disposal fence pending decode. Preserve Host publication rejection feedback when implementing a custom transport so replay can republish rejected bytes.
 
-Set Host cache budgets with `createHostAudioConsumer(engine, options)` when the defaults do not fit the project; units and rejection behavior are defined in `packages/audio-webaudio/README.md`. Bus settings apply even before the first context is created.
+Set Host cache budgets with `createHostAudioConsumer(engine, options)` when the defaults do not fit the project; units and rejection behavior are defined in [`packages/audio/src/webaudio/README.md`](../../packages/audio/src/webaudio/README.md). Bus settings apply even before the first context is created.
 
 Inspect decode or context-resume failure through `backend.getState().lastError` or `app.execution.report().audio.lastError`. Consume `.code`, `.expected`, `.hint`, and `.detail`; do not parse the message.
 
@@ -98,7 +63,7 @@ For an inaudible sound, first prove that the intended actor actually triggers a 
 | Contract | Owner |
 |:--|:--|
 | Components, plugin, intent union, tick, backend protocol | [`packages/audio/README.md`](../../packages/audio/README.md) |
-| Host decode/cache/node implementation | [`packages/audio-webaudio/README.md`](../../packages/audio-webaudio/README.md) |
+| Host decode/cache/node implementation | [`packages/audio/src/webaudio/README.md`](../../packages/audio/src/webaudio/README.md) |
 | App execution selection and report | [`forgeax-engine-app`](../forgeax-engine-app/SKILL.md) |
 | Asset GUID loading | [`forgeax-engine-assets`](../forgeax-engine-assets/SKILL.md) |
 
@@ -115,13 +80,13 @@ RHI tape or game replay surface.
 
 ## Host filter and spectrum controls
 
-Use `webAudioPlugin(engine)` with one Host `WebAudioEngine` for native user filters and opt-in frequency analysis. After decode, `setFilters` owns an ordered chain; `createAnalyser` admits the FFT size and `readFrequencyData` writes dB into a reused caller buffer, including silence while paused. These native controls stay on the Host. Read [the package contract](../../packages/audio-webaudio/README.md#source-controls-and-spectrum) for ownership, bounds, failure and borrowed-context rules.
+Use `webAudioPlugin(engine)` with one Host `WebAudioEngine` for native user filters and opt-in frequency analysis. After decode, `setFilters` owns an ordered chain; `createAnalyser` admits the FFT size and `readFrequencyData` writes dB into a reused caller buffer, including silence while paused. These native controls stay on the Host. Read [the package contract](../../packages/audio/src/webaudio/README.md#source-controls-and-spectrum) for ownership, bounds, failure and borrowed-context rules.
 
 ## Configure buses and long audio
 
-Declare one acyclic parent/send graph with `AudioBackend.configureBuses`, then route source `bus` IDs through it. Install shared native chains on the Host with `WebAudioEngine.setBusEffects`; read its Result and the backend state before accepting the graph. Use source Meta `importSettings.playback: 'stream'` for supported PCM16 WAV and load the ordinary GUID. Verify Range hosting, `getStreamState` and `AudioState.streaming`; a play request or active-source count alone is not output evidence. Follow [the Host contract](../../packages/audio-webaudio/README.md#long-audio-through-source-meta-and-guid) for bounds, formats and recovery.
+Declare one acyclic parent/send graph with `AudioBackend.configureBuses`, then route source `bus` IDs through it. Install shared native chains on the Host with `WebAudioEngine.setBusEffects`; read its Result and the backend state before accepting the graph. Use source Meta `importSettings.playback: 'stream'` for supported PCM16 WAV and load the ordinary GUID. Verify Range hosting, `getStreamState` and `AudioState.streaming`; a play request or active-source count alone is not output evidence. Follow [the Host contract](../../packages/audio/src/webaudio/README.md#long-audio-through-source-meta-and-guid) for bounds, formats and recovery.
 
-Install the shared Host graph through `AppHostAdapter.createHostAudio`, including local Apps without a bootstrap. Forward the resolved options into `createHostAudioConsumer(engine, options)` and return a fresh consumer per rebuild. Keep `audioPlugin()` in gameplay; generated `GameHost.audio` refers to that same consumer's engine. The legacy execution field expires in 0.7; both fields together are rejected. Follow [the assembly contract](../../packages/audio-webaudio/README.md#app-host-effect-assembly).
+Install the shared Host graph through `AppHostAdapter.createHostAudio`, including local Apps without a bootstrap. Forward the resolved options into `createHostAudioConsumer(engine, options)` and return a fresh consumer per rebuild. Keep `audioPlugin()` in gameplay; generated `GameHost.audio` refers to that same consumer's engine. The legacy execution field expires in 0.7; both fields together are rejected. Follow [the assembly contract](../../packages/audio/src/webaudio/README.md#app-host-effect-assembly).
 
 ## Quantized layered music
 
@@ -138,6 +103,6 @@ Use the returned epoch for subsequent mix/cancel/pause/resume/tempo controls.
 Late requests explicitly reject or move to the next boundary. Tempo changes
 preserve beat phase and change pitch; streaming stems and time stretching are
 unsupported. Read the [Audio music contract](../../packages/audio/README.md#quantized-layered-music)
-and [Host transport contract](../../packages/audio-webaudio/README.md#native-musical-transport)
+and [Host transport contract](../../packages/audio/src/webaudio/README.md#native-musical-transport)
 for bounds, target receipts, lifecycle and ordinary public examples. Do not create
 a second Context, clock or per-stem game timer.

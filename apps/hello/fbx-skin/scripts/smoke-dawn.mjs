@@ -112,7 +112,7 @@ try {
 // --- 1. dawn.node binding setup ---
 let create, globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   throw new Error(`[smoke] FAIL - dawn.node import: ${err instanceof Error ? err.message : String(err)}`);
 }
@@ -139,6 +139,8 @@ gpu.getPreferredCanvasFormat = () => 'rgba8unorm';
   // zero state change, which would swamp a per-sample colour delta. The pixel
   // readback below is kept only as a coarse "the humanoid actually renders
   // non-black" proof (AGENTS.md LO 5.1 black-screen lesson).
+  // Joint uploads land in the kernel's shared skin buffer; the two older labels are kept as in hello-skin.
+  const SKIN_INPUT_LABELS = new Set(['gpu-scene-shared-inputs', 'skin-task-data', 'kernel.4bgl.skin-joints']);
   const skinPaletteWrites = [];
 const fnv1a32 = (bytes, start, end) => {
   let h = 0x811c9dc5;
@@ -163,7 +165,7 @@ globalThis.navigator.gpu.requestAdapter = async (opts) => {
       const paletteBuffers = new WeakSet();
       dev.createBuffer = (cdesc) => {
         const buf = origCreateBuffer(cdesc);
-        if (cdesc.label === 'gpu-scene-shared-inputs' || cdesc.label === 'skin-task-data')
+        if (SKIN_INPUT_LABELS.has(cdesc.label ?? ''))
           paletteBuffers.add(buf);
         return buf;
       };
@@ -253,8 +255,8 @@ try {
 const { createWorldContext, ENTITY_NULL_RAW, World } = await import('@forgeax/engine-ecs');
 const { scenePlugin, Transform } = await import('@forgeax/engine-scene');
 const { Camera, DirectionalLight, renderComponentsPlugin } = await import('@forgeax/engine-render');
-const { Skin, skinningPlugin } = await import('@forgeax/engine-skinning');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { Skin, skinningPlugin } = await import('@forgeax/engine-geometry/skinning');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { SceneInstance } = await import('@forgeax/engine-render');
 const {
   AnimationPlayer,
@@ -273,7 +275,7 @@ try {
 
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, MANIFEST_URL ? { shaderManifestUrl: MANIFEST_URL } : {});
+  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: MANIFEST_URL ? { shaderManifestUrl: MANIFEST_URL } : {} });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

@@ -5,12 +5,13 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { canvasAspectPlugin } from '@forgeax/engine-app';
+import { makeCompositeBackend } from '@forgeax/engine-input';
 import { createScriptablePackSourceSnapshot } from '@forgeax/engine-pack/source-node';
 import { type LoadProgressLabelInput, resolveLoadProgressLabels } from '@forgeax/engine-types';
 import type { BlitzUi, BlitzUiOptions } from '@forgeax/engine-ui-blitz';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createVfxRuntimeHost } from '../../../../vfx-render/src/index.js';
+import { createVfxRuntimeHost } from '../../../../vfx/src/render/index.js';
 import { gameVfxSource } from '../../game-vfx-source.js';
 import { gameRenderFeaturesSource } from '../../host/render-feature-contributions.js';
 import type { StartupUiOptions } from '../../host/startup-ui.js';
@@ -240,7 +241,8 @@ async function generatedHost(
       initFn: () => Promise<unknown>;
     }) => Promise<unknown>,
     rhi: {},
-    constructRuntimeRendererHost: async (canvas: unknown) => {
+    kernelWater: () => undefined,
+    createKernelCompatRenderer: async (canvas: unknown) => {
       rejectAt('graphics');
       usedCanvases.push(canvas);
       return {
@@ -303,6 +305,7 @@ async function generatedHost(
     imports: {},
     programHost: {},
     inputBackendPlugin: () => ({}),
+    makeCompositeBackend,
     inputPlugin: () => ({}),
     audioBackendPlugin: () => ({}),
     audioPlugin: () => ({}),
@@ -390,13 +393,13 @@ async function generatedHost(
     uiSignals,
     useNativeWgpu: async (mode: 'retry' | 'terminal') => {
       const { buildNativeWgpu } = await import(
-        new URL('../../../../wgpu-wasm/scripts/native-build.mjs', import.meta.url).href
+        new URL('../../../../render-wasm/scripts/native-build.mjs', import.meta.url).href
       );
       const loader = await import(
-        new URL('../../../../rhi-wgpu/src/internal/wasm-loader.ts', import.meta.url).href
+        new URL('../../../../render-kernel/src/kernel-module.ts', import.meta.url).href
       );
-      loader.__resetForTests();
-      cleanup.push(async () => loader.__resetForTests());
+      loader.resetKernelModuleForTests();
+      cleanup.push(async () => loader.resetKernelModuleForTests());
       await mkdir(resolve(directory, 'node_modules/@forgeax'), { recursive: true });
       await symlink(
         fileURLToPath(new URL('../../../../engine', import.meta.url)),
@@ -432,7 +435,7 @@ async function generatedHost(
       });
       scope.WXWebAssembly = { instantiate };
       scope.nativeWgpu = native;
-      scope.ensureReady = loader.ensureRhiWgpuReady;
+      scope.ensureReady = loader.ensureKernelModuleReady;
       return { instantiate, cause, native };
     },
     holdUi: (stage: 'resource' | 'result') => {

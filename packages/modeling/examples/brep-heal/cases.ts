@@ -1,4 +1,4 @@
-import { type HealResult, heal } from '../../src/brep/heal.ts';
+import { type HealResult, heal } from '../../src/brep/validate.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import type { P3 } from '../../src/brep/vec.ts';
 import {

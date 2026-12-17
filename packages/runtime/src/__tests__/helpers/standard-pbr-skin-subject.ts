@@ -1,9 +1,9 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import type { Materials } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import type { MaterialPass, MeshAsset } from '@forgeax/engine-types';
 
 /** Apply the same published Skin program selection used by lighting-channels.fixture.ts. */

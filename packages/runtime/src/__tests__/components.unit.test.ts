@@ -185,6 +185,7 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
         renderLayers: 'f64',
         frustumCulled: 'bool',
         lightingChannels: 'f64',
+        tint: 'array<f32, 4>',
         preparePipelines: 'bool',
       });
     });
@@ -1108,10 +1109,10 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
 {
   // Direct and graph playback share one schema; masks are World-local bindings.
   describe('AnimationPlayer schema', () => {
-    it('registers the twelve playback and graph fields', () => {
+    it('registers the fourteen playback, graph, layer and loop fields', () => {
       expect(AnimationPlayer.name).toBe('AnimationPlayer');
       const schema = componentSchema(AnimationPlayer) as Record<string, unknown>;
-      expect(Object.keys(schema).length).toBe(12);
+      expect(Object.keys(schema).length).toBe(14);
       expect(schema).toEqual({
         clips: 'array<asset<animation-clip>>',
         times: 'array<f64>',
@@ -1125,6 +1126,8 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
         nodeMasks: 'array<shared<AnimationMask>>',
         paused: 'bool',
         looping: 'bool',
+        layers: 'array<u8>',
+        loops: 'array<u8>',
       });
     });
 
@@ -1972,6 +1975,7 @@ import { extractFrame } from '../../../render/src/render-system-extract-tail';
         lightingChannels: 0xffffffff,
         renderLayers: 1,
         frustumCulled: true,
+        tint: new Float32Array([1, 1, 1, 1]),
         preparePipelines: false,
       });
     });

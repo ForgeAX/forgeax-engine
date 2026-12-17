@@ -1,4 +1,4 @@
-import { ShapeAssembler } from '../../src/brep/assembler.ts';
+import { ShapeAssembler } from '../../src/brep/__tests__/helpers/assembler';
 import { cylinder, revolve } from '../../src/brep/build.ts';
 import type { Frame, Shape } from '../../src/brep/types.ts';
 import type { P3 } from '../../src/brep/vec.ts';

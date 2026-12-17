@@ -110,6 +110,11 @@ it('keeps every focused CPU addon independent of the native renderer and cooked 
     sourceCache.set(module.href, loaded);
     return loaded;
   };
+  const codecAddons = new Set([
+    './addons/loaders/KTX2Loader.js',
+    './addons/loaders/DRACOLoader.js',
+    './addons/libs/meshopt_decoder.module.js',
+  ]);
   for (const [name, target] of Object.entries(entries)) {
     if (!name.startsWith('./addons/')) continue;
     const entry = target as { import: string };
@@ -121,13 +126,12 @@ it('keeps every focused CPU addon independent of the native renderer and cooked 
       visited.add(module.href);
       expect(module.pathname).not.toMatch(/\/(?:materials|physical)\.mjs$/);
       const source = await readCached(module);
-      // KTX2Loader intentionally delegates KTX2 parsing and Basis transcoding to
+      // Codec addons intentionally delegate KTX2/Draco/Meshopt decoding to
       // `@forgeax/engine-codec` while remaining independent of the native renderer,
       // cooked programs, and Node builtins.
-      const forbidden =
-        name === './addons/loaders/KTX2Loader.js'
-          ? /@forgeax\/engine-(?!codec['"])|from\s*['"]node:/
-          : /@forgeax\/engine-|from\s*['"]node:/;
+      const forbidden = codecAddons.has(name)
+        ? /@forgeax\/engine-(?!codec['"])|from\s*['"]node:/
+        : /@forgeax\/engine-|from\s*['"]node:/;
       expect(source, name).not.toMatch(forbidden);
       for (const match of source.matchAll(
         /(?:from\s*|import\s*\(?\s*)(['"])(\.{1,2}\/[^'"]+\.mjs)\1/g,

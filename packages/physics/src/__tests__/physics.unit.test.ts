@@ -18,15 +18,12 @@ import {
   Collider,
   ColliderShapeValue,
   CollidingEntities,
-  CollisionEvent,
   colliderShapeFromF32,
   PHYSICS_ERROR_HINTS,
   PhysicsError,
   RigidBody,
   RigidBodyTypeValue,
   rigidBodyTypeFromF32,
-  validateShapeSweepQuery,
-  validateSphereSweepQuery,
 } from '../index';
 
 {
@@ -75,10 +72,6 @@ import {
         expect(CollidingEntities.name).toBe('CollidingEntities');
         const schema = componentSchema(CollidingEntities);
         expect(schema).toHaveProperty('entities');
-      });
-
-      it('CollisionEvent is the expected constant value', () => {
-        expect(CollisionEvent).toBe('__CollisionEvent__');
       });
 
       it('PhysicsError is importable and constructable', () => {
@@ -354,29 +347,3 @@ import {
     });
   });
 }
-
-describe('sweep input admission', () => {
-  const sparseVector: [number, number, number] = [1, 2, 3];
-  Reflect.deleteProperty(sparseVector, 1);
-  const excluded = [1, 2];
-  Reflect.deleteProperty(excluded, 0);
-  const input = { origin: [0, 0, 0], motion: [1, 0, 0], maxHits: 1, radius: 1 } as const;
-  it.each([
-    ['origin', { origin: sparseVector }],
-    ['motion', { motion: sparseVector }],
-    ['excludeEntities', { excludeEntities: excluded }],
-  ] as const)('rejects missing %s entries before native queries', (field, invalid) => {
-    expect(validateSphereSweepQuery({ ...input, ...invalid })).toMatchObject({
-      ok: false,
-      error: { code: 'physics-query-invalid', detail: { field } },
-    });
-  });
-  it('requires every cuboid half-extent', () => {
-    expect(
-      validateShapeSweepQuery({ ...input, shape: { kind: 'cuboid', halfExtents: sparseVector } }),
-    ).toMatchObject({
-      ok: false,
-      error: { code: 'physics-query-invalid', detail: { field: 'shape' } },
-    });
-  });
-});

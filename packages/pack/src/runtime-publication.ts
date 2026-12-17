@@ -10,6 +10,7 @@ import type {
 } from '@forgeax/engine-types';
 import { createAssetPublication, encodeBase64, sha256 } from '@forgeax/engine-types';
 import type { PackBlob } from './blob.js';
+import { writeJsonNumericArray } from './internal-json.js';
 import { decodeMaterialProgramWire, encodeMaterialProgramWire } from './material-program-wire.js';
 import type { PackProgram } from './program.js';
 
@@ -123,54 +124,34 @@ export function bindRuntimePackScope(
   return pack === value ? bound : encodeMaterialProgramWire(bound);
 }
 
-function* stableArray(value: readonly unknown[]): Generator<string> {
-  yield '[';
-  // Legacy program bytes arrive as dense numeric arrays. Batch native JSON
-  // formatting without changing their digests or buffering an entire array.
-  const numbers: number[] = [];
-  Object.setPrototypeOf(numbers, null);
-  let runStart = 0;
-  function flushNumbers(): string {
-    const chunk = `${runStart > 0 ? ',' : ''}${JSON.stringify(numbers).slice(1, -1)}`;
-    numbers.length = 0;
-    return chunk;
-  }
-  for (let index = 0; index < value.length; index++) {
-    const present = index in value;
-    const item = present ? value[index] : undefined;
-    if (typeof item === 'number') {
-      if (numbers.length === 0) runStart = index;
-      numbers[numbers.length] = item;
-      if (numbers.length === 1024) yield flushNumbers();
-      continue;
-    }
-    if (numbers.length > 0) yield flushNumbers();
-    if (index > 0) yield ',';
-    // The legacy canonical representation skips a hole's value but keeps its separator.
-    if (present) yield* stable(item);
-  }
-  if (numbers.length > 0) yield flushNumbers();
-  yield ']';
-}
-
-function* stable(value: unknown): Generator<string> {
-  if (value instanceof Uint8Array) yield `bytes:${encodeBase64(value)}`;
-  else if (Array.isArray(value)) yield* stableArray(value);
+function writeStable(value: unknown, emit: (chunk: string) => void): void {
+  if (value instanceof Uint8Array) emit(`bytes:${encodeBase64(value)}`);
+  else if (Array.isArray(value))
+    writeJsonNumericArray(
+      value,
+      emit,
+      (item, _index, present) => {
+        if (present) writeStable(item, emit);
+      },
+      true,
+    );
   else if (value !== null && typeof value === 'object') {
     const record = value as Record<string, unknown>;
-    yield '{';
+    emit('{');
     let first = true;
     for (const key of Object.keys(record).sort()) {
-      if (!first) yield ',';
+      if (!first) emit(',');
       first = false;
-      yield `${JSON.stringify(key)}:`;
-      yield* stable(record[key]);
+      emit(`${JSON.stringify(key)}:`);
+      writeStable(record[key], emit);
     }
-    yield '}';
-  } else yield JSON.stringify(value) ?? 'null';
+    emit('}');
+  } else emit(JSON.stringify(value) ?? 'null');
 }
 function digest(value: unknown): string {
-  return `sha256:${sha256(stable(value))}`;
+  const chunks: string[] = [];
+  writeStable(value, (chunk) => chunks.push(chunk));
+  return `sha256:${sha256(chunks)}`;
 }
 
 function normalizedAssets(pack: RuntimePackInput): readonly RuntimePackAsset[] {

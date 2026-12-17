@@ -8,6 +8,10 @@ description: >-
 
 # forgeax-engine-debug
 
+For Light Function Atlas, IES, or Cookie regressions on KernelRenderHost, run
+`pnpm ci:focus --kind dawn --select light-function-atlas`. The group observes
+linear HDR, split-screen display output, and the low-limit device fallback.
+
 For a TSR renderer browser timeout, run `pnpm ci:focus --kind browser --select packages/runtime/src/__tests__/tsr-renderer.browser.test.ts`. Check the Forward and Deferred 60-frame receipts and replay in the dedicated browser process. Reproduce a feedback motion-sign timeout with the sibling Render test `packages/render/src/__tests__/tsr-feedback.browser.test.ts` in its exclusive GPU slot.
 
 When an upload loses final confirmation, compare the submitted archive digest and size with the current run inventory before replacing its canonical artifact. Native release hits use local verification. Inspect the nested recovery action on a cache or source build.
@@ -319,8 +323,8 @@ receipt admission and benchmarked GPU runner routing.
 
 ## PR CI repair workflow
 
-For RenderKernel Dawn pixel parity failures in `loadRenderKernelWasm`, verify the
-Core artifact contains `packages/render-kernel/dist/forgeax_render_kernel_wasm_bg.wasm`.
+For RenderKernel Dawn failures while loading the kernel module, verify the Core artifact
+contains `packages/render-wasm/pkg` with its `provenance.json`.
 The [Dawn guide](../../scripts/ci/README.md) describes its source build.
 
 Use the representative required lanes in the
@@ -1303,6 +1307,12 @@ CI success; unchanged main alone is insufficient after an early admin merge.
 Pending/failed/cancelled runs and missing API evidence retain full CI. Follow
 [post-merge qualification reuse](../../scripts/ci/README.md).
 
+Before an admin merge, run `pnpm ci:merge-candidate check --pr <number>` and merge
+only on `exact`: PR CI tests the head tree, so a head that lacks the base tip was
+never tested as `main` will hold it. On `drifted`, merge `main` into the branch and
+let CI run on the new head. After the merge, `verify --pr <number>` must report
+`verified`. See [merge candidate](../../scripts/ci/README.md#merge-candidate).
+
 For failed PR matrices, inspect the first failed child before cancelled siblings.
 Ordinary PR matrices release remaining runner capacity on failure. Explicit
 CI-repair iterations and push/manual runs retain independent sibling results for
@@ -1516,7 +1526,7 @@ complete-file checks retain the locked source fallback. Preserve the real FBX
 parse, Basis encode/transcode and all runtime owners. Follow
 [CI input recovery](../../scripts/ci/README.md).
 
-For UI Blitz or wgpu-wasm setup delayed by optional cache transport, verify the
+For UI Blitz or render-wasm setup delayed by optional cache transport, verify the
 current local/release payload before cache admission. Preserve source/byte
 verification, source-keyed cache fallback and the locked native build. Follow
 [CI input recovery](../../scripts/ci/README.md).
@@ -2440,8 +2450,7 @@ remove old releases; retain download/hash errors rather than bypassing setup.
 
 Basic source initialization and ordinary tests do not require Dawn. `pnpm test`
 retains its DevKit browser journeys. A frozen workspace install supplies the
-upstream Dawn prebuild for `pnpm test:dawn`. Follow the
-[provider contract](../../packages/dawn-node/README.md) for standalone games.
+upstream Dawn prebuild for `pnpm test:dawn`. Install `upstream-webgpu@npm:webgpu@0.6.2` as an optional devDependency in standalone games (see [`packages/rhi-debug/README.md`](../../packages/rhi-debug/README.md)).
 Report missing GPU evidence and keep the native wgpu Ray Query gate independent.
 
 On Windows, run `pnpm test:browser` / `pnpm test:dawn` through the
@@ -3033,9 +3042,10 @@ Keep cube-face completion, recovery windows and every pixel/replay falsifier.
 Lens samples override the default to six frames and retain their composition
 window to preserve the 60-frame fixture lifetime. Keep convergence, asynchronous
 readiness and canonical 60-frame smoke budgets.
-Remove report-only GPU benchmarks without a cost bound. GI pass-presence checks
-reuse `renderer-irradiance-field.fixture.ts`'s consecutive-frame observation;
-keep per-frame absence checks, numerical thresholds, replay and falsifiers.
+Remove report-only GPU benchmarks without a cost bound. GI diagnostics and
+pass-presence checks inspect `renderer.inspect().gi` and
+`host.getFeatureDiagnostics().gi`; keep per-frame absence checks, numerical
+thresholds, replay and falsifiers.
 Direct-light regression and HDRP producer scopes are disjoint: `pnpm test:dawn`
 owns regressions, required color-lighting metrics owns the four native captures
 joined with Browser URP. For a producer failure, run
@@ -3383,7 +3393,7 @@ change. Localized ordinary README files remain permitted.
 
 | Symptom | Likely cause | Reference |
 |:--|:--|:--|
-| CPU profiling needed on a Linux/CI host without a GPU; `requestAdapter()` returns null or only a software adapter | No usable GPU; software WebGPU would spend the measured CPU on emulation. | [WebGPU stub](../forgeax-engine-rhi/SKILL.md#webgpu-stub-cpu-diagnostics-without-gpu-work) |
+| CPU profiling needed on a Linux/CI host without a GPU; `requestAdapter()` returns null or only a software adapter | No usable GPU; software WebGPU would spend the measured CPU on emulation. | [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) |
 | Textured demo shows a white square without texture or lighting gradient | Texture paramValues contain unresolved GUID strings instead of Handles. | White textures |
 | spawn-data-unknown-field or invisible/gray entities | Misspelled/stale data field, such as MeshRenderer.material instead of materials. | Spawn fields |
 | register MaterialAsset reports shader not registered | Stale shader identifier in pack.json. | Shader identifiers |

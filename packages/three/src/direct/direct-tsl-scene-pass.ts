@@ -4,7 +4,6 @@
 // into one read-only storage buffer indexed by @builtin(instance_index).
 
 import NodeFrame from 'three/src/nodes/core/NodeFrame.js';
-import WGSLNodeBuilder from 'three/src/renderers/webgpu/nodes/WGSLNodeBuilder.js';
 import {
   AdditiveBlending,
   BackSide,
@@ -21,9 +20,10 @@ import {
   type Object3D,
   type ToneMapping,
 } from 'three/src/Three.Core.js';
+import { packAttributeGetterSlot } from './direct-geometry-packing';
 import {
+  createConcreteWgslNodeBuilder,
   createThreeWgslBuilderHost,
-  type DirectWgslNodeBuilderLike,
   flattenWgslStageBindings,
   isRenderPassTriggerNode,
   mergeVertexAndFragmentWgsl,
@@ -231,10 +231,7 @@ export function compileSceneMeshWithWgslBuilder(
     toneMapping: options.toneMapping ?? NoToneMapping,
     toneMappingExposure: 1.0,
   });
-  const builder = new WGSLNodeBuilder(
-    mesh as never,
-    host.renderer as never,
-  ) as unknown as DirectWgslNodeBuilderLike;
+  const builder = createConcreteWgslNodeBuilder(mesh, host.renderer);
   builder.scene = options.scene as never;
   builder.camera = options.camera as never;
   builder.build();
@@ -323,23 +320,6 @@ function packInterleavedAttrSlot(
   }
 }
 
-function packStandardAttrSlot(
-  attr: ScenePassAttrLike,
-  instanceCount: number,
-  stride: number,
-  slotIndex: number,
-  out: Float32Array,
-): void {
-  const itemSize = attr.itemSize;
-  for (let i = 0; i < instanceCount; i++) {
-    const off = (i * stride + slotIndex) * 4;
-    out[off] = itemSize >= 1 ? attr.getX(i) : 0;
-    out[off + 1] = itemSize >= 2 ? attr.getY(i) : 0;
-    out[off + 2] = itemSize >= 3 ? attr.getZ(i) : 0;
-    out[off + 3] = itemSize >= 4 ? attr.getW(i) : 0;
-  }
-}
-
 /** Packs all instanced attribute slots of one `InstancedMesh` draw into a contiguous vec4 float array. */
 export function packSceneDrawInstancedData(
   draw: CompiledWgslSceneDraw,
@@ -354,7 +334,7 @@ export function packSceneDrawInstancedData(
     if (attr.isInterleavedBufferAttribute === true && attr.data?.array !== undefined) {
       packInterleavedAttrSlot(attr, attr.data.array, instanceCount, stride, s, out);
     } else {
-      packStandardAttrSlot(attr, instanceCount, stride, s, out);
+      packAttributeGetterSlot(attr, instanceCount, stride, s, out);
     }
   }
   return out;

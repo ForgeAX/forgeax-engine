@@ -48,6 +48,16 @@ impl CommandBufferTextureMemoryActions {
         self.discards.push(discard);
     }
 
+    pub(crate) fn has_discards(&self) -> bool {
+        !self.discards.is_empty()
+    }
+
+    pub(crate) fn has_discard_for(&self, texture: &Arc<Texture>) -> bool {
+        self.discards
+            .iter()
+            .any(|discarded| discarded.texture.is_equal(texture))
+    }
+
     // Registers a TextureInitTrackerAction.
     // Returns previously discarded surface that need to be initialized *immediately* now.
     // Only returns a non-empty list if action is MemoryInitKind::NeedsInitializedMemory.

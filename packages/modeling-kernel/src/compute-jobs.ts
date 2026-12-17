@@ -1,62 +1,28 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
 import { RustEditMesh } from './edit-mesh';
+import {
+  BinWriter,
+  requireWasm as requireKernelWasm,
+  reviveNumber,
+  textDecoder,
+} from './ffi-codec';
 import type { RustFullOpError } from './ops-ext-jobs';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-
-function align8(n: number): number {
-  return ((n + 7) & ~7) >>> 0;
-}
-
-function allocScratch(wasm: ModelingKernelWasmExports, bytes: number): number {
-  return align8(wasm.mk_scratch_ensure(bytes + 16));
-}
+import { invokeModelingRpc, invokeModelingRpcRaw, prependU64, WireEncoder } from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
+import type { ModelingKernelWasmExports } from './wasm-state';
 
 function requireWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const w = getModelingKernelWasm();
-  if (w === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'wasm',
-        'call initModelingKernelWasm() before using compute jobs',
-      ),
-    );
-  }
-  return ok(w);
+  const wasm = requireKernelWasm('compute jobs');
+  return wasm instanceof KernelError ? err(wasm) : ok(wasm);
 }
 
-function reviveNumber(_key: string, value: unknown): unknown {
-  if (value === 'Infinity') return Number.POSITIVE_INFINITY;
-  if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
-  if (value === 'NaN') return Number.NaN;
-  return value;
+function parseJsonBytes<T>(raw: Uint8Array): T {
+  return JSON.parse(textDecoder.decode(raw), reviveNumber) as T;
 }
 
-const textDecoder = new TextDecoder();
-
-function readLastBlobJson<T>(wasm: ModelingKernelWasmExports): T {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  const bytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-  return JSON.parse(textDecoder.decode(bytes), reviveNumber) as T;
-}
-
-function readJsonAndPayload<T>(wasm: ModelingKernelWasmExports): {
+function decodeJsonAndPayload<T>(raw: Uint8Array): {
   readonly meta: T;
   readonly payload: Uint8Array;
 } {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = dv.getUint32(0, true);
   const meta = JSON.parse(textDecoder.decode(raw.subarray(4, 4 + jsonLen)), reviveNumber) as T;
@@ -64,14 +30,11 @@ function readJsonAndPayload<T>(wasm: ModelingKernelWasmExports): {
   return { meta, payload };
 }
 
-function readHandleJsonAndPayload<T>(wasm: ModelingKernelWasmExports): {
+function decodeHandleJsonAndPayload<T>(raw: Uint8Array): {
   readonly handle: bigint;
   readonly meta: T;
   readonly payload: Uint8Array;
 } {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const handle = dv.getBigUint64(0, true);
   const jsonLen = dv.getUint32(8, true);
@@ -80,13 +43,10 @@ function readHandleJsonAndPayload<T>(wasm: ModelingKernelWasmExports): {
   return { handle, meta, payload };
 }
 
-function readFxemJobResponse<T>(wasm: ModelingKernelWasmExports): {
+function decodeFxemJobResponse<T>(raw: Uint8Array): {
   readonly meta: T;
   readonly outputs: readonly Uint8Array[];
 } {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = dv.getUint32(0, true);
   const meta = JSON.parse(textDecoder.decode(raw.subarray(4, 4 + jsonLen)), reviveNumber) as T;
@@ -107,81 +67,8 @@ function readFxemJobResponse<T>(wasm: ModelingKernelWasmExports): {
   return { meta, outputs };
 }
 
-function writeBytes(wasm: ModelingKernelWasmExports, ptr: number, data: Uint8Array): void {
-  if (data.byteLength > 0) {
-    new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  }
-}
-
 function bytesToInt32Array(bytes: Uint8Array): Int32Array {
   return new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 2);
-}
-
-class BinWriter {
-  private buf = new Uint8Array(1024);
-  private dv = new DataView(this.buf.buffer);
-  private pos = 0;
-
-  private ensure(extra: number): void {
-    if (this.pos + extra <= this.buf.byteLength) return;
-    let next = this.buf.byteLength * 2;
-    while (next < this.pos + extra) next *= 2;
-    const grown = new Uint8Array(next);
-    grown.set(this.buf.subarray(0, this.pos));
-    this.buf = grown;
-    this.dv = new DataView(this.buf.buffer);
-  }
-
-  u8(v: number): void {
-    this.ensure(1);
-    this.buf[this.pos++] = v & 0xff;
-  }
-
-  u32(v: number): void {
-    this.ensure(4);
-    this.dv.setUint32(this.pos, v >>> 0, true);
-    this.pos += 4;
-  }
-
-  i32(v: number): void {
-    this.ensure(4);
-    this.dv.setInt32(this.pos, v | 0, true);
-    this.pos += 4;
-  }
-
-  f64(v: number): void {
-    this.ensure(8);
-    this.dv.setFloat64(this.pos, v, true);
-    this.pos += 8;
-  }
-
-  vec3(v: readonly [number, number, number]): void {
-    this.f64(v[0]);
-    this.f64(v[1]);
-    this.f64(v[2]);
-  }
-
-  bytes(b: Uint8Array): void {
-    if (b.byteLength === 0) return;
-    this.ensure(b.byteLength);
-    this.buf.set(b, this.pos);
-    this.pos += b.byteLength;
-  }
-
-  bytesWithU32Len(b: Uint8Array): void {
-    this.u32(b.byteLength);
-    this.bytes(b);
-  }
-
-  i32Array(vals: ArrayLike<number>): void {
-    for (let i = 0; i < vals.length; i++) {
-      this.i32(vals[i] as number);
-    }
-  }
-
-  finish(): Uint8Array {
-    return this.buf.subarray(0, this.pos);
-  }
 }
 
 // =========================================================================
@@ -252,9 +139,6 @@ export function rustRegion2dExec(
   | { readonly ok: true; readonly value: RustRegion2dResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
   const w = new BinWriter();
   w.u8(REGION_OP_CODES[params.operation] ?? 255);
   w.u8(params.join !== undefined ? (REGION_JOIN_CODES[params.join] ?? 254) : 255);
@@ -272,17 +156,16 @@ export function rustRegion2dExec(
   w.u32(inputs.length);
   for (const inp of inputs) w.u32(inp.byteLength);
   for (const inp of inputs) w.bytes(inp);
-  const packet = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
-  const rc = wasm.mk_region2d_exec(base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { meta, payload } = readJsonAndPayload<{
+  const res = invokeModelingRpc('rpc.compute.region2d', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const { meta, payload } = decodeJsonAndPayload<{
     provenance: RustRegion2dEdgeProvenance[];
     metrics: RustRegion2dMetrics;
     workUnits: number;
-  }>(wasm);
+  }>(res.value.bytes);
   return ok({
     ok: true,
     value: {
@@ -315,13 +198,16 @@ export function rustUvChannelIslandsCompact(
   | { readonly ok: true; readonly value: RustUvChannelIslandsCompact }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
-  const rc = wasm.mk_uv_channel_islands_compact(mesh.rawHandle, channelId & 0xff);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  const req = new WireEncoder(9)
+    .u64(mesh.rawHandle)
+    .u8(channelId & 0xff)
+    .finish();
+  const res = invokeModelingRpc('rpc.compute.uv_channel_islands', req, mesh.wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const raw = res.value.bytes;
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   let off = 0;
   const faceCount = dv.getUint32(off, true);
@@ -364,25 +250,13 @@ export interface RustUvOrientation2dResult {
 export function rustUvOrientation2d(
   pointsUv: Float64Array | readonly number[],
 ): KernelResult<RustUvOrientation2dResult> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
   const pointCount = Math.floor(pointsUv.length / 2);
   const floatCount = pointCount * 2;
-  const base = allocScratch(wasm, align8(Math.max(8, floatCount * 8)));
-  if (floatCount > 0) {
-    const view = new Float64Array(wasm.memory.buffer, base, floatCount);
-    if (pointsUv instanceof Float64Array) {
-      view.set(pointsUv.subarray(0, floatCount));
-    } else {
-      for (let i = 0; i < floatCount; i++) view[i] = pointsUv[i] as number;
-    }
-  }
-  const rc = wasm.mk_uv_orientation_2d(base, pointCount);
-  if (rc < 0) return err(readKernelError(wasm));
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+  const enc = new WireEncoder(4 + floatCount * 8).u32(pointCount);
+  for (let i = 0; i < floatCount; i++) enc.f64(pointsUv[i] ?? 0);
+  const res = invokeModelingRpcRaw('rpc.compute.uv_orientation_2d', enc.finish());
+  if (!res.ok) return res;
+  const raw = res.value;
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   return ok({
     dx: dv.getFloat64(0, true),
@@ -444,9 +318,6 @@ export function rustFxemBooleanJob(
   | { readonly ok: true; readonly value: RustFxemBooleanJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
   const w = new BinWriter();
   w.u8(BOOLEAN_OP_CODES[params.operation] ?? 255);
   w.f64(params.tolerance);
@@ -454,12 +325,12 @@ export function rustFxemBooleanJob(
   w.bytesWithU32Len(fxemA);
   w.bytesWithU32Len(fxemB);
   const packet = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
-  const rc = wasm.mk_fxem_boolean_job(base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { meta, outputs: blobs } = readFxemJobResponse<FxemJobMetadata>(wasm);
+  const res = invokeModelingRpc('rpc.compute.fxem_boolean', packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const { meta, outputs: blobs } = decodeFxemJobResponse<FxemJobMetadata>(res.value.bytes);
   const count = Math.floor(blobs.length / 4);
   const outputs: Uint8Array[] = [];
   const provenance: RustFxemBooleanProvenance[] = [];
@@ -498,20 +369,17 @@ export function rustFxemCavityFault(
   | { readonly ok: true; readonly value: RustFxemCavityFault | undefined }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
   const w = new BinWriter();
   w.f64(eps);
   w.f64(workBudget);
   w.bytesWithU32Len(fxemBytes);
   const packet = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
-  const rc = wasm.mk_fxem_cavity_fault(base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { meta } = readFxemJobResponse<{ fault: RustFxemCavityFault | null }>(wasm);
+  const res = invokeModelingRpc('rpc.compute.fxem_cavity_fault', packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const { meta } = decodeFxemJobResponse<{ fault: RustFxemCavityFault | null }>(res.value.bytes);
   return ok({ ok: true, value: meta.fault ?? undefined });
 }
 
@@ -698,16 +566,13 @@ export function rustFxemRemeshJob(
   | { readonly ok: true; readonly value: RustFxemRemeshJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
   const packet = encodeFxemRemeshPacket(fxemBytes, params);
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
-  const rc = wasm.mk_fxem_remesh_job(base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { meta, outputs } = readFxemJobResponse<FxemJobMetadata>(wasm);
+  const res = invokeModelingRpc('rpc.compute.fxem_remesh', packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const { meta, outputs } = decodeFxemJobResponse<FxemJobMetadata>(res.value.bytes);
   return ok({
     ok: true,
     value: {
@@ -747,9 +612,6 @@ export function rustFxemSubdivideJob(
   | { readonly ok: true; readonly value: RustFxemSubdivideJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
   const w = new BinWriter();
   w.u32(params.levels);
   w.u8(params.scheme === 'simple' ? 1 : 0);
@@ -776,12 +638,12 @@ export function rustFxemSubdivideJob(
   }
   w.bytesWithU32Len(fxemBytes);
   const packet = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
-  const rc = wasm.mk_fxem_subdivide_job(base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { meta, outputs } = readFxemJobResponse<FxemJobMetadata>(wasm);
+  const res = invokeModelingRpc('rpc.compute.fxem_subdivide', packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const { meta, outputs } = decodeFxemJobResponse<FxemJobMetadata>(res.value.bytes);
   return ok({
     ok: true,
     value: {
@@ -828,9 +690,6 @@ export function rustFxemSkinBindJob(
   | { readonly ok: true; readonly value: RustFxemSkinBindJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
   const w = new BinWriter();
   w.i32(params.resolution);
   w.f64(params.stiffness);
@@ -850,12 +709,12 @@ export function rustFxemSkinBindJob(
   w.i32Array(pins);
   w.bytesWithU32Len(fxemBytes);
   const packet = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
-  const rc = wasm.mk_fxem_skin_bind_job(base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { meta, outputs } = readFxemJobResponse<FxemJobMetadata>(wasm);
+  const res = invokeModelingRpc('rpc.compute.fxem_skin_bind', packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const { meta, outputs } = decodeFxemJobResponse<FxemJobMetadata>(res.value.bytes);
   return ok({
     ok: true,
     value: {
@@ -930,9 +789,6 @@ export function rustFxemVoxelJob(
   | { readonly ok: true; readonly value: RustFxemVoxelJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
   const w = new BinWriter();
   writeVoxelParams(w, params);
   w.bytesWithU32Len(input0);
@@ -943,12 +799,12 @@ export function rustFxemVoxelJob(
     w.u8(0);
   }
   const packet = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
-  const rc = wasm.mk_fxem_voxel_job(base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { meta, outputs } = readFxemJobResponse<FxemJobMetadata>(wasm);
+  const res = invokeModelingRpc('rpc.compute.fxem_voxel', packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const { meta, outputs } = decodeFxemJobResponse<FxemJobMetadata>(res.value.bytes);
   return ok({
     ok: true,
     value: {
@@ -1042,17 +898,22 @@ export function rustMeshBooleanJob(
   w.f64(params.tolerance);
   w.f64(params.workBudget ?? Number.POSITIVE_INFINITY);
   const packet = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
-  const rc = wasm.mk_mesh_boolean_job(target.rawHandle, operand.rawHandle, base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { meta, payload } = readHandleJsonAndPayload<
+  const req = new WireEncoder(16 + packet.byteLength)
+    .u64(target.rawHandle)
+    .u64(operand.rawHandle)
+    .bytes(packet)
+    .finish();
+  const res = invokeModelingRpc('rpc.compute.mesh_boolean', req, wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const { meta, payload } = decodeHandleJsonAndPayload<
     FxemJobMetadata & {
       readonly names: RustMeshNameTables;
       readonly outputNames: readonly RustMeshNameTables[];
     }
-  >(wasm);
+  >(res.value.bytes);
   const { outputs, provenance } = parseMeshBooleanPayload(wasm, payload);
   return ok({
     ok: true,
@@ -1081,12 +942,16 @@ export function rustMeshCavityFault(
   w.f64(eps);
   w.f64(workBudget);
   const packet = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
-  const rc = wasm.mk_mesh_cavity_fault(mesh.rawHandle, base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { meta } = readJsonAndPayload<{ fault: RustFxemCavityFault | null }>(wasm);
+  const res = invokeModelingRpc(
+    'rpc.compute.mesh_cavity_fault',
+    prependU64(mesh.rawHandle, packet),
+    wasm,
+  );
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const { meta } = decodeJsonAndPayload<{ fault: RustFxemCavityFault | null }>(res.value.bytes);
   return ok({ ok: true, value: meta.fault ?? undefined });
 }
 
@@ -1111,14 +976,18 @@ export function rustMeshRemeshJob(
   const w = new BinWriter();
   writeRemeshParams(w, params);
   const packet = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
-  const rc = wasm.mk_mesh_remesh_job(mesh.rawHandle, base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { handle, meta, payload } = readHandleJsonAndPayload<
+  const res = invokeModelingRpc(
+    'rpc.compute.mesh_remesh',
+    prependU64(mesh.rawHandle, packet),
+    wasm,
+  );
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
+  const { handle, meta, payload } = decodeHandleJsonAndPayload<
     FxemJobMetadata & { readonly names: RustMeshNameTables }
-  >(wasm);
+  >(res.value.bytes);
   return ok({
     ok: true,
     value: {
@@ -1175,14 +1044,14 @@ export function rustMeshVoxelJob(
     w.bytesWithU32Len(sdfBytes ?? new Uint8Array(0));
   }
   const packet = w.finish();
-  const base = allocScratch(wasm, align8(Math.max(8, packet.byteLength)));
-  writeBytes(wasm, base, packet);
   const handle = mesh !== undefined ? mesh.rawHandle : 0n;
-  const rc = wasm.mk_mesh_voxel_job(handle, base, packet.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  const res = invokeModelingRpc('rpc.compute.mesh_voxel', prependU64(handle, packet), wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJsonBytes<RustFullOpError>(res.value.bytes) });
+  }
   if (params.operation === 'sdf') {
-    const { meta, payload } = readJsonAndPayload<FxemJobMetadata>(wasm);
+    const { meta, payload } = decodeJsonAndPayload<FxemJobMetadata>(res.value.bytes);
     return ok({
       ok: true,
       value: {
@@ -1199,7 +1068,9 @@ export function rustMeshVoxelJob(
     handle: outHandle,
     meta,
     payload,
-  } = readHandleJsonAndPayload<FxemJobMetadata & { readonly names: RustMeshNameTables }>(wasm);
+  } = decodeHandleJsonAndPayload<FxemJobMetadata & { readonly names: RustMeshNameTables }>(
+    res.value.bytes,
+  );
   return ok({
     ok: true,
     value: {

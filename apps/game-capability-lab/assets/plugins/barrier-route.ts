@@ -13,9 +13,8 @@ import {
 } from '@forgeax/engine-physics';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { inState } from '@forgeax/engine-state';
 import { DamageHazard } from './counterattack';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 
 export const BarrierRoute = defineComponent('GameDefaultBarrierRoute', {
   active: { type: 'bool', default: false },
@@ -205,7 +204,7 @@ export function createBarrierRoute(
       const systemToken1 = defineSystem({
         name: 'game-barrier-route',
 sets: [GameBarrierRouteOrder],
-        runIf: inState(GameState, 'Play'),
+        runIf: isPlaying,
         after: [PhysicsCollisionSync, GameProjectileSimulationOrder],
         before: [GameCounterattackOrder],
         queries: [],

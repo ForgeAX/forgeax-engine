@@ -166,9 +166,8 @@ fn decodeStandardGBufferReflectance(albedoMetallic : vec4<f32>, packed : u32, no
   return StandardGBufferReflectance(vec4<f32>(mixed, standardGBufferOcclusion(normal)), dielectric);
 }
 
-// Lighting context: reflection environment << 24 | no-receive bit 23 | probe row.
+// Lighting context: reflection environment << 24 | no-receive bit 23.
 const STANDARD_GBUFFER_NO_RECEIVE_BIT : u32 = 0x800000u;
-const STANDARD_GBUFFER_PROBE_ROW_MASK : u32 = 0x7fffffu;
 
 fn projectDeferredReceiverChannels(raw : u32, mapping : u32) -> u32 {
   let indices = vec3<u32>(mapping, mapping >> 5u, mapping >> 10u) & vec3<u32>(31u);

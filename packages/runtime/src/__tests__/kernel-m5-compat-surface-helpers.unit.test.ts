@@ -1,0 +1,407 @@
+import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { World } from '@forgeax/engine-ecs';
+import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import {
+  BarrelDistortion,
+  Camera,
+  DEFAULT_STANDARD_PROFILE,
+  MeshFilter,
+  MeshRenderer,
+  perspective,
+} from '@forgeax/engine-render';
+import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  applyStandardCompatOutputPolicy,
+  buildStandardOutputWorldOptions,
+  collectExecutedCompatPassNames,
+  createCompatGtaoState,
+  createStandardCompatOutputPolicy,
+  isBloomGraphPassName,
+  isExplicitProfileAoConfig,
+  mapCompatOutputGraphPassNames,
+  updateExplicitProfileAoState,
+} from '../kernel-compat-helpers';
+import { buildTimingObservationFromData } from '../kernel-compat-inspection';
+import {
+  createKernelDynamicGeometryController,
+  extractSubmittedBarrelMapping,
+  inspectCanvasExtentForDraw,
+  normalizeLinearHdrReadback,
+  startNonBlockingShaderManifest,
+  validateUiRgba8PaintBytes,
+} from '../kernel-compat-surface-helpers';
+
+describe('kernel compat surface helpers', () => {
+  it('extracts BarrelDistortion ECS strength and rejects zero-size canvas surfaces', () => {
+    expect(inspectCanvasExtentForDraw({ width: 0, height: 64 } as never, 96, 64)).toEqual({
+      ok: false,
+      error: {
+        code: 'device-operation-failed',
+        message: 'Canvas presentation surface has zero size',
+        detail: { operation: 'draw', cause: { code: 'rhi-not-available' } },
+      },
+    });
+    expect(inspectCanvasExtentForDraw({ width: 96, height: 64 } as never, 32, 32)).toEqual({
+      ok: true,
+      width: 96,
+      height: 64,
+    });
+
+    const world = new World();
+    registerPropagateTransforms(world);
+    const camEntity = world
+      .spawn(
+        { component: Transform, data: { pos: [0, 0, 4] } },
+        { component: Camera, data: perspective({ fov: Math.PI / 3, aspect: 96 / 64 }) },
+        { component: BarrelDistortion, data: { strength: 0.2, centerX: 0.5, centerY: 0.5 } },
+      )
+      .unwrap();
+    world.update(1 / 60).unwrap();
+
+    const mapping = extractSubmittedBarrelMapping(world, 96, 64, Number(camEntity));
+    expect(mapping.width).toBe(96);
+    expect(mapping.height).toBe(64);
+    expect(mapping.strength).toBeCloseTo(0.2, 6);
+    expect(mapping.centerX).toBeCloseTo(0.5, 6);
+    expect(mapping.centerY).toBeCloseTo(0.5, 6);
+  });
+
+  it('tracks dynamic geometry prepare, accept, and frame receipt publication', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const meshA = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
+    const meshB = assets.create(createPrimitiveMesh('quad').unwrap()).unwrap();
+    const entity = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: meshA } },
+        { component: MeshRenderer, data: { materials: [] } },
+      )
+      .unwrap();
+    const controller = createKernelDynamicGeometryController({
+      getGeneration: () => 1,
+      getAttachedWorld: () => world,
+      getAssets: () => assets,
+    });
+    const prepared = controller
+      .prepareDynamicGeometry({
+        world,
+        entity: Number(entity),
+        meshHandle: meshB,
+        revision: 1,
+      })
+      .unwrap();
+    expect(controller.dynamicGeometryReceipt(prepared)).toBeUndefined();
+    const accepted = controller.acceptDynamicGeometry(prepared, { world, fixedStep: 1 }).unwrap();
+    expect(world.get(entity, MeshFilter).unwrap().assetHandle).toBe(meshB);
+    controller.onFrameSubmitted(world, { frameId: 5, deviceGeneration: 1 });
+    expect(controller.dynamicGeometryReceipt(accepted)).toMatchObject({
+      frameId: 5,
+      recordStageConsumed: true,
+    });
+    controller.reset();
+    assets.dispose();
+  });
+
+  it('keeps readShaderManifest non-blocking and validates tightly packed premultiplied RGBA8 UI paint', async () => {
+    let resolveManifest!: (text: string) => void;
+    const onText = vi.fn();
+    const handle = startNonBlockingShaderManifest(
+      {
+        shaderManifestUrl: '/deferred.json',
+        readShaderManifest: () =>
+          new Promise<string>((resolve) => {
+            resolveManifest = resolve;
+          }),
+      },
+      onText,
+    );
+    expect(handle.isReady()).toBe(false);
+    resolveManifest('{"templates":{}}');
+    const settled = await handle.initialization;
+    expect(settled.ok).toBe(true);
+    expect(handle.isReady()).toBe(true);
+    expect(onText).toHaveBeenCalledWith('{"templates":{}}');
+
+    expect(() => validateUiRgba8PaintBytes(new Uint8Array(10), 4, 4)).toThrow(
+      'UI paint must return tightly packed premultiplied sRGB RGBA8',
+    );
+    expect(validateUiRgba8PaintBytes(new Uint8Array(64), 4, 4).byteLength).toBe(64);
+  });
+
+  it('normalizes fallback 8-bit linear-hdr readbacks to packed rgba16float and preserves native rgba16float', () => {
+    const nativePixels = new Uint8Array(16);
+    const nativeRes = normalizeLinearHdrReadback({
+      width: 2,
+      height: 1,
+      format: 'rgba16float',
+      pixels: nativePixels,
+    });
+    expect(nativeRes.pixels).toBe(nativePixels);
+    expect(nativeRes.format).toBe('rgba16float');
+
+    // 2x1 rgba8unorm: [255, 0, 128, 255] and [0, 255, 0, 0]
+    const rgbaRes = normalizeLinearHdrReadback({
+      width: 2,
+      height: 1,
+      format: 'rgba8unorm',
+      pixels: new Uint8Array([255, 0, 128, 255, 0, 255, 0, 0]),
+    });
+    expect(rgbaRes.format).toBe('rgba16float');
+    expect(rgbaRes.pixels.byteLength).toBe(16);
+    const view = new DataView(rgbaRes.pixels.buffer);
+    // 1.0 in IEEE-754 float16 = 0x3c00, 0.0 = 0x0000, ~0.502 = 0x3804
+    expect(view.getUint16(0, true)).toBe(0x3c00);
+    expect(view.getUint16(2, true)).toBe(0x0000);
+    expect(view.getUint16(4, true)).toBeGreaterThanOrEqual(0x3800);
+    expect(view.getUint16(6, true)).toBe(0x3c00);
+    expect(view.getUint16(8, true)).toBe(0x0000);
+    expect(view.getUint16(10, true)).toBe(0x3c00);
+    expect(view.getUint16(12, true)).toBe(0x0000);
+    expect(view.getUint16(14, true)).toBe(0x0000);
+
+    // bgra8unorm swaps R and B channels
+    const bgraRes = normalizeLinearHdrReadback({
+      width: 1,
+      height: 1,
+      format: 'bgra8unorm',
+      pixels: new Uint8Array([0, 0, 255, 255]),
+    });
+    const bgraView = new DataView(bgraRes.pixels.buffer);
+    expect(bgraView.getUint16(0, true)).toBe(0x3c00); // R = 1.0
+    expect(bgraView.getUint16(4, true)).toBe(0x0000); // B = 0.0
+  });
+
+  it('reports true consolidated executed graph pass names without fabricated compat maps', () => {
+    const executed = [
+      'standard-forward-opaque',
+      'post-scene-color-half',
+      'bloom-prefilter',
+      'bloom-down-1',
+      'bloom-down-2',
+      'bloom-up-2',
+      'bloom-up-1',
+      'bloom-up-0',
+      'standard-grade',
+      '__compat-capture.standard-grade-output',
+      'smaa-blend',
+      'standard-encode',
+      'standard-final',
+    ];
+    expect(collectExecutedCompatPassNames(executed)).toEqual([
+      'standard-forward-opaque',
+      'main',
+      'post-scene-color-half',
+      'bloom-prefilter',
+      'bloom-down-1',
+      'bloom-down-2',
+      'bloom-up-2',
+      'bloom-up-1',
+      'bloom-up-0',
+      'standard-grade',
+      'smaa-blend',
+      'standard-encode',
+      'standard-final',
+      'forward-display-draws',
+    ]);
+    expect(
+      collectExecutedCompatPassNames([
+        'standard-forward-opaque',
+        'smaa-edges',
+        'smaa-weights',
+        'smaa-blend',
+      ]).filter((n) => n.startsWith('smaa-')),
+    ).toEqual([
+      'smaa-area-upload',
+      'smaa-search-upload',
+      'smaa-edges',
+      'smaa-weights',
+      'smaa-blend',
+    ]);
+    expect(
+      collectExecutedCompatPassNames([
+        'standard-forward-opaque',
+        'standard-transparent-pre',
+        'standard-transmission-copy-1',
+        'standard-transmission-mipgen-1',
+        'standard-transmission-back',
+        'standard-transmission-copy-2',
+        'standard-transmission-mipgen-2',
+        'standard-forward-transparent',
+      ]),
+    ).toEqual([
+      'standard-forward-opaque',
+      'main',
+      'transparent-before-transmission',
+      'transmission-backdrop-pre-copy',
+      'transmission-backdrop-pre-mip',
+      'transmission-backs',
+      'transmission-backdrop-copy',
+      'transmission-backdrop-mip',
+      'transmission-forward',
+      'forward-display-draws',
+    ]);
+    expect(
+      mapCompatOutputGraphPassNames(
+        [
+          'standard-hdr-readback',
+          'standard-grade',
+          'barrel-distortion',
+          'standard-ldr-readback',
+          'standard-encode',
+          'standard-final',
+          'standard-readback',
+        ],
+        ['linear-hdr', 'linear-ldr', 'final-display'],
+      ),
+    ).toEqual([
+      'linear-hdr-observation',
+      'standard-grade',
+      'barrel-distortion',
+      'linear-ldr-observation',
+      'standard-encode',
+      'standard-final',
+      'final-display-observation',
+    ]);
+
+    expect(isBloomGraphPassName('bloom-prefilter')).toBe(true);
+    expect(isBloomGraphPassName('bloom-down-1')).toBe(true);
+    expect(isBloomGraphPassName('bloom-up-0')).toBe(true);
+    expect(isBloomGraphPassName('bloom-downsample')).toBe(true);
+    expect(isBloomGraphPassName('post-scene-color-half')).toBe(false);
+    expect(isBloomGraphPassName('standard-grade')).toBe(false);
+
+    const timing = buildTimingObservationFromData(
+      {
+        frameId: 1,
+        deviceGeneration: 1,
+        graphGeneration: 1,
+        backendKind: 'webgpu',
+        passNames: ['post-scene-color-half', 'bloom-prefilter', 'bloom-down-1', 'standard-grade'],
+        handle: undefined,
+      },
+      {
+        timestampPeriodNanoseconds: 1,
+        passCapacity: 16,
+        droppedPassCount: 0,
+        passes: [
+          {
+            labelId: 1,
+            passKind: 'raster',
+            executionIndex: 0,
+            beginningTick: 0n,
+            endTick: 100n,
+            durationNanoseconds: 100,
+            equalTicks: false,
+            invertedTicks: false,
+          },
+          {
+            labelId: 2,
+            passKind: 'raster',
+            executionIndex: 1,
+            beginningTick: 100n,
+            endTick: 250n,
+            durationNanoseconds: 150,
+            equalTicks: false,
+            invertedTicks: false,
+          },
+          {
+            labelId: 3,
+            passKind: 'raster',
+            executionIndex: 2,
+            beginningTick: 250n,
+            endTick: 350n,
+            durationNanoseconds: 100,
+            equalTicks: false,
+            invertedTicks: false,
+          },
+          {
+            labelId: 4,
+            passKind: 'raster',
+            executionIndex: 3,
+            beginningTick: 350n,
+            endTick: 500n,
+            durationNanoseconds: 150,
+            equalTicks: false,
+            invertedTicks: false,
+          },
+        ],
+      },
+    );
+    expect(timing.status).toBe('complete');
+    if (timing.status === 'complete') {
+      expect(timing.frame.passes.map((p) => p.passName)).toEqual([
+        'post-scene-color-half',
+        'bloom-prefilter',
+        'bloom-down-1',
+        'standard-grade',
+      ]);
+    }
+  });
+
+  it('wires outputDither, outputContract, outputColorSpace, and premultipliedAlpha policy overrides', () => {
+    const policy = createStandardCompatOutputPolicy();
+    const defaultProfile = { renderPath: 'forward' as const };
+    expect(buildStandardOutputWorldOptions(policy, defaultProfile, 'srgb')).toEqual({
+      outputColorSpace: 'srgb',
+      portableOutputContract: false,
+      outputDither: true,
+      outputContract: 'standard-output-v2',
+    });
+
+    const requestedSpace = applyStandardCompatOutputPolicy(policy, {
+      outputDither: false,
+      outputContract: 'standard-output-v1',
+      outputColorSpace: 'display-p3',
+      premultipliedAlpha: true,
+    });
+    expect(requestedSpace).toBe('display-p3');
+    expect(buildStandardOutputWorldOptions(policy, defaultProfile, 'display-p3')).toEqual({
+      outputColorSpace: 'display-p3',
+      portableOutputContract: true,
+      outputDither: false,
+      outputContract: 'standard-output-v1',
+      premultipliedAlpha: true,
+    });
+
+    // Calling configureStandard(undefined) resets policy overrides cleanly.
+    expect(applyStandardCompatOutputPolicy(policy, undefined)).toBeUndefined();
+    expect(buildStandardOutputWorldOptions(policy, defaultProfile, 'srgb')).toEqual({
+      outputColorSpace: 'srgb',
+      portableOutputContract: false,
+      outputDither: true,
+      outputContract: 'standard-output-v2',
+    });
+  });
+  it('distinguishes explicit profile AO configs (including forward ssao) from inherited default profile spreads', () => {
+    expect(isExplicitProfileAoConfig(undefined)).toBe(false);
+    expect(isExplicitProfileAoConfig(DEFAULT_STANDARD_PROFILE.ambientOcclusion)).toBe(false);
+    expect(
+      isExplicitProfileAoConfig(Object.freeze({ enabled: true, method: 'ssao' as const })),
+    ).toBe(false);
+    expect(isExplicitProfileAoConfig({ enabled: true, method: 'ssao' })).toBe(true);
+    expect(isExplicitProfileAoConfig({ enabled: true, method: 'gtao' })).toBe(true);
+    expect(isExplicitProfileAoConfig({ enabled: false, method: 'ssao' })).toBe(false);
+
+    const gtaoState = createCompatGtaoState();
+    let currentAo = DEFAULT_STANDARD_PROFILE.ambientOcclusion;
+    // Spreading inspect().profile without replacing ambientOcclusion keeps explicitProfileAo false.
+    updateExplicitProfileAoState(gtaoState, currentAo, currentAo);
+    expect(gtaoState.explicitProfileAo).toBe(false);
+
+    // Explicitly passing { enabled: true, method: 'ssao' } (unlit-ao) activates explicitProfileAo.
+    const explicitSsao = { enabled: true, method: 'ssao' as const };
+    updateExplicitProfileAoState(gtaoState, explicitSsao, currentAo);
+    currentAo = explicitSsao;
+    expect(gtaoState.explicitProfileAo).toBe(true);
+
+    // Subsequent unrelated profile spread preserves explicitProfileAo = true.
+    updateExplicitProfileAoState(gtaoState, currentAo, currentAo);
+    expect(gtaoState.explicitProfileAo).toBe(true);
+
+    // Resetting to DEFAULT_STANDARD_PROFILE.ambientOcclusion or enabled: false clears it.
+    updateExplicitProfileAoState(gtaoState, DEFAULT_STANDARD_PROFILE.ambientOcclusion, currentAo);
+    expect(gtaoState.explicitProfileAo).toBe(false);
+  });
+});

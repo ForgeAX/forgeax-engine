@@ -69,3 +69,21 @@ Loading, edits and source evidence follow the [managed asset contract](../assets
 `apps/hello/text` demonstrates labels, multiline text, HDR tint and depth occlusion. Its Dawn smoke requires 60 completed frames and visible glyph pixels; `FALSIFY=atlas-empty` must remove those pixels. Managed runtime tests additionally cover Font-only Worker updates, fixed old/new geometry, GPU eviction and picking.
 
 Atlas PNG output uses Image’s `encodePng`; font baking owns glyph/atlas semantics.
+
+## Glyph layout
+
+```ts
+import { layoutGlyphText, buildGlyphMeshAsset } from '@forgeax/engine/font';
+const mesh = buildGlyphMeshAsset(layoutGlyphText(font, text, fontSize));
+```
+
+`layoutGlyphText` returns `GlyphLayoutResult` directly: canonical attribute arrays, triangle indices and a conservative anchor radius. The pure kernel uses current Font metrics, newline advance and optional `notdef`. It selects 32-bit indices when glyph vertices exceed the 16-bit range. `buildGlyphMeshAsset` packs those arrays through Geometry and supplies submesh metadata and a conservative cube AABB; it performs no asset registration.
+
+Render's native Glyph source uses this kernel during actual view layout. Picking uses it during actual queries. Font publication does not enumerate labels, maintain a global Font cap, or bake World-owned Mesh/Material assets.
+
+| Symbol | Purpose |
+|:--|:--|
+| `layoutGlyphText(font, text, fontSize)` | Pure geometry layout |
+| `buildGlyphMeshAsset(layout)` | Canonical Mesh POD projection |
+| `conservativeCubeAabb(radius)` | Billboard-safe local bounds |
+| `GlyphLayoutResult` | Vertices, indices and radius |

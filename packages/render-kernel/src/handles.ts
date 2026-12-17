@@ -1,10 +1,11 @@
-// 32-bit generational handles (`generation:12 | slot:20`, 0 = invalid sentinel).
+// 32-bit renderer handles (`tag:1 | generation:11 | slot:20`, 0 = invalid sentinel).
 
 export const INVALID_HANDLE = 0 as const;
 export const HANDLE_SLOT_BITS = 20;
 export const HANDLE_SLOT_MASK = (1 << HANDLE_SLOT_BITS) - 1;
-export const HANDLE_GEN_MASK = 0x0fff;
+// The high bit is reserved for frame-local texture handles in command streams.
 export const TEMP_TEXTURE_TAG_BIT = 0x8000_0000;
+export const HANDLE_GEN_MASK = (TEMP_TEXTURE_TAG_BIT - 1) >>> HANDLE_SLOT_BITS;
 
 export type MeshId = number & { readonly __kernelBrand: 'MeshId' };
 export type TextureId = number & { readonly __kernelBrand: 'TextureId' };
@@ -79,7 +80,7 @@ export class GenerationalSlotTable<T> {
   }
 
   get(handle: number): T | undefined {
-    if (handle === INVALID_HANDLE) return undefined;
+    if (handle === INVALID_HANDLE || isTempTextureHandle(handle)) return undefined;
     const slot = kernelHandleSlot(handle);
     if (slot >= this.values.length) return undefined;
     if (this.generations[slot] !== kernelHandleGeneration(handle)) return undefined;
@@ -87,7 +88,7 @@ export class GenerationalSlotTable<T> {
   }
 
   check(handle: number): SlotLookupError | undefined {
-    if (handle === INVALID_HANDLE) return 'invalid';
+    if (handle === INVALID_HANDLE || isTempTextureHandle(handle)) return 'invalid';
     const slot = kernelHandleSlot(handle);
     if (slot >= this.values.length) return 'invalid';
     if (this.generations[slot] !== kernelHandleGeneration(handle)) return 'stale';

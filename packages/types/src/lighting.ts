@@ -6,7 +6,7 @@ export const IES_PROFILE_WIDTH = 256;
 export const IES_PROFILE_HEIGHT = 128;
 /** Bytes per little-endian float16 sample in a cooked IES profile. */
 export const IES_PROFILE_BYTES_PER_SAMPLE = 2;
-/** Minimum valid LightProbe radius in world units. */
+/** Minimum positive lighting distance/radius epsilon in world units. */
 export const R_MIN = 1e-4;
 
 /** Build-time cooked LM-63 Type C photometric profile. */

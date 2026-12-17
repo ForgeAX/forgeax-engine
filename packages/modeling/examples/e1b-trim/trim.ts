@@ -1,7 +1,7 @@
-import { curvePoint } from '../../src/brep/curves.ts';
+import { curvePoint } from '../../src/brep/surfaces.ts';
 import { type IntersectionBranch, intersectSurfaces } from '../../src/brep/intersect.ts';
-import { classifyOnFace, faceTrim } from '../../src/brep/trim-face.ts';
-import { cutBranch } from '../../src/brep/trim-span.ts';
+import { classifyOnFace, faceTrim } from '../../src/brep/intersect.ts';
+import { cutBranch } from '../../src/brep/intersect.ts';
 import type { Shape, Surface } from '../../src/brep/types.ts';
 import { cylinderOnTop } from './sources.ts';
 

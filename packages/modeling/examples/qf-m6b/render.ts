@@ -6,7 +6,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { extrude } from '../../src/brep/build.ts';
 import { measure } from '../../src/brep/measure.ts';
-import { applyPattern, linearPattern } from '../../src/brep/pattern.ts';
+import { applyPattern, linearPattern } from '../../src/brep/build.ts';
 import { quadrangulate } from '../../src/brep/quad.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { must } from '../brep-heal/damage.ts';

@@ -1,0 +1,1 @@
+@group(0) @binding(__FX_TPL_0__) var sourceDepthMultisampled : texture_depth_multisampled_2d;

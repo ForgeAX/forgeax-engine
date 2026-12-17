@@ -1,8 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import { box, cylinder } from '../../src/brep/build.ts';
-import { housing } from '../../src/brep/housing.ts';
-import { IDENTITY_PLACEMENT, transformShape } from '../../src/brep/transform.ts';
+import { housing } from '../../src/brep/build.ts';
+import { IDENTITY_PLACEMENT, transformShape } from '../../src/brep/build.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import {

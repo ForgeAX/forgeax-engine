@@ -31,6 +31,7 @@ export function dawnRendererFixture(materialPrograms?: () => Promise<readonly st
         renderer: new WebGPURenderer({
           canvas: surface.canvas as unknown as OffscreenCanvas,
           forgeax: {
+            headless: true,
             ...(programs === undefined ? {} : { materialPrograms: programs }),
             bundler: { shaderManifestUrl: shaderManifestUrl(manifest) },
           },

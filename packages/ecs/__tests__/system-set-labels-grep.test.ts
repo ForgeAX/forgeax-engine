@@ -11,7 +11,6 @@ const schedulerSources = [
   'packages/scene/src/systems/propagate-transforms.ts',
   'packages/animation/src/systems/advance-animation-player.ts',
   'packages/input/src/frame-start-scan-system.ts',
-  'packages/state/src/register-plugin.ts',
   'packages/physics-rapier2d/src/rapier-physics-world-2d.ts',
   'packages/physics-rapier3d/src/rapier-physics-world-3d.ts',
 ];

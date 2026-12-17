@@ -1,9 +1,5 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
+import { align8, reviveNumber, textDecoder, textEncoder } from './ffi-codec';
 import type {
   RustFfDomainOutcome,
   RustFfErrorPayload,
@@ -20,13 +16,11 @@ import {
   type RustNurbsPatchSide,
   type RustNurbsSurface,
 } from './nurbs';
+import { invokeModelingRpc, prependU64 } from './protocol';
 import type { RustFxemNames } from './query-export';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { err, KernelError, type KernelResult, ok } from './result';
 
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
-
-// ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/freeform_tess.rs) ----
+// ---- Wire Constants (matched with packages/modeling-kernel/rust/crates/kernel-wasm/src/freeform_tess.rs) ----
 
 const DOMAIN_REGION_KIND_UV = 0;
 const DOMAIN_REGION_KIND_VIEW = 1;
@@ -189,55 +183,12 @@ export interface RustFfSplitAlongResult {
 
 // ---- Low-Level WASM & Binary Staging Helpers --------------------------------
 
-function align8(n: number): number {
-  return ((n + 7) & ~7) >>> 0;
-}
-
-function reviveNumber(_key: string, value: unknown): unknown {
-  if (value === 'Infinity') return Number.POSITIVE_INFINITY;
-  if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
-  if (value === 'NaN') return Number.NaN;
-  return value;
-}
-
 function isNonNegU32Int(v: number): boolean {
   return Number.isInteger(v) && v >= 0 && v <= 0xffff_ffff;
 }
 
-function requireFreeformTessWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustFfErrorPayload {
-  return JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustFfErrorPayload;
+function decodeDomainError(bytes: Uint8Array): RustFfErrorPayload {
+  return JSON.parse(textDecoder.decode(bytes)) as RustFfErrorPayload;
 }
 
 function invalidArgOutcome<T = never>(
@@ -256,19 +207,15 @@ function invalidArgOutcome<T = never>(
   });
 }
 
-function invokeBlob<T>(
+function invokeFfTessRpc<T>(
+  method: `rpc.ff_tess.${string}`,
   packet: Uint8Array,
-  call: (wasm: ModelingKernelWasmExports, ptr: number, len: number) => number,
   decode: (raw: Uint8Array) => T,
 ): KernelResult<RustFfDomainOutcome<T>> {
-  const loaded = requireFreeformTessWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ptr = stageBytes(wasm, packet);
-  const status = call(wasm, ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decode(readLastBlobBytes(wasm)) });
+  const res = invokeModelingRpc(method, packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: decodeDomainError(res.value.bytes) });
+  return ok({ ok: true, value: decode(res.value.bytes) });
 }
 
 function concatPackets(parts: readonly Uint8Array[]): Uint8Array {
@@ -784,11 +731,7 @@ export function rustFfAppendSurface(
 ): KernelResult<RustFfDomainOutcome<RustFfAppendSurfaceResult>> {
   const encoded = encodeAppendSurfacePayload(inputFxem ?? new Uint8Array(0), options);
   if (!encoded.ok) return invalidArgOutcome(encoded.expected, encoded.detail);
-  return invokeBlob(
-    encoded.bytes,
-    (wasm, ptr, len) => wasm.mk_ff_tess_append_surface(ptr, len),
-    decodeAppendSurfaceOutput,
-  );
+  return invokeFfTessRpc('rpc.ff_tess.append_surface', encoded.bytes, decodeAppendSurfaceOutput);
 }
 
 /**
@@ -804,14 +747,16 @@ export function rustFreeformAppendSurfaceMesh(
   }
   const encoded = encodeAppendSurfacePayload(new Uint8Array(0), options);
   if (!encoded.ok) return invalidArgOutcome(encoded.expected, encoded.detail);
-  const wasm = mesh.wasm;
-  const ptr = stageBytes(wasm, encoded.bytes);
-  const status = wasm.mk_ff_tess_append_surface_mesh(mesh.rawHandle, ptr, encoded.bytes.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
+  const res = invokeModelingRpc(
+    'rpc.ff_tess.append_surface_mesh',
+    prependU64(mesh.rawHandle, encoded.bytes),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: decodeDomainError(res.value.bytes) });
   mesh.syncAfterExternalWrite();
   const meta = JSON.parse(
-    textDecoder.decode(readLastBlobBytes(wasm)),
+    textDecoder.decode(res.value.bytes),
     reviveNumber,
   ) as RustFfAppendSurfaceMeshResult;
   return ok({ ok: true, value: meta });
@@ -925,9 +870,5 @@ export function rustFfSplitAlong(
 ): KernelResult<RustFfDomainOutcome<RustFfSplitAlongResult>> {
   const encoded = encodeSplitAlongPayload(patch, cut, options);
   if (!encoded.ok) return invalidArgOutcome(encoded.expected, encoded.detail);
-  return invokeBlob(
-    encoded.bytes,
-    (wasm, ptr, len) => wasm.mk_ff_tess_split_along(ptr, len),
-    decodeSplitAlongOutput,
-  );
+  return invokeFfTessRpc('rpc.ff_tess.split_along', encoded.bytes, decodeSplitAlongOutput);
 }

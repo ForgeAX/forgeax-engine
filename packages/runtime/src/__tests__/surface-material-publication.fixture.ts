@@ -22,9 +22,8 @@ import type {
 } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { loadBackendPack } from '../backend-selection';
 import { createDevImportTransport } from '../dev-import-transport';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';
 import type { SurfaceMaterialPublicationValue } from './material-publication.server';
 import {
@@ -170,11 +169,9 @@ export async function verifySurfaceMaterialPublication(options: {
     addEventListener() {},
     removeEventListener() {},
   };
-  const backend = await loadBackendPack({});
-  if (!backend.ok) throw backend.error;
   const constructed = await constructRuntimeRendererHost(
     canvas,
-    { rhi: backend.value.rhi },
+    {},
     {
       shaderManifestUrl: options.shaderManifestUrl,
       importTransport: createDevImportTransport(options.binding),
@@ -787,7 +784,7 @@ export async function verifySurfaceMaterialPublication(options: {
     for (const page of pages) page.release();
     lease?.dispose();
     stopRenderer();
-    renderer.dispose();
+    await renderer.dispose();
     target?.destroy();
   }
 }

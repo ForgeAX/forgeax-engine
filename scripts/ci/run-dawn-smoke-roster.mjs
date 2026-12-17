@@ -35,8 +35,31 @@ export function parseSmokeFrameBudget(value = SMOKE_MIN_FRAMES) {
   return Number(value);
 }
 
+// Curated 12-app PR Core 60-frame Dawn smoke subset covering every major engine
+// capability (triangle, glTF, skinning, FBX, custom shader, compressed textures,
+// bloom, TAA, physics, audio, CSM shadows, transmission/refraction).
+// Nightly runs the complete 71-app roster via --scope sharded.
+export const CORE_SMOKE_PACKAGES = new Set([
+  '@forgeax/hello-triangle',
+  '@forgeax/hello-gltf',
+  '@forgeax/hello-skin',
+  '@forgeax/hello-fbx-skin',
+  '@forgeax/hello-custom-shader',
+  '@forgeax/hello-compressed-texture',
+  '@forgeax/hello-bloom',
+  '@forgeax/hello-taa',
+  '@forgeax/hello-physics',
+  '@forgeax/hello-audio',
+  '@forgeax/app-learn-render-5-advanced-lighting-3-3-csm',
+  '@forgeax/app-learn-render-6-pbr-4-transmission-refraction',
+]);
+
 export function selectSmokeEntries(resolved, scope = 'sharded') {
   if (scope === 'sharded') return resolved.runnableGates ?? resolved.runnable;
+  if (scope === 'core') {
+    const gates = resolved.runnableGates ?? resolved.runnable;
+    return gates.filter((entry) => CORE_SMOKE_PACKAGES.has(entry.package));
+  }
   if (scope === 'full')
     return [...resolved.runnable, ...resolved.independent].filter(
       (entry) => entry.classification !== 'supplemental',
@@ -307,7 +330,7 @@ const defaultSmokeGateSeconds = 11;
 // Reserve the fixed steps so the longest job improves in each complete replay
 // (45609245746, 45814612938 and 45859608750). Retain this flexible work
 // assignment when moving the complete Bloom and M7 owners to lane 1.
-const smokeFixedSeconds = [580, 677, 815, 501];
+const smokeFixedSeconds = [90, 0, 0, 0];
 const bevySmokeSeconds = new Map([
   ['clearcoat', 26],
   ['fog', 169],
@@ -1339,7 +1362,8 @@ export function parseCli(argv) {
       options.frames = parseSmokeFrameBudget(argv[++index]);
     } else if (arg === '--scope') {
       options.scope = argv[++index];
-      if (!['sharded', 'full'].includes(options.scope)) throw new Error('invalid smoke scope');
+      if (!['core', 'sharded', 'full'].includes(options.scope))
+        throw new Error('invalid smoke scope');
     } else if (arg === '--roots') {
       options.roots = [];
       while (argv[index + 1] !== undefined && !argv[index + 1].startsWith('--'))

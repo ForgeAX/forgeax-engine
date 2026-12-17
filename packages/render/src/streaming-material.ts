@@ -4,8 +4,18 @@ import {
   materialUsesSpriteGeometry,
   runtimeMaterialShaderIdForMaterial,
 } from './material-resource';
-import { isMediumMaterial } from './record/material-pass-selection';
 import { standardTransmissionValue } from './transmission/projection';
+
+function isMediumMaterial(material: {
+  readonly surfaceModel?: string | undefined;
+  readonly materialShaderId?: string | undefined;
+}): boolean {
+  return (
+    material.surfaceModel === 'single-layer-medium' ||
+    material.surfaceModel === 'single-layer-water' ||
+    material.materialShaderId === 'forgeax::single-layer-medium'
+  );
+}
 
 export type StreamingMaterialRejection =
   | 'blended-material'

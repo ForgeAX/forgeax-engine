@@ -43,7 +43,7 @@ const manifestBody = readShaderManifestText(resolve(distRoot, 'shaders', 'manife
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (error) {
   fail(`webgpu import failed: ${error instanceof Error ? error.message : String(error)}`);
 }
@@ -93,7 +93,7 @@ function ensureRenderTarget(device, format) {
   renderTarget ??= device.createTexture({
     size: { width, height, depthOrArrayLayers: 1 },
     format,
-    usage: 0x10 | 0x01,
+    usage: 0x10 | 0x01 | 0x02,
     viewFormats: ['rgba8unorm-srgb'],
   });
   return renderTarget;

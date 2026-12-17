@@ -101,27 +101,6 @@ export function depthOfFieldRequestFailure(
   });
 }
 
-/**
- * Resolve the params used by a frame when authoring validation failed.
- * Invalid/unsupported requests stay visible as errors, but an already
- * accepted DoF graph must keep receiving its last-known-good UBO until the
- * author submits a valid replacement or explicitly removes the component.
- */
-export function resolveDepthOfFieldFrameParams(
-  requested: DepthOfFieldParams | undefined,
-  requestFailure: DepthOfFieldRequestFailure | undefined,
-  accepted: DepthOfFieldParams | undefined,
-): DepthOfFieldParams | undefined {
-  if (requested !== undefined) return requested;
-  if (
-    requestFailure === undefined ||
-    requestFailure.code === 'depth-of-field-orthographic-unsupported'
-  ) {
-    return undefined;
-  }
-  return accepted;
-}
-
 export type DepthOfFieldCameraInput = Pick<CameraSnapshot, 'projection' | 'fov' | 'near' | 'far'>;
 
 function invalid(

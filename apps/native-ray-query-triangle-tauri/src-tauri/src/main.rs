@@ -1,4 +1,4 @@
-use forgeax_rhi_wgpu_native::{
+use forgeax_wgpu_ray_query::{
     FrameEvidence, NativeCapabilities, NativeError, RayQueryRenderer, RendererConfig, WGPU_VERSION,
 };
 use serde::Serialize;

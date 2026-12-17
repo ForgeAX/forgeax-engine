@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { rustFxemSubdivideJob } from '@forgeax/modeling-kernel';
+import { rustFxemSubdivideJob } from '@forgeax/modeling-kernel/poly';
 import { fullOpErrorToModelingError } from '../bevel';
 import type { ModelingError } from '../errors';
 import { kernelErrorToModelingError } from '../mesh-store-rust';

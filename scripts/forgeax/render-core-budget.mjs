@@ -59,26 +59,24 @@ const STATIC_FORBIDDEN_PATTERNS = [
   'RenderFeatureGraphBufferRegistry',
   'RenderFeatureGpuWorkResolver',
   'format: string',
-  '@forgeax/engine-audio-webaudio',
+  '@forgeax/engine-audio/webaudio',
   '@forgeax/engine-input',
   '@forgeax/engine-plugin',
-  '@forgeax/engine-debug-draw',
-  '@forgeax/engine-rhi-webgpu',
-  '@forgeax/engine-rhi-wgpu',
-  '@forgeax/engine-rhi-null',
+  '@forgeax/engine-render/debug-draw',
+  '@forgeax/engine-rhi-debug/webgpu-adapter',
+  '@forgeax/engine-rhi-debug/null-adapter',
   'expect(true).toBe(true)',
   'describe.skipIf',
   'passWithNoTests',
 ];
 
 const HOST_BACKEND_PACKAGES = new Set([
-  '@forgeax/engine-audio-webaudio',
-  '@forgeax/engine-debug-draw',
+  '@forgeax/engine-audio/webaudio',
+  '@forgeax/engine-render/debug-draw',
   '@forgeax/engine-input',
   '@forgeax/engine-plugin',
-  '@forgeax/engine-rhi-null',
-  '@forgeax/engine-rhi-webgpu',
-  '@forgeax/engine-rhi-wgpu',
+  '@forgeax/engine-rhi-debug/null-adapter',
+  '@forgeax/engine-rhi-debug/webgpu-adapter',
 ]);
 
 const LEDGER_KINDS = ['deleted', 'derived', 'migrated', 'added'];
@@ -101,11 +99,6 @@ export const RENDER_CORE_LEDGER = {
     },
   ],
   migrated: [
-    {
-      id: 'dynamic-texture-device-adapter',
-      source: 'packages/render/src/assembly/factory.ts',
-      destination: 'packages/assets-runtime/src/dynamic-texture-store.ts',
-    },
     {
       id: 'glyph-pick-residency-owner',
       source: 'packages/render/src/record/render-resource-table.ts',
@@ -472,7 +465,9 @@ export async function collectBudgetInventory(rootDir = ROOT) {
   const internal = resolve(rootDir, 'packages/render/src/internal.ts');
   const construct = resolve(rootDir, 'packages/render/src/construct-renderer.ts');
   const rendererFiles = productionFiles.filter((path) =>
-    /(?:\/construct-renderer\.ts|\/assembly\/host-contract\.ts)$/u.test(path),
+    /(?:\/construct-renderer\.ts|\/assembly\/host-contract\.ts|\/internal\/host-contract\.ts|\/kernel\/kernel-render-host\.ts)$/u.test(
+      path,
+    ),
   );
   const rendererGroups = rendererFiles.length;
   const graph = buildImportGraph(productionFiles, sources);

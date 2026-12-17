@@ -2,7 +2,7 @@ import type { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { EngineContent } from '@forgeax/engine/content';
 import type { EntityHandle, World } from '@forgeax/engine/ecs';
 import { Visibility, VisibilityStateValue } from '@forgeax/engine/render';
-import { waterSceneSnapshot } from '@forgeax/engine/runtime';
+import { waterSceneSnapshot } from '@forgeax/engine/water/scene';
 import { Transform, WaterExclusionMode, WaterExclusionVolume } from '@forgeax/engine/scene';
 import type { AssetHandle, WaterBodyAsset } from '@forgeax/engine/types';
 import type { WaterSystem } from '@forgeax/engine/water';

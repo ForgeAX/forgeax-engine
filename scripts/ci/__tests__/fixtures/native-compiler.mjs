@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { resolveAsset } from '../../../../packages/wgpu-wasm/scripts/content-key.mjs';
+import { resolveAsset } from '../../../../packages/render-wasm/scripts/content-key.mjs';
 
 export function nativeFingerprint(manifest) {
   const { schemaVersion, sourceContentKey, artifactSha256, glueSha256, toolchain, dependencies } =
@@ -25,8 +25,8 @@ export async function nativeBundle(f, directory, label) {
   };
   manifest.compilerFingerprint = nativeFingerprint(manifest);
   rmSync(directory, { recursive: true, force: true });
-  f.write(join(directory, 'wgpu_wasm_bg.wasm'), wasm);
-  f.write(join(directory, 'wgpu_wasm.js'), glue);
+  f.write(join(directory, 'render_wasm_bg.wasm'), wasm);
+  f.write(join(directory, 'render_wasm.js'), glue);
   f.write(join(directory, 'package.json'), '{"type":"module"}');
   f.write(join(directory, 'provenance.json'), JSON.stringify(manifest));
 }

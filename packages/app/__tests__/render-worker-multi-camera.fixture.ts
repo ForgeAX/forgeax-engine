@@ -5,9 +5,8 @@ import {
   buildFrameModel,
   decodeTape,
   openReplay,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import type { ExecutionInspectResultMessage } from '../src/execution/protocol';
@@ -212,7 +211,7 @@ export async function verifyRenderWorkerMultiCamera() {
       const encoder = tape.events.find((event) => event.kind === 'createCommandEncoder') as
         | { desc: { label: string } }
         | undefined;
-      expect(encoder?.desc.label).toBe('render-frame');
+      expect(encoder?.desc.label).toBe('forgeax-kernel-frame');
       // The issued capture receipt identifies the live image; diagnostic labels
       // stay stable across frames and never substitute for completion evidence.
       const capturedFrame = captured.frameId;
@@ -226,20 +225,15 @@ export async function verifyRenderWorkerMultiCamera() {
       app.pause().unwrap();
       await save(`${label}.rgba`, packed(live));
       const model = buildFrameModel(tape);
-      const work = model.works
-        .filter((item) =>
-          item.pipeline.shaders.some((shader) =>
-            shader.source?.includes('var picture: texture_2d'),
-          ),
-        )
-        .at(-1)!;
-      expect(tape.events.filter((event) => event.kind === 'submit')).toHaveLength(1);
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const device = (
-        await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-      ).unwrap();
+      // The frame's last draw into an attachment is the one that presents the composed views.
+      const work = model.works.filter((item) => item.attachments !== null).at(-1)!;
+      // One capture coalesces every view's command buffer into a single frame submit.
+      const submits = tape.events.filter((event) => event.kind === 'submit');
+      expect(submits).toHaveLength(1);
+      expect(submits[0]!.cmdHandleIds.length).toBeGreaterThan(1);
+      const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
       const replay = (
-        await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
+        await openReplay(tape, device)
       ).unwrap();
       try {
         const replayed = (

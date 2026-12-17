@@ -6,7 +6,7 @@ import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from '
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { sdkStage } from '../../../scripts/forgeax/sdk-stage.mjs';
+import { engineStage } from '../../../scripts/forgeax/engine-package-lib.mjs';
 
 const engine = resolve(process.env.FORGEAX_INDEPENDENT_ENGINE_PACKAGE ?? resolve(import.meta.dirname, '../../..', 'packages/engine'));
 const engineManifest = JSON.parse(await readFile(join(engine, 'package.json'), 'utf8'));
@@ -32,7 +32,7 @@ if (process.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT === '1') {
   process.env.FORGEAX_BROWSER_CI_VIEWPORT_HEIGHT = String(Math.max(240, Number.isFinite(requestedHeight) ? requestedHeight : 0));
 }
 const call = async (operation, args = []) => {
-  const result = await sdkStage(`independentRun.${operation}`, () =>
+  const result = await engineStage(`independentRun.${operation}`, () =>
     runUnifiedCli(['engine', 'run', ...operation.split('.'), '--root', root, '--json', ...args]),
   );
   assert.equal(result.ok, true, JSON.stringify(result));
@@ -53,7 +53,7 @@ try {
     )),
   }));
   console.error('Starting independent snapshot run');
-  const launched = await sdkStage('independentRun.launch', () =>
+  const launched = await engineStage('independentRun.launch', () =>
     promisify(execFile)(process.execPath, [join(engine, 'dist/bin/forgeax.mjs'), 'engine', 'run', 'start', '--root', root, '--headless', 'true', '--backend', 'software', '--json'], { maxBuffer: 1024 * 1024 }),
   );
   const result = JSON.parse(launched.stdout);

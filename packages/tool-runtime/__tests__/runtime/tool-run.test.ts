@@ -151,7 +151,7 @@ describe('ToolRun lexical state', () => {
       async () => 'done',
     );
     const terminal = await createToolRuntime([timed]).run(timed, 'root').terminal;
-    expect(terminal).toMatchObject({ outcome: 'succeeded', timing: { phases: { lookup: { status: 'observed', durationMs: expect.any(Number) }, lease: { status: 'observed', durationMs: expect.any(Number) }, execute: { status: 'observed', durationMs: expect.any(Number) }, finalize: { status: 'observed', durationMs: expect.any(Number) }, capture: { status: 'not-applicable' } } } });
+    expect(terminal).toMatchObject({ outcome: 'succeeded', timing: { phases: { lookup: { status: 'not-applicable' }, lease: { status: 'not-applicable' }, execute: { status: 'observed', durationMs: expect.any(Number) }, finalize: { status: 'observed', durationMs: expect.any(Number) }, capture: { status: 'not-applicable' } } } });
     if (terminal.outcome === 'succeeded') {
       expect(terminal.timing?.durationMs).toBeGreaterThanOrEqual(0);
       const execute = terminal.timing?.phases?.execute;

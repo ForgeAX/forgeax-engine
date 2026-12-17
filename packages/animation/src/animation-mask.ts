@@ -7,7 +7,7 @@ import {
   type Result,
   toShared,
 } from '@forgeax/engine-types';
-import { AnimationBlendError } from './blend-errors';
+import { AnimationBlendError } from './errors';
 import { isAnimationTargetId } from './target-id';
 
 export interface CompiledAnimationMask {

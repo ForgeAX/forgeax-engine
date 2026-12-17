@@ -1,0 +1,51 @@
+{
+  "name": "@forgeax/app-showcase-highlands",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "forgeax": {
+    "startupTimeoutMs": 300000,
+    "frameTimeoutMs": 120000,
+    "buildMemoryClass": "heavy",
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "Procedural showcase without a fixed release size budget."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "The highlands landscape is measured separately on a recorded GPU."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "No standalone numerical benchmark."
+      },
+      "gate": {
+        "enabled": true,
+        "command": "pnpm --filter @forgeax/app-showcase-highlands smoke:browser"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "Maintained concept-art showcase."
+      }
+    }
+  },
+  "scripts": {
+    "dev": "forgeax dev start",
+    "build": "forgeax project build",
+    "preview": "forgeax project preview",
+    "check": "forgeax project engine use-local ../../.. && forgeax project check",
+    "typecheck": "tsc --noEmit",
+    "smoke:browser": "forgeax project play scripts/smoke.mjs --release --dist dist --viewports 384x216 --timeout-ms 600000 --json"
+  },
+  "dependencies": {
+    "@forgeax/engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.40",
+    "playwright": "1.63.0",
+    "typescript": "6.0.3"
+  },
+  "license": "Apache-2.0",
+  "description": "A procedural coastal highlands showcase featuring a reservoir loch, hydroelectric dam, survey rover, conifer forest, atmospheric sky and dual key-shot framing."
+}

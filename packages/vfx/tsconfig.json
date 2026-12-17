@@ -26,6 +26,21 @@
     },
     {
       "path": "../types"
+    },
+    {
+      "path": "../render"
+    },
+    {
+      "path": "../render-kernel"
+    },
+    {
+      "path": "../scene"
+    },
+    {
+      "path": "../rhi-debug"
+    },
+    {
+      "path": "../math"
     }
   ],
   "exclude": [

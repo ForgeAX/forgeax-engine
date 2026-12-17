@@ -11,18 +11,19 @@ function sphere(): Model {
 
 function withSeam(): Model {
   const m = sphere();
-  const mesh = m.editMesh;
-  const e = mesh.edges()[100] as number;
-  mesh.eFlags[e] = (mesh.eFlags[e] as number) | EDGE_SEAM;
+  const e = m.editMesh.edges()[100] as number;
+  const views = m.store.views();
+  views.eFlags[e] = (views.eFlags[e] as number) | EDGE_SEAM;
   return m;
 }
 
 function withMaterials(): Model {
   const m = sphere();
-  const mesh = m.editMesh;
-  const steel = mesh.nameIndex(mesh.materialNames, 'steel');
+  const store = m.store;
+  const steel = store.internMaterial('steel');
+  const views = store.views();
   let n = 0;
-  for (const f of mesh.faces()) if (n++ % 7 === 0) mesh.fMaterial[f] = steel;
+  for (const f of m.editMesh.faces()) if (n++ % 7 === 0) views.fMaterial[f] = steel;
   return m;
 }
 

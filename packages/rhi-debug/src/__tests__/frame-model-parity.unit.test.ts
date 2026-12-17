@@ -407,6 +407,112 @@ describe('FrameModel canonical projection', () => {
     ]);
   });
 
+  it('projects dynamic offsets for bind groups created from pipeline.getBindGroupLayout', () => {
+    const draw = {
+      kind: 'draw' as const,
+      passHandleId: 'pass:render',
+      vertexCount: 6,
+      instanceCount: 1,
+      firstVertex: 0,
+      firstInstance: 0,
+    };
+    const tape: Tape = {
+      header: { formatVersion: 7, rhiCaps: {}, eventCount: 6, blobCount: 0 },
+      bootstrap: [
+        {
+          handleId: 'bgl:group1',
+          kind: 'binding',
+          create: {
+            kind: 'createBindGroupLayout',
+            handleId: 'bgl:group1',
+            desc: {
+              entries: [
+                { binding: 0, visibility: 3, buffer: { type: 'uniform', hasDynamicOffset: true } },
+              ],
+            },
+          },
+          initialData: [],
+        },
+        {
+          handleId: 'pl:explicit',
+          kind: 'binding',
+          create: {
+            kind: 'createPipelineLayout',
+            handleId: 'pl:explicit',
+            bglHandleIds: ['bgl:group0', 'bgl:group1'],
+          },
+          initialData: [],
+        },
+        {
+          handleId: 'pipeline:decal',
+          kind: 'pipeline',
+          create: {
+            kind: 'createRenderPipeline',
+            handleId: 'pipeline:decal',
+            layoutHandleId: 'pl:explicit',
+            desc: { vertex: { entryPoint: 'vs_main' }, fragment: { entryPoint: 'fs_depth' } },
+          },
+          initialData: [],
+        },
+        {
+          handleId: 'bgl:derived-1',
+          kind: 'binding',
+          create: {
+            kind: 'getBindGroupLayout',
+            handleId: 'bgl:derived-1',
+            pipelineHandleId: 'pipeline:decal',
+            index: 1,
+          },
+          initialData: [],
+        },
+        {
+          handleId: 'bindGroup:decal',
+          kind: 'binding',
+          create: {
+            kind: 'createBindGroup',
+            handleId: 'bindGroup:decal',
+            layoutHandleId: 'bgl:derived-1',
+            resourceHandleIds: ['buffer:params'],
+            entries: [{ binding: 0, resourceKind: 'buffer', bufferOffset: 0, bufferSize: 512 }],
+          },
+          initialData: [],
+        },
+      ],
+      events: [
+        {
+          kind: 'beginRenderPass',
+          passHandleId: 'pass:render',
+          cmdHandleId: 'encoder:1',
+          desc: { colorAttachments: [] },
+          colorAttachmentViewHandleIds: [],
+        },
+        {
+          kind: 'setBindGroup',
+          passHandleId: 'pass:render',
+          index: 1,
+          bindGroupHandleId: 'bindGroup:decal',
+          dynamicOffsets: [0],
+        },
+        draw,
+        {
+          kind: 'setBindGroup',
+          passHandleId: 'pass:render',
+          index: 1,
+          bindGroupHandleId: 'bindGroup:decal',
+          dynamicOffsets: [512],
+        },
+        draw,
+        { kind: 'endRenderPass', passHandleId: 'pass:render' },
+      ],
+      blobs: [],
+    };
+
+    const offsets = buildFrameModel(tape).works.map((work) =>
+      work.bindings.map((binding) => [binding.binding, binding.dynamicOffset]),
+    );
+    expect(offsets).toEqual([[[0, 0]], [[0, 512]]]);
+  });
+
   it('projects MSAA resolve targets index-aligned with color attachments', () => {
     const tape: Tape = {
       header: { formatVersion: 7, rhiCaps: {}, eventCount: 3, blobCount: 0 },

@@ -39,12 +39,12 @@ it('retains the exact Standard matrix and all four maintained lean Water lanes',
   const rows = [...supportedVariantDefines(axes)];
   const constrained = [...supportedVariantDefines(axes, { STORAGE_BUFFER_AVAILABLE: false })];
   expect(constrained).toEqual(rows.filter((row) => row.STORAGE_BUFFER_AVAILABLE === false));
-  expect(rows).toHaveLength(13064);
+  expect(rows).toHaveLength(7048);
   expect(rows.every(isSupportedVariantDefines)).toBe(true);
   const withoutSsr = rows.filter((row) => !row.FORWARD_INLINE_SSR);
   const withSsr = rows.filter((row) => row.FORWARD_INLINE_SSR);
-  expect(withoutSsr).toHaveLength(11272);
-  expect(withSsr).toHaveLength(1792);
+  expect(withoutSsr).toHaveLength(6040);
+  expect(withSsr).toHaveLength(1008);
   const withoutSsrKeys = new Set(withoutSsr.map((row) => JSON.stringify(row)));
   for (const row of withSsr) {
     expect(row.EXTENDED_LIGHTING_AVAILABLE || !row.STORAGE_BUFFER_AVAILABLE).toBe(true);
@@ -68,15 +68,15 @@ it('retains the exact Standard matrix and all four maintained lean Water lanes',
       const lane = lean.filter(
         (row) => row.WATER_WAVES_AVAILABLE === waves && row.WATER_INFO_RGBA16 === rgba16,
       );
-      expect(lane.filter((row) => !row.FORWARD_INLINE_SSR)).toHaveLength(640);
-      expect(lane.filter((row) => row.FORWARD_INLINE_SSR)).toHaveLength(96);
+      expect(lane.filter((row) => !row.FORWARD_INLINE_SSR)).toHaveLength(352);
+      expect(lane.filter((row) => row.FORWARD_INLINE_SSR)).toHaveLength(56);
     }
   }
 });
 
 it('selects the same legal row as exhaustive scoring for every partial assignment', () => {
   const axes = [
-    'PROBE_BLEND_AVAILABLE',
+    'EXTENDED_LIGHTING_AVAILABLE',
     'STORAGE_BUFFER_AVAILABLE',
     'CLUSTER_FORWARD_AVAILABLE',
     'CUSTOM_A',
@@ -84,7 +84,7 @@ it('selects the same legal row as exhaustive scoring for every partial assignmen
   ];
   const domain = new ShaderVariantDomain(axes);
   const preferences = [
-    ['PROBE_BLEND_AVAILABLE', true, 2],
+    ['EXTENDED_LIGHTING_AVAILABLE', true, 2],
     ['STORAGE_BUFFER_AVAILABLE', false, 2],
     ['CLUSTER_FORWARD_AVAILABLE', false, 1],
   ] as const;

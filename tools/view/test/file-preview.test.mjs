@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
-import { createHostTransport } from '@forgeax/engine-host/transport';
+import { createHostTransport } from '@forgeax/engine-devkit/host/transport';
 
 import { ViewWorkspaceBroker } from '../packages/view-workspace-core/src/broker.ts';
 import { VIEW_FILE_GET_SERVICE } from '../packages/view-workspace-core/src/contract.ts';

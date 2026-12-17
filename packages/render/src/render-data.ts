@@ -19,13 +19,15 @@ import {
   deriveVertexLayoutProjection,
   type VertexLayoutProjection,
 } from '@forgeax/engine-geometry';
-import { err, ok, type Result } from '@forgeax/engine-rhi';
 import {
   ASSET_ERROR_HINTS,
   AssetError,
   deriveTextureLayout,
+  err,
   isCompressedFormat,
   type MeshAsset,
+  ok,
+  type Result,
   type SampledTextureAsset,
   type Submesh,
   type TextureShape,
@@ -255,7 +257,7 @@ export function deriveRenderDataTexture(
     depthOrArrayLayers:
       tex.shape.viewDimension === '2d'
         ? 1
-        : tex.shape.viewDimension === '2d-array'
+        : tex.shape.viewDimension === '2d-array' || tex.shape.viewDimension === 'cube'
           ? tex.shape.extent.layers
           : tex.shape.extent.depth,
     ...deriveTextureExtent(tex.format, width, height),

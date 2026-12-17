@@ -1,4 +1,4 @@
-import { Skin } from '@forgeax/engine-skinning';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { describe, expect, it } from 'vitest';
 
 describe('static rig asset consumer', () => {

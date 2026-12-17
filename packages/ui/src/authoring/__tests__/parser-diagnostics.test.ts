@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { parseCssAuthoring } from '../css.js';
-import { serializeDiagnostics } from '../diagnostics.js';
 import { parseHtmlAuthoring } from '../html.js';
 import { validateUiAuthoring } from '../index.js';
 
@@ -60,8 +59,8 @@ describe('authoring parser diagnostics', () => {
     if (result.ok) return;
     expect('diagnostics' in result.error.detail).toBe(true);
     if (!('diagnostics' in result.error.detail)) return;
-    const first = serializeDiagnostics(result.error.detail.diagnostics);
-    const second = serializeDiagnostics(JSON.parse(first));
+    const first = JSON.stringify(result.error.detail.diagnostics, null, 2);
+    const second = JSON.stringify(JSON.parse(first), null, 2);
     expect(second).toBe(first);
     expect(first).toContain('sourceRange');
     expect(first).toContain('hint');

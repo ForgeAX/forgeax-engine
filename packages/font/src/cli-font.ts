@@ -2,8 +2,8 @@
 
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, extname, join } from 'node:path';
 import { encodePng } from '@forgeax/engine-image/png';
 import { type FontAsset, FontError } from '@forgeax/engine-types';
@@ -109,19 +109,16 @@ const runQuery = (file: string, args: readonly string[], timeout = 120_000) =>
     ),
   );
 
-async function darwinDefaultFont(): Promise<string | undefined> {
-  const dir = await mkdtemp(join(tmpdir(), 'forgeax-default-font-'));
-  const script = join(dir, 'default-font.swift');
-  try {
-    await writeFile(
-      script,
-      'import CoreText\nimport Foundation\nlet f = CTFontCreateUIFontForLanguage(.system, 13, nil)!\nprint((CTFontCopyAttribute(f, kCTFontURLAttribute) as? URL)?.path ?? "")\n',
-    );
-    return await runQuery('swift', [script]);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}
+// JavaScript for Automation ships with every macOS install. A Swift script
+// would need the developer tools and an accepted Xcode licence.
+// 'NSCTFontFileURLAttribute' is the value of CoreText's kCTFontURLAttribute.
+const DARWIN_DEFAULT_FONT_QUERY =
+  'ObjC.import("AppKit");' +
+  'const url = $.NSFont.systemFontOfSize(13).fontDescriptor.objectForKey("NSCTFontFileURLAttribute");' +
+  'url.isNil() ? "" : ObjC.unwrap(url.path)';
+
+const darwinDefaultFont = () =>
+  runQuery('osascript', ['-l', 'JavaScript', '-e', DARWIN_DEFAULT_FONT_QUERY]);
 
 export async function resolveDefaultSystemFont(
   platform: NodeJS.Platform = process.platform,

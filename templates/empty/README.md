@@ -3,7 +3,7 @@
 
 # ForgeAX Empty Game
 
-This project pins one dependency for the Engine and its authoring tools, `@forgeax/engine`. Start with [AGENTS.md](AGENTS.md).
+This project pins one dependency for the Engine and its authoring tools, `@forgeax/engine`. See [AGENTS.md](AGENTS.md) for quick references and commands.
 
 This is the Engine's minimal authoring starting point: one asset directory, one native scene Pack with zero entities, and an extensible plugin-composition entry.
 It supplies neutral initial content for 2D and other game types.
@@ -15,6 +15,8 @@ project entry in `forge.json#roots`; runtime composes everything through that en
 
 ```bash
 pnpm exec forgeax project check --json
+pnpm exec forgeax dev start
+pnpm exec forgeax project play scripts/playthrough.mjs --json
 pnpm test
 pnpm exec forgeax project build --json
 pnpm typecheck
@@ -23,7 +25,7 @@ pnpm exec forgeax project package --output release/empty-game-web.zip --json
 
 ## Optional View
 
-From the game root, run `pnpm exec forgeax project view --json`. Open the returned URL and confirm the selected project. For service controls, read the [View startup guide](skills/forgeax-view-start/SKILL.md).
+From the game root, run `pnpm exec forgeax project view --json`. Open the returned URL and confirm the selected project.
 
 ## Project Boundaries
 
@@ -33,13 +35,11 @@ From the game root, run `pnpm exec forgeax project view --json`. Open the return
 | `assets/` | Sole content root for scenes, `*.pack.ts`, `*.pack.json`, external files and their `.meta.json`. |
 | `assets/__tests__/` | Vitest tests beside authored source. |
 | `assets/world/world.scene.pack.json` | Directly loadable zero-entity scene asset for 2D and other game types. |
-| `docs/feedback.md` | Confirmed Engine, build, asset or browser issues found during development. |
 
 Builds regenerate `pack-index.json`, cooked packages, DDC and `dist/` from authored
 source. External images, glTF, fonts and audio retain stable identity in sibling
 `.meta.json` files. Prefer `*.pack.ts` for procedural GUIDs, dependencies and outputs; reusable logic belongs in ordinary `lib.ts`.
 
-After building, `forgeax project package --format web-zip` includes root `README.md`
-and `docs/feedback.md` verbatim. Feedback entries must include scope, reproduction steps, expected/actual behavior, evidence and status, with no sensitive information.
+After building, `forgeax project package --format web-zip` includes root `README.md` (and optional `docs/feedback.md` if present) verbatim. Keep secrets out of any bundled markdown file.
 
 The plugin defined in `assets/scene-owner.pack.ts` instantiates the default scene; its configuration retains the scene GUID.

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Context } from '@forgeax/engine-plugin';
-import { createFrontendHost, createHostAssembly } from '@forgeax/engine-host';
+import { createFrontendHost, createHostAssembly } from '@forgeax/engine-devkit/host';
 import { presentationFixture } from './support/presentation-fixture.mjs';
 import { viewInspectorFrontendPlugin } from '../packages/view-plugin-plugins/src/runtime.ts';
 test('late native presentation failure reaches the View inspection report', async () => {

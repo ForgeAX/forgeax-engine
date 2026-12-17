@@ -1,37 +1,14 @@
-import type { FieldVec3 } from '@forgeax/engine-geometry';
-import type {
-  Buffer,
-  RhiCommandEncoder,
-  RhiComputePassEncoder,
-  RhiDevice,
-  RhiError,
-  ShaderModule,
-} from '@forgeax/engine-rhi';
-import { ok, type Result } from '@forgeax/engine-types';
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+
+type FieldVec3 = readonly [number, number, number];
+
+import { ok } from '@forgeax/engine-types';
+import { rayGeometryKey, rayReferenceFailure } from './scene';
+import { packSdfScene, SDF_SAMPLE_WGSL, type SdfMeshInstance, sdfInstanceKey } from './sdf-query';
 import {
-  rayBufferFailure,
-  rayBufferLayout,
-  rayBufferLimit,
-  recordRayBufferPass,
-  validateRayBufferRanges,
-} from './buffer-range';
-import { createRayBuffers, rayBufferSize } from './global-sdf-buffers';
-import { prepareComputePipeline } from './prepare-pipeline';
-import { type RayReferenceError, rayGeometryKey, rayReferenceFailure } from './scene';
-import {
-  packSdfScene,
-  SDF_INSTANCE_STRIDE,
-  SDF_SAMPLE_WGSL,
-  type SdfMeshInstance,
-  sdfInstanceKey,
-} from './sdf-query';
-import {
-  isWorldBoundsPoolSpan,
   packWorldBoundsPool,
-  WORLD_BOUNDS_HEADER_BYTES,
   WORLD_BOUNDS_POOL_MAX_BYTES,
   WORLD_BOUNDS_POOL_WGSL,
-  WORLD_BOUNDS_ROW_BYTES,
   type WorldBoundsPoolOptions,
 } from './world-bounds-pool';
 
@@ -45,83 +22,15 @@ export interface GlobalSdfGrid {
   readonly maxDistance: number;
   readonly coverageDistance: number;
 }
-export interface GlobalSdfComposition {
-  readonly grid: GlobalSdfGrid;
-  readonly voxelCount: number;
-  readonly sources: readonly {
-    readonly instanceId: number;
-    readonly key: string;
-    /** Geometry/pose identity shared with Card capture, independent of field resolution. */
-    readonly geometryKey: string;
-  }[];
-  readonly buffers: Readonly<{
-    instances: Buffer;
-    fields: Buffer;
-    bounds: Buffer;
-    settings: Buffer;
-    voxels: Buffer;
-  }>;
-  record(encoder: RhiCommandEncoder): Result<void, RayReferenceError | RhiError>;
-  dispose(): void;
-}
 // The output is a diagnostic composition, not a triangle hit or Card identity.
 // Each voxel is { distance: f32, coverage: f32, status: u32, nearestInstance: u32 }.
 export const GLOBAL_SDF_VOXEL_STRIDE = 16;
-export const GLOBAL_SDF_COMPOSE_WGSL = `
-${SDF_SAMPLE_WGSL}
-${WORLD_BOUNDS_POOL_WGSL}
-struct Settings { originSpacing: vec4f, dimensionsCount: vec4u, ranges: vec4f, source:vec4u }
-struct GlobalVoxel { distance: f32, coverage: f32, status: u32, nearestInstance: u32 }
-@group(0) @binding(0) var<storage,read> instances: array<RawInstance>;
-@group(0) @binding(1) var<storage,read> fields: array<u32>;
-@group(0) @binding(2) var<storage,read> bounds: array<vec4u>;
-@group(0) @binding(3) var<uniform> settings: Settings;
-@group(0) @binding(4) var<storage,read_write> voxels: array<GlobalVoxel>;
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let dims=settings.dimensionsCount.xyz;
-  let count=dims.x*dims.y*dims.z;
-  // ranges.zw: optional edit box as exact f32 integers, x|y<<8|z<<16 (lo, extent).
-  let boxExtent=u32(settings.ranges.w);var cell:vec3u;
-  if(boxExtent==0u){
-    if(gid.x>=count){return;}
-    cell=vec3u(gid.x%dims.x,(gid.x/dims.x)%dims.y,gid.x/(dims.x*dims.y));
-  }else{
-    let boxLo=u32(settings.ranges.z);
-    let e=vec3u(boxExtent&255u,(boxExtent>>8u)&255u,boxExtent>>16u);
-    if(gid.x>=e.x*e.y*e.z){return;}
-    cell=vec3u(boxLo&255u,(boxLo>>8u)&255u,boxLo>>16u)+vec3u(gid.x%e.x,(gid.x/e.x)%e.y,gid.x/(e.x*e.y));
-    if(any(cell>=dims)){return;}
-  }
-  let index=cell.x+cell.y*dims.x+cell.z*dims.x*dims.y;
-  if(!worldBoundsValid(settings.dimensionsCount.w)){
-    voxels[index]=GlobalVoxel(0,0,${GlobalSdfVoxelStatus.missingField}u,0xffffffffu);return;
-  }
-  let world=settings.originSpacing.xyz+vec3f(cell)*settings.originSpacing.w;
-  var distance=settings.ranges.x;var nearest=0xffffffffu;var missing=false;
-  var oneSided=false;var twoSided=false;
-  for(var i=0u;i<settings.dimensionsCount.w;i++){
-    if(sdfInstanceMask(i)==0u){continue;}
-    if(!sdfInstanceValid(i)){missing=true;continue;}
-    let m=sdfInstanceAt(i);
-    let b=worldBoundsAt(i);let p=(m.inverse*vec4f(world,1)).xyz;
-    let toBox=max(b.lo.xyz-p,p-b.hi.xyz)*b.scale.xyz;
-    let boxDistance=length(max(toBox,vec3f(0)))+min(0.0,max(toBox.x,max(toBox.y,toBox.z)));
-    if(boxDistance>=settings.ranges.x){continue;}
-    if(m.field.x==0xffffffffu){missing=true;continue;}
-    let local=sdfValue(m,clamp(p,b.lo.xyz,b.hi.xyz));
-    let candidate=max(local*b.scale.w+max(boxDistance,0.0),boxDistance);
-    if(candidate<distance||(candidate==distance&&candidate<settings.ranges.x&&m.ids.x<nearest)){
-      distance=candidate;nearest=m.ids.x;
-    }
-    if(abs(candidate)<settings.ranges.y){
-      if(b.lo.w>0.5){twoSided=true;}else{oneSided=true;}
-    }
-  }
-  let coverage=select(1.0,0.0,twoSided&&!oneSided);
-  voxels[index]=GlobalVoxel(clamp(distance,-settings.ranges.x,settings.ranges.x),coverage,select(${GlobalSdfVoxelStatus.complete}u,${GlobalSdfVoxelStatus.missingField}u,missing),nearest);
-}
-`;
+export const GLOBAL_SDF_COMPOSE_WGSL = RENDER_WGSL_ASSETS['raytracing__global_sdf/001']
+  .replaceAll('__FX_RTPL_0__', String(SDF_SAMPLE_WGSL))
+  .replaceAll('__FX_RTPL_1__', String(WORLD_BOUNDS_POOL_WGSL))
+  .replaceAll('__FX_RTPL_2__', String(GlobalSdfVoxelStatus.missingField))
+  .replaceAll('__FX_RTPL_3__', String(GlobalSdfVoxelStatus.complete))
+  .replaceAll('__FX_RTPL_4__', String(GlobalSdfVoxelStatus.missingField));
 
 /** Validate the canonical f32 grid without allocating field or GPU storage. */
 export function normalizeGlobalSdfGrid(grid: GlobalSdfGrid) {
@@ -314,219 +223,4 @@ export function packGlobalSdfObjectBounds(source: readonly SdfMeshInstance[]) {
     });
   }
   return ok(objectBytes);
-}
-
-/** Frozen, single-region mesh-to-world composition. No residency, ray tracing, or GI publication. */
-export async function createGlobalSdfComposition(
-  device: RhiDevice,
-  compile: (
-    device: RhiDevice,
-    desc: { code: string; label?: string },
-  ) => Promise<Result<ShaderModule, RhiError>>,
-  source: readonly SdfMeshInstance[],
-  grid: GlobalSdfGrid,
-): Promise<Result<GlobalSdfComposition, RayReferenceError | RhiError>> {
-  const prepared = planGlobalSdfComposition(source, grid, {
-    maxBytes: Math.min(
-      WORLD_BOUNDS_POOL_MAX_BYTES,
-      device.limits.maxBufferSize,
-      device.limits.maxStorageBufferBindingSize,
-    ),
-  });
-  if (!prepared.ok) return prepared;
-  const { grid: frozen, voxelCount: count, sources, data } = prepared.value;
-  const allocated = createRayBuffers(device, 'global-sdf', data);
-  if (!allocated.ok) return allocated;
-  const allocation = allocated.value;
-  const { buffers, dispose } = allocation;
-  const shader = await compile(device, {
-    code: GLOBAL_SDF_COMPOSE_WGSL,
-    label: 'global-sdf.compose',
-  });
-  if (!shader.ok) return allocation.fail(shader);
-  const recorder = await createGlobalSdfCompositionRecorder(device, shader.value);
-  if (!recorder.ok) return allocation.fail(recorder);
-  const input = Object.fromEntries(
-    (Object.keys(data) as (keyof typeof data)[]).map((name) => [
-      name,
-      { buffer: buffers[name], size: rayBufferSize(data[name]) },
-    ]),
-  ) as GlobalSdfCompositionInputs;
-  return ok({
-    grid: frozen,
-    voxelCount: count,
-    sources,
-    buffers,
-    record(encoder) {
-      if (allocation.disposed) return rayReferenceFailure('global SDF composition is disposed');
-      const pass = encoder.beginComputePass({ label: 'global-sdf.compose' });
-      try {
-        return recorder.value.record(pass, input, count);
-      } finally {
-        pass.end();
-      }
-    },
-    dispose,
-  });
-}
-
-/** Exact borrowed ranges in the unchanged reference composition ABI. The caller
- * initializes inputs, orders their producers and retains buffers through submission
- * completion. Settings must describe the supplied voxelCount and instance count;
- * instances/bounds contain max(1, instanceCount) matching rows (one padding row for
- * an empty scene). The admitted scene/grid producer owns input-content validation.
- * RHI validates actual allocation capacity, usage and device ownership. */
-export type GlobalSdfCompositionInputs = Readonly<
-  Record<
-    keyof GlobalSdfComposition['buffers'],
-    { readonly buffer: Buffer; readonly offset?: number; readonly size: number }
-  >
->;
-
-const GLOBAL_SDF_BUFFER_SLOTS = [
-  ['instances', SDF_INSTANCE_STRIDE, 'read-only-storage'],
-  ['fields', 4, 'read-only-storage'],
-  ['bounds', WORLD_BOUNDS_HEADER_BYTES + WORLD_BOUNDS_ROW_BYTES, 'read-only-storage'],
-  ['settings', GLOBAL_SDF_SETTINGS_BYTES, 'uniform'],
-  ['voxels', GLOBAL_SDF_VOXEL_STRIDE, 'storage'],
-] as const;
-
-/** Borrowed compute-pass composition. The producer supplies the already validated
- * packed scene and matching grid settings; this recorder checks resource ranges,
- * not their GPU contents. It owns no buffers, uploads, pass boundaries or submission. */
-export function createGlobalSdfCompositionRecorder(device: RhiDevice, module: ShaderModule) {
-  const recipe = globalSdfCompositionRecipe(device, module);
-  if (!recipe.ok) return recipe;
-  const pipeline = device.createComputePipeline(recipe.value.descriptor);
-  return pipeline.ok ? ok(recipe.value.assemble(pipeline.value)) : pipeline;
-}
-
-export async function prepareGlobalSdfCompositionRecorder(device: RhiDevice, module: ShaderModule) {
-  const recipe = globalSdfCompositionRecipe(device, module);
-  if (!recipe.ok) return recipe;
-  const pipeline = await prepareComputePipeline(device, recipe.value.descriptor);
-  return pipeline.ok ? ok(recipe.value.assemble(pipeline.value)) : pipeline;
-}
-
-function globalSdfCompositionRecipe(device: RhiDevice, module: ShaderModule) {
-  const failure = rayBufferFailure(
-    'Supply supported limits and exact borrowed ranges from the admitted Global SDF scene/grid producer.',
-  );
-  if (!device.caps.compute || !device.caps.storageBuffer)
-    return failure(
-      'compute and storage-buffer support for Global SDF composition',
-      'rhi-not-available',
-    );
-  const limit = rayBufferLimit(device.limits, GLOBAL_SDF_BUFFER_SLOTS);
-  if (limit !== undefined)
-    return failure(`Global SDF composition requires ${limit}`, 'limit-exceeded');
-  const layout = rayBufferLayout(device, GLOBAL_SDF_BUFFER_SLOTS);
-  if (!layout.ok) return layout;
-  const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [layout.value] });
-  if (!pipelineLayout.ok) return pipelineLayout;
-  return ok({
-    descriptor: {
-      label: 'global-sdf.compose',
-      layout: pipelineLayout.value,
-      compute: { module, entryPoint: 'main' },
-    },
-    assemble: (pipeline: import('@forgeax/engine-rhi').ComputePipeline) => ({
-      record(
-        pass: RhiComputePassEncoder,
-        input: GlobalSdfCompositionInputs,
-        voxelCount: number,
-        /** Invocations for an edit box encoded in settings; defaults to every voxel. */
-        dispatchCount = voxelCount,
-      ): Result<void, RhiError> {
-        if (
-          !Number.isSafeInteger(voxelCount) ||
-          voxelCount < 1 ||
-          voxelCount > 128 ** 3 ||
-          !(Math.ceil(voxelCount / 64) <= device.limits.maxComputeWorkgroupsPerDimension)
-        )
-          return failure(
-            'Global SDF voxel count in 1..128^3 within dispatch limits',
-            'limit-exceeded',
-          );
-        const rows = input.instances.size / SDF_INSTANCE_STRIDE;
-        if (
-          !Number.isInteger(rows) ||
-          rows < 1 ||
-          rows > 1024 ||
-          !isWorldBoundsPoolSpan(input.bounds.size, rows) ||
-          input.settings.size !== GLOBAL_SDF_SETTINGS_BYTES ||
-          input.voxels.size !== voxelCount * GLOBAL_SDF_VOXEL_STRIDE ||
-          !Number.isSafeInteger(input.fields.size) ||
-          input.fields.size < 4 ||
-          input.fields.size % 4 !== 0
-        )
-          return failure(
-            'matching packed instance/bounds rows, u32 field words and exact grid/voxel ranges',
-          );
-        const valid = validateRayBufferRanges(
-          device.limits,
-          GLOBAL_SDF_BUFFER_SLOTS,
-          input,
-          failure,
-          'Global SDF composition voxels must not alias any borrowed input',
-        );
-        if (!valid.ok) return valid;
-        if (!Number.isSafeInteger(dispatchCount) || dispatchCount < 1 || dispatchCount > voxelCount)
-          return failure('Global SDF edit dispatch within 1..voxelCount', 'limit-exceeded');
-        return recordRayBufferPass(
-          device,
-          layout.value,
-          pipeline,
-          pass,
-          GLOBAL_SDF_BUFFER_SLOTS,
-          input,
-          Math.ceil(dispatchCount / 64),
-        );
-      },
-    }),
-  });
-}
-
-/** Voxel box touched by moving bounds, in cells; `undefined` means the whole grid. */
-export interface GlobalSdfEditBox {
-  readonly lo: readonly [number, number, number];
-  readonly extent: readonly [number, number, number];
-}
-
-/**
- * Cells whose composed distance can change when the given world AABBs gain or lose
- * geometry: each box grows by the composition range plus one cell. Returns
- * `undefined` when the union covers the whole grid.
- */
-export function globalSdfEditBox(
-  grid: GlobalSdfGrid,
-  bounds: readonly { readonly min: readonly number[]; readonly max: readonly number[] }[],
-): GlobalSdfEditBox | undefined {
-  if (bounds.length === 0) return undefined;
-  const lo = [Infinity, Infinity, Infinity],
-    hi = [-Infinity, -Infinity, -Infinity];
-  const pad = grid.maxDistance + grid.spacing;
-  for (const box of bounds)
-    for (let a = 0; a < 3; a++) {
-      const d = grid.dimensions[a] ?? 1,
-        o = grid.origin[a] ?? 0;
-      const first = Math.floor(((box.min[a] ?? 0) - pad - o) / grid.spacing);
-      const last = Math.ceil(((box.max[a] ?? 0) + pad - o) / grid.spacing);
-      lo[a] = Math.min(lo[a] ?? 0, Math.max(0, first));
-      hi[a] = Math.max(hi[a] ?? 0, Math.min(d - 1, last));
-    }
-  const extent = [0, 1, 2].map((a) => Math.max(0, (hi[a] ?? 0) - (lo[a] ?? 0) + 1));
-  if (extent.some((e) => e === 0)) return { lo: [0, 0, 0], extent: [0, 0, 0] };
-  if (extent.every((e, a) => e >= (grid.dimensions[a] ?? 0))) return undefined;
-  return {
-    lo: [lo[0] ?? 0, lo[1] ?? 0, lo[2] ?? 0],
-    extent: [extent[0] ?? 0, extent[1] ?? 0, extent[2] ?? 0],
-  };
-}
-
-/** The settings `ranges.zw` words for an edit box (zeros select the whole grid). */
-export function packGlobalSdfEditBox(box: GlobalSdfEditBox | undefined): Float32Array {
-  if (box === undefined) return new Float32Array(2);
-  const pack = (v: readonly number[]) => (v[0] ?? 0) | ((v[1] ?? 0) << 8) | ((v[2] ?? 0) << 16);
-  return new Float32Array([pack(box.lo), pack(box.extent)]);
 }

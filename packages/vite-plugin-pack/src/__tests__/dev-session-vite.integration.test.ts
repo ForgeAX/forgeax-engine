@@ -3,8 +3,8 @@
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DdcEntryStore, ddcOutputDigest } from '@forgeax/engine-ddc';
 import { decodeCatalogWire } from '@forgeax/engine-pack';
+import { DdcEntryStore, ddcOutputDigest } from '@forgeax/engine-pack/ddc';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
 import { createDevImportTransport } from '@forgeax/engine-runtime';
 import {

@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { sel } from '../selectors';
 import {
   type TimberJointKind,
   type TimberJointOptions,
   timberJoint,
-} from '../recipes/timber-joint';
-import { sel } from '../selectors';
+} from './helpers/recipe-timber-joint';
 
 const kinds: readonly TimberJointKind[] = ['through', 'blind'];
 const POST = 'timber-joint-post';

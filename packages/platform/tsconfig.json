@@ -9,7 +9,9 @@
     "tsBuildInfoFile": "./dist/.tsbuildinfo",
     "lib": [
       "ES2022",
-      "WebWorker"
+      "WebWorker",
+      "DOM",
+      "DOM.Iterable"
     ]
   },
   "include": [

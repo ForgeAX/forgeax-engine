@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import type { EngineWorkspacePreview } from '@forgeax/engine-app';
-import { createBackendHost } from '@forgeax/engine-host/backend';
+import type { EngineWorkspacePreview } from '@forgeax/engine-app/workspace';
+import { createBackendHost } from '@forgeax/engine-devkit/host/backend';
 import type { PackDraftReply, PackDraftSnapshot } from '@forgeax/engine-pack/source';
 import type { PluginPack } from '@forgeax/engine-vite-plugin-pack';
 import { createServer, type Plugin, type ViteDevServer } from 'vite';

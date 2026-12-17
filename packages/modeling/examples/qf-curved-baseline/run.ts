@@ -5,7 +5,7 @@
 import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { faceLoops } from '../../src/brep/faces.ts';
+import { faceLoops } from '../../src/brep/__tests__/helpers/faces';
 import { type QuadOptions, quadrangulate } from '../../src/brep/quad.ts';
 import { renderShape } from '../brep-kit/render.ts';
 import {

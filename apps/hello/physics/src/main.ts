@@ -34,8 +34,7 @@ import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 const canvas = document.querySelector<HTMLCanvasElement>('#app');
 if (!canvas) throw new Error('hello-physics: missing <canvas id="app"> in index.html');
 
-const app = await createApp(canvas, {
-    plugins: [physics3d],
+const app = await createApp(canvas, { plugins: [physics3d],
 }, forgeaxBundlerAdapter());
 if (!app.ok) reportError(app.error);
 else {

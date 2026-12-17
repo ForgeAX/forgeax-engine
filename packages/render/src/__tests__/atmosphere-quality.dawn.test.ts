@@ -2,11 +2,13 @@
 import { writeFileSync } from 'node:fs';
 import { mat4 } from '@forgeax/engine-math';
 import { expect, it } from 'vitest';
-import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import {
   nativeAtmosphereKernel,
   nativeAtmosphereSource as source,
 } from './atmosphere-shader.fixture';
+
+/** Matches `struct View` byte size in `packages/shader/src/common.wgsl`. */
+const VIEW_UNIFORM_BYTES = 1408;
 
 it('bounds production sky and RGB AP against 512-step transport across altitude, sun and the AP boundary', async () => {
   const kernel = nativeAtmosphereKernel();

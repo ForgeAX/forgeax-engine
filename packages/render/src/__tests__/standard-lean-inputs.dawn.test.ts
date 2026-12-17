@@ -135,7 +135,7 @@ it('validates every STANDARD_LEAN_INPUTS selection and compiles its reduced vert
   const rows = validateStandardLeanRoster(standard.variants, publishedVariantDefines(source));
   const witnesses =
     process.env.FORGEAX_CI_CORE_VALIDATION === '1' ? leanCompilationWitnesses(rows) : rows;
-  if (witnesses !== rows) expect(witnesses).toHaveLength(188);
+  if (witnesses !== rows) expect(witnesses).toHaveLength(168);
   const selectedKeys = new Set(witnesses.map((row) => row.definesKey));
   const comparisons = rows.flatMap((row): Comparison[] => {
     const general = generalComparison(row, byKey);

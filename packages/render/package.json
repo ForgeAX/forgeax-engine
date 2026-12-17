@@ -8,25 +8,50 @@
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.mjs" },
-    "./authoring": { "types": "./dist/authoring.d.ts", "import": "./dist/authoring.mjs" },
-    "./debug-view": { "types": "./dist/debug-view/index.d.ts", "import": "./dist/debug-view/index.mjs" },
-    "./internal": { "types": "./dist/internal.d.ts", "import": "./dist/internal.mjs" },
-    "./internal/temporal": { "types": "./dist/temporal/index.d.ts", "import": "./dist/temporal/index.mjs" },
-    "./tasks": { "types": "./dist/tasks.d.ts", "import": "./dist/tasks.mjs" },
-    "./internal/host-data": { "types": "./dist/host-data.d.ts", "import": "./dist/host-data.mjs" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    },
+    "./authoring": {
+      "types": "./dist/authoring.d.ts",
+      "import": "./dist/authoring.mjs"
+    },
+    "./debug-view": {
+      "types": "./dist/debug-view/index.d.ts",
+      "import": "./dist/debug-view/index.mjs"
+    },
+    "./internal": {
+      "types": "./dist/internal.d.ts",
+      "import": "./dist/internal.mjs"
+    },
+    "./internal/temporal": {
+      "types": "./dist/temporal/index.d.ts",
+      "import": "./dist/temporal/index.mjs"
+    },
+    "./tasks": {
+      "types": "./dist/tasks.d.ts",
+      "import": "./dist/tasks.mjs"
+    },
+    "./internal/host-data": {
+      "types": "./dist/host-data.d.ts",
+      "import": "./dist/host-data.mjs"
+    },
     "./package.json": "./package.json",
     "./internal/backend-contract": {
       "types": "./dist/assembly/backend-contract.d.ts",
       "import": "./dist/assembly/backend-contract.mjs"
     },
-    "./internal/construct-renderer": {
-      "types": "./dist/construct-renderer.d.ts",
-      "import": "./dist/construct-renderer.mjs"
+    "./internal/host-contract": {
+      "types": "./dist/host-contract.d.ts",
+      "import": "./dist/host-contract.mjs"
     },
     "./kernel": {
       "types": "./dist/kernel/index.d.ts",
       "import": "./dist/kernel/index.mjs"
+    },
+    "./debug-draw": {
+      "types": "./dist/debug-draw/index.d.ts",
+      "import": "./dist/debug-draw/index.mjs"
     }
   },
   "files": [
@@ -46,38 +71,33 @@
   },
   "dependencies": {
     "@forgeax/engine-terrain": "workspace:*",
-    "@forgeax/engine-water": "workspace:*",
     "@forgeax/engine-codec": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
-    "@forgeax/engine-audio-webaudio": "workspace:*",
     "@forgeax/engine-profiler": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
-    "@forgeax/engine-graphics-extras": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-pack": "workspace:^",
     "@forgeax/engine-platform": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
-    "@forgeax/engine-render-graph": "workspace:*",
     "@forgeax/engine-render-kernel": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@noble/hashes": "^2.2.0",
-    "uuidv7": "^1.2.1"
+    "uuidv7": "^1.2.1",
+    "@forgeax/engine-font": "workspace:*"
   },
   "devDependencies": {
     "@forgeax/engine-image": "workspace:*",
+    "@forgeax/engine-render-wasm": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
-    "@forgeax/engine-rhi-null": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
-    "@forgeax/engine-physics-rapier3d": "workspace:*"
+    "@forgeax/engine-physics-rapier3d": "workspace:*",
+    "@forgeax/engine-water": "workspace:*"
   },
   "forgeax": {
     "metrics": {

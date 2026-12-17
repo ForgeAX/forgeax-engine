@@ -631,10 +631,13 @@ impl Scene {
             font.clone(),
             self.transforms().scene_transform(),
             *self.transforms().paint_transform(),
-            crate::text::GpuGlyphRunBackend {
-                scene: self,
-                resources,
-                atlas_cache_enabled: false,
+            {
+                let atlas_cache_enabled = resources.atlas_cache_enabled();
+                crate::text::GpuGlyphRunBackend {
+                    scene: self,
+                    resources,
+                    atlas_cache_enabled,
+                }
             },
         )
     }
@@ -1090,7 +1093,7 @@ mod tests {
             .fill_glyphs(glyphs.into_iter())
             .unwrap();
 
-        assert!(resources.glyph_resources.is_none());
+        assert!(!resources.has_glyph_resources());
 
         scene
             .glyph_run(&mut resources, &font)
@@ -1098,6 +1101,6 @@ mod tests {
             .fill_glyphs(glyphs.into_iter())
             .unwrap();
 
-        assert!(resources.glyph_resources.is_some());
+        assert!(resources.has_glyph_resources());
     }
 }

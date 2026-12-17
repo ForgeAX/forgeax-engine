@@ -36,6 +36,11 @@ import {
   type Texture,
   type ToneMapping,
 } from 'three/src/Three.Core.js';
+import {
+  createTslBloomGpuResources,
+  installTslBloomPasses,
+  type TslBloomGpuResources,
+} from './direct-tsl-bloom';
 import type {
   DirectTslPostGraphPlan,
   TslPostPassPlan,
@@ -48,7 +53,14 @@ import {
   getInstancedMeshCount,
   packSceneDrawInstancedData,
 } from './direct-tsl-scene-pass';
-import type { CompiledWgslFullscreenPass, WgslFlatBinding } from './direct-tsl-wgsl-host';
+import {
+  bindWgslUniform,
+  type CompiledWgslFullscreenPass,
+  resolveFlattenedDepthVarNames,
+  restoreStandardZInWgsl,
+  updateWgslFrame,
+  type WgslFlatBinding,
+} from './direct-tsl-wgsl-host';
 
 export const TSL_POST_FEATURE_NAME = 'three.direct.tsl-post';
 
@@ -68,6 +80,7 @@ export interface DirectTslPostMeshInfo {
 export interface DirectTslPostExternalTexture {
   readonly textureId: TextureId;
   readonly isDepthTexture: boolean;
+  readonly isReverseZDepth?: boolean | undefined;
 }
 
 interface CompiledTslSceneDraw {
@@ -94,16 +107,25 @@ interface CompiledTslPostPass {
   readonly gpuFormat: GPUTextureFormat;
   readonly shaderId: ShaderProgramId;
   readonly shaderMsaaId?: ShaderProgramId | undefined;
+  reverseZShaderCache?: Map<string, ShaderProgramId> | undefined;
   readonly smaaResources?: SmaaGpuResources | undefined;
   readonly gtaoResources?: GtaoGpuResources | undefined;
+  readonly bloomResources?: TslBloomGpuResources | undefined;
   readonly sceneDraws?: readonly CompiledTslSceneDraw[] | undefined;
 }
 
+interface TslPostProgramGpuHandles {
+  readonly shaderIds: ShaderProgramId[];
+  readonly instBuffers: Set<BufferId>;
+}
+
 interface CompiledTslPostProgram {
+  readonly id: number;
   readonly plan: DirectTslPostGraphPlan;
   readonly passes: readonly CompiledTslPostPass[];
   readonly usesZero: boolean;
   readonly usesDepth: boolean;
+  readonly handles: TslPostProgramGpuHandles;
 }
 
 interface TslPostGraphTargets {
@@ -144,15 +166,21 @@ export class DirectTslPostController {
   private readonly resolveExternalMesh?:
     | ((geometry: BufferGeometry) => DirectTslPostMeshInfo | undefined)
     | undefined;
-  private readonly programCache = new Map<string, CompiledTslPostProgram>();
+  private readonly programCache = new WeakMap<DirectTslPostGraphPlan, CompiledTslPostProgram>();
+  private readonly liveProgramHandles = new Map<number, TslPostProgramGpuHandles>();
+  private readonly gcTokens = new WeakMap<DirectTslPostGraphPlan, object>();
+  private readonly gcRegistry: FinalizationRegistry<number> | undefined;
+  private nextProgramId = 1;
+  private disposed = false;
   private readonly smaaResourcesByFormat = new Map<GPUTextureFormat, SmaaGpuResources>();
   private readonly gtaoResourcesByFormat = new Map<GPUTextureFormat, GtaoGpuResources>();
-  private readonly ownedInstBuffers: BufferId[] = [];
+  private readonly bloomResourcesByFormat = new Map<GPUTextureFormat, TslBloomGpuResources>();
   private activeProgram: CompiledTslPostProgram | undefined;
   private installedKey: string | undefined;
   private zeroTextureId: TextureId | undefined;
   private zeroDepthTextureId: TextureId | undefined;
   private comparisonSamplerId: SamplerId | undefined;
+  private comparisonSamplerReverseZId: SamplerId | undefined;
   private liveCamera: Camera | undefined;
   private toneMapping: ToneMapping = ACESFilmicToneMapping;
   private exposure = 1.0;
@@ -171,10 +199,18 @@ export class DirectTslPostController {
     this.kernel = kernel;
     this.resolveExternalTexture = resolveExternalTexture;
     this.resolveExternalMesh = resolveExternalMesh;
+    this.gcRegistry =
+      typeof FinalizationRegistry === 'function'
+        ? new FinalizationRegistry<number>((programId) => {
+            if (this.disposed) return;
+            this.destroyProgramHandles(programId);
+          })
+        : undefined;
     this.feature = {
       name: TSL_POST_FEATURE_NAME,
       stage: 'post',
       enabled: false,
+      replacesTonemap: true,
       install: (builder, targets) => this.installPasses(builder, targets),
     };
   }
@@ -219,12 +255,87 @@ export class DirectTslPostController {
       minFilter: 'linear',
       addressModeU: 'clamp-to-edge',
       addressModeV: 'clamp-to-edge',
-      compare: 'less',
+      compare: 'less-equal',
       label: 'three.direct.tsl-post.cmp-sampler',
     });
     if (!created.ok) return 0 as SamplerId;
     this.comparisonSamplerId = created.value;
     return created.value;
+  }
+
+  private ensureComparisonSamplerReverseZ(): SamplerId {
+    if (this.comparisonSamplerReverseZId !== undefined) return this.comparisonSamplerReverseZId;
+    const created = this.assets.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      compare: 'greater-equal',
+      label: 'three.direct.tsl-post.cmp-sampler-revz',
+    });
+    if (!created.ok) return 0 as SamplerId;
+    this.comparisonSamplerReverseZId = created.value;
+    return created.value;
+  }
+
+  private collectReverseZExternalFlatBindings(
+    textures: readonly TslPostTextureBinding[],
+  ): Set<number> | undefined {
+    let out: Set<number> | undefined;
+    for (let i = 0; i < textures.length; i++) {
+      const tb = textures[i] as TslPostTextureBinding;
+      if (tb.source.kind !== 'external-texture') continue;
+      const liveTex = tb.source.textureNode?.value ?? tb.source.texture;
+      const ext = this.resolveExternalTexture?.(liveTex);
+      if (ext?.isDepthTexture === true && ext.isReverseZDepth === true) {
+        if (out === undefined) out = new Set<number>();
+        out.add(tb.flatBinding);
+      }
+    }
+    return out;
+  }
+
+  private resolveReverseZPostShader(
+    live: CompiledTslPostPass,
+    useMsaa: boolean,
+    revFlatBindings: ReadonlySet<number>,
+  ): ShaderProgramId | undefined {
+    if (live.plan.kind !== 'wgsl-builder') return undefined;
+    const sortedKey = Array.from(revFlatBindings)
+      .sort((a, b) => a - b)
+      .join(',');
+    const cacheKey = `${useMsaa ? 'm' : 'b'}:${sortedKey}`;
+    const existing = live.reverseZShaderCache?.get(cacheKey);
+    if (existing !== undefined) return existing;
+
+    const baseWgsl = useMsaa ? live.plan.wgslMsaa : live.plan.wgsl;
+    const baseShaderId = useMsaa ? live.shaderMsaaId : live.shaderId;
+    if (baseWgsl === undefined || baseShaderId === undefined) return undefined;
+
+    const extDepthVars = resolveFlattenedDepthVarNames(baseWgsl, revFlatBindings);
+    const fixedWgsl = restoreStandardZInWgsl(baseWgsl, {
+      depthValueVars: extDepthVars,
+      shadowCompareVars: extDepthVars,
+    });
+    let resolvedId = baseShaderId;
+    if (fixedWgsl !== baseWgsl) {
+      const reg = this.assets.registerShaderProgram({
+        code: fixedWgsl,
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        layoutFamilyId: 0,
+        colorFormats: [live.gpuFormat],
+        label: `${live.plan.name}.${useMsaa ? 'msaa.' : ''}revz`,
+      });
+      if (!reg.ok) return undefined;
+      resolvedId = reg.value;
+      this.activeProgram?.handles.shaderIds.push(resolvedId);
+    }
+    if (live.reverseZShaderCache === undefined) {
+      live.reverseZShaderCache = new Map();
+    }
+    live.reverseZShaderCache.set(cacheKey, resolvedId);
+    return resolvedId;
   }
 
   private ensureSmaaResources(gpuFormat: GPUTextureFormat): SmaaGpuResources | undefined {
@@ -242,6 +353,15 @@ export class DirectTslPostController {
     const created = createGtaoGpuResources(this.assets, gpuFormat, this.hdrFormat);
     if (!created.ok) return undefined;
     this.gtaoResourcesByFormat.set(gpuFormat, created.value);
+    return created.value;
+  }
+
+  private ensureBloomResources(gpuFormat: GPUTextureFormat): TslBloomGpuResources | undefined {
+    const existing = this.bloomResourcesByFormat.get(gpuFormat);
+    if (existing !== undefined) return existing;
+    const created = createTslBloomGpuResources(this.assets, gpuFormat);
+    if (!created.ok) return undefined;
+    this.bloomResourcesByFormat.set(gpuFormat, created.value);
     return created.value;
   }
 
@@ -294,9 +414,142 @@ export class DirectTslPostController {
     return out;
   }
 
+  private compileWgslPostPass(
+    p: Exclude<
+      TslPostPassPlan,
+      { readonly kind: 'scene-pass' | 'builtin-smaa' | 'builtin-gtao' | 'builtin-bloom' }
+    >,
+    gpuFormat: GPUTextureFormat,
+  ): CompiledTslPostPass | undefined {
+    const reg = this.assets.registerShaderProgram({
+      code: p.wgsl,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_main',
+      layoutFamilyId: 0,
+      colorFormats: [gpuFormat],
+      label: p.name,
+    });
+    if (!reg.ok) return undefined;
+
+    let shaderMsaaId: ShaderProgramId | undefined;
+    const wgslMsaa = p.kind === 'builtin-fxaa' ? undefined : p.wgslMsaa;
+    if (wgslMsaa !== undefined) {
+      const regMsaa = this.assets.registerShaderProgram({
+        code: wgslMsaa,
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        layoutFamilyId: 0,
+        colorFormats: [gpuFormat],
+        label: `${p.name}.msaa`,
+      });
+      if (!regMsaa.ok) return undefined;
+      shaderMsaaId = regMsaa.value;
+    }
+
+    return {
+      plan: p,
+      gpuFormat,
+      shaderId: reg.value,
+      ...(shaderMsaaId === undefined ? {} : { shaderMsaaId }),
+    };
+  }
+
+  private compilePostPass(
+    p: TslPostPassPlan,
+    gpuFormat: GPUTextureFormat,
+  ): CompiledTslPostPass | undefined {
+    if (p.kind === 'scene-pass') {
+      const sceneDraws = this.compileScenePassDraws(p, gpuFormat);
+      if (sceneDraws === undefined) return undefined;
+      return { plan: p, gpuFormat, shaderId: 0 as ShaderProgramId, sceneDraws };
+    }
+    if (p.kind === 'builtin-smaa') {
+      const smaaResources = this.ensureSmaaResources(gpuFormat);
+      if (smaaResources === undefined) return undefined;
+      return { plan: p, gpuFormat, shaderId: 0 as ShaderProgramId, smaaResources };
+    }
+    if (p.kind === 'builtin-gtao') {
+      const gtaoResources = this.ensureGtaoResources(gpuFormat);
+      if (gtaoResources === undefined) return undefined;
+      return { plan: p, gpuFormat, shaderId: 0 as ShaderProgramId, gtaoResources };
+    }
+    if (p.kind === 'builtin-bloom') {
+      const bloomResources = this.ensureBloomResources(gpuFormat);
+      if (bloomResources === undefined) return undefined;
+      return { plan: p, gpuFormat, shaderId: 0 as ShaderProgramId, bloomResources };
+    }
+    return this.compileWgslPostPass(p, gpuFormat);
+  }
+
+  private destroyProgramHandles(programId: number): void {
+    const handles = this.liveProgramHandles.get(programId);
+    if (handles === undefined) return;
+    this.liveProgramHandles.delete(programId);
+    for (let i = 0; i < handles.shaderIds.length; i++) {
+      this.assets.destroyShaderProgram(handles.shaderIds[i] as ShaderProgramId);
+    }
+    for (const bufId of handles.instBuffers) {
+      this.assets.destroyBuffer(bufId);
+    }
+    handles.shaderIds.length = 0;
+    handles.instBuffers.clear();
+  }
+
+  /** Number of currently live compiled TSL post-processing programs owning GPU shaders/buffers. */
+  get liveProgramCount(): number {
+    return this.liveProgramHandles.size;
+  }
+
+  /**
+   * Immediately evicts a `RenderPipeline` plan and destroys its GPU shaders & instance buffers.
+   * Returns `true` when the evicted plan was currently active (caller should invalidate RenderGraph).
+   */
+  evictPlan(plan: DirectTslPostGraphPlan): boolean {
+    if (this.disposed) return false;
+    const token = this.gcTokens.get(plan);
+    if (token !== undefined) {
+      this.gcRegistry?.unregister(token);
+      this.gcTokens.delete(plan);
+    }
+    const program = this.programCache.get(plan);
+    this.programCache.delete(plan);
+    let wasActive = false;
+    if (this.activeProgram !== undefined && this.activeProgram.plan === plan) {
+      this.activeProgram = undefined;
+      this.installedKey = undefined;
+      this.liveCamera = undefined;
+      wasActive = true;
+    }
+    if (program !== undefined) {
+      this.destroyProgramHandles(program.id);
+    }
+    return wasActive;
+  }
+
+  private collectPassShaderIds(passes: readonly CompiledTslPostPass[]): ShaderProgramId[] {
+    const ids: ShaderProgramId[] = [];
+    for (let i = 0; i < passes.length; i++) {
+      const p = passes[i] as CompiledTslPostPass;
+      if ((p.shaderId as number) !== 0) ids.push(p.shaderId);
+      if (p.shaderMsaaId !== undefined && (p.shaderMsaaId as number) !== 0) {
+        ids.push(p.shaderMsaaId);
+      }
+      if (p.sceneDraws !== undefined) {
+        for (let d = 0; d < p.sceneDraws.length; d++) {
+          const draw = p.sceneDraws[d] as CompiledTslSceneDraw;
+          if ((draw.shaderId as number) !== 0) ids.push(draw.shaderId);
+          if (draw.shaderMsaaId !== undefined && (draw.shaderMsaaId as number) !== 0) {
+            ids.push(draw.shaderMsaaId);
+          }
+        }
+      }
+    }
+    return ids;
+  }
+
   private compileProgram(plan: DirectTslPostGraphPlan): CompiledTslPostProgram | undefined {
-    const cached = this.programCache.get(plan.key);
-    if (cached !== undefined && cached.plan === plan) return cached;
+    const cached = this.programCache.get(plan);
+    if (cached !== undefined) return cached;
 
     const compiledPasses: CompiledTslPostPass[] = [];
     let usesZero = false;
@@ -309,78 +562,35 @@ export class DirectTslPostController {
         if (src.kind === 'zero' || src.kind === 'external-texture') usesZero = true;
         if (src.kind === 'scene-depth') usesDepth = true;
       }
-      if (p.kind === 'scene-pass') {
-        const sceneDraws = this.compileScenePassDraws(p, gpuFormat);
-        if (sceneDraws === undefined) return undefined;
-        compiledPasses.push({
-          plan: p,
-          gpuFormat,
-          shaderId: 0 as ShaderProgramId,
-          sceneDraws,
-        });
-        continue;
+      const compiled = this.compilePostPass(p, gpuFormat);
+      if (compiled === undefined) {
+        for (const id of this.collectPassShaderIds(compiledPasses)) {
+          this.assets.destroyShaderProgram(id);
+        }
+        return undefined;
       }
-      if (p.kind === 'builtin-smaa') {
-        const smaaResources = this.ensureSmaaResources(gpuFormat);
-        if (smaaResources === undefined) return undefined;
-        compiledPasses.push({
-          plan: p,
-          gpuFormat,
-          shaderId: 0 as ShaderProgramId,
-          smaaResources,
-        });
-        continue;
-      }
-      if (p.kind === 'builtin-gtao') {
-        const gtaoResources = this.ensureGtaoResources(gpuFormat);
-        if (gtaoResources === undefined) return undefined;
-        compiledPasses.push({
-          plan: p,
-          gpuFormat,
-          shaderId: 0 as ShaderProgramId,
-          gtaoResources,
-        });
-        continue;
-      }
-      const reg = this.assets.registerShaderProgram({
-        code: p.wgsl,
-        vertexEntryPoint: 'vs_main',
-        fragmentEntryPoint: 'fs_main',
-        layoutFamilyId: 0,
-        colorFormats: [gpuFormat],
-        label: p.name,
-      });
-      if (!reg.ok) return undefined;
-
-      let shaderMsaaId: ShaderProgramId | undefined;
-      const wgslMsaa = p.kind === 'builtin-fxaa' ? undefined : p.wgslMsaa;
-      if (wgslMsaa !== undefined) {
-        const regMsaa = this.assets.registerShaderProgram({
-          code: wgslMsaa,
-          vertexEntryPoint: 'vs_main',
-          fragmentEntryPoint: 'fs_main',
-          layoutFamilyId: 0,
-          colorFormats: [gpuFormat],
-          label: `${p.name}.msaa`,
-        });
-        if (!regMsaa.ok) return undefined;
-        shaderMsaaId = regMsaa.value;
-      }
-
-      compiledPasses.push({
-        plan: p,
-        gpuFormat,
-        shaderId: reg.value,
-        ...(shaderMsaaId === undefined ? {} : { shaderMsaaId }),
-      });
+      compiledPasses.push(compiled);
     }
+    const id = this.nextProgramId++;
+    const handles: TslPostProgramGpuHandles = {
+      shaderIds: this.collectPassShaderIds(compiledPasses),
+      instBuffers: new Set<BufferId>(),
+    };
     const program: CompiledTslPostProgram = {
+      id,
       plan,
       passes: compiledPasses,
       usesZero,
       usesDepth,
+      handles,
     };
-    this.programCache.set(plan.key, program);
+    this.programCache.set(plan, program);
+    this.liveProgramHandles.set(id, handles);
+    if (this.gcRegistry !== undefined) {
+      const token = {};
+      this.gcTokens.set(plan, token);
+      this.gcRegistry.register(plan, id, token);
+    }
     return program;
   }
 
@@ -398,6 +608,7 @@ export class DirectTslPostController {
       const changed = this.installedKey !== undefined;
       this.activeProgram = undefined;
       this.installedKey = undefined;
+      this.liveCamera = undefined;
       return { enabled: false, topologyChanged: changed };
     }
     const program = this.compileProgram(plan);
@@ -405,6 +616,7 @@ export class DirectTslPostController {
       const changed = this.installedKey !== undefined;
       this.activeProgram = undefined;
       this.installedKey = undefined;
+      this.liveCamera = undefined;
       return { enabled: false, topologyChanged: changed };
     }
     this.liveCamera = camera;
@@ -425,7 +637,8 @@ export class DirectTslPostController {
     gt: TslPostGraphTargets,
   ): void {
     if (src !== undefined && src.kind === 'external-texture') {
-      const ext = this.resolveExternalTexture?.(src.texture);
+      const liveTex = src.textureNode?.value ?? src.texture;
+      const ext = this.resolveExternalTexture?.(liveTex);
       if (bind.isDepthTexture === true) {
         const depthId =
           ext !== undefined && ext.isDepthTexture === true
@@ -454,14 +667,16 @@ export class DirectTslPostController {
   }
 
   private prepareWgslBuilderPass(
+    live: CompiledTslPostPass,
     compiled: CompiledWgslFullscreenPass,
     textureBindings: readonly TslPostTextureBinding[],
     scale: number,
+    useMsaa: boolean,
     destination: KernelGraphTextureHandle,
     frame: KernelStandardPipelineFrame,
     res: KernelGraphFrameResources,
     gt: TslPostGraphTargets,
-  ): number {
+  ): { readonly bgId: number; readonly shaderOverrideId?: ShaderProgramId | undefined } {
     // Fragment position is measured in destination pixels, even when the scene
     // and intermediate post textures render at a lower resolution.
     const surface =
@@ -477,40 +692,23 @@ export class DirectTslPostController {
       );
     }
     compiled.host.setToneMapping(this.toneMapping, this.exposure);
-    if (this.liveCamera !== undefined) {
-      compiled.frame.camera = this.liveCamera as never;
-    }
-    compiled.frame.frameId += 1;
-    compiled.frame.renderId += 1;
-    for (let i = 0; i < compiled.updateNodes.length; i++) {
-      compiled.frame.updateNode(compiled.updateNodes[i] as never);
-    }
-
-    const b = res.beginBindingSet();
-    let texCursor = 0;
-    for (let i = 0; i < compiled.bindings.length; i++) {
-      const bind = compiled.bindings[i] as WgslFlatBinding;
-      if (bind.kind === 'sampler') {
-        b.bindSampler(bind.flatBinding, frame.postSampler);
-        continue;
-      }
-      if (bind.kind === 'comparison-sampler') {
-        b.bindSampler(bind.flatBinding, this.ensureComparisonSampler());
-        continue;
-      }
-      if (bind.kind === 'uniforms-group' || bind.kind === 'uniform-buffer') {
-        bind.raw.update?.();
-        const bytes = bind.bytes;
-        if (bytes !== undefined && bytes.byteLength > 0) {
-          const slice = res.writeUniform(bytes);
-          b.bindUniformSlice(bind.flatBinding, slice.offset, slice.length);
-        }
-        continue;
-      }
-      const tb = textureBindings[texCursor++];
-      this.bindPostTextureSlot(bind, tb?.source, b, res, gt);
-    }
-    return b.finish();
+    updateWgslFrame(compiled, this.liveCamera);
+    const revFlatBindings = this.collectReverseZExternalFlatBindings(textureBindings);
+    const shaderOverrideId =
+      revFlatBindings !== undefined
+        ? this.resolveReverseZPostShader(live, useMsaa, revFlatBindings)
+        : undefined;
+    const bgId = this.bindPostResources(
+      compiled.bindings,
+      textureBindings,
+      frame,
+      res,
+      gt,
+      -1,
+      undefined,
+      revFlatBindings !== undefined,
+    );
+    return { bgId, shaderOverrideId };
   }
 
   private ensureSceneDrawInstBuffer(
@@ -538,6 +736,7 @@ export class DirectTslPostController {
     const bytes = new Uint8Array(packed.buffer, packed.byteOffset, neededBytes);
     if (entry.instBufferId === undefined || entry.instCapacityBytes < neededBytes) {
       if (entry.instBufferId !== undefined) {
+        this.activeProgram?.handles.instBuffers.delete(entry.instBufferId);
         this.assets.destroyBuffer(entry.instBufferId);
       }
       const created = this.assets.createBuffer(
@@ -551,7 +750,7 @@ export class DirectTslPostController {
       if (!created.ok) return undefined;
       entry.instBufferId = created.value;
       entry.instCapacityBytes = neededBytes;
-      this.ownedInstBuffers.push(created.value);
+      this.activeProgram?.handles.instBuffers.add(created.value);
     } else {
       const upd = this.assets.writeBuffer(entry.instBufferId, 0, bytes);
       if (!upd.ok) return undefined;
@@ -565,36 +764,35 @@ export class DirectTslPostController {
     return entry.instBufferId;
   }
 
-  private bindSceneDrawResources(
-    compiled: CompiledWgslSceneDraw,
-    texBinds: readonly TslPostTextureBinding[],
-    instBufId: BufferId | undefined,
+  private bindPostResources(
+    bindings: readonly WgslFlatBinding[],
+    textures: readonly TslPostTextureBinding[],
     frame: KernelStandardPipelineFrame,
     res: KernelGraphFrameResources,
     gt: TslPostGraphTargets,
+    instancedStorageBinding = -1,
+    instBufId?: BufferId,
+    useReverseZCmp = false,
   ): BindingSetId {
     const b = res.beginBindingSet();
     let texCursor = 0;
-    for (let i = 0; i < compiled.bindings.length; i++) {
-      const bind = compiled.bindings[i] as WgslFlatBinding;
+    for (let i = 0; i < bindings.length; i++) {
+      const bind = bindings[i] as WgslFlatBinding;
       if (bind.kind === 'sampler') {
         b.bindSampler(bind.flatBinding, frame.postSampler);
       } else if (bind.kind === 'comparison-sampler') {
-        b.bindSampler(bind.flatBinding, this.ensureComparisonSampler());
+        b.bindSampler(
+          bind.flatBinding,
+          useReverseZCmp ? this.ensureComparisonSamplerReverseZ() : this.ensureComparisonSampler(),
+        );
       } else if (bind.kind === 'uniforms-group' || bind.kind === 'uniform-buffer') {
-        bind.raw.update?.();
-        const bytes = bind.bytes;
-        if (bytes !== undefined && bytes.byteLength > 0) {
-          const slice = res.writeUniform(bytes);
-          b.bindUniformSlice(bind.flatBinding, slice.offset, slice.length);
-        }
+        bindWgslUniform(bind, b, res);
       } else {
-        const tb = texBinds[texCursor++];
-        this.bindPostTextureSlot(bind, tb?.source, b, res, gt);
+        this.bindPostTextureSlot(bind, textures[texCursor++]?.source, b, res, gt);
       }
     }
-    if (compiled.instancedStorageBinding >= 0 && instBufId !== undefined) {
-      b.bindBuffer(compiled.instancedStorageBinding, instBufId);
+    if (instancedStorageBinding >= 0 && instBufId !== undefined) {
+      b.bindBuffer(instancedStorageBinding, instBufId);
     }
     return b.finish();
   }
@@ -632,19 +830,19 @@ export class DirectTslPostController {
     );
     compiled.host.setViewport(passW, passH);
     compiled.host.setToneMapping(NoToneMapping, 1.0);
-    compiled.frame.camera = activeCam as never;
     compiled.frame.scene = plan.scene as never;
     compiled.frame.object = compiled.mesh as never;
     compiled.frame.material = compiled.material as never;
-    compiled.frame.frameId += 1;
-    compiled.frame.renderId += 1;
-    for (let i = 0; i < compiled.updateBeforeNodes.length; i++) {
-      compiled.frame.updateBeforeNode(compiled.updateBeforeNodes[i] as never);
-    }
-    for (let i = 0; i < compiled.updateNodes.length; i++) {
-      compiled.frame.updateNode(compiled.updateNodes[i] as never);
-    }
-    const bgId = this.bindSceneDrawResources(compiled, texBinds, instBufId, frame, res, gt);
+    updateWgslFrame(compiled, activeCam, compiled.updateBeforeNodes);
+    const bgId = this.bindPostResources(
+      compiled.bindings,
+      texBinds,
+      frame,
+      res,
+      gt,
+      compiled.instancedStorageBinding,
+      instBufId,
+    );
     return {
       shaderId: useMsaa ? (entry.shaderMsaaId as ShaderProgramId) : entry.shaderId,
       bgId,
@@ -723,14 +921,37 @@ export class DirectTslPostController {
           thickness: gtaoPlan.thickness,
           intensity: gtaoPlan.intensity,
           scale: gtaoPlan.scale,
+          normalEncoding: this.activeProgram?.plan.gbufferNormalMode,
         },
         getProjection: (frame) => frame.camera.proj,
+        getView: (frame) => frame.camera.view,
         getScreenSize: (frame) => [frame.width, frame.height],
-        isMsaaDepth: (frame) =>
-          frame.camera.sampleCount === 4 && frame.outputTextureIds === undefined,
+        isMsaaDepth: (frame) => frame.sampleCount === 4,
+      });
+    }
+    if (compiledPass.plan.kind === 'builtin-bloom' && compiledPass.bloomResources !== undefined) {
+      const bloomPlan = compiledPass.plan;
+      const srcRef = resolveGraphTextureHandle(bloomPlan.input, gt);
+      const srcHandle =
+        srcRef !== undefined && srcRef.kind === 'graph-texture' ? srcRef : gt.sceneColor;
+      return installTslBloomPasses(builder, {
+        prefix: `three.direct.tsl-post.bloom-${idx}`,
+        source: srcHandle,
+        destination: dst,
+        resources: compiledPass.bloomResources,
+        bloomNode: bloomPlan.bloomNode,
+        scale: bloomPlan.scale,
       });
     }
     return undefined;
+  }
+
+  private formatPostPassName(plan: CompiledTslPostPass['plan'], idx: number): string {
+    const tag = plan.debugLabel ? `(${plan.debugLabel})` : '';
+    if (plan.kind === 'builtin-fxaa') return `three.direct.tsl-post.fxaa-${idx}${tag}`;
+    if (plan.kind === 'builtin-mrt-remap') return `three.direct.tsl-post.mrt-remap-${idx}${tag}`;
+    if (plan.kind === 'scene-pass') return `three.direct.tsl-post.scene-${idx}${tag}`;
+    return `three.direct.tsl-post.pass-${idx}${tag}`;
   }
 
   private installPasses(
@@ -738,7 +959,9 @@ export class DirectTslPostController {
     targets: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[1],
   ): ReturnType<KernelRenderFeature<KernelStandardPipelineFrame>['install']> {
     const prog = this.activeProgram;
-    const sceneColor = targets.sceneColor;
+    // Read `targets.currentColor` so `'after-transparent'` features (e.g. `scene.fogNode` and
+    // volumetric fog) feed directly into TSL `RenderPipeline` `scenePass` color output.
+    const sceneColor = targets.currentColor ?? targets.sceneColor;
     const outputTarget = targets.outputTarget;
     if (prog === undefined || sceneColor === undefined || outputTarget === undefined) {
       return ok(undefined);
@@ -802,13 +1025,11 @@ export class DirectTslPostController {
       }
 
       let bgId = 0;
+      let shaderOverrideId: ShaderProgramId | undefined;
       const preparedSceneDraws: PreparedTslSceneDraw[] = [];
       const clearColor: readonly [number, number, number, number] =
         compiledPass.plan.kind === 'scene-pass' ? [0, 0, 0, 0] : [0, 0, 0, 1];
-      const passName =
-        compiledPass.plan.kind === 'builtin-fxaa'
-          ? `three.direct.tsl-post.fxaa-${idx}`
-          : `three.direct.tsl-post.pass-${idx}`;
+      const passName = this.formatPostPassName(compiledPass.plan, idx);
       const passRes = builder.addRasterPass(passName, {
         reads: readHandles,
         colorAttachments: [{ target: dst, loadOp: 'clear', storeOp: 'store', clearColor }],
@@ -816,10 +1037,12 @@ export class DirectTslPostController {
           const live = this.activeProgram?.passes[idx];
           if (live === undefined) {
             bgId = 0;
+            shaderOverrideId = undefined;
             preparedSceneDraws.length = 0;
             return;
           }
-          const isMsaa = frame.camera.sampleCount === 4 && frame.outputTextureIds === undefined;
+          shaderOverrideId = undefined;
+          const isMsaa = frame.sampleCount === 4;
           const plan = live.plan;
           if (plan.kind === 'scene-pass') {
             this.prepareScenePassDraws(
@@ -841,15 +1064,19 @@ export class DirectTslPostController {
               useMsaa && plan.textureBindingsMsaa !== undefined
                 ? plan.textureBindingsMsaa
                 : plan.textureBindings;
-            bgId = this.prepareWgslBuilderPass(
+            const prepared = this.prepareWgslBuilderPass(
+              live,
               targetCompiled,
               targetTexBinds,
               plan.scale,
+              useMsaa,
               dst,
               frame,
               res,
               gt,
             );
+            bgId = prepared.bgId;
+            shaderOverrideId = prepared.shaderOverrideId;
             return;
           }
           const b = res.beginBindingSet();
@@ -857,6 +1084,15 @@ export class DirectTslPostController {
             b.bindSampler(0, frame.postSampler);
             const h = resolveGraphTextureHandle(plan.input, gt);
             res.bindTexture(b, 2, h ?? sceneColor);
+          } else if (plan.kind === 'builtin-mrt-remap') {
+            res.bindTexture(b, 0, gt.gbufMetalRough ?? gt.zeroHandle ?? sceneColor);
+            if (plan.usesDepth) {
+              if (gt.depthView !== undefined) {
+                res.bindTexture(b, 1, gt.depthView);
+              } else {
+                b.bindTextureView(1, this.ensureZeroDepthTexture(), { aspect: 'depth-only' });
+              }
+            }
           }
           bgId = b.finish();
         },
@@ -879,11 +1115,9 @@ export class DirectTslPostController {
             return;
           }
           if (bgId === 0) return;
-          const isMsaa =
-            live.shaderMsaaId !== undefined &&
-            frame.camera.sampleCount === 4 &&
-            frame.outputTextureIds === undefined;
-          pass.drawFullscreen(isMsaa ? live.shaderMsaaId : live.shaderId, bgId as BindingSetId);
+          const isMsaa = live.shaderMsaaId !== undefined && frame.sampleCount === 4;
+          const targetShaderId = shaderOverrideId ?? (isMsaa ? live.shaderMsaaId : live.shaderId);
+          pass.drawFullscreen(targetShaderId, bgId as BindingSetId);
         },
       });
       if (!passRes.ok) return passRes;
@@ -894,6 +1128,8 @@ export class DirectTslPostController {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     if (this.zeroTextureId !== undefined) {
       this.assets.destroyTexture(this.zeroTextureId);
       this.zeroTextureId = undefined;
@@ -906,10 +1142,14 @@ export class DirectTslPostController {
       this.assets.destroySampler(this.comparisonSamplerId);
       this.comparisonSamplerId = undefined;
     }
-    for (let i = 0; i < this.ownedInstBuffers.length; i++) {
-      this.assets.destroyBuffer(this.ownedInstBuffers[i] as BufferId);
+    if (this.comparisonSamplerReverseZId !== undefined) {
+      this.assets.destroySampler(this.comparisonSamplerReverseZId);
+      this.comparisonSamplerReverseZId = undefined;
     }
-    this.ownedInstBuffers.length = 0;
+    for (const programId of Array.from(this.liveProgramHandles.keys())) {
+      this.destroyProgramHandles(programId);
+    }
+    this.liveProgramHandles.clear();
     for (const smaa of this.smaaResourcesByFormat.values()) {
       smaa.dispose();
     }
@@ -918,8 +1158,12 @@ export class DirectTslPostController {
       gtao.dispose();
     }
     this.gtaoResourcesByFormat.clear();
-    this.programCache.clear();
+    for (const bloom of this.bloomResourcesByFormat.values()) {
+      bloom.dispose();
+    }
+    this.bloomResourcesByFormat.clear();
     this.activeProgram = undefined;
     this.installedKey = undefined;
+    this.liveCamera = undefined;
   }
 }

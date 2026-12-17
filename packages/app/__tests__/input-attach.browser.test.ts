@@ -1,7 +1,7 @@
 import { testPlatform } from '../src/__tests__/platform-fixture';
 // bug-20260610: ALL describes in this file are .skip'd on the chromium
 // GH-runner. Root: the addEventListener / removeEventListener probe
-// (lines 67-94) wraps both canvas + window globally; under the wgpu-wasm
+// (lines 67-94) wraps both canvas + window globally; under the render-wasm
 // GL fallback path (forced by bug-20260610 v5 dropping BROWSER_WEBGPU),
 // wgpu_core::default_error_handler on the lavapipe ICD installs a
 // console_error_panic_hook that registers a global error listener once
@@ -168,16 +168,16 @@ describe.skip('createApp(canvas) auto input attach (AC-05 default path)', () => 
     await app.dispose();
   });
 
-  // bug-20260610: skipped on the chromium GH-runner because the wgpu-wasm
+  // bug-20260610: skipped on the chromium GH-runner because the render-wasm
   // GL fallback path's wgpu_core::default_error_handler installs a panic
   // hook that interacts with the addEventListener probe count outside the
   // engine-input contract. The (4) sub-step is unaffected — `app.stop`
   // returns Result.ok and removeSystem still runs; the listener-count
-  // assertion specifically over-counts the wgpu-wasm panic-hook listener
+  // assertion specifically over-counts the render-wasm panic-hook listener
   // which is part of the wgpu wasm module init, not the input-attach
   // wiring. The same chromium env on main passes because main keeps the
   // BROWSER_WEBGPU backend (so wgpu_core never registers the GL panic
-  // hook). Re-enable once wgpu-wasm exposes a non-panicking error path
+  // hook). Re-enable once render-wasm exposes a non-panicking error path
   // for the dawn-node-incompatible GL adapter, or once the input probe
   // is moved off addEventListener wrapping (research-grade alternative:
   // intercept at the EventTarget descriptor level).

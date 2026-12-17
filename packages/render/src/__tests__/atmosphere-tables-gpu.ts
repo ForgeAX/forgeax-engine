@@ -1,10 +1,12 @@
 import { halfFloat } from '@forgeax/engine-math';
-import type { RhiDevice } from '@forgeax/engine-rhi';
-import { writeAtmosphereUniform } from '../environment/uniform';
-import { atmosphereVisibilityLayout } from '../environment/visibility';
-import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import { earthAtmosphere } from './atmosphere-fixture';
-import type { ModuleFactory } from './portable-kernel-expansion-gpu';
+import {
+  atmosphereVisibilityLayout,
+  type ModuleFactory,
+  VIEW_UNIFORM_BYTES,
+  writeAtmosphereUniform,
+} from './atmosphere-view-ubo.fixture';
+import type { RhiDevice } from './test-rhi-types.fixture';
 
 /** Read every production LUT texel from the actual GPU; no CPU rendering substitute. */
 export async function runAtmosphereTables(

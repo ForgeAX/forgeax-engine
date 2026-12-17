@@ -1,4 +1,5 @@
 import * as THREE from '@forgeax/engine/three';
+import { decodeImage, toRgba8 } from '@forgeax/engine-rhi-debug';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { offscreenCanvas } from '../../../runtime/src/__tests__/hdr-evidence.fixture';
@@ -12,6 +13,9 @@ it('encodes unassociated color before premultiplication, including tone mapping 
   const renderer = new THREE.WebGPURenderer({
     canvas: target.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
+      // The host takes each display frame, so the renderer keeps one to read back.
+      presentCanvas: () => {},
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     },
   });
@@ -41,31 +45,17 @@ it('encodes unassociated color before premultiplication, including tone mapping 
       offset = (64 * SIZE + 64) * 4;
     return Array.from(bytes.subarray(offset, offset + 4));
   };
+  // The frame handed to the host for presentation, as opposed to a capture's own readback.
   const presentedCenter = async () => {
-    const context = target.canvas.getContext();
-    const device = context.getConfiguration()?.device;
-    const texture = context.getCurrentTexture();
-    if (device === undefined || texture === undefined) throw new Error('Missing drawing surface');
-    const pixel = device.createBuffer({
-      size: 4,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-    });
-    try {
-      const encoder = device.createCommandEncoder();
-      encoder.copyTextureToBuffer({ texture, origin: [64, 64] }, { buffer: pixel }, [1, 1]);
-      device.queue.submit([encoder.finish()]);
-      await pixel.mapAsync(GPUMapMode.READ);
-      const lanes = new DataView(pixel.getMappedRange());
-      const [r, g, b, a] = [
-        lanes.getUint8(0),
-        lanes.getUint8(1),
-        lanes.getUint8(2),
-        lanes.getUint8(3),
-      ];
-      return texture.format === 'bgra8unorm' ? [b, g, r, a] : [r, g, b, a];
-    } finally {
-      pixel.destroy();
-    }
+    const frame = THREE.readThreeFrame(renderer);
+    if (frame === undefined) throw new Error('Missing presented frame');
+    const observed = await frame.observe({ include: ['final-display'] });
+    if (!observed.ok) throw observed.error;
+    const display = observed.value.observations?.find((entry) => entry.domain === 'final-display');
+    if (display === undefined) throw new Error('Missing presented frame');
+    const bytes = toRgba8(decodeImage(display.bytes, display.metadata).unwrap()),
+      offset = (64 * SIZE + 64) * 4;
+    return Array.from(bytes.subarray(offset, offset + 4));
   };
   const matches = (actual: readonly (number | undefined)[], expected: readonly number[]) => {
     for (const [index, value] of expected.entries())

@@ -1,14 +1,16 @@
-// Thin Three.js adapter translating `ThreeVolumetricFogOptions` into the unified
-// `@forgeax/engine-render-kernel` `createBoundedVolumetricMediaFeature` (zero duplicated WGSL/passes).
+// Thin Three.js adapter translating `ThreeVolumetricFogOptions` into the unified canonical
+// `@forgeax/engine-render-kernel` `createFroxelVolumetricFogFeature` (zero duplicated WGSL/passes).
 
 import {
-  type BoundedVolumetricMediaFeatureHandle,
-  type BoundedVolumetricMediumInput,
-  createBoundedVolumetricMediaFeature,
+  createFroxelVolumetricFogFeature,
+  type FroxelVolumetricFogFeatureHandle,
+  type FroxelVolumetricMediumInput,
   type KernelAssetApi,
   type KernelRenderFeature,
   type KernelStandardPipelineFrame,
-  MAX_BOUNDED_VOLUMETRIC_MEDIA,
+  MAX_FROXEL_VOLUMETRIC_OWNERS,
+  type TemporalHistoryPool,
+  type TextureId,
 } from '@forgeax/engine-render-kernel';
 import {
   type DirectionalLight,
@@ -22,11 +24,16 @@ const VOL_FOG_FEATURE_NAME = 'three.direct.volumetric-fog';
 const tmpPos = new Vector3();
 const tmpTarget = new Vector3();
 
-function resolveThreeMediumInput(medium: ThreeVolumetricFogOptions): BoundedVolumetricMediumInput {
+function resolveThreeMediumInput(
+  medium: ThreeVolumetricFogOptions & {
+    readonly densityTextureId?: TextureId | undefined;
+    readonly samplingMode?: 0 | 1 | 2 | 3 | undefined;
+  },
+): FroxelVolumetricMediumInput {
   const light = medium.light as DirectionalLight | PointLight | SpotLight;
   light.updateMatrixWorld();
   tmpPos.setFromMatrixPosition(light.matrixWorld);
-  let lightKind: BoundedVolumetricMediumInput['lightKind'] = 'point';
+  let lightKind: FroxelVolumetricMediumInput['lightKind'] = 'point';
   let dx = 0;
   let dy = -1;
   let dz = 0;
@@ -34,9 +41,11 @@ function resolveThreeMediumInput(medium: ThreeVolumetricFogOptions): BoundedVolu
   let lightOuterCos = 0.5;
   let lightInnerCos = 0.7;
   let lightDecay = 2;
+  let castShadow = false;
 
   if ('isDirectionalLight' in light && light.isDirectionalLight) {
     lightKind = 'directional';
+    castShadow = light.castShadow === true;
     light.target.updateMatrixWorld();
     tmpTarget.setFromMatrixPosition(light.target.matrixWorld);
     const vx = tmpTarget.x - tmpPos.x;
@@ -50,6 +59,7 @@ function resolveThreeMediumInput(medium: ThreeVolumetricFogOptions): BoundedVolu
     }
   } else if ('isSpotLight' in light && light.isSpotLight) {
     lightKind = 'spot';
+    castShadow = light.castShadow === true;
     light.target.updateMatrixWorld();
     tmpTarget.setFromMatrixPosition(light.target.matrixWorld);
     const vx = tmpTarget.x - tmpPos.x;
@@ -79,6 +89,8 @@ function resolveThreeMediumInput(medium: ThreeVolumetricFogOptions): BoundedVolu
     emission: medium.emission,
     anisotropy: medium.anisotropy,
     maxDistance: medium.maxDistance,
+    samplingMode: medium.densityTextureId !== undefined ? (medium.samplingMode ?? 1) : 3,
+    ...(medium.densityTextureId === undefined ? {} : { densityTextureId: medium.densityTextureId }),
     lightKind,
     lightPosition: [tmpPos.x, tmpPos.y, tmpPos.z],
     lightDirection: [dx, dy, dz],
@@ -88,15 +100,16 @@ function resolveThreeMediumInput(medium: ThreeVolumetricFogOptions): BoundedVolu
     lightDecay,
     lightOuterCos,
     lightInnerCos,
+    castShadow,
   };
 }
 
 export class DirectVolumetricFogController {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
-  private readonly handle: BoundedVolumetricMediaFeatureHandle;
-  private readonly mappedScratch: BoundedVolumetricMediumInput[] = [];
+  private readonly handle: FroxelVolumetricFogFeatureHandle;
+  private readonly mappedScratch: FroxelVolumetricMediumInput[] = [];
 
-  private constructor(handle: BoundedVolumetricMediaFeatureHandle) {
+  private constructor(handle: FroxelVolumetricFogFeatureHandle) {
     this.handle = handle;
     this.feature = handle.feature;
   }
@@ -104,11 +117,13 @@ export class DirectVolumetricFogController {
   static create(
     assets: KernelAssetApi,
     hdrFormat: GPUTextureFormat,
+    historyPool?: TemporalHistoryPool | undefined,
   ): DirectVolumetricFogController | undefined {
-    const res = createBoundedVolumetricMediaFeature(assets, {
+    const res = createFroxelVolumetricFogFeature(assets, {
       name: VOL_FOG_FEATURE_NAME,
       stage: 'after-transparent',
       hdrFormat,
+      historyPool,
       enabled: false,
     });
     if (!res.ok) return undefined;
@@ -121,11 +136,19 @@ export class DirectVolumetricFogController {
 
   setActiveMedia(media: readonly ThreeVolumetricFogOptions[] | undefined): boolean {
     const src = media ?? [];
-    const count = Math.min(src.length, MAX_BOUNDED_VOLUMETRIC_MEDIA);
+    const count = Math.min(src.length, MAX_FROXEL_VOLUMETRIC_OWNERS);
     this.mappedScratch.length = 0;
     for (let i = 0; i < count; i++) {
       this.mappedScratch.push(resolveThreeMediumInput(src[i] as ThreeVolumetricFogOptions));
     }
     return this.handle.setMedia(this.mappedScratch);
+  }
+
+  configureExtent(width: number, height: number): boolean {
+    return this.handle.configureExtent(width, height);
+  }
+
+  dispose(): void {
+    this.handle.dispose();
   }
 }

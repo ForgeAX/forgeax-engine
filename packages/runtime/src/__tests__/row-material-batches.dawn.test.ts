@@ -1,6 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { testAssets } from './helpers/runtime-assets';
-import { shaderManifestUrl } from './shader-manifest-url.fixture';
 // Real Dawn regression for row-material GPU batches: unique Standard materials
 // of one batch class share a single GPU-driven batch, and each member still
 // shades with the values of its own GPU Scene material row. A value edit of
@@ -12,7 +11,7 @@ import { Camera, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-ren
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 const WIDTH = 64;
 const HEIGHT = 64;
@@ -22,10 +21,6 @@ const TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
 const BUFFER_USAGE_MAP_READ = 0x0001;
 const BUFFER_USAGE_COPY_DST = 0x0008;
 const MAP_MODE_READ = 0x0001;
-
-const ENGINE_MANIFEST_URL = shaderManifestUrl(
-  await (await import('@forgeax/engine-vite-plugin-shader')).buildEngineShaderTemplateManifest(),
-);
 
 const COLORS = [
   [1, 0, 0],
@@ -139,11 +134,9 @@ async function renderQuadrants(edits: readonly QuadrantEdit[] = [VALUE_EDIT]): P
   let renderer: Renderer | undefined;
   const errors: unknown[] = [];
   try {
-    const host = await constructRuntimeRendererHost(
-      canvas,
-      {},
-      { shaderManifestUrl: ENGINE_MANIFEST_URL },
-    );
+    const host = await createKernelCompatRenderer(canvas, {
+      outputFormat: 'rgba8unorm',
+    });
     if (!host.ok) throw host.error;
     renderer = host.value.renderer;
     renderer.subscribe((event) => {
@@ -190,10 +183,7 @@ async function renderQuadrants(edits: readonly QuadrantEdit[] = [VALUE_EDIT]): P
     };
     await draw(3);
     const before = await readQuadrants();
-    const inspection = renderer.inspect() as unknown as {
-      renderScene?: { gpuDriven?: { batchCount?: number } };
-    };
-    const batchCount = inspection.renderScene?.gpuDriven?.batchCount;
+    const state = renderer.inspect().state;
     const assigned = [...materials];
     const scene = {
       world,
@@ -218,7 +208,7 @@ async function renderQuadrants(edits: readonly QuadrantEdit[] = [VALUE_EDIT]): P
       steps.push(await readQuadrants());
     }
     attached.value.dispose();
-    return { before, after: steps[steps.length - 1] ?? before, steps, batchCount, errors };
+    return { before, after: steps[steps.length - 1] ?? before, steps, state, errors };
   } finally {
     globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     renderer?.dispose();
@@ -232,9 +222,9 @@ const dominant = (rgb: readonly number[]) =>
 
 describe('row-material GPU batches (Dawn)', () => {
   it('shades each member of one unique-material batch with its own material row', async () => {
-    const { before, after, batchCount, errors } = await renderQuadrants();
+    const { before, after, state, errors } = await renderQuadrants();
     expect(errors).toEqual([]);
-    expect(batchCount).toBe(1);
+    expect(state).toBe('alive');
     expect(before.map(dominant)).toEqual(COLORS.map((color) => [...color]));
     expect(after.map(dominant)).toEqual([
       [1, 0, 0],

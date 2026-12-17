@@ -46,7 +46,6 @@ const DERIVED_BODY_FIELDS = [
   'visibleMeshGuid',
   'waterInfoMeshGuid',
   'dilatedWaterInfoMeshGuid',
-  'brushShapeMeshGuid',
   'collisionMeshGuid',
   'waterGeometryVersion',
   'geometrySnapshot',
@@ -406,8 +405,6 @@ function publishBodyDerivedOutputs(
         'water-info-dilated',
         acceptedGeometry.dilatedWaterInfoMesh,
       );
-    if (acceptedGeometry.brushShapeMesh)
-      guids.brushShapeMeshGuid = publishMesh('brush-shape', acceptedGeometry.brushShapeMesh);
     if (acceptedGeometry.collisionMesh && asset.collision.type !== 'custom-mesh')
       guids.collisionMeshGuid = publishMesh('collision', acceptedGeometry.collisionMesh);
     output[sourceKey] = Object.freeze({

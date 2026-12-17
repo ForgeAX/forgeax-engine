@@ -26,10 +26,10 @@ const outPath = option('--out', undefined);
 const rootDir = resolve(option('--root', `/tmp/rhi-large-capture-${process.pid}`));
 
 const { createServer } = await import(
-  resolve(repo, 'packages/vite-plugin-rhi-debug/node_modules/vite/dist/node/index.js')
+  resolve(repo, 'packages/rhi-debug/node_modules/vite/dist/node/index.js')
 );
 const { vitePluginRhiDebug } = await import(
-  resolve(repo, 'packages/vite-plugin-rhi-debug/dist/index.mjs')
+  resolve(repo, 'packages/rhi-debug/dist/vite/index.mjs')
 );
 const { chromium } = await import(resolve(repo, 'node_modules/playwright/index.mjs'));
 

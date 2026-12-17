@@ -120,34 +120,32 @@ trait PrivateMatchMethods: TElement {
             None => return false,
         };
 
-        if !context.shared.traversal_flags.for_animation_only() {
-            let mut result = false;
-            if replacements.contains(RestyleHint::RESTYLE_STYLE_ATTRIBUTE) {
-                let style_attribute = self.style_attribute();
-                result |= Self::replace_single_rule_node(
-                    context.shared,
-                    CascadeLevel::same_tree_author_normal(),
-                    LayerOrder::style_attribute(),
-                    style_attribute,
-                    primary_rules,
-                );
-                result |= Self::replace_single_rule_node(
-                    context.shared,
-                    CascadeLevel::same_tree_author_important(),
-                    LayerOrder::style_attribute(),
-                    style_attribute,
-                    primary_rules,
-                );
-            }
-            return result;
+        let mut result = false;
+        if !context.shared.traversal_flags.for_animation_only()
+            && replacements.contains(RestyleHint::RESTYLE_STYLE_ATTRIBUTE)
+        {
+            let style_attribute = self.style_attribute();
+            result |= Self::replace_single_rule_node(
+                context.shared,
+                CascadeLevel::same_tree_author_normal(),
+                LayerOrder::style_attribute(),
+                style_attribute,
+                primary_rules,
+            );
+            result |= Self::replace_single_rule_node(
+                context.shared,
+                CascadeLevel::same_tree_author_important(),
+                LayerOrder::style_attribute(),
+                style_attribute,
+                primary_rules,
+            );
         }
 
         // Animation restyle hints are processed prior to other restyle
-        // hints in the animation-only traversal.
-        //
-        // Non-animation restyle hints will be processed in a subsequent
-        // normal traversal.
+        // hints in Gecko's animation-only traversal, and inline in single-pass
+        // Servo/Blitz traversals.
         if replacements.intersects(RestyleHint::for_animations()) {
+            #[cfg(feature = "gecko")]
             debug_assert!(context.shared.traversal_flags.for_animation_only());
 
             if replacements.contains(RestyleHint::RESTYLE_SMIL) {
@@ -185,7 +183,7 @@ trait PrivateMatchMethods: TElement {
             }
         }
 
-        false
+        result
     }
 
     #[inline]
@@ -768,9 +766,9 @@ trait PrivateMatchMethods: TElement {
             .transitions
             .retain(|transition| transition.state != AnimationState::Finished);
 
-        animation_set
-            .animations
-            .retain(|animation| animation.state != AnimationState::Finished);
+        animation_set.animations.retain(|animation| {
+            animation.state != AnimationState::Finished || animation.fills_forwards()
+        });
 
         // If the ElementAnimationSet is empty, and don't store it in order to
         // save memory and to avoid extra processing later.

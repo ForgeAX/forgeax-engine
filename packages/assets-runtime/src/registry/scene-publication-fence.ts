@@ -1,9 +1,11 @@
-import { err, ok, type Result } from '@forgeax/engine-rhi';
 import {
   type AssetPublicationEnvelope,
   assetPublicationReceiptMatches,
   type CatalogEntry,
   type ScenePublicationFence as EngineScenePublicationFence,
+  err,
+  ok,
+  type Result,
 } from '@forgeax/engine-types';
 
 export const SCENE_PUBLICATION_FENCE_SCHEMA = 'scene-publication-fence/1' as const;

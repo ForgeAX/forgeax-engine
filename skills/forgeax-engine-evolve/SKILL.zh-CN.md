@@ -100,7 +100,7 @@ Engine 默认值/adapter 使普通消费者代码可预测失败时，同样以�
 - 归因 Engine 前读轨迹，确认 look-dev/self-review/play 实际使用次数及是否响应观察；未用循环导致下降属于 guidance，不是 renderer。
 - 怀疑视觉原因时复制交付项目只改参数复现；仅参数能复现则修 guidance/default，不修 renderer。
 - 精简指导仍保留 look-dev loop 与完成定义：打开图、对照目标自查。删除曾把“看并修”变成“过检查”，损失超过 Engine 收益。
-- 不给 Agent 像素阈值美观 verdict，它对菜单/遮罩误判、引导错误修改；只保留 renderer error/flat frame 事实关卡，由 Agent 看 PNG。
+- 不给 Agent 像素阈值美观 verdict，它对菜单/遮罩误判、引导错误修改；dev look 只返回截图；由 Agent 看 PNG，渲染器状态用 dev status 或 dev verify 读取。
 - Agent 常复制 command block 并 tail/写文件裁输出，仅在 CLI hint/reference 的 speed flag 常不用。command block 同时放 iteration form（加速时间、warm session）和 final acceptance form（release、real time），检查轨迹。
 - speed mode 写指导前先在交付项目验证 pass/fail 与 final acceptance 一致，而不只测快。lockstep clock 使状态读取脚本瞬时反应，Agent 据此调难度后实时失败，节省时间用于重调，过易设置也减少评分帧事件。
 - 同一未改 capture 在不同盲组相对分会变；候选只在同组比，带入前最佳 capture，先量该组噪声。

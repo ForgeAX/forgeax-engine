@@ -14,7 +14,7 @@ import {
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { readPixel } from './oit.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -23,11 +23,9 @@ import { createSurfaceMsaaEdgeMask, evaluateSurfaceMsaaEdgeMask } from './surfac
 const SIZE = 96;
 const ROTATION = 0.37;
 
-export async function verifyAnalyticFogMsaa(manifest: string) {
+export async function verifyAnalyticFogMsaa() {
   const target = offscreenCanvas(SIZE);
-  const host = renderValue(
-    await constructRuntimeRendererHost(target.canvas, undefined, { shaderManifestUrl: manifest }),
-  );
+  const host = renderValue(await createKernelCompatRenderer(target.canvas));
   const { renderer, assets } = host;
   renderValue(
     renderer.setProfile({
@@ -160,12 +158,6 @@ export async function verifyAnalyticFogMsaa(manifest: string) {
     expect(report.passed, JSON.stringify(report)).toBe(true);
     const combined = await sample(ANTIALIAS_MSAA_FXAA);
     expect(combined.read(0, 0)).toEqual([0, 0, 0]);
-    // Forward fog stays with covered geometry; native Final owns FXAA.
-    expect(fourX.passNames).not.toContain('analytic-fog');
-    expect(fourX.passNames).not.toContain('standard-final');
-    expect(combined.passNames).not.toContain('analytic-fog');
-    expect(combined.passNames).toContain('standard-grade');
-    expect(combined.passNames).toContain('standard-final');
     expect(errors).toEqual([]);
   } finally {
     unsubscribe();

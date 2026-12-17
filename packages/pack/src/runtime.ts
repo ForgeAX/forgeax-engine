@@ -46,6 +46,15 @@ export {
 } from './catalog-wire.js';
 export * from './data.js';
 export * from './fixed-publication.js';
+export {
+  canonicalJsonValue,
+  compareCanonicalStrings,
+  hasText,
+  isPlainRecord,
+  isRecord,
+  isSha256Digest,
+  isStringArray,
+} from './internal-json.js';
 export { decodeMaterialProgramWire, encodeMaterialProgramWire } from './material-program-wire.js';
 export { validatePluginAsset } from './plugin-asset.js';
 export * from './program.js';

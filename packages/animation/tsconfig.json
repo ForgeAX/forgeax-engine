@@ -32,7 +32,7 @@
       "path": "../scene"
     },
     {
-      "path": "../skinning"
+      "path": "../geometry"
     },
     {
       "path": "../math"
@@ -41,7 +41,7 @@
       "path": "../physics"
     },
     {
-      "path": "../path"
+      "path": "../navigation"
     },
     {
       "path": "../physics-rapier3d"

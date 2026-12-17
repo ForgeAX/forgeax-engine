@@ -18,7 +18,7 @@ describe('DevKit project structure characterization', () => {
     };
 
     expect(snapshot.rootExports).toBeLessThanOrEqual(38);
-    expect(snapshot.projectExports).toBe(4);
+    expect(snapshot.projectExports).toBe(5);
     expect(snapshot.projectUsesLegacyEntry).toBe(false);
     expect(snapshot.projectUsesAssetImporterProjection).toBe(false);
   });

@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { model } from '../model';
-import { type NurbsSurface, nurbs, surfaceDomain, surfacePoint } from '../nurbs';
-import { fitSurface } from '../nurbs-fit';
+import { fitSurface, type NurbsSurface, nurbs, surfaceDomain, surfacePoint } from '../nurbs';
 
 /**
  * Layout falsifiers:

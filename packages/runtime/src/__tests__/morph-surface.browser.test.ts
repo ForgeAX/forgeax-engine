@@ -1,12 +1,9 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { base64Bytes } from './helpers/forward-gtao-capture';
 import { describeForwardGtaoFailure } from './helpers/forward-gtao-failure';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { MorphOriginalFrame } from './helpers/morph-original-frame';
 import { MORPH_SURFACE_SIZE, verifyMorphSurface } from './helpers/morph-surface';
 
@@ -21,13 +18,9 @@ it.each([
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = MORPH_SURFACE_SIZE;
   document.body.append(canvas);
-  const recorder = attachRecorder(backend === 'webgpu' ? webgpu : wgpu).unwrap();
-  const created = await constructRuntimeRendererHost(canvas, {
-    rhi: recorder.backend.rhi,
-    rhiInstrumentation: {
-      resolveSurfaceDevice: (device) =>
-        ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-    },
+  const recording = recordKernelDevice(canvas, backend);
+  const created = await createKernelCompatRenderer(canvas, {
+    ...recording.options,
     ssrIdentity: {
       sourceHead: 'fixture:morph-surface',
       sourceTree: 'fixture:morph-surface',
@@ -35,8 +28,21 @@ it.each([
       buildSha256: 'fixture:morph-surface',
     },
   });
-  if (!created.ok) throw created.error;
-  const original = new MorphOriginalFrame(recorder, () => created.value.renderer.inspect());
+  if (!created.ok) {
+    await recording.dispose();
+    canvas.remove();
+    throw created.error;
+  }
+  const initialized = await created.value.initialization;
+  if (!initialized.ok) {
+    await created.value.renderer.dispose();
+    await recording.dispose();
+    canvas.remove();
+    throw initialized.error;
+  }
+  const original = new MorphOriginalFrame(recording.recorder, () =>
+    created.value.renderer.inspect(),
+  );
   try {
     expect(created.value.renderer.inspect().capabilities.backendKind).toBe(backend);
     await verifyMorphSurface(
@@ -77,7 +83,7 @@ it.each([
   } finally {
     original.dispose();
     expect((await created.value.renderer.dispose()).ok).toBe(true);
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     canvas.remove();
   }
 });

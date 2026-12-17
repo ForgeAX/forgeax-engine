@@ -47,3 +47,10 @@ export const SkyShPass = {
 } as const;
 export const atmospherePrefilterPass = (level: number) => `atmosphere-prefilter-${level}`;
 export const atmospherePrefilterCopyPass = (level: number) => `atmosphere-prefilter-copy-${level}`;
+
+export const CLOUD_SHADOW_SPATIAL_PASSES = [
+  'cloud-layer-shadow-filter',
+  'cloud-layer-shadow-filter-2',
+  'cloud-layer-shadow-filter-3',
+  'cloud-layer-shadow-filter-4',
+] as const;

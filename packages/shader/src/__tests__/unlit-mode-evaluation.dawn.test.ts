@@ -223,7 +223,7 @@ it('unlit color skips normal/MatCap work and preserves mode, fog and coverage pi
       { entry: 'fs_oit', facing: true, oit: 'straight' },
       { entry: 'fs_oit_premultiplied', facing: true, oit: 'premultiplied' },
     ] as const;
-    const view = buffer(1408, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    const view = buffer(1424, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     const materialLayout = derive(DEFAULT_UNLIT_PARAM_SCHEMA);
     const coordinates = materialLayout.coordinateRecords.find(
       (record) => record.parameter === 'baseColorTexture',

@@ -1,7 +1,7 @@
 import { type DevKitHostBinding, isWorkspacePreview } from '../host-binding.js';
 import type { DevKitAppOptions } from '../plugin-build.js';
 
-export const vfxCameraReadSource = `function readPreviewVfxCamera(world, Camera, Transform, mat4) {
+const vfxCameraReadSource = `function readPreviewVfxCamera(world, Camera, Transform, mat4) {
   const entity = previewCameraEntities.get(world);
   if (entity === undefined) return undefined;
   const transform = world.get(entity, Transform);
@@ -15,7 +15,7 @@ export const vfxCameraReadSource = `function readPreviewVfxCamera(world, Camera,
   };
 }`;
 
-export const previewVfxBoundsSource = `function previewVfxBounds(payload) {
+const previewVfxBoundsSource = `function previewVfxBounds(payload) {
   if (payload?.kind !== 'particle-effect' || payload.program?.emitters?.length === 0) return undefined;
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   for (const { bounds } of payload.program.emitters) {
@@ -45,11 +45,12 @@ export const previewKeyLight = {
 } as const;
 
 export const resourcePresentationSource = `async function prepareResourcePreview(app, resource, previewCanvas = canvas, presentation = {}) {
-const [appPreview, geometry, render, scene, vfx, preview] = await Promise.all([import('@forgeax/engine/app'), import('@forgeax/engine/geometry'), import('@forgeax/engine/render'), import('@forgeax/engine/scene'), import('@forgeax/engine/vfx'), import('@forgeax/engine/preview')]);
-const { captureEngineWorkspaceAssetBinding, createTextureWorkspacePreview, createWorkspaceMeshDisplay, createWorkspaceMaterialPreview, fitToolPreviewCameraToAabb, loadEngineWorkspaceMaterialSlots } = appPreview;
-const { createPrimitiveMesh } = geometry, { Camera, DirectionalLight, MeshFilter, MeshRenderer, Skylight, SkyboxBackground, TONEMAP_REINHARD_EXTENDED, materialSampledTextureBudget } = render, { Transform } = scene, { ParticleEffectPlayer } = vfx, { textureViewSource } = preview;
+const [appPreview, workspace, ecs, geometry, assetsRuntime, render, scene, vfx, textureView] = await Promise.all([import('@forgeax/engine/app'), import('@forgeax/engine/app/workspace'), import('@forgeax/engine/ecs'), import('@forgeax/engine/geometry'), import('@forgeax/engine/assets-runtime'), import('@forgeax/engine/render'), import('@forgeax/engine/scene'), import('@forgeax/engine/vfx'), import('@forgeax/engine/app/texture-view')]);
+const { createTextureWorkspacePreview, fitToolPreviewCameraToAabb } = appPreview;
+const { captureEngineWorkspaceAssetBinding, createWorkspaceMeshDisplay, createWorkspaceMaterialPreview, loadEngineWorkspaceMaterialSlots } = workspace;
+const { Update, defineSystem } = ecs, { createBoxGeometry, createPlaneGeometry, createPrimitiveMesh } = geometry, { VIDEO_SOURCE_PROVIDER_KEY, installDomVideoSourceProvider } = assetsRuntime, { Camera, DirectionalLight, LIGHT_FUNCTION_UV_MODE_VALUE, LightFunction, Materials, MeshFilter, MeshRenderer, Skylight, SkyboxBackground, TONEMAP_REINHARD_EXTENDED, materialSampledTextureBudget, setLightFunctionAtlasSettings } = render, { Transform } = scene, { ParticleEffectPlayer } = vfx, { textureViewSource } = textureView;
 const resourceVfx = previewVfxHosts.get(app) ?? (resource?.kind === 'vfx' ? await ensureVfxRuntimeHost() : undefined);
-let preparedResourceBinding, meshDisplay, materialPreview, canonicalEnvironment, cleanupPromise, resourceVfxAttached = false;
+let preparedResourceBinding, meshDisplay, materialPreview, videoSourceProvider, twoPassSyncSystem, canonicalEnvironment, cleanupPromise, resourceVfxAttached = false;
 await prepareAssetRegistry(app.assets);
 const assets = app.assets, ownedEntities = [], ownedHandles = [];
 const createOwned = (payload) => { const h = assets.create(payload).unwrap(); ownedHandles.push(h); return h; };
@@ -59,8 +60,10 @@ const cleanup = async () => {
   if (cleanupPromise !== undefined) return cleanupPromise;
   return (cleanupPromise = (async () => {
     let failure;
-    try { await meshDisplay?.close(); meshDisplay = undefined; } catch (c) { failure = c; }
+    if (twoPassSyncSystem !== undefined) { try { app.world.removeSystem?.(Update, twoPassSyncSystem); } catch (c) { failure = c; } twoPassSyncSystem = undefined; }
+    try { await meshDisplay?.close(); meshDisplay = undefined; } catch (c) { failure ??= c; }
     try { await materialPreview?.close(); materialPreview = undefined; } catch (c) { failure ??= c; }
+    try { videoSourceProvider?.dispose(); videoSourceProvider = undefined; } catch (c) { failure ??= c; }
     previewCameraEntities.delete(app.world); previewCameraTargets.delete(app.world);
     for (let i = ownedEntities.length - 1; i >= 0; i -= 1) { const d = app.world.despawn(ownedEntities[i]); if (d.ok || d.error?.code === 'stale-entity') ownedEntities.splice(i, 1); else failure ??= d.error; }
     if (resourceVfxAttached) { const d = await resourceVfx.detachWorld({ world: app.world }); if (d.ok) resourceVfxAttached = false; else failure ??= d.error; }
@@ -88,15 +91,121 @@ if (resource !== undefined) {
     if (env.width <= 0 || env.height <= 0 || env.data.byteLength === 0) throw new Error('canonical preview environment must provide decoded equirect pixels');
   }
   if (resource.kind === 'vfx') { const attached = await resourceVfx.attachWorld({ world: app.world, assets }); if (!attached.ok) throw attached.error; resourceVfxAttached = attached.value.state === 'attached'; }
-  const resourceHandle = await loadOwned(resource.guid, resource.kind === 'vfx' ? 'particle-effect' : resource.kind), payload = assets.read(resourceHandle).unwrap(), assetBinding = captureEngineWorkspaceAssetBinding(assets, resourceHandle);
+  if ((resource.kind === 'material' || resource.kind === 'mesh') && !app.world.hasResource?.(VIDEO_SOURCE_PROVIDER_KEY)) {
+    const installed = installDomVideoSourceProvider?.(app.world);
+    if (installed?.ok) videoSourceProvider = installed.value;
+  }
+  const resourceHandle = await loadOwned(resource.guid, resource.kind === 'vfx' ? 'particle-effect' : resource.kind), payload = assets.read(resourceHandle).unwrap();
   if (resource.kind === 'vfx' && payload.kind !== 'particle-effect') throw new Error(\`VFX preview expected ParticleEffectAsset, received \${payload.kind}\`);
   const vfxBounds = resource.kind === 'vfx' ? previewVfxBounds(payload) : undefined;
   if (resource.kind === 'vfx' && vfxBounds === undefined) throw new Error('VFX preview owner did not publish finite emitter bounds');
+  const resolveMaterialPreviewMeta = async (materialPayload) => {
+    let current = materialPayload;
+    let domain;
+    let rootPayload = materialPayload;
+    const chainHandles = [resourceHandle];
+    const chainPayloads = [];
+    for (let depth = 0; depth < 16 && current && typeof current === 'object'; depth += 1) {
+      rootPayload = current;
+      chainPayloads.push(current);
+      if (domain === undefined) {
+        if (typeof current.domain === 'string') domain = current.domain;
+        else if (current.lightFunction !== undefined) domain = 'light-function';
+        else if (typeof current.cooked?.resolved?.domain === 'string') domain = current.cooked.resolved.domain;
+      }
+      if (current.parent === undefined) break;
+      const parentHandle = typeof current.parent === 'number' ? current.parent : await loadOwned(current.parent, 'material');
+      chainHandles.push(parentHandle);
+      current = assets.read(parentHandle).unwrap();
+    }
+    const resolvedDomain = domain ?? 'surface';
+    const isLightFunction = resolvedDomain === 'light-function';
+    const params = Array.isArray(rootPayload?.parameters) ? rootPayload.parameters : [];
+    const hasCubeParam = params.some((p) => p && typeof p === 'object' && p.type === 'texture_cube');
+    const has3dParam = params.some((p) => p && typeof p === 'object' && p.type === 'texture_3d');
+    const lightFunctionMesh = hasCubeParam ? 'cube' : has3dParam ? 'sphere' : 'plane';
+    const lightFunctionSampling = hasCubeParam || has3dParam ? 'spherical' : 'uv';
+    const mergeMaterialChain = () => {
+      const livePayloads = [];
+      for (const h of chainHandles) { const r = assets.read(h); if (!r.ok) return undefined; livePayloads.push(r.value); }
+      const root = livePayloads[livePayloads.length - 1];
+      if (!root || typeof root !== 'object' || !Array.isArray(root.passes) || root.passes.length === 0) return undefined;
+      const mergedValues = {};
+      for (let i = livePayloads.length - 1; i >= 0; i -= 1) {
+        const vals = livePayloads[i]?.values;
+        if (vals && typeof vals === 'object') Object.assign(mergedValues, vals);
+      }
+      return { ...root, values: mergedValues };
+    };
+    const pass0 = Array.isArray(rootPayload?.passes) ? rootPayload.passes[0] : undefined;
+    const rs = pass0?.renderState;
+    const passQueue = typeof pass0?.queue === 'number' ? pass0.queue : typeof rs?.queue === 'number' ? rs.queue : 2000;
+    let transmissionValue = 0;
+    for (let i = chainPayloads.length - 1; i >= 0; i -= 1) {
+      if (typeof chainPayloads[i]?.values?.transmission === 'number') transmissionValue = chainPayloads[i].values.transmission;
+    }
+    const isDoubleSidedTransparent =
+      !isLightFunction &&
+      pass0 !== undefined &&
+      rs?.cullMode === 'none' &&
+      rs?.depthWriteEnabled === false &&
+      (rs?.blend != null || passQueue >= 3000 || transmissionValue > 0);
+    return { domain: resolvedDomain, isLightFunction, lightFunctionMesh, lightFunctionSampling, isDoubleSidedTransparent, mergeMaterialChain };
+  };
+  const cloneMaterialWithCullMode = (resolvedMaterial, cullMode) => {
+    const pass0 = resolvedMaterial.passes[0];
+    return {
+      ...resolvedMaterial,
+      passes: [
+        { ...pass0, renderState: { ...(pass0.renderState ?? {}), cullMode } },
+        ...resolvedMaterial.passes.slice(1),
+      ],
+    };
+  };
+  const materialMeta = resource.kind === 'material' && payload.kind === 'material' ? await resolveMaterialPreviewMeta(payload) : undefined;
+  const isLightFunction = materialMeta?.isLightFunction === true;
+  const assetBinding = captureEngineWorkspaceAssetBinding(assets, resourceHandle, materialMeta === undefined ? undefined : { materialDomain: materialMeta.domain });
   const meshMaterialHandles = resource.kind === 'mesh' && payload.kind === 'mesh' ? await loadEngineWorkspaceMaterialSlots(assets, payload.materialSlots) : undefined;
   if (meshMaterialHandles) for (const h of meshMaterialHandles) if (h !== 0) ownedHandles.push(h);
-  const meshHandle = resource.kind === 'mesh' && payload.kind === 'mesh' ? resourceHandle : createOwned(createPrimitiveMesh('sphere').unwrap());
+  const initialLfMesh = isLightFunction ? (materialMeta?.lightFunctionMesh ?? 'plane') : 'sphere';
+  const createLfInitialMesh = () => initialLfMesh === 'cube' ? createBoxGeometry(2 / Math.sqrt(3), 2 / Math.sqrt(3), 2 / Math.sqrt(3)).unwrap() : initialLfMesh === 'plane' ? createPlaneGeometry(Math.SQRT2, Math.SQRT2).unwrap() : createPrimitiveMesh('sphere').unwrap();
+  const meshHandle = resource.kind === 'mesh' && payload.kind === 'mesh' ? resourceHandle : isLightFunction ? createOwned(createLfInitialMesh()) : createOwned(createPrimitiveMesh('sphere').unwrap());
   const materialHandle = resource.kind === 'material' && payload.kind === 'material' ? resourceHandle : undefined;
-  const materialBindings = resource.kind === 'mesh' ? meshMaterialHandles : materialHandle === undefined ? undefined : [materialHandle];
+  let backPassMaterialHandle, frontPassMaterialHandle, syncTwoPassMaterials;
+  if (isLightFunction) {
+    const mode = materialMeta?.lightFunctionSampling ?? 'uv';
+    backPassMaterialHandle = createOwned(Materials.lightFunctionPreview({ mode, cullMode: 'front' }));
+    frontPassMaterialHandle = createOwned(Materials.lightFunctionPreview({ mode, cullMode: 'back' }));
+  } else if (materialMeta?.isDoubleSidedTransparent && materialHandle !== undefined) {
+    const resolved = materialMeta.mergeMaterialChain();
+    if (resolved !== undefined) {
+      const backRes = assets.create(cloneMaterialWithCullMode(resolved, 'front'));
+      const frontRes = backRes.ok ? assets.create(cloneMaterialWithCullMode(resolved, 'back')) : undefined;
+      if (backRes.ok && frontRes?.ok) {
+        backPassMaterialHandle = backRes.value;
+        frontPassMaterialHandle = frontRes.value;
+        ownedHandles.push(backPassMaterialHandle, frontPassMaterialHandle);
+        let lastRevision = assets.revision?.(materialHandle)?.ok ? assets.revision(materialHandle).value : undefined;
+        syncTwoPassMaterials = () => {
+          const rev = assets.revision?.(materialHandle);
+          if (rev?.ok && rev.value === lastRevision) return;
+          const next = materialMeta.mergeMaterialChain();
+          if (next === undefined) return;
+          assets.replace?.(backPassMaterialHandle, cloneMaterialWithCullMode(next, 'front'));
+          assets.replace?.(frontPassMaterialHandle, cloneMaterialWithCullMode(next, 'back'));
+          if (rev?.ok) lastRevision = rev.value;
+        };
+        if (typeof defineSystem === 'function' && Update !== undefined && typeof app.world.addSystem === 'function') {
+          twoPassSyncSystem = defineSystem({ name: 'forgeax:material-preview-two-pass-sync', queries: [], commands: 'none', fn: () => syncTwoPassMaterials() });
+          const added = app.world.addSystem(Update, twoPassSyncSystem);
+          if (added && added.ok === false) twoPassSyncSystem = undefined;
+        }
+      } else if (backRes.ok) {
+        assets.release(backRes.value);
+      }
+    }
+  }
+  const materialBindings = resource.kind === 'mesh' ? meshMaterialHandles : frontPassMaterialHandle !== undefined ? [frontPassMaterialHandle] : materialHandle === undefined ? undefined : [materialHandle];
   const neutralMeshBackdrop = meshMaterialHandles !== undefined && meshMaterialHandles.every((h) => h === 0), rawAabb = payload.kind === 'mesh' ? payload.aabb : undefined;
   const aabb = rawAabb !== undefined && (Array.isArray(rawAabb) || ArrayBuffer.isView(rawAabb)) && rawAabb.length === 6 ? Array.from(rawAabb) : resource.kind === 'mesh' && payload.kind === 'mesh' ? (() => { throw new Error('mesh owner did not publish a finite AABB'); })() : [-1, -1, -1, 1, 1, 1];
   const meshFrame = resource.kind === 'mesh' || resource.kind === 'material' ? fitToolPreviewCameraToAabb(aabb, { aspect: 1, fov: Math.PI / 4 }) : undefined;
@@ -104,24 +213,40 @@ if (resource !== undefined) {
   const radius = meshFrame?.radius ?? vfxBounds?.radius ?? Math.max(1, Math.hypot(aabb[3] - aabb[0], aabb[4] - aabb[1], aabb[5] - aabb[2]));
   if (resource.kind === 'vfx') spawnOwned({ component: Transform, data: { pos: center } }, { component: ParticleEffectPlayer, data: { effect: resourceHandle, playing: true, seed: 0, timeScale: 1 } });
   else {
+    const companionPreviewEntities = [];
+    if (backPassMaterialHandle !== undefined) {
+      companionPreviewEntities.push(spawnOwned({ component: Transform, data: { pos: center } }, { component: MeshFilter, data: { assetHandle: meshHandle } }, { component: MeshRenderer, data: { materials: [backPassMaterialHandle] } }));
+    }
     const previewMeshEntity = spawnOwned({ component: Transform, data: { pos: center } }, { component: MeshFilter, data: { assetHandle: meshHandle } }, { component: MeshRenderer, data: materialBindings === undefined ? {} : { materials: materialBindings } });
     preparedResourceBinding = { entityKey: previewMeshEntity, worldIdentity: app.world.identity, materialHandle };
     if (resource.kind === 'mesh' && payload.kind === 'mesh') meshDisplay = await createWorkspaceMeshDisplay(app, payload, previewMeshEntity);
-    if (resource.kind === 'material' && presentation.background !== 'transparent') materialPreview = await createWorkspaceMaterialPreview(app, previewMeshEntity);
+    if (resource.kind === 'material' && presentation.background !== 'transparent') materialPreview = await createWorkspaceMaterialPreview(app, previewMeshEntity, initialLfMesh, companionPreviewEntities);
   }
   const cameraEntity = spawnOwned({ component: Camera, data: { fov: Math.PI / 4, aspect: 1, near: meshFrame?.near ?? 0.01, far: meshFrame?.far ?? radius * 8, tonemap: TONEMAP_REINHARD_EXTENDED, ...(presentation.background === 'transparent' ? { clearColor: [0, 0, 0, 0] } : neutralMeshBackdrop ? { clearColor: [0.02, 0.02, 0.02, 1] } : {}), ...(presentation.antialias === undefined ? {} : { antialias: presentation.antialias }), ...(presentation.bloom === undefined ? {} : { bloom: presentation.bloom }) } }, { component: Transform, data: { pos: [center[0], center[1], center[2] + (meshFrame?.distance ?? radius * 2.5)] } });
   previewCameraEntities.set(app.world, cameraEntity); previewCameraTargets.set(app.world, center);
-  spawnOwned({ component: DirectionalLight, data: ${JSON.stringify(previewKeyLight)} });
-  if (presentation.lighting === 'neutral') spawnOwned({ component: Skylight, data: { color: [1, 1, 1], intensity: 1 } });
-  else {
-    if (canonicalEnvironment === undefined) throw new Error('canonical preview environment was not loaded');
-    spawnOwned({ component: Skylight, data: { equirect: canonicalEnvironment } });
-    if (presentation.background !== 'transparent' && !neutralMeshBackdrop) spawnOwned({ component: SkyboxBackground, data: { equirect: canonicalEnvironment } });
+  if (isLightFunction && materialHandle !== undefined) {
+    setLightFunctionAtlasSettings?.(app.world, { edgeSize: 2, slotResolution: 256 });
+    spawnOwned(
+      { component: DirectionalLight, data: { direction: [0, 0, -1], intensity: Math.PI, color: [1, 1, 1] } },
+      { component: LightFunction, data: { material: materialHandle, scale: [2, 2, 2], anchor: center, uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp, fadeDistance: 0, disabledBrightness: 0 } },
+    );
+    if (presentation.lighting !== 'neutral') {
+      if (canonicalEnvironment === undefined) throw new Error('canonical preview environment was not loaded');
+      if (presentation.background !== 'transparent') spawnOwned({ component: SkyboxBackground, data: { equirect: canonicalEnvironment } });
+    }
+  } else {
+    spawnOwned({ component: DirectionalLight, data: ${JSON.stringify(previewKeyLight)} });
+    if (presentation.lighting === 'neutral') spawnOwned({ component: Skylight, data: { color: [1, 1, 1], intensity: 1 } });
+    else {
+      if (canonicalEnvironment === undefined) throw new Error('canonical preview environment was not loaded');
+      spawnOwned({ component: Skylight, data: { equirect: canonicalEnvironment } });
+      if (presentation.background !== 'transparent' && !neutralMeshBackdrop) spawnOwned({ component: SkyboxBackground, data: { equirect: canonicalEnvironment } });
+    }
   }
-  const textureBudget = resource.kind === 'material' && materialHandle !== undefined ? materialSampledTextureBudget(app.world, assets, materialHandle) : undefined;
+  const textureBudget = resource.kind === 'material' && materialHandle !== undefined && !isLightFunction ? materialSampledTextureBudget(app.world, assets, materialHandle) : undefined;
   const ownerFacts = presentation.evidence === false ? undefined : await previewOwnerFacts(assets, resource, payload, textureBudget);
   const publishedAsset = resource.kind === 'mesh' && payload.kind === 'mesh' && payload.aabb !== undefined ? { ...payload, aabb: Array.from(payload.aabb) } : payload;
-  return { facts: { kind: resource.kind, guid: resource.guid, asset: publishedAsset, ...(ownerFacts === undefined ? {} : { ownerFacts }) }, app, binding: preparedResourceBinding, assetBinding, display: meshDisplay?.display, material: materialPreview?.material, close: cleanup };
+  return { facts: { kind: resource.kind, guid: resource.guid, asset: publishedAsset, ...(ownerFacts === undefined ? {} : { ownerFacts }) }, app, binding: preparedResourceBinding, assetBinding, display: meshDisplay?.display, material: materialPreview?.material, ...(syncTwoPassMaterials === undefined ? {} : { refreshContent: syncTwoPassMaterials }), close: cleanup };
 }
 } catch (cause) { await cleanup(); throw cause; }
 }
@@ -132,15 +257,15 @@ export function previewBatchEntrySource(): string {
   return `import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { runtimeBinding, createRuntimeAssetImportTransport } from 'virtual:forgeax/pack-runtime';
 import { createApp } from '@forgeax/engine/app/browser';
-import { createEngineWorkspaceAppPreview } from '@forgeax/engine/app';
+import { createEngineWorkspaceAppPreview } from '@forgeax/engine/app/workspace';
 import { createCatalogSource, createCatalogHotSubscription } from '@forgeax/engine/assets-runtime';
-import { THUMBNAIL_PREVIEW, previewThumbnailInput } from '@forgeax/engine/preview';
+import { THUMBNAIL_PREVIEW, previewThumbnailInput } from '@forgeax/engine/devkit/preview';
 import { mat4 } from '@forgeax/engine/math';
 import { physicsComponentsPlugin } from '@forgeax/engine/physics';
 import { Camera, SkyboxBackground } from '@forgeax/engine/render';
 import { Transform } from '@forgeax/engine/scene';
-import { skinningPlugin } from '@forgeax/engine/skinning';
-import { createVfxRuntimeHost } from '@forgeax/engine/vfx-render';
+import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
+import { createVfxRuntimeHost } from '@forgeax/engine/vfx/render';
 
 const canvas = document.querySelector('canvas'), size = THUMBNAIL_PREVIEW.size;
 canvas.width = canvas.height = size;
@@ -220,11 +345,11 @@ const scenePreviewLightingImports = `
 import { Disabled } from '@forgeax/engine/ecs';
 import { box3, quat } from '@forgeax/engine/math';
 import { collectSubtree, Name, Transform, propagateTransforms, readPresentationWorldMatrix, worldGetSceneInstanceState } from '@forgeax/engine/scene';
-import { ANTIALIAS_SMAA, Atmosphere, Camera, DirectionalLight, LightProbe, MeshFilter, MeshRenderer, PointLight, RectAreaLight, resolveVisibility, Skylight, SkyboxBackground, SpotLight } from '@forgeax/engine/render';
+import { ANTIALIAS_SMAA, Atmosphere, Camera, DirectionalLight, MeshFilter, MeshRenderer, PointLight, RectAreaLight, resolveVisibility, Skylight, SkyboxBackground, SpotLight } from '@forgeax/engine/render';
 `;
 const scenePreviewLightingSource = `
 const scenePreviewLightingDefaults = { environment: 'builtin', intensity: 1, color: [1, 1, 1], rotation: [0, 0, 0], groundColor: [0, 0, 0], ambientIrradiance: [0, 0, 0], keyIntensity: ${previewKeyLight.intensity}, keyColor: ${JSON.stringify(previewKeyLight.color)}, keyAzimuth: ${Math.atan2(-keyX, -keyZ) * toDegrees}, keyElevation: ${Math.atan2(-keyY, Math.hypot(keyX, keyZ)) * toDegrees} };
-const authoredLightingComponents = [DirectionalLight, PointLight, SpotLight, RectAreaLight, Skylight, SkyboxBackground, Atmosphere, LightProbe];
+const authoredLightingComponents = [DirectionalLight, PointLight, SpotLight, RectAreaLight, Skylight, SkyboxBackground, Atmosphere];
 function sceneDeclaresLighting(world, root) {
   const instance = worldGetSceneInstanceState(world, root).unwrap();
   for (const entity of instance.entityToLocalId.keys()) if (authoredLightingComponents.some((c) => world.hasComponent(entity, c))) return true;
@@ -324,4 +449,181 @@ export function workspacePreviewSource(
       previewPixelRatio === undefined ? '' : `canvasPixelRatio: ${previewPixelRatio},`,
     sceneOption: lighting ? 'openScenePreview: openScenePreviewLighting,' : '',
   };
+}
+
+export function previewRhiWindowFragments(enabled: boolean): {
+  readonly imports: string;
+  readonly helper: string;
+  readonly create: string;
+  readonly options: string;
+  readonly arm: string;
+} {
+  if (!enabled) return { imports: '', helper: '', create: '', options: '', arm: '' };
+  return {
+    imports: `import { attachGpuDeviceRecorder, createKernelJournalRecorder } from '@forgeax/engine/rhi-debug';
+import { uploadTape } from '@forgeax/engine/rhi-debug/browser';
+import { subscribeBrowserFrameSubmitted } from '@forgeax/engine/app';`,
+    helper: `async function previewRhiDiagnostic(context, canvas, targetId) {
+  // The App's kernel reports the WebGPU device it draws with (its own, or its twin's on WebGL2)
+  // and the recorder attaches there. On a host without WebGPU the window is the kernel's call
+  // journal, which forgeax rhi re-executes into the tape of its last frame.
+  const controller = new AbortController();
+  let attachment, disposed = false, worldIdentity;
+  const observation = { targetId, seed: 'omitted', evidence: 'commands-and-bindings', status: 'attached', mapping: 'partial', frames: [] };
+  const publish = () => { if (!disposed) { try { canvas.dataset.forgeaxPreviewRhiWindow = JSON.stringify(observation); } catch {} } };
+  const remove = subscribeBrowserFrameSubmitted(canvas, (submitted) => {
+    if (observation.frames.length >= 4) return;
+    const receipt = submitted.receipt, previous = observation.frames.at(-1);
+    const valid = receipt !== undefined && worldIdentity !== undefined && submitted.worldIdentity === worldIdentity && receipt.frameId === submitted.frameId && receipt.deviceGeneration === submitted.deviceGeneration && (previous === undefined ? submitted.frameId === 1 : (submitted.frameId === previous.frameId + 1 && submitted.deviceGeneration === previous.deviceGeneration));
+    const row = { tapeFrameIndex: observation.frames.length, frameId: submitted.frameId, deviceGeneration: submitted.deviceGeneration, worldIdentity: submitted.worldIdentity, presentation: receipt?.presentation, identityValid: valid, completion: receipt === undefined ? 'unavailable' : 'pending' };
+    observation.frames.push(row); observation.mapping = observation.frames.length === 4 && observation.frames.every((f) => f.identityValid) ? 'complete' : 'partial'; publish();
+    if (receipt !== undefined) void receipt.completed.then((r) => { row.completion = r.ok ? 'fulfilled' : 'error'; publish(); }, () => { row.completion = 'rejected'; publish(); });
+  });
+  context.effect(() => async () => { disposed = true; controller.abort(); remove(); const r = await attachment?.dispose(); if (r !== undefined && !r.ok) throw r.error; }, 'devkit/preview-rhi-window'); publish();
+  return {
+    options: { gpuDeviceObserver: {
+      async deviceCreated(device) {
+        const previous = attachment;
+        if (previous !== undefined) { observation.mapping = 'partial'; previous.deviceLost(); void previous.dispose(); publish(); }
+        const surface = canvas.getContext('webgpu') ?? undefined, attached = await attachGpuDeviceRecorder(device, surface === undefined ? {} : { surface });
+        if (!attached.ok) throw attached.error;
+        attachment = attached.value;
+      },
+      frameSubmitted() { void attachment?.frameBoundary(); },
+      journalBudgetBytes: 64 * 1024 * 1024,
+      journalCreated(read) { attachment = createKernelJournalRecorder(read); },
+    } },
+    async arm(world) {
+      if (attachment === undefined) throw new Error('The preview kernel reported neither a WebGPU device nor a call journal');
+      worldIdentity = world; observation.worldIdentity = world; observation.status = 'seeding'; publish();
+      void attachment.captureFrames(4, { seed: { maxResourceBytes: 0 }, signal: controller.signal }).then(async (result) => {
+        if (!result.ok) { observation.status = 'capture-error'; observation.error = result.error; publish(); return; }
+        observation.status = 'uploading'; publish();
+        const uploaded = await uploadTape(result.value, { signal: controller.signal });
+        observation.status = uploaded.ok ? 'uploaded' : 'upload-error'; if (uploaded.ok) observation.artifact = uploaded.value; else observation.error = uploaded.error; publish();
+      }).catch((cause) => { observation.status = 'capture-error'; observation.error = String(cause); publish(); });
+      const seeded = await attachment.frameBoundary(); if (!seeded.ok) throw seeded.error;
+      if (observation.status === 'seeding' && !controller.signal.aborted) observation.status = 'recording'; publish();
+    },
+  };
+}
+`,
+    create:
+      "const diagnostic = ['mesh', 'texture', 'equirect'].includes(asset.kind) ? await previewRhiDiagnostic(context, previewCanvas, targetId) : undefined;",
+    options: '...diagnostic?.options,',
+    arm: 'if (diagnostic !== undefined) await diagnostic.arm(created.value.world.identity);',
+  };
+}
+
+export function previewOwnerFactsSource(rhiWindowHelper: string): string {
+  return `const previewCameraEntities = new WeakMap(), previewCameraTargets = new WeakMap();
+${vfxCameraReadSource}
+let vfxRuntimeHost;
+const ensureVfxRuntimeHost = () => (vfxRuntimeHost ??= makeVfxRuntimeHost());
+async function makeVfxRuntimeHost() {
+  const [{ createVfxRuntimeHost }, { Camera }, { Transform }, { mat4 }] = await Promise.all([import('@forgeax/engine/vfx/render'), import('@forgeax/engine/render'), import('@forgeax/engine/scene'), import('@forgeax/engine/math')]);
+  return createVfxRuntimeHost({ instanceArenas: vfxInstanceArenas, nativePlanning: vfxNativePlanning, retainedResources: vfxRetainedResources, ...(isolateVfxViewGraph ? { isolateViewGraph: true } : {}), camera: { read: (world) => readPreviewVfxCamera(world, Camera, Transform, mat4) } });
+}
+${rhiWindowHelper}
+const previewVfxHosts = new WeakMap();
+if (resource?.kind === 'vfx') await ensureVfxRuntimeHost();
+${previewVfxBoundsSource}
+let latestFrameSubmission, latestTextureObservation;
+canvas.addEventListener('forgeax:frame-submitted', (event) => {
+  const d = event instanceof CustomEvent ? event.detail : undefined;
+  if (d !== null && typeof d === 'object' && Number.isSafeInteger(d.frameId) && Number.isSafeInteger(d.deviceGeneration)) {
+    const frame = { frameId: d.frameId, deviceGeneration: d.deviceGeneration };
+    latestFrameSubmission = { ...frame, ...(d.receipt?.completed === undefined ? {} : { completed: d.receipt.completed }) };
+    const currentApp = preparedResourceOwner?.app ?? appState.current;
+    latestTextureObservation = typeof currentApp?.renderer?.inspect !== 'function' ? undefined : textureRendererObservation(preparedResourceOwner?.binding === undefined ? undefined : currentApp.renderer.inspect({ fields: ['frame', 'meshMaterialBindings'] }), preparedResourceOwner?.binding, frame);
+  }
+});
+function previewStable(value) {
+  if (value instanceof ArrayBuffer) return 'ArrayBuffer:[' + new Uint8Array(value).join(',') + ']';
+  if (ArrayBuffer.isView(value)) return value.constructor.name + ':[' + new Uint8Array(value.buffer, value.byteOffset, value.byteLength).join(',') + ']';
+  if (Array.isArray(value)) return '[' + value.map(previewStable).join(',') + ']';
+  if (value !== null && typeof value === 'object') return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + previewStable(value[k])).join(',') + '}';
+  return JSON.stringify(value) ?? 'null';
+}
+async function previewDigest(value) { return 'sha256:' + Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(previewStable(value)))), (b) => b.toString(16).padStart(2, '0')).join(''); }
+function textureDimensions(payload) { const { width, height } = payload?.shape?.extent ?? {}; if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0) throw new Error('TextureAsset shape.extent must provide positive width and height'); return [width, height]; }
+function textureMipCount(payload) {
+  const mips = payload?.mips;
+  if (mips?.kind === 'packed') { if (!Number.isSafeInteger(mips.levelCount) || mips.levelCount <= 0) throw new Error('TextureAsset packed mips must provide a positive levelCount'); return mips.levelCount; }
+  if (mips?.kind !== 'generate') return 1;
+  const [width, height] = textureDimensions(payload), depth = payload?.shape?.viewDimension === '3d' ? payload.shape.extent.depth : 1;
+  return numMipLevels({ width, height }, Number.isSafeInteger(depth) && depth > 0 ? depth : 1);
+}
+function texturePayloadClass(payload) {
+  const bytes = payload?.data;
+  if (!(bytes instanceof Uint8Array || bytes instanceof Uint8ClampedArray || (Array.isArray(bytes) && bytes.every((v) => typeof v === 'number'))) || bytes.length === 0) return undefined;
+  if (bytes.every((v) => v === 0)) return 'black';
+  const format = String(payload?.format ?? '').toLowerCase();
+  if (format.startsWith('r') && !format.startsWith('rg')) return 'single-channel';
+  if (format.startsWith('rgba') || format.startsWith('bgra')) {
+    let hasAlpha = false;
+    for (let i = 3; i < bytes.length; i += 4) { if (!(i in bytes)) continue; if (bytes[i] !== 0) return 'color'; hasAlpha = true; }
+    if (hasAlpha) return 'transparent';
+  }
+  return 'color';
+}
+function selectedMaterialPass(payload) {
+  const passes = Array.isArray(payload?.passes) ? payload.passes : [];
+  return passes.find((p) => !/shadow|depth/i.test(String(p?.renderState?.tags?.LightMode ?? p?.name))) ?? passes[0];
+}
+function textureRendererObservation(inspection, expected, frame) {
+  const f = inspection?.frame;
+  if (frame === undefined || f?.frameId !== frame.frameId || f?.deviceGeneration !== frame.deviceGeneration) return { rendererTextureResident: false, textureHandleCount: 0 };
+  const bindings = Array.isArray(inspection?.meshMaterialBindings) ? inspection.meshMaterialBindings : [];
+  const selected = expected === undefined ? undefined : bindings.find((b) => b.entityKey === expected.entityKey && (expected.worldIdentity === undefined || b.worldIdentity === expected.worldIdentity));
+  const idx = selected === undefined || expected?.materialHandle === undefined ? -1 : selected.bindings.findIndex((b) => b.handle === expected.materialHandle);
+  const res = idx >= 0 ? selected?.residency[idx] : undefined;
+  const resident = res !== undefined && (res.readiness === 'ready' || res.readiness === 'last-known-good') && expected?.textureHandle !== undefined && res.textures.some((t) => t.handle === expected.textureHandle);
+  return { rendererTextureResident: resident, textureHandleCount: res?.textures.length ?? 0 };
+}
+async function previewOwnerFacts(assets, resource, payload, textureBudget) {
+  if (resource.kind === 'material') {
+    const primaryPass = selectedMaterialPass(payload);
+    const program = primaryPass?.program?.module, pass = primaryPass?.name;
+    return { ...(textureBudget === undefined ? {} : { sampledTextureLimit: textureBudget.limit, sampledTextureRequired: textureBudget.required, sampledTextureTransmission: textureBudget.transmission, sampledTextureConflicts: textureBudget.conflicts.join(','), sampledTextureParallax: textureBudget.parallax }), subjectDigest: await previewDigest(payload), bindingsDigest: await previewDigest(payload.passes), closureDigest: await previewDigest(payload.values ?? payload.passes), ...(typeof program === 'string' ? { program } : {}), ...(typeof pass === 'string' ? { pass } : {}) };
+  }
+  if (resource.kind === 'mesh') return { subjectDigest: await previewDigest(payload), vertexDigest: await previewDigest(payload.vertices), indexDigest: await previewDigest(payload.indices ?? []), submeshDigest: await previewDigest(payload.submeshes), aabbDigest: await previewDigest(payload.aabb) };
+  if (resource.kind === 'texture') {
+    const [width, height] = textureDimensions(payload), mipCount = textureMipCount(payload), filter = 'linear', payloadClass = texturePayloadClass(payload);
+    return { subjectDigest: await previewDigest(payload), boundDigest: await previewDigest({ width, height, format: payload.format }), uvDigest: await previewDigest({ offset: [0, 0], scale: [1, 1], rotation: 0 }), bindingDigest: await previewDigest({ format: payload.format, colorSpace: payload.colorSpace, filter, mipCount }), format: payload.format, colorSpace: payload.colorSpace, filter, mipCount, dimensions: [width, height], ...(payloadClass === undefined ? {} : { payloadClass }) };
+  }
+  return undefined;
+}`;
+}
+
+export function toolPreviewHostSource(pluginsExpr: string): string {
+  return `  if (query.has('forgeax-tool-replay')) {
+    globalThis.__forgeaxToolReplayHost = { ready: true, async run(capture) { const { replayToolPreviewCapture } = await import('@forgeax/engine/app'); const r = await replayToolPreviewCapture(capture); return r.ok ? { ok: true, result: r.value } : { ok: false, error: r.error }; } };
+  } else if (recipeValue !== null) {
+    const { createToolPreviewRecipe, createToolPreviewHost } = await import('@forgeax/engine/app');
+    const previewRecipe = createToolPreviewRecipe(JSON.parse(recipeValue)), previewVfx = await vfxRuntimeHost;
+    const host = await createToolPreviewHost({
+      ...(runIdValue === null ? {} : { runId: runIdValue }), recipe: previewRecipe, snapshot: JSON.parse(snapshotValue ?? 'null'), ...(resource === undefined ? {} : { resource }), canvas, bundler, prepare: prepareProject,
+      app: { plugins: [${pluginsExpr}], ...(import.meta.env.DEV ? { assetRuntimeBinding: runtimeScopeBinding } : {}), ...(previewVfx === undefined ? {} : { features: [previewVfx.feature] }) },
+      async collectResourceFacts(app, current) {
+        if (current === undefined) return current;
+        if (resource?.kind === 'mesh') { const { aabb, submeshes, materialSlots } = current.asset ?? {}; return !Array.isArray(aabb) || aabb.length !== 6 || !Array.isArray(submeshes) || !Array.isArray(materialSlots) ? current : { ...current, observation: { ...current.ownerFacts, aabb, submeshCount: submeshes.length, materialSlotCount: materialSlots.length } }; }
+        if (resource?.kind === 'texture' || resource?.kind === 'texture-generator' || resource?.kind === 'gpu-texture') {
+          const empty = { rendererTextureResident: false, textureHandleCount: 0 }, completion = latestFrameSubmission?.completed;
+          let obs = latestTextureObservation ?? empty;
+          if (completion === undefined) obs = empty; else { try { if ((await completion)?.ok !== true) obs = empty; } catch { obs = empty; } }
+          return { ...current, observation: { ...current.ownerFacts, ...obs } };
+        }
+        if (resource?.kind === 'material') return { ...current, observation: current.ownerFacts };
+        if (resource?.kind !== 'vfx' || previewVfx === undefined) return current;
+        const player = previewVfx.inspect(app.world)?.players.find((c) => c.assetGuid.toLowerCase() === resource.guid.toLowerCase()), obs = previewVfx.feature.inspect(), bounds = previewVfxBounds(current.asset);
+        if (player === undefined || obs.frameNumber < 0 || bounds === undefined) return current;
+        return { ...current, observation: { subjectDigest: current.asset.programFingerprint, programFingerprint: player.programFingerprint, emitterDigest: JSON.stringify(player.emitters.map(({ id, module, capacity }) => ({ id, module, capacity }))), sampleDigest: JSON.stringify(player.emitters.map(({ id, schedule }) => ({ id, schedule }))), boundsDigest: JSON.stringify(player.emitters.map(({ id, bounds: b }) => ({ id, bounds: b }))), computeDigest: player.programFingerprint, indirectDigest: JSON.stringify(player.emitters.map(({ id, renderers }) => ({ id, renderers: renderers.map(({ kind, enabled }) => ({ kind, enabled })) }))), authoredBounds: bounds.aabb, seed: player.seed, delta: player.delta, timelineFrames: previewRecipe.frames, dispatches: obs.dispatches, indirectDraws: obs.indirectDraws, subjectOutputs: obs.subjectOutputs } };
+      },
+      onDispose: async () => { const owner = preparedResourceOwner; preparedResourceOwner = undefined; await owner?.close?.(); },
+      executeAction: (action) => !globalThis.dispatchEvent(new CustomEvent('forgeax-tool-action', { detail: action, cancelable: true })),
+    });
+    if (!host.ok) { globalThis.__forgeaxStartup?.fail?.(host.error); globalThis.__forgeaxToolHost = { ready: true, capture: async () => ({ ok: false, error: host.error }), run: async () => ({ ok: false, error: host.error }), dispose: async () => undefined }; }
+    else { const unwrapTool = (r) => (r.ok ? { ok: true, result: r.value } : { ok: false, error: r.error }); globalThis.__forgeaxToolHost = { ready: true, capture: async () => unwrapTool(await host.value.capture()), run: async () => unwrapTool(await host.value.run()), dispose: () => host.value.dispose() }; window.addEventListener('pagehide', () => void host.value.dispose(), { once: true }); }
+  } else `;
 }

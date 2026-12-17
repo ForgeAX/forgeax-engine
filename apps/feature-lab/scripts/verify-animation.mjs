@@ -132,7 +132,6 @@ try {
         await page.evaluate(
           async ({ root, slug, enabled }) => {
             const debug = await import(`/@fs/${root}/packages/rhi-debug/dist/index.mjs`);
-            const backend = await import(`/@fs/${root}/packages/rhi-webgpu/dist/index.mjs`);
             const captured = (await window.__forgeax.captureFrame()).unwrap();
             const tag = `${slug}.${enabled ? 'on' : 'off'}`;
             for (let offset = 0; offset < captured.bytes.length; offset += 1048576) {
@@ -146,18 +145,8 @@ try {
             }
             const tape = debug.decodeTape(captured.bytes).unwrap();
             const model = debug.buildFrameModel(tape);
-            const adapter = (await backend.rhi.requestAdapter()).unwrap();
-            const device = (
-              await adapter.requestDevice(
-                debug.replayDeviceRequest(tape, adapter.features, adapter.limits),
-              )
-            ).unwrap();
-            const replay = (
-              await debug.openReplay(tape, {
-                device,
-                createShaderModule: backend.createShaderModule,
-              })
-            ).unwrap();
+            const opened = (await debug.openReplayOnGpu(tape, navigator.gpu)).unwrap();
+            const { replay, device } = opened;
             const palettes = [];
             try {
               for (const resource of model.resources.filter((resource) =>

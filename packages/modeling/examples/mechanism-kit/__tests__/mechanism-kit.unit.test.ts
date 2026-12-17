@@ -4,11 +4,11 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { decodeSnapshot } from '../../../src/fxem.ts';
 import { must } from '../../brep-heal/damage.ts';
-import { chainClosure, chainDrive } from '../../../src/recipes/sprocket.ts';
+import { chainClosure, chainDrive } from '../../../src/recipes/gear.ts';
 import { CAM_GUIDE, CHAIN, camAssembly, CAM, chainDriveAssembly, DRIVE, escapementAssembly, ESCAPEMENT, renderMechanisms, rollerPushAssembly, sprocketAssembly } from '../render.ts';
-import { cycloidal } from '../../../src/recipes/cam.ts';
+import { cycloidal } from '../../../src/recipes/gear.ts';
 import { recipes } from '../../../src/recipes/index.ts';
-import { chainPlacements } from '../../../src/recipes/sprocket.ts';
+import { chainPlacements } from '../../../src/recipes/gear.ts';
 import { minOf } from '../../../src/arrays.ts';
 
 /** Bounding-box centre of one labelled part in a posed snapshot. */

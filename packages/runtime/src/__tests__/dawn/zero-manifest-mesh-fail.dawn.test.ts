@@ -5,7 +5,7 @@
 // structured `RhiError shader-compile-failed` fires through
 // `Renderer.onError` when a `MeshRenderer` entity reaches the per-entity
 // loop in the zero-manifest path; this dawn test exercises the same
-// surface against the real wgpu-wasm + naga binding so the rhi-wgpu
+// surface against the real render-wasm + naga binding so the rhi-wgpu
 // path stays in lockstep with rhi-webgpu (charter P4 consistent
 // abstraction; OOS-4 dual-impl behaviour parity).
 //
@@ -18,7 +18,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../../renderer-host';
+import { createKernelCompatRenderer } from '../../createKernelCompatRenderer';
 
 const WIDTH = 64;
 const HEIGHT = 64;
@@ -83,12 +83,15 @@ describe('bug-20260519 AC-03 dawn mirror: mesh + zero manifest -> render-time fa
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
       // Zero-manifest path: explicit `shaderManifestUrl: undefined` opts into
       // zero-entry mode. Post-fix host construction resolves ok; the
       // asset registration fails at validation time (shader not registered).
-      host = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: undefined });
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: { shaderManifestUrl: undefined },
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }

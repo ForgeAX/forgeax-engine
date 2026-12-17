@@ -1,18 +1,4 @@
-import type {
-  CompiledRenderGraph,
-  CompiledRenderGraphInfo,
-  GraphTexture,
-  GraphTextureDescriptor,
-  GraphTextureView,
-  RenderGraphBuilder,
-  RenderGraphError,
-} from '@forgeax/engine-render-graph';
-import {
-  compiledRenderGraphGeneration,
-  compiledRenderGraphResourceDeclarations,
-} from '@forgeax/engine-render-graph';
-import { ok, type Result } from '@forgeax/engine-types';
-import type { RenderPipelineFrame } from '../render-pipeline';
+import type { CompiledKernelGraphInfo } from '@forgeax/engine-render-kernel';
 import { MAX_VOLUMETRIC_FOG_OWNERS } from './component';
 
 export const VOLUME_FROXEL_FORMAT = 'rgba8unorm' as const;
@@ -25,7 +11,7 @@ export const VOLUMETRIC_FOG_MEMBER_WORDS = 9 * 4;
 export const VOLUMETRIC_FOG_PARAMS_BYTES =
   (1 + MAX_VOLUMETRIC_FOG_OWNERS) * VOLUMETRIC_FOG_MEMBER_WORDS * Float32Array.BYTES_PER_ELEMENT;
 
-interface VolumetricFogExtent {
+export interface VolumetricFogExtent {
   readonly width: number;
   readonly height: number;
   readonly depth: number;
@@ -60,19 +46,6 @@ export function deriveVolumetricFogResolvedExtent(
   return deriveVolumetricFogExtent(surface, 1, resolveTileSize);
 }
 
-export interface VolumetricFogResources {
-  readonly extent: VolumetricFogExtent;
-  readonly resolvedExtent: VolumetricFogExtent;
-  readonly froxel: GraphTexture;
-  readonly froxelView: GraphTextureView;
-  readonly resolved: GraphTexture;
-  readonly resolvedView: GraphTextureView;
-  readonly history: GraphTexture;
-  readonly historyView: GraphTextureView;
-  readonly temporal: GraphTexture;
-  readonly temporalView: GraphTextureView;
-}
-
 export interface VolumetricFogResourceFacts {
   readonly generation: number;
   readonly liveResourceCount: number;
@@ -84,23 +57,6 @@ export interface VolumetricFogResourceFacts {
   readonly physicalResourceCount: number;
   readonly sampleCount: number;
   readonly resolvedPixelCount: number;
-}
-
-const VOLUME_TEXTURES = [
-  'volume-froxel',
-  'volume-resolved-current',
-  'volume-history',
-  'volume-temporal',
-] as const;
-
-/** Only the four bound textures belong to the view. The frame owner supplies its live parameter slots. */
-export function bindVolumetricFogTextures(
-  graph: CompiledRenderGraph<RenderPipelineFrame>,
-): VolumetricFogResourceFacts {
-  return inspectVolumetricFogResources({
-    generation: compiledRenderGraphGeneration(graph),
-    resources: compiledRenderGraphResourceDeclarations(graph, VOLUME_TEXTURES),
-  });
 }
 
 export function withVolumetricFogParameterBuffers(
@@ -118,9 +74,10 @@ export function withVolumetricFogParameterBuffers(
   });
 }
 
+/** Inspect real compiled `KernelRenderGraph` allocations for canonical volumetric fog textures. */
 export function inspectVolumetricFogResources(
-  graph: Pick<CompiledRenderGraphInfo, 'generation' | 'resources'>,
-  options?: { readonly parameterBufferCount?: number },
+  graph: Pick<CompiledKernelGraphInfo, 'resources'> & { readonly generation?: number | undefined },
+  options?: { readonly parameterBufferCount?: number | undefined },
 ): VolumetricFogResourceFacts {
   let currentBytes = 0;
   let historyBytes = 0;
@@ -128,35 +85,40 @@ export function inspectVolumetricFogResources(
   let sampleCount = 0;
   let resolvedPixelCount = 0;
   let textureCount = 0;
-  let parameterCount = 0;
   const allocations = new Set<string>();
   for (const resource of graph.resources) {
-    const extent = resource.extent;
-    switch (resource.label) {
-      case 'volume-froxel':
-        scratchBytes += resource.byteSize ?? 0;
-        if (extent !== undefined)
-          sampleCount = extent.width * extent.height * extent.depthOrArrayLayers * VOLUME_PACKING_Z;
+    switch (resource.name) {
+      case 'volume-froxel': {
+        const layers = Math.max(1, resource.arrayLayerCount);
+        scratchBytes +=
+          resource.estimatedBytes > 0
+            ? resource.estimatedBytes
+            : resource.width * resource.height * layers * 4;
+        sampleCount = resource.width * resource.height * layers * VOLUME_PACKING_Z;
         break;
+      }
       case 'volume-resolved-current':
-        currentBytes += resource.byteSize ?? 0;
-        if (extent !== undefined) resolvedPixelCount = extent.width * extent.height;
+        currentBytes +=
+          resource.estimatedBytes > 0
+            ? resource.estimatedBytes
+            : resource.width * resource.height * 8;
+        resolvedPixelCount = resource.width * resource.height;
         break;
       case 'volume-history':
       case 'volume-temporal':
-        historyBytes += resource.byteSize ?? 0;
+        historyBytes +=
+          resource.estimatedBytes > 0
+            ? resource.estimatedBytes
+            : resource.width * resource.height * 8;
         break;
-      case 'volume-params':
-        parameterCount++;
-        continue;
       default:
         continue;
     }
-    textureCount++;
-    allocations.add(resource.physicalAllocationKey ?? resource.label);
+    textureCount += 1;
+    allocations.add(resource.name);
   }
   const textures: VolumetricFogResourceFacts = Object.freeze({
-    generation: graph.generation,
+    generation: graph.generation ?? 0,
     liveResourceCount: textureCount,
     currentBytes,
     historyBytes,
@@ -169,88 +131,6 @@ export function inspectVolumetricFogResources(
   });
   return withVolumetricFogParameterBuffers(
     textures,
-    Math.max(0, Math.floor(options?.parameterBufferCount ?? parameterCount)),
+    Math.max(0, Math.floor(options?.parameterBufferCount ?? 0)),
   );
-}
-
-function textureDescriptor(
-  format: GPUTextureFormat,
-  extent: VolumetricFogExtent,
-): GraphTextureDescriptor {
-  return {
-    format,
-    size: {
-      width: extent.width,
-      height: extent.height,
-      depthOrArrayLayers: Math.ceil(extent.depth / VOLUME_PACKING_Z),
-    },
-    dimension: '2d',
-  };
-}
-
-function resolvedDescriptor(extent: VolumetricFogExtent): GraphTextureDescriptor {
-  return {
-    format: VOLUME_RESOLVED_FORMAT,
-    size: { width: extent.width, height: extent.height, depthOrArrayLayers: 1 },
-    dimension: '2d',
-  };
-}
-
-function createTextureWithView(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  label: string,
-  descriptor: GraphTextureDescriptor,
-  viewDescriptor: {
-    readonly dimension: '2d' | '2d-array';
-    readonly baseArrayLayer?: number;
-    readonly arrayLayerCount?: number;
-  } = { dimension: '2d' },
-): Result<{ readonly texture: GraphTexture; readonly view: GraphTextureView }, RenderGraphError> {
-  const texture = graph.createTexture(label, descriptor);
-  if (!texture.ok) return texture;
-  const view = graph.view(texture.value, { label: `${label}.view`, ...viewDescriptor });
-  if (!view.ok) return view;
-  return ok({ texture: texture.value, view: view.value });
-}
-
-export function createVolumetricFogResources(
-  graph: RenderGraphBuilder<RenderPipelineFrame>,
-  extent: VolumetricFogExtent = { width: 64, height: 64, depth: 64 },
-  resolvedExtent?: VolumetricFogExtent,
-): Result<VolumetricFogResources, RenderGraphError> {
-  const effectiveResolvedExtent = resolvedExtent ?? {
-    width: extent.width,
-    height: extent.height,
-    depth: 1,
-  };
-  const resolvedDesc = resolvedDescriptor(effectiveResolvedExtent);
-  const froxel = createTextureWithView(
-    graph,
-    'volume-froxel',
-    textureDescriptor(VOLUME_FROXEL_FORMAT, extent),
-    {
-      dimension: '2d-array',
-      baseArrayLayer: 0,
-      arrayLayerCount: Math.ceil(extent.depth / VOLUME_PACKING_Z),
-    },
-  );
-  if (!froxel.ok) return froxel;
-  const resolved = createTextureWithView(graph, 'volume-resolved-current', resolvedDesc);
-  if (!resolved.ok) return resolved;
-  const history = createTextureWithView(graph, 'volume-history', resolvedDesc);
-  if (!history.ok) return history;
-  const temporal = createTextureWithView(graph, 'volume-temporal', resolvedDesc);
-  if (!temporal.ok) return temporal;
-  return ok({
-    extent,
-    resolvedExtent: effectiveResolvedExtent,
-    froxel: froxel.value.texture,
-    froxelView: froxel.value.view,
-    resolved: resolved.value.texture,
-    resolvedView: resolved.value.view,
-    history: history.value.texture,
-    historyView: history.value.view,
-    temporal: temporal.value.texture,
-    temporalView: temporal.value.view,
-  });
 }

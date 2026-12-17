@@ -12,7 +12,7 @@ build = "build.rs"
 tauri-build = { version = "=2.7.4", features = [] }
 
 [dependencies]
-forgeax-rhi-wgpu-native = { path = "../../../packages/rhi-wgpu-native" }
+forgeax-wgpu-ray-query = { path = "../../../packages/render-kernel/rust/crates/wgpu-ray-query" }
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

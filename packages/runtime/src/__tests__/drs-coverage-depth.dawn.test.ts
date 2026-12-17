@@ -10,19 +10,19 @@ import {
   MeshRenderer,
 } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   replayDeviceRequest,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';
 import { LOD_SIZE, value } from './lod-transition.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
@@ -168,8 +168,16 @@ it('depth-tests DRS standard-scene-coverage so later far draws cannot overwrite 
         'standard-scene-coverage',
       ),
     );
-    expect(coverageWorks.length).toBeGreaterThan(0);
-    const lastCoverageWork = coverageWorks.at(-1);
+    const kernelOpaqueWorks =
+      coverageWorks.length > 0
+        ? []
+        : model.works.filter((work) =>
+            JSON.stringify(
+              tape.events[model.passes[work.passIndex]?.beginEventIndex ?? -1],
+            ).includes('standard-forward-opaque'),
+          );
+    expect(coverageWorks.length + kernelOpaqueWorks.length).toBeGreaterThan(0);
+    const lastCoverageWork = coverageWorks.at(-1) ?? kernelOpaqueWorks.at(-1);
     if (!lastCoverageWork) throw new Error('Missing standard-scene-coverage work');
     const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
     const device = (
@@ -179,18 +187,56 @@ it('depth-tests DRS standard-scene-coverage so later far draws cannot overwrite 
       await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
     ).unwrap();
     try {
-      const attachment = (await replay.inspectWork(lastCoverageWork.workIndex, ['pixels'])).unwrap()
-        .attachment;
-      if (!attachment) throw new Error('Missing standard-scene-coverage readback');
-      expect(attachment.format).toBe('rgba16float');
-      const row = attachment.bytes.length / LOD_SIZE;
-      const view = new DataView(attachment.bytes.buffer, attachment.bytes.byteOffset);
-      const viewDepthAt = (x: number, y: number) => {
-        const logDepth = decodeFp16(view.getUint16(y * row + x * 8 + 4, true));
-        return 2 ** logDepth - 1;
-      };
-      const centerDepth = viewDepthAt(64, 64);
-      const borderDepth = viewDepthAt(8, 8);
+      let centerDepth: number;
+      let borderDepth: number;
+      if (coverageWorks.length > 0) {
+        const attachment = (
+          await replay.inspectWork(lastCoverageWork.workIndex, ['pixels'])
+        ).unwrap().attachment;
+        if (!attachment) throw new Error('Missing standard-scene-coverage readback');
+        expect(attachment.format).toBe('rgba16float');
+        const row = attachment.bytes.length / LOD_SIZE;
+        const view = new DataView(attachment.bytes.buffer, attachment.bytes.byteOffset);
+        const viewDepthAt = (x: number, y: number) => {
+          const logDepth = decodeFp16(view.getUint16(y * row + x * 8 + 4, true));
+          return 2 ** logDepth - 1;
+        };
+        centerDepth = viewDepthAt(64, 64);
+        borderDepth = viewDepthAt(8, 8);
+      } else {
+        const taaWork = model.works.find((work) =>
+          work.pipeline.shaders.some(
+            (shader) =>
+              shader.stage === 'fragment' &&
+              (shader.source?.includes('struct TaaUniform') === true ||
+                shader.source?.includes('struct TsrUniform') === true),
+          ),
+        );
+        const depthBinding = taaWork?.bindings.find(
+          (b) => b.binding === 3 && b.resourceKind === 'textureView',
+        );
+        const depthViewId =
+          depthBinding?.resourceId ?? lastCoverageWork.attachments?.depthStencilViewHandleId;
+        if (!depthViewId) throw new Error('Missing standard-forward-opaque depth attachment');
+        const depthRead = (
+          await replay.readResourceAtWork(
+            depthViewId,
+            taaWork?.workIndex ?? lastCoverageWork.workIndex,
+          )
+        ).unwrap();
+        const w = depthRead.width;
+        const h = depthRead.height;
+        const row = depthRead.bytes.length / h;
+        const view = new DataView(depthRead.bytes.buffer, depthRead.bytes.byteOffset);
+        const near = 0.1;
+        const far = 40;
+        const viewDepthAt = (x: number, y: number) => {
+          const zNdc = view.getFloat32(y * row + x * 4, true);
+          return (near * far) / (zNdc * (far - near) + near);
+        };
+        centerDepth = viewDepthAt(w >> 1, h >> 1);
+        borderDepth = viewDepthAt(Math.max(1, w >> 4), Math.max(1, h >> 4));
+      }
       // Center pixel hits the near plane at z=0 (camera z=3 => viewDepth = 3.0),
       // NOT the far backdrop at z=-6 (viewDepth = 9.0) drawn after it.
       expect(centerDepth).toBeGreaterThan(2.5);

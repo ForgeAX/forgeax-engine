@@ -125,8 +125,38 @@ pub struct Node {
     /// The same as layout_children, but sorted by z-index
     pub paint_children: RefCell<Option<ThinVec<NodeId>>>,
     pub stacking_context: Option<Box<StackingContext>>,
-    /// Geometry-generation cache for paint/hit bounds, independent of CSS scroll extents.
-    pub(crate) paint_bounds: Cell<(u64, KurboRect)>,
+    /// Geometry-generation + per-node geometry-version cache for paint/hit bounds,
+    /// independent of CSS scroll extents.
+    pub(crate) paint_bounds: Cell<((u64, u64), KurboRect)>,
+    /// Monotonic per-node geometry version bumped whenever this node or any descendant
+    /// changes rounded layout, transform, scroll offset, or paint-tree topology.
+    pub(crate) geometry_version: u64,
+    /// Cached `(layout_sig, transformed_overflow_in_parent)` for O(1) undamaged subtree
+    /// skipping inside `BaseDocument::resolve_transforms`.
+    pub(crate) cached_transform_overflow: Option<(u64, KurboRect, bool)>,
+    /// Cached signature of `(placer_wm, placer_size, parent_pos, rounded_parent_pos, unrounded, paint_version)`
+    /// for O(1) undamaged subtree skipping inside `physicalise_and_round_layout`.
+    pub(crate) cached_round_sig: Option<u64>,
+    /// Cached parent cumulative `(x, y)` passed into `round_layout_incremental` for this node,
+    /// enabling exact subtree rounding after speculative subtree relayout.
+    pub(crate) cached_round_parent_xy: Option<(f32, f32)>,
+    /// Last non-measuring `PerformLayout` `(LayoutInput, LayoutOutput)` for this node (when laid
+    /// out without a margin-collapsing block context), enabling speculative subtree relayout.
+    pub(crate) last_perform_layout: Option<(taffy::LayoutInput, taffy::LayoutOutput)>,
+    /// Untransformed rounded `scrollable_overflow_rect` written by layout rounding so
+    /// transform-only passes can recompute transformed scroll extents without Taffy.
+    pub(crate) base_scroll_overflow: taffy::Rect<f32>,
+    /// Monotonic document paint generation updated whenever this node or any descendant
+    /// receives non-empty paint/layout/transform damage. Used by retained display-list
+    /// recorders to skip re-walking unchanged subtrees.
+    pub paint_version: u64,
+    /// Document `paint_generation` stamped whenever this node or any descendant had
+    /// layout-affecting damage (`ONLY_RELAYOUT` / box construction), distinguishing layout
+    /// subtrees from pure paint/transform subtrees during speculative subtree relayout.
+    pub(crate) layout_dirty_gen: u64,
+    /// Document `paint_generation` stamped whenever this node's own style/box had
+    /// layout-affecting damage (excluding damage propagated solely from children).
+    pub(crate) own_layout_dirty_gen: u64,
     /// The hoisted entries this node's subtree pushed into the enclosing
     /// stacking context on its last (non-skipped) paint-tree build. Replayed
     /// when the subtree is skipped as clean. Empty for stacking-context roots.
@@ -439,7 +469,16 @@ impl Node {
             anonymous_blocks: ThinVec::new(),
             paint_children: RefCell::new(None),
             stacking_context: None,
-            paint_bounds: Cell::new((0, KurboRect::ZERO)),
+            paint_bounds: Cell::new(((0, 0), KurboRect::ZERO)),
+            geometry_version: 1,
+            cached_transform_overflow: None,
+            cached_round_sig: None,
+            cached_round_parent_xy: None,
+            last_perform_layout: None,
+            base_scroll_overflow: taffy::Rect::ZERO,
+            paint_version: 1,
+            layout_dirty_gen: 0,
+            own_layout_dirty_gen: 0,
             sc_contribution_cache: RefCell::new(ThinVec::new()),
 
             flags: NodeFlags::empty(),
@@ -833,7 +872,7 @@ impl Node {
 
     pub fn text_input_v_centering_offset(&self, scale: f64) -> f64 {
         // For single-line inputs, add an offset to vertically center the text input layout
-        // within the content box of it's node.
+        // within the content box of its node.
         if let Some(input_data) = self
             .data
             .downcast_element()
@@ -841,7 +880,17 @@ impl Node {
         {
             if !input_data.is_multiline {
                 let content_box_height = self.final_layout().content_box_height();
-                let input_height = input_data.editor.try_layout().unwrap().height() / scale as f32;
+                let input_height = if input_data.editor.raw_text().is_empty() {
+                    input_data
+                        .placeholder_layout
+                        .as_deref()
+                        .map(|layout| layout.height() / scale as f32)
+                        .unwrap_or_else(|| {
+                            input_data.editor.try_layout().unwrap().height() / scale as f32
+                        })
+                } else {
+                    input_data.editor.try_layout().unwrap().height() / scale as f32
+                };
                 let y_offset = ((content_box_height - input_height) / 2.0).max(0.0);
 
                 return y_offset as f64;
@@ -849,6 +898,63 @@ impl Node {
         }
 
         0.0
+    }
+
+    /// Horizontal offset in CSS pixels for single-line `<input>` `text-align` (`center`/`right`/`end`).
+    /// Only applies when the text fits inside the available content width; overflowing inputs keep
+    /// start-aligned scrolling driven by `scroll_offset`.
+    pub fn text_input_h_alignment_offset(&self, scale: f64, text_width_device_px: f32) -> f64 {
+        use style::computed_values::direction::T as Direction;
+        use style::values::specified::TextAlignKeyword;
+
+        let Some(input_data) = self
+            .data
+            .downcast_element()
+            .and_then(|el| el.text_input_data())
+        else {
+            return 0.0;
+        };
+        if input_data.is_multiline || input_data.scroll_offset > 0.0 {
+            return 0.0;
+        }
+        let Some(styles) = self.primary_styles() else {
+            return 0.0;
+        };
+
+        let mut avail_width = self.final_layout().content_box_width();
+        if let Some(stepper) = self.number_stepper_rect() {
+            let content_right = self.final_layout().border.left
+                + self.final_layout().padding.left
+                + avail_width;
+            let clipped = (content_right as f64 - stepper.x0).max(0.0) as f32;
+            avail_width = (avail_width - clipped).max(0.0);
+        }
+        let text_width = text_width_device_px / scale as f32;
+        let remaining = (avail_width - text_width).max(0.0) as f64;
+        if remaining <= 0.0 {
+            return 0.0;
+        }
+
+        let is_rtl = styles.clone_direction() == Direction::Rtl;
+        match styles.clone_text_align() {
+            TextAlignKeyword::Center | TextAlignKeyword::MozCenter => remaining * 0.5,
+            TextAlignKeyword::Right | TextAlignKeyword::MozRight => remaining,
+            TextAlignKeyword::End => {
+                if is_rtl {
+                    0.0
+                } else {
+                    remaining
+                }
+            }
+            TextAlignKeyword::Start => {
+                if is_rtl {
+                    remaining
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        }
     }
 }
 
@@ -1148,8 +1254,13 @@ impl Node {
 
         let mut flags = stylo_taffy::StyleFlags::empty();
         if let Some(el) = self.data.downcast_element() {
-            if crate::layout::replaced::is_replaced_element(&el.name.local) {
+            if crate::layout::replaced::is_replaced_element(&el.name.local)
+                || el.content_image.is_some()
+            {
                 flags |= stylo_taffy::StyleFlags::IS_REPLACED;
+            }
+            if el.name.local == local_name!("button") || el.is_button_input() {
+                flags |= stylo_taffy::StyleFlags::IS_BUTTON;
             }
         }
 
@@ -1543,6 +1654,28 @@ impl Node {
             }
         }
 
+        // Inline `<svg>` vector descendants (`<path>`, `<circle>`, `<rect>`, `<use>`, etc.).
+        // Tested even if the outer `<svg>` has `pointer-events: none` because descendants may
+        // re-enable hit-testing (e.g. `pointer-events: fill`).
+        #[cfg(feature = "svg")]
+        if self.data.is_element_with_tag_name(&local_name!("svg"))
+            && let Some(svg_data) = self
+                .element_data()
+                .filter(|el| el.content_image.is_none())
+                .and_then(|el| el.svg_image_data())
+        {
+            if let Some(svg_child_id) =
+                crate::node::svg_hit::hit_inline_svg_child(self, svg_data, x, y)
+            {
+                return Some(HitResult {
+                    node_id: svg_child_id,
+                    x,
+                    y,
+                    is_text: false,
+                });
+            }
+        }
+
         // Self (this node)
         if matches_self && !pointer_events_none {
             return Some(HitResult {
@@ -1705,6 +1838,22 @@ impl Node {
                         stylo_taffy::convert::establishes_fixed_containing_block(&style)
                     })
             })
+    }
+
+    /// Parent origin for top-layer paint and hit testing, in document coordinates.
+    pub fn top_layer_origin(&self) -> crate::util::Point<f32> {
+        if self.is_viewport_fixed() {
+            let scroll = self.tree().viewport_scroll();
+            return crate::util::Point { x: scroll.x as f32, y: scroll.y as f32 };
+        }
+        self.containing_block()
+            .map(|id| self.with(id).absolute_position(0.0, 0.0))
+            .unwrap_or(crate::util::Point { x: 0.0, y: 0.0 })
+    }
+
+    pub(crate) fn is_modal_dialog(&self) -> bool {
+        self.element_data()
+            .is_some_and(|element| element.element_state.contains(ElementState::MODAL))
     }
 
     /// Computes the Document-relative coordinates of the `Node`
@@ -1932,6 +2081,28 @@ impl Node {
         *self.scroll_offset()
     }
 
+    /// Effective cumulative CSS `zoom` factor on this node (W3C CSS Viewport 1).
+    ///
+    /// Stylo scales computed lengths by `effective_zoom` before passing styles to Taffy, so
+    /// Taffy layout coordinates and internal scroll offsets are in zoomed layout pixels while
+    /// CSSOM View box/scroll metrics (`client*`, `scroll*`) are reported in unzoomed CSS pixels.
+    #[inline]
+    pub fn effective_zoom(&self) -> f32 {
+        self.primary_styles()
+            .map_or(1.0, |styles| styles.effective_zoom.value())
+            .max(f32::EPSILON)
+    }
+
+    /// Scroll position in unzoomed CSSOM View CSS pixels (`element.scrollLeft` / `scrollTop`).
+    pub fn scroll_position_css(&self) -> crate::Point<f64> {
+        let pos = self.scroll_position();
+        let zoom = f64::from(self.effective_zoom());
+        crate::Point {
+            x: pos.x / zoom,
+            y: pos.y / zoom,
+        }
+    }
+
     /// The same editor viewport used by text clipping, caret reveal and scrolling.
     pub fn text_input_viewport_size(&self) -> taffy::Size<f32> {
         let layout = self.final_layout();
@@ -1944,23 +2115,8 @@ impl Node {
         }
     }
 
-    pub fn client_left(&self) -> f32 {
-        let layout = self.final_layout();
-        let inline_padding = self
-            .element_data()
-            .and_then(|element| element.text_input_data())
-            .filter(|input| !input.is_multiline)
-            .map_or(0.0, |_| layout.padding.left);
-        layout.border.left + inline_padding
-    }
-
-    pub fn client_top(&self) -> f32 {
-        self.final_layout().border.top
-    }
-
-    /// Single-line inputs clip at the inline content edge; their block client
-    /// area and ordinary elements retain the padding box (CSSWG issue 13502).
-    pub fn client_width(&self) -> f32 {
+    /// Padding-box width in zoomed layout coordinates (for internal layout/scroll geometry).
+    pub(crate) fn layout_client_width(&self) -> f32 {
         let layout = self.final_layout();
         if self
             .element_data()
@@ -1972,17 +2128,44 @@ impl Node {
         layout.size.width - layout.border.left - layout.border.right - layout.scrollbar_size.width
     }
 
-    /// CSSOM View's `clientHeight`: the height of the padding box (border box minus
-    /// borders and scrollbar)
-    pub fn client_height(&self) -> f32 {
+    /// Padding-box height in zoomed layout coordinates (for internal layout/scroll geometry).
+    pub(crate) fn layout_client_height(&self) -> f32 {
         let layout = self.final_layout();
         layout.size.height - layout.border.top - layout.border.bottom - layout.scrollbar_size.height
     }
 
+    pub fn client_left(&self) -> f32 {
+        let layout = self.final_layout();
+        let inline_padding = self
+            .element_data()
+            .and_then(|element| element.text_input_data())
+            .filter(|input| !input.is_multiline)
+            .map_or(0.0, |_| layout.padding.left);
+        (layout.border.left + inline_padding) / self.effective_zoom()
+    }
+
+    pub fn client_top(&self) -> f32 {
+        self.final_layout().border.top / self.effective_zoom()
+    }
+
+    /// Single-line inputs clip at the inline content edge; their block client
+    /// area and ordinary elements retain the padding box (CSSWG issue 13502).
+    /// Unzoomed by `effective_zoom` per W3C CSS Viewport 1.
+    pub fn client_width(&self) -> f32 {
+        self.layout_client_width() / self.effective_zoom()
+    }
+
+    /// CSSOM View's `clientHeight`: the height of the padding box (border box minus
+    /// borders and scrollbar), unzoomed by `effective_zoom` per W3C CSS Viewport 1.
+    pub fn client_height(&self) -> f32 {
+        self.layout_client_height() / self.effective_zoom()
+    }
+
     /// CSSOM View's `scrollWidth`: the width of the node's content, including
-    /// content not visible due to overflow
+    /// content not visible due to overflow, unzoomed by `effective_zoom`.
     pub fn scroll_width(&self) -> f32 {
-        if let Some(input) = self
+        let zoom = self.effective_zoom();
+        let layout_w = if let Some(input) = self
             .element_data()
             .and_then(|element| element.text_input_data())
         {
@@ -1994,42 +2177,49 @@ impl Node {
                 let decoration = self
                     .number_stepper_rect()
                     .map_or(0.0, |rect| rect.width() as f32);
-                return self.client_width().max(text + decoration);
+                self.layout_client_width().max(text + decoration)
+            } else {
+                // The editor owns wrapped text. Its intrinsic child measurement is
+                // not horizontal overflow of the authored textarea viewport.
+                let text = input
+                    .editor
+                    .try_layout()
+                    .map_or(0.0, |layout| layout.full_width() / layout.scale());
+                let padding = self.final_layout().padding;
+                self.layout_client_width()
+                    .max(text + padding.left + padding.right)
             }
-            // The editor owns wrapped text. Its intrinsic child measurement is
-            // not horizontal overflow of the authored textarea viewport.
-            let text = input
-                .editor
-                .try_layout()
-                .map_or(0.0, |layout| layout.full_width() / layout.scale());
-            let padding = self.final_layout().padding;
-            return self.client_width().max(text + padding.left + padding.right);
-        }
-        self.client_width()
-            .max(self.final_layout().scrollable_overflow_rect.right)
+        } else {
+            self.layout_client_width()
+                .max(self.final_layout().scrollable_overflow_rect.right)
+        };
+        layout_w / zoom
     }
 
     /// CSSOM View's `scrollHeight`: the height of the node's content, including
-    /// content not visible due to overflow
+    /// content not visible due to overflow, unzoomed by `effective_zoom`.
     pub fn scroll_height(&self) -> f32 {
-        if let Some(input) = self
+        let zoom = self.effective_zoom();
+        let layout_h = if let Some(input) = self
             .element_data()
             .and_then(|element| element.text_input_data())
         {
             if !input.is_multiline {
-                return self.client_height();
+                self.layout_client_height()
+            } else {
+                let text = input
+                    .editor
+                    .try_layout()
+                    .map_or(0.0, |layout| layout.height() / layout.scale());
+                let padding = self.final_layout().padding;
+                self.layout_client_height()
+                    .max(text + padding.top + padding.bottom)
             }
-            let text = input
-                .editor
-                .try_layout()
-                .map_or(0.0, |layout| layout.height() / layout.scale());
-            let padding = self.final_layout().padding;
-            return self
-                .client_height()
-                .max(text + padding.top + padding.bottom);
-        }
-        self.client_height()
-            .max(self.final_layout().scrollable_overflow_rect.bottom)
+        } else {
+            self.layout_client_height()
+                .max(self.final_layout().scrollable_overflow_rect.bottom)
+        };
+        layout_h / zoom
     }
 
     /// Does the node generate any boxes? (e.g. `getClientRects()` returns an empty

@@ -94,6 +94,23 @@ where
     E: TElement,
     D: DomTraversal<E>,
 {
+    traverse_dom_with_selector_caches(traversal, token, pool, None)
+}
+
+/// Variant of [`traverse_dom`] that allows single-threaded incremental traversals (`pool.is_none()`)
+/// to reuse a document-owned [`selectors::context::SelectorCaches`] (nth-index, `:has()` results,
+/// and `:has()` subtree bloom filters) across consecutive resolves when the caller guarantees the
+/// caches were invalidated on relevant DOM/stylesheet mutations.
+pub fn traverse_dom_with_selector_caches<E, D>(
+    traversal: &D,
+    token: PreTraverseToken<E>,
+    pool: Option<&rayon::ThreadPool>,
+    mut persistent_selector_caches: Option<&mut selectors::context::SelectorCaches>,
+) -> E
+where
+    E: TElement,
+    D: DomTraversal<E>,
+{
     let root = token
         .traversal_root()
         .expect("Should've ensured we needed to traverse");
@@ -125,6 +142,10 @@ where
     with_pool_in_place_scope(work_unit_max, pool, |maybe_scope| {
         let mut tlc = scoped_tls.ensure(parallel::create_thread_local_context);
         tlc.current_dom_depth = send_root.depth();
+        let swapped_caches = maybe_scope.is_none() && persistent_selector_caches.is_some();
+        if let (true, Some(caches)) = (swapped_caches, persistent_selector_caches.as_deref_mut()) {
+            std::mem::swap(&mut tlc.selector_caches, caches);
+        }
 
         let mut context = StyleContext {
             shared: traversal.shared_context(),
@@ -143,6 +164,10 @@ where
             traversal,
             &scoped_tls,
         );
+
+        if let (true, Some(caches)) = (swapped_caches, persistent_selector_caches.as_deref_mut()) {
+            std::mem::swap(&mut context.thread_local.selector_caches, caches);
+        }
     });
 
     // Collect statistics from thread-locals if requested.

@@ -6,7 +6,7 @@ import {
   modelingKernelWasmUrl,
 } from '@forgeax/modeling-kernel';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { createMeshBuilder, createStagingMeshBuilder } from '../mesh-builder';
+import { createMeshBuilder } from '../mesh-builder';
 import { invalidMeshAttributeDeclaration, meshAttributeWindow } from '../mesh-storage';
 import { encodeTangentFrame32 } from '../tangent-frame32';
 import { deriveVertexLayoutProjection } from '../vertex-attribute-layout';
@@ -56,34 +56,6 @@ describe('Ring 1 @forgeax/engine-geometry <-> @forgeax/modeling-kernel integrati
       }
     }
     expect(liveRustBuilderCount()).toBe(0);
-  });
-
-  it('builds MeshAsset directly via zero-copy createStagingMeshBuilder', () => {
-    const builder = createStagingMeshBuilder({
-      layout: ['position', 'uv'],
-      materialSlots: [{ slotName: 'Surface' }],
-      vertexCapacity: 4,
-      indexCapacity: 6,
-      backend: 'rust',
-    }).unwrap();
-    expect(builder.backend).toBe('rust');
-    expect(liveRustBuilderCount()).toBe(1);
-
-    const v = builder.allocateVertices(4).unwrap();
-    (v.channels.position as Float32Array).set([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0]);
-    (v.channels.uv as Float32Array).set([0, 0, 1, 0, 1, 1, 0, 1]);
-    const idx = builder.allocateIndices(6).unwrap();
-    idx.indices.set([0, 1, 2, 0, 2, 3]);
-
-    const mesh = builder.build({ attributeStorage: 'interleaved', dispose: true }).unwrap();
-    expect(builder.disposed).toBe(true);
-    expect(liveRustBuilderCount()).toBe(0);
-    expect(mesh.attributeStorage).toBe('interleaved');
-    expect(mesh.vertices.byteLength).toBe(4 * 48);
-    expect(mesh.indices).toEqual(Uint16Array.of(0, 1, 2, 0, 2, 3));
-    expect(mesh.aabb).toEqual(Float32Array.of(0, 0, 0, 1, 1, 0));
-    const layout = deriveVertexLayoutProjection(mesh.attributes);
-    expect(invalidMeshAttributeDeclaration(mesh.attributes, layout)).toBeUndefined();
   });
 
   it('matches encodeTangentFrame32 bit-exactly between TS and Rust WASM', () => {

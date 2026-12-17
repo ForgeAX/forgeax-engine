@@ -15,11 +15,18 @@ import checkerPack, {
 } from '../../assets/checker.pack.ts';
 import materialsPack from '../../assets/materials.pack.ts';
 import meshesPack from '../../assets/meshes.pack.ts';
+import soundsPack, { SOUND_SAMPLE_RATE, soundWav } from '../../assets/sounds.pack.ts';
 import impulseNoisePack from '../../assets/water/impulse-noise.pack.ts';
 import waterMaterialsPack from '../../assets/water/materials.pack.ts';
 import surfaceTexturesPack from '../../assets/water/surface-textures.pack.ts';
 import volumeNoisePack from '../../assets/water/volume-noise.pack.ts';
-import { CONTENT_MESH_NAMES, type ContentWaterTextureName, EngineContent } from '../index';
+import {
+  CONTENT_MESH_NAMES,
+  CONTENT_SOUND_NAMES,
+  type ContentWaterTextureName,
+  contentWaterTextureGuid,
+  EngineContent,
+} from '../index';
 
 import { impulseNoiseReference } from './impulse-noise-reference';
 
@@ -107,6 +114,35 @@ describe('Engine Content', () => {
     expect(textureOutputs.get(source.generator)).toMatchObject({
       kind: 'texture-generator',
       passes: [{ kind: 'compute-volume', writes: ['noise'] }],
+    });
+  });
+
+  it('publishes surf foam and opt-in Ocean materials through Content', async () => {
+    const texture = textureOutputs.get(EngineContent.water.textures['surf-foam']);
+    expect(texture).toMatchObject({
+      kind: 'gpu-texture',
+      shape: { viewDimension: '2d', extent: { width: 512, height: 512 } },
+      format: 'rgba8unorm-srgb',
+      mips: { kind: 'generate' },
+    });
+    const generator = texture?.source as { generator: string };
+    expect(textureOutputs.get(generator.generator)).toMatchObject({
+      inputs: {},
+      values: { seed: 619 },
+      passes: [{ writes: ['relief'] }, { writes: ['surf-foam'] }],
+    });
+    const materials = await outputs(waterMaterialsPack);
+    expect(materials.get(EngineContent.water.materials['ocean-surf'])).toMatchObject({
+      parent: EngineContent.water.materials.ocean,
+      values: {
+        waterFoamTexture: { texture: contentWaterTextureGuid('surf-foam') },
+        foamScatteringFollowsCoverage: 1,
+        surfaceCrestFoamPersistenceSeconds: 0.8,
+      },
+    });
+    expect(materials.get(EngineContent.water.materials['ocean-surf-lod'])).toMatchObject({
+      parent: EngineContent.water.materials['ocean-surf'],
+      staticSwitches: { waterInfo: false, waterVertexMapping: false },
     });
   });
 
@@ -241,5 +277,45 @@ describe('Engine Content', () => {
     });
     const material = (await outputs(materialsPack)).get(EngineContent.materials.default);
     expect(JSON.stringify(material)).toContain('baseColorTexture');
+  });
+});
+
+describe('Engine Content sounds', () => {
+  it('publishes every starter sound as a WAV clip at its stable GUID', async () => {
+    const published = await outputs(soundsPack);
+    expect([...published.keys()].sort()).toEqual(Object.values(EngineContent.sounds).sort());
+    expect(EngineContent.sounds.jump).toBe('6b3b8c9f-43d1-5898-adc8-a3f567d5f162');
+    for (const name of CONTENT_SOUND_NAMES) {
+      const clip = published.get(EngineContent.sounds[name]);
+      expect(clip, name).toMatchObject({ kind: 'audio', mediaType: 'audio/wav' });
+      expect(clip?.bytes, name).toEqual(soundWav(name));
+    }
+  });
+
+  it('renders short, bounded, click-free mono PCM that is the same every time', () => {
+    for (const name of CONTENT_SOUND_NAMES) {
+      const wav = soundWav(name);
+      expect(wav, name).toEqual(soundWav(name));
+      const view = new DataView(wav.buffer);
+      expect(String.fromCharCode(...wav.subarray(0, 4)), name).toBe('RIFF');
+      expect(view.getUint16(22, true), name).toBe(1);
+      expect(view.getUint32(24, true), name).toBe(SOUND_SAMPLE_RATE);
+      expect(view.getUint32(40, true), name).toBe(wav.length - 44);
+      const frames = (wav.length - 44) / 2;
+      expect(frames / SOUND_SAMPLE_RATE, name).toBeLessThanOrEqual(0.5);
+      let peak = 0;
+      for (let frame = 0; frame < frames; frame++)
+        peak = Math.max(peak, Math.abs(view.getInt16(44 + frame * 2, true)));
+      // Audible, and leaves headroom for several cues at once.
+      expect(peak, name).toBeGreaterThan(3000);
+      expect(peak, name).toBeLessThanOrEqual(16384);
+      expect(Math.abs(view.getInt16(44, true)), name).toBeLessThan(400);
+      expect(Math.abs(view.getInt16(wav.length - 2, true)), name).toBeLessThan(400);
+    }
+  });
+
+  it('gives the three footsteps different audio', () => {
+    expect(soundWav('step-1')).not.toEqual(soundWav('step-2'));
+    expect(soundWav('step-2')).not.toEqual(soundWav('step-3'));
   });
 });

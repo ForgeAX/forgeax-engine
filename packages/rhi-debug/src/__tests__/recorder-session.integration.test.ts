@@ -1,13 +1,13 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import { attachRecorder, openReplay } from '../index';
+import { attachGpuDeviceRecorder, openReplay } from '../index';
 import { decodeTape } from '../protocol/codec';
 import * as readback from '../readback';
-import { wrap } from '../recorder';
+import { instrumentGpuDevice } from '../recorder';
 import { assembleTape } from '../recorder/assemble';
+import { createStubGpuDevice } from './helpers/stub-gpu-device';
 
-describe('RecorderSession real RHI consumer', () => {
+describe('RecorderSession direct GPUDevice consumer', () => {
   it('identifies a pending resource hash after GPU mapping completes instead of reporting an empty readback', async () => {
     vi.useFakeTimers();
     let finishHash: ((bytes: ArrayBuffer) => void) | undefined;
@@ -29,13 +29,11 @@ describe('RecorderSession real RHI consumer', () => {
           new Map(requests.map((request) => [request.handleId, new ArrayBuffer(request.size)])),
         );
       });
-    const attachment = attachRecorder({ rhi, createShaderModule }).unwrap();
+    const device = createStubGpuDevice();
+    const attachment = (await attachGpuDeviceRecorder(device)).unwrap();
     try {
-      const device = (
-        await (await attachment.backend.rhi.requestAdapter()).unwrap().requestDevice()
-      ).unwrap();
-      device.createBuffer({ label: 'hash-owner', size: 16, usage: 0x0c }).unwrap();
-      device.createBuffer({ label: 'next-hash', size: 32, usage: 0x0c }).unwrap();
+      device.createBuffer({ label: 'hash-owner', size: 16, usage: 0x0c });
+      device.createBuffer({ label: 'next-hash', size: 32, usage: 0x0c });
       const capture = attachment.captureFrame({ snapshotTimeoutMs: 20 });
       const boundary = attachment.frameBoundary();
       await vi.advanceTimersByTimeAsync(20);
@@ -67,23 +65,13 @@ describe('RecorderSession real RHI consumer', () => {
   });
 
   it('preserves snapshot progress when the device queue rejects before resource readback', async () => {
-    const adapter = (await rhi.requestAdapter()).unwrap();
-    const rawDevice = (await adapter.requestDevice()).unwrap();
-    rawDevice.queue.onSubmittedWorkDone = async () => {
+    const device = createStubGpuDevice();
+    device.queue.onSubmittedWorkDone = async () => {
       throw new Error('controlled queue completion failure');
     };
-    const attachment = attachRecorder({
-      rhi: {
-        ...rhi,
-        requestAdapter: async () => ok({ ...adapter, requestDevice: async () => ok(rawDevice) }),
-      },
-      createShaderModule,
-    }).unwrap();
+    const attachment = (await attachGpuDeviceRecorder(device)).unwrap();
     try {
-      const device = (
-        await (await attachment.backend.rhi.requestAdapter()).unwrap().requestDevice()
-      ).unwrap();
-      device.createBuffer({ size: 16, usage: 0x80 | 0x0c }).unwrap();
+      device.createBuffer({ size: 16, usage: 0x80 | 0x0c });
       const capture = attachment.captureFrame();
       await attachment.frameBoundary();
       expect(await capture).toMatchObject({
@@ -108,27 +96,24 @@ describe('RecorderSession real RHI consumer', () => {
   });
 
   it('captures pre-frame views used only as MSAA resolve targets', async () => {
-    const recorder = wrap(rhi, createShaderModule);
-    const device = (await (await recorder.requestAdapter()).unwrap().requestDevice()).unwrap();
+    const device = createStubGpuDevice();
+    const recorder = instrumentGpuDevice(device);
     const createView = (label: string, sampleCount: number) => {
-      const texture = device
-        .createTexture({
-          label,
-          size: { width: 4, height: 4, depthOrArrayLayers: 1 },
-          format: 'rgba8unorm',
-          sampleCount,
-          usage: 0x10, // RENDER_ATTACHMENT
-        })
-        .unwrap();
-      return device.createTextureView(texture, {}).unwrap();
+      const texture = device.createTexture({
+        label,
+        size: { width: 4, height: 4, depthOrArrayLayers: 1 },
+        format: 'rgba8unorm',
+        sampleCount,
+        usage: 0x10,
+      });
+      return texture.createView({});
     };
     const multisampleView = createView('multisample-color', 4);
     const resolveView = createView('resolve-only', 1);
     createView('unused-color', 1);
 
-    // The pass overwrites both attachments; no pre-frame pixel seed is needed.
     recorder.arm(1).unwrap();
-    const encoder = device.createCommandEncoder({}).unwrap();
+    const encoder = device.createCommandEncoder({});
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         null,
@@ -142,7 +127,7 @@ describe('RecorderSession real RHI consumer', () => {
       ],
     });
     pass.end();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     recorder.onFrameEnd();
     const tape = decodeTape(assembleTape(recorder).unwrap().bytes).unwrap();
     const views = tape.bootstrap.filter((resource) => resource.kind === 'texture-view');
@@ -153,8 +138,7 @@ describe('RecorderSession real RHI consumer', () => {
     const resolveId = begin.colorAttachmentResolveTargetHandleIds?.[1];
     expect(resolveId).toBeDefined();
     expect(views.some((resource) => resource.handleId === resolveId)).toBe(true);
-    const replayDevice = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-    const replay = (await openReplay(tape, { device: replayDevice, createShaderModule })).unwrap();
+    const replay = (await openReplay(tape, createStubGpuDevice())).unwrap();
     (await replay.dispose()).unwrap();
   });
 
@@ -163,57 +147,32 @@ describe('RecorderSession real RHI consumer', () => {
     true,
   ])('replays labelled pipeline-derived layouts created during recording=%s', async (duringCapture) => {
     const source = '@compute @workgroup_size(1) fn main() {}';
-    const rawDevice = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-    const module = (await createShaderModule(rawDevice, { code: source })).unwrap();
-    let receivedDevice: unknown;
-    const attachment = attachRecorder({
-      rhi,
-      createShaderModule,
-      createShaderModuleImmediate: (device) => {
-        receivedDevice = device;
-        return ok(module);
-      },
-    }).unwrap();
-    const device = (
-      await (await attachment.backend.rhi.requestAdapter()).unwrap().requestDevice()
-    ).unwrap();
-    const factory = attachment.backend.createShaderModuleImmediate;
-    expect(factory).toBeTypeOf('function');
-    expect(
-      (attachment.backend.rhi as unknown as { createShaderModuleImmediate: unknown })
-        .createShaderModuleImmediate,
-    ).toBe(factory);
-    const shader = factory?.(device, { code: source });
-    expect(shader?.ok).toBe(true);
-    expect(receivedDevice).not.toBe(device);
-    if (!shader?.ok) throw new Error('synchronous shader factory unavailable');
+    const device = createStubGpuDevice();
+    const attachment = (await attachGpuDeviceRecorder(device)).unwrap();
+    const shader = device.createShaderModule({ code: source });
     let capture: ReturnType<typeof attachment.captureFrame> | undefined;
     if (duringCapture) {
       capture = attachment.captureFrame();
       (await attachment.frameBoundary()).unwrap();
     }
-    const pipeline = device
-      .createComputePipeline({
-        label: 'irradiance-field.traceProbes',
-        layout: 'auto',
-        compute: { module: shader.value, entryPoint: 'main' },
-      })
-      .unwrap();
-    const layout = (
-      pipeline as typeof pipeline & import('@forgeax/engine-rhi').RhiComputePipelineOps
-    ).getBindGroupLayout(0);
-    const bindings = device.createBindGroup({ layout, entries: [] }).unwrap();
+    const pipeline = device.createComputePipeline({
+      label: 'irradiance-field.traceProbes',
+      layout: 'auto',
+      compute: { module: shader, entryPoint: 'main' },
+    });
+    const layout = pipeline.getBindGroupLayout(0);
+    const bindings = device.createBindGroup({ layout, entries: [] });
     if (capture === undefined) {
       capture = attachment.captureFrame();
       (await attachment.frameBoundary()).unwrap();
     }
-    const encoder = device.createCommandEncoder({}).unwrap();
+    const encoder = device.createCommandEncoder({});
     const pass = encoder.beginComputePass({});
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindings);
     pass.dispatchWorkgroups(1);
     pass.end();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     (await attachment.frameBoundary()).unwrap();
     const tape = decodeTape((await capture).unwrap().bytes).unwrap();
     const layoutIndex = tape.bootstrap.findIndex(
@@ -224,27 +183,18 @@ describe('RecorderSession real RHI consumer', () => {
       (item) => item.create.kind === 'createComputePipeline',
     );
     expect(pipelineIndex).toBeLessThan(layoutIndex);
-    // Producer labels survive into the tape so works reverse-map to their pass.
     expect(tape.bootstrap[pipelineIndex]?.create).toMatchObject({
       desc: { label: 'irradiance-field.traceProbes' },
     });
-    const replayDevice = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-    const replay = await openReplay(tape, { device: replayDevice, createShaderModule });
+    const replay = await openReplay(tape, createStubGpuDevice());
     expect(replay.ok).toBe(true);
     await attachment.dispose();
   });
 
   it('captures one steady frame into a strict v7 artifact', async () => {
-    const attached = attachRecorder({ rhi, createShaderModule });
+    const attached = await attachGpuDeviceRecorder(createStubGpuDevice());
     expect(attached.ok).toBe(true);
     if (!attached.ok) return;
-
-    const adapter = await attached.value.backend.rhi.requestAdapter();
-    expect(adapter.ok).toBe(true);
-    if (!adapter.ok) return;
-    const device = await adapter.value.requestDevice();
-    expect(device.ok).toBe(true);
-    if (!device.ok) return;
 
     const capture = attached.value.captureFrame();
     expect((await attached.value.frameBoundary()).ok).toBe(true);
@@ -260,24 +210,17 @@ describe('RecorderSession real RHI consumer', () => {
     expect(decoded.value.events[0]?.kind).toBe('frameMark');
   });
 
-  it('records the empty compute compound as exactly one existing begin/end pair', async () => {
-    const attached = attachRecorder({ rhi, createShaderModule });
+  it('records an empty compute pass as exactly one beginComputePass/endComputePass pair', async () => {
+    const device = createStubGpuDevice();
+    const attached = await attachGpuDeviceRecorder(device);
     expect(attached.ok).toBe(true);
     if (!attached.ok) return;
 
-    const adapter = await attached.value.backend.rhi.requestAdapter();
-    expect(adapter.ok).toBe(true);
-    if (!adapter.ok) return;
-    const device = await adapter.value.requestDevice();
-    expect(device.ok).toBe(true);
-    if (!device.ok) return;
-
     const capture = attached.value.captureFrame();
     expect((await attached.value.frameBoundary()).ok).toBe(true);
-    const encoder = device.value.createCommandEncoder({}).unwrap();
-    encoder.encodeEmptyComputePass({ label: 'timing-marker' });
-    const commandBuffer = encoder.finish().unwrap();
-    expect(device.value.queue.submit([commandBuffer]).ok).toBe(true);
+    const encoder = device.createCommandEncoder({});
+    encoder.beginComputePass({ label: 'timing-marker' }).end();
+    device.queue.submit([encoder.finish()]);
     expect((await attached.value.frameBoundary()).ok).toBe(true);
 
     const result = await capture;
@@ -291,33 +234,22 @@ describe('RecorderSession real RHI consumer', () => {
     );
     expect(passEvents).toHaveLength(2);
     expect(passEvents.map((event) => event.kind)).toEqual(['beginComputePass', 'endComputePass']);
-    expect(decoded.value.events.map((event) => event.kind)).not.toContain('encodeEmptyComputePass');
     expect(passEvents[0]).toMatchObject({
       kind: 'beginComputePass',
       desc: { label: 'timing-marker' },
     });
 
-    const replayAdapter = await rhi.requestAdapter();
-    expect(replayAdapter.ok).toBe(true);
-    if (!replayAdapter.ok) return;
-    const replayDevice = await replayAdapter.value.requestDevice();
-    expect(replayDevice.ok).toBe(true);
-    if (!replayDevice.ok) return;
-    const replayed = await openReplay(decoded.value, {
-      device: replayDevice.value,
-      createShaderModule,
-    });
+    const replayed = await openReplay(decoded.value, createStubGpuDevice());
     expect(replayed.ok).toBe(true);
   });
 });
 
 it('captures only the complete frame after the snapshot boundary', async () => {
-  const attachment = attachRecorder({ rhi, createShaderModule }).unwrap();
-  const adapter = (await attachment.backend.rhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
+  const device = createStubGpuDevice();
+  const attachment = (await attachGpuDeviceRecorder(device)).unwrap();
   const submit = (label: string) => {
-    const encoder = device.createCommandEncoder({ label }).unwrap();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    const encoder = device.createCommandEncoder({ label });
+    device.queue.submit([encoder.finish()]);
   };
   const capture = attachment.captureFrame();
   submit('preceding-frame');
@@ -330,40 +262,34 @@ it('captures only the complete frame after the snapshot boundary', async () => {
 });
 
 it('captures independent render pass and bundle addresses when view and material share a scratch window', async () => {
-  const attachment = attachRecorder({ rhi, createShaderModule }).unwrap();
+  const device = createStubGpuDevice();
+  const attachment = (await attachGpuDeviceRecorder(device)).unwrap();
   try {
-    const device = (
-      await (await attachment.backend.rhi.requestAdapter()).unwrap().requestDevice()
-    ).unwrap();
     const capture = attachment.captureFrame();
     (await attachment.frameBoundary()).unwrap();
-    const uniform = device.createBuffer({ size: 1024, usage: 64 | 8 }).unwrap();
+    const uniform = device.createBuffer({ size: 1024, usage: 64 | 8 });
     const group = (count: number) => {
-      const layout = device
-        .createBindGroupLayout({
-          entries: Array.from({ length: count }, (_, binding) => ({
-            binding,
-            visibility: 3,
-            buffer: { type: 'uniform' as const, hasDynamicOffset: true },
-          })),
-        })
-        .unwrap();
-      return device
-        .createBindGroup({
-          layout,
-          entries: Array.from({ length: count }, (_, binding) => ({
-            binding,
-            resource: { kind: 'buffer' as const, value: { buffer: uniform, size: 16 } },
-          })),
-        })
-        .unwrap();
+      const layout = device.createBindGroupLayout({
+        entries: Array.from({ length: count }, (_, binding) => ({
+          binding,
+          visibility: 3,
+          buffer: { type: 'uniform' as const, hasDynamicOffset: true },
+        })),
+      });
+      return device.createBindGroup({
+        layout,
+        entries: Array.from({ length: count }, (_, binding) => ({
+          binding,
+          resource: { buffer: uniform, size: 16 },
+        })),
+      });
     };
-    const view = group(2),
-      material = group(1),
-      plain = group(0);
+    const view = group(2);
+    const material = group(1);
+    const plain = group(0);
     const words = new Uint32Array(2);
     const write = (
-      commands: import('@forgeax/engine-rhi').RhiRenderCommands,
+      commands: GPURenderPassEncoder | GPURenderBundleEncoder,
       first: number,
       next: number,
     ) => {
@@ -375,17 +301,19 @@ it('captures independent render pass and bundle addresses when view and material
       commands.setBindGroup(1, plain);
       words.fill(768);
     };
-    const bundle = device.createRenderBundleEncoder({ colorFormats: ['rgba8unorm'] }).unwrap();
+    const bundle = device.createRenderBundleEncoder({ colorFormats: ['rgba8unorm'] });
     write(bundle, 512, 256);
-    const saved = bundle.finish().unwrap();
-    const encoder = device.createCommandEncoder().unwrap();
-    const target = device
-      .createTexture({ size: { width: 1, height: 1 }, format: 'rgba8unorm', usage: 16 })
-      .unwrap();
+    const saved = bundle.finish();
+    const encoder = device.createCommandEncoder();
+    const target = device.createTexture({
+      size: { width: 1, height: 1 },
+      format: 'rgba8unorm',
+      usage: 16,
+    });
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
-          view: device.createTextureView(target, {}).unwrap(),
+          view: target.createView({}),
           loadOp: 'clear',
           storeOp: 'store',
           clearValue: [0, 0, 0, 1],
@@ -395,7 +323,7 @@ it('captures independent render pass and bundle addresses when view and material
     write(pass, 256, 512);
     pass.executeBundles([saved]);
     pass.end();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     (await attachment.frameBoundary()).unwrap();
     const tape = decodeTape((await capture).unwrap().bytes).unwrap();
     expect(

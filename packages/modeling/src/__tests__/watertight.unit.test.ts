@@ -2,11 +2,11 @@ import { rustSoupSurfaceDeviation } from '@forgeax/modeling-kernel';
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
+import type { BoundaryChain } from '../model-validation';
 import { type NurbsSurface, nurbs } from '../nurbs';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import type { DtsRow } from '../shut-lines';
-import type { BoundaryChain } from '../watertight';
 
 /** A planar patch o + s U + t V (s, t in [0, 1]), its normal U x V. */
 function patch(o: Tuple3, u: Tuple3, v: Tuple3): NurbsSurface {

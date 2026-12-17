@@ -1,13 +1,27 @@
 import { atan2, cos, hypot2, hypot3, sin } from '../dmath';
 import {
+  curvePoint as __curves_nurbsPoint,
+  curveDerivatives,
   surfaceDerivatives as nurbsDerivatives,
   surfaceDomain as nurbsDomain,
   surfacePoint as nurbsPoint,
   surfaceClosest,
 } from '../nurbs';
 import { tally } from './ops';
-import type { Frame, Surface } from './types';
-import { add3, cross3, dot3, HALF_PI, madd3, type P3, scale3, sub3, TWO_PI, unit3 } from './vec';
+import type { Curve, Frame, PCurve, Surface } from './types';
+import {
+  add3,
+  cross3,
+  dot3,
+  HALF_PI,
+  madd3,
+  type P2,
+  type P3,
+  scale3,
+  sub3,
+  TWO_PI,
+  unit3,
+} from './vec';
 
 /**
  * Right-handed orthonormal frame at `o` with axis `z`; `x` is `xHint` made orthogonal to `z`
@@ -269,4 +283,52 @@ export function surfaceInverse(s: Surface, p: P3): SurfaceInverse {
         dist: Math.abs(hypot2(rho - s.major, lz) - s.minor),
       };
   }
+}
+
+export function curvePoint(c: Curve, t: number): P3 {
+  tally('curveEvals');
+  switch (c.kind) {
+    case 'line':
+      return madd3(c.o, c.d, t);
+    case 'circle': {
+      const f = c.frame;
+      return madd3(madd3(f.o, f.x, c.radius * cos(t)), f.y, c.radius * sin(t));
+    }
+    case 'ellipse': {
+      const f = c.frame;
+      return madd3(madd3(f.o, f.x, c.a * cos(t)), f.y, c.b * sin(t));
+    }
+    case 'nurbs':
+      return __curves_nurbsPoint(c.curve, t);
+  }
+}
+
+/** Derivative with respect to the curve parameter. */
+export function curveTangent(c: Curve, t: number): P3 {
+  tally('curveEvals');
+  switch (c.kind) {
+    case 'line':
+      return c.d;
+    case 'circle': {
+      const f = c.frame;
+      return add3(scale3(f.x, -c.radius * sin(t)), scale3(f.y, c.radius * cos(t)));
+    }
+    case 'ellipse': {
+      const f = c.frame;
+      return add3(scale3(f.x, -c.a * sin(t)), scale3(f.y, c.b * cos(t)));
+    }
+    case 'nurbs':
+      return curveDerivatives(c.curve, t, 1)[1] as P3;
+  }
+}
+
+export function pcurvePoint(p: PCurve, t: number): P2 {
+  tally('curveEvals');
+  if (p.kind === 'nurbs') {
+    const q = __curves_nurbsPoint(p.curve, t);
+    return [q[0], q[1]];
+  }
+  if (p.kind === 'line') return [p.o[0] + t * p.d[0], p.o[1] + t * p.d[1]];
+  const a = p.dir * t + p.phase;
+  return [p.c[0] + p.r * cos(a), p.c[1] + p.r * sin(a)];
 }

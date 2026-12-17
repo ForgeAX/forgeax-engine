@@ -2,7 +2,7 @@ import type {
   ScenePreviewLightingState,
   ScenePreviewLightingUpdate,
   ScenePreviewLightingVector,
-} from '@forgeax/engine/app';
+} from '@forgeax/engine/app/workspace';
 import { Button, CollapsibleSection, ColorPicker, Field, FloatingMenu, RangeInput, Select, Switch, Text, TextInput } from '@forgeax/view-components';
 import type { WorkspaceState } from '@forgeax/view-workspace-core/contract';
 import { getViewLocale } from '@forgeax/view-workspace-core/locale-bridge';

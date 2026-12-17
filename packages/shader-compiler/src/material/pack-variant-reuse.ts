@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
+import { promisify } from 'node:util';
 import { deserialize, serialize } from 'node:v8';
-import { deflateSync, inflateSync } from 'node:zlib';
+import { deflate, deflateSync, inflateSync } from 'node:zlib';
 import { admitRayMaterial } from '@forgeax/engine-shader';
 import {
   type MaterialAsset,
@@ -13,6 +14,8 @@ import type { compileShader } from '../compile.js';
 import { freezeSnapshot } from '../frozen.js';
 import {
   cookMaterialAsset,
+  cookMaterialAssetBatch,
+  type MaterialCookError,
   type MaterialCookedAsset,
   type MaterialCookRequest,
   type MaterialSurfacePreparation,
@@ -101,6 +104,8 @@ function freezeDecodedVariant<T>(value: T): T {
   return value;
 }
 
+const deflateAsync = promisify(deflate);
+
 /**
  * Pack owns fresh source bytes; GUIDs and uniform values remain per-publication data.
  * Keys include the complete source identity, so Packs with equal sources share
@@ -116,18 +121,8 @@ export function createMaterialPackVariantCompiler(compile: typeof compileShader)
   const variants = new Map<string, Retained>();
   const compiling = new Map<string, Promise<void>>();
   let heldBytes = 0;
-  const retain = (key: string, value: unknown): void => {
-    // Detach and validate plain data before retaining its private encoding.
-    const snapshot = freezeSnapshot(value);
-    if (snapshot === undefined) return;
-    if (snapshot.bytes > MAX_RETAINED_BYTES) return;
-    // Keep source text compressed while idle. Expanded context rosters can
-    // exceed the retained byte budget even after sharing equal WGSL strings.
-    // This is a private cache encoding, not a published program or new IR.
-    const encoded = serialize(snapshot.value);
-    if (encoded.byteLength > MAX_RETAINED_BYTES) return;
-    const payload = deflateSync(encoded, { level: 1 });
-    const bytes = payload.byteLength;
+  const storeRetained = (key: string, retained: Retained): void => {
+    const { bytes } = retained;
     if (bytes > MAX_RETAINED_BYTES) return;
     while (variants.size >= MAX_ENTRIES || heldBytes + bytes > MAX_RETAINED_BYTES) {
       const oldest = variants.keys().next().value;
@@ -136,8 +131,32 @@ export function createMaterialPackVariantCompiler(compile: typeof compileShader)
       variants.delete(oldest);
     }
     heldBytes -= variants.get(key)?.bytes ?? 0;
-    variants.set(key, { payload, bytes });
+    variants.set(key, retained);
     heldBytes += bytes;
+  };
+  const encodeSnapshot = (value: unknown): Buffer | undefined => {
+    // Detach and validate plain data before retaining its private encoding.
+    const snapshot = freezeSnapshot(value);
+    if (snapshot === undefined || snapshot.bytes > MAX_RETAINED_BYTES) return undefined;
+    const encoded = serialize(snapshot.value);
+    return encoded.byteLength > MAX_RETAINED_BYTES ? undefined : encoded;
+  };
+  const retain = (key: string, value: unknown): void => {
+    const encoded = encodeSnapshot(value);
+    if (encoded === undefined) return;
+    // Keep source text compressed while idle. Expanded context rosters can
+    // exceed the retained byte budget even after sharing equal WGSL strings.
+    // This is a private cache encoding, not a published program or new IR.
+    const payload = deflateSync(encoded, { level: 1 });
+    storeRetained(key, { payload, bytes: payload.byteLength });
+  };
+  const compressRetainedAsync = async (value: unknown): Promise<Retained | undefined> => {
+    const encoded = encodeSnapshot(value);
+    if (encoded === undefined) return undefined;
+    const payload = await deflateAsync(encoded, { level: 1 });
+    return payload.byteLength > MAX_RETAINED_BYTES
+      ? undefined
+      : { payload, bytes: payload.byteLength };
   };
   const reuse = async <T, P, E>(options: {
     readonly key: string | undefined;
@@ -262,5 +281,235 @@ export function createMaterialPackVariantCompiler(compile: typeof compileShader)
       restore: (previous) => ({ ...previous, asset }),
     });
   };
-  return { raster, ray };
+  const rasterCacheEntry = (
+    request: MaterialCookRequest,
+    sourceIdentity: string | undefined,
+    selectedPasses: readonly string[] | undefined,
+  ) => {
+    if (
+      sourceIdentity === undefined ||
+      !detachedMaterialCookInputs(request, selectedPasses) ||
+      (request.vertexColorAvailable !== undefined &&
+        typeof request.vertexColorAvailable !== 'boolean')
+    )
+      return undefined;
+    const resolved = resolveMaterialAsset(request.material, request.table);
+    if (!resolved.ok) return { resolved };
+    const contract = contractKey(resolved.value.asset);
+    const keyFor = (candidate: string) =>
+      createHash('sha256')
+        .update(
+          JSON.stringify([
+            sourceIdentity,
+            candidate,
+            request.context,
+            request.vertexColorAvailable,
+            selectedPasses === undefined ? undefined : [...new Set(selectedPasses)].sort(),
+          ]),
+        )
+        .digest('hex');
+    const key = contract === undefined ? undefined : keyFor(contract);
+    return {
+      resolved,
+      key,
+      stillCurrent: () => {
+        if (!detachedMaterialCookInputs(request, selectedPasses)) return false;
+        const current = resolveMaterialAsset(request.material, request.table);
+        const currentContract = current.ok ? contractKey(current.value.asset) : undefined;
+        return currentContract !== undefined && keyFor(currentContract) === key;
+      },
+      restore: (previous: {
+        readonly passes: MaterialCookedAsset['passes'];
+        readonly layerPlan: MaterialCookedAsset['layerPlan'];
+      }): MaterialCookedAsset => ({
+        ...previous,
+        resolved: {
+          ...resolved.value,
+          asset: deriveSurfaceShadowPasses(selectMaterialStaticContract(resolved.value.asset)),
+        },
+      }),
+    };
+  };
+
+  type SavedRasterPayload = {
+    readonly passes: MaterialCookedAsset['passes'];
+    readonly layerPlan: MaterialCookedAsset['layerPlan'];
+  };
+  type UncachedRasterItem = {
+    readonly itemIndex: number;
+    readonly request: MaterialCookRequest;
+    readonly selectedPasses: readonly string[] | undefined;
+    readonly key: string | undefined;
+    readonly stillCurrent: (() => boolean) | undefined;
+    readonly restore: ((stored: SavedRasterPayload) => MaterialCookedAsset) | undefined;
+  };
+  type DuplicateRasterItem = {
+    readonly itemIndex: number;
+    readonly sourceUncachedIndex: number;
+    readonly restore: (stored: SavedRasterPayload) => MaterialCookedAsset;
+  };
+  type BatchGate = {
+    readonly key: string;
+    readonly done: Promise<void>;
+    readonly settle: () => void;
+  };
+
+  const readCachedRaster = (
+    key: string,
+    restore: (stored: SavedRasterPayload) => MaterialCookedAsset,
+  ): Result<MaterialCookedAsset, MaterialCookError> | undefined => {
+    const previous = variants.get(key);
+    if (previous === undefined) return undefined;
+    variants.delete(key);
+    variants.set(key, previous);
+    const decoded = freezeDecodedVariant(
+      deserialize(
+        inflateSync(previous.payload, { maxOutputLength: MAX_RETAINED_BYTES }),
+      ) as SavedRasterPayload,
+    );
+    return ok(restore(decoded));
+  };
+
+  const commitUncachedRasterBatch = async (
+    uncached: readonly UncachedRasterItem[],
+    duplicates: readonly DuplicateRasterItem[],
+    results: Array<Result<MaterialCookedAsset, MaterialCookError> | undefined>,
+    concurrency: number,
+    preparedSurfaces?: MaterialSurfacePreparation,
+  ): Promise<void> => {
+    if (uncached.length === 0) return;
+    const pendingRetains = new Map<number, Promise<Retained | undefined>>();
+    let cookedBatch: Result<MaterialCookedAsset, MaterialCookError>[];
+    try {
+      cookedBatch = await cookMaterialAssetBatch(
+        uncached.map(({ request, selectedPasses }) =>
+          selectedPasses === undefined ? { request } : { request, selectedPasses },
+        ),
+        compile,
+        concurrency,
+        preparedSurfaces,
+        (uncachedIndex, cooked) => {
+          const entry = uncached[uncachedIndex];
+          if (!cooked.ok || entry?.key === undefined || entry.stillCurrent?.() !== true) return;
+          pendingRetains.set(
+            uncachedIndex,
+            compressRetainedAsync({
+              passes: cooked.value.passes,
+              layerPlan: cooked.value.layerPlan,
+            }),
+          );
+        },
+      );
+    } catch (error) {
+      await Promise.allSettled(pendingRetains.values());
+      throw error;
+    }
+    const retainedEntries = await Promise.all(
+      uncached.map((_entry, index) => pendingRetains.get(index)),
+    );
+    for (const [index, entry] of uncached.entries()) {
+      const cooked = cookedBatch[index];
+      if (cooked === undefined) continue;
+      const retained = retainedEntries[index];
+      if (
+        cooked.ok &&
+        entry.key !== undefined &&
+        retained !== undefined &&
+        entry.stillCurrent?.() === true
+      ) {
+        storeRetained(entry.key, retained);
+      }
+      results[entry.itemIndex] = cooked;
+    }
+    for (const dup of duplicates) {
+      const sourceResult = cookedBatch[dup.sourceUncachedIndex];
+      if (sourceResult === undefined) continue;
+      results[dup.itemIndex] = sourceResult.ok
+        ? ok(
+            dup.restore({
+              passes: sourceResult.value.passes,
+              layerPlan: sourceResult.value.layerPlan,
+            }),
+          )
+        : sourceResult;
+    }
+  };
+
+  const rasterBatch = async (
+    items: readonly {
+      readonly request: MaterialCookRequest;
+      readonly selectedPasses?: readonly string[];
+    }[],
+    sourceIdentity: string | undefined,
+    concurrency: number,
+    preparedSurfaces?: MaterialSurfacePreparation,
+  ): Promise<Result<MaterialCookedAsset, MaterialCookError>[]> => {
+    if (items.length === 0) return [];
+    const results = new Array<Result<MaterialCookedAsset, MaterialCookError> | undefined>(
+      items.length,
+    );
+    const gates: BatchGate[] = [];
+    const batchKeyToUncachedIndex = new Map<string, number>();
+    const uncached: UncachedRasterItem[] = [];
+    const duplicates: DuplicateRasterItem[] = [];
+    try {
+      for (const [itemIndex, item] of items.entries()) {
+        const meta = rasterCacheEntry(item.request, sourceIdentity, item.selectedPasses);
+        if (meta === undefined) {
+          uncached.push({
+            itemIndex,
+            request: item.request,
+            selectedPasses: item.selectedPasses,
+            key: undefined,
+            stillCurrent: undefined,
+            restore: undefined,
+          });
+          continue;
+        }
+        if (!meta.resolved.ok) {
+          results[itemIndex] = meta.resolved;
+          continue;
+        }
+        const { key, stillCurrent, restore } = meta;
+        if (key !== undefined) {
+          const dupIndex = batchKeyToUncachedIndex.get(key);
+          if (dupIndex !== undefined) {
+            duplicates.push({ itemIndex, sourceUncachedIndex: dupIndex, restore });
+            continue;
+          }
+          const inFlight = compiling.get(key);
+          if (inFlight !== undefined && !variants.has(key)) await inFlight;
+          const cached = readCachedRaster(key, restore);
+          if (cached !== undefined) {
+            results[itemIndex] = cached;
+            continue;
+          }
+          let settle!: () => void;
+          const done = new Promise<void>((resolve) => {
+            settle = resolve;
+          });
+          compiling.set(key, done);
+          gates.push({ key, done, settle });
+          batchKeyToUncachedIndex.set(key, uncached.length);
+        }
+        uncached.push({
+          itemIndex,
+          request: item.request,
+          selectedPasses: item.selectedPasses,
+          key,
+          stillCurrent,
+          restore,
+        });
+      }
+      await commitUncachedRasterBatch(uncached, duplicates, results, concurrency, preparedSurfaces);
+    } finally {
+      for (const gate of gates) {
+        if (compiling.get(gate.key) === gate.done) compiling.delete(gate.key);
+        gate.settle();
+      }
+    }
+    return results as Result<MaterialCookedAsset, MaterialCookError>[];
+  };
+
+  return { raster, rasterBatch, ray };
 }

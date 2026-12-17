@@ -51,7 +51,7 @@ import {
 import { SPRITE_PREMULTIPLIED_ALPHA_BLEND } from '@forgeax/engine-render/authoring';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { drawPublished } from './draw-published';
 
 const WIDTH = 256;
@@ -228,15 +228,14 @@ describe('feat-20260604-msaa M2 w9 [F-1]: LDR sprite + MSAA split sub-pass cover
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }

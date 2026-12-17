@@ -1,5 +1,5 @@
 import { it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { LOD_SIZE, value, verifyLodTransition } from './lod-transition.fixture';
 
 it.each([
@@ -12,9 +12,9 @@ it.each([
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = LOD_SIZE;
   document.body.append(canvas);
-  const host = value(await constructRuntimeRendererHost(canvas));
+  const host = value(await createKernelCompatRenderer(canvas));
   try {
-    await verifyLodTransition(host, {
+    await verifyLodTransition(host as never, {
       ...options,
       heldFrames: import.meta.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT === '1' ? 8 : 52,
     });

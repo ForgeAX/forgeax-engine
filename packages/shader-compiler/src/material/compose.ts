@@ -21,6 +21,16 @@ import {
   materialDynamicInputModuleId,
 } from './dynamic-input.js';
 import {
+  LIGHT_FUNCTION_ABI_MODULE,
+  LIGHT_FUNCTION_INPUT_FIELDS,
+  LIGHT_FUNCTION_SLOT,
+  LIGHT_FUNCTION_TEMPLATE_MODULE,
+  lightFunctionAbiSource,
+  lightFunctionSourceReadsFrameTime,
+  validateLightFunctionDependency,
+  validateLightFunctionSource,
+} from './light-function-contract.js';
+import {
   buildMaterialSourceCatalog,
   type MaterialSourceCatalog,
   type MaterialSourceInput,
@@ -40,7 +50,7 @@ import { tokenizeWgsl, type WgslToken } from './wgsl-tokens.js';
 // Host selection must not turn importing the pure composer into a Node load.
 const digestUtf8 = (source: string) => bytesToHex(sha256(new TextEncoder().encode(source)));
 
-export interface MaterialComposeRequest {
+interface MaterialComposeRequest {
   readonly material: string;
   readonly pass: string;
   readonly source: string;
@@ -110,11 +120,11 @@ export interface SurfaceComposition {
 }
 
 /** Raw color and Water's vertex-decoded flow both consume the color vertex stream. */
-export function surfaceSourceReadsVertexColor(source: string): boolean {
+function surfaceSourceReadsVertexColor(source: string): boolean {
   return /\b(?:vertexColor|vertexFlowXZ)\b/.test(stripWgslComments(source));
 }
 
-export interface StandardSourcePreparationRequest {
+interface StandardSourcePreparationRequest {
   readonly sceneDepth?: 'before-pass';
   readonly material: string;
   readonly pass?: string;
@@ -135,9 +145,9 @@ export interface PreparedStandardSource {
   readonly sourceClosureDigest: string;
 }
 
-const IMPORT_RE = /^\s*#import\s+([A-Za-z0-9_:-]+)/gm;
+const IMPORT_RE = /^[^\S\r\n\u2028\u2029]*#import[ \t]+([A-Za-z0-9_:-]+)/gm;
 
-const DEFINE_IMPORT_PATH_RE = /^\s*#define_import_path[^\n]*\n?/m;
+const DEFINE_IMPORT_PATH_RE = /^[^\S\r\n]*#define_import_path[^\r\n]*(?:\r?\n|$)/m;
 /** One WGSL global directive at the start of a source: `enable`, `requires` or `diagnostic`. */
 const LEADING_DIRECTIVE_RE = /^\s*(?:enable|requires|diagnostic)\b[^;]*;[^\S\n]*\n?/;
 
@@ -173,8 +183,10 @@ export function importedModules(source: string, modules: string[] = []): string[
 }
 
 function importDirectives(source: string): readonly ImportDirective[] {
+  // A removed directive owns its own line ending. On CRLF, a multiline
+  // anchor can also match between CR and LF, so never match LF as indentation.
   const directiveRe =
-    /^\s*#import\s+([A-Za-z0-9_:-]+)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?(?:\s*\{([^}]*)\})?[^\n]*\n?/gm;
+    /^[^\S\r\n]*#import\s+([A-Za-z0-9_:-]+)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?(?:\s*\{([^}]*)\})?[^\r\n]*(?:\r?\n|$)/gm;
   return [...source.matchAll(directiveRe)].flatMap((match) => {
     const rawModule = match[1];
     if (rawModule === undefined) return [];
@@ -518,11 +530,37 @@ function replaceQualifiedModuleReferences(
   moduleAlias: string,
   renames: ReadonlyMap<string, string>,
 ): string {
-  const escaped = moduleAlias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return source.replace(
-    new RegExp(`\\b${escaped}\\s*::\\s*([A-Za-z_][A-Za-z0-9_]*)`, 'g'),
-    (full, name: string) => renames.get(name) ?? full,
-  );
+  const tokens = tokenizeWgsl(source);
+  const edits: { start: number; end: number; replacement: string }[] = [];
+  for (let index = 0; index + 3 < tokens.length; index += 1) {
+    const aliasToken = tokens[index];
+    const firstColon = tokens[index + 1];
+    const secondColon = tokens[index + 2];
+    const memberToken = tokens[index + 3];
+    if (
+      aliasToken?.kind !== 'identifier' ||
+      aliasToken.text !== moduleAlias ||
+      firstColon?.text !== ':' ||
+      secondColon?.text !== ':' ||
+      secondColon.start !== firstColon.end ||
+      memberToken?.kind !== 'identifier'
+    ) {
+      continue;
+    }
+    const replacement = renames.get(memberToken.text);
+    if (replacement === undefined) continue;
+    edits.push({ start: aliasToken.start, end: memberToken.end, replacement });
+    index += 3;
+  }
+  if (edits.length === 0) return source;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const edit of edits) {
+    parts.push(source.slice(cursor, edit.start), edit.replacement);
+    cursor = edit.end;
+  }
+  parts.push(source.slice(cursor));
+  return parts.join('');
 }
 
 function stableSurfaceHelperPrefix(moduleId: string): string {
@@ -687,19 +725,41 @@ function validateSurfaceAbi(
   request: SurfaceCompositionRequest,
   source: { readonly path: string; readonly source: string },
 ): Result<true, MaterialError> {
+  const tokens = tokenizeWgsl(source.source);
+  const declarations = topLevelDeclarations(tokens);
   const check = (structName: string, fields: readonly (readonly [string, string])[]) => {
-    const body = new RegExp(`struct\\s+${structName}\\s*\\{([\\s\\S]*?)\\}`, 'm').exec(
-      source.source,
-    )?.[1];
-    if (body === undefined) return `missing struct ${structName}`;
-    let cursor = 0;
+    const declaration = declarations.find(
+      ({ keyword, name }) => keyword === 'struct' && name === structName,
+    );
+    if (declaration === undefined || tokens[declaration.index + 1]?.text !== '{') {
+      return `missing struct ${structName}`;
+    }
+    let cursor = declaration.index + 2;
+    let depth = 1;
+    let end = cursor;
+    while (end < tokens.length && depth > 0) {
+      const text = tokens[end]?.text;
+      if (text === '{') depth++;
+      else if (text === '}') depth--;
+      end++;
+    }
+    const bodyEnd = depth === 0 ? end - 1 : tokens.length;
     for (const [index, [name, type]] of fields.entries()) {
-      const suffix = index === fields.length - 1 ? '(?:\\s*,|\\s*$)' : '\\s*,';
-      const field = new RegExp(`\\b${name}\\s*:\\s*${type.replace(/[<>]/g, '\\$&')}${suffix}`).exec(
-        body.slice(cursor),
-      );
-      if (field === null) return `${structName}.${name} must be ${type}`;
-      cursor += (field.index ?? 0) + field[0].length;
+      const expected = [name, ':', ...tokenizeWgsl(type).map((token) => token.text)];
+      let matched = -1;
+      for (let pos = cursor; pos + expected.length <= bodyEnd; pos++) {
+        if (expected.every((text, offset) => tokens[pos + offset]?.text === text)) {
+          const after = pos + expected.length;
+          const nextText = tokens[after]?.text;
+          const isLast = index === fields.length - 1;
+          if (nextText === ',' || (isLast && after === bodyEnd)) {
+            matched = nextText === ',' ? after + 1 : after;
+            break;
+          }
+        }
+      }
+      if (matched === -1) return `${structName}.${name} must be ${type}`;
+      cursor = matched;
     }
     return undefined;
   };
@@ -830,48 +890,26 @@ function inlineSurfaceImplementationUncached(
   const { directives: selectedDirectives, rest: selectedBody } = splitLeadingDirectives(
     selectedImports.source.replace(DEFINE_IMPORT_PATH_RE, ''),
   );
-  const inlineHelperIds = new Set(inlineHelpers.map((helper) => helper.moduleId));
-  const helperRenames = new Map<string, ReadonlyMap<string, string>>();
-  for (const helper of inlineHelpers) {
-    const prefix = stableSurfaceHelperPrefix(helper.moduleId);
-    const names = new Map<string, string>();
-    for (const declaration of topLevelDeclarations(tokenizeWgsl(helper.source))) {
-      names.set(declaration.name, `${prefix}${declaration.name}`);
-    }
-    helperRenames.set(helper.moduleId, names);
-  }
+  const helperRenames = inlineHelperRenames(inlineHelpers);
   const templateImports = removeCanonicalImports(
-    rewriteInlineImports(templateSource, inlineHelperIds, helperRenames),
+    rewriteInlineImports(templateSource, helperRenames),
     new Set(['forgeax_material::slot::surface', surfaceAbiModule, 'forgeax_material::parameters']),
   );
   const templateBody = rewriteBoundIdentifiers(
     templateImports.source
-      .replace(/^\s*#pragma\s+material_slot\s+surface[^\n]*\n?/gm, '')
+      .replace(/^[^\S\r\n]*#pragma\s+material_slot\s+surface[^\r\n]*(?:\r?\n|$)/gm, '')
       .replace(DEFINE_IMPORT_PATH_RE, ''),
     new Map(),
     templateImports.aliases,
   );
-  const selectedBodyWithoutInlineHelpers = rewriteInlineImports(
+  const { selectedHeaderImports, selectedBodyWithCanonicalNames } = inlineSelectedSource(
     selectedBody,
-    inlineHelperIds,
     helperRenames,
-  );
-  // A Surface can import pure helpers without importing MaterialParameters.
-  // Hoist its leading imports in that case too: late naga_oil imports would
-  // otherwise invalidate the template's earlier imported type namespace.
-  const selectedHeaderImports = extractLeadingImports(selectedBodyWithoutInlineHelpers);
-  const selectedBodyWithoutHeaderImports =
-    selectedHeaderImports.length === 0
-      ? selectedBodyWithoutInlineHelpers
-      : selectedBodyWithoutInlineHelpers.slice(selectedHeaderImports.length);
-  const selectedBodyWithCanonicalNames = rewriteBoundIdentifiers(
-    selectedBodyWithoutHeaderImports,
-    new Map(),
     selectedImports.aliases,
   );
   const abiBody = surfaceAbiSource.replace(DEFINE_IMPORT_PATH_RE, '');
   const commonImport =
-    templateBody.match(/^\s*#import\s+forgeax_view::common[^\n]*\n?/m)?.[0] ?? '';
+    templateBody.match(/^[^\S\r\n]*#import\s+forgeax_view::common[^\r\n]*(?:\r?\n|$)/m)?.[0] ?? '';
   const templateWithoutCommonImport =
     commonImport.length === 0 ? templateBody : templateBody.replace(commonImport, '');
   // Keep the template declarations before the selected implementation. WGSL
@@ -880,45 +918,13 @@ function inlineSurfaceImplementationUncached(
   // would make otherwise valid references (for example baseColorTexture)
   // appear out of scope. The template's remaining imports stay in-place and
   // are still resolved under their original #ifdef guards.
-  const helperImports = new Set<string>();
-  const helperBodies: string[] = [];
-  for (const helper of inlineHelpers) {
-    let body = helper.source.replace(DEFINE_IMPORT_PATH_RE, '');
-    const importedRenames = new Map<string, string>();
-    for (const directive of importDirectives(body)) {
-      if (inlineHelperIds.has(directive.moduleId)) {
-        const targetRenames = helperRenames.get(directive.moduleId);
-        if (directive.moduleAlias !== undefined && targetRenames !== undefined) {
-          body = replaceQualifiedModuleReferences(body, directive.moduleAlias, targetRenames);
-        }
-        for (const symbol of directive.symbols) {
-          const renamed = targetRenames?.get(symbol.imported);
-          if (renamed !== undefined) importedRenames.set(symbol.local, renamed);
-        }
-        body = body.replace(directive.line, '');
-        continue;
-      }
-      if (
-        directive.moduleId === surfaceAbiModule ||
-        directive.moduleId === 'forgeax_material::surface_v1' ||
-        directive.moduleId === 'forgeax_material::parameters'
-      ) {
-        for (const symbol of directive.symbols) importedRenames.set(symbol.local, symbol.imported);
-        body = body.replace(directive.line, '');
-        continue;
-      }
-      helperImports.add(directive.line);
-      body = body.replace(directive.line, '');
-    }
-    body = rewriteBoundIdentifiers(
-      body,
-      helperRenames.get(helper.moduleId) ?? new Map(),
-      importedRenames,
-    );
-    helperBodies.push(body);
-  }
-  const helperImportPrelude = [...helperImports].join('');
-  const helperBody = helperBodies.join('\n');
+  const { helperImportPrelude, helperBody } = inlineHelperSources(
+    inlineHelpers,
+    helperRenames,
+    new Set([surfaceAbiModule, 'forgeax_material::surface_v1', 'forgeax_material::parameters']),
+    (source) => source.replace(DEFINE_IMPORT_PATH_RE, ''),
+    (source, line) => source.replace(line, ''),
+  );
   const body = useParameterModuleImport
     ? `${selectedBodyWithCanonicalNames}\n${helperBody}\n${templateWithoutCommonImport}`
     : `${templateWithoutCommonImport}\n${selectedBodyWithCanonicalNames}\n${helperBody}`;
@@ -929,22 +935,91 @@ function inlineSurfaceImplementationUncached(
   return `${selectedDirectives}${parameters}\n${entry}`;
 }
 
+type InlineHelperSources = readonly { readonly moduleId: string; readonly source: string }[];
+
+function inlineHelperRenames(inlineHelpers: InlineHelperSources) {
+  const helperRenames = new Map<string, ReadonlyMap<string, string>>();
+  for (const helper of inlineHelpers) {
+    const prefix = stableSurfaceHelperPrefix(helper.moduleId);
+    const names = new Map<string, string>();
+    for (const declaration of topLevelDeclarations(tokenizeWgsl(helper.source))) {
+      names.set(declaration.name, `${prefix}${declaration.name}`);
+    }
+    helperRenames.set(helper.moduleId, names);
+  }
+  return helperRenames;
+}
+
+function inlineHelperSources(
+  inlineHelpers: InlineHelperSources,
+  helperRenames: ReadonlyMap<string, ReadonlyMap<string, string>>,
+  canonicalModules: ReadonlySet<string>,
+  stripImportPath: (source: string) => string,
+  removeLine: (source: string, line: string) => string,
+) {
+  const helperImports = new Set<string>();
+  const helperBodies: string[] = [];
+  for (const helper of inlineHelpers) {
+    let body = stripImportPath(helper.source);
+    const importedRenames = new Map<string, string>();
+    for (const directive of importDirectives(body)) {
+      const targetRenames = helperRenames.get(directive.moduleId);
+      if (targetRenames !== undefined) {
+        if (directive.moduleAlias !== undefined) {
+          body = replaceQualifiedModuleReferences(body, directive.moduleAlias, targetRenames);
+        }
+        for (const symbol of directive.symbols) {
+          const renamed = targetRenames.get(symbol.imported);
+          if (renamed !== undefined) importedRenames.set(symbol.local, renamed);
+        }
+      } else if (canonicalModules.has(directive.moduleId)) {
+        for (const symbol of directive.symbols) importedRenames.set(symbol.local, symbol.imported);
+      } else helperImports.add(directive.line);
+      body = removeLine(body, directive.line);
+    }
+    body = rewriteBoundIdentifiers(
+      body,
+      helperRenames.get(helper.moduleId) ?? new Map(),
+      importedRenames,
+    );
+    helperBodies.push(body);
+  }
+  return { helperImportPrelude: [...helperImports].join(''), helperBody: helperBodies.join('\n') };
+}
+
+function inlineSelectedSource(
+  source: string,
+  helperRenames: ReadonlyMap<string, ReadonlyMap<string, string>>,
+  aliases: ReadonlyMap<string, string>,
+) {
+  // Leading imports must precede the template's imported type namespace.
+  const body = rewriteInlineImports(source, helperRenames);
+  const selectedHeaderImports = extractLeadingImports(body);
+  return {
+    selectedHeaderImports,
+    selectedBodyWithCanonicalNames: rewriteBoundIdentifiers(
+      body.slice(selectedHeaderImports.length),
+      new Map(),
+      aliases,
+    ),
+  };
+}
+
 function rewriteInlineImports(
   source: string,
-  modules: ReadonlySet<string>,
   renames: ReadonlyMap<string, ReadonlyMap<string, string>>,
 ): string {
-  if (modules.size === 0) return source;
+  if (renames.size === 0) return source;
   let result = source;
   for (const directive of importDirectives(source)) {
-    if (!modules.has(directive.moduleId)) continue;
     const targetRenames = renames.get(directive.moduleId);
+    if (targetRenames === undefined) continue;
     const importedRenames = new Map<string, string>();
-    if (directive.moduleAlias !== undefined && targetRenames !== undefined) {
+    if (directive.moduleAlias !== undefined) {
       result = replaceQualifiedModuleReferences(result, directive.moduleAlias, targetRenames);
     }
     for (const symbol of directive.symbols) {
-      const renamed = targetRenames?.get(symbol.imported);
+      const renamed = targetRenames.get(symbol.imported);
       if (renamed !== undefined) importedRenames.set(symbol.local, renamed);
     }
     result = result.replace(directive.line, '');
@@ -955,8 +1030,32 @@ function rewriteInlineImports(
 
 /** Hoist only the unguarded import prelude of an inlined Surface module. */
 function extractLeadingImports(source: string): string {
-  const match = /^(?:(?:\s*\/\/[^\n]*\n|\s*\n)*\s*#import\s+[^\n]+\n?)+/.exec(source);
-  return match?.[0] ?? '';
+  let cursor = 0;
+  let lastImportEnd = 0;
+  while (cursor < source.length) {
+    const newline = source.indexOf('\n', cursor);
+    const lineEnd = newline === -1 ? source.length : newline;
+    const nextCursor = newline === -1 ? source.length : newline + 1;
+    const trimmed = source.slice(cursor, lineEnd).trimStart();
+    if (trimmed.length === 0 || trimmed.startsWith('//')) {
+      cursor = nextCursor;
+      continue;
+    }
+    if (trimmed.startsWith('#import')) {
+      let rest = '#import'.length;
+      const wsStart = rest;
+      while (rest < trimmed.length && (trimmed[rest] === ' ' || trimmed[rest] === '\t')) {
+        rest++;
+      }
+      if (rest > wsStart && rest < trimmed.length) {
+        lastImportEnd = nextCursor;
+        cursor = nextCursor;
+        continue;
+      }
+    }
+    break;
+  }
+  return source.slice(0, lastImportEnd);
 }
 
 /**
@@ -1138,7 +1237,7 @@ function resolveTemplateSource(
         )
       : template.source;
   templateSource = templateSource.replace(
-    /^\s*#pragma\s+material_slot\s+deformation[^\n]*\n?/gm,
+    /^[^\S\r\n]*#pragma\s+material_slot\s+deformation[^\r\n]*(?:\r?\n|$)/gm,
     '',
   );
   if (request.sceneDepth === 'before-pass' && template.provenance === 'engine')
@@ -1427,4 +1526,301 @@ struct WaterDeformationOutput {
   bodyRenderIndex: u32,
 };
 `;
+}
+
+interface LightFunctionCompositionRequest {
+  readonly material: string;
+  readonly pass?: string;
+  readonly templateModule?: string;
+  readonly lightFunctionModule: string;
+  readonly sources: MaterialSourceCatalog;
+  readonly generatedParameters?: string;
+}
+
+interface LightFunctionComposition {
+  readonly source: string;
+  readonly templateModule: string;
+  readonly lightFunctionModule: string;
+  readonly imports: Readonly<Record<string, string>>;
+  readonly sourceClosure: readonly string[];
+  readonly sourceClosureDigest: string;
+  readonly readsFrameTime: boolean;
+}
+
+const LIGHT_FUNCTION_ABI_FIELDS = LIGHT_FUNCTION_INPUT_FIELDS.map(([name, type]) => ({
+  name,
+  type,
+  expected: [name, ':', ...tokenizeWgsl(type).map((token) => token.text)],
+}));
+
+function lightFunctionAbiMismatch(source: string): string | undefined {
+  const tokens = tokenizeWgsl(source);
+  const declaration = topLevelDeclarations(tokens).find(
+    ({ keyword, name }) => keyword === 'struct' && name === 'LightFunctionInput',
+  );
+  if (declaration === undefined || tokens[declaration.index + 1]?.text !== '{') {
+    return 'missing struct LightFunctionInput';
+  }
+  let cursor = declaration.index + 2;
+  for (const [index, { name, type, expected }] of LIGHT_FUNCTION_ABI_FIELDS.entries()) {
+    if (!expected.every((text, offset) => tokens[cursor + offset]?.text === text)) {
+      return `LightFunctionInput.${name} must be ${type}`;
+    }
+    cursor += expected.length;
+    if (tokens[cursor]?.text === ',') cursor++;
+    else if (index !== LIGHT_FUNCTION_ABI_FIELDS.length - 1) {
+      return `LightFunctionInput.${name} must be followed by a comma`;
+    }
+  }
+  if (tokens[cursor]?.text !== '}') return 'extra or malformed LightFunctionInput fields';
+  return undefined;
+}
+
+function validateLightFunctionAbi(
+  request: { readonly material: string; readonly pass: string },
+  source: { readonly path: string; readonly source: string },
+): Result<true, MaterialError> {
+  const actual = lightFunctionAbiMismatch(source.source);
+  if (actual !== undefined) {
+    return err(
+      createMaterialError('material-light-function-abi-mismatch', {
+        code: 'material-light-function-abi-mismatch',
+        material: request.material,
+        pass: request.pass,
+        source: source.path,
+        slot: LIGHT_FUNCTION_SLOT,
+        expected: 'light_function_v1 canonical LightFunctionInput field order',
+        actual,
+        action: 'repair-light-function-export',
+      }),
+    );
+  }
+  return ok(true);
+}
+
+function isLightFunctionSlotPragmaLine(line: string): boolean {
+  const trimmed = line.trimStart();
+  if (!trimmed.startsWith('#pragma')) return false;
+  let cursor = '#pragma'.length;
+  let wsStart = cursor;
+  while (cursor < trimmed.length && (trimmed[cursor] === ' ' || trimmed[cursor] === '\t')) {
+    cursor++;
+  }
+  if (cursor === wsStart || !trimmed.startsWith('material_slot', cursor)) return false;
+  cursor += 'material_slot'.length;
+  wsStart = cursor;
+  while (cursor < trimmed.length && (trimmed[cursor] === ' ' || trimmed[cursor] === '\t')) {
+    cursor++;
+  }
+  return cursor > wsStart && trimmed.startsWith('light_function', cursor);
+}
+
+function stripLightFunctionSlotPragma(source: string): string {
+  const parts: string[] = [];
+  let start = 0;
+  while (start < source.length) {
+    const newline = source.indexOf('\n', start);
+    const end = newline === -1 ? source.length : newline + 1;
+    const line = source.slice(start, newline === -1 ? source.length : newline);
+    if (!isLightFunctionSlotPragmaLine(line)) {
+      parts.push(source.slice(start, end));
+    }
+    start = end;
+  }
+  return parts.join('');
+}
+
+function stripDefineImportPathLine(source: string): string {
+  let start = 0;
+  while (start < source.length) {
+    const newline = source.indexOf('\n', start);
+    const end = newline === -1 ? source.length : newline + 1;
+    const line = source.slice(start, newline === -1 ? source.length : newline);
+    if (line.trimStart().startsWith('#define_import_path')) {
+      return `${source.slice(0, start)}${source.slice(end)}`;
+    }
+    start = end;
+  }
+  return source;
+}
+
+function inlineLightFunctionImplementation(
+  templateSource: string,
+  selectedSource: string,
+  abiSource: string,
+  generatedParameters: string,
+  useParameterModuleImport: boolean,
+  inlineHelpers: readonly { readonly moduleId: string; readonly source: string }[],
+): string {
+  const selectedImports = removeCanonicalImports(
+    selectedSource,
+    new Set([
+      LIGHT_FUNCTION_ABI_MODULE,
+      ...(useParameterModuleImport ? [] : ['forgeax_material::parameters']),
+    ]),
+  );
+  const { directives: selectedDirectives, rest: selectedBody } = splitLeadingDirectives(
+    stripDefineImportPathLine(selectedImports.source),
+  );
+  const helperRenames = inlineHelperRenames(inlineHelpers);
+  const templateImports = removeCanonicalImports(
+    rewriteInlineImports(templateSource, helperRenames),
+    new Set([
+      `forgeax_material::slot::${LIGHT_FUNCTION_SLOT}`,
+      LIGHT_FUNCTION_ABI_MODULE,
+      'forgeax_material::parameters',
+    ]),
+  );
+  const templateBody = rewriteBoundIdentifiers(
+    stripDefineImportPathLine(stripLightFunctionSlotPragma(templateImports.source)),
+    new Map(),
+    templateImports.aliases,
+  );
+  const { selectedHeaderImports, selectedBodyWithCanonicalNames } = inlineSelectedSource(
+    selectedBody,
+    helperRenames,
+    selectedImports.aliases,
+  );
+  const abiBody = stripDefineImportPathLine(abiSource);
+  const { helperImportPrelude, helperBody } = inlineHelperSources(
+    inlineHelpers,
+    helperRenames,
+    new Set([LIGHT_FUNCTION_ABI_MODULE, 'forgeax_material::parameters']),
+    stripDefineImportPathLine,
+    (source, line) => source.replaceAll(line, ''),
+  );
+  const entry = `${abiBody}\n${helperImportPrelude}${selectedHeaderImports}${templateBody}\n${selectedBodyWithCanonicalNames}\n${helperBody}`;
+  const parameters = useParameterModuleImport
+    ? parameterModuleImport(generatedParameters, entry)
+    : stripDefineImportPathLine(generatedParameters);
+  return `${selectedDirectives}${parameters}\n${entry}`;
+}
+
+/** Resolve, validate, and compose a Light Function module into the Atlas bake template. */
+export function composeLightFunctionSource(
+  request: LightFunctionCompositionRequest,
+): Result<LightFunctionComposition, MaterialError> {
+  const templateModule = request.templateModule ?? LIGHT_FUNCTION_TEMPLATE_MODULE;
+  const pass = request.pass ?? 'LightFunctionBake';
+  const template = request.sources.get(templateModule);
+  if (!template.ok) return err(template.error);
+  if (
+    !template.value.slots.includes(LIGHT_FUNCTION_SLOT) ||
+    !template.value.source.includes(`forgeax_material::slot::${LIGHT_FUNCTION_SLOT}`)
+  ) {
+    return err(
+      createMaterialError('material-light-function-abi-mismatch', {
+        code: 'material-light-function-abi-mismatch',
+        material: request.material,
+        pass,
+        source: template.value.path,
+        slot: LIGHT_FUNCTION_SLOT,
+        expected: 'a template declaring #pragma material_slot light_function',
+        actual: 'missing light_function material slot',
+        action: 'repair-light-function-export',
+      }),
+    );
+  }
+
+  const selected = request.sources.get(request.lightFunctionModule);
+  if (!selected.ok) return err(selected.error);
+  const validated = validateLightFunctionSource({
+    material: request.material,
+    pass,
+    source: selected.value.source,
+    sourcePath: selected.value.path,
+  });
+  if (!validated.ok) return err(validated.error);
+
+  const abiLookup = request.sources.get(LIGHT_FUNCTION_ABI_MODULE);
+  const abiRecord = abiLookup.ok
+    ? { path: abiLookup.value.path, source: abiLookup.value.source }
+    : { path: '<builtin:light_function_v1>', source: lightFunctionAbiSource() };
+  const validAbi = validateLightFunctionAbi({ material: request.material, pass }, abiRecord);
+  if (!validAbi.ok) return validAbi;
+
+  const generatedParameters =
+    request.generatedParameters ?? '#define_import_path forgeax_material::parameters\n';
+  const imports = new Map<string, string>();
+  const closureSources = new Map<string, string>([
+    [templateModule, template.value.source],
+    ['forgeax_material::parameters', generatedParameters],
+    [LIGHT_FUNCTION_ABI_MODULE, abiRecord.source],
+    [selected.value.moduleId, selected.value.source],
+  ]);
+  const visited = new Set<string>();
+  const trustedImports = new Set<string>();
+  let readsFrameTime = validated.value.readsFrameTime;
+  let useParameterModuleImport = false;
+  const inlineHelpers: Array<{ readonly moduleId: string; readonly source: string }> = [];
+
+  const collectImports = (source: string, authoredDependency: boolean) => {
+    const queue = importedModules(source);
+    const directImports = queue.length;
+    for (let index = 0; index < queue.length; index++) {
+      const module = queue[index] as string;
+      if (module === 'forgeax_material::parameters') {
+        if (index >= directImports && generatedParameters.length > 0) {
+          imports.set(module, generatedParameters);
+          useParameterModuleImport = true;
+        }
+        continue;
+      }
+      if (
+        module === templateModule ||
+        module === LIGHT_FUNCTION_ABI_MODULE ||
+        module === `forgeax_material::slot::${LIGHT_FUNCTION_SLOT}` ||
+        module === selected.value.moduleId
+      ) {
+        continue;
+      }
+      const record = request.sources.get(module);
+      if (!record.ok) return record;
+      const body = record.value.source;
+      if (!authoredDependency) {
+        if (record.value.provenance === 'engine') trustedImports.add(module);
+      } else if (!trustedImports.has(module)) {
+        const dep = validateLightFunctionDependency({
+          material: request.material,
+          pass,
+          source: body,
+          sourcePath: record.value.path,
+        });
+        if (!dep.ok) return err(dep.error);
+        trustedImports.add(module);
+        readsFrameTime ||= lightFunctionSourceReadsFrameTime(body);
+      }
+      if (visited.has(module)) continue;
+      visited.add(module);
+      if (authoredDependency && importedModules(body).includes(LIGHT_FUNCTION_ABI_MODULE)) {
+        inlineHelpers.push({ moduleId: module, source: body });
+      } else {
+        imports.set(module, body);
+      }
+      closureSources.set(module, body);
+      importedModules(body, queue);
+    }
+    return undefined;
+  };
+
+  const failure =
+    collectImports(template.value.source, false) ?? collectImports(selected.value.source, true);
+  if (failure) return failure;
+
+  const source = inlineLightFunctionImplementation(
+    template.value.source,
+    selected.value.source,
+    abiRecord.source,
+    generatedParameters,
+    useParameterModuleImport,
+    inlineHelpers,
+  );
+  return ok({
+    source,
+    templateModule,
+    lightFunctionModule: selected.value.moduleId,
+    imports: Object.fromEntries(imports),
+    ...sourceClosureReceipt(Object.fromEntries(closureSources)),
+    readsFrameTime,
+  });
 }

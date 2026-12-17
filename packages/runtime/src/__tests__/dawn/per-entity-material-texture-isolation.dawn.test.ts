@@ -18,7 +18,7 @@ import { shaderManifestUrl } from '../shader-manifest-url.fixture';
 // orders (A first then B first) to prove no order-dependence (charter P4).
 //
 // AC-01 anchor: engine-level per-entity isolation invariant (requirements
-// section 4). Two-backend coverage: pnpm test:dawn exercises wgpu-wasm native
+// section 4). Two-backend coverage: pnpm test:dawn exercises render-wasm native
 // binding; browser path is covered by the browser test tier (M2 regressions).
 
 import { World } from '@forgeax/engine-ecs';
@@ -28,7 +28,7 @@ import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/eng
 import { Transform } from '@forgeax/engine-scene';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../../renderer-host';
+import { createKernelCompatRenderer } from '../../createKernelCompatRenderer';
 import { drawPublished } from '../draw-published';
 
 const WIDTH = 256;
@@ -202,15 +202,14 @@ describe('bug-20260522 AC-01 per-entity material texture isolation (dawn)', () =
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }
@@ -426,15 +425,14 @@ describe('bug-20260522 AC-01 per-entity material texture isolation (dawn)', () =
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }

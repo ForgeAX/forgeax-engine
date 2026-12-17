@@ -1,8 +1,7 @@
 allowBuilds:
-  '@forgeax/engine-dawn-node': true
   '@forgeax/engine-codec': true
   '@forgeax/engine-fbx': true
-  '@forgeax/engine-wgpu-wasm': true
+  '@forgeax/engine-render-wasm': true
   esbuild: true
   webgpu: true
 

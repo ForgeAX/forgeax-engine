@@ -6,7 +6,7 @@ export default defineFeature({
   catalog: 'WebGL2 downlevel lane',
   kind: 'probe',
   summary:
-    "Without WebGPU, rhi-wgpu runs the restricted 'wgpu-webgl2' path. A second App on that lane (bottom-right inset) keeps rendering while its caps honestly report the missing compute/storage features.",
+    "Without WebGPU, the kernel runs the restricted 'wgpu-webgl2' path. A second App on that lane (bottom-right inset) keeps rendering while its caps honestly report the missing compute/storage features.",
   expect:
     "All checks pass: the inset App runs on 'wgpu-webgl2', caps.compute / storageBuffer / timestampQuery are false, the GPU Scene reports 'unsupported' instead of a fake table, and frames keep submitting with the main lane on the CPU path.",
   async setup({ hud }) {
@@ -15,7 +15,11 @@ export default defineFeature({
     return {
       async checks() {
         const checks = new CheckList();
-        checks.ok('App boots on rhi-wgpu', booted.ok, booted.ok ? undefined : booted.reason);
+        checks.ok(
+          'App boots on the WebGL2 kernel',
+          booted.ok,
+          booted.ok ? undefined : booted.reason,
+        );
         if (!booted.ok) return checks.items;
         const frames = await submittedFrames(booted.app, 10);
         checks.ok('frames keep submitting', frames >= 10, `frames=${frames}`);

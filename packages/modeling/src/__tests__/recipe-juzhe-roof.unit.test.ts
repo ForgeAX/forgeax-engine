@@ -4,7 +4,7 @@ import {
   type JuzheRoofOptions,
   juzhePurlins,
   juzheRoof,
-} from '../recipes/juzhe-roof';
+} from '../recipes/dougong';
 import { sel } from '../selectors';
 
 function anchor(

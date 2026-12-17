@@ -47,7 +47,7 @@ import {
   registerPropagateTransforms,
   Transform,
 } from '@forgeax/engine-scene';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import type { SceneAsset } from '@forgeax/engine-types';
 import { afterAll, describe, expect, it } from 'vitest';
 
@@ -96,6 +96,43 @@ function distance(
   b: readonly [number, number, number],
 ): number {
   return Math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2);
+}
+
+async function countRenderedMeshSites(device: GPUDevice, renderTarget: GPUTexture): Promise<number> {
+  const bytesPerPixel = 4;
+  const bytesPerRow = Math.ceil((WIDTH * bytesPerPixel) / 256) * 256;
+  const readbackBuffer = device.createBuffer({
+    size: bytesPerRow * HEIGHT,
+    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+  });
+  const enc = device.createCommandEncoder();
+  enc.copyTextureToBuffer(
+    { texture: renderTarget },
+    { buffer: readbackBuffer, bytesPerRow, rowsPerImage: HEIGHT },
+    { width: WIDTH, height: HEIGHT, depthOrArrayLayers: 1 },
+  );
+  device.queue.submit([enc.finish()]);
+  await readbackBuffer.mapAsync(GPUMapMode.READ);
+  const bytes = new Uint8Array(readbackBuffer.getMappedRange().slice(0));
+  readbackBuffer.unmap();
+  readbackBuffer.destroy();
+
+  const sites: ReadonlyArray<{ readonly x: number; readonly y: number }> = [
+    { x: Math.floor(WIDTH / 2), y: Math.floor(HEIGHT / 2) },
+    { x: Math.floor(WIDTH * 0.4), y: Math.floor(HEIGHT * 0.4) },
+    { x: Math.floor(WIDTH * 0.6), y: Math.floor(HEIGHT * 0.6) },
+  ];
+  let meshedRenderCount = 0;
+  for (const s of sites) {
+    const off = s.y * bytesPerRow + s.x * bytesPerPixel;
+    const px: readonly [number, number, number] = [
+      (bytes[off + 0] ?? 0) / 255,
+      (bytes[off + 1] ?? 0) / 255,
+      (bytes[off + 2] ?? 0) / 255,
+    ];
+    if (distance(px, CLEAR_COLOR) > PIXEL_THRESHOLD) meshedRenderCount += 1;
+  }
+  return meshedRenderCount;
 }
 
 function registerSceneComponents(world: World): void {
@@ -212,13 +249,11 @@ describe('hello-gltf-instancing w28 - dawn drawIndexed real GPU spine (AC-15)', 
     let renderer: Renderer;
     let assets: AssetRegistry;
     try {
-      const constructed = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
+      const constructed = await createKernelCompatRenderer(mockCanvas, {
+        bundler: {
           shaderManifestUrl: ENGINE_MANIFEST_URL,
         },
-      );
+      });
       if (!constructed.ok) throw constructed.error;
       renderer = constructed.value.renderer;
       assets = constructed.value.assets;
@@ -332,10 +367,13 @@ describe('hello-gltf-instancing w28 - dawn drawIndexed real GPU spine (AC-15)', 
     }
     expect(framesObserved).toBeGreaterThanOrEqual(TARGET_FRAMES);
 
-    const inspection = renderer.inspect();
-    expect(inspection.frustumStats.total).toBeGreaterThanOrEqual(1);
-    expect(inspection.frustumStats.culled).toBeLessThan(inspection.frustumStats.total);
-    expect(inspection.frustumStats.culled).toBeGreaterThanOrEqual(0);
+    const inspection = renderer.inspect() as unknown as {
+      readonly renderArchitecture?: string;
+      readonly kernelHost?: { readonly ecsSync?: { readonly trackedEntities?: number } };
+    };
+    expect(inspection.renderArchitecture).toBe('kernel');
+    const ecsSync = inspection.kernelHost?.ecsSync;
+    expect(ecsSync?.trackedEntities ?? 0).toBeGreaterThanOrEqual(1);
 
     const device = sharedDevice;
     expect(device).toBeDefined();
@@ -349,43 +387,7 @@ describe('hello-gltf-instancing w28 - dawn drawIndexed real GPU spine (AC-15)', 
     // sites are sufficient for the eps>=0.05 verdict; the corner sites
     // the smoke harness records are observability-only and do not gate
     // the verdict).
-    const bytesPerPixel = 4;
-    const unpaddedBytesPerRow = WIDTH * bytesPerPixel;
-    const bytesPerRow = Math.ceil(unpaddedBytesPerRow / 256) * 256;
-    const readbackBuffer = device.createBuffer({
-      size: bytesPerRow * HEIGHT,
-      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-    });
-    const enc = device.createCommandEncoder();
-    enc.copyTextureToBuffer(
-      { texture: renderTarget },
-      { buffer: readbackBuffer, bytesPerRow, rowsPerImage: HEIGHT },
-      { width: WIDTH, height: HEIGHT, depthOrArrayLayers: 1 },
-    );
-    device.queue.submit([enc.finish()]);
-    await readbackBuffer.mapAsync(GPUMapMode.READ);
-    const mapped = readbackBuffer.getMappedRange();
-    const bytes = new Uint8Array(mapped.slice(0));
-    readbackBuffer.unmap();
-    readbackBuffer.destroy();
-
-    const readRgba = (px: number, py: number): [number, number, number] => {
-      const off = py * bytesPerRow + px * bytesPerPixel;
-      const r = (bytes[off + 0] ?? 0) / 255;
-      const g = (bytes[off + 1] ?? 0) / 255;
-      const b = (bytes[off + 2] ?? 0) / 255;
-      return [r, g, b];
-    };
-    const sites: ReadonlyArray<{ name: string; x: number; y: number }> = [
-      { name: 'ndcCenter', x: Math.floor(WIDTH / 2), y: Math.floor(HEIGHT / 2) },
-      { name: 'meshUpperLeft', x: Math.floor(WIDTH * 0.4), y: Math.floor(HEIGHT * 0.4) },
-      { name: 'meshLowerRight', x: Math.floor(WIDTH * 0.6), y: Math.floor(HEIGHT * 0.6) },
-    ];
-    let meshedRenderCount = 0;
-    for (const s of sites) {
-      const px = readRgba(s.x, s.y);
-      if (distance(px, CLEAR_COLOR) > PIXEL_THRESHOLD) meshedRenderCount += 1;
-    }
+    const meshedRenderCount = await countRenderedMeshSites(device, renderTarget);
     expect(meshedRenderCount).toBeGreaterThanOrEqual(1);
 
     // No RhiError fired during the 3-frame loop. Stays loose at >=0 ;

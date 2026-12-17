@@ -2,7 +2,7 @@
 **Language**: [English](README.md) · **简体中文**
 
 <p align="center">
-  <img src="packages/devkit/src/host/forgeax-logo.svg" width="96" alt="天工引擎 ForgeAX" />
+  <img src="packages/app/src/forgeax-logo.svg" width="96" alt="天工引擎 ForgeAX" />
 </p>
 
 <h1 align="center">ForgeAX Engine</h1>
@@ -133,9 +133,9 @@ pnpm test
 <a id="prerequisites"></a>
 ## 环境要求
 
-- **Node.js** ≥ 22.13.0 —— [`.nvmrc`](.nvmrc) 锁定 `22.22.3`
-- **pnpm** `12.10.1`，通过 Corepack 启用（`corepack enable`）
-- **Bun** ≥ 1.2.0
+- **Node.js**：版本见 [`.nvmrc`](.nvmrc)
+- **pnpm**：版本见 [`.pnpm-version`](.pnpm-version)，通过 Corepack 启用（`corepack enable`）
+- **Bun**：不低于 [`.bun-version`](.bun-version) 中的版本
 - 支持 **WebGPU** 的浏览器（最新版 Chrome / Edge）
 
 <a id="ai-efficiency"></a>
@@ -149,7 +149,7 @@ pnpm test
 | **运行时逻辑与数据透明** | [ECS](packages/ecs/README.md) 显式描述组件、查询和调度；[Remote](packages/remote/README.md) 查询活实例，依据真实状态定位逻辑错误 |
 | **资产可编写、可溯源** | [ScriptablePack / Pack](packages/pack/README.md) 以 TypeScript 生成或 JSON 声明内容；稳定 GUID 连接源与产物，修复沿 producer 返回源输入 |
 | **插件变更可撤销** | [原生 Cordis](packages/plugin/README.md) 统一依赖、激活与清理；配置更新失败可回到上一个工作的 Fiber |
-| **性能与结果可验证** | [Profiler](packages/profiler/README.md) 提供有界 CPU capture 与离线比较；[Preview](packages/preview/README.md)、浏览器截图和项目测试提供运行证据 |
+| **性能与结果可验证** | [Profiler](packages/profiler/README.md) 提供有界 CPU capture 与离线比较；[Preview](packages/devkit/src/preview/README.md)、浏览器截图和项目测试提供运行证据 |
 | **CLI 优先操作** | [DevKit](packages/devkit/README.md) 统一 `forgeax` 命令发现、JSON 输入输出和持久实例，使操作可组合、可重复 |
 | **按需获取上下文** | [Skills](skills/)、包契约与工具描述逐层展开，只加载当前任务需要的知识 |
 | **结构化失败与恢复** | [`Result` 与闭合错误 union](packages/types/README.md) 提供 code、预期、提示与详情；能力、执行层级和恢复状态显式可查 |
@@ -219,17 +219,17 @@ flowchart TB
 
 | 子系统 | 关键设计与职责 | 深入阅读 |
 |:--|:--|:--|
-| **Render / RenderGraph** | 持久 CPU 投影与能力门控的 GPU Scene；可编程管线与 RenderFeature；图推导依赖、资源使用与生命周期，按声明顺序执行 raster / compute / copy pass | [Render](packages/render/README.md) · [RenderGraph](packages/render-graph/README.md) |
+| **Render / RenderGraph** | 持久 CPU 投影与能力门控的 GPU Scene；可编程管线与 RenderFeature；图推导依赖、资源使用与生命周期，按声明顺序执行 raster / compute / copy pass | [Render](packages/render/README.md) |
 | **Shader / Material** | 材质 schema 推导参数和绑定布局；WGSL 组合、Naga 验证与反射；运行时查询内容寻址的已编译产物 | [Shader](packages/shader/README.md) · [Compiler](packages/shader-compiler/README.md) |
-| **GPU VFX** | GPU 模拟与间接绘制；代码定义、构建期编译；粒子、ribbon、trail、beam、billboard 与 mesh 效果 | [VFX](packages/vfx/README.md) · [VFX render](packages/vfx-render/README.md) |
-| **RHI / 后端** | 按 capability 统一浏览器 WebGPU、wgpu WASM 与 null 后端；接口规范对齐，采用不透明句柄且无数学依赖 | [RHI](packages/rhi/README.md) · [wgpu](packages/rhi-wgpu/README.md) |
+| **GPU VFX** | GPU 模拟与间接绘制；代码定义、构建期编译；粒子、ribbon、trail、beam、billboard 与 mesh 效果 | [VFX](packages/vfx/README.md) · [VFX render](packages/vfx/src/render/README.md) |
+| **RHI / 后端** | 跨原生桌面/移动/XR、浏览器 WebGPU 与 WebGL2 兜底统一 Rust `wgpu` 执行，配合 `.rhitape` v7 帧捕获与回放 | [RenderKernel](packages/render-kernel/README.md) · [RHI Debug](packages/rhi-debug/README.md) |
 
 </details>
 
 <details>
 <summary><strong>ECS 与多 Worker</strong></summary>
 
-[ECS World](packages/ecs/README.md) 统一管理实体、组件、关系、资源和时间；`Update` / `FixedUpdate` 系统声明访问与调度。[Scene](packages/scene/README.md) 管理层级与变换，[State](packages/state/README.md) 管理状态所属实体；Renderer 消费 World 变化，维护持久渲染投影。
+[ECS World](packages/ecs/README.md) 统一管理实体、组件、关系、资源和时间；`Update` / `FixedUpdate` 系统声明访问与调度。[Scene](packages/scene/README.md) 管理层级与变换，游戏通过 ECS 资源管理模式；Renderer 消费 World 变化，维护持久渲染投影。
 
 ```mermaid
 flowchart LR
@@ -291,9 +291,9 @@ flowchart LR
 
 | 子系统 | 关键设计与职责 | 深入阅读 |
 |:--|:--|:--|
-| **网络** | Session 拥有复制、ACK、重试、baseline / delta 与连接恢复；WebSocket 只提供传输 | [Net](packages/net/README.md) · [WebSocket](packages/net-websocket/README.md) |
+| **网络** | Session 拥有复制、ACK、重试、baseline / delta 与连接恢复；WebSocket 只提供传输 | [Net](packages/net/README.md) · [WebSocket](packages/net/src/websocket/README.md) |
 | **物理** | ECS 物理契约与 Rapier 2D / 3D 后端分离；同步输入、推进模拟、写回状态 | [Physics](packages/physics/README.md) |
-| **动画 / 蒙皮** | 动画图、clip 与播放系统独立于 Renderer；Skin 负责骨骼绑定与关节路径解析 | [Animation](packages/animation/README.md) · [Skinning](packages/skinning/README.md) |
+| **动画 / 蒙皮** | 动画图、clip 与播放系统独立于 Renderer；Skin 负责骨骼绑定与关节路径解析 | [Animation](packages/animation/README.md) · [Skinning](packages/geometry/src/skinning/README.md) |
 | **输入 / UI / 音频** | 帧起点冻结输入快照；Shadow DOM UI；realm 无关的音频意图交给 Host Web Audio 播放 | [Input](packages/input/README.md) · [UI](packages/ui/README.md) · [Audio](packages/audio/README.md) |
 
 </details>

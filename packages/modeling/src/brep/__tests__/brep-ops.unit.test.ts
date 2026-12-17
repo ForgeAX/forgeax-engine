@@ -8,14 +8,22 @@ import {
   opsReport,
 } from '../../../bench/brep-ops';
 import { box, cylinder, extrude } from '../build';
-import { curvePoint, curveTangent, pcurvePoint } from '../curves';
 import { measure } from '../measure';
-import { countOps, OP_KINDS, tally } from '../ops';
+import { OP_KINDS, tally } from '../ops';
 import { structureIssues } from '../structure';
-import { makeFrame, surfaceDerivatives, surfaceNormal, surfacePoint } from '../surfaces';
+import {
+  curvePoint,
+  curveTangent,
+  makeFrame,
+  pcurvePoint,
+  surfaceDerivatives,
+  surfaceNormal,
+  surfacePoint,
+} from '../surfaces';
 import { tessellate } from '../tessellate';
+import { countOps } from './helpers/brep-test-wrappers';
 
-const REPORT = new URL('../../../reports/brep-ops.json', import.meta.url);
+const REPORT = new URL('../../../baselines/brep-ops.json', import.meta.url);
 
 interface Committed {
   readonly bound: number;

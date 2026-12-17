@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { mat4 } from '@forgeax/engine-math';
 import { expect, it } from 'vitest';
-import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
+
+const VIEW_UNIFORM_BYTES = 1408;
 
 it('reconstructs distant positions through the production SSR shader', async () => {
   const { compileShader } = await import(

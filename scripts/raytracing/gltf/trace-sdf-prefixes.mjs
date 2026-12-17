@@ -90,7 +90,7 @@ try {
       )
         throw Error('input changed during transport');
       const probe = JSON.parse(new TextDecoder().decode(probeBytes));
-      const gpu = await import(`/@fs/${root}packages/rhi-webgpu/dist/index.mjs`);
+      const gpu = await import(`/@fs/${root}packages/rhi-debug/dist/webgpu-adapter/index.mjs`);
       const debug = await import(`/@fs/${root}packages/rhi-debug/dist/index.mjs`);
       const geometry = await import(`/@fs/${root}packages/geometry/dist/index.mjs`);
       const { createSdfQuery } = await import(`/@fs/${root}packages/render/dist/internal.mjs`);

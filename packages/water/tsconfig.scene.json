@@ -1,0 +1,40 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./dist/.scene.tsbuildinfo"
+  },
+  "include": ["src/scene.ts", "src/scene/**/*.ts"],
+  "exclude": ["src/**/__tests__/**"],
+  "references": [
+    {
+      "path": "."
+    },
+    {
+      "path": "../assets-runtime"
+    },
+    {
+      "path": "../ecs"
+    },
+    {
+      "path": "../math"
+    },
+    {
+      "path": "../physics"
+    },
+    {
+      "path": "../plugin"
+    },
+    {
+      "path": "../render"
+    },
+    {
+      "path": "../scene"
+    },
+    {
+      "path": "../terrain"
+    },
+    {
+      "path": "../types"
+    }
+  ]
+}

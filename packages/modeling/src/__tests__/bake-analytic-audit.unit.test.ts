@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { BakeOptions } from '../bake';
 import type { AnalyticPatch } from '../compute/job';
-import { model } from '../model';
+import { type Model, model } from '../model';
 import { sel } from '../selectors';
 import {
   bake,
@@ -71,6 +71,12 @@ describe('analytic bake: the default verifier is every sub-sample (audit 7, item
   });
 });
 
+function stripUv1(m: Model): void {
+  const copy = m.editMesh.clone();
+  copy.channels.delete('uv1');
+  (m as unknown as { mesh: typeof copy }).mesh = copy;
+}
+
 describe('analytic bake: a stale descriptor is refused whatever the verifier (audit 7, item 3)', () => {
   const surface = sphereZone(0.5, 0, 1.0);
   const moved = (how: 'translate' | 'scale', by: number) => {
@@ -124,7 +130,7 @@ describe('analytic bake: a stale descriptor is refused whatever the verifier (au
     timeout: 120000,
   }, () => {
     const s = moved('translate', 0.005);
-    s.detail.editMesh.channels.delete('uv1');
+    stripUv1(s.detail);
     const rays = bake(plain(s));
     const trusted = bake(plain(s, { analytic: { verify: 'off' } }));
     const a = analyticOf(trusted);
@@ -194,7 +200,7 @@ describe('analytic bake: the normal tolerance follows the detail tessellation (a
     timeout: 120000,
   }, () => {
     const { s, options } = plane();
-    s.detail.editMesh.channels.delete('uv1');
+    stripUv1(s.detail);
     const loose = bake({
       ...options,
       analytic: { verify: 'all', patches: [patchOf(tilt(8), { chord: 0.01, angle: 12 })] },
@@ -250,7 +256,7 @@ describe('analytic bake: coverage plan and verifier reach (gates)', () => {
     const surface = sphereZone(0.5, 0, 1.0);
     const s = scene(surface, { resolution: RES });
     // Unguarded (no domain channel on the detail): the verifier alone has to find the error.
-    s.detail.editMesh.channels.delete('uv1');
+    stripUv1(s.detail);
     const corner = surface.points[0]?.[0] as [number, number, number];
     const bent = {
       ...surface,
@@ -283,7 +289,7 @@ describe('analytic bake: verifier coverage (audit 7, mutation set)', () => {
 
   it('a position-only bake checks the position tolerance by itself', { timeout: 120000 }, () => {
     const s = scene(surface, { resolution: RES });
-    s.detail.editMesh.channels.delete('uv1');
+    stripUv1(s.detail);
     const only = { maps: ['position' as const] };
     const honest = bake(plain(s, { ...only, analytic: { verify: 'all' } }));
     const tolerance = analyticOf(honest).maps.find((m) => m.map === 'position')
@@ -391,7 +397,7 @@ describe('analytic bake: a crease between patches (audit 8b, item 1)', () => {
     timeout: 120000,
   }, (degrees) => {
     const { detail, options } = pair(hinge(30));
-    detail.editMesh.channels.delete('uv1');
+    stripUv1(detail);
     const blind = analyticOf(
       bake({
         ...options,
@@ -413,7 +419,7 @@ describe('analytic bake: a crease between patches (audit 8b, item 1)', () => {
     timeout: 120000,
   }, () => {
     const { detail, options } = pair(hinge(30));
-    detail.editMesh.channels.delete('uv1');
+    stripUv1(detail);
     const blind = analyticOf(
       bake({
         ...options,

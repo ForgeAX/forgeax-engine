@@ -6,6 +6,8 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   type RustAnalyticOverride,
   type RustBakeAnalyticAttachResult,
+  type RustBakeCageGroupPlan,
+  type RustBakeCagePlanFull,
   type RustBakeFullParams,
   type RustBakeGroupReportJson,
   type RustBakePreparedSession,
@@ -32,13 +34,12 @@ import {
   unregisterBakeSessionFinalizer,
 } from '@forgeax/modeling-kernel';
 import { maxOf, minOf } from '../arrays';
-import { fromBase64 } from '../base64';
 import { cos, sin } from '../dmath';
 import { type ModelingError, type ModelingErrorCode, modelingError } from '../errors';
 import { exportMesh, type NormalMode } from '../finish';
 import { decodeSnapshot, encodeSnapshot } from '../fxem';
 import { length, newell, sub, type Tuple3 } from '../geom';
-import { EditMesh, NONE } from '../mesh';
+import { EditMesh, FACE_FLOAT, NONE } from '../mesh';
 import {
   adoptRustMesh,
   kernelErrorToModelingError,
@@ -46,12 +47,10 @@ import {
 } from '../mesh-store-rust';
 import { canExportInRust, rustStoreExportMesh } from '../rust-mesh-export';
 import { decodeSrgb } from '../texture';
-import type { BaseTriangles } from './bake-cage';
 import { TS_BACKEND_IDENTITY } from './boolean-ts';
 import type {
   BackendOutput,
   BakeAnalyticReport,
-  BakeBounds,
   BakeCage,
   BakeDirection,
   BakeGroupReport,
@@ -61,7 +60,6 @@ import type {
   BakeMapKind,
   BakeSlot,
   BakeStack,
-  BranchCounts,
   ComputeBackend,
   ComputeJobKind,
   ComputeJobRequest,
@@ -89,8 +87,6 @@ const CURVATURE_MAPS: readonly BakeMapKind[] = ['curvature', 'cavity', 'edgeWear
 /** Texels per side of a bake tile. */
 export const BAKE_TILE = 32;
 export const GROUP_COUNTERS = 11;
-export const STACK_HEIGHT = 0.02;
-export const STACK_ANGLE = 5;
 
 /** Material-id colors in slot order (linear RGB), cycled past the end. */
 export const MATERIAL_ID_PALETTE: readonly (readonly [number, number, number])[] = [
@@ -125,25 +121,9 @@ export function bakeSurface(
   mesh: EditMesh,
   normals: NormalMode | BakeJobNormals,
 ): Result<BakeSurface, ModelingError> {
-  let mode: NormalMode;
-  if (normals.mode !== 'transfer') {
-    mode = normals;
-  } else if (typeof normals.from !== 'string') {
-    mode = { ...normals, from: normals.from };
-  } else {
-    const from = fromBase64(normals.from);
-    if (from === undefined) {
-      return err(
-        modelingError(
-          'model-invalid-argument',
-          'a transfer source in job params is base64 FXEM',
-          {},
-        ),
-      );
-    }
-    mode = { ...normals, from };
-  }
-  const exported = exportMesh(mesh, { normals: mode });
+  const mode = resolveNormalMode(normals);
+  if (!mode.ok) return mode;
+  const exported = exportMesh(mesh, { normals: mode.value });
   if (!exported.ok) return exported;
   const asset = exported.value.mesh;
   const attributes = unpackInterleavedVertexAttributes(
@@ -744,50 +724,20 @@ export function mapRustBakeError(e: RustFullOpError, work?: WorkMeter): Modeling
   );
 }
 
-/** A hovering detail part's static facts (audit A3). */
-export interface StrayPart {
-  readonly gap: number;
-  readonly bounds: BakeBounds;
-  /** Detail faces of the part, ascending. */
-  readonly faces: readonly number[];
-}
-
-/** One bake group's resolved cage, direction, and metadata (BVHs owned by Rust session). */
-export interface GroupBake {
-  readonly id: string;
-  readonly offset: number;
-  readonly maxRay: number;
-  readonly direction: BakeDirection;
+interface GroupBake extends RustBakeCageGroupPlan {
   readonly map: Int32Array;
   readonly solidMap: Int32Array;
-  readonly triangles: number;
-  readonly aoDistance: number;
-  readonly thicknessDistance: number;
-  readonly steep: number;
   readonly stray: Uint8Array;
-  readonly strayParts: number;
-  readonly strayGap: number;
-  readonly strayInfo: readonly StrayPart[];
-  readonly extendedReach: number;
-  samples: number;
-  rayHits: number;
-  nearest: number;
-  clipped: number;
-  strayHits: number;
-  analyticSamples: number;
-  raySamples: number;
-  branches: BranchCounts;
 }
 
 /** Thin adapter over a Rust `FullBakeSession` handle (zero JS BVH or raycasting). */
-export class Baker {
+class Baker {
   private readonly sessionHandle: bigint;
   private disposed = false;
   readonly nodes: number;
   readonly detail: BakeSurface;
   readonly params: BakeJobParams;
-  readonly groups: readonly GroupBake[];
-  readonly floater: Uint8Array;
+  private readonly floater: Uint8Array;
   private readonly faceNormal: Float64Array;
   private readonly eps: number;
   private readonly rays: Float64Array;
@@ -799,7 +749,6 @@ export class Baker {
     bvhNodes: number,
     detail: BakeSurface,
     params: BakeJobParams,
-    groups: readonly GroupBake[],
     faceNormal: Float64Array,
     floater: Uint8Array,
     eps: number,
@@ -810,7 +759,6 @@ export class Baker {
     this.nodes = bvhNodes;
     this.detail = detail;
     this.params = params;
-    this.groups = groups;
     this.faceNormal = faceNormal;
     this.floater = floater;
     this.eps = eps;
@@ -866,7 +814,6 @@ export class Baker {
       this.nodes,
       this.detail,
       params,
-      this.groups,
       this.faceNormal,
       this.floater,
       this.eps,
@@ -909,14 +856,23 @@ function buildConeRays(count: number, cone: number): Float64Array {
   return rays;
 }
 
-export interface PreparedCagePlan {
-  readonly groups: readonly GroupBake[];
-  readonly ids: readonly string[];
-  readonly directions: readonly BakeDirection[];
-  readonly diagonal: number;
-  readonly encoding: Encoding;
-  readonly detailTriangles: number;
-  readonly uvReady: boolean;
+type PreparedCagePlan = Pick<RustBakeCagePlanFull, 'groups' | 'diagonal' | 'uvReady'> & {
+  readonly encoding: Pick<Encoding, 'heightRange' | 'positionBounds'>;
+};
+
+function cagePlan(plan: RustBakeCagePlanFull): PreparedCagePlan {
+  return {
+    groups: plan.groups,
+    diagonal: plan.diagonal,
+    uvReady: plan.uvReady,
+    encoding: {
+      heightRange: plan.heightRange,
+      positionBounds: {
+        min: [...plan.positionBounds.min],
+        max: [...plan.positionBounds.max],
+      },
+    },
+  };
 }
 
 export type AnalyticRun = RustBakeAnalyticAttachResult;
@@ -928,7 +884,6 @@ export interface PreparedBake {
   readonly base: EditMesh;
   readonly detailSlots: readonly string[];
   readonly detailTriangles: number;
-  readonly directions: readonly BakeDirection[];
   readonly triangles: BaseTriangles;
   readonly hardEdgesCount: number;
   readonly encoding: Encoding;
@@ -1109,54 +1064,9 @@ export function resolveBakeCagePlan(
     toRustSurface(detailSurface) as RustBakeSurfaceInput,
     rustParams,
   );
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error));
-  const plan = res.value.value;
-  const groups: GroupBake[] = plan.groups.map((g) => ({
-    id: g.id,
-    offset: g.offset,
-    maxRay: g.maxRay,
-    direction: g.direction as BakeDirection,
-    map: new Int32Array(0),
-    solidMap: new Int32Array(0),
-    triangles: g.triangles,
-    aoDistance: g.aoDistance,
-    thicknessDistance: g.thicknessDistance,
-    steep: g.steep,
-    stray: new Uint8Array(0),
-    strayParts: g.strayParts,
-    strayGap: g.strayGap,
-    strayInfo: g.strayInfo.map((s) => ({
-      gap: s.gap,
-      faces: [...s.faces],
-      bounds: { min: [...s.bounds.min] as Tuple3, max: [...s.bounds.max] as Tuple3 },
-    })),
-    extendedReach: g.extendedReach,
-    samples: 0,
-    rayHits: 0,
-    nearest: 0,
-    clipped: 0,
-    strayHits: 0,
-    analyticSamples: 0,
-    raySamples: 0,
-    branches: { cage: 0, base: 0, extended: 0, flat: 0 },
-  }));
-  return ok({
-    groups,
-    ids: groups.map((g) => g.id),
-    directions: groups.map((g) => g.direction),
-    diagonal: plan.diagonal,
-    encoding: {
-      heightRange: plan.heightRange,
-      positionBounds: {
-        min: [...plan.positionBounds.min] as Tuple3,
-        max: [...plan.positionBounds.max] as Tuple3,
-      },
-      params: request.params,
-    },
-    detailTriangles: plan.detailTriangles,
-    uvReady: plan.uvReady,
-  });
+  return ok(cagePlan(res.value.value));
 }
 
 function attachAnalyticToSession(
@@ -1181,7 +1091,7 @@ function attachAnalyticToSession(
     verify: req.verify,
     budgetLimit: remaining,
   });
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
   const attached = res.value.value;
   if (!work.spend(attached.workUnits)) return err(work.failure as ModelingError);
@@ -1208,118 +1118,21 @@ export function prepareBake(
     rustParams,
     remaining,
   );
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
   const session = res.value.value;
   if (!work.spend(session.workUnits)) {
     rustBakeDisposeFull(session.handle);
     return err(work.failure as ModelingError);
   }
-  const groups: GroupBake[] = session.groups.map((g) => {
-    let stray = new Uint8Array(0);
-    if (g.strayParts > 0) {
-      const strayFaces = new Set<number>();
-      for (const s of g.strayInfo) for (const f of s.faces) strayFaces.add(f);
-      stray = new Uint8Array(session.detailTriangles);
-      for (let i = 0; i < g.solidMap.length; i++) {
-        const dt = g.solidMap[i] as number;
-        const face = detailSurface.triangleFace[dt % detailSurface.triangleFace.length] as number;
-        if (strayFaces.has(face)) stray[dt] = 1;
-      }
-    }
-    const map = g.map;
-    const solidMap = g.solidMap.length === map.length ? map : g.solidMap;
-    return {
-      id: g.id,
-      offset: g.offset,
-      maxRay: g.maxRay,
-      direction: g.direction as BakeDirection,
-      map,
-      solidMap,
-      triangles: g.triangles,
-      aoDistance: g.aoDistance,
-      thicknessDistance: g.thicknessDistance,
-      steep: g.steep,
-      stray,
-      strayParts: g.strayParts,
-      strayGap: g.strayGap,
-      strayInfo: g.strayInfo.map((s) => ({
-        gap: s.gap,
-        faces: [...s.faces],
-        bounds: { min: [...s.bounds.min] as Tuple3, max: [...s.bounds.max] as Tuple3 },
-      })),
-      extendedReach: g.extendedReach,
-      samples: 0,
-      rayHits: 0,
-      nearest: 0,
-      clipped: 0,
-      strayHits: 0,
-      analyticSamples: 0,
-      raySamples: 0,
-      branches: { cage: 0, base: 0, extended: 0, flat: 0 },
-    };
-  });
-  const directions = groups.map((g) => g.direction);
-  const triangles: BaseTriangles = {
-    position: baseSurface === undefined ? baseMesh.pos : baseSurface.position,
-    indices: baseSurface === undefined ? new Uint32Array(0) : baseSurface.indices,
-    group: session.baseTriGroup,
-    averaged: session.baseAveraged,
-    shading: session.baseShading,
-    face: session.baseFace,
-    tagged: session.baseTagged,
-  };
-  const encoding: Encoding = {
-    heightRange: session.heightRange,
-    positionBounds: {
-      min: [...session.positionBounds.min] as Tuple3,
-      max: [...session.positionBounds.max] as Tuple3,
-    },
-    params,
-  };
-  const baker = new Baker(
-    session.handle,
-    session.bvhNodes,
-    detailSurface,
-    params,
-    groups,
-    session.detailFaceNormals,
-    session.detailFloater,
-    session.eps,
-    session.rays,
-  );
-  const atlas: PreparedBake['atlas'] =
-    baseSurface === undefined
-      ? undefined
-      : {
-          surface: baseSurface,
-          islands: session.islands,
-          charts: session.charts,
-          tiles: session.tiles,
-        };
-  let analytic: AnalyticRun | undefined;
-  if (atlas !== undefined && params.analytic !== undefined) {
-    const attached = attachAnalyticToSession(session.handle, detailFxem, params, work);
-    if (!attached.ok) {
-      baker.dispose();
-      return attached;
-    }
-    analytic = attached.value;
+  const prepared = buildPreparedFromSession(params, session, baseSurface, detailSurface, baseMesh);
+  if (prepared.atlas === undefined || params.analytic === undefined) return ok(prepared);
+  const analytic = attachAnalyticToSession(session.handle, detailFxem, params, work);
+  if (!analytic.ok) {
+    prepared.baker.dispose();
+    return analytic;
   }
-  return ok({
-    params,
-    baker,
-    groups,
-    base: baseMesh,
-    detailSlots: detailSurface.slots,
-    detailTriangles: session.detailTriangles,
-    directions,
-    triangles,
-    hardEdgesCount: session.hardEdgesCount,
-    encoding,
-    ...(analytic === undefined ? {} : { analytic }),
-    ...(atlas === undefined ? {} : { atlas }),
-  });
+  return ok({ ...prepared, analytic: analytic.value });
 }
 
 /** @internal Compute exact NURBS analytic overrides for active groups on `rows` in Rust. */
@@ -1330,7 +1143,7 @@ export function computeAnalyticOverrides(
   const analytic = prepared.analytic;
   if (analytic === undefined || !analytic.active.some((a) => a === 1)) return ok([]);
   const solved = rustBakeAnalyticSolveSamplesFull(prepared.baker.handle, { kind: 'rows', rows });
-  if (!solved.ok) return err(modelingError('model-internal', solved.error.reason));
+  if (!solved.ok) return err(kernelErrorToModelingError(solved.error));
   if (!solved.value.ok) return err(mapRustBakeError(solved.value.error));
   return ok(solved.value.value);
 }
@@ -1353,7 +1166,7 @@ export function bakeRows(
     analyticNeedRay: prepared.analytic?.needRay === true,
     wantOcclusionGroups: occlusionGroups !== undefined,
   });
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
   const out = res.value.value;
   if (!work.spend(out.workUnits)) return err(work.failure as ModelingError);
@@ -1679,7 +1492,7 @@ export function finishBake(
   if (params.target === 'vertex') {
     const remaining = Math.max(0, work.budget - work.units);
     const vRes = rustBakeVerticesFull(baker.handle, remaining);
-    if (!vRes.ok) return err(modelingError('model-internal', vRes.error.reason));
+    if (!vRes.ok) return err(kernelErrorToModelingError(vRes.error));
     if (!vRes.value.ok) return err(mapRustBakeError(vRes.value.error, work));
     const vout = vRes.value.value;
     if (!work.spend(vout.workUnits)) return err(work.failure as ModelingError);
@@ -1716,7 +1529,7 @@ export function finishBake(
       counts[i] = (counts[i] as number) + (part.counts[i] as number);
   }
   const clustered = rustBakeClusterFindingsFull(baker.handle, counts, concatFindings(parts));
-  if (!clustered.ok) return err(modelingError('model-internal', clustered.error.reason));
+  if (!clustered.ok) return err(kernelErrorToModelingError(clustered.error));
   const analytic = analyticReport(prepared, counts);
   return ok(
     assembleBakeOutput({
@@ -1758,7 +1571,7 @@ function runSingleShotRustBake(
     rustParams,
     remaining,
   );
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
   const out = res.value.value;
   if (!work.spend(out.workUnits)) return err(work.failure as ModelingError);
@@ -1998,54 +1811,9 @@ export function resolveBakeCagePlanMeshes(
       detailSurface: toRustSurface(detailSurface.value) as RustBakeSurfaceInput,
       params: rustParams,
     });
-    if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+    if (!res.ok) return err(kernelErrorToModelingError(res.error));
     if (!res.value.ok) return err(mapRustBakeError(res.value.error));
-    const plan = res.value.value;
-    const groups: GroupBake[] = plan.groups.map((g) => ({
-      id: g.id,
-      offset: g.offset,
-      maxRay: g.maxRay,
-      direction: g.direction as BakeDirection,
-      map: new Int32Array(0),
-      solidMap: new Int32Array(0),
-      triangles: g.triangles,
-      aoDistance: g.aoDistance,
-      thicknessDistance: g.thicknessDistance,
-      steep: g.steep,
-      stray: new Uint8Array(0),
-      strayParts: g.strayParts,
-      strayGap: g.strayGap,
-      strayInfo: g.strayInfo.map((s) => ({
-        gap: s.gap,
-        faces: [...s.faces],
-        bounds: { min: [...s.bounds.min] as Tuple3, max: [...s.bounds.max] as Tuple3 },
-      })),
-      extendedReach: g.extendedReach,
-      samples: 0,
-      rayHits: 0,
-      nearest: 0,
-      clipped: 0,
-      strayHits: 0,
-      analyticSamples: 0,
-      raySamples: 0,
-      branches: { cage: 0, base: 0, extended: 0, flat: 0 },
-    }));
-    return ok({
-      groups,
-      ids: groups.map((g) => g.id),
-      directions: groups.map((g) => g.direction),
-      diagonal: plan.diagonal,
-      encoding: {
-        heightRange: plan.heightRange,
-        positionBounds: {
-          min: [...plan.positionBounds.min] as Tuple3,
-          max: [...plan.positionBounds.max] as Tuple3,
-        },
-        params,
-      },
-      detailTriangles: plan.detailTriangles,
-      uvReady: plan.uvReady,
-    });
+    return ok(cagePlan(res.value.value));
   } finally {
     if (ensured.value.owned) effDetail.dispose();
   }
@@ -2111,7 +1879,7 @@ function attachAnalyticMeshAndFinish(
       verify: req.verify,
       budgetLimit: Math.max(0, work.budget - work.units),
     });
-    if (!aRes.ok) return err(modelingError('model-internal', aRes.error.reason));
+    if (!aRes.ok) return err(kernelErrorToModelingError(aRes.error));
     if (!aRes.value.ok) return err(mapRustBakeError(aRes.value.error, work));
     if (!work.spend(aRes.value.value.workUnits)) return err(work.failure as ModelingError);
     const withAnalytic: PreparedBake = { ...prepared, analytic: aRes.value.value };
@@ -2192,7 +1960,7 @@ export function runBakeJobMeshes(
       params: rustParams,
       budgetLimit: Math.max(0, work.budget - work.units),
     });
-    if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+    if (!res.ok) return err(kernelErrorToModelingError(res.error));
     if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
     const session = res.value.value;
     if (!work.spend(session.workUnits)) {
@@ -2237,37 +2005,8 @@ function buildPreparedFromSession(
     }
     const map = g.map;
     const solidMap = g.solidMap.length === map.length ? map : g.solidMap;
-    return {
-      id: g.id,
-      offset: g.offset,
-      maxRay: g.maxRay,
-      direction: g.direction as BakeDirection,
-      map,
-      solidMap,
-      triangles: g.triangles,
-      aoDistance: g.aoDistance,
-      thicknessDistance: g.thicknessDistance,
-      steep: g.steep,
-      stray,
-      strayParts: g.strayParts,
-      strayGap: g.strayGap,
-      strayInfo: g.strayInfo.map((s) => ({
-        gap: s.gap,
-        faces: [...s.faces],
-        bounds: { min: [...s.bounds.min] as Tuple3, max: [...s.bounds.max] as Tuple3 },
-      })),
-      extendedReach: g.extendedReach,
-      samples: 0,
-      rayHits: 0,
-      nearest: 0,
-      clipped: 0,
-      strayHits: 0,
-      analyticSamples: 0,
-      raySamples: 0,
-      branches: { cage: 0, base: 0, extended: 0, flat: 0 },
-    };
+    return { ...g, map, solidMap, stray };
   });
-  const directions = groups.map((g) => g.direction);
   const triangles: BaseTriangles = {
     position: baseSurface === undefined ? baseMesh.pos : baseSurface.position,
     indices: baseSurface === undefined ? new Uint32Array(0) : baseSurface.indices,
@@ -2290,7 +2029,6 @@ function buildPreparedFromSession(
     session.bvhNodes,
     detailSurface,
     params,
-    groups,
     session.detailFaceNormals,
     session.detailFloater,
     session.eps,
@@ -2312,7 +2050,6 @@ function buildPreparedFromSession(
     base: baseMesh,
     detailSlots: detailSurface.slots,
     detailTriangles: session.detailTriangles,
-    directions,
     triangles,
     hardEdgesCount: session.hardEdgesCount,
     encoding,
@@ -2333,3 +2070,84 @@ export const tsBakeBackend: ComputeBackend = {
     return runBakeJob(request as ComputeJobRequest<'bake'>, work) as never;
   },
 };
+
+/**
+ * Shared bake cage constants, base triangle metadata shape, and floater-face helper.
+ * Cage resolution, hard-edge blending, direction-field interpolation, steep-wall estimation,
+ * and hovering stray analysis live in the Rust kernel (`bake/full_cage.rs`, `bake/full.rs`).
+ */
+
+/** Floater faces of a detail: the floater tag's faces and floating detail shells. */
+export function floaterFaces(mesh: EditMesh, tag: string | undefined): Uint8Array {
+  const out = new Uint8Array(mesh.faceHighWater);
+  const t = tag === undefined ? -1 : mesh.tagNames.indexOf(tag);
+  for (const f of mesh.faces()) {
+    const floating = ((mesh.fFlags[f] as number) & FACE_FLOAT) !== 0;
+    if (floating || (t >= 0 && mesh.hasTag(f, t))) out[f] = 1;
+  }
+  return out;
+}
+
+export interface BaseTriangles {
+  readonly position: ArrayLike<number>;
+  readonly indices: ArrayLike<number>;
+  /** Per triangle: group index. */
+  readonly group: Int32Array;
+  readonly averaged: Float64Array;
+  readonly shading: Float64Array;
+  readonly face: Float64Array;
+  /** Per triangle: its face carries the group's `{ face: tag }` direction tag. */
+  readonly tagged: Uint8Array;
+}
+
+/** Smallest cosine between a corresponding detail triangle and the ray direction. */
+export const FACING_MIN = 0.1;
+
+/** Base64 of FXEM snapshots in JSON transports (cook sources, transfer normals). */
+
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/** Bytes per encoded chunk: a multiple of 3, and 4/3 of it stays under the argument limit of String.fromCharCode. */
+const BASE64_CHUNK = 3 * 8192;
+const PAD = '='.charCodeAt(0);
+
+/**
+ * Encodes in chunks joined once: appending one character at a time builds a rope of one
+ * V8 cons-string node per character, about 32 bytes each, so a 10 MB snapshot would hold
+ * hundreds of MB until the string is flattened (the Pack Worker heap is 256 MB).
+ */
+export function toBase64(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  const codes = new Array<number>((BASE64_CHUNK / 3) * 4);
+  for (let start = 0; start < bytes.length; start += BASE64_CHUNK) {
+    const end = Math.min(bytes.length, start + BASE64_CHUNK);
+    let c = 0;
+    for (let i = start; i < end; i += 3) {
+      const n = ((bytes[i] as number) << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
+      codes[c++] = ALPHABET.charCodeAt((n >> 18) & 63);
+      codes[c++] = ALPHABET.charCodeAt((n >> 12) & 63);
+      codes[c++] = i + 1 < bytes.length ? ALPHABET.charCodeAt((n >> 6) & 63) : PAD;
+      codes[c++] = i + 2 < bytes.length ? ALPHABET.charCodeAt(n & 63) : PAD;
+    }
+    chunks.push(String.fromCharCode(...codes.slice(0, c)));
+  }
+  return chunks.join('');
+}
+
+export function fromBase64(text: string): Uint8Array | undefined {
+  if (text.length % 4 !== 0) return undefined;
+  const pad = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array((text.length / 4) * 3 - pad);
+  let o = 0;
+  for (let i = 0; i < text.length; i += 4) {
+    let n = 0;
+    for (let k = 0; k < 4; k++) {
+      const ch = text[i + k] as string;
+      const v = ch === '=' ? 0 : ALPHABET.indexOf(ch);
+      if (v < 0) return undefined;
+      n = (n << 6) | v;
+    }
+    for (const shift of [16, 8, 0]) if (o < out.length) out[o++] = (n >> shift) & 255;
+  }
+  return out;
+}

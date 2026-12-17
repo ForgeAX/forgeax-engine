@@ -1,5 +1,5 @@
 import type { ViewFrontendConfig } from './config.ts';
-import type { EngineWorkspaceProvider } from '@forgeax/engine/app';
+import type { EngineWorkspaceProvider } from '@forgeax/engine/app/workspace';
 import type { ViewPlatform, CarrierCapabilities } from '@forgeax/view-plugin-display/carrier-contract';
 import type { ViewWorkspaceBroker } from '@forgeax/view-workspace-core/broker';
 import type { ViewFrontendRole } from '@forgeax/view-workspace-core/frontend-contract';

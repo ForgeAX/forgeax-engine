@@ -2,11 +2,6 @@ import type { TextureAsset } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, withVertexColor } from '@forgeax/engine-geometry';
 import { halfFloat } from '@forgeax/engine-math';
-import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { assert, expect, it } from 'vitest';
-import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRendererHost } from '../../../render/src/construct-renderer';
 import {
   ANTIALIAS_TAA,
   Camera,
@@ -14,9 +9,13 @@ import {
   Materials,
   MeshFilter,
   MeshRenderer,
-} from '../../../render/src/index';
+} from '@forgeax/engine-render';
+import { propagateTransforms, Transform } from '@forgeax/engine-scene';
+import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
+import { assert, expect, it } from 'vitest';
+import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { installDefaultAssetDecoders } from '../asset-contributions';
-import { loadBackendPack } from '../backend-selection';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 
 const manifestUrl = shaderManifestUrl(
@@ -67,13 +66,10 @@ it('renders opaque unlit rows identically from the GPU-driven lane and the direc
     addEventListener() {},
     removeEventListener() {},
   };
-  const backend = await loadBackendPack();
-  assert(backend.ok);
-  const constructed = await constructRendererHost(
+  const constructed = await constructRuntimeRendererHost(
     canvas,
     {},
     { shaderManifestUrl: manifestUrl, prepareShaderProgramCompiler },
-    backend.value,
   );
   assert(constructed.ok, constructed.ok ? undefined : JSON.stringify(constructed.error));
   const { renderer, assets } = constructed.value;

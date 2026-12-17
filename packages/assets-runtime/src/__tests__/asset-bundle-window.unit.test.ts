@@ -270,9 +270,12 @@ describe('resident Asset Bundles', () => {
   it('asks for only a released entry once its Bundle was fetched whole', async () => {
     const cache = store();
     const ranges: (string | undefined)[] = [];
-    const fetch = vi.fn(async (_url: string, init?: { headers?: Record<string, string> }) => {
+    const cacheModes: (string | undefined)[] = [];
+    type Init = { cache?: string; headers?: Record<string, string> };
+    const fetch = vi.fn(async (_url: string, init?: Init) => {
       const range = init?.headers?.range;
       ranges.push(range);
+      cacheModes.push(init?.cache);
       const match = range === undefined ? null : /^bytes=(\d+)-(\d+)$/.exec(range);
       return new Response(
         match === null ? stored.slice() : stored.slice(Number(match[1]), Number(match[2]) + 1),
@@ -286,6 +289,9 @@ describe('resident Asset Bundles', () => {
     );
     const window = defined(bundle.windows[1]);
     expect(ranges).toEqual([undefined, `bytes=${window.offset}-${window.offset + 1}`]);
+    // A browser passes the requests for one URL through its HTTP cache one at a time. The whole
+    // Bundle takes that path; its entries skip it, so several can be in flight together.
+    expect(cacheModes).toEqual([undefined, 'no-store']);
     // A ranged entry still answers to its own digest.
     const tampered = vi.fn(async () => new Response(Uint8Array.of(0), { status: 206 }));
     expect(await bundled(cache, request('tampered', 2), tampered)).toMatchObject({

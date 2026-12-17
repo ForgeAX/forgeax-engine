@@ -1,5 +1,5 @@
-import type { HostTransportClient, HostRequestOptions } from '@forgeax/engine-host/transport';
-import type { EngineWorkspaceCameraInput, EngineWorkspaceCameraResult, EngineWorkspaceTargetTools } from '@forgeax/engine/app';
+import type { HostTransportClient, HostRequestOptions } from '@forgeax/engine-devkit/host/transport';
+import type { EngineWorkspaceCameraInput, EngineWorkspaceCameraResult, EngineWorkspaceTargetTools } from '@forgeax/engine/app/workspace';
 import type { WorkspacePreviewDisplay, WorkspacePreviewDisplayOptions, WorkspaceState, WorkspaceSummary, WorkspacePages, WorkspacePackReveal, WorkspacePackRevealResult, WorkspaceInspection, WorkspaceAsset, WorkspaceThumbnail } from './contract.ts';
 import type { ProjectSession } from './project-session.ts';
 import { workspaceDiagnosticRecord } from './command-error.ts';

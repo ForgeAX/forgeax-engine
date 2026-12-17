@@ -111,9 +111,7 @@
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-devkit": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
-    "@forgeax/engine-preview": "workspace:*",
     "@forgeax/engine-audio": "workspace:*",
-    "@forgeax/engine-audio-webaudio": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
@@ -121,7 +119,6 @@
     "@forgeax/engine-physics-rapier3d": "workspace:*",
     "@forgeax/engine-profiler": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
     "@forgeax/engine-tool-runtime": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-ui": "workspace:*",
@@ -130,7 +127,6 @@
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-vfx": "workspace:*",
-    "@forgeax/engine-vfx-render": "workspace:*",
     "@forgeax/engine-water": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*"
   },
@@ -140,16 +136,14 @@
     "@forgeax/engine-font": "workspace:*",
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
-    "@forgeax/engine-rhi-null": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-vfx-compiler": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "pixelmatch": "^7.0.0",
     "pngjs": "^7.0.0",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*"
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

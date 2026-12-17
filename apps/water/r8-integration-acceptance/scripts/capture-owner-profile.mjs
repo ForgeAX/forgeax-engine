@@ -321,9 +321,7 @@ try {
           engineUpdateMs: detail.engineUpdateMs ?? null,
           engineCreditWaitMs: detail.engineCreditWaitMs ?? null,
           renderGraphCompiles: detail.renderGraphCompiles ?? null,
-          renderPipelineCreations: detail.renderPipelineCreations ?? null,
           renderStallReason: detail.renderStallReason ?? null,
-          rhiCommands: detail.rhiCommands ?? null,
           publicationBytes: detail.publicationBytes ?? null,
         });
       },

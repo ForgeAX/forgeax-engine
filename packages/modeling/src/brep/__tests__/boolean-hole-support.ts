@@ -1,8 +1,8 @@
 import type { Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../../errors';
-import { type LoopEdge, ShapeAssembler } from '../assembler';
 import { brepFail, type Shape } from '../types';
 import { dist3, type P3, TWO_PI } from '../vec';
+import { type LoopEdge, ShapeAssembler } from './helpers/assembler';
 
 /**
  * E1c slice 1: a box with a coaxial cylindrical through-hole along its z axis (box minus cylinder).

@@ -2,7 +2,7 @@ import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createRuntimeAssetImportTransport, runtimeBinding } from 'virtual:forgeax/pack-runtime';
 import type { Renderer } from '@forgeax/engine-render';
 import { expect, onTestFinished } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import {
   createSurfaceHostLossInstrumentation,
   createSurfaceSplashRuntimeHost,
@@ -46,26 +46,22 @@ export async function createSurfaceBrowserFixture() {
     userAgent: navigator.userAgent,
     ...evidenceSource,
   });
-  const recorder = evidenceBackend.recorder;
 
   let renderer: Renderer | undefined;
   onTestFinished(async () => {
     try {
       await renderer?.dispose();
     } finally {
-      (await recorder.dispose()).unwrap();
+      await evidenceBackend.dispose();
       canvas.remove();
     }
   });
   const constructed = await constructRuntimeRendererHost(
     canvas,
     {
-      rhi: recorder.backend.rhi,
+      gpuDeviceObserver: evidenceBackend.observer,
       features: [vfxHost.feature],
-      rhiInstrumentation: {
-        ...hostLoss.instrumentation,
-        onDeviceLost: () => evidenceBackend.recorder.deviceLost(),
-      },
+      deviceFaults: hostLoss.deviceFaults,
     },
     {
       ...bundler,

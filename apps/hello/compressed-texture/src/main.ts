@@ -103,8 +103,7 @@ async function bootstrap(
   loadMode: string,
 ): Promise<void> {
   const appRes = await createApp(
-    target,
-    {},
+    target, {},
     {
       ...forgeaxBundlerAdapter(),
       importTransport: createRuntimeAssetImportTransport(runtimeBinding),

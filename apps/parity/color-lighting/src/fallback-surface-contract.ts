@@ -43,7 +43,7 @@ export interface FallbackSurfaceContract {
 const RENDER_ATTACHMENT_USAGE = 16;
 
 /**
- * The wgpu-wasm proof carries Rust Debug enum names while the render surface
+ * The render-wasm proof carries Rust Debug enum names while the render surface
  * contract uses WebGPU's lower-case format vocabulary. Keep this conversion
  * explicit at the contract boundary rather than allowing arbitrary casing to
  * satisfy a storage-format check.

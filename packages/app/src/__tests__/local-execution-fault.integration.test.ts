@@ -8,10 +8,10 @@ import { type ExecutionReport, isExecutionReport } from '../execution';
 import { stageLocalAppLevels } from '../levels/local-app-levels';
 import { testPlatform } from './platform-fixture';
 
-const constructRuntimeRendererHost = vi.hoisted(() => vi.fn());
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', () => ({
-  constructRuntimeRendererHost,
-  loadRhiPack: vi.fn(),
+const createKernelCompatRenderer = vi.hoisted(() => vi.fn());
+vi.mock('@forgeax/engine-runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@forgeax/engine-runtime')>()),
+  createKernelCompatRenderer,
 }));
 
 async function localApp(entry: 'assemble' | 'builder' | 'browser') {
@@ -28,8 +28,17 @@ async function localApp(entry: 'assemble' | 'builder' | 'browser') {
   } as unknown as Renderer;
   const platform = testPlatform();
   if (entry === 'browser') {
-    constructRuntimeRendererHost.mockResolvedValue(
-      ok({ renderer, assets: undefined, initialization: Promise.resolve(ok(undefined)) }),
+    createKernelCompatRenderer.mockResolvedValue(
+      ok({
+        renderer,
+        assets: undefined,
+        debugDrawHost: undefined,
+        featureHost: {
+          installRenderFeature: vi.fn(async () => ok(undefined)),
+          uninstallRenderFeature: vi.fn(async () => ok(undefined)),
+        },
+        initialization: Promise.resolve(ok(undefined)),
+      }),
     );
     return (
       await createBrowserApp({ tagName: 'canvas', isConnected: true } as HTMLCanvasElement, {

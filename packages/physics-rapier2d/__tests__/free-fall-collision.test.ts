@@ -31,7 +31,9 @@ import {
   createRapier2DPhysicsWorld,
   registerPhysicsSystems2D,
 } from '../src/rapier-physics-world-2d';
+import { describeDualBackend } from '../src/__tests__/support/dual-backend.js';
 
+describeDualBackend('free-fall-collision.test.ts', () => {
 function prepareWorld(): World {
   const world = new World();
   world.components.register(Transform).unwrap();
@@ -569,4 +571,6 @@ describe('bug-20260713 solo round-26 Rapier2D bare-Collider static floor', () =>
     // Both bodies exist in the sim (the bare-Collider floor now gets a body).
     expect(pw.getBodyCount()).toBe(2);
   });
+});
+
 });

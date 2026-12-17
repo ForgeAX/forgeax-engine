@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
 import { expect, it } from 'vitest';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
@@ -15,8 +15,10 @@ import {
   GPU_BUFFER_USAGE_STORAGE,
   GPU_BUFFER_USAGE_UNIFORM,
 } from '../gpu-usage';
-import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import { gbufferSource, writePackedNormals } from './standard-gbuffer.fixture';
+
+/** Matches `struct View` byte size in `packages/shader/src/common.wgsl`. */
+const VIEW_UNIFORM_BYTES = 1408;
 
 it('reconstructs a half-density current trace using its own lattice and full-size receivers', async () => {
   const compiler = await import(

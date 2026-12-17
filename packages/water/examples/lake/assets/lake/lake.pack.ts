@@ -2,6 +2,7 @@ import { EngineContent } from '@forgeax/engine/content';
 import { createBoxGeometry } from '@forgeax/engine/geometry';
 import { quat } from '@forgeax/engine/math';
 import { AssetGuid, definePack, definePackageId } from '@forgeax/engine/pack/source';
+import type {} from '@forgeax/engine/devkit/plugin-build';
 import type { Plugin } from '@forgeax/engine/plugin';
 import {
   Camera,
@@ -49,6 +50,15 @@ export const lake: Plugin.Object<{ readonly scene: string }> = {
       const root = assets.instantiate(handle, world).unwrap();
       yield () => worldDespawnScene(world, root).unwrap();
     });
+  },
+};
+
+/** Build root: the Apps DevKit generates for this project install water. */
+export const build: Plugin = {
+  name: 'lake-starter/build',
+  provide: ['devkitAppOptions'],
+  apply(ctx) {
+    ctx.provide('devkitAppOptions', { water: true });
   },
 };
 
@@ -173,6 +183,7 @@ export default definePack({
         module: { specifier: './lake.pack.ts', export: 'lake' },
         config: { scene: { $asset: lakeSceneGuid } },
       },
+      'plugin/build': { kind: 'plugin', module: { specifier: './lake.pack.ts', export: 'build' } },
     });
   },
 });

@@ -1,6 +1,5 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { testAssets } from './helpers/runtime-assets';
-import { shaderManifestUrl } from './shader-manifest-url.fixture';
 // Real Dawn regression for MaterialPass depthCompare 'always' in a late queue.
 //
 // The opaque wall is claimed by the GPU-driven indirect raster while the
@@ -20,7 +19,7 @@ import {
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 const WIDTH = 64;
 const HEIGHT = 64;
@@ -30,10 +29,6 @@ const TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
 const BUFFER_USAGE_MAP_READ = 0x0001;
 const BUFFER_USAGE_COPY_DST = 0x0008;
 const MAP_MODE_READ = 0x0001;
-
-const ENGINE_MANIFEST_URL = shaderManifestUrl(
-  await (await import('@forgeax/engine-vite-plugin-shader')).buildEngineShaderTemplateManifest(),
-);
 
 function spawnScene(world: World, xray: boolean): void {
   const wall = testAssets(world)
@@ -143,11 +138,7 @@ async function renderCenter(xray: boolean): Promise<{ rgb: number[]; errors: unk
   let renderer: Renderer | undefined;
   const errors: unknown[] = [];
   try {
-    const host = await constructRuntimeRendererHost(
-      canvas,
-      {},
-      { shaderManifestUrl: ENGINE_MANIFEST_URL },
-    );
+    const host = await createKernelCompatRenderer(canvas);
     if (!host.ok) throw host.error;
     renderer = host.value.renderer;
     renderer.subscribe((event) => {

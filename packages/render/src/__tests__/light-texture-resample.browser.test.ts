@@ -1,8 +1,6 @@
-import type { Buffer, RhiDevice, Texture } from '@forgeax/engine-rhi';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
-import * as webgpu from '../../../rhi-webgpu/src/index.js';
-import * as webgl from '../../../rhi-wgpu/src/index.js';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_COPY_SRC,
@@ -10,8 +8,8 @@ import {
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
 } from '../gpu-texture-usage';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_MAP_READ } from '../gpu-usage';
-import { prepareLightTextureSliceResample } from '../prepare/extended-lighting/light-texture-resample';
 import { COOKIE_MIP_LEVEL_COUNT, COOKIE_SLICE_SIZE } from '../prepare/extended-lighting/resources';
+import * as webgl from './kernel-webgl2-rhi.fixture.js';
 import {
   type AdmittedLightTextureResamplePrograms,
   loadEmittedLightTextureResamplePrograms,
@@ -20,6 +18,8 @@ import {
   expectedLightTextureF32Levels,
   packLightTextureLevel,
 } from './light-texture-resample-reference';
+import { prepareLightTextureSliceResample } from './light-texture-resample-runner.fixture';
+import type { Buffer, RhiDevice, Texture } from './test-rhi-types.fixture';
 
 const ALIGNMENT = 256;
 const F32_MAX_ERROR = 2e-5;
@@ -452,6 +452,7 @@ it('executes admitted production resampling on WebGPU compute/fragment and wgpu-
       admitted,
     );
   } finally {
+    webgl.disposeDevice(webglDevice);
     canvas.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
     canvas.remove();
   }

@@ -1,11 +1,10 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { BinWriter, reviveNumber, textDecoder } from './ffi-codec';
+import { invokeModelingRpc, invokeModelingRpcRaw } from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
 
-// ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/sweep_drawing_ops.rs) ----
+function parseJson<T>(bytes: Uint8Array): T {
+  return JSON.parse(textDecoder.decode(bytes), reviveNumber) as T;
+}
 
 const FLAG_SWEEP_CLOSED = 1 << 0;
 const FLAG_SWEEP_HAS_ARC = 1 << 1;
@@ -13,8 +12,6 @@ const FLAG_SWEEP_HAS_ARC = 1 << 1;
 const FLAG_LOFT_CLOSED = 1 << 0;
 const FLAG_LOFT_MATCH_INDEX = 1 << 1;
 const FLAG_LOFT_CAPS = 1 << 2;
-
-const textDecoder = new TextDecoder();
 
 // ---- Public Types -----------------------------------------------------------
 
@@ -81,54 +78,6 @@ export interface RustLoftPreparedRows {
 }
 
 // ---- Low-Level WASM Staging & Codec Helpers ---------------------------------
-
-function align8(n: number): number {
-  return ((n + 7) & ~7) >>> 0;
-}
-
-function requireSweepDrawingWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function reviveNumber(_key: string, value: unknown): unknown {
-  if (value === 'Infinity') return Number.POSITIVE_INFINITY;
-  if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
-  if (value === 'NaN') return Number.NaN;
-  return value;
-}
-
-function readLastBlobJson<T>(wasm: ModelingKernelWasmExports): T {
-  const text = textDecoder.decode(readLastBlobBytes(wasm));
-  return JSON.parse(text, reviveNumber) as T;
-}
 
 function readVec3(dv: DataView, off: number): [[number, number, number], number] {
   return [
@@ -254,13 +203,9 @@ export function rustSweepOverlapCheck(
 ): KernelResult<RustSweepOverlapHit | null> {
   const encoded = encodeSweepOverlapPayload(rows, options);
   if (!encoded.ok) return encoded;
-  const loaded = requireSweepDrawingWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ptr = stageBytes(wasm, encoded.value);
-  const status = wasm.mk_sweep_overlap_check(ptr, encoded.value.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(readLastBlobJson<RustSweepOverlapHit | null>(wasm));
+  const res = invokeModelingRpcRaw('rpc.sweep_draw.overlap_check', encoded.value);
+  if (!res.ok) return res;
+  return ok(parseJson<RustSweepOverlapHit | null>(res.value));
 }
 
 // ---- 2. Loft Row Preparation ------------------------------------------------
@@ -396,19 +341,15 @@ export function rustLoftPrepareRows(
   profiles: readonly (readonly RustSweepVec3[])[],
   options: RustLoftPrepareOptions,
 ): KernelResult<RustSweepDrawingOutcome<RustLoftPreparedRows>> {
-  const loaded = requireSweepDrawingWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
   const closed = options.closed ?? false;
   const caps = options.caps ?? !closed;
   const packet = encodeLoftPreparePayload(profiles, options);
-  const ptr = stageBytes(wasm, packet);
-  const status = wasm.mk_loft_prepare_rows(ptr, packet.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustSweepDrawingErrorPayload>(wasm) });
+  const res = invokeModelingRpc('rpc.sweep_draw.loft_prepare_rows', packet);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustSweepDrawingErrorPayload>(res.value.bytes) });
   }
-  return ok({ ok: true, value: decodeLoftPreparedRows(readLastBlobBytes(wasm), closed, caps) });
+  return ok({ ok: true, value: decodeLoftPreparedRows(res.value.bytes, closed, caps) });
 }
 
 // ---- 3. Drawing 2D Even-Odd Fill --------------------------------------------
@@ -431,16 +372,16 @@ export function rustDrawingEvenOddFill(
 ): KernelResult<RustSweepDrawingOutcome<[number, number][]>> {
   const encoded = encodeSegmentsFlat(segments);
   if (!encoded.ok) return encoded;
-  const loaded = requireSweepDrawingWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ptr = stageBytes(wasm, encoded.value.bytes);
-  const status = wasm.mk_drawing_even_odd_fill(ptr, encoded.value.count >>> 0, workLimit >>> 0);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustSweepDrawingErrorPayload>(wasm) });
+  const w = new BinWriter(8 + encoded.value.bytes.byteLength);
+  w.u32(workLimit >>> 0);
+  w.u32(encoded.value.count >>> 0);
+  w.bytes(encoded.value.bytes);
+  const res = invokeModelingRpc('rpc.sweep_draw.even_odd_fill', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustSweepDrawingErrorPayload>(res.value.bytes) });
   }
-  return ok({ ok: true, value: decodePointList(readLastBlobBytes(wasm)) });
+  return ok({ ok: true, value: decodePointList(res.value.bytes) });
 }
 
 // ---- 4. Drawing 2D Even-Odd Hatch -------------------------------------------
@@ -467,16 +408,17 @@ export function rustDrawingEvenOddHatch(
 ): KernelResult<RustSweepDrawingOutcome<[[number, number], [number, number]][]>> {
   const encoded = encodeSegmentsFlat(segments);
   if (!encoded.ok) return encoded;
-  const loaded = requireSweepDrawingWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ptr = stageBytes(wasm, encoded.value.bytes);
-  const status = wasm.mk_drawing_even_odd_hatch(ptr, encoded.value.count >>> 0, spacing, angleDeg);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    return ok({ ok: false, error: readLastBlobJson<RustSweepDrawingErrorPayload>(wasm) });
+  const w = new BinWriter(20 + encoded.value.bytes.byteLength);
+  w.f64(spacing);
+  w.f64(angleDeg);
+  w.u32(encoded.value.count >>> 0);
+  w.bytes(encoded.value.bytes);
+  const res = invokeModelingRpc('rpc.sweep_draw.even_odd_hatch', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustSweepDrawingErrorPayload>(res.value.bytes) });
   }
-  return ok({ ok: true, value: decodeSegmentList(readLastBlobBytes(wasm)) });
+  return ok({ ok: true, value: decodeSegmentList(res.value.bytes) });
 }
 
 // ---- 5. Drawing 2D Segment Chaining -----------------------------------------
@@ -510,11 +452,11 @@ export function rustDrawingChainSegments(
 ): KernelResult<[number, number][][]> {
   const encoded = encodeSegmentsFlat(segments);
   if (!encoded.ok) return encoded;
-  const loaded = requireSweepDrawingWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ptr = stageBytes(wasm, encoded.value.bytes);
-  const status = wasm.mk_drawing_chain_segments(ptr, encoded.value.count >>> 0, tolerance);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodePolylines(readLastBlobBytes(wasm)));
+  const w = new BinWriter(12 + encoded.value.bytes.byteLength);
+  w.f64(tolerance);
+  w.u32(encoded.value.count >>> 0);
+  w.bytes(encoded.value.bytes);
+  const res = invokeModelingRpcRaw('rpc.sweep_draw.chain_segments', w.finish());
+  if (!res.ok) return res;
+  return ok(decodePolylines(res.value));
 }

@@ -4,9 +4,9 @@
 // model-partial with the exact reason, and that narrowed case is asserted so a support change
 // turns this test red instead of passing silently.
 import { describe, expect, it } from 'vitest';
-import { booleanSolids } from '../boolean';
 import { box, cylinder, revolve, sphere } from '../build';
 import { measure } from '../measure';
+import { booleanSolids } from '../ops';
 import type { Frame, Shape } from '../types';
 import { validate } from '../validate';
 

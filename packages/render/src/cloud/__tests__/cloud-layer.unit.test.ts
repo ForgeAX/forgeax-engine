@@ -3,19 +3,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { DirectionalLight } from '../../components/directional-light';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
 import { extractStandardCloudLayer } from '../extract';
-import { inspectCloudLayer } from '../inspection';
-import {
-  cloudRayShadowTransmittance,
-  createCloudShadowProjection,
-  projectCloudShadowUv,
-} from '../lighting/shadow';
-import {
-  abortCloudHistory,
-  acceptCloudHistory,
-  cloudHistoryExtent,
-  createCloudHistoryState,
-  prepareCloudHistory,
-} from '../reconstruction/history';
 import { cloudHenyeyGreenstein } from './helpers/optics';
 import {
   type CloudDensityControls,
@@ -108,70 +95,7 @@ describe('sampled cloud field and transport contracts', () => {
     expect(Math.abs(density(5.00001) - density(4.99999))).toBeLessThan(0.000001);
   });
   it('keeps light-path extinction and normalized directional phase independent of camera transport', () => {
-    expect(cloudRayShadowTransmittance(100, 16, () => 0.02, 1, 0)[0]).toBeCloseTo(Math.exp(-2), 12);
     expect(cloudHenyeyGreenstein(0, -1)).toBeCloseTo(1 / (4 * Math.PI), 12);
     expect(cloudHenyeyGreenstein(0.5, 1)).toBeGreaterThan(cloudHenyeyGreenstein(0.5, -1));
-  });
-  it('keeps a detached world-space shadow projection stable within its texel', () => {
-    const projection = createCloudShadowProjection({
-      center: [0, 0, 0],
-      sunDirection: [0, 1, 0],
-      range: 1024,
-      resolution: 1024,
-    });
-    const moved = createCloudShadowProjection({
-      center: [0.1, 0, 0.1],
-      sunDirection: [0, 1, 0],
-      range: 1024,
-      resolution: 1024,
-    });
-    expect(moved.origin).toEqual(projection.origin);
-    expect(projectCloudShadowUv(projection, [0, 0, 0])).toEqual({ uv: [0.5, 0.5], inRange: true });
-    expect(projectCloudShadowUv(projection, [10000, 0, 0]).inRange).toBe(false);
-    expect(
-      createCloudShadowProjection({ center: [0, 0, 0], sunDirection: [1, 0, 0], range: 1024 })
-        .lowSun,
-    ).toBe(true);
-  });
-  it('keeps physical measurements unknown without a receipt and ceil-halves odd history extents', () => {
-    const inspection = inspectCloudLayer({ authored: true, generation: 1 });
-    expect(inspection.budget.measured).toBe(false);
-    expect(inspection.resourceFacts).toBeUndefined();
-    expect(inspection.capability.physicalGpu).toBe('unknown');
-    expect(cloudHistoryExtent(1919, 1079)).toEqual({ width: 960, height: 540 });
-  });
-  it('captures borrowed history stamps and rejects source, resize, recovery, initialization and cut discontinuities', () => {
-    const stamp = {
-      viewId: 'main',
-      width: 64,
-      height: 32,
-      deviceGeneration: 0,
-      materialIdentity: 'program:a',
-      policyIdentity: 'mode0',
-      initializationRevision: 0,
-      exposure: 1,
-    };
-    const state = createCloudHistoryState<string>();
-    const pending = prepareCloudHistory(state, stamp);
-    stamp.width = 128;
-    expect(pending.stamp.width).toBe(64);
-    acceptCloudHistory(state, pending, 'accepted');
-    const original = { ...stamp, width: 64 };
-    for (const [change, reason] of [
-      [{ materialIdentity: 'program:b' }, 'material-changed'],
-      [{ width: 128 }, 'resize'],
-      [{ deviceGeneration: 1 }, 'device-generation'],
-      [{ initializationRevision: 1 }, 'initialization'],
-      [{ cameraCut: true }, 'camera-cut'],
-    ] as const) {
-      const candidate = prepareCloudHistory(state, { ...original, ...change });
-      expect(candidate.resetReasons).toContain(reason);
-      expect(candidate.history).toBeUndefined();
-      abortCloudHistory(state, candidate);
-      expect(state.accepted?.resource).toBe('accepted');
-    }
-    const continuous = prepareCloudHistory(state, { ...original, exposure: 2 });
-    expect(continuous.history?.resource).toBe('accepted');
-    expect(continuous.resetReasons).toEqual([]);
   });
 });

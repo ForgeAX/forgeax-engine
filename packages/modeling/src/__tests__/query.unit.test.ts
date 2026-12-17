@@ -86,6 +86,76 @@ describe('feature selectors', () => {
     expect(pair.count(sel.hidden())).toBe(2);
     expect(pair.count(sel.hidden().and(sel.facing('+x')))).toBe(1);
   });
+
+  it('enclosed selects only faces wholly inside another closed part', () => {
+    const lone = model();
+    lone.box({ size: [1, 1, 1] });
+    expect(lone.count(sel.enclosed())).toBe(0);
+    const nested = model();
+    nested.box({ size: [4, 4, 4] });
+    nested.box({ size: [1, 1, 1] });
+    expect(nested.count(sel.enclosed())).toBe(6);
+    // A knob in front of a panel covers the panel's centre: `hidden()` may take the panel, `enclosed()` must not.
+    const covered = model();
+    covered.box({ size: [1, 1, 0.1] });
+    covered.box({ size: [0.2, 0.2, 0.2], center: [0, 0, 0.1] });
+    // Only the knob's back face lies inside the panel.
+    expect(covered.count(sel.enclosed())).toBe(1);
+    expect(covered.count(sel.enclosed().and(sel.facing('-z')))).toBe(1);
+    // A face crossing the other part's surface is partly outside and stays.
+    const crossing = model();
+    crossing.box({ size: [1, 1, 1] });
+    crossing.box({ size: [0.5, 0.5, 2] });
+    expect(crossing.count(sel.enclosed())).toBe(0);
+    // A part standing in the notch of a concave prism is outside it.
+    const notch = model();
+    notch.extrudePolygon({
+      points: [
+        [0, 0],
+        [3, 0],
+        [3, 1],
+        [2, 1],
+        [2, 0.2],
+        [1, 0.2],
+        [1, 1],
+        [0, 1],
+      ],
+      depth: 1,
+    });
+    notch.box({ size: [0.5, 0.5, 0.5], center: [1.5, 0.6, 0.5] });
+    expect(notch.count(sel.enclosed())).toBe(0);
+    // Two parts meeting in a shared plane: a ray through that plane crosses both at the same distance.
+    const stacked = model();
+    stacked.box({ size: [2, 2, 2] });
+    stacked.box({ size: [1, 1, 1], center: [0, 1.5, 0] });
+    stacked.box({ size: [0.2, 0.2, 0.2], center: [-1.3, 0.2, -0.3] });
+    // Only the upper box's underside is enclosed (it lies in the lower box's top); the box beside them is not.
+    expect(stacked.count(sel.enclosed())).toBe(1);
+    expect(stacked.count(sel.enclosed().and(sel.facing('-y')))).toBe(1);
+    // An open part encloses nothing.
+    const shell = model();
+    shell.box({ size: [4, 4, 4] });
+    shell.delete(sel.facing('+y'));
+    shell.box({ size: [1, 1, 1] });
+    expect(shell.count(sel.enclosed())).toBe(0);
+    // A wide ledge whose centre and corners all stand under other parts while the floor between them is in view
+    // (a plinth under a house and four piers): sampling points alone deleted its top.
+    const ledge = model();
+    ledge.box({ size: [4, 0.2, 4] });
+    ledge.box({ size: [1, 1, 1], center: [0, 0.55, 0] });
+    for (const x of [-1.8, 1.8])
+      for (const z of [-1.8, 1.8]) ledge.box({ size: [0.6, 1, 0.6], center: [x, 0.55, z] });
+    expect(ledge.count(sel.enclosed().and(sel.facing('+y')))).toBe(0);
+    // A bar through three blocks (a pipe run through its clamps): its long sides show between the blocks.
+    const run = model();
+    run.box({ size: [6, 0.2, 0.2] });
+    for (const x of [-2.95, 0, 2.95]) run.box({ size: [0.4, 0.6, 0.6], center: [x, 0, 0] });
+    // Only the bar's two end caps are wholly inside a block.
+    expect(run.count(sel.enclosed())).toBe(2);
+    // Deleting the selection leaves the outer faces untouched.
+    nested.delete(sel.enclosed());
+    expect(nested.count(sel.all())).toBe(6);
+  });
 });
 
 describe('session queries, cancellation and budget', () => {

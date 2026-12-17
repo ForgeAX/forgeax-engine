@@ -1,8 +1,8 @@
-// smoke-helpers.mjs - shared boilerplate for smoke-dawn.mjs / smoke-wgpu-wasm.mjs.
+// smoke-helpers.mjs - shared boilerplate for smoke-dawn.mjs / smoke-render-wasm.mjs.
 // (feat-20260514-ci-jscpd-duplication-gate M3 T-012; clone #1 + #3 cash-out.)
 //
-// Why this exists: jscpd reported clone #1 (smoke-dawn:56-106 <-> smoke-wgpu-wasm:69-119,
-// 51 lines) and clone #3 (smoke-dawn:181-215 <-> smoke-wgpu-wasm:187-221, 35 lines) as
+// Why this exists: jscpd reported clone #1 (smoke-dawn:56-106 <-> smoke-render-wasm:69-119,
+// 51 lines) and clone #3 (smoke-dawn:181-215 <-> smoke-render-wasm:187-221, 35 lines) as
 // the dawn-node binding bootstrap + mock canvas + frame-loop + pixel readback duplications
 // shared between the two smoke variants (rhi-webgpu vs rhi-wgpu). plan-strategy D-P8 row 1
 // + requirements C-4 / C-6 mandate extraction into a sibling helper file with no underscore
@@ -97,7 +97,7 @@ export async function setupGpuShim({ width, height, rerunCmd, backendArgs = [] }
   let create;
   let globals;
   try {
-    ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+    ({ create, globals } = await import('upstream-webgpu'));
   } catch (err) {
     console.error(`[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
     console.error(`  rerun: ${rerunCmd}`);
@@ -248,7 +248,7 @@ export function populateSmokeWorld(world, components, triangle) {
 
 // Boot the renderer host: logs the backend and registers the public Renderer event stream.
 // `createRenderer` is passed in (instead of imported here) so each smoke script holds the
-// literal `import('@forgeax/engine-runtime')` token. `extraOpts` lets the wgpu-wasm variant
+// literal `import('@forgeax/engine-runtime')` token. `extraOpts` lets the render-wasm variant
 // inject `{ rhi: rhiWgpu }` while smoke-dawn passes `{}`. Returns { renderer, errors }
 // where `errors` is the listener accumulator for evaluateAndExit's tail check.
 //

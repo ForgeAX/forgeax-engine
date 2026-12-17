@@ -37,6 +37,7 @@ export type {
   Ktx2NativeFormat,
   Ktx2NativeInspection,
   Ktx2Parsed,
+  Ktx2PrecompressedFormat,
 } from './ktx2.js';
 export {
   decodeBc5ToRg8,
@@ -49,8 +50,24 @@ export {
   ktx2LevelsToRGBA,
   ktx2NativeFormat,
   ktx2NativeTexture,
+  ktx2PrecompressedFormat,
   parseKtx2,
+  unpackKtx2Precompressed,
 } from './ktx2.js';
+export type {
+  DracoTypedArrayName,
+  MeshoptDecodeFilter,
+  MeshoptDecodeMode,
+  NativeCodecHost,
+  NativeDracoAttribute,
+  NativeDracoDecodeResult,
+  NativeDracoIndex,
+} from './native-host.js';
+export {
+  getNativeCodecHost,
+  hasNativeCodecHost,
+  registerNativeCodecHost,
+} from './native-host.js';
 export type {
   TranscodeCaps,
   TranscodeChannels,

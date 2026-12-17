@@ -1,4 +1,4 @@
-import type { EngineWorkspaceTarget, EngineWorkspaceProject, EngineWorkspaceProjectDocument, EngineWorkspaceProjectStatus, EngineWorkspaceAsset, EngineWorkspaceCameraResult, EngineWorkspaceAssetBinding, EngineWorkspaceTargetTools, EngineWorkspacePreviewDisplay, EngineWorkspacePreviewDisplayOptions } from '@forgeax/engine/app';
+import type { EngineWorkspaceTarget, EngineWorkspaceProject, EngineWorkspaceProjectDocument, EngineWorkspaceProjectStatus, EngineWorkspaceAsset, EngineWorkspaceCameraResult, EngineWorkspaceAssetBinding, EngineWorkspaceTargetTools, EngineWorkspacePreviewDisplay, EngineWorkspacePreviewDisplayOptions } from '@forgeax/engine/app/workspace';
 
 export type ViewportOutputMode =
   | 'lit'
@@ -35,8 +35,8 @@ export interface ViewportOutputInspection {
   readonly caveats: readonly ViewportOutputCaveat[];
 }
 import { createWorkspaceId } from './id.ts';
-export type { MaterialPreviewMesh, MaterialPreviewState } from '@forgeax/engine/app';
-export type { WorkspaceCloudMaterialInspection } from '@forgeax/engine/app';
+export type { MaterialPreviewMesh, MaterialPreviewState } from '@forgeax/engine/app/workspace';
+export type { WorkspaceCloudMaterialInspection } from '@forgeax/engine/app/workspace';
 export type { PresentationSnapshot, WorkspacePresentation } from './presentation.ts';
 import { serializeWorkspaceSceneSelection } from './scene-selection.ts';
 /** Optional display producer projection. Consumers must discover the operation before calling. */
@@ -44,7 +44,10 @@ export type WorkspacePreviewDisplayOptions = EngineWorkspacePreviewDisplayOption
 export type WorkspacePreviewDisplay = EngineWorkspacePreviewDisplay;
 
 export type WorkspaceTarget = Partial<EngineWorkspaceTarget> & Pick<EngineWorkspaceTarget, 'targetId'>;
-export type WorkspaceProject = EngineWorkspaceProject;
+export type WorkspaceProject = EngineWorkspaceProject & {
+  /** Mounted read-only `forge.json#assetLibraries` package specifiers. */
+  readonly assetLibraries?: readonly string[];
+};
 export type WorkspaceEntityInspection = Awaited<ReturnType<EngineWorkspaceTargetTools['inspect']>>;
 export type WorkspaceSceneTree = Awaited<ReturnType<EngineWorkspaceTargetTools['tree']>>;
 export type WorkspaceDdc = { state?: string; guid?: string; desiredKey?: string; receiptUrl?: string; hint?: string };
@@ -468,6 +471,7 @@ export function serializeWorkspaceProject(project: WorkspaceProject | null | und
     id: project.id,
     root: project.root,
     ...(project.assetRoots === undefined ? {} : { assetRoots: [...project.assetRoots] }),
+    ...(project.assetLibraries === undefined ? {} : { assetLibraries: [...project.assetLibraries] }),
     ...(project.name === undefined ? {} : { name: String(project.name) }),
     ...(project.revision === undefined ? {} : { revision: String(project.revision) }),
   };
@@ -675,4 +679,4 @@ export function serializeWorkspaceState(state: WorkspaceState): WorkspaceState {
     ...(state.thumbnailEpoch === undefined ? {} : { thumbnailEpoch: state.thumbnailEpoch }),
   });
 }
-export type { TextureViewInfo, TextureViewOptions } from '@forgeax/engine/app';
+export type { TextureViewInfo, TextureViewOptions } from '@forgeax/engine/app/texture-view';

@@ -2,6 +2,7 @@ import type { Asset } from '../asset-union-contracts.js';
 import { err, ok, type Result } from '../result.js';
 import { type SubsurfaceProfileAsset, subsurfaceProfileShape } from '../subsurface-profile.js';
 import {
+  lightFunctionContractViolation,
   type MaterialAsset,
   type MaterialParameter,
   type MaterialValue,
@@ -199,15 +200,23 @@ function validateValues(
   );
 }
 
-function mergeMaterial(parent: MaterialAsset, child: MaterialAsset): MaterialAsset {
-  const values: Record<string, MaterialValue> = {};
+function mergeMaterialValues(
+  parent: MaterialAsset,
+  child: MaterialAsset,
+): Record<string, MaterialValue> {
+  const values = new Map<string, MaterialValue>();
   for (const [name, value] of Object.entries(parent.values ?? {})) {
-    if (value !== null) values[name] = value;
+    if (value !== null) values.set(name, value);
   }
   for (const [name, value] of Object.entries(child.values ?? {})) {
-    if (value === null) delete values[name];
-    else values[name] = value;
+    if (value === null) values.delete(name);
+    else values.set(name, value);
   }
+  return Object.fromEntries(values);
+}
+
+function mergeMaterial(parent: MaterialAsset, child: MaterialAsset): MaterialAsset {
+  const values = mergeMaterialValues(parent, child);
   const particleInputs = parent.particleInputs ?? child.particleInputs;
   const staticSwitches = { ...parent.staticSwitches, ...child.staticSwitches };
   return {
@@ -222,6 +231,7 @@ function mergeMaterial(parent: MaterialAsset, child: MaterialAsset): MaterialAss
     ...(particleInputs === undefined ? {} : { particleInputs }),
     ...(parent.domain === undefined ? {} : { domain: parent.domain }),
     ...(parent.surface === undefined ? {} : { surface: parent.surface }),
+    ...(parent.lightFunction === undefined ? {} : { lightFunction: parent.lightFunction }),
     ...(Object.keys(values).length > 0 ? { values } : {}),
   };
 }
@@ -255,7 +265,34 @@ function materialAt(table: MaterialSource, id: string): MaterialAsset | undefine
 }
 
 function missingMaterialPass(material: MaterialAsset): boolean {
-  return material.domain !== 'decal' && !material.passes?.length;
+  return (
+    material.domain !== 'decal' && material.domain !== 'light-function' && !material.passes?.length
+  );
+}
+
+function validateLightFunctionRoot(
+  material: string,
+  asset: MaterialAsset,
+): Result<true, MaterialError> {
+  const reason = lightFunctionContractViolation(asset as unknown as Record<string, unknown>);
+  if (reason === undefined) return ok(true);
+  return err(
+    createMaterialError('material-light-function-contract-invalid', {
+      code: 'material-light-function-contract-invalid',
+      material,
+      reason,
+      action: 'repair-light-function-contract',
+    }),
+  );
+}
+
+function rootMaterialValues(values: MaterialAsset['values']): Record<string, MaterialValue> {
+  const valueMap = new Map<string, MaterialValue>();
+  for (const [name, value] of Object.entries(values ?? {})) {
+    if (name === '__proto__' || name === 'constructor' || name === 'prototype') continue;
+    if (value !== null) valueMap.set(name, value);
+  }
+  return Object.fromEntries(valueMap);
 }
 
 function resolveChain(
@@ -286,6 +323,8 @@ function resolveChain(
   }
   const parent = current.parent === undefined ? undefined : materialGuidText(current.parent);
   if (parent === undefined) {
+    const lightFunctionContract = validateLightFunctionRoot(id, current);
+    if (!lightFunctionContract.ok) return lightFunctionContract;
     if (missingMaterialPass(current)) {
       return err(
         createMaterialError('material-no-effective-pass', {
@@ -294,10 +333,7 @@ function resolveChain(
         }),
       );
     }
-    const values: Record<string, MaterialValue> = {};
-    for (const [name, value] of Object.entries(current.values ?? {})) {
-      if (value !== null) values[name] = value;
-    }
+    const values = rootMaterialValues(current.values);
     const effective = effectiveMaterialValues(current.parameters, values);
     const valid = validateValues(id, effective, current.parameters);
     if (!valid.ok) return valid;
@@ -330,6 +366,8 @@ function resolveChain(
   const valid = validateValues(id, current.values ?? {}, parentResult.value.asset.parameters);
   if (!valid.ok) return valid;
   const merged = mergeMaterial(parentResult.value.asset, current);
+  const mergedLightFunctionContract = validateLightFunctionRoot(id, merged);
+  if (!mergedLightFunctionContract.ok) return mergedLightFunctionContract;
   const parallax = validateParallaxNormal(
     id,
     effectiveMaterialValues(merged.parameters, merged.values),

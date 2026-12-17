@@ -1,22 +1,33 @@
 import { World } from '@forgeax/engine-ecs';
 import { mat4 } from '@forgeax/engine-math';
+import {
+  compileKernelRenderPipeline,
+  createKernelStandardPipeline,
+  createLightShaftsKernelFeature,
+  type KernelAssetApi,
+  type KernelOwnedAssetApi,
+  type KernelRenderFeature,
+  type KernelStandardPipelineFrame,
+  LIGHT_SHAFTS_PARAMS_BYTES,
+  LIGHT_SHAFTS_PASS_NAMES,
+  type LightShaftsFrameInput,
+  lightShaftsMaskSize,
+  ok,
+  packLightShaftsParams,
+  projectLightShaftSun,
+} from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
+import {
+  LIGHT_SHAFTS_BLUR_WGSL,
+  LIGHT_SHAFTS_COMPOSITE_WGSL,
+  LIGHT_SHAFTS_MASK_MSAA_WGSL,
+  LIGHT_SHAFTS_MASK_WGSL,
+} from '@forgeax/engine-shader';
 import { describe, expect, it } from 'vitest';
 import { Camera } from '../components';
 import { LIGHT_SHAFTS_BOUNDS, LightShafts, resolveLightShafts } from '../components/light-shafts';
-import {
-  LIGHT_SHAFTS_PARAMS_BYTES,
-  LIGHT_SHAFTS_PROGRAMS,
-  type LightShaftsFrameInput,
-  packLightShaftsParams,
-  projectLightShaftSun,
-} from '../features/light-shafts';
-import { LIGHT_SHAFTS_PASS_NAMES, lightShaftsMaskSize } from '../features/light-shafts-graph';
-import { StandardOutputStage, standardOutputStages } from '../pipeline/standard-output/layout';
-import type { RenderPipelineTopology } from '../render-pipeline';
 import { extractCameraSnapshots } from '../render-system-extract';
 import { setActiveCamera } from '../systems/active-camera';
-import { createStandardOutputPlan } from './helpers/standard-output-graph';
 
 function fixture() {
   const world = new World();
@@ -50,6 +61,22 @@ function project(
   const out = [Number.NaN, Number.NaN, Number.NaN];
   projectLightShaftSun(viewProjection, world, direction, out);
   return { u: out[0] ?? Number.NaN, v: out[1] ?? Number.NaN, fade: out[2] ?? Number.NaN };
+}
+
+function makeMockKernelAssets(): KernelAssetApi & KernelOwnedAssetApi {
+  let nextId = 1;
+  return {
+    registerShaderProgram: () => ok(nextId++ as never),
+    destroyShaderProgram: () => {},
+    createBuffer: () => ok(nextId++ as never),
+    writeBuffer: () => ok(undefined),
+    destroyBuffer: () => {},
+    createTexture: () => ok(nextId++ as never),
+    writeTexture: () => ok(undefined),
+    destroyTexture: () => {},
+    createSampler: () => ok(nextId++ as never),
+    destroySampler: () => {},
+  } as unknown as KernelAssetApi & KernelOwnedAssetApi;
 }
 
 describe('camera LightShafts', () => {
@@ -200,7 +227,7 @@ describe('light shaft sun projection', () => {
   });
 });
 
-describe('light shaft parameters and scheduling', () => {
+describe('light shaft parameters and render-kernel 4-pass graph scheduling', () => {
   const frame: LightShaftsFrameInput = {
     viewProjection: perspective(),
     cameraWorld: IDENTITY,
@@ -213,7 +240,7 @@ describe('light shaft parameters and scheduling', () => {
     temporalFrameIndex: 70,
   };
 
-  it('packs one parameter block shared by every program', () => {
+  it('packs one 64-byte parameter block shared by every shader program', () => {
     const { data } = fixture();
     const snapshot = resolveLightShafts({
       ...data(),
@@ -234,8 +261,14 @@ describe('light shaft parameters and scheduling', () => {
     packLightShaftsParams(snapshot.value, { ...frame, lightIntensity: 0 }, out);
     expect(out[2]).toBe(0);
     expect(Array.from(out.subarray(8, 11))).toEqual([0, 0, 0]);
-    for (const program of LIGHT_SHAFTS_PROGRAMS)
-      expect(program.params?.byteSize).toBe(LIGHT_SHAFTS_PARAMS_BYTES);
+    for (const wgsl of [
+      LIGHT_SHAFTS_MASK_WGSL,
+      LIGHT_SHAFTS_MASK_MSAA_WGSL,
+      LIGHT_SHAFTS_BLUR_WGSL,
+      LIGHT_SHAFTS_COMPOSITE_WGSL,
+    ]) {
+      expect(wgsl).toContain('struct LightShaftsParams');
+    }
   });
 
   it('runs the mask and both radial passes at ceil-half internal resolution', () => {
@@ -243,46 +276,76 @@ describe('light shaft parameters and scheduling', () => {
     expect(lightShaftsMaskSize({ width: 1, height: 1 })).toEqual({ width: 1, height: 1 });
   });
 
-  it('selects its output stage only for a camera with shafts', () => {
-    const base = {
-      clearOnly: false,
-      camera: { postProcessing: true, tonemap: 'aces-filmic', antialias: 'taa', bloom: 'off' },
-    } as unknown as RenderPipelineTopology;
-    expect(standardOutputStages(base) & StandardOutputStage.lightShafts).toBe(0);
-    const enabled = { ...base, camera: { ...base.camera, lightShafts: true } };
-    expect(standardOutputStages(enabled) & StandardOutputStage.lightShafts).not.toBe(0);
-    expect(
-      standardOutputStages({ ...enabled, camera: { ...enabled.camera, postProcessing: false } }),
-    ).toBe(0);
-  });
-
-  it('is a linear HDR stage after DoF and before Bloom and exposure', () => {
-    const request = {
-      temporal: true,
-      meter: true,
-      bloom: true,
-      dof: true,
-      lightShafts: true,
-      exposure: true,
-      whiteBalance: false,
-      lut: false,
-      fxaa: false,
+  it('compiles all 4 canonical passes on KernelRenderGraph after DoF and before Bloom/Tonemap', () => {
+    const assets = makeMockKernelAssets();
+    const shafts = createLightShaftsKernelFeature(assets, { enabled: true }).unwrap();
+    const dofStub: KernelRenderFeature<KernelStandardPipelineFrame> = {
+      name: 'kernel.depth-of-field',
+      stage: 'after-transparent',
+      before: ['standard-light-shafts'],
+      install(builder, targets) {
+        const src = targets.currentColor ?? targets.sceneColor;
+        const out = builder.createTexture('dof.out', { format: src.format });
+        if (!out.ok) return out;
+        const p = builder.addRasterPass('dof-composite', {
+          reads: [src],
+          colorAttachments: [
+            { target: out.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+          ],
+          encode() {},
+        });
+        if (!p.ok) return p;
+        targets.setCurrentColor?.(out.value);
+        return ok(undefined);
+      },
     };
-    const plan = createStandardOutputPlan(request);
-    const stages = plan.logicalStages;
-    expect(stages.indexOf('light-shafts')).toBe(stages.indexOf('dof') + 1);
-    expect(stages.indexOf('light-shafts')).toBeLessThan(stages.indexOf('bloom'));
-    expect(stages.indexOf('light-shafts')).toBeLessThan(stages.indexOf('exposure-white-balance'));
-    expect(plan.stageDomains.find((stage) => stage.name === 'light-shafts')).toEqual({
-      name: 'light-shafts',
-      input: 'linear-hdr',
-      output: 'linear-hdr',
-    });
-    expect(plan.incrementalResources).toEqual(expect.arrayContaining([...LIGHT_SHAFTS_PASS_NAMES]));
-    const disabled = createStandardOutputPlan({ ...request, lightShafts: false });
-    expect(disabled.logicalStages).not.toContain('light-shafts');
-    expect(disabled.incrementalBindings).toBe(plan.incrementalBindings - 15);
-    for (const name of LIGHT_SHAFTS_PASS_NAMES)
-      expect(disabled.incrementalResources).not.toContain(name);
+    try {
+      const compiled = compileKernelRenderPipeline(
+        createKernelStandardPipeline({
+          hdrFormat: 'rgba16float',
+          outputFormat: 'rgba8unorm',
+          headless: true,
+          supportsScene4Bgl: true,
+          hasShadowLight: false,
+          shadowAtlasDim: 0,
+          hasSkybox: false,
+          hasTransparent: false,
+          bloomEnabled: true,
+          fxaaEnabled: false,
+          hasDebugLines: false,
+          hasUiOverlay: false,
+          hasReadback: false,
+        }),
+        [shafts.feature, dofStub],
+        { surfaceSize: { width: 1281, height: 721 } },
+      ).unwrap();
+      const info = compiled.inspect();
+      const passNames = info.passes.map((p) => p.name);
+      for (const name of LIGHT_SHAFTS_PASS_NAMES) {
+        expect(passNames).toContain(name);
+      }
+      const idxDof = passNames.indexOf('dof-composite');
+      const idxMask = passNames.indexOf('standard-light-shafts-mask');
+      const idxFine = passNames.indexOf('standard-light-shafts-fine');
+      const idxBlur = passNames.indexOf('standard-light-shafts-blur');
+      const idxComp = passNames.indexOf('standard-light-shafts');
+      const idxBloom = passNames.findIndex((n) => n.includes('bloom'));
+      expect(idxDof).toBeLessThan(idxMask);
+      expect(idxMask).toBeLessThan(idxFine);
+      expect(idxFine).toBeLessThan(idxBlur);
+      expect(idxBlur).toBeLessThan(idxComp);
+      expect(idxComp).toBeLessThan(idxBloom);
+
+      for (const texName of [
+        'standard-light-shafts-mask.tex',
+        'standard-light-shafts-fine.tex',
+        'standard-light-shafts-blur.tex',
+      ]) {
+        const res = info.resources.find((r) => r.name === texName);
+        expect(res).toMatchObject({ width: 641, height: 361, format: 'rgba16float' });
+      }
+    } finally {
+      shafts.dispose();
+    }
   });
 });

@@ -12,6 +12,7 @@ import {
   BoxGeometry,
   BufferAttribute,
   Color,
+  CubeTexture,
   DataTexture,
   Mesh,
   MeshStandardMaterial,
@@ -34,6 +35,12 @@ import {
 } from 'three/src/Three.TSL.js';
 import { describe, expect, it } from 'vitest';
 import { ThreeDirectAssetCache } from '../direct/direct-asset-cache';
+import {
+  existingMaterialScalarsMatch,
+  extractMaterialProps,
+  resolveEffectiveEnvMapIntensity,
+  type ThreeMaterialLike,
+} from '../direct/direct-material-packing';
 import {
   packDirectNodeSurfaceExtraParams,
   prepareDirectNodeSurface,
@@ -253,8 +260,9 @@ describe('Opt8 ensureMaterial & cameraViewMatrix -> u_view.view_mat hot path', (
     expect(entry1?.lastCheckedEpoch).toBe(-1);
     expect(stats.ensureMaterialCalls).toBe(2);
 
-    // 4. Texture ref swap invalidates cleanly.
+    // 4. Texture ref swap invalidates cleanly under Three.js material.needsUpdate contract.
     texNode.value = texB;
+    mat.needsUpdate = true;
     assets.beginFrameEpoch();
     const entry5 = assets.validateCachedMaterialEntry(
       entry4 as NonNullable<typeof entry4>,
@@ -269,6 +277,7 @@ describe('Opt8 ensureMaterial & cameraViewMatrix -> u_view.view_mat hot path', (
 
     // 5. Geometry attribute signature mutation on the SAME BufferGeometry invalidates cleanly.
     geo.setAttribute('color', new BufferAttribute(new Float32Array(24 * 3), 3));
+    mat.needsUpdate = true;
     assets.beginFrameEpoch();
     const entry6 = assets.validateCachedMaterialEntry(
       entry5 as NonNullable<typeof entry5>,
@@ -298,6 +307,7 @@ describe('Opt8 ensureMaterial & cameraViewMatrix -> u_view.view_mat hot path', (
 
     // Bind rtTex into mat, then rebind rtTex to a new GPU TextureId -> must re-register!
     texNode.value = rtTex;
+    mat.needsUpdate = true;
     assets.beginFrameEpoch();
     const entryRt1 = assets.validateCachedMaterialEntry(
       entry6 as NonNullable<typeof entry6>,
@@ -321,8 +331,9 @@ describe('Opt8 ensureMaterial & cameraViewMatrix -> u_view.view_mat hot path', (
     expect(entryRt2).not.toBe(entryRt1);
     expect(stats.ensureMaterialCalls).toBeGreaterThan(callsBeforeRebind);
 
-    // 7. Root node change invalidates cleanly.
+    // 7. Root node change invalidates cleanly under Three.js material.needsUpdate contract.
     mat.colorNode = vec3(1, 0, 1);
+    mat.needsUpdate = true;
     assets.beginFrameEpoch();
     const entryRoot = assets.validateCachedMaterialEntry(
       entryRt2 as NonNullable<typeof entryRt2>,
@@ -436,5 +447,38 @@ describe('Opt8 ensureMaterial & cameraViewMatrix -> u_view.view_mat hot path', (
     assets.bindRenderTargetTexture(rt, 502 as TextureId);
     sink.syncScene(scene, 0, true);
     expect(stats.ensureMaterialCalls).toBeGreaterThan(callsAfterFirst);
+  });
+
+  it('matches Three.js materialEnvIntensity contract: ignores material.envMapIntensity when material.envMap is null and honors it when set', () => {
+    const mat = new MeshStandardMaterial({ color: 0x202020, roughness: 0.9, metalness: 0.0 });
+    mat.envMapIntensity = 0.65;
+
+    // Without a per-material envMap, scene.environmentIntensity owns IBL scaling -> pack 1.0.
+    expect(resolveEffectiveEnvMapIntensity(mat as ThreeMaterialLike)).toBe(1.0);
+    const propsNoEnv = extractMaterialProps(mat, mat as ThreeMaterialLike, false);
+    expect(propsNoEnv.envMapIntensity).toBe(1.0);
+
+    // Dirty check must stay clean when material.envMapIntensity changes while envMap is null.
+    const fakeEntry = {
+      ...propsNoEnv,
+      baseColor: [...propsNoEnv.baseColor],
+      emissive: [...propsNoEnv.emissive],
+      sheenColor: [...propsNoEnv.sheenColor],
+      uvTransform: [...propsNoEnv.uvTransform],
+    } as unknown as Parameters<typeof existingMaterialScalarsMatch>[0];
+    mat.envMapIntensity = 0.25;
+    expect(existingMaterialScalarsMatch(fakeEntry, mat as ThreeMaterialLike)).toBe(true);
+
+    // Attaching material.envMap switches effective intensity to material.envMapIntensity (0.25).
+    const cube = new CubeTexture();
+    mat.envMap = cube;
+    expect(resolveEffectiveEnvMapIntensity(mat as ThreeMaterialLike)).toBe(0.25);
+    expect(existingMaterialScalarsMatch(fakeEntry, mat as ThreeMaterialLike)).toBe(false);
+    const propsWithEnv = extractMaterialProps(mat, mat as ThreeMaterialLike, false);
+    expect(propsWithEnv.envMapIntensity).toBe(0.25);
+
+    // Removing material.envMap restores 1.0 cleanly.
+    mat.envMap = null;
+    expect(resolveEffectiveEnvMapIntensity(mat as ThreeMaterialLike)).toBe(1.0);
   });
 });

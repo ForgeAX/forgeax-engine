@@ -1,18 +1,24 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { PluginRealmSchema } from '@forgeax/engine-devkit/project';
 import {
   type ArtifactRef,
   defineCommand,
+  isPreviewArtifactRole,
   type JsonValue,
   operationCommandPath,
+  type PreviewArtifactManifest,
+  type PreviewArtifactRole,
   type ToolContribution,
   type ToolExecutionContext,
   type ToolJsonSchema,
   type ToolRealm,
   type ToolTerminal,
   toolJsonSchema,
+  validatePreviewArtifactManifest,
 } from '@forgeax/engine-tool-runtime';
 import { animationPlaybackSchema } from '../animation-playback.js';
+import type { PluginSourceInventory } from '../build/plugin-assets.js';
 import { executionWorkersSchema } from '../execution-workers.js';
 import { createOperationHistoryTools } from '../operation-history.js';
 import type { PlayContext } from '../play.js';
@@ -21,7 +27,7 @@ import {
   discoverRhiDebugOperations,
   type RhiDebugOperationDescriptor,
 } from '../rhi-debug/operations.js';
-import { type AssetAddOptions, completeCommand, failCommand } from '../types.js';
+import { type AssetAddOptions, type BuildOptions, completeCommand, failCommand } from '../types.js';
 import { createWorkspaceLiveTools, liveExecutionOptions } from '../workspace-live-tools.js';
 import { modelingContributions } from '../workspace-modeling-tools.js';
 import { createModelReplayTool } from './model-image-commands.js';
@@ -118,15 +124,75 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
   'project.import': schema({ ...root, path: string, json: boolean }, ['path']),
   'project.browse': rootPathJson,
   'project.init': schema({ ...root, ...props(boolean, 'install dryRun') }),
+  'project.build': schema({
+    ...root,
+    ...props(string, 'base outDir'),
+    target: enumStr(['browser', 'wechat', 'tauri', 'native']),
+    player: described(
+      boolean,
+      'With --target native: build the OS-independent game directory for the ForgeaX Player.',
+    ),
+    platform: enumStr(['windows', 'macos', 'linux']),
+    arch: enumStr(['x64', 'arm64']),
+    appid: described(string, 'WeChat Mini Game AppID; omitted uses tourist mode.'),
+    materialProfile: described(
+      enumStr(['webgpu-storage']),
+      'Validation-only storage-capable WebGPU raster build; omits portable fallback and ray programs.',
+    ),
+    htmlHead: described(
+      { ...string, minLength: 1 },
+      'Project-relative HTML head fragment applied before dist is sealed. Use inline content or absolute platform URLs.',
+    ),
+    sourcemap: described(
+      enumStr(['hidden']),
+      'Emit hidden source maps for the actual production bundles.',
+    ),
+    viewportDebugView: described(
+      boolean,
+      'Opt in to bundling the viewport debug output visualizer into the built game (default false; tree-shaken out when omitted).',
+    ),
+    json: boolean,
+    animation: animationPlaybackSchema,
+  }),
+  'asset.plugin.create': schema(
+    {
+      path: described(
+        string,
+        'New .pack.ts (same-file behavior by default) or .pack.json (requires module).',
+      ),
+      module: described(
+        string,
+        'Optional existing implementation module, relative to the Pack or an npm specifier.',
+      ),
+      export: described(
+        string,
+        'Named runtime export; defaults to plugin for same-file authoring, default for an existing module.',
+      ),
+      ...props(string, 'packageId sourceKey'),
+      config: {},
+      dryRun: boolean,
+      ...root,
+    },
+    ['path'],
+  ),
+  'asset.plugin.inspect': schema({ guid: string, ...root }),
+  'project.root.set': schema(
+    {
+      realm: { enum: PluginRealmSchema.options },
+      guid: { type: ['string', 'null'] },
+      ...root,
+    },
+    ['realm', 'guid'],
+  ),
   'project.check': rootJson,
   'project.test': rootJson,
   'project.package': schema({
     ...root,
     ...props(
       string,
-      'output publisher version channel nodeDist vcRuntime signThumbprint timestampUrl bundleId signIdentity notaryKeychainProfile',
+      'output publisher version channel nodeDist v8HostBinary vcRuntime signThumbprint timestampUrl bundleId signIdentity notaryKeychainProfile icon',
     ),
-    ...props(boolean, 'prepareOnly compress json'),
+    ...props(boolean, 'prepareOnly compress json portable'),
     format: enumStr(['web-zip', 'single-html', 'tauri', 'native']),
     platform: enumStr(['windows', 'macos', 'linux', 'android', 'ios']),
     arch: enumStr(['x64', 'arm64']),
@@ -226,7 +292,6 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
     { ...root, ...props(string, 'input name output'), maxAtlasSize: integer, json: boolean },
     ['input', 'name'],
   ),
-  'sdk.install': schema({ ...root, version: string }),
   'preview.analyze': rootArtifactJson,
   'profile.capture': schema({
     ...root,
@@ -256,16 +321,6 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
     requireUi: boolean,
     timeoutMs: positiveInteger,
   }),
-  'dev.pipelines.export': schema(
-    {
-      ...root,
-      ...liveIdentity,
-      output: string,
-      limits: schema(props(positiveInteger, 'outputBytes temporaryBytes entries')),
-      requestedOnly: boolean,
-    },
-    ['revision'],
-  ),
   'dev.reload': rootOnly,
   'dev.stop': rootOnly,
   'dev.eval': schema({ ...readyLive, code: string, timeoutMs: integer, lease: boolean }, [
@@ -277,14 +332,6 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
     name: string,
     limit: { type: 'integer', minimum: 1, maximum: 100 },
   }),
-  'dev.pick': schema(
-    {
-      ...readyLive,
-      x: described(number, 'Pixel column of the presented frame (0 = left), as in dev look PNGs.'),
-      y: described(number, 'Pixel row of the presented frame (0 = top), as in dev look PNGs.'),
-    },
-    ['x', 'y'],
-  ),
   'dev.camera.release': readyLiveOnly,
   'dev.camera.get': readyLiveOnly,
   'dev.camera.set': schema({
@@ -320,14 +367,18 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
       string,
       'WxH[,WxH...] CSS viewports, as for project play (headless dev page only); omit for the current size.',
     ),
-    hideUi: described(
-      boolean,
-      'Hide #game-ui while capturing so the image and metrics show the scene alone.',
-    ),
+    hideUi: described(boolean, 'Hide #game-ui while capturing so the image shows the scene alone.'),
     view: described(
       enumStr(['final', 'luminance']),
       'luminance also writes a pre-tonemap HDR luminance heat map banded in stops around the bloom threshold.',
     ),
+    samples: {
+      type: 'array',
+      maxItems: 32,
+      description:
+        "Pixels [x, y] of each returned view PNG (0,0 = top left). Each view returns the HDR value and the frontmost surface (entity, mesh, material, world hit; transparent surfaces included) under every pixel, read through that view's camera.",
+      items: { type: 'array', items: { type: 'integer', minimum: 0 }, minItems: 2, maxItems: 2 },
+    },
   }),
 };
 
@@ -514,11 +565,6 @@ const LIVE_COMMANDS: readonly (readonly [LiveControlOperation | 'status', string
     'Find scene entities',
     'Finds names and revision-bound references in the current World.',
   ],
-  [
-    'pick',
-    'Pick at a pixel',
-    'Reports the HDR sample and the frontmost surface (entity, mesh, material, world hit; transparent surfaces included) under one canvas pixel without changing the World.',
-  ],
   ['camera/release', 'Release observation camera', 'Returns control to the game camera.'],
   [
     'focus',
@@ -534,13 +580,13 @@ const LIVE_COMMANDS: readonly (readonly [LiveControlOperation | 'status', string
   [
     'look',
     'Look at live project',
-    'Waits for the edited revision, captures fresh frames and flags a renderer error or a flat frame.',
+    'Waits for the edited revision and captures fresh frames of the requested views, with optional pixel samples taken through each view.',
   ],
 ];
 
 const LIVE_EXAMPLES: Partial<Record<LiveControlOperation, JsonValue>> = {
   focus: { name: 'Player' },
-  pick: { x: 640, y: 360 },
+  look: { hideUi: true, samples: [[640, 360]] },
   eval: { revision: '<from dev status>', code: 'return simulation.execution.report()' },
 };
 
@@ -555,11 +601,49 @@ function isPreviewManifest(value: unknown): boolean {
   );
 }
 
+function buildOptionsError(options: BuildOptions): string | undefined {
+  if ((options.platform !== undefined || options.arch !== undefined) && options.target !== 'native')
+    return 'platform and arch belong to the native build target';
+  if (options.player === true && options.target !== 'native')
+    return 'player belongs to the native build target';
+  if (options.player === true && (options.platform !== undefined || options.arch !== undefined))
+    return 'a Player game directory is the same for every platform and arch';
+  if (options.appid !== undefined && !/^wx[0-9a-f]{16}$/.test(options.appid))
+    return 'appid must be wx followed by 16 hexadecimal characters';
+  if (options.appid !== undefined && options.target !== 'wechat')
+    return 'appid belongs to the wechat target';
+  if (options.materialProfile !== undefined && options.target === 'wechat')
+    return 'webgpu-storage materialProfile requires a desktop WebGPU target';
+  if (options.htmlHead !== undefined && options.htmlHead.trim().length === 0)
+    return 'htmlHead must be a non-empty project-relative file path';
+  return undefined;
+}
+
+function analyzePreviewManifest(
+  manifest: PreviewArtifactManifest,
+  required: readonly PreviewArtifactRole[] = [],
+): CommandValue {
+  if (!required.every(isPreviewArtifactRole))
+    return failCommand(
+      'tool-artifact-manifest-invalid',
+      'requested artifact roles to belong to the v2 preview artifact manifest',
+      'Request valid preview artifact roles (report, rhi-tape, capture, fresh-replay, profile-capture, contact-sheet).',
+      { reason: 'unsupported required artifact role' },
+    );
+  const validated = validatePreviewArtifactManifest(manifest, required);
+  if (!validated.ok) return { ok: false, error: validated.error };
+  const { identity, artifacts } = validated.value;
+  return completeCommand({
+    runId: identity.runId,
+    captureId: identity.captureId,
+    artifacts: artifacts.map(({ kind, digest }) => ({ kind, digest })),
+  });
+}
+
 async function runOfflinePreviewAnalysis(
   projectRoot: string,
   args: Record<string, unknown>,
 ): Promise<CommandValue> {
-  const { analyzePreviewArtifacts } = await import('./offline-analysis.js');
   const artifact =
     typeof args.artifact === 'string' ? resolve(projectRoot, args.artifact) : undefined;
   if (artifact === undefined)
@@ -609,8 +693,7 @@ async function runOfflinePreviewAnalysis(
       );
     }
   }
-  const analyzed = analyzePreviewArtifacts({ manifest: manifest as never });
-  return analyzed.ok ? { ok: true, value: analyzed.value } : { ok: false, error: analyzed.error };
+  return analyzePreviewManifest(manifest as PreviewArtifactManifest);
 }
 
 async function runAssetPreview(
@@ -637,7 +720,7 @@ async function runAssetPreview(
     );
   return commandTerminal(
     await nativePreview.runNativePreviewTool(
-      owner[2] as ToolContribution<unknown, unknown>,
+      owner.tool,
       { guid: args.guid },
       {
         signal: context.signal,
@@ -659,6 +742,7 @@ async function runAssetPreview(
 
 export function createUnifiedCommandContributions(
   projectRoot = process.cwd(),
+  takeInitialSources?: () => PluginSourceInventory | undefined,
 ): readonly ToolContribution[] {
   const live = ([operation, title, summary]: readonly [
     LiveControlOperation | 'status',
@@ -772,6 +856,53 @@ export function createUnifiedCommandContributions(
       ),
     ),
     ...createWorkspaceLiveTools(projectRoot),
+    command(
+      'project.build',
+      'Build project',
+      'Builds the project through the existing Vite and Pack authorities.',
+      async (args) => {
+        const options = rootArgs(projectRoot, args) as BuildOptions & { root: string };
+        const error = buildOptionsError(options);
+        if (error !== undefined)
+          return failCommand(
+            'tool-invalid-args',
+            error,
+            'Pass valid project build options and retry.',
+            {},
+          );
+        const { buildCommand } = await import('../commands.js');
+        const initialSources =
+          resolve(options.root) === resolve(projectRoot) ? takeInitialSources?.() : undefined;
+        return buildCommand(options, initialSources);
+      },
+    ),
+    command(
+      'asset.plugin.create',
+      'Create plugin asset',
+      'Creates a same-file .pack.ts behavior, or a Pack referencing an existing module.',
+      async (args) =>
+        (await import('../plugin-authoring.js')).pluginCreateCommand(
+          rootArgs(projectRoot, args) as never,
+        ),
+    ),
+    command(
+      'project.root.set',
+      'Set project root',
+      'References a plugin asset in one realm; null removes the root reference.',
+      async (args) =>
+        (await import('../plugin-authoring.js')).pluginRootCommand(
+          rootArgs(projectRoot, args) as never,
+        ),
+    ),
+    command(
+      'asset.plugin.inspect',
+      'Inspect project plugins',
+      'Inspects source plugin definitions and project root references.',
+      async (args) =>
+        (await import('../plugin-authoring.js')).pluginInspectCommand(
+          rootArgs(projectRoot, args) as never,
+        ),
+    ),
     ...PROJECT_COMMANDS.map(([id, title, summary, method]) =>
       command(id, title, summary, async (args) =>
         (await import('../commands.js'))[method](rootArgs(projectRoot, args)),
@@ -782,7 +913,7 @@ export function createUnifiedCommandContributions(
       'Open project in View',
       'Starts the installed Engine View and opens the selected project.',
       async (args, context) => {
-        const hostPack = await (await import('../sdk.js')).findBundledViewHost();
+        const hostPack = await (await import('../engine-authoring.js')).findBundledViewHost();
         if (hostPack === undefined)
           return failCommand(
             'tool-capability-unavailable',
@@ -828,13 +959,6 @@ export function createUnifiedCommandContributions(
       'Import asset',
       'Imports a source asset through the project asset authority.',
       async (args) => (await import('../assets.js')).assetAddCommand(rootArgs(projectRoot, args)),
-    ),
-    command(
-      'sdk.install',
-      'Install SDK',
-      'Installs an SDK into a project directory.',
-      async (args) =>
-        (await import('../sdk-install.js')).sdkInstallCommand(rootArgs(projectRoot, args)),
     ),
     command(
       'asset.preview',
@@ -918,28 +1042,172 @@ export function createUnifiedCommandContributions(
         })) as CommandValue,
       'host',
     ),
+    ...LIVE_COMMANDS.map(live),
     command(
-      'dev.pipelines.export',
-      'Export observed pipeline library',
-      'Writes the current device pipeline recipes and compilation receipt for startup preparation.',
+      'native.doctor',
+      'Inspect native runtime toolchain',
+      'Reports local V8 13.6 SDK cache, built Layer 1/2 V8 Host artifacts, mobile host templates, and Android SDK availability.',
       async (args) => {
-        const { exportPipelineLibrary } = await import('../pipeline-library-export.js');
-        return exportPipelineLibrary(projectRoot, {
-          revision: args.revision as string,
-          ...(typeof args.output === 'string' ? { output: args.output } : {}),
-          ...(args.limits === undefined
-            ? {}
-            : {
-                limits: args.limits as NonNullable<
-                  Parameters<typeof exportPipelineLibrary>[1]['limits']
-                >,
-              }),
-          ...(args.requestedOnly === true ? { requestedOnly: true } : {}),
+        const { inspectNativeToolchainDoctor } = await import('../native-host-scaffold.js');
+        return inspectNativeToolchainDoctor(rootArgs(projectRoot, args).root);
+      },
+      'host',
+      { schema: schema({ ...root, json: boolean }) },
+    ),
+    command(
+      'native.scan-node',
+      'Scan native bundle for node:* imports',
+      'Enforces the zero-node:* redline on a built JS bundle file or directory before packaging for V8 Host.',
+      async (args) => {
+        const targetPath = typeof args.path === 'string' ? args.path : undefined;
+        if (!targetPath)
+          return failCommand(
+            'tool-invalid-args',
+            '--path <bundle file or directory>',
+            'Pass --path <bundle> to scan for forbidden node:* imports.',
+          );
+        const { scanBundleForNodeImports } = await import('../native-host-scaffold.js');
+        return scanBundleForNodeImports(resolve(rootArgs(projectRoot, args).root, targetPath));
+      },
+      'host',
+      { schema: schema({ ...root, path: string, json: boolean }, ['path']) },
+    ),
+    command(
+      'native.scaffold-host',
+      'Scaffold mobile commercial host project',
+      'Generates a committable Android Gradle or iOS XcodeGen commercial host shell backed by forgeax-runtime.aar or ForgeaxRuntime.xcframework.',
+      async (args) => {
+        const platform =
+          args.platform === 'android' || args.platform === 'ios' ? args.platform : undefined;
+        const outputDir = typeof args.output === 'string' ? args.output : undefined;
+        const bundleId = typeof args.bundleId === 'string' ? args.bundleId : undefined;
+        const appName = typeof args.appName === 'string' ? args.appName : undefined;
+        if (!platform || !outputDir || !bundleId || !appName)
+          return failCommand(
+            'tool-invalid-args',
+            '--platform <android|ios> --output <dir> --bundle-id <com.studio.game> --app-name <Name>',
+            'Pass platform, output, bundleId, and appName to scaffold a mobile commercial host.',
+          );
+        const selectedRoot = rootArgs(projectRoot, args).root;
+        const { scaffoldMobileCommercialHost } = await import('../native-host-scaffold.js');
+        return scaffoldMobileCommercialHost({
+          platform,
+          outputDir: resolve(selectedRoot, outputDir),
+          bundleId,
+          appName,
+          ...(typeof args.version === 'string' ? { version: args.version } : {}),
+          ...(typeof args.runtimeArtifact === 'string'
+            ? { runtimeArtifactPath: resolve(selectedRoot, args.runtimeArtifact) }
+            : {}),
         });
       },
       'host',
-      { capabilities: ['live-instance', 'world-observation'] },
+      {
+        schema: schema(
+          {
+            ...root,
+            platform: enumStr(['android', 'ios']),
+            output: string,
+            bundleId: string,
+            appName: string,
+            version: string,
+            runtimeArtifact: string,
+            json: boolean,
+          },
+          ['platform', 'output', 'bundleId', 'appName'],
+        ),
+      },
     ),
-    ...LIVE_COMMANDS.map(live),
+    command(
+      'xr.doctor',
+      'Inspect OpenXR toolchain and devices',
+      'Reports Android SDK/NDK/JDK, Rust aarch64-linux-android target, OpenXR flavor manifests, build/verify scripts, and online ADB emulators/headsets.',
+      async (args) => {
+        const { inspectXrToolchainDoctor } = await import('../xr-commands.js');
+        return inspectXrToolchainDoctor(rootArgs(projectRoot, args).root);
+      },
+      'host',
+      { schema: schema({ ...root, json: boolean }) },
+    ),
+    command(
+      'xr.build-apk',
+      'Build signed OpenXR Android APK',
+      'Cross-compiles libforgeax_native_runtime.so (aarch64-linux-android, openxr-vulkan) and builds a signed vendor-neutral OpenXR 1.1 APK.',
+      async (args) => {
+        const { buildXrAndroidApk } = await import('../xr-commands.js');
+        return buildXrAndroidApk({
+          root: rootArgs(projectRoot, args).root,
+          ...(args.flavor === 'openxr-generic' || args.flavor === 'openxr-pico'
+            ? { flavor: args.flavor }
+            : {}),
+          ...(typeof args.out === 'string' ? { out: args.out } : {}),
+          ...(typeof args.workDir === 'string' ? { workDir: args.workDir } : {}),
+          ...(typeof args.release === 'boolean' ? { release: args.release } : {}),
+          ...(typeof args.device === 'string' ? { device: args.device } : {}),
+          ...(typeof args.launch === 'boolean' ? { launch: args.launch } : {}),
+          ...(typeof args.packageId === 'string' ? { packageId: args.packageId } : {}),
+        });
+      },
+      'host',
+      {
+        schema: schema({
+          ...root,
+          flavor: enumStr(['openxr-generic', 'openxr-pico']),
+          out: string,
+          workDir: string,
+          release: boolean,
+          device: string,
+          launch: boolean,
+          packageId: string,
+          json: boolean,
+        }),
+      },
+    ),
+    command(
+      'xr.verify',
+      'Verify OpenXR runtime on emulator or headset',
+      'Installs/launches the OpenXR APK on an explicit ADB target or emulator, collects structured FORGEAX_XR_TELEMETRY, enforces Tier 2/3 acceptance gates, and writes JSON + HTML reports.',
+      async (args) => {
+        const { verifyXrDevice } = await import('../xr-commands.js');
+        return verifyXrDevice({
+          root: rootArgs(projectRoot, args).root,
+          ...(typeof args.device === 'string' ? { device: args.device } : {}),
+          ...(typeof args.autoEmulator === 'boolean' ? { autoEmulator: args.autoEmulator } : {}),
+          ...(typeof args.apk === 'string' ? { apk: args.apk } : {}),
+          ...(typeof args.build === 'boolean' ? { build: args.build } : {}),
+          ...(args.flavor === 'openxr-generic' || args.flavor === 'openxr-pico'
+            ? { flavor: args.flavor }
+            : {}),
+          ...(args.tier === 'auto' || args.tier === 'tier2' || args.tier === 'tier3'
+            ? { tier: args.tier }
+            : {}),
+          ...(args.scene === 'smoke' || args.scene === 'kernel' ? { scene: args.scene } : {}),
+          ...(typeof args.passthrough === 'boolean' ? { passthrough: args.passthrough } : {}),
+          ...(typeof args.duration === 'number' ? { duration: args.duration } : {}),
+          ...(typeof args.minFrames === 'number' ? { minFrames: args.minFrames } : {}),
+          ...(typeof args.outDir === 'string' ? { outDir: args.outDir } : {}),
+          ...(typeof args.keepRunning === 'boolean' ? { keepRunning: args.keepRunning } : {}),
+        });
+      },
+      'host',
+      {
+        schema: schema({
+          ...root,
+          device: string,
+          autoEmulator: boolean,
+          apk: string,
+          build: boolean,
+          flavor: enumStr(['openxr-generic', 'openxr-pico']),
+          tier: enumStr(['auto', 'tier2', 'tier3']),
+          scene: enumStr(['smoke', 'kernel']),
+          passthrough: boolean,
+          duration: integer,
+          minFrames: integer,
+          outDir: string,
+          keepRunning: boolean,
+          json: boolean,
+        }),
+      },
+    ),
   ] as readonly ToolContribution[];
 }

@@ -1,11 +1,10 @@
 import { GameLookOrder, GamePickShootOrder } from "../../src/system-order";
 import { InputFrameStartScan } from "@forgeax/engine-input";
 import { defineSystem, Update, type EntityHandle, type World } from '@forgeax/engine-ecs';
-import { pick, viewportToWorld } from '@forgeax/engine-picking';
+import { pick, viewportToWorld } from '@forgeax/engine-runtime/picking';
 import type { InputSnapshot } from '@forgeax/engine-input';
-import { inState } from '@forgeax/engine-state';
 import type { HudHandle, ViewMode } from './hud';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 import { GameplayInput, PlayerBodyPart, PlayerMotion } from './components/gameplay';
 import { resolveShotDirection } from './gameplay-aim';
 
@@ -28,7 +27,7 @@ export function installGameplayInput(ctx: GameplayInputContext): void {
 
   const gameLook = defineSystem({ sets: [GameLookOrder],
     name: 'game-look',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     queries: [] as const,
     after: [InputFrameStartScan],
     fn: () => {
@@ -55,7 +54,7 @@ export function installGameplayInput(ctx: GameplayInputContext): void {
 
   const gamePickShoot = defineSystem({ sets: [GamePickShootOrder],
     name: 'game-pick-shoot',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     queries: [] as const,
     after: [InputFrameStartScan],
     fn: () => {

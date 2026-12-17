@@ -102,7 +102,6 @@ const isolatedChildProjects = new Set([
   '@forgeax/engine-devkit',
   '@forgeax/engine-render',
   '@forgeax/engine-vite-plugin-pack',
-  '@forgeax/engine-rhi-wgpu',
   '@forgeax/engine-runtime',
 ]);
 // Run 41202344079 left two eight-partition lanes at the 45-minute job bound,
@@ -136,8 +135,9 @@ const projectPartitions = new Map([
       weight: 945,
     },
   ],
-  ['@forgeax/engine-devkit', { count: 2, weight: 685, coverageOnly: true }],
-  ['@forgeax/engine-render', { count: 2, weight: 755, coverageOnly: true }],
+  ['@forgeax/engine-devkit', { count: 4, weight: 340, coverageOnly: true }],
+  ['@forgeax/engine-render', { count: 8, weight: 195, coverageOnly: true }],
+  ['@forgeax/engine-runtime', { count: 2, weight: 310, coverageOnly: true }],
 ]);
 const devkitNativeWorkers = {
   project: '@forgeax/engine-devkit',
@@ -194,17 +194,6 @@ const isolatedCoverageFileSets = [
     project: '@forgeax/engine-three',
     files: ['packages/three/src/__tests__/api-audit.test.ts'],
     batch: 'source-contracts',
-    weight: 30,
-  },
-  {
-    // Run 43758622089 crossed this unchanged 30 s admission bound while the
-    // broad Runtime child overlapped Modeling. Keep the whole Null-RHI case
-    // with the existing serial CPU contracts; no source cooking or GPU lease.
-    project: '@forgeax/engine-runtime',
-    files: ['packages/runtime/src/__tests__/gtao-deferred-admission.integration.test.ts'],
-    batch: 'source-contracts',
-    batchReceiptLabel:
-      '@forgeax/engine-app,@forgeax/engine-codec,@forgeax/engine-three:packages/app/__tests__/builtin-systems.test.ts,packages/codec/scripts/__tests__/fetch-basis.test.mjs,packages/three/src/__tests__/api-audit.test.ts',
     weight: 30,
   },
   {
@@ -274,27 +263,6 @@ const isolatedCoverageFileSets = [
     weight: 240,
   },
   {
-    // Retain both workloads in the existing exclusive child. The direct
-    // Surface case in run 44402862972 timed out with seven shader workers;
-    // account for its real material cooks with the bounded source compiler.
-    project: '@forgeax/engine-render',
-    files: [
-      'packages/render/src/__tests__/gpu-driven-batch-topology-pbr.unit.test.ts',
-      'packages/render/src/__tests__/direct-shadow-preparation.integration.test.ts',
-    ],
-    weight: 90,
-    sourceCompilation: true,
-    packagesOnly: true,
-  },
-  {
-    // Run 40653718555 crossed the unchanged 5 s budget while hashing the
-    // complete 30 + 3 MiB source-identity oracle beside platform coverage.
-    // Preserve the whole file; this exclusive placement weight is an estimate.
-    project: '@forgeax/engine-rhi-webgpu',
-    files: ['packages/rhi-webgpu/src/__tests__/pipeline-library.unit.test.ts'],
-    weight: 15,
-  },
-  {
     // Runs 40643748921 and 40646042246 contended cold production cooking and irradiance recovery
     // with instrumented Shader children on eight CPUs. Keep the full files and
     // their 30 s / 5 s deadlines; this is a placement estimate, not a new timing receipt.
@@ -302,24 +270,9 @@ const isolatedCoverageFileSets = [
     // beside Modeling. Keep their complete files in this same cold-producer owner.
     project: '@forgeax/engine-render',
     files: [
-      'packages/render/src/__tests__/gpu-driven-production.integration.test.ts',
-      'packages/render/src/__tests__/raytracing/probe-global.unit.test.ts',
-      'packages/render/src/__tests__/direct-preparation.integration.test.ts',
-      'packages/render/src/__tests__/vertex-color-program.integration.test.ts',
-      // Run 44024988647 crossed the unchanged 30/60/120-second cold cooker
-      // bounds beside broad instrumented Render/Modeling work. Retain every
-      // complete file in this existing exclusive producer owner.
       'packages/render/src/__tests__/mesh-builder-stock-material-inputs.integration.test.ts',
-      'packages/render/src/__tests__/skin-candidate-host.unit.test.ts',
-      'packages/render/src/__tests__/standard-scene-data-runtime.integration.test.ts',
       'packages/render/src/__tests__/planar-receiver-routing.unit.test.ts',
-      'packages/render/src/__tests__/raytracing/renderer-diffuse-retained.unit.test.ts',
-      'packages/render/src/raytracing/__tests__/scene-field-projection.integration.test.ts',
     ],
-    // Retain the original two-file timing identity; the extra cooking work is
-    // an explicit reservation, not a restamped historical measurement.
-    receiptLabel:
-      'packages/render/src/__tests__/gpu-driven-production.integration.test.ts,packages/render/src/__tests__/raytracing/probe-global.unit.test.ts',
     weight: 100,
     // Added reservations are forecasts, not timing samples of this larger owner.
     reservationWeight: 520,
@@ -376,13 +329,6 @@ const isolatedCoverageFileSets = [
     project: '@forgeax/engine-scene',
     files: ['packages/scene/src/__tests__/flat-propagation.contract.test.ts'],
     weight: 10,
-  },
-  {
-    // The same run's real 50k cold admission/prepare took 8.679 s while the
-    // eight-project Scene/compiler child ran beside it (previous run 4.458 s).
-    project: '@forgeax/engine-render',
-    files: ['packages/render/src/__tests__/managed-production-batches.unit.test.ts'],
-    weight: 25,
   },
   {
     // Keep the cold compiler and Worker parity cases exclusive, with their
@@ -499,7 +445,6 @@ const isolatedCoverageFileSets = [
     files: [
       'packages/ecs/src/__tests__/errors.unit.test.ts',
       'packages/ecs/src/__tests__/source-scan.unit.test.ts',
-      'packages/ecs/scripts/__tests__/grep-no-string-view-import.test.mjs',
     ],
     weight: 10,
   },
@@ -541,17 +486,6 @@ const isolatedCoverageFileSets = [
     // not yet a CI measurement.
     files: ['packages/devkit/src/__tests__/project-play.e2e.test.ts'],
     weight: 120,
-  },
-  {
-    // Run 37342840315 exceeded both 5 s GI fixture budgets while this child
-    // shared eight CPUs with DevKit. Keep the real compiler fixtures exclusive;
-    // its complete isolated cost is included below.
-    project: '@forgeax/engine-render',
-    files: [
-      'packages/render/src/__tests__/raytracing/diffuse-gi.unit.test.ts',
-      'packages/render/src/__tests__/raytracing/gi-view.unit.test.ts',
-    ],
-    weight: 70,
   },
   {
     // Run 44190189587 crossed both original 15 s Standard/Skin cold-cook
@@ -621,6 +555,17 @@ export function isExclusiveCoverageGroup(group) {
   // an unrelated instrumented child consume their CPU/memory headroom.
   return group.files.length > 0;
 }
+
+export function isExclusiveUnitGroup(group) {
+  // Uninstrumented unit shards have no V8 coverage memory pressure; retain
+  // exclusivity only for GPU-lease, cold shader-compilation, and contract batches.
+  return (
+    group.gpuLease === true ||
+    group.sourceCompilation === true ||
+    group.batch === 'source-contracts' ||
+    group.batch === 'scriptable-publications'
+  );
+}
 // Current complete project costs from run 41215740814 raise the retained
 // medians from CI runs 38313136540 and 38316658619, excluding
 // isolated files. Allocate each child's measured import/coverage/cleanup overhead
@@ -631,8 +576,7 @@ const coverageProjectWeights = new Map([
   ['@forgeax/engine-animation', 75],
   ['@forgeax/engine-app', 220],
   ['@forgeax/engine-assets-runtime', 160],
-  ['@forgeax/engine-audio', 15],
-  ['@forgeax/engine-audio-webaudio', 20],
+  ['@forgeax/engine-audio', 35],
   ['@forgeax/engine-codec', 65],
   ['@forgeax/engine-devkit', 1180],
   ['@forgeax/engine-ecs', 55],
@@ -643,13 +587,11 @@ const coverageProjectWeights = new Map([
   ['@forgeax/engine-import', 55],
   ['@forgeax/engine-input', 35],
   ['@forgeax/engine-math', 30],
-  ['@forgeax/engine-net', 40],
-  ['@forgeax/engine-net-websocket', 15],
+  ['@forgeax/engine-net', 55],
   ['@forgeax/engine-pack', 165],
   ['@forgeax/engine-physics-rapier2d', 15],
   ['@forgeax/engine-physics-rapier3d', 90],
   ['@forgeax/engine-platform-wechat', 30],
-  ['@forgeax/engine-preview', 15],
   ['@forgeax/engine-profiler', 15],
   ['@forgeax/engine-render', 1100],
   ['@forgeax/engine-rhi-debug', 40],
@@ -664,7 +606,7 @@ const coverageProjectWeights = new Map([
   ['@forgeax/engine-ui-blitz', 30],
   ['@forgeax/engine-vfx', 20],
   ['@forgeax/engine-vfx-compiler', 20],
-  ['@forgeax/engine-vfx-render', 35],
+  ['@forgeax/engine-vfx', 35],
   // Complete ordinary child in run 41579286478: 383.91 s, including imports.
   ['@forgeax/engine-vite-plugin-pack', 385],
   // The full-project 1120 s forecast included the now-isolated source builds.
@@ -832,12 +774,36 @@ function validateTypecheckOnlyOptions(options) {
 // so the chunks and timing identities of the eighty-project prefix stay stable.
 // They have no Vitest project and are dropped from every command line.
 export const retiredCoverageProjects = Object.freeze([
+  '@forgeax/engine-audio-webaudio',
+  '@forgeax/engine-dawn-node',
+  '@forgeax/engine-ddc',
+  '@forgeax/engine-debug-draw',
   '@forgeax/engine-dsh',
+  '@forgeax/engine-graphics-extras',
+  '@forgeax/engine-host',
   '@forgeax/engine-intelligence',
   '@forgeax/engine-intelligence-dsh',
   '@forgeax/engine-intelligence-fake',
   '@forgeax/engine-interaction',
+  '@forgeax/engine-naga',
+  '@forgeax/engine-net-websocket',
   '@forgeax/engine-npc',
+  '@forgeax/engine-path',
+  '@forgeax/engine-picking',
+  '@forgeax/engine-platform-browser',
+  '@forgeax/engine-preview',
+  '@forgeax/engine-project',
+  '@forgeax/engine-rhi',
+  '@forgeax/engine-rhi-wgpu-native',
+  '@forgeax/engine-skinning',
+  '@forgeax/engine-state',
+  '@forgeax/engine-vfx-render',
+  '@forgeax/engine-wgpu-wasm',
+  '@forgeax/engine-rhi-null',
+  '@forgeax/engine-rhi-wgpu',
+  '@forgeax/engine-rhi-webgpu',
+  '@forgeax/engine-vite-plugin-rhi-debug',
+  '@forgeax/engine-wgpu-node',
 ]);
 
 /** Roster names that still own a Vitest project. */
@@ -906,7 +872,9 @@ export function projectGroups(projects, size) {
       }
     }
     if (sharedProjects.length) groups.push(sharedProjects);
-    return groups;
+    // Retired names keep their roster position so chunks stay stable, but a child with no
+    // runnable project would carry no --project selector and run the whole workspace.
+    return groups.filter((projects) => runnableProjects(projects).length > 0);
   });
 }
 
@@ -943,6 +911,7 @@ function coalesceCoverageBatches(groups) {
     if (!entry) {
       const combined = {
         ...group,
+        batch,
         projects: [],
         files: [],
         weight: 0,
@@ -1036,7 +1005,6 @@ export function coverageGroups(
         ),
       };
     })
-    .filter(({ files }) => !files.every((file) => deferredCoverage.has(file)))
     .flatMap((group) => {
       if (
         !projects.includes('@forgeax/engine-water') ||
@@ -1062,7 +1030,12 @@ export function coverageGroups(
           packagesOnly: true,
         },
       ];
-    });
+    })
+    .map((group) => ({
+      ...group,
+      files: group.files.filter((file) => !deferredCoverage.has(file)),
+    }))
+    .filter(({ files }) => files.length > 0);
   const excludes = [...fileSets.flatMap(({ files }) => files), ...deferredCoverage];
   const groups = projectGroups(projects, size).flatMap((group) => [
     {
@@ -1251,7 +1224,7 @@ export function scheduledGroupOrder(
   // Local native admission remains last so queued GPU work cannot hold up CPU work.
   const phase = (index) => {
     if (localGpuLease && isNative(index)) return 2;
-    if (!coverage) return 0;
+    if (!coverage) return isExclusiveUnitGroup(groups[index]) ? -1 : 0;
     const group = groups[index];
     const file = group.files?.[0];
     if (file === materialStandardAliasFile || file === materialSchemaReuseFile) return -1;
@@ -1534,11 +1507,10 @@ function hasCoverageChildSlot(inputs, assignment, index, shard) {
 
 // Broad project halves span jobs; fine partitions retain both spread quotas
 // and source headroom while complete-child placement balances measured work.
-function admitsCoverageWorkerPolicy(group, shard, shardCount) {
-  // Run 43693841655 spent 1233.27 s importing/executing 559 Render files
-  // on a one-worker job. Jobs zero/two already admit two ordinary workers;
-  // use that existing budget without increasing concurrency or case bounds.
-  return shardCount !== 4 || group.requiresTwoWorkerJob !== true || shard === 0 || shard === 2;
+function admitsCoverageWorkerPolicy(_group, _shard, _shardCount) {
+  // All four unit-tests shards run with --max-workers=2; spread partitioned
+  // render, devkit, and runtime shards evenly across every job.
+  return true;
 }
 
 function canPlaceCoverageGroup(groups, assignment, index, shard, shardCount) {
@@ -2457,7 +2429,7 @@ export function coverageGroupMaxWorkers(
   groupConcurrency,
   availableBytes = resources.memoryBytes,
 ) {
-  if (!options.coverage) return options.maxWorkers;
+  if (!options.coverage) return isExclusiveUnitGroup(group) ? 1 : options.maxWorkers;
   if (isExclusiveCoverageGroup(group)) return 1;
   const requested =
     group.shard && group.projects.length === 1 && group.projects[0] === '@forgeax/engine-modeling'
@@ -2916,7 +2888,7 @@ async function main(options) {
   const runsTypecheck = options.coverage && options.typecheck && options.shardIndex === 0;
   const resources = runnerResources();
   const groupConcurrency = groupExecutionConcurrency(options, resources);
-  const scheduling = `${options.coverage ? 'weighted-longest-first' : 'stable'}${localGpuLease ? '+native-last' : ''}`;
+  const scheduling = `${options.coverage ? 'weighted-longest-first' : 'exclusive-first+weighted'}${localGpuLease ? '+native-last' : ''}`;
   const plan = `[vitest] group concurrency=${groupConcurrency}, scheduling=${scheduling}, shard=${options.shardIndex + 1}/${options.shardCount}, groups=${selectedGroups.length}/${groups.length} (requested=${options.groupConcurrency}, typecheck=${runsTypecheck ? 'on' : 'off'}, cpus=${resources.cpus}, memoryBytes=${resources.memoryBytes})\n`;
   if (options.dryRun) {
     process.stderr.write(plan);
@@ -2960,7 +2932,9 @@ async function main(options) {
       groups: selectedGroups,
       concurrency: groupConcurrency,
       order: groupOrder,
-      isExclusive: isExclusiveCoverageGroup,
+      // Uninstrumented unit shards have no V8 coverage memory pressure; retain
+      // exclusivity only for GPU-lease, cold shader-compilation, and contract batches.
+      isExclusive: options.coverage ? isExclusiveCoverageGroup : isExclusiveUnitGroup,
       canOverlap: (group) => {
         if (!options.coverage) return true;
         const available = availableRunnerMemory(resources);
@@ -2997,6 +2971,9 @@ async function main(options) {
           groupConcurrency,
           availableRunnerMemory(resources),
         );
+        const exclusive = options.coverage
+          ? isExclusiveCoverageGroup(group)
+          : isExclusiveUnitGroup(group);
         const shaderWorkers = group.sourceCompilation
           ? coverageSourceCompilerBudget(
               group,
@@ -3006,7 +2983,7 @@ async function main(options) {
           : shaderCompileWorkers(
               resources,
               process.env.FORGEAX_SHADER_COMPILE_WORKERS,
-              (isExclusiveCoverageGroup(group) ? 1 : groupConcurrency) * maxWorkers,
+              (exclusive ? 1 : groupConcurrency) * maxWorkers,
             );
         const runBrowserCommandImpl =
           group.gpuLease && localGpuLease

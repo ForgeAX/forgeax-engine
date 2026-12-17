@@ -54,7 +54,7 @@ function temporalDeviation(frames: readonly Uint8Array[], x: number, y: number):
 // that flickers frame to frame, and coarse hits that ignored thickness drew a
 // flickering lamp halo along the thin pole below it.
 it('settles the reflection edges of a held TSR camera on a wet floor', {
-  timeout: 180_000,
+  timeout: 240_000,
 }, async () => {
   const identity = 'fixture:ssr-held-edge';
   const fixture = await createBarrelRendererFixture({

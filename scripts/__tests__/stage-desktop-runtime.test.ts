@@ -41,7 +41,7 @@ function stagingFixture() {
     writeFileSync(join(root, 'forgeax-engine-assets', asset, 'asset.txt'), asset);
   }
   for (const [directory, files] of [
-    ['wgpu-wasm', ['wgpu_wasm.js', 'wgpu_wasm_bg.wasm']],
+    ['render-wasm', ['render_wasm.js', 'render_wasm_bg.wasm']],
     ['fbx', ['fbx-wasm.mjs', 'fbx-wasm.wasm']],
     ['codec', ['basis_transcoder.mjs', 'basis_transcoder.wasm']],
   ] as const) {
@@ -77,11 +77,11 @@ describe('Engine desktop common producer', () => {
     expect(existsSync(join(output, 'editor/packages/engine/templates/sample/main.ts'))).toBe(true);
     expect(
       existsSync(
-        join(output, 'engine/node_modules/@forgeax/engine-wgpu-wasm/pkg/wgpu_wasm_bg.wasm'),
+        join(output, 'engine/node_modules/@forgeax/engine-render-wasm/pkg/render_wasm_bg.wasm'),
       ),
     ).toBe(true);
     for (const path of [
-      'engine/node_modules/@forgeax/engine-wgpu-wasm/pkg/wgpu_wasm_bg.wasm',
+      'engine/node_modules/@forgeax/engine-render-wasm/pkg/render_wasm_bg.wasm',
       'engine/node_modules/@forgeax/engine-fbx/pkg/fbx-wasm.wasm',
       'engine/node_modules/@forgeax/engine-codec/pkg/basis_transcoder.wasm',
       'engine/node_modules/@forgeax/engine-codec/pkg/encode/basis_encoder.wasm',

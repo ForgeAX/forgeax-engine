@@ -9,12 +9,7 @@ import {
 } from '@forgeax/engine-scene/internal';
 import type { PreparedExtractContext } from '../render-system-extract';
 import { meshSourceComponents, prepareMeshSourceSteps } from './prepared-mesh-source';
-import {
-  MeshSourceStage,
-  type MeshSourceStageInput,
-  type StagedMeshSource,
-  StagedMeshSourceError,
-} from './staged-mesh-source';
+import { type MeshSourceStageInput, StagedMeshSourceError } from './staged-mesh-source';
 
 /** Source-realm ECS capture. Its observations never leave this realm. */
 export class LocalMeshSource implements MeshSourceStageInput {
@@ -104,14 +99,5 @@ export class LocalMeshSource implements MeshSourceStageInput {
   dispose(): void {
     this.stopGuard?.dispose();
     this.stopGuard = this.stopMembers = this.stopCandidate = undefined;
-  }
-}
-
-export class LocalMeshSourceStage
-  extends MeshSourceStage<LocalMeshSource>
-  implements StagedMeshSource
-{
-  acceptSource(next: SceneRosterObservation) {
-    return this.transitionSource((input) => input.advance(next));
   }
 }

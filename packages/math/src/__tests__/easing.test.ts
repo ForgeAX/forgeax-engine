@@ -107,3 +107,46 @@ describe('easing.elasticInOut', () => {
     expect(elasticInOut(0.65)).toBeGreaterThan(1);
   });
 });
+
+describe('easing in/out family', () => {
+  const family = [
+    easing.linear,
+    easing.quadIn,
+    easing.quadOut,
+    easing.quadInOut,
+    easing.cubicIn,
+    easing.cubicOut,
+    easing.sineInOut,
+    easing.expoOut,
+    easing.backOut,
+    easing.bounceOut,
+  ];
+
+  it('pins both endpoints and clamps outside [0, 1]', () => {
+    for (const ease of family) {
+      expect(ease(0)).toBeCloseTo(0, 12);
+      expect(ease(1)).toBeCloseTo(1, 12);
+      expect(ease(-3)).toBeCloseTo(0, 12);
+      expect(ease(3)).toBeCloseTo(1, 12);
+    }
+  });
+
+  it('matches the reference curves at sampled points', () => {
+    expect(easing.linear(0.3)).toBe(0.3);
+    expect(easing.quadIn(0.5)).toBeCloseTo(0.25, 12);
+    expect(easing.quadOut(0.5)).toBeCloseTo(0.75, 12);
+    expect(easing.quadInOut(0.25)).toBeCloseTo(0.125, 12);
+    expect(easing.quadInOut(0.75)).toBeCloseTo(0.875, 12);
+    expect(easing.cubicIn(0.5)).toBeCloseTo(0.125, 12);
+    expect(easing.cubicOut(0.5)).toBeCloseTo(0.875, 12);
+    expect(easing.sineInOut(0.5)).toBeCloseTo(0.5, 12);
+    expect(easing.expoOut(0.5)).toBeCloseTo(1 - 2 ** -5, 12);
+    expect(easing.bounceOut(0.5)).toBeCloseTo(0.765625, 12);
+  });
+
+  it('overshoots only where the curve says so', () => {
+    expect(easing.backOut(0.6)).toBeGreaterThan(1);
+    for (const ease of family.filter((entry) => entry !== easing.backOut))
+      for (let t = 0; t <= 1; t += 0.05) expect(ease(t)).toBeLessThanOrEqual(1 + 1e-12);
+  });
+});

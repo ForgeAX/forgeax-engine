@@ -3,8 +3,8 @@ import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
 import type { NurbsSurface } from '../nurbs';
 import { sel } from '../selectors';
-import { type TrimRegion, trimSheet } from '../trim';
 import { uvOverlapPairs } from '../uv-overlap';
+import { type TrimRegion, trimSheet } from './helpers/trim';
 
 function rect(x0: number, w: number, h: number): NurbsSurface {
   return {

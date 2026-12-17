@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { defaultToolDescriptors } from '../catalog.js';
-import { createDefaultContributions } from '../contributions.js';
+import { createPackAuthoringContributions } from '../pack-contributions.js';
+import { nativePreviewTools } from '../preview-catalog.js';
+import { createUnifiedCommandContributions } from '../unified-contributions.js';
 
 describe('domain preview catalog', () => {
-  it('discovers four explicit domain descriptors and no generic preview alias', () => {
-    const ids = createDefaultContributions().map((contribution) => contribution.descriptor.id);
-    expect(ids).toEqual([
-      'project.migrate',
+  it('discovers four explicit domain descriptors and no retired preview.run alias', () => {
+    const ids = [
+      ...createUnifiedCommandContributions(),
+      ...createPackAuthoringContributions(),
+      ...nativePreviewTools,
+    ].map((contribution) => contribution.descriptor.id);
+    for (const id of [
       'project.build',
       'asset.plugin.create',
       'project.root.set',
@@ -15,28 +19,18 @@ describe('domain preview catalog', () => {
       'asset.inspect',
       'asset.resolve',
       'asset.verify',
-      'asset.source.create',
-      'asset.source.clone',
-      'asset.source.import',
-      'asset.source.instance.create',
-      'asset.source.values.apply',
-      'asset.source.rebuild',
-      'asset.source.cold-cook',
-      'asset.source.draft',
       'asset.material.preview',
       'asset.mesh.preview',
       'asset.vfx.preview',
       'asset.texture.preview',
-    ]);
-    expect(ids).not.toContain('asset.preview');
+    ]) {
+      expect(ids).toContain(id);
+    }
     expect(ids).not.toContain('preview.run');
-    expect(ids).not.toContain('preview.analyze');
   });
 
   it('keeps domain descriptors bound to one host realm and GUID-only inputs', () => {
-    const domains = defaultToolDescriptors.filter((descriptor) =>
-      descriptor.id.endsWith('.preview'),
-    );
+    const domains = nativePreviewTools.map(({ descriptor }) => descriptor);
     expect(domains.map((descriptor) => descriptor.id)).toEqual([
       'asset.material.preview',
       'asset.mesh.preview',

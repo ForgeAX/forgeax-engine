@@ -47,21 +47,10 @@ export function createWorkspaceLiveTools(defaultRoot?: string): readonly ToolCon
           code: { type: 'string' },
           output: { type: 'string' },
           checkpoint: { type: 'string' },
-          name: { type: 'string' },
-          ref: { type: 'string' },
           lease: { type: 'boolean' },
           readyTimeoutMs: { type: 'integer', minimum: 0 },
-          limit: { type: 'integer', minimum: 1, maximum: 100 },
-          distance: { type: 'number' },
-          lens: { type: 'object' },
-          exposure: { type: 'object' },
           requireUi: { type: 'boolean' },
           entity: { type: 'number' },
-          x: { type: 'number' },
-          y: { type: 'number' },
-          position: { type: 'array', items: { type: 'number' } },
-          target: { type: 'array', items: { type: 'number' } },
-          up: { type: 'array', items: { type: 'number' } },
         },
       },
       outputSchema: {},
@@ -82,23 +71,9 @@ export function createWorkspaceLiveTools(defaultRoot?: string): readonly ToolCon
       );
     }),
     defineTool(descriptor('status'), (args) => json(liveDevStatus(root(args), { snapshot: true }))),
-    ...(
-      [
-        'observe',
-        'reload',
-        'stop',
-        'capture',
-        'verify',
-        'eval',
-        'find',
-        'pick',
-        'focus',
-        'camera/get',
-        'camera/set',
-        'camera/release',
-      ] as const
-    ).map((operation) =>
-      defineTool(descriptor(operation.replace('/', '.')), (args) =>
+    // A sealed run is driven and checked, not explored: scene inspection goes through `eval`.
+    ...(['observe', 'reload', 'stop', 'capture', 'verify', 'eval'] as const).map((operation) =>
+      defineTool(descriptor(operation), (args) =>
         json(liveDevControl(root(args), operation, args, { snapshot: true })),
       ),
     ),

@@ -144,11 +144,13 @@ export function readMaterialContent(source: AssetReader, handle: number) {
 export * from './internal/retention-budget.js';
 export {
   adoptWithMeshRanges,
+  bindReceivedAsset,
   runtimeAssetReference,
   runtimeAssetRegistry,
   runtimeAssetSource,
   runtimeAssets,
   runtimeMaterialDeclaration,
+  unbindReceivedAsset,
 } from './internal/runtime-assets.js';
 export {
   completeEmbeddedMaterial,

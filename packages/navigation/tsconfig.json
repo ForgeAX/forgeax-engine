@@ -36,5 +36,8 @@
     {
       "path": "../physics-rapier3d"
     }
+  ],
+  "exclude": [
+    "src/**/__tests__/**/*.ts"
   ]
 }

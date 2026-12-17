@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { PATTERN_CASES } from '../../../examples/brep-pattern/render';
 import { buildLoftShowcase } from '../../../examples/loft/showcase.ts';
-import { booleanSolids } from '../boolean';
-import { box, cylinder } from '../build';
-import { housing } from '../housing';
+import { box, cylinder, housing } from '../build';
 import { measure } from '../measure';
+import { booleanSolids } from '../ops';
 import { quadrangulate } from '../quad';
 import type { Shape } from '../types';
 

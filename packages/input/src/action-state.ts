@@ -12,12 +12,14 @@ import type { GamepadAxisIndex, GamepadButtonIndex, InputBackendSample } from '.
 // ─── Types ───────────────────────────────────────────────────────
 
 /**
- * Closed 4-member discriminant union for mapping raw input sources to actions.
+ * Closed discriminant union for mapping raw input sources to actions.
  * The `type` field is the discriminant; consumers switch on it with no `default`
  * branch (AC-08b: TypeScript checks exhaustiveness at compile time).
  */
 export type ActionBinding =
   | { readonly type: 'key'; readonly key: string }
+  /** Physical key position (`KeyboardEvent.code`), independent of the keyboard layout. */
+  | { readonly type: 'code'; readonly code: string }
   | { readonly type: 'mouseButton'; readonly button: 0 | 1 | 2 }
   | { readonly type: 'gamepadButton'; readonly button: GamepadButtonIndex }
   | {
@@ -30,7 +32,16 @@ export type ActionBinding =
        * - `-1`: contributes max(0, -value) (negative direction, e.g. left stick).
        */
       readonly sign?: 1 | -1;
-    };
+    }
+  /** One direction of a named virtual axis (on-screen stick or a configured virtual joystick). */
+  | {
+      readonly type: 'virtualAxis';
+      readonly name: string;
+      readonly axis: 'x' | 'y';
+      readonly sign: 1 | -1;
+    }
+  /** A named on-screen button written through `VirtualControls.setButton`. */
+  | { readonly type: 'virtualButton'; readonly name: string };
 
 /**
  * An action definition in the InputMap: a semantic name + one or more bindings
@@ -109,33 +120,60 @@ function applyDeadzone(rawAbs: number, deadzone: number): number {
  * Extract the raw contribution from a single binding against the sample.
  * Returns the raw magnitude before the action-level deadzone.
  *
- * - Digital types (key/mouseButton/gamepadButton): rawAbs = 1.0 if pressed, 0 otherwise.
- * - Analog type (gamepadAxis): rawAbs = max(0, |value| or max(0, value*sign)).
- *   For gamepadAxis, aggregates across ALL connected standardMapping slots (D-9).
+ * - Digital types (key/code/mouseButton/gamepadButton/virtualButton): 1.0 if pressed, 0 otherwise.
+ * - Analog types (gamepadAxis/virtualAxis): the magnitude in the bound direction, in [0, 1].
  */
+function gamepadButtonContribution(button: GamepadButtonIndex, sample: InputBackendSample) {
+  for (const slot of sample.gamepads ?? []) {
+    if (slot.standardMapping && slot.pressed.has(button)) return 1;
+  }
+  return 0;
+}
+
+/** Largest magnitude across all connected standard-mapping slots (D-9). */
+function gamepadAxisContribution(
+  axis: GamepadAxisIndex,
+  sign: 1 | -1 | undefined,
+  sample: InputBackendSample,
+): number {
+  let maxRawAbs = 0;
+  for (const slot of sample.gamepads ?? []) {
+    if (!slot.standardMapping) continue;
+    const rawAxis = slot.axes[axis];
+    const v = sign === undefined ? Math.abs(rawAxis) : Math.max(0, rawAxis * sign);
+    if (v > maxRawAbs) maxRawAbs = v;
+  }
+  return maxRawAbs;
+}
+
+function virtualAxisContribution(
+  name: string,
+  axis: 'x' | 'y',
+  sign: 1 | -1,
+  sample: InputBackendSample,
+): number {
+  for (const virtual of sample.virtualAxes ?? []) {
+    if (virtual.name === name) return Math.min(1, Math.max(0, virtual[axis] * sign));
+  }
+  return 0;
+}
+
 function bindingContribution(binding: ActionBinding, sample: InputBackendSample): number {
   switch (binding.type) {
     case 'key':
       return sample.downKeys.has(binding.key) ? 1 : 0;
+    case 'code':
+      return sample.downCodes?.has(binding.code) === true ? 1 : 0;
     case 'mouseButton':
       return sample.buttons[binding.button] === true ? 1 : 0;
-    case 'gamepadButton': {
-      for (const slot of sample.gamepads ?? []) {
-        if (slot.standardMapping && slot.pressed.has(binding.button)) return 1;
-      }
-      return 0;
-    }
-    case 'gamepadAxis': {
-      let maxRawAbs = 0;
-      for (const slot of sample.gamepads ?? []) {
-        if (!slot.standardMapping) continue;
-        const rawAxis = slot.axes[binding.axis];
-        const v =
-          binding.sign === undefined ? Math.abs(rawAxis) : Math.max(0, rawAxis * binding.sign);
-        if (v > maxRawAbs) maxRawAbs = v;
-      }
-      return maxRawAbs;
-    }
+    case 'virtualButton':
+      return sample.virtualButtons?.has(binding.name) === true ? 1 : 0;
+    case 'gamepadButton':
+      return gamepadButtonContribution(binding.button, sample);
+    case 'gamepadAxis':
+      return gamepadAxisContribution(binding.axis, binding.sign, sample);
+    case 'virtualAxis':
+      return virtualAxisContribution(binding.name, binding.axis, binding.sign, sample);
   }
 }
 

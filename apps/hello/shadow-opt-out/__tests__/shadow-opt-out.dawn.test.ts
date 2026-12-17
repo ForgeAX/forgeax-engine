@@ -20,7 +20,7 @@ import type { AssetHandle } from '@forgeax/engine-types';
 import { Transform } from '@forgeax/engine-scene';
 
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer, ShadowParticipation } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { Materials } from '@forgeax/engine-render';
 import type { Renderer } from '@forgeax/engine-render';
 
@@ -174,7 +174,10 @@ describe('shadow-opt-out AC-17 dawn (ShadowParticipation + cutout)', () => {
         return;
       }
       const canvas = createMockCanvas(WIDTH, HEIGHT);
-      const created = await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: manifestUrl });
+      const created = await createKernelCompatRenderer(canvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: { shaderManifestUrl: manifestUrl },
+      });
       if (!created.ok) throw created.error;
       expect(created.ok).toBe(true);
       const {renderer, assets} = created.value;

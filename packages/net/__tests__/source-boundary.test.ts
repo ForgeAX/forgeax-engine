@@ -14,11 +14,11 @@ describe('M16 recovery baseline', () => {
   it('freezes package ownership, public exports, and cohesion observations', () => {
     const baseline = collectRecoveryBaseline();
 
-    expect(baseline.packageOwnership).toHaveLength(3);
+    expect(baseline.packageOwnership).toHaveLength(2);
     expect(baseline.packageOwnership.flatMap((entry) => entry.paths)).toEqual(
       expect.arrayContaining([
         'packages/net/src/session',
-        'packages/net-websocket/src/node.ts',
+        'packages/net/src/websocket/node.ts',
         'apps/multiplayer-snake/src/client.ts',
       ]),
     );
@@ -26,11 +26,7 @@ describe('M16 recovery baseline', () => {
     expect(baseline.publicExports).toEqual([
       expect.objectContaining({
         packageName: '@forgeax/engine-net',
-        entries: expect.arrayContaining(['NetEndpoint', 'NetSession', 'ReplicaCoordinator']),
-      }),
-      expect.objectContaining({
-        packageName: '@forgeax/engine-net-websocket',
-        entries: ['./browser', './node'],
+        entries: expect.arrayContaining(['NetEndpoint', 'NetSession', 'ReplicaCoordinator', './websocket', './websocket/node']),
       }),
     ]);
   });

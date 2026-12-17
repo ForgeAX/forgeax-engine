@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { validateColorDomainConnection } from '../../../../../../packages/render-graph/src/pipeline/color-value-domain';
+import { validateColorDomainConnection } from '../../../src/contracts/color-value-domain';
 
 describe('HDR transparent PBR analytic case', () => {
   it('blends a non-black destination in linear HDR', () => {

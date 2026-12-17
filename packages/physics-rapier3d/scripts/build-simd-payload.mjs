@@ -36,6 +36,17 @@ export async function buildSimdPayload({ root, work, bindings, staged, cache, ru
   await cp(join(work, 'js'), js, { recursive: true });
   for (const name of ['rapier_wasm3d.js', 'rapier_wasm3d.d.ts', 'rapier_wasm3d_bg.wasm'])
     await cp(join(wasm, name), join(js, name));
+  {
+    const simdGluePath = join(js, 'rapier_wasm3d.js');
+    const simdGlue = await readFile(simdGluePath, 'utf8');
+    const rewritten = simdGlue.replace(
+      "new URL('rapier_wasm3d_bg.wasm', import.meta.url)",
+      "undefined",
+    );
+    if (rewritten === simdGlue)
+      throw new Error('Expected wasm-bindgen default URL in rapier_wasm3d.js');
+    await writeFile(simdGluePath, rewritten);
+  }
   await writeFile(
     join(js, 'init.ts'),
     `import initWasm from './rapier_wasm3d.js';

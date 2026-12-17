@@ -236,6 +236,14 @@ fn trace_sampled_cloud_lit(
     lighting.phase.z, dot(direction, lighting.directionToLight));
   let skyLight = cloud_sky_light(lighting.skyAmbient, lighting.environment.y > 0.5,
     lighting.illuminance, distantSky);
+  // Each octave changes scattering and extinction linearly. The view/light
+  // phase, scales and shadow factors have the same values at every midpoint.
+  let octaveScale = cloud_optical_octaves(1.0, vec3f(1.0),
+    basePhase, lighting.multipleScattering.x, lighting.multipleScattering.y,
+    lighting.multipleScattering.z, u32(lighting.multipleScattering.w), false, true);
+  let occlusion = clamp(lighting.multipleScattering.y, 0.0, 1.0);
+  let shadowScale = vec3f(1.0, occlusion,
+    select(occlusion * occlusion * occlusion, occlusion * occlusion, useBeerMap));
 
   for (var index = 0u; index < count; index += 1u) {
     traversed += 1u;
@@ -292,29 +300,23 @@ fn trace_sampled_cloud_lit(
             body, wrapSampler, settings, lighting);
         }
       }
-      let octaves = cloud_optical_octaves(medium.extinctionPerMeter, medium.albedo,
-        basePhase, lighting.multipleScattering.x, lighting.multipleScattering.y,
-        lighting.multipleScattering.z, u32(lighting.multipleScattering.w), false, true);
       var source = vec3f(0.0);
+      let scattering = medium.extinctionPerMeter * medium.albedo;
       let solar = cloud_solar_light(lighting.atmosphere, cameraPositionMeters + offsetMeters,
         lighting.groundSolar.rgb, lighting.directionToLight, lighting.skyAmbient.w > 0.5,
         lighting.environment.x > 0.5, solarTransmittance, wrapSampler);
       let sky = skyLight * medium.materialAO;
       for (var octave = i32(lighting.multipleScattering.w); octave >= 0; octave -= 1) {
-        let optical = octaves[u32(octave)];
-        let tau = optical.extinctionPerMeter * stepMeters;
+        let scale = octaveScale[u32(octave)];
+        let tau = medium.extinctionPerMeter * scale.extinctionPerMeter * stepMeters;
         let removed = cloud_one_minus_beer(tau, exp(-tau));
         var integral = stepMeters;
         if tau > 0.0 { integral *= removed / tau; }
-        var octaveTau = cloud_shadow_ray_octave_tau(lightTau,
-          lighting.multipleScattering.y, u32(octave));
-        if useBeerMap {
-          octaveTau = cloud_shadow_map_octave_tau(lightTau, lighting.multipleScattering.y, u32(octave));
-        }
-        let sunT = exp(-octaveTau);
-        source += optical.scatteringPerMeter * lighting.illuminance * solar *
-          (sunT * optical.phase * integral);
-        if octave == 0 { source += (medium.emissivePerMeter + optical.scatteringPerMeter * sky) * integral; }
+        let sunT = exp(-lightTau * shadowScale[u32(octave)]);
+        let octaveScattering = scattering * scale.scatteringPerMeter;
+        source += octaveScattering * lighting.illuminance * solar *
+          (sunT * scale.phase * integral);
+        if octave == 0 { source += (medium.emissivePerMeter + octaveScattering * sky) * integral; }
       }
       segment.radiance = source;
     }

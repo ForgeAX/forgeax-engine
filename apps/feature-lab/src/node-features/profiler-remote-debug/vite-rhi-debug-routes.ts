@@ -8,7 +8,7 @@ import {
   RHITAPE_MIME,
   selectCaptureProvider,
   vitePluginRhiDebug,
-} from '@forgeax/engine/vite-plugin-rhi-debug';
+} from '@forgeax/engine/rhi-debug/vite';
 import { defineFeature } from '../../lab/feature';
 
 type Middleware = (req: unknown, res: unknown, next: () => void) => Promise<void> | void;

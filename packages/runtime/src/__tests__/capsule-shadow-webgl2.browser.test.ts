@@ -6,16 +6,13 @@ import {
   DirectionalLight,
   ShadowParticipation,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRendererHost } from '../../../render/src/construct-renderer';
-import { loadRhiPack } from '../backend-selection';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import {
   buildCapsuleScene,
   CAPSULE_SHADOW_SIZE,
@@ -25,6 +22,7 @@ import {
 } from './capsule-shadow.fixture';
 import { compactTape } from './compact-tape.fixture';
 import { luminanceRgba16f } from './contact-shadow.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 const DIRECTORY = 'artifacts/ci-focus/capsule-shadow-webgl2';
@@ -41,21 +39,14 @@ it('replaces Forward skinned cascades with posed capsule visibility on WebGL2', 
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = CAPSULE_SHADOW_SIZE;
   document.body.append(canvas);
-  const recorder = attachRecorder(wgpu).unwrap();
+  const recording = recordKernelDevice(canvas, 'wgpu-webgl2');
   const host = renderValue(
-    await constructRendererHost(
-      canvas,
-      undefined,
-      { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
-      loadRhiPack(
-        { ...recorder.backend },
-        {
-          resolveSurfaceDevice: (device) =>
-            ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-        },
-      ),
-    ),
+    await createKernelCompatRenderer(canvas, {
+      ...recording.options,
+      bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
+    }),
   );
+  renderValue(await host.initialization);
   const { renderer, assets } = host;
   const world = new World({ assets });
   const scene = buildCapsuleScene(world, assets, false);
@@ -95,10 +86,10 @@ it('replaces Forward skinned cascades with posed capsule visibility on WebGL2', 
     };
   };
   const captureFrame = async (name: string) => {
-    const capture = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const capture = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     await draw();
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     const tape = compactTape((await capture).unwrap());
     await save(`${name}.rhitape`, tape.bytes);
     return buildFrameModel(decodeTape(tape.bytes).unwrap());
@@ -198,8 +189,8 @@ it('replaces Forward skinned cascades with posed capsule visibility on WebGL2', 
     throw cause;
   } finally {
     unsubscribe();
-    renderer.dispose();
-    (await recorder.dispose()).unwrap();
+    await renderer.dispose();
+    await recording.dispose();
     canvas.remove();
   }
 });

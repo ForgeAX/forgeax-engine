@@ -1,6 +1,26 @@
-export * from './constrained-field';
-export type { FeatureConstraint, FeatureDeviation } from './features';
-export * from './field-quads';
-export * from './integer-flow';
-export type { QuadQuality } from './quality';
-export * from './remesh';
+import '@forgeax/modeling-kernel/wasm';
+
+export {
+  type AlignmentStats,
+  type ConstrainedField,
+  type ConstrainedFieldOptions,
+  type ConstrainedFieldReport,
+  constrainedFaceField,
+  type FeatureConstraint,
+  type FeatureDeviation,
+  type FieldQuadsOptions,
+  type FieldQuadsReport,
+  type FieldQuadsResult,
+  fieldQuads,
+  type IntegerEdgeOffset,
+  type IntegerFlowOptions,
+  type IntegerFlowReport,
+  type IntegerFlowResult,
+  type QuadFaceProvenance,
+  type QuadQuality,
+  type QuadRemeshOptions,
+  type QuadRemeshReport,
+  type QuadRemeshResult,
+  quadRemesh,
+  solveIntegerOffsets,
+} from './remesh';

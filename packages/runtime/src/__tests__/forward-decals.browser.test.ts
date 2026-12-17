@@ -1,13 +1,10 @@
 import { encodePng } from '@forgeax/engine-image/png';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { verifyDecals } from './decals.fixture';
 import { base64Bytes } from './helpers/forward-gtao-capture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 
 it.each([
   'webgpu',
@@ -18,26 +15,22 @@ it.each([
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 128;
   document.body.append(canvas);
-  const replayCanvas = backend === 'wgpu-webgl2' ? document.createElement('canvas') : undefined;
-  const replayBackend = backend === 'webgpu' ? webgpu : wgpu;
-  const recorder = attachRecorder(replayBackend).unwrap();
-  const created = await constructRuntimeRendererHost(canvas, {
-    rhi: recorder.backend.rhi,
-    rhiInstrumentation: {
-      resolveSurfaceDevice: (device) =>
-        ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-    },
+  const recording = recordKernelDevice(canvas, backend);
+  const created = await createKernelCompatRenderer(canvas, {
+    ...recording.options,
   });
   if (!created.ok) {
     canvas.remove();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     throw created.error;
   }
   try {
+    const initialized = await created.value.initialization;
+    if (!initialized.ok) throw initialized.error;
     expect(created.value.renderer.inspect().capabilities.backendKind).toBe(backend);
     await verifyDecals(
       created.value.renderer,
-      recorder,
+      recording.recorder,
       async (name, bytes) => {
         const prefix = `artifacts/webgl2-six/decals/${backend}-${name}`;
         await commands.writeFile(prefix, base64Bytes(bytes), 'base64');
@@ -50,12 +43,10 @@ it.each([
       },
       60,
       'forward',
-      { backend: replayBackend, compatibleSurface: replayCanvas },
     );
   } finally {
     await created.value.renderer.dispose();
-    (await recorder.dispose()).unwrap();
-    replayCanvas?.remove();
+    await recording.dispose();
     canvas.remove();
   }
 });

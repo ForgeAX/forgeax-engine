@@ -1,10 +1,12 @@
 import {
   ALL_FILTER_FAMILIES,
   FILTERABLE_ASSET_KINDS,
+  LIBRARIES_ROOT_PATH,
   assetFileFamilyOf,
   compareItems,
-  dirOfPath,
+  matchesAssetKindFilter,
   matchesSearch,
+  parentFolderPath,
 } from './format';
 import type {
   CBAsset,
@@ -132,7 +134,7 @@ export function deriveViewItems({
   const searchActive = query !== '';
   const kindFilterActive = activeKinds.size > 0;
   const labeledFiles = files.map(withKindLabel);
-  const revealed = labeledFiles.find(file => file.path === revealPath && dirOfPath(file.path) === currentPath);
+  const revealed = labeledFiles.find(file => file.path === revealPath && parentFolderPath(file.path, file.librarySpecifier) === currentPath);
   const matchesSourceFamily = (file: CBFile) => activeFamilies.has(file.family)
     || (file.isAssetPackage && activeFamilies.has('pack'));
   const matchesAssetFamily = (asset: CBAsset) => {
@@ -141,7 +143,11 @@ export function deriveViewItems({
   };
 
   const foldersInPath = folders
-    .filter((folder) => dirOfPath(folder.path) === currentPath)
+    .filter((folder) => {
+      const parent = parentFolderPath(folder.path, folder.librarySpecifier);
+      if (parent === currentPath) return true;
+      return currentPath === '' && searchActive && parent === LIBRARIES_ROOT_PATH;
+    })
     .filter(() => activeFamilies.size === 0 || activeFamilies.has('dir'))
     .filter((folder) => {
       if (!query) return true;
@@ -152,7 +158,11 @@ export function deriveViewItems({
     .toSorted((a, b) => compareItems(a, b, 'name', sortState.dir));
 
   const filesInPath = labeledFiles
-    .filter((file) => dirOfPath(file.path) === currentPath)
+    .filter((file) => {
+      if (parentFolderPath(file.path, file.librarySpecifier) === currentPath) return true;
+      if (searchActive && currentPath === LIBRARIES_ROOT_PATH && file.librarySpecifier) return true;
+      return false;
+    })
     .filter((file) => file === revealed || activeFamilies.size === 0
       || matchesSourceFamily(file) || file.assets.some(matchesAssetFamily))
     .filter((file) => file === revealed || !query || matchesSearch(file, query))
@@ -165,7 +175,7 @@ export function deriveViewItems({
       if (file === revealed) continue;
       let addedHtml = false;
       for (const asset of file.assets) {
-        if (seen.has(asset.guid) || !activeKinds.has(asset.kind)) continue;
+        if (seen.has(asset.guid) || !matchesAssetKindFilter(asset.kind, activeKinds)) continue;
         if (activeFamilies.size > 0 && !matchesAssetFamily(asset)
           && !(file.isAssetPackage && activeFamilies.has('pack'))
           && !(matchesSourceFamily(file) && !file.isAssetPackage)) continue;
@@ -221,9 +231,69 @@ export function deriveViewItems({
       continue;
     }
     items.push(file);
-    if (searchActive || expandedPacks.has(file.path)) items.push(...file.assets);
+    if (searchActive) {
+      const sourceMatchesSearch = file.name.toLowerCase().includes(query) || file.path.toLowerCase().includes(query);
+      items.push(...(sourceMatchesSearch ? file.assets : file.assets.filter((asset) => matchesSearch(asset, query))));
+    } else if (expandedPacks.has(file.path)) {
+      items.push(...file.assets);
+    }
   }
   return { foldersInPath, filesInPath, viewItems: items, searchActive, kindFilterActive };
+}
+
+export interface LibrarySearchSummary {
+  matchCount: number;
+  libraries: string[];
+  targetPath: string;
+}
+
+/** Count visible library matches for a search query so project-scoped views can offer a one-click jump. */
+export function findLibrarySearchMatches({
+  files,
+  searchQuery,
+  activeFamilies,
+  activeKinds,
+}: {
+  files: readonly CBFile[];
+  searchQuery: string;
+  activeFamilies: ReadonlySet<CBFilterFamily>;
+  activeKinds: ReadonlySet<string>;
+}): LibrarySearchSummary {
+  const query = searchQuery.trim().toLowerCase();
+  if (!query) return { matchCount: 0, libraries: [], targetPath: LIBRARIES_ROOT_PATH };
+  const matchesSourceFamily = (file: CBFile) => activeFamilies.has(file.family)
+    || (file.isAssetPackage && activeFamilies.has('pack'));
+  const matchesAssetFamily = (asset: CBAsset) => {
+    const family = assetFileFamilyOf(asset.kind);
+    return family !== undefined && activeFamilies.has(family);
+  };
+  let matchCount = 0;
+  const libraries = new Set<string>();
+  const parentPaths = new Set<string>();
+  for (const file of files) {
+    if (!file.librarySpecifier) continue;
+    if (activeFamilies.size > 0 && !matchesSourceFamily(file) && !file.assets.some(matchesAssetFamily)) continue;
+    if (!matchesSearch(file, query)) continue;
+    const sourceMatchesSearch = file.name.toLowerCase().includes(query) || file.path.toLowerCase().includes(query);
+    if (activeKinds.size > 0) {
+      const matchedAssets = file.assets.filter(asset => matchesAssetKindFilter(asset.kind, activeKinds)
+        && (sourceMatchesSearch || matchesSearch(asset, query)));
+      if (matchedAssets.length === 0) continue;
+      matchCount += matchedAssets.length;
+    } else if (file.assets.length > 0) {
+      const matchedAssets = sourceMatchesSearch
+        ? file.assets
+        : file.assets.filter(asset => matchesSearch(asset, query));
+      matchCount += Math.max(1, matchedAssets.length);
+    } else {
+      matchCount += 1;
+    }
+    libraries.add(file.librarySpecifier);
+    parentPaths.add(parentFolderPath(file.path, file.librarySpecifier));
+  }
+  const uniqueParents = [...parentPaths];
+  const targetPath = uniqueParents.length === 1 ? uniqueParents[0]! : LIBRARIES_ROOT_PATH;
+  return { matchCount, libraries: [...libraries].sort(), targetPath };
 }
 
 export function nextSortState(current: CBSortState, key: CBSortKey): CBSortState {

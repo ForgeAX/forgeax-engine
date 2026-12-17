@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createBackendHost } from '@forgeax/engine-host/backend';
+import { createBackendHost } from '@forgeax/engine-devkit/host/backend';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const browserMocks = vi.hoisted(() => {

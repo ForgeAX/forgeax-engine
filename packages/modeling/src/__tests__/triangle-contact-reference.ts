@@ -4,7 +4,7 @@
 // the exported name (referenceTriangleContact); the helpers keep their original text.
 import { hypot2 } from '../dmath';
 import type { Tuple3 } from '../geom';
-import { orient2d, orient3d } from '../predicates';
+import { orient2d, orient3d } from '../geom';
 
 type Contact = 'none' | 'touch' | 'cross';
 

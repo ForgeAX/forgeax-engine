@@ -1,6 +1,7 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   Camera,
   DirectionalLight,
@@ -13,7 +14,6 @@ import {
 } from '@forgeax/engine-render';
 import type { EncodedTape, RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import type { MaterialValue, TextureAsset } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';

@@ -53,7 +53,7 @@ describe('AnimationGraph POD in the Asset union (M2 / w12)', () => {
       const ordinaryAssetKind = a.kind;
       switch (ordinaryAssetKind) {
         case 'cloth':
-        case 'soft-body':
+        case 'flesh':
           return ordinaryAssetKind;
         case 'mesh':
           return 'mesh';
@@ -100,10 +100,10 @@ describe('AnimationGraph POD in the Asset union (M2 / w12)', () => {
                 return 'water-zone';
               case 'water-wave-set':
                 return 'water-wave-set';
-              case 'water-brush-recipe':
-                return 'water-brush-recipe';
               case 'water-simulation-recipe':
                 return 'water-simulation-recipe';
+              case 'world':
+                return 'world';
               default: {
                 const _exhaustive: never = a;
                 return _exhaustive;

@@ -282,27 +282,6 @@ describe('water ScriptablePack production', () => {
             maxWaveHeightM: 1,
             timeSource: 'scene-clock',
           },
-          'brush/river': {
-            kind: 'water-brush-recipe',
-            baseTerrainGuid: guid('terrain/base'),
-            sourceBodyGuids: [guid(sourceKey.body)],
-            orderedActors: ['river/main'],
-            terrainCapture: {
-              worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-              boundsXZ: { minM: [-0.5, -0.5], maxM: [7.5, 7.5] },
-              resolutionPx: [8, 8],
-              layerNameToIndex: { Water: 0 },
-            },
-            curves: [],
-            textures: [],
-            outputTerrainSourceKey: 'terrain/coast-after-water',
-            rules: {
-              falloff: { type: 'smooth', widthM: 2, strength: 1 },
-              blend: { type: 'alpha', alpha: 1 },
-              heightRules: { mode: 'raise', offsetM: 0, velocityMPerSec: 0 },
-              weightRules: { layer: 'Water', value: 1, blend: 'replace' },
-            },
-          },
           'simulation/fluid': {
             kind: 'water-simulation-recipe',
             system: 'fluid-simulation',
@@ -405,7 +384,6 @@ describe('water ScriptablePack production', () => {
       definition,
       sourcePath: 'coast.pack.ts',
       outputs: createStandardAssetOutputProducerRegistry(),
-      availableGuids: new Set([guid('terrain/base')]),
     });
     if (!built.ok) throw built.error;
 
@@ -455,12 +433,6 @@ describe('water ScriptablePack production', () => {
     });
     expect(
       built.value.product.assets
-        .find((asset) => asset.guid === guid('brush/river'))
-        ?.refs.map((ref) => ref.guid)
-        .sort(),
-    ).toEqual([bodyGuid, guid('terrain/base')].sort());
-    expect(
-      built.value.product.assets
         .find((asset) => asset.guid === guid('simulation/fluid'))
         ?.refs.map((ref) => ref.guid),
     ).toEqual([guid('texture/impulse-noise')]);
@@ -473,7 +445,6 @@ describe('water ScriptablePack production', () => {
         materialGuid,
         zoneGuid,
         guid('wave/shared'),
-        guid('brush/river'),
         guid('simulation/fluid'),
         guid('texture/impulse-noise'),
       ].sort(),
@@ -481,13 +452,6 @@ describe('water ScriptablePack production', () => {
     expect(built.value.stagedOutputs.every((output) => output.digest?.startsWith('sha256:'))).toBe(
       true,
     );
-    expect(built.value.externalEvidence).toContainEqual({
-      guid: guid('terrain/base'),
-      usage: 'reference',
-    });
-    expect(
-      built.value.externalEvidence.find((evidence) => evidence.guid === guid('terrain/base')),
-    ).not.toHaveProperty('digest');
 
     const packUrl = 'https://water.invalid/coast.pack.json';
     const published = createRuntimePackPublication({

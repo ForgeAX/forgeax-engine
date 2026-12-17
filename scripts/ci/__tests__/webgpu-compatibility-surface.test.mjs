@@ -23,10 +23,10 @@ test('classifies changed owner packages, native bypasses, WGSL, @webgpu/types an
   };
   try {
     execFileSync('git', ['init', '-q', root]);
-    write('packages/rhi-webgpu/src/device.ts', 'device.createTexture({usage: 2})');
+    write('packages/rhi-debug/src/webgpu-adapter/device.ts', 'device.createTexture({usage: 2})');
     write('apps/new/src/raw.ts', 'navigator.gpu.requestAdapter()');
     write('packages/shader/src/a.wgsl', '@compute @workgroup_size(1) fn main() {}');
-    write('packages/rhi-webgpu/src/__tests__/a.test.ts', 'navigator.gpu');
+    write('packages/rhi-debug/src/webgpu-adapter/__tests__/a.test.ts', 'navigator.gpu');
     write(
       'apps/hello/sprite/scripts/smoke-dawn.mjs',
       "// webgpu backend smoke\nconst mode = 'webgpu';",
@@ -34,17 +34,17 @@ test('classifies changed owner packages, native bypasses, WGSL, @webgpu/types an
     write('packages/plain/src/plain.ts', 'const unrelated = 1;');
 
     const entries = [
-      { file: 'packages/rhi-webgpu/src/device.ts', status: 'modified' },
+      { file: 'packages/rhi-debug/src/webgpu-adapter/device.ts', status: 'modified' },
       { file: 'apps/new/src/raw.ts', status: 'added' },
       { file: 'packages/shader/src/a.wgsl', status: 'added' },
-      { file: 'packages/rhi-webgpu/src/__tests__/a.test.ts', status: 'modified' },
+      { file: 'packages/rhi-debug/src/webgpu-adapter/__tests__/a.test.ts', status: 'modified' },
       { file: 'apps/hello/sprite/scripts/smoke-dawn.mjs', status: 'modified' },
       { file: 'packages/plain/src/plain.ts', status: 'modified' },
-      { file: 'packages/rhi/src/index.ts', status: 'removed' },
+      { file: 'packages/rhi-debug/src/index.ts', status: 'removed' },
       { file: 'packages/modeling', status: 'modified' },
       { file: 'third_party/wgpu', status: 'modified' },
       {
-        file: 'packages/rhi/package.json',
+        file: 'packages/rhi-debug/package.json',
         status: 'modified',
         patch: '-    "@webgpu/types": "0.1.73"\n+    "@webgpu/types": "0.1.74"',
       },
@@ -59,8 +59,8 @@ test('classifies changed owner packages, native bypasses, WGSL, @webgpu/types an
       { file: '@webgpu/types', change: 'changed' },
       { file: 'apps/new/src/raw.ts', change: 'added' },
       { file: 'apps/old/src/bypass.ts', change: 'removed' },
-      { file: 'packages/rhi-webgpu/src/device.ts', change: 'changed' },
-      { file: 'packages/rhi/src/index.ts', change: 'removed' },
+      { file: 'packages/rhi-debug/src/index.ts', change: 'removed' },
+      { file: 'packages/rhi-debug/src/webgpu-adapter/device.ts', change: 'changed' },
       { file: 'packages/shader/src/a.wgsl', change: 'added' },
       { file: 'third_party/wgpu', change: 'changed' },
     ]);
@@ -145,7 +145,7 @@ test('PR evaluation passes without review line when no compatibility inputs chan
   try {
     execFileSync('git', ['init', '-q', root]);
     write('packages/modeling-kernel/src/index.ts', 'export const ok = true;\n');
-    write('packages/rhi-webgpu/src/device.ts', 'export const gpu = 1;\n');
+    write('packages/rhi-debug/src/webgpu-adapter/device.ts', 'export const gpu = 1;\n');
 
     const unaffected = await evaluatePullRequestCompatibility({
       repository: 'ForgeAX/forgeax-engine',
@@ -167,7 +167,9 @@ test('PR evaluation passes without review line when no compatibility inputs chan
       directory: root,
       api: async (endpoint) => {
         if (endpoint.includes('/files')) {
-          return [{ filename: 'packages/rhi-webgpu/src/device.ts', status: 'modified' }];
+          return [
+            { filename: 'packages/rhi-debug/src/webgpu-adapter/device.ts', status: 'modified' },
+          ];
         }
         if (endpoint.endsWith('/pulls/11')) {
           return { body: 'Changes RHI without review line' };
@@ -179,7 +181,7 @@ test('PR evaluation passes without review line when no compatibility inputs chan
       },
     });
     assert.equal(missingReview.ok, false);
-    assert.match(missingReview.error, /packages\/rhi-webgpu\/src\/device\.ts/);
+    assert.match(missingReview.error, /packages\/rhi-debug\/src\/webgpu-adapter\/device\.ts/);
     assert.match(missingReview.error, /WebGPU-Compatibility-Review:/);
 
     const liveBodyReviewed = await evaluatePullRequestCompatibility({
@@ -188,7 +190,9 @@ test('PR evaluation passes without review line when no compatibility inputs chan
       directory: root,
       api: async (endpoint) => {
         if (endpoint.includes('/files')) {
-          return [{ filename: 'packages/rhi-webgpu/src/device.ts', status: 'modified' }];
+          return [
+            { filename: 'packages/rhi-debug/src/webgpu-adapter/device.ts', status: 'modified' },
+          ];
         }
         if (endpoint.endsWith('/pulls/12')) {
           return {
@@ -207,7 +211,9 @@ test('PR evaluation passes without review line when no compatibility inputs chan
       directory: root,
       api: async (endpoint) => {
         if (endpoint.includes('/files')) {
-          return [{ filename: 'packages/rhi-webgpu/src/device.ts', status: 'modified' }];
+          return [
+            { filename: 'packages/rhi-debug/src/webgpu-adapter/device.ts', status: 'modified' },
+          ];
         }
         if (endpoint.endsWith('/pulls/13')) {
           return { body: 'PR body without line' };
@@ -246,9 +252,9 @@ test('shallow clone PR git diff resolves merge-base after main advances and chec
   try {
     mkdirSync(originDir, { recursive: true });
     git(originDir, ['init', '-q', '-b', 'main']);
-    mkdirSync(join(originDir, 'packages/rhi/src'), { recursive: true });
+    mkdirSync(join(originDir, 'packages/rhi-debug/src'), { recursive: true });
     mkdirSync(join(originDir, 'packages/plain/src'), { recursive: true });
-    writeFileSync(join(originDir, 'packages/rhi/src/a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(originDir, 'packages/rhi-debug/src/a.ts'), 'export const a = 1;\n');
     writeFileSync(join(originDir, 'packages/plain/src/b.ts'), 'export const b = 1;\n');
     git(originDir, ['add', '.']);
     git(originDir, ['commit', '-q', '-m', 'base']);
@@ -261,7 +267,7 @@ test('shallow clone PR git diff resolves merge-base after main advances and chec
 
     // Meanwhile main advances and changes RHI in another merged PR.
     git(originDir, ['checkout', '-q', 'main']);
-    writeFileSync(join(originDir, 'packages/rhi/src/a.ts'), 'export const a = 2;\n');
+    writeFileSync(join(originDir, 'packages/rhi-debug/src/a.ts'), 'export const a = 2;\n');
     git(originDir, ['add', '.']);
     git(originDir, ['commit', '-q', '-m', 'unrelated main RHI PR']);
     const mainSha = git(originDir, ['rev-parse', 'HEAD']).trim();
@@ -285,8 +291,8 @@ test('shallow clone PR git diff resolves merge-base after main advances and chec
     assert.deepEqual(plainResult.changes, []);
 
     // Now add a real RHI change on the PR branch and verify review enforcement.
-    writeFileSync(join(cloneDir, 'packages/rhi/src/c.ts'), 'export const c = 1;\n');
-    git(cloneDir, ['add', 'packages/rhi/src/c.ts']);
+    writeFileSync(join(cloneDir, 'packages/rhi-debug/src/c.ts'), 'export const c = 1;\n');
+    git(cloneDir, ['add', 'packages/rhi-debug/src/c.ts']);
     git(cloneDir, ['commit', '-q', '-m', 'touch rhi']);
 
     const unreviewed = evaluatePullRequestFromGit({
@@ -294,7 +300,9 @@ test('shallow clone PR git diff resolves merge-base after main advances and chec
       directory: cloneDir,
     });
     assert.equal(unreviewed.ok, false);
-    assert.deepEqual(unreviewed.changes, [{ file: 'packages/rhi/src/c.ts', change: 'added' }]);
+    assert.deepEqual(unreviewed.changes, [
+      { file: 'packages/rhi-debug/src/c.ts', change: 'added' },
+    ]);
 
     const reviewed = evaluatePullRequestFromGit({
       pr: {
@@ -325,21 +333,21 @@ test('local diff collects branch and working-tree compatibility changes against 
     });
   try {
     git(['init', '-q', '-b', 'main']);
-    mkdirSync(join(root, 'packages/rhi/src'), { recursive: true });
+    mkdirSync(join(root, 'packages/rhi-debug/src'), { recursive: true });
     mkdirSync(join(root, 'packages/plain/src'), { recursive: true });
-    writeFileSync(join(root, 'packages/rhi/src/a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(root, 'packages/rhi-debug/src/a.ts'), 'export const a = 1;\n');
     writeFileSync(join(root, 'packages/plain/src/b.ts'), 'export const b = 1;\n');
     git(['add', '.']);
     git(['commit', '-q', '-m', 'base']);
     git(['checkout', '-q', '-b', 'feat']);
-    writeFileSync(join(root, 'packages/rhi/src/a.ts'), 'export const a = 2;\n');
-    git(['add', 'packages/rhi/src/a.ts']);
+    writeFileSync(join(root, 'packages/rhi-debug/src/a.ts'), 'export const a = 2;\n');
+    git(['add', 'packages/rhi-debug/src/a.ts']);
     git(['commit', '-q', '-m', 'touch rhi']);
     writeFileSync(join(root, 'packages/plain/src/b.ts'), 'export const b = 2;\n');
 
     const local = collectLocalChanges(root, 'main');
     assert.deepEqual(classifyCompatibilityChanges(local.entries, root), [
-      { file: 'packages/rhi/src/a.ts', change: 'changed' },
+      { file: 'packages/rhi-debug/src/a.ts', change: 'changed' },
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });

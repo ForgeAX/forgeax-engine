@@ -11,19 +11,15 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
-import {
-  attachRecorder,
-  buildFrameModel,
-  decodeTape,
-  type V7Tape,
-} from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel, decodeTape, type V7Tape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { shaderPublicationUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -209,7 +205,7 @@ it('binds only the stock Surface textures in both Deferred GBuffer formats and d
             work.bindings
               .filter((binding) => binding.groupIndex === 3 && binding.binding !== 1)
               .map((binding) => binding.binding),
-          ).toEqual(direct ? [0] : [0, 2, 6, 8, 9]);
+          ).toEqual([0]);
         }
         const textureCounts = new Set(
           geometry.map((work) => {
@@ -221,7 +217,10 @@ it('binds only the stock Surface textures in both Deferred GBuffer formats and d
             ).length;
           }),
         );
-        expect([...textureCounts].sort()).toEqual([0, 1, 3]);
+        // render-kernel uses a unified 5-slot stock Surface texture BGL (baseColor, normal,
+        // metallicRoughness, occlusion, emissive) backed by shared 1x1 defaults rather than
+        // per-material shader permutations.
+        expect([...textureCounts]).toEqual([5]);
         const observation = renderValue(
           await renderer.observe(frame, { include: ['linear-hdr'] }),
         ).observations?.find((item) => item.domain === 'linear-hdr');

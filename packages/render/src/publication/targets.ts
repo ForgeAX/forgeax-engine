@@ -1,5 +1,3 @@
-import { createRenderTargetHost, type RenderTargetHost } from '../assembly/render-target-host';
-import type { MaterialResource } from '../material-resource';
 import type {
   RenderTarget,
   RenderTargetDescriptor,
@@ -12,10 +10,11 @@ import { isExternalTextureSource } from '../textures/external-texture';
 import { renderTextureSourceKey } from '../textures/source-token';
 import type { RenderPublication } from './contract';
 import { RenderPublicationError } from './contract';
+import { createRenderTargetAuthoring } from './target-authoring';
 
 /** Author descriptions synchronously; the consuming Renderer owns physical resources. */
 export type RenderTargetAuthoring = Pick<
-  RenderTargetHost,
+  ReturnType<typeof createRenderTargetAuthoring>,
   | 'createRenderTarget'
   | 'resizeRenderTarget'
   | 'createRenderTargetTextureSource'
@@ -32,7 +31,7 @@ export interface PublishedRenderTargetSource {
   readonly options: RenderTargetTextureSourceOptions;
 }
 export class RenderPublicationTargetOwner {
-  private readonly host = createRenderTargetHost();
+  private readonly host = createRenderTargetAuthoring();
   private readonly ids = new WeakMap<object, number>();
   private nextId = 0;
   readonly authoring: RenderTargetAuthoring = this.host;
@@ -85,103 +84,4 @@ export function publicationTargetSources(
     }
   }
   return [...sources.values()];
-}
-
-interface ReceivedTarget {
-  readonly target: RenderTarget;
-  descriptor: RenderTargetDescriptor;
-  readonly sources: Map<string, RenderTargetTextureSource>;
-}
-
-/** Translate logical references once at receive time; no source GPU handle crosses realms. */
-export class RenderPublicationTargetReceiver {
-  private readonly targets = new Map<number, ReceivedTarget>();
-  /** Receiver-owned source key -> publisher source key, for materials accepted in earlier packets. */
-  private readonly origins = new Map<string, { readonly key: string; readonly target: number }>();
-  constructor(private readonly host: RenderTargetAuthoring) {}
-  /** The publisher key an accepted (already rebound) material source was published under. */
-  originKey(key: string): string | undefined {
-    return this.origins.get(key)?.key;
-  }
-  /** Bind receiver-private staged material values before their shared draw templates commit. */
-  bind(
-    packet: RenderPublication,
-    materials: readonly MaterialResource[],
-  ):
-    | Pick<RenderPublication['metadata'], 'cameras' | 'auxiliaryCameras' | 'cubeCameras'>
-    | undefined {
-    if (packet.targets.length === 0 && packet.targetSources.length === 0 && this.targets.size === 0)
-      return undefined;
-    const tokens = new Map<RenderTarget, RenderTarget>();
-    const records = new Map<RenderTarget, ReceivedTarget>();
-    const ids = new Map<RenderTarget, number>();
-    const active = new Set(packet.targets.map((row) => row.id));
-    for (const [id, record] of this.targets)
-      if (!active.has(id)) {
-        const destroyed = this.host.destroyRenderTarget(record.target);
-        if (!destroyed.ok) throw destroyed.error;
-        this.targets.delete(id);
-        for (const [key, origin] of this.origins)
-          if (origin.target === id) this.origins.delete(key);
-      }
-    for (const row of packet.targets) {
-      let record = this.targets.get(row.id);
-      if (record === undefined) {
-        const created = this.host.createRenderTarget(row.descriptor);
-        if (!created.ok) throw created.error;
-        record = { target: created.value, descriptor: row.descriptor, sources: new Map() };
-        this.targets.set(row.id, record);
-      } else if (JSON.stringify(record.descriptor) !== JSON.stringify(row.descriptor)) {
-        const resized = this.host.resizeRenderTarget(record.target, row.descriptor);
-        if (!resized.ok) throw resized.error;
-        record.descriptor = row.descriptor;
-        record.sources.clear();
-      }
-      tokens.set(row.token, record.target);
-      records.set(row.token, record);
-      ids.set(row.token, row.id);
-    }
-    const resolve = (token: RenderTarget): RenderTarget =>
-      tokens.get(token) ?? shapeError('missing target descriptor');
-    const sources = new Map<string, RenderTargetTextureSource>();
-    for (const row of packet.targetSources) {
-      const record = records.get(row.target) ?? shapeError('missing material target');
-      const key = JSON.stringify(row.options);
-      let source = record.sources.get(key);
-      if (source === undefined) {
-        const created = this.host.createRenderTargetTextureSource(record.target, row.options);
-        if (!created.ok) throw created.error;
-        source = created.value;
-        record.sources.set(key, source);
-      }
-      sources.set(renderTextureSourceKey(row.token), source);
-      this.origins.set(renderTextureSourceKey(source), {
-        key: renderTextureSourceKey(row.token),
-        target: ids.get(row.target) as number,
-      });
-    }
-    const camera = <T extends { readonly target?: RenderTarget }>(row: T): T =>
-      row.target === undefined ? row : { ...row, target: resolve(row.target) };
-    for (const material of materials) {
-      if (material.snapshot.textureSources === undefined) continue;
-      const textureSources = new Map<string, MaterialTextureSource>(
-        [...material.snapshot.textureSources].map(([name, token]) => {
-          if (isNonTargetSource(token)) return [name, token] as const;
-          const key = renderTextureSourceKey(token);
-          const source =
-            sources.get(key) ??
-            sources.get(this.originKey(key) ?? key) ??
-            shapeError('missing material target source');
-          return [name, source] as const;
-        }),
-      );
-      material.adopt({ ...material.snapshot, textureSources });
-    }
-    const metadata = packet.metadata;
-    return {
-      cameras: metadata.cameras.map(camera),
-      auxiliaryCameras: metadata.auxiliaryCameras.map(camera),
-      cubeCameras: metadata.cubeCameras.map(camera),
-    };
-  }
 }

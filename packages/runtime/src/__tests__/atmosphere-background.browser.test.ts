@@ -9,16 +9,14 @@ import {
   MeshRenderer,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { compactTape } from './compact-tape.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 const WIDTH = 97,
@@ -44,28 +42,24 @@ it.each(['webgpu', 'wgpu-webgl2'] as const)('renders an explicit physical sky ba
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
   document.body.append(canvas);
-  const previousGpu = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-  if (backend === 'wgpu-webgl2')
-    Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-  const recorder = attachRecorder(backend === 'webgpu' ? webgpu : wgpu).unwrap();
-  let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>> | undefined;
+  const recording = recordKernelDevice(canvas, backend);
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
   let signalLoss: (() => void) | undefined;
   let lossRequested = false,
     expectedLossErrors = 0;
   try {
-    host = await constructRuntimeRendererHost(canvas, {
-      rhi: recorder.backend.rhi,
-      rhiInstrumentation: {
+    host = await createKernelCompatRenderer(canvas, {
+      ...recording.options,
+      deviceFaults: {
         deviceLost: () =>
           new Promise((resolve) => {
             signalLoss = () =>
               resolve({ reason: 'unknown', message: 'host-injected physical sky recovery' });
           }),
-        resolveSurfaceDevice: (device) =>
-          ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
       },
     });
     if (!host.ok) throw host.error;
+    renderValue(await host.value.initialization);
     const { renderer, assets } = host.value;
     expect(renderer.inspect().capabilities.backendKind).toBe(backend);
     const world = new World({ assets });
@@ -148,12 +142,12 @@ it.each(['webgpu', 'wgpu-webgl2'] as const)('renders an explicit physical sky ba
       const atmosphere = world
         .spawn({ component: Atmosphere, data: { backgroundOnly: true } })
         .unwrap();
-      const startup = recorder.captureFrame();
-      (await recorder.frameBoundary()).unwrap();
+      const startup = recording.recorder.captureFrame();
+      (await recording.recorder.frameBoundary()).unwrap();
       try {
         await draw();
       } finally {
-        (await recorder.frameBoundary()).unwrap();
+        (await recording.recorder.frameBoundary()).unwrap();
         await save(`${backend}-startup.rhitape`, compactTape((await startup).unwrap()).bytes);
       }
       const tape = compactTape((await startup).unwrap());
@@ -222,11 +216,7 @@ it.each(['webgpu', 'wgpu-webgl2'] as const)('renders an explicit physical sky ba
     }
   } finally {
     if (host?.ok) renderValue(await host.value.renderer.dispose());
-    (await recorder.dispose()).unwrap();
-    if (backend === 'wgpu-webgl2') {
-      if (previousGpu === undefined) Reflect.deleteProperty(navigator, 'gpu');
-      else Object.defineProperty(navigator, 'gpu', previousGpu);
-    }
+    await recording.dispose();
     canvas.remove();
   }
 });

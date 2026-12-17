@@ -162,21 +162,23 @@ it.each([
       },
       budget === undefined
         ? {}
-        : { dynamicGeometryMeshBudgetBytes: budget, textureMipSkip: 2, time },
+        : { dynamicGeometryMeshBudgetBytes: budget, textureMipSkip: 2, time, water: true },
     );
     const source = await readFile(resolve(root, 'wechat-main.ts'), 'utf8');
     expect(source).toContain('Game 1.2.3 | Engine ');
     const { plan, configured } = generatedWechatConfiguration(source);
     const call = source.slice(
-      source.indexOf('graphics = value(await constructRuntimeRendererHost('),
+      source.indexOf('graphics = value(await createKernelCompatRenderer('),
       source.indexOf('releases.push(() => graphics.renderer.dispose());'),
     );
+    const kernelWater = () => undefined;
     const options = await runInNewContext(
       `(async () => { let graphics; ${call} return graphics; })()`,
       {
         plan,
         configured,
-        constructRuntimeRendererHost: async (_canvas: unknown, options: unknown) => ({
+        kernelWater,
+        createKernelCompatRenderer: async (_canvas: unknown, options: unknown) => ({
           ok: true,
           value: options,
         }),
@@ -191,6 +193,9 @@ it.each([
       },
     );
     expect(options.dynamicGeometryMeshBudgetBytes).toBe(budget);
+    // The native Host loads and renders water only for a project that declares it.
+    expect(options.water).toBe(budget === undefined ? undefined : kernelWater);
+    expect(source.includes('@forgeax/engine/water')).toBe(budget !== undefined);
     expect(options.textureMipSkip).toBe(budget === undefined ? 0 : 2);
     const world = runInNewContext(
       `${source.slice(source.indexOf('const world = new World('), source.indexOf('let game;'))} world`,
@@ -322,6 +327,31 @@ it('publishes one subpackage with unchanged local JavaScript and lossless packag
       error: { code: 'dist-artifact-mismatch' },
     });
     await expect(verifyWechatPackageBudget(root)).resolves.toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('names the largest directories of a package over the limit', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'forgeax-wechat-budget-'));
+  const sized = async (path: string, bytes: number) => {
+    await mkdir(resolve(root, path, '..'), { recursive: true });
+    const file = await open(resolve(root, path), 'w');
+    try {
+      await file.truncate(bytes);
+    } finally {
+      await file.close();
+    }
+  };
+  try {
+    await sized('game.js', 10);
+    await sized('payload/assets/chunks/a.js', 12 * 1024 * 1024);
+    await sized('payload/wasm/ui.wasm.br', 6 * 1024 * 1024);
+    await sized('payload/ui-fonts/files/a.woff2.br', 3 * 1024 * 1024);
+    await sized('payload/pack-index.json.br', 5);
+    await expect(verifyWechatPackageBudget(root)).rejects.toThrow(
+      'total 22020111/20971520 bytes; largest: payload/assets 12582912, payload/wasm 6291456, payload/ui-fonts 3145728, . 10',
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

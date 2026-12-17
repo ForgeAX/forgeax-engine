@@ -1,28 +1,45 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import {
+  createOitAccumulateColorTargets,
+  createOitAccumulateDepthStencil,
+  createOitCompositeKernelFeature,
+  type KernelAssetApi,
+  type KernelOwnedAssetApi,
+  type KernelShaderProgramDesc,
+  OIT_ACCUM_CLEAR,
+  OIT_ACCUM_FORMAT,
+  OIT_ACCUMULATE_WGSL_HELPER,
+  OIT_COMPOSITE_BLEND_STATE,
+  OIT_COMPOSITE_WGSL,
+  OIT_FRAGMENT_ENTRY,
+  OIT_PREMULTIPLIED_FRAGMENT_ENTRY,
+  OIT_SHARED_BLEND_STATE,
+  OIT_WEIGHT_CLEAR,
+  ok,
+  resolveOitWeightFormat,
+  type ShaderProgramId,
+} from '@forgeax/engine-render-kernel';
 import type { MaterialRenderState } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
+import * as weight from '../../__tests__/oit-reference.fixture';
 import {
   CameraError,
   TRANSPARENCY_SORTED,
   TRANSPARENCY_WEIGHTED_BLENDED,
   transparencyFromF32,
 } from '../../components/camera';
-import { MaterialResource } from '../../material-resource';
-import type { DispatchEntry } from '../../render-system-extract';
-import { defaultMaterialSnapshot } from '../../render-system-extract';
-import { MaterialFrame } from '../../scene/material-dispatch';
-import {
-  classifyOitDraw,
-  OIT_ACCUMULATE_BLEND,
-  OIT_INELIGIBLE_REASONS,
-  oitAccumulateRenderState,
-} from '../eligibility';
-import { resolveTransparencyView } from '../view';
-import * as weight from '../weight';
+import { classifyOitDraw, OIT_ACCUMULATE_BLEND, OIT_INELIGIBLE_REASONS } from '../eligibility';
+import { resolveTransparencyView, type TransparencyViewDrawInput } from '../view';
 
 const OIT_WGSL = readFileSync(
   fileURLToPath(new URL('../../../../shader/src/oit.wgsl', import.meta.url)),
+  'utf8',
+);
+const OIT_PBR_SHADERS_SOURCE = readFileSync(
+  fileURLToPath(
+    new URL('../../../../render-kernel/src/pipeline/oit-pbr-shaders.ts', import.meta.url),
+  ),
   'utf8',
 );
 
@@ -161,52 +178,124 @@ describe('classifyOitDraw', () => {
     expect(new Set(reasons)).toEqual(new Set(OIT_INELIGIBLE_REASONS));
   });
 
-  it('owns blend, write mask and depth write in the accumulate state', () => {
-    const state = oitAccumulateRenderState({
-      blend: STRAIGHT_OVER,
-      colorWriteMask: 1,
-      alphaToCoverageEnabled: true,
-      cullMode: 'none',
-      depthCompare: 'greater-equal',
-    });
-    expect(state).toEqual({
-      blend: OIT_ACCUMULATE_BLEND,
+  it('owns shared blend, Reverse-Z read-only depth, single-sample composite feature, and real PBR OIT shaders', () => {
+    const registered: KernelShaderProgramDesc[] = [];
+    const createdBuffers: unknown[] = [];
+    let nextId = 1;
+    const assets: KernelAssetApi & KernelOwnedAssetApi = {
+      createMesh: () => ok(nextId++ as never),
+      destroyMesh: () => ok(undefined),
+      createTexture: () => ok(nextId++ as never),
+      destroyTexture: () => ok(undefined),
+      createDynamicTexture: () => ok(nextId++ as never),
+      uploadDynamicTexture: () => ok(undefined),
+      destroyDynamicTexture: () => ok(undefined),
+      createBuffer: (desc) => {
+        createdBuffers.push(desc);
+        return ok(nextId++ as never);
+      },
+      writeBuffer: () => ok(undefined),
+      destroyBuffer: () => ok(undefined),
+      createSampler: () => ok(nextId++ as never),
+      destroySampler: () => ok(undefined),
+      registerShaderProgram: (desc) => {
+        registered.push(desc);
+        return ok(nextId++ as ShaderProgramId);
+      },
+      destroyShaderProgram: () => ok(undefined),
+      createMaterial: () => ok(nextId++ as never),
+      destroyMaterial: () => ok(undefined),
+    };
+
+    // Authoritative accumulate pipeline descriptors (shared across both WBOIT MRTs).
+    expect(OIT_SHARED_BLEND_STATE).toEqual(OIT_ACCUMULATE_BLEND);
+    expect(OIT_ACCUM_FORMAT).toBe('rgba16float');
+    expect(OIT_ACCUM_CLEAR).toEqual([0, 0, 0, 1]);
+    expect(OIT_WEIGHT_CLEAR).toEqual([0, 0, 0, 0]);
+    expect(resolveOitWeightFormat(true)).toBe('r16float');
+    expect(resolveOitWeightFormat(false)).toBe('rgba16float');
+    expect(createOitAccumulateColorTargets(true)).toEqual([
+      { format: 'rgba16float', blendState: OIT_ACCUMULATE_BLEND },
+      { format: 'r16float', blendState: OIT_ACCUMULATE_BLEND },
+    ]);
+    expect(createOitAccumulateColorTargets(false)).toEqual([
+      { format: 'rgba16float', blendState: OIT_ACCUMULATE_BLEND },
+      { format: 'rgba16float', blendState: OIT_ACCUMULATE_BLEND },
+    ]);
+    expect(createOitAccumulateDepthStencil('depth32float')).toEqual({
+      format: 'depth32float',
       depthWriteEnabled: false,
-      cullMode: 'none',
       depthCompare: 'greater-equal',
     });
+    expect(createOitAccumulateDepthStencil('depth32float-stencil8')).toEqual({
+      format: 'depth32float-stencil8',
+      depthWriteEnabled: false,
+      depthCompare: 'greater-equal',
+    });
+
+    // `createOitCompositeKernelFeature` registers only the 1x composite pipeline (zero CPU stub shaders or buffers).
+    const feature = createOitCompositeKernelFeature(assets).unwrap();
+    try {
+      expect(createdBuffers).toHaveLength(0);
+      expect(registered).toHaveLength(1);
+      expect(registered.filter((desc) => desc.fragmentEntryPoint === OIT_FRAGMENT_ENTRY)).toEqual(
+        [],
+      );
+      expect(registered[0]).toMatchObject({
+        code: OIT_COMPOSITE_WGSL,
+        vertexEntryPoint: 'vs_oit_composite',
+        fragmentEntryPoint: 'fs_oit_composite',
+        colorTargets: [{ format: 'rgba16float', blendState: OIT_COMPOSITE_BLEND_STATE }],
+      });
+      expect(registered[0]?.sampleCount).toBeUndefined();
+      expect(feature.weightFormat).toBe('r16float');
+      expect(feature.hdrFormat).toBe('rgba16float');
+      expect(feature.getState()).toEqual({
+        enabled: false,
+        eligibleCount: 0,
+        r16floatRenderable: true,
+        hdrFormat: 'rgba16float',
+      });
+      feature.setState({ enabled: true, eligibleCount: 3 });
+      expect(feature.getState()).toMatchObject({ enabled: true, eligibleCount: 3 });
+      feature.clear();
+      expect(feature.getState()).toMatchObject({ enabled: false, eligibleCount: 0 });
+    } finally {
+      feature.dispose();
+    }
+
+    // Real ECS PBR/Unlit OIT accumulation shaders live in `oit-pbr-shaders.ts` and splice `OIT_ACCUMULATE_WGSL_HELPER`.
+    expect(OIT_ACCUMULATE_WGSL_HELPER).toContain('struct OitOutput');
+    expect(OIT_ACCUMULATE_WGSL_HELPER).toContain('fn oitDepthWeight(');
+    expect(OIT_ACCUMULATE_WGSL_HELPER).toContain('fn oitAccumulateProjected(');
+    expect(OIT_PBR_SHADERS_SOURCE).toContain(OIT_FRAGMENT_ENTRY);
+    expect(OIT_PBR_SHADERS_SOURCE).toContain(OIT_PREMULTIPLIED_FRAGMENT_ENTRY);
+    expect(OIT_PBR_SHADERS_SOURCE).toContain('OIT_ACCUMULATE_WGSL_HELPER');
+    expect(OIT_PBR_SHADERS_SOURCE).toContain('WGSL_KERNEL_4BGL_PBR_OIT');
+    expect(OIT_PBR_SHADERS_SOURCE).toContain('WGSL_KERNEL_4BGL_SKINNED_OIT');
+    expect(OIT_PBR_SHADERS_SOURCE).toContain('WGSL_KERNEL_UNIFORM_PBR_OIT');
+    expect(OIT_PBR_SHADERS_SOURCE).toContain('WGSL_KERNEL_UNIFORM_UNLIT_OIT');
   });
 });
 
 describe('resolveTransparencyView', () => {
   const transparent = { blend: STRAIGHT_OVER } as const;
-  let materialFrame = new MaterialFrame(undefined);
-  const renderables = [0, 1, 2].map((index) => {
-    const material = new MaterialResource({
-      ...defaultMaterialSnapshot(index + 1),
-      transparent: true,
-      renderState: transparent,
-    });
-    materialFrame = materialFrame.with(material);
-    return { materials: [material], material };
+  const draw = (
+    renderState: MaterialRenderState | undefined,
+    overrides: Partial<TransparencyViewDrawInput> = {},
+  ): TransparencyViewDrawInput => ({
+    materialShaderId: 'forgeax::default-unlit',
+    skinned: false,
+    renderState,
+    fragmentEntry: 'fs_main',
+    ...overrides,
   });
-  const entry = (index: number, renderState: MaterialRenderState): DispatchEntry =>
-    ({
-      renderableIndex: index,
-      materialHandle: index + 1,
-      tags: { LightMode: 'Forward' },
-      renderState,
-      materialShaderId: 'forgeax::default-unlit',
-      fragmentEntry: 'fs_main',
-    }) as unknown as DispatchEntry;
 
   it('falls back to sorted with the missing capability named', () => {
     const resolution = resolveTransparencyView({
       requested: 'weighted-blended',
       rgba16floatRenderable: false,
-      renderables,
-      materialFrame,
-      dispatch: [entry(0, transparent)],
+      draws: [draw(transparent)],
     });
     expect(resolution.inspection).toEqual({
       requested: 'weighted-blended',
@@ -214,7 +303,7 @@ describe('resolveTransparencyView', () => {
       reason: 'capability-absent',
       capability: 'rgba16floatRenderable',
       accumulatedDrawCount: 0,
-      sortedDrawCount: expect.any(Number),
+      sortedDrawCount: 1,
       ineligible: {
         'blend-not-eligible': 0,
         'depth-write-enabled': 0,
@@ -224,14 +313,29 @@ describe('resolveTransparencyView', () => {
     expect(resolution.topology).toBeUndefined();
   });
 
+  it('falls back to sorted with forward-direct-output reason when directOutput is true', () => {
+    const resolution = resolveTransparencyView({
+      requested: 'weighted-blended',
+      rgba16floatRenderable: true,
+      directOutput: true,
+      draws: [draw(transparent)],
+    });
+    expect(resolution.inspection).toMatchObject({
+      requested: 'weighted-blended',
+      resolved: 'sorted',
+      reason: 'forward-direct-output',
+      accumulatedDrawCount: 0,
+      sortedDrawCount: 1,
+    });
+    expect(resolution.topology).toBeUndefined();
+  });
+
   it('has no reason and no topology under a sorted request or with no draws', () => {
     for (const requested of ['sorted', 'weighted-blended'] as const) {
       const resolution = resolveTransparencyView({
         requested,
         rgba16floatRenderable: true,
-        renderables,
-        materialFrame,
-        dispatch: [],
+        draws: [],
       });
       expect(resolution.inspection.reason).toBeUndefined();
       expect(resolution.inspection.resolved).toBe(requested);
@@ -240,35 +344,26 @@ describe('resolveTransparencyView', () => {
     }
   });
 
-  it('classifies sparse ordered validation rows with reversed, repeated and missing dispatch', () => {
-    const sparse: typeof renderables = [];
-    for (const index of [2, 7, 40]) {
-      const resource = new MaterialResource({
-        ...defaultMaterialSnapshot(index + 1),
-        transparent: true,
-        renderState: transparent,
-      });
-      materialFrame = materialFrame.with(resource);
-      sparse[index] = { materials: [resource], material: resource };
-    }
+  it('classifies mixed eligible and ineligible draws with exact per-reason counts', () => {
     const resolution = resolveTransparencyView({
       requested: 'weighted-blended',
       rgba16floatRenderable: true,
-      renderables: sparse,
-      materialFrame,
-      dispatch: [
-        entry(40, transparent),
-        entry(41, transparent),
-        entry(7, { blend: ADDITIVE }),
-        entry(7, transparent),
-        { ...entry(2, transparent), tags: { LightMode: 'ShadowCaster' } },
-        entry(0, transparent),
-        entry(2, transparent),
+      draws: [
+        draw(transparent),
+        draw(transparent),
+        draw(transparent),
+        draw({ blend: ADDITIVE }),
+        draw({ blend: STRAIGHT_OVER, depthWriteEnabled: true }),
+        draw(transparent, { skinned: true }),
       ],
     });
     expect(resolution.inspection.accumulatedDrawCount).toBe(3);
-    expect(resolution.inspection.sortedDrawCount).toBe(1);
-    expect(resolution.inspection.ineligible['blend-not-eligible']).toBe(1);
+    expect(resolution.inspection.sortedDrawCount).toBe(3);
+    expect(resolution.inspection.ineligible).toEqual({
+      'blend-not-eligible': 1,
+      'depth-write-enabled': 1,
+      'program-without-oit-output': 1,
+    });
     expect(resolution.topology).toEqual({ weightedBlended: true, residual: true });
   });
 });

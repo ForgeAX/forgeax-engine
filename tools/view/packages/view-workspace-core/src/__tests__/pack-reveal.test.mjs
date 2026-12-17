@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createHostTransport } from '@forgeax/engine-host/transport';
+import { createHostTransport } from '@forgeax/engine-devkit/host/transport';
 import { ViewWorkspaceClient } from '../client.ts';
 import { VIEW_PACK_REVEAL_TOPIC, VIEW_PACK_REVEAL_ACK_SERVICE } from '../contract.ts';
 import { ViewWorkspaceBroker } from '../broker.ts';

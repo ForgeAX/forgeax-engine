@@ -20,7 +20,9 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 async function fixture(body: string, nested = false, config?: unknown): Promise<ProjectFacts> {
-  const parent = await mkdtemp(resolve(import.meta.dirname, '../../..', '.build-fixture-'));
+  const tmpBase = resolve(import.meta.dirname, '../../../../node_modules/.cache');
+  await mkdir(tmpBase, { recursive: true });
+  const parent = await mkdtemp(resolve(tmpBase, 'build-fixture-'));
   roots.push(parent);
   const root = nested ? resolve(parent, '.forgeax/game') : parent;
   await mkdir(resolve(root, 'assets'), { recursive: true });
@@ -228,10 +230,6 @@ describe('native build root process', () => {
     { time: { fixedDeltaSeconds: NaN } },
     { time: { maxStepsPerUpdate: 1.5 } },
     { time: { maxStepsPerUpdate: 0 } },
-    { backgroundPipelineLibraryConcurrency: 0 },
-    { backgroundPipelineLibraryConcurrency: 5 },
-    { backgroundPipelineLibraryConcurrency: 1.5 },
-    { backgroundPipelineLibraryConcurrency: '2' },
     { time: { maxDeltaSeconds: -1 } },
     { time: { maxDeltaSeconds: '0.1' } },
     {

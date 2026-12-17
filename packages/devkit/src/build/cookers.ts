@@ -321,14 +321,8 @@ export async function loadProjectCookers(
           : {}),
       }),
     );
-    const { pipelineLibrary, backgroundPipelineLibrary } = started.appOptions;
-    const precompute =
-      pipelineLibrary === undefined && backgroundPipelineLibrary === undefined
-        ? undefined
-        : (await import('./pipeline-library.js')).precomputePipelineLibraries;
     return {
-      appOptions:
-        precompute === undefined ? started.appOptions : await precompute(started.appOptions),
+      appOptions: started.appOptions,
       delivery: started.delivery,
       cookers: withDefaults([...builtins, ...remote]),
       importers,

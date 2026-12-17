@@ -78,12 +78,12 @@ function loadEngineImports(): Record<string, string> {
     'forgeax_pbr::tbn': read('tbn.wgsl'),
     'forgeax_pbr::lighting_directional': read('lighting-directional.wgsl'),
     'forgeax_pbr::lighting_punctual': read('lighting-punctual.wgsl'),
-    'forgeax_pbr::lighting_probe': read('lighting-probe.wgsl'),
     'forgeax_pbr::sky_sh_polynomial': read('sky-sh-polynomial.wgsl'),
     'forgeax_pbr::standard_lighting': read('standard-lighting.wgsl'),
     'forgeax_pbr::gbuffer': read('standard-gbuffer.wgsl'),
     'forgeax_pbr::gbuffer_output': read('standard-gbuffer-output.wgsl'),
     'forgeax_pbr::lighting_spot_modifiers': read('lighting-spot-modifiers.wgsl'),
+    'forgeax_pbr::lighting_light_function': read('lighting-light-function.wgsl'),
     'forgeax_pbr::lighting_ies_profile': read('lighting-ies-profile.wgsl'),
     'forgeax_pbr::lighting_rect_area': read('lighting-rect-area.wgsl'),
     'forgeax_pbr::lighting_attenuation': read('lighting-attenuation.wgsl'),
@@ -282,7 +282,9 @@ describe('built-in standard-PBR single-UV + multi-UV pathway regression (F-3 + F
     );
     // The authored material now carries one UV transform per texture slot;
     // the composed shader resolves each slot through that shared helper.
-    expect(fragmentBody).toMatch(/evaluateStandardSurface\s*\(\s*in\s*,\s*frontFacing\s*,\s*geometricNormal\s*\)/);
+    expect(fragmentBody).toMatch(
+      /evaluateStandardSurface\s*\(\s*in\s*,\s*(?:frontFacing|effFront)\s*,\s*geometricNormal\s*\)/,
+    );
     const surfaceMaps = readFileSync(
       join(import.meta.dirname, '..', '..', 'shader', 'src', 'material/standard-surface-maps.wgsl'),
       'utf8',

@@ -15,7 +15,7 @@
 // - face-view cache is keyed (layer, face) and built lazily during the
 //   per-light shadow caster pass; the cache is invalidated together with the
 //   atlas when `dispose()` runs (renderer teardown or layers re-allocation).
-// - the helper descriptors live in `@forgeax/engine-rhi`
+// - the helper descriptors live in `@forgeax/engine-types`
 //   (`cubeArrayDepthDescriptor` / `cubeArrayDepthFaceView` /
 //   `comparisonSamplerDescriptor`) per T-M0-3; this file is the runtime-side
 //   owner of the GPU resources they describe.
@@ -35,11 +35,7 @@ import {
   comparisonSamplerDescriptor,
   cubeArrayDepthDescriptor,
   cubeArrayDepthFaceView,
-  type RhiDevice,
-  type Sampler,
-  type Texture,
-  type TextureView,
-} from '@forgeax/engine-rhi';
+} from '@forgeax/engine-types/internal/rhi';
 
 import {
   PointShadowAtlasBoundsViolationError,
@@ -93,24 +89,24 @@ export const SHADOW_ATLAS_DEFAULT_LAYERS = 4;
  */
 export class ShadowAtlas {
   /** Backing cube_array depth texture. `null` until `ensure()` has run. */
-  private texture: Texture | null = null;
+  private texture: GPUTexture | null = null;
   /**
    * Whole-atlas cube_array sampling view used by URP shaders that bind the
    * atlas at `@group(0) @binding(5)`. `null` until `ensure()` has run.
    */
-  private cubeArrayView: TextureView | null = null;
+  private cubeArrayView: GPUTextureView | null = null;
   /** Comparison sampler for `texture_depth_cube_array`. */
-  private compareSampler: Sampler | null = null;
+  private compareSampler: GPUSampler | null = null;
   /** Per-face 2D depth view cache, keyed by `layer * 6 + face`. */
-  private readonly faceViews = new Map<number, TextureView>();
+  private readonly faceViews = new Map<number, GPUTextureView>();
   /** Per-face label cache (debug aid). Reused on re-creation. */
-  private readonly device: RhiDevice;
+  private readonly device: GPUDevice;
   /** Per-face square size in pixels. */
   readonly faceSize: number;
   /** Cube layer count. */
   readonly layers: number;
 
-  constructor(device: RhiDevice, options: ShadowAtlasOptions = {}) {
+  constructor(device: GPUDevice, options: ShadowAtlasOptions = {}) {
     this.device = device;
     this.faceSize = options.faceSize ?? SHADOW_ATLAS_DEFAULT_FACE_SIZE;
     this.layers = options.layers ?? SHADOW_ATLAS_DEFAULT_LAYERS;
@@ -142,29 +138,30 @@ export class ShadowAtlas {
     // Faces receive their retained static caster layer by copy.
     const usage =
       GPU_TEXTURE_USAGE_RENDER_ATTACHMENT_AND_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST;
-    const texRes = this.device.createTexture(
+    const tex = this.device.createTexture(
       cubeArrayDepthDescriptor(this.faceSize, this.layers, usage),
     );
-    if (!texRes.ok) throw texRes.error;
-    const viewRes = this.device.createTextureView(texRes.value, {
-      label: 'shadow-atlas-cube-array-view',
-      dimension: 'cube-array',
-      aspect: 'depth-only',
-      baseArrayLayer: 0,
-      arrayLayerCount: 6 * this.layers,
-      baseMipLevel: 0,
-      mipLevelCount: 1,
-    });
-    const sampRes = viewRes.ok
-      ? this.device.createSampler({ ...comparisonSamplerDescriptor(), compare: 'greater' })
-      : viewRes;
-    if (!sampRes.ok) {
-      this.device.destroyTexture(texRes.value);
-      throw sampRes.error;
+    try {
+      const view = tex.createView({
+        label: 'shadow-atlas-cube-array-view',
+        dimension: 'cube-array',
+        aspect: 'depth-only',
+        baseArrayLayer: 0,
+        arrayLayerCount: 6 * this.layers,
+        baseMipLevel: 0,
+        mipLevelCount: 1,
+      });
+      const samp = this.device.createSampler({
+        ...comparisonSamplerDescriptor(),
+        compare: 'greater',
+      });
+      this.texture = tex;
+      this.cubeArrayView = view;
+      this.compareSampler = samp;
+    } catch (cause) {
+      tex.destroy();
+      throw cause;
     }
-    this.texture = texRes.value;
-    this.cubeArrayView = (viewRes as { readonly ok: true; readonly value: TextureView }).value;
-    this.compareSampler = sampRes.value;
   }
 
   /**
@@ -172,7 +169,7 @@ export class ShadowAtlas {
    * `null` if the atlas is not yet allocated; the caller should gate on a
    * non-null pointShadow array before calling {@link ensure} + this getter.
    */
-  getAtlasView(): TextureView | null {
+  getAtlasView(): GPUTextureView | null {
     return this.cubeArrayView;
   }
 
@@ -180,14 +177,14 @@ export class ShadowAtlas {
    * Comparison sampler (`compare: 'greater'`) for cube_array depth sampling.
    * Returns `null` if the atlas is not yet allocated.
    */
-  getComparisonSampler(): Sampler | null {
+  getComparisonSampler(): GPUSampler | null {
     return this.compareSampler;
   }
 
   /**
    * Backing texture handle. Returns `null` if the atlas is not yet allocated.
    */
-  getTexture(): Texture | null {
+  getTexture(): GPUTexture | null {
     return this.texture;
   }
 
@@ -206,7 +203,7 @@ export class ShadowAtlas {
    *   of range.
    * @throws RhiError if the underlying `createTextureView` fails.
    */
-  faceView(layer: number, face: number): TextureView {
+  faceView(layer: number, face: number): GPUTextureView {
     if (this.texture === null) {
       throw new PointShadowAtlasUninitializedError();
     }
@@ -219,11 +216,10 @@ export class ShadowAtlas {
     const key = layer * 6 + face;
     const cached = this.faceViews.get(key);
     if (cached !== undefined) return cached;
-    const desc = cubeArrayDepthFaceView(layer, face);
-    const r = this.device.createTextureView(this.texture, desc);
-    if (!r.ok) throw r.error;
-    this.faceViews.set(key, r.value);
-    return r.value;
+    const desc = cubeArrayDepthFaceView(layer, face as 0 | 1 | 2 | 3 | 4 | 5);
+    const view = this.texture.createView(desc);
+    this.faceViews.set(key, view);
+    return view;
   }
 
   /**
@@ -234,7 +230,7 @@ export class ShadowAtlas {
   dispose(): void {
     this.faceViews.clear();
     if (this.texture !== null) {
-      this.device.destroyTexture(this.texture);
+      this.texture.destroy();
       this.texture = null;
     }
     this.cubeArrayView = null;

@@ -1,4 +1,4 @@
-import { rustLineField } from '@forgeax/modeling-kernel';
+import { rustLineField } from '@forgeax/modeling-kernel/poly';
 import { atan2 } from '../dmath';
 import { cross, dot, length as norm, sub, type Tuple3 } from '../geom';
 import { kernelErrorToModelingError } from '../mesh-store-rust';

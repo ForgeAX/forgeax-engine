@@ -30,6 +30,7 @@ export type RenderPublicationSide = {
   readonly [K in SideKey]?: RenderPublication[K];
 } & {
   readonly drawParameters?: RenderPublication['drawParameters'];
+  readonly replica?: RenderPublication['replica'];
   /** Top-level frame metadata entries that differ from the last accepted publication. */
   readonly metadata?: Partial<RenderPublicationMetadata>;
   /** Metadata entries the accepted publication had and this one omits. */
@@ -160,21 +161,23 @@ const METADATA_KEYS = [
   'cubeCameras',
   'reflectionProbes',
   'lights',
+  'lightFunctionAtlasSettings',
+  'activeCamera',
   'environment',
   'environmentReady',
   'volumetricFog',
   'cloudLayer',
+  'waterBodies',
+  'waterZones',
+  'terrains',
   'skylight',
   'skylightCount',
-  'lightProbes',
   'skybox',
   'skyboxCount',
   'fog',
   'fogFailure',
   'frustumStats',
   'cameraVisible',
-  'cameraAdmission',
-  'gpuOwned',
   'visibilityStats',
   'materialTextureSources',
   'postProcessParams',
@@ -291,6 +294,10 @@ export function encodeRenderPublication(
     side ??= {};
     side.drawParameters = packet.drawParameters;
   }
+  if (packet.replica !== undefined) {
+    side ??= {};
+    side.replica = packet.replica;
+  }
   return {
     source: packet.source,
     epoch: packet.epoch,
@@ -403,6 +410,7 @@ export function decodeRenderPublication(
     metadata,
     ...renderPublicationRecordColumns(message.record, counts),
     drawParameters: side.drawParameters,
+    replica: side.replica,
     ...(decodedSide as Pick<RenderPublication, SideKey>),
   });
 }

@@ -1,16 +1,33 @@
-// Dawn-node harness for Bevy shadow smokes that falsify rendered pixels:
-// one captured device, a copyable mock canvas, frame readback, and a pinhole
-// projection that maps authored world points onto the readback grid.
+// Dawn-node harness for Bevy smokes: the Dawn binding, one captured device, a
+// copyable mock canvas, frame readback, and a pinhole projection that maps
+// authored world points onto the readback grid.
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
+/** A smoke without its Dawn binding cannot run; it fails as the smoke itself. */
+function failSetup(step, error) {
+  console.error(`[smoke] FAIL - ${step}: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
+
 export async function openDawnCanvas(width, height) {
-  const { create, globals } = await import('@forgeax/engine-dawn-node');
+  let create;
+  let globals;
+  try {
+    ({ create, globals } = await import('upstream-webgpu'));
+  } catch (error) {
+    failSetup('dawn.node import failed', error);
+  }
   Object.assign(globalThis, globals);
   if (globalThis.navigator === undefined) {
     Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });
   }
-  const gpu = create([]);
+  let gpu;
+  try {
+    gpu = create([]);
+  } catch (error) {
+    failSetup('dawn-node create([]) failed', error);
+  }
   Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu, configurable: true, writable: true });
   // Dawn-node prefers bgra8unorm; the readback below decodes RGBA bytes.
   gpu.getPreferredCanvasFormat = () => 'rgba8unorm';
@@ -56,30 +73,49 @@ export async function openDawnCanvas(width, height) {
     removeEventListener() {},
   };
 
+  /** Copies the target into a mapped buffer; rows are padded to bytesPerRow. */
+  const copyTarget = async () => {
+    if (device === undefined || target === undefined) throw new Error('no rendered canvas to read back');
+    const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
+    const buffer = device.createBuffer({
+      size: bytesPerRow * height,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer(
+      { texture: target },
+      { buffer, bytesPerRow, rowsPerImage: height },
+      { width, height, depthOrArrayLayers: 1 },
+    );
+    device.queue.submit([encoder.finish()]);
+    await buffer.mapAsync(GPUMapMode.READ);
+    const bytes = new Uint8Array(buffer.getMappedRange().slice(0));
+    buffer.unmap();
+    buffer.destroy();
+    return { bytes, bytesPerRow };
+  };
+
   return {
     canvas,
     /** Restore the adapter hook once the renderer owns its device. */
     release() { gpu.requestAdapter = requestAdapter; },
     get device() { return device; },
+    /** The texture the mock canvas renders into; undefined before the first configure or frame. */
+    get target() { return target; },
     async readback() {
-      if (device === undefined || target === undefined) throw new Error('no rendered canvas to read back');
-      const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
-      const buffer = device.createBuffer({
-        size: bytesPerRow * height,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-      });
-      const encoder = device.createCommandEncoder();
-      encoder.copyTextureToBuffer(
-        { texture: target },
-        { buffer, bytesPerRow, rowsPerImage: height },
-        { width, height, depthOrArrayLayers: 1 },
-      );
-      device.queue.submit([encoder.finish()]);
-      await buffer.mapAsync(GPUMapMode.READ);
-      const bytes = new Uint8Array(buffer.getMappedRange().slice(0));
-      buffer.unmap();
-      buffer.destroy();
+      const { bytes, bytesPerRow } = await copyTarget();
       return createFrame(bytes, bytesPerRow, width, height);
+    },
+    /** Tight RGBA8 bytes of the target, read once submitted work is done. */
+    async pixels() {
+      if (device === undefined) throw new Error('no rendered canvas to read back');
+      await device.queue.onSubmittedWorkDone();
+      const { bytes, bytesPerRow } = await copyTarget();
+      const tight = new Uint8Array(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        tight.set(bytes.subarray(y * bytesPerRow, y * bytesPerRow + width * 4), y * width * 4);
+      }
+      return tight;
     },
   };
 }

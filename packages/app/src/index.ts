@@ -5,27 +5,19 @@ export type {
 } from './configuration-control';
 export { createEngineConfigurationControl } from './configuration-control';
 export {
+  createEngineConfigurationStore,
   type EngineConfigurationHost,
   prepareEngineStartup,
   projectEngineStartup,
-} from './configuration-host';
-export { createEngineConfigurationStore } from './configuration-store';
+} from './configuration-core';
 export {
-  renderStartupCover,
-  STARTUP_COVER_STYLES,
-} from './startup-cover';
-export type {
-  PackDraftField,
-  PackDraftReply,
-  PackDraftRequest,
-  PackDraftSnapshot,
-} from './workspace';
-export type {
-  ScenePreviewLightingSettings,
-  ScenePreviewLightingState,
-  ScenePreviewLightingUpdate,
-  ScenePreviewLightingVector,
-} from './workspace-scene-preview';
+  captureWebGpuStubProfile,
+  DEFAULT_WEBGPU_STUB_PROFILE,
+  installedWebGpuStub,
+  installWebGpuStub,
+  type WebGpuStubProfile,
+} from './execution/webgpu-stub';
+export { renderStartupCover, STARTUP_COVER_STYLES } from './startup-cover';
 // App owns frame progress; callers supply native host facts.
 // Browser construction is the explicit @forgeax/engine/app/browser entry.
 
@@ -76,38 +68,19 @@ export type {
   AssetRuntimeAssembly,
   AssetRuntimeAssemblyError,
   AssetRuntimeAssemblyOptions,
-} from './assets-runtime-assembly';
-export {
-  assembleAssetRuntime,
-  createAssetRuntimeAssembly,
-  createDefaultAssetCatalogSource,
-  DEFAULT_ASSET_CATALOG_URL,
-} from './assets-runtime-assembly';
+} from './asset-runtime-catalog';
+export { assembleAssetRuntime, createAssetRuntimeAssembly } from './asset-runtime-catalog';
 export {
   type BrowserFrameCompleted,
   type BrowserFrameProgress,
   type BrowserFrameSubmitted,
   FORGEAX_FRAME_COMPLETED_EVENT,
-  FORGEAX_FRAME_RETAIN_EVENT,
   FORGEAX_FRAME_SUBMITTED_EVENT,
-  publishBrowserFrameCompleted,
-  publishBrowserFrameSubmitted,
   resetBrowserFrameProgress,
-  retainBrowserFrameSubmitted,
   subscribeBrowserFrameSubmitted,
 } from './browser-frame-signal';
 export { canvasAspectPlugin } from './canvas-policy';
 export type {
-  AppDetailCanvasDetached,
-  AppDetailEmpty,
-  AppDetailExecutionBootstrapFailed,
-  AppDetailExecutionDeadlineExceeded,
-  AppDetailExecutionKernelFailed,
-  AppDetailExecutionRebuildFailed,
-  AppDetailExecutionWorkerUnavailable,
-  AppDetailPluginActivationFailed,
-  AppDetailRendererInspectionUnavailable,
-  AppDetailSystemUpdateFailed,
   AppErrorCode,
   AppErrorDetail,
   AppErrorDetailFor,
@@ -153,25 +126,38 @@ export type {
 } from './execution';
 export {
   activateExecutionRoot,
-  createExecutionFrameInspection,
   createExecutionReport,
   EXECUTION_CAPABILITY_NAMES,
   EXECUTION_REPORT_SCHEMA_VERSION,
   EXECUTION_WORKERS,
-  executionBootstrapHostPlugin,
   isExecutionReport,
-  loadBootstrapEntry,
-  missingExecutionCapabilities,
-  prepareBootstrapEntry,
   probeExecutionCapabilities,
   selectExecutionWorkers,
-  unavailableExecutionCapabilities,
-  validateExecutionBootstrapData,
 } from './execution';
-export { ensureFallbackCamera } from './fallback-camera';
+export * from './game-channel';
 export * from './game-context';
 export * from './game-saves';
+export { createGameTest, type GameTest, type GameTestOptions } from './game-test';
 export { inputPlugin } from './input-plugin';
+export {
+  createKernelDeviceRecorder,
+  type KernelDeviceRecorder,
+} from './internal/kernel-device-recorder';
+export {
+  createRhiCapture,
+  type RhiCapture,
+  type RhiTapeArtifactRef,
+} from './internal/rhi-capture';
+export {
+  type CreateKernelAppOptions,
+  createKernelApp,
+  KERNEL_RENDER_HOST_PLUGIN_ID,
+  type KernelApp,
+  type KernelAppRendererLike,
+  type KernelAppRenderOptions,
+  type KernelRenderHostPluginOptions,
+  kernelRenderHostPlugin,
+} from './kernel-render-plugin';
 export {
   type Level,
   LevelError,
@@ -183,7 +169,7 @@ export {
   type LevelTarget,
   type LevelVisualExchange,
 } from './levels/level-service';
-export { type AppObservation, createAppObservation } from './observation';
+export type { AppObservation } from './observation';
 export type {
   PointShadowCapability,
   PointShadowCapabilityRequirement,
@@ -193,135 +179,37 @@ export type {
 } from './renderer-plugin';
 export {
   admitPointShadowBudget,
-  ownedRendererPlugin,
   POINT_SHADOW_PLUGIN_ID,
   PointShadowRecipeError,
   pointShadowPlugin,
   rendererPlugin,
-  renderFeatureHostPlugin,
   renderFeaturePlugin,
 } from './renderer-plugin';
-export type {
-  EngineWorkspaceAsset,
-  EngineWorkspaceAssetBinding,
-  EngineWorkspaceAssetInput,
-  EngineWorkspaceCameraInput,
-  EngineWorkspaceCameraResult,
-  EngineWorkspacePlay,
-  EngineWorkspacePresentation,
-  EngineWorkspacePreview,
-  EngineWorkspacePreviewDisplay,
-  EngineWorkspacePreviewDisplayOptions,
-  EngineWorkspacePreviewOverlay,
-  EngineWorkspaceProject,
-  EngineWorkspaceProjectDocument,
-  EngineWorkspaceProjectExpectation,
-  EngineWorkspaceProjectFailure,
-  EngineWorkspaceProjectHandle,
-  EngineWorkspaceProjectLifecycle,
-  EngineWorkspaceProjectPreparation,
-  EngineWorkspaceProjectReference,
-  EngineWorkspaceProjectSession,
-  EngineWorkspaceProjectSessionFactory,
-  EngineWorkspaceProjectStatus,
-  EngineWorkspaceProjectTargetIdentity,
-  EngineWorkspaceProvider,
-  EngineWorkspaceResourcePreviewOwner,
-  EngineWorkspaceRuntime,
-  EngineWorkspaceRuntimePackInput,
-  EngineWorkspaceTarget,
-} from './workspace';
-export {
-  captureEngineWorkspaceAssetBinding,
-  createEngineWorkspaceAppPreview,
-  createEngineWorkspaceAppTarget,
-  createEngineWorkspaceProvider,
-  createEngineWorkspaceRuntime,
-  ENGINE_WORKSPACE_API_VERSION,
-  ENGINE_WORKSPACE_COMMAND_TOPIC,
-  ENGINE_WORKSPACE_PLUGIN_ID,
-  ENGINE_WORKSPACE_PREVIEWABLE_KINDS,
-  type EngineWorkspaceAppTargetOptions,
-  EngineWorkspaceError,
-  engineWorkspacePlugin,
-  engineWorkspaceResultService,
-  loadEngineWorkspaceMaterialSlots,
-  projectEngineWorkspaceAssets,
-} from './workspace';
-export type {
-  EngineWorkspaceAssetFacts,
-  WorkspaceMaterialFacts,
-  WorkspaceMeshFacts,
-  WorkspaceTextureFacts,
-} from './workspace-asset-facts';
-export type {
-  EngineWorkspaceAssetReference,
-  EngineWorkspaceAssetReferences,
-} from './workspace-asset-references';
-export {
-  createWorkspaceMeshDisplay,
-  workspaceMeshDisplayPlugin,
-} from './workspace-preview-display';
-export type { EngineWorkspaceRuntimePackRequest } from './workspace-runtime-pack';
-export {
-  type EngineWorkspaceEntityInspection,
-  type EngineWorkspaceTargetTools,
-  engineWorkspaceTargetToolsPlugin,
-} from './workspace-target-tools';
-
-import {
-  isLoadGameError,
-  LOAD_GAME_ERROR_HINTS,
-  LOAD_GAME_EXPECTED,
-  LoadGameError,
-} from './load-game-errors';
-
-export type {
-  TextureViewControl,
-  TextureViewInfo,
-  TextureViewOptions,
-} from '@forgeax/engine-preview';
-export {
-  createRhiCapture,
-  createRhiInstrumentation,
-  type RhiCapture,
-  type RhiTapeArtifactRef,
-} from './internal/rhi-capture';
-export {
-  type CreateKernelAppOptions,
-  createKernelApp,
-  KERNEL_RENDER_HOST_PLUGIN_ID,
-  type KernelApp,
-  type KernelAppRenderOptions,
-  type KernelRenderHostPluginOptions,
-  kernelRenderHostPlugin,
-} from './kernel-render-plugin';
-export type { GamePluginResolver } from './load-game';
-export { loadGame } from './load-game';
-export type {
-  LoadGameDetailImportFailed,
-  LoadGameDetailInvalidFormat,
-  LoadGameDetailModuleNotFound,
-  LoadGameErrorCode,
-  LoadGameErrorDetail,
-  LoadGameErrorDetailFor,
-} from './load-game-errors';
 export * from './runtime-packs.js';
-export type { StreamingScenePlacement, StreamingSceneSource } from './streaming/streaming-scene';
 export {
-  type StreamingBounds,
-  type StreamingCell,
-  type StreamingGrid,
-  WorldStreamingError,
-  type WorldStreamingErrorCode,
-} from './streaming/world-index';
+  WorldObject,
+  type WorldObjectSnapshot,
+  type WorldObjectsStatus,
+  type WorldRegion,
+  type WorldStateSnapshot,
+} from './streaming/world-objects';
 export {
   createWorldStreaming,
-  type StreamingEntryStatus,
-  type StreamingSource,
+  type WorldCellStatus,
+  type WorldObjectHost,
   type WorldStreaming,
+  WorldStreamingError,
+  type WorldStreamingErrorCode,
   type WorldStreamingOptions,
+  type WorldStreamingStatus,
 } from './streaming/world-streaming';
+export {
+  StreamingAnchor,
+  type WorldStreamingPluginOptions,
+  type WorldStreamingService,
+  WorldStreamingSet,
+  worldStreamingPlugin,
+} from './streaming/world-streaming-plugin';
 export { createTextureWorkspacePreview } from './texture-preview';
 export {
   createToolPreviewHost,
@@ -353,14 +241,3 @@ export type {
   SceneAdmission,
 } from './types';
 export { APP_PHASE_CATALOG } from './types';
-export * from './workspace-browser';
-export type { WorkspaceCloudMaterialInspection } from './workspace-cloud-material';
-export type {
-  EngineWorkspaceAssistanceIntent,
-  EngineWorkspaceAssistanceRequest,
-  EngineWorkspaceAssistanceSnapshot,
-  WorkspaceDisplayPick,
-} from './workspace-editor-assistance';
-export * from './workspace-material-preview';
-export * from './workspace-tools';
-export { isLoadGameError, LOAD_GAME_ERROR_HINTS, LOAD_GAME_EXPECTED, LoadGameError };

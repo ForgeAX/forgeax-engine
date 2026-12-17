@@ -56,7 +56,6 @@ const FORBIDDEN_PATTERNS = [
   // Cross-backend isolation: asset-registry must not import either shim
   // package directly (it routes through @forgeax/engine-rhi interface SSOT only).
   { name: '@forgeax/engine-rhi-webgpu import', regex: /from '@forgeax\/rhi-webgpu'/g },
-  { name: '@forgeax/engine-rhi-wgpu import', regex: /from '@forgeax\/rhi-wgpu'/g },
 ];
 
 function fail(message) {

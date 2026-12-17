@@ -15,11 +15,24 @@ export default defineProject({
         find: /^three$/,
         replacement: require.resolve('three/src/Three.Core.js'),
       },
+      {
+        find: /^three\/webgpu$/,
+        replacement: require.resolve('three/src/Three.WebGPU.js'),
+      },
+      {
+        find: /^three\/tsl$/,
+        replacement: require.resolve('three/src/Three.TSL.js'),
+      },
     ],
   },
   test: {
     name: '@forgeax/engine-three',
     environment: 'node',
+    server: {
+      deps: {
+        inline: [/three\/examples\/jsm\/tsl\//],
+      },
+    },
     include: ['src/__tests__/*.test.ts'],
     exclude: ['src/__tests__/*.browser.test.ts', 'src/__tests__/*.dawn.test.ts'],
     coverage: {

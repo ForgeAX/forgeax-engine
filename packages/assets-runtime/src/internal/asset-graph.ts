@@ -1,6 +1,7 @@
 import type { AssetLoadError, Result } from '@forgeax/engine-types';
 import { err, ok } from '@forgeax/engine-types';
 import { freezeRuntimePayload } from './asset-data.js';
+import { PermitPool } from './permit-pool.js';
 import { assetLoadCancelled as cancelled, waitForAsset } from './wait-for-asset.js';
 
 interface AssetGraphOptions<
@@ -86,7 +87,7 @@ export class AssetGraph<
 > {
   private readonly read: AssetGraphOptions<P, S>['read'];
   private readonly openScope: () => S;
-  private readonly limit: number;
+  private readonly permits: PermitPool;
   private readonly ready = new Map<string, P>();
   private readonly pendingDiscards = new Set<string>();
   private readonly closures = new Map<string, ClosureRead>();
@@ -98,8 +99,6 @@ export class AssetGraph<
   private readonly listeners = new Set<GraphListener>();
   private readonly lifetime = new AbortController();
   private readonly sccs: (readonly string[])[] = [];
-  private activeReads = 0;
-  private readWaiters: (() => void)[] = [];
   private disposed = false;
   private epoch = 0;
   private counters: AssetGraphCounters = {
@@ -114,7 +113,7 @@ export class AssetGraph<
   constructor(options: AssetGraphOptions<P, S>) {
     this.read = options.read;
     this.openScope = options.openScope ?? (() => undefined as S);
-    this.limit = Math.max(1, Math.floor(options.maxConcurrentReads ?? 8));
+    this.permits = new PermitPool(options.maxConcurrentReads);
     this.currentSnapshot = freezeSnapshot({
       epoch: 0,
       ready: [],
@@ -125,12 +124,7 @@ export class AssetGraph<
     });
   }
 
-  load(
-    guid: string,
-    signal = new AbortController().signal,
-    scope?: S,
-    parallelDependencies = false,
-  ): Promise<GraphResult<P>> {
+  load(guid: string, signal = new AbortController().signal, scope?: S): Promise<GraphResult<P>> {
     const canonicalGuid = guid.toLowerCase();
     if (this.disposed) return Promise.resolve(err(disposed()));
     if (signal.aborted) return Promise.resolve(err(cancelled(canonicalGuid)));
@@ -154,16 +148,7 @@ export class AssetGraph<
     const current = () => this.requests.get(canonicalGuid) === request;
     const closure = this.retainClosure(canonicalGuid);
     const request = Promise.resolve()
-      .then(() =>
-        this.loadClosure(
-          closure,
-          this.lifetime.signal,
-          ticketEpoch,
-          current,
-          parallelDependencies,
-          scope,
-        ),
-      )
+      .then(() => this.loadClosure(closure, this.lifetime.signal, ticketEpoch, current, scope))
       .finally(() => {
         if (this.requests.get(canonicalGuid) === request) this.requests.delete(canonicalGuid);
         this.releaseClosure(closure);
@@ -295,9 +280,7 @@ export class AssetGraph<
     this.generations.clear();
     this.reads.clear();
     this.requests.clear();
-    const waiters = this.readWaiters;
-    this.readWaiters = [];
-    for (const resolve of waiters) resolve();
+    this.permits.release();
     this.publish();
   }
 
@@ -306,23 +289,13 @@ export class AssetGraph<
     signal: AbortSignal,
     ticketEpoch: number,
     current: () => boolean,
-    parallelDependencies: boolean,
     scope = this.openScope(),
   ): Promise<GraphResult<P>> {
     if (this.disposed) return err(disposed());
     const { root } = closure;
     const values = new Map<string, P>();
     const seen = new Map<string, number>();
-    const result = await this.visit(
-      root,
-      signal,
-      seen,
-      values,
-      current,
-      scope,
-      closure,
-      parallelDependencies,
-    );
+    const result = await this.visit(root, signal, seen, values, current, scope, closure);
     if (this.disposed) return err(disposed());
     if (!current()) return err(superseded(root, ticketEpoch));
     if (!result.ok) return result;
@@ -342,7 +315,6 @@ export class AssetGraph<
     current: () => boolean,
     scope: S,
     closure: ClosureRead,
-    parallelDependencies = false,
   ): Promise<GraphResult<void>> {
     if (seen.has(guid)) return ok(undefined);
     const generation = this.generations.get(guid) ?? 0;
@@ -368,7 +340,6 @@ export class AssetGraph<
         current,
         scope,
         closure,
-        parallelDependencies,
       );
       return child.ok
         ? child
@@ -379,23 +350,17 @@ export class AssetGraph<
             detail: { guid, dependencyGuid: ref },
           });
     };
-    if (parallelDependencies) {
-      // A render Scene reads independent branches throughout its closure. Read
-      // permits bound transport and decoding, and promotion awaits every branch.
-      const completed = await Promise.all(refs.map(visitDependency));
-      return completed.find((result) => !result.ok) ?? ok(undefined);
-    }
-    for (const ref of refs) {
-      const child = await visitDependency(ref);
-      if (!child.ok) return child;
-    }
-    return ok(undefined);
+    // Independent branches read concurrently. Read permits bound transport and
+    // decoding, promotion awaits every branch, and the first failure in
+    // reference order is the one reported.
+    const completed = await Promise.all(refs.map(visitDependency));
+    return completed.find((result) => !result.ok) ?? ok(undefined);
   }
 
   private readOnce(guid: string, signal: AbortSignal, scope: S): Promise<GraphResult<P>> {
     const existing = this.reads.get(guid);
     if (existing !== undefined) return existing;
-    const request = this.withPermit(async () => {
+    const request = this.permits.run(async () => {
       if (this.disposed) return err(disposed());
       if (signal.aborted) return err(cancelled(guid));
       try {
@@ -414,24 +379,6 @@ export class AssetGraph<
       if (this.reads.get(guid) === request) this.reads.delete(guid);
     });
     return request;
-  }
-
-  private async withPermit<T>(operation: () => Promise<T>): Promise<T> {
-    if (this.activeReads >= this.limit) {
-      await new Promise<void>((resolve) =>
-        this.readWaiters.push(() => {
-          // Reserve the released slot before a new read can enter this queue.
-          this.activeReads += 1;
-          resolve();
-        }),
-      );
-    } else this.activeReads += 1;
-    try {
-      return await operation();
-    } finally {
-      this.activeReads -= 1;
-      this.readWaiters.shift()?.();
-    }
   }
 
   private retainClosure(root: string): ClosureRead {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, Disabled, defineComponent, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createTorusGeometry } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { mat4 } from '@forgeax/engine-math';
 import type { Context } from '@forgeax/engine-plugin';
 import {
@@ -17,7 +18,6 @@ import {
   VolumetricCloudLayer,
 } from '@forgeax/engine-render';
 import { ChildOf, Name, propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { publishBrowserFrameSubmitted, resetBrowserFrameProgress } from '../browser-frame-signal';
 import { engineWorkspaceTargetToolsPlugin } from '../workspace-target-tools';

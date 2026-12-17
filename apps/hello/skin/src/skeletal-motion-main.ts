@@ -1,7 +1,7 @@
 import { SkeletalMotionPrepare } from '@forgeax/engine/animation';
 import { PhysicsStepSimulation } from "@forgeax/engine-physics-rapier3d";
 import { defineSystem } from "@forgeax/engine/ecs";
-import { createBrowserPlatform } from '@forgeax/engine/platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine/platform/browser';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createPrograms } from 'virtual:forgeax/plugin-programs/engine';
 import {
@@ -16,12 +16,15 @@ import { createApp } from '@forgeax/engine/app';
 import { type EntityHandle, FixedTime, FixedUpdate, World } from '@forgeax/engine/ecs';
 import physics3d from '@forgeax/engine/physics-rapier3d';
 import { renderComponentsPlugin } from '@forgeax/engine/render';
-import { err, RhiError } from '@forgeax/engine/rhi';
-import { attachRecorder, decodeImage, toRgba8 } from '@forgeax/engine/rhi-debug';
-import * as backend from '@forgeax/engine/rhi-webgpu';
-import { constructRuntimeRendererHost } from '@forgeax/engine/runtime/internal/renderer-host';
+import {
+  attachGpuDeviceRecorder,
+  decodeImage,
+  type RecorderAttachment,
+  toRgba8,
+} from '@forgeax/engine/rhi-debug';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { scenePlugin, Transform } from '@forgeax/engine/scene';
-import { skinningPlugin } from '@forgeax/engine/skinning';
+import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 import { loadSkeletalMotionScene } from './skeletal-motion-scene';
 
 const canvas = document.querySelector<HTMLCanvasElement>('#app');
@@ -29,39 +32,35 @@ if (!canvas) throw new Error('canvas missing');
 const output = document.querySelector<HTMLOutputElement>('#status');
 
 async function start(target: HTMLCanvasElement) {
-  const attachment = attachRecorder(backend).unwrap();
-  let boundary = attachment.frameBoundary();
+  // The renderer's kernel creates the device; the recorder attaches to it when it is reported.
+  let attachment: RecorderAttachment | undefined;
+  let boundary: ReturnType<RecorderAttachment['frameBoundary']> | undefined;
   const bundler = import.meta.env.DEV
     ? {
         ...forgeaxBundlerAdapter(),
         importTransport: createRuntimeAssetImportTransport(runtimeBinding),
       }
     : forgeaxBundlerAdapter();
-  const assembled = await constructRuntimeRendererHost(
-    target,
-    {
-      rhi: attachment.backend.rhi,
-      rhiInstrumentation: {
-        resolveSurfaceDevice: (device) => {
-          const resolved = attachment.backend.unwrapDeviceForSurface(device);
-          if (resolved.ok) return resolved;
-          return err(
-            new RhiError({
-              code: 'rhi-not-available',
-              expected: 'recorder surface device',
-              hint: resolved.error.hint,
-            }),
-          );
-        },
-        onFrameBoundary: () => {
-          boundary = attachment.frameBoundary();
-        },
-        onDeviceLost: () => attachment.deviceLost(),
+  const assembled = await createKernelCompatRenderer(target, {
+    gpuDeviceObserver: {
+      async deviceCreated(device) {
+        // A recovered renderer reports its new device; the old recorder ends with the old one.
+        attachment?.deviceLost();
+        void attachment?.dispose();
+        const surface = target.getContext('webgpu') ?? undefined;
+        attachment = (
+          await attachGpuDeviceRecorder(device, surface === undefined ? {} : { surface })
+        ).unwrap();
+        boundary = attachment.frameBoundary();
       },
-      captureGpuTimings: true,
+      frameSubmitted() {
+        boundary = attachment?.frameBoundary();
+      },
+      deviceRetired: () => attachment?.deviceLost(),
     },
+    gpuPassTiming: {},
     bundler,
-  );
+  });
   if (!assembled.ok) throw assembled.error;
   const host = assembled.value;
   const world = new World({
@@ -114,7 +113,7 @@ async function start(target: HTMLCanvasElement) {
   const step = async (delta: number) => {
     await drain();
     app.stepFrame(delta).unwrap();
-    (await boundary).unwrap();
+    (await boundary)?.unwrap();
     await drain();
   };
   let impact = false;
@@ -195,7 +194,7 @@ world
       },
       async advance(count: number, delta = 1 / 60) {
         app.pause().unwrap();
-        (await boundary).unwrap();
+        (await boundary)?.unwrap();
         for (let i = 0; i < count; i++) await step(delta);
       },
       restart() {
@@ -206,7 +205,7 @@ world
       rendererSnapshot: () => host.renderer.inspect(),
       async prepareDeviceLoss() {
         app.pause().unwrap();
-        (await boundary).unwrap();
+        (await boundary)?.unwrap();
         await drain();
         return { before: host.renderer.inspect(), tick: world.getResource(FixedTime).tick };
       },
@@ -257,8 +256,9 @@ world
         try {
           const phase = (name: string) => console.debug('skeletal-motion-capture', name);
           phase('drain-boundary');
-          (await boundary).unwrap();
+          (await boundary)?.unwrap();
           const tick = world.getResource(FixedTime).tick;
+          if (attachment === undefined) throw new Error('the kernel reported no WebGPU device');
           const pending = attachment.captureFrame({ signal: AbortSignal.timeout(60000) });
           phase('snapshot-step');
           await step(0);

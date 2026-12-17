@@ -86,10 +86,10 @@ it('preserves import receivers and inputs without changing the original import t
     __wbg_getProgramParameter_qualified_abi: original,
     __wbg_getShaderParameter_qualified_abi: other,
   });
-  const imports = Object.freeze({ './wgpu_wasm_bg.js': bindings, untouched: { other } });
+  const imports = Object.freeze({ './render_wasm_bg.js': bindings, untouched: { other } });
   await host.instantiate(imports);
   const admitted = fixture.instantiate.mock.calls[0]?.[1];
-  const query = admitted?.['./wgpu_wasm_bg.js']?.__wbg_getProgramParameter_qualified_abi as (
+  const query = admitted?.['./render_wasm_bg.js']?.__wbg_getProgramParameter_qualified_abi as (
     this: unknown,
     context: unknown,
     program: unknown,
@@ -98,7 +98,7 @@ it('preserves import receivers and inputs without changing the original import t
   expect(query.call(receiver, context, program, 0x8b82)).toBe(true);
   expect(original).toHaveBeenCalledExactlyOnceWith(context, program, 0x8b82);
   expect(bindings.__wbg_getProgramParameter_qualified_abi).toBe(original);
-  expect(admitted?.['./wgpu_wasm_bg.js']?.__wbg_getShaderParameter_qualified_abi).toBe(other);
+  expect(admitted?.['./render_wasm_bg.js']?.__wbg_getShaderParameter_qualified_abi).toBe(other);
   expect(admitted?.untouched).toBe(imports.untouched);
 });
 

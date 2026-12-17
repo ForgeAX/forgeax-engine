@@ -1,0 +1,13 @@
+{
+  "id": "native-physics-verify",
+  "name": "Native Physics Verification",
+  "schemaVersion": "3.0.0",
+  "assetRoots": ["assets"],
+  "roots": {
+    "engine": "7a4e2c1b-9d3f-5a8e-b2c4-1d3e5f7a9b2c"
+  },
+  "assetLibraries": [
+    "@forgeax/engine/content",
+    "@forgeax/engine/devkit"
+  ]
+}

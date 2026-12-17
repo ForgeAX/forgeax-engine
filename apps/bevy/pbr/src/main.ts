@@ -10,17 +10,16 @@
 //   - `Materials.unlit()` already exists
 //   - DirectionalLight + orthographic camera already exist
 
-import { createApp } from '@forgeax/engine-app/browser';
-import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
+import { createKernelBrowserApp } from '@forgeax/engine-app/browser';
 import { buildPbrWorld } from './pbr.js';
 
 const canvas = document.querySelector<HTMLCanvasElement>('#app');
 if (!canvas) throw new Error('bevy-pbr: missing <canvas id="app"> in index.html');
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
-  const appResult = await createApp(target, {}, forgeaxBundlerAdapter());
+  const appResult = await createKernelBrowserApp(target);
   if (!appResult.ok) {
-    console.error('[bevy-pbr] createApp failed:', appResult.error);
+    console.error('[bevy-pbr] createKernelBrowserApp failed:', appResult.error);
     return;
   }
   const app = appResult.value;

@@ -9,7 +9,7 @@ import { createWorldContext, World } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { transformWithOxc } from 'vite';
 import { expect, it } from 'vitest';
 import { createViteConfig } from '../host.js';
@@ -336,13 +336,13 @@ it.each([
     expect(capturedOptions.at(-1)?.retainedResources).toBe(retainedResources);
     expect(singleThread.feature.viewGraph).toBe(source.features[0].viewGraph);
     const previewModules = new Map<string, object>([
-      ['vfx-render', { createVfxRuntimeHost: captureRuntimeHost }],
+      ['vfx/render', { createVfxRuntimeHost: captureRuntimeHost }],
       ['render', {}],
       ['scene', {}],
       ['math', {}],
     ]);
     const preview = await runInNewContext(
-      `${selection}\n${previewFactory?.replaceAll(/\bimport\('@forgeax\/engine\/([a-z-]+)'\)/g, "importEngineModule('$1')")}\nmakeVfxRuntimeHost()`,
+      `${selection}\n${previewFactory?.replaceAll(/\bimport\('@forgeax\/engine\/([a-z-]+(?:\/[a-z-]+)*)'\)/g, "importEngineModule('$1')")}\nmakeVfxRuntimeHost()`,
       {
         ...pageContext,
         async importEngineModule(name: string) {

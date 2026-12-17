@@ -370,8 +370,8 @@ const bannedCastRegex = /\bas\s+(?:Rhi|Command|GPU)[A-Z][A-Za-z0-9_]*\b/;
 // ─── (h) _internal_getRawDevice( call sites limited to D-S1 allow-list ─────
 {
   const ALLOWED_CALL_SITES = new Set([
-    'packages/rhi-webgpu/src/device.ts', // function definition
-    'packages/rhi-webgpu/src/index.ts', // in-package use (createShaderModule)
+    'packages/rhi-debug/src/webgpu-adapter/device.ts', // function definition
+    'packages/rhi-debug/src/webgpu-adapter/index.ts', // in-package use (createShaderModule)
     // feat-20260510-rhi-resource-creation M6 (w45) closure gate:
     // `apps/hello/triangle/scripts/m6-resource-creation-grep-gate.mjs`
     // contains the literal symbol inside the gate's regex / error
@@ -532,7 +532,7 @@ const bannedCastRegex = /\bas\s+(?:Rhi|Command|GPU)[A-Z][A-Za-z0-9_]*\b/;
     'packages/runtime/src/__tests__/clipping-planes.fixture.ts',
     // Current-pose picking observes native validation and destroys fresh test
     // devices; capture, replay, palette/VBO and pixel inspection use RHI Debug.
-    'packages/picking/src/__tests__/skinned-triangle-gpu.fixture.ts',
+    'packages/runtime/src/picking/__tests__/skinned-triangle-gpu.fixture.ts',
     // Planar reflection Dawn evidence listens for validation errors and
     // destroys its fresh replay device; capture and readback stay on RHI.
     'packages/runtime/src/__tests__/planar-reflection.dawn.test.ts',

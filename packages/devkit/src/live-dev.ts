@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
-import { access, mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import {
   createServer,
   request as httpRequest,
@@ -28,6 +28,7 @@ import type { BrowserCapture, BrowserCaptureSession } from './browser-capture.js
 import { captureRenderFailure } from './capture-render-failure.js';
 import { backendHeapEnv, stopChildProcess } from './child-process.js';
 import { liveDevBrowserHeadless } from './chromium-sandbox.js';
+import { pruneCompileCache } from './compile-cache.js';
 import { environmentExecutionWorkers } from './execution-workers.js';
 import { executionHealth, failureSummary } from './failure-summary.js';
 import { writeFileAtomic } from './filesystem-path.js';
@@ -186,11 +187,6 @@ const liveOperationPolicies = {
     readiness: 'mutate',
     observation: (args) => `return simulation.observation?.camera.set(${JSON.stringify(args)});`,
   },
-  pick: {
-    readiness: 'observe',
-    observation: (args) =>
-      `return simulation.observation.pick(${JSON.stringify({ x: args.x, y: args.y })});`,
-  },
   'camera/release': {
     readiness: 'mutate',
     observation: () =>
@@ -327,7 +323,7 @@ function observationValue(value: unknown, revision: string): Record<string, unkn
         }),
       ),
     };
-  // A pick nests its entity facts; give them the same revision-scoped ref `find` uses.
+  // A look sample nests its entity facts; give them the same revision-scoped ref `find` uses.
   const entity = result.entity as { readonly id?: unknown } | undefined;
   if (typeof entity === 'object' && entity !== null && typeof entity.id === 'number')
     return { ...result, entity: { ...entity, ref: `${revision}/${entity.id}` } };
@@ -1988,10 +1984,29 @@ function lookDriver(
     releaseCamera: async () => {
       await camera('simulation.observation?.release();');
     },
+    // The Renderer owns capture progress; a realm without renderer inspection has none to wait for.
+    pendingReflectionProbes: async () => {
+      const pending = await bridgeEval(
+        state,
+        "return simulation.execution.inspectRenderer?.({ fields: ['reflectionProbes'] }).then((read) => read.ok ? read.value.reflectionProbes.acceptedCount - read.value.reflectionProbes.activeCount : 0) ?? 0;",
+        5_000,
+      );
+      return typeof pending === 'number' && pending > 0 ? pending : 0;
+    },
     // The HDR observation waits for the next presented frame (30 s realm bound).
     luminance: async () =>
       (await bridgeCall(state, 'return simulation.observation.luminance();', 35_000)
         .promise) as LuminanceObservation,
+    // The HDR readback waits for the next presented frame, like the luminance observation.
+    sample: async (point) =>
+      observationValue(
+        await bridgeCall(
+          state,
+          `return simulation.observation.pick(${JSON.stringify(point)});`,
+          35_000,
+        ).promise,
+        state.status.revision,
+      ),
   };
 }
 
@@ -2027,14 +2042,17 @@ function lookResponse(
       revision: status.revision,
       frameId: status.frameId,
       elapsedMs,
-      views: look.views.map(({ name, screenshot, metrics, findings, luminance }) => ({
+      ...(look.pendingReflectionProbes === undefined
+        ? {}
+        : { pendingReflectionProbes: look.pendingReflectionProbes }),
+      views: look.views.map(({ name, screenshot, width, height, luminance, samples }) => ({
         name,
         screenshot,
-        metrics,
-        findings,
+        width,
+        height,
         ...(luminance === undefined ? {} : { luminance }),
+        ...(samples === undefined ? {} : { samples }),
       })),
-      ...(look.rendererError === null ? {} : { rendererError: look.rendererError }),
       errors: { console: report.consoleErrors.length, page: report.pageErrors.length },
     },
   };
@@ -2403,7 +2421,7 @@ async function runLiveOperation(
       return fail(400, 'live-target-required', 'Pass exactly one of --name or --ref.');
     const script = observation(input);
     if (!admit()) return;
-    const result = await bridgeEval(state, script, operation === 'pick' ? 35_000 : undefined);
+    const result = await bridgeEval(state, script);
     if (policy?.readiness === 'mutate') await waitForFrameAfter(state.session, before.frameId);
     const after = await stillCurrent(
       before,
@@ -2748,6 +2766,7 @@ export async function runLiveDevDaemon(
   if (options.snapshot && options.carrier)
     throw new Error('Independent runs require an Engine-owned browser.');
   const root = resolve(rootInput);
+  void pruneCompileCache(process.env.NODE_COMPILE_CACHE).catch(() => undefined);
   const carrierRun =
     options.carrier === undefined
       ? undefined
@@ -3026,7 +3045,8 @@ export async function liveDevStatus(
 }
 
 async function projectRootSpellings(root: string): Promise<readonly string[]> {
-  const canonicalRoot = await realpath(root).catch(() => root);
+  const { resolveProjectDirectory } = await import('./project.js');
+  const canonicalRoot = await resolveProjectDirectory(root);
   return canonicalRoot === root ? [root] : [root, canonicalRoot];
 }
 

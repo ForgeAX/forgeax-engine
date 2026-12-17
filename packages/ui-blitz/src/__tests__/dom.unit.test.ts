@@ -692,6 +692,41 @@ it('supports HTMLDialogElement show, showModal, close, returnValue, oncancel, an
   expect(() => other.close()).toThrow(UiDomError);
 });
 
+it('paints and hits a shadow dialog above positioned siblings while it is modal', async () => {
+  const ui = await create('<main></main>', false);
+  const shadow = required(ui.document.querySelector('main')).attachShadow({ mode: 'open' });
+  shadow.innerHTML = `
+    <style>
+      #under { position: absolute; inset: 0; width: 100%; height: 100%;
+        z-index: 2147483647; background: red; border: 0; }
+      dialog { width: 40px; height: 30px; padding: 0; border: 0; background: white; }
+      dialog::backdrop { background: rgb(0 0 0 / 50%); }
+    </style>
+    <button id="under"></button>
+    <dialog><button id="cancel"></button></dialog>
+  `;
+  const under = required(shadow.querySelector<HTMLButtonElement>('#under'));
+  const dialog = required(shadow.querySelector<HTMLDialogElement>('dialog'));
+  const cancel = required(shadow.querySelector<HTMLButtonElement>('#cancel'));
+  under.focus();
+  dialog.showModal();
+  expect(dialog.matches(':modal')).toBe(true);
+  const rect = cancel.getBoundingClientRect();
+  expect(ui.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)).toBe(cancel);
+  expect(ui.elementFromPoint(2, 2)).not.toBe(under);
+  const pixels = required(ui.paint(0));
+  const offset = (50 * 100 + 50) * 4;
+  expect(pixels.slice(offset, offset + 4)).toEqual(Uint8Array.of(255, 255, 255, 255));
+  expect(pixels[0]).toBeLessThan(255);
+  expect(shadow.activeElement).toBe(cancel);
+  dialog.close();
+  expect(shadow.activeElement).toBe(under);
+  expect(ui.elementFromPoint(2, 2)).toBe(under);
+  dialog.showModal();
+  dialog.remove();
+  expect(ui.elementFromPoint(2, 2)).toBe(under);
+});
+
 it('supports ShadowRoot.getElementById, DocumentFragment.getElementById, document.fonts, and HTMLTableElement.tBodies', async () => {
   const ui = await create(
     '<div id="dup">light</div><div id="host"></div><table id="tbl"><tfoot><tr id="f1"><td>foot</td></tr></tfoot><thead><tr id="h1"><th>head</th></tr></thead><tbody id="b1"><tr id="r1"><td>a</td><td>b</td></tr></tbody><tbody id="b2"><tr id="r2"><td>c</td></tr></tbody></table><textarea id="ta" rows="5"></textarea>',
@@ -745,4 +780,186 @@ it('supports ShadowRoot.getElementById, DocumentFragment.getElementById, documen
   expect(table.rows[1]?.cells.length).toBe(2);
   const ta = required(ui.document.getElementById('ta')) as HTMLTextAreaElement;
   expect(ta.rows).toBe(5);
+});
+
+it('supports standard HTML IDL event handler properties including onsubmit, oninput, keyboard, focus, pointer, mouse, and wheel', async () => {
+  const ui = await create(
+    '<form id="f"><input id="nick" value="Runner01" /><button id="go" type="submit">Continue</button></form>',
+  );
+  const form = required(ui.document.getElementById('f')) as HTMLFormElement;
+  const input = required(ui.document.getElementById('nick')) as HTMLInputElement;
+  const button = required(ui.document.getElementById('go')) as HTMLButtonElement;
+
+  const log: string[] = [];
+  expect(form.onsubmit).toBeNull();
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    log.push(`submit:${input.value}`);
+  };
+  input.oninput = () => {
+    log.push(`input:${input.value}`);
+  };
+  input.onkeydown = (e) => {
+    log.push(`keydown:${(e as KeyboardEvent).code}`);
+  };
+  input.onkeyup = (e) => {
+    log.push(`keyup:${(e as KeyboardEvent).code}`);
+  };
+  input.onkeypress = (e) => {
+    log.push(`keypress:${(e as KeyboardEvent).code}`);
+  };
+  input.onfocus = () => {
+    log.push('focus');
+  };
+  input.onblur = () => {
+    log.push('blur');
+  };
+  button.onpointerdown = () => {
+    log.push('pointerdown');
+  };
+  button.onpointermove = () => {
+    log.push('pointermove');
+  };
+  button.onpointerup = () => {
+    log.push('pointerup');
+  };
+  button.onpointercancel = () => {
+    log.push('pointercancel');
+  };
+  button.onmousedown = () => {
+    log.push('mousedown');
+  };
+  button.onmouseup = () => {
+    log.push('mouseup');
+  };
+  button.onmousemove = () => {
+    log.push('mousemove');
+  };
+  button.onwheel = () => {
+    log.push('wheel');
+    return false;
+  };
+
+  // Click submit button -> triggers form.onsubmit
+  button.click();
+  // Text input via Blitz input -> triggers input.oninput
+  input.focus();
+  ui.input.text('UbpaTest');
+  input.blur();
+  // Direct event dispatches for keyboard, pointer, mouse, and wheel
+  input.dispatchEvent(Object.assign(new Event('keydown'), { code: 'Enter' }));
+  input.dispatchEvent(Object.assign(new Event('keypress'), { code: 'Enter' }));
+  input.dispatchEvent(Object.assign(new Event('keyup'), { code: 'Enter' }));
+  button.dispatchEvent(new Event('pointerdown'));
+  button.dispatchEvent(new Event('pointermove'));
+  button.dispatchEvent(new Event('pointerup'));
+  button.dispatchEvent(new Event('pointercancel'));
+  button.dispatchEvent(new Event('mousedown'));
+  button.dispatchEvent(new Event('mousemove'));
+  button.dispatchEvent(new Event('mouseup'));
+  const wheelEvent = new Event('wheel', { cancelable: true });
+  button.dispatchEvent(wheelEvent);
+  expect(wheelEvent.defaultPrevented).toBe(true);
+
+  expect(log).toEqual([
+    'submit:Runner01',
+    'focus',
+    'input:UbpaTest',
+    'blur',
+    'keydown:Enter',
+    'keypress:Enter',
+    'keyup:Enter',
+    'pointerdown',
+    'pointermove',
+    'pointerup',
+    'pointercancel',
+    'mousedown',
+    'mousemove',
+    'mouseup',
+    'wheel',
+  ]);
+
+  // Replacement and null removal work cleanly
+  form.onsubmit = () => {
+    log.push('submit:replaced');
+  };
+  button.click();
+  form.onsubmit = null;
+  expect(form.onsubmit).toBeNull();
+  button.click();
+  expect(log.slice(-2)).toEqual(['wheel', 'submit:replaced']);
+});
+
+it('invalidates cached select.options on detached option removal and optgroup mutations', async () => {
+  const ui = await create('<div></div>');
+  const select = ui.document.createElement('select');
+  const alpha = ui.document.createElement('option');
+  alpha.value = 'a';
+  alpha.textContent = 'Alpha';
+  const beta = ui.document.createElement('option');
+  beta.value = 'b';
+  beta.textContent = 'Beta';
+  const group = ui.document.createElement('optgroup');
+  const gamma = ui.document.createElement('option');
+  gamma.value = 'c';
+  gamma.textContent = 'Gamma';
+  group.append(gamma);
+  select.append(alpha, beta, group);
+
+  expect(Array.from(select.options, (opt) => opt.value)).toEqual(['a', 'b', 'c']);
+  beta.remove();
+  expect(Array.from(select.options, (opt) => opt.value)).toEqual(['a', 'c']);
+  gamma.remove();
+  expect(Array.from(select.options, (opt) => opt.value)).toEqual(['a']);
+});
+
+it('retires activeElement and input ownership immediately when ancestor becomes hidden or display:none', async () => {
+  const ui = await create(
+    '<style>.collapsed{display:none}</style><section id="panel"><button id="close" type="button">Close</button><input id="field"></section>',
+  );
+  const panel = required(ui.document.querySelector<HTMLElement>('#panel'));
+  const close = required(ui.document.querySelector<HTMLButtonElement>('#close'));
+  const field = required(ui.document.querySelector<HTMLInputElement>('#field'));
+
+  close.focus();
+  expect(ui.document.activeElement).toBe(close);
+  expect(ui.input.ownsInput()).toBe(true);
+  panel.hidden = true;
+  expect(ui.document.activeElement).toBe(ui.document.body);
+  expect(ui.input.ownsInput()).toBe(false);
+
+  panel.hidden = false;
+  field.focus();
+  expect(ui.document.activeElement).toBe(field);
+  expect(ui.input.ownsInput()).toBe(true);
+  panel.style.display = 'none';
+  expect(ui.document.activeElement).toBe(ui.document.body);
+  expect(ui.input.ownsInput()).toBe(false);
+
+  panel.style.removeProperty('display');
+  close.focus();
+  expect(ui.document.activeElement).toBe(close);
+  panel.classList.add('collapsed');
+  expect(ui.document.activeElement).toBe(ui.document.body);
+  expect(ui.input.ownsInput()).toBe(false);
+});
+
+it('supports W3C DOM Level 2 *AttributeNS methods including SVG xlink:href', async () => {
+  const ui = await create('<div id="s"></div>');
+  const host = required(ui.document.querySelector('#s'));
+  const svg = ui.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const img = ui.document.createElementNS('http://www.w3.org/2000/svg', 'image');
+  svg.appendChild(img);
+  host.appendChild(svg);
+  img.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', 'data:image/png;base64,AA==');
+  expect(img.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe(true);
+  expect(img.getAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe(
+    'data:image/png;base64,AA==',
+  );
+  expect(img.getAttribute('xlink:href')).toBe('data:image/png;base64,AA==');
+  expect(img.getAttribute('href')).toBe('data:image/png;base64,AA==');
+  img.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+  expect(img.getAttribute('href')).toBeNull();
+  expect(img.getAttribute('xlink:href')).toBeNull();
+  expect(img.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe(false);
 });

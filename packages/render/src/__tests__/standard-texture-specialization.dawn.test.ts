@@ -1,10 +1,10 @@
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
 import {
   DEFAULT_STANDARD_PBR_PARAM_SCHEMA,
   STANDARD_TEXTURE_MASK_OVERRIDE,
   standardTextureMask,
 } from '@forgeax/engine-shader';
 import { expect, it } from 'vitest';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import { lowerStandardPhysicalBindings } from '../../../shader-compiler/src/material/lower-standard-contract';
 import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import {
@@ -14,7 +14,6 @@ import {
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
 } from '../gpu-texture-usage';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_MAP_READ } from '../gpu-usage';
-import { buildPipelineForMaterialShader } from '../pipeline-builder';
 
 it('applies all schema-derived texture specialization bits through the real material PSO owner', async () => {
   const fields = DEFAULT_STANDARD_PBR_PARAM_SCHEMA.filter((entry) => entry.type === 'texture2d');
@@ -91,27 +90,29 @@ it('applies all schema-derived texture specialization bits through the real mate
         entries: [{ binding: 0, resource: { kind: 'textureView', value: inputView } }],
       })
       .unwrap();
+    const module = createShaderModuleImmediate(device, {
+      label: 'texture-mask-specialization',
+      code: source,
+    }).unwrap();
     for (const mask of [
       0,
       ...fields.map((field) => standardTextureMask([field])),
       standardTextureMask(fields),
     ]) {
-      const pipeline = buildPipelineForMaterialShader(
-        `texture-mask-${mask}`,
-        { source, paramSchema: [] },
-        {
-          device,
-          shaderModuleFactory: {
-            createShaderModule: (descriptor) => createShaderModuleImmediate(device, descriptor),
+      const pipeline = device
+        .createRenderPipeline({
+          label: `texture-mask-${mask}`,
+          layout,
+          vertex: { module, entryPoint: 'vs_main', buffers: [] },
+          fragment: {
+            module,
+            entryPoint: 'fs_main',
+            constants: { [STANDARD_TEXTURE_MASK_OVERRIDE]: mask },
+            targets: [{ format: 'rgba32float' }],
           },
-          pipelineLayout: layout,
-          colorFormat: 'rgba32float',
-          depthFormat: undefined,
-          vertexBuffers: [],
-          constants: { [STANDARD_TEXTURE_MASK_OVERRIDE]: mask },
-        },
-        { cullMode: 'none' },
-      ).unwrap();
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+        })
+        .unwrap();
       const encoder = device.createCommandEncoder().unwrap();
       const pass = encoder.beginRenderPass({
         colorAttachments: [
@@ -163,31 +164,37 @@ it('writes opaque depth without a fragment stage while retaining authored shadow
   try {
     const view = device.createTextureView(depth, {}).unwrap();
     const layout = device.createPipelineLayout({ bindGroupLayouts: [] }).unwrap();
+    const module = createShaderModuleImmediate(device, {
+      label: 'shadow-depth',
+      code: source,
+    }).unwrap();
     for (const [fragmentEntry, expected] of [
       [null, 0.25],
       [undefined, 0],
       ['authored_depth', 0.5],
     ] as const) {
-      const pipeline = buildPipelineForMaterialShader(
-        'shadow-depth',
-        { source, paramSchema: [] },
-        {
-          device,
-          shaderModuleFactory: {
-            createShaderModule: (descriptor) => createShaderModuleImmediate(device, descriptor),
+      const fragment =
+        fragmentEntry === null
+          ? undefined
+          : {
+              module,
+              entryPoint: fragmentEntry ?? 'fs_shadow',
+              targets: [],
+            };
+      const pipeline = device
+        .createRenderPipeline({
+          label: `shadow-depth-${String(fragmentEntry)}`,
+          layout,
+          vertex: { module, entryPoint: 'vs_main', buffers: [] },
+          ...(fragment ? { fragment } : {}),
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: {
+            format: 'depth32float',
+            depthWriteEnabled: true,
+            depthCompare: 'greater-equal',
           },
-          pipelineLayout: layout,
-          colorFormat: 'rgba8unorm',
-          depthFormat: 'depth32float',
-          vertexBuffers: [],
-        },
-        { cullMode: 'none' },
-        undefined,
-        undefined,
-        fragmentEntry,
-        undefined,
-        'shadow-caster',
-      ).unwrap();
+        })
+        .unwrap();
       const encoder = device.createCommandEncoder().unwrap();
       const pass = encoder.beginRenderPass({
         colorAttachments: [],

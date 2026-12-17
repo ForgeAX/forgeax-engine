@@ -1,4 +1,4 @@
-import type { HostCallerIdentity, HostTransportServer, HostTransportClient } from '@forgeax/engine-host/transport';
+import type { HostCallerIdentity, HostTransportServer, HostTransportClient } from '@forgeax/engine-devkit/host/transport';
 import type { FrontendConfig } from './frontend-contract.ts';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 
-import { attachHostWebSocketServer, createHostWebSocketClient } from '@forgeax/engine-host/transport';
+import { attachHostWebSocketServer, createHostWebSocketClient } from '@forgeax/engine-devkit/host/transport';
 import { WebSocket, WebSocketServer } from 'ws';
 
 import { createViewWorkspaceClient } from './client.ts';

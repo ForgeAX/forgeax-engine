@@ -6,8 +6,8 @@ import type {
   RenderInspection,
   RenderInspectionOptions,
 } from '@forgeax/engine-render';
-import type { RhiCaps } from '@forgeax/engine-rhi';
 import type { Result, RuntimeAssetBinding } from '@forgeax/engine-types';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import type { AppError } from '../errors';
 import type { ExecutionBootstrapEntry } from './bootstrap-entry';
 
@@ -209,8 +209,6 @@ export interface ExecutionDiagnosticsOptions {
   readonly gbufferBatchOrderDiagnostic?: import('@forgeax/engine-render').RenderProfile['gbufferBatchOrderDiagnostic'];
   /** Allow one task turn before a successor draw while a real GPU receipt is pending. */
   readonly renderTaskYield?: 'none' | 'completion' | 'features';
-  /** Opt in to a page-owned Render Worker and native Canvas presentation turns. */
-  readonly browserRenderPresentation?: boolean;
   /**
    * Bound sealed publications across simulation, preparation and GPU completion.
    * Default 3: one per stage, so the GPU stays fed; 2 trades throughput for one
@@ -247,6 +245,12 @@ export interface ExecutionControl {
    * Throws `RangeError` unless the value is `null` or finite and positive.
    */
   setFrameRateLimit(framesPerSecond: number | null): void;
+  /** Synchronous read-only Global Illumination diagnostic projection (`RenderInspection['gi']`). */
+  readGiDiagnostics?(): import('@forgeax/engine-render').GiDiagnostics | undefined;
+  /** Read-only Renderer inspection across local and Worker execution realms. */
+  inspectRenderer?<K extends keyof RenderInspection = keyof RenderInspection>(
+    options?: ExecutionRendererInspectionOptions<K>,
+  ): Promise<ExecutionRendererInspectionResult<Pick<RenderInspection, K>>>;
 }
 
 /** Detached facts from the actual selected Renderer; fields may be selected before transport. */
@@ -275,7 +279,7 @@ export interface ExecutionHdrFrameObservation {
   readonly width: number;
   readonly height: number;
   readonly bytesPerRow: number;
-  readonly format: import('@forgeax/engine-rhi').TextureFormat;
+  readonly format: import('@forgeax/engine-types').TextureFormat;
   readonly bytes: Uint8Array;
   readonly barrelDistortion?: import('@forgeax/engine-render').BarrelDistortionMapping;
 }

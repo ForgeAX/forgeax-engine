@@ -1,9 +1,8 @@
-import type { RhiDevice } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it, vi } from 'vitest';
 import type { BootstrapResource, Tape } from '../protocol/types';
 import type { ReplayBackend } from '../replay/session';
 import { openReplay } from '../replay/session';
+import { compileStubShaderModule, createStubGpuDevice } from './helpers/stub-gpu-device';
 
 const buffer: BootstrapResource = {
   handleId: 'buffer:readback',
@@ -23,24 +22,34 @@ const tape: Tape = {
   blobs: [],
 };
 
-async function backendWithDestroySpy(): Promise<{
+function backendWithFailingMap(): {
   backend: ReplayBackend;
   destroy: ReturnType<typeof vi.fn>;
-}> {
-  const adapter = await rhi.requestAdapter();
-  if (!adapter.ok) throw new Error(adapter.error.hint);
-  const result = await adapter.value.requestDevice();
-  if (!result.ok) throw new Error(result.error.hint);
-  const base = result.value;
-  const destroy = vi.fn((value) => base.destroyBuffer(value));
-  const device = Object.create(base) as RhiDevice;
-  Object.defineProperty(device, 'destroyBuffer', { configurable: true, value: destroy });
-  return { backend: { device, createShaderModule }, destroy };
+} {
+  const device = createStubGpuDevice();
+  const destroy = vi.fn();
+  const origCreateBuffer = device.createBuffer.bind(device);
+  device.createBuffer = (desc) => {
+    const buf = origCreateBuffer(desc);
+    if ((desc.usage & 0x01) !== 0) {
+      const origDestroy = buf.destroy.bind(buf);
+      buf.destroy = () => {
+        destroy(buf);
+        origDestroy();
+        return undefined;
+      };
+      buf.mapAsync = async () => {
+        throw new Error('simulated mapAsync failure');
+      };
+    }
+    return buf;
+  };
+  return { backend: { device, createShaderModule: compileStubShaderModule }, destroy };
 }
 
 describe('Replay readback cleanup', () => {
   it('cleans staging resources when map/readback fails', async () => {
-    const { backend, destroy } = await backendWithDestroySpy();
+    const { backend, destroy } = backendWithFailingMap();
     const replay = await openReplay(tape, backend);
     expect(replay.ok).toBe(true);
     if (!replay.ok) return;
@@ -52,10 +61,7 @@ describe('Replay readback cleanup', () => {
   });
 
   it('rejects a range that escapes the recorded buffer before GPU work', async () => {
-    const replay = await openReplay(
-      tape,
-      await backendWithDestroySpy().then((value) => value.backend),
-    );
+    const replay = await openReplay(tape, backendWithFailingMap().backend);
     expect(replay.ok).toBe(true);
     if (!replay.ok) return;
 

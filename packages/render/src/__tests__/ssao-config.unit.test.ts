@@ -7,35 +7,9 @@ import {
   AmbientOcclusion,
   ambientOcclusionParameters,
 } from '../components/ambient-occlusion';
-import {
-  getSsaoParameters,
-  resolveSsaoParameters,
-  resolveSsaoQuality,
-  SSAO_DEFAULT_BIAS,
-  SSAO_DEFAULT_INTENSITY,
-  SSAO_DEFAULT_RADIUS,
-} from '../ssao-config';
+import { getSsaoParameters, resolveSsaoParameters } from '../ssao-config';
 
 describe('SSAO parameter authority', () => {
-  it('keeps the documented defaults in one resolver', () => {
-    expect(getSsaoParameters(undefined)).toMatchObject({
-      radius: SSAO_DEFAULT_RADIUS,
-      bias: SSAO_DEFAULT_BIAS,
-      intensity: SSAO_DEFAULT_INTENSITY,
-      method: 'ssao',
-      quality: 50,
-      power: 2,
-      fadeDistance: 80,
-      fadeRadius: 50,
-      radiusInWorldSpace: false,
-      mipBlend: 0.6,
-      mipScale: 1.7,
-      mipThreshold: 0.01,
-      gtao: { downsample: false, temporalFilter: true, numAngles: 2, temporalBlendWeight: 0.1 },
-    });
-    expect(resolveSsaoQuality(undefined)).toEqual({ levels: 2, permutation: 2 });
-  });
-
   it('preserves configured radius, bias, and intensity', () => {
     expect(getSsaoParameters({ radius: 0.65, bias: 3.5, intensity: 0.4 })).toMatchObject({
       radius: 0.65,
@@ -70,10 +44,6 @@ it('selects GTAO and rejects unknown AO algorithms', () => {
     ok: false,
     error: { code: 'ssao-parameter-invalid', detail: { paramName: 'method' } },
   });
-});
-
-it.each([0, 1, 2, 3])('preserves explicit SSAO level count %s', (levels) => {
-  expect(resolveSsaoQuality({ levels: levels as 0 | 1 | 2 | 3 }).levels).toBe(levels);
 });
 
 it('resolves component and profile authoring to the same AO defaults', () => {

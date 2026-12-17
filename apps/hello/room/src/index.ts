@@ -21,8 +21,7 @@ import {
 // to zero passes at draw time.
 
 import { createWorldContext, World } from '@forgeax/engine-ecs';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { renderComponentsPlugin } from '@forgeax/engine-render';
 import { scenePlugin } from '@forgeax/engine-scene';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
@@ -36,14 +35,12 @@ void bootstrap(canvas);
 
 export async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   try {
-    const constructed = await constructRuntimeRendererHost(
-      target,
-      {},
-      {
+    const constructed = await createKernelCompatRenderer(target, {
+      bundler: {
         ...forgeaxBundlerAdapter(),
         importTransport: createRuntimeAssetImportTransport(runtimeBinding),
       },
-    );
+    });
     if (!constructed.ok) throw constructed.error;
     const { renderer, assets } = constructed.value;
     // Forward every renderer error into the onerror-gate bus (charter P3

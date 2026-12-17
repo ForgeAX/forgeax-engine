@@ -1,4 +1,3 @@
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { captureDisplayFrame } from '../../../../scripts/bench/capture-display-frame.mjs';
 // apps/parity/forgeax/src/main.ts - right fixture full implementation
@@ -51,7 +50,7 @@ import { Transform } from '@forgeax/engine-scene';
 
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { perspective } from '@forgeax/engine-render';
-import { EngineEnvironmentError, quat } from '@forgeax/engine-runtime';
+import { createKernelCompatRenderer, EngineEnvironmentError, quat } from '@forgeax/engine-runtime';
 import { Materials } from '@forgeax/engine-render';
 
 
@@ -99,7 +98,9 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   // `/shaders/manifest.json` carrying pbr/unlit entries (D-P5 case C unlit
   // path consumes the unlit entry). Default `shaderManifestUrl` resolves;
   // no inline data: URL is required.
-  const rendererResult = await constructRuntimeRendererHost(target, {}, forgeaxBundlerAdapter());
+  const rendererResult = await createKernelCompatRenderer(target, {
+    bundler: forgeaxBundlerAdapter(),
+  });
   if (!rendererResult.ok) throw rendererResult.error;
   const { renderer, assets: sceneAssets } = rendererResult.value;
 const world = new World({ assets: sceneAssets });

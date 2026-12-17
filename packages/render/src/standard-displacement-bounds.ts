@@ -46,20 +46,6 @@ export function materialDisplacementRadius(material: MaterialSnapshot): number {
   return radius;
 }
 
-/** Visibility reads the vertex interval and the skinned position contract of an admitted material. */
-export function sameMaterialCullingBounds(
-  before: MaterialSnapshot | undefined,
-  after: MaterialSnapshot | undefined,
-): boolean {
-  return (
-    before === after ||
-    (before !== undefined &&
-      after !== undefined &&
-      before.positionBounds === after.positionBounds &&
-      materialDisplacementRadius(before) === materialDisplacementRadius(after))
-  );
-}
-
 /** Same normalized height interval as the vertex shader, across every submesh. */
 export function standardDisplacementRadius(materials: readonly MaterialSnapshot[]): number {
   let radius = 0;

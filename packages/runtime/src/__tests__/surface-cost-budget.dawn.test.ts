@@ -12,9 +12,8 @@ import type { MaterialAsset } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterEach, describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { loadBackendPack } from '../backend-selection';
 import { createDevImportTransport } from '../dev-import-transport';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { startSurfaceMaterialPublicationServer } from './material-publication.server';
 import { shaderManifestUrl as createShaderManifestUrl } from './shader-manifest-url.fixture';
 import {
@@ -409,13 +408,10 @@ describe('Surface water bounded cost budget', () => {
   it('warms the configured frame window and records bounded coverage/K/resolution cost without fabricating GPU time', async () => {
     publicationServer = await startSurfaceMaterialPublicationServer();
     const manifest = await buildEngineShaderTemplateManifest();
-    const backend = await loadBackendPack({});
-    if (!backend.ok) throw backend.error;
     canvas = createBudgetCanvas(RESOLUTIONS[0] as Resolution);
     const constructed = await constructRuntimeRendererHost(
       canvas,
       {
-        rhi: backend.value.rhi,
         gpuPassTiming: GPU_PASS_TIMING_OPTIONS,
       },
       {

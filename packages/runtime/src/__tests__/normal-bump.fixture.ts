@@ -14,10 +14,9 @@ import {
   decodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
   tapeDigest,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { STANDARD_PIPELINE_PARAM_SCHEMA } from '@forgeax/engine-shader';
 import { derive, type TextureAsset } from '@forgeax/engine-types';
@@ -239,21 +238,39 @@ export async function verifyNormalBump(
           await save(`${name}.rhitape`, compactTape(encoded).bytes);
           const tape = decodeTape(encoded.bytes).unwrap();
           const model = buildFrameModel(tape);
-          const geometryWork = model.works.find((work) =>
-            work.pipeline.shaders.some((shader) =>
-              renderPath === 'forward'
-                ? shader.entryPoint === 'fs_main' || shader.entryPoint === 'fs_opaque'
-                : shader.entryPoint === 'fs_gbuffer',
+          const legacyGeometry = model.works.find((work) =>
+            work.pipeline.shaders.some(
+              (shader) =>
+                !shader.source?.includes('struct DeferredGBufferOut') &&
+                !shader.source?.includes('struct SceneObjectGpu') &&
+                (renderPath === 'forward'
+                  ? shader.entryPoint === 'fs_opaque' ||
+                    (shader.entryPoint === 'fs_main' &&
+                      shader.source?.includes('evaluateStandardSurface'))
+                  : shader.entryPoint === 'fs_gbuffer'),
             ),
           );
+          const isKernel = legacyGeometry === undefined;
+          const geometryWork =
+            legacyGeometry ??
+            model.works.find((work) =>
+              work.pipeline.shaders.some(
+                (shader) =>
+                  shader.stage === 'fragment' &&
+                  shader.source?.includes('decodeTangentSpaceNormalRg') &&
+                  (renderPath === 'deferred'
+                    ? shader.entryPoint === 'fs_gbuffer'
+                    : (work.attachments?.colorViewHandleIds.length ?? 0) === 1),
+              ),
+            );
           const lightingWork =
-            renderPath === 'forward'
-              ? geometryWork
-              : model.works.find((work) =>
+            renderPath === 'deferred'
+              ? model.works.find((work) =>
                   work.pipeline.shaders.some((shader) =>
                     shader.entryPoint?.startsWith('fs_standard_deferred'),
                   ),
-                );
+                )
+              : geometryWork;
           if (geometryWork === undefined || lightingWork === undefined)
             throw new Error('production normal/bump draw missing');
           expect(
@@ -261,11 +278,8 @@ export async function verifyNormalBump(
               shader.source?.includes(capture.operation),
             ),
           ).toBe(true);
-          const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-          const device = (
-            await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-          ).unwrap();
-          const rawDevice = webgpu._internal_getRawDevice(device);
+          const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+          const rawDevice = device.gpuDevice;
           if (rawDevice === undefined) throw new Error('fresh replay device unavailable');
           replayDevices.push(rawDevice);
           const replayErrors: string[] = [];
@@ -273,9 +287,7 @@ export async function verifyNormalBump(
             replayErrors.push(event.error.message),
           );
           rawDevice.pushErrorScope('validation');
-          const replay = (
-            await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-          ).unwrap();
+          const replay = (await openReplay(tape, device)).unwrap();
           try {
             const inspection = (
               await replay.inspectWork(lightingWork.workIndex, ['pipeline', 'bindings', 'pixels'])
@@ -301,29 +313,43 @@ export async function verifyNormalBump(
             );
             if (uniform?.resourceId == null) throw new Error('material UBO missing');
             const buffer = (await replay.readResource(uniform.resourceId)).unwrap();
-            const numeric = derive(STANDARD_PIPELINE_PARAM_SCHEMA).numericMembers;
-            const field = numeric.find(
-              (v) => v.name === (entry.name === 'bump' ? 'bumpScale' : 'normalScale'),
-            );
-            if (field === undefined) throw new Error('scale ABI missing');
             const view = new DataView(
               buffer.bytes.buffer,
               buffer.bytes.byteOffset,
               buffer.bytes.byteLength,
             );
-            const offset = (uniform.bufferOffset ?? 0) + field.offset;
-            const scale =
-              entry.name === 'bump'
-                ? [view.getFloat32(offset, true)]
-                : [view.getFloat32(offset, true), view.getFloat32(offset + 4, true)];
+            let scale: number[];
+            let textureBinding: (typeof geometryWork.bindings)[number] | undefined;
+            if (isKernel) {
+              // Kernel MaterialUniform: normal_extra.xy at byte 48, physical2.w (bumpScale) at byte 140; t_normal at group 1 binding 3.
+              const baseOff = (uniform.bufferOffset ?? 0) + (uniform.dynamicOffset ?? 0);
+              scale =
+                entry.name === 'bump'
+                  ? [view.getFloat32(baseOff + 140, true)]
+                  : [view.getFloat32(baseOff + 48, true), view.getFloat32(baseOff + 52, true)];
+              textureBinding = geometryWork.bindings.find(
+                (v) => v.groupIndex === 1 && v.binding === 3,
+              );
+            } else {
+              const numeric = derive(STANDARD_PIPELINE_PARAM_SCHEMA).numericMembers;
+              const field = numeric.find(
+                (v) => v.name === (entry.name === 'bump' ? 'bumpScale' : 'normalScale'),
+              );
+              if (field === undefined) throw new Error('scale ABI missing');
+              const offset = (uniform.bufferOffset ?? 0) + field.offset;
+              scale =
+                entry.name === 'bump'
+                  ? [view.getFloat32(offset, true)]
+                  : [view.getFloat32(offset, true), view.getFloat32(offset + 4, true)];
+              const textureName = 'normalTexture';
+              const textureField = derive(STANDARD_PIPELINE_PARAM_SCHEMA).resourceBindings.find(
+                (v) => v.name === textureName,
+              );
+              textureBinding = geometryWork.bindings.find(
+                (v) => v.groupIndex === 1 && v.binding === textureField?.binding,
+              );
+            }
             expect(scale).toEqual(entry.name === 'bump' ? [8] : [0.5, -1]);
-            const textureName = 'normalTexture';
-            const textureField = derive(STANDARD_PIPELINE_PARAM_SCHEMA).resourceBindings.find(
-              (v) => v.name === textureName,
-            );
-            const textureBinding = geometryWork.bindings.find(
-              (v) => v.groupIndex === 1 && v.binding === textureField?.binding,
-            );
             if (textureBinding?.resourceId == null)
               throw new Error('normal/bump texture binding missing');
             const pixels = (await replay.readResource(textureBinding.resourceId)).unwrap();

@@ -21,6 +21,12 @@ springs and threads.
   walls keep their width. A section point that would move backwards along a span (a
   bend tighter than the section) is `model-precondition`; spans that pass closer than
   the section diameter while far apart along the path (coils that touch) are a warning.
+- **Rail**: `rail` is a second path beside the first. The section's x axis points from each
+  station toward the rail point at the same share of arc length (the part along the tangent
+  removed), so the rail steers the roll station by station: a band that turns from upright to
+  flat, a strap that follows a body. It replaces `frame` and `up`; `twist` adds to it. A closed
+  sweep takes a closed rail. A rail point on the path or on its tangent line is
+  `model-invalid-argument`.
 - **Ramps**: `twist` (degrees, end value or `[start, end]`) and `scale` (`[start, end]`)
   are linear in arc length; `segments` subdivides every path span so ramps stay smooth
   on straight spans. Several sections morph by arc length after resampling onto shared

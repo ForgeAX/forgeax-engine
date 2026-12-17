@@ -1,16 +1,3 @@
-import type {
-  BindGroupEntry,
-  BindGroupLayout,
-  Buffer,
-  PipelineLayout,
-  RenderPipeline,
-  Result,
-  RhiDevice,
-  RhiError,
-  Sampler,
-  ShaderModule,
-  TextureView,
-} from '@forgeax/engine-rhi';
 import {
   GPU_SHADER_STAGE_COMPUTE,
   GPU_SHADER_STAGE_FRAGMENT,
@@ -78,56 +65,55 @@ export function bglStorageTex(
 
 export function bgBuf(
   binding: number,
-  buffer: Buffer,
+  buffer: GPUBuffer,
   offset?: number,
   size?: number,
-): BindGroupEntry {
+): GPUBindGroupEntry {
   return {
     binding,
     resource: {
-      kind: 'buffer',
-      value: {
-        buffer,
-        ...(offset === undefined ? {} : { offset }),
-        ...(size === undefined ? {} : { size }),
-      },
+      buffer,
+      ...(offset === undefined ? {} : { offset }),
+      ...(size === undefined ? {} : { size }),
     },
   };
 }
 
-export function bgView(binding: number, value: TextureView): BindGroupEntry {
-  return { binding, resource: { kind: 'textureView', value } };
+export function bgView(binding: number, value: GPUTextureView): GPUBindGroupEntry {
+  return { binding, resource: value };
 }
 
-export function bgSamp(binding: number, value: Sampler): BindGroupEntry {
-  return { binding, resource: { kind: 'sampler', value } };
+export function bgSamp(binding: number, value: GPUSampler): GPUBindGroupEntry {
+  return { binding, resource: value };
 }
 
 export function createBglOrThrow(
-  device: Pick<RhiDevice, 'createBindGroupLayout'>,
+  device: Pick<GPUDevice, 'createBindGroupLayout'>,
   descriptor: {
     readonly label?: string | undefined;
     readonly entries: readonly GPUBindGroupLayoutEntry[];
   },
-): BindGroupLayout {
-  const res = device.createBindGroupLayout(descriptor);
-  if (!res.ok) throw res.error;
-  return res.value;
+): GPUBindGroupLayout {
+  return device.createBindGroupLayout({
+    ...(descriptor.label === undefined ? {} : { label: descriptor.label }),
+    entries: [...descriptor.entries],
+  });
 }
 
 export function createLayoutOrThrow(
-  device: Pick<RhiDevice, 'createPipelineLayout'>,
+  device: Pick<GPUDevice, 'createPipelineLayout'>,
   label: string,
-  bindGroupLayouts: readonly BindGroupLayout[],
-): PipelineLayout {
-  const res = device.createPipelineLayout({ label, bindGroupLayouts });
-  if (!res.ok) throw res.error;
-  return res.value;
+  bindGroupLayouts: readonly GPUBindGroupLayout[],
+): GPUPipelineLayout {
+  return device.createPipelineLayout({ label, bindGroupLayouts: [...bindGroupLayouts] });
 }
 
 export type QuadPipelineLayoutCache = WeakMap<
-  PipelineLayout,
-  WeakMap<BindGroupLayout, WeakMap<BindGroupLayout, WeakMap<BindGroupLayout, PipelineLayout>>>
+  GPUPipelineLayout,
+  WeakMap<
+    GPUBindGroupLayout,
+    WeakMap<GPUBindGroupLayout, WeakMap<GPUBindGroupLayout, GPUPipelineLayout>>
+  >
 >;
 
 export function getOrInit<K, V>(
@@ -144,12 +130,12 @@ export function getOrInit<K, V>(
 
 export function cachedQuadPipelineLayout(
   cache: QuadPipelineLayoutCache,
-  root: PipelineLayout,
-  a: BindGroupLayout,
-  b: BindGroupLayout,
-  c: BindGroupLayout,
-  create: () => PipelineLayout | undefined,
-): PipelineLayout | undefined {
+  root: GPUPipelineLayout,
+  a: GPUBindGroupLayout,
+  b: GPUBindGroupLayout,
+  c: GPUBindGroupLayout,
+  create: () => GPUPipelineLayout | undefined,
+): GPUPipelineLayout | undefined {
   const byA = getOrInit(cache, root, () => new WeakMap());
   const byB = getOrInit(byA, a, () => new WeakMap());
   const byC = getOrInit(byB, b, () => new WeakMap());
@@ -161,11 +147,11 @@ export function cachedQuadPipelineLayout(
 }
 
 export function createFullscreenRenderPipeline(
-  device: Pick<RhiDevice, 'createRenderPipeline'>,
+  device: Pick<GPUDevice, 'createRenderPipeline'>,
   options: {
     readonly label: string;
-    readonly layout: PipelineLayout;
-    readonly module: ShaderModule;
+    readonly layout: GPUPipelineLayout;
+    readonly module: GPUShaderModule;
     readonly vertexEntry?: string;
     readonly fragmentEntry?: string;
     readonly targets: readonly (GPUColorTargetState | null)[];
@@ -174,7 +160,7 @@ export function createFullscreenRenderPipeline(
     readonly topology?: GPUPrimitiveTopology;
     readonly cullMode?: GPUCullMode;
   },
-): Result<RenderPipeline, RhiError> {
+): GPURenderPipeline {
   return device.createRenderPipeline({
     label: options.label,
     layout: options.layout,

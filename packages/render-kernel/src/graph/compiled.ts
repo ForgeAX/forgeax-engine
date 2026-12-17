@@ -8,11 +8,12 @@ import {
   type KernelColorAttachmentDesc,
   type KernelDepthAttachmentDesc,
   type KernelDrawRenderersDesc,
+  type KernelRenderPassDesc,
   packTextureBindingSubresource,
 } from '../command-stream.js';
 import type { FrameSubmitReceipt, RenderKernelExecutionTarget } from '../contract.js';
 import { gpuTextureFormatToCode } from '../dynamic-texture.js';
-import type { KernelError, Result } from '../errors.js';
+import { type KernelError, ok, type Result } from '../errors.js';
 import type {
   BindingSetId,
   BufferId,
@@ -24,14 +25,19 @@ import type {
   TextureOrTempId,
 } from '../handles.js';
 import { SURFACE_SWAPCHAIN_HANDLE } from '../pso-key.js';
+import {
+  type CompiledRasterBatch,
+  type PlacedColorAttachment,
+  unwrapTextureHandle,
+} from './raster-batching.js';
 import type {
   CompiledKernelGraphInfo,
   KernelGraphBufferHandle,
-  KernelGraphColorAttachment,
   KernelGraphComputeEncoder,
   KernelGraphComputePassDesc,
   KernelGraphCopyBufferPassDesc,
   KernelGraphCopyTexturePassDesc,
+  KernelGraphCopyTextureToBufferPassDesc,
   KernelGraphDepthAttachment,
   KernelGraphFrameResources,
   KernelGraphNativeUiPassDesc,
@@ -42,6 +48,8 @@ import type {
   KernelGraphTextureHandle,
   KernelGraphTextureRef,
 } from './types.js';
+
+export { unwrapTextureHandle };
 
 export const SURFACE_SWAPCHAIN_TARGET = SURFACE_SWAPCHAIN_HANDLE as TextureOrTempId;
 
@@ -54,6 +62,7 @@ export interface CompiledTextureSlot<Frame> {
   readonly formatCode: number;
   readonly width: number;
   readonly height: number;
+  readonly extentKnown: boolean;
   readonly sampleCount: 1 | 4;
   readonly mipLevelCount: number;
   readonly arrayLayerCount: number;
@@ -77,7 +86,7 @@ export type CompiledGraphPassEntry<Frame> =
       readonly name: string;
       readonly labelId: number;
       readonly desc: KernelGraphRasterPassDesc<Frame>;
-      readonly resolvedStoreOps: readonly ('store' | 'discard')[];
+      readonly placedColorAttachments: readonly PlacedColorAttachment<Frame>[];
     }
   | {
       readonly kind: 'compute';
@@ -101,6 +110,11 @@ export type CompiledGraphPassEntry<Frame> =
       readonly desc: KernelGraphCopyBufferPassDesc<Frame>;
     }
   | {
+      readonly kind: 'copy-texture-to-buffer';
+      readonly name: string;
+      readonly desc: KernelGraphCopyTextureToBufferPassDesc<Frame>;
+    }
+  | {
       readonly kind: 'mipgen';
       readonly name: string;
       readonly target: KernelGraphTextureHandle;
@@ -112,12 +126,33 @@ export type CompiledGraphPassEntry<Frame> =
       readonly desc: KernelGraphReadbackPassDesc<Frame>;
     };
 
-export function unwrapTextureHandle(ref: KernelGraphTextureRef): KernelGraphTextureHandle {
-  return ref.kind === 'graph-texture' ? ref : ref.texture;
+type RasterCompiledPassEntry<Frame> = Extract<CompiledGraphPassEntry<Frame>, { kind: 'raster' }>;
+
+type MutableColorAttachmentDesc = {
+  -readonly [K in keyof KernelColorAttachmentDesc]: KernelColorAttachmentDesc[K];
+};
+
+type MutableDepthAttachmentDesc = {
+  -readonly [K in keyof KernelDepthAttachmentDesc]: KernelDepthAttachmentDesc[K];
+};
+
+interface RetainedRasterPassDesc {
+  readonly labelId: number;
+  readonly colorAttachments: MutableColorAttachmentDesc[];
+  readonly depthAttachment?: MutableDepthAttachmentDesc;
 }
 
 class ReusableRasterEncoder implements KernelGraphRasterEncoder {
   recorder!: FrameRecorder;
+  viewportDirty = false;
+  scissorDirty = false;
+  stencilRefDirty = false;
+
+  resetDirtyState(): void {
+    this.viewportDirty = false;
+    this.scissorDirty = false;
+    this.stencilRefDirty = false;
+  }
 
   drawRenderers(desc: KernelDrawRenderersDesc): void {
     this.recorder.drawRenderers(desc);
@@ -156,8 +191,18 @@ class ReusableRasterEncoder implements KernelGraphRasterEncoder {
   setVertexBuffer(slot: number, bufferOrMesh: BufferId | MeshId, offsetBytes = 0): void {
     this.recorder.rhiSetVertexBuffer(slot, bufferOrMesh as unknown as BufferId, offsetBytes);
   }
-  setIndexBuffer(bufferOrMesh: BufferId | MeshId, isUint32 = false, offsetBytes = 0): void {
-    this.recorder.rhiSetIndexBuffer(bufferOrMesh as unknown as BufferId, isUint32, offsetBytes);
+  setIndexBuffer(
+    bufferOrMesh: BufferId | MeshId,
+    isUint32 = false,
+    offsetBytes = 0,
+    rawBuffer = false,
+  ): void {
+    this.recorder.rhiSetIndexBuffer(
+      bufferOrMesh as unknown as BufferId,
+      isUint32,
+      offsetBytes,
+      rawBuffer,
+    );
   }
   draw(vertexCount: number, instanceCount = 1, firstVertex = 0, firstInstance = 0): void {
     this.recorder.rhiDraw(vertexCount, instanceCount, firstVertex, firstInstance);
@@ -172,16 +217,25 @@ class ReusableRasterEncoder implements KernelGraphRasterEncoder {
     this.recorder.rhiDrawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
   }
   drawIndirect(indirectBuffer: BufferId, offsetBytes = 0): void {
-    this.recorder.rhiDrawIndirect(indirectBuffer, offsetBytes);
+    this.recorder.rhiDrawIndirect(indirectBuffer, offsetBytes, false);
+  }
+  drawIndexedIndirect(indirectBuffer: BufferId, offsetBytes = 0): void {
+    this.recorder.rhiDrawIndirect(indirectBuffer, offsetBytes, true);
   }
   setViewport(x: number, y: number, w: number, h: number, minD = 0, maxD = 1): void {
+    this.viewportDirty = true;
     this.recorder.setViewport(x, y, w, h, minD, maxD);
   }
   setScissor(x: number, y: number, w: number, h: number): void {
+    this.scissorDirty = true;
     this.recorder.setScissor(x, y, w, h);
   }
   setStencilReference(reference: number): void {
+    this.stencilRefDirty = true;
     this.recorder.setStencilReference(reference);
+  }
+  drawOcclusionRetest(): void {
+    this.recorder.drawOcclusionRetest();
   }
 }
 
@@ -209,6 +263,90 @@ class ReusableComputeEncoder implements KernelGraphComputeEncoder {
   }
 }
 
+class ReusableFrameResources implements KernelGraphFrameResources {
+  recorder!: FrameRecorder;
+
+  constructor(
+    private readonly texHandles: Uint32Array,
+    private readonly bufHandles: Uint32Array,
+  ) {}
+
+  texture(ref: KernelGraphTextureRef): TextureOrTempId {
+    const handle = unwrapTextureHandle(ref);
+    return this.texHandles[handle.id] as number as TextureOrTempId;
+  }
+  buffer(handle: KernelGraphBufferHandle): BufferId {
+    return this.bufHandles[handle.id] as number as BufferId;
+  }
+  writeUniform(data: ArrayBufferView): { readonly offset: number; readonly length: number } {
+    return this.recorder.writeUniform(data);
+  }
+  beginBindingSet(): BindingSetBuilder {
+    return this.recorder.beginBindingSet();
+  }
+  bindTexture(builder: BindingSetBuilder, slot: number, ref: KernelGraphTextureRef): void {
+    const handle = unwrapTextureHandle(ref);
+    const texId = this.texHandles[handle.id] as number as TextureOrTempId;
+    if (ref.kind === 'graph-texture-view') {
+      builder.bindTexture(
+        slot,
+        texId,
+        packTextureBindingSubresource({
+          baseMipLevel: ref.baseMipLevel,
+          ...(ref.mipLevelCount === undefined ? {} : { mipLevelCount: ref.mipLevelCount }),
+          baseArrayLayer: ref.baseArrayLayer,
+          aspect: ref.aspect,
+        }),
+      );
+    } else {
+      builder.bindTexture(slot, texId, 0);
+    }
+  }
+  bindSceneBounds(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneBounds(slot);
+  }
+  bindSceneInstanceRows(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneInstanceRows(slot);
+  }
+  bindSceneOcclusionDraws(
+    builder: BindingSetBuilder,
+    argsSlot: number,
+    slotDrawSlot: number,
+    visibleRowsSlot: number,
+  ): void {
+    builder.bindSceneOcclusionArgs(argsSlot);
+    builder.bindSceneSlotDraw(slotDrawSlot);
+    builder.bindSceneVisibleRows(visibleRowsSlot);
+  }
+  bindSceneOcclusionArguments(
+    builder: BindingSetBuilder,
+    firstSlot: number,
+    retestSlot: number,
+  ): void {
+    builder.bindSceneOcclusionArgs(firstSlot);
+    builder.bindSceneRetestArgs(retestSlot);
+  }
+  bindSceneOcclusionRetest(
+    builder: BindingSetBuilder,
+    argsSlot: number,
+    slotDrawSlot: number,
+    rowsSlot: number,
+  ): void {
+    builder.bindSceneRetestArgs(argsSlot);
+    builder.bindSceneSlotDraw(slotDrawSlot);
+    builder.bindSceneRetestRows(rowsSlot);
+  }
+  bindSceneTlas(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneTlas(slot);
+  }
+  bindSceneRtInstances(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneRtInstances(slot);
+  }
+  bindSceneRtTriangles(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneRtTriangles(slot);
+  }
+}
+
 export interface KernelGraphExecuteOptions<Frame> {
   readonly frameId?: number;
   /** Optional hook executed after `beginFrame` and before passes (e.g., for `kernel.cull`). */
@@ -218,9 +356,12 @@ export interface KernelGraphExecuteOptions<Frame> {
 export class CompiledKernelGraph<Frame> {
   private readonly texHandles: Uint32Array;
   private readonly bufHandles: Uint32Array;
+  private readonly frameResources: ReusableFrameResources;
   private readonly rasterEncoder = new ReusableRasterEncoder();
   private readonly computeEncoder = new ReusableComputeEncoder();
-  private readonly colorDescScratch: KernelColorAttachmentDesc[] = [];
+  private readonly rasterPassDescs: (RetainedRasterPassDesc | undefined)[];
+  private readonly executedPassNames: string[] = [];
+  private lastBatchMergedPassCount = 0;
   private nextFrameId = 1;
 
   /** @internal */
@@ -229,14 +370,27 @@ export class CompiledKernelGraph<Frame> {
     private readonly textures: readonly CompiledTextureSlot<Frame>[],
     private readonly buffers: readonly CompiledBufferSlot<Frame>[],
     private readonly passes: readonly CompiledGraphPassEntry<Frame>[],
+    private readonly rasterBatches: readonly (CompiledRasterBatch<Frame> | undefined)[],
     private readonly graphInfo: CompiledKernelGraphInfo,
   ) {
     this.texHandles = new Uint32Array(textures.length);
     this.bufHandles = new Uint32Array(buffers.length);
+    this.frameResources = new ReusableFrameResources(this.texHandles, this.bufHandles);
+    this.rasterPassDescs = this.allocateRetainedRasterDescs();
   }
 
   inspect(): CompiledKernelGraphInfo {
     return this.graphInfo;
+  }
+
+  /** Pass names that actually executed (passed their `when(frame)` predicate) on the most recent `record()`. */
+  getExecutedPassNames(): readonly string[] {
+    return this.executedPassNames;
+  }
+
+  /** Number of logical raster passes fused into native render-pass batches on the last `record()`. */
+  getLastMergedPassCount(): number {
+    return this.lastBatchMergedPassCount;
   }
 
   /**
@@ -250,13 +404,25 @@ export class CompiledKernelGraph<Frame> {
     options?: Pick<KernelGraphExecuteOptions<Frame>, 'beforePasses'>,
   ): void {
     this.bindFrameResources(recorder, frame);
-    const resources = this.createFrameResourceView(recorder);
-    options?.beforePasses?.(frame, resources);
+    this.frameResources.recorder = recorder;
+    options?.beforePasses?.(frame, this.frameResources);
 
+    this.executedPassNames.length = 0;
+    this.lastBatchMergedPassCount = 0;
     this.rasterEncoder.recorder = recorder;
     this.computeEncoder.recorder = recorder;
-    for (const pass of this.passes) {
-      this.emitPass(pass, recorder, frame, resources);
+    for (let i = 0; i < this.passes.length; ) {
+      const batch = this.rasterBatches[i];
+      if (batch !== undefined && batch.first === i) {
+        this.emitRasterBatch(batch, recorder, frame, this.frameResources);
+        i = batch.last + 1;
+      } else {
+        const pass = this.passes[i];
+        if (pass !== undefined) {
+          this.emitPass(pass, i, recorder, frame, this.frameResources);
+        }
+        i += 1;
+      }
     }
   }
 
@@ -273,7 +439,153 @@ export class CompiledKernelGraph<Frame> {
     const recRes = kernel.beginFrame(frameId, this.surfaceSize.width, this.surfaceSize.height);
     if (!recRes.ok) return recRes;
     this.record(recRes.value, frame, options);
-    return kernel.submitFrame(recRes.value);
+    const submitted = kernel.submitFrame(recRes.value);
+    if (!submitted.ok || this.lastBatchMergedPassCount === 0) return submitted;
+    return ok({
+      ...submitted.value,
+      mergedPassCount: submitted.value.mergedPassCount + this.lastBatchMergedPassCount,
+    });
+  }
+
+  private allocateRetainedRasterDescs(): (RetainedRasterPassDesc | undefined)[] {
+    const descs: (RetainedRasterPassDesc | undefined)[] = new Array(this.passes.length);
+    for (let i = 0; i < this.passes.length; i++) {
+      const batch = this.rasterBatches[i];
+      if (batch !== undefined) {
+        if (batch.first === i) {
+          descs[i] = this.createRetainedRasterPassDesc(
+            batch.labelId,
+            batch.colorAttachments,
+            batch.depthAttachment,
+          );
+        }
+        continue;
+      }
+      const pass = this.passes[i];
+      if (pass?.kind === 'raster') {
+        descs[i] = this.createRetainedRasterPassDesc(
+          pass.labelId,
+          pass.placedColorAttachments,
+          pass.desc.depthAttachment,
+        );
+      }
+    }
+    return descs;
+  }
+
+  private createRetainedRasterPassDesc(
+    labelId: number,
+    attachments: readonly PlacedColorAttachment<Frame>[],
+    depth: KernelGraphDepthAttachment<Frame> | undefined,
+  ): RetainedRasterPassDesc {
+    const colorAttachments: MutableColorAttachmentDesc[] = attachments.map((a) => {
+      const texHandle = unwrapTextureHandle(a.target);
+      const texSlot = this.textures[texHandle.id];
+      return {
+        texture: 0 as TextureOrTempId,
+        ...(a.resolveTarget === undefined ? {} : { resolveTarget: 0 as TextureOrTempId }),
+        mipLevel: 0,
+        arrayLayer: 0,
+        loadOp: typeof a.loadOp === 'function' ? 'clear' : a.loadOp,
+        storeOp: a.storeOp,
+        isSurface: texSlot?.origin === 'surface',
+        ...(a.clearColor === undefined
+          ? {}
+          : { clearColor: typeof a.clearColor === 'function' ? [0, 0, 0, 1] : a.clearColor }),
+      };
+    });
+    const depthAttachment: MutableDepthAttachmentDesc | undefined =
+      depth === undefined
+        ? undefined
+        : {
+            texture: 0 as TextureOrTempId,
+            mipLevel: depth.target.kind === 'graph-texture-view' ? depth.target.baseMipLevel : 0,
+            arrayLayer:
+              depth.target.kind === 'graph-texture-view' ? depth.target.baseArrayLayer : 0,
+            loadOp:
+              depth.loadOp === undefined
+                ? 'clear'
+                : typeof depth.loadOp === 'function'
+                  ? 'clear'
+                  : depth.loadOp,
+            storeOp: depth.storeOp ?? 'store',
+            readOnly: depth.readOnly === true,
+            ...(depth.clearDepth === undefined ? {} : { clearDepth: depth.clearDepth }),
+            ...(depth.stencilLoadOp === undefined
+              ? {}
+              : {
+                  stencilLoadOp:
+                    typeof depth.stencilLoadOp === 'function' ? 'clear' : depth.stencilLoadOp,
+                }),
+            ...(depth.stencilStoreOp === undefined ? {} : { stencilStoreOp: depth.stencilStoreOp }),
+            ...(depth.stencilReadOnly === undefined
+              ? {}
+              : { stencilReadOnly: depth.stencilReadOnly }),
+            ...(depth.clearStencil === undefined ? {} : { clearStencil: depth.clearStencil }),
+          };
+    return {
+      labelId,
+      colorAttachments,
+      ...(depthAttachment === undefined ? {} : { depthAttachment }),
+    };
+  }
+
+  private updateRetainedRasterPassDesc(
+    slotIndex: number,
+    attachments: readonly PlacedColorAttachment<Frame>[],
+    depth: KernelGraphDepthAttachment<Frame> | undefined,
+    frame: Frame,
+  ): KernelRenderPassDesc {
+    const retained = this.rasterPassDescs[slotIndex] as RetainedRasterPassDesc;
+    for (let i = 0; i < attachments.length; i++) {
+      const a = attachments[i];
+      const dst = retained.colorAttachments[i];
+      if (a === undefined || dst === undefined) continue;
+      const texHandle = unwrapTextureHandle(a.target);
+      dst.texture = this.texHandles[texHandle.id] as number as TextureOrTempId;
+      if (a.resolveTarget !== undefined) {
+        const resolveHandle = unwrapTextureHandle(a.resolveTarget);
+        dst.resolveTarget = this.texHandles[resolveHandle.id] as number as TextureOrTempId;
+      }
+      dst.mipLevel =
+        a.mipLevel !== undefined
+          ? typeof a.mipLevel === 'function'
+            ? a.mipLevel(frame)
+            : a.mipLevel
+          : a.target.kind === 'graph-texture-view'
+            ? a.target.baseMipLevel
+            : 0;
+      dst.arrayLayer =
+        a.arrayLayer !== undefined
+          ? typeof a.arrayLayer === 'function'
+            ? a.arrayLayer(frame)
+            : a.arrayLayer
+          : a.target.kind === 'graph-texture-view'
+            ? a.target.baseArrayLayer
+            : 0;
+      dst.loadOp = typeof a.loadOp === 'function' ? a.loadOp(frame) : a.loadOp;
+      if (a.clearColor !== undefined) {
+        dst.clearColor = typeof a.clearColor === 'function' ? a.clearColor(frame) : a.clearColor;
+      }
+    }
+    if (depth !== undefined && retained.depthAttachment !== undefined) {
+      const dDst = retained.depthAttachment;
+      const dHandle = unwrapTextureHandle(depth.target);
+      dDst.texture = this.texHandles[dHandle.id] as number as TextureOrTempId;
+      dDst.loadOp =
+        depth.loadOp === undefined
+          ? 'clear'
+          : typeof depth.loadOp === 'function'
+            ? depth.loadOp(frame)
+            : depth.loadOp;
+      if (depth.stencilLoadOp !== undefined) {
+        dDst.stencilLoadOp =
+          typeof depth.stencilLoadOp === 'function'
+            ? depth.stencilLoadOp(frame)
+            : depth.stencilLoadOp;
+      }
+    }
+    return retained;
   }
 
   private bindFrameResources(recorder: FrameRecorder, frame: Frame): void {
@@ -291,6 +603,7 @@ export class CompiledKernelGraph<Frame> {
           slot.derivedUsage,
           slot.colorDomain,
           slot.is3d,
+          slot.name,
         );
         this.texHandles[i] = tempId >>> 0;
       } else if (slot.resolve !== undefined) {
@@ -307,182 +620,140 @@ export class CompiledKernelGraph<Frame> {
     }
   }
 
-  private createFrameResourceView(recorder: FrameRecorder): KernelGraphFrameResources {
-    const texHandles = this.texHandles;
-    const bufHandles = this.bufHandles;
-    return {
-      texture(ref: KernelGraphTextureRef): TextureOrTempId {
-        const handle = unwrapTextureHandle(ref);
-        return texHandles[handle.id] as number as TextureOrTempId;
-      },
-      buffer(handle: KernelGraphBufferHandle): BufferId {
-        return bufHandles[handle.id] as number as BufferId;
-      },
-      writeUniform(data: ArrayBufferView) {
-        const slice = recorder.writeUniform(data);
-        return { offset: slice.offset, length: slice.length };
-      },
-      beginBindingSet() {
-        return recorder.beginBindingSet();
-      },
-      bindTexture(builder: BindingSetBuilder, slot: number, ref: KernelGraphTextureRef): void {
-        const handle = unwrapTextureHandle(ref);
-        const texId = texHandles[handle.id] as number as TextureOrTempId;
-        if (ref.kind === 'graph-texture-view') {
-          builder.bindTexture(
-            slot,
-            texId,
-            packTextureBindingSubresource({
-              baseMipLevel: ref.baseMipLevel,
-              ...(ref.mipLevelCount === undefined ? {} : { mipLevelCount: ref.mipLevelCount }),
-              baseArrayLayer: ref.baseArrayLayer,
-              aspect: ref.aspect,
-            }),
-          );
-        } else {
-          builder.bindTexture(slot, texId, 0);
-        }
-      },
-    };
-  }
-
   private emitPass(
     entry: CompiledGraphPassEntry<Frame>,
+    passIndex: number,
     recorder: FrameRecorder,
     frame: Frame,
     resources: KernelGraphFrameResources,
   ): void {
     switch (entry.kind) {
       case 'raster':
-        this.emitRasterPass(entry, recorder, frame, resources);
+        this.emitRasterPass(entry, passIndex, recorder, frame, resources);
         break;
       case 'compute':
         this.emitComputePass(entry, recorder, frame, resources);
         break;
       case 'copy-texture':
-        this.emitCopyTexturePass(entry.desc, recorder, frame);
+        if (this.emitCopyTexturePass(entry.desc, recorder, frame)) {
+          this.executedPassNames.push(entry.name);
+        }
         break;
       case 'native-ui':
-        recorder.rasterNativeUi(
-          this.texHandles[entry.desc.backdrop.id] as TextureOrTempId,
-          this.texHandles[entry.desc.output.id] as number,
-        );
+        if (entry.desc.when === undefined || entry.desc.when()) {
+          this.executedPassNames.push(entry.name);
+          recorder.rasterNativeUi(
+            this.texHandles[entry.desc.backdrop.id] as TextureOrTempId,
+            this.texHandles[entry.desc.output.id] as number,
+            entry.desc.background !== undefined
+              ? (this.texHandles[entry.desc.background.id] as TextureOrTempId)
+              : undefined,
+          );
+        }
         break;
       case 'copy-buffer':
-        this.emitCopyBufferPass(entry.desc, recorder, frame);
+        if (this.emitCopyBufferPass(entry.desc, recorder, frame)) {
+          this.executedPassNames.push(entry.name);
+        }
+        break;
+      case 'copy-texture-to-buffer':
+        if (this.emitCopyTextureToBufferPass(entry.desc, recorder, frame)) {
+          this.executedPassNames.push(entry.name);
+        }
         break;
       case 'mipgen':
         if (entry.when === undefined || entry.when(frame)) {
+          this.executedPassNames.push(entry.name);
           recorder.generateMips(this.texHandles[entry.target.id] as TextureOrTempId);
         }
         break;
       case 'readback':
-        this.emitReadbackPass(entry.desc, recorder, frame);
+        if (this.emitReadbackPass(entry.desc, recorder, frame)) {
+          this.executedPassNames.push(entry.name);
+        }
         break;
     }
   }
 
+  private emitRasterBatch(
+    batch: CompiledRasterBatch<Frame>,
+    recorder: FrameRecorder,
+    frame: Frame,
+    resources: KernelGraphFrameResources,
+  ): void {
+    // Emit all member binding sets & frame uniforms before beginRenderPass so CMD_DEF_BINDING_SET
+    // stays strictly outside the GPU render pass scope.
+    this.lastBatchMergedPassCount += batch.last - batch.first;
+    for (let i = batch.first; i <= batch.last; i++) {
+      const member = this.passes[i] as RasterCompiledPassEntry<Frame>;
+      this.executedPassNames.push(member.name);
+      member.desc.prepare?.(frame, resources);
+    }
+    const passDesc = this.updateRetainedRasterPassDesc(
+      batch.first,
+      batch.colorAttachments,
+      batch.depthAttachment,
+      frame,
+    );
+    const resetTargetRef = batch.colorAttachments[0]?.target ?? batch.depthAttachment?.target;
+    const resetMip =
+      passDesc.colorAttachments[0]?.mipLevel ?? passDesc.depthAttachment?.mipLevel ?? 0;
+    const resetSlot =
+      resetTargetRef === undefined
+        ? undefined
+        : this.textures[unwrapTextureHandle(resetTargetRef).id];
+    const hasExtent = resetSlot !== undefined;
+    const resetW = hasExtent ? Math.max(1, resetSlot.width >>> resetMip) : 0;
+    const resetH = hasExtent ? Math.max(1, resetSlot.height >>> resetMip) : 0;
+    const extentKnown = resetSlot?.extentKnown === true;
+
+    recorder.beginRenderPass(passDesc);
+    try {
+      for (let i = batch.first; i <= batch.last; i++) {
+        const member = this.passes[i] as RasterCompiledPassEntry<Frame>;
+        if (i === batch.first) {
+          this.rasterEncoder.resetDirtyState();
+        } else {
+          // Independent native passes start with full-attachment viewport/scissor and stencil ref 0.
+          // Restore defaults between logical members so dynamic state never leaks across passes.
+          if (hasExtent && (extentKnown || this.rasterEncoder.viewportDirty)) {
+            recorder.setViewport(0, 0, resetW, resetH, 0, 1);
+          }
+          if (hasExtent && (extentKnown || this.rasterEncoder.scissorDirty)) {
+            recorder.setScissor(0, 0, resetW, resetH);
+          }
+          recorder.setStencilReference(0);
+          this.rasterEncoder.resetDirtyState();
+        }
+        member.desc.encode(this.rasterEncoder, frame, resources);
+      }
+    } finally {
+      recorder.endRenderPass();
+    }
+  }
+
   private emitRasterPass(
-    entry: Extract<CompiledGraphPassEntry<Frame>, { kind: 'raster' }>,
+    entry: RasterCompiledPassEntry<Frame>,
+    passIndex: number,
     recorder: FrameRecorder,
     frame: Frame,
     resources: KernelGraphFrameResources,
   ): void {
     if (entry.desc.when !== undefined && !entry.desc.when(frame)) return;
+    this.executedPassNames.push(entry.name);
     entry.desc.prepare?.(frame, resources);
-    const colors = this.resolveColorAttachments(
-      entry.desc.colorAttachments,
-      entry.resolvedStoreOps,
+    const passDesc = this.updateRetainedRasterPassDesc(
+      passIndex,
+      entry.placedColorAttachments,
+      entry.desc.depthAttachment,
       frame,
     );
-    const depth = this.resolveDepthAttachment(entry.desc.depthAttachment, frame);
-    recorder.beginRenderPass({
-      labelId: entry.labelId,
-      colorAttachments: colors,
-      ...(depth === undefined ? {} : { depthAttachment: depth }),
-    });
-    entry.desc.encode(this.rasterEncoder, frame, resources);
-    recorder.endRenderPass();
-  }
-
-  private resolveColorAttachments(
-    attachments: readonly KernelGraphColorAttachment<Frame>[],
-    storeOps: readonly ('store' | 'discard')[],
-    frame: Frame,
-  ): readonly KernelColorAttachmentDesc[] {
-    this.colorDescScratch.length = 0;
-    for (let i = 0; i < attachments.length; i++) {
-      const a = attachments[i];
-      if (a === undefined) continue;
-      const texHandle = unwrapTextureHandle(a.target);
-      const texSlot = this.textures[texHandle.id];
-      const loadOp = typeof a.loadOp === 'function' ? a.loadOp(frame) : a.loadOp;
-      const clearColor = typeof a.clearColor === 'function' ? a.clearColor(frame) : a.clearColor;
-      const resolveHandle =
-        a.resolveTarget === undefined ? undefined : unwrapTextureHandle(a.resolveTarget);
-      const mipLevel =
-        a.mipLevel !== undefined
-          ? typeof a.mipLevel === 'function'
-            ? a.mipLevel(frame)
-            : a.mipLevel
-          : a.target.kind === 'graph-texture-view'
-            ? a.target.baseMipLevel
-            : 0;
-      const arrayLayer =
-        a.arrayLayer !== undefined
-          ? typeof a.arrayLayer === 'function'
-            ? a.arrayLayer(frame)
-            : a.arrayLayer
-          : a.target.kind === 'graph-texture-view'
-            ? a.target.baseArrayLayer
-            : 0;
-      this.colorDescScratch.push({
-        texture: this.texHandles[texHandle.id] as TextureOrTempId,
-        ...(resolveHandle === undefined
-          ? {}
-          : { resolveTarget: this.texHandles[resolveHandle.id] as TextureOrTempId }),
-        mipLevel,
-        arrayLayer,
-        loadOp,
-        storeOp: storeOps[i] ?? 'store',
-        isSurface: texSlot?.origin === 'surface',
-        ...(clearColor === undefined ? {} : { clearColor }),
-      });
+    recorder.beginRenderPass(passDesc);
+    try {
+      entry.desc.encode(this.rasterEncoder, frame, resources);
+    } finally {
+      recorder.endRenderPass();
     }
-    return this.colorDescScratch;
-  }
-
-  private resolveDepthAttachment(
-    d: KernelGraphDepthAttachment<Frame> | undefined,
-    frame: Frame,
-  ): KernelDepthAttachmentDesc | undefined {
-    if (d === undefined) return undefined;
-    const handle = unwrapTextureHandle(d.target);
-    const loadOp =
-      d.loadOp === undefined
-        ? 'clear'
-        : typeof d.loadOp === 'function'
-          ? d.loadOp(frame)
-          : d.loadOp;
-    const stencilLoadOp =
-      d.stencilLoadOp === undefined
-        ? undefined
-        : typeof d.stencilLoadOp === 'function'
-          ? d.stencilLoadOp(frame)
-          : d.stencilLoadOp;
-    return {
-      texture: this.texHandles[handle.id] as TextureOrTempId,
-      mipLevel: d.target.kind === 'graph-texture-view' ? d.target.baseMipLevel : 0,
-      arrayLayer: d.target.kind === 'graph-texture-view' ? d.target.baseArrayLayer : 0,
-      loadOp,
-      storeOp: d.storeOp ?? 'store',
-      readOnly: d.readOnly === true,
-      ...(d.clearDepth === undefined ? {} : { clearDepth: d.clearDepth }),
-      ...(stencilLoadOp === undefined ? {} : { stencilLoadOp }),
-      ...(d.stencilStoreOp === undefined ? {} : { stencilStoreOp: d.stencilStoreOp }),
-      ...(d.stencilReadOnly === undefined ? {} : { stencilReadOnly: d.stencilReadOnly }),
-      ...(d.clearStencil === undefined ? {} : { clearStencil: d.clearStencil }),
-    };
   }
 
   private emitComputePass(
@@ -492,6 +763,7 @@ export class CompiledKernelGraph<Frame> {
     resources: KernelGraphFrameResources,
   ): void {
     if (entry.desc.when !== undefined && !entry.desc.when(frame)) return;
+    this.executedPassNames.push(entry.name);
     entry.desc.prepare?.(frame, resources);
     recorder.beginComputePass(entry.labelId);
     entry.desc.encode(this.computeEncoder, frame, resources);
@@ -502,8 +774,8 @@ export class CompiledKernelGraph<Frame> {
     desc: KernelGraphCopyTexturePassDesc<Frame>,
     recorder: FrameRecorder,
     frame: Frame,
-  ): void {
-    if (desc.when !== undefined && !desc.when(frame)) return;
+  ): boolean {
+    if (desc.when !== undefined && !desc.when(frame)) return false;
     const srcH = unwrapTextureHandle(desc.source);
     const dstH = unwrapTextureHandle(desc.destination);
     const srcSlot = this.textures[srcH.id];
@@ -513,25 +785,39 @@ export class CompiledKernelGraph<Frame> {
       desc.destination.kind === 'graph-texture-view' ? desc.destination.baseMipLevel : 0;
     const dstLayer =
       desc.destination.kind === 'graph-texture-view' ? desc.destination.baseArrayLayer : 0;
+    const copyW =
+      typeof desc.width === 'function'
+        ? desc.width(frame)
+        : (desc.width ?? Math.max(1, (srcSlot?.width ?? 1) >>> srcMip));
+    const copyH =
+      typeof desc.height === 'function'
+        ? desc.height(frame)
+        : (desc.height ?? Math.max(1, (srcSlot?.height ?? 1) >>> srcMip));
+    const origin = desc.origin?.(frame);
     recorder.copyTexture(
       this.texHandles[srcH.id] as TextureOrTempId,
       this.texHandles[dstH.id] as TextureOrTempId,
-      desc.width ?? Math.max(1, (srcSlot?.width ?? 1) >>> srcMip),
-      desc.height ?? Math.max(1, (srcSlot?.height ?? 1) >>> srcMip),
-      desc.depth ?? 1,
+      copyW,
+      copyH,
+      typeof desc.depth === 'function' ? desc.depth(frame) : (desc.depth ?? 1),
       srcMip,
       srcLayer,
       dstMip,
       dstLayer,
+      origin?.srcX ?? 0,
+      origin?.srcY ?? 0,
+      origin?.dstX ?? 0,
+      origin?.dstY ?? 0,
     );
+    return true;
   }
 
   private emitCopyBufferPass(
     desc: KernelGraphCopyBufferPassDesc<Frame>,
     recorder: FrameRecorder,
     frame: Frame,
-  ): void {
-    if (desc.when !== undefined && !desc.when(frame)) return;
+  ): boolean {
+    if (desc.when !== undefined && !desc.when(frame)) return false;
     recorder.copyBuffer(
       this.bufHandles[desc.source.id] as BufferId,
       desc.sourceOffset ?? 0,
@@ -539,19 +825,61 @@ export class CompiledKernelGraph<Frame> {
       desc.destinationOffset ?? 0,
       desc.byteLength,
     );
+    return true;
+  }
+
+  private emitCopyTextureToBufferPass(
+    desc: KernelGraphCopyTextureToBufferPassDesc<Frame>,
+    recorder: FrameRecorder,
+    frame: Frame,
+  ): boolean {
+    if (desc.when !== undefined && !desc.when(frame)) return false;
+    const srcH = unwrapTextureHandle(desc.source);
+    const srcSlot = this.textures[srcH.id];
+    const srcMip = desc.source.kind === 'graph-texture-view' ? desc.source.baseMipLevel : 0;
+    const srcLayer = desc.source.kind === 'graph-texture-view' ? desc.source.baseArrayLayer : 0;
+    const copyW =
+      typeof desc.width === 'function'
+        ? desc.width(frame)
+        : (desc.width ?? Math.max(1, (srcSlot?.width ?? 1) >>> srcMip));
+    const copyH =
+      typeof desc.height === 'function'
+        ? desc.height(frame)
+        : (desc.height ?? Math.max(1, (srcSlot?.height ?? 1) >>> srcMip));
+    const bytesPerRow =
+      typeof desc.bytesPerRow === 'function' ? desc.bytesPerRow(frame) : desc.bytesPerRow;
+    recorder.copyTextureToBuffer(
+      this.texHandles[srcH.id] as TextureOrTempId,
+      this.bufHandles[desc.destination.id] as BufferId,
+      copyW,
+      copyH,
+      bytesPerRow,
+      srcMip,
+      srcLayer,
+    );
+    return true;
   }
 
   private emitReadbackPass(
     desc: KernelGraphReadbackPassDesc<Frame>,
     recorder: FrameRecorder,
     frame: Frame,
-  ): void {
-    if (desc.when !== undefined && !desc.when(frame)) return;
+  ): boolean {
+    if (desc.when !== undefined && !desc.when(frame)) return false;
     const handle = unwrapTextureHandle(desc.source);
     const ticketId = typeof desc.ticketId === 'function' ? desc.ticketId(frame) : desc.ticketId;
-    const mip = desc.source.kind === 'graph-texture-view' ? desc.source.baseMipLevel : 0;
-    const layer = desc.source.kind === 'graph-texture-view' ? desc.source.baseArrayLayer : 0;
+    const mip =
+      typeof desc.mipLevel === 'function'
+        ? desc.mipLevel(frame)
+        : (desc.mipLevel ??
+          (desc.source.kind === 'graph-texture-view' ? desc.source.baseMipLevel : 0));
+    const layer =
+      typeof desc.arrayLayer === 'function'
+        ? desc.arrayLayer(frame)
+        : (desc.arrayLayer ??
+          (desc.source.kind === 'graph-texture-view' ? desc.source.baseArrayLayer : 0));
     recorder.requestReadback(this.texHandles[handle.id] as TextureOrTempId, ticketId, mip, layer);
+    return true;
   }
 }
 
@@ -560,6 +888,7 @@ export function buildCompiledTextureSlot<Frame>(
   info: KernelGraphResourceInfo,
   colorDomain: number,
   resolve?: (frame: Frame) => TextureOrTempId,
+  extentKnown = true,
 ): CompiledTextureSlot<Frame> {
   return {
     id,
@@ -569,6 +898,7 @@ export function buildCompiledTextureSlot<Frame>(
     formatCode: gpuTextureFormatToCode(info.format),
     width: info.width,
     height: info.height,
+    extentKnown,
     sampleCount: info.sampleCount,
     mipLevelCount: info.mipLevelCount,
     arrayLayerCount: info.arrayLayerCount,

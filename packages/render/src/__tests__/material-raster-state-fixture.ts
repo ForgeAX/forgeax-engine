@@ -1,19 +1,23 @@
-import type { RenderPipeline, RhiDevice } from '@forgeax/engine-rhi';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   readbackTexturePixels,
 } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-webgpu';
 import type { MaterialRenderState, Result } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
-import { seededDepthRenderState } from '../material-render-state';
+import * as backend from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import {
+  materialColorTarget,
+  materialDepthStencil,
+  seededDepthRenderState,
+  shadowCasterRenderState,
+} from '../material-render-state';
 import { Materials } from '../materials';
-import { buildPipelineForMaterialShader } from '../pipeline-builder';
 import { pipelineRenderState } from '../render-system-extract';
+import type { RenderPipeline, RhiDevice } from './test-rhi-types.fixture';
 
 function value<T>(result: Result<T, { readonly hint: string }>): T {
   if (!result.ok) throw new Error(result.error.hint);
@@ -145,26 +149,30 @@ export async function verifyRasterCase(testCase: RasterCase) {
 @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(${rgba.map((n) => n.toFixed(1)).join(', ')}); }`;
       const immediate = recorder.backend.createShaderModuleImmediate;
       if (immediate === undefined) throw new Error('backend lacks immediate shader factory');
+      const resolvedState = pipelineRenderState(pass.renderState as MaterialRenderState);
+      const effectiveState = shadow ? shadowCasterRenderState(resolvedState) : resolvedState;
+      const module = value(immediate(device, { label: testCase.name, code: source }));
       return value(
-        buildPipelineForMaterialShader(
-          testCase.name,
-          { source, paramSchema: [] },
-          {
-            device,
-            pipelineLayout: layout,
-            vertexBuffers: [],
-            colorFormat: 'rgba8unorm',
-            colorFormats: shadow ? [] : ['rgba8unorm'],
-            depthFormat: 'depth32float',
-            shaderModuleFactory: { createShaderModule: (desc) => immediate(device, desc) },
+        device.createRenderPipeline({
+          label: testCase.name,
+          layout,
+          vertex: { module, entryPoint: 'vs_main', buffers: [] },
+          ...(shadow
+            ? {}
+            : {
+                fragment: {
+                  module,
+                  entryPoint: 'fs_main',
+                  targets: [materialColorTarget('rgba8unorm', effectiveState)],
+                },
+              }),
+          primitive: {
+            topology: 'triangle-list',
+            cullMode: effectiveState?.cullMode ?? 'back',
+            frontFace: effectiveState?.frontFace ?? 'ccw',
           },
-          pipelineRenderState(pass.renderState as MaterialRenderState),
-          undefined,
-          'vs_main',
-          shadow ? null : 'fs_main',
-          undefined,
-          shadow ? 'shadow-caster' : 'forward',
-        ),
+          depthStencil: materialDepthStencil('depth32float', effectiveState),
+        }),
       );
     };
     const fixturePipelines = () => {

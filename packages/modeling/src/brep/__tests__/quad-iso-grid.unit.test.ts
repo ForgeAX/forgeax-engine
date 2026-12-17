@@ -2,8 +2,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { must } from '../../../examples/brep-heal/damage';
 import { bore } from '../../../examples/brep-pattern/render';
 import { holeBoundaryMetrics } from '../../../examples/qf-curved-baseline/metrics';
-import { box } from '../build';
-import { applyPattern, linearPattern } from '../pattern';
+import { applyPattern, box, linearPattern } from '../build';
 import { quadrangulate } from '../quad';
 import type { Shape } from '../types';
 

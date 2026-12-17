@@ -8,31 +8,29 @@ import {
   PointLight,
   Skylight,
 } from '@forgeax/engine-render';
-import type {
-  RendererHostAssembly,
-  RendererLegacyHostAdapter,
-} from '@forgeax/engine-render/internal/construct-renderer';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   type FrameModel,
   type RecorderAttachment,
   summarizeFrame,
 } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-wgpu';
 import { propagateTransforms } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { GTAO_COMPARISON_BUDGET } from '../../../render/src/__tests__/gtao-reference';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import {
+  createKernelCompatRenderer,
+  type KernelCompatRendererHost,
+} from '../createKernelCompatRenderer';
 import {
   assertForwardGtaoLinearCaptureJoin,
   base64Bytes,
   captureForwardGtaoLinearHdr,
   captureForwardGtaoTarget,
+  type ForwardGtaoCaptureHost,
   ForwardGtaoCaptureNotReadyError,
+  type ForwardGtaoFrameTrace,
   type ForwardGtaoLinearCapture,
   ForwardGtaoLinearCaptureNotReadyError,
   linearErrorMetrics,
@@ -46,30 +44,57 @@ import {
   writeForwardGtaoFailureReport,
 } from './helpers/forward-gtao-failure';
 import { createForwardGtaoScene, FORWARD_GTAO_FIXTURE } from './helpers/forward-gtao-scene';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
+import type { RhiDevice } from './test-rhi-types.fixture';
 
 const GPU_TEXTURE_USAGE_COPY_SRC = 0x01;
 const GPU_BUFFER_USAGE_MAP_READ = 0x01;
 const GPU_BUFFER_USAGE_COPY_DST = 0x08;
 const GPU_MAP_MODE_READ = 0x01;
-type DebugDrawHost = RendererHostAssembly['debugDrawHost'] &
-  Pick<
-    RendererLegacyHostAdapter,
-    | 'getCurrentGraphTarget'
-    | 'requestGraphTargetCapture'
-    | 'cancelGraphTargetCapture'
-    | 'setClusterWorkObservationForConformance'
-    | 'clusterWorkObservationForConformance'
-    | 'clusterWorkFrameTraceForConformance'
-  >;
-type ClusterWorkObservation = NonNullable<
-  ReturnType<RendererLegacyHostAdapter['clusterWorkObservationForConformance']>
->;
+type ClusterWorkObservation =
+  | { readonly status: 'unavailable'; readonly reason: string }
+  | {
+      readonly status: 'captured';
+      readonly frameNumber: number;
+      readonly invocations: number;
+      readonly packedLightSlots: number;
+      readonly acceptedWriteBytes: number;
+      readonly writeSucceeded: boolean;
+      readonly clusterTransportGeneration: number;
+      readonly clusterUsedRows: number;
+      readonly clusterRowBytes: number;
+      readonly transport: string;
+      readonly scope: string;
+    };
+type ClusterGraphTarget = {
+  readonly name: string;
+  readonly graphGeneration: number;
+  readonly recordFrameNumber: number;
+  readonly textureIdentity: number;
+  readonly descriptor: {
+    readonly format: string;
+    readonly width: number;
+    readonly height: number;
+    readonly size: { readonly width: number; readonly height: number };
+    readonly usage: number;
+    readonly sample: number;
+  };
+};
+type DebugDrawHost = Omit<
+  ForwardGtaoCaptureHost,
+  'getCurrentGraphTarget' | 'requestGraphTargetCapture' | 'cancelGraphTargetCapture'
+> & {
+  readonly device: RhiDevice;
+  getCurrentGraphTarget(name: string): ClusterGraphTarget | undefined;
+  requestGraphTargetCapture(request: unknown): void;
+  cancelGraphTargetCapture(requestOrName: unknown): void;
+  setClusterWorkObservationForConformance(enabled: boolean): void;
+  clusterWorkObservationForConformance(frameId?: number): ClusterWorkObservation | undefined;
+};
 type CapturedClusterWork = Extract<ClusterWorkObservation, { readonly status: 'captured' }>;
-type ClusterWorkFrameTrace = NonNullable<
-  ReturnType<DebugDrawHost['clusterWorkFrameTraceForConformance']>
->;
+type ClusterWorkFrameTrace = ForwardGtaoFrameTrace;
 type StandardLightingInspection = ReturnType<
-  RendererHostAssembly['renderer']['inspect']
+  KernelCompatRendererHost['renderer']['inspect']
 >['standardLighting'];
 type ClusterWorkObservationRow = {
   readonly phase: string;
@@ -544,33 +569,27 @@ it.each([
     timeout: 180_000,
   },
   async (_algorithmName, algorithm) => {
-    await backend.ensureReady();
-    const recorder = value(attachRecorder(backend));
     const width = FORWARD_GTAO_FIXTURE.width;
     const height = FORWARD_GTAO_FIXTURE.height;
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
     document.body.append(canvas);
+    const recording = recordKernelDevice(canvas, 'wgpu-webgl2');
     const profiler = createProfiler();
     const hostAssembly = value(
-      await constructRuntimeRendererHost(canvas, {
+      await createKernelCompatRenderer(canvas, {
+        ...recording.options,
         standardProfile: {
           ...DEFAULT_STANDARD_PROFILE,
           ambientOcclusion: { enabled: false, method: algorithm },
         },
-        rhi: recorder.backend.rhi,
         captureGpuTimings: true,
         profiler,
-        rhiInstrumentation: {
-          resolveSurfaceDevice(device) {
-            const unwrapped = recorder.backend.unwrapDeviceForSurface(device);
-            if (!unwrapped.ok) throw unwrapped.error;
-            return ok(unwrapped.value);
-          },
-        },
       }),
     );
+    value(await hostAssembly.initialization);
+    const recorder = recording.recorder;
     const renderer = hostAssembly.renderer;
     const debugHost = hostAssembly.debugDrawHost as DebugDrawHost;
     const errors: unknown[] = [];
@@ -1134,7 +1153,7 @@ it.each([
       expect(mainOpaquePipelines(frameModel)).toEqual(mainOpaquePipelines(offModel));
       for (const work of mainOpaqueWorks(frameModel)) {
         expect(work.bindings).toContainEqual(
-          expect.objectContaining({ groupIndex: 0, binding: 29, resourceId: aoOutput }),
+          expect.objectContaining({ groupIndex: 0, binding: 15, resourceId: aoOutput }),
         );
       }
       expect(renderer.inspect().standardLighting).toMatchObject({ transport: 'cpu-texture' });
@@ -1359,7 +1378,7 @@ it.each([
       unsubscribe();
       lease.dispose();
       value(await renderer.dispose());
-      value(await recorder.dispose());
+      await recording.dispose();
       canvas.remove();
     }
   },

@@ -8,9 +8,8 @@ import {
   buildFrameModel,
   decodeTape,
   openReplay,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-webgpu';
 import { readReferencePng } from '../../../shared/png-codec.mjs';
 const dir = resolve(process.argv[2]);
 const verifyWriter = process.argv[3] === 'verify-writer';
@@ -56,10 +55,7 @@ for (const mode of modes)
     const tape = decodeTape(bytes).unwrap(),
       model = buildFrameModel(tape);
     const live = readReferencePng(resolve(dir, name + '-capture.png'));
-    const adapter = (await backend.rhi.requestAdapter()).unwrap();
-    const device = (
-      await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-    ).unwrap();
+    const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
     let patches = 0;
     const factory = async (owner, desc) => {
       let code = desc.code;
@@ -84,11 +80,11 @@ for (const mode of modes)
           patches++;
         }
       }
-      return backend.createShaderModule(owner, { ...desc, code });
+      return device.createShaderModule(owner, { ...desc, code });
     };
     let replay;
     try {
-      replay = (await openReplay(tape, { device, createShaderModule: factory })).unwrap();
+      replay = (await openReplay(tape, { device: device.device, createShaderModule: factory })).unwrap();
       if (writer) {
         const lastByView = new Map();
         for (const work of model.works.filter((w) =>
@@ -139,7 +135,7 @@ for (const mode of modes)
       try {
         if (replay !== undefined) (await replay.dispose()).unwrap();
       } finally {
-        device.nativeDevice().unwrap().destroy();
+        device.dispose();
       }
     }
   }

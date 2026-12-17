@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { STANDARD_OUTPUT_V2_WGSL } from '../standard-output-source';
 
 const shaderRoot = resolve(import.meta.dirname, '..');
 const outputEncoding = readFileSync(resolve(shaderRoot, 'output-encoding.wgsl'), 'utf8');
@@ -39,5 +40,15 @@ describe('Standard output shader domain contract', () => {
     expect(tonemap.match(/linearToSrgbOetf\s*\(/g)).toHaveLength(1);
     expect(tonemap).toMatch(/fn sampleOutputLut[^}]*linearToSrgbOetf\s*\(/);
     expect(source).not.toMatch(/srgb.*attachment.*and.*explicit|explicit.*and.*srgb.*attachment/i);
+  });
+
+  it('keeps standard-output-v2 display encoding, Display-P3 gamut, and UNORM8 dither single-authority', () => {
+    expect(STANDARD_OUTPUT_V2_WGSL).toContain('fn encodeGrade(');
+    expect(STANDARD_OUTPUT_V2_WGSL).toContain('toOutputGamut(linear, output.policy.x)');
+    expect(STANDARD_OUTPUT_V2_WGSL).toContain('ditherUnorm8(encoded.rgb, input.position.xy)');
+    expect(STANDARD_OUTPUT_V2_WGSL).toContain('ditherUnorm8(result, position)');
+    expect(STANDARD_OUTPUT_V2_WGSL).toContain('const DITHER_AT_FINISH: u32 = 1u;');
+    expect(STANDARD_OUTPUT_V2_WGSL).toContain('const DITHER_AT_ENCODING: u32 = 2u;');
+    expect(STANDARD_OUTPUT_V2_WGSL).not.toContain('struct OutputUniform');
   });
 });

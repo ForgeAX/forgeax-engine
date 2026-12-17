@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildBracket } from '../../../examples/planar-boolean/bracket';
-import { booleanSolids } from '../boolean';
 import { box } from '../build';
+import { booleanSolids } from '../ops';
 import { quadrangulate } from '../quad';
 import type { Shape } from '../types';
 

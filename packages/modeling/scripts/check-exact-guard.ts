@@ -31,10 +31,9 @@ for (const v of brepViolations(brepClosure())) failures.push(`brep ${v.rule}: ${
 
 const names = new Set([...closure.keys()].map(rel));
 for (const name of recordedClosure(readFileSync(DIGEST_FILE, 'utf8'))) names.add(name);
-const baseDigest = git('show', `${base}:src/compute/kernel-digest.ts`);
-for (const name of recordedClosure(baseDigest)) names.add(name);
-
 const prefix = git('rev-parse', '--show-prefix').trim();
+const baseDigest = git('show', `${base}:${prefix}src/compute/kernel-digest.ts`);
+for (const name of recordedClosure(baseDigest)) names.add(name);
 const changed = git('diff', '--name-only', `${base}...HEAD`, '--', '.')
   .split('\n')
   .filter(Boolean)

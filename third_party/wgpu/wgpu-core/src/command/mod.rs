@@ -760,7 +760,9 @@ impl InnerCommandEncoder {
     /// If the command encoder was already open, does nothing.
     ///
     /// In both cases, returns a reference to the raw encoder.
-    fn open_if_closed(&mut self) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+    pub(crate) fn open_if_closed(
+        &mut self,
+    ) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
         if !self.is_open {
             let hal_label = hal_label(Some(self.label.as_str()), self.device.instance_flags);
             unsafe { self.raw.begin_encoding(hal_label) }

@@ -110,16 +110,16 @@ test('a manual anchor selects a qualified SDK peer at the exact original source'
   const peer = {
     ...f.run,
     id: 12,
-    path: '.github/workflows/sdk-pr-preflight.yml',
+    path: '.github/workflows/webgpu-compatibility.yml',
     conclusion: 'success',
   };
-  const job = { ...f.job, run_id: 12, name: 'sdk-consumer-source' };
+  const job = { ...f.job, run_id: 12, name: 'webgpu-compatibility (stable)' };
   f.extra.set(
-    `repos/${repository}/actions/workflows/sdk-pr-preflight.yml/runs?event=pull_request&head_sha=${oldSha}&status=completed&per_page=100`,
+    `repos/${repository}/actions/workflows/webgpu-compatibility.yml/runs?event=pull_request&head_sha=${oldSha}&status=completed&per_page=100`,
     { workflow_runs: [] },
   );
   f.extra.set(
-    `repos/${repository}/actions/workflows/sdk-pr-preflight.yml/runs?event=workflow_dispatch&head_sha=${oldSha}&status=completed&per_page=100`,
+    `repos/${repository}/actions/workflows/webgpu-compatibility.yml/runs?event=workflow_dispatch&head_sha=${oldSha}&status=completed&per_page=100`,
     { workflow_runs: [peer] },
   );
   f.extra.set(`repos/${repository}/actions/runs/12/jobs?filter=latest&per_page=100&page=1`, {
@@ -127,7 +127,12 @@ test('a manual anchor selects a qualified SDK peer at the exact original source'
     jobs: [job],
   });
   const result = await ciRepairQualification(
-    { ...f.input, workflow: 'sdk-pr-preflight.yml', jobKey: 'consumers', checkName: job.name },
+    {
+      ...f.input,
+      workflow: 'webgpu-compatibility.yml',
+      jobKey: 'compatibility',
+      checkName: job.name,
+    },
     f.api,
   );
   assert.equal(result.reused, true);
@@ -869,152 +874,6 @@ test('compatibility repair reuses only the exact successful carrier at the CI an
     job.name = 'Ubuntu / another-carrier';
     assert.equal((await ciRepairQualification(f.input, f.api)).reason, 'check-did-not-pass');
   }
-});
-
-test('a blocked SDK seed preserves original consumers only when its matrix never executed', async () => {
-  const workflow = 'sdk-pr-preflight.yml';
-  for (const state of ['missing', 'skipped', 'failed', 'cancelled', 'ready-seed']) {
-    const f = fixture();
-    Object.assign(f.input, {
-      workflow,
-      jobKey: 'consumers',
-      checkName: 'sdk-consumer-source',
-      requiredSourceStep: 'Verify expanded archive',
-    });
-    const peer = {
-      ...f.run,
-      id: 12,
-      path: `.github/workflows/${workflow}`,
-      conclusion: 'cancelled',
-    };
-    const prior = { ...peer, id: 10, head_sha: originalSha, conclusion: 'success' };
-    const job = { ...f.job, run_id: peer.id, name: f.input.checkName };
-    const jobs = [
-      {
-        ...job,
-        name: 'sdk-seed',
-        conclusion: state === 'ready-seed' ? 'success' : 'cancelled',
-      },
-    ];
-    if (state === 'skipped')
-      jobs.push({ ...job, name: 'sdk-consumer-placeholder', conclusion: 'skipped' });
-    if (state === 'failed' || state === 'cancelled')
-      jobs.push({
-        ...job,
-        name: 'sdk-consumer-project',
-        conclusion: state === 'failed' ? 'failure' : 'cancelled',
-      });
-    const prefix = `repos/${repository}/actions`;
-    f.extra.set(
-      `${prefix}/workflows/${workflow}/runs?event=pull_request&head_sha=${oldSha}&status=completed&per_page=100`,
-      {
-        workflow_runs: [peer],
-      },
-    );
-    f.extra.set(
-      `${prefix}/workflows/${workflow}/runs?event=pull_request&branch=fix%2Fci&per_page=100&page=1`,
-      {
-        total_count: 1,
-        workflow_runs: [prior],
-      },
-    );
-    f.extra.set(`${prefix}/runs/12/jobs?filter=latest&per_page=100&page=1`, {
-      total_count: jobs.length,
-      jobs,
-    });
-    const original = {
-      ...job,
-      id: 20,
-      run_id: prior.id,
-      steps: [{ name: f.input.requiredSourceStep, status: 'completed', conclusion: 'success' }],
-    };
-    f.extra.set(`${prefix}/runs/10/jobs?filter=latest&per_page=100&page=1`, {
-      total_count: 1,
-      jobs: [original],
-    });
-    f.extra.set(`repos/${repository}/compare/${originalSha}...${oldSha}`, { status: 'ahead' });
-    f.extra.set(`repos/${repository}/compare/${originalSha}...${newSha}`, { status: 'ahead' });
-    const result = await ciRepairQualification(f.input, f.api);
-    assert.equal(result.reused, state === 'missing' || state === 'skipped', state);
-    if (result.reused) {
-      assert.equal(result.sourceRunId, 10);
-      assert.equal(result.sourceSha, originalSha);
-      assert.deepEqual(result.blockedRunIds, [12]);
-    }
-  }
-});
-
-test('SDK repair reuses each successful consumer even when a peer or aggregate failed', async () => {
-  const f = fixture();
-  f.input.workflow = 'sdk-pr-preflight.yml';
-  f.input.jobKey = 'consumers';
-  f.input.checkName = 'sdk-consumer-source';
-  const run = { ...f.run, id: 12, path: '.github/workflows/sdk-pr-preflight.yml' };
-  const job = { ...f.job, run_id: 12, name: f.input.checkName };
-  const aggregate = { ...job, id: 23, name: 'sdk-build', conclusion: 'failure' };
-  const passed = [
-    job,
-    { ...job, id: 24, name: 'sdk-consumer-project' },
-    { ...job, id: 25, name: 'sdk-consumer-npm-js' },
-  ];
-  const jobs = [
-    ...passed,
-    { ...job, id: 26, name: 'sdk-consumer-npm-diagnostics', conclusion: 'failure' },
-    aggregate,
-  ];
-  f.extra.set(
-    `repos/${repository}/actions/workflows/sdk-pr-preflight.yml/runs?event=pull_request&head_sha=${oldSha}&status=completed&per_page=100`,
-    { workflow_runs: [run] },
-  );
-  f.extra.set(`repos/${repository}/actions/runs/12/jobs?filter=latest&per_page=100&page=1`, {
-    total_count: jobs.length,
-    jobs,
-  });
-  assert.equal((await ciRepairQualification(f.input, f.api)).sourceRunId, 12);
-  aggregate.conclusion = 'success';
-  assert.equal((await ciRepairQualification(f.input, f.api)).sourceRunId, 12);
-  const originalBody = f.pr.body;
-  for (const directive of [
-    'sdk-build',
-    'sdk-consumer-npm-diagnostics, sdk-build',
-    JSON.stringify(['sdk-consumer-npm-diagnostics', 'sdk-build']),
-  ]) {
-    f.pr.body = `${originalBody}\nCI-Repair-Rerun: ${directive}`;
-    for (const consumer of passed) {
-      const retained = await ciRepairQualification({ ...f.input, checkName: consumer.name }, f.api);
-      assert.equal(retained.reused, true);
-      assert.equal(retained.sourceRunId, 12);
-      assert.equal(retained.sourceJobId, consumer.id);
-      assert.equal(retained.sourceSha, oldSha);
-    }
-    assert.deepEqual(
-      await ciRepairQualification(
-        { ...f.input, jobKey: 'aggregate', checkName: 'sdk-build' },
-        f.api,
-      ),
-      { reused: false, reason: 'artifact-provider-or-aggregate' },
-    );
-    if (directive.includes('sdk-consumer-npm-diagnostics'))
-      assert.deepEqual(
-        await ciRepairQualification(
-          { ...f.input, checkName: 'sdk-consumer-npm-diagnostics' },
-          f.api,
-        ),
-        { reused: false, reason: 'new-work-declared' },
-      );
-  }
-  f.pr.body = originalBody;
-  run.head_sha = originalSha;
-  assert.equal(
-    (await ciRepairQualification(f.input, f.api)).reason,
-    'workflow-baseline-missing',
-    'a peer from the same PR must still match the exact anchor commit',
-  );
-  f.input.jobKey = 'build-sdk';
-  assert.equal(
-    (await ciRepairQualification(f.input, f.api)).reason,
-    'artifact-provider-or-aggregate',
-  );
 });
 
 const metricProducers = ['metrics-validate-browser', 'metrics-validate-runtime'];

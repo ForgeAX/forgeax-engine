@@ -72,6 +72,7 @@ pub enum ImageType {
     Image,
     Background(usize),
     Mask(usize),
+    Content,
 }
 
 /// A point
@@ -156,11 +157,43 @@ pub fn walk_tree(indent: usize, node: &Node) {
 /// Parse an SVG image.
 #[cfg(feature = "svg")]
 pub(crate) fn parse_svg_image(source: &[u8]) -> Result<crate::node::SvgImageData, usvg::Error> {
+    parse_svg_image_with_resolver(source, usvg::ImageHrefResolver::default())
+}
+
+/// Parse an SVG image with a custom `<image href>` resolver (used to resolve
+/// external URLs inside inline `<svg>` through the document's `NetProvider`).
+#[cfg(feature = "svg")]
+pub(crate) fn parse_svg_image_with_resolver(
+    source: &[u8],
+    image_href_resolver: usvg::ImageHrefResolver<'_>,
+) -> Result<crate::node::SvgImageData, usvg::Error> {
     let options = usvg::Options {
         fontdb: Arc::clone(&*FONT_DB),
+        image_href_resolver,
         ..Default::default()
     };
     crate::node::SvgImageData::from_data(source, &options)
+}
+
+/// Identify raw encoded image bytes for `usvg::ImageKind`.
+#[cfg(feature = "svg")]
+pub(crate) fn sniff_usvg_image_kind(
+    bytes: Arc<Vec<u8>>,
+    options: &usvg::Options,
+) -> Option<usvg::ImageKind> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(usvg::ImageKind::PNG(bytes))
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(usvg::ImageKind::JPEG(bytes))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(usvg::ImageKind::GIF(bytes))
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(usvg::ImageKind::WEBP(bytes))
+    } else {
+        usvg::Tree::from_data(&bytes, options)
+            .ok()
+            .map(usvg::ImageKind::SVG)
+    }
 }
 
 pub trait ToColorColor {
@@ -253,4 +286,34 @@ macro_rules! qual_name {
             local: $crate::local_name!($local),
         }
     };
+}
+
+/// Portable profiling timer that measures elapsed microseconds on native targets
+/// without calling `std::time::Instant::now()` (which panics) or adding JS host
+/// time imports on `wasm32-unknown-unknown`.
+pub(crate) struct PerfTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl PerfTimer {
+    #[inline]
+    pub(crate) fn now() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn elapsed_us_u32(&self) -> u32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_micros().min(u32::MAX as u128) as u32
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
 }

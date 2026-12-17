@@ -16,9 +16,7 @@
  * fixed delta. The last step of a request renders, and so does any step the cap held
  * back (slow motion then shows every frame).
  *
- * `createPlayClock` is embedded as source text into the generated development page, so
- * it must stay self-contained: no imports, no module bindings, no TypeScript-only
- * runtime helpers.
+ * The development page reaches the clock through `host/game-time.ts`.
  */
 
 /** The App surface the clock drives. */

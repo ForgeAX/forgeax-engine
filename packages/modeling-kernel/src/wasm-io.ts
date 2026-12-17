@@ -1,4 +1,3 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import {
   ATTRIBUTE_FORMATS,
   type AttributeFormat,
@@ -14,9 +13,20 @@ import {
   type VertexLayoutDeclaration,
 } from './layout';
 import { err, type KernelResult, ok, readKernelError } from './result';
+import type { ModelingKernelWasmExports } from './wasm-state';
 
 type ScratchInput = Int32Array | Uint8Array;
 type NumericView = ArrayBufferView & ArrayLike<number>;
+
+/** Snapshot an ABI output before any later call can reuse scratch or grow memory. */
+export function copyScratch<T extends ScratchArray | Uint16Array | BigUint64Array>(
+  wasm: ModelingKernelWasmExports,
+  View: new (buffer: ArrayBufferLike, offset: number, count: number) => T,
+  offset: number,
+  count: number,
+): T {
+  return new View(wasm.memory.buffer, offset, count).slice() as T;
+}
 
 /** Test the caller's full byte span before a reservation can move the native scratch Vec. */
 export function overlapsScratch(
@@ -137,15 +147,15 @@ export function readBuiltMesh(
   // Copy final owned outputs out of WASM linear memory once (safe against future memory.grow).
   let interleaved: Float32Array | undefined;
   if (interleavedByteLen > 0) {
-    const bytes = new Uint8Array(wasm.memory.buffer, interleavedPtr, interleavedByteLen).slice();
+    const bytes = copyScratch(wasm, Uint8Array, interleavedPtr, interleavedByteLen);
     interleaved = new Float32Array(bytes.buffer);
   }
 
   let indices: Uint16Array | Uint32Array | undefined;
   if (indexKind === 1) {
-    indices = new Uint16Array(wasm.memory.buffer, indexPtr, indexCount).slice();
+    indices = copyScratch(wasm, Uint16Array, indexPtr, indexCount);
   } else if (indexKind === 2) {
-    indices = new Uint32Array(wasm.memory.buffer, indexPtr, indexCount).slice();
+    indices = copyScratch(wasm, Uint32Array, indexPtr, indexCount);
   }
 
   // Metadata queries overwrite the header scratch without growing WASM memory.
@@ -163,7 +173,7 @@ export function readBuiltMesh(
       const ptr = metaU32[2] as number;
       const byteLen = metaU32[3] as number;
       const Ctor = formatArrayCtor(fmt);
-      const copied = new Uint8Array(wasm.memory.buffer, ptr, byteLen).slice();
+      const copied = copyScratch(wasm, Uint8Array, ptr, byteLen);
       channels[key] = new Ctor(copied.buffer);
     }
   }

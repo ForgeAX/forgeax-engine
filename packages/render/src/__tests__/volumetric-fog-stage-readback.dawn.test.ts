@@ -1,3 +1,9 @@
+import { ShaderRegistry } from '@forgeax/engine-shader';
+import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
+import { describe, expect, it } from 'vitest';
+import { createShaderModule, rhi } from '../../../../scripts/test/webgpu-test-harness';
+import { prepareShaderProgramCompiler } from '../../../shader-compiler/src/program-template';
+import { MAX_VOLUMETRIC_FOG_OWNERS } from '../volume/component';
 import type {
   BindGroup,
   BindGroupLayout,
@@ -9,16 +15,16 @@ import type {
   ShaderModule,
   Texture,
   TextureView,
-} from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
-import { ShaderRegistry } from '@forgeax/engine-shader';
-import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
-import { describe, expect, it } from 'vitest';
-import { prepareShaderProgramCompiler } from '../../../shader-compiler/src/program-template';
-import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
-import { MAX_VOLUMETRIC_FOG_OWNERS } from '../volume/component';
-import { additionalVolumeDensityBinding } from '../volume/passes';
-import { VOLUMETRIC_FOG_PARAMS_BYTES } from '../volume/resources';
+} from './test-rhi-types.fixture';
+
+const VIEW_UNIFORM_BYTES = 1408;
+const VOLUMETRIC_FOG_MEMBER_WORDS = 9 * 4;
+const VOLUMETRIC_FOG_PARAMS_BYTES =
+  (1 + MAX_VOLUMETRIC_FOG_OWNERS) * VOLUMETRIC_FOG_MEMBER_WORDS * Float32Array.BYTES_PER_ELEMENT;
+
+function additionalVolumeDensityBinding(index: number): number {
+  return index < 7 ? 18 + index : 20 + index;
+}
 
 const MAP_READ = 0x0001;
 const BUFFER_COPY_DST = 0x0008;

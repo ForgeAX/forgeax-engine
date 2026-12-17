@@ -3,9 +3,10 @@ import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
 import { expect, it } from 'vitest';
 import { compileShader } from '../../../../../shader-compiler/src/compile';
 import { loadEngineShaderEntries } from '../../../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries';
-import { VIEW_UNIFORM_BYTES } from '../../../record/view-ubo';
 import type { CloudMaterialAsset } from '../../contracts';
 import { createCloudCookers } from '../assets';
+
+const VIEW_UNIFORM_BYTES = 1408;
 
 const half = (bits: number): number => {
   const exponent = (bits >>> 10) & 31;
@@ -80,7 +81,80 @@ fn height_fog_with_source(v:View,p:vec3f,source:vec3f)->KnownHeightFog {
   if (!renderer) throw new Error('Uniform renderer artifact missing');
   const artifact = draft.artifacts[renderer.artifact];
   if (!artifact) throw new Error('Missing actual cooked bytes');
-  return { renderer, artifact };
+  const sampledEntry = engine.cloudAtmosphere.find(
+    (entry) =>
+      entry.reservedIdentifier?.startsWith('forgeax::cloud-sampled-view-') &&
+      entry.reservedIdentifier.endsWith('-0'),
+  );
+  if (!sampledEntry) throw new Error('Missing stock cloud sampled-view shader entry');
+  const cookedMedium = new TextDecoder().decode(artifact.bytes);
+  const adaptedMedium = `#define_import_path forgeax_cloud::medium
+struct MediumSample {
+  extinctionPerMeter: f32,
+  albedo: vec3f,
+  emissivePerMeter: vec3f,
+  materialAO: f32,
+};
+fn cloud_in_layer(heightFraction: f32) -> bool {
+  return heightFraction >= 0.0 && heightFraction <= 1.0;
+}
+fn evaluate_uniform_conservative(sample: MediumSample, heightFraction: f32) -> vec4f {
+  let occupied = cloud_in_layer(heightFraction)
+    && (sample.extinctionPerMeter > 0.0 || any(sample.emissivePerMeter > vec3f(0.0)));
+  return vec4f(select(0.0, 1.0, occupied), 0.0, 0.0, 0.0);
+}
+fn evaluate_uniform_medium(sample: MediumSample, heightFraction: f32) -> MediumSample {
+  if (cloud_in_layer(heightFraction)) { return sample; }
+  return MediumSample(0.0, vec3f(0.0), vec3f(0.0), 1.0);
+}
+struct CloudDensityPoint {
+  positionMeters: vec3f,
+  cameraRelativeMeters: vec3f,
+  heightFraction: f32,
+  windOffsetMeters: vec3f,
+};
+struct CloudDensityControls {
+  layoutScaleMeters: f32,
+  coverageBias: f32,
+  extinctionPerMeter: f32,
+  albedo: vec4f,
+  layoutWeight: f32,
+  maskWeight: f32,
+  profileWeight: f32,
+  bodyWeight: f32,
+  erosionWeight: f32,
+};
+${cookedMedium}
+fn evaluate_reference_conservative(
+  point: CloudDensityPoint, controls: CloudDensityControls, pattern: texture_2d<f32>,
+  mask: texture_2d<f32>, profile: texture_2d<f32>, body: texture_3d<f32>,
+  wrapSampler: sampler, useDetail: bool,
+) -> vec4f {
+  return evaluate_uniform_conservative(
+    MediumSample(1.0, vec3f(1.0), vec3f(0.0), 1.0), point.heightFraction);
+}
+fn evaluate_reference_medium(
+  point: CloudDensityPoint, controls: CloudDensityControls, conservative: vec4f,
+) -> MediumSample {
+  if conservative.x <= 0.0 { return MediumSample(0.0, vec3f(0.0), vec3f(0.0), 1.0); }
+  var emptyParams: array<vec4f, 8>;
+  let authored = evaluateCloudMedium(
+    CloudMediumContext(point.positionMeters, point.heightFraction, vec3f(0.0), vec3f(0.0),
+      point.cameraRelativeMeters, point.windOffsetMeters),
+    cloud_program_parameters(emptyParams));
+  var extinction = max(authored.extinctionPerMeter, 0.0);
+  if controls.extinctionPerMeter >= 0.0 && extinction > 0.0 {
+    extinction = controls.extinctionPerMeter;
+  }
+  return MediumSample(extinction, clamp(authored.albedo, vec3f(0.0), vec3f(1.0)),
+    max(authored.emissivePerMeter, vec3f(0.0)), clamp(authored.materialAO, 0.0, 1.0));
+}`;
+  const compiled = await compileShader(sampledEntry.source, {
+    id: 'cloud-uniform-lighting-cooked-program.wgsl',
+    imports: { ...imports, 'forgeax_cloud::medium': adaptedMedium },
+  });
+  if (!compiled.ok) throw compiled.error;
+  return { renderer, wgsl: compiled.value.wgsl, reflection: compiled.value.reflection };
 }
 
 function makeDepthWriter(device: GPUDevice, fogOracle: LightingFixtureOptions['fogOracle']) {
@@ -210,16 +284,25 @@ async function renderUniformLightingCase(
 }
 
 function uniformLightingInputs(options: LightingFixtureOptions) {
-  const params = new Float32Array(64);
+  const params = new Float32Array(76);
+  // SampledCloudParams layout (19 vec4f = 304 bytes):
+  // layer [0..3], optical [4..7], albedo [8..11], weights [12..15], windErosion [16..19],
+  // probe [20..23], sampling [24..27], phase [28..31], multipleScattering [32..35],
+  // shadow [36..39], mode0 [40..43], mapOrigin [44..47], mapRight [48..51], mapUp [52..55],
+  // mapDirection [56..59], mapSettings [60..63], skyAmbient [64..67], environment [68..71],
+  // groundSolar [72..75].
   params.set([5000, 10000, 350000, 200000], 0);
-  params.set([192, 0, 0, -1], 8);
-  params.set([0.15, -0.2, 0, 0], 12);
-  params.set([0.5, 0.5, 0.5, 0], 16);
-  params.set([0, 10, 15000, 0], 20);
-  params.set([0, -1, 0, 200000], 36);
-  params.set([64, 1, 0, 0], 40);
-  params.set([options.sky ?? 0, options.sky ?? 0, options.sky ?? 0, 0], 48);
-  params.set([0, Number(options.enableSky ?? false), 0, 0], 52);
+  params.set([0, 0, -1, 0], 4);
+  params.set([288, 192, 0, 0], 24);
+  params.set([0.15, -0.2, 0, 0], 28);
+  params.set([0.5, 0.5, 0.5, 0], 32);
+  params.set([0, 10, 15000, 0], 36);
+  params.set([0, 0, 4, 4], 40);
+  params.set([0, -1, 0, 200000], 56);
+  params.set([0, 0, 64, 0], 60);
+  params.set([options.sky ?? 0, options.sky ?? 0, options.sky ?? 0, 0], 64);
+  params.set([0, Number(options.enableSky ?? false), 0, 0], 68);
+  params.set([1, 1, 1, 0], 72);
   const view = new Float32Array(VIEW_UNIFORM_BYTES / 4);
   view.set([10, 10, 10], 20);
   view.set([1, 0, 0, 0, 0, 0, 1, 0, 0, -10000, 0, 0, 0, 10001, 0, 1], 44);
@@ -398,7 +481,7 @@ function assertLightingReadback(
 }
 
 async function readUniformLighting(options: LightingFixtureOptions = {}) {
-  const { renderer, artifact } = await cookUniformLighting(options);
+  const { renderer, wgsl, reflection } = await cookUniformLighting(options);
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('No Dawn GPU adapter');
   if (process.env.FORGEAX_CLOUD_REQUIRE_HARDWARE === '1') {
@@ -414,11 +497,18 @@ async function readUniformLighting(options: LightingFixtureOptions = {}) {
   );
   const resources: { destroy(): void }[] = [];
   try {
-    const module = device.createShaderModule({ code: new TextDecoder().decode(artifact.bytes) });
+    const module = device.createShaderModule({ code: wgsl });
     expect(
       (await module.getCompilationInfo()).messages.filter((message) => message.type === 'error'),
     ).toEqual([]);
     const pipeline = await createUniformLightingPipeline(device, module, options, format);
+    const entryName = options.mode0Fp32
+      ? `fs_trace_mode_zero${options.fogOracle === 'air' ? '_air' : ''}${options.sceneDepthRange ? '_depth_range' : ''}`
+      : 'fs_main';
+    const entryBindings =
+      reflection.entryPoints?.find((point) => point.name === entryName)?.bindings ?? [];
+    const usesBinding = (group: number, binding: number) =>
+      entryBindings.some((entry) => entry.group === group && entry.binding === binding);
     const texture = (format: GPUTextureFormat) => {
       const value = device.createTexture({
         size: [4, 4],
@@ -431,6 +521,13 @@ async function readUniformLighting(options: LightingFixtureOptions = {}) {
       resources.push(value);
       return value;
     };
+    const volumeTexture = device.createTexture({
+      size: [1, 1, 1],
+      dimension: '3d',
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING,
+    });
+    resources.push(volumeTexture);
     const scene = texture('rgba16float');
     const depth = texture('depth32float');
     const sceneDepthRange = options.sceneDepthRange ? texture('rg16float') : undefined;
@@ -443,33 +540,37 @@ async function readUniformLighting(options: LightingFixtureOptions = {}) {
     };
     const viewBuffer = buffer(VIEW_UNIFORM_BYTES, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     const distantSkyBuffer = buffer(16, GPUBufferUsage.STORAGE);
-    const paramsBuffer = buffer(256, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    const paramsBuffer = buffer(304, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     const readback = buffer(2048, GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ);
     const depthWriter = await makeDepthWriter(device, options.fogOracle);
+    const linearSampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
+    const group1Candidates: GPUBindGroupEntry[] = [
+      { binding: 0, resource: scene.createView() },
+      { binding: 1, resource: linearSampler },
+      { binding: 2, resource: { buffer: paramsBuffer } },
+      { binding: 3, resource: depth.createView() },
+      { binding: 5, resource: scene.createView() },
+      { binding: 6, resource: scene.createView() },
+      { binding: 7, resource: scene.createView() },
+      { binding: 8, resource: volumeTexture.createView() },
+      { binding: 9, resource: map.createView() },
+      { binding: 10, resource: scene.createView() },
+      { binding: 11, resource: scene.createView() },
+      ...(sceneDepthRange === undefined
+        ? []
+        : [{ binding: 12, resource: sceneDepthRange.createView() }]),
+    ];
     const inputs = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(1),
-      entries: [
-        { binding: 0, resource: scene.createView() },
-        {
-          binding: 1,
-          resource: device.createSampler({ minFilter: 'linear', magFilter: 'linear' }),
-        },
-        { binding: 2, resource: { buffer: paramsBuffer } },
-        { binding: 3, resource: depth.createView() },
-        { binding: 5, resource: map.createView() },
-        { binding: 6, resource: scene.createView() },
-        { binding: 7, resource: scene.createView() },
-        ...(sceneDepthRange === undefined
-          ? []
-          : [{ binding: 8, resource: sceneDepthRange.createView() }]),
-      ],
+      entries: group1Candidates.filter((entry) => usesBinding(1, entry.binding)),
     });
+    const group0Candidates: GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: viewBuffer } },
+      { binding: 25, resource: { buffer: distantSkyBuffer } },
+    ];
     const viewBinding = device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: viewBuffer } },
-        { binding: 25, resource: { buffer: distantSkyBuffer } },
-      ],
+      entries: group0Candidates.filter((entry) => usesBinding(0, entry.binding)),
     });
     const { params, view } = uniformLightingInputs(options);
     const records: unknown[] = [];
@@ -494,10 +595,10 @@ async function readUniformLighting(options: LightingFixtureOptions = {}) {
       const [cosine, octaves, selfShadow, override, intensity, phaseG] = sample;
       if (!usesLightingCase(options, sample)) continue;
       view.set([-Math.sqrt(1 - cosine * cosine), -cosine, 0], 16);
-      params[19] = octaves;
-      params[20] = selfShadow;
-      params[11] = override;
-      params[12] = phaseG;
+      params[35] = octaves;
+      params[36] = selfShadow;
+      params[6] = override;
+      params[28] = phaseG;
       view.set([intensity, intensity, intensity], 20);
       device.queue.writeBuffer(viewBuffer, 0, view);
       device.queue.writeBuffer(paramsBuffer, 0, params);

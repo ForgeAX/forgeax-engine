@@ -1,13 +1,12 @@
+import { textEncoder } from './ffi-codec';
+import type { OutputMode, RawMeshData } from './layout';
+import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { readBuiltMesh, stageInput } from './wasm-io';
 import {
   ensureModelingKernelWasm,
   getModelingKernelWasm,
   type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
-import type { OutputMode, RawMeshData } from './layout';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
-import { readBuiltMesh, stageInput } from './wasm-io';
-
-const textEncoder = new TextEncoder();
+} from './wasm-state';
 
 export type KernelRegionMode = 'merged' | 'perFace' | 'perIsland';
 export type KernelSubdivisionScheme = 'catmullClark' | 'simple';
@@ -301,6 +300,21 @@ export class RustEditMesh {
     for (let i = 0; i < dim; i++) f32[i] = value[i] ?? 0;
     this.wasm.mk_mesh_set_corner(this.handle, id, h, ptr, dim);
     this.trackBuffer();
+  }
+
+  deleteChannel(name: KernelCornerChannelName): void {
+    if (this.isDisposed) return;
+    const id = KERNEL_CORNER_CHANNELS.indexOf(name);
+    if (id < 0) return;
+    const fn = (
+      this.wasm as {
+        readonly mk_mesh_delete_channel?: (handle: bigint, channelId: number) => number;
+      }
+    ).mk_mesh_delete_channel;
+    if (fn !== undefined) {
+      fn(this.handle, id);
+      this.trackBuffer();
+    }
   }
 
   internTag(name: string, create: boolean): number {

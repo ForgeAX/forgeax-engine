@@ -43,6 +43,8 @@ export const TRANSCODE_TARGETS = {
   'bc5-rg-unorm': { basis: 'cTFBC5_RG' },
   'bc4-r-unorm': { basis: 'cTFBC4_R' },
   'bc6h-rgb-ufloat': { basis: 'cTFBC6H' },
+  'etc2-rgb8unorm': { basis: 'cTFETC1_RGB' },
+  'etc2-rgb8unorm-srgb': { basis: 'cTFETC1_RGB' },
   'etc2-rgba8unorm': { basis: 'cTFETC2_RGBA' },
   'etc2-rgba8unorm-srgb': { basis: 'cTFETC2_RGBA' },
   'eac-r11unorm': { basis: 'cTFETC2_EAC_R11' },
@@ -75,9 +77,18 @@ export interface TranscodeSource {
   /** sRGB transfer function (from the DFD). Only varies the RGBA color arm. */
   readonly srgb: boolean;
   readonly channels: TranscodeChannels;
+  /** Whether the ETC1S payload carries an alpha slice (`KHR_DF_CHANNEL_ETC1S_AAA`). Defaults to true. */
+  readonly hasAlpha?: boolean;
 }
 
 export type { TranscodeCaps } from '@forgeax/engine-types';
+
+function selectEtc1sTarget(srgb: boolean, hasAlpha: boolean | undefined): TranscodeTargetFormat {
+  if (hasAlpha === false) {
+    return srgb ? 'etc2-rgb8unorm-srgb' : 'etc2-rgb8unorm';
+  }
+  return srgb ? 'etc2-rgba8unorm-srgb' : 'etc2-rgba8unorm';
+}
 
 export function selectTranscodeTarget(
   source: TranscodeSource,
@@ -88,6 +99,12 @@ export function selectTranscodeTarget(
     return caps.bc ? 'bc5-rg-unorm' : caps.etc2 ? 'eac-rg11unorm' : 'rg8unorm';
   if (source.channels === 'r')
     return caps.bc ? 'bc4-r-unorm' : caps.etc2 ? 'eac-r11unorm' : 'r8unorm';
+  // ETC1S is a strict subset of ETC1/ETC2: transcode losslessly to ETC2 when hardware ETC2 is
+  // available (matching Three.js KTX2Loader priorityETC1S=1 and avoiding Basis BC7 mode-5 chroma
+  // filtering artifacts on normal maps and high-contrast edges, while halving opaque VRAM).
+  if (source.model === 'etc1s' && caps.etc2) {
+    return selectEtc1sTarget(source.srgb, source.hasAlpha);
+  }
   if (caps.bc) return source.srgb ? 'bc7-rgba-unorm-srgb' : 'bc7-rgba-unorm';
   if (caps.astc) return source.srgb ? 'astc-4x4-unorm-srgb' : 'astc-4x4-unorm';
   if (caps.etc2) return source.srgb ? 'etc2-rgba8unorm-srgb' : 'etc2-rgba8unorm';

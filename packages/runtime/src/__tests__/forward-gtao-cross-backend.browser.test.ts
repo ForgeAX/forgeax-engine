@@ -5,24 +5,17 @@ import {
   AmbientOcclusion,
   DEFAULT_STANDARD_PROFILE,
 } from '@forgeax/engine-render';
-import type {
-  RendererHostAssembly,
-  RendererLegacyHostAdapter,
-} from '@forgeax/engine-render/internal/construct-renderer';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as webgl2 from '@forgeax/engine-rhi-wgpu';
 import { propagateTransforms } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { GTAO_COMPARISON_BUDGET } from '../../../render/src/__tests__/gtao-reference';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import {
   base64Bytes,
   byteErrorMetrics,
   captureForwardGtaoLinearHdr,
   captureForwardGtaoTarget,
+  type ForwardGtaoCaptureHost,
   ForwardGtaoCaptureNotReadyError,
   type ForwardGtaoLinearCapture,
   ForwardGtaoLinearCaptureNotReadyError,
@@ -35,15 +28,9 @@ import {
 import { writeForwardGtaoFailureReport } from './helpers/forward-gtao-failure';
 import { createForwardGtaoScene, FORWARD_GTAO_FIXTURE } from './helpers/forward-gtao-scene';
 
-type DebugDrawHost = RendererHostAssembly['debugDrawHost'] &
-  Pick<
-    RendererLegacyHostAdapter,
-    | 'getCurrentGraphTarget'
-    | 'requestGraphTargetCapture'
-    | 'cancelGraphTargetCapture'
-    | 'setClusterWorkObservationForConformance'
-    | 'clusterWorkFrameTraceForConformance'
-  >;
+type DebugDrawHost = ForwardGtaoCaptureHost & {
+  setClusterWorkObservationForConformance(enabled: boolean): void;
+};
 
 const inputDescriptor = Object.freeze({
   fixture: FORWARD_GTAO_FIXTURE,
@@ -116,7 +103,6 @@ function value<T>(
 }
 
 async function captureFragment(backendKind: FragmentCapture['backend']): Promise<FragmentCapture> {
-  if (backendKind === 'wgpu-webgl2') await webgl2.ensureReady();
   const manifestResponse = await fetch('/shaders/manifest.json');
   if (!manifestResponse.ok) {
     throw new Error(`engine shader manifest fetch failed: ${manifestResponse.status}`);
@@ -139,44 +125,23 @@ async function captureFragment(backendKind: FragmentCapture['backend']): Promise
     canvas.remove();
     throw new Error('WebGPU context is unavailable for cross-backend SSAO capture');
   }
-  const recorderResult = backendKind === 'webgpu' ? attachRecorder(webgpu) : attachRecorder(webgl2);
-  const recorder = value(recorderResult);
   const profiler = createProfiler();
-  const assemblyResult =
-    backendKind === 'webgpu'
-      ? await constructRuntimeRendererHost(canvas, {
-          standardProfile: {
-            ...DEFAULT_STANDARD_PROFILE,
-            renderPath: 'forward',
-            ambientOcclusion: { enabled: false, method: 'gtao' },
-          },
-          rhi: recorder.backend.rhi,
-          captureGpuTimings: true,
-          profiler,
-        })
-      : await constructRuntimeRendererHost(canvas, {
-          standardProfile: {
-            ...DEFAULT_STANDARD_PROFILE,
-            renderPath: 'forward',
-            ambientOcclusion: { enabled: false, method: 'gtao' },
-          },
-          rhi: recorder.backend.rhi,
-          captureGpuTimings: true,
-          profiler,
-          rhiInstrumentation: {
-            resolveSurfaceDevice(device) {
-              const unwrapped = recorder.backend.unwrapDeviceForSurface(device);
-              if (!unwrapped.ok) throw unwrapped.error;
-              return ok(unwrapped.value);
-            },
-          },
-        });
+  const assemblyResult = await createKernelCompatRenderer(canvas, {
+    renderBackend: backendKind === 'webgpu' ? 'webgpu' : 'webgl2',
+    standardProfile: {
+      ...DEFAULT_STANDARD_PROFILE,
+      renderPath: 'forward',
+      ambientOcclusion: { enabled: false, method: 'gtao' },
+    },
+    captureGpuTimings: true,
+    profiler,
+  });
   if (!assemblyResult.ok) {
-    await recorder.dispose();
     canvas.remove();
     throw assemblyResult.error;
   }
   const assembly = assemblyResult.value;
+  value(await assembly.initialization);
   const { renderer } = assembly;
   const debugHost = assembly.debugDrawHost as DebugDrawHost;
   debugHost.setClusterWorkObservationForConformance(true);
@@ -388,7 +353,6 @@ async function captureFragment(backendKind: FragmentCapture['backend']): Promise
     unsubscribe();
     lease.dispose();
     value(await renderer.dispose());
-    value(await recorder.dispose());
     canvas.remove();
   }
 }

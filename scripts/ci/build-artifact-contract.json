@@ -7,18 +7,17 @@
       "description": "Package dist outputs and declared generated browser exports (engine runtime, types, ECS, math, all packages)",
       "fileClasses": [
         "packages/*/dist",
-        "packages/preview/assets/canonical-kit",
+        "packages/devkit/assets/canonical-kit",
         "packages/ui-blitz/pkg",
         "packages/physics-rapier2d/pkg",
-        "packages/physics-rapier3d/pkg",
-        "packages/render-kernel/dist/forgeax_render_kernel_wasm_bg.wasm"
+        "packages/physics-rapier3d/pkg"
       ],
       "producer": "core-build",
       "transferArtifact": "core-build"
     },
     "wasm-runtime": {
-      "description": "wgpu-wasm runtime package (Rust-to-WASM bridge)",
-      "fileClasses": ["packages/wgpu-wasm/pkg"],
+      "description": "render-wasm runtime package (Rust-to-WASM bridge)",
+      "fileClasses": ["packages/render-wasm/pkg"],
       "producer": "core-build",
       "transferArtifact": "core-build"
     },
@@ -160,8 +159,8 @@
       "description": "Publish the FBX WASM payload from core-build on a main push",
       "requiredArtifactClasses": ["wasm-fbx"]
     },
-    "publish-wgpu-wasm-release": {
-      "description": "Publish the wgpu-wasm payload from core-build on a main push",
+    "publish-render-wasm-release": {
+      "description": "Publish the render-wasm payload from core-build on a main push",
       "requiredArtifactClasses": ["wasm-runtime"]
     },
     "publish-ui-blitz-release": {

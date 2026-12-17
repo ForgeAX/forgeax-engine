@@ -1,11 +1,13 @@
 import { rustSoupSurfaceDeviation } from '@forgeax/modeling-kernel';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { segmentDistance2 } from '../compute/boolean-ts';
 import { TriangleBvh } from '../compute/bvh';
 import { runComputeJob } from '../compute/job';
-import { segmentDistance2 } from '../compute/mesh-query';
 import { tsProcessBackend } from '../compute/process-backend';
 import { faceNormal, meshVolume, type Tuple3 } from '../geom';
+import { checkInvariants, invariantChecksEnabled } from '../invariants';
 import { EDGE_SHARP, type EditMesh } from '../mesh';
+import * as rustStoreMod from '../mesh-store-rust';
 import { type Model, model, type OpReport } from '../model';
 import { isClosed } from '../ops';
 import { sel } from '../selectors';
@@ -777,5 +779,88 @@ describe('remesh direction', () => {
     expect(v.issues.filter((i) => i.code === 'self-intersection' && i.severity === 'warn')).toEqual(
       [],
     );
+  });
+});
+
+describe('arena-hole Rust authority for remesh, simplify and cleanup.tiling', () => {
+  function holedTwoPartModel(): Model {
+    const m = model();
+    m.box({ size: [0.3, 0.3, 0.3], center: [0, 3, 0], tag: 'drop', label: 'drop' });
+    m.sphere({
+      radius: 0.45,
+      widthSegments: 16,
+      heightSegments: 10,
+      center: [-1, 0, 0],
+      tag: 'partA',
+      label: 'partA',
+    });
+    m.box({
+      size: [0.6, 0.6, 0.6],
+      center: [1, 0, 0],
+      tag: 'partB',
+      label: 'partB',
+    });
+    expect(m.triangulate(sel.all()).status).toBe('ok');
+    expect(m.delete(sel.tag('drop')).status).toBe('ok');
+    const live = m._liveRustStore();
+    expect(live).toBeDefined();
+    expect(live?.views().faceHighWater).toBeGreaterThan(live?.faceCount ?? 0);
+    return m;
+  }
+
+  it('executes remesh, simplify and cleanup.tiling on Rust store without TS fallback on partial selection with arena holes', () => {
+    const prev = invariantChecksEnabled();
+    checkInvariants(false);
+    const syncSpy = vi.spyOn(rustStoreMod, 'syncRustToTs');
+    try {
+      // 1. remesh on partial selection with arena holes
+      const m1 = holedTwoPartModel();
+      const partBBefore = m1.count(sel.tag('partB'));
+      const rRemesh = m1.remesh(sel.tag('partA'), { targetEdgeLength: 0.16, iterations: 2 });
+      expect(rRemesh.status).toBe('ok');
+      expect(m1.store.backend).toBe('rust');
+      expect(m1.count(sel.tag('partB'))).toBe(partBBefore);
+      expect(m1.count(sel.tag('partA'))).toBeGreaterThan(0);
+
+      // 2. simplify on partial selection with arena holes
+      const m2 = holedTwoPartModel();
+      const partABefore = m2.count(sel.tag('partA'));
+      const rSimplify = m2.simplify(sel.tag('partA'), { targetFaces: 80 });
+      expect(rSimplify.status).toBe('ok');
+      expect(m2.store.backend).toBe('rust');
+      expect(m2.count(sel.tag('partB'))).toBe(partBBefore);
+      expect(m2.count(sel.tag('partA'))).toBeLessThan(partABefore);
+
+      // 3. cleanup.tiling on partial selection with arena holes
+      const m3 = model();
+      m3.box({ size: [0.3, 0.3, 0.3], center: [0, 3, 0], tag: 'drop', label: 'drop' });
+      m3.plane({
+        width: 1,
+        height: 1,
+        widthSegments: 16,
+        heightSegments: 16,
+        center: [-2, 0, 0],
+        tag: 'strip',
+        label: 'strip',
+      });
+      m3.box({ size: [0.5, 0.5, 0.5], center: [2, 0, 0], tag: 'keep', label: 'keep' });
+      expect(m3.triangulate(sel.all()).status).toBe('ok');
+      expect(m3.simplify(sel.tag('strip'), { targetFaces: 60 }).status).toBe('ok');
+      expect(m3.delete(sel.tag('drop')).status).toBe('ok');
+      const live3 = m3._liveRustStore();
+      expect(live3?.views().faceHighWater).toBeGreaterThan(live3?.faceCount ?? 0);
+      const keepBefore = m3.count(sel.tag('keep'));
+      const rTiling = m3.cleanup.tiling(sel.tag('strip'), {
+        maxError: 0.01,
+        iterations: 10,
+      });
+      expect(rTiling.status).toBe('ok');
+      expect(m3.store.backend).toBe('rust');
+      expect(m3.count(sel.tag('keep'))).toBe(keepBefore);
+      expect(syncSpy).not.toHaveBeenCalled();
+    } finally {
+      syncSpy.mockRestore();
+      checkInvariants(prev);
+    }
   });
 });

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { publishCanonicalKit } from '../../../packages/preview/scripts/build-canonical-kit.mjs';
+import { publishCanonicalKit } from '../../../packages/devkit/scripts/build-canonical-kit.mjs';
 
 const root = resolve(import.meta.dirname, '../../..');
 const digest = (bytes) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
@@ -15,15 +15,15 @@ test('replaces private and bundled HDR defaults with a generated canonical envir
   const temporary = await mkdtemp(join(tmpdir(), 'forgeax-canonical-publication-'));
   try {
     const checkout = join(temporary, 'checkout');
-    const preview = join(checkout, 'packages/preview');
+    const preview = join(checkout, 'packages/devkit');
     const script = join(preview, 'scripts/build-canonical-kit.mjs');
     const packageKit = join(preview, 'assets/canonical-kit');
     const stage = join(temporary, 'stage');
     await mkdir(join(preview, 'scripts'), { recursive: true });
     await mkdir(packageKit, { recursive: true });
-    await copyFile(join(root, 'packages/preview/scripts/build-canonical-kit.mjs'), script);
+    await copyFile(join(root, 'packages/devkit/scripts/build-canonical-kit.mjs'), script);
     await copyFile(
-      join(root, 'packages/preview/assets/canonical-kit/sky.hdr.meta.json'),
+      join(root, 'packages/devkit/assets/canonical-kit/sky.hdr.meta.json'),
       join(packageKit, 'sky.hdr.meta.json'),
     );
     const privateSky = join(

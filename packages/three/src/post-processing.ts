@@ -4,11 +4,13 @@ import type { ToneMapping } from 'three/src/Three.Core.js';
 import type { DirectTslPostGraphPlan } from './direct/direct-tsl-post-compiler';
 
 export const renderThreePostProcessing = Symbol('renderThreePostProcessing');
+export const disposeThreePostProcessing = Symbol('disposeThreePostProcessing');
 export const getDirectCompatibilityLedger = Symbol('getDirectCompatibilityLedger');
 
 export interface ThreePostProcessing {
   readonly tslPostGraph?: DirectTslPostGraphPlan | undefined;
   readonly ao?: Omit<Partial<AmbientOcclusionData>, 'quality'> & {
+    readonly thickness?: number | undefined;
     readonly samples: number | undefined;
     readonly downsample?: boolean;
   };

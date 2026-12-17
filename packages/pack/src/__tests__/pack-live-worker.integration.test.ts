@@ -79,7 +79,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
     const path = await file(
       source(
         output('selectedRoot + createStructuredInputProvider()'),
-        "import { selectedRoot } from '@forgeax/engine'; import { createStructuredInputProvider } from '@forgeax/engine/vfx-render';",
+        "import { selectedRoot } from '@forgeax/engine'; import { createStructuredInputProvider } from '@forgeax/engine/vfx/render';",
       ).replace(
         / {2}parameters: \[.*?\n {2}\],/s,
         "  parameters: [{ name: 'radius', type: 'f32', default: 1 }],",
@@ -95,7 +95,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
         JSON.stringify({
           name: '@forgeax/engine',
           type: 'module',
-          exports: { '.': './index.mjs', './vfx-render': './vfx.mjs' },
+          exports: { '.': './index.mjs', './vfx/render': './vfx.mjs' },
         }),
       );
     }
@@ -399,7 +399,7 @@ describe('live Pack generation isolation in the actual Worker', () => {
     ],
     [
       'runtime skinning plugin',
-      "import { skinningPlugin } from '@forgeax/engine/skinning';",
+      "import { skinningPlugin } from '@forgeax/engine/geometry/skinning';",
       'skinningPlugin();',
     ],
   ])('rejects %s before executing opted-in code', async (_name, imports, body) => {

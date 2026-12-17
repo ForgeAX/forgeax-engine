@@ -1,32 +1,25 @@
-import { rhi } from '@forgeax/engine-rhi-null';
-import { expect, it, vi } from 'vitest';
-import { clusterViewBindings, getOrCreateHdrpBuffers, resetHdrpBuffers } from '../hdrp-buffers';
-import type { RenderSystemRuntime } from '../record/render-context';
-import { STANDARD_CLUSTER_TEST_ABI } from './cluster-test-abi';
+// Restored from 9f09ae2490~1 & adapted to Wave E surface_v1 finish_surface(SurfaceInput, SurfaceData, SurfaceLighting)
 
-it('binds the current Standard cluster allocation through View', async () => {
-  const adapter = (await rhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const fire = vi.fn();
-  const runtime = {
-    device,
-    standardClusterAbi: STANDARD_CLUSTER_TEST_ABI,
-    errorRegistry: { fire },
-  } as unknown as RenderSystemRuntime;
-  const grid = { x: 32, y: 16, z: 32 };
-  const prepared = getOrCreateHdrpBuffers(runtime, grid);
-  if (prepared?.kind !== 'storage') throw new Error('Expected Standard storage allocation');
-  const entries = clusterViewBindings(prepared);
-  expect(entries.map(({ binding }) => binding)).toEqual([30, 31, 32, 33]);
-  expect(entries.map(({ resource }) => resource)).toEqual(
-    [
-      prepared.lightDataBuffer,
-      prepared.clusterGridBuffer,
-      prepared.lightIndexListBuffer,
-      prepared.clusterUniformBuffer,
-    ].map((buffer) => ({ kind: 'buffer', value: { buffer } })),
-  );
-  expect(getOrCreateHdrpBuffers(runtime, grid)).toBe(prepared);
-  expect(fire).not.toHaveBeenCalled();
-  resetHdrpBuffers(runtime);
+import { buildStandardMaterial4BglWgsl } from '@forgeax/engine-render-kernel';
+import { buildSurfaceV1PreambleWgsl } from '@forgeax/engine-shader';
+import { expect, it } from 'vitest';
+
+it('exposes SurfaceLighting (direct + indirect + occlusion) to custom surface_v1 finish_surface hooks alongside clustered lighting', () => {
+  const preamble = buildSurfaceV1PreambleWgsl({ hair: true, eye: true, subsurface: true });
+  expect(preamble).toContain('struct SurfaceLighting');
+  expect(preamble).toContain('hairTangentWS');
+  expect(preamble).toContain('iris');
+  const built = buildStandardMaterial4BglWgsl({
+    pass: 'forward',
+    shadingModel: 'default-lit',
+    surfaceModuleWgsl: `
+      fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
+        return default_surface_data(input);
+      }
+      fn finish_surface(input: SurfaceInput, surface: SurfaceData, lighting: SurfaceLighting) -> vec4<f32> {
+        return vec4<f32>(lighting.direct + lighting.indirect, surface.opacity);
+      }
+    `,
+  });
+  expect(built.wgsl).toContain('finish_surface');
 });

@@ -19,10 +19,9 @@ import {
   openReplay,
   type RecorderAttachment,
   type ReplayReadbackResult,
-  replayDeviceRequest,
+  requestReplayBackend,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
@@ -267,16 +266,9 @@ export async function verifyLensEffects(
       if (lens) {
         const replayPixels = async (bytes: Uint8Array, label: string) => {
           const replayTape = decodeTape(bytes).unwrap();
-          const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-          const device = (
-            await adapter.requestDevice(
-              replayDeviceRequest(replayTape, adapter.features, adapter.limits),
-            )
-          ).unwrap();
-          const replayWork = observeReplaySubmissions(device);
-          const session = (
-            await openReplay(replayTape, { device, createShaderModule: webgpu.createShaderModule })
-          ).unwrap();
+          const device = (await requestReplayBackend(replayTape, navigator.gpu)).unwrap();
+          const replayWork = observeReplaySubmissions(device.gpuDevice);
+          const session = (await openReplay(replayTape, device)).unwrap();
           try {
             const uniform = lens.bindings.find(
               (binding) => binding.groupIndex === 1 && binding.binding === 2,
@@ -332,7 +324,7 @@ export async function verifyLensEffects(
               (await session.dispose()).unwrap();
               replayWork.restore();
             } finally {
-              device.nativeDevice().unwrap().destroy();
+              device.dispose();
             }
           }
         };
@@ -386,7 +378,9 @@ export async function verifyLensEffects(
     expect(passes.indexOf('fxaa')).toBeGreaterThan(fringeAt);
     expect(passes.indexOf('lens-effects')).toBeGreaterThan(passes.indexOf('fxaa'));
     expect(passes.indexOf('fxaa')).toBeGreaterThan(passes.indexOf('barrel-distortion'));
-    expect(passes.filter((pass) => pass === 'standard-output-encoding')).toHaveLength(1);
+    expect(
+      passes.filter((pass) => pass === 'standard-output-encoding' || pass === 'standard-encode'),
+    ).toHaveLength(1);
     if (options.resize) {
       options.resize(160, 96);
       world.set(camera, Camera, { aspect: 160 / 96 }).unwrap();

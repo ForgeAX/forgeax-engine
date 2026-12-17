@@ -1,22 +1,14 @@
 import { type AtlasBleedReport, atlasBleedReport } from '../../compute/atlas-ts';
 import { measureUv } from '../../compute/uv-ts';
 import type { Tuple3 } from '../../geom';
-import { type Model, model } from '../../model';
+import { model } from '../../model';
 import { type NurbsCurve, type NurbsSurface, nurbs } from '../../nurbs';
-import { sel } from '../../selectors';
 import {
   checkSurfaceQuality,
   curveFairness,
   D09_CLASSES,
   measureEdge,
-} from '../../surface-quality';
-import {
-  type TrimModule,
-  type TrimRegion,
-  type TrimSheet,
-  trimReport,
-  trimSheet,
-} from '../../trim';
+} from '../../surface-analysis';
 import { uvOverlapPairs } from '../../uv-overlap';
 import type { FalsifierRow, PendingCheck, Verdict } from './registry';
 
@@ -90,40 +82,6 @@ function uvVerdict(result: ReturnType<typeof measureUv>): Verdict {
 function overlapVerdict(pairs: readonly [number, number][]): Verdict {
   return { pass: pairs.length === 0, codes: pairs.length > 0 ? ['uv-overlap'] : [] };
 }
-
-function trimVerdict(result: ReturnType<typeof trimReport>): Verdict {
-  if (!result.ok) return { pass: false, codes: [result.error.code] };
-  return { pass: result.value.pass, codes: result.value.issues.map((i) => i.code) };
-}
-
-/** A 1.96 m fan quad in the plane z = 0, the same shape the trimReport wall uses. */
-function fanQuad(sheet: TrimSheet): Model {
-  const m = model();
-  m.polygon({
-    points: [
-      [0, 0, 0],
-      [1.96, 0, 0],
-      [1.96, 1.96, 0],
-      [0, 1.96, 0],
-    ],
-    tag: 'fan',
-  });
-  m.uv.trim({
-    faces: sel.tag('fan'),
-    region: sheet.regions.fan as TrimRegion,
-    axis: [1, 0, 0],
-  });
-  return m;
-}
-
-function trimSheetOf(modules: readonly TrimModule[]): TrimSheet {
-  const r = trimSheet({ key: 'rows', size: 512, density: 128, modules });
-  if (!r.ok) throw r.error;
-  return r.value;
-}
-
-const FAN: TrimModule = { id: 'fan', size: [1.96, 1.96] };
-const RECESS: TrimModule = { id: 'recess', size: [0.1, 0.1] };
 
 export const SURFACE_ROWS: readonly FalsifierRow[] = [
   {
@@ -212,18 +170,6 @@ export const SURFACE_ROWS: readonly FalsifierRow[] = [
       return overlapVerdict(uvOverlapPairs(m.editMesh, m.editMesh.faces()));
     },
     expect: 'uv-overlap',
-  },
-  {
-    check: 'trimReport',
-    pass: () => {
-      const sheet = trimSheetOf([FAN]);
-      return trimVerdict(trimReport(sheet, [fanQuad(sheet)]));
-    },
-    fail: () => {
-      const sheet = trimSheetOf([FAN, RECESS]);
-      return trimVerdict(trimReport(sheet, [fanQuad(sheet)]));
-    },
-    expect: 'trim-unused',
   },
   {
     check: 'atlasBleedReport',

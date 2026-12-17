@@ -247,7 +247,7 @@ export function installPhoneCompletionTiming(
           return apply(host.readWasm, host, args);
         },
         instantiate(imports, ...rest) {
-          const bindings = imports['./wgpu_wasm_bg.js'];
+          const bindings = imports['./render_wasm_bg.js'];
           if (!bindings) return apply(host.instantiate, host, [imports, ...rest]);
           const wrapped = Object.fromEntries(
             Object.entries(bindings).map(([name, original]) => {
@@ -276,7 +276,7 @@ export function installPhoneCompletionTiming(
           );
           // The original Host still performs its established native-status adaptation.
           return apply(host.instantiate, host, [
-            { ...imports, './wgpu_wasm_bg.js': wrapped },
+            { ...imports, './render_wasm_bg.js': wrapped },
             ...rest,
           ]);
         },

@@ -2,14 +2,18 @@ import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import type { App } from '@forgeax/engine-app';
 import { createApp } from '@forgeax/engine-app/browser';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { defineSystem, type EntityHandle, Update, type World } from '@forgeax/engine-ecs';
+import { createFrontendHost } from '@forgeax/engine-devkit/host/frontend';
+import { createHostAssembly } from '@forgeax/engine-devkit/host/protocol';
+import {
+  connectHostWebSocket,
+  type HostTransportClient,
+} from '@forgeax/engine-devkit/host/transport';
+import { defineSystem, type EntityHandle, Time, Update, type World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import { createFrontendHost } from '@forgeax/engine-host/frontend';
-import { createHostAssembly } from '@forgeax/engine-host/protocol';
-import { connectHostWebSocket, type HostTransportClient } from '@forgeax/engine-host/transport';
 import {
   createReplicaCoordinator,
   createSessionId,
+  defineReplicaInterpolation,
   type NetEndpoint,
   type NetEndpointConnector,
   type NetRecoverySnapshot,
@@ -18,7 +22,7 @@ import {
   netPlugin,
   type SessionId,
 } from '@forgeax/engine-net';
-import { createWebSocketConnector } from '@forgeax/engine-net-websocket/browser';
+import { createWebSocketConnector } from '@forgeax/engine-net/websocket';
 import type { Plugin } from '@forgeax/engine-plugin';
 import {
   Camera,
@@ -40,6 +44,20 @@ import {
   SnakeSession,
   snakeProfile,
 } from './shared/components';
+import { SNAKE_MOVE_INTERVAL_SECONDS } from './shared/rules';
+
+/**
+ * Heads and body cells glide to each accepted cell over one move interval.
+ * The replicated cell stays the game state; a respawn is shown at once.
+ */
+export const snakeGlide = defineReplicaInterpolation(snakeProfile, [
+  {
+    component: GridPosition,
+    fields: { x: 'linear', y: 'linear' },
+    seconds: SNAKE_MOVE_INTERVAL_SECONDS,
+    snapDistance: 1,
+  },
+]).unwrap();
 
 export interface ReplicaRenderSinks {
   readonly stateTarget?: HTMLElement;
@@ -161,7 +179,7 @@ function snakeClientPlugin(options: SnakeClientPluginOptions): Plugin {
       );
       const world = ctx.world;
       const session = world.getResource(NetSessionResource);
-      const replica = createReplicaCoordinator(world, snakeProfile);
+      const replica = createReplicaCoordinator(world, snakeProfile, snakeGlide);
       session.attachReplica(replica, snakeProfile.limits);
       // The World receive system announces this session after Host activation.
       // Polling here starts the authority's ACK budget before App can advance.
@@ -431,6 +449,7 @@ export function registerReplicaDerivation(
     const bodySegments = replicaEntityReferences(body?.segments);
     const x = Number(position.x ?? 0);
     const y = Number(position.y ?? 0);
+    const shown = replica.present(rowId, GridPosition) ?? position;
     const playerNetworkId = Number(snake.playerNetworkId ?? 0);
     const color = playerNetworkId % 2;
     frame.liveIds.add(rowId);
@@ -461,7 +480,9 @@ export function registerReplicaDerivation(
         .unwrap();
       renderEntities.set(rowId, entity);
     }
-    frameWorld.set(entity, Transform, { pos: gridToWorldPosition(x, y) });
+    frameWorld.set(entity, Transform, {
+      pos: gridToWorldPosition(Number(shown.x), Number(shown.y)),
+    });
   }
 
   function collectReplicaRow(
@@ -510,8 +531,9 @@ export function registerReplicaDerivation(
         .unwrap();
       renderEntities.set(rowId, entity);
     }
+    const shown = replica.present(rowId, GridPosition) ?? position;
     frameWorld.set(entity, Transform, {
-      pos: gridToWorldPosition(Number(position.x ?? 0), Number(position.y ?? 0)),
+      pos: gridToWorldPosition(Number(shown.x ?? 0), Number(shown.y ?? 0)),
       scale: [0.9, 0.9, 0.9],
     });
   }
@@ -607,6 +629,7 @@ export function registerReplicaDerivation(
       const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
 
       const frame: ReplicaFrame = { liveIds: new Set(), snakes: [], playerColors: new Map() };
+      replica.advance(world.getResource(Time).delta);
       const rows = replica.snapshot();
       for (const row of rows) collectReplicaRow(world, primitiveCube, row.id, frame);
       const recovery = session?.getRecoverySnapshot();

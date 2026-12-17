@@ -1,23 +1,81 @@
 import type { Dirent } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { access, mkdir, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
-import { dirname, resolve, sep } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, posix, resolve, sep, win32 } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { canonicalHostJson, HostAssemblyError } from '@forgeax/engine-devkit/host/protocol';
 import type { LoadScriptablePackOptions } from '@forgeax/engine-pack/source-node';
 import { sha256 } from '@forgeax/engine-types';
+import { moduleResolve } from 'import-meta-resolve';
+import type { Plugin } from 'vite';
+import { findEngineWorkspaceRoot } from './asset-libraries.js';
 import {
   filesystemPathRelative,
   hashFile,
+  isFilesystemPathWithin,
   isMissingPathError,
   mapFileHashes,
   pathExists,
   writeFileAtomic,
 } from './filesystem-path.js';
+import type { DevKitHostBinding } from './host-binding.js';
 import { readProjectFacts } from './project.js';
 import type { CommandError, CommandResult, ProjectCommandOptions } from './types.js';
 import { completeCommand, failCommand } from './types.js';
 
+const engineBindingRequire = createRequire(import.meta.url);
+function toPosixPath(id: string): string {
+  return posix.normalize(process.platform === 'win32' ? id.replaceAll(win32.sep, posix.sep) : id);
+}
+
+/** Browser entrypoints of the Engine closure; Node-only exports never enter Vite's scan. */
+export async function runtimeDependencyEntries(manifest: string): Promise<string[]> {
+  const seen = new Set<string>();
+  const entries: string[] = [];
+  const conditions = new Set(['browser', 'import', 'default']);
+  async function visit(path: string): Promise<void> {
+    if (seen.has(path)) return;
+    seen.add(path);
+    const {
+      name,
+      exports: packageExports = null,
+      dependencies = {},
+    } = JSON.parse(await readFile(path, 'utf8')) as {
+      readonly name: string;
+      readonly exports?: Readonly<Record<string, unknown>>;
+      readonly dependencies?: Readonly<Record<string, string>>;
+    };
+    const specifiers =
+      packageExports !== null && typeof packageExports === 'object' && './program' in packageExports
+        ? [name, `${name}/program`]
+        : [name];
+    for (const specifier of specifiers) {
+      try {
+        entries.push(
+          toPosixPath(fileURLToPath(moduleResolve(specifier, pathToFileURL(path), conditions))),
+        );
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw cause;
+      }
+    }
+    for (const dependency of Object.keys(dependencies))
+      if (dependency.startsWith('@forgeax/engine-'))
+        await visit(
+          engineBindingRequire.resolve(`${dependency}/package.json`, { paths: [dirname(path)] }),
+        );
+  }
+  await visit(manifest);
+  return entries;
+}
+
+export async function browserDependencyScanEntries(manifest: string): Promise<string[]> {
+  return ['**/*.html', 'execution-bootstrap.ts', ...(await runtimeDependencyEntries(manifest))];
+}
+
 export const ENGINE_BINDING_SCHEMA_VERSION = '1.0.0' as const;
 
-export type EngineBindingMode = 'sdk' | 'local';
+export type EngineBindingMode = 'installed' | 'local';
 
 export interface EngineBinding {
   readonly schemaVersion: typeof ENGINE_BINDING_SCHEMA_VERSION;
@@ -64,7 +122,7 @@ export interface EngineStatusReport {
     readonly version: string | null;
     readonly entry: string | null;
     readonly built: boolean;
-    readonly source: 'sdk' | 'local' | 'unresolved';
+    readonly source: 'installed' | 'local' | 'unresolved';
   };
   readonly workspace: EngineWorkspaceStatus | null;
   readonly projectDependencies: 'registry' | 'workspace' | 'mixed' | 'none';
@@ -105,7 +163,7 @@ function parseBinding(value: unknown, path: string): CommandResult<EngineBinding
     return failCommand(
       'engine-binding-version-unsupported',
       `engine-binding.json schemaVersion ${ENGINE_BINDING_SCHEMA_VERSION}`,
-      'Upgrade the SDK or remove the stale binding with forgeax project engine unlink.',
+      'Upgrade @forgeax/engine or remove the stale binding with forgeax project engine unlink.',
       { path, schemaVersion: candidate.schemaVersion ?? null },
     );
   if (typeof candidate.path !== 'string' || candidate.path.length === 0)
@@ -180,24 +238,9 @@ export function selectEnginePackageExport(
   return undefined;
 }
 
-function canonicalJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map((item) => canonicalJson(item));
-  if (value !== null && typeof value === 'object') {
-    const result: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort())
-      result[key] = canonicalJson((value as Record<string, unknown>)[key]);
-    return result;
-  }
-  return value;
-}
-
-function digestValue(bytes: string | Uint8Array): string {
-  return `sha256:${sha256(bytes)}`;
-}
-
-function manifestDigest(manifest: PackageManifest): string {
-  return digestValue(JSON.stringify(canonicalJson(manifest)));
-}
+const digestValue = (bytes: string | Uint8Array): string => `sha256:${sha256(bytes)}`;
+const manifestDigest = (manifest: PackageManifest): string =>
+  digestValue(canonicalHostJson(manifest));
 
 const nonRuntimeSuffixes = ['.d.ts.map', '.d.ts', '.map', '.tsbuildinfo', '.md'];
 const nonRuntimePrefixes = ['dist/engine-inputs/'];
@@ -285,41 +328,21 @@ function runtimeDigest(files: readonly EngineRuntimeFile[]): string {
   return digestValue(files.map((file) => `${file.path}\0${file.digest}`).join('\n'));
 }
 
-function packageEntry(manifest: PackageManifest): string | undefined {
-  const exportsValue = manifest.exports;
-  if (exportsValue !== undefined) {
-    if (typeof exportsValue === 'object' && exportsValue !== null && !Array.isArray(exportsValue)) {
-      const exportMap = exportsValue as Record<string, unknown>;
-      const root = exportMap['.'];
-      const selectedRoot = selectEnginePackageExport(root);
-      if (selectedRoot !== undefined) return selectedRoot;
+const ENTRY_CONDITIONS = ['import', 'browser', 'node', 'default', 'require', 'types'] as const;
 
-      // Some valid packages expose only named entry points (for example the
-      // browser/node pair in net-websocket). The previous implementation
-      // treated the subpath map as a condition map, so it never saw
-      // `./browser` or `./node` and reported an already-built package as
-      // missing. Pick one concrete runtime subpath for workspace identity;
-      // package.json and wildcard entries are metadata/routing, not builds.
-      for (const key of Object.keys(exportMap)
-        .filter(
-          (candidate) =>
-            candidate.startsWith('./') &&
-            candidate !== './package.json' &&
-            !candidate.includes('*'),
-        )
-        .sort()) {
-        const selected = selectEnginePackageExport(exportMap[key]);
-        if (selected !== undefined) return selected;
-      }
+function packageEntry(manifest: PackageManifest): string | undefined {
+  const rootTarget = packageExportTarget(manifest, '', ENTRY_CONDITIONS);
+  if (rootTarget !== undefined) return rootTarget;
+  const exp = manifest.exports;
+  if (exp !== null && typeof exp === 'object' && !Array.isArray(exp)) {
+    for (const key of Object.keys(exp)
+      .filter((k) => k.startsWith('./') && k !== './package.json' && !k.includes('*'))
+      .sort()) {
+      const selected = selectEnginePackageExport((exp as Record<string, unknown>)[key]);
+      if (selected !== undefined) return selected;
     }
-    const selected = selectEnginePackageExport(exportsValue);
-    if (selected !== undefined) return selected;
   }
-  return typeof manifest.module === 'string'
-    ? manifest.module
-    : typeof manifest.main === 'string'
-      ? manifest.main
-      : undefined;
+  return undefined;
 }
 
 async function readManifest(path: string): Promise<PackageManifest> {
@@ -329,7 +352,7 @@ async function readManifest(path: string): Promise<PackageManifest> {
   return value as PackageManifest;
 }
 
-/** Enumerate Engine packages in a source checkout or staged SDK closure. */
+/** Enumerate Engine packages in a local Engine checkout. */
 export async function* enginePackageManifests(packageRoot: string) {
   for (const entry of await readdir(packageRoot, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
@@ -415,7 +438,7 @@ async function inspectEnginePackages<T>(
       return failCommand(
         'engine-workspace-empty',
         'the local Engine workspace to contain @forgeax/engine packages',
-        'Pass the Engine repository or its source/engine SDK directory.',
+        'Pass a local ForgeAX Engine checkout directory.',
         { root, packageRoot },
       );
     return completeCommand(packages);
@@ -484,7 +507,7 @@ function projectDependencyMode(
   return workspace ? (registry ? 'mixed' : 'workspace') : registry ? 'registry' : 'none';
 }
 
-async function sdkResolution(root: string): Promise<EngineStatusReport['resolved']> {
+async function installedResolution(root: string): Promise<EngineStatusReport['resolved']> {
   const packageJson = resolve(root, 'node_modules', '@forgeax', 'engine', 'package.json');
   try {
     const manifest = await readManifest(packageJson);
@@ -495,7 +518,7 @@ async function sdkResolution(root: string): Promise<EngineStatusReport['resolved
       version: typeof manifest.version === 'string' ? manifest.version : null,
       entry,
       built: entry !== null && (await pathExists(entry)),
-      source: 'sdk',
+      source: 'installed',
     };
   } catch {
     return { root: null, version: null, entry: null, built: false, source: 'unresolved' };
@@ -522,7 +545,7 @@ export async function engineStatusCommand(
       schemaVersion: ENGINE_BINDING_SCHEMA_VERSION,
       root: facts.value.root,
       binding,
-      mode: binding === null ? 'sdk' : 'local',
+      mode: binding === null ? 'installed' : 'local',
       resolved,
       workspace,
       projectDependencies,
@@ -534,8 +557,8 @@ export async function engineStatusCommand(
       ...(diagnostic === undefined ? {} : { diagnostic }),
     });
   if (binding === null) {
-    const resolved = await sdkResolution(facts.value.root);
-    return status(resolved, null, resolved.source === 'sdk' && resolved.built, [
+    const resolved = await installedResolution(facts.value.root);
+    return status(resolved, null, resolved.source === 'installed' && resolved.built, [
       'pnpm install',
       'forgeax project check',
     ]);
@@ -576,7 +599,7 @@ export async function engineUseLocalCommand(
     return failCommand(
       'engine-binding-path-missing',
       'forgeax project engine use-local <engine-directory>',
-      'Pass the local Engine repository or SDK source directory.',
+      'Pass the local Engine repository directory.',
     );
   let localPath: string;
   try {
@@ -585,7 +608,7 @@ export async function engineUseLocalCommand(
     return failCommand(
       'engine-workspace-missing',
       'the local Engine directory to exist',
-      'Pass an existing Engine repository or SDK source directory.',
+      'Pass an existing local Engine repository directory.',
       {
         path: resolve(root, options.path),
         reason: cause instanceof Error ? cause.message : String(cause),
@@ -626,7 +649,7 @@ export async function engineDoctorCommand(
   if (status.value.diagnostic !== undefined) return { ok: false, error: status.value.diagnostic };
   if (!status.value.healthy)
     return failCommand(
-      status.value.mode === 'local' ? 'engine-local-build-missing' : 'engine-sdk-unresolved',
+      status.value.mode === 'local' ? 'engine-local-build-missing' : 'engine-installed-unresolved',
       'the selected Engine binding to resolve to built packages',
       status.value.mode === 'local'
         ? 'Run pnpm build:engine in the selected Engine checkout, then rerun forgeax project engine check.'
@@ -634,4 +657,251 @@ export async function engineDoctorCommand(
       { status: status.value },
     );
   return status;
+}
+
+type PackageExportValue = string | null | { readonly [key: string]: PackageExportValue };
+
+function findInstalledEnginePackageRoot(start: string): string | undefined {
+  let cursor = resolve(start);
+  for (;;) {
+    if (dirname(cursor) !== cursor && cursor.endsWith(`${sep}node_modules${sep}@forgeax`))
+      return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) return undefined;
+    cursor = parent;
+  }
+}
+
+async function engineWorkspacePackages(): Promise<ReadonlyMap<string, EngineWorkspacePackage>> {
+  const sourceWorkspaceRoot = findEngineWorkspaceRoot();
+  const packageRoot =
+    sourceWorkspaceRoot !== undefined
+      ? resolve(sourceWorkspaceRoot, 'packages')
+      : findInstalledEnginePackageRoot(dirname(fileURLToPath(import.meta.url)));
+  if (packageRoot === undefined || !existsSync(packageRoot))
+    return new Map<string, EngineWorkspacePackage>();
+  const packages = new Map<string, EngineWorkspacePackage>();
+  for await (const { name, root, manifest } of enginePackageManifests(packageRoot))
+    packages.set(name, { root, manifest });
+  return packages;
+}
+
+function packageExportTarget(
+  manifest: Readonly<Record<string, unknown>>,
+  subpath: string,
+  conditions: readonly string[] = ['browser', 'import', 'node', 'default'],
+): string | undefined {
+  const exportsValue = manifest.exports as PackageExportValue | undefined;
+  if (exportsValue === undefined) {
+    if (subpath.length > 0) return undefined;
+    const main = manifest.module ?? manifest.main;
+    return typeof main === 'string' ? main : undefined;
+  }
+  if (typeof exportsValue === 'string' || exportsValue === null)
+    return subpath.length === 0 ? selectEnginePackageExport(exportsValue, conditions) : undefined;
+  const keys = Object.keys(exportsValue);
+  if (!keys.some((key) => key === '.' || key.startsWith('./')))
+    return subpath.length === 0 ? selectEnginePackageExport(exportsValue, conditions) : undefined;
+  const requested = subpath.length === 0 ? '.' : `./${subpath}`;
+  if (exportsValue[requested] !== undefined)
+    return selectEnginePackageExport(exportsValue[requested], conditions);
+  for (const key of keys) {
+    const marker = key.indexOf('*');
+    if (marker < 0) continue;
+    const prefix = key.slice(0, marker);
+    const suffix = key.slice(marker + 1);
+    if (!requested.startsWith(prefix) || !requested.endsWith(suffix)) continue;
+    const target = exportsValue[key];
+    if (target === undefined) continue;
+    const replacement = requested.slice(prefix.length, requested.length - suffix.length);
+    return selectEnginePackageExport(target, conditions)?.replaceAll('*', replacement);
+  }
+  return undefined;
+}
+
+function enginePackageImport(
+  packageInfo: EngineWorkspacePackage,
+  subpath: string,
+  conditions?: readonly string[],
+): string | undefined {
+  const target = packageExportTarget(packageInfo.manifest, subpath, conditions);
+  if (target === undefined) return undefined;
+  const absolute = resolve(packageInfo.root, target);
+  return isFilesystemPathWithin(packageInfo.root, absolute, false) ? absolute : undefined;
+}
+
+function engineWorkspaceImport(
+  source: string,
+  packages: ReadonlyMap<string, EngineWorkspacePackage>,
+  conditions?: readonly string[],
+): string | undefined {
+  if (!source.startsWith('@forgeax/engine')) return undefined;
+  const separator = source.indexOf('/', '@forgeax/engine'.length);
+  const packageName = separator < 0 ? source : source.slice(0, separator);
+  const subpath = separator < 0 ? '' : source.slice(separator + 1);
+  const packageInfo = packages.get(packageName);
+  return packageInfo === undefined
+    ? undefined
+    : enginePackageImport(packageInfo, subpath, conditions);
+}
+
+function engineWorkspaceResolver(
+  projectRoot: string,
+  localRoot: string | undefined,
+  packages: ReadonlyMap<string, EngineWorkspacePackage>,
+): Plugin {
+  let conditions: readonly string[] | undefined;
+  return {
+    name: 'forgeax:devkit-engine-workspace-resolver',
+    enforce: 'pre',
+    async config(_config, environment) {
+      if (environment.command !== 'serve') return;
+      if (localRoot === undefined) {
+        try {
+          createRequire(resolve(projectRoot, 'package.json')).resolve(
+            '@forgeax/engine/package.json',
+          );
+          return;
+        } catch (cause) {
+          const code = (cause as NodeJS.ErrnoException).code;
+          if (code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') return;
+          if (code !== 'MODULE_NOT_FOUND') throw cause;
+        }
+      }
+      const app = packages.get('@forgeax/engine-app');
+      return app === undefined
+        ? undefined
+        : {
+            optimizeDeps: {
+              entries: await browserDependencyScanEntries(resolve(app.root, 'package.json')),
+            },
+          };
+    },
+    configResolved(config) {
+      conditions = [...config.resolve.conditions, 'import', 'default'];
+    },
+    async resolveId(source, importer) {
+      const bareSource = source.split('?', 1)[0] ?? source;
+      if (!bareSource.startsWith('@forgeax/engine')) return null;
+      if (localRoot !== undefined) return engineWorkspaceImport(bareSource, packages, conditions);
+      try {
+        const resolved = await this.resolve(source, importer, { skipSelf: true });
+        if (resolved !== null) return resolved;
+      } catch {}
+      return engineWorkspaceImport(bareSource, packages, conditions);
+    },
+  };
+}
+
+export async function projectEngineWorkspace(projectRoot: string) {
+  const binding = await readEngineBinding(projectRoot);
+  if (!binding.ok) throw new Error(`${binding.error.code}: ${binding.error.hint}`);
+  const localRoot = binding.value?.path;
+  const packages =
+    localRoot === undefined
+      ? await engineWorkspacePackages()
+      : await inspectedEnginePackages(localRoot);
+  return {
+    localRoot,
+    packages,
+    plugins: (): Plugin[] =>
+      packages.size ? [engineWorkspaceResolver(projectRoot, localRoot, packages)] : [],
+  };
+}
+
+export async function createEngineWorkspaceResolverForProject(
+  projectRoot: string,
+): Promise<Plugin | undefined> {
+  return (await projectEngineWorkspace(projectRoot)).plugins()[0];
+}
+
+async function consumerEngineAliases(
+  projectRoot: string,
+): Promise<readonly { readonly find: string; readonly replacement: string }[]> {
+  const root = resolve(projectRoot, 'node_modules', '.pnpm', 'node_modules', '@forgeax');
+  try {
+    const entries = await readdir(root, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith('engine-'))
+      .map((entry) => ({ find: `@forgeax/${entry.name}`, replacement: resolve(root, entry.name) }))
+      .sort((a, b) => a.find.localeCompare(b.find));
+  } catch {
+    return [];
+  }
+}
+
+export async function resolveConsumerEngineAliases(
+  projectRoot: string,
+  binding: DevKitHostBinding | undefined,
+  workspace: Awaited<ReturnType<typeof projectEngineWorkspace>>,
+) {
+  const hostRoot = binding?.backend.context.get('devkitBackend')?.hostPackageRoot;
+  if (hostRoot === undefined) return consumerEngineAliases(projectRoot);
+  const hostManifest = JSON.parse(await readFile(resolve(hostRoot, 'package.json'), 'utf8'));
+  if (hostManifest.dependencies?.['@forgeax/engine'] === undefined)
+    return consumerEngineAliases(projectRoot);
+  const presentationRequire = createRequire(resolve(hostRoot, 'package.json'));
+  const sourcePackages =
+    workspace.localRoot === undefined || workspace.localRoot === findEngineWorkspaceRoot()
+      ? workspace.packages
+      : await engineWorkspacePackages();
+  const umbrella = sourcePackages.get('@forgeax/engine');
+  const engineRoot =
+    umbrella?.root ?? dirname(presentationRequire.resolve('@forgeax/engine/package.json'));
+  const manifest =
+    umbrella?.manifest ?? JSON.parse(await readFile(resolve(engineRoot, 'package.json'), 'utf8'));
+  const engineRequire = createRequire(resolve(engineRoot, 'package.json'));
+  const projectRequire = createRequire(resolve(projectRoot, 'package.json'));
+  const projectEngineRequire =
+    workspace.localRoot !== undefined
+      ? undefined
+      : createRequire(projectRequire.resolve('@forgeax/engine/package.json'));
+  const aliases = [];
+  for (const name of [
+    '@forgeax/engine',
+    ...Object.keys(manifest.dependencies ?? {}).filter((n) => n.startsWith('@forgeax/engine-')),
+  ]) {
+    const selected = await realpath(dirname(engineRequire.resolve(`${name}/package.json`)));
+    const target =
+      (workspace.localRoot === undefined ? undefined : workspace.packages.get(name)?.root) ??
+      dirname(
+        projectEngineRequire?.resolve(`${name}/package.json`) ??
+          projectRequire.resolve(`${name}/package.json`),
+      );
+    const actual = await realpath(target);
+    if (
+      actual !== selected &&
+      (await enginePackageRuntimeIdentity(actual)) !==
+        (await enginePackageRuntimeIdentity(selected))
+    )
+      throw new HostAssemblyError(
+        'host-assembly-invalid',
+        'the project and View Host to use the same Engine build',
+        "Start View from the project's own Engine installation, or explicitly bind the project to this source Engine for source development.",
+        {
+          reason: `frontend Engine source conflict for ${name}: host=${selected}; project=${actual}. Select the same Engine build before opening this target.`,
+        },
+      );
+    const fromSource = sourcePackages.get(name);
+    const selectedPackage =
+      fromSource?.root === selected
+        ? fromSource
+        : {
+            root: selected,
+            manifest: JSON.parse(await readFile(resolve(selected, 'package.json'), 'utf8')),
+          };
+    aliases.push({
+      find: name,
+      replacement: name,
+      customResolver: (id: string) =>
+        id === name || id.startsWith(`${name}/`)
+          ? (enginePackageImport(selectedPackage, id.slice(name.length + 1)) ?? null)
+          : null,
+    });
+  }
+  return aliases.sort((a, b) => b.find.length - a.find.length);
+}
+
+export function engineDedupe(aliases: readonly { readonly find: string }[]): string[] {
+  return aliases.length ? aliases.map((alias) => alias.find) : ['@forgeax/engine'];
 }

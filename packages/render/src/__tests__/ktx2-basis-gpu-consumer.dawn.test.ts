@@ -4,22 +4,63 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { selectTranscodeTarget, type TranscodeCaps } from '@forgeax/engine-codec';
+import {
+  selectTranscodeTarget,
+  type TranscodeCaps,
+  transcodeTexturePacked,
+} from '@forgeax/engine-codec';
 import { basisEncode } from '@forgeax/engine-codec/encode';
-import { World } from '@forgeax/engine-ecs';
-import { ok } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
-import type { TextureAsset } from '@forgeax/engine-types';
+import {
+  deriveTextureLayout,
+  ok,
+  type TextureAsset,
+  textureFormatBlock,
+} from '@forgeax/engine-types';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { createShaderModule, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import type {
   BasisEncoderModule,
   BasisModuleFactory,
 } from '../../../codec/src/wasm/basis-types.js';
 import { textureContribution } from '../../../image/src/runtime/asset-decoders';
-import { GpuResidencyCache } from '../device/gpu-residency.js';
-import { worldRenderResources } from '../publication/resource-scope';
+import {
+  GPU_TEXTURE_USAGE_COPY_DST,
+  GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+} from '../gpu-texture-usage';
 import { readbackTexture } from './ktx2-gpu-readback.fixture';
+import type { RhiDevice, Texture } from './test-rhi-types.fixture';
+
+function uploadTextureToGpu(device: RhiDevice, asset: TextureAsset) {
+  const layout = deriveTextureLayout(asset);
+  if (!layout.ok) return layout;
+  const block = textureFormatBlock(asset.format);
+  const mipLevelCount = asset.mips.kind === 'packed' ? asset.mips.levelCount : 1;
+  const physicalW = Math.ceil(asset.shape.extent.width / block.blockWidth) * block.blockWidth;
+  const physicalH = Math.ceil(asset.shape.extent.height / block.blockHeight) * block.blockHeight;
+  const created = device.createTexture({
+    size: { width: physicalW, height: physicalH, depthOrArrayLayers: 1 },
+    mipLevelCount,
+    format: asset.format as GPUTextureFormat,
+    usage: GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST,
+  });
+  if (!created.ok) return created;
+  for (const level of layout.value.levels) {
+    const levelW = Math.ceil(level.width / block.blockWidth) * block.blockWidth;
+    const levelH = Math.ceil(level.height / block.blockHeight) * block.blockHeight;
+    const slice = asset.data.subarray(level.byteOffset, level.byteOffset + level.byteLength);
+    const written = device.queue.writeTexture(
+      { texture: created.value, mipLevel: level.level, origin: { x: 0, y: 0, z: 0 } },
+      slice,
+      { offset: 0, bytesPerRow: level.bytesPerRow, rowsPerImage: level.rowsPerImage },
+      { width: levelW, height: levelH, depthOrArrayLayers: 1 },
+    );
+    if (!written.ok) {
+      device.destroyTexture(created.value);
+      return written;
+    }
+  }
+  return ok(created.value);
+}
 
 const ENCODER_GLUE = new URL('../../../codec/pkg/encode/basis_encoder.mjs', import.meta.url);
 const ENCODER_WASM = new URL('../../../codec/pkg/encode/basis_encoder.wasm', import.meta.url);
@@ -394,9 +435,8 @@ describe.skipIf(!pkgBuilt)('KTX2/Basis real GPU texture consumer matrix', () => 
       return;
     }
     const device = deviceResult.value;
-    const store = new GpuResidencyCache();
     const rows: GpuCell[] = [];
-    const registries: AssetRegistry[] = [];
+    const ownedTextures: Texture[] = [];
     for (const [inputIndex, input] of inputs.entries()) {
       for (const [armIndex, [caps, arm]] of capabilityArms.entries()) {
         const guid = guidFor(inputIndex, armIndex);
@@ -422,24 +462,47 @@ describe.skipIf(!pkgBuilt)('KTX2/Basis real GPU texture consumer matrix', () => 
           });
           continue;
         }
-        store.destroyAll();
-        store.configureGpuDevice(device, undefined, {
-          ...device.caps,
-          textureCompressionBc: caps.bc,
-          textureCompressionAstc: caps.astc,
-          textureCompressionEtc2: caps.etc2,
-        });
-        const registry = new AssetRegistry();
-        registries.push(registry);
-        const world = new World({ assets: registry });
-        const handle = registry.create(result.texture).unwrap();
-        const loaded = registry.read(handle);
-        if (!loaded.ok) throw loaded.error;
-        store.prepareTextureData(handle, loaded.value, worldRenderResources(world));
-        await store.waitTextureData(handle, worldRenderResources(world));
-        const derived = store
-          .prepareTextureData(handle, loaded.value, worldRenderResources(world))
-          .unwrap();
+        let derived: TextureAsset = result.texture;
+        if (result.texture.encoding === 'ktx2' || result.texture.encoding === 'basis') {
+          const packed = await transcodeTexturePacked({
+            encoding: result.texture.encoding,
+            data: result.texture.data,
+            target: selected,
+          });
+          if (!packed.ok) {
+            rows.push({
+              source: input.id,
+              guid,
+              arm,
+              selected,
+              selection,
+              colorSpace: input.colorSpace,
+              status: 'error',
+              error: structuredError(
+                'transcode-failed',
+                'encoded KTX2/Basis source transcodes to selected target format',
+                JSON.stringify(packed.error),
+              ),
+              normalized: normalizedComparison(input, undefined, selected),
+              reference,
+            });
+            continue;
+          }
+          derived = {
+            kind: 'texture',
+            data: packed.value.data,
+            shape: {
+              viewDimension: '2d',
+              extent: { width: packed.value.width, height: packed.value.height },
+            },
+            format: packed.value.format,
+            colorSpace: result.texture.colorSpace,
+            mips:
+              packed.value.levels.length > 1
+                ? { kind: 'packed', levelCount: packed.value.levels.length }
+                : { kind: 'none' },
+          };
+        }
         expect(derived.format).toBe(result.selected);
         const requiredFeature = requiredCompressionFeature(result.selected);
         if (requiredFeature !== undefined && !device.features.has(requiredFeature)) {
@@ -462,8 +525,13 @@ describe.skipIf(!pkgBuilt)('KTX2/Basis real GPU texture consumer matrix', () => 
           });
           continue;
         }
-        const resident = store.ensureResident(handle, loaded.value, worldRenderResources(world));
-        if (!resident.ok) {
+        const uploaded = uploadTextureToGpu(device, derived);
+        if (!uploaded.ok) {
+          const uploadErr = uploaded.error as {
+            readonly code: string;
+            readonly expected?: string;
+            readonly hint?: string;
+          };
           rows.push({
             source: input.id,
             guid,
@@ -473,24 +541,19 @@ describe.skipIf(!pkgBuilt)('KTX2/Basis real GPU texture consumer matrix', () => 
             colorSpace: input.colorSpace,
             status: 'unsupported',
             error: structuredError(
-              resident.error.code,
-              resident.error.expected,
-              resident.error.hint,
+              uploadErr.code,
+              uploadErr.expected ?? 'valid GPU texture layout and format',
+              uploadErr.hint ?? uploadErr.code,
             ),
             normalized: normalizedComparison(input, undefined, selected),
             reference,
           });
           continue;
         }
-        const gpuTexture = store._getTextureGpuTexture(handle, worldRenderResources(world));
-        if (gpuTexture === undefined) throw new Error('GPU matrix residency returned no texture');
+        const gpuTexture = { handle: uploaded.value };
+        ownedTextures.push(uploaded.value);
         try {
-          const readback = await readbackTexture(
-            device,
-            loaded.value,
-            gpuTexture,
-            createShaderModule,
-          );
+          const readback = await readbackTexture(device, derived, gpuTexture, createShaderModule);
           const readbackBytes = readback.some((value) => value !== 0) ? readback.length : 0;
           const normalized = normalizedComparison(input, readback, result.texture.format);
           const status =
@@ -547,8 +610,7 @@ describe.skipIf(!pkgBuilt)('KTX2/Basis real GPU texture consumer matrix', () => 
         }
       }
     }
-    store.destroyAll();
-    for (const registry of registries) registry.dispose();
+    for (const tex of ownedTextures) device.destroyTexture(tex);
     await writeFile(
       GPU_EVIDENCE_PATH,
       `${JSON.stringify({ schemaVersion: 'format-tier1-ktx2-gpu/1', featureId: FEATURE_ID, generatedAt: new Date().toISOString(), sourceCodeSha: SOURCE_CODE_SHA, status: 'complete', rows }, null, 2)}\n`,

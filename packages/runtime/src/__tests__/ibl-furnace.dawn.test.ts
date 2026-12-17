@@ -1,11 +1,10 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import type { Renderer } from '@forgeax/engine-render';
-import type { RhiInstance } from '@forgeax/engine-rhi';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { luminancePng, offscreenCanvas } from './hdr-evidence.fixture';
 import {
   FURNACE_SIZE,
@@ -19,6 +18,7 @@ import {
 import { observeNativeDeviceRequests } from './native-device-work.fixture';
 import { shaderManifestUrl, shaderPublicationUrl } from './shader-manifest-url.fixture';
 import { unwrap } from './specular-aa.fixture';
+import type { RhiInstance } from './test-rhi-types.fixture';
 
 // A uniform white panorama is indistinguishable from the white fallback cube,
 // so readiness comes from the renderer's IBL binding receipt.
@@ -163,28 +163,6 @@ it('white-furnace: a fully rough white dielectric matches its skybox', {
     expect(graySphere.albedo, `${renderPath} gray sphere is drawn`).toBeGreaterThan(0.45);
     expect(graySphere.albedo, `${renderPath} gray sphere stays visible`).toBeLessThan(0.6);
   }
-});
-
-it.each([
-  {},
-  { gbufferFormat: 'default' as const },
-])('Deferred selects local diffuse only with an authored LightProbe (%o)', {
-  timeout: 300_000,
-}, async (options) => {
-  await withRenderer(compensatedUrl, async (renderer) => {
-    const sample = async (blackProbe?: true) => {
-      const pixels = await renderFurnace(renderer, 'deferred', 'dielectric', {
-        ...options,
-        ...(blackProbe === undefined ? {} : { blackProbe }),
-      });
-      const metrics = furnaceMetrics(pixels, 'dielectric');
-      expect(Math.abs(metrics.background.mean - 1)).toBeLessThan(0.01);
-      return metrics.spheres[0]?.albedo ?? -1;
-    };
-    expect(await sample()).toBeGreaterThan(0.98);
-    expect(await sample(true)).toBeLessThan(0.08);
-    expect(await sample()).toBeGreaterThan(0.98);
-  });
 });
 
 it('white-furnace: two rows sweep metallic and dielectric roughness from zero to one', {

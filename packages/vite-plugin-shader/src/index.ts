@@ -216,7 +216,9 @@ function removeMaterialShaders(
  * The returned object is the `{schemaVersion, entries}` shape consumed by
  * `@forgeax/engine-shader.ShaderRegistry.loadManifest`. Wrap it in
  * `URL.createObjectURL(new Blob([JSON.stringify(payload)], { type: "application/json" }))`
- * to feed into `createRenderer({shaderManifestUrl})`; revoke after renderer disposal.
+ * to feed into `createRenderer(canvas, {}, { shaderManifestUrl })` or
+ * `createKernelCompatRenderer(canvas, { bundler: { shaderManifestUrl } })`;
+ * revoke after renderer disposal.
  * Percent-encoded data URLs can exceed the JavaScript string limit for a complete fleet.
  */
 export interface BuildEngineShaderManifestOptions {
@@ -234,7 +236,7 @@ export async function buildEngineShaderTemplateManifest(
   } = {},
 ): Promise<ShaderTemplateManifest> {
   const engine = await loadEngineShaderEntries();
-  const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx-render');
+  const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx');
   const roles = new Map<EngineShaderFile, ShaderBuiltinRole>([
     [engine.defaultStandardPbr, 'pbr'],
     [engine.defaultStandardPbrSkin, 'pbrSkin'],
@@ -638,11 +640,7 @@ async function appendCookedMaterialPackages(
         publisher.entry(
           {
             ...primary.manifestEntry,
-            hash: primary.manifestEntry.hash,
-            wgsl: primary.manifestEntry.wgsl,
             glsl: '' as const,
-            bindings: primary.manifestEntry.bindings,
-            uvSetCount: primary.manifestEntry.uvSetCount,
             compilerProfile: MATERIAL_WGSL_PROFILE,
           },
           prepared.moduleId,
@@ -652,11 +650,7 @@ async function appendCookedMaterialPackages(
         identifier: prepared.moduleId,
         sourcePath: prepared.sourcePath,
         ...publisher.variant(
-          {
-            ...compiledArtifactProjection(primary.manifestEntry),
-            composedWgsl: primary.manifestEntry.wgsl,
-            ...(primary.receipt === undefined ? {} : { receipt: primary.receipt }),
-          },
+          authoredVariantArtifact(primary, primary.manifestEntry.wgsl),
           prepared.moduleId,
         ),
         paramSchema: JSON.stringify(prepared.paramSchema),
@@ -665,9 +659,7 @@ async function appendCookedMaterialPackages(
             {
               definesKey: variant.definesKey,
               defines: variant.defines,
-              ...compiledArtifactProjection(variant.manifestEntry),
-              composedWgsl: variant.manifestEntry.wgsl,
-              ...(variant.receipt === undefined ? {} : { receipt: variant.receipt }),
+              ...authoredVariantArtifact(variant, variant.manifestEntry.wgsl),
             },
             variant.definesKey,
           ),
@@ -713,7 +705,7 @@ async function buildEngineShaderManifestUncached(
         );
   const pointShadows = options.pointShadows === true;
   const eng = await loadEngineShaderEntries();
-  const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx-render');
+  const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx');
   const state = {
     entries: new Map<string, ManifestEntryValue>(),
     compiledEngine: createCompiledEnginePublication(),
@@ -1028,6 +1020,14 @@ interface CompiledUserMaterialVariant {
   readonly receipt?: MaterialProgramAbi;
 }
 
+function authoredVariantArtifact(variant: CompiledUserMaterialVariant, composedWgsl: string) {
+  return {
+    ...compiledArtifactProjection(variant.manifestEntry),
+    composedWgsl,
+    ...(variant.receipt === undefined ? {} : { receipt: variant.receipt }),
+  };
+}
+
 function materialManifestEntry(
   identifier: string,
   sourcePath: string,
@@ -1035,11 +1035,8 @@ function materialManifestEntry(
   primary: CompiledUserMaterialVariant,
   variants: readonly CompiledUserMaterialVariant[],
 ): MaterialShaderManifestEntry {
-  const artifact = (variant: CompiledUserMaterialVariant) => ({
-    ...compiledArtifactProjection(variant.manifestEntry),
-    composedWgsl: `./${variant.manifestEntry.hash}.composed.wgsl`,
-    ...(variant.receipt === undefined ? {} : { receipt: variant.receipt }),
-  });
+  const artifact = (variant: CompiledUserMaterialVariant) =>
+    authoredVariantArtifact(variant, `./${variant.manifestEntry.hash}.composed.wgsl`);
   return {
     identifier,
     sourcePath,
@@ -1660,7 +1657,6 @@ export {
 export const OPT_IN_VARIANT_AXES: ReadonlySet<string> = new Set([
   'WATER_WAVES_AVAILABLE',
   'WATER_INFO_RGBA16',
-  'PROBE_BLEND_AVAILABLE',
   'COVERAGE_ONLY',
   'DIRECT_DFG_LUT_AVAILABLE',
   'VISIBLE_SURFACE_AVAILABLE',
@@ -1717,12 +1713,11 @@ function buildVariantKey(defines: Record<string, boolean>): string {
  * lacks those entries, while keeping transmission opt-in for adapters with
  * the larger sampled-texture limit.
  *
- * ProbeBlend and scene-index are mutually exclusive slot-3 layouts. The
- * primary material artifact keeps scene-index enabled (so its receipt's
- * `sceneIndexEntry` is present) while disabling ProbeBlend; the renderer
- * substitutes the direct variant for boot PSOs and binds the dedicated
- * scene-index layout only in StandardPbrRasterAdapter. Explicit callers can
- * still request the canonical all-true key from the manifest.
+ * The primary material artifact keeps scene-index enabled (so its receipt's
+ * `sceneIndexEntry` is present); the renderer substitutes the direct variant
+ * for boot PSOs and binds the dedicated scene-index layout only in
+ * StandardPbrRasterAdapter. Explicit callers can still request the canonical
+ * all-true key from the manifest.
  */
 /**
  * A scene-index receipt that only GPU variants publish is an opt-in lane: the
@@ -1742,8 +1737,7 @@ function directEntryVariantKey(
 
 function buildEntryVariantKey(axes: readonly string[]): string {
   // Without a cluster axis, keep the scene-index entry in the published
-  // artifact receipt while leaving ProbeBlend off: both consume slot-3 but
-  // have distinct BGLs.
+  // artifact receipt.
   const hasClusterAxis = axes.includes('CLUSTER_FORWARD_AVAILABLE');
   const defines: Record<string, boolean> = {};
   for (const axis of axes) {
@@ -2018,9 +2012,9 @@ export function forgeaxBundlerAdapter(options) {
     build: ${JSON.stringify(build)},
     remoteServe: import.meta.env.DEV === true,
     ...(import.meta.env.FORGEAX_ENGINE_RHI_DEBUG === '1' ? {
-      attachRhiRecorder: async (rendererOptions) => {
+      attachGpuDeviceRecorder: async (device, surface) => {
         const adapter = await import('@forgeax/engine/app/host-adapter');
-        return adapter.attachBrowserRhiRecorder(rendererOptions);
+        return adapter.attachBrowserGpuDeviceRecorder(device, surface);
       },
     } : {}),
     ...(import.meta.env.DEV === true && import.meta.env.VITE_FORGEAX_ENGINE_BRIDGE === '1' ? {
@@ -2815,9 +2809,7 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       if (sharedManifest !== undefined || usablePackagedEngineInputs !== null) return;
       if (loadedEngineShaderState) return;
       if (eng === null) throw new Error('engine shader source inputs are unavailable');
-      const packageMaterialShaders = await loadPackageMaterialShaderEntries(
-        '@forgeax/engine-vfx-render',
-      );
+      const packageMaterialShaders = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx');
       await visitViteEngineShaders(
         eng,
         packageMaterialShaders,

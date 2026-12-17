@@ -270,7 +270,7 @@ Engine 必需的 `view-integration` 通道验证固定版本的消费者；`prim
 当前配对包含 Pack 源草稿、实时字段绑定和源错误恢复；View 参数测试必须覆盖这些 Engine 能力。
 CI 将 Engine 检出到工作区根，并在 `tools/view` 覆盖 View，使 Engine 复合构建 action 能解析嵌套 action 和源码路径。
 Node、pnpm 版本来自 Engine 的 `.nvmrc`、`.pnpm-version`。
-构建与浏览器通道在构建 Engine 前复用 `prepare-wgpu-wasm` 和 `prepare-rapier-wasm` action。
+构建与浏览器通道在构建 Engine 前复用 `prepare-render-wasm` 和 `prepare-rapier-wasm` action。
 wgpu action 验证当前源码内容键，复用有效的本地/缓存/发布字节；产物不可用时编译固定源码。
 最终来源检查始终必需；未发布候选不会回退到旧 WASM。
 诊断探针在刷新或服务重启后显式选择 RHI Debug；
@@ -974,7 +974,7 @@ CLI 贡献元数据使用真实操作 ID，不添加第二个 `forgeax.` 前缀�
 
 ## 前端平台提供者
 
-`@forgeax/engine-host/platform` 拥有 `FrontendPlatform`：
+`@forgeax/engine-devkit/host/platform` 拥有 `FrontendPlatform`：
 前端 realm 的 document、fetch、认证 Host 连接，以及可选的宿主导航、剪贴板和宿主外观。
 工作区浏览器导航显式从 `@forgeax/view/workspace/document-navigation` 导入；
 普通游戏平台命名空间不包含它。

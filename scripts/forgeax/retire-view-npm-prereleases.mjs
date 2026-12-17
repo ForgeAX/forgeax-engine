@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 
 const packageName = '@forgeax/view';
 const deprecationMessage =
-  'Standalone View prereleases are retired. Use @forgeax/engine-sdk on the same channel to receive its embedded View tool paired with Engine.';
+  'Standalone View prereleases are retired. Use @forgeax/engine on the same channel to receive its embedded View tool paired with Engine.';
 const expectedTags = {
   latest: '0.4.18',
   beta: '0.2.1-beta-20260924075842',

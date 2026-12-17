@@ -4,7 +4,7 @@ import { IDENTIFIER_PATTERN } from './validation.js';
 /** Engine-owned seed module used by newly-authored particle effects. */
 export const PARTICLE_CODE_DEFAULT_MODULE_ID = 'forgeax_vfx::default' as const;
 
-export type ParticleBoundsSource =
+type ParticleBoundsSource =
   | {
       readonly kind: 'aabb';
       readonly min: readonly [number, number, number];

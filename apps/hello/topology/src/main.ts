@@ -57,7 +57,7 @@ async function bootstrapFocused(
   falsify: string | null,
   authoringSandbox: boolean,
 ): Promise<void> {
-  const appOptions = lane === 'wgpu-webgl2' ? await loadWebGl2Options() : {};
+  const appOptions = lane === 'wgpu-webgl2' ? ({ renderBackend: 'webgl2' } as const) : {};
   const appResult = await createApp(target, appOptions, forgeaxBundlerAdapter());
   if (!appResult.ok) return reportAppError(appResult.error);
   const app = appResult.value;
@@ -190,14 +190,6 @@ async function bootstrapFocused(
     },
   };
   console.warn(`[topology] evidenceLane=${lane} backend=${backend}`);
-}
-
-async function loadWebGl2Options(): Promise<{
-  readonly rhi: import('@forgeax/engine-rhi').RhiInstance;
-}> {
-  const backend = await import('@forgeax/engine-rhi-wgpu');
-  await backend.ensureReady();
-  return { rhi: backend.rhi };
 }
 
 async function bootstrapLegacy(target: HTMLCanvasElement): Promise<void> {

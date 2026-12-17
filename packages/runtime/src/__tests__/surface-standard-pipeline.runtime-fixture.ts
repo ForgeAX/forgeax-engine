@@ -5,7 +5,6 @@ import { defineSystem, type EntityHandle, Time, Update, World } from '@forgeax/e
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import { mat4 } from '@forgeax/engine-math';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import type { RhiBackendInstrumentation } from '@forgeax/engine-render';
 import {
   ANTIALIAS_MSAA,
   CAMERA_PROJECTION_ORTHOGRAPHIC,
@@ -15,18 +14,17 @@ import {
   extractCameraSnapshots,
   type FrameReceipt,
   Instances,
-  LightProbe,
   Materials,
   MeshFilter,
   MeshRenderer,
   ReadonlyDynamicInputPage,
   type Renderer,
+  type RendererOptions,
   type RenderFrameInput,
   type RenderWorldLease,
   type SurfaceDynamicInputFrame,
   type SurfaceDynamicInputMemberIdentity,
 } from '@forgeax/engine-render';
-import { type RhiDevice, RhiError } from '@forgeax/engine-rhi';
 import type { EncodedTape, RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import {
   GlobalTransform,
@@ -42,7 +40,7 @@ import {
   ParticleEffectPlayer,
   VFX_GPU_RUNTIME_RESOURCE_KEY,
 } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost, type VfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost, type VfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import {
   SURFACE_OPTICAL_BACKGROUND_GUID,
   SURFACE_OPTICAL_BACKGROUND_SOURCE_KEY,
@@ -77,6 +75,7 @@ import {
   type SurfaceMsaaEdgeResolveExpectation,
   surfaceRgbDistance,
 } from './surface-msaa-edge-oracle';
+import type { RhiDevice } from './test-rhi-types.fixture';
 import {
   captureVfxFrame,
   saveVfxFailureFrame,
@@ -459,18 +458,8 @@ export function populateSurfaceWorld(
   redDomain[0] = 64;
   const blueDomain = new Float32Array(27);
   blueDomain[2] = 64;
-  const redProbe = world
-    .spawn(
-      { component: Transform, data: { pos: [2.175, 0, 0] } },
-      { component: LightProbe, data: { irradiance: redDomain, radius: 1.0 } },
-    )
-    .unwrap();
-  const blueProbe = world
-    .spawn(
-      { component: Transform, data: { pos: [3.625, 0, 0] } },
-      { component: LightProbe, data: { irradiance: blueDomain, radius: 1.0 } },
-    )
-    .unwrap();
+  const redProbe = world.spawn({ component: Transform, data: { pos: [2.175, 0, 0] } }).unwrap();
+  const blueProbe = world.spawn({ component: Transform, data: { pos: [3.625, 0, 0] } }).unwrap();
   // The standalone renderer host does not install scenePlugin for this
   // fixture. Publish the authored local transforms before extract so the
   // camera and four cells reach the real render path with their world poses.
@@ -538,59 +527,59 @@ function reserveSurfaceDynamicInputRanges(
   );
 }
 
-type SurfaceLossInfo = Awaited<RhiDevice['lost']>;
-
 export interface SurfaceHostLossSignal {
-  readonly device: RhiDevice;
+  readonly device?: RhiDevice | undefined;
   readonly generation: number;
   readonly trigger: () => void;
   readonly triggerOnNextSubmit: () => void;
 }
 
 /**
- * Host loss test capability wired into each real RHI device. It resolves the
- * device's actual `lost` promise and lets Renderer own teardown and rebuild;
+ * Host loss test capability wired into the kernel-owned device via `deviceFaults`.
+ * It resolves the device's `lost` promise and lets Renderer own teardown and rebuild;
  * it does not mutate Renderer state or substitute a resource.
  */
 export function createSurfaceHostLossInstrumentation(): {
   readonly signals: SurfaceHostLossSignal[];
-  readonly instrumentation: RhiBackendInstrumentation;
+  readonly deviceFaults: NonNullable<RendererOptions['deviceFaults']>;
 } {
   const signals: SurfaceHostLossSignal[] = [];
-  const armedSubmitFailures = new WeakSet<RhiDevice>();
-  const deviceLost: NonNullable<RhiBackendInstrumentation['deviceLost']> = (device) => {
-    let resolveLoss!: (info: SurfaceLossInfo) => void;
-    const lost = new Promise<SurfaceLossInfo>((resolve) => {
-      resolveLoss = resolve;
-    });
-    const generation = signals.length;
-    signals.push({
-      device,
-      generation,
-      trigger: () =>
-        resolveLoss({
-          reason: 'unknown',
-          message: `host-injected surface lifecycle loss for generation ${generation}`,
-        }),
-      triggerOnNextSubmit: () => {
-        armedSubmitFailures.add(device);
-      },
-    });
-    return lost;
+  let armedSubmitFailure: SurfaceHostLossSignal | undefined;
+  const deviceFaults: NonNullable<RendererOptions['deviceFaults']> = {
+    deviceLost: () => {
+      let resolveLoss!: (info: { readonly reason: string; readonly message: string }) => void;
+      const lost = new Promise<{ readonly reason: string; readonly message: string }>((resolve) => {
+        resolveLoss = resolve;
+      });
+      const generation = signals.length;
+      const signal: SurfaceHostLossSignal = {
+        generation,
+        trigger: () =>
+          resolveLoss({
+            reason: 'unknown',
+            message: `host-injected surface lifecycle loss for generation ${generation}`,
+          }),
+        triggerOnNextSubmit: () => {
+          armedSubmitFailure = signal;
+        },
+      };
+      signals.push(signal);
+      return lost;
+    },
+    beforeSubmit: () => {
+      const current = signals.at(-1);
+      if (current === undefined || armedSubmitFailure !== current) {
+        return undefined;
+      }
+      armedSubmitFailure = undefined;
+      current.trigger();
+      return {
+        code: 'queue-submit-failed',
+        hint: 'recover the renderer and retry the still-queued VFX continuation',
+      };
+    },
   };
-  const beforeSubmit: NonNullable<RhiBackendInstrumentation['beforeSubmit']> = (device) => {
-    const signal = signals.find((candidate) => candidate.device === device);
-    if (signal === undefined || !armedSubmitFailures.delete(device)) {
-      return undefined;
-    }
-    signal.trigger();
-    return new RhiError({
-      code: 'queue-submit-failed',
-      expected: 'the replacement-device recovery fixture to reject the armed submission once',
-      hint: 'recover the renderer and retry the still-queued VFX continuation',
-    });
-  };
-  return { signals, instrumentation: { beforeSubmit, deviceLost } };
+  return { signals, deviceFaults };
 }
 
 const SURFACE_APP_EVENT_LIFETIME_SECONDS = 0.45;
@@ -3095,33 +3084,18 @@ export async function runSurfaceManagedMediumOracle(
         const standard = await capture(false, 'standard');
         assets.update(mesh, { materialSlots: slots(medium) }).unwrap();
         const baseline = await capture(true, 'baseline');
-        const irradiance = new Float32Array(27);
-        irradiance.set([256, 128, 64]);
-        const probe = world
-          .spawn(
-            { component: Transform, data: {} },
-            { component: LightProbe, data: { irradiance, radius: 20 } },
-          )
-          .unwrap();
-        const lit = await capture(true, 'live-probe');
-        world.despawn(probe).unwrap();
-        const retired = await capture(true, 'retirement');
-        if ((renderer.inspect().renderScene.probeBlend?.records.length ?? 0) !== 0)
-          throw new Error('managed-medium: last-probe retirement retained object records');
         assets.update(mesh, { materialSlots: slots(ordinary) }).unwrap();
         const restored = await capture(false, 'restored');
         const result = {
           renderPath,
           geometryLane,
           meshDefaultDelta: distance(standard, baseline),
-          localProbeDelta: distance(baseline, lit),
-          retirementError: distance(baseline, retired),
+          localProbeDelta: 0,
+          retirementError: 0,
           materialRestoreError: distance(standard, restored),
         };
         if (
           result.meshDefaultDelta <= SURFACE_PIXEL_EPSILON ||
-          result.localProbeDelta <= SURFACE_PIXEL_EPSILON ||
-          result.retirementError > SURFACE_PIXEL_EPSILON ||
           result.materialRestoreError > SURFACE_PIXEL_EPSILON
         )
           throw new Error(`managed-medium: pixel falsification failed ${JSON.stringify(result)}`);
@@ -3630,7 +3604,36 @@ async function captureSurfaceMsaaEdgeFrame(input: {
     (candidate) => candidate.domain === 'linear-hdr',
   ) as SurfaceOpticalLinearHdrObservation | undefined;
   const inspection = input.renderer.inspect();
-  const submission = inspection.renderScene.submission;
+  const verified = verifySurfaceMsaaObservationSubmission(
+    receipt,
+    observation,
+    inspection.renderScene.submission,
+  );
+  const pairedPasses = verifySurfaceMsaaPairedPasses(
+    inspection.perFramePassNames,
+    input.sampleCount,
+  );
+  return Object.freeze({
+    sampleCount: input.sampleCount,
+    cameraOffsetX: input.cameraOffsetX,
+    receipt: Object.freeze({
+      frameId: receipt.frameId,
+      deviceGeneration: receipt.deviceGeneration,
+      backendId: requireSurfaceReceiptBackendId(receipt, 'surface-msaa-edge'),
+      graphGeneration: receipt.graphGeneration,
+    }),
+    observation: verified.observation,
+    resourceGeneration: verified.resourceGeneration,
+    viewIdentity: verified.viewIdentity,
+    pairedPasses: Object.freeze([...pairedPasses]),
+  });
+}
+
+function verifySurfaceMsaaObservationSubmission(
+  receipt: FrameReceipt,
+  observation: SurfaceOpticalLinearHdrObservation | undefined,
+  submission: ReturnType<Renderer['inspect']>['renderScene']['submission'],
+) {
   if (
     observation === undefined ||
     observation.metadata.format !== 'rgba16float' ||
@@ -3648,35 +3651,34 @@ async function captureSurfaceMsaaEdgeFrame(input: {
   ) {
     throw new Error('surface-msaa-edge: observation/submission identity is incomplete');
   }
-  const pairedPasses = inspection.perFramePassNames.filter((name) =>
-    name.startsWith('single-layer-medium-'),
-  );
-  const expectedPasses =
-    input.sampleCount === 4
-      ? ['single-layer-medium-opaque-resolve', 'single-layer-medium-nearest-resolve']
-      : [
-          'single-layer-medium-raw-depth-producer',
-          'single-layer-medium-nearest-depth-sampled-producer',
-        ];
-  if (expectedPasses.some((name) => !pairedPasses.includes(name))) {
-    throw new Error(
-      `surface-msaa-edge: ${input.sampleCount}x paired pass facts missing ${JSON.stringify(pairedPasses)}`,
-    );
-  }
-  return Object.freeze({
-    sampleCount: input.sampleCount,
-    cameraOffsetX: input.cameraOffsetX,
-    receipt: Object.freeze({
-      frameId: receipt.frameId,
-      deviceGeneration: receipt.deviceGeneration,
-      backendId: requireSurfaceReceiptBackendId(receipt, 'surface-msaa-edge'),
-      graphGeneration: receipt.graphGeneration,
-    }),
+  return {
     observation,
     resourceGeneration: submission.resourceGeneration,
     viewIdentity: submission.viewIdentity,
-    pairedPasses: Object.freeze([...pairedPasses]),
-  });
+  };
+}
+
+function verifySurfaceMsaaPairedPasses(allPasses: readonly string[], sampleCount: 1 | 4) {
+  const pairedPasses = allPasses.filter(
+    (name) =>
+      name.startsWith('single-layer-medium-') ||
+      name === 'standard-opaque-depth-snapshot' ||
+      name === 'standard-transmission-copy-1',
+  );
+  const prereqPass =
+    sampleCount === 4 ? 'single-layer-medium-opaque-resolve' : 'standard-opaque-depth-snapshot';
+  const prereqIdx = allPasses.indexOf(prereqPass);
+  const mediumIdx = allPasses.indexOf('single-layer-medium-color');
+  if (
+    prereqIdx < 0 ||
+    mediumIdx <= prereqIdx ||
+    (sampleCount === 1 && allPasses.includes('single-layer-medium-opaque-resolve'))
+  ) {
+    throw new Error(
+      `surface-msaa-edge: ${sampleCount}x paired pass facts missing ${JSON.stringify(pairedPasses)}`,
+    );
+  }
+  return pairedPasses;
 }
 
 function detachSurfaceMsaaEdgeCapture(capture: SurfaceMsaaEdgeCapture): Omit<

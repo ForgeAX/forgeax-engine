@@ -70,13 +70,14 @@ export function parseImports(file, source) {
   })) };
 }
 
-function dependencyError(owner, name, typeOnly = false) {
+function dependencyError(owner, name, typeOnly = false, specifier) {
   if (name === '@forgeax/view') return 'source cannot import the aggregate composition';
   if (owner === '@forgeax/view' || owner === name) return;
   if (owner === core && uiRuntime.test(name)) return 'workspace core cannot depend on a UI runtime';
   if (owner === core && typeOnly && name === '@forgeax/engine') return;
   if (owner === core && /^@forgeax\/engine(?:-|$)/.test(name) &&
-      !['@forgeax/engine-host', '@forgeax/engine-plugin', '@forgeax/engine-tool-runtime'].includes(name)) {
+      !(name === '@forgeax/engine-devkit' && (specifier === undefined || /^@forgeax\/engine-devkit\/host(?:\/|$)/.test(specifier))) &&
+      ![ '@forgeax/engine-plugin', '@forgeax/engine-tool-runtime'].includes(name)) {
     return 'workspace core uses Engine Host/tool contracts, not domain implementation packages';
   }
   if (owner === components && /^@forgeax\/engine(?:-|$)/.test(name)) return 'components cannot depend on Engine';
@@ -202,7 +203,7 @@ export function checkArchitecture(root) {
         // Only these public owner contracts admit erased domain types in core.
         // Runtime imports and other Engine subpaths retain their rejection.
         const reason = dependencyError(owner.name, name, reference.typeOnly &&
-          ['@forgeax/engine/app', '@forgeax/engine/devkit'].includes(specifier));
+          ['@forgeax/engine/app', '@forgeax/engine/app/texture-view', '@forgeax/engine/app/workspace', '@forgeax/engine/devkit'].includes(specifier), specifier);
         if (reason) report(file, 'dependency-direction', `${specifier}: ${reason}`, line);
         if (/^(?:[/.#]|file:|https?:|data:)/.test(specifier)) report(file, 'import-alias', `${specifier}: use relative source or canonical package imports`, line);
         if (!internal(name) && !isBuiltin(specifier) &&
@@ -252,7 +253,7 @@ export function checkArchitecture(root) {
       walk(file, 'host-isolation', (target, specifier) => target
         ? slash(relative(root, target)).startsWith(hostPrefix) || files.get(target).owner.name === core
         : !uiRuntime.test(specifier) && !internal(packageName(specifier)) &&
-          (!specifier.startsWith('@forgeax/engine') || /^@forgeax\/engine-host(?:\/|$)/.test(specifier)),
+          (!specifier.startsWith('@forgeax/engine') || /^@forgeax\/engine-devkit\/host(?:\/|$)/.test(specifier)),
       (from, to) => slash(relative(root, from)) === `${hostPrefix}frontend.ts` &&
         to === resolve(root, 'packages/viewer/src/frontend-root.ts'));
     }

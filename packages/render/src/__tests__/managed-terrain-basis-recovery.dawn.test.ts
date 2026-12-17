@@ -1,8 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { World } from '@forgeax/engine-ecs';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { Camera, perspective } from '@forgeax/engine-render';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { Terrain } from '@forgeax/engine-terrain';
@@ -10,12 +9,10 @@ import { standardSurfaceParameters } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { assert, expect, it } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { basisImages } from '../../../app/__tests__/render-worker-basis-data';
-import { loadRhiPack } from '../assembly/backend-contract';
-import { createRenderer, exposeRenderer } from '../assembly/factory';
-import { samplerContribution } from '../assets/asset-decoders';
-import { Camera } from '../components';
-import { perspective } from '../components/camera';
+import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim';
 
 it('rehydrates an encoded Terrain layer before publishing the same Renderer replacement generation', async () => {
   const manifest = URL.createObjectURL(
@@ -49,28 +46,27 @@ it('rehydrates an encoded Terrain layer before publishing the same Renderer repl
   };
   const captureDirectory = process.env.FORGEAX_TERRAIN_RHI_CAPTURE_DIR?.trim();
   const recorder = captureDirectory ? attachRecorder(webgpu).unwrap() : undefined;
-  const implementation = await createRenderer(
+  const constructed = await constructRuntimeRendererHost(
     { width: 64, height: 64, getContext: () => context },
-    {},
+    {
+      ...(recorder === undefined ? {} : { rhi: recorder.backend.rhi }),
+      deviceFaults: {
+        deviceLost: () =>
+          new Promise((resolve) => {
+            lose = () => {
+              recorder?.deviceLost();
+              resolve({ reason: 'unknown', message: 'encoded texture recovery' });
+            };
+          }),
+      },
+    },
     { shaderManifestUrl: manifest, prepareShaderProgramCompiler },
-    loadRhiPack(recorder?.backend ?? webgpu, {
-      ...(recorder === undefined
-        ? {}
-        : { resolveSurfaceDevice: (device) => recorder.backend.unwrapDeviceForSurface(device) }),
-      deviceLost: () =>
-        new Promise((resolve) => {
-          lose = () => {
-            recorder?.deviceLost();
-            resolve({ reason: 'unknown', message: 'encoded texture recovery' });
-          };
-        }),
-    }),
   );
-  assert((await implementation.initialization).ok);
-  implementation.onError((error) => failures.push(error));
-  const renderer = exposeRenderer(implementation),
-    assets = implementation.assetRegistry;
-  assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+  assert(constructed.ok, constructed.ok ? undefined : JSON.stringify(constructed.error));
+  assert((await constructed.value.initialization).ok);
+  const renderer = constructed.value.renderer,
+    assets = constructed.value.assets;
+  renderer.onError((error) => failures.push(error));
   const world = new World({ assets });
   registerPropagateTransforms(world);
   const attached = renderer.attach(world);
@@ -215,9 +211,11 @@ it('rehydrates an encoded Terrain layer before publishing the same Renderer repl
     assert(recovered.ok, JSON.stringify(recovered));
     await draw(true);
     expect(frames).toBe(60);
-    expect(failures).toMatchObject([{ code: 'device-lost' }]);
+    expect(failures).toMatchObject([
+      { code: 'device-operation-failed', detail: { cause: { code: 'device-lost' } } },
+    ]);
   } finally {
-    assert((await renderer.dispose()).ok);
+    await renderer.dispose();
     target?.destroy();
     URL.revokeObjectURL(manifest);
   }

@@ -85,8 +85,9 @@ fn gradeScene(scene: vec3<f32>, bloom: vec3<f32>) -> vec3<f32> {
 
 fn gradeSource(scene: vec4<f32>, bloom: vec3<f32>) -> vec3<f32> {
   if (output.bloom.w == 0.0) { return gradeScene(scene.rgb, bloom); }
-  if (scene.a <= 0.0) { return vec3<f32>(0.0); }
-  return gradeScene(scene.rgb / scene.a, bloom);
+  let a = clamp(scene.a, 0.0, 1.0);
+  if (a <= 0.0) { return vec3<f32>(0.0); }
+  return gradeScene(scene.rgb / a, bloom);
 }
 
 fn gradeLut(color: vec3<f32>) -> vec3<f32> {
@@ -134,10 +135,21 @@ fn finishGrade(color: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f3
 fn encodeGrade(linear: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f32> {
   var encoded = vec4<f32>(clamp(encodeSrgb(toOutputGamut(linear, output.policy.x)), vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
   if (output.policy.z == DITHER_AT_ENCODING) {
-    return vec4<f32>(ditherUnorm8(encoded.rgb, input.position.xy), encoded.a);
+    let dithered = ditherUnorm8(encoded.rgb, input.position.xy);
+    if (output.bloom.w != 0.0) {
+      return vec4<f32>(clamp(dithered, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);
+    }
+    return vec4<f32>(dithered, encoded.a);
   }
-  if (output.policy.w != 0u) {
+  let hasFinishNoise = output.finish.x > 0.0 || output.policy.z == DITHER_AT_FINISH;
+  if (output.policy.w != 0u && (output.bloom.w == 0.0 || hasFinishNoise)) {
     // Match the UNORM8 store/load boundary on GLSL ES 3.00 as well.
+    if (output.bloom.w != 0.0) {
+      let pm = floor(clamp(vec4<f32>(encoded.rgb * alpha, alpha), vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5) / 255.0;
+      if (pm.a <= 0.0) { return vec4<f32>(0.0); }
+      let straight = clamp(pm.rgb / pm.a, vec3<f32>(0.0), vec3<f32>(1.0));
+      return vec4<f32>(clamp(finishNoise(straight, input.position.xy), vec3<f32>(0.0), vec3<f32>(1.0)) * pm.a, pm.a);
+    }
     encoded = floor(clamp(encoded, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5) / 255.0;
     encoded = vec4<f32>(finishNoise(encoded.rgb, input.position.xy), encoded.a);
   }
@@ -149,32 +161,32 @@ fn encodeGrade(linear: vec3<f32>, alpha: f32, input: FullscreenOutput) -> vec4<f
 
 @fragment fn fs_encode(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let linear = textureSampleLevel(source, sourceSampler, input.uv, 0.0);
-  return encodeGrade(linear.rgb, linear.a, input);
+  return encodeGrade(linear.rgb, clamp(linear.a, 0.0, 1.0), input);
 }
 
 @fragment fn fs_smaa_encode(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let linear = smaaBlend(source, secondaryImage, vec2<i32>(input.position.xy));
-  return encodeGrade(linear.rgb, linear.a, input);
+  return encodeGrade(linear.rgb, clamp(linear.a, 0.0, 1.0), input);
 }
 
 @fragment fn fs_grade(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeSource(scene, vec3<f32>(0.0)), scene.a, input);
+  return finishGrade(gradeSource(scene, vec3<f32>(0.0)), clamp(scene.a, 0.0, 1.0), input);
 }
 
 @fragment fn fs_grade_lut(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeLut(gradeSource(scene, vec3<f32>(0.0))), scene.a, input);
+  return finishGrade(gradeLut(gradeSource(scene, vec3<f32>(0.0))), clamp(scene.a, 0.0, 1.0), input);
 }
 
 @fragment fn fs_grade_bloom(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeSource(scene, sampleBloom(input.uv)), scene.a, input);
+  return finishGrade(gradeSource(scene, sampleBloom(input.uv)), clamp(scene.a, 0.0, 1.0), input);
 }
 
 @fragment fn fs_grade_lut_bloom(input: FullscreenOutput) -> @location(0) vec4<f32> {
   let scene = sampleScene(input.uv);
-  return finishGrade(gradeLut(gradeSource(scene, sampleBloom(input.uv))), scene.a, input);
+  return finishGrade(gradeLut(gradeSource(scene, sampleBloom(input.uv))), clamp(scene.a, 0.0, 1.0), input);
 }
 
 fn filterEncoded(uv: vec2<f32>, fxaa: bool) -> vec4<f32> {

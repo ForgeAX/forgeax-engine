@@ -1,8 +1,8 @@
-import type { PackDraftReply, PackDraftRequest, PackDraftSnapshot } from '@forgeax/engine/app';
+import type { PackDraftReply, PackDraftRequest, PackDraftSnapshot } from '@forgeax/engine/app/workspace';
 import type { ViewWorkspaceClient } from './client.ts';
 import type { WorkspaceProject, WorkspaceTarget } from './contract.ts';
 
-export type { PackDraftField, PackDraftSnapshot } from '@forgeax/engine/app';
+export type { PackDraftField, PackDraftSnapshot } from '@forgeax/engine/app/workspace';
 
 const packTransactions = new WeakMap<ViewWorkspaceClient, Map<string, Promise<void>>>();
 

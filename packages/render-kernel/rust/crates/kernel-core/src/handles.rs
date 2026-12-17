@@ -1,9 +1,11 @@
-//! 32-bit generational handles (`generation:12 | slot:20`, `0` = invalid).
+//! 32-bit renderer handles (`tag:1 | generation:11 | slot:20`, `0` = invalid).
 
 pub const INVALID_HANDLE: u32 = 0;
 pub const SLOT_BITS: u32 = 20;
 pub const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
-pub const GEN_MASK: u32 = 0x0FFF;
+// The high bit is reserved for frame-local texture handles in command streams.
+pub const TEMP_TEXTURE_TAG_BIT: u32 = 0x8000_0000;
+pub const GEN_MASK: u32 = (TEMP_TEXTURE_TAG_BIT - 1) >> SLOT_BITS;
 
 #[inline]
 pub const fn pack_handle(slot: u32, generation: u32) -> u32 {
@@ -101,7 +103,7 @@ impl<T> SlotTable<T> {
     /// Inserts a value at a caller-reserved generational handle (allocated by `HandlePool`).
     /// Fails if the handle is invalid/zero-generation or the slot is already occupied.
     pub fn insert_at(&mut self, handle: u32, value: T) -> Result<(), HandleError> {
-        if handle == INVALID_HANDLE {
+        if handle == INVALID_HANDLE || handle & TEMP_TEXTURE_TAG_BIT != 0 {
             return Err(HandleError::Invalid);
         }
         let slot = handle_slot(handle);
@@ -129,7 +131,7 @@ impl<T> SlotTable<T> {
     }
 
     pub fn get(&self, handle: u32) -> Result<&T, HandleError> {
-        if handle == INVALID_HANDLE {
+        if handle == INVALID_HANDLE || handle & TEMP_TEXTURE_TAG_BIT != 0 {
             return Err(HandleError::Invalid);
         }
         let slot = handle_slot(handle);
@@ -142,7 +144,7 @@ impl<T> SlotTable<T> {
     }
 
     pub fn get_mut(&mut self, handle: u32) -> Result<&mut T, HandleError> {
-        if handle == INVALID_HANDLE {
+        if handle == INVALID_HANDLE || handle & TEMP_TEXTURE_TAG_BIT != 0 {
             return Err(HandleError::Invalid);
         }
         let slot = handle_slot(handle);
@@ -162,7 +164,7 @@ impl<T> SlotTable<T> {
 
     /// Removes a handle without pushing to the internal free list (for tables paired with `HandlePool`).
     pub fn remove_reserved(&mut self, handle: u32) -> Result<T, HandleError> {
-        if handle == INVALID_HANDLE {
+        if handle == INVALID_HANDLE || handle & TEMP_TEXTURE_TAG_BIT != 0 {
             return Err(HandleError::Invalid);
         }
         let slot = handle_slot(handle);
@@ -247,7 +249,7 @@ impl HandlePool {
     /// Releases a handle back into the free list with an incremented generation.
     /// Returns `false` (no-op) for invalid, stale-generation, or already-released handles.
     pub fn release(&mut self, handle: u32) -> bool {
-        if handle == INVALID_HANDLE {
+        if handle == INVALID_HANDLE || handle & TEMP_TEXTURE_TAG_BIT != 0 {
             return false;
         }
         let slot = handle_slot(handle);
@@ -274,6 +276,48 @@ impl HandlePool {
             entry.allocated = false;
             entry.generation = next_generation(entry.generation);
             self.free_list.push(slot as u32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tagged_ids_cannot_alias_persistent_slots() {
+        let mut table = SlotTable::new();
+        let mut pool = HandlePool::new();
+        let id = table.insert(42).unwrap();
+        let reserved = pool.allocate().unwrap();
+        let transient = id | TEMP_TEXTURE_TAG_BIT;
+        let transient_reserved = reserved | TEMP_TEXTURE_TAG_BIT;
+        assert_eq!(table.get(transient), Err(HandleError::Invalid));
+        assert_eq!(table.get_mut(transient), Err(HandleError::Invalid));
+        assert_eq!(table.remove(transient), Err(HandleError::Invalid));
+        assert!(!pool.release(transient_reserved));
+        assert_eq!(table.remove(id), Ok(42));
+        assert!(pool.release(reserved));
+        assert_eq!(table.insert_at(transient, 3), Err(HandleError::Invalid));
+    }
+
+    #[test]
+    fn recycled_assets_never_enter_the_transient_texture_namespace() {
+        let mut table = SlotTable::new();
+        let mut pool = HandlePool::new();
+        let mut previous_table = INVALID_HANDLE;
+        let mut previous_pool = INVALID_HANDLE;
+        for frame in 0..6144 {
+            let table_id = table.insert(frame).unwrap();
+            let pool_id = pool.allocate().unwrap();
+            assert_eq!(table_id & TEMP_TEXTURE_TAG_BIT, 0, "slot table at {frame}");
+            assert_eq!(pool_id & TEMP_TEXTURE_TAG_BIT, 0, "handle pool at {frame}");
+            assert!(table.get(previous_table).is_err());
+            assert!(!pool.release(previous_pool));
+            assert_eq!(table.remove(table_id).unwrap(), frame);
+            assert!(pool.release(pool_id));
+            previous_table = table_id;
+            previous_pool = pool_id;
         }
     }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ownConfigurationData } from '../configuration-data';
+import { ownConfigurationData } from '../configuration-core';
 
 describe('configuration data ownership', () => {
   it('rejects sparse arrays without silently compacting device declarations', () => {

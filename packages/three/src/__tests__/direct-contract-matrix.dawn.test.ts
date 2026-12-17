@@ -1,5 +1,6 @@
 import {
   AmbientLight,
+  Bone,
   BoxGeometry,
   BufferAttribute,
   BufferGeometry,
@@ -7,6 +8,7 @@ import {
   CubeTexture,
   DataTexture,
   DirectionalLight,
+  HemisphereLight,
   InstancedBufferAttribute,
   InstancedMesh,
   InterleavedBuffer,
@@ -21,30 +23,52 @@ import {
   NoToneMapping,
   OrthographicCamera,
   type PerspectiveCamera,
+  PhysicalLightingModel,
   PlaneGeometry,
   RenderPipeline,
   RenderTarget,
   RGBAFormat,
   Scene,
+  Skeleton,
+  SkinnedMesh,
   SphereGeometry,
+  SRGBColorSpace,
   UnsignedByteType,
+  Vector3,
   WebGPURenderer,
 } from '@forgeax/engine/three';
 import {
   attribute,
+  clamp,
+  diffuseColor,
+  dot,
   float,
+  materialColor,
+  materialRoughness,
+  metalness,
+  mix,
   mrt,
+  normalize,
   normalView,
+  normalWorld,
   output,
   packNormalToRGB,
   pass,
   positionLocal,
+  positionViewDirection,
+  pow,
+  sheen,
+  sheenRoughness,
+  smoothstep,
+  specularColor,
+  specularColorBlended,
+  specularF90,
   step,
+  uniform,
   uv,
   vec3,
   vec4,
 } from '@forgeax/engine/three/tsl';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
 
 function getDroppedBuckets(renderer: WebGPURenderer): number {
@@ -67,7 +91,6 @@ function createDirectRenderer(size: number): WebGPURenderer {
     forgeax: {
       mode: 'direct-kernel',
       headless: true,
-      backend: { rhi: webgpuRhi, createShaderModuleImmediate },
     },
   });
   renderer.setSize(size, size, false);
@@ -416,7 +439,9 @@ describe('Three.js Direct-Kernel Contract Matrix (Dawn WebGPU)', () => {
           roughness: 1.0,
           metalness: 0.0,
           clearcoat: 1.0,
-          clearcoatRoughness: 0.05,
+          // Keep the GGX clearcoat lobe wide enough to resolve across 64x64 pixels when the
+          // sphere apex lands on the pixel-center boundary (48.0, 32.0) under parallel ortho view.
+          clearcoatRoughness: 0.15,
         }),
       );
       withCoat.position.set(1.0, 0, 0);
@@ -585,6 +610,349 @@ describe('Three.js Direct-Kernel Contract Matrix (Dawn WebGPU)', () => {
       const bumpCenter = sampleRgba(bumpPx, size, 32, 32);
 
       expect(bumpCenter[0]).toBeGreaterThan(flatCenter[0] + 60);
+      expect(getDroppedBuckets(renderer)).toBe(0);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  it('B5: evaluates setupVariants sheen/sheenRoughness and PhysicalLightingModel.finish() sheen scaling on dark fabric', {
+    timeout: 60000,
+  }, async () => {
+    const size = 64;
+    const renderer = createDirectRenderer(size);
+    try {
+      await renderer.init();
+      renderer.clearCompatibilityDiagnostics();
+
+      const scene = new Scene();
+      scene.background = new Color(0x000000);
+      scene.add(new AmbientLight(0xffffff, 4.0));
+      const cam = new OrthographicCamera(-2, 2, 2, -2, 0.1, 20);
+      cam.position.set(0, 0, 5);
+      cam.lookAt(0, 0, 0);
+
+      const makeDarkCloth = (indirectScale: number) => {
+        const mat = new MeshStandardNodeMaterial({ color: 0x050505, roughness: 0.9, metalness: 0 });
+        mat.colorNode = vec4(0.002, 0.002, 0.002, 1.0);
+        const uDir = uniform(0.04);
+        const uInd = uniform(indirectScale);
+        const baseSetupVariants = MeshStandardNodeMaterial.prototype.setupVariants;
+        (mat as unknown as Record<string, unknown>).setupVariants = function (
+          this: MeshStandardNodeMaterial,
+          builder: unknown,
+        ) {
+          (baseSetupVariants as unknown as (b: unknown) => void).call(this, builder);
+          sheen.assign(vec3(0.42, 0.46, 0.54));
+          sheenRoughness.assign(float(0.88));
+        };
+        class SheenFinishModel extends PhysicalLightingModel {
+          constructor() {
+            super(false, true, false, false);
+          }
+          override finish(builder: never): void {
+            (
+              this as unknown as { sheenSpecularDirect: { mulAssign(v: unknown): void } }
+            ).sheenSpecularDirect.mulAssign(uDir);
+            (
+              this as unknown as { sheenSpecularIndirect: { mulAssign(v: unknown): void } }
+            ).sheenSpecularIndirect.mulAssign(uInd);
+            super.finish(builder);
+          }
+        }
+        (mat as unknown as Record<string, unknown>).setupLightingModel = () =>
+          new SheenFinishModel();
+        return mat;
+      };
+
+      const leftZero = new Mesh(new SphereGeometry(0.85, 24, 16), makeDarkCloth(0.0));
+      leftZero.position.set(-1.0, 0, 0);
+      const rightScaled = new Mesh(new SphereGeometry(0.85, 24, 16), makeDarkCloth(0.46));
+      rightScaled.position.set(1.0, 0, 0);
+      scene.add(leftZero, rightScaled);
+
+      const pxScaled = await renderToRgba(renderer, scene, cam, size);
+      const leftRim = sampleRgba(pxScaled, size, 4, 32);
+      const rightRimHalf = sampleRgba(pxScaled, size, 36, 32);
+      const leftCenter = sampleRgba(pxScaled, size, 16, 32);
+      const rightCenterHalf = sampleRgba(pxScaled, size, 48, 32);
+
+      // Replace right sphere with unscaled finish (1.0) to verify finish() proportionally modulates sheen.
+      rightScaled.material = makeDarkCloth(1.0);
+      const pxFull = await renderToRgba(renderer, scene, cam, size);
+      const rightRimFull = sampleRgba(pxFull, size, 36, 32);
+
+      // setupVariants sheen + finish() indirect scale 0.46 must lift both center and grazing rim
+      // over 0.0 (preserving B > G > R), while staying strictly below 1.0.
+      expect(rightCenterHalf[2]).toBeGreaterThan(leftCenter[2] + 6);
+      expect(rightRimHalf[2]).toBeGreaterThan(leftRim[2] + 15);
+      expect(rightRimFull[2]).toBeGreaterThan(rightRimHalf[2] + 15);
+      expect(rightRimHalf[2]).toBeGreaterThan(rightRimHalf[1]);
+      expect(rightRimHalf[1]).toBeGreaterThan(rightRimHalf[0]);
+      expect(getDroppedBuckets(renderer)).toBe(0);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  it('B6: preserves glTF metalnessMap=0 dielectric diffuse on SkinnedMesh with roughnessNode + CharacterLightingModel', {
+    timeout: 60000,
+  }, async () => {
+    const size = 64;
+    const renderer = createDirectRenderer(size);
+    try {
+      await renderer.init();
+      renderer.clearCompatibilityDiagnostics();
+
+      const scene = new Scene();
+      scene.background = new Color(0x000000);
+      // Indoor dim envMap + hemisphere diffuse (mirrors motel/miami shaded character lighting,
+      // where falsely forcing metallic=1.0 wipes out hemisphere + IBL diffuse and darkens 3-5x).
+      scene.environment = makeSolidCubeTexture(32, 32, 32);
+      scene.environmentIntensity = 0.3;
+      scene.add(new HemisphereLight(0xffffff, 0x666666, 2.4));
+      const cam = new OrthographicCamera(-2, 2, 2, -2, 0.1, 20);
+      cam.position.set(0, 0, 5);
+      cam.lookAt(0, 0, 0);
+
+      const mkTex = (rgba: readonly [number, number, number, number], srgb = false) => {
+        const t = new DataTexture(new Uint8Array(rgba), 1, 1, RGBAFormat, UnsignedByteType);
+        if (srgb) t.colorSpace = SRGBColorSpace;
+        t.needsUpdate = true;
+        return t;
+      };
+      // Shared glTF ORM map: G=220 (~0.86 roughness), B=0 (dielectric non-metal).
+      const mrTex = mkTex([255, 220, 0, 255]);
+      const albedoTex = mkTex([140, 100, 82, 255], true);
+      const normTex = mkTex([128, 128, 255, 255]);
+      const aoTex = mkTex([255, 255, 255, 255]);
+
+      // Left control: plain glTF MeshStandardMaterial (metalness=1 * mrTex.b=0 => dielectric).
+      const plainMat = new MeshStandardMaterial({ roughness: 1.0, metalness: 1.0 });
+      plainMat.map = albedoTex;
+      plainMat.roughnessMap = mrTex;
+      plainMat.metalnessMap = mrTex;
+      plainMat.normalMap = normTex;
+      plainMat.aoMap = aoTex;
+      plainMat.envMapIntensity = 0.65;
+
+      // Right candidate: glTF MeshStandardNodeMaterial with colorNode + roughnessNode (no
+      // metalnessNode) + setupSpecular + setupVariants + CharacterLightingModel.
+      const charMat = new MeshStandardNodeMaterial({ roughness: 1.0, metalness: 1.0 });
+      charMat.map = albedoTex;
+      charMat.roughnessMap = mrTex;
+      charMat.metalnessMap = mrTex;
+      charMat.normalMap = normTex;
+      charMat.aoMap = aoTex;
+      charMat.envMapIntensity = 0.65;
+      charMat.colorNode = vec4(materialColor.rgb, 1.0);
+      charMat.roughnessNode = clamp(materialRoughness, 0.84, 0.95);
+      const uF0 = uniform(new Vector3(0.02, 0.02, 0.02));
+      const uF90 = uniform(0.2);
+      const uSheen = uniform(new Vector3(0.062, 0.066, 0.074));
+      const uSheenR = uniform(0.88);
+      const baseSetupVariants = MeshStandardNodeMaterial.prototype.setupVariants;
+      (charMat as unknown as Record<string, unknown>).setupSpecular = () => {
+        specularColor.assign(uF0);
+        specularColorBlended.assign(mix(uF0, diffuseColor.rgb, metalness));
+        specularF90.assign(uF90);
+      };
+      (charMat as unknown as Record<string, unknown>).setupVariants = function (
+        this: MeshStandardNodeMaterial,
+        builder: unknown,
+      ) {
+        (baseSetupVariants as unknown as (b: unknown) => void).call(this, builder);
+        sheen.assign(uSheen.mul(float(1.0).sub(metalness)));
+        sheenRoughness.assign(uSheenR);
+      };
+      class GltfCharLightingModel extends PhysicalLightingModel {
+        constructor() {
+          super(false, true, false, false);
+        }
+        override indirect(builder: {
+          readonly context: {
+            readonly irradiance: { add(v: unknown): { mul(v: unknown): unknown } };
+            readonly iblIrradiance: unknown;
+            readonly reflectedLight: {
+              readonly indirectDiffuse: {
+                mulAssign(v: unknown): void;
+                addAssign(v: unknown): void;
+              };
+            };
+          };
+        }): void {
+          super.indirect(builder as never);
+          const nw = normalize(normalWorld);
+          const nv = normalize(normalView);
+          const vd = normalize(positionViewDirection);
+          const ndv = clamp(dot(nv, vd), float(0.0), float(1.0));
+          const upW = smoothstep(float(-0.55), float(0.68), nw.y);
+          const sculpt = mix(float(0.6), float(1.5), upW).mul(float(1.4));
+          builder.context.reflectedLight.indirectDiffuse.mulAssign(sculpt);
+          const nonMetal = float(1.0).sub(metalness);
+          const rimF = pow(float(1.0).sub(ndv), float(3.2));
+          const totalIrr = builder.context.irradiance
+            .add(builder.context.iblIrradiance)
+            .mul(1 / Math.PI) as { mul(v: unknown): unknown };
+          builder.context.reflectedLight.indirectDiffuse.addAssign(
+            totalIrr.mul(rimF.mul(nonMetal).mul(0.06)),
+          );
+        }
+        override finish(builder: never): void {
+          (
+            this as unknown as { sheenSpecularDirect: { mulAssign(v: unknown): void } }
+          ).sheenSpecularDirect.mulAssign(float(0.04));
+          (
+            this as unknown as { sheenSpecularIndirect: { mulAssign(v: unknown): void } }
+          ).sheenSpecularIndirect.mulAssign(float(0.46));
+          super.finish(builder);
+        }
+      }
+      (charMat as unknown as Record<string, unknown>).setupLightingModel = () =>
+        new GltfCharLightingModel();
+
+      const mkSkinned = (mat: MeshStandardMaterial | MeshStandardNodeMaterial, x: number) => {
+        const g = new SphereGeometry(0.85, 24, 16);
+        const count = g.attributes.position?.count ?? 0;
+        const si = new Uint16Array(count * 4);
+        const sw = new Float32Array(count * 4);
+        for (let i = 0; i < count; i++) sw[i * 4] = 1;
+        g.setAttribute('skinIndex', new BufferAttribute(si, 4));
+        g.setAttribute('skinWeight', new BufferAttribute(sw, 4));
+        const sm = new SkinnedMesh(g, mat);
+        const bone = new Bone();
+        sm.add(bone);
+        sm.bind(new Skeleton([bone]));
+        sm.position.set(x, 0, 0);
+        return sm;
+      };
+
+      scene.add(mkSkinned(plainMat, -1.0));
+      scene.add(mkSkinned(charMat, 1.0));
+
+      const px = await renderToRgba(renderer, scene, cam, size);
+      const plainCenter = sampleRgba(px, size, 16, 32);
+      const charCenter = sampleRgba(px, size, 48, 32);
+      const plainTop = sampleRgba(px, size, 16, 20);
+      const charTop = sampleRgba(px, size, 48, 20);
+
+      // Before fix: hijackedStdSlots[2] overwrote metallic=1.0, collapsing charCenter to ~[1,1,1].
+      // After fix: dielectric hemisphere + IBL diffuse is preserved and sculpted ~1.4-2x brighter.
+      expect(plainCenter[0]).toBeGreaterThan(20);
+      expect(charCenter[0]).toBeGreaterThan(plainCenter[0] + 6);
+      expect(charTop[0]).toBeGreaterThan(plainTop[0] + 15);
+      expect(getDroppedBuckets(renderer)).toBe(0);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  it('B7: matches Three.js materialEnvIntensity contract across scene.environment, HemisphereLight-only, and per-material envMap', {
+    timeout: 60000,
+  }, async () => {
+    const size = 64;
+    const renderer = createDirectRenderer(size);
+    try {
+      await renderer.init();
+      renderer.clearCompatibilityDiagnostics();
+
+      const cam = new OrthographicCamera(-2, 2, 2, -2, 0.1, 20);
+      cam.position.set(0, 0, 5);
+      cam.lookAt(0, 0, 0);
+
+      const mkSphere = (mat: MeshStandardMaterial, x: number) => {
+        const m = new Mesh(new SphereGeometry(0.85, 24, 16), mat);
+        m.position.set(x, 0, 0);
+        return m;
+      };
+
+      // Case 1: scene.environment set, material.envMap == null.
+      // Three.js MaterialProperties.materialEnvIntensity ignores material.envMapIntensity when
+      // material.envMap is null and uses scene.environmentIntensity directly.
+      const sceneEnv = new Scene();
+      sceneEnv.background = new Color(0x000000);
+      sceneEnv.environment = makeSolidCubeTexture(220, 220, 220);
+      sceneEnv.environmentIntensity = 0.9;
+      const leftEnv1 = new MeshStandardMaterial({
+        color: 0xb0b0b0,
+        roughness: 0.9,
+        metalness: 0.0,
+      });
+      leftEnv1.envMapIntensity = 1.0;
+      const rightEnv065 = new MeshStandardMaterial({
+        color: 0xb0b0b0,
+        roughness: 0.9,
+        metalness: 0.0,
+      });
+      rightEnv065.envMapIntensity = 0.65;
+      sceneEnv.add(mkSphere(leftEnv1, -1.0));
+      sceneEnv.add(mkSphere(rightEnv065, 1.0));
+
+      const pxEnv = await renderToRgba(renderer, sceneEnv, cam, size);
+      const envLeft = sampleRgba(pxEnv, size, 16, 32);
+      const envRight = sampleRgba(pxEnv, size, 48, 32);
+      // Before fix: rightEnv065 multiplied scene.environmentIntensity by 0.65 (~35% darker).
+      expect(envLeft[0]).toBeGreaterThan(50);
+      expect(Math.abs(envRight[0] - envLeft[0])).toBeLessThanOrEqual(2);
+
+      // Case 2: HemisphereLight only (scene.environment == null, material.envMap == null).
+      // material.envMapIntensity must NOT attenuate HemisphereLight diffuse.
+      const sceneHemi = new Scene();
+      sceneHemi.background = new Color(0x000000);
+      sceneHemi.add(new HemisphereLight(0xffffff, 0x808080, 2.5));
+      const leftHemi1 = new MeshStandardMaterial({
+        color: 0xb0b0b0,
+        roughness: 0.9,
+        metalness: 0.0,
+      });
+      leftHemi1.envMapIntensity = 1.0;
+      const rightHemi02 = new MeshStandardMaterial({
+        color: 0xb0b0b0,
+        roughness: 0.9,
+        metalness: 0.0,
+      });
+      rightHemi02.envMapIntensity = 0.2;
+      sceneHemi.add(mkSphere(leftHemi1, -1.0));
+      sceneHemi.add(mkSphere(rightHemi02, 1.0));
+
+      const pxHemi = await renderToRgba(renderer, sceneHemi, cam, size);
+      const hemiLeft = sampleRgba(pxHemi, size, 16, 32);
+      const hemiRight = sampleRgba(pxHemi, size, 48, 32);
+      expect(hemiLeft[0]).toBeGreaterThan(50);
+      expect(Math.abs(hemiRight[0] - hemiLeft[0])).toBeLessThanOrEqual(2);
+
+      // Case 3: Explicit material.envMap != null.
+      // material.envMapIntensity scales IBL linearly (once, NOT squared) and overrides scene.environmentIntensity.
+      const sceneMatEnv = new Scene();
+      sceneMatEnv.background = new Color(0x000000);
+      sceneMatEnv.environment = makeSolidCubeTexture(220, 220, 220);
+      sceneMatEnv.environmentIntensity = 0.2;
+      const matCube = makeSolidCubeTexture(220, 220, 220);
+      const leftMat1 = new MeshStandardMaterial({
+        color: 0xd0d0d0,
+        roughness: 1.0,
+        metalness: 0.0,
+      });
+      leftMat1.envMap = matCube;
+      leftMat1.envMapIntensity = 1.0;
+      const rightMat04 = new MeshStandardMaterial({
+        color: 0xd0d0d0,
+        roughness: 1.0,
+        metalness: 0.0,
+      });
+      rightMat04.envMap = matCube;
+      rightMat04.envMapIntensity = 0.4;
+      sceneMatEnv.add(mkSphere(leftMat1, -1.0));
+      sceneMatEnv.add(mkSphere(rightMat04, 1.0));
+
+      const pxMatEnv = await renderToRgba(renderer, sceneMatEnv, cam, size);
+      const matLeft = sampleRgba(pxMatEnv, size, 16, 32);
+      const matRight = sampleRgba(pxMatEnv, size, 48, 32);
+      expect(matLeft[0]).toBeGreaterThan(80);
+      // Linear 0.4x intensity in linear U8 RT (ratio ~0.40, NOT squared 0.16x).
+      const ratio = matRight[0] / matLeft[0];
+      expect(ratio).toBeGreaterThan(0.32);
+      expect(ratio).toBeLessThan(0.5);
       expect(getDroppedBuckets(renderer)).toBe(0);
     } finally {
       renderer.dispose();

@@ -6,9 +6,8 @@
 > World state or Editor mode. Pack builds call it as ordinary functions; the
 > exported mesh travels through the existing Pack, Catalog and Renderer owners.
 
-This package is the `forgeax-modeling` repository mounted as a required source
-submodule at `packages/modeling` of `forgeax-engine`. The Engine gitlink is the only
-version fact; the package is built, tested and published inside an Engine checkout.
+This package lives directly in the `forgeax-engine` monorepo at
+`packages/modeling`, and is built, tested, and published as part of the Engine workspace.
 
 ```mermaid
 flowchart LR

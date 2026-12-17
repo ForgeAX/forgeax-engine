@@ -15,15 +15,13 @@ export type Webgl2App =
  */
 export async function bootWebgl2App(): Promise<Webgl2App> {
   try {
-    const backend = await import('@forgeax/engine/rhi-wgpu');
-    await backend.ensureReady();
     const canvas = document.createElement('canvas');
     canvas.width = 320;
     canvas.height = 180;
     canvas.style.cssText =
       'position:fixed;right:8px;bottom:8px;width:160px;height:90px;border:1px solid #888';
     document.body.appendChild(canvas);
-    const created = await createApp(canvas, { rhi: backend.rhi }, forgeaxBundlerAdapter());
+    const created = await createApp(canvas, { renderBackend: 'webgl2' }, forgeaxBundlerAdapter());
     if (!created.ok)
       return {
         ok: false,

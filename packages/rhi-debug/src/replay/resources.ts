@@ -1,69 +1,58 @@
-import type {
-  BindGroup,
-  BindGroupLayout,
-  Blas,
-  Buffer,
-  CommandBuffer,
-  ComputePipeline,
-  PipelineLayout,
-  QuerySet,
-  RenderPipeline,
-  RhiCommandEncoder,
-  RhiComputePassEncoder,
-  RhiDevice,
-  RhiError,
-  RhiRenderPassEncoder,
-  Sampler,
-  ShaderModule,
-  Texture,
-  TextureView,
-  Tlas,
-} from '@forgeax/engine-rhi';
+/// <reference types="@webgpu/types" />
+
 import { ok, type Result } from '@forgeax/engine-types';
 import { debugFailure, type RhiDebugError } from '../errors';
 import type { EventKind } from '../protocol/types';
+import type { GPUBlas, GPUTlas, RecordableGPUCommandEncoder } from '../ray-query';
 
-/** Each physical replay tag determines exactly one native value type. */
+/** Each physical replay tag determines exactly one native WebGPU/wgpu value type. */
 export interface ReplayResourceValues {
-  readonly buffer: Buffer;
-  readonly texture: Texture;
-  readonly 'query-set': QuerySet;
-  readonly blas: Blas;
-  readonly tlas: Tlas;
-  readonly 'texture-view': TextureView;
-  readonly sampler: Sampler;
-  readonly 'shader-module': ShaderModule;
-  readonly 'render-pipeline': RenderPipeline;
-  readonly 'compute-pipeline': ComputePipeline;
-  readonly 'bind-group': BindGroup;
-  readonly 'bind-group-layout': BindGroupLayout;
-  readonly 'pipeline-layout': PipelineLayout;
-  readonly command: RhiCommandEncoder;
-  readonly 'command-buffer': CommandBuffer;
-  readonly 'render-pass': RhiRenderPassEncoder;
-  readonly 'compute-pass': RhiComputePassEncoder;
+  readonly buffer: GPUBuffer;
+  readonly texture: GPUTexture;
+  readonly 'query-set': GPUQuerySet;
+  readonly blas: GPUBlas;
+  readonly tlas: GPUTlas;
+  readonly 'texture-view': GPUTextureView;
+  readonly sampler: GPUSampler;
+  readonly 'shader-module': GPUShaderModule;
+  readonly 'render-pipeline': GPURenderPipeline;
+  readonly 'compute-pipeline': GPUComputePipeline;
+  readonly 'bind-group': GPUBindGroup;
+  readonly 'bind-group-layout': GPUBindGroupLayout;
+  readonly 'pipeline-layout': GPUPipelineLayout;
+  readonly command: RecordableGPUCommandEncoder;
+  readonly 'command-buffer': GPUCommandBuffer;
+  readonly 'render-pass': GPURenderPassEncoder;
+  readonly 'compute-pass': GPUComputePassEncoder;
 }
 
 export type ReplayResource = {
   [K in keyof ReplayResourceValues]: { readonly kind: K; readonly value: ReplayResourceValues[K] };
 }[keyof ReplayResourceValues];
 
-/** Destroys the GPU object a resource owns; `undefined` for kinds the device never destroys. */
-export function destroyReplayResource(
-  device: RhiDevice,
-  resource: ReplayResource,
-): Result<void, RhiError> | undefined {
+/** Destroys the GPU object a resource owns; `undefined` for non-destroyable WebGPU objects. */
+export function destroyReplayResource(resource: ReplayResource): Result<void, string> | undefined {
   switch (resource.kind) {
     case 'buffer':
-      return device.destroyBuffer(resource.value);
     case 'texture':
-      return device.destroyTexture(resource.value);
     case 'query-set':
-      return device.destroyQuerySet(resource.value);
     case 'blas':
-      return device.destroyBlas(resource.value);
     case 'tlas':
-      return device.destroyTlas(resource.value);
+      try {
+        resource.value.destroy();
+        return ok(undefined);
+      } catch (cause) {
+        return {
+          ok: false,
+          error: cause instanceof Error ? cause.message : String(cause),
+          unwrap() {
+            throw new Error(this.error);
+          },
+          unwrapOr(fallback) {
+            return fallback;
+          },
+        };
+      }
     case 'texture-view':
     case 'sampler':
     case 'shader-module':
@@ -92,10 +81,7 @@ export class ResourceTable {
   private disposed = false;
   private currentGeneration: number;
 
-  constructor(
-    private readonly device: RhiDevice,
-    generation = 0,
-  ) {
+  constructor(generation = 0) {
     this.currentGeneration = generation;
   }
 
@@ -176,9 +162,10 @@ export class ResourceTable {
     let firstFailure: Result<never, RhiDebugError> | undefined;
     for (const entry of this.entries.values()) {
       if (!selected(entry)) continue;
-      const result = destroyReplayResource(this.device, entry.resource);
-      if (result !== undefined && !result.ok && firstFailure === undefined)
-        firstFailure = resourceDisposeFailure(entry.resourceId, result.error.code);
+      const result = destroyReplayResource(entry.resource);
+      if (result !== undefined && !result.ok && firstFailure === undefined) {
+        firstFailure = resourceDisposeFailure(entry.resourceId, result.error);
+      }
     }
     return firstFailure ?? ok(undefined);
   }

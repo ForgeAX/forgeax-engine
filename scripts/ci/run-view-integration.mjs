@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, resolve } from 'node:path';
@@ -8,6 +7,7 @@ import {
   engineWithoutViewRequired,
   unchangedModuleEdges,
 } from './ci-input-changes.mjs';
+import { isRetryableOutput, runBrowserCommand } from './run-browser-gate-with-retry.mjs';
 import { collectViewBackendDiagnostics } from './view-backend-diagnostics.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
@@ -56,9 +56,8 @@ const steps = [
     'node',
     [
       '--test',
-      'scripts/forgeax/__tests__/sdk-view.test.mjs',
-      'scripts/forgeax/__tests__/sdk-source.test.mjs',
-      'scripts/forgeax/__tests__/sdk-stage.test.mjs',
+      'scripts/forgeax/__tests__/engine-view.test.mjs',
+      'scripts/forgeax/__tests__/engine-stage.test.mjs',
     ],
   ],
   ['contracts', 'node', ['scripts/ci/verify-view-dependency-identity.mjs']],
@@ -229,30 +228,44 @@ for (const [owner, file, args, env = {}] of selected) {
   const viewProbe = args[0]?.startsWith('tools/view/scripts/verify-');
   const [command, ...prefix] =
     file === 'pnpm' ? pnpmCommand() : [file === 'node' ? process.execPath : file];
-  const result = spawnSync(
-    command,
-    [...prefix, ...(viewProbe ? [args[0].replace('tools/view/', ''), ...args.slice(1)] : args)],
-    {
-      cwd: viewProbe ? resolve(root, 'tools/view') : root,
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        ...env,
-        ...(cache !== undefined && cacheOwners.has(owner)
-          ? { FORGEAX_BUILD_CACHE_DIR: cache }
-          : {}),
-        FORGEAX_VIEW_ADDITIONAL_PAGES: '["rhi-debug","profiler"]',
-        FORGEAX_SKIP_HARNESS_SYNC: '1',
+  const attempt = () =>
+    runBrowserCommand(
+      [
+        command,
+        ...prefix,
+        ...(viewProbe ? [args[0].replace('tools/view/', ''), ...args.slice(1)] : args),
+      ],
+      {
+        cwd: viewProbe ? resolve(root, 'tools/view') : root,
+        label: owner,
+        env: {
+          ...process.env,
+          ...env,
+          ...(cache !== undefined && cacheOwners.has(owner)
+            ? { FORGEAX_BUILD_CACHE_DIR: cache }
+            : {}),
+          FORGEAX_VIEW_ADDITIONAL_PAGES: '["rhi-debug","profiler"]',
+          FORGEAX_SKIP_HARNESS_SYNC: '1',
+        },
       },
-    },
-  );
+    );
+  let result = await attempt();
+  if (
+    result.status !== 0 &&
+    !result.cancelled &&
+    isRetryableOutput('view-integration', result.output)
+  ) {
+    console.error(
+      '::warning::View integration: the browser GPU process exited during this stage; retrying it once with a fresh browser',
+    );
+    result = await attempt();
+  }
   console.log(
     JSON.stringify({
       stage: [file, ...args].join(' '),
       seconds: (performance.now() - start) / 1000,
       exitCode: result.status,
       signal: result.signal,
-      spawnError: result.error?.message,
       candidate,
       owner,
     }),

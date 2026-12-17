@@ -1,4 +1,4 @@
-import { writeBrowserClipboard } from '@forgeax/engine/host/platform';
+import { writeBrowserClipboard } from '@forgeax/engine/devkit/host/platform';
 import { t, subscribeLocale } from './i18n/index.ts';
 const ENGINE_FATAL_ID = 'forgeax-fatal';
 const BANNER_CLASS = 'fx-engine-fatal-banner';

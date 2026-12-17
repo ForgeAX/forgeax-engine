@@ -1,18 +1,20 @@
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import {
+  BarrelDistortion,
+  Camera,
+  Materials,
+  MeshFilter,
+  MeshRenderer,
+  perspective,
+} from '@forgeax/engine-render';
 import { Name, registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { assert, expect, it, vi } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { basisImages } from '../../../app/__tests__/render-worker-basis-data';
-import { loadRhiPack } from '../assembly/backend-contract';
-import { createRenderer, exposeRenderer } from '../assembly/factory';
-import { Camera, MeshFilter, MeshRenderer } from '../components';
-import { BarrelDistortion } from '../components/barrel-distortion';
-import { perspective } from '../components/camera';
-import { Materials } from '../materials';
+import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim';
 
 it.each([
   'projected',
@@ -47,26 +49,25 @@ it.each([
     },
     unconfigure() {},
   };
-  const implementation = await createRenderer(
+  const constructed = await constructRuntimeRendererHost(
     { width: 64, height: 64, getContext: () => context },
-    {},
-    { shaderManifestUrl: manifest, prepareShaderProgramCompiler },
-    loadRhiPack(
-      webgpu,
-      loss === 'native'
-        ? undefined
-        : {
+    loss === 'native'
+      ? {}
+      : {
+          deviceFaults: {
             deviceLost: () =>
               new Promise((resolve) => {
                 lose = () => resolve({ reason: 'unknown', message: 'encoded texture recovery' });
               }),
           },
-    ),
+        },
+    { shaderManifestUrl: manifest, prepareShaderProgramCompiler },
   );
-  assert((await implementation.initialization).ok);
-  implementation.onError((error) => failures.push(error));
-  const renderer = exposeRenderer(implementation),
-    assets = implementation.assetRegistry;
+  assert(constructed.ok, constructed.ok ? undefined : JSON.stringify(constructed.error));
+  assert((await constructed.value.initialization).ok);
+  const renderer = constructed.value.renderer,
+    assets = constructed.value.assets;
+  renderer.onError((error) => failures.push(error));
   const world = new World({ assets });
   registerPropagateTransforms(world);
   const attached = renderer.attach(world);
@@ -234,7 +235,13 @@ it.each([
         await expectDisplayPixel('green');
       }
       expect(
-        failures.filter((error) => (error as { code?: string }).code === 'device-lost'),
+        failures.filter((error) => {
+          const rec = error as {
+            readonly code?: string;
+            readonly detail?: { readonly cause?: { readonly code?: string } };
+          };
+          return rec.code === 'device-lost' || rec.detail?.cause?.code === 'device-lost';
+        }),
       ).toHaveLength(3);
       failures.length = 0;
       assert(device);
@@ -246,11 +253,17 @@ it.each([
       const create = lostDevice.createBuffer.bind(lostDevice);
       const spy = vi.spyOn(lostDevice, 'createBuffer').mockImplementation((descriptor) => {
         const buffer = create(descriptor);
-        const readyMap = descriptor.label?.startsWith('render-target-readback.')
-          ? mapped
-          : descriptor.label === 'linear-hdr-observation-readback'
-            ? hdrMapped
-            : undefined;
+        const isKernelReadback =
+          descriptor.label === 'kernel.ticket-readback' ||
+          descriptor.label?.startsWith('kernel.readback.') === true;
+        const readyMap =
+          descriptor.label?.startsWith('render-target-readback.') ||
+          (isKernelReadback && descriptor.size === 64 * 256)
+            ? mapped
+            : descriptor.label === 'linear-hdr-observation-readback' ||
+                (isKernelReadback && descriptor.size === 64 * 512)
+              ? hdrMapped
+              : undefined;
         if (readyMap === undefined) return buffer;
         const nativeMap = buffer.mapAsync.bind(buffer);
         vi.spyOn(buffer, 'mapAsync').mockImplementation(async (...args) => {
@@ -501,7 +514,7 @@ it.each([
         assert(submitted.ok);
         expect(renderer.inspect().frame.pendingCompletionCount).toBe(1);
         const observed = renderer.observe(submitted.value, { include: ['linear-hdr'] });
-        assert((await renderer.dispose()).ok);
+        await renderer.dispose();
         await expect(observed).resolves.toMatchObject({ ok: false });
         await expect(submitted.value.completed).resolves.toMatchObject({ ok: false });
       } finally {
@@ -509,11 +522,13 @@ it.each([
         closeGate.resolve();
       }
     }
-    expect(failures).toMatchObject([{ code: 'device-lost' }]);
+    expect(failures).toMatchObject([
+      { code: 'device-operation-failed', detail: { cause: { code: 'device-lost' } } },
+    ]);
   } finally {
     deliverMap.resolve();
     deliverFences.resolve();
-    assert((await renderer.dispose()).ok);
+    await renderer.dispose();
     target?.destroy();
     URL.revokeObjectURL(manifest);
   }

@@ -1,5 +1,5 @@
 import type { ComponentSchema, EntityHandle, SchemaOf, ShapeOf, World } from '@forgeax/engine-ecs';
-import { readMutationEpoch, readRenderArrayView } from '@forgeax/engine-ecs/projection';
+import { readRenderArrayView } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { mat4, vec3 } from '@forgeax/engine-math';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
@@ -141,35 +141,6 @@ function validatePlanarReflection(
     )
   )
     throw new PlanarReflectionInvalidError('angleFade');
-}
-
-/** A local submission reads its World camera columns once for declarations and extraction. */
-export class SubmissionCameras implements EnvironmentCameraReader {
-  private world: World | undefined;
-  private epoch: number | undefined;
-  private key: string | undefined;
-  private snapshots: CameraSnapshot[] | undefined;
-
-  readCameras(world: World, extract: () => CameraSnapshot[], key?: string): CameraSnapshot[] {
-    const epoch = readMutationEpoch(world);
-    if (
-      this.snapshots !== undefined &&
-      this.world === world &&
-      this.epoch === epoch &&
-      this.key === key
-    )
-      return this.snapshots;
-    const snapshots = extract();
-    this.world = world;
-    this.epoch = epoch;
-    this.key = key;
-    this.snapshots = snapshots;
-    return snapshots;
-  }
-
-  release(): void {
-    this.world = this.snapshots = undefined;
-  }
 }
 
 /** Camera projections belong to the source reader; nested hits retain their ECS dependencies. */

@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 // smoke-coverage-gate.mjs - charter proposition 6 double-layer gate
 // (feat-20260510-smoke-architecture-redesign D-P3 / AC-11 / III-1 +
-//  feat-20260511-rhi-wgpu-impl M4 / w26 wgpu-wasm variant extension).
+//  feat-20260511-rhi-wgpu-impl M4 / w26 render-wasm variant extension).
 //
 // SCOPE:
 //   - apps/hello/triangle/scripts/smoke-dawn.mjs (rhi-webgpu variant; original
 //     scope from feat-20260510-smoke-architecture-redesign).
-//   bug-20260610: smoke-wgpu-wasm.mjs was deleted because rhi-wgpu became a
-//   browser-only WebGL2 fallback (wgpu-wasm Cargo.toml drops BROWSER_WEBGPU,
+//   bug-20260610: smoke-render-wasm.mjs was deleted because rhi-wgpu became a
+//   browser-only WebGL2 fallback (render-wasm Cargo.toml drops BROWSER_WEBGPU,
 //   adapter.ts removes the navigator.gpu fast path). dawn-node has no GL
-//   adapter, so the wgpu-wasm variant cannot acquire a backend by design.
+//   adapter, so the render-wasm variant cannot acquire a backend by design.
 //   Browser coverage of rhi-wgpu lives in
-//   packages/runtime/__tests__/renderer-wgpu-wasm.browser.test.ts.
+//   packages/runtime/__tests__/renderer-render-wasm.browser.test.ts.
 //   hello-cube smoke is NOT in this gate.
 //
 // CHARTER_PROP_6: simulation coverage != real usability. The gate enforces
@@ -228,7 +228,7 @@ if (!deltaFailed && !zetaFailed) {
   console.error(`FAIL ${failed.length} / ${results.length} checks failed`);
   console.error(`  rerun: pnpm --filter @forgeax/hello-triangle exec node scripts/smoke-coverage-gate.mjs`);
   console.error(
-    `  hint: see plan-strategy section 2 D-P3 + AGENTS.md section verify GPU smoke gate (delta+zeta gate) + plan-strategy D-P5 wgpu-wasm variant`,
+    `  hint: see plan-strategy section 2 D-P3 + AGENTS.md section verify GPU smoke gate (delta+zeta gate) + plan-strategy D-P5 render-wasm variant`,
   );
   process.exit(1);
 }

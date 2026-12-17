@@ -6,7 +6,6 @@ export const TOOL_OWNERS = new Map([
   ['vfx-compiler', 'Offline VFX program compiler'],
   ['vite-plugin-pack', 'Explicit Vite asset adapter'],
   ['vite-plugin-shader', 'Explicit Vite shader adapter'],
-  ['vite-plugin-rhi-debug', 'Explicit Vite capture transport'],
 ]);
 
 // The program compiler is portable. Only these file/process adapters own Node inputs.
@@ -24,6 +23,8 @@ export const NODE_TOOL_ENTRIES = new Map([
 const PORTABLE_SHADER_PROGRAM_EXPORTS = new Set([
   '@forgeax/engine-shader-compiler/program',
   '@forgeax/engine/shader-compiler/program',
+  '@forgeax/engine-shader-compiler/naga',
+  '@forgeax/engine/shader-compiler/naga',
 ]);
 
 export const HOST_ENVIRONMENT_ENTRIES = new Map([
@@ -48,9 +49,8 @@ export const HOST_ENVIRONMENT_ENTRIES = new Map([
 ]);
 
 export const NODE_SOURCE_SCOPES = new Map([
-  ['packages/rhi-wgpu-native/src/', 'Explicit opt-in Node native GPU backend'],
   ['packages/render-kernel/src/desktop/', 'Explicit opt-in Node native wgpu render thread backend'],
-  ['packages/dawn-node/src/', 'Explicit Node GPU provider'],
+  ['packages/rhi-debug/src/vite/', 'Explicit Vite capture transport export'],
   ['packages/modeling/src/tools/', 'Explicit Node modeling tool entry'],
 ]);
 
@@ -67,10 +67,39 @@ export const SOURCE_ASSET_PRODUCERS = new Map([
     'packages/shader/src/embedded-wgsl.ts',
     'Shader tsup text loader embeds standalone runtime WGSL',
   ],
+  [
+    'packages/shader/src/hzb-ssr-ssao-wgsl.ts',
+    'Shader tsup text loader owns HZB, SSR and SSAO WGSL inlining',
+  ],
+  [
+    'packages/shader/src/atmosphere-source.ts',
+    'Shader tsup text loader owns atmosphere WGSL inlining',
+  ],
+  [
+    'packages/shader/src/standard-output-source.ts',
+    'Shader tsup text loader owns standard-output WGSL inlining',
+  ],
+  [
+    'packages/shader/src/subsurface-source.ts',
+    'Shader tsup text loader owns subsurface WGSL inlining',
+  ],
   ['packages/shader/src/tsr-source.ts', 'Shader tsup text loader owns TSR WGSL inlining'],
+  [
+    'packages/shader/src/surface-host-source.ts',
+    'Shader tsup text loader owns canonical surface-host WGSL inlining',
+  ],
+  [
+    'packages/shader/src/kernel/pipeline-wgsl-assets.ts',
+    'Shader tsup text loader owns render-kernel pipeline WGSL asset inlining',
+  ],
+  [
+    'packages/shader/src/render-wgsl-assets.ts',
+    'Shader tsup text loader owns render package WGSL asset inlining',
+  ],
 ]);
 
 export const TOOL_SOURCE_SCOPES = new Map([
+  ['packages/rhi-debug/src/vite/', 'Explicit Vite capture transport export'],
   ['packages/three/src/build/', 'Explicit offline Three material cooker export'],
 ]);
 
@@ -111,6 +140,14 @@ export const TOOL_SOURCE_ENTRIES = new Map([
 
 export const MIXED_TOOL_DEPENDENCIES = new Map([
   [
+    'rhi-debug',
+    {
+      dependencies: new Set(['vite']),
+      reason:
+        'Only the explicit ./vite subpath serves Vite dev-server capture uploads; runtime and browser entries remain Vite-free.',
+    },
+  ],
+  [
     'runtime',
     {
       dependencies: new Set(['@forgeax/engine-shader-compiler']),
@@ -140,9 +177,7 @@ const PACK_NODE_EXPORTS = new Set([
   'build',
   'cli-asset',
   'native-cooker',
-  'resolve',
   'scanner',
-  'schema-build',
   'source-node',
 ]);
 
@@ -189,7 +224,91 @@ export function isBuildTool(specifier) {
     /^@forgeax\/engine-vite-plugin-/.test(specifier) ||
     TOOL_OWNERS.has(engineOwner) ||
     (engineOwner === 'shader-compiler' && !PORTABLE_SHADER_PROGRAM_EXPORTS.has(specifier)) ||
+    /^@forgeax\/engine(?:-|\/)rhi-debug\/vite(?:\/|$)/.test(specifier) ||
     /^@forgeax\/engine(?:-|\/)three\/build(?:\/|$)/.test(specifier) ||
     specifier.startsWith('virtual:')
   );
+}
+
+const ENGINE_DEPENDENCY_SPECIFIER = /^@forgeax\/engine(?:-|\/|$)/;
+const GEOMETRY_WASM_FORBIDDEN_PATTERN =
+  /modeling_kernel(?:_poly)?\.wasm|@forgeax\/modeling-kernel\/wasm|@forgeax\/modeling-kernel-wasm/;
+const POLY_FULL_WASM_FORBIDDEN_PATTERN =
+  /(?:^|[^_A-Za-z0-9])modeling_kernel\.wasm(?:\.gz)?(?![_A-Za-z0-9])|@forgeax\/modeling-kernel\/wasm(?!\/poly)/;
+
+export function checkModelingKernelManifestBoundary(name, manifest) {
+  if (name !== 'modeling-kernel' && manifest.name !== '@forgeax/modeling-kernel') return [];
+  const violations = [];
+  for (const field of [
+    'dependencies',
+    'optionalDependencies',
+    'peerDependencies',
+    'bundledDependencies',
+  ]) {
+    const raw = manifest[field];
+    const entries = Array.isArray(raw)
+      ? raw
+      : raw !== null && typeof raw === 'object'
+        ? Object.keys(raw)
+        : [];
+    for (const dependency of entries) {
+      if (ENGINE_DEPENDENCY_SPECIFIER.test(dependency)) {
+        violations.push({
+          file: `packages/${name}/package.json`,
+          line: 1,
+          code: 'modeling-kernel-engine-dependency',
+          message: `${dependency} must not be declared in @forgeax/modeling-kernel (${field}); modeling-kernel must stay engine-agnostic.`,
+        });
+      }
+    }
+  }
+  return violations;
+}
+
+export function isModelingKernelFile(file) {
+  return file.startsWith('packages/modeling-kernel/');
+}
+
+export function isGeometryPackageFile(file) {
+  return file.startsWith('packages/geometry/');
+}
+
+export function isGeometryWasmIsolatedFile(file) {
+  return (
+    isGeometryPackageFile(file) ||
+    file === 'packages/modeling-kernel/src/geometry.ts' ||
+    /^packages\/modeling-kernel\/dist\/geometry(?:\.|\/)/.test(file)
+  );
+}
+
+export function isForbiddenModelingKernelImport(specifier) {
+  return ENGINE_DEPENDENCY_SPECIFIER.test(specifier);
+}
+
+export function isForbiddenGeometryRootKernelImport(specifier) {
+  return specifier === '@forgeax/modeling-kernel';
+}
+
+export function findGeometryWasmReferenceLine(source) {
+  const lines = source.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    if (GEOMETRY_WASM_FORBIDDEN_PATTERN.test(lines[index])) return index + 1;
+  }
+  return undefined;
+}
+
+export function isPolyWasmIsolatedFile(file) {
+  return (
+    file === 'packages/modeling-kernel/src/wasm-poly.ts' ||
+    file === 'packages/modeling-kernel/wasm-poly-node.mjs' ||
+    /^packages\/modeling-kernel\/dist\/wasm-poly(?:\.|\/)/.test(file)
+  );
+}
+
+export function findPolyFullWasmReferenceLine(source) {
+  const lines = source.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    if (POLY_FULL_WASM_FORBIDDEN_PATTERN.test(lines[index])) return index + 1;
+  }
+  return undefined;
 }

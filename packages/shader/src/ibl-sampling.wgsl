@@ -127,11 +127,22 @@ fn projectSpecularRadiance(
   ).single;
 }
 
-// Three r184 EnvironmentNode: rough surfaces approach the normal instead of
-// collecting radiance from behind their tangent plane at grazing view angles.
+// UE 5.8.1 / Frostbite off-specular peak direction for isotropic GGX IBL:
+// lerp(N, R, (1 - r^2) * (sqrt(1 - r^2) + r^2)).
 fn environmentReflectionDirection(normal: vec3<f32>, view: vec3<f32>, roughness: f32) -> vec3<f32> {
-  let r2 = roughness * roughness;
-  return normalize(mix(reflect(-view, normal), normal, r2 * r2));
+  let r = clamp(roughness, 0.0, 1.0);
+  let r2 = r * r;
+  let oneMinusR2 = clamp(1.0 - r2, 0.0, 1.0);
+  let offLerp = oneMinusR2 * (sqrt(oneMinusR2) + r2);
+  return normalize(mix(normal, reflect(-view, normal), offLerp));
+}
+
+// Anisotropic off-specular peak direction: mix(N, R, 1 - r^4) avoids
+// over-pulling bent anisotropic reflections toward N.
+fn environmentAnisotropicReflectionDirection(normal: vec3<f32>, view: vec3<f32>, roughness: f32) -> vec3<f32> {
+  let r = clamp(roughness, 0.0, 1.0);
+  let r2 = r * r;
+  return normalize(mix(normal, reflect(-view, normal), clamp(1.0 - r2 * r2, 0.0, 1.0)));
 }
 
 fn sampleIblRadiance(

@@ -1,6 +1,6 @@
-import type { RhiDevice } from '@forgeax/engine-rhi';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import type { RhiDevice } from './test-rhi-types.fixture';
 import { tsrFeedback as createFeedback } from './tsr-feedback';
 import { verifyTsrFlickerLuma } from './tsr-flicker-luma.fixture';
 import { verifyTsrGeometry } from './tsr-geometry.fixture';

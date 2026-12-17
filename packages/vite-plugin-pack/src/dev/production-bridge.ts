@@ -22,7 +22,7 @@ import {
   type Result,
   type RuntimeAssetBinding,
 } from '@forgeax/engine-types';
-import { createPluginPackFailure } from '../errors.js';
+import { createPluginPackFailure, logWorkspaceTiming } from '../errors.js';
 import {
   createProductionSession,
   type ProductionDeclaration,
@@ -225,13 +225,12 @@ export function createProductionBridge(context: ProductionBridgeContext): Produc
     stage: string,
     startedAt: number,
     detail: Record<string, unknown> = {},
-  ): void => {
-    if (process.env.FORGEAX_WORKSPACE_TIMING !== '1') return;
-    console.error(
-      '[forgeax.pack-startup.timing]',
-      JSON.stringify({ stage, elapsedMs: Math.round(performance.now() - startedAt), ...detail }),
-    );
-  };
+  ): void =>
+    logWorkspaceTiming('[forgeax.pack-startup.timing]', {
+      stage,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      ...detail,
+    });
   const createCandidateState = (
     catalogProjection: CatalogInventory,
   ): PluginServerProjectionState => {

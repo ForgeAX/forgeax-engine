@@ -53,7 +53,6 @@ stock Water 每 fragment 重算完整 Gerstner normal；source Body 拥有 heigh
 
 1. RectAreaLight 是单面矩形光，width/height 定尺寸。sourceTexture 接任意尺寸2D TextureAsset：rgba8/bgra8 sRGB/linear、r8、裁到[0,1]的rgba16float/rgba32float 走 CPU projection；KTX2 BC/ETC2/ASTC 从 level0 GPU 重采样，需 compute/匹配 compression feature，否则一次 feature-not-enabled 并 white slice。像 Unreal SourceTexture 影响 diffuse/specular。u 沿 local +X，无 handle 为 uniform emission。发光 quad 图像需自行显示，light 不画自身。
 2. Point/Spot/Rect 都可绑 iesProfile。Point/Rect 取 Transform orientation（+Z polar、+X向+Y azimuth），Rect 按 center-to-receiver 调制 LTC。Spot 保留 direction/rollDeg/可选 cookie TextureAsset。IES 形状独立于遮挡阴影，可让 pedestal lamp 向下 emission 为零。格式/capacity/limits 见 [IES](../../packages/render/README.md#ies-directional-emission)。
-3. LightProbe 声明27个 irradiance 值和 radius，GPU slots/LTC/probe registry 非 public API。
 
 author/publish/admit/accept/verify 是证据阶段。IES build-time cook IesProfileAsset，runtime GUID load。按 code/detail/hint 回 producer rebuild，fallback 不算 verification。
 
@@ -193,7 +192,7 @@ object space 随 mesh，world space 固定世界。triplanar 拒 alpha mask/不�
 
 坐标 set/transform 跟随具名 slot，glTF/Pack/runtime extract/PBR 同数据。render target/probe 消费 Renderer 公开 RenderTargetTextureSource，精确 dimension/mip view 绑 slot，不是 asset handle/app texture registry。3d/2d-array target 对应 texture_3d/texture_2d_array；采 target 的材质不进入该 target 自身 capture。probe 用 renderer-selected probe、roughness mip、local box projection、Skylight irradiance fallback。matching FrameReceipt.completed resolve 后读 pixels。
 
-mesh Three VideoTexture 映射为 material texture（baseColor/emissive/texture_external root param）上的 VideoAsset，同 renderable 加 VideoPlayer playing/loop。asset add assets/clip.mp4 支持 mp4/m4v/webm/ogv，container 流式不 inline，或 runtime create kind:video/url。DOM realm 安装 graphics-extras installDomVideoSourceProvider(world)，创建 muted inline video、跟随 Player。默认 Engine Worker 已装 installWorkerVideoSourceProvider，page 拥有 video，每 consumer 一 frame in-flight，传 VideoFrame。Worker 不调 DOM installer（video-dom-unavailable）；provider.status 查 autoplay-blocked/load-failed，手势调用 resume。
+mesh Three VideoTexture 映射为 material texture（baseColor/emissive/texture_external root param）上的 VideoAsset，同 renderable 加 VideoPlayer playing/loop。asset add assets/clip.mp4 支持 mp4/m4v/webm/ogv，container 流式不 inline，或 runtime create kind:video/url。DOM realm 安装 assets-runtime installDomVideoSourceProvider(world)，创建 muted inline video、跟随 Player。默认 Engine Worker 已装 installWorkerVideoSourceProvider，page 拥有 video，每 consumer 一 frame in-flight，传 VideoFrame。Worker 不调 DOM installer（video-dom-unavailable）；provider.status 查 autoplay-blocked/load-failed，手势调用 resume。
 
 caller GPUTexture/video 用 renderer.importTexture，source 绑 assets.update(materialHandle,{values:{slot:source}})。普通 slot 复制 video frame，零复制用 texture_external root param。更新 loaded handle 或 assets.copy 保留 admitted program contract，从 detached payload 新建不能转 cooked projection。按 external-texture-invalid/state-invalid 的 detail.reason 分支，见 [external textures](../../packages/render/README.md#external-textures)。
 

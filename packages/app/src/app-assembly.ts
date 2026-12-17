@@ -2,15 +2,15 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { stepRetainedBytes } from '@forgeax/engine-assets-runtime/internal';
 import type { AudioBackend } from '@forgeax/engine-audio';
-import type { DebugDrawSource } from '@forgeax/engine-debug-draw';
 import { createWorldContext, type World } from '@forgeax/engine-ecs';
 import type { InputBackend } from '@forgeax/engine-input';
 import type { Platform } from '@forgeax/engine-platform';
 import type { Context, Fiber, Plugin } from '@forgeax/engine-plugin';
 import type { FrameReceipt, RenderError, Renderer, RenderFrameInput } from '@forgeax/engine-render';
-import { RhiError } from '@forgeax/engine-rhi';
+import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from './assets-runtime-assembly';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
+import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from './asset-runtime-catalog';
 import type { BrowserFrameCompleted, BrowserFrameSubmitted } from './browser-frame-signal';
 import { AppError, makeAppError } from './errors';
 import {
@@ -23,9 +23,9 @@ import {
 } from './execution';
 import { createLocalExecutionControl } from './execution/control';
 import { createLocalHdrFrameObserver } from './execution/hdr-frame-observation';
-import { withFrameReceiptEvidence } from './execution/protocol';
+import { withCompletedFrameEvidence, withFrameReceiptEvidence } from './execution/protocol';
 import { projectComponentIntrospection } from './internal/component-introspection';
-import { assetProfilePlugins, type EngineProfileBase } from './internal/engine-profile-common';
+import { assetProfilePlugins, type EngineProfileBase } from './internal/engine-profile';
 import { ErrorFanoutRegistry } from './internal/error-fanout';
 import { createFrameLoop } from './internal/frame-loop';
 import { remoteServerPlugin } from './internal/remote-server-plugin';
@@ -99,24 +99,26 @@ export async function startRemoteServer(
   return undefined;
 }
 
-function makeLocalExecutionControl(
+export function makeLocalExecutionControl(
   world: World,
   audioBackend: AudioBackend | undefined,
   frameInspection: FrameInspectionRef,
+  execution?: {
+    readonly capabilities: import('./execution/types').ExecutionCapabilities;
+    readonly selection: import('./execution/types').ExecutionSelection;
+  },
+  renderer?: Renderer,
 ) {
-  const caps = unavailableExecutionCapabilities('local assembly');
-  return createLocalExecutionControl(
-    createExecutionReport(
-      caps,
-      selectExecutionWorkers({ workers: { engine: false }, capabilities: caps }).unwrap(),
-      world.execution,
-    ),
-    {
-      ...(audioBackend === undefined ? {} : { audio: () => audioBackend.getState() }),
-      world: () => world.execution,
-      frame: () => frameInspection.current(),
-    },
-  );
+  const caps = execution?.capabilities ?? unavailableExecutionCapabilities('local assembly');
+  const selection =
+    execution?.selection ??
+    selectExecutionWorkers({ workers: { engine: false }, capabilities: caps }).unwrap();
+  return createLocalExecutionControl(createExecutionReport(caps, selection, world.execution), {
+    ...(audioBackend === undefined ? {} : { audio: () => audioBackend.getState() }),
+    world: () => world.execution,
+    frame: () => frameInspection.current(),
+    ...(renderer === undefined ? {} : { renderer: () => renderer }),
+  });
 }
 
 export async function createAppFromAssemble(
@@ -170,6 +172,8 @@ export async function createAppFromAssemble(
     args.world,
     assembledAudioBackend,
     frameInspection,
+    undefined,
+    args.renderer,
   );
   const remoteHandle = shouldStartRemote
     ? await startRemoteServer(
@@ -298,7 +302,8 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
   );
   let lastError: AppDispatchError | undefined;
   const execution =
-    args.executionControl ?? makeLocalExecutionControl(world, audioBackend, frameInspection);
+    args.executionControl ??
+    makeLocalExecutionControl(world, audioBackend, frameInspection, undefined, renderer);
 
   function dispatch(e: AppDispatchError): void {
     lastError = e;
@@ -371,28 +376,18 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
   if (args.onFrameCompleted !== undefined) {
     Object.assign(loopOpts, {
       onCompleted: (receipt: FrameReceipt) =>
-        args.onFrameCompleted?.({
-          frameId: receipt.frameId,
-          deviceGeneration: receipt.deviceGeneration,
-          ...(receipt.profileFrame === undefined ? {} : { profileFrame: receipt.profileFrame }),
-          ...(receipt.shadowWorkload === undefined
-            ? {}
-            : { shadowWorkload: receipt.shadowWorkload }),
-          // A receipt produced by the current Render contract always carries
-          // presentation. If a legacy adapter omits it, do not turn an
-          // unproven frame into startup success.
-          ...(receipt.configurationRevision === undefined
-            ? {}
-            : { configurationRevision: receipt.configurationRevision }),
-          presentation: receipt.presentation ?? 'pending',
-          ...(receipt.barrelDistortion === undefined
-            ? {}
-            : { barrelDistortion: receipt.barrelDistortion }),
-          ...(receipt.presentation !== 'pending' || receipt.presentationPendingReason === undefined
-            ? {}
-            : { presentationPendingReason: receipt.presentationPendingReason }),
-          worldIdentity: world.identity,
-        }),
+        args.onFrameCompleted?.(
+          withCompletedFrameEvidence(
+            {
+              frameId: receipt.frameId,
+              deviceGeneration: receipt.deviceGeneration,
+              ...(receipt.profileFrame === undefined ? {} : { profileFrame: receipt.profileFrame }),
+              presentation: receipt.presentation ?? 'pending',
+              worldIdentity: world.identity,
+            },
+            receipt,
+          ),
+        ),
     });
   }
   const loop = createFrameLoop(loopOpts);

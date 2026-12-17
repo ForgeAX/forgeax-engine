@@ -1,8 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, utimes } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { dirname } from 'node:path';
-import { processAlive } from './backend-lifetime.js';
+import {
+  errnoCode,
+  fileAgeMs,
+  processAlive,
+  removeFileIfExact,
+  sleepWithSignal,
+  tryCreateExclusiveFile,
+} from './file-lock.js';
 
 /** The process that holds a project's play lock. */
 export interface PlayLockHolder {
@@ -63,10 +70,6 @@ const UNREADABLE_STALE_MS = 5_000;
 const TRANSIENT_RETRIES = 10;
 const TRANSIENT_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
-function errorCode(error: unknown): string | undefined {
-  return (error as NodeJS.ErrnoException | undefined)?.code;
-}
-
 type HolderRead =
   | { readonly kind: 'holder'; readonly holder: PlayLockHolder; readonly text: string }
   | { readonly kind: 'unreadable'; readonly text: string }
@@ -77,7 +80,7 @@ async function readHolder(path: string): Promise<HolderRead> {
   try {
     text = await readFile(path, 'utf8');
   } catch (error) {
-    if (errorCode(error) === 'ENOENT') return { kind: 'missing' };
+    if (errnoCode(error) === 'ENOENT') return { kind: 'missing' };
     throw error;
   }
   try {
@@ -88,18 +91,6 @@ async function readHolder(path: string): Promise<HolderRead> {
     // Partially written or foreign content.
   }
   return { kind: 'unreadable', text };
-}
-
-function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((done) => {
-    const timer = setTimeout(finish, ms);
-    function finish() {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', finish);
-      done();
-    }
-    signal?.addEventListener('abort', finish, { once: true });
-  });
 }
 
 /** A takeover mutex older than this was left by a contender that died mid-takeover. */
@@ -113,15 +104,11 @@ const TAKEOVER_STALE_MS = 10_000;
  */
 async function withMutex(path: string, work: () => Promise<void>): Promise<boolean> {
   const mutex = `${path}.takeover`;
-  if (!(await create(mutex, `${process.pid} ${randomUUID()}\n`))) {
+  if (!(await tryCreateExclusiveFile(mutex, `${process.pid} ${randomUUID()}\n`))) {
     const seen = await readFile(mutex, 'utf8').catch(() => undefined);
-    const age = await stat(mutex).then(
-      (info) => Date.now() - info.mtimeMs,
-      () => 0,
-    );
+    const age = await fileAgeMs(mutex, 0);
     if (seen !== undefined && age > TAKEOVER_STALE_MS) {
-      const again = await readFile(mutex, 'utf8').catch(() => undefined);
-      if (again === seen) await rm(mutex, { force: true });
+      await removeFileIfExact(mutex, seen);
     }
     return false;
   }
@@ -131,15 +118,6 @@ async function withMutex(path: string, work: () => Promise<void>): Promise<boole
     await rm(mutex, { force: true });
   }
   return true;
-}
-
-/** Removes the lock file only while it still holds exactly `expected`. */
-async function removeIf(path: string, expected: string): Promise<void> {
-  const current = await readFile(path, 'utf8').catch((error: unknown) => {
-    if (errorCode(error) === 'ENOENT') return undefined;
-    throw error;
-  });
-  if (current === expected) await rm(path, { force: true });
 }
 
 /** On this host the pid decides; otherwise how long this waiter saw the file unchanged. */
@@ -154,17 +132,6 @@ function isStale(
   return read.holder.host === host ? !isAlive(read.holder.pid) : unchangedMs > staleMs;
 }
 
-/** Creates the lock exclusively; false when it already exists. */
-async function create(path: string, text: string): Promise<boolean> {
-  try {
-    await writeFile(path, text, { flag: 'wx' });
-    return true;
-  } catch (error) {
-    if (errorCode(error) === 'EEXIST') return false;
-    throw error;
-  }
-}
-
 /** The current lock content and mtime; ENOENT reads as missing. */
 async function inspect(path: string): Promise<{ read: HolderRead; mtimeMs: number }> {
   const read = await readHolder(path);
@@ -172,7 +139,7 @@ async function inspect(path: string): Promise<{ read: HolderRead; mtimeMs: numbe
   try {
     return { read, mtimeMs: (await stat(path)).mtimeMs };
   } catch (error) {
-    if (errorCode(error) === 'ENOENT') return { read: { kind: 'missing' }, mtimeMs: 0 };
+    if (errnoCode(error) === 'ENOENT') return { read: { kind: 'missing' }, mtimeMs: 0 };
     throw error;
   }
 }
@@ -208,10 +175,13 @@ export async function acquirePlayLock(
   /** What this waiter last saw and since when, on its own clock. */
   let observed: { text: string; mtimeMs: number; since: number } | undefined;
   const poll = (ms = options.pollMs ?? 500) =>
-    pause(Math.min(ms, Math.max(1, options.timeoutMs - (Date.now() - started))), options.signal);
+    sleepWithSignal(
+      Math.min(ms, Math.max(1, options.timeoutMs - (Date.now() - started))),
+      options.signal,
+    );
   /** Retries a transient error for a few polls; any other error ends the attempt. */
   const retryable = (error: unknown) => {
-    if (!TRANSIENT_CODES.has(errorCode(error) ?? '') || transient >= TRANSIENT_RETRIES)
+    if (!TRANSIENT_CODES.has(errnoCode(error) ?? '') || transient >= TRANSIENT_RETRIES)
       return false;
     transient += 1;
     return true;
@@ -221,7 +191,7 @@ export async function acquirePlayLock(
     while (true) {
       let inspected: 'created' | Awaited<ReturnType<typeof inspect>>;
       try {
-        inspected = (await create(path, ownText)) ? 'created' : await inspect(path);
+        inspected = (await tryCreateExclusiveFile(path, ownText)) ? 'created' : await inspect(path);
       } catch (error) {
         if (!retryable(error)) throw error;
         await poll();
@@ -238,7 +208,7 @@ export async function acquirePlayLock(
       if (isStale(read, unchangedMs, self.host, isAlive, options.staleMs ?? PLAY_LOCK_STALE_MS)) {
         const text = read.text;
         // A contended mutex means another contender is removing it: wait one poll.
-        if (!(await withMutex(path, () => removeIf(path, text)))) await poll();
+        if (!(await withMutex(path, () => removeFileIfExact(path, text)))) await poll();
         continue;
       }
       const known = read.kind === 'holder' ? read.holder : undefined;
@@ -286,8 +256,8 @@ function held(path: string, ownText: string, started: number, heartbeatMs: numbe
       clearInterval(heartbeat);
       try {
         for (let attempt = 0; attempt < 20; attempt += 1) {
-          if (await withMutex(path, () => removeIf(path, ownText))) return;
-          await pause(50, undefined);
+          if (await withMutex(path, () => removeFileIfExact(path, ownText))) return;
+          await sleepWithSignal(50);
         }
       } catch {
         // Never lose the play result to lock cleanup.

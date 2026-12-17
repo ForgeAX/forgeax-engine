@@ -1,10 +1,78 @@
-import type { DirectionalShadowQuality } from '../components/directional-shadow-filter';
+import type {
+  DirectionalShadowFilterLabel,
+  DirectionalShadowQuality,
+} from '../components/directional-shadow-filter';
 import type {
   DirectionalShadowInspection,
   DirectionalShadowInspectionError,
   DirectionalShadowProfile,
 } from '../inspection-types';
-import type { DirectionalShadowBackendAdmission } from '../render-pipeline';
+
+/** Backend admission inputs used by the Render candidate owner. */
+export interface DirectionalShadowBackendAdmissionInput {
+  readonly backendKind: 'webgpu' | 'wgpu-webgl2' | 'null';
+  readonly requested: 'off' | DirectionalShadowFilterLabel;
+  readonly candidate: 'accepted' | 'failed';
+  readonly lastKnownGood?: DirectionalShadowFilterLabel | undefined;
+}
+
+/** Bounded, truthful Directional effective-profile projection. */
+export interface DirectionalShadowBackendAdmission {
+  readonly requested: 'off' | DirectionalShadowFilterLabel;
+  readonly effective: 'off' | DirectionalShadowFilterLabel | 'rhi-null-structural';
+  readonly status: 'accepted' | 'fallback' | 'rejected';
+  readonly fallbackReason?: 'webgl2-unsupported' | 'rhi-null-structural' | 'candidate-failed';
+  readonly lastKnownGood: boolean;
+  readonly pixelEvidence: 'available' | 'not-available';
+}
+
+/**
+ * Resolve a Directional profile only after the selected production candidate
+ * has been admitted. RhiNull retains structural admission; capable candidate
+ * failure retains a compatible LKG and never silently maps a failed PCSS
+ * request to PCF.
+ */
+export function resolveDirectionalShadowBackendAdmission(
+  input: DirectionalShadowBackendAdmissionInput,
+): DirectionalShadowBackendAdmission {
+  const { requested, backendKind, candidate, lastKnownGood } = input;
+  if (requested === 'off') {
+    return {
+      requested: 'off',
+      effective: 'off',
+      status: 'accepted',
+      lastKnownGood: false,
+      pixelEvidence: 'not-available',
+    };
+  }
+  if (backendKind === 'null') {
+    return {
+      requested,
+      effective: 'rhi-null-structural',
+      status: 'fallback',
+      fallbackReason: 'rhi-null-structural',
+      lastKnownGood: false,
+      pixelEvidence: 'not-available',
+    };
+  }
+  if (candidate === 'accepted') {
+    return {
+      requested,
+      effective: requested,
+      status: 'accepted',
+      lastKnownGood: false,
+      pixelEvidence: 'available',
+    };
+  }
+  return {
+    requested,
+    effective: lastKnownGood ?? requested,
+    status: 'rejected',
+    fallbackReason: 'candidate-failed',
+    lastKnownGood: lastKnownGood !== undefined,
+    pixelEvidence: 'available',
+  };
+}
 
 interface ShadowViewFacts {
   readonly cascadeCount: number;
@@ -16,6 +84,7 @@ interface ShadowViewFacts {
   readonly deviceGeneration: number;
   readonly graphGeneration: number;
   readonly error?: DirectionalShadowInspectionError | undefined;
+  readonly forwardReceiver?: Readonly<Record<string, unknown>> | undefined;
 }
 
 export interface DirectionalShadowInspectionSource extends ShadowViewFacts {
@@ -62,6 +131,9 @@ function shadowInspection(
   seamTapUpperBound: number,
 ): DirectionalShadowInspection {
   return Object.freeze({
+    ...(input.forwardReceiver === undefined
+      ? {}
+      : { forwardReceiver: deepFreeze({ ...input.forwardReceiver }) }),
     requested: admission.requested,
     effective: admission.effective,
     status: admission.status,

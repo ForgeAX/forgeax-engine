@@ -5,7 +5,7 @@ import { quat } from '@forgeax/engine-math';
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer, perspective } from '@forgeax/engine-render';
 import { EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { ChildOf, Name, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import type { MeshAsset, SkeletonAsset } from '@forgeax/engine-types';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 

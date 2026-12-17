@@ -13,7 +13,7 @@ import {
   createTopologyResourcePlan,
   createVfxRenderInspectSnapshot,
   topologyCapacitySnapshot,
-} from '@forgeax/engine-vfx-render';
+} from '@forgeax/engine-vfx/render';
 
 const source = defineParticleEffectSourceV3({
   schemaVersion: 3,
@@ -120,7 +120,7 @@ const report = {
   publicModules: [
     '@forgeax/engine-vfx',
     '@forgeax/engine-vfx-compiler',
-    '@forgeax/engine-vfx-render',
+    '@forgeax/engine-vfx/render',
     '@forgeax/engine-pack/native-cooker',
   ],
   source: { emitters: parsed.emitters.length, renderers: renderers.map(renderer => renderer.topology) },

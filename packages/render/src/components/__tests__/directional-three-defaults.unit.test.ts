@@ -1,12 +1,13 @@
 import { World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { projectDirectionalShadowInspectionSource } from '../../assembly/directional-shadow-inspection';
-import { prepareExtractContext } from '../../render-system-extract';
-import { extractFrame } from '../../render-system-extract-tail';
-import { fitDirectionalCascades } from '../../world/render-lights';
+import { extractWorldViewToKernel } from '../../kernel/ecs-extract';
 import { Camera, orthographic, perspective } from '../camera';
-import { DirectionalLight, DirectionalShadowFilterValue } from '../directional-light';
+import {
+  DirectionalLight,
+  DirectionalShadowFilterValue,
+  directionalShadowQualityFromF32,
+} from '../directional-light';
 
 describe('Camera and directional shadow defaults', () => {
   it.each([
@@ -24,7 +25,7 @@ describe('Camera and directional shadow defaults', () => {
     [2000, 600, 600],
     [2000, 95, 95],
     [50, 95, 50],
-  ])('fits cascades to camera far %s capped by shadow distance %s', (far, shadowDistance, expected) => {
+  ])('fits directional shadow distance to camera far %s capped by shadow distance %s', (far, shadowDistance, expected) => {
     const world = new World();
     world
       .spawn(
@@ -49,34 +50,21 @@ describe('Camera and directional shadow defaults', () => {
     expect(light.splitLambda).toBe(0.5);
     expect(light.mapSize).toBe(2048);
     expect(light.shadowFilter).toBe(DirectionalShadowFilterValue.pcfVogel);
-    const frame = extractFrame(world, prepareExtractContext(world));
-    const cascades = fitDirectionalCascades(frame.lights, { camera: frame.cameras[0] });
-    expect(cascades?.splitPlanes[8]).toBe(expected);
-    expect(cascades?.directionalShadowQuality).toEqual({ kind: 'pcf-vogel' });
+    const view = extractWorldViewToKernel(world, { width: 64, height: 64 });
+    const extracted = view.lights.find((entry) => entry.kind === 'directional');
+    expect(extracted?.castShadow).toBe(true);
+    expect(extracted?.cascadeCount).toBe(3);
+    expect(extracted?.splitLambda).toBe(0.5);
+    expect(Math.min(far, extracted?.shadowDistance ?? 0)).toBe(expected);
   });
 
-  it('reports the accepted five-sample receiver without relabeling PCF5', () => {
-    const source = {
-      requested: 'pcfVogel' as const,
-      candidate: 'accepted' as const,
-      cascadeCount: 3,
-      mapSize: 2048,
-      shadowMapBytes: 48 * 1024 * 1024,
-      writerPasses: 12,
-      deviceGeneration: 1,
-      graphGeneration: 1,
-      shadowReady: true,
-    };
-    expect(projectDirectionalShadowInspectionSource(source)).toMatchObject({
-      effective: 'pcfVogel',
-      blockerTaps: 0,
-      filterTapUpperBound: 5,
+  it('distinguishes pcfVogel and pcf5 shadow filter quality contracts', () => {
+    expect(directionalShadowQualityFromF32(DirectionalShadowFilterValue.pcfVogel)).toEqual({
+      kind: 'pcf-vogel',
     });
-    expect(
-      projectDirectionalShadowInspectionSource({ ...source, requested: 'pcf5' }),
-    ).toMatchObject({
-      effective: 'pcf5',
-      filterTapUpperBound: 25,
+    expect(directionalShadowQualityFromF32(DirectionalShadowFilterValue.pcf5)).toEqual({
+      kind: 'pcf',
+      kernel: 5,
     });
   });
 });

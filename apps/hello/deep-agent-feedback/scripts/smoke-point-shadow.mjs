@@ -136,7 +136,7 @@ let attachment;
 let noShadowAttachment;
 
 try {
-  const { create, globals } = await import('@forgeax/engine-dawn-node');
+  const { create, globals } = await import('upstream-webgpu');
   Object.assign(globalThis, globals);
   if (!('navigator' in globalThis) || globalThis.navigator === undefined) {
     Object.defineProperty(globalThis, 'navigator', {
@@ -211,7 +211,7 @@ try {
     import('@forgeax/engine-ecs'),
     import('@forgeax/engine-render'),
     import('@forgeax/engine-scene'),
-    import('@forgeax/engine-runtime/internal/renderer-host'),
+    import('@forgeax/engine-runtime'),
     import('@forgeax/engine-vite-plugin-shader'),
     import('@forgeax/engine-geometry'),
   ]);
@@ -219,11 +219,9 @@ try {
   const manifest = await shader.buildEngineShaderTemplateManifest({ pointShadows: true });
   const manifestUrl = URL.createObjectURL(new Blob([JSON.stringify(manifest)], { type: 'application/json' }));
   process.once('exit', () => URL.revokeObjectURL(manifestUrl));
-  const constructed = await runtime.constructRuntimeRendererHost(
-    mockCanvas,
-    {},
-    { shaderManifestUrl: manifestUrl },
-  );
+  const constructed = await runtime.createKernelCompatRenderer(mockCanvas, {
+    bundler: { shaderManifestUrl: manifestUrl },
+  });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   recipeContext = new app.Context();
@@ -370,7 +368,8 @@ try {
   assert.equal(rendererErrors.length, 0, `renderer errors: ${JSON.stringify(rendererErrors)}`);
 
   // Drive the same renderer through the matching no-shadow World.
-  const noShadowAssets = await runtime.createPublicationAssets({ shaderManifestUrl: manifestUrl });
+  const { createPublicationAssets } = await import('@forgeax/engine-runtime/internal/asset-publication');
+  const noShadowAssets = await createPublicationAssets({ shaderManifestUrl: manifestUrl });
   const noShadowWorld = new ecs.World({assets:noShadowAssets});
   const noShadowCube = noShadowAssets.create(geometry.createPrimitiveMesh('cube').unwrap()).unwrap();
   const noShadowMaterial = noShadowWorld.assets.create(render.Materials.standard({

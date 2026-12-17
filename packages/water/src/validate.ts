@@ -15,8 +15,6 @@ import {
   BODY_COOKED_MESH_FIELDS,
   BODY_REFERENCE_FIELDS,
   copyFrozenWaterPayload,
-  migrateWaterPayload,
-  waterSplineDigestProjection,
 } from './asset-payload.js';
 import { resolveWaterSplinePoints } from './body-spline.js';
 import type { WaterAsset, WaterBodyAsset, WaterBodySourceAsset, WaterError } from './contracts.js';
@@ -40,7 +38,6 @@ import {
   guid,
   hasText,
   intRange,
-  isInvertibleAffineMatrix,
   isRecord,
   lit,
   nonnegative,
@@ -48,23 +45,23 @@ import {
   numRange,
   opt,
   positive,
+  positiveVec2,
   pow2,
   safeInt,
   sha256Hex,
-  str,
   u32,
   type ValidationRecord,
   type ValidationRule,
   vec,
 } from './validation-schema.js';
 import { MAX_WATER_MESH_TESSELLATION_FACTOR } from './water-mesh-budget.js';
+import { validWaterWaveSource, waterWaveAmplitudeBound } from './waves.js';
 
 const normalRtFmt = enumOf('rgba16float', 'rgba32float');
 const bodyTypeRule = enumOf('river', 'lake', 'ocean', 'custom');
 const optGuid = opt(guid);
 const optNonneg = opt(nonnegative);
 const guidList = arr(guid);
-const posVec2 = vec(2, positive);
 const unitRange = numRange(0, 1);
 const cellRadius = intRange(0, 8);
 const optionalClosed = (value: unknown, keys: readonly string[] | string) =>
@@ -242,7 +239,7 @@ const legacyOceanFftSchema = closedRecord({
   twiddle: lit('positive'),
   normalization: lit('none'),
   normalRtFormat: normalRtFmt,
-  gridMesh: nullable(closedRecord({ extentM: posVec2 })),
+  gridMesh: nullable(closedRecord({ extentM: positiveVec2 })),
 });
 
 const rigidDisabled = closedRecord({ kind: lit('disabled') });
@@ -344,7 +341,7 @@ const validAdvancedShallowStage = closedRecord(
     ),
     stageProfile: enumOf('water-body-shallow/2', 'river-shallow/2'),
     gridResolution: vec(2, intRange(8, 1024)),
-    extentM: posVec2,
+    extentM: positiveVec2,
     baseHeightM: finite,
     maximumDepthM: finite,
     advection: enumOf('bilinear', 'cubic'),
@@ -375,12 +372,8 @@ const riverBakeCommonFields: Record<string, ValidationRule> = {
   sourceRecipeVersion: hasText,
   originXZ: vec(2),
   originYM: finite,
-  spacingXZ: posVec2,
+  spacingXZ: positiveVec2,
 };
-const riverBakeGridV1 = closedRecord({
-  version: lit('water-river-bake/1'),
-  ...riverBakeCommonFields,
-});
 const riverBakeGridV2 = closedRecord(
   {
     version: lit('water-river-bake/2'),
@@ -407,7 +400,6 @@ function validRiverBakedGrid(
 ): boolean {
   const grid = asRecord(value);
   if (!grid) return false;
-  if (grid.version === 'water-river-bake/1') return riverBakeGridV1(grid);
   return (
     riverBakeGridV2(grid) &&
     gridResolution[0] === grid.width &&
@@ -420,7 +412,7 @@ function validRiverBakedGrid(
 const riverBakeConfigSchema = closedRecord({
   sourceBodyGuid: guid,
   outputSourceKey: hasText,
-  bakeExtentM: posVec2,
+  bakeExtentM: positiveVec2,
   queryFootprint: validPolygon,
   bakedGrid: anyVal,
 });
@@ -472,7 +464,7 @@ export function waterQueryFootprintDigest(
       version: footprint.version,
       inputs: {
         type: source.type,
-        spline: waterSplineDigestProjection(source.spline),
+        spline: source.spline,
         queryFootprint: source.queryFootprint,
         oceanExtentM: source.oceanExtentM,
         centerOnWaterZone: source.centerOnWaterZone,
@@ -508,10 +500,7 @@ export function waterCollisionDescriptorDigest(
       : never
     : never,
 ): string {
-  const spline =
-    source.type === 'river' || source.type === 'lake'
-      ? waterSplineDigestProjection(source.spline)
-      : undefined;
+  const spline = source.type === 'river' || source.type === 'lake' ? source.spline : undefined;
   return sha256(
     canonicalJson({
       version: descriptor.version,
@@ -571,7 +560,7 @@ export function waterRiverBakeGeometryProjectionHash(body: WaterBodyAsset): stri
     closed: body.spline.closed,
     ...(body.spline.interpolationVersion === undefined
       ? {}
-      : { interpolationVersion: waterSplineDigestProjection(body.spline).interpolationVersion }),
+      : { interpolationVersion: body.spline.interpolationVersion }),
     ...(body.spline.metadataDefaults === undefined
       ? {}
       : {
@@ -772,7 +761,7 @@ export function waterQueryVolumeDigest(
       version: volume.version,
       inputs: {
         type: source.type,
-        spline: waterSplineDigestProjection(source.spline),
+        spline: source.spline,
         baseHeightM: source.baseHeightM,
         heightOffsetM: source.heightOffsetM,
         maxWaveHeightM: source.maxWaveHeightM,
@@ -943,164 +932,13 @@ function validGeometrySnapshot(asset: ValidationRecord): boolean {
   return validGeometryDigests(asset, source, snapshot);
 }
 
-// ---- Brush schemas ----
-
-const validBrushActorRules = closedRecord({
-  falloff: closedRecord({
-    mode: enumOf('width', 'angle'),
-    widthM: nonnegative,
-    angleDegrees: numRange(0, 360),
-    edgeOffsetM: finite,
-    zOffsetM: finite,
-  }),
-  blend: closedRecord({ type: enumOf('alpha', 'min', 'max', 'additive') }),
-  blurring: closedRecord({ enabled: bool, radiusPx: safeInt(0, 4096) }),
-  curlNoise: closedRecord({
-    firstAmount: finite,
-    firstTiling: finite,
-    secondAmount: finite,
-    secondTiling: finite,
-  }),
-  curves: closedRecord({
-    useCurveChannel: bool,
-    elevationCurveGuid: optGuid,
-    channelEdgeOffsetM: finite,
-    channelDepthM: nonnegative,
-    curveRampWidthM: nonnegative,
-  }),
-  displacement: closedRecord(
-    {
-      enabled: bool,
-      heightM: finite,
-      textureTiling: nonnegative,
-      textureGuid: optGuid,
-      midpoint: finite,
-      channel: intRange(0, 3),
-      weightmapInfluence: finite,
-    },
-    (d) => !d.enabled || guid(d.textureGuid),
-  ),
-  smoothBlending: closedRecord({ innerDistanceM: nonnegative, outerDistanceM: nonnegative }),
-  terracing: closedRecord({
-    alpha: finite,
-    spacingM: nonnegative,
-    smoothness: finite,
-    maskLengthM: nonnegative,
-    maskStartOffsetM: finite,
-  }),
-  weightSettings: (value) => {
-    if (!Array.isArray(value) || !value.every(validBrushWeight)) return false;
-    const layers = new Set<string>();
-    for (const s of value) {
-      if (layers.has(s.layerName)) return false;
-      layers.add(s.layerName);
-    }
-    return true;
-  },
-});
-
-const validBrushWeight = closedRecord({
-  layerName: hasText,
-  falloffWidthM: nonnegative,
-  edgeOffsetM: finite,
-  modulationTextureGuid: optGuid,
-  textureTiling: nonnegative,
-  textureInfluence: finite,
-  midpoint: finite,
-  finalOpacity: finite,
-});
-
-const validBrushBodyActor = closedRecord({
-  kind: lit('body'),
-  actorId: opt(hasText),
-  fullName: hasText,
-  bodyType: bodyTypeRule,
-  bodyGuid: guid,
-  rules: validBrushActorRules,
-});
-
-const validBrushIslandSpline = closedRecord(
-  {
-    closed: lit(true),
-    points: arr(isRecord, 3),
-    interpolationVersion: opt(lit('water-spline/2')),
-  },
-  (spline) =>
-    spline.points.every((point: unknown) => validSplinePoint(spline, point)) &&
-    validPolygon(
-      spline.points.map((point: { positionM: readonly number[] }) => [
-        point.positionM[0],
-        point.positionM[2],
-      ]),
-    ),
-);
-
-const validBrushIslandV1 = closedRecord({
-  kind: lit('island'),
-  actorId: opt(hasText),
-  fullName: hasText,
-  sourceKey: hasText,
-  heightOffsetM: finite,
-  spline: validBrushIslandSpline,
-  rules: validBrushActorRules,
-});
-
-const validBrushIslandV0 = closedRecord({
-  kind: lit('island'),
-  actorId: opt(hasText),
-  fullName: opt(hasText),
-  sourceKey: hasText,
-  heightOffsetM: opt(finite),
-  spline: validBrushIslandSpline,
-  rules: opt(validBrushActorRules),
-  terrainRules: closedRecord({
-    falloffWidthM: nonnegative,
-    heightOffsetM: finite,
-    weightLayer: str,
-    weightValue: unitRange,
-  }),
-});
-
-function validLayerIndices(value: unknown): boolean {
-  const layers = asRecord(value);
-  if (!layers) return false;
-  const names = Object.keys(layers);
-  const indices = new Set<number>();
-  for (const name of names) {
-    const index = layers[name];
-    if (!name || !safeInt()(index)) return false;
-    indices.add(index);
-  }
-  return names.length > 0 && indices.size === names.length;
-}
-
-const validBrushTerrainCapture = closedRecord({
-  worldMatrixM: (m) => isInvertibleAffineMatrix(m, 1e-8, true),
-  boundsXZ: closedRecord(
-    { minM: vec(2), maxM: vec(2) },
-    (b) => b.minM[0] < b.maxM[0] && b.minM[1] < b.maxM[1],
-  ),
-  resolutionPx: vec(2, safeInt(1)),
-  layerNameToIndex: validLayerIndices,
-});
-
 // ---- Wave schemas & deterministic Simple Gerstner generator ----
 
-const validWaveSchema = closedRecord(
-  { directionXZ: vec(2), wavelengthM: positive, amplitudeM: nonnegative, steepness: finite },
-  (w) => Math.hypot(w.directionXZ[0], w.directionXZ[1]) > 0,
-);
-const validWave = (value: unknown): value is WaterWaveSource => {
-  const wave = asRecord(value);
-  return (
-    wave !== undefined &&
-    finiteVec(wave.directionXZ, 2) &&
-    Math.hypot(...wave.directionXZ) > 0 &&
-    positive(wave.wavelengthM) &&
-    nonnegative(wave.amplitudeM) &&
-    finite(wave.steepness)
-  );
-};
+const WAVE_SOURCE_FIELDS = ['directionXZ', 'wavelengthM', 'amplitudeM', 'steepness'] as const;
+const validWaveSchema = (value: unknown) =>
+  closedKeys(value, WAVE_SOURCE_FIELDS) &&
+  WAVE_SOURCE_FIELDS.every((field) => Object.hasOwn(value, field)) &&
+  validWaterWaveSource(value);
 
 export type WaterWaveGeneratorInput = Extract<
   WaterWaveSetSource['waveSource'],
@@ -1213,39 +1051,6 @@ function generateSimpleGerstner(
   return ok(Object.freeze(waves));
 }
 
-export class WaterWaveGeneratorRegistry {
-  readonly #generators = new Map<string, WaterWaveGenerator>();
-  register(
-    generatorId: string,
-    generatorVersion: string,
-    generate: WaterWaveGenerator,
-  ): Result<void, WaterError> {
-    if (!generatorId.trim() || !generatorVersion.trim() || typeof generate !== 'function')
-      return invalidSource(
-        'a named, versioned deterministic Wave generator',
-        'register a generator with its exact source generatorId and generatorVersion',
-      );
-    const key = `${generatorId}\u0000${generatorVersion}`;
-    if (this.#generators.has(key))
-      return invalidSource(
-        `one immutable registration for ${generatorId}@${generatorVersion}`,
-        'choose a new generator version instead of replacing an existing registration',
-      );
-    this.#generators.set(key, generate);
-    return ok(undefined);
-  }
-  resolve(generatorId: string, generatorVersion: string): WaterWaveGenerator | undefined {
-    return this.#generators.get(`${generatorId}\u0000${generatorVersion}`);
-  }
-}
-
-const builtInWaveGenerators = new WaterWaveGeneratorRegistry();
-builtInWaveGenerators.register(
-  SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
-  SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION,
-  generateSimpleGerstner,
-);
-
 const plainNumericConfig = (value: unknown): boolean =>
   isRecord(value) &&
   Object.getPrototypeOf(value) === Object.prototype &&
@@ -1265,24 +1070,17 @@ function waterPayloadIssue(value: unknown): string | undefined {
       return validateWaterZonePayload(asset);
     case 'water-wave-set':
       return validateWaveSetSchema(asset) ?? validateWaveSetSource(asset);
-    case 'water-brush-recipe':
-      return (
-        validateBrushRecipeSchema(asset) ??
-        validateBrushRecipeInputs(asset) ??
-        validateBrushRecipeDependencies(asset)
-      );
     case 'water-simulation-recipe':
       return validateWaterSimulationRecipePayload(asset);
     default:
-      return 'one of the five water asset kinds';
+      return 'one of the four water asset kinds';
   }
 }
 
 export function validateWaterAsset(value: unknown): Result<WaterAsset, WaterError> {
-  const migrated = migrateWaterPayload(value);
-  const expected = waterPayloadIssue(migrated);
+  const expected = waterPayloadIssue(value);
   return expected === undefined
-    ? ok(migrated as WaterAsset)
+    ? ok(value as WaterAsset)
     : invalidSource(expected, 'repair the water asset payload before publishing it');
 }
 
@@ -1374,68 +1172,16 @@ function cookedBodyFieldError(source: WaterBodySourceAsset): WaterError | undefi
     : undefined;
 }
 
-function sourceKindIssue(
-  source: WaterAsset,
-  kind: WaterAsset['kind'],
-  label: string,
-): WaterError | undefined {
-  const checked = validateWaterAsset(source);
-  if (!checked.ok) return checked.error;
-  return checked.value.kind === kind
-    ? undefined
-    : {
-        code: 'invalid-source',
-        expected: `${kind} source payload`,
-        hint: `cook only a ${label} source`,
-      };
-}
-
-function freezeValidatedSource<T extends WaterAsset>(
-  source: T,
-  kind: T['kind'],
-  label: string,
-): Result<T, WaterError> {
-  const issue = sourceKindIssue(source, kind, label);
-  return issue === undefined ? ok(copyFrozenWaterPayload(source)) : err(issue);
-}
-
-export function cookWaterBodySource(
-  source: WaterBodySourceAsset,
-): Result<WaterBodyAsset, WaterError> {
-  const fields = cookedBodyFieldError(source);
-  return fields === undefined
-    ? freezeValidatedSource(source, 'water-body', 'WaterBody')
-    : err(fields);
-}
-
-export function cookWaterZoneSource(
-  source: import('./contracts.js').WaterZoneSourceAsset,
-): Result<import('./contracts.js').WaterZoneAsset, WaterError> {
-  return freezeValidatedSource(source, 'water-zone', 'WaterZone');
-}
-
-export function cookWaterWaveSetSource(
-  source: WaterWaveSetSource,
-  generators?: WaterWaveGeneratorRegistry | WaterWaveGenerator,
-): Result<import('./contracts.js').WaterWaveSetAsset, WaterError> {
-  const issue = sourceKindIssue(source, 'water-wave-set', 'WaterWaveSet');
-  return issue === undefined ? cookAdmittedWaveSet(source, generators) : err(issue);
-}
-
 function cookAdmittedWaveSet(
   source: WaterWaveSetSource,
-  generators?: WaterWaveGeneratorRegistry | WaterWaveGenerator,
+  generateWaves?: WaterWaveGenerator,
 ): Result<import('./contracts.js').WaterWaveSetAsset, WaterError> {
   let waves: readonly WaterWaveSource[];
   if (source.waveSource.kind === 'generated') {
-    const generate =
-      builtInWaveGenerators.resolve(
-        source.waveSource.generatorId,
-        source.waveSource.generatorVersion,
-      ) ??
-      (generators instanceof WaterWaveGeneratorRegistry
-        ? generators.resolve(source.waveSource.generatorId, source.waveSource.generatorVersion)
-        : generators);
+    const isBuiltIn =
+      source.waveSource.generatorId === SIMPLE_GERSTNER_WAVE_GENERATOR_ID &&
+      source.waveSource.generatorVersion === SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION;
+    const generate = isBuiltIn ? generateSimpleGerstner : generateWaves;
     if (!generate)
       return invalidSource(
         `registered deterministic generator ${source.waveSource.generatorId}@${source.waveSource.generatorVersion}`,
@@ -1459,12 +1205,12 @@ function cookAdmittedWaveSet(
       );
     waves = first.value;
   } else waves = source.waveSource.waves;
-  if (!waves.length || !waves.every(validWave))
+  if (!waves.length || !waves.every(validWaterWaveSource))
     return invalidSource(
       'at least one finite wave with non-zero direction and positive wavelength',
       'repair the wave list or generator output',
     );
-  const generatedHeightBound = waves.reduce((sum, wave) => sum + wave.amplitudeM, 0);
+  const generatedHeightBound = waterWaveAmplitudeBound(waves);
   if (source.maxWaveHeightM < generatedHeightBound)
     return invalidSource(
       'maxWaveHeightM at least the sum of WaveSet wave amplitudes',
@@ -1493,30 +1239,14 @@ function cookAdmittedWaveSet(
   );
 }
 
-export function cookWaterBrushRecipeSource(
-  source: import('@forgeax/engine-types').WaterBrushRecipeSource,
-): Result<import('./contracts.js').WaterBrushRecipeAsset, WaterError> {
-  return freezeValidatedSource(source, 'water-brush-recipe', 'WaterBrushRecipe');
-}
-
-export function cookWaterSimulationRecipeSource(
-  source: import('@forgeax/engine-types').WaterSimulationRecipeSource,
-): Result<import('./contracts.js').WaterSimulationRecipeAsset, WaterError> {
-  return freezeValidatedSource(source, 'water-simulation-recipe', 'WaterSimulationRecipe');
-}
-
 export function cookWaterAsset(
   source: unknown,
-  options: {
-    readonly waveGenerators?: WaterWaveGeneratorRegistry;
-    readonly generateWaves?: WaterWaveGenerator;
-  } = {},
+  options: { readonly generateWaves?: WaterWaveGenerator } = {},
 ): Result<CookedWaterAsset, WaterError> {
   const checked = validateWaterAsset(source);
   if (!checked.ok) return checked;
   const asset = checked.value;
-  if (asset.kind === 'water-wave-set')
-    return cookAdmittedWaveSet(asset, options.waveGenerators ?? options.generateWaves);
+  if (asset.kind === 'water-wave-set') return cookAdmittedWaveSet(asset, options.generateWaves);
   if (asset.kind === 'water-body') {
     const fields = cookedBodyFieldError(asset);
     if (fields !== undefined) return err(fields);
@@ -1694,7 +1424,6 @@ function validBodyReferences(asset: ValidationRecord): boolean {
   return (
     (asset.visibleMeshGuid === undefined || asset.type !== 'river') &&
     (asset.waterInfoMeshGuid === undefined || asset.flags?.affectsWaterInfo === true) &&
-    (asset.brushShapeMeshGuid === undefined || asset.flags?.affectsLandscape === true) &&
     (asset.collisionMeshGuid === undefined ||
       (asset.collision?.enabled &&
         asset.type !== 'river' &&
@@ -1740,7 +1469,7 @@ function validateBodyCollisionNumbers(asset: ValidationRecord): string | undefin
   if (!opt(positive)(c.channelDepthM)) return 'positive Lake collision channelDepthM in meters';
   if (!opt(positive)(c.collisionHalfHeightM))
     return 'positive Ocean collisionHalfHeightM in meters';
-  if (!opt(posVec2)(c.collisionHalfExtentsM))
+  if (!opt(positiveVec2)(c.collisionHalfExtentsM))
     return 'positive Ocean world collision XZ half extents in meters';
   if (!opt(finite)(c.collisionHeightOffsetM)) return 'finite collisionHeightOffsetM in meters';
   return undefined;
@@ -1770,7 +1499,7 @@ function validateBodyCollisionExtent(asset: ValidationRecord): string | undefine
 }
 
 function validateBodyOceanAndCustomSettings(asset: ValidationRecord): string | undefined {
-  if (asset.type === 'ocean' && !posVec2(asset.oceanExtentM))
+  if (asset.type === 'ocean' && !positiveVec2(asset.oceanExtentM))
     return 'positive Ocean body extent in meters independent from the Zone span';
   if (!opt(vec(2))(asset.oceanCenterM)) return 'finite actor-local Ocean visible center in meters';
   if (!opt(bool)(asset.centerOnWaterZone)) return 'boolean centerOnWaterZone setting';
@@ -1882,9 +1611,7 @@ function validateWaveSetSchema(asset: ValidationRecord): string | undefined {
     ) ||
     (ws?.kind === 'predefined' &&
       (!Array.isArray(ws.waves) ||
-        !ws.waves.every((wave: unknown) =>
-          closedKeys(wave, ['directionXZ', 'wavelengthM', 'amplitudeM', 'steepness']),
-        )))
+        !ws.waves.every((wave: unknown) => closedKeys(wave, WAVE_SOURCE_FIELDS))))
   )
     return 'closed WaveSet schema with XZ and meter-valued waves';
   if (
@@ -1911,117 +1638,9 @@ function validateWaveSetSource(asset: ValidationRecord): string | undefined {
   )
     return 'generated wave safe-integer seed, generator id/version and finite record configuration';
   for (const wave of waves)
-    if (!validWave(wave))
+    if (!validWaterWaveSource(wave))
       return 'finite waves with non-zero XZ direction and positive meter wavelength';
   return undefined;
-}
-
-// ---- BrushRecipe validation ----
-
-const legacyBrushDefaultsSchema = closedRecord({
-  falloff: closedRecord({ type: hasText, widthM: nonnegative, strength: nonnegative }),
-  blend: closedRecord({ type: hasText, alpha: unitRange }),
-  heightRules: closedRecord({ mode: str, offsetM: finite, velocityMPerSec: finite }),
-  weightRules: closedRecord({ layer: str, value: unitRange, blend: hasText }),
-});
-
-function validateBrushRecipeSchema(asset: ValidationRecord): string | undefined {
-  if (
-    !closedKeys(
-      asset,
-      'kind actorVersion baseTerrainGuid sourceBodyGuids orderedActors curves textures outputTerrainSourceKey rules terrainCapture',
-    ) ||
-    !enumOf(undefined, 0, 1)(asset.actorVersion) ||
-    !closedKeys(asset.rules, 'falloff blend heightRules weightRules') ||
-    !closedKeys(asset.rules?.falloff, 'type widthM strength') ||
-    !closedKeys(asset.rules?.blend, 'type alpha') ||
-    !closedKeys(asset.rules?.heightRules, 'mode offsetM velocityMPerSec') ||
-    !closedKeys(asset.rules?.weightRules, 'layer value blend') ||
-    !validBrushTerrainCapture(asset.terrainCapture)
-  )
-    return 'closed BrushRecipe schema with explicit Terrain pose, bounds, resolution and layer-name mapping';
-  return undefined;
-}
-
-function validOrderedActors(actors: unknown, version: number): boolean {
-  if (!Array.isArray(actors)) return false;
-  const ids = new Set<string | undefined>();
-  for (let i = 0; i < actors.length; i++) {
-    const actor = actors[i];
-    const valid =
-      typeof actor === 'string'
-        ? version === 0 && hasText(actor)
-        : asRecord(actor)?.kind === 'body'
-          ? version === 1 && validBrushBodyActor(actor)
-          : version === 0
-            ? validBrushIslandV0(actor)
-            : validBrushIslandV1(actor);
-    if (i in actors && !valid) return false;
-    ids.add(
-      typeof actor === 'string' ? actor : (actor?.actorId ?? actor?.sourceKey ?? actor?.bodyGuid),
-    );
-    if (ids.size <= i) return false;
-  }
-  return true;
-}
-
-function validateBrushRecipeInputs(asset: ValidationRecord): string | undefined {
-  if (
-    !guid(asset.baseTerrainGuid) ||
-    !guidList(asset.sourceBodyGuids) ||
-    !validOrderedActors(asset.orderedActors, asset.actorVersion ?? 0) ||
-    !guidList(asset.curves) ||
-    !guidList(asset.textures) ||
-    !str(asset.outputTerrainSourceKey) ||
-    !legacyBrushDefaultsSchema(asset.rules)
-  )
-    return 'base Terrain, source bodies, unique stable actor order, refs and finite legacy Brush defaults';
-  return undefined;
-}
-
-function validateBrushRecipeDependencies(asset: ValidationRecord): string | undefined {
-  const { rules } = asset;
-  const layers = asset.terrainCapture.layerNameToIndex;
-  if (
-    asset.actorVersion === 1 &&
-    (rules.falloff.type !== 'width' ||
-      rules.falloff.widthM !== 0 ||
-      rules.falloff.strength !== 1 ||
-      rules.blend.type !== 'alpha' ||
-      rules.blend.alpha !== 1 ||
-      rules.heightRules.mode !== 'offset' ||
-      rules.heightRules.offsetM !== 0 ||
-      rules.heightRules.velocityMPerSec !== 0 ||
-      rules.weightRules.value !== 0 ||
-      !enumOf('add', 'additive')(rules.weightRules.blend))
-  )
-    return 'neutral legacy BrushRecipe globals for typed v1 actors; author operational settings in each actor rules record';
-  const hasLayer = (name: string) => Object.prototype.propertyIsEnumerable.call(layers, name);
-  const missingActorDep = (actor: ValidationRecord): boolean => {
-    if (!isRecord(actor)) return false;
-    const weights: ValidationRecord[] = actor.rules?.weightSettings ?? [];
-    return (
-      weights.some((s) => !hasLayer(s.layerName)) ||
-      ((asset.actorVersion ?? 0) === 0 &&
-        actor.kind === 'island' &&
-        !hasLayer(actor.terrainRules.weightLayer)) ||
-      (actor.kind === 'body' && !asset.sourceBodyGuids.includes(actor.bodyGuid)) ||
-      Boolean(
-        actor.rules?.curves.elevationCurveGuid &&
-          !asset.curves.includes(actor.rules.curves.elevationCurveGuid),
-      ) ||
-      Boolean(
-        actor.rules?.displacement.textureGuid &&
-          !asset.textures.includes(actor.rules.displacement.textureGuid),
-      ) ||
-      weights.some((s) =>
-        Boolean(s.modulationTextureGuid && !asset.textures.includes(s.modulationTextureGuid)),
-      )
-    );
-  };
-  return !hasLayer(rules.weightRules.layer) || asset.orderedActors.some(missingActorDep)
-    ? 'every body/dependency and named weight layer resolves through the frozen recipe closure'
-    : undefined;
 }
 
 // ---- SimulationRecipe validation ----

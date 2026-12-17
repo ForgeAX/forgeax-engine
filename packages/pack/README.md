@@ -3,6 +3,8 @@
 
 # @forgeax/engine-pack
 
+Build tools use the Node-only [derived data cache](src/ddc/README.md) through `@forgeax/engine/pack/ddc`.
+
 ## Authoring diagnostics and discovery
 
 The Node atlas CLI matches files through `glob`, supports extglobs and follows
@@ -24,6 +26,9 @@ structured detail and the ordinary error message.
 Live generation admits the pure `ReflectionProbe` schema and
 `REFLECTION_PROBE_UPDATE_ON_CHANGE` through both Render import paths. Renderer
 execution factories remain outside the live generation import surface.
+From Scene it admits the hierarchy, water, `Timer` and `Tween` schemas and `orbitPosition`, the pure
+function that places an authored camera; the per-frame camera rig functions stay
+runtime imports.
 
 Malformed Meta diagnostics retain AJV instance paths, schema paths, keywords and params, including `missingProperty`. Repair the reported field rather than assuming every schema failure is a GUID problem. Gateway scan failures retain their original structured code and detail under `detail.cause`.
 
@@ -298,7 +303,7 @@ and validated Pack/artifact evidence respectively.
 
 Three direct entry points:
 
-1. Scene Packs retain authored `RectAreaLight`, `SpotLight` and `LightProbe` fields and put `iesProfile`/`cookie` into `refs`.
+1. Scene Packs retain authored `RectAreaLight` and `SpotLight` fields and put `iesProfile`/`cookie` into `refs`.
 2. `iesImporter` produces a fixed cooked `IesProfileAsset` payload at build time; `SpotLight.cookie` remains an ordinary `TextureAsset`.
 3. Runtime reads Catalog/Pack records by GUID. Check `current`, `accepted`, `lastKnownGood` and `verified` separately; return to the producer to rebuild missing evidence.
 
@@ -394,12 +399,12 @@ The durable consumer matrix is the exported `SCRIPTABLE_PACK_ASSET_KINDS`:
 `plugin`, `mesh`, `material`, `scene`, `texture`, `texture-generator`,
 `gpu-texture`, `equirect`, `sampler`, `font`, `render-pipeline`, `tileset`,
 `video`, `skeleton`, `skin`, `animation-clip`, `animation-graph`, `audio`,
-`cloth`, `soft-body`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
+`cloth`, `flesh`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
 `water-zone`, `water-wave-set`, `water-brush-recipe`, and `water-simulation-recipe`.
 Water declarations retain the closed payload contracts in
 [Types](../types/README.md); Pack owns their cooked output references and geometry.
 
-A `cloth` asset binds display vertices to a triangular control surface. A `soft-body` asset embeds them in tetrahedra. Each Pack output references its display mesh through `meshGuid`.
+A `cloth` asset binds display vertices to a triangular control surface. A `flesh` asset embeds them in tetrahedra. Each Pack output references its display mesh through `meshGuid`.
 
 Every successful row keeps its `sourceKey` identity, dependency `refs`, and
 producer-owned `artifacts`. Audio keeps `mediaType` and bytes; particle effects
@@ -1122,7 +1127,7 @@ Player loading carries no Recast compiler dependency.
 
 ## Deferred artifact delivery
 
-An artifact may declare `delivery: 'stream'`. Finalization retains it and includes it in transport/publication identity; it still emits the complete artifact with length and integrity facts as part of the build closure. Native consumers own loading: range media validates its manifest and fetched windows; [UI companions](../ui/README.md) load through browser HTML/CSS URLs without asserting byte-level integrity at mount. Explicit artifact verification remains independent of runtime loading. Pack owns no native decoder or request scheduler. [Audio streaming](../audio-webaudio/README.md#long-audio-through-source-meta-and-guid) requires Range-capable HTTP hosting.
+An artifact may declare `delivery: 'stream'`. Finalization retains it and includes it in transport/publication identity; it still emits the complete artifact with length and integrity facts as part of the build closure. Native consumers own loading: range media validates its manifest and fetched windows; [UI companions](../ui/README.md) load through browser HTML/CSS URLs without asserting byte-level integrity at mount. Explicit artifact verification remains independent of runtime loading. Pack owns no native decoder or request scheduler. [Audio streaming](../audio/src/webaudio/README.md#long-audio-through-source-meta-and-guid) requires Range-capable HTTP hosting.
 
 ### Immutable build catalog transport
 

@@ -18,13 +18,12 @@ import {
   BLOOM_ENABLED,
 } from '@forgeax/engine/render';
 import { Transform } from '@forgeax/engine/scene';
-import { rhi } from '@forgeax/engine/rhi-webgpu';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 
 // Complete scene authoring: no shared scene/material/light setup helpers.
 /** @param {HTMLCanvasElement} canvas */
 export async function createForgeaxScene(canvas) {
-  const app = (await createApp(canvas, { rhi }, forgeaxBundlerAdapter())).unwrap();
+  const app = (await createApp(canvas, {}, forgeaxBundlerAdapter())).unwrap();
   const { world, assets } = app;
   if (assets === undefined) {
     (await app.dispose()).unwrap();

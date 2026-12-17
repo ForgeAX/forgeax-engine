@@ -32,13 +32,13 @@ import { testAssets } from './helpers/runtime-assets';
 // ok:false. Real canvas + Engine.create boots the full swap-chain pipeline;
 // draw succeeds in chromium like every other browser e2e test.
 //
-// Runs via pnpm test:browser against wgpu-wasm/WebGL2 backend.
+// Runs via pnpm test:browser against render-wasm/WebGL2 backend.
 
 import { World } from '@forgeax/engine-ecs';
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 const W = 256;
 const H = 256;
@@ -79,13 +79,11 @@ const browserReady = typeof navigator !== 'undefined' && navigator.gpu !== undef
 type EngineRenderer = import('@forgeax/engine-render').Renderer;
 
 async function buildRenderer(canvas: HTMLCanvasElement): Promise<EngineRenderer> {
-  const host = await constructRuntimeRendererHost(
-    canvas,
-    {},
-    {
+  const host = await createKernelCompatRenderer(canvas, {
+    bundler: {
       shaderManifestUrl: '/shaders/manifest.json',
     },
-  );
+  });
   if (!host.ok) throw host.error;
   if (host.value.renderer.inspect().state !== 'alive') {
     throw new Error('runtime renderer host did not reach alive state');

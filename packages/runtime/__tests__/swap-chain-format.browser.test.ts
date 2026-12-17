@@ -30,11 +30,6 @@ function errorRecord(error: unknown): unknown {
   };
 }
 
-function resetSwapChainProbe(): void {
-  delete (globalThis as typeof globalThis & { __forgeaxSwapChainFormat?: GPUTextureFormat })
-    .__forgeaxSwapChainFormat;
-}
-
 describe('swap-chain-format.browser - AC-01 + AC-02 integration guards', () => {
   let canvas: HTMLCanvasElement | undefined;
   let renderer: Renderer | undefined;
@@ -42,10 +37,20 @@ describe('swap-chain-format.browser - AC-01 + AC-02 integration guards', () => {
   let unsubscribe: (() => void) | undefined;
   let rendererEvents: RendererEvent[] = [];
   let warnSpy: ReturnType<typeof vi.spyOn> | undefined;
+  let configureSpy: ReturnType<typeof vi.spyOn> | undefined;
+  /** Formats the canvas context was configured with, in call order. */
+  let configuredFormats: GPUTextureFormat[] = [];
 
   beforeEach(() => {
-    resetSwapChainProbe();
     rendererEvents = [];
+    configuredFormats = [];
+    const configure = GPUCanvasContext.prototype.configure;
+    configureSpy = vi
+      .spyOn(GPUCanvasContext.prototype, 'configure')
+      .mockImplementation(function (this: GPUCanvasContext, descriptor) {
+        configuredFormats.push(descriptor.format);
+        configure.call(this, descriptor);
+      });
     // Spy before createRenderer so context configuration warnings are captured.
     warnSpy = vi.spyOn(console, 'warn');
   });
@@ -97,9 +102,11 @@ describe('swap-chain-format.browser - AC-01 + AC-02 integration guards', () => {
       lease = undefined;
       rendererEvents = [];
       try {
-        resetSwapChainProbe();
+        configureSpy?.mockRestore();
       } catch (error) {
         cleanupErrors.push(error);
+      } finally {
+        configureSpy = undefined;
       }
     }
 
@@ -178,7 +185,7 @@ describe('swap-chain-format.browser - AC-01 + AC-02 integration guards', () => {
     expect(matchingCalls).toEqual([]);
   });
 
-  it('AC-02: the configured-format probe matches Chromium preferred canvas format', async () => {
+  it('AC-02: the canvas is configured with the preferred canvas format of Chromium', async () => {
     if (typeof navigator.gpu === 'undefined') {
       throw new Error(
         "[swap-chain-format.browser AC-02] code: 'webgpu-unavailable'; hint: Chromium WebGPU is required",
@@ -189,12 +196,8 @@ describe('swap-chain-format.browser - AC-01 + AC-02 integration guards', () => {
     await attachClearOnlyWorld();
     await drawAndCompleteClearFrame('AC-02');
 
-    const probe = (
-      globalThis as typeof globalThis & {
-        __forgeaxSwapChainFormat?: GPUTextureFormat;
-      }
-    ).__forgeaxSwapChainFormat;
-    expect(probe).toBe(expectedFormat);
+    expect(configuredFormats.length).toBeGreaterThan(0);
+    expect(new Set(configuredFormats)).toEqual(new Set([expectedFormat]));
   });
 
   it('I-8 falsification: the AC-01 warning spy observes the canonical WebGPU warning channel', () => {

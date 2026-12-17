@@ -4,22 +4,23 @@ import {
   scanDefineConflicts,
   shaderDirectiveLines,
 } from './conditionals.js';
+
 // @forgeax/engine-shader-compiler — compileShader implementation.
 //
 // Top-level surface (charter proposition 1 progressive disclosure / proposition 5 consistent abstraction):
 // - compileShader / CompileOptions / CompileResult — main API (pure function + Result)
-// - ShaderError / 4 factories + Result<T,E> — error model (re-exported from @forgeax/engine-naga;
+// - ShaderError / 4 factories + Result<T,E> — error model (re-exported from @forgeax/engine-shader-compiler/naga;
 //   feat-20260511-naga-rhi-wgpu-merge moved the ShaderError class + factories down to the
-//   @forgeax/engine-naga thin shell, this package now re-exports for backward compat).
+//   @forgeax/engine-shader-compiler/naga thin shell, this package now re-exports for backward compat).
 // - parseReflectionJson — internal module (re-exported for vite-plugin-shader to reuse)
 //
 // Form invariants (plan-strategy §S-5 + §S-7 + §S-9 + feat-20260511 D-P4):
-// - wasm initialisation is delegated to @forgeax/engine-naga (which itself awaits
-//   @forgeax/engine-wgpu-wasm.ensureReady()); this package does not own the wasm
+// - wasm initialisation is delegated to @forgeax/engine-shader-compiler/naga (which itself awaits
+//   @forgeax/engine-render-wasm.ensureReady()); this package does not own the wasm
 //   boundary plumbing.
 // - Pure function: same input always yields same output (research Finding 7 invariant);
 //   no dependency on mutable globals or filesystem state (except wasm loading inside
-//   @forgeax/engine-naga, which is deterministic after a single ensureReady).
+//   @forgeax/engine-shader-compiler/naga, which is deterministic after a single ensureReady).
 //
 // feat-20260512-naga-oil-composition-hmr M3 T-07 extension:
 // - CompileOptions gains `imports?: Record<string,string>` / `defines?: Record<string,boolean>`
@@ -34,14 +35,6 @@ import {
 //   5. naga parse/validate/emit_reflection (legacy path) on the canonical WGSL
 // - options.id missing -> fromModuleId placeholder `<anonymous-entry-<hash8>>` (D-11).
 
-import {
-  composeShader,
-  type PreparedNagaCompiler,
-  parse,
-  prepareNagaCompiler,
-  type ShaderReflection,
-  type ValidatedModule,
-} from '@forgeax/engine-naga';
 import type {
   BindGroupLayoutDescriptor,
   ManifestEntry,
@@ -59,6 +52,14 @@ import {
 import { hoistWgslEnables, isImportedWgslSymbol, lowerSurfaceSource } from './material/compose.js';
 import { buildMaterialSourceCatalog } from './material/source-catalog.js';
 import { detectCycle } from './module-path.js';
+import {
+  composeShader,
+  type PreparedNagaCompiler,
+  parse,
+  prepareNagaCompiler,
+  type ShaderReflection,
+  type ValidatedModule,
+} from './naga/index.js';
 import { parseReflection } from './reflection.js';
 import { canonicalizePortableWgsl } from './wgsl-compat.js';
 
@@ -374,6 +375,68 @@ function projectCompositionEntry(
   };
 }
 
+interface CachedImportSpecialization {
+  readonly conditionalNames: readonly string[];
+  readonly variants: Map<string, { readonly body: string; readonly directives: readonly string[] }>;
+}
+
+const IMPORT_SPECIALIZATION_CACHE = new Map<string, CachedImportSpecialization>();
+const MAX_IMPORT_SPECIALIZATION_SOURCES = 256;
+const MAX_IMPORT_SPECIALIZATION_VARIANTS = 64;
+const MAX_IMPORT_SPECIALIZATION_BYTES = 256 * 1024;
+
+function extractConditionalDefineNames(source: string): readonly string[] {
+  if (!/#(?:if|else|endif)/.test(source) && !source.includes('/*')) return [];
+  const names = new Set<string>();
+  for (const directive of shaderDirectiveLines(source)) {
+    const match = /^\s*#if(?:n?def)?\s+(.*)$/.exec(directive);
+    if (match === null) continue;
+    for (const ident of (match[1] ?? '').matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
+      const word = ident[0];
+      if (word !== 'true' && word !== 'false') names.add(word);
+    }
+  }
+  return [...names];
+}
+
+function specializeImportModule(
+  moduleSource: string,
+  effectiveDefines: Readonly<Record<string, boolean>>,
+  allBooleanDefines: boolean,
+): { readonly body: string; readonly directives: readonly string[] } {
+  if (!allBooleanDefines || moduleSource.length > MAX_IMPORT_SPECIALIZATION_BYTES) {
+    const body = stripPragmas(specializeConditionalDefines(moduleSource, effectiveDefines));
+    return { body, directives: shaderDirectiveLines(body) };
+  }
+  let entry = IMPORT_SPECIALIZATION_CACHE.get(moduleSource);
+  if (entry === undefined) {
+    if (IMPORT_SPECIALIZATION_CACHE.size >= MAX_IMPORT_SPECIALIZATION_SOURCES) {
+      const oldest = IMPORT_SPECIALIZATION_CACHE.keys().next().value;
+      if (oldest !== undefined) IMPORT_SPECIALIZATION_CACHE.delete(oldest);
+    }
+    entry = {
+      conditionalNames: extractConditionalDefineNames(moduleSource),
+      variants: new Map(),
+    };
+    IMPORT_SPECIALIZATION_CACHE.set(moduleSource, entry);
+  }
+  let key = '';
+  for (const name of entry.conditionalNames) {
+    key += effectiveDefines[name] === true ? '1' : '0';
+  }
+  let variant = entry.variants.get(key);
+  if (variant === undefined) {
+    if (entry.variants.size >= MAX_IMPORT_SPECIALIZATION_VARIANTS) {
+      const oldest = entry.variants.keys().next().value;
+      if (oldest !== undefined) entry.variants.delete(oldest);
+    }
+    const body = stripPragmas(specializeConditionalDefines(moduleSource, effectiveDefines));
+    variant = { body, directives: shaderDirectiveLines(body) };
+    entry.variants.set(key, variant);
+  }
+  return variant;
+}
+
 function prepareShaderComposition(
   rawSource: string,
   options: CompileOptions,
@@ -443,20 +506,16 @@ function prepareShaderComposition(
   const imports = entryImports;
   delete defines.VERTEX_COLOR_AVAILABLE;
   if (requestedVertexColor) defines.VERTEX_COLOR_AVAILABLE = true;
-  const specializedImports = Object.fromEntries(
-    Object.entries(imports).map(([moduleId, moduleSource]) => [
-      moduleId,
-      stripPragmas(specializeConditionalDefines(moduleSource, effectiveDefines)),
-    ]),
+  const allBooleanDefines = Object.values(effectiveDefines).every(
+    (value) => typeof value === 'boolean',
   );
-  // Reachability, cycle and diagnostic checks read one lexical snapshot of
-  // the actual projected modules, including import declarations Naga will skip.
-  const importDirectives = Object.fromEntries(
-    Object.entries(specializedImports).map(([moduleId, body]) => [
-      moduleId,
-      shaderDirectiveLines(body),
-    ]),
-  );
+  const specializedImports: Record<string, string> = {};
+  const importDirectives: Record<string, readonly string[]> = {};
+  for (const [moduleId, moduleSource] of Object.entries(imports)) {
+    const specialized = specializeImportModule(moduleSource, effectiveDefines, allBooleanDefines);
+    specializedImports[moduleId] = specialized.body;
+    importDirectives[moduleId] = specialized.directives;
+  }
   const reachable = collectReachableImports(
     entryDirectives,
     specializedImports,
@@ -666,7 +725,7 @@ function finishPreparedProgram(
     return err(
       manifestMalformed({
         message: 'reflection JSON parse failed',
-        hint: 'naga emit_reflection output is malformed; report as @forgeax/engine-naga bug',
+        hint: 'naga emit_reflection output is malformed; report as @forgeax/engine-shader-compiler/naga bug',
         reason: e instanceof Error ? e.message : String(e),
       }),
     );
@@ -1074,7 +1133,7 @@ export function mapWasmError(
     code: 'shader-compile-failed',
     message: msg,
     expected: 'naga_oil composition returns a composed WGSL string',
-    hint: 'ensure bash packages/wgpu-wasm/build.sh produced a fresh .wasm; rerun compileShader',
+    hint: 'ensure bash packages/render-wasm/build.sh produced a fresh .wasm; rerun compileShader',
   });
 }
 

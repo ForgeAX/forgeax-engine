@@ -8,10 +8,10 @@ import {
   type Result,
 } from '@forgeax/engine-types';
 import { AnimationTargetId } from './animation-target';
+import { AnimationBindingError, type AnimationError } from './errors';
 import { compileRetarget, type SkeletonRetargetOptions } from './retarget-core';
 import { sampleChannel } from './sample-channel';
 import { type SkeletonPose, solverFailure } from './skeleton-pose';
-import { AnimationBindingError, type AnimationError } from './solver-errors';
 import { isAnimationTargetId } from './target-id';
 
 /** Bake an ordinary clip without changing any World pose, player clock or asset. */

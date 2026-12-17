@@ -1,8 +1,8 @@
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, defineProject } from 'vitest/config';
-import { pcmRangeFixture } from '../packages/audio-webaudio/src/__tests__/support/pcm-range-fixture';
-import { websocketListenerCommands } from '../packages/net-websocket/__tests__/support/ws-listener-commands';
+import { pcmRangeFixture } from '../packages/audio/src/webaudio/__tests__/support/pcm-range-fixture';
+import { websocketListenerCommands } from '../packages/net/src/websocket/__tests__/support/ws-listener-commands';
 import { selectBrowserExecutable } from '../scripts/ci/browser-executable.mjs';
 import hostFiles from '../scripts/ci/browser-host-files.json' with { type: 'json' };
 import browserLaunch from '../scripts/ci/browser-launch.json' with { type: 'json' };
@@ -14,7 +14,7 @@ const rootDir = fileURLToPath(new URL('..', import.meta.url));
 const selected = explicitBrowserFiles(rootDir);
 const include = selected?.every((file) => hostFiles.includes(file)) ? selected : hostFiles;
 const includesSpatialAudio = include.includes(
-  'packages/audio-webaudio/src/__tests__/source-pose.browser.test.ts',
+  'packages/audio/src/webaudio/__tests__/source-pose.browser.test.ts',
 );
 
 // These contracts use native DOM, WebSocket and Web Audio, without a Renderer.

@@ -12,7 +12,7 @@ const frames = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
 const width = 320;
 const height = 180;
 const here = dirname(fileURLToPath(import.meta.url));
-const { create, globals } = await import('@forgeax/engine-dawn-node');
+const { create, globals } = await import('upstream-webgpu');
 Object.assign(globalThis, globals);
 if (!globalThis.navigator) Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
 const gpu = create([]);
@@ -70,14 +70,14 @@ async function capture() {
 const { World } = await import('@forgeax/engine-ecs');
 const { animationPlugin } = await import('@forgeax/engine-animation');
 const { scenePlugin } = await import('@forgeax/engine-scene');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const {
   buildEasedMotionWorld,
   createEasedMotionClip,
   readEasedMotionState,
 } = await import(resolve(here, '..', 'src', 'eased-motion.ts'));
 const manifestUrl = processShaderManifestUrl(resolve(here, '..', 'dist', 'shaders', 'manifest.json'));
-const hostResult = await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: manifestUrl });
+const hostResult = await createKernelCompatRenderer(canvas);
 if (!hostResult.ok) throw hostResult.error;
 const { renderer, assets } = hostResult.value;
 const errors = [];

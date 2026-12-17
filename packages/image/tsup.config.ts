@@ -14,6 +14,8 @@ export default defineConfig({
     'src/node-encode-worker.ts',
     'src/png-encoder.ts',
   ],
+  // Bundle CJS-only `pako` into ESM output so Vite dev `/@fs/` imports do not fail on missing default export.
+  noExternal: ['pako'],
   // Node-only decode and encode dependencies stay outside the browser-safe root entry.
   external: [
     '@forgeax/engine-codec',

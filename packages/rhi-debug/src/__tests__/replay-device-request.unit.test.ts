@@ -1,6 +1,6 @@
-import { RAY_QUERY_FEATURE } from '@forgeax/engine-rhi';
 import { describe, expect, it } from 'vitest';
 import type { Tape } from '../protocol/types';
+import { RAY_QUERY_FEATURE } from '../ray-query';
 import { replayDeviceRequest } from '../replay/device-request';
 
 describe('replay device descriptor features', () => {
@@ -203,5 +203,21 @@ describe('replay device descriptor features', () => {
     expect(replayDeviceRequest(empty, new Set([RAY_QUERY_FEATURE as GPUFeatureName]), {})).toEqual(
       {},
     );
+  });
+  it('projects inherited WebIDL prototype limits while omitting read-only subgroup bounds', () => {
+    const protoLimits = Object.create({
+      get maxSampledTexturesPerShaderStage() {
+        return 48;
+      },
+      get minSubgroupSize() {
+        return 4;
+      },
+      get maxSubgroupSize() {
+        return 64;
+      },
+    }) as Readonly<Record<string, number>>;
+    expect(replayDeviceRequest(empty, new Set(), protoLimits)).toEqual({
+      requiredLimits: { maxSampledTexturesPerShaderStage: 48 },
+    });
   });
 });

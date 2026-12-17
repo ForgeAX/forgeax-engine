@@ -1,10 +1,9 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { verifyLensEffects } from './lens-effects.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -31,18 +30,15 @@ it('verifies lens effect pixels, live/replay equality and missing-draw falsifier
       getCurrentTexture: () => target,
     }),
   };
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = kernelDeviceRecorder();
   const host = renderValue(
-    await constructRuntimeRendererHost(
-      canvas,
-      {
-        rhi: recorder.backend.rhi,
-        surfaceAlphaMode: 'premultiplied',
-        // The fixture verifies the V1 FilmShader law and standalone pass bindings.
-        standardProfile: { ...DEFAULT_STANDARD_PROFILE, outputContract: 'standard-output-v1' },
-      },
-      { shaderManifestUrl: manifestUrl },
-    ),
+    await createKernelCompatRenderer(canvas as unknown as HTMLCanvasElement, {
+      gpuDeviceObserver: recording.observer,
+      surfaceAlphaMode: 'premultiplied',
+      // The fixture verifies the V1 FilmShader law and standalone pass bindings.
+      standardProfile: { ...DEFAULT_STANDARD_PROFILE, outputContract: 'standard-output-v1' },
+      bundler: { shaderManifestUrl: manifestUrl },
+    }),
   );
   const directory = 'artifacts/lens-effects/dawn';
   mkdirSync(directory, { recursive: true });
@@ -50,7 +46,7 @@ it('verifies lens effect pixels, live/replay equality and missing-draw falsifier
     await verifyLensEffects(
       host.renderer,
       host.assets,
-      recorder,
+      recording.recorder,
       (name, bytes) => {
         writeFileSync(`${directory}/${name}`, bytes);
       },
@@ -64,6 +60,6 @@ it('verifies lens effect pixels, live/replay equality and missing-draw falsifier
   } finally {
     renderValue(await host.renderer.dispose());
     target?.destroy();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
   }
 });

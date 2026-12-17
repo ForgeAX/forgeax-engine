@@ -1,5 +1,5 @@
 import type { AssetHandle } from '@forgeax/engine-types';
-import type { DebugDrawShapes } from '@forgeax/engine-debug-draw';
+import type { DebugDrawShapes } from '@forgeax/engine-render/debug-draw';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import {
   compute2dBounds,

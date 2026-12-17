@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { validateColorDomainConnection } from '../../../../../../packages/render-graph/src/pipeline/color-value-domain';
+import { validateColorDomainConnection } from '../../../src/contracts/color-value-domain';
 
 function blendLinear(source: readonly number[], destination: readonly number[], alpha: number) {
   return source.map((value, index) => {

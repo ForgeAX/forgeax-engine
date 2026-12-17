@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { type BakeOptions, bakeMaps } from '../bake';
 import { model } from '../model';
 import { sel } from '../selectors';
-import { bakeTrimSheet, trimSheet } from '../trim';
+import { bakeTrimSheet, trimSheet } from './helpers/trim';
 
 /**
  * Slot maps: `baseColor` and `emissive` read the one `slots` table `ormh` reads, through

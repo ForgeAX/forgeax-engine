@@ -1,12 +1,16 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
+  type RustUvMeasureResult,
   rustMeshAuditVisibility,
   rustMeshEncodeFxem,
   rustMeshQualityReport,
   rustMeshSeamVisibility,
   rustMeshValidateContacts,
   rustMeshValidateCore,
-} from '@forgeax/modeling-kernel';
+  rustUvMeasureMesh,
+} from '@forgeax/modeling-kernel/poly';
+import { maxOf, minOf } from './arrays';
+import { type PartList, partList, validParts } from './compute/uv-ts';
 import type { ResolvedDrawing } from './drawing';
 import {
   degenerateGeometry,
@@ -16,29 +20,39 @@ import {
   type ModelingErrorCode,
   modelingError,
 } from './errors';
+import { EditMesh, NONE } from './mesh';
 import type { MeshQualityLimits, MeshQualityReport } from './mesh-quality';
 import { kernelErrorToModelingError, type RustEditMeshStore } from './mesh-store-rust';
+import {
+  applyTsMeshAddonsValidation,
+  runValidationChecks,
+  type ValidationInputs,
+  type ValidationSessionInputs,
+} from './model-validation';
 import type { Coverage, Issue } from './report';
 
 export { canExportInRust, rustStoreExportMesh } from './rust-mesh-export';
 
-import type { SeamVisibilityOptions, SeamVisibilityReport } from './seam-visibility';
-import {
-  measureShutLinesOnRustMesh,
-  type ShutLineOptions,
-  type ShutLineReport,
-  shutLineChecks,
-} from './shut-lines';
 import {
   CoverageLedger,
+  checkWatertightOnRustStore,
   type MeshSolidReport,
   mergeCoverage,
   type ValidateOptions,
   type ValidationCode,
   type ValidationReport,
-} from './validate';
-import { MAX_VIEWS, type VisibilityAudit, type VisibilityOptions } from './visibility-audit';
-import { checkWatertightOnRustStore, type WatertightReport } from './watertight';
+  type WatertightReport,
+} from './model-validation';
+import type { SeamVisibilityOptions, SeamVisibilityReport } from './seam-visibility';
+import {
+  MAX_VIEWS,
+  measureShutLinesOnRustMesh,
+  type ShutLineOptions,
+  type ShutLineReport,
+  shutLineChecks,
+  type VisibilityAudit,
+  type VisibilityOptions,
+} from './shut-lines';
 
 const ALIVE = 0x80000000;
 const VALID_ERROR_CODES = new Set<string>(Object.keys(MODELING_ERROR_HINTS));
@@ -255,6 +269,14 @@ function validateNonFiniteAuditOptions(
   return ok(undefined);
 }
 
+function readJsonQuery<T>(
+  result: ReturnType<typeof rustMeshAuditVisibility>,
+): Result<T, ModelingError> {
+  if (!result.ok) return err(kernelErrorToModelingError(result.error));
+  if (!result.value.ok) return err(parseJsonErrorToModelingError(result.value.errorText));
+  return ok(JSON.parse(result.value.json) as T);
+}
+
 /** Run `auditVisibility` directly on a `RustEditMeshStore`. */
 export function rustStoreAuditVisibility(
   store: RustEditMeshStore,
@@ -270,10 +292,9 @@ export function rustStoreAuditVisibility(
   if (options?.minVisible !== undefined) payload.minVisible = options.minVisible;
   if (faces !== undefined) payload.faces = [...faces];
 
-  const res = rustMeshAuditVisibility(store.rustMesh, JSON.stringify(payload));
-  if (!res.ok) return err(kernelErrorToModelingError(res.error));
-  if (!res.value.ok) return err(parseJsonErrorToModelingError(res.value.errorText));
-  return ok(JSON.parse(res.value.json) as VisibilityAudit);
+  return readJsonQuery<VisibilityAudit>(
+    rustMeshAuditVisibility(store.rustMesh, JSON.stringify(payload)),
+  );
 }
 
 // ---- 4. Seam visibility ------------------------------------------------------------
@@ -317,10 +338,9 @@ export function rustStoreSeamVisibility(
   if (options?.minHidden !== undefined) payload.minHidden = options.minHidden;
   if (options?.resolution !== undefined) payload.resolution = options.resolution;
 
-  const res = rustMeshSeamVisibility(store.rustMesh, JSON.stringify(payload));
-  if (!res.ok) return err(kernelErrorToModelingError(res.error));
-  if (!res.value.ok) return err(parseJsonErrorToModelingError(res.value.errorText));
-  return ok(JSON.parse(res.value.json) as SeamVisibilityReport);
+  return readJsonQuery<SeamVisibilityReport>(
+    rustMeshSeamVisibility(store.rustMesh, JSON.stringify(payload)),
+  );
 }
 
 // ---- 5 & 6. Core mesh validation ---------------------------------------------------
@@ -340,16 +360,27 @@ function isRustSupportedQualityGates(quality: ValidateOptions['quality']): boole
   return true;
 }
 
-const TS_ONLY_VALIDATE_KEYS = ['surface', 'bake', 'texelDensity', 'edgeFlow', 'drawing'] as const;
+const EMPTY_EDIT_MESH = new EditMesh();
+const MAX_TEXEL_WORST = 32;
 
-function hasTsOnlyMeshCheck(options: ValidateOptions): boolean {
-  return TS_ONLY_VALIDATE_KEYS.some((key) => options[key] !== undefined);
+/** Whether mirror-requiring TS validation add-ons (`surface`, `bake`, `edgeFlow`, `drawing`) are requested. */
+export function needsMirrorForValidate(options: ValidateOptions | undefined): boolean {
+  if (options === undefined) return false;
+  return (
+    options.surface !== undefined ||
+    options.bake !== undefined ||
+    (options.edgeFlow !== undefined && options.edgeFlow !== false) ||
+    (options.drawing !== undefined && options.drawing !== false)
+  );
 }
 
-/** Whether `validateMesh` can execute entirely on the Rust core validation path. */
-export function canValidateCoreInRust(options: ValidateOptions | undefined): boolean {
+/**
+ * Whether core validation options (`minThickness`, `shells`, `slivers`, `quality`, `watertight`,
+ * `contacts`, `uniqueUv`, `texelDensity`, `shutLines`) are all Rust-supported -- even when
+ * mirror-requiring TS add-ons (`surface`, `bake`, `edgeFlow`, `drawing`) are also requested.
+ */
+export function canValidateCoreOptionsInRust(options: ValidateOptions | undefined): boolean {
   if (options === undefined) return true;
-  if (hasTsOnlyMeshCheck(options)) return false;
   if (options.minThickness !== undefined && !Number.isFinite(options.minThickness)) return false;
   if (
     options.shells?.expected !== undefined &&
@@ -520,69 +551,232 @@ export function applyRustShutLinesValidation(
   };
 }
 
-/** Run core `validateMesh` checks (including Rust `contacts` and `watertight`) directly on a `RustEditMeshStore`. */
+function islandPartsOnRustStore(
+  store: RustEditMeshStore,
+  measured: RustUvMeasureResult,
+  parts: PartList,
+): readonly number[] {
+  const tagIds = parts.map(([tag]) => store.internTag(tag, false));
+  const v = store.views();
+  const islandFaces: number[][] = measured.islands.map(() => []);
+  for (let f = 0; f < v.faceHighWater; f++) {
+    if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;
+    const island = measured.faceIsland[f] ?? NONE;
+    if (island !== NONE) (islandFaces[island] as number[]).push(f);
+  }
+  const tw = v.tagWords;
+  return islandFaces.map((faces) => {
+    let best = tagIds.length;
+    let most = 0;
+    for (let k = 0; k < tagIds.length; k++) {
+      const id = tagIds[k] as number;
+      if (id < 0) continue;
+      const word = id >>> 5;
+      const mask = 1 << (id & 31);
+      let count = 0;
+      for (const f of faces) {
+        if (((v.fTags[f * tw + word] ?? 0) & mask) !== 0) count++;
+      }
+      if (count > most) {
+        most = count;
+        best = k;
+      }
+    }
+    return best;
+  });
+}
+
+function checkTexelDensityOnRustStore(
+  store: RustEditMeshStore,
+  budget: NonNullable<ValidateOptions['texelDensity']>,
+  issues: Issue<ValidationCode>[],
+): void {
+  const tolerance = budget.tolerance ?? 0.2;
+  const channel = budget.channel ?? 'uv0';
+  const channelId = channel === 'uv1' ? 1 : 0;
+  const measuredRes = rustUvMeasureMesh(store.rustMesh, channelId);
+  if (!measuredRes.ok) throw kernelErrorToModelingError(measuredRes.error);
+  if (!measuredRes.value.ok) {
+    issues.push({
+      code: 'texel-density',
+      severity: 'warn',
+      detail: { check: 'missing-channel', channel, ...measuredRes.value.error.detail },
+    });
+    return;
+  }
+  const measured = measuredRes.value.value;
+  const firstFace = new Map<number, number>();
+  for (let f = 0; f < measured.faceIsland.length; f++) {
+    const island = measured.faceIsland[f] as number;
+    if (island !== NONE && !firstFace.has(island)) firstFace.set(island, f);
+  }
+  const parts = partList(budget.parts);
+  if (parts !== undefined && !validParts(parts)) {
+    issues.push({
+      code: 'texel-density',
+      severity: 'warn',
+      detail: { check: 'bad-parts', parts: budget.parts },
+    });
+    return;
+  }
+  const owner = parts === undefined ? undefined : islandPartsOnRustStore(store, measured, parts);
+  const islands = measured.islands.map((x, island) => {
+    const part = owner === undefined ? undefined : (owner[island] as number);
+    const multiplier = parts === undefined || part === undefined ? 1 : (parts[part]?.[1] ?? 1);
+    return {
+      island,
+      face: firstFace.get(island) as number,
+      faces: x.faces,
+      part,
+      target: budget.target * multiplier,
+      density: x.area3d > 0 ? budget.resolution * Math.sqrt(x.areaUv / x.area3d) : 0,
+    };
+  });
+  const off = (x: { density: number; target: number }) => Math.abs(x.density / x.target - 1);
+  const outside = islands.filter((x) => off(x) > tolerance);
+  if (outside.length === 0) return;
+  const densities = islands.map((x) => x.density);
+  const rows =
+    parts === undefined
+      ? {}
+      : {
+          byPart: [...parts.map(([tag]) => tag), null].flatMap((tag, k) => {
+            const mine = islands.filter((x) => x.part === k);
+            if (mine.length === 0) return [];
+            const own = mine.map((x) => x.density);
+            return [
+              {
+                part: tag,
+                target: (mine[0] as { target: number }).target,
+                islands: mine.length,
+                outside: mine.filter((x) => off(x) > tolerance).length,
+                min: minOf(own),
+                max: maxOf(own),
+              },
+            ];
+          }),
+        };
+  issues.push({
+    code: 'texel-density',
+    severity: 'warn',
+    detail: {
+      target: budget.target,
+      tolerance,
+      min: minOf(densities),
+      max: maxOf(densities),
+      islands: islands.length,
+      outside: outside.length,
+      ...rows,
+      worst: [...outside]
+        .sort((a, b) => off(b) - off(a))
+        .slice(0, MAX_TEXEL_WORST)
+        .map(({ island, face, faces, density }) => ({ island, face, faces, density })),
+    },
+  });
+}
+
+/** Merge zero-mirror Rust `texelDensity` validation onto an already computed `ValidationReport`. */
+export function applyRustTexelDensityValidation(
+  store: RustEditMeshStore,
+  base: ValidationReport,
+  budget: NonNullable<ValidateOptions['texelDensity']>,
+): ValidationReport {
+  const extraIssues: Issue<ValidationCode>[] = [];
+  checkTexelDensityOnRustStore(store, budget, extraIssues);
+  const ledger = new CoverageLedger();
+  ledger.run('texel-density', ['mesh']);
+  const baseCoverage: Coverage<ValidationCode> = {
+    checked: base.coverage.checked,
+    unchecked: base.coverage.unchecked.filter(
+      (entry) => !(entry.code === 'texel-density' && entry.reason === 'not-requested'),
+    ),
+  };
+  const coverage = mergeCoverage(baseCoverage, ledger.coverage());
+  const issues = extraIssues.length > 0 ? [...base.issues, ...extraIssues] : base.issues;
+  return {
+    ...base,
+    coverage,
+    pass: coverage.checked.length > 0 && issues.every((issue) => issue.severity !== 'error'),
+    issues,
+  };
+}
+
+interface RustContactCheckOutcome {
+  readonly excusedPartPairs: [string, string][];
+  readonly issue?: Issue<ValidationCode>;
+  readonly coverage?: Coverage<ValidationCode>;
+}
+
+function evaluateRustContacts(
+  store: RustEditMeshStore,
+  contacts: NonNullable<ValidateOptions['contacts']>,
+  tolerance: number,
+): RustContactCheckOutcome {
+  const contactRes = rustMeshValidateContacts(store.rustMesh, contacts, tolerance);
+  if (!contactRes.ok) throw kernelErrorToModelingError(contactRes.error);
+  const contactReport = contactRes.value;
+  const ledger = new CoverageLedger();
+  const names = contacts.map((c) => c.parts.join('+'));
+  const done = new Set<string>();
+  ledger.enumerated['designed-contact'] = names;
+  ledger.evaluated['designed-contact'] = done;
+  const excusedPartPairs: [string, string][] = [];
+  const reports: Record<string, unknown>[] = [];
+  for (const entry of contactReport.entries) {
+    const subject = entry.parts.join('+');
+    if (entry.status === 'unknown-part') {
+      ledger.skip('designed-contact', subject, 'missing-input');
+      reports.push({
+        parts: [entry.parts[0], entry.parts[1]],
+        status: 'unknown-part',
+        tolerance: entry.tolerance,
+      });
+      continue;
+    }
+    done.add(subject);
+    reports.push({
+      parts: [entry.parts[0], entry.parts[1]],
+      status: entry.status,
+      depth: entry.depth,
+      tolerance: entry.tolerance,
+      ...(entry.distance === undefined ? {} : { distance: entry.distance, gap: entry.gap }),
+    });
+    if (entry.excusedFaces !== undefined || entry.status !== 'exceeded') {
+      excusedPartPairs.push([entry.parts[0], entry.parts[1]]);
+    }
+  }
+  const issue: Issue<ValidationCode> | undefined =
+    reports.length > 0
+      ? {
+          code: 'designed-contact',
+          severity: contactReport.exceeded ? 'warn' : 'info',
+          detail: { fits: reports },
+        }
+      : undefined;
+  return {
+    excusedPartPairs,
+    ...(issue === undefined ? {} : { issue }),
+    coverage: ledger.coverage(),
+  };
+}
+
+/** Run core `validateMesh` checks (including Rust `contacts`, `watertight`, and `texelDensity`) directly on a `RustEditMeshStore`. */
 export function rustStoreValidateCore(
   store: RustEditMeshStore,
   options: RustValidateCoreOptions | undefined,
   tolerance?: number,
 ): ValidationReport {
   const effectiveTolerance = tolerance ?? options?.tolerance ?? 1e-5;
-  const excusedPartPairs: [string, string][] = [];
-  let contactIssue: Issue<ValidationCode> | undefined;
-  let contactCoverage: Coverage<ValidationCode> | undefined;
-
-  if (options?.contacts !== undefined && options.contacts.length > 0) {
-    const contactRes = rustMeshValidateContacts(
-      store.rustMesh,
-      options.contacts,
-      effectiveTolerance,
-    );
-    if (!contactRes.ok) throw kernelErrorToModelingError(contactRes.error);
-    const contactReport = contactRes.value;
-    const ledger = new CoverageLedger();
-    const names = options.contacts.map((c) => c.parts.join('+'));
-    const done = new Set<string>();
-    ledger.enumerated['designed-contact'] = names;
-    ledger.evaluated['designed-contact'] = done;
-    const reports: Record<string, unknown>[] = [];
-    for (const entry of contactReport.entries) {
-      const subject = entry.parts.join('+');
-      if (entry.status === 'unknown-part') {
-        ledger.skip('designed-contact', subject, 'missing-input');
-        reports.push({
-          parts: [entry.parts[0], entry.parts[1]],
-          status: 'unknown-part',
-          tolerance: entry.tolerance,
-        });
-        continue;
-      }
-      done.add(subject);
-      reports.push({
-        parts: [entry.parts[0], entry.parts[1]],
-        status: entry.status,
-        depth: entry.depth,
-        tolerance: entry.tolerance,
-        ...(entry.distance === undefined ? {} : { distance: entry.distance, gap: entry.gap }),
-      });
-      if (entry.excusedFaces !== undefined || entry.status !== 'exceeded') {
-        excusedPartPairs.push([entry.parts[0], entry.parts[1]]);
-      }
-    }
-    if (reports.length > 0) {
-      contactIssue = {
-        code: 'designed-contact',
-        severity: contactReport.exceeded ? 'warn' : 'info',
-        detail: { fits: reports },
-      };
-    }
-    contactCoverage = ledger.coverage();
-  }
+  const contactsOutcome: RustContactCheckOutcome =
+    options?.contacts !== undefined && options.contacts.length > 0
+      ? evaluateRustContacts(store, options.contacts, effectiveTolerance)
+      : { excusedPartPairs: [] };
 
   const hasWatertight = options?.watertight !== undefined;
   const optionsJson = buildValidateCoreOptionsJson(
     options,
     effectiveTolerance,
-    excusedPartPairs,
+    contactsOutcome.excusedPartPairs,
     hasWatertight,
   );
   const res = rustMeshValidateCore(store.rustMesh, optionsJson);
@@ -610,15 +804,15 @@ export function rustStoreValidateCore(
       });
     }
   }
-  if (contactIssue !== undefined) issues.push(contactIssue);
+  if (contactsOutcome.issue !== undefined) issues.push(contactsOutcome.issue);
 
   let coverage = normalizeValidateCoreCoverage(raw.coverage);
-  if (contactCoverage !== undefined) {
-    coverage = mergeCoverage(coverage, contactCoverage);
+  if (contactsOutcome.coverage !== undefined) {
+    coverage = mergeCoverage(coverage, contactsOutcome.coverage);
   }
   const pass = coverage.checked.length > 0 && issues.every((issue) => issue.severity !== 'error');
 
-  return {
+  const baseReport: ValidationReport = {
     pass,
     faces: raw.faces,
     edges: raw.edges,
@@ -631,4 +825,35 @@ export function rustStoreValidateCore(
     coverage,
     ...(watertight === undefined ? {} : { watertight }),
   };
+
+  return options?.texelDensity !== undefined
+    ? applyRustTexelDensityValidation(store, baseReport, options.texelDensity)
+    : baseReport;
+}
+
+/**
+ * Decoupled hybrid validation pipeline: ALWAYS runs all Rust-supported core checks
+ * (`boundaryScan`, `faceThickness`, `tJunctionVertices`, `uvOverlapPairs`, `faceContacts`,
+ * `meshQuality`, `watertight`, `contacts`, `texelDensity`, `shutLines`) directly on
+ * `RustEditMeshStore`, and only materializes the TS mirror via `readMirror()` when a
+ * mirror-requiring TS add-on (`surface`, `bake`, `edgeFlow`, `drawing`) is also requested.
+ */
+export function runHybridRustValidate(
+  store: RustEditMeshStore,
+  options: ValidateOptions,
+  sessionInputs: ValidationSessionInputs,
+  readMirror: () => EditMesh,
+): ValidationReport {
+  let report = rustStoreValidateCore(store, options, sessionInputs.tolerance);
+  const mesh = needsMirrorForValidate(options) ? readMirror() : EMPTY_EDIT_MESH;
+  if (options.bake !== undefined || options.surface !== undefined) {
+    report = applyTsMeshAddonsValidation(mesh, report, options);
+  }
+  const inputs: ValidationInputs = { mesh, ...sessionInputs };
+  if (options.shutLines === undefined) {
+    return runValidationChecks(inputs, options, report);
+  }
+  const { shutLines, ...restOptions } = options;
+  const base = runValidationChecks(inputs, restOptions, report);
+  return applyRustShutLinesValidation(store, base, shutLines, sessionInputs.drawings);
 }

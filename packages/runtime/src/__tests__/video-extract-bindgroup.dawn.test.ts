@@ -38,7 +38,6 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { Camera, MeshFilter, MeshRenderer, type Renderer } from '@forgeax/engine-render';
-import type { RhiDevice } from '@forgeax/engine-rhi';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset, MaterialPass, MeshAsset, VideoAsset } from '@forgeax/engine-types';
 import { describe, expect, it, onTestFailed, onTestFinished } from 'vitest';
@@ -49,8 +48,9 @@ import {
 } from '../../../render/src/components';
 import { prepareExtractContext } from '../../../render/src/render-system-extract';
 import { extractFrame } from '../../../render/src/render-system-extract-tail';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { makeMockShaderRegistry } from './helpers/mock-shader-registry';
+import type { RhiDevice } from './test-rhi-types.fixture';
 
 const WIDTH = 128;
 const HEIGHT = 128;
@@ -270,8 +270,10 @@ async function bootDawn(
         : {
             rhiInstrumentation: {
               deviceLost(device) {
-                observeDevice(device);
-                return device.lost;
+                const candidate = device as RhiDevice | undefined;
+                if (candidate === undefined) return new Promise<never>(() => {});
+                observeDevice(candidate);
+                return candidate.lost;
               },
             },
           },

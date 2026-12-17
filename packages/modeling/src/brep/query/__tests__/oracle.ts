@@ -1,6 +1,5 @@
 import { faceLoops, inTrim, type TrimLoop } from '../../__tests__/support';
-import { curvePoint, pcurvePoint } from '../../curves';
-import { surfaceDomain, surfacePoint } from '../../surfaces';
+import { curvePoint, pcurvePoint, surfaceDomain, surfacePoint } from '../../surfaces';
 import type { Coedge, Edge, Shape, Surface } from '../../types';
 import { dist3, type P2, type P3 } from '../../vec';
 

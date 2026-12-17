@@ -24,7 +24,20 @@ independent per-body additional iterations.
 The default plugin owns only Rapier3D. Its module dependency is static;
 WASM initializes lazily during activation. The shared physics contract imports no backend.
 
-Pinned Rapier 0.35.1 / WASM backend for the realm-neutral [Physics contract](../physics/README.md).
+Pinned Rapier 0.36.1 / WASM backend for the realm-neutral [Physics contract](../physics/README.md).
+ECS deformable physics (`Transform + Cloth|Flesh + Deformable`) runs on the same
+fixed-step schedule (`physicsSyncBackend` → `physicsStepSimulation` → `physicsWriteback`):
+`ClothAsset` constructs a general `SoftBodyDesc.trimesh(..., shapeMatching=false)`
+and `FleshAsset` constructs `new SoftBodyDesc(vertices).setCells(tetrahedra)`,
+preserving 1:1 particle-to-control-node indexing and writing back local-space
+control poses directly to `Cloth`/`Flesh`. Probe
+`inspectPhysicsCapabilities(world).deformable` for ECS deformables or `.softBody`
+for direct SoftBody constructors (`createClothSoftBody` / `createTetrahedraSoftBody` /
+`getSoftBodyParticles` / `removeSoftBody` / `drainSoftBodyTearEvents`). Soft-body contact
+snapshots are not used for deterministic rigid rollback (upstream soft-contact
+snapshot divergence). SoftFrame proxies report `isDynamic() === true`; the
+backend uses `isRigidDynamic` so ECS impulses and pose writeback stay on rigid
+dynamics only.
 Native 3D pose interpolation returns exactly zero error for identical current and
 target poses, including rotated offset centers of mass. This exact equality path
 does not impose a velocity threshold on actual kinematic movement.
@@ -257,14 +270,12 @@ flowchart LR
 `loadRapier3D()` selects the browser or native transport through the existing
 `wasm-runtime` export. Browser/Node loading probes the actual WebAssembly runtime
 once and selects the self-contained `rapier-simd.mjs` when SIMD is supported;
-otherwise `rapier.mjs` loads the package-local scalar `rapier.wasm`. Both come
-from the same patched sources, retain
+otherwise it loads `rapier.mjs`. Both come from the same patched sources, retain
 scalar geometry math and use the same solver policy. SIMD accelerates the
 solver's packed arithmetic without reducing iterations, contacts or CCD.
 The native Host transport continues to use `rapier-native.mjs` and its identical
-scalar `rapier.wasm`. Node reads that file locally and browser builds serve it
-as an asset. The native Host chooses its own capabilities. The released payloads
-are ready to use without a Rust toolchain.
+external scalar `rapier.wasm`; it does not infer native capability from the JS
+runtime. No network request or Rust toolchain is needed by either browser payload.
 There is no unpatched npm 3D backend. SDK source includes the complete nine-file
 `pkg/` closure through `SDK_SOURCE_WASM`, including SIMD declarations and the
 shared license/provenance; npm packing carries the same closure.

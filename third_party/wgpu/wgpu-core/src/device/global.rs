@@ -1991,6 +1991,107 @@ impl Global {
         device.take_trace()
     }
 
+    /// Install, replace, or clear a custom trace sink on `device_id`,
+    /// returning any previously installed trace sink.
+    #[cfg(feature = "trace")]
+    pub fn device_set_trace(
+        &self,
+        device_id: DeviceId,
+        trace: Option<Box<dyn trace::Trace + Send + Sync + 'static>>,
+    ) -> Option<Box<dyn trace::Trace + Send + Sync + 'static>> {
+        let device = self.hub.devices.get(device_id);
+        device.set_trace(trace)
+    }
+
+    /// Allocates a temporary hub alias ID pointing to `buffer` for trace staging inspection.
+    ///
+    /// Release the alias ID with [`Self::buffer_drop_trace_alias`] so dropping the alias does
+    /// not emit `Action::DropBuffer`, unmap the buffer, or remove the caller's primary `BufferId`.
+    #[cfg(feature = "trace")]
+    pub fn buffer_create_trace_alias(&self, buffer: &Arc<resource::Buffer>) -> id::BufferId {
+        self.hub
+            .buffers
+            .prepare(None)
+            .assign(Fallible::Valid(Arc::clone(buffer)))
+    }
+
+    /// Releases a temporary hub alias ID created by [`Self::buffer_create_trace_alias`]
+    /// without emitting `Action::DropBuffer` or unmapping the underlying buffer.
+    #[cfg(feature = "trace")]
+    pub fn buffer_drop_trace_alias(&self, buffer_id: id::BufferId) {
+        let _ = self.hub.buffers.remove(buffer_id);
+    }
+
+    /// Allocates a temporary hub alias ID pointing to `texture` for trace staging inspection.
+    #[cfg(feature = "trace")]
+    pub fn texture_create_trace_alias(&self, texture: &Arc<resource::Texture>) -> id::TextureId {
+        self.hub.textures.prepare(None).assign(Arc::clone(texture))
+    }
+
+    /// Enumerates all live (non-destroyed) buffers in the hub belonging to `device_id`,
+    /// keyed by the `NonZeroUsize` value of their [`id::PointerId`].
+    #[cfg(feature = "trace")]
+    pub fn device_live_buffers_for_trace(
+        &self,
+        device_id: DeviceId,
+    ) -> Vec<(core::num::NonZeroUsize, id::BufferId, Arc<resource::Buffer>)> {
+        let device = self.hub.devices.get(device_id);
+        let snatch_guard = device.snatchable_lock.read();
+        let storage = self.hub.buffers.read();
+        let mut seen = crate::FastHashSet::default();
+        let mut out = Vec::new();
+        for (buffer_id, entry) in storage.iter() {
+            let Fallible::Valid(ref buffer) = *entry else {
+                continue;
+            };
+            if !Arc::ptr_eq(&buffer.device, &device) {
+                continue;
+            }
+            if buffer.check_destroyed(&snatch_guard).is_err() {
+                continue;
+            }
+            let id::PointerId::PointerId(ptr_id, _) = id::PointerId::from(buffer);
+            if seen.insert(ptr_id) {
+                out.push((ptr_id, buffer_id, Arc::clone(buffer)));
+            }
+        }
+        out
+    }
+
+    /// Enumerates all live (non-destroyed) native textures in the hub belonging to `device_id`,
+    /// keyed by the `NonZeroUsize` value of their [`id::PointerId`].
+    #[cfg(feature = "trace")]
+    pub fn device_live_textures_for_trace(
+        &self,
+        device_id: DeviceId,
+    ) -> Vec<(
+        core::num::NonZeroUsize,
+        id::TextureId,
+        Arc<resource::Texture>,
+    )> {
+        let device = self.hub.devices.get(device_id);
+        let snatch_guard = device.snatchable_lock.read();
+        let storage = self.hub.textures.read();
+        let mut seen = crate::FastHashSet::default();
+        let mut out = Vec::new();
+        for (texture_id, texture) in storage.iter() {
+            if !Arc::ptr_eq(&texture.device, &device) {
+                continue;
+            }
+            if !matches!(
+                texture.inner.get(&snatch_guard),
+                resource::DestructibleResourceState::Valid(resource::TextureInner::Native { .. })
+            ) {
+                continue;
+            }
+            let id::PointerId::PointerId(ptr_id, _) = id::PointerId::from(texture);
+            if seen.insert(ptr_id) {
+                out.push((ptr_id, texture_id, Arc::clone(texture)));
+            }
+        }
+        out
+    }
+
     pub fn queue_drop(&self, queue_id: QueueId) {
         profiling::scope!("Queue::drop");
         api_log!("Queue::drop {queue_id:?}");

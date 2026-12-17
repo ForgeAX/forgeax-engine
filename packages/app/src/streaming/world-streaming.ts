@@ -1,556 +1,798 @@
-import { err, ok, type Result } from '@forgeax/engine-types';
-import type { Level, LevelService, LevelStatus, LevelTarget } from '../levels/level-service';
-import { RuntimeStreamingScene, type StreamingSceneSource } from './streaming-scene';
+import { validateWorldAsset } from '@forgeax/engine-scene';
 import {
-  RuntimeStreamingIndex,
-  type StreamingCell,
-  type StreamingGrid,
-  squaredDistance,
-  WorldStreamingError,
-} from './world-index';
+  err,
+  ok,
+  type Result,
+  type WorldAsset,
+  type WorldAssetCell,
+  type WorldAssetLayer,
+} from '@forgeax/engine-types';
+import type {
+  Level,
+  LevelError,
+  LevelService,
+  LevelStatus,
+  LevelTarget,
+} from '../levels/level-service';
+import { distanceToBounds, type WorldBounds, WorldIndex } from './world-index';
+import type { WorldObjectsStatus } from './world-objects';
 
-export interface StreamingSource {
-  readonly x: number;
-  readonly z: number;
-  readonly prepareRadius: number;
-  readonly activeRadius: number;
-  readonly detailRadius?: number;
-  readonly roleFilter?: 'visual' | 'collision';
-  readonly hysteresis?: number;
-  readonly priority?: number;
+/**
+ * Places and removes the gameplay objects of cells. A cell's objects exist only while the cell is
+ * active, so they always stand on loaded ground and collision.
+ */
+export interface WorldObjectHost {
+  /**
+   * The cell is active and its static content takes part. Called for every cell, with objects or
+   * not: what an object stands on depends on all of them.
+   */
+  show(cell: WorldAssetCell): void;
+  /** The cell is about to stop being active: remove its objects before this call returns. */
+  hide(cell: WorldAssetCell): void;
 }
 
 export interface WorldStreamingOptions {
-  readonly grid: StreamingGrid;
-  readonly cells?: Iterable<StreamingCell>;
-  readonly scene?: StreamingSceneSource;
-  readonly buildUnitsPerStep?: number;
-  readonly selectionUnitsPerStep?: number;
-  readonly simultaneousPreparations?: number;
+  readonly levels: LevelService;
+  /** Places the objects of cells that have an object Scene. Omitted: objects are not placed. */
+  readonly objects?: WorldObjectHost;
+  /** The cooked world: its cells, their places and what each holds. */
+  readonly world: WorldAsset;
+  /**
+   * Most bytes of cell assets the world keeps loaded, counted by the manifest's weights; an asset
+   * several kept cells hold counts once. Cells that are only kept prepared are unloaded farthest
+   * first to stay inside it; a cell that must be active is always kept. Omitted: no limit.
+   */
+  readonly contentByteBudget?: number;
+  /** Cells loading or preparing at once. Defaults to 2. */
+  readonly maxPreparing?: number;
+  /** Prepared cells made active per update outside a group exchange. Defaults to 1. */
+  readonly maxActivationsPerUpdate?: number;
+  /** Retire a cell's unused cached assets when it unloads. Defaults to false. */
+  readonly releaseCache?: boolean;
+  /** Clock in milliseconds that times retries. Defaults to `performance.now`. */
+  readonly now?: () => number;
 }
 
-type Wanted = Exclude<LevelTarget, 'unloaded'>;
-type Intent = { readonly cell: StreamingCell; readonly target: Wanted; readonly priority: number };
-type Selection = Map<string, Intent>;
-type Query = ReturnType<RuntimeStreamingIndex['query']>;
+export type WorldStreamingErrorCode =
+  | 'world-streaming-invalid-world'
+  | 'world-streaming-invalid-budget'
+  | 'world-streaming-invalid-object';
 
-interface SourceState {
-  latest: StreamingSource;
-  selected: Selection;
-  resolved: StreamingSource | undefined;
-  query: { readonly source: StreamingSource; readonly cursor: Query } | undefined;
+export class WorldStreamingError extends Error {
+  readonly expected: string;
+  readonly hint: string;
+
+  constructor(
+    readonly code: WorldStreamingErrorCode,
+    readonly detail: { readonly subject: string },
+  ) {
+    super(`${code}: ${detail.subject}`);
+    this.name = 'WorldStreamingError';
+    const object = code === 'world-streaming-invalid-object';
+    this.expected = object
+      ? 'a root entity with a Transform, or a snapshot that snapshot() returned'
+      : 'a world cooked by cookWorld and budgets above zero';
+    this.hint = object
+      ? 'adopt the root of what was spawned, or restore a snapshot of this world'
+      : 'cook the world again, or correct the named budget';
+  }
 }
 
-interface Slot {
-  readonly cell: StreamingCell;
-  readonly level: Level;
-  target: LevelTarget;
-  pending: boolean;
-  requestSequence: number;
-  failure: WorldStreamingError | undefined;
-  delivered: LevelStatus | undefined;
+export interface WorldCellStatus {
+  readonly id: string;
+  readonly layer: string;
+  /** Distance to the nearest anchor at the last update that considered this cell. */
+  readonly distance: number;
+  /** State the scheduler is steering this cell toward. */
+  readonly goal: LevelTarget;
+  /** Last target the cell's Level accepted. */
+  readonly requested: LevelTarget;
+  readonly busy: boolean;
+  /** Weight of the cell's assets in the manifest. An asset other cells hold too counts here. */
+  readonly contentBytes: number;
+  /** Kept unloaded by the content budget although it is inside the prepared radius. */
+  readonly evicted: boolean;
+  readonly level?: LevelStatus;
+  /** Why the latest attempt failed. The cell is tried again, later each time, while wanted. */
+  readonly failure?: LevelError;
+  /** Attempts that failed since the cell last held a state it was asked for. */
+  readonly attempts: number;
+  /**
+   * Present while the cell is active and has objects: whether they are placed, and why the
+   * latest attempt to load them failed. They are tried again, later each time.
+   */
+  readonly objects?: { readonly placed: boolean; readonly failure?: string };
 }
 
-interface GroupWork {
-  readonly proxy: readonly StreamingCell[];
-  readonly detail: readonly StreamingCell[];
-  target: 'proxy' | 'detail' | undefined;
-  score: number;
-}
-
-const matchesSource = (a: StreamingSource | undefined, b: StreamingSource): boolean =>
-  a?.x === b.x &&
-  a.z === b.z &&
-  a.activeRadius === b.activeRadius &&
-  a.prepareRadius === b.prepareRadius &&
-  a.detailRadius === b.detailRadius &&
-  a.roleFilter === b.roleFilter &&
-  a.hysteresis === b.hysteresis &&
-  a.priority === b.priority;
-
-function sourceValid(source: StreamingSource): boolean {
-  return (
-    [
-      source.x,
-      source.z,
-      source.activeRadius,
-      source.prepareRadius,
-      source.detailRadius ?? 0,
-      source.hysteresis ?? 0,
-      source.priority ?? 0,
-    ].every(Number.isFinite) &&
-    source.activeRadius >= 0 &&
-    source.prepareRadius >= source.activeRadius &&
-    (source.hysteresis ?? 0) >= 0 &&
-    (source.detailRadius ?? 0) >= 0 &&
-    (source.detailRadius ?? 0) <= source.activeRadius &&
-    Number.isFinite(source.prepareRadius + (source.hysteresis ?? 0))
-  );
-}
-
-function wanted(
-  cell: StreamingCell,
-  source: StreamingSource,
-  previous?: Intent,
-): Intent | undefined {
-  if (
-    source.roleFilter !== undefined &&
-    cell.role !== 'combined' &&
-    source.roleFilter !== cell.role
-  )
-    return undefined;
-  const distance = Math.sqrt(squaredDistance(source.x, source.z, cell.bounds));
-  const hysteresis = source.hysteresis ?? 0;
-  const radius =
-    cell.replacement?.role === 'detail'
-      ? (source.detailRadius ?? source.activeRadius)
-      : source.activeRadius;
-  const active = radius + (previous?.target === 'active' ? hysteresis : 0);
-  const prepare = source.prepareRadius + (previous === undefined ? 0 : hysteresis);
-  if (distance > prepare) return undefined;
-  return {
-    cell,
-    target: distance <= active ? 'active' : 'prepared',
-    priority: (source.priority ?? 0) - distance,
+export interface WorldStreamingStatus {
+  /**
+   * Present while the plugin has no manifest: it is loading, or the latest attempt failed and
+   * another follows, later each time.
+   */
+  readonly manifest?: { readonly attempts: number; readonly failure?: string };
+  readonly cells: number;
+  /** Cells with a Level that is not fully unloaded. */
+  readonly live: number;
+  readonly active: number;
+  readonly prepared: number;
+  readonly preparing: number;
+  readonly failed: number;
+  /** Group replacements completed at one participation boundary. */
+  readonly exchanges: number;
+  /** Group replacements the Level service refused. The group keeps its side and tries again. */
+  readonly exchangeRefusals: number;
+  /** The cause chain of the latest refusal, until a replacement completes. */
+  readonly exchangeFailure?: string;
+  /** Loaded cells unloaded to stay inside the content budget. */
+  readonly evictions: number;
+  /** The world's objects; absent until the manifest is loaded. */
+  readonly objects?: WorldObjectsStatus;
+  /** The content budget as of the last update; absent without one. */
+  readonly budget?: {
+    readonly limit: number;
+    /** Bytes of the assets the kept cells hold, each asset once. */
+    readonly contentBytes: number;
+    /** The cells that must be active alone exceed the limit. */
+    readonly overBudget: boolean;
   };
 }
 
-const targetRank = { unloaded: 0, prepared: 1, active: 2 };
-function merge(selection: Selection, intent: Intent): void {
-  const previous = selection.get(intent.cell.key);
-  if (
-    previous === undefined ||
-    targetRank[intent.target] > targetRank[previous.target] ||
-    (intent.target === previous.target && intent.priority > previous.priority)
-  )
-    selection.set(intent.cell.key, intent);
+export interface WorldStreaming {
+  /**
+   * Advances scheduling for the current anchor positions, `[x, y, z]` per anchor. Call once per
+   * frame while the App runs. With no anchors every cell is steered to `unloaded`.
+   */
+  update(anchors: ArrayLike<number>): void;
+  inspect(): WorldStreamingStatus;
+  cell(id: string): WorldCellStatus | undefined;
+  /** Steers every cell to `unloaded` and settles when their Levels have retired. */
+  close(): Promise<void>;
 }
 
-function count(value: number | undefined, fallback: number): number {
-  if (value === undefined) return fallback;
-  if (!Number.isSafeInteger(value) || value < 1)
-    throw new WorldStreamingError('invalid-index', {
-      subject: 'work grants',
-      reason: 'positive integer required',
-    });
-  return value;
+const UNLOADED = 0;
+const PREPARED = 1;
+const ACTIVE = 2;
+type Want = typeof UNLOADED | typeof PREPARED | typeof ACTIVE;
+const TARGETS: readonly LevelTarget[] = ['unloaded', 'prepared', 'active'];
+
+/** Work order: cells that must show, then cells leaving, then cells only kept prepared. */
+const RANK_BAND = 2 ** 32;
+
+const FIRST_RETRY_MS = 500;
+const LONGEST_RETRY_MS = 30_000;
+
+/** Delay before attempt `failures + 1`: doubles from half a second to thirty seconds. */
+export function retryDelay(failures: number): number {
+  return Math.min(LONGEST_RETRY_MS, FIRST_RETRY_MS * 2 ** Math.min(failures - 1, 16));
 }
 
-export type StreamingEntryStatus =
-  | { readonly state: 'pending' }
-  | { readonly state: 'unavailable'; readonly reason: 'missing-collision' | 'disabled-layer' }
-  | { readonly state: 'ready' };
+interface CellState {
+  readonly cell: WorldAssetCell;
+  readonly bounds: WorldBounds;
+  readonly layer: WorldAssetLayer;
+  /** Sum of the manifest weights of the cell's assets. */
+  readonly contentBytes: number;
+  proxy: CellState | undefined;
+  readonly children: CellState[];
+  level: Level | undefined;
+  distance: number;
+  /** Order of this cell's work among all cells; lower first. */
+  rank: number;
+  /** Distance-derived state with hysteresis. */
+  want: Want;
+  /** State after replacement-group rules. */
+  goal: Want;
+  requested: LevelTarget;
+  busy: boolean;
+  /** Held for a group exchange: the budget does not evict it. */
+  required: boolean;
+  evicted: boolean;
+  preparing: boolean;
+  epoch: number;
+  failure: LevelError | undefined;
+  /** Failed attempts since the last success, and the clock time of the next one. */
+  attempts: number;
+  retryAt: number;
+  stamp: number;
+  /** Considered every update: it has a Level that is not unloaded, a failure, or an eviction. */
+  live: boolean;
+  /** Proxy only: refused exchanges of its group in a row, and when to ask again. */
+  refusals: number;
+  exchangeAt: number;
+  /** The object host was told to place this cell's objects and not yet to remove them. */
+  objectsShown: boolean;
+}
 
-/** Drives spatial demand in the World realm. App Level owns all preparation and retirement. */
-export class WorldStreaming {
-  private readonly index: RuntimeStreamingIndex;
-  private readonly content: RuntimeStreamingScene | undefined;
-  private readonly producing = new Map<string, AbortController>();
-  private readonly productionFailures = new Map<string, WorldStreamingError>();
-  private readonly sources = new Map<string, SourceState>();
-  private readonly disabledLayers = new Set<string>();
-  private readonly slots = new Map<string, Slot>();
-  private readonly buildUnits: number;
-  private readonly selectionUnits: number;
-  private readonly simultaneousPreparations: number;
-  private sourceCursor = this.sources.values();
-  private desired: Selection = new Map();
-  private dirty = true;
+function invalid(code: WorldStreamingErrorCode, subject: string) {
+  return err(new WorldStreamingError(code, { subject }));
+}
+
+/** An error and its causes as one line, outermost first. */
+export function describeFailure(error: unknown): string {
+  const parts: string[] = [];
+  for (let at: unknown = error, depth = 0; at !== undefined && at !== null && depth < 6; depth++) {
+    const detail = (at as { detail?: unknown }).detail;
+    parts.push(
+      at instanceof Error
+        ? `${at.name}: ${at.message}${detail === undefined ? '' : ` ${JSON.stringify(detail)}`}`
+        : String(at),
+    );
+    at = (at as { cause?: unknown }).cause;
+  }
+  return parts.join(' <- ');
+}
+
+function resolveCells(world: WorldAsset): CellState[] {
+  const states = world.cells.map((cell): CellState => {
+    const b = cell.bounds;
+    let contentBytes = 0;
+    for (const asset of cell.assets) contentBytes += world.assets[asset]?.bytes ?? 0;
+    return {
+      cell,
+      bounds: { min: [b[0], b[1], b[2]], max: [b[3], b[4], b[5]] },
+      layer: world.layers[cell.layer] as WorldAssetLayer,
+      contentBytes,
+      proxy: undefined,
+      children: [],
+      level: undefined,
+      distance: Number.POSITIVE_INFINITY,
+      rank: 0,
+      want: UNLOADED,
+      goal: UNLOADED,
+      requested: 'unloaded',
+      busy: false,
+      required: false,
+      evicted: false,
+      preparing: false,
+      epoch: 0,
+      failure: undefined,
+      attempts: 0,
+      retryAt: 0,
+      stamp: 0,
+      live: false,
+      refusals: 0,
+      exchangeAt: 0,
+      objectsShown: false,
+    };
+  });
+  for (const state of states) {
+    if (state.cell.replaces === undefined) continue;
+    state.proxy = states[state.cell.replaces] as CellState;
+    state.proxy.children.push(state);
+  }
+  return states;
+}
+
+/** Creates the streaming owner of one cooked world. Levels are created on first demand. */
+export function createWorldStreaming(
+  options: WorldStreamingOptions,
+): Result<WorldStreaming, WorldStreamingError> {
+  const maxPreparing = options.maxPreparing ?? 2;
+  const maxActivations = options.maxActivationsPerUpdate ?? 1;
+  const budget = options.contentByteBudget;
+  if (!Number.isInteger(maxPreparing) || maxPreparing < 1)
+    return invalid('world-streaming-invalid-budget', 'maxPreparing');
+  if (!Number.isInteger(maxActivations) || maxActivations < 1)
+    return invalid('world-streaming-invalid-budget', 'maxActivationsPerUpdate');
+  if (budget !== undefined && !(budget > 0 && Number.isFinite(budget)))
+    return invalid('world-streaming-invalid-budget', 'contentByteBudget');
+  const valid = validateWorldAsset(options.world);
+  if (!valid.ok)
+    return invalid('world-streaming-invalid-world', `${valid.error.path}: ${valid.error.expected}`);
+  const world = valid.value;
+  const states = resolveCells(world);
+  let reach = 0;
+  for (const layer of world.layers)
+    reach = Math.max(reach, layer.preparedRadius + layer.hysteresis);
+  return ok(
+    new Scheduler(
+      options.levels,
+      states,
+      new Map(states.map((state) => [state.cell.id, state])),
+      new WorldIndex(
+        states.map((state) => state.bounds),
+        world.cellSize,
+      ),
+      reach,
+      maxPreparing,
+      maxActivations,
+      options.releaseCache ?? false,
+      budget,
+      Float64Array.from(world.assets, (asset) => asset.bytes),
+      options.now ?? (() => performance.now()),
+      options.objects,
+    ),
+  );
+}
+
+function byDistance(a: CellState, b: CellState): number {
+  return a.distance - b.distance;
+}
+
+function byRank(a: CellState, b: CellState): number {
+  return a.rank - b.rank;
+}
+
+class Scheduler implements WorldStreaming {
+  private stamp = 0;
+  private preparing = 0;
+  private exchanges = 0;
+  private exchangeRefusals = 0;
+  private evictions = 0;
+  private used = 0;
+  private overBudget = false;
+  /** Per asset: the budget pass that last counted it. */
+  private readonly counted: Uint32Array;
+  private pass = 0;
+  private readonly budgetRows: CellState[] = [];
+  private exchangeFailure: string | undefined;
   private closed = false;
-  private groupChanging = false;
-  private fault: WorldStreamingError | undefined;
-  private startedCount = 0;
-  private retiredCount = 0;
+  private live: CellState[] = [];
+  private readonly touched: CellState[] = [];
+  private readonly prepareQueue: CellState[] = [];
+  private readonly activateQueue: CellState[] = [];
+  private readonly point: [number, number, number] = [0, 0, 0];
+  private readonly touch = (item: number): void => {
+    const state = this.states[item] as CellState;
+    if (state.stamp === this.stamp) return;
+    state.stamp = this.stamp;
+    state.distance = Number.POSITIVE_INFINITY;
+    this.touched.push(state);
+  };
 
   constructor(
     private readonly levels: LevelService,
-    options: WorldStreamingOptions,
+    private readonly states: readonly CellState[],
+    private readonly byId: ReadonlyMap<string, CellState>,
+    private readonly index: WorldIndex,
+    private readonly reach: number,
+    private readonly maxPreparing: number,
+    private readonly maxActivations: number,
+    private readonly releaseCache: boolean,
+    private readonly budget: number | undefined,
+    private readonly assetBytes: Float64Array,
+    private readonly now: () => number,
+    private readonly objects: WorldObjectHost | undefined,
   ) {
-    const content =
-      options.scene === undefined ? undefined : new RuntimeStreamingScene(options.scene);
-    this.content = content;
-    function* cells(): Generator<StreamingCell | undefined> {
-      if (options.cells !== undefined) yield* options.cells;
-      if (content !== undefined) yield* content.cells(options.grid);
+    this.counted = new Uint32Array(assetBytes.length);
+  }
+
+  update(anchors: ArrayLike<number>): void {
+    if (this.closed) return;
+    this.step(anchors);
+  }
+
+  private step(anchors: ArrayLike<number>): void {
+    this.stamp++;
+    const touched = this.touched;
+    touched.length = 0;
+    const anchorCount = Math.floor(anchors.length / 3);
+    const point = this.point;
+    for (let a = 0; a < anchorCount; a++) {
+      point[0] = anchors[a * 3] as number;
+      point[1] = anchors[a * 3 + 1] as number;
+      point[2] = anchors[a * 3 + 2] as number;
+      this.index.query(point, this.reach, this.touch);
     }
-    this.index = new RuntimeStreamingIndex(cells(), options.grid);
-    this.buildUnits = count(options.buildUnitsPerStep, 256);
-    this.selectionUnits = count(options.selectionUnitsPerStep, 256);
-    this.simultaneousPreparations = count(options.simultaneousPreparations, 1);
-  }
-
-  setSource(key: string, source: StreamingSource | undefined): Result<void, WorldStreamingError> {
-    if (this.closed || key.length === 0 || (source !== undefined && !sourceValid(source)))
-      return err(
-        new WorldStreamingError('invalid-source', {
-          subject: key,
-          reason: 'invalid or closed source',
-        }),
-      );
-    if (source === undefined) {
-      this.dirty = this.sources.delete(key) || this.dirty;
-      return ok(undefined);
+    for (const state of this.live) this.touchState(state);
+    // A group decides together: considering one member considers its proxy and siblings.
+    for (let i = 0; i < touched.length; i++) {
+      const state = touched[i] as CellState;
+      if (state.proxy !== undefined) this.touchState(state.proxy);
+      for (const child of state.children) this.touchState(child);
     }
-    const state = this.sources.get(key);
-    if (state === undefined) {
-      this.sources.set(key, {
-        latest: { ...source },
-        selected: new Map(),
-        resolved: undefined,
-        query: undefined,
-      });
-    } else if (!matchesSource(state.latest, source)) state.latest = { ...source };
-    return ok(undefined);
-  }
 
-  setLayer(layer: string, enabled: boolean): void {
-    if (enabled) this.disabledLayers.delete(layer);
-    else this.disabledLayers.add(layer);
-    this.dirty = true;
-  }
+    this.measure(anchors, anchorCount);
+    for (const state of touched) if (state.children.length > 0) this.planGroup(state);
+    this.applyBudget();
 
-  private layerEnabled(cell: StreamingCell): boolean {
-    return cell.layer === undefined || !this.disabledLayers.has(cell.layer);
-  }
-
-  private advanceSource(state: SourceState): boolean {
-    if (state.query === undefined) {
-      const source = state.latest;
-      if (matchesSource(state.resolved, source)) return false;
-      const radius = source.prepareRadius + (source.hysteresis ?? 0);
-      state.query = { source, cursor: this.index.query(source.x, source.z, radius) };
+    this.prepareQueue.length = 0;
+    this.activateQueue.length = 0;
+    for (const state of touched) this.reconcile(state);
+    this.prepareQueue.sort(byRank);
+    for (const state of this.prepareQueue) {
+      if (this.preparing >= this.maxPreparing) break;
+      this.send(state, 'prepared');
     }
-    const { source, cursor } = state.query;
-    for (let units = 0; units < this.selectionUnits; units++) {
-      const result = cursor.next();
-      if (!result.done) continue;
-      state.query = undefined;
-      if (result.value === undefined) return false;
-      const selected: Selection = new Map();
-      for (const [key, cell] of result.value) {
-        const intent = wanted(cell, source, state.selected.get(key));
-        if (intent !== undefined) selected.set(key, intent);
+    this.activateQueue.sort(byRank);
+    let activations = 0;
+    for (const state of this.activateQueue) {
+      if (activations >= this.maxActivations) break;
+      if (this.send(state, 'active')) activations++;
+    }
+
+    let kept = 0;
+    for (const state of this.live) {
+      if (
+        state.requested === 'unloaded' &&
+        !state.busy &&
+        state.failure === undefined &&
+        !state.evicted
+      )
+        state.live = false;
+      else this.live[kept++] = state;
+    }
+    this.live.length = kept;
+  }
+
+  /**
+   * Keeps the world inside its content budget. Cells that must be active or are held for an
+   * exchange always stay; of the cells that are only kept prepared, the nearest stay while what
+   * they add fits and the rest are steered to `unloaded`. Runs every update: its cost is the
+   * asset lists of the wanted cells.
+   */
+  private applyBudget(): void {
+    const budget = this.budget;
+    if (budget === undefined) return;
+    if (this.pass === 0xffff_ffff) {
+      this.counted.fill(0);
+      this.pass = 0;
+    }
+    const pass = ++this.pass;
+    const rows = this.budgetRows;
+    rows.length = 0;
+    let used = 0;
+    for (const state of this.touched) {
+      if (state.goal === UNLOADED) continue;
+      if (state.goal === ACTIVE || state.required) {
+        used += this.count(state, pass, true);
+        state.evicted = false;
+      } else rows.push(state);
+    }
+    this.overBudget = used > budget;
+    rows.sort(byDistance);
+    for (const state of rows) {
+      if (used + this.count(state, pass, false) <= budget) {
+        used += this.count(state, pass, true);
+        state.evicted = false;
+        continue;
       }
-      state.selected = selected;
-      state.resolved = source;
-      this.dirty = true;
-      return true;
+      if (!state.evicted && state.requested !== 'unloaded') this.evictions++;
+      state.evicted = true;
+      state.goal = UNLOADED;
+      // An evicted cell is considered every update, so it returns when room appears.
+      if (!state.live) {
+        state.live = true;
+        this.live.push(state);
+      }
     }
+    this.used = used;
+  }
+
+  /** Bytes of the cell's assets no kept cell has counted in this pass; `claim` counts them. */
+  private count(state: CellState, pass: number, claim: boolean): number {
+    const counted = this.counted;
+    const bytes = this.assetBytes;
+    let sum = 0;
+    for (const asset of state.cell.assets) {
+      if (counted[asset] === pass) continue;
+      if (claim) counted[asset] = pass;
+      sum += bytes[asset] as number;
+    }
+    return sum;
+  }
+
+  /** Distance to the nearest anchor and the resulting want of every touched cell. */
+  private measure(anchors: ArrayLike<number>, anchorCount: number): void {
+    const point = this.point;
+    for (const state of this.touched) {
+      let distance = Number.POSITIVE_INFINITY;
+      for (let a = 0; a < anchorCount; a++) {
+        point[0] = anchors[a * 3] as number;
+        point[1] = anchors[a * 3 + 1] as number;
+        point[2] = anchors[a * 3 + 2] as number;
+        const d = distanceToBounds(point, state.bounds);
+        if (d < distance) distance = d;
+      }
+      state.distance = distance;
+      state.want = nextWant(state.want, distance, state.layer);
+      state.goal = state.want;
+      state.required = false;
+      if (state.want === UNLOADED) state.evicted = false;
+    }
+  }
+
+  private touchState(state: CellState): void {
+    if (state.stamp === this.stamp) return;
+    state.stamp = this.stamp;
+    state.distance = Number.POSITIVE_INFINITY;
+    this.touched.push(state);
+  }
+
+  /** Sets the goals of one proxy and its replacement cells, and exchanges them when ready. */
+  private planGroup(proxy: CellState): void {
+    const children = proxy.children;
+    let detailWanted = false;
+    let anyChildActive = false;
+    for (const child of children) {
+      if (child.want === ACTIVE) detailWanted = true;
+      if (child.requested === 'active') anyChildActive = true;
+    }
+
+    if (detailWanted) this.planDetail(proxy);
+    else if (anyChildActive && proxy.want === ACTIVE) this.planProxyTakeover(proxy);
+    // Nothing visible to hand over, or the proxy is out of range too: detail cells simply hide.
+    else for (const child of children) child.goal = Math.min(child.want, PREPARED) as Want;
+  }
+
+  /** Detail is wanted: show it, exchanging it for the proxy when the proxy is visible. */
+  private planDetail(proxy: CellState): void {
+    const children = proxy.children;
+    if (proxy.requested !== 'active') {
+      // Nothing to replace: the proxy is hidden, so detail cells appear as they become ready.
+      proxy.goal = Math.min(proxy.want, PREPARED) as Want;
+      for (const child of children) child.goal = ACTIVE;
+      return;
+    }
+    proxy.goal = ACTIVE;
+    let ready = isSettled(proxy, 'active');
+    for (const child of children) {
+      // Cells that are already visible stay visible; the rest wait hidden for the exchange.
+      child.goal = child.requested === 'active' ? ACTIVE : PREPARED;
+      child.required = true;
+      if (child.requested !== 'active' && !isSettled(child, 'prepared')) ready = false;
+    }
+    if (!ready) return;
+    const show = children.filter((c) => c.requested === 'prepared');
+    // Every detail cell already shows: the proxy has nothing left to stand in for.
+    if (show.length === 0) proxy.goal = Math.min(proxy.want, PREPARED) as Want;
+    else this.exchange(proxy, show, [proxy]);
+  }
+
+  /** Detail is visible and the proxy must take over: hold detail until the proxy is ready. */
+  private planProxyTakeover(proxy: CellState): void {
+    const children = proxy.children;
+    proxy.goal = proxy.requested === 'active' ? ACTIVE : PREPARED;
+    // The proxy is about to show: the budget must not keep it out while detail still stands.
+    proxy.required = true;
+    let ready = isSettled(proxy, 'prepared');
+    for (const child of children) {
+      if (child.requested === 'active') {
+        child.goal = ACTIVE;
+        if (!isSettled(child, 'active')) ready = false;
+      } else {
+        child.goal = Math.min(child.want, PREPARED) as Want;
+      }
+    }
+    if (ready) {
+      this.exchange(
+        proxy,
+        [proxy],
+        children.filter((c) => c.requested === 'active'),
+      );
+    }
+  }
+
+  /** A refused group keeps the side it shows and asks again, later each time. */
+  private refuseExchange(proxy: CellState, error: unknown): void {
+    this.exchangeRefusals++;
+    this.exchangeFailure = describeFailure(error);
+    proxy.exchangeAt = this.now() + retryDelay(++proxy.refusals);
+  }
+
+  private exchange(proxy: CellState, show: readonly CellState[], hide: readonly CellState[]): void {
+    if (show.length === 0 || hide.length === 0) return;
+    if (proxy.refusals > 0 && this.now() < proxy.exchangeAt) return;
+    const scheduled = this.levels.exchangeVisual({
+      show: show.map((s) => s.level as Level),
+      hide: hide.map((s) => s.level as Level),
+    });
+    if (!scheduled.ok) {
+      this.refuseExchange(proxy, scheduled.error);
+      return;
+    }
+    // Scheduled for a later boundary: the objects go now, before their ground does.
+    for (const state of hide) this.hideObjects(state);
+    const tokens = new Map<CellState, number>();
+    for (const state of [...show, ...hide]) {
+      state.busy = true;
+      tokens.set(state, ++state.epoch);
+    }
+    void scheduled.value.then((result) => {
+      for (const [state, token] of tokens) if (state.epoch === token) state.busy = false;
+      if (!result.ok) {
+        this.refuseExchange(proxy, result.error);
+        return;
+      }
+      proxy.refusals = 0;
+      this.exchangeFailure = undefined;
+      this.exchanges++;
+      for (const state of show) if (tokens.get(state) === state.epoch) state.requested = 'active';
+      for (const state of hide) {
+        if (tokens.get(state) === state.epoch) state.requested = 'prepared';
+      }
+    });
+  }
+
+  private reconcile(state: CellState): void {
+    const goal = state.goal;
+    state.rank =
+      (goal === ACTIVE || state.required ? 0 : goal === UNLOADED ? 1 : 2) * RANK_BAND +
+      Math.min(state.distance, RANK_BAND - 1);
+    state.level?.prioritize(state.rank);
+    if (goal === ACTIVE && !state.objectsShown) {
+      if (isSettled(state, 'active')) this.showObjects(state);
+    }
+    if (goal === UNLOADED) {
+      state.failure = undefined;
+      state.attempts = 0;
+      if (state.requested !== 'unloaded') {
+        this.hideObjects(state);
+        this.send(state, 'unloaded');
+      }
+      return;
+    }
+    if (state.busy) return;
+    if (state.failure !== undefined) {
+      if (this.now() < state.retryAt) return;
+      // The Level let go of what it held when it failed: the cell starts over.
+      state.failure = undefined;
+      state.requested = 'unloaded';
+    }
+    if (state.requested === 'unloaded') {
+      this.prepareQueue.push(state);
+    } else if (goal === ACTIVE && state.requested === 'prepared') {
+      if (isSettled(state, 'prepared')) this.activateQueue.push(state);
+    } else if (goal === PREPARED && state.requested === 'active') {
+      this.hideObjects(state);
+      this.send(state, 'prepared');
+    }
+  }
+
+  private showObjects(state: CellState): void {
+    if (this.objects === undefined) return;
+    state.objectsShown = true;
+    this.objects.show(state.cell);
+  }
+
+  private hideObjects(state: CellState): void {
+    if (!state.objectsShown) return;
+    state.objectsShown = false;
+    this.objects?.hide(state.cell);
+  }
+
+  private send(state: CellState, target: LevelTarget): boolean {
+    if (state.level === undefined) {
+      const created = this.levels.create({
+        scene: state.cell.scene,
+        releaseCache: this.releaseCache,
+      });
+      if (!created.ok) {
+        this.fail(state, created.error);
+        return false;
+      }
+      state.level = created.value;
+      state.level.prioritize(state.rank);
+    }
+    const request = state.level.request(target);
+    if (!request.ok) {
+      // An exchange in flight refuses new targets; the next update retries.
+      if (request.error.code !== 'level-participation-failed') this.fail(state, request.error);
+      return false;
+    }
+    if (state.preparing) this.preparing--;
+    state.preparing = target === 'prepared' && state.requested === 'unloaded';
+    if (state.preparing) this.preparing++;
+    state.requested = target;
+    state.busy = true;
+    if (!state.live) {
+      state.live = true;
+      this.live.push(state);
+    }
+    const token = ++state.epoch;
+    void request.value.done.then((result) => {
+      if (state.epoch !== token) return;
+      state.busy = false;
+      if (state.preparing) {
+        state.preparing = false;
+        this.preparing--;
+      }
+      if (!result.ok) {
+        if (result.error.code !== 'level-request-superseded') this.fail(state, result.error);
+        return;
+      }
+      state.attempts = 0;
+    });
     return true;
   }
 
-  private select(): void {
-    // Resume at the next source every tick even when a large query spans ticks.
-    for (let remaining = this.sources.size; remaining > 0; remaining--) {
-      let next = this.sourceCursor.next();
-      if (next.done) {
-        this.sourceCursor = this.sources.values();
-        next = this.sourceCursor.next();
-      }
-      if (next.done || this.advanceSource(next.value)) return;
+  private fail(state: CellState, error: LevelError): void {
+    // A failed Level holds nothing to stand on.
+    this.hideObjects(state);
+    state.failure = error;
+    state.retryAt = this.now() + retryDelay(++state.attempts);
+    if (!state.live) {
+      state.live = true;
+      this.live.push(state);
     }
   }
 
-  private rebuildDemand(): void {
-    if (!this.dirty) return;
-    const desired: Selection = new Map();
-    for (const { selected } of this.sources.values())
-      for (const intent of selected.values())
-        if (this.layerEnabled(intent.cell)) merge(desired, intent);
-    this.desired = desired;
-    this.dirty = false;
-  }
-
-  private wishGroups(): Map<string, GroupWork> {
-    const groups = new Map<string, GroupWork>();
-    for (const { cell, target, priority } of this.desired.values()) {
-      const replacement = cell.replacement;
-      if (replacement === undefined) continue;
-      let group = groups.get(replacement.group);
-      if (group === undefined) {
-        const record = this.index.groups.get(replacement.group);
-        if (record === undefined) continue;
-        group = { ...record, target: undefined, score: priority };
-        groups.set(replacement.group, group);
-      }
-      if (target === 'active' && group.target !== 'detail') group.target = replacement.role;
-      group.score = Math.max(group.score, priority);
+  inspect(): WorldStreamingStatus {
+    let active = 0;
+    let prepared = 0;
+    let failed = 0;
+    let live = 0;
+    for (const state of this.live) {
+      // A cell the budget keeps out has no Level content; it is only watched for room.
+      if (state.requested !== 'unloaded' || state.busy || state.failure !== undefined) live++;
+      if (state.failure !== undefined) failed++;
+      else if (isSettled(state, 'active')) active++;
+      else if (isSettled(state, 'prepared')) prepared++;
     }
-    return groups;
-  }
-
-  private applyGroups(desired: Selection): void {
-    for (const { proxy, detail, target, score } of this.wishGroups().values()) {
-      const current = proxy.some((cell) => this.slots.get(cell.key)?.target === 'active')
-        ? 'proxy'
-        : detail.some((cell) => this.slots.get(cell.key)?.target === 'active')
-          ? 'detail'
-          : undefined;
-      // Hold the established coverage while every member of the next representation prepares.
-      const cover = target === undefined ? undefined : (current ?? 'proxy');
-      if (cover !== undefined) {
-        for (const cell of cover === 'proxy' ? proxy : detail)
-          desired.set(cell.key, { cell, target: 'active', priority: score });
-      }
-      if (target !== undefined && target !== cover) {
-        const next = target === 'proxy' ? proxy : detail;
-        for (const cell of next)
-          desired.set(cell.key, { cell, target: 'prepared', priority: score });
-        const previous = cover === 'proxy' ? proxy : detail;
-        this.exchange(next, previous);
-      }
-    }
-  }
-
-  private exchange(show: readonly StreamingCell[], hide: readonly StreamingCell[]): void {
-    if (this.groupChanging) return;
-    const next = this.preparedSlots(show, 'prepared');
-    const previous = this.preparedSlots(hide, 'active');
-    if (next === undefined || previous === undefined) return;
-    const result = this.levels.exchangeVisual({
-      show: next.map(({ level }) => level),
-      hide: previous.map(({ level }) => level),
-    });
-    if (!result.ok) return;
-    this.groupChanging = true;
-    void result.value.then((receipt) => {
-      this.groupChanging = false;
-      if (receipt.ok) {
-        for (const slot of next) this.acceptExchange(slot, 'active');
-        for (const slot of previous) this.acceptExchange(slot, 'prepared');
-      }
-      if (this.closed) this.unloadAll();
-    });
-  }
-
-  private acceptExchange(slot: Slot, target: Wanted): void {
-    slot.target = target;
-    slot.delivered = slot.level.inspect();
-  }
-
-  private preparedSlots(cells: readonly StreamingCell[], phase: Wanted): Slot[] | undefined {
-    const slots: Slot[] = [];
-    for (const cell of cells) {
-      const slot = this.slots.get(cell.key);
-      if (slot === undefined || slot.pending || slot.target !== phase) return undefined;
-      const current = slot.level.inspect();
-      if (!current.current || current.phase !== phase) return undefined;
-      slots.push(slot);
-    }
-    return slots;
-  }
-
-  private currentDemand(): Selection {
-    const desired: Selection = new Map();
-    for (const [key, intent] of this.desired)
-      desired.set(
-        key,
-        intent.cell.replacement === undefined ? intent : { ...intent, target: 'prepared' },
-      );
-    this.applyGroups(desired);
-    return desired;
-  }
-
-  private levelFailure(cell: StreamingCell, cause: unknown): WorldStreamingError {
-    return new WorldStreamingError(
-      'level-failed',
-      { subject: cell.key, reason: 'Level request failed' },
-      cause,
-    );
-  }
-
-  private request(slot: Slot, target: LevelTarget): void {
-    if (
-      slot.target === target &&
-      (slot.pending || slot.delivered !== undefined || slot.failure !== undefined)
-    )
-      return;
-    slot.target = target;
-    slot.failure = undefined;
-    slot.pending = false;
-    const sequence = ++slot.requestSequence;
-    const result = slot.level.request(target);
-    if (!result.ok) {
-      slot.failure = this.levelFailure(slot.cell, result.error);
-      return;
-    }
-    slot.pending = true;
-    const request = result.value;
-    void request.done.then((settled) => {
-      if (slot.requestSequence !== sequence || this.slots.get(slot.cell.key) !== slot) return;
-      if (!settled.ok && settled.error.code === 'level-request-superseded') return;
-      slot.pending = false;
-      if (!settled.ok) slot.failure = this.levelFailure(slot.cell, settled.error);
-      else if (target === 'unloaded') {
-        this.slots.delete(slot.cell.key);
-        this.content?.withdraw(slot.cell.scene);
-        this.retiredCount++;
-      } else slot.delivered = settled.value;
-    });
-  }
-
-  private createSlot(cell: StreamingCell, target: Wanted): void {
-    const created = this.levels.create({ scene: cell.scene, releaseCache: true });
-    if (!created.ok) {
-      this.content?.withdraw(cell.scene);
-      this.productionFailures.set(cell.key, this.levelFailure(cell, created.error));
-      return;
-    }
-    const slot: Slot = {
-      cell,
-      level: created.value,
-      target: 'unloaded',
-      pending: false,
-      requestSequence: 0,
-      failure: undefined,
-      delivered: undefined,
-    };
-    this.slots.set(cell.key, slot);
-    this.startedCount++;
-    this.request(slot, target);
-  }
-
-  private prepare(intent: Intent): void {
-    const { cell, target } = intent;
-    const content = this.content;
-    if (content === undefined || !content.has(cell.scene)) {
-      this.createSlot(cell, target);
-      return;
-    }
-    const stop = new AbortController();
-    this.producing.set(cell.key, stop);
-    void content
-      .publish(cell.scene, stop.signal)
-      .then(
-        () => {
-          if (stop.signal.aborted) content.withdraw(cell.scene);
-          else this.createSlot(cell, this.lastDemand.get(cell.key)?.target ?? 'prepared');
-        },
-        (cause) => {
-          if (!stop.signal.aborted)
-            this.productionFailures.set(cell.key, this.levelFailure(cell, cause));
-        },
-      )
-      .finally(() => this.producing.delete(cell.key));
-  }
-
-  private lastDemand: Selection = new Map();
-
-  private dispatch(desired: Selection): void {
-    this.lastDemand = desired;
-    for (const [key, task] of this.producing) if (!desired.has(key)) task.abort();
-    for (const key of this.productionFailures.keys())
-      if (!desired.has(key)) this.productionFailures.delete(key);
-    let inPreparation = this.producing.size;
-    for (const [key, slot] of this.slots) {
-      const target = desired.get(key)?.target ?? 'unloaded';
-      // Let the authoritative receipt settle the group before changing any member's intent.
-      if (!this.groupChanging || slot.cell.replacement === undefined) this.request(slot, target);
-      if (slot.pending && slot.target !== 'unloaded') inPreparation++;
-    }
-    const available = this.simultaneousPreparations - inPreparation;
-    if (available <= 0) return;
-    const work = [...desired.values()].filter(
-      ({ cell }) =>
-        !this.slots.has(cell.key) &&
-        !this.producing.has(cell.key) &&
-        !this.productionFailures.has(cell.key),
-    );
-    work.sort((a, b) => targetRank[b.target] - targetRank[a.target] || b.priority - a.priority);
-    for (const intent of work.slice(0, available)) this.prepare(intent);
-  }
-
-  step(): Result<void, WorldStreamingError> {
-    if (this.fault !== undefined) return err(this.fault);
-    if (this.closed) return ok(undefined);
-    try {
-      this.index.advance(this.buildUnits);
-      this.select();
-      this.rebuildDemand();
-      this.dispatch(this.currentDemand());
-      return this.fault === undefined ? ok(undefined) : err(this.fault);
-    } catch (cause) {
-      this.fault =
-        cause instanceof WorldStreamingError
-          ? cause
-          : new WorldStreamingError(
-              'invalid-index',
-              { subject: 'build', reason: 'index construction failed' },
-              cause,
-            );
-      return err(this.fault);
-    }
-  }
-
-  /** Read this from FixedUpdate immediately before accepting movement or teleportation. */
-  inspectEntry(
-    key: string,
-    point?: { readonly x: number; readonly z: number },
-  ): StreamingEntryStatus {
-    const source = this.sources.get(key);
-    if (source === undefined || !matchesSource(source.resolved, source.latest))
-      return { state: 'pending' };
-    let hasCollision = false;
-    for (const { cell, target } of source.selected.values()) {
-      if (target !== 'active' || cell.role === 'visual') continue;
-      if (point !== undefined && squaredDistance(point.x, point.z, cell.bounds) !== 0) continue;
-      if (!this.layerEnabled(cell)) return { state: 'unavailable', reason: 'disabled-layer' };
-      hasCollision = true;
-      const status = this.slots.get(cell.key)?.level.inspect();
-      if (status?.phase !== 'active' || !status.current || !status.collisionAccepted)
-        return { state: 'pending' };
-    }
-    return hasCollision
-      ? { state: 'ready' }
-      : { state: 'unavailable', reason: 'missing-collision' };
-  }
-
-  inspectCell(key: string): LevelStatus | undefined {
-    return this.slots.get(key)?.level.inspect();
-  }
-
-  inspect() {
     return {
-      index: this.index.inspect(),
-      active: [...this.slots.values()].map(({ cell, level, target, failure }) => {
-        const status = level.inspect();
-        return {
-          key: cell.key,
-          target,
-          phase: status.phase,
-          current: status.current,
-          picture: status.picture,
-          failure,
-        };
-      }),
-      started: this.startedCount,
-      retired: this.retiredCount,
-      exchangePending: this.groupChanging,
-      failures: [...this.productionFailures.values()],
+      cells: this.states.length,
+      live,
+      active,
+      prepared,
+      preparing: this.preparing,
+      failed,
+      exchanges: this.exchanges,
+      exchangeRefusals: this.exchangeRefusals,
+      ...(this.exchangeFailure === undefined ? {} : { exchangeFailure: this.exchangeFailure }),
+      evictions: this.evictions,
+      ...(this.budget === undefined
+        ? {}
+        : {
+            budget: {
+              limit: this.budget,
+              contentBytes: this.used,
+              overBudget: this.overBudget,
+            },
+          }),
     };
   }
 
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.sources.clear();
-    for (const task of this.producing.values()) task.abort();
-    if (!this.groupChanging) this.unloadAll();
+  cell(id: string): WorldCellStatus | undefined {
+    const state = this.byId.get(id);
+    if (state === undefined) return undefined;
+    return {
+      id,
+      layer: state.layer.name,
+      distance: state.distance,
+      goal: TARGETS[state.goal] as LevelTarget,
+      requested: state.requested,
+      busy: state.busy,
+      contentBytes: state.contentBytes,
+      evicted: state.evicted,
+      ...(state.level === undefined ? {} : { level: state.level.inspect() }),
+      ...(state.failure === undefined ? {} : { failure: state.failure }),
+      attempts: state.attempts,
+    };
   }
 
-  private unloadAll(): void {
-    for (const slot of this.slots.values()) this.request(slot, 'unloaded');
+  async close(): Promise<void> {
+    this.closed = true;
+    const pending: Promise<unknown>[] = [];
+    for (const state of this.live) {
+      state.goal = UNLOADED;
+      this.hideObjects(state);
+      if (state.level === undefined || state.requested === 'unloaded') continue;
+      const request = state.level.request('unloaded');
+      state.epoch++;
+      state.requested = 'unloaded';
+      state.busy = false;
+      if (request.ok) pending.push(request.value.done);
+    }
+    if (this.preparing > 0) this.preparing = 0;
+    await Promise.all(pending);
+    for (const state of this.live) state.live = false;
+    this.live = [];
   }
 }
 
-export function createWorldStreaming(
-  levels: LevelService,
-  options: WorldStreamingOptions,
-): Result<WorldStreaming, WorldStreamingError> {
-  try {
-    return ok(new WorldStreaming(levels, options));
-  } catch (cause) {
-    if (cause instanceof WorldStreamingError) return err(cause);
-    throw cause;
+function nextWant(previous: Want, distance: number, layer: WorldAssetLayer): Want {
+  if (distance <= layer.activeRadius) return ACTIVE;
+  if (previous === ACTIVE && distance <= layer.activeRadius + layer.hysteresis) return ACTIVE;
+  if (distance <= layer.preparedRadius) return PREPARED;
+  if (previous !== UNLOADED && distance <= layer.preparedRadius + layer.hysteresis) {
+    return PREPARED;
   }
+  return UNLOADED;
+}
+
+/** The cell's Level currently holds `target` with nothing in flight. */
+function isSettled(state: CellState, target: 'prepared' | 'active'): boolean {
+  if (state.busy || state.failure !== undefined || state.requested !== target) return false;
+  const status = state.level?.inspect();
+  return status?.current === true && status.phase === target;
 }

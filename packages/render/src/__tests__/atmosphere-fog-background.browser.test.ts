@@ -1,8 +1,6 @@
 /// <reference types="@webgpu/types" />
 import { vec3 } from '@forgeax/engine-math';
-import type { Buffer, RhiQueue } from '@forgeax/engine-rhi';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
 import backgroundModule from '../../../shader/src/atmosphere-background.wgsl?raw';
 import composeModule from '../../../shader/src/atmosphere-compose.wgsl?raw';
 import coordinates from '../../../shader/src/atmosphere-coordinates.wgsl?raw';
@@ -16,10 +14,11 @@ import cloud from '../../../shader/src/cloud.wgsl?raw';
 import common from '../../../shader/src/common.wgsl?raw';
 import fogModule from '../../../shader/src/fog.wgsl?raw';
 import shadowPcf from '../../../shader/src/shadow-pcf.wgsl?raw';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 import type { AtmosphereParameters, FogFrame } from '../extract/environment';
-import { writeViewUbo } from '../record/view-ubo';
 import type { CameraSnapshot } from '../render-contract';
 import { earthAtmosphere } from './atmosphere-fixture';
+import { buildAtmosphereViewPayload } from './atmosphere-view-ubo.fixture';
 
 // The shipped atmosphere composition and background programs, composed from
 // their production modules and rendered on the GPU with constant tables:
@@ -77,35 +76,16 @@ function viewPayload(
   pitch = 0,
   projection: CameraSnapshot['projection'] = 'perspective',
 ): Float32Array {
-  let payload = new Float32Array();
-  const queue = {
-    writeBuffer: (_buffer: Buffer, offset: number, data: Float32Array) => {
-      if (offset === 0 && payload.length === 0) payload = data.slice();
-      return { ok: true, value: undefined } as const;
-    },
-  } as unknown as RhiQueue;
-  const light = {
-    kind: 'directional',
-    direction: SUN_DIRECTION,
-    color: vec3.create(1, 1, 1),
-    intensity: 1,
-    contactShadowLength: 0,
-  } as never;
-  const lights = { point: [], spot: [] } as never;
-  writeViewUbo(
-    queue,
-    {} as Buffer,
+  return buildAtmosphereViewPayload(
     { ...camera(pitch), projection },
-    light,
-    lights,
-    [],
-    0,
-    undefined,
-    undefined,
+    {
+      direction: SUN_DIRECTION,
+      color: vec3.create(1, 1, 1),
+      contactShadowLength: 0,
+    },
     fog,
     atmosphere,
   );
-  return payload;
 }
 
 const FOG: FogFrame = {

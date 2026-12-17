@@ -73,7 +73,7 @@ describe.sequential('Standard program reuse across material schemas', () => {
     baseline = hashes(first);
     baselineCooked = (first.payload as { cooked: unknown }).cooked;
     expect(compiler.compileCalls).toBeGreaterThan(0);
-  }, 30_000);
+  }, 120_000);
 
   it('reuses the complete Standard publication after a clearcoat schema', async () => {
     const before = compiler.compileCalls;

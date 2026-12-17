@@ -1,6 +1,6 @@
 import { defineSystem } from "@forgeax/engine-ecs";
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { createBrowserPlatform } from '@forgeax/engine/platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine/platform/browser';
 import {
   configureRuntimeAssetCatalog,
   runtimeBinding,
@@ -17,10 +17,10 @@ import {
   PointLight,
   Skylight,
 } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { GlobalTransform, Transform, scenePlugin } from '@forgeax/engine-scene';
 import { loadVfxGpuEffect, ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY, type VfxValueMap } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { CinderFallCast, type CinderFallPhase } from './cast.js';
 
@@ -129,11 +129,10 @@ async function bootstrap(): Promise<void> {
     // renderer-owned resources at plan time.
     providers: [],
   });
-  const constructed = await constructRuntimeRendererHost(
-    targetCanvas,
-    { features: [host.feature] },
-    forgeaxBundlerAdapter(),
-  );
+  const constructed = await createKernelCompatRenderer(targetCanvas, {
+    features: [host.feature],
+    bundler: forgeaxBundlerAdapter(),
+  });
   if (!constructed.ok) throw constructed.error;
   const { renderer, assets } = constructed.value;
   const world = new World({ assets, time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 4 } });

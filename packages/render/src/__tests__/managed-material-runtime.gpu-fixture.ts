@@ -5,16 +5,21 @@ import {
   meshFromInterleaved,
   packInterleavedVertexAttributes,
 } from '@forgeax/engine-geometry';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import {
+  Camera,
+  Materials,
+  MeshFilter,
+  MeshRenderer,
+  SPRITE_PREMULTIPLIED_ALPHA_BLEND,
+} from '@forgeax/engine-render';
+import { SpriteRegionOverride } from '@forgeax/engine-render/authoring';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import type { MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { assert, expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { createRenderer, exposeRenderer } from '../assembly/factory';
-import { samplerContribution } from '../assets/asset-decoders';
-import { Camera, MeshFilter, MeshRenderer, SpriteRegionOverride } from '../components';
-import { Materials, SPRITE_PREMULTIPLIED_ALPHA_BLEND } from '../materials';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim';
 
 // Both backends run this complete cold Renderer-and-edit journey.
 export const RUNTIME_MATERIAL_CASE_TIMEOUT_MS = 120_000;
@@ -50,18 +55,18 @@ export async function verifyRuntimeMaterial(
     },
     unconfigure() {},
   };
-  const renderer = await createRenderer(
+  const constructed = await constructRuntimeRendererHost(
     { width: 64, height: 64, getContext: (kind: string) => (kind === 'webgpu' ? context : null) },
-    undefined,
+    { rhi: webgpu },
     { shaderManifestUrl: url, prepareShaderProgramCompiler },
-    webgpu,
   );
+  assert(constructed.ok, constructed.ok ? undefined : JSON.stringify(constructed.error));
+  const renderer = constructed.value.renderer;
   renderer.onError((error) => failures.push(error));
-  const initialized = await renderer.initialization;
+  const initialized = await constructed.value.initialization;
   assert(initialized.ok, initialized.ok ? undefined : initialized.error.message);
-  const publicRenderer = exposeRenderer(renderer);
-  const assets = renderer.assetRegistry;
-  assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+  const publicRenderer = renderer;
+  const assets = constructed.value.assets;
   const world = new World({ assets });
   const attached = renderer.attach(world);
   assert(attached.ok, attached.ok ? undefined : attached.error.message);
@@ -317,8 +322,7 @@ export async function verifyRuntimeMaterial(
     }
     expect(failures).toEqual([]);
   } finally {
-    const disposed = renderer.dispose();
-    assert(disposed.ok, disposed.ok ? undefined : disposed.error.message);
+    await renderer.dispose();
     target?.destroy();
   }
 }

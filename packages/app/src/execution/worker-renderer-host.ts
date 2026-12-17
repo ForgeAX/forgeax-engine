@@ -1,0 +1,72 @@
+// Worker renderer host builder for OffscreenCanvas realms.
+// Unconditionally constructs unified `KernelRenderHost` via `createKernelCompatRenderer`.
+
+import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import type { Renderer, RendererOptions } from '@forgeax/engine-render';
+import type {
+  RendererHostAssembly,
+  RendererHostBundlerOptions,
+} from '@forgeax/engine-render/internal/host-contract';
+import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
+import { buildKernelCompatOptions } from '@forgeax/engine-runtime/internal/renderer-host';
+import type { AppWater } from '../types';
+import { pickViewportHitEntity } from '../viewport-hit-picker';
+
+export interface WorkerRendererArchitectureInput {
+  readonly rendererOptions: RendererOptions;
+  readonly gpuStub?: unknown;
+  readonly rhiCapture?: boolean | undefined;
+}
+
+export type WorkerRendererHostBundlerOptions = RendererHostBundlerOptions | undefined;
+
+export interface ConstructWorkerRendererHostParams extends WorkerRendererArchitectureInput {
+  readonly canvas: OffscreenCanvas;
+  readonly bundler: WorkerRendererHostBundlerOptions;
+  /** Observes the WebGPU device a kernel creates for itself; RHI Debug attaches here. */
+  readonly gpuDeviceObserver?: RendererOptions['gpuDeviceObserver'];
+  /** The bootstrap's water; omitted, the host draws no water. */
+  readonly water?: AppWater | undefined;
+}
+
+export interface ConstructedWorkerRendererHost {
+  readonly architecture: 'kernel';
+  readonly renderer: Renderer;
+  readonly assets: AssetRegistry;
+  readonly featureHost: RendererHostAssembly['featureHost'];
+  readonly debugDrawHost: RendererHostAssembly['debugDrawHost'];
+  readonly initialization: RendererHostAssembly['initialization'];
+  readonly kernelHost?: KernelRenderHost | undefined;
+  /** The WebGPU device the kernel created for itself; absent when it runs on WebGL2. */
+  readonly gpuDevice?: GPUDevice | undefined;
+}
+
+/**
+ * Constructs a Worker renderer host on `OffscreenCanvas` via `createKernelCompatRenderer` (`KernelRenderHost`).
+ */
+export async function constructWorkerRendererHost(
+  params: ConstructWorkerRendererHostParams,
+): Promise<ConstructedWorkerRendererHost> {
+  const compat = await createKernelCompatRenderer(params.canvas, {
+    ...(params.water === undefined ? {} : { water: params.water.kernel }),
+    ...buildKernelCompatOptions(params.canvas, params.rendererOptions, params.bundler),
+    ...(params.gpuDeviceObserver === undefined
+      ? {}
+      : { gpuDeviceObserver: params.gpuDeviceObserver }),
+    pickViewportHit: pickViewportHitEntity,
+  });
+  if (!compat.ok) {
+    throw compat.error;
+  }
+  return {
+    architecture: 'kernel',
+    renderer: compat.value.renderer,
+    assets: compat.value.assets,
+    featureHost: compat.value.featureHost as unknown as RendererHostAssembly['featureHost'],
+    debugDrawHost: compat.value.debugDrawHost as unknown as RendererHostAssembly['debugDrawHost'],
+    initialization: compat.value.initialization,
+    kernelHost: compat.value.host,
+    gpuDevice: compat.value.kernelRenderer.ownedGpuDevice,
+  };
+}

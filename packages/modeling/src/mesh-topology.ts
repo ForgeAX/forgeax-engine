@@ -1,5 +1,5 @@
 import { type CornerChannelName, type EditMesh, NONE } from './mesh';
-import type { EditMeshSoaViews } from './mesh-store';
+import type { EditMeshSoaViews } from './mesh-store-rust';
 
 type VertexIncidence = Pick<EditMeshSoaViews, 'fHalf' | 'hVert' | 'hNext'>;
 
@@ -19,22 +19,6 @@ export function faceVertexSet(
     } while (h !== first && h !== NONE);
   }
   return out;
-}
-
-/** Stable deformation order for the endpoints or corners of a resolved selection. */
-export function selectedVertices(
-  mesh: VertexIncidence,
-  domain: 'edge' | 'face',
-  ids: Iterable<number>,
-) {
-  const vertices = domain === 'face' ? faceVertexSet(mesh, ids) : new Set<number>();
-  if (domain === 'edge') {
-    for (const e of ids) {
-      vertices.add(mesh.hVert[2 * e] as number);
-      vertices.add(mesh.hVert[2 * e + 1] as number);
-    }
-  }
-  return [...vertices].sort((a, b) => a - b);
 }
 
 type Parents = number[] | Int32Array | Uint32Array;

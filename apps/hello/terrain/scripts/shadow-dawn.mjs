@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { RhiError } from '@forgeax/engine-rhi';
 import { Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
 import { terrainHarness } from './harness.mjs';
 
 let reject = false;
-const h = await terrainHarness({ backendArgs: ['backend=metal'], appOptions: { rhiInstrumentation: { beforeSubmit() {
+const h = await terrainHarness({ backendArgs: ['backend=metal'], appOptions: { deviceFaults: { beforeSubmit() {
   if (!reject) return undefined; reject = false;
-  return new RhiError({ code: 'webgpu-runtime-error', expected: 'one-shot terrain shadow rejection', hint: 'retry the candidate' });
+  return { code: 'webgpu-runtime-error', hint: 'retry the candidate' };
 } } } });
 const dir = resolve(import.meta.dirname, '../.forgeax-debug/shadow');
 mkdirSync(dir, { recursive: true });

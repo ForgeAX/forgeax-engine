@@ -4,7 +4,7 @@ import test from 'node:test';
 import { parse } from 'yaml';
 
 test('daily jobs depend on existing producers and declare a bounded execution window', () => {
-  for (const file of ['ci.yml', 'sdk-pr-preflight.yml', 'webgpu-compatibility.yml']) {
+  for (const file of ['ci.yml', 'webgpu-compatibility.yml']) {
     const workflow = parse(readFileSync(`.github/workflows/${file}`, 'utf8'));
     for (const [id, job] of Object.entries(workflow.jobs)) {
       const label = `${file}:${id}`;

@@ -2,7 +2,8 @@ import { writeFile } from 'node:fs/promises';
 import { expect, it } from 'vitest';
 import { compileShader } from '../../../../../shader-compiler/src/compile';
 import { loadEngineShaderEntries } from '../../../../../vite-plugin-shader/src/engine-inputs/load-engine-shader-entries';
-import { VIEW_UNIFORM_BYTES } from '../../../record/view-ubo';
+
+const VIEW_UNIFORM_BYTES = 1408;
 
 it('reads a fixed trace budget and skips mask-only samples outside the height profile', async () => {
   const engine = await loadEngineShaderEntries();

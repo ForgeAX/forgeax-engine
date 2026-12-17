@@ -1,6 +1,5 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   type EncodedTape,
@@ -8,11 +7,12 @@ import {
   openReplay,
   summarizeFrame,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { deviceOptionsForAdapter } from '../../../render/src/assembly/device-feature-admission';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import {
   assertCapsuleShadowEvidence,
   CAPSULE_DARKEN_EPSILON,
@@ -31,8 +31,8 @@ const directory = 'artifacts/capsule-shadow';
 const TILE_COUNT_MASK = (1 << 6) - 1;
 const TILE_SIZE = 16;
 
-function expectedDeferredCapsuleSlots(variant: CapsuleShadowVariant): readonly number[] {
-  return variant === 'capsule' ? [13, 14] : [];
+function expectedCapsulePassSlots(variant: CapsuleShadowVariant): readonly number[] {
+  return variant === 'capsule' ? [3, 4] : [];
 }
 
 /** Depth-only raster works: the directional cascade (and any depth prepass) draws. */
@@ -58,9 +58,13 @@ async function cascadeInstances(tape: EncodedTape, model: FrameModel): Promise<n
   try {
     const counts: number[] = [];
     for (const work of depthOnlyWorks(model)) {
-      const call = work.drawCall as { indirectBufferHandleId?: string; indirectOffset?: number };
+      const call = work.drawCall as {
+        indirectBufferHandleId?: string;
+        indirectOffset?: number;
+        instanceCount?: number;
+      };
       if (call.indirectBufferHandleId === undefined || call.indirectOffset === undefined) {
-        counts.push(1);
+        counts.push(call.instanceCount ?? 1);
         continue;
       }
       const args = (
@@ -134,14 +138,20 @@ it('capsule shadows replace the skinned cascade shadow and bin every shadowed ti
     // Only capsule lighting owns the two storage inputs, including their unused tails.
     for (const [variant, model] of models) {
       const decoded = decodeTape((tapes.get(variant) as EncodedTape).bytes).unwrap();
-      const lighting = model.works.find((work) =>
-        work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_standard_deferred'),
+      const capsuleWork = model.works.find((work) =>
+        work.pipeline.shaders.some(
+          (shader) => shader.stage === 'fragment' && shader.source?.includes('capsuleVisibility'),
+        ),
       );
-      if (lighting === undefined) throw new Error('missing lighting');
-      const bindings = lighting.bindings.filter(
-        (entry) => entry.groupIndex === 1 && [13, 14].includes(entry.binding),
+      if (variant !== 'capsule') {
+        expect(capsuleWork).toBeUndefined();
+        continue;
+      }
+      if (capsuleWork === undefined) throw new Error('missing capsule-shadow pass');
+      const bindings = capsuleWork.bindings.filter(
+        (entry) => entry.groupIndex === 0 && [3, 4].includes(entry.binding),
       );
-      expect(bindings.map(({ binding }) => binding)).toEqual(expectedDeferredCapsuleSlots(variant));
+      expect(bindings.map(({ binding }) => binding)).toEqual(expectedCapsulePassSlots(variant));
       for (const binding of bindings) {
         const id = binding.resourceId;
         if (!model.unseededResources.some((resource) => resource.resourceId === id)) continue;
@@ -158,7 +168,7 @@ it('capsule shadows replace the skinned cascade shadow and bin every shadowed ti
           throw new Error('missing capsule buffer size');
         const capacity = desc.size;
         const ranges = decoded.events
-          .slice(0, lighting.eventIndex)
+          .slice(0, capsuleWork.eventIndex)
           .flatMap((event) => {
             if (event.kind === 'writeBuffer' && event.handleId === id)
               return [[event.bufferOffset, event.bufferOffset + event.size] as const];
@@ -196,16 +206,18 @@ it('capsule shadows replace the skinned cascade shadow and bin every shadowed ti
     const capsuleDepth = depthOnlyWorks(capsuleModel).length;
 
     const lighting = capsuleModel.works.filter((work) =>
-      work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_standard_deferred'),
+      work.pipeline.shaders.some(
+        (shader) => shader.stage === 'fragment' && shader.source?.includes('capsuleVisibility'),
+      ),
     );
     expect(lighting).toHaveLength(1);
     const work = lighting[0];
-    if (work === undefined) throw new Error('missing deferred lighting work');
+    if (work === undefined) throw new Error('missing capsule-shadow work');
     expect(work.pipeline.shaders.find((shader) => shader.stage === 'fragment')?.source).toContain(
-      'directionalCapsuleShadow',
+      'capsuleVisibility',
     );
     const tileBinding = work.bindings.find(
-      (entry) => entry.groupIndex === 1 && entry.binding === 14,
+      (entry) => entry.groupIndex === 0 && entry.binding === 4,
     );
     if (tileBinding?.resourceId == null) throw new Error('missing capsule tile binding');
 
@@ -229,7 +241,21 @@ it('capsule shadows replace the skinned cascade shadow and bin every shadowed ti
       );
       const tilesX = Math.ceil(size / TILE_SIZE);
       headers = words.slice(0, tilesX * tilesX);
-      const inspected = (await replay.inspectWork(work.workIndex, ['pixels'])).unwrap();
+      const finalHdrWork =
+        capsuleModel.works
+          .filter((w) =>
+            w.attachments?.colorViewHandleIds.some((id) => {
+              const viewRes = capsuleModel.resources.find((r) => r.resourceId === id)?.descriptor as
+                | { readonly sourceHandleId?: string }
+                | undefined;
+              const texRes = capsuleModel.resources.find(
+                (r) => r.resourceId === viewRes?.sourceHandleId,
+              )?.descriptor as { readonly desc?: { readonly format?: string } } | undefined;
+              return texRes?.desc?.format === 'rgba16float';
+            }),
+          )
+          .at(-1) ?? work;
+      const inspected = (await replay.inspectWork(finalHdrWork.workIndex, ['pixels'])).unwrap();
       const attachment = inspected.attachment;
       if (attachment === undefined) throw new Error('missing replay lighting output');
       replayed = luminanceRgba16f(attachment.bytes, size, size);

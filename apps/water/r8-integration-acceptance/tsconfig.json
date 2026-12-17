@@ -1,5 +1,11 @@
 {
   "extends": "../../../tsconfig.base.json",
-  "compilerOptions": { "noEmit": true, "types": ["vite/client", "@webgpu/types"] },
+  "compilerOptions": {
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "emitDeclarationOnly": false,
+    "types": ["vite/client", "@webgpu/types"]
+  },
   "include": ["src/**/*.ts", "assets/**/*.ts", "vite.config.ts"]
 }

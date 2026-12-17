@@ -6,8 +6,8 @@ import {
   type ImportResult,
 } from '@forgeax/engine-types';
 import type { UiAsset } from '../asset.js';
+import { isUiBrowserExtensions } from '../asset.js';
 import { classifyUiAuthoring, validateUiAuthoring } from '../authoring/index.js';
-import { isUiBrowserExtensions } from '../browser-extensions.js';
 import { isUiLocalization, type UiLocalization } from '../localization/resources.js';
 import { uiResourceMimeType, uiResourcePath } from '../resources.js';
 

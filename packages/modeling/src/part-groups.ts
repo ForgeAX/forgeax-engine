@@ -15,7 +15,7 @@ import {
 } from './mesh-store-rust';
 import type { OpDiagnostic, RoleCounts } from './ops';
 import type { FaceSelector } from './selectors';
-import { checkSize, faceOwners, texture } from './uv-textures';
+import { checkSize, faceOwners, texture } from './uv';
 
 const DEFAULT_PREFIX = 'bake:';
 const DEFAULT_ROLES: readonly PartRole[] = ['form', 'detail'];

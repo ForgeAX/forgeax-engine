@@ -327,10 +327,3 @@ export function terrainDerivedGeometryFailure(
   }
   return undefined;
 }
-
-export function terrainDerivedGeometryValid(
-  root: TerrainAsset,
-  closure: ReadonlyMap<string, Asset>,
-): boolean {
-  return terrainDerivedGeometryFailure(root, closure) === undefined;
-}

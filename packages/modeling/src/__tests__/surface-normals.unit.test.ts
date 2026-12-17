@@ -4,7 +4,7 @@ import type { Tuple3 } from '../geom';
 import { model } from '../model';
 import { type NurbsSurface, surfaceDerivatives } from '../nurbs';
 import { sel } from '../selectors';
-import { checkSurfaceQuality } from '../surface-quality';
+import { checkSurfaceQuality } from '../surface-analysis';
 
 /** Exact quarter cylinder (rational quadratic arc in xy, linear in z), radius r. */
 function cylinder(r: number, z0: number, z1: number): NurbsSurface {

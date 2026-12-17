@@ -56,7 +56,7 @@ try {
   const result = await page.evaluate(
     async ({ root, input, resolution, probes, identity }) => {
       const debug = await import(`/@fs/${root}packages/rhi-debug/dist/index.mjs`);
-      const gpu = await import(`/@fs/${root}packages/rhi-webgpu/dist/index.mjs`);
+      const gpu = await import(`/@fs/${root}packages/rhi-debug/dist/webgpu-adapter/index.mjs`);
       const render = await import(`/@fs/${root}packages/render/dist/internal.mjs`);
       const { createGltfResources } = await import(
         `/@fs/${root}scripts/raytracing/gltf/resources.mjs`

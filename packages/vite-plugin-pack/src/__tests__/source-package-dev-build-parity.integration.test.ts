@@ -1,8 +1,8 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { DdcEntryStore, DdcLifecycle } from '@forgeax/engine-ddc';
 import { decodeCatalogWire } from '@forgeax/engine-pack';
+import { DdcEntryStore, DdcLifecycle } from '@forgeax/engine-pack/ddc';
 import {
   createStandaloneRuntimeAssetBinding,
   type Importer,

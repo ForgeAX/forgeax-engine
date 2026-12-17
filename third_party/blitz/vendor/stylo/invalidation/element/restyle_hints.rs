@@ -114,6 +114,7 @@ impl RestyleHint {
             return Self::empty();
         }
 
+        #[cfg(feature = "gecko")]
         debug_assert!(
             !self.has_animation_hint(),
             "There should not be any animation restyle hints \

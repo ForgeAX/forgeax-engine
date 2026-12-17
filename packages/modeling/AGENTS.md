@@ -25,7 +25,7 @@
 | `src/recipes/` | Parametric part recipes on the session API |
 | `src/tools/` | Node-only `./tools`: capture, bake and mesh-job workers, image feedback |
 | `reference/` `knowledge/` `examples/` | Contract, authoring know-how (`knowledge/notes/` is lane history), runnable Packs |
-| `scripts/` `bench/` `reports/` | Guards, harnesses, committed baselines |
+| `scripts/` `bench/` `baselines/` | Guards, harnesses, committed baselines |
 
 A new reference or knowledge file gets its README map row in the same change.
 

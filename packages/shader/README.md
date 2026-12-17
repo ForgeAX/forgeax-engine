@@ -342,7 +342,7 @@ the same memory.
 
 `ShaderRegistry.materialProgram(source)` admits one immutable program description
 per composed source within the registry lifetime. The description owns a source reference,
-its identity, vertex UV count, group-2 contract, ProbeBlend requirement and whether
+its identity, vertex UV count, group-2 contract and whether
 the material uniform is referenced anywhere in the module. A declaration-only uniform keeps
 the shared layout without making scene-index commands depend on frame-local
 material offsets. Unknown declarations and references in any helper or entry
@@ -938,7 +938,7 @@ An unloaded or failed source registry stays unloaded in its fork, so the origina
 validation and source-failure behavior still applies.
 
 The WGSL-level module and the RHI GPU handle are different concepts. This
-package owns the former; `@forgeax/engine-rhi` owns the latter.
+package owns the former; the GPU backend owns the latter.
 
 ## Contract derivation
 

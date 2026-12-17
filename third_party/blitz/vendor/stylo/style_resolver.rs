@@ -11,7 +11,9 @@ use crate::data::{EagerPseudoStyles, ElementStyles};
 use crate::dom::{TElement, TNode};
 use crate::matching::MatchMethods;
 use crate::properties::longhands::display::computed_value::T as Display;
-use crate::properties::{ComputedValues, FirstLineReparenting};
+use crate::properties::{
+    ComputedValues, FirstLineReparenting, LonghandId, PropertyDeclarationId,
+};
 use crate::rule_tree::{RuleCascadeFlags, RuleTree, StrongRuleNode};
 use crate::selector_parser::{PseudoElement, SelectorImpl};
 use crate::stylist::RuleInclusion;
@@ -413,9 +415,32 @@ where
         &mut self,
         inputs: ElementCascadeInputs,
     ) -> ResolvedElementStyles {
+        self.cascade_styles_with_default_parents_opt_reuse(inputs, None)
+    }
+
+    /// Like [`Self::cascade_styles_with_default_parents`], but when `reuse_pseudos_from` is
+    /// provided (an animation-only `CascadeWithReplacements` tick), reuses the existing eager
+    /// pseudo-element styles in O(1) whenever inherited style structs and custom properties on
+    /// the originating element are unchanged.
+    pub fn cascade_styles_with_default_parents_opt_reuse(
+        &mut self,
+        inputs: ElementCascadeInputs,
+        reuse_pseudos_from: Option<(&ComputedValues, &EagerPseudoStyles)>,
+    ) -> ResolvedElementStyles {
         with_default_parent_styles(self.element, move |parent_style, layout_parent_style| {
             let primary_style =
                 self.cascade_primary_style(inputs.primary, parent_style, layout_parent_style);
+
+            if let Some((old_primary, old_pseudos)) = reuse_pseudos_from {
+                if !old_primary.inherited_style_structs_changed(primary_style.style())
+                    && old_primary.custom_properties() == primary_style.style().custom_properties()
+                {
+                    return ResolvedElementStyles {
+                        primary: primary_style,
+                        pseudos: old_pseudos.clone(),
+                    };
+                }
+            }
 
             let mut pseudo_styles = EagerPseudoStyles::default();
             if let Some(mut pseudo_array) = inputs.pseudos.into_array() {
@@ -600,6 +625,22 @@ where
         );
 
         if applicable_declarations.is_empty() {
+            return None;
+        }
+
+        // `::before` and `::after` never generate a box when `content` stays at its initial
+        // `normal` value. Global resets like `*, *::before, *::after { box-sizing: border-box }`
+        // match every element, so skip rule-tree insertion and full cascading unless at least
+        // one matched rule actually declares `content`.
+        if !matches!(self.pseudo_resolution, PseudoElementResolution::Force)
+            && pseudo_element.is_before_or_after()
+            && !applicable_declarations.iter().any(|decl| {
+                let guard = decl.level().guard(&self.context.shared.guards);
+                decl.source
+                    .read(guard)
+                    .contains(PropertyDeclarationId::Longhand(LonghandId::Content))
+            })
+        {
             return None;
         }
 

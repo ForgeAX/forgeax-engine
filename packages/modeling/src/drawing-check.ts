@@ -5,21 +5,23 @@ import {
   rustDrawingMaskIoU,
   rustDrawingPerspectiveIoU,
   rustDrawingSilhouetteIoU,
-} from '@forgeax/modeling-kernel';
+  rustExtPlaneCutReport,
+} from '@forgeax/modeling-kernel/poly';
 import { maxOf, minOf } from './arrays';
 import { compareLines, outlineDeviation, spanDeviation } from './contour';
-import { planeCut } from './cut';
 import { atan2, hypot2 } from './dmath';
 import {
   type BaseView,
   chain,
   type DrawingView,
   type DrawnDimension,
+  type DrawnLine,
   type DrawnNote,
   drawingBaseView,
   drawingViewFrame,
+  type PlaneFrame,
   type ResolvedDrawing,
-  sectionSegments,
+  type Segment2,
 } from './drawing';
 import { LINE_COVERAGE } from './edge-flow';
 import {
@@ -28,8 +30,8 @@ import {
   type ModelingErrorCode,
   modelingError,
 } from './errors';
-import type { Tuple3 } from './geom';
-import type { EditMesh } from './mesh';
+import { dot, sub, type Tuple3 } from './geom';
+import { type EditMesh, NONE } from './mesh';
 import {
   decodeFxemToRustStore,
   kernelErrorToModelingError,
@@ -39,8 +41,8 @@ import {
 import type { Model } from './model';
 import { curvePoint } from './nurbs';
 import type { Point2 } from './primitives';
-import { SurfaceQuery } from './shrinkwrap';
-import type { FeatureLine } from './surface-quality';
+import { SurfaceQuery } from './shell';
+import type { FeatureLine } from './surface-analysis';
 import {
   fromView,
   ORTHO_VIEWS,
@@ -221,21 +223,64 @@ function perspectiveIoU(
   return ok(res.value.value);
 }
 
-/** `silhouetteIoU` of a mesh against drawn outlines (the validate path, which holds the session's mesh). */
-function meshSilhouetteIoU(
-  mesh: EditMesh,
-  view: OrthoView | ViewFrame,
-  outlines: readonly (readonly Point2[])[],
-  cell: number,
-): Result<MaskIoU, ModelingError> {
-  if (!(cell > 0) || !Number.isFinite(cell)) return invalidArgument('cell > 0', { cell });
-  const synced = syncTsToRust(mesh);
-  if (!synced.ok) return synced;
-  const store = synced.value;
+/** Boundary edges of a cut `RustEditMesh` on `frame`'s plane, read directly from WASM SoA views. */
+function rustSectionSegments(
+  rustMesh: RustEditMesh,
+  frame: PlaneFrame,
+  tolerance: number,
+): Segment2[] {
+  const v = rustMesh.views();
+  const out: Segment2[] = [];
+  const edgeHW = v.halfHighWater >> 1;
+  for (let e = 0; e < edgeHW; e++) {
+    const h0 = e * 2;
+    const va = v.hVert[h0] ?? NONE;
+    const vb = v.hVert[h0 + 1] ?? NONE;
+    if (va === NONE || vb === NONE) continue;
+    const fa = v.hFace[h0] ?? NONE;
+    const fb = v.hFace[h0 + 1] ?? NONE;
+    if ((fa === NONE) === (fb === NONE)) continue;
+    const a: Tuple3 = [
+      v.pos[va * 3] as number,
+      v.pos[va * 3 + 1] as number,
+      v.pos[va * 3 + 2] as number,
+    ];
+    const b: Tuple3 = [
+      v.pos[vb * 3] as number,
+      v.pos[vb * 3 + 1] as number,
+      v.pos[vb * 3 + 2] as number,
+    ];
+    const da = sub(a, frame.origin);
+    if (Math.abs(dot(da, frame.normal)) > tolerance) continue;
+    const db = sub(b, frame.origin);
+    if (Math.abs(dot(db, frame.normal)) > tolerance) continue;
+    out.push([
+      [dot(da, frame.u), dot(da, frame.v)],
+      [dot(db, frame.u), dot(db, frame.v)],
+    ]);
+  }
+  return out;
+}
+
+/** Cut a cloned Rust mesh on the section plane and chain the boundary segments in plane coordinates. */
+function rustCutSection(baseMesh: RustEditMesh, frame: PlaneFrame, tolerance: number): Point2[][] {
+  const cloned = baseMesh.clone();
+  if (!cloned.ok) return [];
+  const copy = cloned.value;
   try {
-    return rustSilhouetteIoU(store.rustMesh, view, outlines, cell);
+    const normal: Tuple3 = [-frame.normal[0], -frame.normal[1], -frame.normal[2]];
+    const cut = rustExtPlaneCutReport(copy, frame.origin, normal, {
+      positiveOnly: true,
+      fillHolesCap: false,
+      tolerance,
+      label: 0,
+      material: -1,
+      tag: -1,
+    });
+    if (!cut.ok) return [];
+    return chain(rustSectionSegments(copy, frame, tolerance * 10), tolerance * 10);
   } finally {
-    store.dispose();
+    copy.dispose();
   }
 }
 
@@ -318,6 +363,79 @@ function dimensionSpan(
   }
 }
 
+interface FindingBase {
+  readonly drawing: string;
+  readonly item: string;
+  readonly view: string;
+  readonly tolerance: number;
+}
+
+function checkFeatureItem(
+  item: DrawnLine,
+  points: readonly Point2[],
+  view: BaseView,
+  base: FindingBase,
+  featureLines: readonly FeatureLine[],
+  reach: number,
+  minCoverage: number,
+): DrawingFinding | undefined {
+  const line = featureLines.find((f) => f.name === item.link);
+  if (line === undefined) return { check: 'feature', ...base };
+  const frame: ViewFrame = drawingViewFrame(view).frame;
+  const k = line.curve.knots;
+  const t0 = k[line.curve.degree] as number;
+  const t1 = k[k.length - line.curve.degree - 1] as number;
+  const projected = Array.from({ length: 257 }, (_, i): Point2 => {
+    const q = toView(frame, curvePoint(line.curve, t0 + ((t1 - t0) * i) / 256));
+    return [q[0], q[1]];
+  });
+  // Compared over the span both share; `coverage` guards against a line that stops short,
+  // and `inset` declares a designed shortfall at each end (a line inset at a panel shut).
+  const r = compareLines(points, projected, { reach, inset: item.inset ?? 0 });
+  if (r.max > base.tolerance || r.back > base.tolerance || r.coverage < minCoverage) {
+    return { check: 'feature', ...base, ...r };
+  }
+  return undefined;
+}
+
+function checkCurveItem(
+  item: DrawnLine,
+  resolved: ResolvedDrawing['curves'][number] | undefined,
+  view: BaseView,
+  base: FindingBase,
+  cutAt: (view: BaseView) => Point2[][],
+  rustMeshOf: () => RustEditMesh | undefined,
+  featureLines: readonly FeatureLine[],
+  reach: number,
+  minCoverage: number,
+): DrawingFinding | undefined {
+  const open = resolved?.points ?? [];
+  // A closed piece is compared along its closing segment too.
+  const points = resolved?.closed === true && open.length > 0 ? [...open, open[0] as Point2] : open;
+  if (item.role === 'section' && 'section' in view) {
+    const r = compare(points, cutAt(view), reach, base.tolerance);
+    if (r === undefined) return { check: 'section', ...base };
+    if (r.max > base.tolerance || r.back > base.tolerance)
+      return { check: 'section', ...base, ...r };
+    return undefined;
+  }
+  if (item.role === 'silhouette' && item.closed === true && ('ortho' in view || 'toward' in view)) {
+    const cell = Math.min(0.01, Math.max(0.001, base.tolerance));
+    const rustMesh = rustMeshOf();
+    if (rustMesh === undefined) return undefined;
+    const targetView = 'ortho' in view ? view.ortho : drawingViewFrame(view).frame;
+    const iou = rustSilhouetteIoU(rustMesh, targetView, [open], cell);
+    if (iou.ok && iou.value.iou < SILHOUETTE_IOU) {
+      return { check: 'silhouette', ...base, iou: iou.value.iou };
+    }
+    return undefined;
+  }
+  if (item.role === 'feature' && item.link !== undefined) {
+    return checkFeatureItem(item, points, view, base, featureLines, reach, minCoverage);
+  }
+  return undefined;
+}
+
 /**
  * Check a session state against its resolved drawings. Every failed check is one finding;
  * a check whose subject is absent (a feature item linking no session feature line, a section
@@ -334,107 +452,84 @@ export function checkDrawings(
   const reach = options.reach ?? 0.05;
   const minCoverage = options.coverage ?? LINE_COVERAGE;
   const out: DrawingFinding[] = [];
-  for (const d of drawings) {
-    const views = new Map(d.views.map((v) => [v.id, v]));
-    const curves = new Map(d.curves.map((c) => [c.id, c]));
-    const cuts = new Map<string, Point2[][]>();
-    const cutAt = (view: BaseView): Point2[][] => {
-      const cached = cuts.get(view.id);
-      if (cached !== undefined) return cached;
-      const copy = mesh.clone();
-      const frame = sectionFrame(view);
-      const done = planeCut(
-        copy,
-        { point: frame.origin, normal: frame.normal, keep: 'negative' },
-        tolerance,
-        { label: 0, material: 0, tag: 0 },
-        undefined,
-        [],
-      );
-      const lines = done.ok
-        ? chain(sectionSegments(copy, frame, tolerance * 10), tolerance * 10)
-        : [];
-      cuts.set(view.id, lines);
-      return lines;
-    };
-    let query: SurfaceQuery | undefined;
-    const surface = (): SurfaceQuery | undefined => {
-      if (query === undefined) {
-        const made = SurfaceQuery.of(mesh, mesh.faces());
-        if (made.ok) query = made.value;
-      }
-      return query;
-    };
-    for (const item of d.items) {
-      if ('explode' in (views.get(item.view) as DrawingView)) continue;
-      const view = drawingBaseView(views.get(item.view) as DrawingView, d.views);
-      const tol = item.tolerance ?? DEFAULT_TOLERANCE;
-      const base = { drawing: d.name, item: item.id, view: item.view, tolerance: tol };
-      if (item.kind === 'curve') {
-        const resolved = curves.get(item.id);
-        const open = resolved?.points ?? [];
-        // A closed piece is compared along its closing segment too.
-        const points =
-          resolved?.closed === true && open.length > 0 ? [...open, open[0] as Point2] : open;
-        if (item.role === 'section' && 'section' in view) {
-          const r = compare(points, cutAt(view), reach, tol);
-          if (r === undefined) out.push({ check: 'section', ...base });
-          else if (r.max > tol || r.back > tol) out.push({ check: 'section', ...base, ...r });
-        } else if (
-          item.role === 'silhouette' &&
-          item.closed === true &&
-          ('ortho' in view || 'toward' in view)
-        ) {
-          const cell = Math.min(0.01, Math.max(0.001, tol));
-          const iou = meshSilhouetteIoU(
-            mesh,
-            'ortho' in view ? view.ortho : drawingViewFrame(view).frame,
-            [open],
-            cell,
+  let syncedStore: RustEditMeshStore | undefined;
+  let syncFailed = false;
+  const rustMeshOf = (): RustEditMesh | undefined => {
+    if (syncedStore !== undefined) return syncedStore.rustMesh;
+    if (syncFailed) return undefined;
+    const synced = syncTsToRust(mesh);
+    if (!synced.ok) {
+      syncFailed = true;
+      return undefined;
+    }
+    syncedStore = synced.value;
+    return syncedStore.rustMesh;
+  };
+  try {
+    for (const d of drawings) {
+      const views = new Map(d.views.map((v) => [v.id, v]));
+      const curves = new Map(d.curves.map((c) => [c.id, c]));
+      const cuts = new Map<string, Point2[][]>();
+      const cutAt = (view: BaseView): Point2[][] => {
+        const cached = cuts.get(view.id);
+        if (cached !== undefined) return cached;
+        const base = rustMeshOf();
+        const lines = base === undefined ? [] : rustCutSection(base, sectionFrame(view), tolerance);
+        cuts.set(view.id, lines);
+        return lines;
+      };
+      let query: SurfaceQuery | undefined;
+      const surface = (): SurfaceQuery | undefined => {
+        if (query === undefined) {
+          const made = SurfaceQuery.of(mesh, mesh.faces());
+          if (made.ok) query = made.value;
+        }
+        return query;
+      };
+      for (const item of d.items) {
+        if ('explode' in (views.get(item.view) as DrawingView)) continue;
+        const view = drawingBaseView(views.get(item.view) as DrawingView, d.views);
+        const tol = item.tolerance ?? DEFAULT_TOLERANCE;
+        const base: FindingBase = {
+          drawing: d.name,
+          item: item.id,
+          view: item.view,
+          tolerance: tol,
+        };
+        if (item.kind === 'curve') {
+          const finding = checkCurveItem(
+            item,
+            curves.get(item.id),
+            view,
+            base,
+            cutAt,
+            rustMeshOf,
+            featureLines,
+            reach,
+            minCoverage,
           );
-          if (iou.ok && iou.value.iou < SILHOUETTE_IOU)
-            out.push({ check: 'silhouette', ...base, iou: iou.value.iou });
-        } else if (item.role === 'feature' && item.link !== undefined) {
-          const line = featureLines.find((f) => f.name === item.link);
-          const frame: ViewFrame = drawingViewFrame(view).frame;
-          if (line === undefined) {
-            out.push({ check: 'feature', ...base });
-            continue;
+          if (finding !== undefined) out.push(finding);
+        } else if (item.kind === 'note' && item.role === 'material') {
+          const found = materialUnder(item, d, view, mesh, surface());
+          if (found === undefined || found !== item.text) {
+            out.push({
+              check: 'material',
+              ...base,
+              expected: item.text,
+              ...(found === undefined ? {} : { found }),
+            });
           }
-          const k = line.curve.knots;
-          const [t0, t1] = [
-            k[line.curve.degree] as number,
-            k[k.length - line.curve.degree - 1] as number,
-          ];
-          const projected = Array.from({ length: 257 }, (_, i): Point2 => {
-            const q = toView(frame, curvePoint(line.curve, t0 + ((t1 - t0) * i) / 256));
-            return [q[0], q[1]];
-          });
-          // Compared over the span both share; `coverage` guards against a line that stops short,
-          // and `inset` declares a designed shortfall at each end (a line inset at a panel shut).
-          const r = compareLines(points, projected, { reach, inset: item.inset ?? 0 });
-          if (r.max > tol || r.back > tol || r.coverage < minCoverage) {
-            out.push({ check: 'feature', ...base, ...r });
+        } else if (item.kind === 'dimension') {
+          const span = d.dimensions.find((x) => x.id === item.id) ?? {};
+          const measured = item.measure === 'angle' ? angleAt(item, d) : dimensionSpan(item, span);
+          if (measured !== undefined && Math.abs(measured - item.value) > tol) {
+            out.push({ check: 'dimension', ...base, measured, value: item.value });
           }
-        }
-      } else if (item.kind === 'note' && item.role === 'material') {
-        const found = materialUnder(item, d, view, mesh, surface());
-        if (found === undefined || found !== item.text) {
-          out.push({
-            check: 'material',
-            ...base,
-            expected: item.text,
-            ...(found === undefined ? {} : { found }),
-          });
-        }
-      } else if (item.kind === 'dimension') {
-        const span = d.dimensions.find((x) => x.id === item.id) ?? {};
-        const measured = item.measure === 'angle' ? angleAt(item, d) : dimensionSpan(item, span);
-        if (measured !== undefined && Math.abs(measured - item.value) > tol) {
-          out.push({ check: 'dimension', ...base, measured, value: item.value });
         }
       }
     }
+  } finally {
+    syncedStore?.dispose();
   }
   return out;
 }

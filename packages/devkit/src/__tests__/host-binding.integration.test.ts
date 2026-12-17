@@ -2,18 +2,18 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createBackendHost } from '@forgeax/engine-host/backend';
-import { createFrontendHost } from '@forgeax/engine-host/frontend';
+import { createBackendHost } from '@forgeax/engine-devkit/host/backend';
+import { createFrontendHost } from '@forgeax/engine-devkit/host/frontend';
 import {
   canonicalHostJson,
   createHostAssembly,
   type HostAssembly,
-} from '@forgeax/engine-host/protocol';
+} from '@forgeax/engine-devkit/host/protocol';
 import {
   createHostWebSocketClient,
   HOST_ACTIVATION_REPORT_SERVICE,
   HOST_ASSEMBLY_SERVICE,
-} from '@forgeax/engine-host/transport';
+} from '@forgeax/engine-devkit/host/transport';
 import { Context, startNativePlugin } from '@forgeax/engine-plugin';
 import { createServer } from 'vite';
 import { describe, expect, it } from 'vitest';
@@ -164,11 +164,11 @@ describe('borrowed Host root binding', () => {
   });
   it('does not promote query parameters to an admitted workspace identity', async () => {
     const f = await fixture();
-    const callerSeen = new Promise<import('@forgeax/engine-host/transport').HostCallerIdentity>(
-      (resolve) => {
-        f.backend.transport.onClientConnect(resolve);
-      },
-    );
+    const callerSeen = new Promise<
+      import('@forgeax/engine-devkit/host/transport').HostCallerIdentity
+    >((resolve) => {
+      f.backend.transport.onClientConnect(resolve);
+    });
     let client: Awaited<ReturnType<typeof createHostWebSocketClient>> | undefined;
     try {
       client = await createHostWebSocketClient(
@@ -219,7 +219,7 @@ describe('borrowed Host root binding', () => {
     });
     record('fixture');
     const f = await fixture(true);
-    const callers: import('@forgeax/engine-host/transport').HostCallerIdentity[] = [];
+    const callers: import('@forgeax/engine-devkit/host/transport').HostCallerIdentity[] = [];
     f.backend.transport.onClientConnect((caller) => {
       callers.push(caller);
     });

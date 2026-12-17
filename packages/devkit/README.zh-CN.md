@@ -30,6 +30,8 @@ DevKit 负责项目构建、资产生产、开发宿主、运行观察和工具�
 
 项目可用 `devkitAppOptions.renderFeatures` 声明模块、导出名和纯数据配置。各本地、执行 Worker 与渲染 realm 分别构造贡献，再创建 Renderer。不要跨 Renderer 共享 GPU 对象，也不要把 GPU 资源创建藏进 World。
 
+`devkitAppOptions.water: true` 让 DevKit 为该项目生成的每个 App、执行引导与原生 Host 安装 `@forgeax/engine/water/app` 的 `appWater`；未声明时游戏不加载任何水体模块，并拒绝水体内容。
+
 项目根、生成的 Vite 根和 Engine 着色器生产工作区各有自己的所有权。临时项目不能替代共享着色器库存的生产根。
 
 Play 和生产构建交付同一套 Engine 源模板，运行时按实际需求准备内置变体。项目材质继续由 Pack Cook 发布。
@@ -40,7 +42,6 @@ Play 和生产构建交付同一套 Engine 源模板，运行时按实际需求�
 | 创作参数、保存与撤销 | [Pack 创作操作](README.md#pack-authoring-operations) |
 | 玩家资产包 | [资产分包](README.md#player-asset-bundles) |
 | 压缩传输 | [压缩交付文档](README.md#compressed-delivery-documents) |
-| 游戏管线准备 | [收集和准备游戏管线](README.md#collect-and-prepare-gameplay-pipelines) |
 | GPU 纹理呈现 | [GPU 纹理资源呈现](README.md#gpu-texture-resource-presentation) |
 
 ## 宿主、平台与生命周期
@@ -58,7 +59,7 @@ Play 和生产构建交付同一套 Engine 源模板，运行时按实际需求�
 | 平台 SDK | [平台适配](README.md#platform-sdk-adaptation)与[造化生命周期示例](README.md#minimal-zaohua-lifecycle-example) |
 | 启动与故障画面 | [启动诊断](README.md#startup-diagnostics)、[游戏启动生命周期](README.md#generated-game-startup-lifecycle)、[项目加载与失败画面](README.md#project-owned-loading-and-failure-screens) |
 | 绑定本地 Engine 源码 | [Engine 源绑定](README.md#engine-source-binding) |
-| 选择 View 工具源 | [工具源码与 SDK 运行时](README.md#selected-tool-sources-and-sdk-runtime) |
+| 选择 View 工具源 | [工具源码与 SDK 运行时](README.md#selected-tool-sources) |
 
 ## View 与观察工具
 

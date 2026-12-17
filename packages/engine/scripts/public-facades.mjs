@@ -24,6 +24,7 @@ export async function publicEngineMembers(repositoryRoot, directories) {
         manifest.name.startsWith('@forgeax/engine-')
       ) {
         members.push({
+          dependencies: Object.keys({ ...manifest.dependencies, ...manifest.peerDependencies }),
           directory: entry.name,
           exports: manifest.exports,
           name: manifest.name,
@@ -135,13 +136,16 @@ export function publicEngineFacades(members) {
 export const ENGINE_API_TIERS = Object.freeze(['game', 'addon', 'compat', 'tools', 'internal']);
 /** Tiers whose exports the public API baseline records and gates. */
 export const SNAPSHOT_API_TIERS = Object.freeze(['game', 'addon', 'compat']);
+const ENGINE_PACKAGE_PREFIX = '@forgeax/engine-';
 
 /**
  * Reads `packages/engine/api-tiers.json` and checks it against the public
- * members: every member has exactly one tier and every listed package exists.
+ * members: every member has exactly one tier, every listed package exists, and a
+ * `game` package depends on an `addon` package only through an edge recorded
+ * under `addonDependencies`.
  */
 export async function engineApiTiers(repositoryRoot, members) {
-  const source = JSON.parse(
+  const { addonDependencies = {}, ...source } = JSON.parse(
     await readFile(resolve(repositoryRoot, 'packages/engine/api-tiers.json'), 'utf8'),
   );
   const tiers = new Map();
@@ -159,6 +163,28 @@ export async function engineApiTiers(repositoryRoot, members) {
   for (const directory of tiers.keys()) {
     if (!memberDirectories.has(directory)) throw new Error(`engine-api-tier-stale: ${directory}`);
   }
+  const recordedDirectories = new Set(Object.keys(addonDependencies));
+  for (const { directory, dependencies = [] } of members) {
+    recordedDirectories.delete(directory);
+    const recorded = addonDependencies[directory] ?? [];
+    const declared =
+      tiers.get(directory) === 'game'
+        ? dependencies
+            .filter((name) => name.startsWith(ENGINE_PACKAGE_PREFIX))
+            .map((name) => name.slice(ENGINE_PACKAGE_PREFIX.length))
+            .filter((dependency) => tiers.get(dependency) === 'addon')
+        : [];
+    for (const dependency of declared) {
+      if (!recorded.includes(dependency))
+        throw new Error(`engine-api-tier-addon-dependency: ${directory} -> ${dependency}`);
+    }
+    for (const dependency of recorded) {
+      if (!declared.includes(dependency))
+        throw new Error(`engine-api-tier-addon-dependency-stale: ${directory} -> ${dependency}`);
+    }
+  }
+  for (const directory of recordedDirectories)
+    throw new Error(`engine-api-tier-addon-dependency-stale: ${directory}`);
   return tiers;
 }
 

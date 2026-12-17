@@ -1,5 +1,3 @@
-import type { Buffer, RhiDevice } from '@forgeax/engine-rhi';
-import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import { readbackTexturePixelsBatch } from '../readback';
 import { computeTextureLayout } from '../texel-layout';
@@ -22,27 +20,34 @@ it.each([
     4,
   );
   if (layout === undefined) throw new Error('missing test texture layout');
-  const storage = new Map<Buffer, Uint8Array>();
+  const storage = new Map<GPUBuffer, Uint8Array>();
   const maps = vi.fn();
   const unmap = vi.fn();
+  const destroy = vi.fn();
   const create = vi.fn(({ size }: { size: number }) => {
     if (size > maxBufferSize) throw new Error('staging allocation exceeds device limit');
     const bytes = new Uint8Array(size).fill(0xcd);
     const buffer = {
       mapAsync: async () => {
         maps();
-        return ok({ getMappedRange: () => ok(bytes.buffer), unmap });
+        return undefined;
       },
-    } as unknown as Buffer;
+      getMappedRange: () => bytes.buffer,
+      unmap,
+      destroy: () => {
+        destroy(buffer);
+        return undefined;
+      },
+    } as unknown as GPUBuffer;
     storage.set(buffer, bytes);
-    return ok(buffer);
+    return buffer;
   });
   const pattern = (layer: number, mip: number, row: number, byte: number) =>
     (layer * 67 + mip * 29 + row * 13 + byte * 3) & 255;
   const copy = vi.fn(
     (
       source: { mipLevel: number; origin: { z: number } },
-      destination: { buffer: Buffer; offset: number; bytesPerRow: number },
+      destination: { buffer: GPUBuffer; offset: number; bytesPerRow: number },
       extent: { width: number; height: number },
     ) => {
       const bytes = storage.get(destination.buffer);
@@ -59,22 +64,24 @@ it.each([
           );
     },
   );
-  const submit = vi.fn(() => ok(undefined));
-  const destroy = vi.fn();
+  const submit = vi.fn(() => undefined);
   const starts = vi.fn();
   const completes = vi.fn();
   const device = {
     limits: { maxBufferSize },
     createBuffer: create,
-    createCommandEncoder: () => ok({ copyTextureToBuffer: copy, finish: () => ok({}) }),
-    queue: { submit, onSubmittedWorkDone: async () => {} },
-    destroyBuffer: destroy,
-  } as unknown as RhiDevice;
+    createCommandEncoder: () => ({ copyTextureToBuffer: copy, finish: () => ({}) }),
+    queue: { submit, onSubmittedWorkDone: async () => undefined },
+  } as unknown as GPUDevice;
   const result = (
-    await readbackTexturePixelsBatch(device, [{ handleId: 'texture', texture: {}, ...layout }], {
-      onResourceStart: starts,
-      onResourceComplete: completes,
-    })
+    await readbackTexturePixelsBatch(
+      device,
+      [{ handleId: 'texture', texture: {} as GPUTexture, ...layout }],
+      {
+        onResourceStart: starts,
+        onResourceComplete: completes,
+      },
+    )
   ).unwrap();
   const expected = new Uint8Array(layout.totalBytes);
   for (const slice of layout.slices) {
@@ -95,8 +102,7 @@ it.each([
   expect(maps).toHaveBeenCalledTimes(allocations);
   expect(unmap).toHaveBeenCalledTimes(allocations);
   expect(destroy).toHaveBeenCalledTimes(allocations);
-  for (const result of create.mock.results)
-    expect(destroy).toHaveBeenCalledWith(result.value.unwrap());
+  for (const res of create.mock.results) expect(destroy).toHaveBeenCalledWith(res.value);
   expect(submit).toHaveBeenCalledTimes(1);
   expect(starts).toHaveBeenCalledExactlyOnceWith('texture');
   expect(completes).toHaveBeenCalledExactlyOnceWith('texture');

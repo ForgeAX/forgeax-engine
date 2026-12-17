@@ -5,11 +5,17 @@
     "noEmit": true,
     "rootDir": "."
   },
-  "include": ["src/**/*.ts", "src/**/*.json"],
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.json"
+  ],
   "exclude": [],
   "references": [
-    { "path": "../types" },
-    { "path": "../rhi" },
-    { "path": "../vite-plugin-shader" }
+    {
+      "path": "../types"
+    },
+    {
+      "path": "../vite-plugin-shader"
+    }
   ]
 }

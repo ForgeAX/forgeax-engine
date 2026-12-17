@@ -1,7 +1,6 @@
-import type { Renderer } from '@forgeax/engine-render';
 import {
+  type PublishedLevelMeshInput,
   type PublishedLevelPreparation,
-  preparePublishedLevel,
   StagedMeshSourceError,
 } from '@forgeax/engine-render/internal';
 import { AssetError, err, ok, type Result } from '@forgeax/engine-types';
@@ -50,10 +49,10 @@ export class RenderLevelDeviceWork {
   private active: Job | undefined;
 
   constructor(
-    private readonly renderer: Renderer,
     private readonly rows: RenderClosedLevelRows,
     private readonly reply: (receipt: ClosedLevelRowReceipt) => void,
     private readonly wake: () => void,
+    private readonly prepareLevel?: (input: PublishedLevelMeshInput) => PublishedLevelPreparation,
   ) {}
 
   receive(message: ClosedLevelRowRequest): boolean {
@@ -109,7 +108,9 @@ export class RenderLevelDeviceWork {
       return;
     }
     try {
-      const work = preparePublishedLevel(this.renderer, {
+      if (this.prepareLevel === undefined)
+        throw new StagedMeshSourceError({ reason: 'native-bridge-unavailable' });
+      const work = this.prepareLevel({
         members: sealed.members,
         chunks: sealed.chunks,
         isCurrent: sealed.rowsCurrent,

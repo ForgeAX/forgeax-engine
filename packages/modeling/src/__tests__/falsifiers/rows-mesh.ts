@@ -1,9 +1,9 @@
 import type { MeshAsset } from '@forgeax/engine-types';
 import { bakeMaps } from '../../bake';
+import { type Shape, validate as validateBrep } from '../../brep';
 import { box as brepBox } from '../../brep/build';
-import { measureContinuity } from '../../brep/continuity';
-import { type Shape, validate as validateBrep } from '../../brep/index';
 import { measure } from '../../brep/measure';
+import { measureContinuity } from '../../brep/validate';
 import type { Drawing, DrawingItem } from '../../drawing';
 import { checkEdgeFlow } from '../../edge-flow';
 import type { Tuple3 } from '../../geom';
@@ -11,9 +11,9 @@ import { debugValidate } from '../../invariants';
 import { lodTopologyReport } from '../../lod-topology';
 import { meshQuality } from '../../mesh-quality';
 import { type Model, model } from '../../model';
+import { type ValidateOptions, type ValidationReport, validateMesh } from '../../model-validation';
 import { type NurbsSurface, nurbs } from '../../nurbs';
 import { sel } from '../../selectors';
-import { type ValidateOptions, type ValidationReport, validateMesh } from '../../validate';
 import type { FalsifierRow, PendingCheck, Verdict } from './registry';
 
 const fail = (code: string): Verdict => ({ pass: false, codes: [code] });

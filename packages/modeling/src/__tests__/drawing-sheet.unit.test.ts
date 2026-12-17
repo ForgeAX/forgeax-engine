@@ -14,7 +14,7 @@ import {
   type ResolvedDrawing,
   resolveDrawing,
   type SheetOptions,
-} from '../index';
+} from '..';
 
 function resolved(d: Drawing): ResolvedDrawing {
   const r = resolveDrawing(d);

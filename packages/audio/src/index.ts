@@ -31,7 +31,6 @@ export {
 } from './acoustic-regions';
 export {
   type AudioClipIdentity,
-  admitAudioStream,
   audioContribution,
   validAudioStream,
 } from './assets/audio-decoder';
@@ -49,3 +48,4 @@ export {
   listenerPoseFromWorldMatrix,
   sourcePoseFromWorldMatrix,
 } from './plugin-factory';
+export * from './sound-cue';

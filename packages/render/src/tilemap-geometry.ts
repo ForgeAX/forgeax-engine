@@ -3,10 +3,10 @@ import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import {
   DEFAULT_VERTEX_ATTRIBUTE_MAP,
+  decodeTileBits,
   deriveVertexLayoutProjection,
   unpackInterleavedVertexAttributes,
 } from '@forgeax/engine-geometry';
-import { decodeTileBits } from '@forgeax/engine-graphics-extras';
 import { mat4 } from '@forgeax/engine-math';
 import {
   AssetError,
@@ -124,10 +124,6 @@ export function tilemapCellMatrix(
       1,
     ],
   );
-}
-
-export function tilemapRegionMesh(tileset: TilesetAsset, regionIndex: number): MeshAsset {
-  return tilemapMesh(tileset, [{ regionIndex, matrix: mat4.identity(mat4.create()) }]);
 }
 
 export interface TilemapCellGeometry {

@@ -1,6 +1,8 @@
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve } from 'node:path';
+import { NATIVE_GAME_ENTRY } from './build/native-layout.js';
 import { DIST_MANIFEST_FILE } from './dist.js';
+import { isRecord } from './types.js';
 import type { UnifiedCliResult } from './unified-cli.js';
 
 /**
@@ -23,10 +25,6 @@ type JsonRecord = Readonly<Record<string, unknown>>;
 const LARGEST_ARTIFACTS = 3;
 const ATTENTION_ASSETS = 20;
 const LIVE_STATUS_COMMANDS = new Set(['dev start', 'dev status', 'dev reload', 'dev stop']);
-
-function isRecord(value: unknown): value is JsonRecord {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
 
 function relativeTo(root: string, path: unknown): unknown {
   if (typeof path !== 'string' || !isAbsolute(path)) return path;
@@ -52,7 +50,7 @@ function physicalPath(path: string): string {
 }
 
 function buildEntry(target: unknown): string {
-  if (target === 'native') return 'game.mjs';
+  if (target === 'native') return NATIVE_GAME_ENTRY;
   return target === 'wechat' ? 'game.js' : target === 'tauri' ? 'web/index.html' : 'index.html';
 }
 

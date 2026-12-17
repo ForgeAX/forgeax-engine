@@ -1,4 +1,3 @@
-import { RHI_COMMAND_COUNTS } from '@forgeax/engine-rhi-webgpu';
 import {
   type Camera,
   type CubeCamera,
@@ -65,15 +64,19 @@ export class WebGLRenderer extends WebGPURenderer {
     get: (name: string): object | null => (SUPPORTED_WEBGL_EXTENSIONS.has(name) ? {} : null),
     init: (): void => {},
   });
-  override compile(_scene: Object3D, _camera: Camera, _targetScene?: Scene | null): Set<unknown> {
+  override compile(scene: Object3D, camera: Camera, targetScene?: Scene | null): Set<unknown> {
+    super.compile(scene, camera, targetScene ?? null);
     return new Set();
   }
   override async compileAsync(
-    _scene: Object3D,
-    _camera: Camera,
-    _targetScene?: Scene | null,
+    scene: Object3D,
+    camera: Camera,
+    targetScene?: Scene | null,
   ): Promise<void> {
     await this.operations;
+    if (this.initialized) {
+      await super.compileAsync(scene, camera, targetScene ?? null);
+    }
   }
   readonly debug: {
     checkShaderErrors: boolean;
@@ -118,6 +121,15 @@ export class WebGLRenderer extends WebGPURenderer {
       forgeax: resolvedForgeax,
       alpha,
     });
+    // Per Three.js WebGLInfo.reset(), WebGLRenderer.info.reset() clears per-frame `render.calls`
+    // in addition to primitive counts (unlike WebGPURenderer where `render.calls` is monotonic).
+    const baseReset = this.info.reset.bind(this.info);
+    this.info.reset = () => {
+      baseReset();
+      this.info.calls = 0;
+      this.info.render.calls = 0;
+      this.info.compute.calls = 0;
+    };
     // Shadow refresh is native; WebGL's manual cadence flags are accepted as written.
     Object.assign(this.shadowMap, { autoUpdate: true, needsUpdate: false });
     this.operations = this.init().then(
@@ -184,17 +196,12 @@ export class WebGLRenderer extends WebGPURenderer {
   private renderCall(draw: () => void): void {
     const { info } = this;
     if (info.autoReset) info.reset();
-    const draws = RHI_COMMAND_COUNTS.draws;
-    const vertices = RHI_COMMAND_COUNTS.drawVertices;
     this.skipUnprepared(draw);
     const direct = this.directRenderCounts();
+    // The kernel reports what the frame drew; a frame it did not submit adds nothing.
     if (direct !== undefined) {
       info.render.calls += direct.calls;
       info.render.triangles += direct.triangles;
-    } else {
-      // Native passes draw triangle lists; commands are encoded within the call.
-      info.render.calls += RHI_COMMAND_COUNTS.draws - draws;
-      info.render.triangles += Math.floor((RHI_COMMAND_COUNTS.drawVertices - vertices) / 3);
     }
     if (this.getRenderTarget() !== null) return;
     info.render.frame++;

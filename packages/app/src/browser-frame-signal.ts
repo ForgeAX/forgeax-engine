@@ -76,8 +76,6 @@ export interface BrowserFrameSubmitted extends FrameReceiptEvidence {
   readonly engineCreditWaitMs?: number;
   /** Render graphs compiled during this draw turn. */
   readonly renderGraphCompiles?: number;
-  /** Native WebGPU pipelines created (sync + async) during this draw turn; 0 on other backends. */
-  readonly renderPipelineCreations?: number;
   /**
    * Largest contributor to this frame's draw interval: `render-cpu` (previous
    * turn), `credit` / `simulation` (Engine credit wait / World update share of
@@ -85,14 +83,6 @@ export interface BrowserFrameSubmitted extends FrameReceiptEvidence {
    * transport) or `queue` (`renderQueuedMs`). Absent on the first draw.
    */
   readonly renderStallReason?: 'render-cpu' | 'credit' | 'simulation' | 'publication' | 'queue';
-  /**
-   * Render Worker RHI commands encoded since the previous submitted frame
-   * (draws, pipeline and bind group sets, bundle replays, buffer and texture
-   * writes and bytes, resource creation). CPU-side call counts, identical with
-   * the WebGPU stub and a real GPU. Absent for the first draw of a session and
-   * for in-process execution.
-   */
-  readonly rhiCommands?: import('@forgeax/engine-rhi-webgpu').RhiCommandCounts;
   /**
    * Bytes of the publication this frame drew: frame columns and transferred
    * asset buffers (see `renderPublicationBytes`). Absent for in-process execution.

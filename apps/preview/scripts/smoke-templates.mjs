@@ -20,7 +20,7 @@ import { installRuntimeVase } from '../../../scripts/template-probes/game-3d/run
 import { serializeBrowserConsoleValue } from './serialize-browser-console-value.mjs';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 import { decodeCatalogWire } from '@forgeax/engine/pack';
-import { GameProjectSchema } from '@forgeax/engine/project';
+import { GameProjectSchema } from '@forgeax/engine/devkit/project';
 import { createOwnedProcessGroupStopper } from '../../shared/scripts/rhi-debug-process.mjs';
 import browserLaunch from '../../../scripts/ci/browser-launch.json' with { type: 'json' };
 import { withLocalGpuLease } from '../../../scripts/ci/local-gpu-lease.mjs';

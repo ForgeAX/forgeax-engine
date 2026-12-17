@@ -36,6 +36,15 @@ pub trait NetHandler: Send + Sync + 'static {
 
     /// Complete a failed transport through the same resource lifecycle.
     fn failed(self: Box<Self>, resolved_url: String, message: String);
+
+    /// Whether this handler's consumer can be satisfied by a pre-decoded RGBA
+    /// `Resource::Image` delivered out-of-band without invoking `bytes()`.
+    /// Only HTML `<img>` / CSS image handlers return `true`; handlers that
+    /// require the original encoded bytes (stylesheets, fonts, inline
+    /// `<svg><image href>`) return `false`.
+    fn accepts_decoded_raster(&self) -> bool {
+        false
+    }
 }
 
 /// A callback which gets called every time a network request completes

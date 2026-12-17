@@ -20,9 +20,9 @@ import '@forgeax/view-components/styles.css';
 import './styles.css';
 import { restoreProjectPreferences } from '@forgeax/view-workspace-core/project-session';
 
-import type { EngineWorkspacePresentation } from '@forgeax/engine/app';
+import type { EngineWorkspacePresentation } from '@forgeax/engine/app/workspace';
 import type { Context } from '@forgeax/engine-plugin';
-import type { FrontendPlatform } from '@forgeax/engine-host/platform';
+import type { FrontendPlatform } from '@forgeax/engine-devkit/host/platform';
 
 export function mountViewApplication(platform: FrontendPlatform, { panels, presentation, context, launcher: borrowedLauncher }: { launcher?: ViewLauncher; panels?: Promise<unknown>; presentation?: EngineWorkspacePresentation; context?: Context } = {}) {
   const { window, document } = platform;

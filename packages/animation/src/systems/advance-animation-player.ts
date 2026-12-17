@@ -28,26 +28,36 @@ import {
   hasAnimationDiagnosticSubscribers,
 } from '../animation-diagnostic';
 import {
+  ANIMATION_TIER_SHADOW,
+  AnimationLod,
+  animationLodStats,
+  animationTierRate,
+  selectAnimationTier,
+  takeAnimationLodRefresh,
+} from '../animation-lod';
+import {
   animationMaskWeight,
   type CompiledAnimationMask,
   resolveAnimationMask,
 } from '../animation-mask';
 import { AnimationPlayer } from '../animation-player';
 import { AnimatedBy, AnimationTargetId, AnimationTargets } from '../animation-target';
-import { AnimationBlendError } from '../blend-errors';
+import { AnimationBlendError, AnimationPlayerSlotLengthMismatchError } from '../errors';
 import {
   type PlaybackInterval,
   playbackInterval,
   sampleTime,
   takeGraphIntervals,
 } from '../playback-interval';
-import { AnimationPlayerSlotLengthMismatchError } from '../player-errors';
+import { quatMultiply, quatMultiplyConjugate, quatNormalize, quatScaleAngle } from '../pose';
 import {
   accumulateProperty,
   type PropertyAccumulator,
   reportPropertyFailure,
   writeProperties,
 } from '../property-binding';
+import { type RigState, refreshRigTopology, rigState, setRigLodTier } from '../rig';
+import { commitRigPose, evaluateRigPose, type RigSlot } from '../rig-evaluate';
 import { AnimationRootMotion, prepareRootMotion, rootMotionPose } from '../root-motion';
 import { sampleChannel } from '../sample-channel';
 import { AnimationPlayback } from '../system-order';
@@ -73,6 +83,11 @@ export function advanceAnimationPlayer(world: World, dt: number): void {
   }
   clearAnimationEvents(world);
   refreshTargetMaps(world);
+  const refresh = takeAnimationLodRefresh(world);
+  const stats = animationLodStats(world);
+  stats.evaluated = 0;
+  stats.skipped = 0;
+  stats.tiers.fill(0);
   const query = world.query({ with: [AnimationPlayer] }).unwrap();
   let available = poseScratchByWorld.get(world);
   if (available === undefined) {
@@ -90,7 +105,8 @@ export function advanceAnimationPlayer(world: World, dt: number): void {
         scratch.entities.push(queriedEntity);
       }
     }
-    for (const entityRaw of scratch.entities) advanceOnePlayer(world, entityRaw, dt, scratch);
+    for (const entityRaw of scratch.entities)
+      advanceOnePlayer(world, entityRaw, dt, scratch, refresh);
   } finally {
     scratch.entities.length = 0;
     scratch.targets.length = 0;
@@ -104,12 +120,20 @@ interface PlayerColumns {
   readonly weights: Float32Array;
   readonly speeds: Float32Array;
   readonly masks: Uint32Array;
+  readonly layers: Uint8Array;
+  readonly loops: Uint8Array;
   readonly paused: boolean;
   readonly looping: boolean;
   readonly graph: number;
 }
 
-function advanceOnePlayer(world: World, entityRaw: number, dt: number, scratch: PoseScratch): void {
+function advanceOnePlayer(
+  world: World,
+  entityRaw: number,
+  dt: number,
+  scratch: PoseScratch,
+  refresh: boolean,
+): void {
   const entity = entityRaw as EntityHandle;
   const apRes = world.get(entity, AnimationPlayer);
   if (!apRes.ok) return;
@@ -133,6 +157,14 @@ function advanceOnePlayer(world: World, entityRaw: number, dt: number, scratch: 
       actualLength: ap.masks.length,
     });
   }
+
+  const rig = rigState(world, entity);
+  if (ap.layers.length !== 0) validateLayers(entityRaw, ap, rig);
+  if (ap.loops.length !== 0 && ap.loops.length !== count)
+    throw new AnimationBlendError('animation-player-slot-invalid', {
+      entity: entityRaw,
+      reason: 'loops must be empty or match clips.length',
+    });
 
   const previousTimes = ap.times;
   const newTimes = world.frameArena.alloc(Float64Array, previousTimes.length).unwrap();
@@ -176,9 +208,67 @@ function advanceOnePlayer(world: World, entityRaw: number, dt: number, scratch: 
   }
   if (clockChanged) world.set(entity, AnimationPlayer, { times: newTimes });
 
-  if (activeSlots.length > 0) tickEntityTargets(world, entity, entityRaw, activeSlots, scratch);
+  // A rig evaluates every step (or at its AnimationLod rate): joints without a channel
+  // return to the reference pose.
+  if (activeSlots.length > 0 || rig !== undefined) {
+    const step = rig === undefined ? dt : lodStep(world, entity, rig, dt, refresh);
+    if (step >= 0) tickEntityTargets(world, entity, entityRaw, activeSlots, scratch, rig, step);
+  }
   commitRoot?.();
   publishTimelineEvents(world, entity, events);
+}
+
+const lodThresholds = new Float32Array(3);
+const lodRates = new Uint8Array(4);
+const NO_LIST = new Float32Array(0);
+
+/**
+ * The seconds a rig's stages advance this frame, or -1 to skip it. Without
+ * `AnimationLod` the rig evaluates every frame. A skipped frame carries its time to the
+ * next evaluation; a move to a finer tier, such as re-entering a view, evaluates at once.
+ * Fields are read in place: a hidden crowd costs no allocation per frame.
+ */
+function lodStep(
+  world: World,
+  entity: EntityHandle,
+  rig: RigState,
+  dt: number,
+  refresh: boolean,
+): number {
+  const read = world[worldRead];
+  const fraction = read.getFieldValue(entity, AnimationLod, 'screenFraction');
+  if (fraction === undefined) return dt;
+  const previous = read.getFieldValue(entity, AnimationLod, 'tier') as number;
+  const shadowVisible = read.getFieldValue(entity, AnimationLod, 'shadowVisible') === 1;
+  const thresholds =
+    read.copyArray(entity, AnimationLod, 'thresholds', lodThresholds) === 3
+      ? lodThresholds
+      : NO_LIST;
+  const tier = selectAnimationTier(
+    fraction,
+    shadowVisible,
+    previous,
+    thresholds,
+    read.getFieldValue(entity, AnimationLod, 'hysteresis') as number,
+  );
+  if (tier !== previous) world.set(entity, AnimationLod, { tier }).unwrap();
+  const stats = animationLodStats(world);
+  stats.tiers[tier] = (stats.tiers[tier] as number) + 1;
+  rig.lodElapsed += dt;
+  rig.lodPhase += 1;
+  const rates = read.copyArray(entity, AnimationLod, 'rates', lodRates) === 4 ? lodRates : NO_LIST;
+  const shadowRate = read.getFieldValue(entity, AnimationLod, 'shadowRate') as number;
+  const rate = animationTierRate(tier, rates, shadowRate);
+  if (!refresh && tier >= previous && !(rate > 0 && rig.lodPhase % rate === 0)) {
+    stats.skipped += 1;
+    return -1;
+  }
+  // A refresh follows a camera cut, where last frame's tier may be wrong: full detail.
+  setRigLodTier(rig, refresh ? 0 : tier === ANIMATION_TIER_SHADOW ? 3 : tier);
+  stats.evaluated += 1;
+  const elapsed = rig.lodElapsed;
+  rig.lodElapsed = 0;
+  return elapsed;
 }
 
 function collectActiveSlotsAndAdvanceTimes(
@@ -189,8 +279,8 @@ function collectActiveSlotsAndAdvanceTimes(
   graphIntervals: readonly PlaybackInterval[],
 ): ActiveSlot[] {
   const paused = ap.paused;
-  const looping = ap.looping;
   const count = ap.clips.length;
+
   const activeSlots: ActiveSlot[] = [];
 
   for (let i = 0; i < count; i++) {
@@ -200,6 +290,7 @@ function collectActiveSlotsAndAdvanceTimes(
     if (!clipLookup.ok) throw clipLookup.error;
     const clip = clipLookup.value;
     const mask = resolveAnimationMask(world, ap.masks[i] ?? 0);
+    const looping = ap.loops.length === 0 ? ap.looping : ap.loops[i] !== 0;
 
     const speed = ap.speeds[i] ?? 0;
     const interval =
@@ -221,10 +312,36 @@ function collectActiveSlotsAndAdvanceTimes(
     const w = wRaw > 0 ? wRaw : 0;
     if (w === 0) continue;
 
-    activeSlots.push({ clip, clipHandleRaw, weight: w, time: newTime, slotIdx: i, mask, interval });
+    activeSlots.push({
+      clip,
+      clipHandleRaw,
+      weight: w,
+      time: newTime,
+      slotIdx: i,
+      mask,
+      interval,
+      layer: ap.layers[i] ?? 0,
+      additive: interval.additive === true,
+    });
   }
 
   return activeSlots;
+}
+
+function validateLayers(entity: number, ap: PlayerColumns, rig: RigState | undefined): void {
+  const fail = (reason: string, slot?: number): never => {
+    throw new AnimationBlendError('animation-player-slot-invalid', {
+      entity,
+      reason,
+      ...(slot === undefined ? {} : { slot }),
+    });
+  };
+  if (ap.graph !== 0) fail('layers apply to direct playback; graph players compose with add nodes');
+  if (rig === undefined) fail('layered slots need a rig bound with bindRig');
+  if (ap.layers.length !== ap.clips.length) fail('layers must be empty or match clips.length');
+  const count = rig?.definition.layers?.length ?? 0;
+  for (let slot = 0; slot < ap.layers.length; slot++)
+    if ((ap.layers[slot] as number) > count) fail('slot names an undeclared rig layer', slot);
 }
 
 interface ResolvedTarget {
@@ -358,11 +475,15 @@ function tickEntityTargets(
   entityRaw: number,
   activeSlots: ActiveSlot[],
   scratch: PoseScratch,
+  rig: RigState | undefined,
+  dt: number,
 ): void {
   const targetMap = targetMapForPlayer(world, entity);
   const root = world.hasComponent(entity, AnimationRootMotion)
     ? world.get(entity, AnimationRootMotion)
     : undefined;
+  if (rig !== undefined && rig.topologyKey !== targetMap)
+    refreshRigTopology(world, rig, targetMap).unwrap();
 
   const { channelSample } = scratch;
   const morphAccumulators = new Map<number, MorphWeightAccumulator>();
@@ -407,12 +528,10 @@ function tickEntityTargets(
         }
         continue;
       }
-      const sampled =
-        root?.ok &&
-        channel.targetId === root.value.targetId &&
-        (channel.property === 'translation' || channel.property === 'rotation')
-          ? rootMotionPose(slot.clip, channel.targetId, channel.property)
-          : sampleChannel(channel.sampler, slot.time, channel.property, channelSample);
+      // Rig stages own every TRS channel; this loop keeps morph and property tracks.
+      if (rig !== undefined && channel.property !== 'weights') continue;
+      const rootTargetId = root?.ok ? root.value.targetId : undefined;
+      const sampled = sampleSlotChannel(slot.clip, channel, slot.time, rootTargetId, channelSample);
       if (sampled === undefined) continue;
       const target =
         channel.property === 'weights'
@@ -442,36 +561,26 @@ function tickEntityTargets(
       const targetRaw = target.entity as number;
 
       if (channel.property === 'weights') {
-        let weights = morphAccumulators.get(targetRaw);
-        if (weights === undefined) {
-          const values = world.frameArena.alloc(Float32Array, sampled.length).unwrap();
-          values.fill(0);
-          weights = { values, sumW: 0 };
-          morphAccumulators.set(targetRaw, weights);
-        }
-        if (weights.values.length !== sampled.length) continue;
-        for (let i = 0; i < sampled.length; i++) {
-          weights.values[i] = (weights.values[i] ?? 0) + weight * (sampled[i] ?? 0);
-        }
-        weights.sumW += weight;
-        if (slotCoverage !== undefined)
+        if (
+          foldMorphWeights(world, morphAccumulators, targetRaw, sampled, weight) &&
+          slotCoverage !== undefined
+        )
           recordSlotCoverage(slotCoverage, slotIdx, channel.targetId, channel.property, chIdx);
         continue;
       }
 
-      let acc = scratch.joints[target.index];
-      if (acc === undefined) {
-        acc = createAccumulator();
-        scratch.joints[target.index] = acc;
-      }
-      if (acc.generation !== scratch.generation) {
-        resetAccumulator(acc);
-        acc.generation = scratch.generation;
-        acc.target = target.entity;
-        scratch.targets.push(target.index);
-      }
-
-      foldChannelIntoAccumulator(acc, channel.property, sampled, weight);
+      const acc = jointAccumulator(scratch, target);
+      if (slot.additive) {
+        const reference = sampleSlotChannel(
+          slot.clip,
+          channel,
+          0,
+          rootTargetId,
+          scratch.channelReference,
+        );
+        if (reference !== undefined)
+          foldAdditiveIntoAccumulator(acc, channel.property, sampled, reference, weight);
+      } else foldChannelIntoAccumulator(acc, channel.property, sampled, weight);
 
       if (slotCoverage !== undefined) {
         recordSlotCoverage(slotCoverage, slotIdx, channel.targetId, channel.property, chIdx);
@@ -483,6 +592,16 @@ function tickEntityTargets(
     emitMissingOnSomeSlotWarns(world, entityRaw, activeSlots, slotCoverage);
   }
 
+  if (rig !== undefined)
+    evaluateRig(
+      world,
+      rig,
+      entityRaw,
+      activeSlots,
+      root?.ok ? root.value.targetId : undefined,
+      targetMap,
+      dt,
+    );
   writeProperties(world, entity, propertyAccumulators);
   for (let index = 0; index < scratch.targets.length; index++) {
     const targetIndex = scratch.targets[index];
@@ -500,6 +619,89 @@ function tickEntityTargets(
       world.set(target, MorphWeights, { weights: acc.values });
     }
   }
+}
+
+/** Add one weighted morph sample; false when the target's weight count differs. */
+function foldMorphWeights(
+  world: World,
+  accumulators: Map<number, MorphWeightAccumulator>,
+  target: number,
+  sampled: readonly number[],
+  weight: number,
+): boolean {
+  let weights = accumulators.get(target);
+  if (weights === undefined) {
+    const values = world.frameArena.alloc(Float32Array, sampled.length).unwrap();
+    values.fill(0);
+    weights = { values, sumW: 0 };
+    accumulators.set(target, weights);
+  }
+  if (weights.values.length !== sampled.length) return false;
+  for (let i = 0; i < sampled.length; i++)
+    weights.values[i] = (weights.values[i] ?? 0) + weight * (sampled[i] ?? 0);
+  weights.sumW += weight;
+  return true;
+}
+
+/** Sample one TRS or weights channel; root-motion channels hold the clip's reference pose. */
+function sampleSlotChannel(
+  clip: AnimationClip,
+  channel: AnimationClip['channels'][number],
+  time: number,
+  rootTargetId: string | undefined,
+  out: number[],
+): number[] | undefined {
+  if (channel.property === 'property') return undefined;
+  if (
+    rootTargetId !== undefined &&
+    channel.targetId === rootTargetId &&
+    (channel.property === 'translation' || channel.property === 'rotation')
+  )
+    return rootMotionPose(clip, channel.targetId, channel.property);
+  return sampleChannel(channel.sampler, time, channel.property, out);
+}
+
+function jointAccumulator(scratch: PoseScratch, target: ResolvedTarget): JointAccumulator {
+  let acc = scratch.joints[target.index];
+  if (acc === undefined) {
+    acc = createAccumulator();
+    scratch.joints[target.index] = acc;
+  }
+  if (acc.generation !== scratch.generation) {
+    resetAccumulator(acc);
+    acc.generation = scratch.generation;
+    acc.target = target.entity;
+    scratch.targets.push(target.index);
+  }
+  return acc;
+}
+
+/** Run the rig stages; channels outside the rig report through the target diagnostics. */
+function evaluateRig(
+  world: World,
+  rig: RigState,
+  entityRaw: number,
+  activeSlots: readonly ActiveSlot[],
+  rootTargetId: string | undefined,
+  targetMap: TargetMap,
+  dt: number,
+): void {
+  const missing = (slot: RigSlot, channel: number): void => {
+    const source = slot.clip.channels[channel];
+    if (source !== undefined && source.property !== 'property')
+      resolveChannelTarget(
+        world,
+        entityRaw,
+        slot.clipHandleRaw,
+        channel,
+        source.targetId,
+        source.property,
+        undefined,
+        targetMap,
+      );
+  };
+  evaluateRigPose(world, rig, activeSlots, rootTargetId, missing, dt);
+  commitRigPose(world, rig);
 }
 
 function resolveClipTargets(
@@ -716,6 +918,55 @@ function foldChannelIntoAccumulator(
   }
 }
 
+// Additive lanes: [17..19] translation sum, [20..23] rotation product, [24..26] scale
+// product, [27] additive contributions. Deltas apply only where the base blend wrote.
+function foldAdditiveIntoAccumulator(
+  acc: JointAccumulator,
+  property: AnimationTransformChannel['property'],
+  sampled: number[],
+  reference: number[],
+  weight: number,
+): void {
+  const v = acc.v;
+  if ((v[27] as number) === 0) {
+    v[23] = 1;
+    v[24] = 1;
+    v[25] = 1;
+    v[26] = 1;
+  }
+  v[27] = (v[27] as number) + 1;
+  if (property === 'translation' && sampled.length >= 3 && reference.length >= 3) {
+    for (let axis = 0; axis < 3; axis++)
+      v[17 + axis] =
+        (v[17 + axis] as number) +
+        weight * ((sampled[axis] as number) - (reference[axis] as number));
+    return;
+  }
+  if (property === 'rotation' && sampled.length >= 4 && reference.length >= 4) {
+    const delta = additiveDelta;
+    for (let axis = 0; axis < 4; axis++) {
+      delta[axis] = sampled[axis] as number;
+      delta[4 + axis] = reference[axis] as number;
+    }
+    quatMultiplyConjugate(delta, 0, delta, 0, delta, 4);
+    quatNormalize(delta, 0);
+    additiveAmount[0] = weight;
+    quatScaleAngle(delta, 0, additiveAmount);
+    quatMultiply(v, 20, delta, 0, v, 20);
+    return;
+  }
+  if (property === 'scale' && sampled.length >= 3 && reference.length >= 3) {
+    for (let axis = 0; axis < 3; axis++) {
+      const base = reference[axis] as number;
+      const ratio = base === 0 ? 1 : (sampled[axis] as number) / base;
+      v[24 + axis] = (v[24 + axis] as number) * (1 + weight * (ratio - 1));
+    }
+  }
+}
+
+const additiveDelta = new Float64Array(8);
+const additiveAmount = new Float64Array(1);
+
 function writeAccumulator(
   world: World,
   target: EntityHandle,
@@ -725,11 +976,17 @@ function writeAccumulator(
   const { pos, quat, scale, stored } = scratch;
   const v = acc.v;
   let fields = 0;
+  const additive = (v[27] as number) > 0;
   const wPos = v[3] as number;
   if (wPos > 0) {
     pos[0] = (v[0] as number) / wPos;
     pos[1] = (v[1] as number) / wPos;
     pos[2] = (v[2] as number) / wPos;
+    if (additive) {
+      pos[0] += v[17] as number;
+      pos[1] += v[18] as number;
+      pos[2] += v[19] as number;
+    }
     if (transformValuesChanged(world, target, 'pos', pos, stored)) fields |= 1;
   }
   const wQuat = v[12] as number;
@@ -738,12 +995,13 @@ function writeAccumulator(
       qy = (v[9] as number) / wQuat,
       qz = (v[10] as number) / wQuat,
       qw = (v[11] as number) / wQuat;
-    const len = Math.hypot(qx, qy, qz, qw);
+    const len = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
     if (len > 0) {
       quat[0] = qx / len;
       quat[1] = qy / len;
       quat[2] = qz / len;
       quat[3] = qw / len;
+      if (additive) applyAdditiveRotation(v, quat);
       if (transformValuesChanged(world, target, 'quat', quat, stored)) fields |= 2;
     }
   }
@@ -752,10 +1010,29 @@ function writeAccumulator(
     scale[0] = (v[13] as number) / wScale;
     scale[1] = (v[14] as number) / wScale;
     scale[2] = (v[15] as number) / wScale;
+    if (additive) {
+      scale[0] *= v[24] as number;
+      scale[1] *= v[25] as number;
+      scale[2] *= v[26] as number;
+    }
     if (transformValuesChanged(world, target, 'scale', scale, stored)) fields |= 4;
   }
   // World consumes these numeric arrays synchronously; it owns the stored pose.
   if (fields !== 0) world.set(target, Transform as never, scratch.partials[fields] as never);
+}
+
+function applyAdditiveRotation(v: Float64Array, quat: number[]): void {
+  const d = additiveDelta;
+  d[4] = quat[0] as number;
+  d[5] = quat[1] as number;
+  d[6] = quat[2] as number;
+  d[7] = quat[3] as number;
+  quatMultiply(d, 4, v, 20, d, 4);
+  quatNormalize(d, 4);
+  quat[0] = d[4] as number;
+  quat[1] = d[5] as number;
+  quat[2] = d[6] as number;
+  quat[3] = d[7] as number;
 }
 
 function transformValuesChanged(
@@ -781,6 +1058,8 @@ interface ActiveSlot {
   readonly slotIdx: number;
   readonly mask: CompiledAnimationMask | undefined;
   readonly interval: PlaybackInterval;
+  readonly layer: number;
+  readonly additive: boolean;
 }
 
 interface JointAccumulator {
@@ -800,6 +1079,7 @@ interface PoseScratch {
   generation: number;
   readonly joints: JointAccumulator[];
   readonly channelSample: number[];
+  readonly channelReference: number[];
   readonly pos: number[];
   readonly quat: number[];
   readonly scale: number[];
@@ -819,6 +1099,7 @@ function createPoseScratch(): PoseScratch {
     joints: [],
     generation: 0,
     channelSample: [],
+    channelReference: [],
     pos,
     quat,
     scale,
@@ -843,7 +1124,7 @@ const resetAccumulator = (acc: JointAccumulator): void => {
 const createAccumulator = (): JointAccumulator => ({
   generation: -1,
   target: 0 as EntityHandle,
-  v: new Float64Array(17),
+  v: new Float64Array(28),
 });
 
 export const AdvanceAnimationPlayer: System<readonly []> = defineSystem({

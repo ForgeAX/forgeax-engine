@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { WebSocketServer } from 'ws';
-import { attachHostWebSocketServer, createHostTransport } from '@forgeax/engine-host/transport';
+import { attachHostWebSocketServer, createHostTransport } from '@forgeax/engine-devkit/host/transport';
 import { createWorkspaceRequest, VIEW_WORKSPACE_SERVICES } from '@forgeax/view/workspace/contract';
 import { SOURCE_OPEN_TOPIC, SOURCE_REPLY_SERVICE } from '../../src/contract.ts';
 import { createNetworkBroker } from '../../src/app/broker.mjs';

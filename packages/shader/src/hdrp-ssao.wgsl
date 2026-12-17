@@ -800,19 +800,19 @@ fn screenGtaoRaw(in: SsaoVsOut, uv: vec2f, surface: vec4f, sceneSize: vec2u) -> 
 
 fn screenGtaoDepth(in: SsaoVsOut) -> f32 {
   let sceneSize = textureDimensions(hdr_depth);
-  let uv = in.uv + 0.125 / vec2f(sceneSize);
-  let pixel = screenAoPixel(uv, sceneSize);
+  let pixel = screenAoPixel(in.uv, sceneSize);
   let depth = textureLoad(hdr_depth, pixel, 0);
   if (depth <= 0.0) { return 1.0; }
-  return screenGtaoRaw(in, uv, screenSsaoDepthData(pixel, depth), sceneSize);
+  let centerUv = (vec2f(pixel) + 0.5) / vec2f(sceneSize);
+  return screenGtaoRaw(in, centerUv, screenSsaoDepthData(pixel, depth), sceneSize);
 }
 
 fn screenGtaoNormal(in: SsaoVsOut) -> f32 {
   let sceneSize = textureDimensions(hdr_depth);
-  let uv = in.uv + 0.125 / vec2f(sceneSize);
-  let pixel = screenAoPixel(uv, sceneSize);
+  let pixel = screenAoPixel(in.uv, sceneSize);
   if (!loadStandardSceneSurfaceValid(gbuffer_normal, pixel)) { return 1.0; }
-  return screenGtaoRaw(in, uv, screenSsaoNormalData(pixel), sceneSize);
+  let centerUv = (vec2f(pixel) + 0.5) / vec2f(sceneSize);
+  return screenGtaoRaw(in, centerUv, screenSsaoNormalData(pixel), sceneSize);
 }
 
 fn screenGtaoDepthAt(pixel: vec2i, aoSize: vec2i) -> f32 {

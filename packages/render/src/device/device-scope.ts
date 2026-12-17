@@ -250,14 +250,6 @@ export class DeviceScope {
   }
 }
 
-export function adoptBackendDevice<T>(
-  scope: DeviceScope,
-  device: T,
-  dispose: ((device: T) => void | Promise<void>) | undefined,
-): void {
-  if (dispose !== undefined) scope._adopt('device', device, dispose);
-}
-
 export interface LifecycleResourceSpec<T> {
   readonly kind: DeviceResourceKind;
   readonly create: () => T | Promise<T>;

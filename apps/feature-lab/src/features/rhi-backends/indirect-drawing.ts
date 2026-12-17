@@ -1,4 +1,3 @@
-import type { Buffer, RhiDevice, ShaderModule } from '@forgeax/engine/rhi';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { readBack, shader, webgpuDevice } from './support/gpu';
 
@@ -11,18 +10,16 @@ const CODE = `
 
 /** Draws a full-screen triangle whose vertex count comes from `args`, returns pixel (0,0) RGBA. */
 async function drawWith(
-  device: RhiDevice,
-  module: ShaderModule,
-  args: Buffer,
+  device: GPUDevice,
+  module: GPUShaderModule,
+  args: GPUBuffer,
 ): Promise<number[] | string> {
   const layout = device.createPipelineLayout({ bindGroupLayouts: [] });
-  if (!layout.ok) return `createPipelineLayout: ${layout.error.code}`;
   const pipeline = device.createRenderPipeline({
-    layout: layout.value,
+    layout,
     vertex: { module, entryPoint: 'vs', buffers: [] },
     fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
   });
-  if (!pipeline.ok) return `createRenderPipeline: ${pipeline.error.code}`;
   const target = device.createTexture({
     size: [8, 8],
     format: 'rgba8unorm',
@@ -32,29 +29,29 @@ async function drawWith(
     size: 256 * 8,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
-  if (!target.ok || !readback.ok) return 'target/readback creation failed';
-  const view = device.createTextureView(target.value, {});
-  const encoder = device.createCommandEncoder({ label: 'lab-indirect-draw' });
-  if (!view.ok || !encoder.ok) return 'view/encoder creation failed';
-  const pass = encoder.value.beginRenderPass({
-    colorAttachments: [
-      { view: view.value, loadOp: 'clear', storeOp: 'store', clearValue: [1, 0, 0, 1] },
-    ],
-  });
-  pass.setPipeline(pipeline.value);
-  pass.drawIndirect(args, 0);
-  pass.end();
-  encoder.value.copyTextureToBuffer(
-    { texture: target.value },
-    { buffer: readback.value, bytesPerRow: 256 },
-    [8, 8, 1],
-  );
-  const finished = encoder.value.finish();
-  if (!finished.ok) return `finish: ${finished.error.code}`;
-  const submitted = device.queue.submit([finished.value]);
-  if (!submitted.ok) return `submit: ${submitted.error.code}`;
-  const bytes = await readBack(device, readback.value, 256 * 8);
-  return typeof bytes === 'string' ? bytes : Array.from(new Uint8Array(bytes, 0, 4));
+  try {
+    const view = target.createView();
+    const encoder = device.createCommandEncoder({ label: 'lab-indirect-draw' });
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [
+        { view, loadOp: 'clear', storeOp: 'store', clearValue: { r: 1, g: 0, b: 0, a: 1 } },
+      ],
+    });
+    pass.setPipeline(pipeline);
+    pass.drawIndirect(args, 0);
+    pass.end();
+    encoder.copyTextureToBuffer(
+      { texture: target },
+      { buffer: readback, bytesPerRow: 256 },
+      [8, 8, 1],
+    );
+    device.queue.submit([encoder.finish()]);
+    const bytes = await readBack(device, readback, 256 * 8);
+    return typeof bytes === 'string' ? bytes : Array.from(new Uint8Array(bytes, 0, 4));
+  } finally {
+    target.destroy();
+    readback.destroy();
+  }
 }
 
 export default defineFeature({
@@ -79,24 +76,29 @@ export default defineFeature({
         const gpu = await webgpuDevice(checks);
         if (gpu === undefined) return checks.items;
         const { device } = gpu;
-        const module = await shader(checks, device, CODE);
-        if (module === undefined) return checks.items;
-        const usage = GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST;
-        const drawArgs = device.createBuffer({ size: 16, usage });
-        const skipArgs = device.createBuffer({ size: 16, usage });
-        if (!drawArgs.ok || !skipArgs.ok) return checks.ok('indirect buffers created', false).items;
-        device.queue.writeBuffer(drawArgs.value, 0, new Uint32Array([3, 1, 0, 0]));
-        device.queue.writeBuffer(skipArgs.value, 0, new Uint32Array([0, 1, 0, 0]));
-        checks.equal(
-          'args [3,1,0,0] -> pixel',
-          await drawWith(device, module, drawArgs.value),
-          [0, 255, 0, 255],
-        );
-        checks.equal(
-          'args [0,1,0,0] -> pixel',
-          await drawWith(device, module, skipArgs.value),
-          [255, 0, 0, 255],
-        );
+        try {
+          const module = await shader(checks, device, CODE);
+          if (module === undefined) return checks.items;
+          const usage = GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST;
+          const drawArgs = device.createBuffer({ size: 16, usage });
+          const skipArgs = device.createBuffer({ size: 16, usage });
+          device.queue.writeBuffer(drawArgs, 0, new Uint32Array([3, 1, 0, 0]));
+          device.queue.writeBuffer(skipArgs, 0, new Uint32Array([0, 1, 0, 0]));
+          checks.equal(
+            'args [3,1,0,0] -> pixel',
+            await drawWith(device, module, drawArgs),
+            [0, 255, 0, 255],
+          );
+          checks.equal(
+            'args [0,1,0,0] -> pixel',
+            await drawWith(device, module, skipArgs),
+            [255, 0, 0, 255],
+          );
+          drawArgs.destroy();
+          skipArgs.destroy();
+        } finally {
+          device.destroy();
+        }
         return checks.items;
       },
     };

@@ -2,10 +2,10 @@
 // the plain stub as its baseline, each through the per-solid row (shaded, feature lines, four quad modes, mode sheet).
 import { copyFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import { box } from '../../src/brep/build.ts';
-import { sweep } from '../../src/brep/sweep.ts';
-import { transformShape } from '../../src/brep/transform.ts';
+import { sweep } from '../../src/brep/build.ts';
+import { transformShape } from '../../src/brep/build.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import {
   caption,

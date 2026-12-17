@@ -12,7 +12,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveDdcRoot, semanticBuildKey } from '@forgeax/engine-ddc';
+import { resolveDdcRoot, semanticBuildKey } from '@forgeax/engine-pack/ddc';
 import { describe, expect, it, onTestFinished } from 'vitest';
 
 describe('build-cache.unit.test.ts', () => {

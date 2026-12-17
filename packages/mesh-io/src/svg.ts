@@ -55,7 +55,7 @@ export async function parseSvg(
 }
 
 /** DOM ownership is isolated from the Host; every Worker exits after one bounded parse. */
-export async function svgWorker(
+async function svgWorker(
   text: string,
   curveSegments: number,
 ): Promise<Result<readonly ImportedMesh[], AssetError>> {

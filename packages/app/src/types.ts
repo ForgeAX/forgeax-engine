@@ -12,7 +12,6 @@
 import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
 import type { AssetRegistry, CatalogSource } from '@forgeax/engine-assets-runtime';
 import type { AudioBackend } from '@forgeax/engine-audio';
-import type { DebugDrawSource } from '@forgeax/engine-debug-draw';
 import type { TimePolicy, World } from '@forgeax/engine-ecs';
 import type { ActionConfig, InputBackend } from '@forgeax/engine-input';
 import type { PhysicsWorld, PhysicsWorld2D } from '@forgeax/engine-physics';
@@ -21,6 +20,7 @@ import type { Context, Plugin, PluginPrograms } from '@forgeax/engine-plugin';
 import type { Profiler } from '@forgeax/engine-profiler';
 import type {
   GpuPassTimingOptions,
+  InstallReceivedWorldSystems,
   OutputColorSpace,
   RenderError,
   Renderer,
@@ -30,11 +30,9 @@ import type {
   SsrAdmissionIdentity,
   ViewportOutputExtension,
 } from '@forgeax/engine-render';
-import type {
-  BundlerOptions as RenderBundlerOptions,
-  RhiBackendInstrumentation,
-} from '@forgeax/engine-render/internal/construct-renderer';
-import type { RhiError, RhiInstance } from '@forgeax/engine-rhi';
+import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
+import type { BundlerOptions as RenderBundlerOptions } from '@forgeax/engine-render/internal/host-contract';
+import type { CreateKernelWater } from '@forgeax/engine-render/kernel';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import type { EngineEnvironmentError } from '@forgeax/engine-runtime';
 import type {
@@ -42,8 +40,9 @@ import type {
   Result,
   RuntimeAssetBinding,
 } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 
-import type { AssetRuntimeAssemblyError } from './assets-runtime-assembly';
+import type { AssetRuntimeAssemblyError } from './asset-runtime-catalog';
 import type { AppError, AppErrorCode } from './errors';
 import type { ExecutionControl, ExecutionOptions } from './execution';
 import type {
@@ -149,6 +148,21 @@ export interface CanvasDrawingBufferSize {
 }
 
 /**
+ * Water for an App: `appWater` of `@forgeax/engine/water/app`. An App without it loads no water
+ * module, draws no water and refuses water content.
+ */
+export interface AppWater {
+  /** The World install, with its fluid impulse route when a render Worker steps the fluid. */
+  readonly plugin: (options: { readonly fluidImpulses?: 'publish' }) => Plugin;
+  /** What a kernel render host draws and simulates for water. */
+  readonly kernel: CreateKernelWater;
+  /** Features an Engine Worker publishes when a render Worker owns the Renderer. */
+  readonly sourceFeatures: () => readonly RenderFeature<unknown>[];
+  /** The reconcile a render Worker runs on the World it receives. */
+  readonly receivedWorld: InstallReceivedWorldSystems;
+}
+
+/**
  * Options for createApp(canvas, opts?, bundler?) from @forgeax/engine/app/browser.
  *
  * feat-20260608-create-app-param-surface-trim / M2 / D-3: self-describing
@@ -163,7 +177,7 @@ export interface CanvasDrawingBufferSize {
  */
 export interface CreateAppOptions extends InputAttachOptions {
   /** Project configuration, resolved before sizing, worker selection or native construction. */
-  readonly configuration?: import('./configuration-types').EngineConfigurationDefinition;
+  readonly configuration?: import('./configuration').EngineConfigurationDefinition;
   /** Host facts and scheduling for local execution. */
   readonly platform?: Platform;
   /** Canvas drawing-buffer pixels per CSS pixel. Omitted: mobile short side 720, desktop 1; explicit values override the default. */
@@ -175,7 +189,7 @@ export interface CreateAppOptions extends InputAttachOptions {
    * execution Worker realm. The Engine keeps its WebGPU path and the profile's
    * caps without GPU work, validation or readback contents; CPU diagnostics only.
    */
-  readonly gpuStub?: import('@forgeax/engine-rhi-webgpu').WebGpuStubProfile;
+  readonly gpuStub?: import('./execution/webgpu-stub').WebGpuStubProfile;
   /** One realm-owned Registry; omitted reuses the Registry created by createRenderer. */
   readonly assets?: AssetRegistry;
   /** Explicit catalog projection for this Registry. */
@@ -190,6 +204,8 @@ export interface CreateAppOptions extends InputAttachOptions {
   readonly assetRuntimeBinding?: RuntimeAssetBinding;
   /** Producer-owned render features forwarded to the renderer unchanged. */
   readonly features?: readonly RenderFeature<unknown>[];
+  /** Water for this App; with `execution`, the execution bootstrap returns it instead. */
+  readonly water?: AppWater;
   /** Standard profile forwarded to the single renderer-owned pipeline. */
   readonly standardProfile?: RenderProfile;
   /**
@@ -199,19 +215,6 @@ export interface CreateAppOptions extends InputAttachOptions {
   readonly outputColorSpace?: OutputColorSpace;
   /** Renderer backend preference; see `RendererOptions.renderBackend`. Crosses Worker realms. */
   readonly renderBackend?: import('@forgeax/engine-render').RendererOptions['renderBackend'];
-  /** Captured exact pipeline recipes, prepared before renderer initialization completes. */
-  readonly pipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /**
-   * Captured recipes compiled after first renderer readiness without blocking it, in a
-   * bounded window. Observe `renderer.inspect().pipelineLibrary.backgroundWarmup`;
-   * a failure never fails the App and affected pipelines compile on first use.
-   */
-  readonly backgroundPipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /**
-   * Outstanding native requests while `backgroundPipelineLibrary` compiles: integer 1..4.
-   * Omission keeps the hardware-based default; raise it only when the lane is too slow.
-   */
-  readonly backgroundPipelineLibraryConcurrency?: number;
   /** Warm visible GPU picking pipelines in this viewport after first presentation. Default off. */
   readonly viewportHitWarmup?: boolean;
   /** Optional opt-in viewport output / GBuffer visualizer extension. Default omitted (tree-shaken). */
@@ -270,15 +273,10 @@ export interface CreateAppOptions extends InputAttachOptions {
    * fan-out for hosts that prefer total silence (M4 default: false).
    */
   readonly silenceUnhandledErrors?: boolean;
-  /**
-   * RHI escape hatch -- forwarded verbatim to createRenderer. Same semantics
-   * as `RendererOptions.rhi` (the createRenderer third-party-RHI-instance
-   * injection point). Use only for testing / pinning a specific backend /
-   * advanced AI users that ship their own RhiInstance shim.
-   */
-  readonly rhi?: RhiInstance | undefined;
-  /** Optional host-owned RHI lifecycle instrumentation, such as recording. */
-  readonly rhiInstrumentation?: RhiBackendInstrumentation;
+  /** Observes the WebGPU device the renderer's kernel creates; see `RendererOptions`. */
+  readonly gpuDeviceObserver?: RendererOptions['gpuDeviceObserver'];
+  /** Fixture seam for deterministic device failure tests; see `RendererOptions`. */
+  readonly deviceFaults?: RendererOptions['deviceFaults'];
   /**
    * Action mapping configuration (M1: action semantic abstraction layer).
    *
@@ -288,8 +286,8 @@ export interface CreateAppOptions extends InputAttachOptions {
    * `snap.action(name).isPressed()`. Duplicate action names follow last-wins
    * semantics (D-8).
    *
-   * This is canvas-form only. Assemble-form hosts insert the
-   * `INPUT_MAP_KEY` Resource directly.
+   * This is canvas-form only. Assemble-form hosts and Pack game plugins call
+   * `installInputMap(world, map)`.
    */
   readonly inputMap?: readonly ActionConfig[] | undefined;
   /** Source-realm admission, sampled after update; UI-only preserves pending scene edits. */
@@ -315,13 +313,20 @@ export interface AppHostAdapter extends BundlerOptions {
   /** Worker entry scripts are served by the Host's embedded resource loader. */
   readonly workerScriptDelivery?: 'embedded';
   /** Explicit Host facts and user persistence for engine startup configuration. */
-  readonly configurationHost?: import('./configuration-host').EngineConfigurationHost;
+  readonly configurationHost?: import('./configuration-core').EngineConfigurationHost;
   /** Host-only audio owner, constructed after configuration in every execution placement. */
   readonly createHostAudio?: (
-    options?: import('@forgeax/engine-audio-webaudio').HostAudioConsumerOptions,
-  ) => import('@forgeax/engine-audio-webaudio').HostAudioConsumer;
-  /** Create and attach the optional browser RHI recorder when the host enables it. */
-  readonly attachRhiRecorder?: (rendererOptions: RendererOptions) => Promise<RecorderAttachment>;
+    options?: import('@forgeax/engine-audio/webaudio').HostAudioConsumerOptions,
+  ) => import('@forgeax/engine-audio/webaudio').HostAudioConsumer;
+  /**
+   * Attach the optional recorder to the WebGPU device a kernel created for itself. Called
+   * before the kernel creates a resource on `device`; `surface` is the canvas context the
+   * kernel presents to.
+   */
+  readonly attachGpuDeviceRecorder?: (
+    device: GPUDevice,
+    surface: GPUCanvasContext | undefined,
+  ) => Promise<RecorderAttachment>;
   /** Optional browser-to-relay bridge supplied by a development host. */
   readonly browserRemoteBridge?: BrowserRemoteBridgeAdapter;
   /** Host-selected Node remote server autostart for this browser App. */
@@ -517,4 +522,4 @@ export type AssembleAppError = AppError | RhiError | AssetRuntimeAssemblyError;
 export type CanvasAppError =
   | AssembleAppError
   | EngineEnvironmentError
-  | import('./configuration-error').EngineConfigurationError;
+  | import('./configuration').EngineConfigurationError;

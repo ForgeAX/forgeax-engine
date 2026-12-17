@@ -1,10 +1,15 @@
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
-import type { RenderPipelineFrame } from '../render-pipeline';
-import { flickerTerms } from '../temporal/gpu';
-import { TSR_ANALYSIS_FORMATS, TSR_PARAMS_BYTES } from '../tsr/layout';
-import { createTsrProgram, type TsrStage, tsrStageWorkgroupSize } from '../tsr/program';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { half, unhalf } from './tsr-feedback';
+import {
+  createTsrProgram,
+  flickerTerms,
+  type RenderPipelineFrame,
+  TSR_ANALYSIS_FORMATS,
+  TSR_PARAMS_BYTES,
+  type TsrStage,
+  tsrStageWorkgroupSize,
+} from './tsr-program.fixture';
 
 function halton(index: number, base: number): number {
   let f = 1;

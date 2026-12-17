@@ -27,14 +27,16 @@ const renderSourceAliases = [
     ),
   },
   {
-    find: '@forgeax/engine-render/internal/construct-renderer',
-    replacement: fileURLToPath(
-      new URL('../packages/render/src/construct-renderer.ts', import.meta.url),
-    ),
+    find: '@forgeax/engine-render/internal/host-contract',
+    replacement: fileURLToPath(new URL('../packages/render/src/host-contract.ts', import.meta.url)),
   },
   {
     find: '@forgeax/engine-render/internal/host-data',
     replacement: fileURLToPath(new URL('../packages/render/src/host-data.ts', import.meta.url)),
+  },
+  {
+    find: /^@forgeax\/engine-render\/kernel$/,
+    replacement: fileURLToPath(new URL('../packages/render/src/kernel/index.ts', import.meta.url)),
   },
 ] as const;
 

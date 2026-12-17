@@ -61,10 +61,10 @@ it('runs independent architecture and build lanes with every consumer required',
   assert.match(architecture, /if: needs\.context\.outputs\.architecture_reused != 'true'/);
   assert.doesNotMatch(build, /architecture_reused/);
   for (const lane of [build, browser]) {
-    const preparation = lane.indexOf('uses: ./.github/actions/prepare-wgpu-wasm');
+    const preparation = lane.indexOf('uses: ./.github/actions/prepare-render-wasm');
     assert.ok(preparation >= 0, 'native builds must retain the Engine source-build fallback');
     assert.ok(preparation < lane.indexOf('run: pnpm build:engine'));
-    assert.doesNotMatch(lane, /@forgeax\/engine-wgpu-wasm fetch-wasm/);
+    assert.doesNotMatch(lane, /@forgeax\/engine-(?:wgpu|render)-wasm fetch-wasm/);
   }
   assert.match(build, /run: pnpm build:engine && pnpm build:tools/);
   assert.match(build, /shards\.length !== 4/);

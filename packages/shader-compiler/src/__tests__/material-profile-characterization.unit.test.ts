@@ -22,7 +22,7 @@ describe('forgeax-material-wgsl-v1 profile characterization', () => {
 
   it('matches the maintained Naga and Naga Oil provenance artifact', async () => {
     const provenance = JSON.parse(
-      await readFile(new URL('../../../wgpu-wasm/pkg/provenance.json', import.meta.url), 'utf8'),
+      await readFile(new URL('../../../render-wasm/pkg/provenance.json', import.meta.url), 'utf8'),
     ) as { readonly dependencies: { readonly naga: string; readonly nagaOil: string } };
     expect(MATERIAL_WGSL_PROFILE.nagaVersion).toBe(provenance.dependencies.naga);
     expect(MATERIAL_WGSL_PROFILE.compilerVersion).toBe(provenance.dependencies.nagaOil);

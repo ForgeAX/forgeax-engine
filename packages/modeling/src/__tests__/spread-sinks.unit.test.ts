@@ -16,17 +16,13 @@ const SINK =
 
 const FIXED_SIZE = [
   // chunk of at most BASE64_CHUNK / 3 * 4 codes
-  'base64.ts String.fromCharCode(...codes.slice(0, c))',
+  'compute/bake-ts.ts String.fromCharCode(...codes.slice(0, c))',
   // Tuple3 operands
   'diagnostics.ts .push(...mesh.position(a))',
   'diagnostics.ts .push(...mesh.position(b))',
   'diagnostics.ts .push(...c)',
   'diagnostics.ts .push(...o(pa))',
   'diagnostics.ts .push(...o(pb))',
-  // one face loop's coedges
-  'brep/faces.ts .push(...loop.coedges)',
-  // 3-vectors
-  'tools/golden.ts Math.hypot(...v)',
 ];
 
 function files(dir: string): string[] {

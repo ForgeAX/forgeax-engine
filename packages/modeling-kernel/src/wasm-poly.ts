@@ -1,0 +1,100 @@
+import type {
+  ModelingKernelPolyWasmExports,
+  ModelingKernelWasmTier,
+} from './generated/modeling-kernel-abi';
+import { installWasmExports, instantiateWasmFromSource } from './wasm-core';
+import {
+  getLoadedModelingKernelTier,
+  getModelingKernelWasm,
+  isModelingKernelExplicitlyInitialized,
+  registerModelingKernelWasmEnsurer,
+  unloadModelingKernelWasm,
+  wasmSingletonState,
+} from './wasm-state';
+
+export type { ModelingKernelPolyWasmExports, ModelingKernelWasmTier };
+export {
+  getLoadedModelingKernelTier,
+  isModelingKernelExplicitlyInitialized,
+  registerModelingKernelWasmEnsurer,
+  unloadModelingKernelWasm,
+};
+
+/** Return the initialized singleton exports typed to the `runtime-poly` ABI surface. */
+export function getModelingKernelPolyWasm(): ModelingKernelPolyWasmExports | undefined {
+  return getModelingKernelWasm();
+}
+
+/** Instantiate the `runtime-poly` WASM tier synchronously from caller-supplied bytes. */
+export function initModelingKernelPolyWasmSync(bytes: BufferSource): ModelingKernelPolyWasmExports {
+  const state = wasmSingletonState();
+  if (state.cachedExports !== undefined && getLoadedModelingKernelTier() === 'full') {
+    state.explicitInitialization = true;
+    return state.cachedExports;
+  }
+  const mod = new WebAssembly.Module(bytes);
+  return installWasmExports(new WebAssembly.Instance(mod, {}).exports, true);
+}
+
+export function initBundledModelingKernelPolyWasmSync(
+  bytes: BufferSource,
+): ModelingKernelPolyWasmExports {
+  const existing = getModelingKernelWasm();
+  if (existing !== undefined) return existing;
+  const mod = new WebAssembly.Module(bytes);
+  return installWasmExports(new WebAssembly.Instance(mod, {}).exports, false);
+}
+
+/** Async instantiation of the `runtime-poly` WASM tier from bytes or a `Response`. */
+export async function initModelingKernelPolyWasm(
+  source: BufferSource | Response | PromiseLike<BufferSource | Response>,
+): Promise<ModelingKernelPolyWasmExports> {
+  const state = wasmSingletonState();
+  if (state.cachedExports !== undefined && getLoadedModelingKernelTier() === 'full') {
+    state.explicitInitialization = true;
+    return state.cachedExports;
+  }
+  return instantiateWasmFromSource(source, true);
+}
+
+/** Return the loaded `poly` (or superset `full`) exports if already initialized. */
+export function ensureModelingKernelPolyWasm(): ModelingKernelPolyWasmExports | undefined {
+  return wasmSingletonState().cachedExports;
+}
+
+/**
+ * Prepare the lightweight `runtime-poly` WASM tier (~0.65 MB gzip).
+ * If `full` or `poly` is already loaded, resolves immediately as a zero-cost no-op.
+ */
+export function loadModelingKernelPoly(): Promise<ModelingKernelPolyWasmExports> {
+  const state = wasmSingletonState();
+  if (state.cachedExports !== undefined) {
+    return Promise.resolve(state.cachedExports);
+  }
+  if (state.bundledLoad !== undefined) {
+    return state.bundledLoad;
+  }
+  state.bundledLoadTier = 'poly';
+  state.bundledLoad = instantiateWasmFromSource(
+    fetch(modelingKernelPolyWasmUrl()).then((response) => {
+      if (!response.ok) {
+        throw new Error(`Could not load the poly modeling kernel (HTTP ${response.status})`);
+      }
+      return response.arrayBuffer();
+    }),
+    false,
+  ).catch((error: unknown) => {
+    state.bundledLoad = undefined;
+    state.bundledLoadTier = undefined;
+    throw error;
+  });
+  return state.bundledLoad;
+}
+
+/** Resolve the bundled `modeling_kernel_poly.wasm` URL relative to this module. */
+export function modelingKernelPolyWasmUrl(): URL {
+  if (import.meta.url.endsWith('/src/wasm-poly.ts')) {
+    return new URL('../dist/modeling_kernel_poly.wasm', import.meta.url);
+  }
+  return new URL('./modeling_kernel_poly.wasm', import.meta.url);
+}

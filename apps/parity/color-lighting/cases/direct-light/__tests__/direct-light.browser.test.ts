@@ -1,12 +1,4 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import {
-  DIRECT_LIGHT_SLOT_KIND_MASK,
-  DIRECT_LIGHT_SLOT_PCF_SHIFT,
-  DirectLightSlotKind,
-  packDirectLightSlot,
-  type SpotLightSnapshot,
-} from '../../../../../../packages/render/src/light-buffer-layout';
-import { STANDARD_CLUSTER_TEST_ABI } from '../../../../../../packages/render/src/__tests__/cluster-test-abi';
 import directionalCase from '../cases/directional-urp.json' with { type: 'json' };
 import pointCase from '../cases/point-urp.json' with { type: 'json' };
 import khrSpotCase from '../cases/khr-spot-urp.json' with { type: 'json' };
@@ -32,24 +24,6 @@ const sceneCase = directionalCase as unknown as SceneCase;
 // window because the required 60-frame stability budget remains in Dawn.
 const SPOT_SHADOW_BROWSER_CAPTURE_FRAMES =
   import.meta.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT === '1' ? 24 : 60;
-const browserSpotSnapshot = {
-  kind: 'spot',
-  entity: 7,
-  position: [-1.2, 1.1, 2.4],
-  direction: [0.35, -0.35, -1],
-  color: [12, 9.6, 7.2],
-  intensity: 12,
-  invRangeSquared: 1 / 64,
-  cosInner: Math.cos((18 * Math.PI) / 180),
-  cosOuter: Math.cos((32 * Math.PI) / 180),
-  castShadow: true,
-  lightViewProj: undefined,
-  mapSize: 1024,
-  nearPlane: 0.1,
-  farPlane: 8,
-  shadowAtlasTile: 3,
-} as unknown as SpotLightSnapshot;
-
 async function browserProvenance(backend: string): Promise<DirectLightProvenance> {
   const browserNavigator = navigator as Navigator & {
     readonly userAgentData?: {
@@ -171,28 +145,6 @@ describe('direct-light URP browser producer evidence', () => {
     expect(observation?.backendId).toBeTypeOf('string');
     expect(capture.config.readback?.linearReadback).toBe(true);
     expect(capture.config.readback?.namedAttachment).toBe(true);
-  });
-
-  it('keeps the 112B DirectLightSlot raw channel/kind/tile bits through the browser pack transport', () => {
-    const layout = STANDARD_CLUSTER_TEST_ABI.directLightSlot;
-    const packed = packDirectLightSlot(browserSpotSnapshot, layout);
-    const transported = structuredClone(packed);
-    const storageBytes = new Uint8Array(packDirectLightSlot(browserSpotSnapshot, layout).buffer);
-    const uniformBytes = new Uint8Array(packDirectLightSlot(browserSpotSnapshot, layout).buffer);
-    const rawU32 = new Uint32Array(transported.buffer);
-
-    expect(transported).toBeInstanceOf(Float32Array);
-    expect(transported.byteLength).toBe(112);
-    expect(storageBytes).toEqual(uniformBytes);
-    const kindWord = rawU32[16] ?? 0;
-    expect(kindWord & DIRECT_LIGHT_SLOT_KIND_MASK).toBe(DirectLightSlotKind.SPOT);
-    expect(kindWord >>> DIRECT_LIGHT_SLOT_PCF_SHIFT).toBe(3);
-    expect(rawU32[17]).toBe(3);
-    expect(rawU32[20]).toBe(0xffffffff);
-    expect(transported[12]).toBeCloseTo(0.00001, 6);
-    expect(transported[13]).toBeCloseTo(0.05, 6);
-    expect(transported[14]).toBe(1);
-    expect(transported[15]).toBe(0);
   });
 
   it('uses the same fixed spot-shadow scene authority and exposes the baseline RED', async () => {

@@ -15,7 +15,7 @@ import { SpawnLightInvalidBoundsError } from '../errors/component-validation';
 // transparent to AI users) + D-S5 (Layer 1 host-side range = 0 ->
 // invRangeSquared = 1e8 protects the 0 * Infinity = NaN intermediate).
 
-import { err, ok, R_MIN, type Result } from '@forgeax/engine-types';
+import { err, ok, type Result } from '@forgeax/engine-types';
 
 import { ShadowInvalidConfigError } from '../errors/render';
 import { DirectionalLight } from './directional-light';
@@ -435,25 +435,5 @@ export function validateRectAreaLightData(
     )
       return lightBounds('RectAreaLight', field, value);
   }
-  return ok(undefined);
-}
-
-/** Validate the fixed 27-value SH payload and minimum finite radius. */
-export function validateLightProbeData(
-  data: Readonly<Record<string, unknown>>,
-): LightValidationResult {
-  const irradiance = data.irradiance as ArrayLike<number> | undefined;
-  if (
-    irradiance?.length !== 27 ||
-    Array.from(irradiance).some((v) => typeof v !== 'number' || !Number.isFinite(v))
-  )
-    return lightBounds(
-      'LightProbe',
-      'irradiance',
-      irradiance === undefined ? [] : Array.from(irradiance),
-    );
-  const radius = numField(data, 'radius', R_MIN);
-  if (typeof radius !== 'number' || !Number.isFinite(radius) || radius < R_MIN)
-    return lightBounds('LightProbe', 'radius', radius);
   return ok(undefined);
 }

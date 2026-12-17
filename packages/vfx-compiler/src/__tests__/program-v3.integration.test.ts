@@ -1,4 +1,4 @@
-import * as naga from '@forgeax/engine-naga';
+import * as naga from '@forgeax/engine-shader-compiler/naga';
 import { createParticleEffectInstance, createVfxEffectContract } from '@forgeax/engine-vfx';
 import { describe, expect, it, vi } from 'vitest';
 import {

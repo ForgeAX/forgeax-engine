@@ -3,6 +3,7 @@ import { defineProject } from 'vitest/config';
 export default defineProject({
   test: {
     environment: 'node',
+    exclude: ['**/node_modules/**', '**/dist/**', '**/*.browser.test.ts'],
     name: '@forgeax/engine-audio',
     typecheck: {
       enabled: true,

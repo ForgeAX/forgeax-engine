@@ -93,7 +93,7 @@ export function checkInstalledDesktop({
     backend: event.backend,
     adapter: event.adapter,
     rayQuery: event.rayQuery,
-    diffuseGi: event.diffuseGi,
+    gi: event.gi,
     checkpointSha256: createHash('sha256').update(checkpoint).digest('hex'),
     checkpointObservation,
     devices,

@@ -1,9 +1,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
 import { terrainSurfaceHeight, terrainSurfaceVertex } from '@forgeax/engine-terrain';
 import { cookTerrain } from '@forgeax/engine-terrain/cook';
 import { expect, it } from 'vitest';
+import { createShaderModuleImmediate, rhi } from '../../../../../scripts/test/webgpu-test-harness';
 
 it.each([
   { mode: 'ordinary', n: 8, spacing: 1, translation: 0 },

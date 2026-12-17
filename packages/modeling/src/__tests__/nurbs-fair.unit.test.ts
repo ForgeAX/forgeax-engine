@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
-import { type NurbsSurface, nurbs, solve } from '../nurbs';
-import { type Fairing, forEachFairing } from '../nurbs-fit';
+import { type Fairing, forEachFairing, type NurbsSurface, nurbs } from '../nurbs';
+import { solve } from './helpers/test-only-kernel-wrappers';
 
 function clamped(p: number, count: number): number[] {
   const inner = count - p - 1;

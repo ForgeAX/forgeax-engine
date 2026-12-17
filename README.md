@@ -140,9 +140,9 @@ See the [release procedure](packages/engine/RELEASING.md).
 <a id="prerequisites"></a>
 ## Prerequisites
 
-- **Node.js** ≥ 22.13.0 — [`.nvmrc`](.nvmrc) pins `22.22.3`
-- **pnpm** `12.10.1` via Corepack (`corepack enable`)
-- **Bun** ≥ 1.2.0
+- **Node.js** at the version in [`.nvmrc`](.nvmrc)
+- **pnpm** at the version in [`.pnpm-version`](.pnpm-version), via Corepack (`corepack enable`)
+- **Bun** at or above the version in [`.bun-version`](.bun-version)
 - A **WebGPU-capable browser** (latest Chrome / Edge)
 
 <a id="ai-efficiency"></a>
@@ -156,7 +156,7 @@ Efficiency means **verified useful work**, accounting for diagnosis and rework, 
 | **Transparent runtime logic and data** | [ECS](packages/ecs/README.md) makes components, queries, and schedules explicit; [Remote](packages/remote/README.md) queries live instances to locate failures from actual state |
 | **Authorable, traceable assets** | [ScriptablePack / Pack](packages/pack/README.md) generate content in TypeScript or declare it in JSON; stable GUIDs connect sources and artifacts, with repair routed through the producer |
 | **Reversible plugin changes** | [Native Cordis](packages/plugin/README.md) unifies dependencies, activation, and cleanup; failed configuration updates can restore the last working Fiber |
-| **Measurable performance and results** | [Profiler](packages/profiler/README.md) provides bounded CPU captures and offline comparison; [Preview](packages/preview/README.md), browser captures, and project tests supply runtime evidence |
+| **Measurable performance and results** | [Profiler](packages/profiler/README.md) provides bounded CPU captures and offline comparison; [Preview](packages/devkit/src/preview/README.md), browser captures, and project tests supply runtime evidence |
 | **CLI-first operation** | [DevKit](packages/devkit/README.md) unifies `forgeax` discovery, JSON input/output, and persistent instances for repeatable, composable operations |
 | **Context on demand** | [Skills](skills/), package contracts, and tool descriptions reveal only the knowledge needed for the task |
 | **Structured failure and recovery** | [`Result` and closed error unions](packages/types/README.md) provide codes, expectations, hints, and details; capabilities, execution tiers, and recovery state are explicit |
@@ -226,17 +226,17 @@ flowchart TB
 
 | Subsystem | Key design and responsibility | Read more |
 |:--|:--|:--|
-| **Render / RenderGraph** | Persistent CPU projection and capability-gated GPU Scene; programmable pipelines and RenderFeatures; derived dependencies, usages, and lifetimes with raster / compute / copy passes executed in declaration order | [Render](packages/render/README.md) · [RenderGraph](packages/render-graph/README.md) |
+| **Render / RenderGraph** | Persistent CPU projection and capability-gated GPU Scene; programmable pipelines and RenderFeatures; derived dependencies, usages, and lifetimes with raster / compute / copy passes executed in declaration order | [Render](packages/render/README.md) |
 | **Shader / Material** | Schema-derived parameter and binding layouts; WGSL composition, Naga validation and reflection; runtime lookup of content-addressed compiled artifacts | [Shader](packages/shader/README.md) · [Compiler](packages/shader-compiler/README.md) |
-| **GPU VFX** | GPU simulation and indirect rendering; code authoring and build-time compilation; particles, ribbons, trails, beams, billboards, and meshes | [VFX](packages/vfx/README.md) · [VFX render](packages/vfx-render/README.md) |
-| **RHI / Backends** | Capability-gated operations across browser WebGPU, wgpu WASM, and null backends; a spec-aligned, math-free interface with opaque handles | [RHI](packages/rhi/README.md) · [wgpu](packages/rhi-wgpu/README.md) |
+| **GPU VFX** | GPU simulation and indirect rendering; code authoring and build-time compilation; particles, ribbons, trails, beams, billboards, and meshes | [VFX](packages/vfx/README.md) · [VFX render](packages/vfx/src/render/README.md) |
+| **RHI / Backends** | Unified Rust `wgpu` execution across native desktop/mobile/XR, browser WebGPU, and WebGL2 fallback with `.rhitape` v7 frame capture and replay | [RenderKernel](packages/render-kernel/README.md) · [RHI Debug](packages/rhi-debug/README.md) |
 
 </details>
 
 <details>
 <summary><strong>ECS and multiple Workers</strong></summary>
 
-[ECS World](packages/ecs/README.md) owns entities, components, relationships, resources, and time. Systems declare access and scheduling in `Update` / `FixedUpdate`. [Scene](packages/scene/README.md) owns hierarchy and transforms; [State](packages/state/README.md) owns state-scoped entity lifetimes. Renderer consumes World changes into a persistent projection.
+[ECS World](packages/ecs/README.md) owns entities, components, relationships, resources, and time. Systems declare access and scheduling in `Update` / `FixedUpdate`. [Scene](packages/scene/README.md) owns hierarchy and transforms. Game modes use typed World resources. Renderer consumes World changes into a persistent projection.
 
 ```mermaid
 flowchart LR
@@ -257,7 +257,7 @@ flowchart LR
 | `auto` | Selects an available tier from capabilities | Reports the actual selection and reason; explicitly requesting an unavailable tier returns an error |
 
 > [!NOTE]
-> Multiple Workers preserve **one logical World** with serial structural changes, no live-object transfer, and no split RenderGraph. Partial shared writes require World rebuild. See [App execution](packages/app/README.md#execution-tiers) and the [multithreaded example](apps/hello/multithreaded-execution/README.md).
+> Multiple Workers preserve **one logical World** with serial structural changes, no live-object transfer, and no split RenderGraph. Partial shared writes require World rebuild. See [App execution](packages/app/README.md#worker-execution) and the [multithreaded example](apps/hello/multithreaded-execution/README.md).
 
 </details>
 
@@ -298,9 +298,9 @@ Effects unwind when their Fiber exits. ECS schedules frame work; plugin assembly
 
 | Subsystem | Key design and responsibility | Read more |
 |:--|:--|:--|
-| **Networking** | Sessions own replication, ACKs, retries, baselines/deltas, and connection recovery; WebSocket supplies transport | [Net](packages/net/README.md) · [WebSocket](packages/net-websocket/README.md) |
+| **Networking** | Sessions own replication, ACKs, retries, baselines/deltas, and connection recovery; WebSocket supplies transport | [Net](packages/net/README.md) · [WebSocket](packages/net/src/websocket/README.md) |
 | **Physics** | ECS physics contracts separated from Rapier 2D / 3D backends; input synchronization, simulation stepping, and state writeback | [Physics](packages/physics/README.md) |
-| **Animation / Skinning** | Renderer-independent animation graphs, clips, and playback; Skin binding and joint-path resolution | [Animation](packages/animation/README.md) · [Skinning](packages/skinning/README.md) |
+| **Animation / Skinning** | Renderer-independent animation graphs, clips, and playback; Skin binding and joint-path resolution | [Animation](packages/animation/README.md) · [Skinning](packages/geometry/src/skinning/README.md) |
 | **Input / UI / Audio** | Frozen frame-start input snapshots; Shadow DOM UI; realm-neutral audio intents played by Host Web Audio | [Input](packages/input/README.md) · [UI](packages/ui/README.md) · [Audio](packages/audio/README.md) |
 
 </details>

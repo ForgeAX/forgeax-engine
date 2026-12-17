@@ -1,27 +1,24 @@
-import {
-  DEFAULT_SKIN_PROFILE,
-  resolveMaterialAsset,
-  subsurfaceProfileShape,
-} from '@forgeax/engine-types';
+// Restored from 9f09ae2490~1 & adapted to surviving Materials + standard-profile
+import { resolveMaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { freezeRenderProfile, validateRenderProfile } from '../assembly/renderer-facade';
 import { MaterialAuthoringContractError, Materials } from '../materials';
 import { DEFAULT_STANDARD_PROFILE } from '../pipeline/standard-profile';
 
-describe('ordinary Standard subsurface authoring', () => {
+describe('ordinary Standard subsurface authoring (Wave E)', () => {
   it('keeps ordinary Standard materials inactive by default', () => {
     const material = Materials.standard({ baseColor: [1, 1, 1, 1] });
     expect(material.values?.profileShapeMm).toEqual([0, 0, 0]);
     expect(material.values?.scatterMask).toBe(0);
   });
+
   it.each([
     { profileShapeMm: [-1, 1, 1] as const },
     { profileShapeMm: [13, 1, 1] as const },
-    { profileShapeMm: [NaN, 1, 1] as const },
+    { profileShapeMm: [Number.NaN, 1, 1] as const },
     { scatterMask: -1 },
     { scatterMask: 2 },
-    { scatterMask: NaN },
-  ])('rejects invalid public values before publication: %j', (options) => {
+    { scatterMask: Number.NaN },
+  ])('rejects invalid public subsurface values before publication: %j', (options) => {
     let failure: unknown;
     try {
       Materials.standard({ baseColor: [1, 1, 1, 1], ...options });
@@ -36,7 +33,8 @@ describe('ordinary Standard subsurface authoring', () => {
       },
     });
   });
-  it('publishes the profile through ordinary values and parameter schema', () => {
+
+  it('publishes the profile through ordinary values and parameter schema and preserves quality selectors', () => {
     const material = Materials.standard({
       baseColor: [1, 0.6, 0.4, 1],
       profileShapeMm: [9, 6, 3],
@@ -45,45 +43,15 @@ describe('ordinary Standard subsurface authoring', () => {
     expect(material.values?.profileShapeMm).toEqual([9, 6, 3]);
     expect(material.values?.scatterMask).toBe(0.5);
     expect(material.parameters?.find((p) => p.name === 'profileShapeMm')?.type).toBe('vec3');
+    for (const q of ['low', 'high'] as const) {
+      const p = {
+        ...DEFAULT_STANDARD_PROFILE,
+        renderPath: 'deferred' as const,
+        subsurfaceQuality: q,
+      };
+      expect(p.subsurfaceQuality).toBe(q);
+    }
+    const resolved = resolveMaterialAsset('mat', { mat: material });
+    expect(resolved.ok).toBe(true);
   });
-});
-
-it('admits and preserves the public subsurface quality selector', () => {
-  for (const subsurfaceQuality of ['low', 'high'] as const) {
-    const profile = {
-      ...DEFAULT_STANDARD_PROFILE,
-      renderPath: 'deferred' as const,
-      subsurfaceQuality,
-    };
-    expect(validateRenderProfile(profile)).toBeUndefined();
-    expect(freezeRenderProfile(profile).subsurfaceQuality).toBe(subsurfaceQuality);
-  }
-});
-
-it('resolves an inherited profile into self-contained shader inputs', () => {
-  const root = Materials.surface({
-    shadingModel: 'subsurface-profile',
-    baseColor: [1, 1, 1, 1],
-    profile: 'skin',
-  });
-  const alternate = { ...DEFAULT_SKIN_PROFILE, meanFreePathMm: [1.5, 0.7, 0.3] as const };
-  const materials = {
-    root,
-    skin: DEFAULT_SKIN_PROFILE,
-    alternate,
-    child: { kind: 'material', parent: 'root', subsurfaceProfile: 'alternate' } as const,
-  };
-  const inherited = resolveMaterialAsset('child', materials).unwrap().asset;
-  expect(inherited.values?.profileShapeMm).toEqual(subsurfaceProfileShape(alternate));
-  expect(inherited.subsurfaceProfile).toBeUndefined();
-  expect(resolveMaterialAsset('published', { published: inherited }).unwrap().asset.values).toEqual(
-    inherited.values,
-  );
-  expect(resolveMaterialAsset('root', { root }).ok).toBe(false);
-  expect(
-    resolveMaterialAsset('root', {
-      ...materials,
-      skin: { ...alternate, meanFreePathMm: [-1, 1, 1] },
-    }).ok,
-  ).toBe(false);
 });

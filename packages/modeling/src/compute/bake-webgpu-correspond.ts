@@ -16,9 +16,9 @@ import {
   prepareAtlasDilation,
   UNOWNED,
 } from './atlas-ts';
-import { FACING_MIN } from './bake-cage';
 import {
   encodeMaps,
+  FACING_MIN,
   GROUP_COUNTERS as FINISH_GROUP_COUNTERS,
   finishBake,
   gridOf,

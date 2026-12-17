@@ -19,6 +19,7 @@ import {
   validateMaterialRasterSourcePublication,
   validateSourceCookedMaterialRecord,
 } from './evidence/material-cook.js';
+import { writeJsonNumericArray } from './internal-json.js';
 import { encodeMaterialProgramWire } from './material-program-wire.js';
 
 export type PackageArtifactBody = ImportedArtifactBody;
@@ -187,32 +188,14 @@ function scalarJson(input: unknown): string | undefined {
       : JSON.stringify(input);
 }
 
-function flushJsonNumbers(writer: JsonWriter, numbers: number[], runStart: number): void {
-  appendJson(writer, `${runStart > 0 ? ',' : ''}${JSON.stringify(numbers).slice(1, -1)}`);
-  numbers.length = 0;
-}
-
 function writeJsonArray(input: readonly unknown[], writer: JsonWriter): void {
-  appendJson(writer, '[');
-  // Batch native numeric formatting. This scratch belongs only to this traversal.
-  const numbers: number[] = [];
-  Object.setPrototypeOf(numbers, null);
-  let runStart = 0;
-  const length = input.length;
-  for (let index = 0; index < length; index++) {
-    const item = input[index];
-    if (typeof item === 'number') {
-      if (numbers.length === 0) runStart = index;
-      numbers[numbers.length] = item;
-      if (numbers.length === 1024) flushJsonNumbers(writer, numbers, runStart);
-      continue;
-    }
-    if (numbers.length > 0) flushJsonNumbers(writer, numbers, runStart);
-    if (index > 0) appendJson(writer, ',');
-    if (!writeJsonValue(item, String(index), writer)) appendJson(writer, 'null');
-  }
-  if (numbers.length > 0) flushJsonNumbers(writer, numbers, runStart);
-  appendJson(writer, ']');
+  writeJsonNumericArray(
+    input,
+    (chunk) => appendJson(writer, chunk),
+    (item, index) => {
+      if (!writeJsonValue(item, String(index), writer)) appendJson(writer, 'null');
+    },
+  );
 }
 
 function writeJsonObject(input: object, writer: JsonWriter): void {

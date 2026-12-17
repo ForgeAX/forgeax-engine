@@ -1,4 +1,3 @@
-import { err, ok, type Result } from '@forgeax/engine-rhi';
 import type { PackageFetcher } from '@forgeax/engine-types';
 import {
   AssetError,
@@ -6,8 +5,11 @@ import {
   type CatalogEntry,
   type CatalogRevisionPoint,
   catalogDeltaDigest,
+  err,
   type ImportTransport,
+  ok,
   type ResourceRevision,
+  type Result,
   type RuntimeAssetBinding,
   validateCatalogDelta,
 } from '@forgeax/engine-types';

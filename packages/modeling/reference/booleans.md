@@ -119,6 +119,6 @@ injects a backend (`model({ native })`) and fails with `model-capability-unavail
   through operands of operands.
 
 The spike gate set (`src/__tests__/boolean-cases.ts`, report
-`reports/boolean-spike.json`, written by `src/__tests__/boolean-spike.unit.test.ts`, which asserts at least 200 cases) holds 290 parametric parts, including 30 wheel-style
+`baselines/boolean-spike.json`, written by `src/__tests__/boolean-spike.unit.test.ts`, which asserts at least 200 cases) holds 290 parametric parts, including 30 wheel-style
 spoke windows cut into revolved discs (`radial-windows`); see the report for the
 legality rate, provenance completeness, n-gon bound and timing.

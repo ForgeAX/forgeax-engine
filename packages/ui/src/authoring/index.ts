@@ -1,13 +1,12 @@
 import { type ImportDiagnostic, ImportError } from '@forgeax/engine-types';
-import type { UiBrowserExtension } from '../browser-extensions.js';
+import type { UiBrowserExtension } from '../asset.js';
 import { uiResourcePath } from '../resources.js';
 import { parseCssAuthoring } from './css.js';
-import { hasBlockingDiagnostics } from './diagnostics.js';
 import { parseHtmlAuthoring } from './html.js';
 import { pickAuthoringCategory, type UiAuthoringCategory } from './profile.js';
 
 export { type CssAuthoringOptions, parseCssAuthoring } from './css.js';
-export { serializeDiagnostics, type UiAuthoringParse } from './diagnostics.js';
+export type { UiAuthoringParse } from './diagnostics.js';
 export { type HtmlAuthoringOptions, parseHtmlAuthoring } from './html.js';
 export {
   UI_AUTHORING_PROFILE,
@@ -60,7 +59,11 @@ export function classifyUiAuthoring(
   input: Omit<UiAuthoringInput, 'readCompanion'>,
 ): UiAuthoringClassification {
   const { category, diagnostics } = parseAuthoring(input);
-  return { category, blocking: hasBlockingDiagnostics(diagnostics), diagnostics };
+  return {
+    category,
+    blocking: diagnostics.some((entry) => entry.severity === 'error'),
+    diagnostics,
+  };
 }
 
 export async function validateUiAuthoring(input: UiAuthoringInput): Promise<UiAuthoringResult> {
@@ -100,7 +103,7 @@ export async function validateUiAuthoring(input: UiAuthoringInput): Promise<UiAu
       }
     }
   }
-  if (hasBlockingDiagnostics(diagnostics)) {
+  if (diagnostics.some((entry) => entry.severity === 'error')) {
     return {
       ok: false,
       error: new ImportError({

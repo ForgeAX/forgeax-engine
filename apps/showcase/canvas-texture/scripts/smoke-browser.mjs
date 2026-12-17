@@ -212,10 +212,9 @@ try {
         const app = window.canvasShowcase.app;
         const artifact = window.showcaseTape;
         delete window.showcaseTape;
-        const { decodeTape, buildFrameModel, openReplay, replayDeviceRequest } = await import(
+        const { decodeTape, buildFrameModel, openReplay, requestReplayBackend } = await import(
           `/@fs/${repoRoot}/packages/rhi-debug/dist/index.mjs`
         );
-        const webgpu = await import(`/@fs/${repoRoot}/packages/rhi-webgpu/dist/index.mjs`);
         const tape = decodeTape(artifact.bytes).unwrap();
         const model = buildFrameModel(tape);
         const texture = model.resources.find(
@@ -237,13 +236,8 @@ try {
           row.bindings.some((binding) => views.has(binding.resourceId)),
         );
         if (!canvasWork) throw new Error('No work consumes the Canvas texture');
-        const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-        const device = (
-          await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-        ).unwrap();
-        const replay = (
-          await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-        ).unwrap();
+        const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+        const replay = (await openReplay(tape, device)).unwrap();
         try {
           const canvasInspection = (
             await replay.inspectWork(canvasWork.workIndex, ['pipeline', 'bindings', 'pixels'])

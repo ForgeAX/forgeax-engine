@@ -3,7 +3,7 @@
 // times and memory. A measurement, not a threshold: it fails only on an error.
 //
 //   npx tsup && node bench/scale-f1.mjs [--fixture tiny|f1] [--parts N] [--radial N]
-//     [--height-segments N] [--target-triangles N] [--out reports/scale-<date>.json]
+//     [--height-segments N] [--target-triangles N] [--out baselines/scale-<date>.json]
 //
 // Needs a built `dist` (the script imports the package as a game would). Run it under
 // `forgeax-heavy` on the shared pub server; add `--expose-gc` to sample heap after a GC.
@@ -183,7 +183,7 @@ async function main(argv) {
     number('target-triangles', F1_TARGET_TRIANGLES),
   );
   const date = new Date().toISOString().slice(0, 10);
-  const out = resolve(root, option(argv, 'out') ?? `reports/scale-${date}.json`);
+  const out = resolve(root, option(argv, 'out') ?? `baselines/scale-${date}.json`);
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, `${JSON.stringify(result, null, 2)}\n`);
   process.stdout.write(`${JSON.stringify(result, null, 2)}\nwrote ${out}\n`);

@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
-// Aggregates runs, collection and blind review into reports/ai-benchmark.{json,md}, a short
+// Aggregates runs, collection and blind review into baselines/ai-benchmark.{json,md}, a short
 // summary JSON and side-by-side evidence sheets (tools left, control right).
 
 const here = import.meta.dirname;
@@ -23,7 +23,7 @@ const briefSet = JSON.parse(readFileSync(join(here, 'briefs.json'), 'utf8'));
 const { values: args } = parseArgs({
   options: {
     root: { type: 'string', default: '/tmp/m5-runs' },
-    out: { type: 'string', default: join(modelingRoot, 'reports') },
+    out: { type: 'string', default: join(modelingRoot, 'baselines') },
     evidence: { type: 'string' },
     summary: { type: 'string', default: '/tmp/m5-summary.json' },
     engineCommit: { type: 'string', default: 'unknown' },
@@ -199,7 +199,7 @@ function writeEvidence(runs) {
     `${JSON.stringify(
       {
         schema: 'forgeax.ai-benchmark.evidence/1',
-        note: 'M5 pilot renders: forgeax model render sheets (front, right, top, iso) of each delivered mesh lifted into one neutral slot; side-by-side files put the tools run left and the control run right. Report: forgeax-modeling reports/ai-benchmark.md.',
+        note: 'M5 pilot renders: forgeax model render sheets (front, right, top, iso) of each delivered mesh lifted into one neutral slot; side-by-side files put the tools run left and the control run right. Report: forgeax-modeling baselines/ai-benchmark.md.',
         briefSet: briefSet.version,
         protocol: protocol.version,
         entries: index,

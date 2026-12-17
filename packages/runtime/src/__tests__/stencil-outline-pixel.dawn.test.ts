@@ -1,7 +1,6 @@
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { testAssets } from './helpers/runtime-assets';
-import { shaderManifestUrl } from './shader-manifest-url.fixture';
 // stencil-outline-pixel.dawn.test.ts -- bug-20260611-stencil-testing-outline-regression.
 //
 // Regression tripwire for PR #344 (pipeline-driven pass selector + ShadowCaster
@@ -41,7 +40,7 @@ import { Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { RenderQueue } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 const WIDTH = 256;
 const HEIGHT = 256;
@@ -56,12 +55,6 @@ const OUTLINE_COLOR: readonly [number, number, number, number] = [0.04, 0.28, 0.
 const OUTLINE_R_LT_G_GAP = 0.05;
 const OUTLINE_R_LT_B_GAP = 0.03;
 const OUTLINE_MIN_PIXELS = 100;
-
-const ENGINE_MANIFEST = await (async () => {
-  const { buildEngineShaderTemplateManifest } = await import('@forgeax/engine-vite-plugin-shader');
-  return buildEngineShaderTemplateManifest();
-})();
-const ENGINE_MANIFEST_URL = shaderManifestUrl(ENGINE_MANIFEST);
 
 async function doReadPixels(device: GPUDevice, renderTarget: GPUTexture): Promise<Uint8Array> {
   const bytesPerPixel = 4;
@@ -171,21 +164,17 @@ describe('bug-20260611 stencil-outline pixel-presence (dawn)', () => {
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let rendererRes: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        {
-          shaderManifestUrl: ENGINE_MANIFEST_URL,
-        },
-      );
+      rendererRes = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }
-    expect(host.ok).toBe(true);
-    if (!host.ok) throw host.error;
-    const { renderer } = host.value;
+    expect(rendererRes.ok).toBe(true);
+    if (!rendererRes.ok) throw rendererRes.error;
+    const { renderer } = rendererRes.value;
     expect(renderer.inspect().state).toBe('alive');
     const device = sharedDevice;
     if (device === undefined) throw new Error('GPUDevice not captured');

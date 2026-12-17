@@ -1,24 +1,28 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { PacketWriter, RUST_MESH_OP_IDS } from '@forgeax/modeling-kernel';
+import { PacketWriter, RUST_MESH_OP_IDS } from '@forgeax/modeling-kernel/poly';
 import type { PathInput } from './curve';
-import type { SupportLoopOptions } from './cut';
-import type { CageOptions } from './deform';
 import { type ModelingError, modelingError } from './errors';
 import type { Axis, Tuple3 } from './geom';
-import type { HoleCutOptions } from './hole';
-import type { KnifeOptions } from './knife';
-import type { LayerOptions } from './layer';
 import type { RustEditMeshStore } from './mesh-store-rust';
+import type {
+  CageOptions,
+  HoleCutOptions,
+  KnifeOptions,
+  LayerOptions,
+  PathExtrudeOptions,
+  PipeNetworkOptions,
+  StrandsOptions,
+  SupportLoopOptions,
+} from './model-op-types';
 import { applyRustOpPacket, execRustOpPacketWithExtra } from './model-rust';
 import type { Attribution, OpDiagnostic, RepairSink, RoleCounts } from './ops';
-import type { PathExtrudeOptions } from './path-extrude';
-import type { PipeNetworkOptions } from './pipe-network';
 import type { Point2 } from './primitives';
 import { toRegion } from './region2d';
 import type { SheetMetalSpec } from './sheet';
-import type { StrandsOptions } from './strands';
 import type { LimitKind, LimitOptions, LimitSurface } from './subd-limit';
-import { STRIP_TUNING } from './weld-strip';
+export const STRIP_TUNING = {
+  snap: true,
+};
 
 function axisCode(axis: Axis | undefined): number {
   if (axis === 'x') return 0;

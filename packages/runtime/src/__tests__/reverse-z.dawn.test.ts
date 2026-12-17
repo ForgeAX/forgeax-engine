@@ -1,9 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { verifyReverseZ } from './reverse-z.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 
@@ -29,10 +28,10 @@ it('verifies Reverse-Z distant surface depth and real RHI Debug replay', {
       getCurrentTexture: () => target,
     }),
   };
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = kernelDeviceRecorder();
   const result = await constructRuntimeRendererHost(
     canvas,
-    { rhi: recorder.backend.rhi },
+    { gpuDeviceObserver: recording.observer },
     { shaderManifestUrl: manifestUrl },
   );
   if (!result.ok) throw result.error;
@@ -42,7 +41,7 @@ it('verifies Reverse-Z distant surface depth and real RHI Debug replay', {
   try {
     await verifyReverseZ(
       renderer,
-      recorder,
+      recording.recorder,
       (name, bytes) => {
         writeFileSync(`${root}/${name}`, bytes);
       },
@@ -51,6 +50,6 @@ it('verifies Reverse-Z distant surface depth and real RHI Debug replay', {
   } finally {
     await renderer.dispose();
     target?.destroy();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
   }
 });

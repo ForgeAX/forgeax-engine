@@ -1,5 +1,6 @@
 import { Disabled, Entity, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { GlobalTransform, MorphWeights, Transform } from '@forgeax/engine-scene';
 import {
   assertSceneRosterObservation,
@@ -7,7 +8,6 @@ import {
   type SceneRosterObservation,
   type SceneSourceGuard,
 } from '@forgeax/engine-scene/internal';
-import { Skin } from '@forgeax/engine-skinning';
 import { Terrain } from '@forgeax/engine-terrain';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {

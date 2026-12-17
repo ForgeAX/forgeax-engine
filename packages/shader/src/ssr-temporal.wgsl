@@ -303,15 +303,25 @@ fn resolveSsrAt(uv : vec2<f32>, fullSize : vec2<u32>) -> SsrTemporalSample {
   let fullPixel = clamp(vec2<i32>(currentUv * vec2<f32>(fullSize)), vec2<i32>(0), vec2<i32>(fullSize) - vec2<i32>(1));
   let depthNdc = textureLoad(currentDepth, vec2<i32>(fullPixel), 0);
   let currentDepthSample = viewDistance(depthNdc);
-  let temporal = textureLoad(currentTemporal, fullPixel, 0);
-  let historyUv = reprojectUv(uv, temporal.xy);
-  let historyInBounds = all(historyUv >= vec2<f32>(0.0)) && all(historyUv <= vec2<f32>(1.0));
-  let normal = loadStandardNormalRoughness(currentNormal, vec2<i32>(fullPixel)).xyz;
+  let surface = loadStandardNormalRoughness(currentNormal, vec2<i32>(fullPixel));
+  let normal = surface.xyz;
   // Empty depth cannot admit a current ray or compatible receiver history.
   // Retire it without reconstructing world position or fetching eight taps.
   if (currentDepthSample <= 0.0 || !loadStandardSceneSurfaceValid(currentNormal, fullPixel)) {
     return SsrTemporalSample(vec4<f32>(0.0), normal, 0.0, 0.0, true, false);
   }
+  // Rough surfaces past the SSR roughness cutoff never receive screen
+  // reflections. Preserve signed depth and octahedral normal in history/surface
+  // for neighbor bilateral rejection while skipping reprojection and taps.
+  if (view.ssrParams.w > 0.5 && view.ssrParams.z > 0.0 && isFinite(view.ssrParams.z)) {
+    let roughSlope = select(4.0, 2.0, view.ssrQuality.w > 0.0) / view.ssrParams.z;
+    if (2.0 - surface.w * roughSlope <= 0.0) {
+      return SsrTemporalSample(vec4<f32>(0.0), normal, finitePositive(currentDepthSample), 0.0, true, false);
+    }
+  }
+  let temporal = textureLoad(currentTemporal, fullPixel, 0);
+  let historyUv = reprojectUv(uv, temporal.xy);
+  let historyInBounds = all(historyUv >= vec2<f32>(0.0)) && all(historyUv <= vec2<f32>(1.0));
   let sourceUv = (vec2<f32>(fullPixel) + vec2<f32>(0.5)) / vec2<f32>(fullSize);
   let worldH = view.inverseViewProj * vec4<f32>(sourceUv.x * 2.0 - 1.0, 1.0 - sourceUv.y * 2.0, depthNdc, 1.0);
   let priorClip = view.temporalPreviousViewProj * vec4<f32>(worldH.xyz / worldH.w, 1.0);

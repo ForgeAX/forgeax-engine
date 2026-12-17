@@ -1,7 +1,7 @@
 import type { EntityHandle } from '@forgeax/engine-ecs';
 import { quat, type Vec3Like } from '@forgeax/engine-math';
+import { AnimationBindingError } from './errors';
 import type { SkeletonPose } from './skeleton-pose';
-import { AnimationBindingError } from './solver-errors';
 
 /** Intrinsic XYZ radians relative to the compiled local reference rotation. */
 export interface IKJointLimit {

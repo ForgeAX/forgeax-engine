@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { partList } from '../compute/uv-parts';
-import { measureUv } from '../compute/uv-ts';
+import { measureUv, partList } from '../compute/uv-ts';
 import { type Model, model, type OpReport } from '../model';
 import { sel } from '../selectors';
 

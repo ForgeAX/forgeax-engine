@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { booleanSolids } from '../boolean';
-import { box, cylinder } from '../build';
+import { box, cylinder, transformShape } from '../build';
 import { measure } from '../measure';
-import { transformShape } from '../transform';
+import { booleanSolids } from '../ops';
 import type { Face, Shape } from '../types';
 import { validate } from '../validate';
 

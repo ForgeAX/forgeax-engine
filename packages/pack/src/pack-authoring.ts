@@ -14,12 +14,15 @@ import type {
   PackDraftSnapshot,
   PackDraftUpdate,
 } from './pack-authoring-draft.js';
+import { PACK_SOURCE_JSON_VERSION } from './pack-authoring-json.js';
 import {
   lowerPluginConfig,
   type PluginAssetSource,
   validatePluginAssetSource,
 } from './plugin-asset.js';
 import type { ScriptablePackSceneComponentInput } from './scriptable-pack.js';
+import { isScriptablePackField, projectPackParameters } from './scriptable-pack-wire.js';
+
 /** Pack discovery and producers expose the same ordered vocabulary as built-in assets. */
 export type ScriptablePackAssetKind = Asset['kind'];
 export const SCRIPTABLE_PACK_ASSET_KINDS = builtinAssetKinds();
@@ -27,8 +30,6 @@ export const SCRIPTABLE_PACK_ASSET_KINDS = builtinAssetKinds();
 export function isScriptablePackAssetKind(value: string): value is ScriptablePackAssetKind {
   return (SCRIPTABLE_PACK_ASSET_KINDS as readonly string[]).includes(value);
 }
-
-import { isScriptablePackField, projectPackParameters } from './scriptable-pack-wire.js';
 
 /** Values deliberately stay finite and serialisable at the authoring boundary. */
 export type PackParameterScalar = boolean | number | string;
@@ -927,7 +928,7 @@ export interface DirectPackJsonAsset {
 }
 
 export interface DirectPackJson {
-  readonly schemaVersion: '3.0.0';
+  readonly schemaVersion: typeof PACK_SOURCE_JSON_VERSION;
   readonly packageId: string;
   /** Plugin source refs derive from $asset markers; other kinds supply refs. */
   readonly assets: Readonly<
@@ -936,7 +937,7 @@ export interface DirectPackJson {
 }
 
 export interface PackInstanceJson {
-  readonly schemaVersion: '3.0.0';
+  readonly schemaVersion: typeof PACK_SOURCE_JSON_VERSION;
   readonly packageId: string;
   readonly parent: string;
   readonly values: Readonly<Record<string, unknown>>;
@@ -944,14 +945,14 @@ export interface PackInstanceJson {
 
 export interface ParsedDirectPackJson {
   readonly format: 'direct';
-  readonly schemaVersion: '3.0.0';
+  readonly schemaVersion: typeof PACK_SOURCE_JSON_VERSION;
   readonly packageId: PackageId;
   readonly assets: Readonly<Record<string, DirectPackJsonAsset>>;
 }
 
 export interface ParsedPackInstanceJson {
   readonly format: 'instance';
-  readonly schemaVersion: '3.0.0';
+  readonly schemaVersion: typeof PACK_SOURCE_JSON_VERSION;
   readonly packageId: PackageId;
   readonly parent: PackageId;
   readonly values: Readonly<Record<string, unknown>>;
@@ -1093,7 +1094,7 @@ const TOP_LEVEL_PACK_JSON_KEYS = new Set([
 export function parsePackSourceJson(value: unknown): Result<ParsedPackJson, PackAuthoringError> {
   if (!isRecord(value))
     return jsonError('$', 'a v3 pack.json object', value, 'document is not an object');
-  if (value.schemaVersion !== '3.0.0')
+  if (value.schemaVersion !== PACK_SOURCE_JSON_VERSION)
     return jsonError(
       '$.schemaVersion',
       "the literal '3.0.0'",
@@ -1138,7 +1139,7 @@ export function parsePackSourceJson(value: unknown): Result<ParsedPackJson, Pack
     }
     return ok({
       format: 'direct',
-      schemaVersion: '3.0.0',
+      schemaVersion: PACK_SOURCE_JSON_VERSION,
       packageId: packageResult.value,
       assets: Object.freeze(assets),
     });
@@ -1161,7 +1162,7 @@ export function parsePackSourceJson(value: unknown): Result<ParsedPackJson, Pack
     );
   return ok({
     format: 'instance',
-    schemaVersion: '3.0.0',
+    schemaVersion: PACK_SOURCE_JSON_VERSION,
     packageId: packageResult.value,
     parent: parentResult.value,
     values: Object.freeze({ ...value.values }),
@@ -1441,79 +1442,4 @@ export interface PackAuthoringOperationResult {
 export interface PackAuthoringGatewayPort<TResult = unknown> {
   execute(operation: PackAuthoringOperation): Promise<Result<TResult, PackAuthoringError>>;
   dispose?(): void;
-}
-
-/** One idempotent gateway wrapper shared by Editor and CLI adapters. */
-export function createPackAuthoringGateway<TResult = unknown>(
-  port: PackAuthoringGatewayPort<TResult>,
-): PackAuthoringGatewayPort<TResult> {
-  const requests = new Map<
-    string,
-    { fingerprint: string; result: Promise<Result<TResult, PackAuthoringError>> }
-  >();
-  return {
-    execute(operation) {
-      if (typeof operation.requestId !== 'string' || operation.requestId.trim().length === 0)
-        return Promise.resolve(
-          authoringFailure(
-            'pack-source-revision-conflict',
-            'a non-empty caller-minted requestId',
-            'mint a new requestId and retry',
-            { requestId: operation.requestId },
-          ),
-        );
-      let fingerprint: string;
-      try {
-        fingerprint = JSON.stringify(operation);
-      } catch (cause) {
-        return Promise.resolve(
-          authoringFailure(
-            'pack-parameter-invalid',
-            'a JSON-serialisable authoring operation',
-            'remove non-serialisable operation fields and retry with a new requestId',
-            {
-              requestId: operation.requestId,
-              cause: cause instanceof Error ? cause.message : String(cause),
-            },
-          ),
-        );
-      }
-      const previous = requests.get(operation.requestId);
-      if (previous !== undefined) {
-        if (previous.fingerprint === fingerprint) return previous.result;
-        return Promise.resolve(
-          authoringFailure(
-            'pack-source-revision-conflict',
-            'one immutable operation per requestId',
-            'read the original result or mint a new requestId',
-            { requestId: operation.requestId },
-          ),
-        );
-      }
-      const result = Promise.resolve()
-        .then(() => port.execute(operation))
-        .catch(
-          (cause): Result<TResult, PackAuthoringError> =>
-            authoringFailure(
-              'pack-parameter-invalid',
-              'the Pack authoring port to return a structured Result',
-              'repair the gateway port failure, then retry with a new requestId',
-              {
-                requestId: operation.requestId,
-                cause: cause instanceof Error ? cause.message : String(cause),
-              },
-            ),
-        );
-      requests.set(operation.requestId, { fingerprint, result });
-      return result;
-    },
-    ...(port.dispose === undefined
-      ? {}
-      : {
-          dispose() {
-            requests.clear();
-            port.dispose?.();
-          },
-        }),
-  };
 }

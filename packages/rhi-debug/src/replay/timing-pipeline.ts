@@ -1,4 +1,5 @@
-import type { Buffer, MappedBuffer, RhiError } from '@forgeax/engine-rhi';
+/// <reference types="@webgpu/types" />
+
 import { ok, type Result } from '@forgeax/engine-types';
 import type { RhiDebugError } from '../errors';
 import {
@@ -15,7 +16,6 @@ import {
   timingFailure,
 } from './timing';
 
-/** Replays per timestamp bank; two banks alternate so one reads back while the other runs. */
 export const DEFAULT_PIPELINE_DEPTH = 4;
 
 const QUERY_RESOLVE_COPY_SRC = 0x200 | 0x4;
@@ -25,10 +25,10 @@ const RESOLVE_ALIGNMENT = 256;
 
 interface Bank {
   readonly index: number;
-  readonly resolve: Buffer;
-  readonly staging: Buffer;
+  readonly resolve: GPUBuffer;
+  readonly staging: GPUBuffer;
   jobs: number[];
-  pending: Promise<Result<MappedBuffer, RhiError>> | undefined;
+  pending: Promise<undefined> | undefined;
 }
 
 interface Layout {
@@ -37,22 +37,13 @@ interface Layout {
   readonly period: number;
 }
 
-/**
- * Replay `jobs` back to back without waiting on the GPU between replays.
- * Each replay resolves its timestamps into its own slot of a bank; a bank is
- * copied to a staging buffer and mapped as soon as its last replay is
- * submitted, then drained only when the bank is reused, so the queue always
- * holds the other bank's replays and the GPU stays busy. Needs a host in
- * steady mode, whose resets restore state on the GPU instead of reloading it.
- */
 export async function replayPipelined(
   host: TimingHost,
   jobs: readonly ReplayRunOptions[],
   depth = DEFAULT_PIPELINE_DEPTH,
   signal?: AbortSignal,
 ): Promise<Result<TimedReplay[], RhiDebugError>> {
-  const { context } = host;
-  const period = timestampPeriod(context);
+  const period = timestampPeriod(host.context);
   if (!period.ok) return period;
   const queries = closedPasses(host.index).length * 2;
   const layout: Layout = {
@@ -91,8 +82,8 @@ export async function replayPipelined(
     return ok(results);
   } finally {
     for (const bank of banks) {
-      context.device.destroyBuffer(bank.resolve);
-      context.device.destroyBuffer(bank.staging);
+      bank.resolve.destroy();
+      bank.staging.destroy();
     }
   }
 }
@@ -105,17 +96,23 @@ function createBank(
 ): Result<Bank, RhiDebugError> {
   const { device } = host.context;
   const size = layout.stride * slots;
-  const resolve = device.createBuffer({ size, usage: QUERY_RESOLVE_COPY_SRC });
-  if (!resolve.ok) return timingFailure(`timestamp bank: ${resolve.error.hint}`);
-  const staging = device.createBuffer({ size, usage: MAP_READ_COPY_DST });
-  if (!staging.ok) {
-    device.destroyBuffer(resolve.value);
-    return timingFailure(`timestamp staging: ${staging.error.hint}`);
+  let resolve: GPUBuffer;
+  try {
+    resolve = device.createBuffer({ size, usage: QUERY_RESOLVE_COPY_SRC });
+  } catch (cause) {
+    return timingFailure(`timestamp bank: ${String(cause)}`);
+  }
+  let staging: GPUBuffer;
+  try {
+    staging = device.createBuffer({ size, usage: MAP_READ_COPY_DST });
+  } catch (cause) {
+    resolve.destroy();
+    return timingFailure(`timestamp staging: ${String(cause)}`);
   }
   return ok({
     index: bankIndex,
-    resolve: resolve.value,
-    staging: staging.value,
+    resolve,
+    staging,
     jobs: [],
     pending: undefined,
   });
@@ -146,11 +143,6 @@ async function runSlot(
   );
 }
 
-/**
- * Replace the slot's query sets with new ones. A reused set would keep the
- * previous replay's ticks in queries this replay leaves unwritten, hiding
- * missing timestamps; a new set resolves those to zero.
- */
 function freshQuerySets(
   host: TimingHost,
   layout: Layout,
@@ -159,7 +151,7 @@ function freshQuerySets(
   const { context } = host;
   for (let set = 0; set * QUERIES_PER_SET < layout.queries; set++) {
     const previous = context.table.get(`${prefix}:set:${set}`)?.resource;
-    if (previous?.kind === 'query-set') context.device.destroyQuerySet(previous.value);
+    if (previous?.kind === 'query-set') previous.value.destroy();
   }
   const created = createQuerySets(context, layout.queries, prefix);
   if (!created.ok) return created;
@@ -170,15 +162,15 @@ function freshQuerySets(
 function startReadback(host: TimingHost, bank: Bank, layout: Layout): Result<void, RhiDebugError> {
   const { device } = host.context;
   const size = bank.jobs.length * layout.stride;
-  const encoder = device.createCommandEncoder({ label: 'rhi-debug:timing-readback' });
-  if (!encoder.ok) return timingFailure(`timestamp readback encoder: ${encoder.error.hint}`);
-  encoder.value.copyBufferToBuffer(bank.resolve, 0, bank.staging, 0, size);
-  const finished = encoder.value.finish();
-  if (!finished.ok) return timingFailure(`timestamp readback finish: ${finished.error.hint}`);
-  const submitted = device.queue.submit([finished.value]);
-  if (!submitted.ok) return timingFailure(`timestamp readback submit: ${submitted.error.hint}`);
-  bank.pending = bank.staging.mapAsync(MAP_MODE_READ, 0, size);
-  return ok(undefined);
+  try {
+    const encoder = device.createCommandEncoder({ label: 'rhi-debug:timing-readback' });
+    encoder.copyBufferToBuffer(bank.resolve, 0, bank.staging, 0, size);
+    device.queue.submit([encoder.finish()]);
+    bank.pending = bank.staging.mapAsync(MAP_MODE_READ, 0, size);
+    return ok(undefined);
+  } catch (cause) {
+    return timingFailure(`timestamp readback: ${String(cause)}`);
+  }
 }
 
 async function drain(
@@ -189,21 +181,30 @@ async function drain(
   results: TimedReplay[],
 ): Promise<Result<void, RhiDebugError>> {
   if (bank.pending === undefined) return ok(undefined);
-  const mapped = await bank.pending;
+  const pending = bank.pending;
   bank.pending = undefined;
-  if (!mapped.ok) return timingFailure(`timestamp map: ${mapped.error.code}`);
   try {
-    const range = mapped.value.getMappedRange(0, bank.jobs.length * layout.stride);
-    if (!range.ok) return timingFailure(`timestamp mapped range: ${range.error.code}`);
+    await pending;
+  } catch (cause) {
+    return timingFailure(`timestamp map: ${String(cause)}`);
+  }
+  try {
+    const range = bank.staging.getMappedRange(0, bank.jobs.length * layout.stride);
     const passes = closedPasses(host.index);
     for (const [slot, job] of bank.jobs.entries()) {
       const start = slot * layout.stride;
-      const ticks = new BigUint64Array(range.value.slice(start, start + layout.queries * 8));
+      const ticks = new BigUint64Array(range.slice(start, start + layout.queries * 8));
       const skipped = new Set(jobs[job]?.skip?.passIndices ?? []);
       results[job] = timedReplay(ticks, passes, skipped, layout.period);
     }
+  } catch (cause) {
+    return timingFailure(`timestamp mapped range: ${String(cause)}`);
   } finally {
-    mapped.value.unmap();
+    try {
+      bank.staging.unmap();
+    } catch {
+      // Ignore unmap errors on lost/destroyed buffers.
+    }
   }
   bank.jobs = [];
   return ok(undefined);

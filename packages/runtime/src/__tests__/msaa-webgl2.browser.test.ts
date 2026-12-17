@@ -9,14 +9,12 @@ import {
   MeshRenderer,
   TONEMAP_LINEAR,
 } from '@forgeax/engine-render';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRendererHost } from '../../../render/src/construct-renderer';
-import { loadRhiPack } from '../backend-selection';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { readPixel } from './oit.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 import { createSurfaceMsaaEdgeMask, evaluateSurfaceMsaaEdgeMask } from './surface-msaa-edge-oracle';
@@ -31,13 +29,12 @@ it('resolves real four-sample Standard Camera coverage on WebGL2 for 60 complete
   canvas.width = canvas.height = SIZE;
   document.body.append(canvas);
   const host = renderValue(
-    await constructRendererHost(
-      canvas,
-      undefined,
-      { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
-      loadRhiPack(wgpu as unknown as Record<string, unknown>),
-    ),
+    await createKernelCompatRenderer(canvas, {
+      renderBackend: 'webgl2',
+      bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
+    }),
   );
+  renderValue(await host.initialization);
   const { renderer, assets } = host;
   const errors: unknown[] = [];
   const unsubscribe = renderer.subscribe((event) => {
@@ -163,7 +160,7 @@ it('resolves real four-sample Standard Camera coverage on WebGL2 for 60 complete
     expect(errors).toEqual([]);
   } finally {
     unsubscribe();
-    renderer.dispose();
+    await renderer.dispose();
     canvas.remove();
   }
 });

@@ -1,5 +1,5 @@
 import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
-import type { GameProjectRoots } from '@forgeax/engine-project';
+import type { GameProjectRoots } from '@forgeax/engine-devkit/project';
 import type { ArtifactRef, JsonValue, ToolRuntimeError } from '@forgeax/engine-tool-runtime';
 import type { BrowserCarrierAdapter, BrowserCarrierRunIdentity } from './tools/display-carrier.js';
 
@@ -118,6 +118,11 @@ export interface BuildOptions extends ProjectCommandOptions {
   /** Validation-only storage-capable WebGPU raster programs; omitted publishes portable variants. */
   readonly materialProfile?: 'webgpu-storage';
   readonly target?: 'browser' | 'wechat' | 'tauri' | 'native';
+  /**
+   * With the native target: build the OS-independent game directory for the ForgeaX
+   * Player instead of the Node desktop entry. Opt-in until the Player replaces that route.
+   */
+  readonly player?: boolean;
   /** Native addon destination. Defaults to the current build machine. */
   readonly platform?: 'windows' | 'macos' | 'linux';
   readonly arch?: 'x64' | 'arm64';
@@ -141,6 +146,8 @@ export interface PackageOptions extends ProjectCommandOptions {
   readonly version?: string;
   readonly channel?: string;
   readonly nodeDist?: string;
+  /** Optional standalone ForgeAX V8 Host binary (enables zero-Node single-track packaging). */
+  readonly v8HostBinary?: string;
   readonly vcRuntime?: string;
   readonly signThumbprint?: string;
   readonly signStore?: 'user' | 'machine';
@@ -148,6 +155,10 @@ export interface PackageOptions extends ProjectCommandOptions {
   readonly bundleId?: string;
   readonly signIdentity?: string;
   readonly notaryKeychainProfile?: string;
+  /** Produce a standalone self-contained portable directory (Windows native, no WiX MSI required). */
+  readonly portable?: boolean;
+  /** Optional custom Windows .ico path; defaults to the official ForgeAX Engine icon. */
+  readonly icon?: string;
   /** Export the Tauri project without installing or invoking native toolchains. */
   readonly prepareOnly?: boolean;
   /** Store large Web ZIP JSON documents zstd-compressed; `false` keeps plain JSON. Defaults to true. */
@@ -231,4 +242,70 @@ export interface PluginRootOptions extends ProjectCommandOptions {
   readonly realm: keyof GameProjectRoots;
   readonly guid: string | null;
   readonly dryRun?: boolean;
+}
+
+type PackageOptionKey = keyof PackageOptions;
+
+const WINDOWS_NATIVE_EXCLUSIVE_OPTIONS: readonly PackageOptionKey[] = [
+  'publisher',
+  'channel',
+  'vcRuntime',
+  'signThumbprint',
+  'signStore',
+  'timestampUrl',
+  'portable',
+  'icon',
+];
+
+const MACOS_NATIVE_EXCLUSIVE_OPTIONS: readonly PackageOptionKey[] = [
+  'bundleId',
+  'signIdentity',
+  'notaryKeychainProfile',
+];
+
+const FORBIDDEN_PACKAGE_OPTIONS = {
+  'non-native': [
+    'arch',
+    'version',
+    'nodeDist',
+    'v8HostBinary',
+    ...WINDOWS_NATIVE_EXCLUSIVE_OPTIONS,
+    ...MACOS_NATIVE_EXCLUSIVE_OPTIONS,
+  ] as const,
+  'native-windows': ['compress', ...MACOS_NATIVE_EXCLUSIVE_OPTIONS] as const,
+  'native-macos': ['compress', ...WINDOWS_NATIVE_EXCLUSIVE_OPTIONS] as const,
+  'native-mobile': [
+    'compress',
+    ...WINDOWS_NATIVE_EXCLUSIVE_OPTIONS,
+    'notaryKeychainProfile',
+  ] as const,
+  tauri: ['compress'] as const,
+} as const satisfies Record<string, readonly PackageOptionKey[]>;
+
+/** Table-driven exclusion check shared by all packaging command entrypoints. */
+export function hasForbiddenPackageOption(
+  profile: keyof typeof FORBIDDEN_PACKAGE_OPTIONS,
+  options: PackageOptions,
+): boolean {
+  return FORBIDDEN_PACKAGE_OPTIONS[profile].some((key) => options[key] !== undefined);
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function xmlEscape(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
+export function shellArgument(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+export function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

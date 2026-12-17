@@ -61,6 +61,7 @@ export function testFeaturePartition(partition: 0 | 1 | 2 | 3): void {
           [
             'skin',
             'skin-lit',
+            'skin-lit-identity-bind',
             'skin-lit-rigid',
             'morph',
             'instance-colors-morph',

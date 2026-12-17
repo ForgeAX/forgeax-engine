@@ -18,9 +18,13 @@ export interface ReadyFrameOptions {
     context: ReadyFrameSubmissionContext,
   ) => void | Promise<void>;
   /** Total settlement budget (default 90 s). Submission, pending/steady GPU and
-   * default compilation waits retain 15 s bounds. After signalled pipeline
-   * preparation, the first ready GPU completion uses the remaining owner budget. */
+   * default compilation waits retain `stageTimeoutMs` (default 15 s) bounds. A
+   * renderer's first frame (`frameId` 1), ready or pending, and the first ready
+   * GPU completion after signalled pipeline preparation use the remaining owner
+   * budget. */
   readonly timeoutMs?: number;
+  /** Per-stage submission, later non-signalled GPU fence, and completion-consumer bound (default 15 s). */
+  readonly stageTimeoutMs?: number;
   /** Use the preparation stage for an explicit signal on an otherwise ready frame. */
   readonly waitForReadyPreparation?: boolean;
   /** Existing archive startup signal; the helper consumes only success or failure. */

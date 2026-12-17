@@ -10,8 +10,7 @@ import { Mobility, MobilityKindValue, Transform } from '@forgeax/engine-scene';
 import { createSphereGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import { Terrain } from '@forgeax/engine-terrain';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 
 import { terrainHarness } from './harness.mjs';
 
@@ -34,8 +33,8 @@ const difference = (a, b) => {
 };
 try {
   for (const renderPath of ['forward', 'deferred']) {
-    const recorder = attachRecorder(webgpu).unwrap();
-    const h = await terrainHarness({ width: 640, height: 480, backendArgs: ['backend=metal'], appOptions: { rhi: recorder.backend.rhi,
+    const recording = kernelDeviceRecorder();
+    const h = await terrainHarness({ width: 640, height: 480, backendArgs: ['backend=metal'], appOptions: { gpuDeviceObserver: recording.observer,
       standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath, ambientOcclusion: { enabled: false } } } });
     const capture = async (name, refreshTerrainProducer = true) => {
       // Refresh the real caster from a different resident topology. This makes
@@ -45,7 +44,7 @@ try {
         await h.frame();
         h.app.world.set(h.subjects.terrain, Terrain, { forcedLod: 2 }).unwrap();
       }
-      const pending = recorder.captureFrame(); (await recorder.frameBoundary()).unwrap(); await h.frame(); (await recorder.frameBoundary()).unwrap();
+      const pending = recording.recorder.captureFrame(); (await recording.recorder.frameBoundary()).unwrap(); await h.frame(); (await recording.recorder.frameBoundary()).unwrap();
       const tape = (await pending).unwrap(); writeFileSync(resolve(dir, `${name}.rhitape`), tape.bytes);
       const model = buildFrameModel(decodeTape(tape.bytes).unwrap());
       const terrain = model.works.filter((w) => w.pipeline.shaders.some((s) => s.source?.includes('fn terrainDecodeHeight')));
@@ -196,7 +195,7 @@ try {
         failure: { message: String(error), code: error.code, detail: error.detail } });
       save();
       throw error;
-    } finally { await h.dispose(); (await recorder.dispose()).unwrap(); }
+    } finally { await h.dispose(); await recording.dispose(); }
   }
   assert.deepEqual(report.failures, [], 'all frozen receiver quality budgets must pass');
   report.status = 'PASS'; save(); console.log(JSON.stringify(report, null, 2));

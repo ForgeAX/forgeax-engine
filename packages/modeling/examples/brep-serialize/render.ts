@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { measure } from '../../src/brep/measure.ts';
-import { deserializeShape, serializeShape } from '../../src/brep/serialize.ts';
+import { deserializeShape, serializeShape } from '../../src/brep/validate.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { filletedBox, pipeElbowShape } from '../brep-continuity/cases.ts';

@@ -2,14 +2,14 @@ import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { recipes } from '../recipes';
 import { sel } from '../selectors';
-import { type Stamp, stamp } from '../stamp';
+import { type Stamp, stamp } from './helpers/stamp';
 import {
   bakeTrimSheet,
   type TrimModule,
   type TrimRegion,
   type TrimSheet,
   trimSheet,
-} from '../trim';
+} from './helpers/trim';
 
 /** The stamp bakes take several seconds alone, so loaded runs need more than the package default. */
 const SLOW = { timeout: 120_000 };

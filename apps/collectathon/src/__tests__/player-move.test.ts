@@ -7,7 +7,6 @@
 //
 //   - readGrounded(world, entity): boolean   (D-8: grounded === true, NOT !== 0)
 //   - planarIntent(snap): { dx, dz }         (WASD -> normalized planar dir)
-//   - integrateVertical(state, params): vertical-velocity step (gravity + jump)
 //
 // These tests fail until apps/collectathon/src/systems/player-move.ts exports
 // them. The two-guard pattern (D-9) is covered by asserting the helpers tolerate
@@ -18,7 +17,6 @@ import { describe, expect, it } from 'vitest';
 import {
   cameraLookAtQuat,
   facingYawFromMove,
-  integrateVertical,
   planarBasisFromForward,
   planarIntent,
   readGrounded,
@@ -125,37 +123,6 @@ describe('planarBasisFromForward (camera-relative basis sign, D7)', () => {
   });
 });
 
-describe('integrateVertical (gravity + grounded jump, D-8 grounded gate)', () => {
-  const params = { gravity: -12, jumpSpeed: 6, dt: 1 / 60 };
-
-  it('grounded + jump sets the upward jump velocity', () => {
-    const v = integrateVertical({ velocity: 0, grounded: true, jump: true }, params);
-    // Jump impulse applied, then one gravity step subtracted.
-    expect(v).toBeGreaterThan(0);
-    expect(v).toBeCloseTo(params.jumpSpeed + params.gravity * params.dt, 5);
-  });
-
-  it('airborne integrates gravity downward (no jump)', () => {
-    const v = integrateVertical({ velocity: 0, grounded: false, jump: false }, params);
-    expect(v).toBeLessThan(0);
-    expect(v).toBeCloseTo(params.gravity * params.dt, 5);
-  });
-
-  it('grounded without jump stays glued (small downward bias, not accumulating)', () => {
-    const v = integrateVertical({ velocity: -100, grounded: true, jump: false }, params);
-    // Clamped to a single gravity step so a long fall does not accumulate.
-    expect(v).toBeCloseTo(params.gravity * params.dt, 5);
-  });
-
-  it('grounded jump only when jump pressed (D-8: grounded bool gate)', () => {
-    const noJump = integrateVertical({ velocity: 0, grounded: true, jump: false }, params);
-    expect(noJump).toBeLessThanOrEqual(0);
-  });
-});
-
-// facingYawFromMove / yawQuat (D2 facing): the rig yaws to face its planar move
-// direction. The model faces +Z at identity, so yaw = atan2(mx, mz) turns +Z onto
-// (mx, mz); yawQuat builds the Y-axis quaternion for that angle.
 describe('facingYawFromMove + yawQuat (D2 facing)', () => {
   it('moving +Z (toward camera, S) yaws 0 -> identity quat (faces +Z)', () => {
     const q = yawQuat(facingYawFromMove(0, 1));

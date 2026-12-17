@@ -23,7 +23,10 @@ import {
   TONEMAP_NONE,
   VolumetricFog,
 } from '@forgeax/engine-render';
-import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
+import {
+  renderGraphCompileCount,
+  renderOrderedViewBindCount,
+} from '@forgeax/engine-render/internal';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
@@ -992,6 +995,9 @@ describe('barrel distortion real output on Dawn', () => {
       for (const mode of [CAMERA_EXPOSURE_MODE_AUTO, CAMERA_EXPOSURE_MODE_AUTO_UE]) {
         const bindings = renderOrderedViewBindCount();
         world.set(camera, Camera, { exposureMode: mode }).unwrap();
+        // Kernel compiles auto-exposure synchronously on frame 1 (no async warming frame);
+        // step 2 ticks (33ms) so legacy exponential adaptation advances past 1 LSB on 8-bit sRGB.
+        await draw();
         const metered = await draw();
         expect(maxRgbDelta(baseline, metered)).toBeGreaterThan(1);
         const inspection = renderer.inspect();

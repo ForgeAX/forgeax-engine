@@ -59,19 +59,42 @@ test('real Blitz buttons hit their own geometry, select modes, and retain unchan
     preview.update({ ...update, hardwareRayTracing: false, traversal: 'global-sdf', traversalFallback: 'hardware-ray-query-disabled' });
     assert.equal(preview.snapshot()['toggle-hardware'].selected, 'false');
     assert.match(preview.ui.document.getElementById('traversal').textContent, /Software Global SDF/);
-    const pendingField = inspectNativeSponzaGi({ gather: 'screen-probe', state: 'ready', submittedFrames: 9,
-      field: { gather: 'irradiance-field', state: 'preparing' } });
-    preview.update({ ...update, mode: 'screen-probe', giState: pendingField.state,
-      fieldState: pendingField.fieldState, hardwareRayTracing: false, traversal: pendingField.traversal });
-    assert.match(preview.ui.document.getElementById('status').textContent, /GI: ready.*Field: preparing/);
-    assert.match(preview.ui.document.getElementById('traversal').textContent, /Actual: preparing/);
-    assert.doesNotMatch(preview.ui.document.getElementById('traversal').textContent, /Software Global SDF/);
-    const readyField = inspectNativeSponzaGi({ gather: 'screen-probe', state: 'ready', submittedFrames: 10,
-      field: { gather: 'irradiance-field', state: 'ready', traversal: 'global-sdf' } });
-    preview.update({ ...update, mode: 'screen-probe', giState: readyField.state,
-      fieldState: readyField.fieldState, hardwareRayTracing: false, traversal: readyField.traversal });
-    assert.match(preview.ui.document.getElementById('status').textContent, /GI: ready.*Field: ready/);
-    assert.match(preview.ui.document.getElementById('traversal').textContent, /Software Global SDF/);
+    const fallbackGi = inspectNativeSponzaGi({
+      requestedMode: 'lumen-hwrt',
+      effectiveMode: 'off',
+      gather: 'screen-probe',
+      fallbackReason: 'backend-has-no-ray-query',
+      active: false,
+      activePasses: [],
+    });
+    preview.update({
+      ...update,
+      mode: 'screen-probe',
+      giState: fallbackGi.state,
+      hardwareRayTracing: false,
+      traversal: fallbackGi.traversal,
+      traversalFallback: fallbackGi.traversalFallback,
+    });
+    assert.match(preview.ui.document.getElementById('status').textContent, /GI: off/);
+    assert.match(preview.ui.document.getElementById('traversal').textContent, /backend-has-no-ray-query/);
+    const activeGi = inspectNativeSponzaGi({
+      requestedMode: 'lumen-hwrt',
+      effectiveMode: 'lumen-hwrt',
+      gather: 'screen-probe',
+      fallbackReason: null,
+      active: true,
+      activePasses: ['lumen.hwrt.trace', 'lumen.hwrt.composite'],
+    });
+    preview.update({
+      ...update,
+      mode: 'screen-probe',
+      giState: activeGi.state,
+      hardwareRayTracing: true,
+      traversal: activeGi.traversal,
+      traversalFallback: activeGi.traversalFallback,
+    });
+    assert.match(preview.ui.document.getElementById('status').textContent, /GI: ready/);
+    assert.match(preview.ui.document.getElementById('traversal').textContent, /Hardware Ray Query/);
     preview.ui.resize(1600, 900, 2);
     verifyPanelToggle(preview, commands, errors);
   } finally { preview.ui.dispose(); }
@@ -136,7 +159,7 @@ test('startup cover shows measured concurrent phases and releases controls on a 
     startup.beginSceneFrames();
     now += 5000;
     startup.observeFrame({ presentationReady: true, qualified: false,
-      diffuseGi: { state: 'preparing', fieldState: 'ready' } }, now - 10, now);
+      gi: { active: false, state: 'preparing' } }, now - 10, now);
     const waiting = startup.snapshot();
     ui.updateStartup(waiting);
     assert.ok(ui.rendererUi.paint(now));
@@ -150,7 +173,7 @@ test('startup cover shows measured concurrent phases and releases controls on a 
 
     now += 750;
     startup.observeFrame({ presentationReady: true, qualified: true,
-      diffuseGi: { state: 'ready', fieldState: 'ready' } }, now - 20, now);
+      gi: { active: true, state: 'ready' } }, now - 20, now);
     const ready = startup.snapshot();
     ui.updateStartup(ready);
     assert.equal(ready.outcome, 'ready');

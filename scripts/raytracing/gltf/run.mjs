@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { create, globals } from '@forgeax/engine-dawn-node';
 import UPNG from 'upng-js';
+import { create, globals } from 'upstream-webgpu';
 import {
   attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
 } from '../../../packages/rhi-debug/dist/index.mjs';
-import * as gpu from '../../../packages/rhi-webgpu/dist/index.mjs';
+import * as gpu from '../../../packages/rhi-debug/dist/webgpu-adapter/index.mjs';
 import { renderGltf } from './render.mjs';
 
 Object.assign(globalThis, globals);

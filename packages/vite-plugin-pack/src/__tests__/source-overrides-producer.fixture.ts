@@ -2,14 +2,6 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  type BuildDdcInput,
-  DdcEntryStore,
-  type DdcHead,
-  DdcLifecycle,
-  ddcOutputDigest,
-  semanticBuildKey,
-} from '@forgeax/engine-ddc';
-import {
   ImporterRegistry,
   type ImportRunnerFs,
   projectImportPack,
@@ -17,6 +9,14 @@ import {
   type RunImportResult,
   runImport,
 } from '@forgeax/engine-import';
+import {
+  type BuildDdcInput,
+  DdcEntryStore,
+  type DdcHead,
+  DdcLifecycle,
+  ddcOutputDigest,
+  semanticBuildKey,
+} from '@forgeax/engine-pack/ddc';
 import type { Asset, ImportContext, ImportedAsset, SourceOverrideMap } from '@forgeax/engine-types';
 
 export const SOURCE_OVERRIDE_FIXTURE_GUID = '11111111-1111-4111-8111-111111111111';

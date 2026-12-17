@@ -1,10 +1,19 @@
 import type { AudioState } from '@forgeax/engine-audio';
 import type { World } from '@forgeax/engine-ecs';
+import type { Renderer, RenderInspection } from '@forgeax/engine-render';
 import { err } from '@forgeax/engine-types';
 import { makeAppError } from '../errors';
 import { createFramePacer, type FramePacer } from '../internal/frame-pacer';
+import { readRendererInspection } from './renderer-inspection';
 import { executionAudioReport, executionWorldReport } from './report';
-import type { ExecutionControl, ExecutionEngineHealth, ExecutionReport } from './types';
+import type {
+  ExecutionControl,
+  ExecutionEngineHealth,
+  ExecutionRendererInspectionOptions,
+  ExecutionRendererInspectionResult,
+  ExecutionReport,
+} from './types';
+import { readLocalGiDiagnostics } from './worker-configuration-bridge';
 import { serializableDetail } from './worker-error';
 
 export function cloneExecutionReport(report: ExecutionReport): ExecutionReport {
@@ -21,6 +30,7 @@ export interface LocalExecutionReportProviders {
   readonly audio?: () => AudioState;
   readonly world?: () => World['execution'];
   readonly frame?: () => ExecutionReport['frame'];
+  readonly renderer?: () => Renderer | undefined;
 }
 
 export function createLocalExecutionControl(
@@ -32,6 +42,11 @@ export function createLocalExecutionControl(
   return {
     framePacer,
     setFrameRateLimit: (framesPerSecond) => framePacer.setLimit(framesPerSecond),
+    readGiDiagnostics: () => readLocalGiDiagnostics(providers.renderer?.()),
+    inspectRenderer: <K extends keyof RenderInspection = keyof RenderInspection>(
+      options?: ExecutionRendererInspectionOptions<K>,
+    ): Promise<ExecutionRendererInspectionResult<Pick<RenderInspection, K>>> =>
+      Promise.resolve(readRendererInspection(providers.renderer?.(), options?.signal, options)),
     setEngineHealth: (health) => {
       current = { ...current, engine: { ...current.engine, health } };
     },

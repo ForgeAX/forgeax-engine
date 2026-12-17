@@ -3,12 +3,10 @@ import {
   buildFrameModel,
   decodeImage,
   decodeTape,
-  openReplay,
+  openReplayOnGpu,
   readbackImage,
-  replayDeviceRequest,
   toRgba8,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { afterAll, expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { compactTape } from '../../../runtime/src/__tests__/compact-tape.fixture';
@@ -72,7 +70,7 @@ export async function readyFrames(
   onTimeout?: () => Promise<void>,
 ) {
   const started = Date.now();
-  const deadline = started + 20000;
+  const deadline = started + Math.max(20000, frames * 1000);
   let completed = 0;
   let longestRenderMs = 0,
     longestCompletionMs = 0;
@@ -155,17 +153,12 @@ export async function verifyReplay(
       last?.attachments?.colorResolveViewHandleIds[0] ?? last?.attachments?.colorViewHandleIds[0];
     if (last === undefined || target === undefined) throw new Error('missing final output draw');
     milestonesMs.decoded = performance.now() - started;
-    const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    milestonesMs.adapter = performance.now() - started;
-    const device = (
-      await adapter.requestDevice(replayDeviceRequest(decoded, adapter.features, adapter.limits))
+    const opened = (
+      await openReplayOnGpu(decoded, navigator.gpu, {
+        beforeReplay: (device) => device.pushErrorScope('validation'),
+      })
     ).unwrap();
-    milestonesMs.device = performance.now() - started;
-    const nativeDevice = device.nativeDevice().unwrap();
-    nativeDevice.pushErrorScope('validation');
-    const replay = (
-      await openReplay(decoded, { device, createShaderModule: webgpu.createShaderModule })
-    ).unwrap();
+    const { replay, device: nativeDevice } = opened;
     milestonesMs.opened = performance.now() - started;
     try {
       const read = (await replay.readResourceAtWork(target, last.workIndex)).unwrap();
@@ -178,8 +171,7 @@ export async function verifyReplay(
       expect(validation?.message ?? null).toBeNull();
       milestonesMs.verified = performance.now() - started;
     } finally {
-      (await replay.dispose()).unwrap();
-      webgpu.disposeDevice(device);
+      (await opened.dispose()).unwrap();
       milestonesMs.disposed = performance.now() - started;
     }
     return { workCount: model.works.length, resourceCount: model.resources.length };

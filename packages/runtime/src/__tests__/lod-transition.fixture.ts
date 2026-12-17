@@ -17,7 +17,7 @@ import {
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import type { RendererHostAssembly } from '../renderer-host';
+import type { RendererHostAssembly } from '../internal-renderer-host-shim';
 import { compactTape } from './compact-tape.fixture';
 import { testAssets } from './helpers/runtime-assets';
 

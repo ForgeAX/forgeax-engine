@@ -6,13 +6,16 @@ use blitz_dom::node::{ImageData, RasterImageData, SpecialElementData};
 use blitz_dom::{DocumentConfig, Node, NodeData, NodeId, QualName, StyleThreading};
 use std::sync::Arc;
 pub mod canvas2d;
+pub mod oracle;
 #[cfg(test)]
 mod control_tests;
 #[cfg(test)]
 mod focus_tests;
 #[cfg(test)]
 mod form_tests;
-mod gpu;
+#[cfg(feature = "gpu-wgpu")]
+pub mod compositor;
+pub mod gpu;
 #[cfg(test)]
 mod image_tests;
 mod resources;
@@ -22,6 +25,8 @@ mod scroll_tests;
 mod text_tests;
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
+#[cfg(feature = "gpu-wgpu")]
+use blitz_paint::paint_scene_with_cache;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use cursor_icon::CursorIcon;
 use resources::Resources;
@@ -30,7 +35,7 @@ use serde::Serialize;
 #[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
 
-pub use canvas2d::{Canvas2D, register_canvas_font};
+pub use canvas2d::{Canvas2D, intern_shared_font_bytes, register_canvas_font, register_canvas_font_shared};
 
 fn name(local: &str, element: bool) -> QualName {
     QualName::new(
@@ -70,11 +75,21 @@ static STYLO_PARALLEL_RESOLVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new
 #[derive(Default, Clone, Copy, Debug)]
 pub struct UiPaintProfile {
     pub resolve_us: u64,
+    pub last_resolve_us: u64,
+    pub resolve_phases_us: [u32; 7],
+    pub stylo_phases_us: [u32; 6],
     pub paint_scene_us: u64,
     pub uploaded_image_bytes: u64,
     pub image_count: u32,
     pub dirty_paints: u64,
+    pub paint_attempts: u64,
 }
+
+/// Wire-format `borderRadius` sentinel emitted by `element_layer_rect` / `batch_geometry`
+/// when a `<canvas>` is visible (`CanvasPromotionState::Inline`) but must demote to inline
+/// UI painting because an opaque ancestor background, opacity < 1, filter, blend mode,
+/// clip-path, or transform prevents independent background-layer promotion.
+const CANVAS_LAYER_INLINE_BORDER_RADIUS: f64 = -1.0;
 
 #[cfg_attr(feature = "wasm", wasm_bindgen)]
 pub struct UiDocument {
@@ -84,21 +99,198 @@ pub struct UiDocument {
     #[cfg(feature = "gpu-wgpu")]
     gpu_image_cache: gpu::DirectGpuImageCache,
     #[cfg(feature = "gpu-wgpu")]
+    subtree_cache: gpu::SubtreeDisplayCache,
+    #[cfg(feature = "gpu-wgpu")]
+    compositor_state: compositor::UiCompositorState,
+    #[cfg(feature = "gpu-wgpu")]
     paint_profile: UiPaintProfile,
+    #[cfg(feature = "gpu-wgpu")]
+    last_vello_fingerprint: Option<u64>,
     time_ms: f64,
     dirty: bool,
     layout_resolved: bool,
     layout_version: u64,
     has_detached_candidates: bool,
+    styled_metadata_mask: u32,
+    oracle_config: oracle::UiOracleConfig,
 }
 
-fn parse_css_px(value: &str) -> f64 {
-    value
-        .split_whitespace()
-        .next()
-        .and_then(|tok| tok.strip_suffix("px").unwrap_or(tok).parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0)
+const TRACKED_SELECTOR_ATTRS: &[&str] = &[
+    "title",
+    "aria-valuenow",
+    "aria-valuemin",
+    "aria-valuemax",
+    "aria-valuetext",
+    "aria-label",
+    "aria-labelledby",
+    "aria-describedby",
+    "aria-live",
+    "aria-atomic",
+    "aria-relevant",
+    "aria-roledescription",
+    "aria-controls",
+    "aria-owns",
+    "aria-flowto",
+    "aria-errormessage",
+    "aria-details",
+    "aria-keyshortcuts",
+    "aria-placeholder",
+    "aria-colcount",
+    "aria-rowcount",
+    "aria-colindex",
+    "aria-rowindex",
+    "aria-posinset",
+    "aria-setsize",
+    "aria-level",
+    // Indices 26 and 27 guard undisplayed `<canvas>` width/height attribute mutations.
+    "width",
+    "height",
+];
+const NON_VISUAL_METADATA_ATTR_COUNT: usize = 26;
+
+#[inline]
+fn tracked_attr_bit(attr: &str) -> Option<(usize, u32)> {
+    TRACKED_SELECTOR_ATTRS
+        .iter()
+        .position(|&candidate| candidate == attr)
+        .map(|idx| (idx, 1u32 << idx))
+}
+
+#[inline]
+fn is_css_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Scans CSS or HTML bytes for `[<attr>` attribute selectors or `attr(<attr>` functions
+/// referencing any tracked non-visual metadata attribute or canvas dimension attribute.
+pub(crate) fn scan_css_metadata_attr_mask(bytes: &[u8]) -> u32 {
+    let mut mask = 0u32;
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        let candidate_start = if bytes[i] == b'[' {
+            Some(i + 1)
+        } else if (bytes[i] == b'a' || bytes[i] == b'A')
+            && i + 5 <= len
+            && bytes[i..i + 5].eq_ignore_ascii_case(b"attr(")
+            && (i == 0 || !is_css_ident_char(bytes[i - 1]))
+        {
+            Some(i + 5)
+        } else {
+            None
+        };
+        if let Some(mut start) = candidate_start {
+            while start < len && bytes[start].is_ascii_whitespace() {
+                start += 1;
+            }
+            let mut end = start;
+            while end < len && is_css_ident_char(bytes[end]) {
+                end += 1;
+            }
+            if end > start {
+                let ident = &bytes[start..end];
+                for (idx, attr) in TRACKED_SELECTOR_ATTRS.iter().enumerate() {
+                    if ident.len() == attr.len() && ident.eq_ignore_ascii_case(attr.as_bytes()) {
+                        mask |= 1u32 << idx;
+                        break;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    mask
+}
+
+/// CSS properties that cannot change any element's CSS box dimensions (`contentBoxSize`
+/// / `borderBoxSize`). Mutating these inline marks the document paint-dirty without
+/// incrementing `layout_version`, preventing spurious `ResizeObserver` re-measurement.
+fn is_non_layout_box_css_property(property: &str) -> bool {
+    let p = property.trim();
+    if p.starts_with("--") {
+        // Custom properties may feed `var()` inside layout rules; keep layout_version conservative.
+        return false;
+    }
+    matches!(
+        p.to_ascii_lowercase().as_str(),
+        "color"
+            | "background"
+            | "background-color"
+            | "background-image"
+            | "background-position"
+            | "background-position-x"
+            | "background-position-y"
+            | "background-size"
+            | "background-repeat"
+            | "background-clip"
+            | "background-origin"
+            | "opacity"
+            | "visibility"
+            | "box-shadow"
+            | "text-shadow"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-left-radius"
+            | "border-bottom-right-radius"
+            | "outline-color"
+            | "outline-style"
+            | "outline-offset"
+            | "fill"
+            | "stroke"
+            | "stroke-opacity"
+            | "fill-opacity"
+            | "caret-color"
+            | "accent-color"
+            | "filter"
+            | "backdrop-filter"
+            | "mix-blend-mode"
+            | "cursor"
+            | "pointer-events"
+            | "user-select"
+            | "clip-path"
+            | "will-change"
+            | "transform"
+            | "transform-origin"
+            | "translate"
+            | "rotate"
+            | "scale"
+            | "z-index"
+    )
+}
+
+#[cfg(feature = "gpu-wgpu")]
+struct PerfTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+#[cfg(feature = "gpu-wgpu")]
+impl PerfTimer {
+    #[inline]
+    fn now() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_us(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_micros() as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
 }
 
 impl UiDocument {
@@ -114,6 +306,20 @@ impl UiDocument {
             return Err("ui-invalid-node: expected an element".into());
         }
         Ok(node)
+    }
+
+    fn is_connected_to_document(&self, id: u64) -> bool {
+        let mut cursor = Some(NodeId::from_u64(id));
+        while let Some(node_id) = cursor {
+            let Some(node) = self.document.get_node(node_id) else {
+                return false;
+            };
+            if node.flags.is_in_document() {
+                return true;
+            }
+            cursor = node.parent.or(node.shadow_host_id());
+        }
+        false
     }
 
     fn check_insertion(&self, parent: u64, child: u64) -> Result<(), String> {
@@ -153,6 +359,30 @@ impl UiDocument {
     #[inline]
     fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.invalidate_layout();
+    }
+
+    /// Marks the document dirty for visual/paint or transform-only updates whose CSS
+    /// properties cannot change CSS box dimensions (`contentBoxSize` / `borderBoxSize`),
+    /// avoiding spurious `ResizeObserver` re-measurement cascades while still re-resolving
+    /// styles before paint.
+    #[inline]
+    fn mark_visual_dirty(&mut self) {
+        self.dirty = true;
+        self.layout_resolved = false;
+    }
+
+    /// Marks style/layout unresolved and defers setting `self.dirty` and bumping
+    /// `self.layout_version` to `resolve()`, so mutations with zero visible Stylo damage
+    /// (e.g. unstyled `data-*` attributes or changes inside `display: none` subtrees)
+    /// skip `paint_scene()` completely without running display-list recording.
+    #[inline]
+    fn mark_style_dirty(&mut self) {
+        self.layout_resolved = false;
+    }
+
+    #[inline]
+    fn invalidate_layout(&mut self) {
         self.layout_resolved = false;
         self.layout_version = self.layout_version.wrapping_add(1);
     }
@@ -166,11 +396,17 @@ impl UiDocument {
 
     fn resolve(&mut self) {
         if self.document.prune_expired_scrollbars() {
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
             self.mark_dirty();
         }
-        if self.layout_resolved {
+        if self.layout_resolved && !self.oracle_config.force_full_restyle_and_layout {
             return;
         }
+        self.apply_oracle_pre_resolve();
+        #[cfg(feature = "gpu-wgpu")]
+        let resolve_t0 = PerfTimer::now();
+        let before_layout_gen = self.document.layout_generation();
         // Stylo takes seconds. The public host clock and binding take milliseconds.
         // Serialize parallel Stylo traversal across multiple documents to avoid Stylo's
         // global rayon pool RefCell contention (blitz#430) while keeping multi-core speedup.
@@ -178,16 +414,55 @@ impl UiDocument {
         let _stylo_guard = STYLO_PARALLEL_RESOLVE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.document.resolve(self.time_ms / 1000.0);
+        self.dirty |= self.document.resolve_with_repaint(self.time_ms / 1000.0);
+        for _ in 0..8 {
+            if !self.resources.take_cached_delivery() {
+                break;
+            }
+            self.document.handle_messages();
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
+            self.dirty |= self.document.resolve_with_repaint(self.time_ms / 1000.0);
+            self.dirty = true;
+        }
         if self
             .document
             .get_focussed_node_id()
+            .filter(|id| {
+                self.document
+                    .get_node(*id)
+                    .is_some_and(|node| node.is_focussed())
+            })
             .is_some_and(|id| !self.document.can_focus(id))
         {
             self.document.clear_focus();
-            self.document.resolve(self.time_ms / 1000.0);
+            self.dirty |= self.document.resolve_with_repaint(self.time_ms / 1000.0);
+            self.dirty = true;
+        }
+        if self.document.layout_generation() != before_layout_gen {
+            self.layout_version = self.layout_version.wrapping_add(1);
+        }
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            let elapsed = resolve_t0.elapsed_us();
+            if elapsed >= self.paint_profile.last_resolve_us {
+                self.paint_profile.last_resolve_us = elapsed;
+                self.paint_profile.resolve_phases_us = self.document.last_resolve_phases_us();
+                self.paint_profile.stylo_phases_us = self.document.last_stylo_phases_us();
+            }
         }
         self.layout_resolved = true;
+    }
+
+    /// Releases cached URL fetch payloads and resets the persistent GPU UI image cache so
+    /// hidden screens (e.g. main menu / loading / previous scene art) do not remain pinned
+    /// in RAM or GPU VRAM across scene switches or OS memory-pressure trims.
+    pub fn clear_transient_caches(&mut self) -> usize {
+        let freed = self.resources.clear_cache();
+        #[cfg(feature = "gpu-wgpu")]
+        self.reset_gpu_image_cache();
+        self.dirty = true;
+        freed
     }
 }
 
@@ -222,7 +497,7 @@ impl UiDocument {
         let font_ctx = blitz_dom::build_font_ctx_with_family(
             &font,
             font_family.as_deref(),
-            cfg!(any(target_vendor = "apple", target_os = "android")),
+            cfg!(all(not(test), any(target_vendor = "apple", target_os = "android"))),
         )
         .map_err(|error| format!("ui-invalid-font: {error}"))?;
         let resources = Arc::new(Resources::default());
@@ -230,6 +505,13 @@ impl UiDocument {
         let style_threading = StyleThreading::Parallel;
         #[cfg(not(feature = "multithreading"))]
         let style_threading = StyleThreading::Sequential;
+        let oracle_config = oracle::UiOracleConfig::from_env();
+        #[cfg(feature = "gpu-wgpu")]
+        let mut compositor_state = compositor::UiCompositorState::new();
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            compositor_state.config.enabled = !oracle_config.disable_l2b_l3_compositor;
+        }
         Ok(Self {
             document: HtmlDocument::from_html(
                 html,
@@ -249,16 +531,30 @@ impl UiDocument {
             #[cfg(feature = "gpu-wgpu")]
             gpu_image_cache: gpu::DirectGpuImageCache::new(),
             #[cfg(feature = "gpu-wgpu")]
+            subtree_cache: gpu::SubtreeDisplayCache::new(),
+            #[cfg(feature = "gpu-wgpu")]
+            compositor_state,
+            #[cfg(feature = "gpu-wgpu")]
             paint_profile: UiPaintProfile::default(),
+            #[cfg(feature = "gpu-wgpu")]
+            last_vello_fingerprint: None,
             time_ms: 0.0,
             dirty: true,
             layout_resolved: false,
             layout_version: 1,
             has_detached_candidates: false,
+            styled_metadata_mask: scan_css_metadata_attr_mask(html.as_bytes()),
+            oracle_config,
         })
     }
 
     pub fn resource_requests(&mut self) -> Vec<u32> {
+        if self.resources.take_cached_delivery() {
+            self.document.handle_messages();
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
+            self.mark_dirty();
+        }
         if !self.layout_resolved {
             self.resolve();
         }
@@ -272,6 +568,8 @@ impl UiDocument {
     pub fn resource_response(&mut self, id: u32, bytes: Vec<u8>) -> Result<(), String> {
         self.resources.complete(id, Ok(bytes))?;
         self.document.handle_messages();
+        #[cfg(feature = "gpu-wgpu")]
+        self.clear_retained_paint_caches();
         self.mark_dirty();
         Ok(())
     }
@@ -279,6 +577,8 @@ impl UiDocument {
     pub fn resource_failed(&mut self, id: u32, message: String) -> Result<(), String> {
         self.resources.complete(id, Err(message))?;
         self.document.handle_messages();
+        #[cfg(feature = "gpu-wgpu")]
+        self.clear_retained_paint_caches();
         self.mark_dirty();
         Ok(())
     }
@@ -437,6 +737,9 @@ impl UiDocument {
         } else {
             blitz_dom::LocalName::from(attr)
         };
+        if name == blitz_dom::local_name!("style") && element.style_attr_dirty {
+            return Ok(element.serialized_style_attr().map(|c| c.into_owned()));
+        }
         Ok(element.attr(name).map(str::to_string))
     }
     pub fn attribute_names(&self, id: u64) -> Result<Vec<String>, String> {
@@ -455,6 +758,21 @@ impl UiDocument {
         attr: &str,
         value: Option<String>,
     ) -> Result<(), String> {
+        let lower = attr.to_ascii_lowercase();
+        let bump_layout_version = !(lower == "class"
+            || lower == "style"
+            || lower.starts_with("data-")
+            || lower.starts_with("aria-"));
+        self.set_attribute_inner(id, attr, value, bump_layout_version)
+    }
+
+    fn set_attribute_inner(
+        &mut self,
+        id: u64,
+        attr: &str,
+        value: Option<String>,
+        bump_layout_version: bool,
+    ) -> Result<(), String> {
         self.element(id)?;
         if attr.is_empty()
             || attr
@@ -463,7 +781,22 @@ impl UiDocument {
         {
             return Err("InvalidCharacterError: invalid attribute name".into());
         }
-        let attr = if self.element(id)?.element_data().unwrap().name.ns == blitz_dom::ns!(html) {
+        let in_doc = self.is_connected_to_document(id);
+        let (is_html_ns, is_canvas_el, is_undisplayed) = {
+            let node = self.element(id)?;
+            let el = node.element_data().unwrap();
+            let undisplayed = self.layout_resolved
+                && !self.dirty
+                && node
+                    .primary_styles()
+                    .is_none_or(|s| s.clone_display().is_none());
+            (
+                el.name.ns == blitz_dom::ns!(html),
+                &*el.name.local == "canvas",
+                undisplayed,
+            )
+        };
+        let attr = if is_html_ns {
             attr.to_ascii_lowercase()
         } else {
             attr.to_owned()
@@ -471,14 +804,70 @@ impl UiDocument {
         if self.attribute(id, &attr)? == value {
             return Ok(());
         }
+        let active_styled_mask = self.styled_metadata_mask | self.resources.styled_metadata_mask();
+        let skip_style_recompute = if !in_doc {
+            false
+        } else if let Some((idx, bit)) = tracked_attr_bit(&attr) {
+            if idx < NON_VISUAL_METADATA_ATTR_COUNT {
+                (active_styled_mask & bit) == 0
+            } else {
+                is_canvas_el && is_undisplayed && (active_styled_mask & bit) == 0
+            }
+        } else {
+            false
+        };
+        if skip_style_recompute {
+            if let Some(el) = self
+                .document
+                .get_node_mut(NodeId::from_u64(id))
+                .and_then(|node| node.element_data_mut())
+            {
+                let qname = name(&attr, false);
+                match value {
+                    Some(value) => el.attrs.set(qname, &value),
+                    None => {
+                        el.attrs.remove(&qname);
+                    }
+                }
+                return Ok(());
+            }
+        }
         let mut mutation = self.document.mutate();
         match value {
             Some(value) => mutation.set_attribute(NodeId::from_u64(id), name(&attr, false), &value),
             None => mutation.clear_attribute(NodeId::from_u64(id), name(&attr, false)),
         }
         drop(mutation);
-        self.mark_dirty();
+        if in_doc {
+            if bump_layout_version {
+                self.mark_dirty();
+            } else {
+                self.mark_style_dirty();
+            }
+        }
         Ok(())
+    }
+
+    pub fn show_modal(&mut self, id: u64) -> Result<bool, String> {
+        let dialog = self.element(id)?;
+        if self.tag_name(id)? != "dialog" || !dialog.flags.is_in_document() {
+            return Err("InvalidStateError: expected a connected dialog".into());
+        }
+        let node_id = NodeId::from_u64(id);
+        if self.document.modal_dialogs().contains(&node_id) {
+            return Ok(false);
+        }
+        if self.attribute(id, "open")?.is_some() {
+            return Err("InvalidStateError: dialog is already open non-modally".into());
+        }
+        self.set_attribute(id, "open", Some(String::new()))?;
+        self.document.set_dialog_modal(node_id, true);
+        self.mark_dirty();
+        Ok(true)
+    }
+
+    pub fn active_modal(&self) -> u64 {
+        self.document.active_modal_dialog().map_or(0, NodeId::as_u64)
     }
     pub fn insert(&mut self, parent: u64, child: u64, before: u64) -> Result<(), String> {
         self.check_insertion(parent, child)?;
@@ -488,6 +877,8 @@ impl UiDocument {
         if child == before {
             return Ok(());
         }
+        let touches_doc =
+            self.is_connected_to_document(parent) || self.is_connected_to_document(child);
         let mut mutation = self.document.mutate();
         mutation.remove_node(NodeId::from_u64(child));
         if before == 0 {
@@ -496,17 +887,22 @@ impl UiDocument {
             mutation.insert_nodes_before(NodeId::from_u64(before), &[NodeId::from_u64(child)]);
         }
         drop(mutation);
-        self.mark_dirty();
+        if touches_doc {
+            self.mark_dirty();
+        }
         Ok(())
     }
     pub fn remove(&mut self, id: u64) -> Result<(), String> {
         self.node(id)?;
+        let was_in_doc = self.is_connected_to_document(id);
         if id == self.root() {
             return Err("HierarchyRequestError: cannot remove document".into());
         }
         self.document.mutate().remove_node(NodeId::from_u64(id));
         self.has_detached_candidates = true;
-        self.mark_dirty();
+        if was_in_doc {
+            self.mark_dirty();
+        }
         Ok(())
     }
     pub fn text_content(&self, id: u64) -> Result<String, String> {
@@ -519,6 +915,22 @@ impl UiDocument {
         }
         if self.text_content(id)? == text {
             return Ok(());
+        }
+        let in_doc = self.is_connected_to_document(id);
+        let is_style_text = {
+            let node = self.node(id)?;
+            let is_style_el = node
+                .element_data()
+                .is_some_and(|el| &*el.name.local == "style");
+            let parent_is_style = node
+                .parent
+                .and_then(|pid| self.document.get_node(pid))
+                .and_then(|p| p.element_data())
+                .is_some_and(|el| &*el.name.local == "style");
+            is_style_el || parent_is_style
+        };
+        if is_style_text {
+            self.styled_metadata_mask |= scan_css_metadata_attr_mask(text.as_bytes());
         }
         // Fast path: mutate an existing single text child in place rather than tearing down
         // and recreating the child node via `replace_children`, which forces heavier Stylo/box
@@ -555,7 +967,15 @@ impl UiDocument {
             drop(mutation);
             self.has_detached_candidates = true;
         }
-        self.mark_dirty();
+        if in_doc {
+            if node_type == 3 || single_text_child.is_some() {
+                // In-place text updates resolve in `resolve()`, setting `dirty` only if
+                // visible damage occurred and bumping `layout_version` only if boxes changed.
+                self.mark_style_dirty();
+            } else {
+                self.mark_dirty();
+            }
+        }
         Ok(())
     }
     pub fn inner_html(&self, id: u64) -> Result<String, String> {
@@ -581,17 +1001,69 @@ impl UiDocument {
         if self.inner_html(id)? == html {
             return Ok(());
         }
+        let in_doc = self.is_connected_to_document(id);
+        self.styled_metadata_mask |= scan_css_metadata_attr_mask(html.as_bytes());
         self.document
             .mutate()
             .set_inner_html(NodeId::from_u64(id), html);
         self.has_detached_candidates = true;
-        self.mark_dirty();
+        if in_doc {
+            self.mark_dirty();
+        }
         Ok(())
     }
     pub fn style_value(&self, id: u64, property: &str) -> Result<String, String> {
+        self.element(id)?;
         Ok(self
             .document
-            .style_attr_get_property(&self.attribute(id, "style")?.unwrap_or_default(), property))
+            .get_style_property_value(NodeId::from_u64(id), property))
+    }
+    pub fn style_priority(&self, id: u64, property: &str) -> Result<String, String> {
+        self.element(id)?;
+        Ok(self
+            .document
+            .get_style_property_priority(NodeId::from_u64(id), property)
+            .to_owned())
+    }
+    /// In-place `PropertyDeclarationBlock` mutation with lazy `style` attribute serialization.
+    /// Returns `Ok(true)` if the declaration block actually changed.
+    pub fn set_style_prop(
+        &mut self,
+        id: u64,
+        property: &str,
+        value: &str,
+        priority: &str,
+    ) -> Result<bool, String> {
+        self.element(id)?;
+        if !priority.is_empty() && !priority.eq_ignore_ascii_case("important") {
+            return Ok(false);
+        }
+        let _ = is_non_layout_box_css_property(property);
+        let result = self.document.set_style_property_in_place(
+            NodeId::from_u64(id),
+            property,
+            value,
+            !priority.is_empty(),
+        );
+        if result == blitz_dom::StyleMutationResult::Changed {
+            if self.is_connected_to_document(id) {
+                self.mark_style_dirty();
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    /// In-place removal of an inline CSS property (or shorthand's longhands), returning its
+    /// previous canonical CSSOM value.
+    pub fn remove_style_prop(&mut self, id: u64, property: &str) -> Result<String, String> {
+        self.element(id)?;
+        let (result, old_val) = self
+            .document
+            .remove_style_property_in_place(NodeId::from_u64(id), property);
+        if result == blitz_dom::StyleMutationResult::Changed && self.is_connected_to_document(id) {
+            self.mark_style_dirty();
+        }
+        Ok(old_val)
     }
     pub fn set_style(
         &mut self,
@@ -600,17 +1072,7 @@ impl UiDocument {
         value: &str,
         priority: &str,
     ) -> Result<(), String> {
-        let previous = self.attribute(id, "style")?.unwrap_or_default();
-        if !priority.is_empty() && !priority.eq_ignore_ascii_case("important") {
-            return Ok(());
-        }
-        let next =
-            self.document
-                .style_attr_set_property(&previous, property, value, !priority.is_empty());
-        match next {
-            Some(next) => self.set_attribute(id, "style", Some(next)),
-            None => Ok(()),
-        }
+        self.set_style_prop(id, property, value, priority).map(|_| ())
     }
     pub fn computed_style(&mut self, id: u64, property: &str) -> Result<String, String> {
         self.element(id)?;
@@ -631,11 +1093,20 @@ impl UiDocument {
     pub fn set_viewport(&mut self, width: u32, height: u32, scale: f32) -> Result<(), String> {
         let mut viewport = viewport(width, height, scale)?;
         let previous = self.document.get_viewport();
+        if previous.window_size == (width, height) && previous.scale() == scale {
+            return Ok(());
+        }
         viewport.prefers_reduced_motion = previous.prefers_reduced_motion;
         viewport.safe_area_insets = previous.safe_area_insets;
         self.document.set_viewport(viewport);
+        #[cfg(feature = "gpu-wgpu")]
+        self.clear_retained_paint_caches();
         if let Some(Painter::Cpu(painter)) = self.painter.as_mut() {
             painter.resize(width, height);
+        }
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            self.last_vello_fingerprint = None;
         }
         self.mark_dirty();
         Ok(())
@@ -649,6 +1120,8 @@ impl UiDocument {
         if viewport.safe_area_insets != insets {
             viewport.safe_area_insets = insets;
             self.document.set_viewport(viewport);
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
             self.mark_dirty();
         }
         Ok(())
@@ -658,6 +1131,8 @@ impl UiDocument {
         if viewport.prefers_reduced_motion != reduce {
             viewport.prefers_reduced_motion = reduce;
             self.document.set_viewport(viewport);
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
             self.mark_dirty();
         }
     }
@@ -665,17 +1140,58 @@ impl UiDocument {
         if !time_ms.is_finite() || time_ms < self.time_ms {
             return Err("ui-invalid-clock: expected monotonic milliseconds".into());
         }
-        if time_ms != self.time_ms && self.document.is_animating() {
-            self.mark_dirty();
+        if time_ms != self.time_ms {
+            let prev_secs = self.time_ms / 1000.0;
+            let next_secs = time_ms / 1000.0;
+            let should_wake = if self.oracle_config.disable_animation_plateau_skip {
+                !self.layout_resolved || self.document.is_animating()
+            } else if !self.layout_resolved {
+                true
+            } else if let Some(wake_secs) = self.document.next_animation_wake_secs(prev_secs) {
+                next_secs >= wake_secs || wake_secs <= prev_secs
+            } else {
+                false
+            };
+            if should_wake {
+                // Do not eagerly bump `layout_version`: `resolve()` bumps it via `layout_generation`
+                // only if an active CSS animation actually triggers layout-affecting damage.
+                self.layout_resolved = false;
+                if self.oracle_config.disable_animation_plateau_skip {
+                    self.dirty = true;
+                }
+            }
         }
         self.time_ms = time_ms;
         Ok(())
     }
+    /// Whether the document requires an immediate frame tick (dirty DOM/style or actively
+    /// interpolating non-plateau animation/transition/scroll).
+    pub fn needs_clock_tick(&self) -> bool {
+        if self.oracle_config.disable_animation_plateau_skip {
+            return self.is_dirty() || self.document.is_animating();
+        }
+        self.is_dirty() || self.document.needs_clock_tick_at(self.time_ms / 1000.0)
+    }
+    /// Earliest host timestamp in milliseconds at which an active animation/transition exits its
+    /// current constant plateau or delay window (`f64::INFINITY` when completely idle).
+    pub fn next_animation_wake_ms(&self) -> f64 {
+        if self.is_dirty()
+            || (self.oracle_config.disable_animation_plateau_skip && self.document.is_animating())
+        {
+            return self.time_ms;
+        }
+        match self.document.next_animation_wake_secs(self.time_ms / 1000.0) {
+            Some(wake_secs) if wake_secs.is_finite() => (wake_secs * 1000.0).max(self.time_ms),
+            Some(_) => f64::INFINITY,
+            None => f64::INFINITY,
+        }
+    }
     pub fn show_validation_message(&mut self, id: u64, message: &str) -> Result<(), String> {
         self.element(id)?;
         self.resolve();
-        self.document
-            .show_validation_message(NodeId::from_u64(id), message);
+        let node_id = NodeId::from_u64(id);
+        self.document.show_validation_message(node_id, message);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -691,6 +1207,7 @@ impl UiDocument {
             .map_or(0, |id| id.as_u64())
     }
     pub fn focus(&mut self, id: u64, by_pointer: bool) -> Result<(), String> {
+        let prev = self.document.get_focussed_node_id();
         if id == 0 {
             self.document.clear_focus();
         } else {
@@ -702,7 +1219,13 @@ impl UiDocument {
                 self.document.set_focus_to(NodeId::from_u64(id));
             }
         }
-        self.mark_dirty();
+        if let Some(prev_id) = prev {
+            self.document.bump_paint_version_ancestors(prev_id);
+        }
+        if id != 0 {
+            self.document.bump_paint_version_ancestors(NodeId::from_u64(id));
+        }
+        self.mark_visual_dirty();
         Ok(())
     }
     pub fn select_input_text(&mut self, id: u64) -> Result<bool, String> {
@@ -721,12 +1244,18 @@ impl UiDocument {
         }
         self.document
             .with_text_input(node_id, |mut driver| driver.select_all());
-        self.mark_dirty();
+        self.document.bump_paint_version_ancestors(node_id);
+        self.mark_visual_dirty();
         Ok(true)
     }
     pub fn keyboard_focus(&mut self) {
         let changed = self.document.use_keyboard_focus();
-        self.mark_dirty_if(changed);
+        if changed {
+            if let Some(focused_id) = self.document.get_focussed_node_id() {
+                self.document.bump_paint_version_ancestors(focused_id);
+            }
+            self.mark_visual_dirty();
+        }
     }
     pub fn set_hover(&mut self, id: u64) -> Result<(), String> {
         self.update_hover(id, None)
@@ -740,7 +1269,9 @@ impl UiDocument {
             self.element(id)?;
         }
         let hover_changed = self.document.set_hover_element(target);
-        self.mark_dirty_if(hover_changed);
+        if hover_changed {
+            self.mark_visual_dirty();
+        }
         let stepper = position
             .filter(|_| target.and_then(|id| self.document.get_node(id))
                 .is_some_and(|node| node.number_stepper_rect().is_some()))
@@ -748,7 +1279,12 @@ impl UiDocument {
             .filter(|hit| Some(hit.node_id) == target)
             .and_then(|hit| self.document.number_stepper_part(&hit));
         let stepper_changed = self.document.set_number_stepper_hover(stepper);
-        self.mark_dirty_if(stepper_changed);
+        if stepper_changed {
+            if let Some(tid) = target {
+                self.document.bump_paint_version_ancestors(tid);
+            }
+            self.mark_visual_dirty();
+        }
         Ok(())
     }
     pub fn set_active(&mut self, id: u64) -> Result<(), String> {
@@ -758,15 +1294,21 @@ impl UiDocument {
         let active_changed = self
             .document
             .set_active_element((id != 0).then(|| NodeId::from_u64(id)));
-        self.mark_dirty_if(active_changed);
+        if active_changed {
+            self.mark_visual_dirty();
+        }
         Ok(())
     }
     /// Returns `[padLeft, padTop, contentWidth, contentHeight, borderWidth, borderHeight, isVertical]`
     /// in one native call after resolving layout at most once per dirty revision.
-    pub fn resize_box_metrics(&mut self, id: u64) -> Result<Vec<f64>, String> {
-        self.element(id)?;
-        self.resolve();
-        let node = self.node(id)?;
+    fn compute_resize_box_metrics_with_rect(
+        &self,
+        id: u64,
+        rect_opt: Option<blitz_dom::BoundingRect>,
+    ) -> [f64; 7] {
+        let Ok(node) = self.node(id) else {
+            return [0.0; 7];
+        };
         let node_id = NodeId::from_u64(id);
         let client_w = if node.has_boxes() {
             f64::from(node.client_width())
@@ -778,20 +1320,19 @@ impl UiDocument {
         } else {
             0.0
         };
-        let has_box = self
-            .document
-            .get_client_bounding_rect(node_id)
-            .is_some_and(|r| r.width != 0.0 || r.height != 0.0);
-        let (pad_l, pad_t, pad_r, pad_b, brd_l, brd_r, brd_t, brd_b) = if has_box {
+        let has_box = rect_opt.is_some_and(|r| r.width != 0.0 || r.height != 0.0);
+        let (pad_l, pad_t, pad_r, pad_b, brd_l, brd_r, brd_t, brd_b) = if has_box && node.has_boxes() {
+            let fl = node.final_layout();
+            let zoom = f64::from(node.effective_zoom());
             (
-                parse_css_px(&self.document.resolved_style_value(node_id, "padding-left")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "padding-top")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "padding-right")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "padding-bottom")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "border-left-width")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "border-right-width")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "border-top-width")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "border-bottom-width")),
+                f64::from(fl.padding.left) / zoom,
+                f64::from(fl.padding.top) / zoom,
+                f64::from(fl.padding.right) / zoom,
+                f64::from(fl.padding.bottom) / zoom,
+                f64::from(fl.border.left) / zoom,
+                f64::from(fl.border.right) / zoom,
+                f64::from(fl.border.top) / zoom,
+                f64::from(fl.border.bottom) / zoom,
             )
         } else {
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -800,18 +1341,78 @@ impl UiDocument {
         let content_h = (client_h - pad_t - pad_b).max(0.0);
         let border_w = client_w + brd_l + brd_r;
         let border_h = client_h + brd_t + brd_b;
-        let vertical = if self
-            .document
-            .resolved_style_value(node_id, "writing-mode")
-            .starts_with("vertical")
-        {
+        let vertical = if has_box && self.document.is_vertical_writing_mode(node_id) {
             1.0
         } else {
             0.0
         };
-        Ok(vec![
-            pad_l, pad_t, content_w, content_h, border_w, border_h, vertical,
-        ])
+        [pad_l, pad_t, content_w, content_h, border_w, border_h, vertical]
+    }
+
+    pub fn resize_box_metrics(&mut self, id: u64) -> Result<Vec<f64>, String> {
+        self.element(id)?;
+        self.resolve();
+        let rect_opt = self.document.get_client_bounding_rect(NodeId::from_u64(id));
+        Ok(self.compute_resize_box_metrics_with_rect(id, rect_opt).to_vec())
+    }
+
+    /// Resolves layout once and packs 14 `f64` values per requested element:
+    /// `[pad_l, pad_t, content_w, content_h, border_w, border_h, vertical,
+    ///   layer_x, layer_y, layer_w, layer_h, layer_border_radius, viewport_w, viewport_h]`.
+    pub fn batch_geometry(&mut self, ids: &[u64]) -> Vec<f64> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        self.resolve();
+        let viewport = self.document.get_viewport();
+        let scale = f64::from(viewport.scale());
+        let viewport_w = f64::from(viewport.window_size.0);
+        let viewport_h = f64::from(viewport.window_size.1);
+        let mut out = Vec::with_capacity(ids.len() * 14);
+        for &id in ids {
+            let node_id = NodeId::from_u64(id);
+            let rect_opt = self
+                .element(id)
+                .ok()
+                .and_then(|_| self.document.get_client_bounding_rect(node_id));
+            let resize = self.compute_resize_box_metrics_with_rect(id, rect_opt);
+            out.extend_from_slice(&resize);
+            if let Some(rect) = rect_opt.filter(|r| r.width > 0.0 && r.height > 0.0) {
+                match self.document.canvas_promotion_state(node_id) {
+                    blitz_dom::CanvasPromotionState::Hidden => {
+                        out.extend_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, viewport_w, viewport_h])
+                    }
+                    blitz_dom::CanvasPromotionState::Inline => out.extend_from_slice(&[
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        CANVAS_LAYER_INLINE_BORDER_RADIUS,
+                        viewport_w,
+                        viewport_h,
+                    ]),
+                    blitz_dom::CanvasPromotionState::Promotable => {
+                        let br_css = self.document.resolved_promoted_canvas_radius_px(
+                            node_id,
+                            rect.width as f32,
+                            rect.height as f32,
+                        );
+                        out.extend_from_slice(&[
+                            rect.x * scale,
+                            rect.y * scale,
+                            rect.width * scale,
+                            rect.height * scale,
+                            br_css * scale,
+                            viewport_w,
+                            viewport_h,
+                        ]);
+                    }
+                }
+            } else {
+                out.extend_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, viewport_w, viewport_h]);
+            }
+        }
+        out
     }
     pub fn scroll_metrics(&mut self, id: u64) -> Result<Vec<f64>, String> {
         self.element(id)?;
@@ -823,7 +1424,7 @@ impl UiDocument {
         let offset = if id == self.document_element() {
             self.document.viewport_scroll()
         } else {
-            node.scroll_position()
+            node.scroll_position_css()
         };
         Ok(vec![
             offset.x,
@@ -842,12 +1443,14 @@ impl UiDocument {
             return Err("ui-invalid-coordinate: expected finite coordinates".into());
         }
         self.resolve();
+        let node_id = NodeId::from_u64(id);
         self.document.scroll_to(
-            NodeId::from_u64(id),
+            node_id,
             x,
             y,
             blitz_dom::ScrollBehavior::Instant,
         );
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -878,6 +1481,9 @@ impl UiDocument {
             block,
             inline,
         );
+        for &cid in &changed {
+            self.document.bump_paint_version_ancestors(cid);
+        }
         self.mark_dirty_if(!changed.is_empty());
         Ok(changed.into_iter().map(NodeId::as_u64).collect())
     }
@@ -895,6 +1501,12 @@ impl UiDocument {
             .scroll_node_by_has_changed(NodeId::from_u64(id), -x, -y, |event| {
                 changed.push(event.target.as_u64())
             });
+        for &cid in &changed {
+            self.document.bump_paint_version_ancestors(NodeId::from_u64(cid));
+        }
+        if scrolled && changed.is_empty() {
+            self.document.bump_paint_version_ancestors(NodeId::from_u64(id));
+        }
         self.mark_dirty_if(scrolled);
         Ok(changed)
     }
@@ -917,6 +1529,10 @@ impl UiDocument {
         if phase == "cancel" {
             let a = self.document.end_scrollbar_drag();
             let b = self.document.update_scrollbar_hover_at(None);
+            if a || b {
+                #[cfg(feature = "gpu-wgpu")]
+                self.clear_retained_paint_caches();
+            }
             self.mark_dirty_if(a || b);
             return Ok(None);
         }
@@ -926,36 +1542,45 @@ impl UiDocument {
         let point = (x + viewport_scroll.x as f32, y + viewport_scroll.y as f32);
         let hit = self.document.select_popup_hit(f64::from(x), f64::from(y)).is_none().then_some(point);
         let mut changed = Vec::new();
+        let dirty;
         let consumed = match phase {
             "down" => {
                 let hovered = self.document.update_scrollbar_hover_at(hit);
                 let captured = hit.is_some_and(|(x, y)| self.document.begin_scrollbar_drag(x, y));
-                self.mark_dirty_if(hovered || captured);
+                dirty = hovered || captured;
                 captured
             }
             "move" if self.document.scrollbar_drag_target().is_some() => {
                 let dragged = self.document.drag_scrollbar(point.0, point.1, &mut |event| {
                     changed.push(event.target.as_u64());
                 });
-                self.mark_dirty_if(dragged);
+                dirty = dragged;
                 true
             }
             "move" => {
                 let hovered = self.document.update_scrollbar_hover_at(hit);
-                self.mark_dirty_if(hovered);
+                dirty = hovered;
                 false
             }
             "up" => {
                 let captured = self.document.end_scrollbar_drag();
                 let hovered = self.document.update_scrollbar_hover_at(hit);
-                self.mark_dirty_if(captured || hovered);
+                dirty = captured || hovered;
                 captured
             }
             _ => return Err("ui-invalid-pointer-phase: expected down, move, up or cancel".into()),
         };
+        if dirty {
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
+            self.mark_dirty();
+        }
         Ok(consumed.then_some(changed))
     }
-    pub fn focused(&self) -> u64 {
+    pub fn focused(&mut self) -> u64 {
+        if self.document.get_focussed_node_id().is_some() {
+            self.resolve();
+        }
         self.document
             .get_focussed_node_id()
             .filter(|id| {
@@ -998,8 +1623,12 @@ impl UiDocument {
             .ok_or_else(|| "ui-invalid-node: expected select".into())
     }
     pub fn set_select_index(&mut self, id: u64, index: i32) -> Result<(), String> {
-        self.select_index(id)?;
-        self.document.set_select_index(NodeId::from_u64(id), index);
+        if self.select_index(id)? == index {
+            return Ok(());
+        }
+        let node_id = NodeId::from_u64(id);
+        self.document.set_select_index(node_id, index);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -1010,16 +1639,21 @@ impl UiDocument {
             .ok_or_else(|| "ui-invalid-node: expected option".into())
     }
     pub fn set_option_selected(&mut self, id: u64, selected: bool) -> Result<(), String> {
-        self.option_selected(id)?;
-        self.document
-            .set_option_selected(NodeId::from_u64(id), selected);
+        if self.option_selected(id)? == selected {
+            return Ok(());
+        }
+        let node_id = NodeId::from_u64(id);
+        self.document.set_option_selected(node_id, selected);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
     pub fn select_key(&mut self, id: u64, key: &str) -> Result<bool, String> {
         self.select_index(id)?;
         self.resolve();
-        let changed = self.document.select_key(NodeId::from_u64(id), key);
+        let node_id = NodeId::from_u64(id);
+        let changed = self.document.select_key(node_id, key);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(changed)
     }
@@ -1035,15 +1669,17 @@ impl UiDocument {
             return Err("ui-invalid-pointer: expected finite coordinates".into());
         }
         self.resolve();
-        let changed = self
-            .document
-            .select_pointer(NodeId::from_u64(id), x, y, commit);
+        let node_id = NodeId::from_u64(id);
+        let changed = self.document.select_pointer(node_id, x, y, commit);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(changed)
     }
     pub fn select_close(&mut self, id: u64) -> Result<(), String> {
         self.select_index(id)?;
-        self.document.select_close(NodeId::from_u64(id));
+        let node_id = NodeId::from_u64(id);
+        self.document.select_close(node_id);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -1054,9 +1690,12 @@ impl UiDocument {
             .ok_or_else(|| "ui-invalid-node: expected a checkbox or radio input".into())
     }
     pub fn set_input_checked(&mut self, id: u64, checked: bool) -> Result<(), String> {
-        self.input_checked(id)?;
-        self.document
-            .set_input_checked(NodeId::from_u64(id), checked);
+        if self.input_checked(id)? == checked {
+            return Ok(());
+        }
+        let node_id = NodeId::from_u64(id);
+        self.document.set_input_checked(node_id, checked);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -1073,7 +1712,9 @@ impl UiDocument {
         if self.input_value(id)? == value {
             return Ok(());
         }
-        self.document.set_input_value(NodeId::from_u64(id), value);
+        let node_id = NodeId::from_u64(id);
+        self.document.set_input_value(node_id, value);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -1089,6 +1730,8 @@ impl UiDocument {
         if !self.document.reset_form(NodeId::from_u64(id)) {
             return Err("ui-invalid-node: expected a form".into());
         }
+        #[cfg(feature = "gpu-wgpu")]
+        self.clear_retained_paint_caches();
         self.mark_dirty();
         Ok(())
     }
@@ -1211,6 +1854,9 @@ impl UiDocument {
             return Ok(false);
         }
         let accepted = self.document.set_input_text(node_id, value);
+        if accepted {
+            self.document.bump_paint_version_ancestors(node_id);
+        }
         self.mark_dirty_if(accepted);
         Ok(accepted)
     }
@@ -1233,8 +1879,9 @@ impl UiDocument {
     pub fn set_input_selection(&mut self, id: u64, anchor: u32, caret: u32) -> Result<(), String> {
         self.element(id)?;
         self.resolve();
+        let node_id = NodeId::from_u64(id);
         self.document
-            .with_text_input(NodeId::from_u64(id), |mut driver| {
+            .with_text_input(node_id, |mut driver| {
                 let raw = driver.editor.raw_text();
                 let byte_index = |units: u32| {
                     let mut position = 0;
@@ -1249,7 +1896,8 @@ impl UiDocument {
                 let (anchor, caret) = (byte_index(anchor), byte_index(caret));
                 driver.select_byte_range(anchor, caret);
             });
-        self.mark_dirty();
+        self.document.bump_paint_version_ancestors(node_id);
+        self.mark_visual_dirty();
         Ok(())
     }
     pub fn input_bad_input(&self, id: u64) -> Result<bool, String> {
@@ -1266,17 +1914,45 @@ impl UiDocument {
             return Ok(0);
         }
         let doc_root = self.document.root_node().id;
-        let mut template_roots = std::collections::HashSet::new();
+        #[derive(Default)]
+        struct IdHasher(u64);
+        impl std::hash::Hasher for IdHasher {
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            #[inline]
+            fn write(&mut self, bytes: &[u8]) {
+                let mut h = self.0;
+                for &b in bytes {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                }
+                self.0 = h;
+            }
+            #[inline]
+            fn write_u64(&mut self, i: u64) {
+                self.0 = i.wrapping_mul(0x517cc1b727220a95);
+            }
+        }
+        type IdBuildHasher = std::hash::BuildHasherDefault<IdHasher>;
+        let mut template_roots: std::collections::HashSet<NodeId, IdBuildHasher> =
+            std::collections::HashSet::with_hasher(IdBuildHasher::default());
         template_roots.insert(doc_root);
+        let mut roots: std::collections::HashSet<NodeId, IdBuildHasher> =
+            std::collections::HashSet::with_capacity_and_hasher(
+                retained.len() + 8,
+                IdBuildHasher::default(),
+            );
+        roots.insert(doc_root);
         for (_, node) in self.document.tree().iter() {
             if let Some(contents) = node
                 .element_data()
                 .and_then(|element| element.template_contents)
             {
                 template_roots.insert(contents);
+                roots.insert(contents);
             }
         }
-        let mut roots = template_roots.clone();
         for &raw in retained {
             let Ok(mut node) = self.node(raw) else {
                 // JS WeakRefs to nodes replaced by innerHTML/textContent may stay alive until GC.
@@ -1321,10 +1997,10 @@ impl UiDocument {
     /// Empty means unchanged. Otherwise wasm-bindgen copies the complete RGBA
     /// buffer into JS-owned bytes; no Rust pointer survives across modules.
     pub fn paint(&mut self) -> Result<Vec<u8>, String> {
+        self.resolve();
         if !self.dirty {
             return Ok(vec![]);
         }
-        self.resolve();
         let viewport = self.document.get_viewport();
         let width = viewport.window_size.0;
         let height = viewport.window_size.1;
@@ -1381,6 +2057,7 @@ impl UiDocument {
     /// Owns only CPU preparation bytes. The Renderer owns device, textures and submission.
     #[cfg(feature = "wasm")]
     pub fn paint_gpu(&mut self) -> Result<JsValue, String> {
+        self.resolve();
         if !self.dirty {
             return Ok(JsValue::NULL);
         }
@@ -1397,8 +2074,12 @@ impl UiDocument {
         if font.is_empty() {
             return Ok(());
         }
-        canvas2d::register_canvas_font(font.clone());
-        let decoded = blitz_dom::decode_font_bytes(&font).into_owned();
+        let decoded = match blitz_dom::decode_font_bytes(&font) {
+            std::borrow::Cow::Borrowed(_) => font,
+            std::borrow::Cow::Owned(v) => v,
+        };
+        let shared = canvas2d::intern_shared_font_bytes(decoded);
+        canvas2d::register_canvas_font_shared(shared.clone());
         let _ = self.document.take_resource_errors();
         self.document
             .load_resource(blitz_dom::net::ResourceLoadResponse {
@@ -1406,7 +2087,7 @@ impl UiDocument {
                 node_id: None,
                 resolved_url: None,
                 result: Ok(blitz_dom::net::Resource::Font(
-                    decoded.into(),
+                    blitz_traits::net::Bytes::from_owner(canvas2d::SharedFontBytes(shared)),
                     blitz_dom::net::FontFaceOverrides {
                         family_name,
                         ..Default::default()
@@ -1416,6 +2097,8 @@ impl UiDocument {
         if let Some((_, msg)) = self.document.take_resource_errors().into_iter().next() {
             return Err(format!("ui-invalid-font: {msg}"));
         }
+        #[cfg(feature = "gpu-wgpu")]
+        self.clear_retained_paint_caches();
         self.mark_dirty();
         Ok(())
     }
@@ -1441,10 +2124,11 @@ impl UiDocument {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.dirty || !self.layout_resolved
     }
 
-    pub fn layout_version(&self) -> f64 {
+    pub fn layout_version(&mut self) -> f64 {
+        self.resolve();
         self.layout_version as f64
     }
 
@@ -1462,7 +2146,8 @@ impl UiDocument {
             .ok_or_else(|| "ui-invalid-node: expected an element".to_owned())?;
         if promoted && matches!(element.special_data, SpecialElementData::Image(_)) {
             element.special_data = SpecialElementData::None;
-            self.mark_dirty();
+            self.document.bump_paint_version_ancestors(node_id);
+            self.mark_visual_dirty();
         }
         Ok(())
     }
@@ -1471,34 +2156,41 @@ impl UiDocument {
     /// physical width and height of the UI viewport that owns that box.
     pub fn element_layer_rect(&mut self, id: u64) -> Result<Vec<f64>, String> {
         self.element(id)?;
+        if self.dirty {
+            self.resolve();
+        }
         let viewport = self.document.get_viewport();
         let scale = f64::from(viewport.scale());
         let (viewport_width, viewport_height) = viewport.window_size;
         let node_id = NodeId::from_u64(id);
-        let rect_opt = match self.document.get_client_bounding_rect(node_id) {
-            Some(r) => Some(r),
-            None if self.dirty => {
-                self.resolve();
-                self.document.get_client_bounding_rect(node_id)
-            }
-            None => None,
-        };
-        let Some(rect) = rect_opt else {
+        let Some(rect) = self.document.get_client_bounding_rect(node_id) else {
             return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0, viewport_width.into(), viewport_height.into()]);
         };
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0, viewport_width.into(), viewport_height.into()]);
         }
-        // Parse resolved border-top-left-radius if present (px).
-        let br_str = self
-            .document
-            .resolved_style_value(node_id, "border-top-left-radius");
-        let br_css: f64 = br_str
-            .split_whitespace()
-            .next()
-            .and_then(|tok| tok.strip_suffix("px").unwrap_or(tok).parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
+        match self.document.canvas_promotion_state(node_id) {
+            blitz_dom::CanvasPromotionState::Hidden => {
+                return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0, viewport_width.into(), viewport_height.into()]);
+            }
+            blitz_dom::CanvasPromotionState::Inline => {
+                return Ok(vec![
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    CANVAS_LAYER_INLINE_BORDER_RADIUS,
+                    viewport_width.into(),
+                    viewport_height.into(),
+                ]);
+            }
+            blitz_dom::CanvasPromotionState::Promotable => {}
+        }
+        let br_css = self.document.resolved_promoted_canvas_radius_px(
+            node_id,
+            rect.width as f32,
+            rect.height as f32,
+        );
         Ok(vec![
             rect.x * scale,
             rect.y * scale,
@@ -1517,8 +2209,11 @@ impl UiDocument {
         let node_id = NodeId::from_u64(id);
         let node = self.document.get_node_mut(node_id)
             .ok_or("ui-stale-node: node identity is no longer live")?;
-        if !node.element_data().is_some_and(|element| element.name.local == blitz_dom::local_name!("canvas")) {
-            return Err("ui-invalid-node: expected a canvas element".into());
+        if !node.element_data().is_some_and(|element| {
+            element.name.local == blitz_dom::local_name!("canvas")
+                || element.name.local == blitz_dom::local_name!("video")
+        }) {
+            return Err("ui-invalid-node: expected a canvas or video element".into());
         }
         if texture != 0 && (width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32) {
             return Err("ui-invalid-canvas-image: invalid texture dimensions".into());
@@ -1528,12 +2223,20 @@ impl UiDocument {
             if !matches!(element.special_data, SpecialElementData::Canvas(_)) { return Ok(()); }
             SpecialElementData::None
         } else {
+            if let SpecialElementData::Canvas(ref prev) = element.special_data {
+                if prev.custom_paint_source_id == u64::from(texture)
+                    && prev.texture_size == Some([width, height])
+                {
+                    return Ok(());
+                }
+            }
             SpecialElementData::Canvas(blitz_dom::node::CanvasData {
                 custom_paint_source_id: u64::from(texture),
                 texture_size: Some([width, height]),
             })
         };
-        self.mark_dirty();
+        self.document.bump_paint_version_ancestors(node_id);
+        self.mark_visual_dirty();
         Ok(())
     }
 
@@ -1559,31 +2262,192 @@ impl UiDocument {
         let element = node
             .element_data_mut()
             .ok_or_else(|| "ui-invalid-node: expected an element".to_owned())?;
+        let mut same_size = false;
+        if let SpecialElementData::Image(img) = &element.special_data {
+            if let ImageData::Raster(prev) = img.as_ref() {
+                if prev.width == width && prev.height == height {
+                    if prev.data.as_ref() == rgba.as_ref() {
+                        // Identical pixel bytes: skip marking dirty so Vello GPU avoids full-screen redraw.
+                        return Ok(());
+                    }
+                    same_size = true;
+                }
+            }
+        }
         element.special_data =
             SpecialElementData::Image(Box::new(ImageData::Raster(RasterImageData::new(
                 width, height, rgba,
             ))));
-        self.mark_dirty();
+        self.document.bump_paint_version_ancestors(node_id);
+        if same_size && self.layout_resolved {
+            // Fixed-size canvas pixel updates never change CSS layout; skip full Stylo/Taffy resolve.
+            self.dirty = true;
+        } else {
+            self.mark_dirty();
+        }
         Ok(())
     }
 }
 
 #[cfg(feature = "gpu-wgpu")]
-pub use gpu::DirectGpuImages;
+pub use gpu::{DirectGpuBackdropBlurRect, DirectGpuImages};
 #[cfg(feature = "gpu-wgpu")]
 pub use vello_gpu;
 
 #[cfg(feature = "gpu-wgpu")]
 impl UiDocument {
-    /// Returns the most recent paint phase timing profile (`resolve_us`, `paint_scene_us`,
-    /// `uploaded_image_bytes`, `image_count`, `dirty_paints`).
+    /// Returns the last recorded paint timings and cumulative attempt and queue counts.
     pub fn last_paint_profile(&self) -> UiPaintProfile {
         self.paint_profile
+    }
+
+    /// Returns the peak resolve profile since the last call and resets the peak window.
+    pub fn take_peak_paint_profile(&mut self) -> UiPaintProfile {
+        let p = self.paint_profile;
+        self.paint_profile.last_resolve_us = 0;
+        self.paint_profile.resolve_phases_us = [0; 7];
+        self.paint_profile.stylo_phases_us = [0; 6];
+        p
     }
 
     #[cfg(feature = "gpu-wgpu")]
     pub fn reset_gpu_image_cache(&mut self) {
         self.gpu_image_cache.clear();
+        self.clear_retained_paint_caches();
+        self.compositor_state.reset();
+        self.last_vello_fingerprint = None;
+    }
+
+    /// Enables or disables L2-B 512x512 Sparse Tile Picture Cache + L3 Property-Tree Compositor.
+    /// Setting `enabled = false` switches `UiDocument` into W8 Golden Oracle full-screen mode.
+    #[cfg(feature = "gpu-wgpu")]
+    #[inline]
+    pub(crate) fn clear_retained_paint_caches(&mut self) {
+        self.subtree_cache.clear();
+        #[cfg(feature = "gpu-wgpu")]
+        self.compositor_state.clear_subtree_caches();
+    }
+
+    pub fn set_l2b_compositor_enabled(&mut self, enabled: bool) {
+        if self.compositor_state.config.enabled != enabled {
+            self.compositor_state.config.enabled = enabled;
+            self.compositor_state.reset();
+            self.clear_retained_paint_caches();
+            self.last_vello_fingerprint = None;
+            self.mark_dirty();
+        }
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn is_l2b_compositor_enabled(&self) -> bool {
+        self.compositor_state.config.enabled
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn is_l2b_compositor_active(&self) -> bool {
+        self.compositor_state.config.enabled && self.compositor_state.last_frame_used_compositor
+    }
+
+    /// Configures L3 Layerization hard budgets (max promoted layer count and max layer VRAM bytes).
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn set_compositor_layer_budget(&mut self, max_layers: usize, max_vram_bytes: usize) {
+        self.compositor_state.config.max_promoted_layers = max_layers;
+        self.compositor_state.config.max_layer_vram_bytes = max_vram_bytes;
+        self.mark_dirty();
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn last_compositor_diagnostics(&self) -> compositor::UiCompositorDiagnostics {
+        self.compositor_state.diagnostics.clone()
+    }
+
+    /// Resolves layout and records an L2-B 512x512 Sparse Tile + L3 Property-Tree Compositor frame
+    /// (or falls back to full-screen `UiDisplayList` when `Oracle Mode` disables L2-B/L3 or when an
+    /// exotic rotated `backdrop-filter` requires Vello's internal backdrop pass).
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn record_compositor_frame(
+        &mut self,
+        backdrop: bool,
+    ) -> Result<compositor::CompositorFrameOutput, String> {
+        if !self.compositor_state.config.enabled || self.oracle_config.disable_l2b_l3_compositor {
+            self.compositor_state.last_frame_used_compositor = false;
+            return match self.record_vello_display_list(backdrop)? {
+                Some(dl) => Ok(compositor::CompositorFrameOutput::FallbackFullScene(dl)),
+                None => Ok(compositor::CompositorFrameOutput::Clean),
+            };
+        }
+        let t0 = PerfTimer::now();
+        self.resolve();
+        if !self.dirty {
+            return Ok(compositor::CompositorFrameOutput::Clean);
+        }
+        let resolve_us = t0.elapsed_us();
+        let t1 = PerfTimer::now();
+        let viewport = self.document.get_viewport();
+        let (width, height) = viewport.window_size;
+        let scale = f64::from(viewport.scale());
+        let enable_subtree_cache = !self.oracle_config.disable_subtree_display_cache;
+        let mut recorder = compositor::LayeredCompositorRecorder::new(
+            &mut self.compositor_state,
+            &mut self.gpu_image_cache,
+            width,
+            height,
+            scale,
+            backdrop,
+            enable_subtree_cache,
+        );
+        paint_scene_with_cache(&mut recorder, &mut self.document, scale, width, height, 0, 0);
+        if recorder.had_exotic_backdrop_fallback() {
+            drop(recorder);
+            self.compositor_state.reset();
+            self.compositor_state.last_frame_used_compositor = false;
+            return match self.record_vello_display_list(backdrop)? {
+                Some(dl) => Ok(compositor::CompositorFrameOutput::FallbackFullScene(dl)),
+                None => Ok(compositor::CompositorFrameOutput::Clean),
+            };
+        }
+        let out = recorder.finish();
+        self.compositor_state.last_frame_used_compositor = true;
+        let paint_scene_us = t1.elapsed_us();
+        let (uploaded_image_bytes, image_count, did_emit) = match &out {
+            compositor::CompositorFrameOutput::Clean => (0u64, 0u32, false),
+            compositor::CompositorFrameOutput::CompositorOnly(_) => (0u64, 0u32, true),
+            compositor::CompositorFrameOutput::RasterBatches(batches) => {
+                let bytes: u64 = batches
+                    .iter()
+                    .flat_map(|b| b.bitmaps.iter())
+                    .map(|im| im.rgba.len() as u64)
+                    .sum();
+                let count: u32 = batches
+                    .iter()
+                    .map(|b| (b.bitmaps.len() + b.inline_canvas_textures.len()) as u32)
+                    .sum();
+                (bytes, count, true)
+            }
+            compositor::CompositorFrameOutput::FallbackFullScene(dl) => {
+                let bytes: u64 = dl.images.bitmaps.iter().map(|im| im.rgba.len() as u64).sum();
+                let count = (dl.images.bitmaps.len() + dl.images.canvas_textures.len()) as u32;
+                (bytes, count, true)
+            }
+        };
+        self.paint_profile = UiPaintProfile {
+            resolve_us,
+            last_resolve_us: self.paint_profile.last_resolve_us,
+            resolve_phases_us: self.paint_profile.resolve_phases_us,
+            stylo_phases_us: self.paint_profile.stylo_phases_us,
+            paint_scene_us,
+            uploaded_image_bytes,
+            image_count,
+            paint_attempts: self.paint_profile.paint_attempts.saturating_add(1),
+            dirty_paints: if did_emit {
+                self.paint_profile.dirty_paints.saturating_add(1)
+            } else {
+                self.paint_profile.dirty_paints
+            },
+        };
+        self.dirty = false;
+        self.layout_resolved = true;
+        Ok(out)
     }
 
     /// Resolve layout and encode the UI scene directly into `vello_gpu::Scene` for hardware GPU
@@ -1595,13 +2459,13 @@ impl UiDocument {
         resources: &mut vello_gpu::Resources,
         backdrop: bool,
     ) -> Result<Option<gpu::DirectGpuImages>, String> {
+        let t0 = PerfTimer::now();
+        self.resolve();
         if !self.dirty {
             return Ok(None);
         }
-        let t0 = std::time::Instant::now();
-        self.resolve();
-        let resolve_us = t0.elapsed().as_micros() as u64;
-        let t1 = std::time::Instant::now();
+        let resolve_us = t0.elapsed_us();
+        let t1 = PerfTimer::now();
         let viewport = self.document.get_viewport();
         let (width, height) = viewport.window_size;
         let scale = f64::from(viewport.scale());
@@ -1609,18 +2473,103 @@ impl UiDocument {
             gpu::DirectGpuPainter::new(scene, resources, &mut self.gpu_image_cache, width, height, backdrop);
         paint_scene(&mut painter, &mut self.document, scale, width, height, 0, 0);
         let images = painter.finish();
-        let paint_scene_us = t1.elapsed().as_micros() as u64;
+        let paint_scene_us = t1.elapsed_us();
         let uploaded_image_bytes: u64 = images.bitmaps.iter().map(|im| im.rgba.len() as u64).sum();
+        let can_skip_identical = self.last_vello_fingerprint == Some(images.fingerprint)
+            && images.canvas_textures.is_empty()
+            && uploaded_image_bytes == 0;
+        self.last_vello_fingerprint = Some(images.fingerprint);
         self.paint_profile = UiPaintProfile {
             resolve_us,
+            last_resolve_us: self.paint_profile.last_resolve_us,
+            resolve_phases_us: self.paint_profile.resolve_phases_us,
+            stylo_phases_us: self.paint_profile.stylo_phases_us,
             paint_scene_us,
             uploaded_image_bytes,
             image_count: (images.bitmaps.len() + images.canvas_textures.len()) as u32,
-            dirty_paints: self.paint_profile.dirty_paints.saturating_add(1),
+            paint_attempts: self.paint_profile.paint_attempts.saturating_add(1),
+            dirty_paints: if can_skip_identical {
+                self.paint_profile.dirty_paints
+            } else {
+                self.paint_profile.dirty_paints.saturating_add(1)
+            },
         };
         self.dirty = false;
         self.layout_resolved = true;
+        if can_skip_identical {
+            return Ok(None);
+        }
         Ok(Some(images))
+    }
+
+    /// Resolve layout and record a thread-safe (`Send`) `UiDisplayList` on the UI thread
+    /// without running Vello CPU strip generation or glyph-atlas preparation.
+    ///
+    /// Returns `Ok(None)` when the document is clean or produces an identical visual
+    /// fingerprint to the previous frame with no new bitmap uploads or canvas textures.
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn record_vello_display_list(
+        &mut self,
+        backdrop: bool,
+    ) -> Result<Option<gpu::UiDisplayList>, String> {
+        let t0 = PerfTimer::now();
+        self.resolve();
+        if !self.dirty {
+            return Ok(None);
+        }
+        let resolve_us = t0.elapsed_us();
+        let t1 = PerfTimer::now();
+        let viewport = self.document.get_viewport();
+        let (width, height) = viewport.window_size;
+        let scale = f64::from(viewport.scale());
+        let subtree_cache = if self.oracle_config.disable_subtree_display_cache {
+            None
+        } else {
+            Some(&mut self.subtree_cache)
+        };
+        let mut recorder = gpu::DisplayListRecorder::new(
+            &mut self.gpu_image_cache,
+            subtree_cache,
+            width,
+            height,
+            backdrop,
+        );
+        paint_scene_with_cache(&mut recorder, &mut self.document, scale, width, height, 0, 0);
+        let display_list = recorder.finish();
+        let paint_scene_us = t1.elapsed_us();
+        let uploaded_image_bytes: u64 = display_list
+            .images
+            .bitmaps
+            .iter()
+            .map(|im| im.rgba.len() as u64)
+            .sum();
+        let can_skip_identical = !self.oracle_config.disable_subtree_display_cache
+            && self.last_vello_fingerprint == Some(display_list.images.fingerprint)
+            && display_list.images.canvas_textures.is_empty()
+            && uploaded_image_bytes == 0;
+        self.last_vello_fingerprint = Some(display_list.images.fingerprint);
+        self.paint_profile = UiPaintProfile {
+            resolve_us,
+            last_resolve_us: self.paint_profile.last_resolve_us,
+            resolve_phases_us: self.paint_profile.resolve_phases_us,
+            stylo_phases_us: self.paint_profile.stylo_phases_us,
+            paint_scene_us,
+            uploaded_image_bytes,
+            image_count: (display_list.images.bitmaps.len()
+                + display_list.images.canvas_textures.len()) as u32,
+            paint_attempts: self.paint_profile.paint_attempts.saturating_add(1),
+            dirty_paints: if can_skip_identical {
+                self.paint_profile.dirty_paints
+            } else {
+                self.paint_profile.dirty_paints.saturating_add(1)
+            },
+        };
+        self.dirty = false;
+        self.layout_resolved = true;
+        if can_skip_identical {
+            return Ok(None);
+        }
+        Ok(Some(display_list))
     }
 }
 
@@ -2212,6 +3161,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(doc.rect(extra).unwrap()[2], 55.0);
+
+        // Fast `#id` and `[id="..."]` root queries must never leak shadow-tree or detached IDs.
+        doc.set_inner_html(shadow, "<b id='only-shadow'>ok</b>").unwrap();
+        let shadow_b = doc.query(shadow, "#only-shadow").unwrap();
+        assert_eq!(shadow_b.len(), 1);
+        assert!(doc.query(doc.root(), "#only-shadow").unwrap().is_empty());
+        assert!(doc.query(doc.root(), r#"[id="only-shadow"]"#).unwrap().is_empty());
+        let detached = doc.create_element("div").unwrap();
+        doc.set_attribute(detached, "id", Some("only-detached".into())).unwrap();
+        assert!(doc.query(doc.root(), "#only-detached").unwrap().is_empty());
+        assert!(doc.query(doc.root(), r#"[id="only-detached"]"#).unwrap().is_empty());
     }
 
     #[test]
@@ -2447,6 +3407,34 @@ mod tests {
                 .parse::<f32>()
                 .unwrap()
                 < 0.00001
+        );
+    }
+
+    #[test]
+    fn animation_clock_skips_paint_during_a_keyframe_plateau() {
+        let mut doc = doc(
+            "<style>body{margin:0}div{width:40px;height:20px;background:red;animation:banner 1000ms linear both}div::after{content:'';display:block;width:20px;height:10px;background:blue;animation:banner 1000ms linear both}@keyframes banner{0%,30%,70%{opacity:1}100%{opacity:0}}</style><div></div>",
+        );
+        assert!(!doc.paint().unwrap().is_empty());
+        doc.set_time(400.0).unwrap();
+        assert!(
+            doc.paint().unwrap().is_empty(),
+            "a clock tick with no style damage needs no raster"
+        );
+        doc.set_time(850.0).unwrap();
+        assert!(
+            !doc.paint().unwrap().is_empty(),
+            "the visible fade must be rasterized"
+        );
+        doc.set_time(1000.0).unwrap();
+        assert!(
+            !doc.paint().unwrap().is_empty(),
+            "the last animation sample must be rasterized"
+        );
+        doc.set_time(1100.0).unwrap();
+        assert!(
+            doc.paint().unwrap().is_empty(),
+            "a filled animation stops requesting frames"
         );
     }
 
@@ -2995,7 +3983,12 @@ mod tests {
         assert_eq!(doc.focused(), 0);
         doc.focus(button, false).unwrap();
         assert_eq!(doc.focused(), 0);
-        doc.set_style(section, "display", "block", "").unwrap();
+        doc.set_style(section, "display", "", "").unwrap();
+        doc.focus(button, false).unwrap();
+        assert_eq!(doc.focused(), button);
+        doc.set_attribute(section, "hidden", Some(String::new())).unwrap();
+        assert_eq!(doc.focused(), 0);
+        doc.set_attribute(section, "hidden", None).unwrap();
         doc.focus(button, false).unwrap();
         assert_eq!(doc.focused(), button);
         doc.set_style(button, "outline", "none", "").unwrap();
@@ -3084,510 +4077,9 @@ mod tests {
 }
 
 #[cfg(test)]
-mod resource_tests {
-    use super::*;
+#[path = "resource_tests.rs"]
+mod resource_tests;
 
-    fn resource_document(html: &str) -> UiDocument {
-        UiDocument::with_resources(
-            html,
-            180,
-            60,
-            1.0,
-            vec![],
-            None,
-            Some("https://ui.test/guide/".into()),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn nested_stylesheets_resolve_against_their_source_and_transport_failure_unblocks() {
-        let mut doc =
-            resource_document("<link rel=stylesheet href=css/main.css><div id=box></div>");
-        let requests = doc.resource_requests();
-        assert_eq!(requests.len(), 1);
-        let first = requests[0];
-        assert_eq!(
-            doc.resource_url(first).unwrap(),
-            "https://ui.test/guide/css/main.css"
-        );
-        doc.resource_response(
-            first,
-            b"@import './nested.css'; #box { width: 90px; height: 20px }".to_vec(),
-        )
-        .unwrap();
-        let nested = doc.resource_requests()[0];
-        assert_eq!(
-            doc.resource_url(nested).unwrap(),
-            "https://ui.test/guide/css/nested.css"
-        );
-        doc.resource_failed(nested, "package resource absent".into())
-            .unwrap();
-        assert_eq!(
-            doc.resource_errors(),
-            vec![
-                "https://ui.test/guide/css/nested.css",
-                "package resource absent"
-            ]
-        );
-        assert!(doc.resource_requests().is_empty());
-        assert!(!doc.document.has_pending_critical_resources());
-        let box_id = doc.query(doc.root(), "#box").unwrap()[0];
-        assert_eq!(doc.rect(box_id).unwrap()[2], 90.0);
-        assert!(doc.resource_response(first, vec![]).is_err());
-    }
-
-    #[test]
-    fn verified_data_url_image_requires_no_host_resource_reader() {
-        let mut doc = resource_document(
-            "<style>body{margin:0}img{width:20px;height:20px}</style><img src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='>",
-        );
-        assert!(doc.resource_requests().is_empty());
-        assert!(doc.resource_errors().is_empty());
-        let pixels = doc.paint().unwrap();
-        let offset = (10 * 180 + 10) * 4;
-        assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
-    }
-
-    #[test]
-    fn removed_font_stylesheet_rejects_its_late_response() {
-        let mut doc = resource_document(
-            "<style id=font>@font-face{font-family:Late;src:url(late.woff2)}</style><style>span{display:inline-block;font:32px Late}</style><span>iiiWW</span>",
-        );
-        let requests = doc.resource_requests();
-        assert_eq!(requests.len(), 1);
-        let span = doc.query(doc.root(), "span").unwrap()[0];
-        let before = doc.rect(span).unwrap()[2];
-        let style = doc.query(doc.root(), "#font").unwrap()[0];
-        doc.remove(style).unwrap();
-        let font = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../devkit/node_modules/@fontsource-variable/noto-sans-sc/files/noto-sans-sc-latin-wght-normal.woff2")).unwrap();
-        doc.resource_response(requests[0], font).unwrap();
-        assert_eq!(
-            doc.rect(span).unwrap()[2],
-            before,
-            "retired font source cannot change live text layout"
-        );
-    }
-
-    #[test]
-    fn companion_png_decodes_into_real_image_pixels() {
-        let mut doc = resource_document(
-            "<style>body{margin:0}img{width:20px;height:20px}</style><img src=red.png>",
-        );
-        let id = doc.resource_requests()[0];
-        doc.resource_response(
-            id,
-            vec![
-                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
-                1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248,
-                207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68,
-                174, 66, 96, 130,
-            ],
-        )
-        .unwrap();
-        assert!(doc.resource_errors().is_empty());
-        let pixels = doc.paint().unwrap();
-        let offset = (10 * 180 + 10) * 4;
-        assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
-    }
-
-    #[test]
-    fn malformed_font_and_image_report_the_real_requested_url() {
-        let mut doc = resource_document(
-            "<style>@font-face { font-family: Demo; src: url('bad.woff2') } img { width:20px; height:20px }</style><img src=bad.png>",
-        );
-        for id in doc.resource_requests() {
-            doc.resource_response(id, b"invalid payload".to_vec())
-                .unwrap();
-        }
-        let errors = doc.resource_errors();
-        assert_eq!(errors.len(), 4);
-        assert!(
-            errors
-                .iter()
-                .any(|value| value == "https://ui.test/guide/bad.woff2")
-        );
-        assert!(
-            errors
-                .iter()
-                .any(|value| value == "https://ui.test/guide/bad.png")
-        );
-        assert!(errors.iter().any(|value| value.contains("Invalid WOFF2")));
-        assert!(UiDocument::new("", 10, 10, 1.0, b"invalid font".to_vec()).is_err());
-    }
-
-    #[test]
-    fn loaded_font_family_falls_back_for_missing_author_glyphs() {
-        let font = include_bytes!(
-            "../../../third_party/blitz/packages/blitz-dom/tests/fonts/dejavu-sans-ascii.ttf"
-        )
-        .to_vec();
-        let mut doc = UiDocument::with_resources(
-            "<style>@font-face{font-family:PublishedFallback;src:url(fallback.woff2)}html,body{margin:0;background:white}span{display:block;color:black;font:32px/40px 'Inventory Fixture'}</style><span>× ± é €</span>",
-            240, 40, 1.0, font, Some("Inventory Fixture".into()), Some("https://fonts.test/".into()),
-        ).unwrap();
-        let span = doc.query(doc.root(), "span").unwrap()[0];
-        let uncovered = doc.paint().unwrap();
-        let fallback = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../devkit/node_modules/@fontsource-variable/noto-sans-sc/files/noto-sans-sc-latin-wght-normal.woff2")).unwrap();
-        for request in doc.resource_requests() {
-            doc.resource_response(request, fallback.clone()).unwrap();
-        }
-        assert!(doc.resource_errors().is_empty());
-        let implicit = doc.paint().unwrap();
-        assert!(
-            implicit != uncovered,
-            "loading a covering font must replace missing-glyph runs"
-        );
-        let node = doc.document.get_node(NodeId::from_u64(span)).unwrap();
-        let layout = &node
-            .element_data()
-            .unwrap()
-            .inline_layout_data
-            .as_ref()
-            .unwrap()
-            .layout;
-        for line in layout.lines() {
-            for run in line.runs() {
-                assert!(
-                    run.clusters()
-                        .flat_map(|cluster| cluster.glyphs())
-                        .all(|glyph| glyph.id != 0),
-                    "every published symbol must select a covered glyph"
-                );
-            }
-        }
-        doc.set_attribute(
-            span,
-            "style",
-            Some("font-family:'Inventory Fixture',PublishedFallback".into()),
-        )
-        .unwrap();
-        assert!(
-            doc.paint().unwrap() == implicit,
-            "implicit fallback must preserve author precedence and use the published glyphs"
-        );
-    }
-
-    #[test]
-    fn authored_latin_family_uses_published_bootstrap_for_missing_arrow() {
-        let package = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../devkit/node_modules/@fontsource-variable/noto-sans-sc");
-        let font =
-            std::fs::read(package.join("files/noto-sans-sc-latin-wght-normal.woff2")).unwrap();
-        let mut doc = UiDocument::with_resources(
-            "<link rel=stylesheet href=index.css><style>@font-face{font-family:Companion;src:url(files/noto-sans-sc-latin-wght-normal.woff2)}body{margin:0;background:white}span{display:block;font:32px/40px Companion;color:black}</style><span>→</span>",
-            80, 40, 1.0, font, Some("Noto Sans SC Variable".into()), Some("https://fonts.test/".into()),
-        ).unwrap();
-        loop {
-            let requests = doc.resource_requests();
-            if requests.is_empty() {
-                break;
-            }
-            for id in requests {
-                let url = doc.resource_url(id).unwrap();
-                let path = url.strip_prefix("https://fonts.test/").unwrap();
-                doc.resource_response(id, std::fs::read(package.join(path)).unwrap())
-                    .unwrap();
-            }
-        }
-        assert!(doc.resource_errors().is_empty());
-        let fallback = doc.paint().unwrap();
-        let span = doc.query(doc.root(), "span").unwrap()[0];
-        doc.set_attribute(
-            span,
-            "style",
-            Some("font-family:'Noto Sans SC Variable'".into()),
-        )
-        .unwrap();
-        let explicit = doc.paint().unwrap();
-        assert!(
-            fallback == explicit,
-            "implicit fallback must use the published glyph, not tofu"
-        );
-        doc.set_text_content(span, "\u{10ffff}").unwrap();
-        assert!(
-            doc.paint().unwrap() != explicit,
-            "arrow must differ from an uncovered glyph"
-        );
-    }
-
-    #[test]
-    fn published_woff2_subsets_extend_system_ui_with_distinct_chinese_glyphs() {
-        // Exact production font dependency, with OFL license, owned by DevKit.
-        // No font discovery or machine-system font participates in this gate.
-        let package = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../devkit/node_modules/@fontsource-variable/noto-sans-sc");
-        let font =
-            std::fs::read(package.join("files/noto-sans-sc-latin-wght-normal.woff2")).unwrap();
-        let mut doc = UiDocument::with_resources(
-            "<link rel=stylesheet href=index.css><style>body { margin:0; font:32px/40px system-ui; color:black; background:white }</style>你好中文",
-            160, 40, 1.0, font, Some("Noto Sans SC Variable".into()), Some("https://fonts.test/".into()),
-        ).unwrap();
-        let mut count = 0;
-        loop {
-            let requests = doc.resource_requests();
-            if requests.is_empty() {
-                break;
-            }
-            for id in requests {
-                let url = doc.resource_url(id).unwrap();
-                let path = url.strip_prefix("https://fonts.test/").unwrap();
-                doc.resource_response(id, std::fs::read(package.join(path)).unwrap())
-                    .unwrap();
-                count += 1;
-            }
-        }
-        assert!(
-            count > 100,
-            "complete companion stylesheet must be followed"
-        );
-        assert!(doc.resource_errors().is_empty());
-        let pixels = doc.paint().unwrap();
-        let tiles: Vec<Vec<u8>> = (0..4)
-            .map(|tile| {
-                (0..40)
-                    .flat_map(|y| {
-                        pixels[(y * 160 + tile * 32) * 4..(y * 160 + tile * 32 + 32) * 4]
-                            .iter()
-                            .copied()
-                    })
-                    .collect()
-            })
-            .collect();
-        for index in 0..4 {
-            assert!(
-                tiles[index]
-                    .chunks_exact(4)
-                    .filter(|pixel| pixel[0] < 128 && pixel[3] > 128)
-                    .count()
-                    > 50
-            );
-            for other in 0..index {
-                assert_ne!(
-                    tiles[index], tiles[other],
-                    "Chinese coverage must not collapse to one missing-glyph box"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn dom_write_dedup_keeps_clean_document_clean() {
-        let mut doc = UiDocument::new(
-            "<div id='label'>HP 100</div><div id='box'><span>ok</span></div><input id='inp' value='abc'>",
-            160,
-            80,
-            1.0,
-            vec![],
-        )
-        .unwrap();
-        let label = doc.query(doc.root(), "#label").unwrap()[0];
-        let box_el = doc.query(doc.root(), "#box").unwrap()[0];
-        let inp = doc.query(doc.root(), "#inp").unwrap()[0];
-        let _ = doc.paint().unwrap();
-        assert!(!doc.is_dirty());
-
-        // Identical writes must not mark the document dirty.
-        doc.set_text_content(label, "HP 100").unwrap();
-        assert!(!doc.is_dirty());
-        doc.set_input_value(inp, "abc").unwrap();
-        assert!(!doc.is_dirty());
-        doc.set_inner_html(box_el, "<span>ok</span>").unwrap();
-        let _ = doc.paint().unwrap();
-        assert!(!doc.is_dirty());
-        doc.set_inner_html(box_el, "<span>ok</span>").unwrap();
-        assert!(!doc.is_dirty());
-
-        // Real changes still dirty the document.
-        doc.set_text_content(label, "HP 99").unwrap();
-        assert!(doc.is_dirty());
-    }
-
-    #[test]
-    fn promoted_canvas_layer_clears_inline_image_and_reads_cached_rect() {
-        let mut doc = UiDocument::new(
-            "<style>body{margin:0}#mini{width:120px;height:80px;border-radius:12px}</style><canvas id='mini'></canvas>",
-            200,
-            120,
-            2.0,
-            vec![],
-        )
-        .unwrap();
-        let mini = doc.query(doc.root(), "#mini").unwrap()[0];
-        doc.set_canvas_image(mini, 2, 2, vec![255; 16]).unwrap();
-        let _ = doc.paint().unwrap();
-        assert!(!doc.is_dirty());
-
-        doc.set_canvas_layer_promoted(mini, true).unwrap();
-        assert!(doc.is_dirty());
-        let _ = doc.paint().unwrap();
-        assert!(!doc.is_dirty());
-
-        // Promoting again is a no-op and keeps document clean.
-        doc.set_canvas_layer_promoted(mini, true).unwrap();
-        assert!(!doc.is_dirty());
-
-        let rect = doc.element_layer_rect(mini).unwrap();
-        assert_eq!(rect.len(), 7);
-        assert!((rect[2] - 240.0).abs() < 1.0, "scaled width={}", rect[2]);
-        assert!((rect[3] - 160.0).abs() < 1.0, "scaled height={}", rect[3]);
-        assert!((rect[4] - 24.0).abs() < 1.0, "scaled radius={}", rect[4]);
-        assert_eq!(rect[5..], [200.0, 120.0]);
-    }
-
-    #[test]
-    fn add_font_registers_bytes_and_rejects_invalid_font() {
-        let mut doc = UiDocument::new("<p>Hello</p>", 120, 40, 1.0, vec![]).unwrap();
-        let ttf = include_bytes!(
-            "../../../third_party/blitz/packages/blitz-dom/tests/fonts/dejavu-sans-ascii.ttf"
-        )
-        .to_vec();
-        doc.add_font(ttf, Some("DejaVuTest".into())).unwrap();
-        assert!(doc.is_dirty());
-        let err = doc.add_font(vec![0, 1, 2, 3], None).unwrap_err();
-        assert!(err.contains("ui-invalid-font"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn set_text_content_mutates_single_text_child_in_place() {
-        let mut doc = UiDocument::new("<span id='hud'>HP 100</span>", 120, 40, 1.0, vec![]).unwrap();
-        let hud = doc.query(doc.root(), "#hud").unwrap()[0];
-        let _ = doc.paint().unwrap();
-        let children_before = doc.children(hud).unwrap();
-        assert_eq!(children_before.len(), 1);
-        let text_child_id = children_before[0];
-
-        doc.set_text_content(hud, "HP 88").unwrap();
-        assert!(doc.is_dirty());
-        assert_eq!(doc.text_content(hud).unwrap(), "HP 88");
-        let children_after = doc.children(hud).unwrap();
-        assert_eq!(
-            children_after,
-            vec![text_child_id],
-            "single text child should be mutated in place without recreating nodes"
-        );
-        assert!(
-            !doc.has_detached_candidates(),
-            "in-place text mutation should not mark detached GC candidates"
-        );
-    }
-
-    #[test]
-    fn detached_candidate_tracking_reclaims_orphans_and_clears_when_clean() {
-        let mut doc = UiDocument::new("<div id='host'></div>", 64, 64, 1.0, vec![]).unwrap();
-        assert!(!doc.has_detached_candidates());
-        let host = doc.query(doc.root(), "#host").unwrap()[0];
-        let orphan = doc.create_element("span").unwrap();
-        assert!(doc.has_detached_candidates());
-        // While JS retains `orphan`, collect_detached must keep it alive and keep tracking.
-        assert_eq!(doc.collect_detached(&[orphan]).unwrap(), 0);
-        assert!(doc.has_detached_candidates());
-        // Attaching `orphan` into the live tree leaves zero detached roots after collection.
-        doc.insert(host, orphan, 0).unwrap();
-        assert_eq!(doc.collect_detached(&[]).unwrap(), 0);
-        assert!(!doc.has_detached_candidates());
-        // Removing it without retaining lets collect_detached reclaim it and clear the flag.
-        doc.remove(orphan).unwrap();
-        assert!(doc.has_detached_candidates());
-        assert_eq!(doc.collect_detached(&[]).unwrap(), 1);
-        assert!(!doc.has_detached_candidates());
-    }
-
-    #[test]
-    fn resolve_caches_layout_until_mutated_and_resize_box_metrics_matches() {
-        let mut doc = UiDocument::new(
-            "<style>body{margin:0}#box{box-sizing:content-box;width:100px;height:40px;padding:6px 8px;border:2px solid #fff;}</style><div id='box'></div>",
-            320,
-            200,
-            1.0,
-            vec![],
-        )
-        .unwrap();
-        let box_id = doc.query(doc.root(), "#box").unwrap()[0];
-        let v0 = doc.layout_version();
-        let m0 = doc.resize_box_metrics(box_id).unwrap();
-        assert!(doc.layout_resolved);
-        assert_eq!(m0, vec![8.0, 6.0, 100.0, 40.0, 120.0, 56.0, 0.0]);
-        // Repeated read without mutation must not bump layout_version or invalidate layout_resolved.
-        let m1 = doc.resize_box_metrics(box_id).unwrap();
-        assert_eq!(m1, m0);
-        assert_eq!(doc.layout_version(), v0);
-        // Mutating style invalidates layout_resolved, bumps layout_version, and updates metrics.
-        doc.set_style(box_id, "width", "140px", "").unwrap();
-        assert!(!doc.layout_resolved);
-        assert!(doc.layout_version() > v0);
-        let m2 = doc.resize_box_metrics(box_id).unwrap();
-        assert!(doc.layout_resolved);
-        assert_eq!(m2, vec![8.0, 6.0, 140.0, 40.0, 160.0, 56.0, 0.0]);
-    }
-
-    #[test]
-    fn shadow_root_child_remove_and_collect_rebuilds_host_layout() {
-        let mut doc = UiDocument::new("<div id='host'></div>", 320, 200, 1.0, vec![]).unwrap();
-        let host = doc.query(doc.root(), "#host").unwrap()[0];
-        let shadow = doc.attach_shadow(host).unwrap();
-        let child = doc.create_element("div").unwrap();
-        doc.set_style(child, "width", "100px", "").unwrap();
-        doc.set_style(child, "height", "40px", "").unwrap();
-        doc.insert(shadow, child, 0).unwrap();
-        let _ = doc.paint().unwrap();
-
-        doc.remove(child).unwrap();
-        assert_eq!(doc.collect_detached(&[]).unwrap(), 1);
-        // Must rebuild the shadow host's layout_children instead of panicking on a freed SlotMap key.
-        let _ = doc.paint().unwrap();
-        assert_eq!(doc.rect(host).unwrap()[3], 0.0);
-    }
-
-    #[test]
-    fn shadow_root_fixed_child_remove_and_collect_prunes_hoisted_layout() {
-        let mut doc = UiDocument::new(
-            "<div id='host'></div><div id='sibling'>ok</div>",
-            320,
-            200,
-            1.0,
-            vec![],
-        )
-        .unwrap();
-        let host = doc.query(doc.root(), "#host").unwrap()[0];
-        let sibling = doc.query(doc.root(), "#sibling").unwrap()[0];
-        let shadow = doc.attach_shadow(host).unwrap();
-        let modal = doc.create_element("div").unwrap();
-        doc.set_style(modal, "position", "fixed", "").unwrap();
-        doc.set_style(modal, "left", "10px", "").unwrap();
-        doc.set_style(modal, "top", "10px", "").unwrap();
-        doc.set_style(modal, "width", "80px", "").unwrap();
-        doc.set_style(modal, "height", "60px", "").unwrap();
-        doc.insert(shadow, modal, 0).unwrap();
-        let _ = doc.paint().unwrap();
-
-        doc.remove(modal).unwrap();
-        assert_eq!(doc.collect_detached(&[]).unwrap(), 1);
-        doc.set_text_content(sibling, "updated").unwrap();
-        let _ = doc.paint().unwrap();
-    }
-
-    #[test]
-    fn remove_and_drop_all_children_prunes_hoisted_and_layout_children() {
-        let mut doc = UiDocument::new(
-            "<div id='box'><div style='position:fixed;left:0;top:0;width:40px;height:40px'></div><div style='width:50px;height:30px'></div></div>",
-            320,
-            200,
-            1.0,
-            vec![],
-        )
-        .unwrap();
-        let container = doc.query(doc.root(), "#box").unwrap()[0];
-        let _ = doc.paint().unwrap();
-        assert_eq!(doc.rect(container).unwrap()[3], 30.0);
-
-        doc.document
-            .mutate()
-            .remove_and_drop_all_children(NodeId::from_u64(container));
-        doc.mark_dirty();
-        let _ = doc.paint().unwrap();
-        assert_eq!(doc.rect(container).unwrap()[3], 0.0);
-    }
-}
+#[cfg(test)]
+#[path = "idle_stylo_tests.rs"]
+mod idle_stylo_tests;

@@ -20,7 +20,7 @@ import { World } from '@forgeax/engine-ecs';
 import { ChildOf, Children, Transform, worldInstantiateScene } from '@forgeax/engine-scene';
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { Materials, SceneInstance } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import type { SceneAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 
@@ -165,13 +165,12 @@ describe('hello-scene-nesting w34 - dawn draw scene with mount (AC-33)', () => {
       removeEventListener() {},
     } as unknown as HTMLCanvasElement;
 
-    let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
     try {
-      host = await constructRuntimeRendererHost(
-        mockCanvas,
-        {},
-        { shaderManifestUrl: MANIFEST_URL },
-      );
+      host = await createKernelCompatRenderer(mockCanvas, {
+        outputFormat: 'rgba8unorm',
+        bundler: { shaderManifestUrl: MANIFEST_URL },
+      });
     } finally {
       globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
     }

@@ -1,11 +1,10 @@
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { createShaderModule, requestAdapter } from '../../../rhi-webgpu/src/index.js';
-import * as webgl from '../../../rhi-wgpu/src/index.js';
 import { controlsWorkflowRasterCase } from '../../../ui-blitz/src/__tests__/controls-workflow-gpu-fixture.js';
 import { required } from '../../../ui-blitz/src/__tests__/fixture.js';
 import type { UiWasmHost } from '../../../ui-blitz/src/index.js';
 import { verifyGpuUiParity } from './gpu-ui-parity.fixture.js';
+import * as webgl from './kernel-webgl2-rhi.fixture.js';
 
 const load = async (url: URL) => new Uint8Array(await (await fetch(url)).arrayBuffer());
 const [bytes, font] = await Promise.all([
@@ -25,15 +24,18 @@ const wasm: UiWasmHost = {
 for (const backend of ['webgpu', 'webgl2'] as const)
   it(`renders the composite inventory and settings workflow on ${backend}`, async () => {
     const canvases: HTMLCanvasElement[] = [];
+    const webglDevices: import('./test-rhi-types.fixture').RhiDevice[] = [];
     const createDevice = async () => {
       if (backend === 'webgpu')
-        return (await (await requestAdapter()).unwrap().requestDevice()).unwrap();
+        return required(await navigator.gpu.requestAdapter()).requestDevice();
       const canvas = document.createElement('canvas');
       document.body.append(canvas);
       canvases.push(canvas);
-      return (
+      const device = (
         await (await webgl.requestAdapter(undefined, canvas)).unwrap().requestDevice()
       ).unwrap();
+      webglDevices.push(device);
+      return webgl.asGpuDevice(device);
     };
     if (backend === 'webgl2') await webgl.ensureReady();
     const testPath = required(expect.getState().testPath).replaceAll('\\', '/');
@@ -48,12 +50,7 @@ for (const backend of ['webgpu', 'webgl2'] as const)
         font,
         fontFamily: 'Inventory Fixture',
         cases: [controlsWorkflowRasterCase],
-        createShaderModule: async (device, code) =>
-          (
-            await (backend === 'webgpu' ? createShaderModule : webgl.createShaderModule)(device, {
-              code,
-            })
-          ).unwrap(),
+        createShaderModule: async (device, code) => device.createShaderModule({ code }),
         save: async (name, width, expected, actual) => {
           for (const [kind, rgba] of [
             ['cpu', expected],
@@ -81,6 +78,7 @@ for (const backend of ['webgpu', 'webgl2'] as const)
       });
       await commands.writeFile(`${directory}/result.json`, JSON.stringify(result, null, 2));
     } finally {
+      for (const device of webglDevices) webgl.disposeDevice(device);
       for (const canvas of canvases) {
         canvas.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
         canvas.remove();

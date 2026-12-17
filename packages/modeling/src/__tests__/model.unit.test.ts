@@ -19,18 +19,21 @@ describe('session contract', () => {
       }
       return { label, roles };
     });
-    const scan = vi.spyOn(mesh, 'faces');
+    const scan = vi.spyOn(m.store, 'views');
+    const mirrorScan = vi.spyOn(mesh, 'faces');
     try {
       const first = m.inspect();
       expect(first.labels).toEqual(expected);
       expect(first.labels.find(({ label }) => label === 'part-3')?.roles).toEqual({});
       expect(scan).toHaveBeenCalledTimes(1);
+      expect(mirrorScan).toHaveBeenCalledTimes(0);
       m.delete(sel.createdBy('part-0'));
       const next = m.inspect();
       expect(next.labels.find(({ label }) => label === 'part-0')?.roles).toEqual({});
       expect(first.labels).toEqual(expected);
     } finally {
       scan.mockRestore();
+      mirrorScan.mockRestore();
     }
   });
 

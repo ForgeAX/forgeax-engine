@@ -28,7 +28,7 @@ const entry: ExecutionBootstrapEntry = (data) => ({
         );
         const material = (await assets.load(product.row.guid, 'material')).unwrap();
         const projection = assets.getMaterialProjection(material).unwrap();
-        if (projection?.sourceTemplate === undefined)
+        if (product.sourceOnly && projection?.sourceTemplate === undefined)
           throw new Error('Asset loader did not admit the Pack source template');
         const mesh = assets.create(createPrimitiveMesh('quad').unwrap()).unwrap();
         world
@@ -54,7 +54,9 @@ const entry: ExecutionBootstrapEntry = (data) => ({
           .unwrap();
         executionBootstrapHost.port?.postMessage({
           materialLoaded: true,
-          hasReadyPrograms: projection.passes.some(({ programs }) => programs.length !== 0),
+          hasReadyPrograms: (projection?.passes ?? []).some(
+            ({ programs }) => programs.length !== 0,
+          ),
         });
       },
     },

@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
 import type { Range } from '../recipes';
-import { recipes } from '../recipes';
 import { rig } from '../rig';
 import { sel } from '../selectors';
+import { overCenterLock } from './helpers/recipe-toggle';
 
 const LOCK = { span: 0.2, overCentre: 0.004, width: 0.02, thickness: 0.008 } as const;
 
 /** The lock in a rig: link A turns about +Z at A, link B rides on it. */
 function locked(limits: Range = [0, 20], withStop = true) {
-  const built = recipes.overCenterLock(LOCK);
+  const built = overCenterLock(LOCK);
   if (!built.ok) throw built.error;
   const { model: m, anchors, contacts } = built.value;
   if (!withStop) m.delete(sel.tag('lock-stop'));
@@ -70,10 +70,10 @@ describe('overCenterLock and stops', () => {
   it('refuses a toggle at or before its centre line and malformed stops', () => {
     // Falsifier: a lock that is not past centre (delta <= 0) is reported.
     for (const overCentre of [0, -0.004]) {
-      const toggle = recipes.overCenterLock({ ...LOCK, overCentre });
+      const toggle = overCenterLock({ ...LOCK, overCentre });
       expect(!toggle.ok && toggle.error.message).toContain('overCentre > 0');
     }
-    const built = recipes.overCenterLock(LOCK);
+    const built = overCenterLock(LOCK);
     if (!built.ok) throw built.error;
     const unlimited = rig(built.value.model, {
       joints: [
@@ -132,7 +132,7 @@ describe('overCenterLock and stops', () => {
   });
 
   it('holds a compressive load on its stop and opens under a reversed one', () => {
-    const built = recipes.overCenterLock(LOCK);
+    const built = overCenterLock(LOCK);
     if (!built.ok) throw built.error;
     const { a, m, b } = built.value.anchors as Record<'a' | 'm' | 'b', [number, number, number]>;
     // Torque about A (z) of a load at M along link B: compression pushes from B toward M.

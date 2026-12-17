@@ -37,10 +37,13 @@ export interface PreviewArtifactIdentity {
   readonly frameId: number;
 }
 
-export interface PreviewArtifactManifestEntry
-  extends Pick<ToolArtifactManifestEntry, 'owner' | 'uri' | 'digest' | 'byteLength'> {
+export interface PreviewArtifactManifestEntry {
+  readonly owner: string;
   readonly kind: PreviewArtifactKind;
   readonly role: PreviewArtifactRole;
+  readonly uri: string;
+  readonly digest: string;
+  readonly byteLength: number;
   readonly mediaType: string;
   readonly derivedFrom: readonly string[];
 }
@@ -54,44 +57,6 @@ export interface PreviewArtifactManifest {
 export type PreviewArtifactManifestValidation =
   | { readonly ok: true; readonly value: PreviewArtifactManifest }
   | { readonly ok: false; readonly error: ReturnType<typeof artifactManifestError> };
-
-export interface ToolArtifactIdentity {
-  readonly runId: string;
-  readonly snapshotDigest: string;
-  readonly stepId: string;
-  readonly frameId: number;
-  readonly captureId: string;
-}
-
-export interface ToolArtifactManifestEntry {
-  readonly owner: string;
-  readonly kind: ToolEvidenceKind;
-  readonly uri: string;
-  readonly digest: string;
-  readonly byteLength: number;
-  readonly mediaType?: string;
-  readonly derivedFrom?: readonly string[];
-}
-
-export interface ToolArtifactManifest {
-  readonly schemaVersion: '1.0.0';
-  readonly identity: ToolArtifactIdentity;
-  readonly artifacts: readonly ToolArtifactManifestEntry[];
-}
-
-export type ArtifactManifestValidation =
-  | { readonly ok: true; readonly value: ToolArtifactManifest }
-  | { readonly ok: false; readonly error: ReturnType<typeof artifactManifestError> };
-
-export function createArtifactManifest(manifest: ToolArtifactManifest): ToolArtifactManifest {
-  const result = validateArtifactManifest(manifest, []);
-  if (!result.ok) throw new TypeError('artifact manifest is invalid');
-  return {
-    schemaVersion: '1.0.0',
-    identity: { ...manifest.identity },
-    artifacts: manifest.artifacts.map((artifact) => ({ ...artifact })),
-  };
-}
 
 const isNonEmptyStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
 const isNonNegSafeInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
@@ -108,53 +73,6 @@ const manifestFail = (
     ...(typeof manifest?.identity?.runId === 'string' ? { runId: manifest.identity.runId } : {}),
   }),
 });
-
-export function validateArtifactManifest(
-  manifest: ToolArtifactManifest,
-  required: readonly ToolEvidenceKind[],
-): ArtifactManifestValidation {
-  const fail = (reason: string, expected: string): ArtifactManifestValidation =>
-    manifestFail(
-      manifest,
-      reason,
-      expected,
-      'regenerate the complete manifest from the owning producers',
-    );
-  if (manifest?.schemaVersion !== '1.0.0')
-    return fail('unsupported schemaVersion', 'schemaVersion === "1.0.0"');
-  const id = manifest.identity;
-  if (
-    !id ||
-    ![id.runId, id.snapshotDigest, id.stepId, id.captureId].every(isNonEmptyStr) ||
-    !isNonNegSafeInt(id.frameId)
-  )
-    return fail(
-      'identity is incomplete',
-      'runId/snapshotDigest/stepId/captureId and non-negative frameId',
-    );
-  const seen = new Set<ToolEvidenceKind>();
-  for (const a of manifest.artifacts) {
-    if (
-      !isToolEvidenceKind(a.kind) ||
-      ![a.owner, a.uri, a.digest].every(isNonEmptyStr) ||
-      !isNonNegSafeInt(a.byteLength)
-    )
-      return fail(
-        `invalid ${a.kind} artifact entry`,
-        'owner/uri/digest and byteLength are complete',
-      );
-    if (seen.has(a.kind))
-      return fail(`duplicate artifact kind '${a.kind}'`, 'one owner entry per evidence kind');
-    seen.add(a.kind);
-  }
-  for (const kind of required)
-    if (!seen.has(kind))
-      return fail(
-        `missing artifact kind '${kind}'`,
-        `manifest includes requested '${kind}' evidence`,
-      );
-  return { ok: true, value: manifest };
-}
 
 export function createPreviewArtifactManifest(
   manifest: PreviewArtifactManifest,

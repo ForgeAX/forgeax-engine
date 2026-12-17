@@ -9,8 +9,7 @@ if (!canvas) throw new Error('bevy-ssao: missing <canvas id="app">');
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   const result = await createApp(
     target,
-    {
-      standardProfile: {
+    { standardProfile: {
         ...DEFAULT_STANDARD_PROFILE,
         renderPath: 'deferred',
         ambientOcclusion: { enabled: true },

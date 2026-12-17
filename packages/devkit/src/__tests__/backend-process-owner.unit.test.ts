@@ -38,7 +38,7 @@ vi.mock('ws', () => ({
   },
 }));
 
-vi.mock('@forgeax/engine-host/transport', () => ({
+vi.mock('@forgeax/engine-devkit/host/transport', () => ({
   createHostWebSocketClient: async () => ({ request: fake.request, close() {} }),
 }));
 

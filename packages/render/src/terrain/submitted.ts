@@ -1,10 +1,6 @@
 import { type TerrainSurface, terrainSurfaceHeight } from '@forgeax/engine-terrain';
 import { err, ok, type Result, type TerrainError } from '@forgeax/engine-types';
-import type { RenderResourceScope } from '../publication/resource-scope.js';
 import type { FrameReceipt } from '../render-contract.js';
-import type { RenderableSnapshot } from '../render-system-extract.js';
-import { type FrameList, sparseRowsOf } from '../scene/frame-list';
-import { terrainDrawSection } from './source';
 
 export interface SubmittedTerrainSection {
   readonly entity: number;
@@ -14,44 +10,6 @@ export interface SubmittedTerrainSection {
   readonly sectionOrigin: readonly [number, number];
   readonly translation: readonly [number, number, number];
   readonly surface: TerrainSurface;
-}
-
-/** Own the actual packed bytes before mutable publication receiver maps can advance. */
-export function captureSubmittedTerrain(
-  sources: FrameList<RenderableSnapshot>,
-  sourceScope: RenderResourceScope,
-): readonly SubmittedTerrainSection[] {
-  const sections: SubmittedTerrainSection[] = [];
-  for (const source of sparseRowsOf(sources, 'terrain')) {
-    const terrain = source.terrain,
-      section = source.terrainSection;
-    if (terrain === undefined || section === undefined || source.authorVisible === false) continue;
-    if (sourceScope === undefined) throw unavailable('source', 'complete recorded terrain closure');
-    const { data, heights } = terrainDrawSection(section.source, section.index);
-    sections.push({
-      entity: source.entityKey,
-      section: section.index,
-      asset: Number(terrain.handle),
-      version: section.source.version,
-      sectionOrigin: [data.x, data.z],
-      translation: [
-        source.transform.world[12] ?? 0,
-        source.transform.world[13] ?? 0,
-        source.transform.world[14] ?? 0,
-      ],
-      surface: {
-        vertices: section.source.asset.subsectionVertices,
-        width: (section.source.asset.subsectionVertices - 1) * section.source.asset.spacing,
-        lod: section.lod,
-        neighbors: [...section.neighbors],
-        textureWidth: section.source.asset.subsectionVertices,
-        textureHeight: section.source.asset.subsectionVertices,
-        sectionIndex: 0,
-        heights,
-      },
-    });
-  }
-  return sections;
 }
 function unavailable(field: string, expected: string): TerrainError {
   return {

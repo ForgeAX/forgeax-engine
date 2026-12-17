@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { type JuzhePurlin, juzhePurlins } from '../recipes/juzhe-roof';
+import { type JuzhePurlin, juzhePurlins } from '../recipes/dougong';
 import {
   clipHalfPlane,
   type FoldMitre,
@@ -9,7 +9,7 @@ import {
   sawtoothRow,
   type TileRowsOptions,
   tileRows,
-} from '../recipes/tile-rows';
+} from './helpers/recipe-tile-rows';
 
 const roofPurlins = juzhePurlins(0.3, 0.9, 3);
 const T = 0.02;

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { model } from '../model';
 import { Selector, sel } from '../selectors';
-import type { FeatureLine } from '../surface-quality';
+import type { FeatureLine } from '../surface-analysis';
 
 const crown = {
   name: 'crown',

@@ -19,32 +19,39 @@
  * only, never bundled into the browser runtime by the isolation gate).
  */
 
-import { createRequire } from 'node:module';
 import type { CodecResult } from '../errors.js';
 import { codecError } from '../errors.js';
 import { KTX2_IDENTIFIER, type Ktx2NativeFormat, nativeLevelBytes, parseKtx2 } from '../ktx2.js';
 import type { TranscodeChannels, TranscodeModel } from '../transcode.js';
 import type { BasisEncoder, BasisEncoderModule, BasisModuleFactory } from '../wasm/basis-types.js';
 
-const zstdRequire = createRequire(import.meta.url);
-
 interface ZstdWasm {
   init(): Promise<void>;
   compress(buf: Uint8Array, level?: number): Uint8Array;
 }
 
-type ZstdImporter = () => ZstdWasm;
-const defaultZstdImporter: ZstdImporter = () => zstdRequire('@bokuweb/zstd-wasm');
+type ZstdImporter = () => ZstdWasm | Promise<ZstdWasm>;
+const defaultZstdImporter: ZstdImporter = async () => {
+  const { Zstd } = await import('@hpcc-js/wasm-zstd');
+  let instance: Awaited<ReturnType<typeof Zstd.load>> | undefined;
+  return {
+    async init() {
+      instance = await Zstd.load();
+    },
+    compress(buf, level) {
+      if (instance === undefined) throw new Error('zstd encoder not initialized');
+      return instance.compress(buf, level);
+    },
+  };
+};
 let zstdImporter: ZstdImporter = defaultZstdImporter;
 let zstdInitPromise: Promise<ZstdWasm> | null = null;
 
 function getZstd(): Promise<ZstdWasm> {
   if (zstdInitPromise !== null) return zstdInitPromise;
   zstdInitPromise = Promise.resolve()
-    .then(() => {
-      const mod = zstdImporter();
-      return mod.init().then(() => mod);
-    })
+    .then(() => zstdImporter())
+    .then((mod) => mod.init().then(() => mod))
     .catch((cause: unknown) => {
       zstdInitPromise = null;
       throw new Error('codec-init-failed', { cause });

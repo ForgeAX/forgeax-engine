@@ -1,9 +1,4 @@
 import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
-import {
   encodeFxbr,
   type RustBrepCurve,
   type RustBrepDomainOutcome,
@@ -17,13 +12,12 @@ import {
   rustBrepAttachHandle,
   rustBrepGetCachedHandle,
 } from './brep';
+import { textDecoder, textEncoder } from './ffi-codec';
 import type { RustNurbsCurve, RustNurbsSurface } from './nurbs';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { invokeModelingRpc, prependU64, WireEncoder } from './protocol';
+import { type KernelResult, ok } from './result';
 
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
-
-// ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/brep_query.rs) ----
+// ---- Wire Constants (matched with kernel-protocol/src/rpc/brep_query.rs) -----
 
 const CLEARANCE_FLAG_TOL = 1 << 0;
 const CLEARANCE_FLAG_MAX_ERROR = 1 << 1;
@@ -351,112 +345,64 @@ export interface RustBrepBranchSpans {
 
 // ---- Low-Level WASM Staging & Binary Helpers --------------------------------
 
-function align8(n: number): number {
-  return ((n + 7) & ~7) >>> 0;
-}
-
-function requireBrepQueryWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustBrepErrorPayload {
-  return JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustBrepErrorPayload;
+function decodeDomainError(bytes: Uint8Array): RustBrepErrorPayload {
+  return JSON.parse(textDecoder.decode(bytes)) as RustBrepErrorPayload;
 }
 
 function readU64Le(bytes: Uint8Array): bigint {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(0, true);
 }
 
-function ensureShapeHandle(
-  wasm: ModelingKernelWasmExports,
-  shape: RustBrepShape,
-): KernelResult<bigint> {
+function ensureShapeHandle(shape: RustBrepShape): KernelResult<bigint> {
   const cached = rustBrepGetCachedHandle(shape);
   if (cached !== undefined) return ok(cached);
-  const fxbr = encodeFxbr(shape);
-  const ptr = stageBytes(wasm, fxbr);
-  const status = wasm.mk_brep_import_fxbr_unchecked(ptr, fxbr.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  const handle = readU64Le(readLastBlobBytes(wasm));
+  const res = invokeModelingRpc('rpc.brep.import_fxbr_unchecked', encodeFxbr(shape));
+  if (!res.ok) return res;
+  const handle = readU64Le(res.value.bytes);
   rustBrepAttachHandle(shape, handle);
   return ok(handle);
 }
 
 function finishDomain<T>(
-  wasm: ModelingKernelWasmExports,
-  status: number,
+  res: KernelResult<{ readonly status: number; readonly bytes: Uint8Array }>,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decode(readLastBlobBytes(wasm)) });
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: decodeDomainError(res.value.bytes) });
+  return ok({ ok: true, value: decode(res.value.bytes) });
 }
 
 function runWithShape<T>(
   shape: RustBrepShape,
-  invoke: (wasm: ModelingKernelWasmExports, handle: bigint) => number,
+  method: `rpc.brep_q.${string}`,
+  buildPayload: (handle: bigint) => Uint8Array,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepQueryWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const h = ensureShapeHandle(wasm, shape);
+  const h = ensureShapeHandle(shape);
   if (!h.ok) return h;
-  return finishDomain(wasm, invoke(wasm, h.value), decode);
+  return finishDomain(invokeModelingRpc(method, buildPayload(h.value)), decode);
 }
 
 function runWithShapes2<T>(
   a: RustBrepShape,
   b: RustBrepShape,
-  invoke: (wasm: ModelingKernelWasmExports, ha: bigint, hb: bigint) => number,
+  method: `rpc.brep_q.${string}`,
+  buildPayload: (ha: bigint, hb: bigint) => Uint8Array,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepQueryWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const ha = ensureShapeHandle(wasm, a);
+  const ha = ensureShapeHandle(a);
   if (!ha.ok) return ha;
-  const hb = ensureShapeHandle(wasm, b);
+  const hb = ensureShapeHandle(b);
   if (!hb.ok) return hb;
-  return finishDomain(wasm, invoke(wasm, ha.value, hb.value), decode);
+  return finishDomain(invokeModelingRpc(method, buildPayload(ha.value, hb.value)), decode);
 }
 
 function runStateless<T>(
-  invoke: (wasm: ModelingKernelWasmExports) => number,
+  method: `rpc.brep_q.${string}`,
+  payload: Uint8Array,
   decode: (blob: Uint8Array) => T,
 ): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepQueryWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  return finishDomain(wasm, invoke(wasm), decode);
+  return finishDomain(invokeModelingRpc(method, payload), decode);
 }
 
 class QueryWriter {
@@ -1424,7 +1370,7 @@ function encodeCutBranchPayload(
   return w.finish();
 }
 
-// ---- 1. Exact Queries (12 TS wrappers over 11 C-ABI exports) ----------------
+// ---- 1. Exact Queries (12 TS wrappers over 11 RPC methods) ------------------
 
 /** Exact closest point of one face (trimmed interior and boundary) to `point` in Rust. */
 export function rustBrepClosestOnFace(
@@ -1434,7 +1380,13 @@ export function rustBrepClosestOnFace(
 ): KernelResult<RustBrepDomainOutcome<RustBrepClosest>> {
   return runWithShape(
     shape,
-    (wasm, h) => wasm.mk_brep_q_closest_on_face(h, face >>> 0, point[0], point[1], point[2]),
+    'rpc.brep_q.closest_on_face',
+    (h) =>
+      new WireEncoder(36)
+        .u64(h)
+        .u32(face >>> 0)
+        .vec3(point)
+        .finish(),
     decodeClosest,
   );
 }
@@ -1447,7 +1399,13 @@ export function rustBrepClosestOnEdge(
 ): KernelResult<RustBrepDomainOutcome<RustBrepClosest>> {
   return runWithShape(
     shape,
-    (wasm, h) => wasm.mk_brep_q_closest_on_edge(h, edge >>> 0, point[0], point[1], point[2]),
+    'rpc.brep_q.closest_on_edge',
+    (h) =>
+      new WireEncoder(36)
+        .u64(h)
+        .u32(edge >>> 0)
+        .vec3(point)
+        .finish(),
     decodeClosest,
   );
 }
@@ -1460,7 +1418,8 @@ export function rustBrepClosestOnShape(
 ): KernelResult<RustBrepDomainOutcome<RustBrepClosest>> {
   return runWithShape(
     shape,
-    (wasm, h) => wasm.mk_brep_q_closest_on_shape(h, point[0], point[1], point[2], tol),
+    'rpc.brep_q.closest_on_shape',
+    (h) => new WireEncoder(40).u64(h).vec3(point).f64(tol).finish(),
     decodeClosest,
   );
 }
@@ -1473,7 +1432,8 @@ export function rustBrepSignedDistance(
 ): KernelResult<RustBrepDomainOutcome<RustBrepSignedDistance>> {
   return runWithShape(
     shape,
-    (wasm, h) => wasm.mk_brep_q_signed_distance(h, point[0], point[1], point[2], tol),
+    'rpc.brep_q.signed_distance',
+    (h) => new WireEncoder(40).u64(h).vec3(point).f64(tol).finish(),
     decodeSignedDistance,
   );
 }
@@ -1486,7 +1446,8 @@ export function rustBrepShapeLowerBound(
   return runWithShapes2(
     a,
     b,
-    (wasm, ha, hb) => wasm.mk_brep_q_shape_lower_bound(ha, hb),
+    'rpc.brep_q.shape_lower_bound',
+    (ha, hb) => new WireEncoder(16).u64(ha).u64(hb).finish(),
     (blob) => new QueryReader(blob).f64(),
   );
 }
@@ -1500,7 +1461,8 @@ export function rustBrepShapeDistance(
   return runWithShapes2(
     a,
     b,
-    (wasm, ha, hb) => wasm.mk_brep_q_shape_distance(ha, hb, tol),
+    'rpc.brep_q.shape_distance',
+    (ha, hb) => new WireEncoder(24).u64(ha).u64(hb).f64(tol).finish(),
     decodeShapeDistance,
   );
 }
@@ -1515,8 +1477,8 @@ export function rustBrepClearanceBetween(
   return runWithShapes2(
     a,
     b,
-    (wasm, ha, hb) =>
-      wasm.mk_brep_q_clearance(ha, hb, stageBytes(wasm, payload), payload.byteLength),
+    'rpc.brep_q.clearance',
+    (ha, hb) => new WireEncoder(16 + payload.byteLength).u64(ha).u64(hb).bytes(payload).finish(),
     decodeClearance,
   );
 }
@@ -1530,7 +1492,8 @@ export function rustBrepSectionByPlane(
   const payload = encodeSectionPayload(plane, options);
   return runWithShape(
     shape,
-    (wasm, h) => wasm.mk_brep_q_section_by_plane(h, stageBytes(wasm, payload), payload.byteLength),
+    'rpc.brep_q.section_by_plane',
+    (h) => prependU64(h, payload),
     decodePlaneSection,
   );
 }
@@ -1544,7 +1507,8 @@ export function rustBrepSilhouette(
   const payload = encodeSilhouettePayload(camera, options);
   return runWithShape(
     shape,
-    (wasm, h) => wasm.mk_brep_q_silhouette(h, stageBytes(wasm, payload), payload.byteLength),
+    'rpc.brep_q.silhouette',
+    (h) => prependU64(h, payload),
     decodeSilhouette,
   );
 }
@@ -1560,7 +1524,8 @@ export function rustBrepContourFace(
   const payload = encodeContourFacePayload(face, field, resolution, flatTol);
   return runWithShape(
     shape,
-    (wasm, h) => wasm.mk_brep_q_contour_face(h, stageBytes(wasm, payload), payload.byteLength),
+    'rpc.brep_q.contour_face',
+    (h) => prependU64(h, payload),
     decodeFaceContours,
   );
 }
@@ -1575,11 +1540,7 @@ export function rustBrepStitch(
   w.u32(curves.length);
   w.f64(eps);
   for (let i = 0; i < curves.length; i++) writeFaceCurve(w, curves[i] as RustBrepFaceCurve);
-  const payload = w.finish();
-  return runStateless(
-    (wasm) => wasm.mk_brep_q_stitch(stageBytes(wasm, payload), payload.byteLength),
-    decodeJoinedCurves,
-  );
+  return runStateless('rpc.brep_q.stitch', w.finish(), decodeJoinedCurves);
 }
 
 /** Join intersection branch endpoints within `eps` into maximal chains with unmatched-end diagnostics. */
@@ -1592,14 +1553,10 @@ export function rustBrepJoinBranches(
   w.u32(branches.length);
   w.f64(eps);
   for (let i = 0; i < branches.length; i++) writeJoinBranch(w, branches[i] as RustBrepJoinBranch);
-  const payload = w.finish();
-  return runStateless(
-    (wasm) => wasm.mk_brep_q_stitch(stageBytes(wasm, payload), payload.byteLength),
-    decodeJoinedChains,
-  );
+  return runStateless('rpc.brep_q.stitch', w.finish(), decodeJoinedChains);
 }
 
-// ---- 2. SSI, Surface Intersections & Trims (5 C-ABI exports) ----------------
+// ---- 2. SSI, Surface Intersections & Trims (5 RPC methods) ------------------
 
 /** Intersect two untrimmed faces (at least one NURBS) by marched SSI with cubic fitting in Rust. */
 export function rustBrepSsiFaces(
@@ -1607,11 +1564,7 @@ export function rustBrepSsiFaces(
   b: RustBrepSsiFace,
   options?: RustBrepSsiOptions,
 ): KernelResult<RustBrepDomainOutcome<RustBrepSsiResult>> {
-  const payload = encodeSsiPayload(a, b, options);
-  return runStateless(
-    (wasm) => wasm.mk_brep_q_ssi_faces(stageBytes(wasm, payload), payload.byteLength),
-    decodeSsiResult,
-  );
+  return runStateless('rpc.brep_q.ssi_faces', encodeSsiPayload(a, b, options), decodeSsiResult);
 }
 
 /** Unified analytic + NURBS surface-surface intersection router with exact/lifted pcurves and receipts. */
@@ -1621,9 +1574,9 @@ export function rustBrepIntersectSurfaces(
   tol: number,
   options?: RustBrepIntersectOptions,
 ): KernelResult<RustBrepDomainOutcome<RustBrepSurfaceIntersection>> {
-  const payload = encodeIntersectSurfacesPayload(a, b, tol, options);
   return runStateless(
-    (wasm) => wasm.mk_brep_q_intersect_surfaces(stageBytes(wasm, payload), payload.byteLength),
+    'rpc.brep_q.intersect_surfaces',
+    encodeIntersectSurfacesPayload(a, b, tol, options),
     decodeSurfaceIntersection,
   );
 }
@@ -1642,19 +1595,18 @@ export function rustBrepClassifyOnFace(
   const v = options?.uv?.[1] ?? 0;
   return runWithShape(
     shape,
-    (wasm, h) =>
-      wasm.mk_brep_q_classify_on_face(
-        h,
-        face >>> 0,
-        hasBand,
-        band,
-        point[0],
-        point[1],
-        point[2],
-        hasUv,
-        u,
-        v,
-      ),
+    'rpc.brep_q.classify_on_face',
+    (h) =>
+      new WireEncoder(62)
+        .u64(h)
+        .u32(face >>> 0)
+        .u8(hasBand)
+        .f64(band)
+        .vec3(point)
+        .u8(hasUv)
+        .f64(u)
+        .f64(v)
+        .finish(),
     (blob) => TRIM_CLASSES[new QueryReader(blob).u32()] ?? 'out',
   );
 }
@@ -1670,17 +1622,16 @@ export function rustBrepBoundaryDistance(
   const hasBand = band !== undefined ? 1 : 0;
   return runWithShape(
     shape,
-    (wasm, h) =>
-      wasm.mk_brep_q_boundary_distance(
-        h,
-        face >>> 0,
-        hasBand,
-        band ?? 0,
-        point[0],
-        point[1],
-        point[2],
-        limit,
-      ),
+    'rpc.brep_q.boundary_distance',
+    (h) =>
+      new WireEncoder(53)
+        .u64(h)
+        .u32(face >>> 0)
+        .u8(hasBand)
+        .f64(band ?? 0)
+        .vec3(point)
+        .f64(limit)
+        .finish(),
     (blob) => new QueryReader(blob).f64(),
   );
 }
@@ -1693,9 +1644,9 @@ export function rustBrepCutBranch(
   tol: number,
   samples?: number,
 ): KernelResult<RustBrepDomainOutcome<RustBrepBranchSpans>> {
-  const payload = encodeCutBranchPayload(a, b, branch, tol, samples);
   return runStateless(
-    (wasm) => wasm.mk_brep_q_cut_branch(stageBytes(wasm, payload), payload.byteLength),
+    'rpc.brep_q.cut_branch',
+    encodeCutBranchPayload(a, b, branch, tol, samples),
     decodeBranchSpans,
   );
 }

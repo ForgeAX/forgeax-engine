@@ -14,6 +14,7 @@
     "smoke:recovery": "node scripts/smoke-dawn.mjs --m22-recovery",
     "smoke:writeback": "node scripts/smoke-writeback-dawn.mjs",
     "smoke:browser": "node scripts/smoke-browser.mjs",
+    "smoke:deformables:browser": "node scripts/smoke-deformables-browser.mjs",
     "smoke:recovery:browser": "node scripts/smoke-browser.mjs --m22-recovery"
   },
   "forgeax": {
@@ -66,12 +67,9 @@
     "@forgeax/engine-physics-rapier3d": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
     "@forgeax/engine-types": "workspace:*"
   },
   "devDependencies": {
@@ -85,6 +83,6 @@
     "@types/node": "^25.8.0",
     "@webgpu/types": "^0.1.74",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*"
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

@@ -1,9 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { cos, sin } from '../../dmath';
-import { curvePoint } from '../curves';
-import { branchPCurvePoint, type IntersectionBranch } from '../intersect';
-import { type BranchSpans, cutBranch, type SpanCut } from '../trim-span';
+import {
+  type BranchSpans,
+  branchPCurvePoint,
+  cutBranch,
+  type IntersectionBranch,
+  type SpanCut,
+} from '../intersect';
+import { curvePoint } from '../surfaces';
 import type { Surface } from '../types';
 import { dot3, type P3, sub3, TWO_PI } from '../vec';
 import { buildE1Corpus, E1_TOL, type RefBranch } from './e1/corpus';

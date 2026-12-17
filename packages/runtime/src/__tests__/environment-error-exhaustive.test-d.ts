@@ -13,7 +13,7 @@ import type {
   EngineEnvironmentError,
   EngineEnvironmentErrorDetail,
 } from '@forgeax/engine-render/internal/backend-contract';
-import type { RhiError } from '@forgeax/engine-rhi';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 
 function narrowEnvironmentError(err: EngineEnvironmentError): void {
   void err.reason; // string

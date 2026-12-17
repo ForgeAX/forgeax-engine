@@ -1,22 +1,13 @@
 // @forgeax/engine-rhi-debug/src/recorder/pass -- render/compute pass proxy owners.
 
-import type {
-  ComputePipeline,
-  RenderBundle,
-  RenderPipeline,
-  RhiComputePassEncoder,
-  RhiRenderBundleEncoder,
-  RhiRenderCommands,
-  RhiRenderPassEncoder,
-} from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
-import { err } from '@forgeax/engine-types';
+/// <reference types="@webgpu/types" />
+
 import type { HandleId, RhiCallEvent } from '../types';
 import type { RecorderInternal } from './core';
 import { getHandleId, pushEvent, shouldRecord } from './core';
 
 const bundleCommands = new WeakMap<
-  RenderBundle,
+  GPURenderBundle,
   {
     readonly owner: RecorderInternal;
     readonly events: readonly RhiCallEvent[];
@@ -24,37 +15,76 @@ const bundleCommands = new WeakMap<
   }
 >();
 
-function createRenderCommandsProxy(
+type RenderCommandsTarget = GPURenderPassEncoder | GPURenderBundleEncoder;
+
+function extractDynamicOffsets(rest: readonly unknown[]): readonly number[] | undefined {
+  if (rest[0] instanceof Uint32Array) {
+    const start = (rest[1] as number | undefined) ?? 0;
+    const length = (rest[2] as number | undefined) ?? rest[0].length - start;
+    return Array.from(rest[0].subarray(start, start + length));
+  }
+  const offsets = rest[0] as Iterable<number> | undefined;
+  return offsets === undefined ? undefined : Array.from(offsets);
+}
+
+function forwardSetBindGroup(
+  target: { setBindGroup: (...args: never[]) => void },
+  index: GPUIndex32,
+  bindGroup: GPUBindGroup | null,
+  rest: readonly unknown[],
+): void {
+  if (rest[0] instanceof Uint32Array) {
+    (target.setBindGroup as (...args: unknown[]) => void)(index, bindGroup, ...rest);
+  } else if (rest[0] !== undefined) {
+    (target.setBindGroup as (...args: unknown[]) => void)(index, bindGroup, rest[0]);
+  } else {
+    (target.setBindGroup as (...args: unknown[]) => void)(index, bindGroup);
+  }
+}
+
+function createRenderCommandsMethods(
   s: RecorderInternal,
-  realPass: RhiRenderCommands,
+  realPass: RenderCommandsTarget,
   passHId: HandleId,
   emit: (event: RhiCallEvent) => void = (event) => pushEvent(s, event),
   resources?: object[],
-): RhiRenderCommands {
-  const resourceId = (resource: object, kind: Parameters<typeof getHandleId>[2]) => {
+) {
+  const resourceId = (resource: object, kind: string) => {
     resources?.push(resource);
     return getHandleId(s, resource, kind);
   };
   return {
-    setPipeline(pipeline: RenderPipeline) {
-      const pid = resourceId(pipeline as object, 'renderPipeline');
+    setPipeline(pipeline: GPURenderPipeline) {
+      const pid = resourceId(pipeline, 'renderPipeline');
       emit({ kind: 'setPipeline', passHandleId: passHId, pipelineHandleId: pid });
       realPass.setPipeline(pipeline);
     },
-    setVertexBuffer(slot, buffer, offset, size) {
-      const bid = resourceId(buffer as object, 'buffer');
-      emit({
-        kind: 'setVertexBuffer',
-        passHandleId: passHId,
-        slot,
-        bufferHandleId: bid,
-        offset,
-        size,
-      });
+    setVertexBuffer(
+      slot: GPUIndex32,
+      buffer: GPUBuffer | null,
+      offset?: GPUSize64,
+      size?: GPUSize64,
+    ) {
+      if (buffer !== null) {
+        const bid = resourceId(buffer, 'buffer');
+        emit({
+          kind: 'setVertexBuffer',
+          passHandleId: passHId,
+          slot,
+          bufferHandleId: bid,
+          offset,
+          size,
+        });
+      }
       realPass.setVertexBuffer(slot, buffer, offset, size);
     },
-    setIndexBuffer(buffer, format, offset, size) {
-      const bid = resourceId(buffer as object, 'buffer');
+    setIndexBuffer(
+      buffer: GPUBuffer,
+      format: GPUIndexFormat,
+      offset?: GPUSize64,
+      size?: GPUSize64,
+    ) {
+      const bid = resourceId(buffer, 'buffer');
       emit({
         kind: 'setIndexBuffer',
         passHandleId: passHId,
@@ -65,28 +95,30 @@ function createRenderCommandsProxy(
       });
       realPass.setIndexBuffer(buffer, format, offset, size);
     },
-    setBindGroup(index, bindGroup, ...rest: unknown[]) {
-      const bgid = resourceId(bindGroup as object, 'bindGroup');
-      let dynOffsets: readonly number[] | undefined;
-      if (rest[0] instanceof Uint32Array) {
-        const start = (rest[1] as number | undefined) ?? 0;
-        const length = (rest[2] as number | undefined) ?? (rest[0] as Uint32Array).length;
-        dynOffsets = Array.from((rest[0] as Uint32Array).subarray(start, start + length));
-        (realPass.setBindGroup as (...args: unknown[]) => void)(index, bindGroup, ...rest);
-      } else {
-        const offsets = rest[0] as readonly number[] | undefined;
-        dynOffsets = offsets === undefined ? undefined : Array.from(offsets);
-        realPass.setBindGroup(index, bindGroup, offsets);
+    setBindGroup(index: GPUIndex32, bindGroup: GPUBindGroup | null, ...rest: unknown[]) {
+      if (bindGroup !== null) {
+        const bgid = resourceId(bindGroup, 'bindGroup');
+        emit({
+          kind: 'setBindGroup',
+          passHandleId: passHId,
+          index,
+          bindGroupHandleId: bgid,
+          dynamicOffsets: extractDynamicOffsets(rest),
+        });
       }
-      emit({
-        kind: 'setBindGroup',
-        passHandleId: passHId,
+      forwardSetBindGroup(
+        realPass as unknown as { setBindGroup: (...args: never[]) => void },
         index,
-        bindGroupHandleId: bgid,
-        dynamicOffsets: dynOffsets,
-      });
+        bindGroup,
+        rest,
+      );
     },
-    draw(vertexCount, instanceCount, firstVertex, firstInstance) {
+    draw(
+      vertexCount: GPUSize32,
+      instanceCount?: GPUSize32,
+      firstVertex?: GPUSize32,
+      firstInstance?: GPUSize32,
+    ) {
       emit({
         kind: 'draw',
         passHandleId: passHId,
@@ -97,7 +129,13 @@ function createRenderCommandsProxy(
       });
       realPass.draw(vertexCount, instanceCount, firstVertex, firstInstance);
     },
-    drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance) {
+    drawIndexed(
+      indexCount: GPUSize32,
+      instanceCount?: GPUSize32,
+      firstIndex?: GPUSize32,
+      baseVertex?: GPUSignedOffset32,
+      firstInstance?: GPUSize32,
+    ) {
       emit({
         kind: 'drawIndexed',
         passHandleId: passHId,
@@ -109,9 +147,8 @@ function createRenderCommandsProxy(
       });
       realPass.drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance);
     },
-
-    drawIndirect(indirectBuffer, indirectOffset) {
-      const ibId = resourceId(indirectBuffer as object, 'buffer');
+    drawIndirect(indirectBuffer: GPUBuffer, indirectOffset: GPUSize64) {
+      const ibId = resourceId(indirectBuffer, 'buffer');
       emit({
         kind: 'drawIndirect',
         passHandleId: passHId,
@@ -120,8 +157,8 @@ function createRenderCommandsProxy(
       });
       realPass.drawIndirect(indirectBuffer, indirectOffset);
     },
-    drawIndexedIndirect(indirectBuffer, indirectOffset) {
-      const ibId = resourceId(indirectBuffer as object, 'buffer');
+    drawIndexedIndirect(indirectBuffer: GPUBuffer, indirectOffset: GPUSize64) {
+      const ibId = resourceId(indirectBuffer, 'buffer');
       emit({
         kind: 'drawIndexedIndirect',
         passHandleId: passHId,
@@ -130,24 +167,16 @@ function createRenderCommandsProxy(
       });
       realPass.drawIndexedIndirect(indirectBuffer, indirectOffset);
     },
-    pushDebugGroup(groupLabel) {
-      emit({
-        kind: 'passPushDebugGroup',
-        passHandleId: passHId,
-        groupLabel,
-      });
+    pushDebugGroup(groupLabel: string) {
+      emit({ kind: 'passPushDebugGroup', passHandleId: passHId, groupLabel });
       realPass.pushDebugGroup(groupLabel);
     },
     popDebugGroup() {
       emit({ kind: 'passPopDebugGroup', passHandleId: passHId });
       realPass.popDebugGroup();
     },
-    insertDebugMarker(markerLabel) {
-      emit({
-        kind: 'passInsertDebugMarker',
-        passHandleId: passHId,
-        markerLabel,
-      });
+    insertDebugMarker(markerLabel: string) {
+      emit({ kind: 'passInsertDebugMarker', passHandleId: passHId, markerLabel });
       realPass.insertDebugMarker(markerLabel);
     },
   };
@@ -155,34 +184,53 @@ function createRenderCommandsProxy(
 
 export function createRenderBundleProxy(
   s: RecorderInternal,
-  real: RhiRenderBundleEncoder,
-): RhiRenderBundleEncoder {
+  real: GPURenderBundleEncoder,
+): GPURenderBundleEncoder {
   const events: RhiCallEvent[] = [];
   const resources: object[] = [];
-  return {
-    ...createRenderCommandsProxy(s, real, '' as HandleId, (event) => events.push(event), resources),
-    finish(desc) {
-      const result = real.finish(desc);
-      if (result.ok)
-        bundleCommands.set(result.value, {
-          owner: s,
-          events: events.slice(),
-          resources: resources.slice(),
-        });
-      return result;
+  const proxy = {
+    __brand: 'GPURenderBundleEncoder' as const,
+    get label() {
+      return real.label ?? '';
+    },
+    set label(value: string) {
+      real.label = value;
+    },
+    ...createRenderCommandsMethods(
+      s,
+      real,
+      '' as HandleId,
+      (event) => events.push(event),
+      resources,
+    ),
+    finish(desc?: GPURenderBundleDescriptor) {
+      const bundle = real.finish(desc);
+      bundleCommands.set(bundle, {
+        owner: s,
+        events: events.slice(),
+        resources: resources.slice(),
+      });
+      return bundle;
     },
   };
+  return proxy as unknown as GPURenderBundleEncoder;
 }
 
 export function createRenderPassProxy(
   s: RecorderInternal,
-  realPass: RhiRenderPassEncoder,
+  realPass: GPURenderPassEncoder,
   passHId: HandleId,
-): RhiRenderPassEncoder {
-  return {
-    ...createRenderCommandsProxy(s, realPass, passHId),
-    // Pass-through methods (not in v1 event set, but must not break the proxy)
-    setViewport(x, y, w, h, minDepth, maxDepth) {
+): GPURenderPassEncoder {
+  const proxy = {
+    __brand: 'GPURenderPassEncoder' as const,
+    get label() {
+      return realPass.label ?? '';
+    },
+    set label(value: string) {
+      realPass.label = value;
+    },
+    ...createRenderCommandsMethods(s, realPass, passHId),
+    setViewport(x: number, y: number, w: number, h: number, minDepth: number, maxDepth: number) {
       pushEvent(s, {
         kind: 'setViewport',
         passHandleId: passHId,
@@ -195,55 +243,37 @@ export function createRenderPassProxy(
       });
       realPass.setViewport(x, y, w, h, minDepth, maxDepth);
     },
-    setScissorRect(x, y, w, h) {
-      pushEvent(s, {
-        kind: 'setScissorRect',
-        passHandleId: passHId,
-        x,
-        y,
-        w,
-        h,
-      });
+    setScissorRect(
+      x: GPUIntegerCoordinate,
+      y: GPUIntegerCoordinate,
+      w: GPUIntegerCoordinate,
+      h: GPUIntegerCoordinate,
+    ) {
+      pushEvent(s, { kind: 'setScissorRect', passHandleId: passHId, x, y, w, h });
       realPass.setScissorRect(x, y, w, h);
     },
-    setBlendConstant(color) {
-      pushEvent(s, {
-        kind: 'setBlendConstant',
-        passHandleId: passHId,
-        color,
-      });
+    setBlendConstant(color: GPUColor) {
+      pushEvent(s, { kind: 'setBlendConstant', passHandleId: passHId, color });
       realPass.setBlendConstant(color);
     },
-    setStencilReference(reference) {
-      // Recorded (not a no-op pass-through): stencil pipelines compare against
-      // this dynamic reference, so without it replay defaults ref=0 and a
-      // not-equal/equal stencil test (e.g. the 4.2 stencil-testing outline
-      // pass) silently breaks -- the outline vanishes on replay.
-      pushEvent(s, {
-        kind: 'setStencilReference',
-        passHandleId: passHId,
-        reference,
-      });
+    setStencilReference(reference: GPUStencilValue) {
+      pushEvent(s, { kind: 'setStencilReference', passHandleId: passHId, reference });
       realPass.setStencilReference(reference);
     },
-    executeBundles(bundles) {
+    executeBundles(bundles: Iterable<GPURenderBundle>) {
       const handles = Array.from(bundles);
       const recordings: Array<readonly RhiCallEvent[]> = [];
       for (const handle of handles) {
         const recording = bundleCommands.get(handle);
-        if (recording?.owner !== s)
-          return err(
-            RhiError.unavailable(
-              'a bundle recorded by this device recorder',
-              'create the bundle through the recorder-wrapped device',
-            ),
+        if (recording?.owner !== s) {
+          throw new Error(
+            'executeBundles requires a GPURenderBundle created through this recording device',
           );
+        }
         recordings.push(recording.events);
       }
-      const result = realPass.executeBundles(handles);
-      if (!result.ok || !shouldRecord(s)) return result;
-      // Expand at execution time, including bundles finished before capture.
-      // Bundles do not inherit or export pipeline/binding/vertex/index state.
+      realPass.executeBundles(handles);
+      if (!shouldRecord(s)) return;
       for (const recording of recordings) {
         pushEvent(s, { kind: 'resetRenderState', passHandleId: passHId });
         for (const event of recording) {
@@ -251,51 +281,60 @@ export function createRenderPassProxy(
         }
       }
       pushEvent(s, { kind: 'resetRenderState', passHandleId: passHId });
-      return result;
     },
-    beginOcclusionQuery(queryIndex) {
-      const result = realPass.beginOcclusionQuery(queryIndex);
-      if (result.ok)
-        pushEvent(s, { kind: 'beginOcclusionQuery', passHandleId: passHId, queryIndex });
-      return result;
+    beginOcclusionQuery(queryIndex: GPUSize32) {
+      realPass.beginOcclusionQuery(queryIndex);
+      pushEvent(s, { kind: 'beginOcclusionQuery', passHandleId: passHId, queryIndex });
     },
     endOcclusionQuery() {
-      const result = realPass.endOcclusionQuery();
-      if (result.ok) pushEvent(s, { kind: 'endOcclusionQuery', passHandleId: passHId });
-      return result;
+      realPass.endOcclusionQuery();
+      pushEvent(s, { kind: 'endOcclusionQuery', passHandleId: passHId });
     },
     end() {
       pushEvent(s, { kind: 'endRenderPass', passHandleId: passHId });
       realPass.end();
     },
   };
+  return proxy as unknown as GPURenderPassEncoder;
 }
 
 export function createComputePassProxy(
   s: RecorderInternal,
-  realPass: RhiComputePassEncoder,
+  realPass: GPUComputePassEncoder,
   passHId: HandleId,
-): RhiComputePassEncoder {
-  return {
-    setPipeline(pipeline: ComputePipeline) {
-      const pid = getHandleId(s, pipeline as object, 'computePipeline');
+): GPUComputePassEncoder {
+  const proxy = {
+    __brand: 'GPUComputePassEncoder' as const,
+    get label() {
+      return realPass.label ?? '';
+    },
+    set label(value: string) {
+      realPass.label = value;
+    },
+    setPipeline(pipeline: GPUComputePipeline) {
+      const pid = getHandleId(s, pipeline, 'computePipeline');
       pushEvent(s, { kind: 'setComputePipeline', passHandleId: passHId, pipelineHandleId: pid });
       realPass.setPipeline(pipeline);
     },
-    setBindGroup(index, bindGroup, dynamicOffsets) {
-      const bgid = getHandleId(s, bindGroup as object, 'bindGroup');
-      const recordedDynamicOffsets =
-        dynamicOffsets === undefined ? undefined : Array.from(dynamicOffsets);
-      pushEvent(s, {
-        kind: 'setBindGroup',
-        passHandleId: passHId,
+    setBindGroup(index: GPUIndex32, bindGroup: GPUBindGroup | null, ...rest: unknown[]) {
+      if (bindGroup !== null) {
+        const bgid = getHandleId(s, bindGroup, 'bindGroup');
+        pushEvent(s, {
+          kind: 'setBindGroup',
+          passHandleId: passHId,
+          index,
+          bindGroupHandleId: bgid,
+          dynamicOffsets: extractDynamicOffsets(rest),
+        });
+      }
+      forwardSetBindGroup(
+        realPass as unknown as { setBindGroup: (...args: never[]) => void },
         index,
-        bindGroupHandleId: bgid,
-        dynamicOffsets: recordedDynamicOffsets,
-      });
-      realPass.setBindGroup(index, bindGroup, dynamicOffsets);
+        bindGroup,
+        rest,
+      );
     },
-    dispatchWorkgroups(x, y, z) {
+    dispatchWorkgroups(x: GPUSize32, y?: GPUSize32, z?: GPUSize32) {
       pushEvent(s, {
         kind: 'dispatchWorkgroups',
         passHandleId: passHId,
@@ -305,8 +344,8 @@ export function createComputePassProxy(
       });
       realPass.dispatchWorkgroups(x, y, z);
     },
-    dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset) {
-      const bufferHandleId = getHandleId(s, indirectBuffer as object, 'buffer');
+    dispatchWorkgroupsIndirect(indirectBuffer: GPUBuffer, indirectOffset: GPUSize64) {
+      const bufferHandleId = getHandleId(s, indirectBuffer, 'buffer');
       pushEvent(s, {
         kind: 'dispatchWorkgroupsIndirect',
         passHandleId: passHId,
@@ -315,9 +354,19 @@ export function createComputePassProxy(
       });
       realPass.dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset);
     },
+    pushDebugGroup(groupLabel: string) {
+      realPass.pushDebugGroup?.(groupLabel);
+    },
+    popDebugGroup() {
+      realPass.popDebugGroup?.();
+    },
+    insertDebugMarker(markerLabel: string) {
+      realPass.insertDebugMarker?.(markerLabel);
+    },
     end() {
       pushEvent(s, { kind: 'endComputePass', passHandleId: passHId });
       realPass.end();
     },
   };
+  return proxy as unknown as GPUComputePassEncoder;
 }

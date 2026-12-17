@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import * as naga from '@forgeax/engine-naga';
+import * as naga from '@forgeax/engine-shader-compiler/naga';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { forgeaxShader } from '../index.js';
 

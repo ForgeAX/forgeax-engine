@@ -2,12 +2,25 @@ import { createHash } from 'node:crypto';
 import type {
   ArtifactDescriptor,
   AssetCodec,
-  AssetStageError,
   ByteCache,
   CookProduct,
   Result,
 } from '@forgeax/engine-types';
 import { err, ok } from '@forgeax/engine-types';
+import { canonicalJsonValueBase64 } from './internal-json.js';
+
+export interface NativeCookFailure {
+  readonly stage: 'native-cook';
+  readonly code: 'native-cook-failed';
+  readonly expected: string;
+  readonly hint: string;
+  readonly detail: { readonly guid: string; readonly producer: string };
+  readonly recovery: {
+    readonly action: string;
+    readonly command?: string;
+    readonly retryable: boolean;
+  };
+}
 
 export interface NativeCookArtifact {
   readonly mediaType: string;
@@ -47,6 +60,18 @@ export interface NativeCooker<P = unknown, I = unknown> {
   readonly timeoutMs?: number;
   /** Stable pre-cook dependency identity required for Pack-level DDC reuse. */
   readonly cacheIdentity?: () => string | Promise<string>;
+  /**
+   * Narrows `cacheIdentity` to the sources one Pack product used. `of` reads that scope
+   * from the product's outputs of this cooker's kind and returns `undefined` when an output
+   * does not name its sources; `identity` is the cache identity for exactly one scope. A
+   * product without a scope keeps the complete `cacheIdentity`.
+   */
+  readonly cacheScope?: {
+    readonly of: (
+      outputs: readonly Pick<NativeCookDraft, 'payload' | 'artifacts'>[],
+    ) => readonly string[] | undefined | Promise<readonly string[] | undefined>;
+    readonly identity: (scope: readonly string[]) => string | Promise<string>;
+  };
   readonly discover?: (input: unknown) => I | Promise<I>;
   cook(input: I, context?: NativeCookContext): NativeCookDraft<P> | Promise<NativeCookDraft<P>>;
 }
@@ -71,20 +96,9 @@ export type NativeCookTransactionResult<P = unknown> = NativeCookTransactionSnap
     | { readonly status: 'recovered'; readonly recoveryHint: string }
   );
 
-function canonicalize(value: unknown): unknown {
-  if (value instanceof Uint8Array) return Buffer.from(value).toString('base64');
-  if (Array.isArray(value)) return value.map(canonicalize);
-  if (typeof value !== 'object' || value === null) return value;
-  return Object.fromEntries(
-    Object.entries(value)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, nested]) => [key, canonicalize(nested)]),
-  );
-}
-
 function digestDraft<P>(draft: NativeCookDraft<P>): string {
   const bytes = JSON.stringify(
-    canonicalize({
+    canonicalJsonValueBase64({
       guid: draft.guid,
       payload: draft.payload,
       refs: draft.refs,
@@ -94,12 +108,10 @@ function digestDraft<P>(draft: NativeCookDraft<P>): string {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }
 
-type NativeCookErrorDetail = Extract<
-  AssetStageError['detail'],
-  { readonly guid: string; readonly producer: string }
->;
-
-function failure(key: string, detail: NativeCookErrorDetail): Result<never, AssetStageError> {
+function failure(
+  key: string,
+  detail: NativeCookFailure['detail'],
+): Result<never, NativeCookFailure> {
   return err({
     stage: 'native-cook',
     code: 'native-cook-failed',
@@ -110,7 +122,7 @@ function failure(key: string, detail: NativeCookErrorDetail): Result<never, Asse
   });
 }
 
-function transactionFailure(key: string, reason: string): Result<never, AssetStageError> {
+function transactionFailure(key: string, reason: string): Result<never, NativeCookFailure> {
   return failure(key, { guid: 'unknown', producer: reason });
 }
 
@@ -185,7 +197,7 @@ export class NativeCookerRegistry {
   async runDraft<P = unknown, I = unknown>(
     key: string,
     input: I,
-  ): Promise<Result<NativeCookDraft<P>, AssetStageError>> {
+  ): Promise<Result<NativeCookDraft<P>, NativeCookFailure>> {
     const cooker = this.cookers.get(key) as NativeCooker<P, I> | undefined;
     if (cooker === undefined) return failure(key, { guid: 'unknown', producer: key });
     if (cooker.concurrency === 'parallel') return this.draft(key, cooker, input);
@@ -208,7 +220,7 @@ export class NativeCookerRegistry {
     key: string,
     cooker: NativeCooker<P, I>,
     input: I,
-  ): Promise<Result<NativeCookDraft<P>, AssetStageError>> {
+  ): Promise<Result<NativeCookDraft<P>, NativeCookFailure>> {
     let draft: NativeCookDraft<P>;
     try {
       const typedInput = cooker.discover === undefined ? input : await cooker.discover(input);
@@ -249,7 +261,7 @@ export class NativeCookerRegistry {
   async run<P = unknown, I = unknown>(
     key: string,
     input: I,
-  ): Promise<Result<CookProduct<P>, AssetStageError>> {
+  ): Promise<Result<CookProduct<P>, NativeCookFailure>> {
     const draftResult = await this.runDraft<P, I>(key, input);
     if (!draftResult.ok) return draftResult;
     const draft = draftResult.value;
@@ -282,7 +294,7 @@ export class NativeCookerRegistry {
 
   async runTransaction<P = unknown, I = unknown>(
     options: NativeCookTransactionOptions<P, I>,
-  ): Promise<Result<NativeCookTransactionResult<P>, AssetStageError>> {
+  ): Promise<Result<NativeCookTransactionResult<P>, NativeCookFailure>> {
     const candidate = await this.runDraft<P, I>(options.key, options.input);
     if (!candidate.ok)
       return options.previous === undefined

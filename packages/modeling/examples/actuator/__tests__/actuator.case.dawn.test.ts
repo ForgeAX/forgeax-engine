@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { createMeshBuilder } from '@forgeax/engine-geometry';
 import { bakeMaps, EditMesh, encodeSnapshot, type Model, measureUv, model, type Rig, type StandardMaterialOptions, sel } from '@forgeax/engine-modeling';
 import { PackageId } from '@forgeax/engine-pack/guid';
-import { skinVertexPosition } from '@forgeax/engine-skinning';
+import { skinVertexPosition } from '@forgeax/engine-geometry/skinning';
 import type { MeshAsset, SkeletonAsset, TextureAsset } from '@forgeax/engine-types';
 import { PNG } from 'pngjs';
 import { describe, expect, it } from 'vitest';
@@ -392,7 +392,7 @@ describe('C-112 case evidence on the real renderer (Dawn)', () => {
             op: 'pose (Engine skinning kernel, baked maps)',
             sourceLine: sourceLine('export function actuatorPath'),
             args: { u, pose: pose.value },
-            result: { crossings: crossed, kernel: '@forgeax/engine-skinning skinVertexPosition' },
+            result: { crossings: crossed, kernel: '@forgeax/engine-geometry/skinning skinVertexPosition' },
           },
         });
       }

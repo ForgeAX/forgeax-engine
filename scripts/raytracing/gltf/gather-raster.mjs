@@ -3,8 +3,8 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { halfFloat } from '@forgeax/engine/math';
-import { create, globals } from '@forgeax/engine-dawn-node';
 import { encodePng } from '@forgeax/engine-image/png';
+import { create, globals } from 'upstream-webgpu';
 
 import { createRayDisplay } from '../../../packages/render/dist/internal.mjs';
 import {
@@ -15,7 +15,7 @@ import {
   readbackTexturePixels,
   tapeDigest,
 } from '../../../packages/rhi-debug/dist/index.mjs';
-import * as gpu from '../../../packages/rhi-webgpu/dist/index.mjs';
+import * as gpu from '../../../packages/rhi-debug/dist/webgpu-adapter/index.mjs';
 import { readBuffer } from '../scene/render.mjs';
 
 // Offline stage carrier. Each output pixel is one explicitly sampled raster

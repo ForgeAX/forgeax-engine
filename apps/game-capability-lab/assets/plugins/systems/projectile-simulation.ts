@@ -8,10 +8,9 @@ import { Layer, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { SpriteAnimation, SpriteRegionOverride, SpritePlayback } from '@forgeax/engine-render/authoring';
 import { quat } from '@forgeax/engine-runtime';
 import type { InputSnapshot } from '@forgeax/engine-input';
-import { inState } from '@forgeax/engine-state';
 import type { CustomProjectileMesh } from '../custom-projectile-mesh';
 import type { SpriteAtlasLoop } from '../sprite-atlas-loop';
-import { GameState } from '../gameplay-state';
+import { isPlaying } from '../gameplay-state';
 import {
   ChargeShot,
   GameplayInput,
@@ -123,7 +122,7 @@ export type ProjectileSimulationSystemContext = {
 export function installProjectileSimulationSystem(ctx: ProjectileSimulationSystemContext): void {
   const systemToken1 = defineSystem({ sets: [GameProjectileSimulationOrder],
     name: 'game-projectile-simulation',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     after: [GamePlayerMovementOrder],
     queries: [],
     fn: (_world, _queryResults, commands) => {

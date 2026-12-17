@@ -17,7 +17,7 @@ import {
   type WebGpuDeviceLike,
   WebGpuSurfaceAccelerator,
   type WorleyModeName,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { invalidArgument, ModelingError, modelingError } from './errors';
 import {
   type BakedMeshMapSet,
@@ -1012,7 +1012,7 @@ export function composeSurface<T>(body: (surface: SurfaceSession) => T): Result<
       modelingError(
         'model-capability-unavailable',
         'the modeling kernel payload is initialized before composing a surface',
-        { capability: 'modeling-kernel-wasm' },
+        { capability: 'modeling-kernel' },
         'a cooked MeshJob initializes it; elsewhere call initModelingKernel() from @forgeax/engine/modeling/tools first',
       ),
     );

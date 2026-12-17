@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 // bevy-tonemapping headless dawn smoke (pixel falsifier + structural gate).
@@ -21,7 +21,7 @@ const HEIGHT = 150;
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(`[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
@@ -98,7 +98,7 @@ const manifestUrl = processShaderManifestUrl(manifestPath);
 
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: manifestUrl });
+  const hostResult = await createKernelCompatRenderer(mockCanvas);
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } catch (err) {
@@ -196,7 +196,9 @@ if (framesObserved < SMOKE_MIN_FRAMES) failures.push(`(b) frames=${framesObserve
 if (errors.length > 0) failures.push(`(c) Renderer.onError fired ${errors.length} times: [${errors.map((err) => err.code).join(', ')}]`);
 if (drawErrors > 0) failures.push(`(c) draw returned ${drawErrors} errors`);
 if (distinctModes < 3) failures.push(`(d) fewer than 3 tone-map modes changed pixels: ${distinctModes}`);
-if (!passNames.includes('standard-grade')) failures.push(`(e) missing standard-grade pass; actual=${passNames.join(',')}`);
+if (!passNames.includes('standard-tonemap') && !passNames.includes('standard-grade')) {
+  failures.push(`(e) missing standard-tonemap/standard-grade pass; actual=${passNames.join(',')}`);
+}
 
 if (failures.length > 0) {
   console.error(`[smoke] FAIL - ${failures.length} criteria failed:`);

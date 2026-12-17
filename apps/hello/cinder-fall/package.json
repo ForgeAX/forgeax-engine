@@ -49,8 +49,7 @@
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
-    "@forgeax/engine-vfx": "workspace:*",
-    "@forgeax/engine-vfx-render": "workspace:*"
+    "@forgeax/engine-vfx": "workspace:*"
   },
   "devDependencies": {
     "@forgeax/engine-vfx-compiler": "workspace:*",
@@ -64,7 +63,7 @@
     "vite": "8.3.5",
     "vitest": "4.1.12",
     "typescript": "^5.8.3",
-    "@forgeax/engine-dawn-node": "workspace:*",
-    "@forgeax/engine-codec": "workspace:*"
+    "@forgeax/engine-codec": "workspace:*",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

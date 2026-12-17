@@ -356,6 +356,12 @@ impl SelectorMap<Rule> {
         E: TElement,
     {
         for rule in rules {
+            if rule.has_positive_has_requirement()
+                && !cascade_data
+                    .has_requirement_satisfied(&rule.selector, stylist.live_has_tokens())
+            {
+                continue;
+            }
             let scope_proximity = if rule.scope_condition_id == ScopeConditionId::none() {
                 if !rule.matches_selector(element, matching_context) {
                     continue;

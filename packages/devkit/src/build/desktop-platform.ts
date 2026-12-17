@@ -25,8 +25,6 @@ import { writeFileAtomic } from '../filesystem-path.js';
 import { createDesktopRecordStore } from './desktop-storage.js';
 
 export { desktopDeviceFacts, validateDesktopStartup } from './desktop-configuration.js';
-export * from './desktop-native-host.js';
-export * from './desktop-native-kernel.js';
 export { createDesktopFileStore, createDesktopRuntimePackCache } from './desktop-storage.js';
 
 /** Submit authored Pack jobs through the installed game's Node Worker entry. */

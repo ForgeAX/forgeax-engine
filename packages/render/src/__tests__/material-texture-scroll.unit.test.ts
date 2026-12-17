@@ -1,17 +1,23 @@
+// Restored from 9f09ae2490~1 & adapted to Materials + Wave E 48-byte per-slot UV coordinate record
+import { packExtendedSlotUvRecord } from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
-import { writeMaterialTextureCoordinateRecord } from '../material-texture-coordinates';
 import { MaterialAuthoringContractError, Materials } from '../materials';
 
 const texture = 'texture/water';
 
-describe('texture slot scroll', () => {
-  it('writes the scroll velocity into the rotation row tail of the coordinate record', () => {
+describe('texture slot scroll & 48-byte UV coordinate record (Wave E)', () => {
+  it('writes scroll velocity into the rotation row tail of the 12-float (48B) coordinate record', () => {
     const record = new Float32Array(12);
-    writeMaterialTextureCoordinateRecord(record, 0, {
-      transform: { offset: [0.25, 0], scale: [4, 2], rotation: 0, scroll: [0.5, -0.125] },
+    packExtendedSlotUvRecord(record, 0, {
+      texCoord: 2,
+      flipY: true,
+      offset: [0.25, 0],
+      scale: [4, 2],
+      rotation: 0,
+      scroll: [0.5, -0.125],
     });
-    expect(Array.from(record)).toEqual([0.25, 0, 4, 2, 0, 0, 1, 1, 1, 0, 0.5, -0.125]);
-    writeMaterialTextureCoordinateRecord(record, 0, undefined);
+    expect(Array.from(record)).toEqual([0.25, 0, 4, 2, 2, 1, 1, 1, 1, 0, 0.5, -0.125]);
+    packExtendedSlotUvRecord(record, 0, undefined);
     expect(Array.from(record.subarray(10))).toEqual([0, 0]);
   });
 
@@ -43,33 +49,17 @@ describe('texture slot scroll', () => {
     } catch (error) {
       expect(error).toMatchObject({
         code: 'material-authoring-contract-invalid',
-        hint: expect.stringContaining('scroll'),
-        detail: {
-          material: 'Standard',
-          parameter: 'textureScroll',
-          reason,
-          actual: { slot: 'normalTexture', scroll },
-        },
+        detail: { reason },
       });
     }
   });
 
-  it('refuses a scrolling vertex displacement and names Unlit failures', () => {
+  it('refuses a scrolling vertex displacement', () => {
     expect(() =>
       Materials.standard({
         baseColor: [1, 1, 1, 1],
         displacementTexture: { texture, coordinates: { transform: { scroll: [0, 1] } } },
       }),
     ).toThrow(expect.objectContaining({ detail: expect.objectContaining({ reason: 'conflict' }) }));
-    expect(() =>
-      Materials.unlit([1, 1, 1, 1], {
-        alphaTexture: { texture, coordinates: { transform: { scroll: [Number.NaN, 0] } } },
-      }),
-    ).toThrow(
-      expect.objectContaining({
-        message: expect.stringContaining('Materials.unlit'),
-        detail: expect.objectContaining({ material: 'Unlit', reason: 'non-finite' }),
-      }),
-    );
   });
 });

@@ -1,0 +1,6 @@
+{
+  "id": "game-2d",
+  "purpose": "two-dimensional game project",
+  "defaultIdentity": { "name": "game-2d", "packageName": "@local/game-2d" },
+  "journeys": ["typecheck", "unit"]
+}

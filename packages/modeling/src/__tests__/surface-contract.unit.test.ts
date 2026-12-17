@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
+import type { ValidationCode } from '../model-validation';
 import type { Issue } from '../report';
 import { sel } from '../selectors';
 import type { SurfaceContract } from '../surface-contract';
-import type { ValidationCode } from '../validate';
 
 const ZONES = { hull: [0, 0], glass: [1, 0] } as const;
 const CONTRACT: SurfaceContract = { zones: ZONES };

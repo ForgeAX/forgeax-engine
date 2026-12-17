@@ -2,7 +2,7 @@ import type { Context } from '@forgeax/engine-plugin';
 import type { Dispose, FrontendConfig } from '@forgeax/view-workspace-core/frontend-contract';
 import type { WorkspaceTransport, WorkspaceCallOptions } from '@forgeax/view-workspace-core/client';
 import type { ViewWorkspaceBroker } from '@forgeax/view-workspace-core/broker';
-import type { HostTransportServer, HostCallerIdentity, BackendAssemblyAuthority, FrontendAssemblyState, HostTransportClient } from '@forgeax/engine-host';
+import type { HostTransportServer, HostCallerIdentity, BackendAssemblyAuthority, FrontendAssemblyState, HostTransportClient } from '@forgeax/engine-devkit/host';
 import type { ToolApi, ToolSchema, ToolRuntimeError, ToolApiRunOptions } from '@forgeax/engine-tool-runtime';
 import { workspaceDiagnosticRecord } from '@forgeax/view-workspace-core/command-error';
 type RecordValue = Record<string, unknown>;

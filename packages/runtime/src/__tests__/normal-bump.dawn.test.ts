@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { createBarrelRendererFixture } from './barrel-distortion-gpu-fixture';
 import { verifyNormalBump } from './normal-bump.fixture';
 

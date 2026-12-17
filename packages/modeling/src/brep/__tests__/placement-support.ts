@@ -1,8 +1,8 @@
 import { cos, sin } from '../../dmath';
 import type { EditMesh } from '../../mesh';
 import { domain as curveDomain, curvePoint } from '../../nurbs';
+import type { Placement } from '../build';
 import { surfaceDomain, surfacePoint } from '../surfaces';
-import type { Placement } from '../transform';
 import type { Shape } from '../types';
 import type { P3 } from '../vec';
 

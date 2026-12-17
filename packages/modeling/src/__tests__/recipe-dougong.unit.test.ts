@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import type { Point2 } from '../primitives';
-import { CAI_WIDTH_FEN, caiFen } from '../recipes/caifen';
 import {
   armOutline,
   type BracketDou,
   type BracketMember,
   bracketDous,
   bracketMembers,
+  CAI_WIDTH_FEN,
+  caiFen,
   crossingsOf,
   type DougongOptions,
   type DougongPuzuo,

@@ -16,16 +16,16 @@ the complete cooked output before runtime adoption.
 
 Three direct entry points:
 
-1. Author `RectAreaLight`, `SpotLight` and `LightProbe` through render's ECS schemas; the scene producer externalizes only `shared<T>` GUIDs.
+1. Author `RectAreaLight` and `SpotLight` through render's ECS schemas; the scene producer externalizes only `shared<T>` GUIDs.
 2. At build time, `iesImporter` accepts LM-63 Type C `TILT=NONE` and emits a fixed cooked `IesProfileAsset`; runtime never parses `.ies` text.
 3. `SpotLight.cookie` uses the existing `TextureAsset`/image producer. Do not introduce a Cookie registry or a second sampling path.
 
 The producer owns authored/source authority, Pack emits published records, and Catalog projects admitted/current state. Failures return structured `import-failed` errors and preserve the original GUID; repair the producer and retry with that GUID. `lastKnownGood` supports preview only and cannot stand in for verified/current evidence.
 
 Extended-lighting imports keep the same source key across Rect, Spot modifier,
-Probe, and recovery carriers. IES is a build-time Type C `TILT=NONE` producer;
-Cookie uses the existing texture producer; Probe and Sky are not new asset
-registries. A failed publish is a structured producer result, and runtime must
+and recovery carriers. IES is a build-time Type C `TILT=NONE` producer;
+Cookie uses the existing texture producer; Sky is not a new asset
+registry. A failed publish is a structured producer result, and runtime must
 not parse source text, invent a cooked payload, or promote LKG to current.
 
 Development Meta publication stores a single verified Pack payload, receipt
@@ -45,7 +45,7 @@ The output is the same Pack v2 durable payload used by ordinary importers. The
 `SCRIPTABLE_PACK_ASSET_KINDS` declares `plugin`, `mesh`, `material`, `scene`, `texture`, `texture-generator`,
 `gpu-texture`, `equirect`, `sampler`, `font`, `render-pipeline`, `tileset`,
 `video`, `skeleton`, `skin`, `animation-clip`, `animation-graph`, `audio`,
-`cloth`, `soft-body`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
+`cloth`, `flesh`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
 `water-zone`, `water-wave-set`, `water-brush-recipe`, and `water-simulation-recipe`.
 These Water kinds use the closed [Types contracts](../types/README.md) and the
 ordinary Pack producer bridge. All are loadable by GUID;
@@ -443,7 +443,7 @@ flowchart LR
 
 ### ScriptablePack build bridge
 
-`buildScriptablePack` decorates a host-provided Asset snapshot source with the ordinary `AssetReader`. Each GUID is fixed to one generation/digest and cloned for the current Build. The adapter validates the exact output-key/kind closure, stamps descriptor identity, dispatches each Asset to the reusable `AssetOutputProducerRegistry`, and derives external usage from actual reads plus serialized refs. Scene output uses the source definition's neutral `sceneComponents` schema; it never consults a global ECS component registry.
+`buildScriptablePack` decorates a host-provided Asset snapshot source with the ordinary `AssetReader`. Each GUID is fixed to one generation/digest and cloned for the current Build. The adapter validates the exact output-key/kind closure, stamps descriptor identity, dispatches each Asset to the reusable `AssetOutputProducerRegistry`, and derives external usage from actual reads plus serialized refs. Scene output pre-registers built-in Engine ECS component schemas (`BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS`) and extends them with the source definition's `sceneComponents` for custom components; it never consults a mutable runtime ECS world registry. The built-in table is generated from the component schemas that Engine packages export: after adding or changing a component, run `pnpm build:engine`, then `node packages/import/scripts/builtin-scene-components.mjs`, and commit `src/generated/builtin-scene-components.ts`. The same script with `--check` fails when the tracked table differs.
 
 | Derived usage | Input fingerprint | Runtime ref |
 |:--|:--|:--|
@@ -560,7 +560,7 @@ outputs.register(meshAssetOutputProducer);
 
 ### Mesh binary producer contract
 
-The Mesh producer calls [`packMeshBin`](src/mesh-bin.ts), which delegates
+The Mesh producer calls [`packMeshBin`](../geometry/src/mesh-data.ts), which delegates
 projection facts to geometry and records one stable digest, mask, stride,
 cardinality, and payload length in the artifact header. Material defaults are
 references into the producer refs table; GUID strings are not duplicated in the
@@ -1077,7 +1077,7 @@ remain on this production route. Player queries use the
 
 ## Streamed audio import
 
-Audio Meta `importSettings.playback` selects `buffer` (default) or `stream`. The audio producer owns the PCM16 index and codec admission. `ImportedArtifactBody.delivery` is retained in the product descriptor and package finalizer, so Cook/Catalog/GUID loading can defer the complete artifact body. Authored Pack audio keeps its artifact-owned bytes; a runtime HTTP locator cannot be serialized as authored source. See [the format and delivery contract](../audio-webaudio/README.md#long-audio-through-source-meta-and-guid).
+Audio Meta `importSettings.playback` selects `buffer` (default) or `stream`. The audio producer owns the PCM16 index and codec admission. `ImportedArtifactBody.delivery` is retained in the product descriptor and package finalizer, so Cook/Catalog/GUID loading can defer the complete artifact body. Authored Pack audio keeps its artifact-owned bytes; a runtime HTTP locator cannot be serialized as authored source. See [the format and delivery contract](../audio/src/webaudio/README.md#long-audio-through-source-meta-and-guid).
 
 ## Mesh collision cooking
 

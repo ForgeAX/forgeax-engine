@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 
 const frames = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
 const width = 320;
 const height = 180;
 const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
-const { create, globals } = await import('@forgeax/engine-dawn-node');
+const { create, globals } = await import('upstream-webgpu');
 Object.assign(globalThis, globals);
 Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });
 const gpu = create([]);
@@ -54,8 +53,7 @@ const { createRenderer } = await import('@forgeax/engine-runtime');
 const { propagateTransforms } = await import('@forgeax/engine-scene');
 const here = dirname(fileURLToPath(import.meta.url));
 const { buildRotateToCursorWorld, makeShipPixels, readShipRotation, stepRotateToCursor, TEXTURE_SIZE } = await import(resolve(here, '..', 'src', 'rotate-to-cursor.ts'));
-const manifestPath = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const hostResult = await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: processShaderManifestUrl(manifestPath) });
+const hostResult = await createKernelCompatRenderer(canvas);
 if (!hostResult.ok) throw hostResult.error;
 const { renderer, assets: smokeAssets } = hostResult.value;
 gpu.requestAdapter = originalRequestAdapter;

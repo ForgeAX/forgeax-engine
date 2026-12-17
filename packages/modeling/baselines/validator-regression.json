@@ -1,0 +1,291 @@
+{
+  "cases": [
+    {
+      "name": "flipped triangle in a lifted box",
+      "expected": "flip",
+      "detected": [
+        "flip"
+      ]
+    },
+    {
+      "name": "inverted part beside a box",
+      "expected": "flip",
+      "detected": [
+        "flip"
+      ]
+    },
+    {
+      "name": "interpenetrating boxes",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "triangles piercing at a shared corner",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "coincident duplicate box",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "box sunk half its height through an ulp-smaller footprint",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "float-sized boxes overlapping half their height",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "unit cubes offset (0.5, 0.5, 0.5)",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "unit cubes offset (0.25, 0.25, 0.25), lifted from an export",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "cover piece pushed 5 mm sideways into its plate (audit N4)",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "coplanar sheets of separate parts overlapping 1 mm (audit N4)",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "duplicate box 1e-7 off, near-coplanar over whole faces (audit N4)",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "tube through a bushing of the same nominal radius, fit not declared (fits)",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "declared fit, but the bushing is solid: 10 mm deep (fits)",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "0.2 mm press fit declared with a 0.1 mm tolerance (fits)",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "declared fit beside a bracket the tube pierces (fits)",
+      "expected": "self-intersection",
+      "detected": [
+        "self-intersection"
+      ]
+    },
+    {
+      "name": "2 mm shell wall",
+      "expected": "thin-wall",
+      "detected": [
+        "thin-wall"
+      ]
+    },
+    {
+      "name": "box projection on a lightmapped box",
+      "expected": "uv-overlap",
+      "detected": [
+        "uv-overlap"
+      ]
+    },
+    {
+      "name": "unwelded edge vertex",
+      "expected": "t-junction",
+      "detected": [
+        "t-junction"
+      ]
+    },
+    {
+      "name": "stem standing on a base one ulp low (found by C-002)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "box resting 1e-9 low and overhanging the edge (review K2)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "boxes side by side overlapping half the tolerance (review K2)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "stem one ulp low on the base rim (review K2)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "box resting 1e-9 low, wall check on (review K3)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "double-sided sheet of two unwelded pieces (review K4)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "plate and its splitBy piece, vertices an ulp apart (audit N4)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "splitBy cover lifted 4 mm, walls flush with the hole an ulp out of plane (audit N4)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "C-011 panel at its declared minimum width (audit N4)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "tube through a bushing of the same nominal radius, fit declared (fits)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "0.2 mm press fit declared with the default 1 mm tolerance (fits)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "declared fit with clearance: a thinner tube never touches (fits)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "C-104 suspension corner as an assembly with its 16 declared joints (fits)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "double-sided quad, welded",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "double-sided grid, coincident sides",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "small box resting flush on a large one",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "boxes touching along an edge (knife edge)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "5 degree blade (knife edge)",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "100 mm walls around a cavity",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "mirrored half welded at the seam",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "open plane with collinear boundary vertices",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "welded edge vertex",
+      "expected": null,
+      "detected": []
+    },
+    {
+      "name": "planar projection of one sheet",
+      "expected": null,
+      "detected": []
+    }
+  ],
+  "perClass": {
+    "flip": {
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1,
+      "recall": 1
+    },
+    "self-intersection": {
+      "tp": 14,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1,
+      "recall": 1
+    },
+    "thin-wall": {
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1,
+      "recall": 1
+    },
+    "uv-overlap": {
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1,
+      "recall": 1
+    },
+    "t-junction": {
+      "tp": 1,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1,
+      "recall": 1
+    }
+  },
+  "precision": 1,
+  "recall": 1
+}

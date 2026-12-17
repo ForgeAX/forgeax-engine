@@ -21,7 +21,7 @@ artifact must be cold-cooked instead of being treated as current.
 |:--|:--|
 | `@forgeax/engine-vfx` | Source validation, cooked asset loading, `ParticleEffectPlayer`, per-frame Update intents, deterministic spawn scheduling |
 | `@forgeax/engine-vfx-compiler` | WGSL composition, import resolution, Naga validation, reflection, deterministic cook |
-| `@forgeax/engine-vfx-render` | Persistent GPU state, compute passes, fixed-bounds culling, billboard/mesh projection, indirect draws |
+| `@forgeax/engine-vfx/render` | Persistent GPU state, compute passes, fixed-bounds culling, billboard/mesh projection, indirect draws |
 
 `AssetRegistry.load` and `create` return the reference bound to `ParticleEffectPlayer.effect`.
 The asset owner retains exact definition versions for Players, queued ticks and submitted
@@ -86,7 +86,7 @@ endpoints each produce reflected resources and an indirect topology draw.
 
 Optional GPU collision imports `forgeax_vfx::data::scene_sdf` in the update
 module. Cooking reflects its closed `vfx:scene-sdf` requirement; the
-[VFX Render host](../vfx-render/README.md#managed-scene-sdf-collision) supplies
+[VFX Render host](src/render/README.md#managed-scene-sdf-collision) supplies
 the World range and Renderer owns the field. The player and update contract
 remain realm-neutral: no field bytes, RHI objects or CPU particle mirror enter ECS.
 
@@ -285,7 +285,7 @@ fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {
 ```
 
 Supported types are the scalar and vector types reflected for `VfxParameters`.
-Types may be spelled `vec4<f32>` or the material-style `vec4` (likewise `vec2`, `vec3`); both mean the f32 vector. Names must be identifiers and at most 32 parameters (`VFX_PARAMETER_MAX`) are allowed. An emitter that
+Types may be spelled `vec4<f32>` or the material-style `vec4` (likewise `vec2`, `vec3`); both mean the f32 vector. Names must be identifiers and at most 32 parameters are allowed. An emitter that
 declares its own `VfxParameters` struct together with an effect `parameters`
 table fails with a compile error; use one or the other.
 
@@ -321,7 +321,7 @@ the per-cell limit and `maxParticlesPerFrame` the total append limit. Zero
 `maxParticlesPerFrame` disables only grid appends; scheduled rate and explicit
 bursts remain independent. The Render host binds one generation-qualified
 grid/solver-normal pair (see the
-[`water-surface` owner](../vfx-render/README.md#water-surface-grid-emission)).
+[`water-surface` owner](src/render/README.md#water-surface-grid-emission)).
 
 R8's `iron-ball-entry` effect is a separate Pack particle effect for the
 cannonball water-impact response. Its source is declared in
@@ -368,7 +368,7 @@ world.spawn({
 });
 ```
 
-Install `createVfxRuntimeHost` from `@forgeax/engine-vfx-render`, attach each World once, and register `host.feature` with the Renderer. The host installs the decoder and the Update intent producer. Successful ECS binding retains its own reference; release the caller grant with `assets.release(effect)`.
+Install `createVfxRuntimeHost` from `@forgeax/engine-vfx/render`, attach each World once, and register `host.feature` with the Renderer. The host installs the decoder and the Update intent producer. Successful ECS binding retains its own reference; release the caller grant with `assets.release(effect)`.
 
 ## Authoring projection
 
@@ -601,3 +601,5 @@ Import `structured_input` from `forgeax_vfx::data` to read the bank as
 Use `bitcast<vec4<f32>>` for float fields; integer keys retain their exact bits.
 A small Player parameter can select a record without expanding the 32-parameter limit.
 The author owns record layout and semantic numeric validation.
+
+See the [render entry](src/render/README.md) for `@forgeax/engine/vfx/render`.

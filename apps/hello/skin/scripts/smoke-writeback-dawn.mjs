@@ -45,7 +45,7 @@ const HEIGHT = 150;
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(
     `[writeback] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -112,10 +112,9 @@ const { createWorldContext, World } = await import('@forgeax/engine-ecs');
 const { animationPlugin } = await import('@forgeax/engine-animation');
 const { renderComponentsPlugin } = await import('@forgeax/engine-render');
 const { ChildOf, scenePlugin, Transform } = await import('@forgeax/engine-scene');
-const { rootsToSceneAsset, serializeSceneAssetToPack } = await import('@forgeax/engine-runtime');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer, rootsToSceneAsset, serializeSceneAssetToPack } = await import('@forgeax/engine-runtime');
 const { SceneInstance } = await import('@forgeax/engine-render');
-const { Skin, skinningPlugin } = await import('@forgeax/engine-skinning');
+const { Skin, skinningPlugin } = await import('@forgeax/engine-geometry/skinning');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
 // Fox scene nodes carry AnimationTargetId; importing the animation entrypoint
 // registers that component before SceneAsset instantiation resolves its names.
@@ -130,7 +129,11 @@ process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
 let renderer;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas, {
+    width: WIDTH,
+    height: HEIGHT,
+    bundler: { shaderManifestUrl: MANIFEST_URL },
+  });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   var hostAssets = constructed.value.assets;

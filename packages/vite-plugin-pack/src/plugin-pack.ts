@@ -1,7 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaultBuildCacheRoot, resolveDdcRoot, resolveRuntimeDdcRoot } from '@forgeax/engine-ddc';
 import {
   canonicalScriptableSourcePath,
   commitImportPublication,
@@ -24,6 +23,11 @@ import {
   metaPathForGuid,
   RUNTIME_PACK_SUFFIX,
 } from '@forgeax/engine-pack/build';
+import {
+  defaultBuildCacheRoot,
+  resolveDdcRoot,
+  resolveRuntimeDdcRoot,
+} from '@forgeax/engine-pack/ddc';
 import { decodeMaterialProgramWire, validatePluginAsset } from '@forgeax/engine-pack/runtime';
 import { declaredPackAssets } from '@forgeax/engine-pack/scanner';
 import {
@@ -51,7 +55,11 @@ import {
   type PluginServerState,
   packBodyContent,
 } from './dev/plugin-server.js';
-import { projectRuntimeDiagnostics } from './errors.js';
+import {
+  measureWorkspaceStage,
+  projectRuntimeDiagnostics,
+  workspaceTimingEnabled,
+} from './errors.js';
 import { HttpArtifactCompression, shareArtifactBodies } from './http-artifact.js';
 import type {
   AssetHostRefreshPolicy,
@@ -129,22 +137,8 @@ export function reloadAssetHost(): AssetHostRefreshPolicy {
   return (server) => server.ws?.send({ type: 'full-reload' });
 }
 
-async function measureGenerationCommit<T>(
-  stage: string,
-  run: () => Promise<T>,
-  subject?: string,
-): Promise<T> {
-  if (process.env.FORGEAX_WORKSPACE_TIMING !== '1') return run();
-  const startedAt = performance.now();
-  try {
-    return await run();
-  } finally {
-    console.error(
-      '[forgeax.pack-commit.timing]',
-      JSON.stringify({ stage, elapsedMs: Math.round(performance.now() - startedAt), subject }),
-    );
-  }
-}
+const measureGenerationCommit = <T>(stage: string, run: () => Promise<T>, subject?: string) =>
+  measureWorkspaceStage('[forgeax.pack-commit.timing]', stage, run, subject);
 
 /** Install only this Meta's accepted rows into the still-private complete generation. */
 function adoptImportCatalog(
@@ -662,7 +656,7 @@ export function createPluginPackInternal(
               () =>
                 stageImportPublication({
                   ...input,
-                  traceTiming: process.env.FORGEAX_WORKSPACE_TIMING === '1',
+                  traceTiming: workspaceTimingEnabled(),
                 }),
               subject,
             );

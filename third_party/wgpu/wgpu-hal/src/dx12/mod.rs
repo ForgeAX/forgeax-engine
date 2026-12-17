@@ -782,6 +782,7 @@ pub struct Device {
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
     shader_cache: Mutex<ShaderCache>,
+    in_flight_shaders: Mutex<HashMap<ShaderCacheKey, Arc<InFlightShaderSlot>>>,
     disk_shader_cache: disk_cache::DiskShaderCache,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
@@ -1332,12 +1333,23 @@ pub struct ShaderCache {
     entries: HashMap<ShaderCacheKey, ShaderCacheValue>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct ShaderCacheKey {
     source: String,
     entry_point: String,
     stage: naga::ShaderStage,
     shader_model: naga::back::hlsl::ShaderModel,
+}
+
+pub(super) enum InFlightShaderState {
+    Pending,
+    Ready(CompiledShader),
+    Failed,
+}
+
+pub(super) struct InFlightShaderSlot {
+    pub(super) state: Mutex<InFlightShaderState>,
+    pub(super) ready: parking_lot::Condvar,
 }
 
 pub(super) struct ShaderCacheValue {

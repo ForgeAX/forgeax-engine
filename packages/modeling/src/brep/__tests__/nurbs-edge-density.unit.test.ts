@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { curvePoint, type NurbsCurve } from '../../nurbs';
-import { nurbsSegment, revolveProfile } from '../revolve-profile';
+import { nurbsSegment, revolveProfile } from '../build';
 import { tessellate, tessellateSampled } from '../tessellate';
 import type { Shape } from '../types';
 import { validate } from '../validate';

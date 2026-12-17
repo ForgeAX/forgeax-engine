@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { EditMesh } from '../../mesh';
-import { constraintSegments, type FeatureConstraint, featureDeviation } from '../features';
 import { quadRemesh } from '../remesh';
+import { constraintSegments, type FeatureConstraint, featureDeviation } from './helpers/features';
 
 /** Two triangles over a unit square whose far corners lift by h: the diagonal bends, so only a constraint keeps it. */
 function featuredSquare(h: number): { mesh: EditMesh; diagonal: FeatureConstraint['polyline'] } {

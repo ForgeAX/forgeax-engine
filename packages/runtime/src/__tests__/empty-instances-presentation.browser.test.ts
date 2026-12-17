@@ -13,7 +13,7 @@ import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it, vi } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { testAssets } from './helpers/runtime-assets';
 
 it('presents empty, populated, then empty instance holders across completed frames', async () => {
@@ -25,11 +25,9 @@ it('presents empty, populated, then empty instance holders across completed fram
     .spyOn(console, 'error')
     .mockImplementation((...args) => errors.push(args));
   try {
-    const host = await constructRuntimeRendererHost(
-      canvas,
-      {},
-      { shaderManifestUrl: '/shaders/manifest.json' },
-    );
+    const host = await createKernelCompatRenderer(canvas, {
+      bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+    });
     if (!host.ok) throw host.error;
     const renderer = host.value.renderer;
     const world = new World();

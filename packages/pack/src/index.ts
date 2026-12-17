@@ -2,27 +2,6 @@
 // Disk schema, GUID tools, and browser-safe asset contracts.
 // Node-only catalog/build APIs live under @forgeax/engine-pack/build.
 
-export type {
-  AnimationClip,
-  AnimationGraph,
-  Asset,
-  AudioClipAsset,
-  EquirectAsset,
-  FontAsset,
-  MaterialAsset,
-  MeshAsset,
-  PackV2,
-  PackV2Error,
-  ParticleEffectAsset,
-  RenderPipelineAsset,
-  SamplerAsset,
-  SceneAsset,
-  SkeletonAsset,
-  SkinAsset,
-  TextureAsset,
-  TilesetAsset,
-  VideoAsset,
-} from '@forgeax/engine-types';
 export * from './animation-clip-samples.js';
 export type { ArtifactPathContext } from './artifact-path.js';
 export { validateArtifactPath } from './artifact-path.js';
@@ -56,7 +35,6 @@ export {
   type MaterialCookWasmProvenance,
   materialLayerPlanIdentity,
   materialProgramContextKey,
-  projectCookedMaterialRecord,
   serializeCookedMaterialRecord,
   serializeMaterialCookReceipt,
   validateCookedMaterialRecord,

@@ -34,7 +34,7 @@ position written into the engine flips `worldY = (rows - 1) - asi_y`.
 ```bash
 pnpm install                                # at the engine repo root
 pnpm tsc -b                                 # refresh .d.ts (TilesetAsset / Tilemap)
-pnpm -F @forgeax/engine-wgpu-wasm build     # one-time; needs Rust + wasm-pack (rustup.rs)
+pnpm -F @forgeax/engine-render-wasm build     # one-time; needs Rust + wasm-pack (rustup.rs)
 pnpm -F @forgeax/hello-asi-world dev        # http://localhost:5210
 ```
 

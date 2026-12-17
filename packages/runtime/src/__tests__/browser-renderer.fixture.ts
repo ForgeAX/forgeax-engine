@@ -1,6 +1,6 @@
 import type { Renderer } from '@forgeax/engine-render';
 import { afterAll } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 
 /** Reuse only assembly for serial pixel cases that do not test cold start or loss. */
 export function browserRendererFixture(

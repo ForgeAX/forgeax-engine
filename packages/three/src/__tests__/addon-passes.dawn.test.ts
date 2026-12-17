@@ -22,6 +22,7 @@ it('runs native EffectComposer passes and rejects GLSL ShaderPass on dawn', {
   const renderer = new THREE.WebGLRenderer({
     canvas: surface.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     },
   });
@@ -78,6 +79,7 @@ it('draws MeshDepthMaterial as r187 depth on dawn', { timeout: 120000 }, async (
   const renderer = new THREE.WebGLRenderer({
     canvas: surface.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     },
   });

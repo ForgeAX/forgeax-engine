@@ -38,7 +38,7 @@ export interface TerrainMaterialChannels {
   readonly textures: readonly (string | undefined)[];
 }
 
-export const TERRAIN_CHANNEL_TEXTURES = [
+const TERRAIN_CHANNEL_TEXTURES = [
   'baseColorTexture',
   'normalTexture',
   'metallicRoughnessTexture',
@@ -47,7 +47,7 @@ export const TERRAIN_CHANNEL_TEXTURES = [
 ] as const;
 
 /** One material projection, reused by all Terrain layers that refer to it. */
-export function terrainMaterialChannels(
+function terrainMaterialChannels(
   material: MaterialAsset,
 ): Result<TerrainMaterialChannels, TerrainError> {
   if (
@@ -247,7 +247,7 @@ export function planTerrainLayers(
 }
 
 /** A layer without an authored period repeats once per subsection. */
-export function terrainLayerPeriod(
+function terrainLayerPeriod(
   source: Pick<TerrainSource, 'layers' | 'spacing' | 'subsectionVertices'>,
   layer: number,
 ): number {

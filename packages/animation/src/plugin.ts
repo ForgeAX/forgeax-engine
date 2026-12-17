@@ -7,12 +7,14 @@ import {
 } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { TransformInterpolation } from '@forgeax/engine-scene';
+import { AnimationLod } from './animation-lod';
 import { AnimationPlayer } from './animation-player';
 import { AnimatedBy, AnimationTargetId, AnimationTargets } from './animation-target';
+import { AnimationBindingError } from './errors';
 import { clearPlaybackIntervals } from './playback-interval';
 import { clearPropertyBindings } from './property-binding';
+import { clearRigs } from './rig';
 import { AnimationRootMotion } from './root-motion';
-import { AnimationBindingError } from './solver-errors';
 import { registerAdvanceAnimationPlayer } from './systems/advance-animation-player';
 import { registerEvaluateAnimationGraph } from './systems/evaluate-animation-graph';
 import { clearAnimationEvents } from './timeline';
@@ -33,6 +35,7 @@ function playbackSchedule(options: AnimationPlaybackOptions): ScheduleToken {
 const ANIMATION_COMPONENTS: readonly Component[] = [
   TransformInterpolation,
   AnimationPlayer,
+  AnimationLod,
   AnimationRootMotion,
   AnimatedBy,
   AnimationTargetId,
@@ -45,6 +48,7 @@ function registerAnimationComponents(world: World): () => void {
   );
   return () => {
     clearPropertyBindings(world);
+    clearRigs(world);
     clearAnimationEvents(world);
     clearPlaybackIntervals(world);
     for (let index = leases.length - 1; index >= 0; index -= 1) leases[index]?.dispose();

@@ -83,6 +83,8 @@ export interface SceneInstanceState {
 
 export interface SceneWorldState {
   resolver: unknown;
+  /** The asset owner's committed Scene content, lent for one synchronous instantiation. */
+  content: unknown;
 }
 
 const sceneWorldStates = new WeakMap<World, SceneWorldState>();
@@ -90,7 +92,7 @@ const sceneWorldStates = new WeakMap<World, SceneWorldState>();
 export function sceneWorldState(world: World): SceneWorldState {
   const current = sceneWorldStates.get(world);
   if (current !== undefined) return current;
-  const created: SceneWorldState = { resolver: null };
+  const created: SceneWorldState = { resolver: null, content: null };
   sceneWorldStates.set(world, created);
   return created;
 }

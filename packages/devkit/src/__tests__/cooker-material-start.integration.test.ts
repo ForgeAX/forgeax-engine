@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack/guid';
-import { createPublicationAssets } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createPublicationAssets } from '@forgeax/engine-runtime/internal/asset-publication';
 import { afterEach, expect, it } from 'vitest';
 import { openShaderManifestPublication } from '../../../../scripts/lib/shader-manifest.mjs';
 import { buildProject } from '../host.js';
@@ -28,7 +28,9 @@ afterEach(async () => {
 it('builds a project whose cooker returns a clearcoat material, then loads it from dist', {
   timeout: 600_000,
 }, async () => {
-  const root = await mkdtemp(resolve(import.meta.dirname, '../../..', '.build-fixture-'));
+  const tmpBase = resolve(import.meta.dirname, '../../../../node_modules/.cache');
+  await mkdir(tmpBase, { recursive: true });
+  const root = await mkdtemp(resolve(tmpBase, 'build-fixture-'));
   roots.push(root);
   await mkdir(resolve(root, 'assets'), { recursive: true });
   await writeFile(resolve(root, 'package.json'), JSON.stringify({ type: 'module' }));

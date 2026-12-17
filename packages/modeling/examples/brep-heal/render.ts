@@ -1,8 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { curvePoint } from '../../src/brep/curves.ts';
-import type { Defect, Repair } from '../../src/brep/heal.ts';
-import { findDefects } from '../../src/brep/heal.ts';
+import { curvePoint } from '../../src/brep/surfaces.ts';
+import type { Defect, Repair } from '../../src/brep/validate.ts';
+import { findDefects } from '../../src/brep/validate.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
 import type { Curve, Shape } from '../../src/brep/types.ts';
 import type { P3 } from '../../src/brep/vec.ts';

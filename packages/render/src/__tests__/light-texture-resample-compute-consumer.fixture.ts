@@ -1,12 +1,12 @@
-import type { Buffer, RhiDevice, Texture } from '@forgeax/engine-rhi';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_COPY_SRC,
   GPU_BUFFER_USAGE_MAP_READ,
   GPU_BUFFER_USAGE_STORAGE,
 } from '../gpu-usage';
-import type { PipelineBuilderShaderModuleFactory } from '../pipeline-builder';
 import { COOKIE_MIP_LEVEL_COUNT } from '../prepare/extended-lighting/resources';
+import type { LightTextureResampleShaderFactory } from './light-texture-resample-runner.fixture';
+import type { Buffer, RhiDevice, Texture } from './test-rhi-types.fixture';
 
 const SAMPLES_BYTE_LENGTH = COOKIE_MIP_LEVEL_COUNT * 16;
 
@@ -23,7 +23,7 @@ export async function consumePublishedResampleMips(
   device: RhiDevice,
   target: Texture,
   slice: number,
-  factory: PipelineBuilderShaderModuleFactory,
+  factory: LightTextureResampleShaderFactory,
 ): Promise<Float32Array> {
   const sourceView = device
     .createTextureView(target, {

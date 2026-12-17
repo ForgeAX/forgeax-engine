@@ -11,7 +11,7 @@ import {
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { connectHostWebSocket } from '@forgeax/engine-host/transport';
+import { connectHostWebSocket } from '@forgeax/engine-devkit/host/transport';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import { afterEach, expect, it } from 'vitest';
 import { createDevKitBackend, devKitBackendServerPlugin } from '../backend.js';

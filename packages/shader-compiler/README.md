@@ -214,7 +214,7 @@ ABI-required attribute or weaken the compiler admission check to make a
 publication pass.
 
 The material compiler profile records the maintained Naga and Naga Oil
-versions from `packages/wgpu-wasm/pkg/provenance.json`; `compilerVersion` names
+versions from `packages/render-wasm/pkg/provenance.json`; `compilerVersion` names
 Naga Oil and `nagaVersion` names Naga. The owner test compares these fields to
 that provenance file so profile identities cannot silently drift from the
 verified WASM producer.
@@ -223,8 +223,8 @@ After a producer change, rebuild and verify the Naga/WASM payload before
 rebuilding the Engine publication:
 
 ```sh
-pnpm --filter @forgeax/engine-wgpu-wasm build:wasm
-node packages/wgpu-wasm/scripts/verify-current.mjs
+pnpm --filter @forgeax/engine-render-wasm build:wasm
+node packages/render-wasm/scripts/verify-current.mjs
 pnpm build:engine
 ```
 
@@ -234,7 +234,7 @@ runtime reflection admission to hide a producer mismatch.
 
 The closed material context retains local-light membership for both Forward and
 Deferred: storage-buffer contexts use buffers and uniform fallback uses the
-same records through an integer texture. ProbeBlend requires storage. Custom Standard
+same records through an integer texture. Custom Standard
 Surface programs retain the same lighting modules as built-in Standard before
 WGSL publication; runtime binding layouts follow the published program, without
 reconstructing a missing lazy variant key. Standard Surface scene-index programs and their GPU Scene
@@ -426,7 +426,7 @@ if (result.ok) {
 
 1. **`#define` pre-scan** (`define-scan.ts`) — parse `#define NAME` lines in all `imports` + the root source; reject duplicate `NAME` across modules with `shader-define-conflict`. `#define NAME value` (value form) rejected per D-05 OOS-1.
 2. **Cycle pre-detection** (`cycle-detect.ts`) — DFS tri-colour over `#import x::y` edges; raise `shader-circular-import` with first+last repeated chain before invoking naga_oil. Catches cycles the naga_oil Composer would otherwise surface as prose-only error text.
-3. **naga_oil compose** (wasm `compose_shader`) — `@forgeax/engine-wgpu-wasm` hosts a `naga_oil::compose::Composer`. Each module registered via `add_composable_module` with `as_name = moduleId`; root compiled with `make_naga_module`. Composer flattens `#import` graph, expands `#ifdef` conditionals against the `defines` set, produces a single naga `Module`.
+3. **naga_oil compose** (wasm `compose_shader`) — `@forgeax/engine-render-wasm` hosts a `naga_oil::compose::Composer`. Each module registered via `add_composable_module` with `as_name = moduleId`; root compiled with `make_naga_module`. Composer flattens `#import` graph, expands `#ifdef` conditionals against the `defines` set, produces a single naga `Module`.
 4. **Portable WGSL canonicalization** (`wgsl-compat.ts`) — one internal `canonicalizePortableWgsl` façade owns post-Naga portability rewrites. The current rule uses a small lexical scan so only the affected numeric token changes; the canonical source then feeds parse, validate, reflection, hashing, and the manifest. Future rules extend this owner rather than adding a nested `normalizeX(normalizeY(...))` call chain in `compileShader`.
 5. **Error mapper** (`error-mapper.ts`) — wasm `JsError` prefixes map to closed-set codes: `IMPORT_NOT_FOUND:` → `shader-import-not-found`; `CIRCULAR:` → `shader-circular-import` (fallback if step 2 missed); anything else → `shader-compile-failed` with raw `compilerMessages`.
 
@@ -450,8 +450,8 @@ The plugin builds a `reverseDeps: Map<moduleId, Set<rootEntryId>>` during `trans
 
 **Sibling packages:**
 
-- [`@forgeax/engine-naga`](../naga/README.md) — TS-only shell exposing `parse` / `validate` / `emit_reflection` + `composeShader` from `@forgeax/engine-wgpu-wasm`. Forbidden in runtime `@forgeax/engine-shader` (three grep gates).
-- [`@forgeax/engine-wgpu-wasm`](../wgpu-wasm/README.md) — Rust crate merging wgpu 30 RHI + naga 30 three-stage bindings + naga_oil 0.23 Composer; single source-bound WASM artifact.
+- `@forgeax/engine-shader-compiler/naga` (`./src/naga/index.ts`) — cross-browser / Node subpath exposing `parse` / `validate` / `emit_reflection` + `composeShader` from `@forgeax/engine-render-wasm`. Forbidden in runtime `@forgeax/engine-shader` (three grep gates).
+- [`@forgeax/engine-render-wasm`](../render-wasm/README.md) — Rust crate merging wgpu 30 RHI + naga 30 three-stage bindings + naga_oil 0.23 Composer; single source-bound WASM artifact.
 - [`@forgeax/engine-vite-plugin-shader`](../vite-plugin-shader/README.md) — thin shell forwarding `compileShader` + HMR.
 
 **Upstream references:**

@@ -1,6 +1,8 @@
 import { expect, it } from 'vitest';
 import { loadRapier3D } from '../src/wasm-loader.js';
+import { describeDualBackend } from '../src/__tests__/support/dual-backend.js';
 
+describeDualBackend('ccd-fixed-origin', () => {
 it('preserves dynamic CCD and collision events after a fast body is parked and reactivated', async () => {
   const R = await loadRapier3D();
   if ('code' in R) throw Error(R.code);
@@ -59,4 +61,6 @@ it('preserves dynamic CCD and collision events after a fast body is parked and r
     events.free();
     world.free();
   }
+});
+
 });

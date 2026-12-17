@@ -1,818 +1,730 @@
-import type { AssetChange } from '@forgeax/engine-assets-runtime/internal';
-import type {
-  BindGroupLayout,
-  Buffer,
-  ComputePipeline,
-  RenderPipeline,
-  RhiCommandEncoder,
-  RhiDevice,
-  Sampler,
-  Texture,
-  TextureView,
-} from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
-import { terrainMaterialChannels } from '@forgeax/engine-terrain';
-import { type MaterialAsset, numMipLevels, type TextureAsset } from '@forgeax/engine-types';
-import {
-  bgBuf,
-  bglBuf,
-  bglSamp,
-  bglStorageTex,
-  bglTex,
-  bgSamp,
-  bgView,
-  STAGE_C,
-  STAGE_F,
-} from '../assembly/bgl-helpers';
-import type { GpuResidencyCache } from '../device/gpu-residency';
-import type { ImagePages, ImageVersion } from '../device/image-pages';
-import {
-  completeEncodedBuffers,
-  type ResidencyLease,
-  ResidencyLifetime,
-} from '../device/residency-lifetime';
-import type { PipelineBuilderShaderModuleFactory } from '../pipeline-builder';
-import { type RenderResourceScope, renderAsset } from '../publication/resource-scope';
-import type { MaterialSnapshot } from '../render-system-extract';
-import { TERRAIN_LAYER_BAKE_FRAGMENT_SHADER, TERRAIN_LAYER_BAKE_SHADER } from './layer-bake';
-import { type TerrainDrawSource, terrainSourceError } from './source';
+// GPU Terrain Layer Baking onto `render-kernel`:
+// Consumes the authoritative restored `layer-bake-common.wgsl` + `layer-bake-compute.wgsl`
+// (WebGPU/Dawn compute) and `layer-bake-fragment.wgsl` (WebGL2 4-MRT raster fallback) to bake
+// arbitrary-count terrain layers (>4 layers, detail, height-blend, and material-ID surfaces)
+// into 4 persistent `rgba16float` `2d-array` textures with dirty-only plane rebaking.
 
-interface TerrainLayerInput {
-  readonly id: number;
-  readonly values: Float32Array;
-  readonly images: readonly ImageVersion[];
+import {
+  type BindingSetId,
+  gpuTextureFormatToCode,
+  type KernelAssetApi,
+  type KernelError,
+  type KernelGraphTextureHandle,
+  type KernelOwnedAssetApi,
+  type KernelRenderFeature,
+  type KernelRenderGraphBuilderLike,
+  type KernelResourceKey,
+  type KernelStandardPipelineFrame,
+  ok,
+  type Result,
+  type SamplerId,
+  type ShaderProgramId,
+  TEXTURE_FORMAT_RGBA8_UNORM,
+  TEXTURE_FORMAT_RGBA16_FLOAT,
+  type TextureId,
+} from '@forgeax/engine-render-kernel';
+import { numMipLevels } from '@forgeax/engine-types';
+import { TERRAIN_LAYER_BAKE_FRAGMENT_SHADER, TERRAIN_LAYER_BAKE_SHADER } from './layer-bake';
+
+export const FEATURE_TERRAIN_LAYER_BAKE = 'kernel.terrain-layer-bake';
+
+// TEXTURE_BINDING (0x04) | COPY_DST (0x02) | COPY_SRC (0x01)
+const TEX_USAGE_BASE = 0x04 | 0x02 | 0x01;
+const TEX_USAGE_STORAGE = 0x08;
+const TEX_USAGE_RENDER_ATTACHMENT = 0x10;
+
+const BAKE_NAMES = ['color', 'normal-height', 'orm', 'emission'] as const;
+
+// Default constant-channel encodings for `layer-bake-common.wgsl` (`image.x < 0 -> vec4(-2 - x, y, z, w)`):
+//   0: baseColor -> (1, 1, 1, 1)
+//   1: normal -> (0.5, 0.5, 1, 1)
+//   2: metallicRoughness -> (1, 1, 1, 1)
+//   3: occlusion -> (1, 1, 1, 1)
+//   4: emissive -> (1, 1, 1, 1)
+//   5: height -> (0, 0, 0, 0)
+const DEFAULT_CHANNEL_CONSTANTS = [
+  [-3.0, 1.0, 1.0, 1.0],
+  [-2.5, 0.5, 1.0, 1.0],
+  [-3.0, 1.0, 1.0, 1.0],
+  [-3.0, 1.0, 1.0, 1.0],
+  [-3.0, 1.0, 1.0, 1.0],
+  [-2.0, 0.0, 0.0, 0.0],
+] as const satisfies readonly (readonly [number, number, number, number])[];
+
+const FALLBACK_CHANNEL_CONSTANT: readonly [number, number, number, number] =
+  DEFAULT_CHANNEL_CONSTANTS[0];
+
+const NEUTRAL_MATERIAL_VALUES = new Float32Array([
+  1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+]);
+
+export interface TerrainBakeSourceImage {
+  readonly key: string;
+  readonly width: number;
+  readonly height: number;
+  readonly data: Uint8Array;
+  readonly srgb: boolean;
 }
-interface TerrainLayerSelection {
+
+export interface TerrainBakeLayerInput {
+  /** Author layer index (0..N-1). Placed into array plane `index + 1` (plane 0 is neutral). */
   readonly index: number;
-  readonly input: TerrainLayerInput;
-  readonly height?: ImageVersion;
-  readonly heightRange?: readonly [number, number];
+  /** 20 floats matching `Bake.material[0..4]` in `layer-bake-common.wgsl`. */
+  readonly values: Float32Array;
+  /** [baseColor, normal, metallicRoughness, occlusion, emissive] */
+  readonly channels: readonly (TerrainBakeSourceImage | undefined)[];
+  readonly height?: TerrainBakeSourceImage | undefined;
+  readonly heightRange?: readonly [number, number] | undefined;
+  /** Content signature for dirty-only rebaking of this layer plane. */
+  readonly sig: string;
 }
-interface TerrainLayerArrays {
-  readonly selection: readonly TerrainLayerSelection[];
+
+export interface TerrainLayerBakeHostAdapter {
+  readonly assets: KernelAssetApi & KernelOwnedAssetApi;
+  readonly supportsCompute?: boolean | undefined;
+  registerExternalTexture(key: KernelResourceKey, textureId: TextureId): void;
+  unregisterExternalTexture(key: KernelResourceKey): boolean;
+  installKernelFeature(
+    feature: KernelRenderFeature<KernelStandardPipelineFrame>,
+  ): Result<void, KernelError>;
+  uninstallKernelFeature(name: string): boolean;
+}
+
+export interface BakedTerrainLayerArrays {
+  readonly colorTexKey: KernelResourceKey;
+  readonly normalHeightTexKey: KernelResourceKey;
+  readonly ormTexKey: KernelResourceKey;
+  readonly emissionTexKey: KernelResourceKey;
+  readonly samplerId: SamplerId;
   readonly width: number;
   readonly height: number;
   readonly depth: number;
   readonly mipLevelCount: number;
-  readonly textures: readonly Texture[];
-  readonly bindings: readonly Binding[];
-  readonly life: ResidencyLifetime;
-  release(completed?: Promise<unknown>): void;
-}
-interface BakeWork {
-  readonly output: TerrainLayerArrays;
-  readonly before?: TerrainLayerArrays;
-  readonly source: ReturnType<ImagePages['texture']['capture']>;
-  readonly uniforms: readonly Float32Array[];
-  readonly leases: readonly ResidencyLease[];
-}
-const BAKE_NAMES = ['color', 'normal-height', 'orm', 'emission'] as const;
-
-interface MaterialRow {
-  readonly id: number;
-  readonly values: Float32Array;
-}
-interface Declaration {
-  readonly heights: readonly number[];
-}
-interface LayerFrame {
-  readonly selection: readonly TerrainLayerSelection[];
-  readonly previous?: WeakRef<LayerFrame>;
-}
-interface Binding {
-  readonly textureView: TextureView;
-  readonly sampler: Sampler;
-}
-const CHANNELS = [
-  'terrainColorLayers',
-  'terrainNormalHeightLayers',
-  'terrainOrmLayers',
-  'terrainEmissionLayers',
-] as const;
-interface GpuFrame {
-  readonly arrays: TerrainLayerArrays;
-  track(completed: Promise<unknown>): void;
-  release(completed?: Promise<unknown>): void;
+  readonly version: number;
 }
 
-/** Shared material facts follow the asset stream. Terrain instances hold no reverse dependencies. */
-export class TerrainLayers {
-  static readonly textureParameters: ReadonlySet<string> = new Set(CHANNELS);
-  private sourceScope: RenderResourceScope | undefined;
-  private materials = new Map<number, MaterialRow>();
-  private current = 0;
-  private nextId = 1;
-  private declarations = new WeakMap<TerrainDrawSource, Declaration>();
-  private frames = new WeakMap<
-    TerrainDrawSource,
-    {
-      readonly materials: number;
-      readonly images: number;
-      readonly frame: LayerFrame;
-    }
-  >();
-  private readonly snapshots = new WeakMap<MaterialSnapshot, LayerFrame>();
-  private readonly inputCache = new WeakMap<MaterialRow, TerrainLayerInput>();
-  private readonly neutral: MaterialRow = {
-    id: 0,
-    values: new Float32Array([1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
-  };
-  private device: RhiDevice | undefined;
-  private gpu: LayerGpu | undefined;
-  private store: GpuResidencyCache;
-  constructor(
-    private readonly getStore: () => GpuResidencyCache,
-    private readonly getDevice: () => RhiDevice,
-    private readonly shader: PipelineBuilderShaderModuleFactory,
-  ) {
-    this.store = getStore();
+interface PendingPlaneBake {
+  readonly plane: number;
+  readonly uniformBytes: Uint8Array;
+}
+
+interface PendingBakeJob {
+  readonly assetKey: number;
+  readonly width: number;
+  readonly height: number;
+  readonly depth: number;
+  readonly mipLevelCount: number;
+  readonly outputTexIds: readonly [TextureId, TextureId, TextureId, TextureId];
+  readonly stagingTexId: TextureId;
+  readonly stagingWidth: number;
+  readonly stagingHeight: number;
+  readonly stagingLayers: number;
+  readonly planes: readonly PendingPlaneBake[];
+}
+
+interface TrackedBakedAsset {
+  readonly assetKey: number;
+  readonly colorTexKey: KernelResourceKey;
+  readonly normalHeightTexKey: KernelResourceKey;
+  readonly ormTexKey: KernelResourceKey;
+  readonly emissionTexKey: KernelResourceKey;
+  width: number;
+  height: number;
+  depth: number;
+  mipLevelCount: number;
+  version: number;
+  outputTexIds: [TextureId, TextureId, TextureId, TextureId];
+  readonly planeSigs: Map<number, string>;
+}
+
+/**
+ * Packs unique source images into a transient RGBA8 `2d-array` staging texture with a 1-texel
+ * periodic wrapped border on every plane so both hardware linear filtering and manual sRGB
+ * bilinear filtering (`layer-bake-common.wgsl`) wrap cleanly across tile boundaries.
+ */
+function buildWrappedStagingArray(images: readonly TerrainBakeSourceImage[]): {
+  readonly width: number;
+  readonly height: number;
+  readonly layers: number;
+  readonly bytes: Uint8Array;
+} {
+  let maxW = 1;
+  let maxH = 1;
+  for (const img of images) {
+    maxW = Math.max(maxW, Math.max(1, img.width | 0));
+    maxH = Math.max(maxH, Math.max(1, img.height | 0));
   }
+  // 1px wrapped border on all 4 sides, clamped so origin (1, 1) fits `image.z = 1 + 2048`.
+  const width = maxW + 2;
+  const height = maxH + 2;
+  const layers = Math.max(2, images.length);
+  const bytes = new Uint8Array(width * height * layers * 4);
 
-  private resetScope(scope?: RenderResourceScope): void {
-    this.sourceScope = scope;
-    this.materials.clear();
-    this.declarations = new WeakMap();
-    this.frames = new WeakMap();
-    this.current++;
-  }
-
-  private syncStore(): void {
-    const store = this.getStore();
-    if (store === this.store) return;
-    this.dispose();
-    this.store = store;
-    this.resetScope();
-  }
-
-  adopt(scope: RenderResourceScope, changes: readonly AssetChange[]): void {
-    this.syncStore();
-    if (this.sourceScope !== scope) return;
-    const materials = this.materials;
-    for (const change of changes) {
-      const before = materials.get(change.handle);
-      if (before === undefined) continue;
-      if (change.removed) materials.delete(change.handle);
-      else materials.set(change.handle, this.material(scope, change.handle, before.id));
-      this.current++;
-    }
-  }
-
-  capture(scope: RenderResourceScope, source: TerrainDrawSource): LayerFrame {
-    this.syncStore();
-    if (this.sourceScope !== scope) this.resetScope(scope);
-    let declaration = this.declarations.get(source);
-    if (declaration === undefined) {
-      const heights = Array<number>(source.layers.length).fill(0);
-      for (let i = 0; i < source.layers.length; i++) {
-        const layer = source.layers[i];
-        if (layer === undefined) continue;
-        const handle = Number(layer.material);
-        const materials = this.materials;
-        let row = materials.get(handle);
-        if (row === undefined) {
-          row = this.material(scope, handle, this.nextId++);
-          materials.set(handle, row);
-          this.current++;
-        }
-        if (layer.blend === 'height') {
-          heights[i] = this.image(scope, Number(layer.height));
-        }
+  for (let p = 0; p < images.length; p++) {
+    const img = images[p];
+    if (img === undefined) continue;
+    const iw = Math.max(1, img.width | 0);
+    const ih = Math.max(1, img.height | 0);
+    const src = img.data;
+    const planeBase = p * width * height * 4;
+    const copyPixel = (sx: number, sy: number, dx: number, dy: number): void => {
+      const wx = ((sx % iw) + iw) % iw;
+      const wy = ((sy % ih) + ih) % ih;
+      const sOff = (wy * iw + wx) * 4;
+      const dOff = planeBase + (dy * width + dx) * 4;
+      if (sOff + 3 < src.length) {
+        bytes[dOff] = src[sOff] ?? 255;
+        bytes[dOff + 1] = src[sOff + 1] ?? 255;
+        bytes[dOff + 2] = src[sOff + 2] ?? 255;
+        bytes[dOff + 3] = src[sOff + 3] ?? 255;
+      } else {
+        bytes[dOff] = 255;
+        bytes[dOff + 1] = 255;
+        bytes[dOff + 2] = 255;
+        bytes[dOff + 3] = 255;
       }
-      declaration = { heights };
-      this.declarations.set(source, declaration);
-    }
-    const images = this.store.imagePages.revision;
-    const cached = this.frames.get(source);
-    if (cached !== undefined && cached.materials === this.current && cached.images === images)
-      return cached.frame;
-    // Bounded author-roster admission, performed once per changed shared root;
-    // there is no Material/Texture -> Terrain notification or section rebuilding.
-    const referenced = new Set<number>();
-    let bytes = 0;
-    const selection: TerrainLayerSelection[] = [];
-    const admit = (id: number, linear: boolean) => {
-      if (id === 0) return;
-      const image = this.store.imagePages.get(id);
-      if (image === undefined || (linear && image.srgb))
-        terrainSourceError(
-          'terrain-layer-invalid',
-          'layer image',
-          'a resident source image, linear for data channels',
-        );
-      if (!referenced.has(id)) {
-        referenced.add(id);
-        bytes += image.width * image.height * 4;
+    };
+    for (let y = -1; y <= ih; y++) {
+      for (let x = -1; x <= iw; x++) {
+        copyPixel(x, y, x + 1, y + 1);
       }
-      return image;
-    };
-    for (const index of source.activeLayers) {
-      const row = this.materials.get(Number(source.layers[index]?.material));
-      if (row === undefined)
-        terrainSourceError(
-          'terrain-layer-invalid',
-          'layer material',
-          'a resident Standard material',
-        );
-      for (let channel = 0; channel < 5; channel++)
-        admit(row.values[channel === 4 ? 13 : 16 + channel] ?? 0, channel > 0 && channel < 4);
-      const heightId = declaration.heights[index] ?? 0;
-      const height = admit(heightId, true);
-      const layer = source.layers[index];
-      if (layer === undefined)
-        terrainSourceError('terrain-layer-invalid', 'layer index', 'an admitted author layer');
-      selection.push({
-        index,
-        input: this.input(row),
-        ...(height === undefined
-          ? {}
-          : {
-              height,
-              ...(layer.blend === 'height' ? { heightRange: layer.heightRange } : {}),
-            }),
-      });
     }
-    if (bytes > 128 * 1024 * 1024)
-      terrainSourceError(
-        'terrain-layer-budget-exceeded',
-        'layer image bytes',
-        'at most 128 MiB of distinct active source images per Terrain',
-      );
-    selection.push({ index: -1, input: this.input(this.neutral) });
-    const previous = cached?.frame;
-    const frame =
-      previous !== undefined &&
-      previous.selection.length === selection.length &&
-      selection.every((layer, index) => {
-        const before = previous.selection[index];
-        return (
-          before !== undefined &&
-          layer.index === before.index &&
-          layer.input === before.input &&
-          layer.height === before.height &&
-          layer.heightRange === before.heightRange
-        );
-      })
-        ? previous
-        : { selection, ...(previous === undefined ? {} : { previous: new WeakRef(previous) }) };
-    this.frames.set(source, { materials: this.current, images, frame });
-    return frame;
   }
 
-  bind(snapshot: MaterialSnapshot, frame: LayerFrame): void {
-    this.snapshots.set(snapshot, frame);
-  }
-  /** Whether this exact material snapshot already owns this captured layer frame. */
-  isBound(snapshot: MaterialSnapshot, frame: object): boolean {
-    return this.snapshots.get(snapshot) === frame;
-  }
-  texture(snapshot: MaterialSnapshot, parameter: string): Binding | undefined {
-    const channel = CHANNELS.indexOf(parameter as (typeof CHANNELS)[number]);
-    if (channel < 0) return undefined;
-    const frame = this.snapshots.get(snapshot);
-    return frame === undefined ? undefined : this.owner().capture(frame).arrays.bindings[channel];
-  }
-  detach(scope: RenderResourceScope): void {
-    if (this.sourceScope === scope) this.resetScope();
-    this.store.releaseImagePages(scope);
-  }
-  dispose(): void {
-    this.gpu?.dispose();
-    this.gpu = undefined;
-    this.device = undefined;
-  }
-
-  private owner(): LayerGpu {
-    this.syncStore();
-    const device = this.getDevice();
-    if (this.gpu === undefined || this.device !== device) {
-      this.gpu?.dispose();
-      this.device = device;
-      this.gpu = new LayerGpu(device, this.store, this.shader);
-    }
-    return this.gpu;
-  }
-  private input(row: MaterialRow): TerrainLayerInput {
-    const selected = Array.from({ length: 5 }, (_, channel) => {
-      const image = this.store.imagePages.get(row.values[channel === 4 ? 13 : 16 + channel] ?? 0);
-      if (image === undefined)
-        terrainSourceError('terrain-layer-invalid', 'layer image', 'an admitted source image');
-      return image;
-    });
-    const before = this.inputCache.get(row);
-    if (before !== undefined && selected.every((image, index) => image === before.images[index]))
-      return before;
-    const input = { id: row.id, values: row.values, images: selected };
-    this.inputCache.set(row, input);
-    return input;
-  }
-  private material(scope: RenderResourceScope, handle: number, id: number): MaterialRow {
-    const source = renderAsset<MaterialAsset>(scope, handle);
-    if (source?.kind !== 'material')
-      terrainSourceError(
-        'terrain-layer-invalid',
-        'layer material',
-        'an admitted ordinary Standard material',
-      );
-    const channels = terrainMaterialChannels(source).unwrap();
-    const values = new Float32Array(20);
-    values.set(channels.values);
-    if (channels.textures[1] === undefined) {
-      values[8] = 0;
-      values[9] = 0;
-    }
-    for (let index = 0; index < channels.textures.length; index++) {
-      const reference = channels.textures[index];
-      if (reference !== undefined)
-        values[index === 4 ? 13 : 16 + index] = this.image(scope, Number(reference));
-    }
-    return { id, values };
-  }
-  private image(scope: RenderResourceScope, handle: number): number {
-    const texture = renderAsset<TextureAsset>(scope, handle);
-    if (texture?.kind !== 'texture')
-      terrainSourceError('terrain-layer-invalid', 'layer image', 'an admitted Texture reference');
-    return this.store.ensureImagePage(handle, texture, scope);
-  }
+  return { width, height, layers, bytes };
 }
 
-/** Only actual prepared frames and queued GPU work retain derived arrays. */
-class LayerGpu {
-  private readonly cache: TerrainLayerCache;
-  private readonly frames = new Map<LayerFrame, GpuFrame>();
-  private used = new Map<LayerFrame, GpuFrame>();
-  /** Prior actual uses become retirement candidates; reuse removes one in O(1). */
-  private retiring = new Map<LayerFrame, GpuFrame>();
-  private disposed = false;
-  private readonly identities = new WeakMap<object, number>();
-  private nextIdentity = 1;
-  private readonly arrays = new Map<string, { arrays: TerrainLayerArrays; references: number }>();
-  constructor(
-    private readonly device: RhiDevice,
-    private readonly store: GpuResidencyCache,
-    shader: PipelineBuilderShaderModuleFactory,
-  ) {
-    this.cache = new TerrainLayerCache(device, store.imagePages, shader);
-  }
-  capture(frame: LayerFrame): GpuFrame {
-    const cached = this.frames.get(frame);
-    if (cached !== undefined) return this.use(frame, cached);
-    const identity = (value: object | undefined) => {
-      if (value === undefined) return 0;
-      let id = this.identities.get(value);
-      if (id === undefined) {
-        id = this.nextIdentity++;
-        this.identities.set(value, id);
-      }
-      return id;
-    };
-    const key = frame.selection
-      .map((layer) =>
-        [
-          layer.index,
-          identity(layer.input),
-          identity(layer.height),
-          ...(layer.heightRange ?? []),
-        ].join(':'),
-      )
-      .join('/');
-    let resident = this.arrays.get(key);
-    if (resident === undefined) {
-      const previous = frame.previous?.deref();
-      resident = {
-        arrays: this.cache.prepare(
-          frame.selection,
-          previous === undefined ? undefined : this.frames.get(previous)?.arrays,
-        ),
-        references: 0,
-      };
-      this.arrays.set(key, resident);
-    }
-    resident.references++;
-    const selected = resident,
-      arrays = resident.arrays;
-    let submission: Promise<unknown> | undefined;
-    let released = false;
-    const result = {
-      arrays,
-      track: (done: Promise<unknown>) => {
-        submission = done;
-        arrays.life.track(done);
-      },
-      release: (done?: Promise<unknown>) => {
-        if (released) return;
-        released = true;
-        done ??= submission;
-        if (done !== undefined) arrays.life.track(done);
-        if (--selected.references === 0) {
-          this.arrays.delete(key);
-          arrays.release();
-        }
-      },
-    };
-    this.frames.set(frame, result);
-    return this.use(frame, result);
-  }
-  private use(frame: LayerFrame, gpu: GpuFrame): GpuFrame {
-    this.retiring.delete(frame);
-    this.used.set(frame, gpu);
-    this.store.queueTextureProjection(this, this.device);
-    return gpu;
-  }
-  encode(encoder: () => RhiCommandEncoder): { complete(submitted: boolean): void } | undefined {
-    if (this.disposed || (this.used.size === 0 && this.retiring.size === 0 && !this.cache.pending))
-      return undefined;
-    const work = this.cache.pending ? this.cache.encode(encoder()) : undefined;
-    const used = this.used,
-      retiring = this.retiring;
-    this.used = new Map();
-    this.retiring = new Map();
-    let settled = false;
-    return {
-      complete: (submitted) => {
-        if (settled) return;
-        settled = true;
-        work?.complete(submitted);
-        if (this.disposed) return;
-        const completed = submitted ? this.device.queue.onSubmittedWorkDone() : undefined;
-        // A binding made after preparation owns its use in the next transaction.
-        // Only the prior-use candidates left untouched by actual bindings retire.
-        for (const [frame, gpu] of retiring) {
-          if (this.used.has(frame)) continue;
-          this.frames.delete(frame);
-          gpu.release(completed);
-        }
-        for (const [frame, gpu] of used) {
-          if (completed !== undefined) gpu.track(completed);
-          if (!this.used.has(frame)) this.retiring.set(frame, gpu);
-        }
-        if (this.retiring.size > 0 || this.used.size > 0 || this.cache.pending)
-          this.store.queueTextureProjection(this, this.device);
-      },
-    };
-  }
-  dispose(): void {
-    this.disposed = true;
-    this.store.cancelTextureProjection(this);
-    for (const gpu of this.frames.values()) gpu.release();
-    this.frames.clear();
-    this.used.clear();
-    this.retiring.clear();
-    this.cache.dispose();
-  }
-}
-
-function layerDimensions(selection: readonly TerrainLayerSelection[], webgl2: boolean) {
-  let width = 1,
-    height = 1,
-    depth = webgl2 ? 2 : 1;
-  for (const layer of selection) {
-    depth = Math.max(depth, layer.index + 2);
-    for (const image of [
-      ...layer.input.images,
-      ...(layer.height === undefined ? [] : [layer.height]),
-    ]) {
-      width = Math.max(width, image.width);
-      height = Math.max(height, image.height);
-    }
-  }
-  return { width, height, depth };
-}
-
-function layerUniform(
-  layer: TerrainLayerSelection,
-  images: readonly ArrayLike<number>[],
-  heightImage: ArrayLike<number> | undefined,
+function packLayerBakeUniform(
+  plane: number,
+  values: Float32Array,
+  imageCoords: readonly (readonly [number, number, number, number])[],
+  heightRange: readonly [number, number] | undefined,
+  hasHeight: boolean,
   width: number,
   height: number,
-): Float32Array {
-  const bytes = new Float32Array(52);
-  bytes.set(layer.input.values);
-  for (const [channel, image] of images.entries()) bytes.set(image, 20 + channel * 4);
-  if (heightImage !== undefined) bytes.set(heightImage, 40);
-  bytes.set(
-    [
-      layer.heightRange?.[0] ?? 0,
-      layer.heightRange?.[1] ?? 1,
-      heightImage === undefined ? 0 : 1,
-      0,
-    ],
-    44,
-  );
-  new Uint32Array(bytes.buffer).set([layer.index + 1, width, height, 0], 48);
-  return bytes;
+): Uint8Array {
+  const f32 = new Float32Array(52);
+  f32.set(values.subarray(0, 20), 0);
+  for (let ch = 0; ch < 6; ch++) {
+    const coord = imageCoords[ch] ?? DEFAULT_CHANNEL_CONSTANTS[ch] ?? FALLBACK_CHANNEL_CONSTANT;
+    f32[20 + ch * 4] = coord[0];
+    f32[20 + ch * 4 + 1] = coord[1];
+    f32[20 + ch * 4 + 2] = coord[2];
+    f32[20 + ch * 4 + 3] = coord[3];
+  }
+  const hMin = heightRange?.[0] ?? 0;
+  const hMax = heightRange?.[1] ?? 1;
+  f32[44] = hMin;
+  f32[45] = hMax === hMin ? hMin + 1 : hMax;
+  f32[46] = hasHeight ? 1 : 0;
+  f32[47] = 0;
+  new Uint32Array(f32.buffer).set([plane, width, height, 0], 48);
+  return new Uint8Array(f32.buffer);
 }
 
-/** Actual selected frames own four derived arrays. Edits copy a retained frame
- * on GPU and bake only changed layers; there is no consumer list or CPU atlas. */
-class TerrainLayerCache {
-  private readonly sampler: Sampler;
-  private pipeline:
-    | { readonly kind: 'compute'; readonly value: ComputePipeline }
-    | { readonly kind: 'raster'; readonly value: RenderPipeline }
+/**
+ * Owns GPU-baked `rgba16float` `2d-array` terrain layer textures (`color`, `normal-height`,
+ * `orm`, `emission`) over `KernelRenderGraph` with dirty-only plane rebaking and transient
+ * staging cleanup after submission.
+ */
+export class KernelTerrainLayerBaker {
+  private readonly assetsByKey = new Map<number, TrackedBakedAsset>();
+  private readonly pendingJobs = new Map<number, PendingBakeJob>();
+  private readonly retiredStagingTextures: TextureId[] = [];
+  private bakeProgram:
+    | { readonly kind: 'compute'; readonly programId: ShaderProgramId }
+    | { readonly kind: 'raster'; readonly programId: ShaderProgramId }
     | undefined;
-  private layout: BindGroupLayout | undefined;
-  private readonly work: BakeWork[] = [];
-  constructor(
-    private readonly device: RhiDevice,
-    private readonly source: ImagePages,
-    private readonly shader: PipelineBuilderShaderModuleFactory,
-  ) {
-    this.sampler = device
-      .createSampler({
+  private stagingSamplerId: SamplerId | undefined;
+  private layerSamplerId: SamplerId | undefined;
+  private featureInstalled = false;
+  private pendingDirty = false;
+
+  constructor(private readonly host: TerrainLayerBakeHostAdapter) {}
+
+  private ensureResources(): boolean {
+    if (this.stagingSamplerId === undefined) {
+      const s = this.host.assets.createSampler({
+        minFilter: 'linear',
+        magFilter: 'linear',
+        mipmapFilter: 'nearest',
+        addressModeU: 'clamp-to-edge',
+        addressModeV: 'clamp-to-edge',
+        label: 'terrain.layer-bake.staging-sampler',
+      });
+      if (!s.ok) return false;
+      this.stagingSamplerId = s.value;
+    }
+    if (this.layerSamplerId === undefined) {
+      const s = this.host.assets.createSampler({
         minFilter: 'linear',
         magFilter: 'linear',
         mipmapFilter: 'linear',
         addressModeU: 'repeat',
         addressModeV: 'repeat',
-        // Grazing ground views dominate Terrain; anisotropy keeps their detail.
         maxAnisotropy: 8,
-      })
-      .unwrap();
-  }
-  get pending(): boolean {
-    return this.work.length > 0;
-  }
-  prepare(
-    selection: readonly TerrainLayerSelection[],
-    previous?: TerrainLayerArrays,
-  ): TerrainLayerArrays {
-    this.initialize();
-    const { width, height, depth } = layerDimensions(
-      selection,
-      this.device.caps.backendKind === 'wgpu-webgl2',
-    );
-    const before =
-      previous?.width === width && previous.height === height && previous.depth === depth
-        ? previous
-        : undefined;
-    const mipLevelCount = numMipLevels({ width, height });
-    const textures: Texture[] = [];
-    const bindings: Binding[] = [];
-    const sources = new Map<ImageVersion, ReturnType<ImagePages['retain']>>();
-    let capture: ReturnType<ImagePages['texture']['capture']> | undefined;
-    let life: ResidencyLifetime | undefined;
-    let frameLease: ResidencyLease | undefined;
-    const workLeases: ResidencyLease[] = [];
-    try {
-      for (const name of BAKE_NAMES) {
-        const texture = this.device
-          .createTexture({
-            label: `terrain-layer-${name}`,
-            size: { width, height, depthOrArrayLayers: depth },
-            mipLevelCount,
-            format: 'rgba16float',
-            usage: 1 | 2 | 4 | (this.pipeline?.kind === 'compute' ? 8 : 16),
-            textureBindingViewDimension: '2d-array',
-          })
-          .unwrap();
-        textures.push(texture);
-        bindings.push({
-          textureView: this.device.createTextureView(texture, { dimension: '2d-array' }).unwrap(),
-          sampler: this.sampler,
-        });
-      }
-      const retain = (image: ImageVersion) => {
-        let row = sources.get(image);
-        if (row === undefined) {
-          row = this.source.retain(image);
-          sources.set(image, row);
-        }
-        return row.values;
-      };
-      const uniforms: Float32Array[] = [];
-      for (const [i, layer] of selection.entries()) {
-        const images = layer.input.images.map(retain);
-        const heightImage = layer.height === undefined ? undefined : retain(layer.height);
-        const old = before?.selection[i];
-        if (
-          old?.index === layer.index &&
-          old.input === layer.input &&
-          old.height === layer.height &&
-          old.heightRange === layer.heightRange
-        )
-          continue;
-        uniforms.push(layerUniform(layer, images, heightImage, width, height));
-      }
-      capture = this.source.texture.capture();
-      life = new ResidencyLifetime(() => {
-        for (const texture of textures) this.device.destroyTexture(texture);
-        for (const source of sources.values()) source.release();
+        label: 'terrain.layer-bake.array-sampler',
       });
-      frameLease = life.retain(() => {});
-      workLeases.push(life.retain(() => {}));
-      if (before !== undefined) workLeases.push(before.life.retain(() => {}));
-      const lease = frameLease;
-      const result: TerrainLayerArrays = {
-        selection,
+      if (!s.ok) return false;
+      this.layerSamplerId = s.value;
+    }
+    if (this.bakeProgram === undefined) {
+      if (this.host.supportsCompute !== false) {
+        const comp = this.host.assets.registerShaderProgram({
+          code: TERRAIN_LAYER_BAKE_SHADER,
+          computeEntryPoint: 'bakeLayers',
+          layoutFamilyId: 0,
+          label: 'terrain.layer-bake.compute',
+        });
+        if (comp.ok) {
+          this.bakeProgram = { kind: 'compute', programId: comp.value };
+          return true;
+        }
+      }
+      const raster = this.host.assets.registerShaderProgram({
+        code: TERRAIN_LAYER_BAKE_FRAGMENT_SHADER,
+        vertexEntryPoint: 'vs',
+        fragmentEntryPoint: 'fs',
+        layoutFamilyId: 0,
+        colorFormats: ['rgba16float', 'rgba16float', 'rgba16float', 'rgba16float'],
+        colorTargets: BAKE_NAMES.map(() => ({ format: 'rgba16float' as const })),
+        label: 'terrain.layer-bake.raster',
+      });
+      if (!raster.ok) return false;
+      this.bakeProgram = { kind: 'raster', programId: raster.value };
+    }
+    return true;
+  }
+
+  private allocateOutputArrays(
+    assetKey: number,
+    width: number,
+    height: number,
+    depth: number,
+    mipLevelCount: number,
+  ): [TextureId, TextureId, TextureId, TextureId] | undefined {
+    const usage =
+      TEX_USAGE_BASE |
+      (this.bakeProgram?.kind === 'compute' ? TEX_USAGE_STORAGE : TEX_USAGE_RENDER_ATTACHMENT);
+    const created: TextureId[] = [];
+    for (const name of BAKE_NAMES) {
+      const res = this.host.assets.createTexture({
+        width,
+        height,
+        arrayLayerCount: depth,
+        mipLevelCount,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT,
+        usage,
+        label: `terrain.layers.${assetKey}.${name}`,
+      });
+      if (!res.ok) {
+        for (const id of created) this.host.assets.destroyTexture(id);
+        return undefined;
+      }
+      created.push(res.value);
+    }
+    return created as [TextureId, TextureId, TextureId, TextureId];
+  }
+
+  /**
+   * Ensures baked `2d-array` textures exist for `assetKey` and queues dirty-only GPU bake work
+   * for any added or modified layer planes.
+   */
+  ensureBaked(
+    assetKey: number,
+    layers: readonly TerrainBakeLayerInput[],
+  ): BakedTerrainLayerArrays | undefined {
+    if (!this.ensureResources() || this.layerSamplerId === undefined) return undefined;
+
+    let width = 1;
+    let height = 1;
+    let maxIndex = -1;
+    for (const layer of layers) {
+      maxIndex = Math.max(maxIndex, layer.index);
+      for (const img of layer.channels) {
+        if (img !== undefined) {
+          width = Math.max(width, img.width | 0);
+          height = Math.max(height, img.height | 0);
+        }
+      }
+      if (layer.height !== undefined) {
+        width = Math.max(width, layer.height.width | 0);
+        height = Math.max(height, layer.height.height | 0);
+      }
+    }
+    // Depth >= 2 guarantees valid `2d-array` textures on WebGL2 and reserves plane 0 for neutral.
+    const depth = Math.max(2, maxIndex + 2);
+    const mipLevelCount = numMipLevels({ width, height });
+
+    let tracked = this.assetsByKey.get(assetKey);
+    let fullRebuild = false;
+
+    if (
+      tracked === undefined ||
+      tracked.width !== width ||
+      tracked.height !== height ||
+      tracked.depth !== depth ||
+      tracked.mipLevelCount !== mipLevelCount
+    ) {
+      const nextIds = this.allocateOutputArrays(assetKey, width, height, depth, mipLevelCount);
+      if (nextIds === undefined) return undefined;
+      if (tracked === undefined) {
+        tracked = {
+          assetKey,
+          colorTexKey: `ecs.terrain:baked:${assetKey}:color`,
+          normalHeightTexKey: `ecs.terrain:baked:${assetKey}:normal-height`,
+          ormTexKey: `ecs.terrain:baked:${assetKey}:orm`,
+          emissionTexKey: `ecs.terrain:baked:${assetKey}:emission`,
+          width,
+          height,
+          depth,
+          mipLevelCount,
+          version: 1,
+          outputTexIds: nextIds,
+          planeSigs: new Map(),
+        };
+        this.assetsByKey.set(assetKey, tracked);
+      } else {
+        for (const oldId of tracked.outputTexIds) this.host.assets.destroyTexture(oldId);
+        tracked.outputTexIds = nextIds;
+        tracked.width = width;
+        tracked.height = height;
+        tracked.depth = depth;
+        tracked.mipLevelCount = mipLevelCount;
+        tracked.version += 1;
+        tracked.planeSigs.clear();
+      }
+      this.host.registerExternalTexture(tracked.colorTexKey, tracked.outputTexIds[0]);
+      this.host.registerExternalTexture(tracked.normalHeightTexKey, tracked.outputTexIds[1]);
+      this.host.registerExternalTexture(tracked.ormTexKey, tracked.outputTexIds[2]);
+      this.host.registerExternalTexture(tracked.emissionTexKey, tracked.outputTexIds[3]);
+      fullRebuild = true;
+    }
+
+    // Determine dirty planes (plane 0 = neutral, plane i+1 = author layer i).
+    const dirtyLayers: { readonly plane: number; readonly input?: TerrainBakeLayerInput }[] = [];
+    if (fullRebuild || tracked.planeSigs.get(0) !== 'neutral') {
+      dirtyLayers.push({ plane: 0 });
+    }
+    for (const layer of layers) {
+      const plane = layer.index + 1;
+      if (fullRebuild || tracked.planeSigs.get(plane) !== layer.sig) {
+        dirtyLayers.push({ plane, input: layer });
+      }
+    }
+
+    if (dirtyLayers.length > 0) {
+      const uniqueImages: TerrainBakeSourceImage[] = [];
+      const imagePlaneByKey = new Map<string, number>();
+      const registerImage = (img: TerrainBakeSourceImage | undefined): number => {
+        if (img === undefined) return -1;
+        let idx = imagePlaneByKey.get(img.key);
+        if (idx === undefined) {
+          idx = uniqueImages.length;
+          uniqueImages.push(img);
+          imagePlaneByKey.set(img.key, idx);
+        }
+        return idx;
+      };
+
+      const planes: PendingPlaneBake[] = [];
+      for (const item of dirtyLayers) {
+        if (item.input === undefined) {
+          planes.push({
+            plane: 0,
+            uniformBytes: packLayerBakeUniform(
+              0,
+              NEUTRAL_MATERIAL_VALUES,
+              DEFAULT_CHANNEL_CONSTANTS,
+              undefined,
+              false,
+              width,
+              height,
+            ),
+          });
+          tracked.planeSigs.set(0, 'neutral');
+          continue;
+        }
+        const layer = item.input;
+        const coords: [number, number, number, number][] = [];
+        for (let ch = 0; ch < 5; ch++) {
+          const img = layer.channels[ch];
+          if (img === undefined) {
+            const fallback = DEFAULT_CHANNEL_CONSTANTS[ch] ?? FALLBACK_CHANNEL_CONSTANT;
+            coords.push([...fallback]);
+          } else {
+            const p = registerImage(img);
+            // Origin (1, 1) inside 1px wrapped border -> z = 1 + 1 * 2048 = 2049.
+            coords.push([img.width, img.height, 2049, p + (img.srgb ? 0.5 : 0.0)]);
+          }
+        }
+        if (layer.height !== undefined) {
+          const p = registerImage(layer.height);
+          coords.push([layer.height.width, layer.height.height, 2049, p]);
+        } else {
+          coords.push([...DEFAULT_CHANNEL_CONSTANTS[5]]);
+        }
+        planes.push({
+          plane: item.plane,
+          uniformBytes: packLayerBakeUniform(
+            item.plane,
+            layer.values,
+            coords,
+            layer.heightRange,
+            layer.height !== undefined,
+            width,
+            height,
+          ),
+        });
+        tracked.planeSigs.set(item.plane, layer.sig);
+      }
+
+      const staging = buildWrappedStagingArray(uniqueImages);
+      const stagingRes = this.host.assets.createTexture(
+        {
+          width: staging.width,
+          height: staging.height,
+          arrayLayerCount: staging.layers,
+          mipLevelCount: 1,
+          format: TEXTURE_FORMAT_RGBA8_UNORM,
+          usage: TEX_USAGE_BASE,
+          label: `terrain.layer-bake.staging.${assetKey}`,
+        },
+        staging.bytes,
+      );
+      if (!stagingRes.ok) return undefined;
+
+      const prevJob = this.pendingJobs.get(assetKey);
+      if (prevJob !== undefined) {
+        this.retiredStagingTextures.push(prevJob.stagingTexId);
+      }
+      this.pendingJobs.set(assetKey, {
+        assetKey,
         width,
         height,
         depth,
         mipLevelCount,
-        textures,
-        bindings,
-        life,
-        release: (completed) => {
-          if (completed !== undefined) lease.track(completed);
-          void lease.release(false);
-        },
-      };
-      life.retire();
-      this.work.push({
-        output: result,
-        ...(before === undefined ? {} : { before }),
-        source: capture,
-        uniforms,
-        leases: workLeases,
+        outputTexIds: [...tracked.outputTexIds] as [TextureId, TextureId, TextureId, TextureId],
+        stagingTexId: stagingRes.value,
+        stagingWidth: staging.width,
+        stagingHeight: staging.height,
+        stagingLayers: staging.layers,
+        planes,
       });
-      return result;
-    } catch (cause) {
-      capture?.release();
-      for (const lease of workLeases) void lease.release(false);
-      void frameLease?.release(false);
-      if (life === undefined) {
-        for (const texture of textures) this.device.destroyTexture(texture);
-        for (const source of sources.values()) source.release();
-      } else life.retire();
-      throw cause;
+      this.pendingDirty = true;
     }
+
+    return {
+      colorTexKey: tracked.colorTexKey,
+      normalHeightTexKey: tracked.normalHeightTexKey,
+      ormTexKey: tracked.ormTexKey,
+      emissionTexKey: tracked.emissionTexKey,
+      samplerId: this.layerSamplerId,
+      width: tracked.width,
+      height: tracked.height,
+      depth: tracked.depth,
+      mipLevelCount: tracked.mipLevelCount,
+      version: tracked.version,
+    };
   }
-  encode(encoder: RhiCommandEncoder): { complete(submitted: boolean): void } {
-    const work = this.work.slice();
-    const buffers: Buffer[] = [];
-    const layout = this.layout;
-    const pipeline = this.pipeline;
-    try {
-      for (const item of work) {
-        if (layout === undefined || pipeline === undefined)
-          throw new Error('missing prepared Terrain bake pipeline');
-        const levels = Array.from({ length: item.output.mipLevelCount }, (_, mipLevel) => ({
-          mipLevel,
-          width: Math.max(1, item.output.width >> mipLevel),
-          height: Math.max(1, item.output.height >> mipLevel),
-        }));
-        if (item.before !== undefined)
-          for (let channel = 0; channel < 4; channel++)
-            for (const { mipLevel, width, height } of levels)
-              encoder.copyTextureToTexture(
-                { texture: item.before.textures[channel] as Texture, mipLevel },
-                { texture: item.output.textures[channel] as Texture, mipLevel },
-                { width, height, depthOrArrayLayers: item.output.depth },
-              );
-        const bakes = item.uniforms.flatMap((bytes) => {
-          const uniform = this.device.createBuffer({ size: bytes.byteLength, usage: 72 }).unwrap();
-          buffers.push(uniform);
-          this.device.queue.writeBuffer(uniform, 0, bytes).unwrap();
-          const plane = new Uint32Array(bytes.buffer)[48] as number;
-          return levels.map((level) => ({ uniform, plane, level }));
-        });
-        for (const { uniform, plane, level } of bakes) {
-          const destination = this.device.createBuffer({ size: 16, usage: 72 }).unwrap();
-          buffers.push(destination);
-          this.device.queue
-            .writeBuffer(
-              destination,
-              0,
-              Uint32Array.of(plane, level.width, level.height, level.mipLevel),
-            )
-            .unwrap();
-          const group = this.device
-            .createBindGroup({
-              layout,
-              entries: [
-                bgBuf(0, uniform),
-                bgView(1, item.source.textureView),
-                bgSamp(2, item.source.sampler),
-                bgBuf(7, destination),
-                ...(pipeline.kind === 'compute'
-                  ? item.output.textures.map((texture, i) =>
-                      bgView(
-                        i + 3,
-                        this.device
-                          .createTextureView(texture, {
-                            dimension: '2d-array',
-                            baseMipLevel: level.mipLevel,
-                            mipLevelCount: 1,
-                          })
-                          .unwrap(),
-                      ),
-                    )
-                  : []),
-              ],
-            })
-            .unwrap();
-          if (pipeline.kind === 'compute') {
-            const pass = encoder.beginComputePass({ label: 'terrain-layer-bake' });
-            pass.setPipeline(pipeline.value);
-            pass.setBindGroup(0, group);
-            pass.dispatchWorkgroups(Math.ceil(level.width / 8), Math.ceil(level.height / 8));
-            pass.end();
-          } else {
-            const pass = encoder.beginRenderPass({
-              label: 'terrain-layer-bake-raster',
-              colorAttachments: item.output.textures.map((texture) => ({
-                view: this.device
-                  .createTextureView(texture, {
-                    dimension: '2d',
-                    baseArrayLayer: plane,
-                    arrayLayerCount: 1,
-                    baseMipLevel: level.mipLevel,
+
+  prepareFrame(): void {
+    if (
+      !this.pendingDirty ||
+      this.bakeProgram === undefined ||
+      this.stagingSamplerId === undefined
+    ) {
+      return;
+    }
+    this.removeFeature();
+    const jobs = Array.from(this.pendingJobs.values());
+    if (jobs.length === 0) {
+      this.pendingDirty = false;
+      return;
+    }
+    const program = this.bakeProgram;
+    const stagingSampler = this.stagingSamplerId;
+    const res = this.host.installKernelFeature({
+      name: FEATURE_TERRAIN_LAYER_BAKE,
+      stage: 'before-scene',
+      install: (builder) => this.installBakePasses(builder, jobs, program, stagingSampler),
+    });
+    this.featureInstalled = res.ok;
+    this.pendingDirty = !res.ok;
+  }
+
+  private installBakePasses(
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    jobs: readonly PendingBakeJob[],
+    program:
+      | { readonly kind: 'compute'; readonly programId: ShaderProgramId }
+      | { readonly kind: 'raster'; readonly programId: ShaderProgramId },
+    stagingSampler: SamplerId,
+  ): Result<void, KernelError> {
+    for (const job of jobs) {
+      const prefix = `terrain-layer-bake-${job.assetKey}`;
+      const stagingRes = builder.importTexture(
+        `${prefix}/staging`,
+        {
+          format: 'rgba8unorm',
+          width: job.stagingWidth,
+          height: job.stagingHeight,
+          arrayLayerCount: job.stagingLayers,
+          mipLevelCount: 1,
+        },
+        () => job.stagingTexId,
+      );
+      if (!stagingRes.ok) return stagingRes;
+      const stagingHandle = stagingRes.value;
+
+      const outputs: KernelGraphTextureHandle[] = [];
+      for (let i = 0; i < 4; i++) {
+        const outTexId = job.outputTexIds[i];
+        if (outTexId === undefined) continue;
+        const outRes = builder.importTexture(
+          `${prefix}/out-${BAKE_NAMES[i]}`,
+          {
+            format: 'rgba16float',
+            width: job.width,
+            height: job.height,
+            arrayLayerCount: job.depth,
+            mipLevelCount: job.mipLevelCount,
+          },
+          () => outTexId,
+        );
+        if (!outRes.ok) return outRes;
+        outputs.push(outRes.value);
+      }
+
+      for (const planeJob of job.planes) {
+        for (let mip = 0; mip < job.mipLevelCount; mip++) {
+          const levelW = Math.max(1, job.width >> mip);
+          const levelH = Math.max(1, job.height >> mip);
+          const levelBytes = new Uint8Array(
+            new Uint32Array([planeJob.plane, levelW, levelH, mip]).buffer,
+          );
+          const passName = `${prefix}/p${planeJob.plane}/m${mip}`;
+          let bgId: BindingSetId | 0 = 0;
+
+          if (program.kind === 'compute') {
+            const added = builder.addComputePass(passName, {
+              textureReads: [stagingHandle],
+              textureWrites: outputs,
+              prepare: (_frame, res) => {
+                const bakeSlice = res.writeUniform(planeJob.uniformBytes);
+                const levelSlice = res.writeUniform(levelBytes);
+                const b = res.beginBindingSet();
+                b.bindUniformSlice(0, bakeSlice.offset, bakeSlice.length);
+                b.bindTextureView(1, res.texture(stagingHandle), { dimension: '2d-array' });
+                b.bindSampler(2, stagingSampler);
+                for (let i = 0; i < 4; i++) {
+                  const outHandle = outputs[i];
+                  if (outHandle === undefined) continue;
+                  b.bindTextureView(3 + i, res.texture(outHandle), {
+                    baseMipLevel: mip,
                     mipLevelCount: 1,
-                  })
-                  .unwrap(),
+                    dimension: '2d-array',
+                  });
+                }
+                b.bindUniformSlice(7, levelSlice.offset, levelSlice.length);
+                bgId = b.finish();
+              },
+              encode: (pass) =>
+                pass.dispatch(
+                  program.programId,
+                  bgId,
+                  0,
+                  0,
+                  Math.ceil(levelW / 8),
+                  Math.ceil(levelH / 8),
+                  1,
+                ),
+            });
+            if (!added.ok) return added;
+          } else {
+            const added = builder.addRasterPass(passName, {
+              reads: [stagingHandle],
+              colorAttachments: outputs.map((target) => ({
+                target,
+                mipLevel: mip,
+                arrayLayer: planeJob.plane,
                 loadOp: 'clear' as const,
                 storeOp: 'store' as const,
-                clearValue: { r: 0, g: 0, b: 0, a: 0 },
+                clearColor: [0, 0, 0, 0] as const,
               })),
+              prepare: (_frame, res) => {
+                const bakeSlice = res.writeUniform(planeJob.uniformBytes);
+                const levelSlice = res.writeUniform(levelBytes);
+                const b = res.beginBindingSet();
+                b.bindUniformSlice(0, bakeSlice.offset, bakeSlice.length);
+                b.bindTextureView(1, res.texture(stagingHandle), { dimension: '2d-array' });
+                b.bindSampler(2, stagingSampler);
+                b.bindUniformSlice(7, levelSlice.offset, levelSlice.length);
+                bgId = b.finish();
+              },
+              encode: (pass) => pass.drawFullscreen(program.programId, bgId),
             });
-            pass.setPipeline(pipeline.value);
-            pass.setBindGroup(0, group);
-            pass.draw(3);
-            pass.end();
+            if (!added.ok) return added;
           }
         }
       }
-    } catch (cause) {
-      for (const buffer of buffers) this.device.destroyBuffer(buffer);
-      throw cause;
     }
-    return completeEncodedBuffers(this.device, buffers, (done) => {
-      this.work.splice(0, work.length);
-      for (const item of work) this.release(item, done);
-    });
+    return ok(undefined);
   }
+
+  notifyFrameSubmitted(): void {
+    for (const id of this.retiredStagingTextures) {
+      this.host.assets.destroyTexture(id);
+    }
+    this.retiredStagingTextures.length = 0;
+    if (this.featureInstalled) {
+      // Defer destroying the just-submitted staging textures until the next submission or dispose
+      // so GPU backends with asynchronous queue execution never read from a destroyed texture.
+      for (const job of this.pendingJobs.values()) {
+        this.retiredStagingTextures.push(job.stagingTexId);
+      }
+      this.pendingJobs.clear();
+      this.removeFeature();
+    }
+  }
+
+  private removeFeature(): void {
+    if (!this.featureInstalled) return;
+    this.host.uninstallKernelFeature(FEATURE_TERRAIN_LAYER_BAKE);
+    this.featureInstalled = false;
+  }
+
   dispose(): void {
-    for (const item of this.work) this.release(item);
-    this.work.length = 0;
-  }
-  private release(work: BakeWork, done?: Promise<unknown>): void {
-    work.source.release(done);
-    for (const lease of work.leases) {
-      if (done !== undefined) lease.track(done);
-      void lease.release(false);
+    this.removeFeature();
+    for (const job of this.pendingJobs.values()) {
+      this.host.assets.destroyTexture(job.stagingTexId);
     }
-  }
-  private initialize(): void {
-    if (this.pipeline !== undefined) return;
-    const compute = this.device.caps.compute;
-    if (
-      !compute &&
-      (!this.device.caps.rgba16floatRenderable ||
-        this.device.caps.maxColorAttachments < 4 ||
-        (this.device.limits.maxColorAttachmentBytesPerSample ?? 32) < 32)
-    )
-      throw RhiError.featureNotEnabled(
-        'Terrain layer baking with four renderable RGBA16F attachments (32 bytes per sample)',
-        'Use a device with floating-point color attachment support.',
-      );
-    const vis = compute ? STAGE_C : STAGE_F;
-    const layout = this.device
-      .createBindGroupLayout({
-        entries: [
-          bglBuf(0, vis, 'uniform'),
-          bglTex(1, vis, 'float', '2d-array'),
-          bglSamp(2, vis),
-          bglBuf(7, vis, 'uniform'),
-          ...(compute
-            ? BAKE_NAMES.map((_, i) => bglStorageTex(i + 3, vis, 'rgba16float', '2d-array'))
-            : []),
-        ],
-      })
-      .unwrap();
-    const pipelineLayout = this.device
-      .createPipelineLayout({ bindGroupLayouts: [layout] })
-      .unwrap();
-    const module = this.shader
-      .createShaderModule({
-        code: compute ? TERRAIN_LAYER_BAKE_SHADER : TERRAIN_LAYER_BAKE_FRAGMENT_SHADER,
-        label: compute ? 'terrain-layer-bake' : 'terrain-layer-bake-raster',
-      })
-      .unwrap();
-    this.pipeline = compute
-      ? {
-          kind: 'compute',
-          value: this.device
-            .createComputePipeline({
-              layout: pipelineLayout,
-              compute: { module, entryPoint: 'bakeLayers' },
-            })
-            .unwrap(),
-        }
-      : {
-          kind: 'raster',
-          value: this.device
-            .createRenderPipeline({
-              label: 'terrain-layer-bake-raster',
-              layout: pipelineLayout,
-              vertex: { module, entryPoint: 'vs', buffers: [] },
-              fragment: {
-                module,
-                entryPoint: 'fs',
-                targets: BAKE_NAMES.map(() => ({ format: 'rgba16float' })),
-              },
-              primitive: { topology: 'triangle-list' },
-            })
-            .unwrap(),
-        };
-    this.layout = layout;
+    this.pendingJobs.clear();
+    for (const id of this.retiredStagingTextures) {
+      this.host.assets.destroyTexture(id);
+    }
+    this.retiredStagingTextures.length = 0;
+    for (const tracked of this.assetsByKey.values()) {
+      this.host.unregisterExternalTexture(tracked.colorTexKey);
+      this.host.unregisterExternalTexture(tracked.normalHeightTexKey);
+      this.host.unregisterExternalTexture(tracked.ormTexKey);
+      this.host.unregisterExternalTexture(tracked.emissionTexKey);
+      for (const id of tracked.outputTexIds) this.host.assets.destroyTexture(id);
+    }
+    this.assetsByKey.clear();
+    if (this.bakeProgram !== undefined) {
+      this.host.assets.destroyShaderProgram(this.bakeProgram.programId);
+      this.bakeProgram = undefined;
+    }
+    if (this.stagingSamplerId !== undefined) {
+      this.host.assets.destroySampler(this.stagingSamplerId);
+      this.stagingSamplerId = undefined;
+    }
+    if (this.layerSamplerId !== undefined) {
+      this.host.assets.destroySampler(this.layerSamplerId);
+      this.layerSamplerId = undefined;
+    }
   }
 }
+
+export { gpuTextureFormatToCode };

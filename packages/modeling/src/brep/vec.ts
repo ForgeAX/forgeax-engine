@@ -66,58 +66,12 @@ export function boundsOf(pts: readonly P3[]): { lo: P3; hi: P3 } {
   return { lo: [lx, ly, lz], hi: [hx, hy, hz] };
 }
 
-/** Crossing-number containment in the polygon's plane. Drop the dominant normal axis. */
-export function containsProjected<T>(
-  ring: readonly T[],
-  point: P3,
-  normal: P3,
-  position: (element: T) => P3,
-): boolean {
-  if (ring.length === 0) return false;
-  const nx = Math.abs(normal[0]),
-    ny = Math.abs(normal[1]),
-    nz = Math.abs(normal[2]);
-  const axis = nx >= ny && nx >= nz ? 0 : ny >= nz ? 1 : 2;
-  const u = (axis + 1) % 3,
-    v = (axis + 2) % 3;
-  const pu = point[u] as number,
-    pv = point[v] as number;
-  let last = position(ring[ring.length - 1] as T);
-  let inside = false;
-  for (const element of ring) {
-    const p = position(element);
-    const au = p[u] as number,
-      av = p[v] as number,
-      bu = last[u] as number,
-      bv = last[v] as number;
-    if (av > pv !== bv > pv && pu < ((bu - au) * (pv - av)) / (bv - av) + au) inside = !inside;
-    last = p;
-  }
-  return inside;
-}
-
-/** Right-handed orthonormal pair `(u, v)` perpendicular to unit normal `n` (`n x u = v`). */
-export function orthoBasis(n: P3): readonly [P3, P3] {
-  const seed: P3 = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
-  const u = unit3(cross3(n, seed));
-  return [u, cross3(n, u)];
-}
-
 /** Distance from `p` to the closed segment `[a, b]`. */
 export function pointSegmentDist3(p: P3, a: P3, b: P3): number {
   const e = sub3(b, a);
   const l2 = dot3(e, e);
   const t = l2 === 0 ? 0 : Math.max(0, Math.min(1, dot3(sub3(p, a), e) / l2));
   return dist3(p, madd3(a, e, t));
-}
-
-/** Distance from `p` to the nearest boundary segment of a closed 3D polygon ring. */
-export function ringBoundaryDist3(ring: readonly P3[], p: P3): number {
-  let best = Number.POSITIVE_INFINITY;
-  for (let i = 0; i < ring.length; i++) {
-    best = Math.min(best, pointSegmentDist3(p, ring[i] as P3, ring[(i + 1) % ring.length] as P3));
-  }
-  return best;
 }
 
 /** Deterministic arccosine in [-1, 1] via IEEE sqrt + fdlibm atan2. */

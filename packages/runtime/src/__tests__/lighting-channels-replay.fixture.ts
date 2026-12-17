@@ -14,9 +14,11 @@ import {
   type V7RhiCallEvent,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
-import { CLUSTER_LIGHT_VIEW_SLOT } from '../../../render/src/environment/bindings';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+
+const CLUSTER_LIGHT_VIEW_SLOT = 30;
+
 import { luminanceRgba16f } from './contact-shadow.fixture';
 import { CHANNEL_EPSILON, CHANNEL_SIZE } from './lighting-channels.fixture';
 
@@ -100,7 +102,6 @@ export async function verifyChannelReplay(
   const localMasks = ['point', 'spot', 'rect'].map((kind) =>
     kind === lightKind ? selectedMask : 0,
   );
-  const deferred = name.startsWith('deferred') && !physicalForward;
   const decoded = decodeTape(tape.bytes).unwrap();
   const model = buildFrameModel(decoded);
   const geometry = model.works.find((work) =>
@@ -112,6 +113,13 @@ export async function verifyChannelReplay(
           (shader.entryPoint === 'fs_main' && shader.source?.includes('lightingChannelsMatch'))),
     ),
   );
+  const kernelDeferredPhysical =
+    name.startsWith('deferred') &&
+    geometry?.pipeline.shaders.some(
+      (shader) =>
+        shader.entryPoint === 'fs_gbuffer' && shader.source?.includes('struct DeferredGBufferOut'),
+    ) === true;
+  const deferred = (name.startsWith('deferred') && !physicalForward) || kernelDeferredPhysical;
   const lighting = deferred
     ? model.works.find((work) =>
         work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_standard_deferred'),
@@ -144,136 +152,224 @@ export async function verifyChannelReplay(
     const lightTable = lighting.bindings.find(
       (binding) => binding.groupIndex === 0 && binding.binding === CLUSTER_LIGHT_VIEW_SLOT,
     );
-    const primitive = geometry.bindings.find(
-      (binding) => binding.groupIndex === 3 && binding.binding === 6,
-    );
-    const mesh = geometry.bindings.find(
+    const kernelObjects = geometry.bindings.find(
       (binding) => binding.groupIndex === 2 && binding.binding === 0,
     );
-    const receiver = primitive ?? mesh;
-    if (view?.resourceId == null || lightTable?.resourceId == null || receiver?.resourceId == null)
-      throw new Error('missing channel carrier binding');
-    const viewOffset = (view.bufferOffset ?? 0) + (view.dynamicOffset ?? 0);
-    const addresses =
-      primitive === undefined
-        ? undefined
-        : channelAddresses(geometry, required(decoded.events[geometry.eventIndex]));
-    const receiverAttachment = deferred ? geometry.attachments?.colorViewHandleIds[5] : undefined;
-    if (deferred && receiverAttachment == null)
-      throw new Error('missing receiver geometry attachment');
+    const kernelLights = lighting.bindings.find(
+      (binding) => binding.groupIndex === 2 && binding.binding === 1,
+    );
+    const kernelInstanceRows = geometry.bindings.find(
+      (binding) => binding.groupIndex === 3 && binding.binding === 0,
+    );
     const hdrAttachment = lighting.attachments?.colorViewHandleIds[0];
     if (hdrAttachment == null) throw new Error('missing selected-work HDR attachment');
-    await progress(`${name}:inspect-carrier-batch`);
-    // Read this small fixture's address tables with its carriers in one replay.
-    // Resolve the indirect -> visible item -> instance -> primitive chain from
-    // those exact post-work bytes instead of replaying the frame for each word.
-    const reads = (
-      await replay.readAtWorks([
+    const receiverMask = name.endsWith('nonmatch') ? 0x7fffffff : selectedMask;
+    if (
+      lightTable?.resourceId == null &&
+      kernelObjects?.resourceId != null &&
+      kernelLights?.resourceId != null &&
+      kernelInstanceRows?.resourceId != null
+    ) {
+      // render-kernel carrier layout: s_objects (@group(2) @binding(0), stride 96, ~params1.y @ +84),
+      // s_lights (@group(2) @binding(1), stride 96, flags_meta.x @ +48, flags_meta.w @ +60), s_instance_rows (@group(3) @binding(0)).
+      const drawEvent = required(decoded.events[geometry.eventIndex]);
+      const firstInstance = firstInstanceRead(drawEvent, geometry.workIndex);
+      await progress(`${name}:inspect-carrier-batch`);
+      const reads = (
+        await replay.readAtWorks([
+          { resourceId: kernelLights.resourceId, workIndex: lighting.workIndex },
+          { resourceId: kernelObjects.resourceId, workIndex: geometry.workIndex },
+          { resourceId: kernelInstanceRows.resourceId, workIndex: geometry.workIndex },
+          { resourceId: hdrAttachment, workIndex: lighting.workIndex },
+          ...(typeof firstInstance === 'number' ? [] : [firstInstance]),
+        ])
+      ).unwrap();
+      const image = required(reads[3]).unwrap();
+      expect(image.format).toBe('rgba16float');
+      expect(image.width).toBe(CHANNEL_SIZE);
+      expect(image.height).toBe(CHANNEL_SIZE);
+      expect(image.provenance.selectedWorkIndex).toBe(lighting.workIndex);
+      const pixels = luminanceRgba16f(image.bytes, CHANNEL_SIZE, CHANNEL_SIZE);
+      for (let y = 25; y < 39; y++)
+        for (let x = 25; x < 39; x++) {
+          const i = y * CHANNEL_SIZE + x;
+          expect(Math.abs((pixels[i] ?? NaN) - (live[i] ?? NaN))).toBeLessThanOrEqual(
+            CHANNEL_EPSILON,
+          );
+        }
+      const lightsRead = required(reads[0]).unwrap();
+      const lightsView = new DataView(
+        lightsRead.bytes.buffer,
+        lightsRead.bytes.byteOffset,
+        lightsRead.bytes.byteLength,
+      );
+      const lightsBase = (kernelLights.bufferOffset ?? 0) + (kernelLights.dynamicOffset ?? 0);
+      const lightKindCode =
+        lightKind === 'directional' ? 0 : lightKind === 'point' ? 1 : lightKind === 'spot' ? 2 : 3;
+      let matchedLightCount = 0;
+      for (let off = lightsBase; off + 96 <= lightsRead.bytes.byteLength; off += 96) {
+        const kind = lightsView.getUint32(off + 48, true);
+        const mask = lightsView.getUint32(off + 60, true);
+        if (kind === lightKindCode && mask === selectedMask) matchedLightCount++;
+      }
+      expect(matchedLightCount).toBeGreaterThanOrEqual(1);
+      const first =
+        typeof firstInstance === 'number'
+          ? firstInstance
+          : new DataView(
+              required(reads[4]).unwrap().bytes.buffer,
+              required(reads[4]).unwrap().bytes.byteOffset,
+              4,
+            ).getUint32(0, true);
+      const rowsRead = required(reads[2]).unwrap();
+      const rowIndex = new DataView(
+        rowsRead.bytes.buffer,
+        rowsRead.bytes.byteOffset,
+        rowsRead.bytes.byteLength,
+      ).getUint32((kernelInstanceRows.bufferOffset ?? 0) + first * 4, true);
+      const objsRead = required(reads[1]).unwrap();
+      const rawInvertedMask = new DataView(
+        objsRead.bytes.buffer,
+        objsRead.bytes.byteOffset,
+        objsRead.bytes.byteLength,
+      ).getUint32((kernelObjects.bufferOffset ?? 0) + rowIndex * 96 + 84, true);
+      expect(~rawInvertedMask >>> 0).toBe(receiverMask >>> 0);
+      save(`${name}-replay.rgba16float`, image.bytes);
+    } else {
+      const primitive = geometry.bindings.find(
+        (binding) => binding.groupIndex === 3 && binding.binding === 6,
+      );
+      const mesh = geometry.bindings.find(
+        (binding) => binding.groupIndex === 2 && binding.binding === 0,
+      );
+      const receiver = primitive ?? mesh;
+      if (
+        view?.resourceId == null ||
+        lightTable?.resourceId == null ||
+        receiver?.resourceId == null
+      )
+        throw new Error('missing channel carrier binding');
+      const viewOffset = (view.bufferOffset ?? 0) + (view.dynamicOffset ?? 0);
+      const addresses =
+        primitive === undefined
+          ? undefined
+          : channelAddresses(geometry, required(decoded.events[geometry.eventIndex]));
+      const receiverAttachment = deferred ? geometry.attachments?.colorViewHandleIds[5] : undefined;
+      if (deferred && receiverAttachment == null)
+        throw new Error('missing receiver geometry attachment');
+      await progress(`${name}:inspect-carrier-batch`);
+      // Read this small fixture's address tables with its carriers in one replay.
+      // Resolve the indirect -> visible item -> instance -> primitive chain from
+      // those exact post-work bytes instead of replaying the frame for each word.
+      const reads = (
+        await replay.readAtWorks([
+          {
+            resourceId: view.resourceId,
+            workIndex: geometry.workIndex,
+            subresource: { offset: 0, size: viewOffset + 80 },
+          },
+          {
+            resourceId: lightTable.resourceId,
+            workIndex: lighting.workIndex,
+            subresource: { offset: 0, size: DIRECT_LIGHT_SLOT_BYTES * 3 },
+          },
+          { resourceId: receiver.resourceId, workIndex: geometry.workIndex },
+          ...(receiverAttachment == null
+            ? []
+            : [{ resourceId: receiverAttachment, workIndex: geometry.workIndex }]),
+          { resourceId: hdrAttachment, workIndex: lighting.workIndex },
+          ...(addresses?.requests ?? []),
+        ])
+      ).unwrap();
+      const primitiveIndex =
+        addresses?.primitiveIndex(reads.slice(receiverAttachment == null ? 4 : 5)) ?? 0;
+      const receiverOffset =
+        (receiver.bufferOffset ?? 0) +
+        (receiver.dynamicOffset ?? 0) +
+        (primitive ? primitiveIndex * 64 + 44 : 152);
+      const layouts: readonly BufferRecordLayout[] = [
         {
-          resourceId: view.resourceId,
-          workIndex: geometry.workIndex,
-          subresource: { offset: 0, size: viewOffset + 80 },
+          stride: viewOffset + 80,
+          fields: [
+            { name: 'directionalChannels', type: 'u32', offset: viewOffset + 76, components: 1 },
+          ],
         },
         {
-          resourceId: lightTable.resourceId,
-          workIndex: lighting.workIndex,
-          subresource: { offset: 0, size: DIRECT_LIGHT_SLOT_BYTES * 3 },
+          stride: DIRECT_LIGHT_SLOT_BYTES,
+          fields: [{ name: 'channels', type: 'u32', offset: 80, components: 1 }],
         },
-        { resourceId: receiver.resourceId, workIndex: geometry.workIndex },
-        ...(receiverAttachment == null
-          ? []
-          : [{ resourceId: receiverAttachment, workIndex: geometry.workIndex }]),
-        { resourceId: hdrAttachment, workIndex: lighting.workIndex },
-        ...(addresses?.requests ?? []),
-      ])
-    ).unwrap();
-    const primitiveIndex =
-      addresses?.primitiveIndex(reads.slice(receiverAttachment == null ? 4 : 5)) ?? 0;
-    const receiverOffset =
-      (receiver.bufferOffset ?? 0) +
-      (receiver.dynamicOffset ?? 0) +
-      (primitive ? primitiveIndex * 64 + 44 : 152);
-    const layouts: readonly BufferRecordLayout[] = [
-      {
-        stride: viewOffset + 80,
-        fields: [
-          { name: 'directionalChannels', type: 'u32', offset: viewOffset + 76, components: 1 },
-        ],
-      },
-      {
-        stride: DIRECT_LIGHT_SLOT_BYTES,
-        fields: [{ name: 'channels', type: 'u32', offset: 80, components: 1 }],
-      },
-      {
-        stride: required(reads[2]).unwrap().bytes.byteLength,
-        fields: [{ name: 'receiverChannels', type: 'u32', offset: receiverOffset, components: 1 }],
-      },
-    ];
-    const carrierReads = [
-      { resourceId: view.resourceId, workIndex: geometry.workIndex, count: 1 },
-      { resourceId: lightTable.resourceId, workIndex: lighting.workIndex, count: 3 },
-      { resourceId: receiver.resourceId, workIndex: geometry.workIndex, count: 1 },
-    ];
-    const image = required(reads[receiverAttachment == null ? 3 : 4]).unwrap();
-    expect(image.format).toBe('rgba16float');
-    expect(image.width).toBe(CHANNEL_SIZE);
-    expect(image.height).toBe(CHANNEL_SIZE);
-    expect(image.provenance.selectedWorkIndex).toBe(lighting.workIndex);
-    const pixels = luminanceRgba16f(image.bytes, CHANNEL_SIZE, CHANNEL_SIZE);
-    for (let y = 25; y < 39; y++)
-      for (let x = 25; x < 39; x++) {
-        const i = y * CHANNEL_SIZE + x;
-        expect(Math.abs((pixels[i] ?? NaN) - (live[i] ?? NaN))).toBeLessThanOrEqual(
-          CHANNEL_EPSILON,
+        {
+          stride: required(reads[2]).unwrap().bytes.byteLength,
+          fields: [
+            { name: 'receiverChannels', type: 'u32', offset: receiverOffset, components: 1 },
+          ],
+        },
+      ];
+      const carrierReads = [
+        { resourceId: view.resourceId, workIndex: geometry.workIndex, count: 1 },
+        { resourceId: lightTable.resourceId, workIndex: lighting.workIndex, count: 3 },
+        { resourceId: receiver.resourceId, workIndex: geometry.workIndex, count: 1 },
+      ];
+      const image = required(reads[receiverAttachment == null ? 3 : 4]).unwrap();
+      expect(image.format).toBe('rgba16float');
+      expect(image.width).toBe(CHANNEL_SIZE);
+      expect(image.height).toBe(CHANNEL_SIZE);
+      expect(image.provenance.selectedWorkIndex).toBe(lighting.workIndex);
+      const pixels = luminanceRgba16f(image.bytes, CHANNEL_SIZE, CHANNEL_SIZE);
+      for (let y = 25; y < 39; y++)
+        for (let x = 25; x < 39; x++) {
+          const i = y * CHANNEL_SIZE + x;
+          expect(Math.abs((pixels[i] ?? NaN) - (live[i] ?? NaN))).toBeLessThanOrEqual(
+            CHANNEL_EPSILON,
+          );
+        }
+      for (const [index, read] of carrierReads.entries()) {
+        records.push(
+          decodeBufferRecords(required(reads[index]).unwrap(), required(layouts[index]), {
+            first: 0,
+            count: read.count,
+          }).unwrap(),
         );
       }
-    for (const [index, read] of carrierReads.entries()) {
-      records.push(
-        decodeBufferRecords(required(reads[index]).unwrap(), required(layouts[index]), {
-          first: 0,
-          count: read.count,
-        }).unwrap(),
+      const [viewRecords, lightRecords, receiverRecords] = records;
+      expect(viewRecords?.records[0]?.fields.directionalChannels).toEqual([directionalMask]);
+      expect(lightRecords?.records.map((row) => row.fields.channels)).toEqual(
+        localMasks.map((mask) => [mask]),
       );
-    }
-    const [viewRecords, lightRecords, receiverRecords] = records;
-    expect(viewRecords?.records[0]?.fields.directionalChannels).toEqual([directionalMask]);
-    expect(lightRecords?.records.map((row) => row.fields.channels)).toEqual(
-      localMasks.map((mask) => [mask]),
-    );
-    const receiverMask = name.endsWith('nonmatch') ? 0x7fffffff : selectedMask;
-    expect(receiverRecords?.records[0]?.fields.receiverChannels).toEqual([receiverMask]);
-    if (receiverAttachment != null) {
-      const read = required(reads[3]).unwrap();
-      expect(read.format).toBe('rg32uint');
-      const words = new Uint32Array(
-        read.bytes.buffer,
-        read.bytes.byteOffset,
-        read.bytes.byteLength / 4,
-      );
-      expect(words[(32 * CHANNEL_SIZE + 32) * 2 + 1]).toBe(receiverMask);
-      save(`${name}-receiver.rg32uint`, read.bytes);
-    }
-    save(`${name}-replay.rgba16float`, image.bytes);
-    save(
-      `${name}-inspection.json`,
-      new TextEncoder().encode(
-        JSON.stringify(
-          {
-            digest: tape.digest,
-            pipeline: lighting.pipeline,
-            hdrProvenance: image.provenance,
-            geometryWork: geometry.workIndex,
-            lightingWork: lighting.workIndex,
-            bindings: geometry.bindings,
-            resources: model.resources,
-            records,
-            unseeded: model.unseededResources,
-          },
-          null,
-          2,
+      expect(receiverRecords?.records[0]?.fields.receiverChannels).toEqual([receiverMask]);
+      if (receiverAttachment != null) {
+        const read = required(reads[3]).unwrap();
+        expect(read.format).toBe('rg32uint');
+        const words = new Uint32Array(
+          read.bytes.buffer,
+          read.bytes.byteOffset,
+          read.bytes.byteLength / 4,
+        );
+        expect(words[(32 * CHANNEL_SIZE + 32) * 2 + 1]).toBe(receiverMask);
+        save(`${name}-receiver.rg32uint`, read.bytes);
+      }
+      save(`${name}-replay.rgba16float`, image.bytes);
+      save(
+        `${name}-inspection.json`,
+        new TextEncoder().encode(
+          JSON.stringify(
+            {
+              digest: tape.digest,
+              pipeline: lighting.pipeline,
+              hdrProvenance: image.provenance,
+              geometryWork: geometry.workIndex,
+              lightingWork: lighting.workIndex,
+              bindings: geometry.bindings,
+              resources: model.resources,
+              records,
+              unseeded: model.unseededResources,
+            },
+            null,
+            2,
+          ),
         ),
-      ),
-    );
+      );
+    }
   } finally {
     (await replay.dispose()).unwrap();
     raw.destroy();
@@ -283,11 +379,19 @@ export async function verifyChannelReplay(
   let replaced = 0;
   const bypass = <T extends V7RhiCallEvent | Record<string, unknown>>(event: T): T => {
     if (event.kind !== 'createShaderModule' || typeof event.wgslCode !== 'string') return event;
-    const code = event.wgslCode.replace(
+    let code = event.wgslCode.replace(
       /fn\s+\w*lightingChannelsMatch\w*\([\s\S]*?\)\s*->\s*bool\s*\{[^}]*\}/gu,
       (source) => {
         replaced++;
         return `${source.slice(0, source.indexOf('{') + 1)} return true; }`;
+      },
+    );
+    // Forward kernel shaders also emit an inline bitwise channel predicate in the light loop.
+    code = code.replace(
+      /if\s*\(\s*\(in\.obj_meta\.y\s*&\s*light\.flags_meta\.w\)\s*==\s*0u\s*\)/gu,
+      () => {
+        replaced++;
+        return 'if (false)';
       },
     );
     return { ...event, wgslCode: code };

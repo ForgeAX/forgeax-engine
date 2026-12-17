@@ -7,12 +7,35 @@ use crate::node::NodeFlags;
 use crate::tree::NodeTree;
 use crate::{
     BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
+    util::ImageType,
 };
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::selector_parser::RestyleDamage;
 use style::url::ComputedUrl;
+use style::values::generics::counters::{Content, ContentItem};
 use style::values::generics::image::Image as StyloImage;
+
+/// Extract a CSS Content Level 3 `content: url(<image>)` replacement URL on a regular element.
+pub(crate) fn content_replacement_image_url(
+    style: &ComputedValues,
+) -> Option<&style::servo_arc::Arc<url::Url>> {
+    if style.is_pseudo_style() {
+        return None;
+    }
+    match &style.get_counters().content {
+        Content::Items(item_data) => {
+            let items = &item_data.items[0..item_data.alt_start];
+            if items.len() == 1 {
+                if let ContentItem::Image(StyloImage::Url(ComputedUrl::Valid(url))) = &items[0] {
+                    return Some(url);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
 use style::values::specified::align::AlignFlags;
 use style::values::specified::box_::DisplayInside;
 use style::values::specified::box_::DisplayOutside;
@@ -37,9 +60,24 @@ pub(crate) const CONSTRUCT_FC: RestyleDamage =
     RestyleDamage::from_bits_retain(0b_0000_0000_0100_0000);
 pub(crate) const CONSTRUCT_DESCENDENT: RestyleDamage =
     RestyleDamage::from_bits_retain(0b_0000_0000_1000_0000);
+/// Orthogonal marker bit (shared with `ServoRestyleDamage` bit 8) indicating that
+/// stacking-context / paint-tree topology actually changed and `build_paint_tree` must run.
+pub(crate) const PAINT_TREE_DIRTY: RestyleDamage =
+    RestyleDamage::from_bits_retain(0b_0000_0001_0000_0000);
 
 pub(crate) const ALL_DAMAGE: RestyleDamage =
-    RestyleDamage::from_bits_retain(0b_0000_0000_1110_1111);
+    RestyleDamage::from_bits_retain(0b_0000_0001_1110_1111);
+
+/// Returns true iff `damage` requires rebuilding `paint_children` / `stacking_context` topology.
+/// Pure size/position relayouts (`RELAYOUT` without `PAINT_TREE_DIRTY`) and transform value updates
+/// (`RECALCULATE_OVERFLOW` without `PAINT_TREE_DIRTY`) keep existing paint-tree topology intact.
+#[inline]
+pub(crate) fn damage_rebuilds_paint_tree(damage: RestyleDamage) -> bool {
+    const ONLY_OVERFLOW: RestyleDamage = RestyleDamage::from_bits_retain(0b_0000_0000_0000_0100);
+    damage.intersects(PAINT_TREE_DIRTY | CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT)
+        || (damage.contains(RestyleDamage::REBUILD_STACKING_CONTEXT)
+            && !damage.intersects(ONLY_RELAYOUT | ONLY_OVERFLOW))
+}
 
 impl BaseDocument {
     /// Union `RestyleDamage` up the tree and clear the layout caches of every
@@ -52,7 +90,7 @@ impl BaseDocument {
     /// therefore never visited; their caches are invalidated by walking
     /// `layout_parent` upward from each damaged node instead.
     pub(crate) fn propagate_damage_flags(&mut self, node_id: NodeId) -> RestyleDamage {
-        let mut damage = if let Some(data) = self.nodes[node_id]
+        let own_damage = if let Some(data) = self.nodes[node_id]
             .try_stylo_element_data_mut()
             .and_then(|s| s.get_mut())
         {
@@ -60,6 +98,7 @@ impl BaseDocument {
         } else {
             return RestyleDamage::empty();
         };
+        let mut damage = own_damage;
 
         // Skip subtrees which contain no damage. Anonymous nodes are never
         // skipped themselves because damage marking walks the DOM parent
@@ -68,6 +107,15 @@ impl BaseDocument {
         {
             let node = &self.nodes[node_id];
             if damage.is_empty() && !node.has_damaged_descendants() && !node.is_anonymous() {
+                return RestyleDamage::empty();
+            }
+            // Mutations strictly inside an already-`display: none` subtree cannot affect
+            // visible layout, transforms, or pixels (transitions into/out of `display: none`
+            // carry `CONSTRUCT_FC` in `own_damage` and still propagate).
+            if !own_damage.contains(CONSTRUCT_FC)
+                && !node.is_anonymous()
+                && node.display_style().is_some_and(|d| d.is_none())
+            {
                 return RestyleDamage::empty();
             }
         }
@@ -100,22 +148,62 @@ impl BaseDocument {
         damage |= damage_from_children;
 
         self.nodes[child_owner].children = children;
+        let paint_gen = self.paint_generation;
         let node = &mut self.nodes[node_id];
+
+        if !damage.is_empty() {
+            node.paint_version = paint_gen;
+        }
 
         if damage.contains(CONSTRUCT_BOX) {
             damage.insert(RestyleDamage::RELAYOUT);
         }
 
-        // Compute damage to propagate to parent
-        let mut damage_for_parent = damage; // & RestyleDamage::RELAYOUT;
+        // Compute damage to propagate to parent.
+        let mut damage_for_parent = damage;
 
         if reorder {
             damage.insert(CONSTRUCT_BOX);
             damage_for_parent.insert(CONSTRUCT_DESCENDENT);
         }
 
+        // Scope `CONSTRUCT_BOX` / `CONSTRUCT_FC` to the innermost HTML block-level formatting
+        // container whose own box did not change (`!own_damage.contains(CONSTRUCT_FC)`).
+        // Ancestors only need `CONSTRUCT_DESCENDENT` (so `resolve_layout_children` descends
+        // to this container without destroying/re-collecting sibling boxes or anonymous blocks
+        // on `<body>` / `<html>`) plus `RELAYOUT` for Taffy re-measurement.
+        if damage_for_parent.intersects(CONSTRUCT_BOX | CONSTRUCT_FC)
+            && !own_damage.contains(CONSTRUCT_FC)
+            && !node.is_anonymous()
+            && node.layout_children.borrow().is_some()
+        {
+            let is_isolated_html_block = node.element_data().is_some_and(|el| {
+                el.name.ns == markup5ever::ns!(html)
+                    && el.name.local != markup5ever::local_name!("svg")
+            }) && node.display_style().is_some_and(|d| {
+                d.outside() == DisplayOutside::Block
+                    && matches!(
+                        d.inside(),
+                        DisplayInside::Flow
+                            | DisplayInside::FlowRoot
+                            | DisplayInside::Flex
+                            | DisplayInside::Grid
+                    )
+            });
+            if is_isolated_html_block {
+                damage_for_parent.remove(CONSTRUCT_BOX | CONSTRUCT_FC);
+                damage_for_parent.insert(CONSTRUCT_DESCENDENT);
+            }
+        }
+
         // If the node or any of it's children have been mutated or their layout styles
         // have changed, then we should clear it's layout cache.
+        if own_damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX | CONSTRUCT_FC) {
+            node.own_layout_dirty_gen = paint_gen;
+        }
+        if damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT) {
+            node.layout_dirty_gen = paint_gen;
+        }
         let mut invalidate_anonymous_ancestors = false;
         if damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX) {
             node.invalidate_layout_cache();
@@ -124,11 +212,15 @@ impl BaseDocument {
         }
 
         // An inline `<svg>` is rendered from a snapshot of its subtree (with
-        // `currentColor` resolved) taken during box construction, so it must be
-        // rebuilt whenever the style of the `<svg>` or any descendant changes.
+        // `currentColor` and computed SVG styles resolved) taken during box
+        // construction, so it must be rebuilt whenever the style or attributes
+        // of the `<svg>` or any descendant change. Propagate `CONSTRUCT_DESCENDENT`
+        // to ancestors so `resolve_layout_children` is guaranteed to descend to
+        // this `<svg>` even for pure paint restyles (e.g. `:hover` / `.hov`).
         #[cfg(feature = "svg")]
         if !damage.is_empty() && node.data.is_element_with_tag_name(&local_name!("svg")) {
             damage.insert(CONSTRUCT_BOX);
+            damage_for_parent.insert(CONSTRUCT_DESCENDENT);
         }
 
         // Store damage for current node
@@ -316,7 +408,10 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
             }
         }
 
-        if new.is_pseudo_style() && old.get_counters().content != new.get_counters().content {
+        if old.get_counters().content != new.get_counters().content
+            && (new.is_pseudo_style()
+                || content_replacement_image_url(old) != content_replacement_image_url(new))
+        {
             return true;
         }
 
@@ -395,8 +490,9 @@ impl BaseDocument {
         let layout_ctx = &mut self.layout_ctx;
 
         let mut anon_nodes = Vec::new();
+        let mut dirty_nodes = Vec::new();
 
-        for (_, node) in self.nodes.iter_mut() {
+        for (id, node) in self.nodes.iter_mut() {
             if !(node.flags.contains(NodeFlags::IS_IN_DOCUMENT)) {
                 continue;
             }
@@ -407,21 +503,35 @@ impl BaseDocument {
 
             if element.inline_layout_data.is_some() || element.select_data().is_some() {
                 if node.is_anonymous() {
-                    anon_nodes.push(node.id);
+                    anon_nodes.push(id);
                 } else {
                     node.insert_damage(ALL_DAMAGE);
+                    dirty_nodes.push(id);
                 }
             } else if let Some(input) = element.text_input_data_mut() {
+                let has_placeholder = input.placeholder_layout.is_some();
                 input.editor.set_scale(scale);
                 let mut font_ctx = font_ctx.lock().unwrap();
                 input.editor.refresh_layout(&mut font_ctx, layout_ctx);
-                node.insert_damage(ONLY_RELAYOUT);
+                node.insert_damage(if has_placeholder {
+                    CONSTRUCT_FC
+                } else {
+                    ONLY_RELAYOUT
+                });
+                dirty_nodes.push(id);
             }
         }
 
         for node_id in anon_nodes {
             if let Some(parent_id) = *(self.nodes[node_id].layout_parent.get_mut()) {
                 self.nodes[parent_id].insert_damage(ALL_DAMAGE);
+                dirty_nodes.push(parent_id);
+            }
+        }
+
+        for node_id in dirty_nodes {
+            if let Some(node) = self.nodes.get(node_id) {
+                node.mark_ancestors_dirty();
             }
         }
     }
@@ -440,7 +550,76 @@ impl BaseDocument {
             }
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Background);
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Mask);
+            self.flush_content_image_from_style(node_id);
         }
+    }
+
+    /// Flush a CSS Content Level 3 `content: url(<image>)` replacement on a regular element.
+    fn flush_content_image_from_style(&mut self, node_id: NodeId) {
+        let doc_id = self.id();
+        let node = self.nodes.get_mut(node_id).unwrap();
+        let style = {
+            let stylo_element_data = node.try_stylo_element_data().and_then(|s| s.get());
+            let primary_styles = stylo_element_data
+                .as_ref()
+                .and_then(|data| data.styles.get_primary());
+            let Some(style) = primary_styles else {
+                return;
+            };
+            style.clone()
+        };
+        let Some(elem) = node.data.downcast_element_mut() else {
+            return;
+        };
+
+        let new_image = match content_replacement_image_url(&style) {
+            Some(new_url) => {
+                if elem
+                    .content_image
+                    .as_ref()
+                    .is_some_and(|old| **new_url == *old.url)
+                {
+                    return;
+                }
+                let url_str = new_url.as_str();
+                if let Some(cached_image) = self.image_cache.get(url_str) {
+                    Some(ImageResourceData {
+                        url: new_url.clone(),
+                        status: Status::Ok,
+                        image: cached_image.clone(),
+                    })
+                } else if let Some(waiting_list) = self.pending_images.get_mut(url_str) {
+                    waiting_list.push((node_id, ImageType::Content));
+                    Some(ImageResourceData::new(new_url.clone()))
+                } else {
+                    self.pending_images
+                        .insert(url_str.to_string(), vec![(node_id, ImageType::Content)]);
+                    self.pending_sync_image_fetches = true;
+                    self.net_provider.fetch(
+                        doc_id,
+                        crate::net::stamped_request((**new_url).clone(), self.abort_signal.as_ref()),
+                        ResourceHandler::boxed(
+                            self.tx.clone(),
+                            doc_id,
+                            None,
+                            self.shell_provider.clone(),
+                            ImageHandler::new(ImageType::Content),
+                        ),
+                    );
+                    Some(ImageResourceData::new(new_url.clone()))
+                }
+            }
+            None => {
+                if elem.content_image.is_none() {
+                    return;
+                }
+                None
+            }
+        };
+
+        elem.content_image = new_image;
+        node.clear_layout_cache();
+        node.insert_damage(ALL_DAMAGE);
     }
 
     /// Flush a CSS image layer list (`background-image` or `mask-image`) from style
@@ -508,6 +687,7 @@ impl BaseDocument {
                         tracing::info!("Fetching image {url_str}");
                         self.pending_images
                             .insert(url_str.to_string(), vec![(node_id, kind.image_type(idx))]);
+                        self.pending_sync_image_fetches = true;
 
                         self.net_provider.fetch(
                             doc_id,

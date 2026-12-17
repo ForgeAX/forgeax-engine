@@ -63,6 +63,10 @@ export default defineConfig({
     projects: [
       // -- unit layer: existing per-package + apps + scripts --
       'packages/*',
+      // Tests create temporary fixtures as dot directories here (for example
+      // devkit's `.app-options-fixture-*`); a parallel run must not list one as a
+      // project and then fail to read it once its test removes it.
+      '!packages/.*',
       'apps/*',
       'apps/showcase/*',
       'apps/water/*/vitest.config.ts',

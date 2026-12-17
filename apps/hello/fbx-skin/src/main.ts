@@ -34,7 +34,7 @@ import {
   AnimationTargetId,
   bindAnimationTargets,
 } from '@forgeax/engine-animation';
-import { Skin, skinningPlugin } from '@forgeax/engine-skinning';
+import { Skin, skinningPlugin } from '@forgeax/engine-geometry/skinning';
 
 import { Transform } from '@forgeax/engine-scene';
 

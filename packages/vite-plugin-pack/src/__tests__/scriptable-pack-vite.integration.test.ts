@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { borrowAudioClip } from '@forgeax/engine-audio/internal';
-import { createHostAudioConsumer, WebAudioEngine } from '@forgeax/engine-audio-webaudio';
+import { createHostAudioConsumer, WebAudioEngine } from '@forgeax/engine-audio/webaudio';
 import { World } from '@forgeax/engine-ecs';
 import { imageImporter } from '@forgeax/engine-image/image-importer';
 import { decodeCatalogWire } from '@forgeax/engine-pack';
@@ -24,8 +24,8 @@ import {
   PARTICLE_CODE_DEFAULT_MODULE_ID,
   ParticleEffectPlayer,
 } from '@forgeax/engine-vfx';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { cookParticleCodeEffect } from '@forgeax/engine-vfx-compiler';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { metaFixture } from '../../../pack/src/__tests__/support/direct-pack-fixture.js';
 import { classifyWatchedPath } from '../dev/revision-observer.js';

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createDevKitBackend, devKitWorkspacePlugin } from '@forgeax/engine/devkit';
-import { createBackendHost } from '@forgeax/engine-host';
+import { createBackendHost } from '@forgeax/engine-devkit/host';
 import { defineTool, toolJsonSchema } from '@forgeax/engine-tool-runtime';
 import display from '../packages/view-plugin-display/src/backend.ts';
 import workspaceBackend from '../packages/view-workspace-core/src/backend.ts';

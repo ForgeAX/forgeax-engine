@@ -20,24 +20,5 @@ export {
   type FullscreenRenderFeatureOptions,
 } from './features/fullscreen';
 export { ADDITIVE_BLEND, SPRITE_PREMULTIPLIED_ALPHA_BLEND } from './materials';
-export {
-  addForwardOutputBloom,
-  createPremultipliedForwardPipeline,
-  createStandardForwardPipeline,
-  type StandardForwardOutput,
-} from './pipeline/standard-forward-output';
-// Typed graph composition for custom material outputs. Renderer owns execution.
-export {
-  createRenderPipelineTarget,
-  importRenderPipelineSurface,
-  type RenderPipeline,
-  type RenderPipelineTarget,
-} from './render-pipeline';
 export { setActiveCamera } from './systems/active-camera';
 export { TransparentSort } from './systems/transparent-sort-config';
-export {
-  addObservationCapturePass,
-  addTypedOutputTransformPass,
-  addTypedScenePass,
-  type TypedScenePassOptions,
-} from './typed-render-graph-primitives';

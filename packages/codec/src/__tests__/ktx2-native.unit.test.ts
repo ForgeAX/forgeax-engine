@@ -3,7 +3,9 @@ import {
   inspectKtx2Native,
   type Ktx2Parsed,
   ktx2NativeTexture,
+  ktx2PrecompressedFormat,
   parseKtx2,
+  unpackKtx2Precompressed,
 } from '@forgeax/engine-codec';
 import { encodeKtx2Native, type Ktx2NativeEncodeOptions } from '@forgeax/engine-codec/encode';
 import { describe, expect, it } from 'vitest';
@@ -126,6 +128,61 @@ describe('non-Basis RG8 / BC5 KTX2', () => {
         levels: [rg8Levels[1] ?? new Uint8Array()],
       }),
     ).toMatchObject({ ok: false, error: { code: 'ktx2-encode-failed' } });
+  });
+
+  it('unpacks precompressed ASTC 6x6 unorm and sRGB KTX2 with non-multiple-of-6 mip dimensions', async () => {
+    // 16x16 -> ceil(16/6)=3 => 3*3*16=144 bytes; 8x8 -> 2*2*16=64; 4x4 -> 1*1*16=16.
+    const lvl0 = new Uint8Array(3 * 3 * 16).fill(0x61);
+    const lvl1 = new Uint8Array(2 * 2 * 16).fill(0x62);
+    const lvl2 = new Uint8Array(16).fill(0x63);
+    const buildAstc6x6 = (vkFormat: number): Uint8Array => {
+      const levels = [lvl0, lvl1, lvl2];
+      const dataOff = 80 + levels.length * 24;
+      const total = levels.reduce((a, b) => a + b.byteLength, 0);
+      const out = new Uint8Array(dataOff + total);
+      const dv = new DataView(out.buffer);
+      out.set([0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      dv.setUint32(12, vkFormat, true);
+      dv.setUint32(16, 1, true);
+      dv.setUint32(20, 16, true);
+      dv.setUint32(24, 16, true);
+      dv.setUint32(36, 1, true);
+      dv.setUint32(40, levels.length, true);
+      let cursor = dataOff;
+      for (let i = 0; i < levels.length; i++) {
+        const l = levels[i];
+        if (!l) continue;
+        const entry = 80 + i * 24;
+        dv.setBigUint64(entry, BigInt(cursor), true);
+        dv.setBigUint64(entry + 8, BigInt(l.byteLength), true);
+        dv.setBigUint64(entry + 16, BigInt(l.byteLength), true);
+        out.set(l, cursor);
+        cursor += l.byteLength;
+      }
+      return out;
+    };
+
+    for (const [vkFormat, expectedFormat] of [
+      [165, 'astc-6x6-unorm'],
+      [166, 'astc-6x6-unorm-srgb'],
+    ] as const) {
+      const parsed = parse(buildAstc6x6(vkFormat));
+      expect(ktx2PrecompressedFormat(parsed)).toBe(expectedFormat);
+      const res = await unpackKtx2Precompressed(parsed);
+      expect(res.ok).toBe(true);
+      if (!res.ok) continue;
+      expect(res.value.format).toBe(expectedFormat);
+      expect(res.value.width).toBe(16);
+      expect(res.value.height).toBe(16);
+      expect(res.value.mips.map((m) => [m.width, m.height, m.data.byteLength])).toEqual([
+        [16, 16, 144],
+        [8, 8, 64],
+        [4, 4, 16],
+      ]);
+      expect(res.value.mips[0]?.data).toEqual(lvl0);
+      expect(res.value.mips[1]?.data).toEqual(lvl1);
+      expect(res.value.mips[2]?.data).toEqual(lvl2);
+    }
   });
 });
 

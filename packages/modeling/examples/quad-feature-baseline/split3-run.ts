@@ -2,9 +2,9 @@
 // default quad-dominant and blossom-row rows for context. Writes summary.json and shaded + network renders per row.
 // Density: a row reports 4 when its density-1 layout folds and the split-3 retry (curved-edge counts x4) succeeds.
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import { box, cylinder } from '../../src/brep/build.ts';
-import { housing } from '../../src/brep/housing.ts';
+import { housing } from '../../src/brep/build.ts';
 import { quadrangulate } from '../../src/brep/quad.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { renderShape } from '../brep-kit/render.ts';

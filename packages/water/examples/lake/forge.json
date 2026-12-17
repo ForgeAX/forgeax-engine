@@ -7,6 +7,7 @@
   ],
   "assetLibraries": ["@forgeax/engine/content"],
   "roots": {
-    "engine": "f3a09c40-6a45-50b9-8205-21dd4d369a93"
+    "engine": "f3a09c40-6a45-50b9-8205-21dd4d369a93",
+    "build": "c4831022-3dfc-54dc-ae7e-7a73bb134b22"
   }
 }

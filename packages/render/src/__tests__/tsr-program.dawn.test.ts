@@ -1,8 +1,7 @@
-import { createShaderModuleImmediate } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
-import type { RenderPipelineFrame } from '../render-pipeline';
-import { createTsrProgram, type TsrStage } from '../tsr/program';
+import { createShaderModuleImmediate } from '../../../../scripts/test/webgpu-test-harness';
 import { nativeDeviceFixture } from './native-device-fixture';
+import { createTsrProgram, type RenderPipelineFrame, type TsrStage } from './tsr-program.fixture';
 
 const PRODUCTION_COMPUTE_STAGES: readonly TsrStage[] = [
   'dilate',

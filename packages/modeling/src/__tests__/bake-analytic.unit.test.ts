@@ -150,7 +150,7 @@ describe('analytic bake: a wrong patch never reaches the output (mutation set)',
     const offset = 3 * tolerance;
     // The domain channel feeds the stale-descriptor guard, which would refuse this patch first (audit 7); without it
     // the verifier is the only defence, which is what this test exercises.
-    s.detail.editMesh.channels.delete('uv1');
+    s.detail.store.channelViews('uv1')?.set.fill(0);
     const wrong = patchOf(sphereZone(0.5 + offset, 0, 1.0));
     const caught = bake(options(s, { analytic: { verify: 'sample', patches: [wrong] } }));
     const a = analyticOf(caught);

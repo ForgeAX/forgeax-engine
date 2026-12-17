@@ -1,15 +1,14 @@
 import { beforeAll, describe, expect, it } from 'vitest';
+import type { ShaderRegistry } from '../index.js';
+import {
+  loadEngineTemplateRegistry,
+  STANDARD_PBR_IDENTIFIER,
+} from './standard-template-registry.fixture.js';
 
-type EngineShaderManifest = Awaited<
-  ReturnType<typeof import('@forgeax/engine-vite-plugin-shader').buildEngineShaderManifest>
->;
-
-let engineManifestPromise: Promise<EngineShaderManifest> | undefined;
-function engineManifest(): Promise<EngineShaderManifest> {
-  engineManifestPromise ??= import('@forgeax/engine-vite-plugin-shader').then(
-    ({ buildEngineShaderManifest }) => buildEngineShaderManifest(),
-  );
-  return engineManifestPromise;
+let engineRegistryPromise: Promise<ShaderRegistry> | undefined;
+function engineRegistry(): Promise<ShaderRegistry> {
+  engineRegistryPromise ??= loadEngineTemplateRegistry().then(({ registry }) => registry);
+  return engineRegistryPromise;
 }
 
 // The forward Standard row a WebGPU storage backend resolves for an opaque,
@@ -28,7 +27,6 @@ const FORWARD_STORAGE_ROW = {
   FORWARD_INLINE_SSR: false,
   GPU_DRIVEN_SCENE_INDEX_AVAILABLE: true,
   LOD_DITHER: false,
-  PROBE_BLEND_AVAILABLE: false,
   PROJECTOR_AVAILABLE: true,
   REFLECTION_FALLBACK_AVAILABLE: false,
   STANDARD_LEAN_INPUTS: false,
@@ -49,28 +47,26 @@ function rowKey(defines: Record<string, boolean>): string {
 
 describe('directional PCSS receiver variant', () => {
   beforeAll(async () => {
-    await engineManifest();
+    await engineRegistry();
   }, 120_000);
 
   it.each([
-    { simple: false, lean: false, probe: false },
-    { simple: false, lean: true, probe: false },
-    { simple: true, lean: true, probe: false },
-    { simple: true, lean: false, probe: false },
-    { simple: true, lean: false, probe: true },
-  ])('publishes receiver $simple with lean $lean and ProbeBlend $probe', {
+    { simple: false, lean: false },
+    { simple: false, lean: true },
+    { simple: true, lean: true },
+    { simple: true, lean: false },
+  ])('publishes receiver $simple with lean $lean', {
     timeout: 60_000,
-  }, async ({ simple, lean, probe }) => {
-    const manifest = await engineManifest();
-    const standard = manifest.materialShaders.find(
-      (entry) => entry.identifier === 'forgeax::default-standard-pbr',
+  }, async ({ simple, lean }) => {
+    const registry = await engineRegistry();
+    const standard = [...registry.materialShaderManifestEntries()].find(
+      (entry) => entry.identifier === STANDARD_PBR_IDENTIFIER,
     );
     expect(standard).toBeDefined();
     const key = rowKey({
       ...FORWARD_STORAGE_ROW,
       DIRECTIONAL_SHADOW_SIMPLE: simple,
       LEAN_LIGHTING: lean,
-      PROBE_BLEND_AVAILABLE: probe,
     });
     const row = standard?.variants.find((variant) => variant.definesKey === key);
     expect(row, key).toBeDefined();
@@ -81,11 +77,12 @@ describe('directional PCSS receiver variant', () => {
     expect(/fn sampleDirectionalPcss\w*\(/.test(code)).toBe(!simple);
     expect(/fn pickCascadeLayer\w*\(/.test(code)).toBe(!simple);
     // Full lighting keeps the actual RectArea, IES and Cookie sample paths.
-    for (const resource of ['cookieTexture', 'ltcGgxTexture']) {
-      expect(new RegExp(`textureSampleLevel\\(${resource}\\w*,`).test(code)).toBe(!lean);
-    }
-    expect(/textureSampleLevel\(iesProfileTexture\w*,/.test(code)).toBe(true);
-    expect(code.includes('probeBlendRecords')).toBe(probe);
+    expect(/textureSampleLevel\(ltcGgxTexture\w*,/.test(code)).toBe(!lean);
+    expect(
+      /(?:textureSampleLevel|sampleSpotCookieTexture\w*)\(\s*cookieTexture\w*,/.test(code),
+    ).toBe(!lean);
+    expect(/sampleIesTexture\w*\(\s*iesProfileTexture\w*,/.test(code)).toBe(true);
+    expect(code.includes('probeBlendRecords')).toBe(false);
   });
 
   // wgpu-webgl2 resolves PCSS on (`directionalPcssCapable`), so the storage-free
@@ -94,9 +91,9 @@ describe('directional PCSS receiver variant', () => {
   it('compiles the PCSS receiver into storage-free (WebGL2) rows', {
     timeout: 180_000,
   }, async () => {
-    const manifest = await engineManifest();
-    const standard = manifest.materialShaders.find(
-      (entry) => entry.identifier === 'forgeax::default-standard-pbr',
+    const registry = await engineRegistry();
+    const standard = [...registry.materialShaderManifestEntries()].find(
+      (entry) => entry.identifier === STANDARD_PBR_IDENTIFIER,
     );
     const rows =
       standard?.variants.filter(

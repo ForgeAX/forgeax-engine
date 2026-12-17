@@ -30,7 +30,6 @@ export interface MaterialShaderProgram {
   /** Undefined is an admitted absence, not a request to scan the source again. */
   readonly uvSetCount: number | undefined;
   readonly vertexInputRequired: boolean;
-  readonly probeBlendRecordRequired: boolean;
   /** False only when the material uniform has no references beyond its declaration. */
   readonly materialUniformRequired: boolean;
   /** Literal group(1) declarations; undefined keeps unknown source contracts conservative. */
@@ -301,10 +300,6 @@ function analyzeMaterialShaderSource(
       findUndeclaredSampledTextures(source, NO_TEXTURE_DECLARATIONS),
     ),
     group2: skin ? (cluster ? 'skin-cluster' : 'skin') : cluster ? 'cluster' : 'mesh',
-    probeBlendRecordRequired:
-      /@group\s*\(\s*3\s*\)\s*@binding\s*\(\s*1\s*\)\s*var\s*<\s*storage\s*(?:,\s*read\s*)?>\s*\w+\s*:\s*array\s*<\s*vec4\s*<\s*f32\s*>\s*>/u.test(
-        code,
-      ),
     ...vertexInputs(code),
     materialUniformRequired: materialUniformRequired(code),
     materialBindings: materialBindings(code),

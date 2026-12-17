@@ -3,14 +3,11 @@ import {
   deriveVertexLayoutProjection,
   interleavedMesh,
   meshAttributeChannels,
-  prepareMeshData,
 } from '@forgeax/engine-geometry';
 import type { MeshAsset } from '@forgeax/engine-types';
 
 /** The renderer consumes the same single-row representation as managed assets. */
 export type PackedRowsMesh = MeshAsset & { readonly attributeStorage: 'interleaved' };
-/** Explicit dynamic preparation request; runtime assets already use rows. */
-export type DynamicGeometryRenderAttributes = 'full' | 'packed-rows';
 export { meshAttributeChannels };
 
 const RASTER_FLOAT_KEYS: ReadonlySet<string> = new Set([
@@ -74,12 +71,6 @@ export function attributeChannelBytes(mesh: MeshAsset): number {
 /** Copy only canonical rows and metadata. Never copy channels merely to discard them. */
 export function trimToPackedRows(mesh: MeshAsset, copy: <T>(value: T) => T): PackedRowsMesh {
   return copy(interleavedMesh(mesh)) as PackedRowsMesh;
-}
-
-export function packedRowsMeshError(mesh: MeshAsset): string | undefined {
-  if (!isPackedRowsMesh(mesh)) return 'packed-rows marker';
-  const valid = prepareMeshData(mesh, '<render-mesh>');
-  return valid.ok ? undefined : valid.error.actual;
 }
 
 function hasRasterAttributes(mesh: MeshAsset, keys: readonly string[]): boolean {

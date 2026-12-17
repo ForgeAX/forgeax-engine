@@ -4,6 +4,7 @@ import { model } from '../model';
 import { isoFit, type RecipePart, recipes } from '../recipes';
 import { rig } from '../rig';
 import { sel } from '../selectors';
+import { bushing, rodEnd } from './helpers/recipe-plain';
 
 function built(result: ReturnType<typeof recipes.pinJoint>): RecipePart {
   if (!result.ok) throw result.error;
@@ -244,20 +245,20 @@ describe('recipes.lug, clevis, bushing, rodEnd', () => {
 
   it('builds a bushing whose bore clears its shaft by the fit and refuses long sleeves', () => {
     const b = built(
-      recipes.bushing({ d: 0.02, name: 'bush', flange: { diameter: 0.034, thickness: 0.003 } }),
+      bushing({ d: 0.02, name: 'bush', flange: { diameter: 0.034, thickness: 0.003 } }),
     );
     expect(b.model.validate().issues).toEqual([]);
     // 18-30 mm H8/f7: hole 0..+33 um, shaft -20..-41 um, mid radial gap 23.5 um.
     expect(b.dimensions.radialGap).toBeCloseTo(23.5e-6, 12);
     const gap = gapOf(shaftIn(b, 0.03, -0.005), 'bush');
     expect(Math.abs(gap - (b.dimensions.radialGap as number))).toBeLessThanOrEqual(2e-5);
-    expect(recipes.bushing({ d: 0.02, length: 0.05 }).ok).toBe(false);
+    expect(bushing({ d: 0.02, length: 0.05 }).ok).toBe(false);
   });
 
   it('builds a rod end whose ball keeps its clearance in the race at any tilt', {
     timeout: 120000,
   }, () => {
-    const part = built(recipes.rodEnd({ d: 0.012, name: 're' }));
+    const part = built(rodEnd({ d: 0.012, name: 're' }));
     const report = part.model.validate({ contacts: part.contacts ?? [] });
     expect(report.issues.map((i) => [i.code, i.severity])).toEqual([['designed-contact', 'info']]);
     expect(part.dimensions.tilt).toBeGreaterThan(5);
@@ -313,10 +314,10 @@ describe('pin joint recipes: declared ranges build clean parts', () => {
     ];
     for (const [label, options] of cases) clean(label, built(recipes.pinJoint(options)));
     for (const d of [0.003, 0.18]) {
-      clean(`bushing ${d}`, built(recipes.bushing({ d })));
+      clean(`bushing ${d}`, built(bushing({ d })));
       clean(`lug ${d}`, built(recipes.lug({ d })));
       clean(`clevis ${d}`, built(recipes.clevis({ d, shear: 'single' })));
     }
-    for (const d of [0.003, 0.06]) clean(`rod end ${d}`, built(recipes.rodEnd({ d })));
+    for (const d of [0.003, 0.06]) clean(`rod end ${d}`, built(rodEnd({ d })));
   });
 });

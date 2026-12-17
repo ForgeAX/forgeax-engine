@@ -1,6 +1,6 @@
 import { it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 import { PARALLAX_SIZE, verifyStandardParallax } from './standard-parallax.fixture';
 
@@ -10,7 +10,7 @@ it('renders parallax displacement off/on and its analytic edge shift in browser 
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = PARALLAX_SIZE;
   document.body.append(canvas);
-  const host = renderValue(await constructRuntimeRendererHost(canvas));
+  const host = renderValue(await createKernelCompatRenderer(canvas));
   try {
     await verifyStandardParallax(host.renderer, async (name, bytes) => {
       let binary = '';

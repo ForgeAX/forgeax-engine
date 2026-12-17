@@ -2,7 +2,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssetRegistry } from '@forgeax/engine-assets-runtime/internal';
 import { createWorldContext, defineComponent, type EntityHandle, World } from '@forgeax/engine-ecs';
 import { quat, vec3 } from '@forgeax/engine-math';
-import { Path, PathAxis, preparePath } from '@forgeax/engine-path';
+import { Path, PathAxis, preparePath } from '@forgeax/engine-navigation/path';
 import { startNativePlugin } from '@forgeax/engine-plugin';
 import {
   ChildOf,

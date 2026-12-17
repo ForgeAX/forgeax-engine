@@ -1,6 +1,6 @@
 // @ts-nocheck — remaining legacy assertions are migrated separately.
 // biome-ignore-all lint/complexity/noUselessLoneBlockStatements: source test block isolation
-import { SkinInstancesCoexistForbiddenError } from '@forgeax/engine-skinning';
+import { SkinInstancesCoexistForbiddenError } from '@forgeax/engine-geometry/skinning';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 afterEach(() => vi.restoreAllMocks());

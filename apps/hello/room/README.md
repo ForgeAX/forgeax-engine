@@ -34,7 +34,7 @@ The literal `pnpm --filter @forgeax/hello-room smoke` is the SSOT smoke command 
 
 ## Asset surface details
 
-See [`packages/engine-runtime/README.md`](../../packages/engine-runtime/README.md) §Transforms / §Hierarchy / §Assets / §Materials / §Geometry for the full surface docs + progressive disclosure quickstarts.
+See [`packages/runtime/README.md`](../../../packages/runtime/README.md) §Transforms / §Hierarchy / §Assets / §Materials / §Geometry for the full surface docs + progressive disclosure quickstarts.
 
 ## v1 scope vs v2
 

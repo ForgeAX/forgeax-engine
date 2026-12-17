@@ -4,8 +4,8 @@ import {
   createCatalogSource,
   defineAssetKind,
 } from '@forgeax/engine-assets-runtime';
-import { createFrontendHost } from '@forgeax/engine-host/frontend';
-import { createHostAssembly } from '@forgeax/engine-host/protocol';
+import { createFrontendHost } from '@forgeax/engine-devkit/host/frontend';
+import { createHostAssembly } from '@forgeax/engine-devkit/host/protocol';
 import {
   createRuntimePackPublication,
   finalizePackageTransportSource,

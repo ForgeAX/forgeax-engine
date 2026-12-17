@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { Drawing } from '../drawing';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
+import type { ValidateOptions, ValidationCode } from '../model-validation';
 import { type NurbsCurve, nurbs } from '../nurbs';
 import { sel } from '../selectors';
-import type { ValidateOptions, ValidationCode } from '../validate';
 import { expectConserved, expectFalsifiable } from './fixtures/falsifiable';
 
 interface Input {

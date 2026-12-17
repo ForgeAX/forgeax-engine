@@ -42,8 +42,7 @@
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-ui": "workspace:*",
-    "@forgeax/engine-vfx": "workspace:*",
-    "@forgeax/engine-vfx-render": "workspace:*"
+    "@forgeax/engine-vfx": "workspace:*"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.74"

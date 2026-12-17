@@ -5,6 +5,7 @@ import {
   readRenderArrayView,
   type StateProjectionBatch,
 } from '@forgeax/engine-ecs/projection';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   ChildOf,
   Children,
@@ -14,9 +15,8 @@ import {
   Transform,
   WaterBodyInstance,
 } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
+import { WaterRenderSource } from '@forgeax/engine-scene/internal';
 import { Terrain } from '@forgeax/engine-terrain';
-import { WATER_SYSTEM_RESOURCE, type WaterSystem } from '@forgeax/engine-water';
 import {
   CapsuleShadow,
   Instances,
@@ -34,7 +34,7 @@ import {
 import { GlyphText } from '../components/glyph-text';
 import { GpuMeshVertexSource } from '../components/gpu-mesh-vertex-source';
 import { Tilemap } from '../components/tilemap';
-import { Cloth, SoftBody } from '../deformation/component';
+import { Cloth, Flesh } from '../deformation/component';
 import { growTypedArray } from './frame-list';
 export interface RenderSourceEntity {
   readonly entity: EntityHandle;
@@ -53,27 +53,16 @@ interface RenderWaterSource {
 
 function captureRenderWaterSources(world: World): ReadonlyMap<number, RenderWaterSource> {
   const rows = new Map<number, RenderWaterSource>();
-  const water = world.hasResource(WATER_SYSTEM_RESOURCE)
-    ? world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE)
-    : undefined;
-  for (const body of water?.snapshots() ?? []) {
-    const match = body.instanceEntity === undefined ? /^scene-entity:(\d+)$/.exec(body.guid) : null;
-    const entity = (body.instanceEntity ?? (match === null ? undefined : Number(match[1]))) as
-      | EntityHandle
-      | undefined;
+  if (!world.hasResource(WaterRenderSource)) return rows;
+  world.getResource(WaterRenderSource).forEachBody((key, generation, zoneGuid, zoneGeneration) => {
+    const entity = key as EntityHandle | undefined;
     if (
-      entity === undefined ||
-      !Number.isSafeInteger(entity) ||
-      !world.hasComponent(entity, WaterBodyInstance)
+      entity !== undefined &&
+      Number.isSafeInteger(entity) &&
+      world.hasComponent(entity, WaterBodyInstance)
     )
-      continue;
-    rows.set(entity, {
-      entity,
-      generation: body.sceneGeneration,
-      zoneGuid: body.binding.kind === 'bound' ? body.binding.zoneGuid : undefined,
-      zoneGeneration: body.binding.kind === 'bound' ? body.binding.zoneGeneration : 0,
-    });
-  }
+      rows.set(entity, { entity, generation, zoneGuid, zoneGeneration });
+  });
   return rows;
 }
 
@@ -169,7 +158,7 @@ export const RENDERABLE_SOURCE_COMPONENTS = [
   Terrain,
   WaterBodyInstance,
   Cloth,
-  SoftBody,
+  Flesh,
   GlyphText,
   Tilemap,
   MeshFilter,
@@ -231,14 +220,19 @@ export function createRenderSourceState(world: World, additional: readonly Compo
 /** The same World-owned source vocabulary used by ordinary and staged extraction. */
 export function renderSourceComponents(world: World) {
   const skin = (world.components.resolve(Skin.name) as typeof Skin | undefined) ?? Skin;
-  return RENDERABLE_SOURCE_COMPONENTS.map((component) => (component === Skin ? skin : component));
+  const terrain = (world.components.resolve(Terrain.name) as typeof Terrain | undefined) ?? Terrain;
+  return RENDERABLE_SOURCE_COMPONENTS.map((component) =>
+    component === Skin ? skin : component === Terrain ? terrain : component,
+  );
 }
 
 function createRenderSourceLayout(world: World) {
+  const terrainComp =
+    (world.components.resolve(Terrain.name) as typeof Terrain | undefined) ?? Terrain;
   return createArchetypeReader(world, (has) => {
     const tilemap = has(Tilemap),
       glyph = has(GlyphText),
-      terrain = has(Terrain);
+      terrain = has(terrainComp);
     const transform = has(Transform);
     const water = has(WaterBodyInstance);
     const derived = tilemap || glyph || terrain || water;
@@ -251,7 +245,7 @@ function createRenderSourceLayout(world: World) {
       spriteRegion: has(SpriteRegionOverride),
       capsuleShadow: has(CapsuleShadow),
       cloth: has(Cloth),
-      softBody: has(SoftBody),
+      flesh: has(Flesh),
       gpuVertex: has(GpuMeshVertexSource),
       global: has(GlobalTransform),
       instances: has(Instances),

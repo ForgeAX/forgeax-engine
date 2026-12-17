@@ -24,6 +24,8 @@ export interface CBFolder {
   path: string;
   name: string;
   childCount: number;
+  librarySpecifier?: string;
+  readOnly?: boolean;
 }
 
 export interface CBAsset {
@@ -39,6 +41,8 @@ export interface CBAsset {
   packModifiedAt?: number;
   publicationId?: string;
   lifecycle?: 'missing' | 'cooking' | 'current' | 'stale' | 'failed';
+  librarySpecifier?: string;
+  readOnly?: boolean;
 }
 
 export interface CBFile {
@@ -54,6 +58,8 @@ export interface CBFile {
   estimatedSize?: number;
   packModifiedAt?: number;
   diagnostic?: { code: string; hint: string };
+  librarySpecifier?: string;
+  readOnly?: boolean;
 }
 
 export type CBViewItem = CBFolder | CBFile | CBAsset;

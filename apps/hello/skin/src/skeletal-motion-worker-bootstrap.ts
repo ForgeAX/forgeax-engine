@@ -7,7 +7,7 @@ import { skeletalMotionPlugin } from '@forgeax/engine/animation/skeletal-motion'
 import type { ExecutionBootstrapEntry } from '@forgeax/engine/app';
 import { FixedUpdate, Update } from '@forgeax/engine/ecs';
 import physics3d from '@forgeax/engine/physics-rapier3d';
-import { skinningPlugin } from '@forgeax/engine/skinning';
+import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 import { loadSkeletalMotionScene } from './skeletal-motion-scene';
 export const ProofPortResource = defineResource<MessagePort>('SkeletalMotionProofPort');
 export const ProofCaptureResource = defineResource<Promise<unknown>>('SkeletalMotionProofCapture');

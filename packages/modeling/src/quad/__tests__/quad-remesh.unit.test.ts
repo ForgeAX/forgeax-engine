@@ -2,13 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { atan2 } from '../../dmath';
 import { cross, dot, faceNormal, type Tuple3 } from '../../geom';
 import { EDGE_SHARP, EditMesh, NONE } from '../../mesh';
+import { type QuadRemeshOptions, quadRemesh } from '../remesh';
 import {
   constraintSegments,
   type FeatureConstraint,
   featureDeviation,
   featureDeviationForTest,
-} from '../features';
-import { type QuadRemeshOptions, quadRemesh } from '../remesh';
+} from './helpers/features';
 
 function dihedralOf(mesh: EditMesh, e: number): number {
   const f0 = mesh.hFace[e * 2] as number;

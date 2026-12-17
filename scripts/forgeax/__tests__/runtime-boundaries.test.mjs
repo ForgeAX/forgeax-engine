@@ -203,18 +203,18 @@ test('explicit tooling and Node adapters retain their own environment authority'
   );
   assert.deepEqual(
     codes('export const config = process.env.VALUE;', {
-      file: 'packages/rhi-wgpu-native/src/binding.ts',
+      file: 'packages/render-kernel/src/desktop/core.ts',
     }),
     [],
   );
   assert.ok(
     codes('export const config = process.env.VALUE;', {
-      file: 'packages/rhi/src/new-feature.ts',
+      file: 'packages/rhi-debug/src/new-feature.ts',
     }).includes('runtime-host-environment'),
   );
   assert.ok(
     codes('export const dev = import.meta.env.DEV;', {
-      file: 'packages/rhi-wgpu-native/src/binding.ts',
+      file: 'packages/render-kernel/src/desktop/core.ts',
     }).includes('runtime-tool-metadata'),
   );
 });
@@ -274,7 +274,6 @@ test('source asset transforms require an owned producer and may not survive into
   const source = 'import text from "./shader.wgsl?raw";';
   assert.ok(codes(source).includes('runtime-tool-resource'));
   for (const file of [
-    'packages/shader/src/tsr-source.ts',
     'packages/shader/src/embedded-wgsl.ts',
     'packages/render/src/terrain/layer-bake.ts',
   ]) {
@@ -305,7 +304,7 @@ test('source asset transforms require an owned producer and may not survive into
 
 test('static tool URL transforms are fenced while standard URLs and API queries remain valid', () => {
   for (const source of [
-    'new URL("./wgpu_wasm.js?raw", import.meta.url);',
+    'new URL("./render_wasm.js?raw", import.meta.url);',
     'new URL("../shader.wgsl?url", base);',
     'new URL("./worker.mjs?worker", import.meta.url);',
     'const resource = "./module.wasm?url"; new URL(resource, import.meta.url);',
@@ -322,7 +321,7 @@ test('static tool URL transforms are fenced while standard URLs and API queries 
     assert.deepEqual(codes(source), [], source);
 
   assert.deepEqual(
-    codes('new URL("./wgpu_wasm.js?raw", import.meta.url);', {
+    codes('new URL("./render_wasm.js?raw", import.meta.url);', {
       file: 'packages/pack/src/scriptable-pack-worker.ts',
     }),
     [],
@@ -341,7 +340,7 @@ test('static tool URL transforms are fenced while standard URLs and API queries 
     [],
   );
   assert.ok(
-    codes('new URL("./wgpu_wasm.js?raw", import.meta.url);', {
+    codes('new URL("./render_wasm.js?raw", import.meta.url);', {
       file: 'packages/shader/dist/index.mjs',
       mode: 'dist',
     }).includes('runtime-tool-resource'),
@@ -566,6 +565,8 @@ test('admits the portable shader program entry while retaining Node cooker bound
   for (const specifier of [
     '@forgeax/engine-shader-compiler/program',
     '@forgeax/engine/shader-compiler/program',
+    '@forgeax/engine-shader-compiler/naga',
+    '@forgeax/engine/shader-compiler/naga',
   ])
     assert.deepEqual(codes(`import { prepareShaderCompiler } from '${specifier}';`), []);
   assert.ok(
@@ -589,4 +590,112 @@ test('admits the portable shader program entry while retaining Node cooker bound
     }),
     [],
   );
+});
+
+test('enforces standalone engine-agnostic boundary on @forgeax/modeling-kernel', async () => {
+  assert.ok(
+    codes('import { box3 } from "@forgeax/engine-math";', {
+      file: 'packages/modeling-kernel/src/index.ts',
+    }).includes('modeling-kernel-engine-import'),
+  );
+  assert.ok(
+    codes('import type { MeshAsset } from "@forgeax/engine/types";', {
+      file: 'packages/modeling-kernel/src/mesh-builder.ts',
+    }).includes('modeling-kernel-engine-import'),
+  );
+  const root = await mkdtemp(join(tmpdir(), 'forgeax-modeling-kernel-boundary-'));
+  try {
+    const dir = join(root, 'packages/modeling-kernel');
+    await mkdir(join(dir, 'src'), { recursive: true });
+    await mkdir(join(dir, 'dist'), { recursive: true });
+    await writeFile(
+      join(dir, 'package.json'),
+      JSON.stringify({
+        name: '@forgeax/modeling-kernel',
+        dependencies: { '@forgeax/engine-types': 'workspace:*' },
+        exports: { '.': './dist/index.mjs' },
+      }),
+    );
+    await writeFile(join(dir, 'src/index.ts'), 'export const ok = true;');
+    await writeFile(
+      join(dir, 'dist/index.mjs'),
+      'import "@forgeax/engine-types"; export const ok = true;',
+    );
+
+    const sourceResult = await checkRuntimeBoundaries({ root, mode: 'source' });
+    assert.ok(
+      sourceResult.violations.some((entry) => entry.code === 'modeling-kernel-engine-dependency'),
+    );
+    const distResult = await checkRuntimeBoundaries({ root, mode: 'dist' });
+    assert.ok(
+      distResult.violations.some((entry) => entry.code === 'modeling-kernel-engine-dependency'),
+    );
+    assert.ok(
+      distResult.violations.some((entry) => entry.code === 'modeling-kernel-engine-import'),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('enforces zero WASM references in @forgeax/engine-geometry and @forgeax/modeling-kernel/geometry', async () => {
+  assert.ok(
+    codes('import { accumulateTriangleTangents } from "@forgeax/modeling-kernel";', {
+      file: 'packages/geometry/src/tangent.ts',
+    }).includes('geometry-modeling-kernel-root-import'),
+  );
+  assert.deepEqual(
+    codes('import { accumulateTriangleTangents } from "@forgeax/modeling-kernel/geometry";', {
+      file: 'packages/geometry/src/tangent.ts',
+    }),
+    [],
+  );
+  for (const file of [
+    'packages/geometry/src/mesh-builder.ts',
+    'packages/geometry/dist/index.mjs',
+    'packages/modeling-kernel/src/geometry.ts',
+    'packages/modeling-kernel/dist/geometry.mjs',
+  ]) {
+    assert.ok(
+      codes('export const wasmUrl = new URL("./modeling_kernel.wasm", import.meta.url);', {
+        file,
+        mode: file.includes('/dist/') ? 'dist' : 'source',
+      }).includes('geometry-wasm-reference'),
+    );
+    assert.ok(
+      codes('import { loadModelingKernel } from "@forgeax/modeling-kernel/wasm";', {
+        file,
+        mode: file.includes('/dist/') ? 'dist' : 'source',
+      }).includes('geometry-wasm-reference'),
+    );
+  }
+});
+
+test('enforces zero full-WASM references in @forgeax/modeling-kernel/wasm/poly', async () => {
+  for (const file of [
+    'packages/modeling-kernel/src/wasm-poly.ts',
+    'packages/modeling-kernel/wasm-poly-node.mjs',
+    'packages/modeling-kernel/dist/wasm-poly.mjs',
+  ]) {
+    const mode = file.includes('/dist/') ? 'dist' : 'source';
+    assert.deepEqual(
+      codes('export const polyUrl = new URL("./modeling_kernel_poly.wasm", import.meta.url);', {
+        file,
+        mode,
+      }),
+      [],
+    );
+    assert.ok(
+      codes('export const fullUrl = new URL("./modeling_kernel.wasm", import.meta.url);', {
+        file,
+        mode,
+      }).includes('poly-wasm-full-reference'),
+    );
+    assert.ok(
+      codes('import { loadModelingKernel } from "@forgeax/modeling-kernel/wasm";', {
+        file,
+        mode,
+      }).includes('poly-wasm-full-reference'),
+    );
+  }
 });

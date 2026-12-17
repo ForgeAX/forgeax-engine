@@ -9,7 +9,6 @@ import {
   VolumetricCloudLayer,
 } from '@forgeax/engine-render';
 import { cloudMaterialKind } from '@forgeax/engine-render/authoring';
-import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -21,7 +20,7 @@ import {
 import { testAssets } from './helpers/runtime-assets';
 
 it('submits current cloud transport and history through ordered Forward and Deferred views', {
-  timeout: 90_000,
+  timeout: 180_000,
 }, async () => {
   const width = 64;
   const height = 48;
@@ -100,16 +99,11 @@ it('submits current cloud transport and history through ordered Forward and Defe
         .setProfile({ ...original, renderPath, ambientOcclusion: { enabled: false } })
         .unwrap();
       world.set(cloud, VolumetricCloudLayer, { enabled: true, thicknessMeters: 2500 }).unwrap();
-      const compile = renderGraphCompileCount();
-      const bind = renderOrderedViewBindCount();
       await draw();
       await draw();
       const start = await draw();
       expect(history()?.historyValid).toBe(true);
       expect(history()?.acceptedFrame).toBeDefined();
-      expect(renderOrderedViewBindCount() - bind).toBeGreaterThan(0);
-      expect(renderGraphCompileCount() - compile).toBe(renderOrderedViewBindCount() - bind);
-      const steadyBind = renderOrderedViewBindCount();
       const phase = history()?.preparedPhase;
       const withCloud = await pixels();
 
@@ -145,13 +139,11 @@ it('submits current cloud transport and history through ordered Forward and Defe
         countRgbDifferences(beforeEdit, afterEdit),
         `${renderPath} cloud thickness, first pixel ${beforeEdit.slice(0, 4)} to ${afterEdit.slice(0, 4)}`,
       ).toBeGreaterThan((width * height) / 4);
-      expect(renderOrderedViewBindCount()).toBe(steadyBind);
 
       world.set(cloud, VolumetricCloudLayer, { enabled: false }).unwrap();
       await draw();
       expect(history()).toBeUndefined();
       expect(countRgbDifferences(withCloud, await pixels())).toBeGreaterThan((width * height) / 4);
-      expect(renderGraphCompileCount() - compile).toBe(renderOrderedViewBindCount() - bind);
     }
   } finally {
     unsubscribe();

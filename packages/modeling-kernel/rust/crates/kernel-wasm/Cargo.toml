@@ -1,0 +1,73 @@
+[package]
+name = "forgeax-modeling-kernel-wasm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "Apache-2.0"
+publish = false
+description = "Zero-copy C-ABI WASM carrier for forgeax-modeling-kernel."
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["full"]
+runtime-poly = [
+    "forgeax-modeling-kernel/runtime-poly",
+    "forgeax-modeling-kernel-protocol/runtime-poly",
+]
+rpc-mesh = ["runtime-poly", "forgeax-modeling-kernel-protocol/rpc-mesh"]
+bake = [
+    "runtime-poly",
+    "forgeax-modeling-kernel/bake",
+    "forgeax-modeling-kernel-protocol/bake",
+]
+nurbs = [
+    "runtime-poly",
+    "forgeax-modeling-kernel/nurbs",
+    "forgeax-modeling-kernel-protocol/nurbs",
+]
+freeform = [
+    "nurbs",
+    "forgeax-modeling-kernel/freeform",
+    "forgeax-modeling-kernel-protocol/freeform",
+]
+brep = [
+    "nurbs",
+    "quad",
+    "forgeax-modeling-kernel/brep",
+    "forgeax-modeling-kernel-protocol/brep",
+]
+quad = [
+    "nurbs",
+    "brep",
+    "forgeax-modeling-kernel/quad",
+    "forgeax-modeling-kernel-protocol/quad",
+]
+drawing = [
+    "runtime-poly",
+    "forgeax-modeling-kernel/drawing",
+    "forgeax-modeling-kernel-protocol/drawing",
+]
+font = [
+    "runtime-poly",
+    "forgeax-modeling-kernel/font",
+    "forgeax-modeling-kernel-protocol/font",
+]
+full = [
+    "runtime-poly",
+    "rpc-mesh",
+    "bake",
+    "nurbs",
+    "freeform",
+    "brep",
+    "quad",
+    "drawing",
+    "font",
+    "forgeax-modeling-kernel-protocol/full",
+]
+
+[dependencies]
+forgeax-modeling-kernel = { path = "../kernel-core", default-features = false }
+forgeax-modeling-kernel-protocol = { path = "../kernel-protocol", default-features = false }
+

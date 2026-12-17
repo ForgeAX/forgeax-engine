@@ -6,8 +6,9 @@ import type {
   WaterAdvancedRecipe,
   WaterAdvancedTextureReadback,
 } from './advanced-simulation';
+import { copyFrozenWaterPayload } from './asset-payload.js';
 import type { Vec3, WaterError, WaterQueryInput, WaterQueryResult } from './contracts';
-import { AdvancedSimLifecycle, immutableClone, isValidCompletion } from './gpu-sim-lifecycle.js';
+import { AdvancedSimLifecycle, isValidCompletion } from './gpu-sim-lifecycle.js';
 import {
   composeWaterQueryResidual,
   residualQueryFailure,
@@ -239,7 +240,7 @@ export class WaterOceanPatch {
   #queryLifecycle = 0;
 
   private constructor(recipe: OceanRecipe) {
-    this.recipe = immutableClone(recipe);
+    this.recipe = copyFrozenWaterPayload(recipe);
     this.#sim = new AdvancedSimLifecycle<WaterOceanPatchFrame, WaterOceanPatchTextureReadback>(
       recipe.guid,
       'inspect the World OceanPatch recipe and current device generation before resetting',

@@ -54,7 +54,7 @@ import { SPRITE_PREMULTIPLIED_ALPHA_BLEND } from '@forgeax/engine-render/authori
 import { Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../../renderer-host';
+import { createKernelCompatRenderer } from '../../createKernelCompatRenderer';
 import { drawPublished } from '../draw-published';
 
 const WIDTH = 64;
@@ -178,15 +178,14 @@ async function renderOneFrame(opts: {
     removeEventListener() {},
   } as unknown as HTMLCanvasElement;
 
-  let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
   try {
-    host = await constructRuntimeRendererHost(
-      mockCanvas,
-      {},
-      {
+    host = await createKernelCompatRenderer(mockCanvas, {
+      outputFormat: 'rgba8unorm',
+      bundler: {
         shaderManifestUrl: ENGINE_MANIFEST_URL,
       },
-    );
+    });
   } finally {
     globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
   }

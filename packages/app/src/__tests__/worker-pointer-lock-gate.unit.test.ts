@@ -10,7 +10,7 @@ const probes = vi.hoisted(() => ({
   startupMessages: [] as EngineToHostMessage[],
 }));
 
-vi.mock('@forgeax/engine-platform-browser', () => ({
+vi.mock('@forgeax/engine-platform/browser', () => ({
   createBrowserPlatform: vi.fn(() =>
     ok({
       now: () => ok(performance.now()),

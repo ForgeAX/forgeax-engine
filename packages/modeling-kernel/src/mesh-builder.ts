@@ -1,9 +1,4 @@
 import {
-  getModelingKernelWasm,
-  isModelingKernelExplicitlyInitialized,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
-import {
   ATTRIBUTE_FORMATS,
   type AttributeFormat,
   type AttributeKey,
@@ -30,6 +25,11 @@ import {
   normalizeFrameNormal,
 } from './triangle-frames';
 import { readBuiltMesh } from './wasm-io';
+import {
+  getModelingKernelWasm,
+  isModelingKernelExplicitlyInitialized,
+  type ModelingKernelWasmExports,
+} from './wasm-state';
 
 const builderLeakRegistry =
   typeof FinalizationRegistry !== 'undefined'

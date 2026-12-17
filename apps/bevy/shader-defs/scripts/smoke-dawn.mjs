@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
 
@@ -21,7 +21,7 @@ const manifestPath = resolve(appRoot, 'dist', 'shaders', 'manifest.json');
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (error) {
   console.error(`[smoke] FAIL - dawn.node import failed: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(1);
@@ -106,7 +106,7 @@ const { Transform } = await import('@forgeax/engine-scene');
 
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: manifestUrl });
+  const hostResult = await createKernelCompatRenderer(canvas, { bundler: { shaderManifestUrl: manifestUrl } });
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } catch (error) {

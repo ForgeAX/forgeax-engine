@@ -165,8 +165,9 @@ describe.skipIf(SKIP_DAWN)('forgeax rhi read on Dawn', () => {
     }
   }, 120_000);
 
-  it('names the native provider when a tape with acceleration structures meets Dawn', async () => {
-    if (process.env.FORGEAX_WEBGPU_NODE === 'wgpu-native') return;
+  it('names the native runtime provider when a tape with acceleration structures meets Dawn', async () => {
+    const prevMode = process.env.FORGEAX_RHI_REPLAY_PROVIDER;
+    process.env.FORGEAX_RHI_REPLAY_PROVIDER = 'dawn';
     const bytes = encodeTape({
       header: { formatVersion: 7, rhiCaps: {}, eventCount: 2, blobCount: 0 },
       bootstrap: [],
@@ -188,8 +189,10 @@ describe.skipIf(SKIP_DAWN)('forgeax rhi read on Dawn', () => {
         ok: false,
         error: { code: 'replay-backend-unavailable', detail: { stage: 'provider' } },
       });
-      if (!result.ok) expect(result.error.hint).toContain('FORGEAX_WEBGPU_NODE=wgpu-native');
+      if (!result.ok) expect(result.error.hint).toContain('@forgeax/engine-native-runtime');
     } finally {
+      if (prevMode === undefined) delete process.env.FORGEAX_RHI_REPLAY_PROVIDER;
+      else process.env.FORGEAX_RHI_REPLAY_PROVIDER = prevMode;
       await rm(root, { recursive: true, force: true });
     }
   }, 120_000);

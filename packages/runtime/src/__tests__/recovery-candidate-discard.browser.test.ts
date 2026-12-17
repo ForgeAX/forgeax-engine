@@ -7,11 +7,22 @@ import {
   MeshRenderer,
   perspective,
 } from '@forgeax/engine-render';
-import { type Buffer, err, RhiError } from '@forgeax/engine-rhi';
 import { scenePlugin, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+
+function defineWrappedMethod(
+  target: object,
+  name: string,
+  value: (...args: never[]) => unknown,
+): void {
+  Object.defineProperty(target, name, {
+    configurable: true,
+    writable: true,
+    value,
+  });
+}
 
 it('discards a replacement device after its execution probe fails and recovers on retry', async () => {
   const canvas = document.createElement('canvas');
@@ -20,50 +31,51 @@ it('discards a replacement device after its execution probe fails and recovers o
   let signalLoss: (() => void) | undefined;
   let devices = 0;
   let rejectedProbe = false;
-  const candidateBuffers = new Map<Buffer, string>();
+  const candidateBuffers = new Map<GPUBuffer, string>();
   let bufferCount = 0;
   const created = await constructRuntimeRendererHost(
     canvas,
     {
-      rhiInstrumentation: {
-        deviceLost(device) {
+      gpuDeviceObserver: {
+        deviceCreated(device) {
           const index = devices++;
-          if (index === 1) {
-            const createBuffer = device.createBuffer.bind(device);
-            device.createBuffer = (descriptor) => {
-              const result = createBuffer(descriptor);
-              // The device probe owns its readback until the candidate is accepted or discarded.
-              if (result.ok && descriptor.label === 'renderer-recovery-device-probe.readback') {
-                const key = `${descriptor.label ?? 'buffer'}:${++bufferCount}`;
-                candidateBuffers.set(result.value, key);
-              }
-              return result;
-            };
-            const destroyBuffer = device.destroyBuffer.bind(device);
-            device.destroyBuffer = (buffer) => {
-              const result = destroyBuffer(buffer);
-              if (result.ok) candidateBuffers.delete(buffer);
-              return result;
-            };
-            const createEncoder = device.createCommandEncoder.bind(device);
-            device.createCommandEncoder = (descriptor) => {
+          if (index !== 1) return;
+          const createBuffer = device.createBuffer.bind(device);
+          defineWrappedMethod(device, 'createBuffer', (descriptor: GPUBufferDescriptor) => {
+            const buffer = createBuffer(descriptor);
+            // The device probe owns its readback until the candidate is accepted or discarded.
+            if (descriptor.label === 'renderer-recovery-device-probe.readback') {
+              const key = `${descriptor.label ?? 'buffer'}:${++bufferCount}`;
+              candidateBuffers.set(buffer, key);
+              const destroyBuffer = buffer.destroy.bind(buffer);
+              defineWrappedMethod(buffer, 'destroy', () => {
+                destroyBuffer();
+                candidateBuffers.delete(buffer);
+              });
+            }
+            return buffer;
+          });
+          const createEncoder = device.createCommandEncoder.bind(device);
+          defineWrappedMethod(
+            device,
+            'createCommandEncoder',
+            (descriptor?: GPUCommandEncoderDescriptor) => {
               if (descriptor?.label === 'renderer-recovery-device-probe.encoder') {
                 rejectedProbe = true;
-                return err(
-                  new RhiError({
-                    code: 'webgpu-runtime-error',
-                    expected: 'the candidate device probe encoder to be available',
-                    hint: 'injected candidate probe failure after readback preparation',
-                  }),
-                );
+                throw new Error('injected candidate probe failure after readback preparation');
               }
               return createEncoder(descriptor);
-            };
-          }
+            },
+          );
+        },
+      },
+      deviceFaults: {
+        deviceLost() {
           return new Promise((resolve) => {
-            if (index === 0)
+            if (signalLoss === undefined) {
               signalLoss = () =>
                 resolve({ reason: 'unknown', message: 'candidate discard regression' });
+            }
           });
         },
       },

@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { box, cylinder } from '../build';
-import { curvePoint } from '../curves';
-import { branchPCurvePoint, intersectSurfaces } from '../intersect';
-import { classifyOnFace, faceTrim } from '../trim-face';
+import { branchPCurvePoint, classifyOnFace, faceTrim, intersectSurfaces } from '../intersect';
+import { curvePoint } from '../surfaces';
 import type { P3 } from '../vec';
 
 /** Top face of the box (plane z = 0.5, x in [-1.3, 1.3], y in [-0.5, 0.5]) and the cylinder side (r = 1, z in [-2, 2]). */

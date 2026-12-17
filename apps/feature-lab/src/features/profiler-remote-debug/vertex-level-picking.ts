@@ -1,4 +1,4 @@
-import { pickVertex, pickVertexOnEntity } from '@forgeax/engine/picking';
+import { pickVertex, pickVertexOnEntity } from '@forgeax/engine/runtime/picking';
 import { defineFeature } from '../../lab/feature';
 import { makePickScene, VIEWPORT } from './_shared/pick-scene';
 

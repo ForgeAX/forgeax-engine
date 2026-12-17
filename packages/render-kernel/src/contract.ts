@@ -1,19 +1,13 @@
 // Complete public RenderKernel V1 contract backed by the unified Rust `kernel-core` state machine.
 
-import type {
-  RhiCaps,
-  RhiDevice,
-  RhiError,
-  ShaderModule,
-  Texture,
-  TextureView,
-} from '@forgeax/engine-rhi';
 import type { FrameRecorder } from './command-stream.js';
 
-export type KernelCreateShaderModuleImmediate = (
-  device: RhiDevice,
-  desc: { label?: string | undefined; code: string },
-) => Result<ShaderModule, RhiError>;
+/** Required sampled-texture limit for the extended lighting scene layout. */
+export const EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES = 28;
+/** Maximum simultaneous reflection probes packed into the scene probe table uniform buffer. */
+export const MAX_SCENE_REFLECTION_PROBES = 16;
+/** Byte size of `ReflectionProbeTableUniform`: 16-byte header + 16 * 48-byte probe entries + 16-byte pad. */
+export const REFLECTION_PROBE_TABLE_UNIFORM_BYTES = 800;
 
 import type {
   DynamicTextureDesc,
@@ -28,11 +22,9 @@ import type {
   LightId,
   MaterialId,
   MeshId,
-  PipelineId,
   RenderObjectId,
   SamplerId,
   ShaderProgramId,
-  SurfaceId,
   TextureId,
   TextureOrTempId,
 } from './handles.js';
@@ -53,6 +45,13 @@ export interface KernelSubmeshDesc {
   readonly vertexCount?: number;
 }
 
+export interface KernelMeshVertexStreamDesc {
+  readonly offset: number;
+  readonly size: number;
+  readonly arrayStride: number;
+  readonly attributes: readonly GPUVertexAttribute[];
+}
+
 export interface KernelMeshDesc {
   readonly vertexLayoutId: number;
   readonly vertexCount: number;
@@ -60,6 +59,8 @@ export interface KernelMeshDesc {
   readonly isUint32Index?: boolean;
   readonly topology?: number;
   readonly submeshes?: readonly KernelSubmeshDesc[];
+  /** Optional split vertex stream descriptors packed contiguously in a dedicated vertex buffer. */
+  readonly vertexStreams?: readonly KernelMeshVertexStreamDesc[];
   readonly label?: string;
 }
 
@@ -73,6 +74,14 @@ export interface KernelTextureDesc {
   readonly sampleCount?: 1 | 4;
   /** Texture dimensionality (defaults to `'2d'`; `'3d'` uses `arrayLayerCount` as depth slices). */
   readonly dimension?: '2d' | '3d';
+  /** Cube sampling on the RHI compatibility profile requires a cube binding view. */
+  readonly textureBindingViewDimension?: 'cube';
+  /** Optional existing TextureId to update in-place via writeTexture when dimensions/format match. */
+  readonly updateTextureId?: TextureId;
+  /** When true on a 6-layer RGBA16F cubemap, run native GGX PMREM + irradiance prefiltering. */
+  readonly prefilterEnvCubemap?: boolean;
+  /** Optional Gaussian pre-blur sigma applied before PMREM prefiltering (radians). */
+  readonly prefilterBlurSigma?: number;
   readonly label?: string;
 }
 
@@ -91,6 +100,8 @@ export interface KernelSamplerDesc {
   readonly addressModeW?: GPUAddressMode;
   readonly compare?: GPUCompareFunction;
   readonly maxAnisotropy?: number;
+  readonly lodMinClamp?: number;
+  readonly lodMaxClamp?: number;
   readonly label?: string;
 }
 
@@ -136,9 +147,11 @@ export interface KernelCustomMaterialLayoutEntry {
     | 'uniform-buffer'
     | 'read-only-storage-buffer'
     | 'texture-2d'
+    | 'texture-3d'
     | 'texture-cube'
     | 'texture-2d-array'
     | 'texture-depth-2d'
+    | 'texture-external'
     | 'sampler-filtering'
     | 'sampler-non-filtering'
     | 'sampler-comparison';
@@ -153,6 +166,12 @@ export type KernelCustomMaterialBinding =
     }
   | {
       readonly binding: number;
+      readonly kind: 'external-texture';
+      /** Id set through `setExternalTexture` on a kernel that owns its WebGPU device. */
+      readonly externalId?: number | undefined;
+    }
+  | {
+      readonly binding: number;
       readonly kind: 'sampler';
       readonly samplerId?: SamplerId | undefined;
     }
@@ -163,6 +182,30 @@ export type KernelCustomMaterialBinding =
       readonly offset?: number | undefined;
       readonly size?: number | undefined;
     };
+
+/** One declared layout entry, in `GPUBindGroupLayoutEntry` shape. */
+export interface KernelBindGroupLayoutEntry {
+  readonly binding: number;
+  /** `GPUShaderStage` flags. Absent: every stage of the program. */
+  readonly visibility?: number;
+  readonly buffer?: {
+    readonly type?: GPUBufferBindingType;
+    readonly hasDynamicOffset?: boolean;
+    readonly minBindingSize?: number;
+    readonly size?: number;
+  };
+  readonly sampler?: { readonly type?: GPUSamplerBindingType };
+  readonly texture?: {
+    readonly sampleType?: GPUTextureSampleType;
+    readonly viewDimension?: GPUTextureViewDimension;
+    readonly multisampled?: boolean;
+  };
+  readonly storageTexture?: {
+    readonly access?: GPUStorageTextureAccess;
+    readonly format: GPUTextureFormat;
+    readonly viewDimension?: GPUTextureViewDimension;
+  };
+}
 
 export interface KernelShaderProgramDesc {
   readonly code: string;
@@ -176,7 +219,24 @@ export interface KernelShaderProgramDesc {
    * with standard 4-BGL pipelines.
    */
   readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[];
+  /**
+   * Declared layout of every bind group, for programs outside `LAYOUT_FAMILY_SCENE_4BGL`.
+   * With it a binding set built from the declaration always matches; without it each group
+   * holds only the bindings the entry points statically use, and a set must match that exactly.
+   */
+  readonly bindGroupLayouts?: readonly (readonly KernelBindGroupLayoutEntry[])[];
   readonly vertexBufferLayouts?: readonly GPUVertexBufferLayout[];
+  /**
+   * Optional cap on bound split vertex streams when a mesh uses `KernelMeshDesc.vertexStreams`
+   * (e.g. `1` for position-only depth prepass, `2` for shadow caster, `3` for masked depth).
+   */
+  readonly maxVertexStreamCount?: number;
+  /**
+   * Optional explicit bitmask of split vertex stream indices to bind when a mesh uses
+   * `KernelMeshDesc.vertexStreams` (e.g. `0b101` binds stream 0 + stream 2 while skipping stream 1).
+   * Takes precedence over `maxVertexStreamCount` when set.
+   */
+  readonly vertexStreamMask?: number;
   readonly colorFormats?: readonly GPUTextureFormat[];
   /** Per-target MRT color state descriptors (overrides `colorFormats` when present). */
   readonly colorTargets?: readonly KernelColorTargetDesc[];
@@ -195,6 +255,8 @@ export interface KernelShaderProgramDesc {
     | 'line-list'
     | 'line-strip'
     | 'point-list';
+  /** When true on a depth-only (`colorFormats: []`) shader, eagerly compiles the real depth-only PSO on registration. */
+  readonly prewarmDepthOnly?: boolean;
   readonly label?: string;
 }
 
@@ -203,6 +265,34 @@ export interface KernelReadbackResult {
   readonly height: number;
   readonly format: GPUTextureFormat;
   readonly pixels: Uint8Array;
+}
+
+export interface HzbCullCounters {
+  readonly earlyVisible: number;
+  readonly earlyCulled: number;
+  readonly lateDisoccluded: number;
+  readonly lateOccluded: number;
+}
+
+export interface HzbMipReadback {
+  readonly mipLevel: number;
+  readonly width: number;
+  readonly height: number;
+  readonly data: Float32Array;
+}
+
+export interface KernelHzbInfo {
+  readonly width: number;
+  readonly height: number;
+  readonly mipCount: number;
+}
+
+export interface KernelHzbController {
+  getPrevHzbInfo(): KernelHzbInfo | undefined;
+  readPrevHzbMip(mipLevel: number): Promise<HzbMipReadback | undefined>;
+  readCullCounters(): Promise<HzbCullCounters | undefined>;
+  getPyramidMemoryBytes(): number;
+  isHistoryValid(): boolean;
 }
 
 export interface KernelMaterialDesc {
@@ -259,6 +349,8 @@ export interface FrameSubmitReceipt {
   readonly mergedPassCount: number;
   readonly executedPasses?: number | undefined;
   readonly submittedDrawCount: number;
+  readonly submittedSceneDrawCount?: number | undefined;
+  readonly submittedTriangleCount?: number | undefined;
   readonly submittedIndirectCount: number;
   readonly pendingPipelineCount: number;
   readonly firstMissingObjectId: RenderObjectId | 0;
@@ -274,6 +366,8 @@ export interface FrameSubmitReceipt {
 
 /** Resources created and owned by the kernel, including native desktop devices. */
 export interface KernelOwnedAssetApi {
+  /** Whether `createMesh` natively binds multi-buffer `KernelMeshDesc.vertexStreams`. */
+  readonly supportsSplitVertexStreams?: boolean;
   createMesh(
     desc: KernelMeshDesc,
     vertexBytes: Uint8Array,
@@ -291,7 +385,19 @@ export interface KernelOwnedAssetApi {
   ): Result<void, KernelError>;
   destroyMesh(id: MeshId): Result<void, KernelError>;
 
+  /** True when the backend executes `prefilterEnvCubemap` natively off the JS thread. */
+  readonly nativeEnvPrefilter?: boolean;
   createTexture(desc: KernelTextureDesc, initialBytes?: Uint8Array): Result<TextureId, KernelError>;
+  uploadTextureExternalImage?(
+    id: TextureId,
+    source: unknown,
+    options: {
+      readonly width: number;
+      readonly height: number;
+      readonly flipY?: boolean | undefined;
+      readonly premultipliedAlpha?: boolean | undefined;
+    },
+  ): Result<void, KernelError>;
   destroyTexture(id: TextureId): Result<void, KernelError>;
 
   createDynamicTexture(desc: DynamicTextureDesc): Result<DynamicTextureId, KernelError>;
@@ -325,29 +431,207 @@ export interface KernelOwnedAssetApi {
   destroyMaterial(id: MaterialId): Result<void, KernelError>;
 }
 
+/** Scene data the executor keeps on the device only while a culling consumer asks for it. */
+export interface KernelSceneCulling {
+  /** Creates or frees the per-row world-bounds buffer that `bindSceneBounds` names. */
+  setBoundsEnabled(enabled: boolean): void;
+  /** Bytes of the world-bounds buffer; 0 while it is not enabled. */
+  boundsBytes(): number;
+  /** Whether the device can draw indirectly with a first instance, which occluded draws need. */
+  supportsIndirectDraws(): boolean;
+  /** Creates or frees the buffers behind occluded draws (`bindSceneOcclusionDraws`). */
+  setIndirectDrawsEnabled(enabled: boolean): void;
+  /** Bytes of the occluded draws' buffers; 0 while they are not enabled. */
+  indirectDrawsBytes(): number;
+}
+
 export interface KernelAssetApi extends KernelOwnedAssetApi {
+  readonly sceneLighting?: KernelSceneLighting;
+  readonly sceneCulling?: KernelSceneCulling;
+  getShaderProgramCode?(id: ShaderProgramId): string | undefined;
+  setForwardScreenSkylight?(bytes: Uint8Array): void;
+  setForwardScreenSkySh?(bytes: Uint8Array): void;
+  setForwardScreenPrefilter?(texId: TextureId | undefined): void;
+  /** Binds the scene multi-probe CubeUV PMREM 2D-array texture and 800-byte probe table UBO (`forward_extras`). */
+  setReflectionProbes?(
+    ids: { readonly pmremArray: TextureId; readonly table: BufferId } | undefined,
+  ): void;
+  /** Binds Group 2 typed shadow arrays (`@binding(2)` CSM, `@binding(22)` Spot, `@binding(23)` Point); 0 restores fallback. */
+  setSceneShadowArrays?(
+    csmTexId: TextureId | 0,
+    spotTexId: TextureId | 0,
+    pointTexId: TextureId | 0,
+  ): void;
+  /** Phase-1 compatibility wrapper forwarding single CSM shadow texture id to `setSceneShadowArrays(texId, 0, 0)`. */
+  setSceneShadowMap?(texId: TextureId | 0): void;
+  /** Binds Group 2 Heitz 64x64 `rgba16float` LTC LUT textures (`@binding(24)` Lambert, `@binding(25)` GGX); 0 restores fallback. */
+  setSceneLtcTextures?(lambertTexId: TextureId | 0, ggxTexId: TextureId | 0): void;
+  /** Binds Group 2 inline planar reflection texture (`@binding(26)`) and 112-byte uniform buffer (`@binding(27)`); 0 restores fallback. */
+  setScenePlanarReflection?(reflectionTexId: TextureId | 0, uniformBufId: BufferId | 0): void;
+  uploadVisibleSurfaceData?(
+    visibleSurfaceRows: Uint32Array,
+    prevObjectsBytes: Uint8Array,
+    temporalViewBytes: Uint8Array,
+    twoPhase?: {
+      readonly width: number;
+      readonly height: number;
+      readonly currVp: Float32Array;
+      readonly prevVp: Float32Array;
+      readonly resetHzb: boolean;
+    },
+  ): void;
+  uploadOcclusionCullingData?(
+    objectBoundsBytes: Uint8Array,
+    byteLength: number,
+    twoPhase?: {
+      readonly width: number;
+      readonly height: number;
+      readonly currVp: Float32Array;
+      readonly prevVp: Float32Array;
+      readonly resetHzb: boolean;
+      readonly frustumCullEnabled?: boolean | undefined;
+    },
+  ): void;
+  getSceneRowToObjectId?(): ArrayLike<number>;
+  getHzbController?(): KernelHzbController | undefined;
+  resetVisibleSurfaceHzb?(): void;
+  discardReadbackTicket?(ticketId: number): void;
   updateMaterialParams?(id: MaterialId, paramBytes: Uint8Array): Result<void, KernelError>;
 
   /** Uploads GPU skeletal joint palette matrices (64B mat4 per slot) for skinned 4-BGL meshes. */
   setSkinJoints?(slotOffset: number, jointMatrices: Float32Array): Result<void, KernelError>;
 
-  registerExternalSurface(
-    texture: Texture,
-    view: TextureView,
+  /** Releases the id of an imported texture without destroying the caller's GPU texture. */
+  unregisterBorrowedTexture?(id: TextureId): void;
+  /** Overrides or clears a mesh's slot-0 GPU vertex buffer (e.g. Cloth/Flesh/GpuMeshVertexSource). */
+  setMeshExternalVertexBuffer?(
+    id: MeshId,
+    bufferId: BufferId | undefined,
+  ): Result<void, KernelError>;
+  /** Writes a sub-region of an owned texture (e.g. RGBA32Uint pose palette upload). */
+  writeTextureRegion?(
+    id: TextureId,
+    data: ArrayBuffer | ArrayBufferView,
+    layout: {
+      readonly offset?: number | undefined;
+      readonly bytesPerRow: number;
+      readonly rowsPerImage?: number | undefined;
+    },
+    origin: { readonly x: number; readonly y: number; readonly z: number },
+    size: { readonly width: number; readonly height: number; readonly depthOrArrayLayers: number },
+  ): Result<void, KernelError>;
+  /** Reads bytes back from a GPU buffer (used by feature `readbacks`, e.g. Cloth/Flesh `observeVertex`). */
+  readBuffer?(id: BufferId, size: number): Promise<Uint8Array | undefined>;
+  /** The browser `GPUDevice` of a kernel that owns a WebGPU device. */
+  nativeGpuDevice?(): GPUDevice | undefined;
+  /**
+   * Binds a 2D `GPUTexture` created on `nativeGpuDevice()` as a texture id. The caller keeps
+   * the texture alive and releases the id with `unregisterBorrowedTexture`.
+   */
+  importGpuTexture?(texture: GPUTexture): Result<TextureId, KernelError>;
+  /**
+   * Binds a `GPUExternalTexture` imported on `nativeGpuDevice()` under `externalId` for custom
+   * bindings of kind `external-texture`, or clears it. The browser expires the handle after the
+   * current task, so it is set again before each frame that samples it.
+   */
+  setExternalTexture?(
+    externalId: number,
+    external: GPUExternalTexture | undefined,
+  ): Result<void, KernelError>;
+  /**
+   * Copies a browser image source into mip 0 of a texture this kernel created with
+   * `COPY_DST | RENDER_ATTACHMENT`. Present only on a kernel that owns a browser device.
+   */
+  copyExternalImageToTexture?(
+    id: TextureId,
+    source: KernelExternalImageSource,
     width: number,
     height: number,
-    format?: GPUTextureFormat,
-  ): SurfaceId;
-  /** Replaces the backing texture/view of an existing external surface handle in-place (zero growth). */
-  updateExternalSurface?(
-    id: SurfaceId,
-    texture: Texture,
-    view: TextureView,
-    width: number,
-    height: number,
-    format?: GPUTextureFormat,
+    options?: {
+      readonly flipY?: boolean | undefined;
+      readonly premultipliedAlpha?: boolean | undefined;
+    },
+  ): Result<void, KernelError>;
+}
+
+/** A browser object whose pixels a kernel that owns a browser device can copy into a texture. */
+export type KernelExternalImageSource =
+  | HTMLVideoElement
+  | VideoFrame
+  | HTMLCanvasElement
+  | OffscreenCanvas
+  | ImageBitmap
+  | HTMLImageElement
+  | ImageData;
+
+/** Kernel resources bound as the scene's IES and cookie arrays and per-light modifier rows. */
+export interface KernelSceneLightModifierIds {
+  readonly ies: TextureId | undefined;
+  readonly cookie: TextureId | undefined;
+  readonly sampler: SamplerId;
+  readonly info: BufferId;
+}
+
+/**
+ * Scene light modulation on an executor that binds kernel resources by id. Present only when
+ * the device can carry the extended-lighting bindings.
+ */
+/** Observes the WebGPU device of a kernel that owns it; RHI Debug's recorder is one. */
+export interface KernelGpuDeviceObserver {
+  /**
+   * Called before the kernel creates any resource on the device; a returned promise is
+   * awaited. A WebGL2 kernel has no GPUDevice: when the host also has WebGPU, a headless WebGPU
+   * twin of the kernel receives the same state changes and frame words, and its device is
+   * reported instead. Without WebGPU on the host this is never called.
+   */
+  deviceCreated(device: GPUDevice): void | Promise<void>;
+  /** Called after the kernel submitted a frame's commands. */
+  frameSubmitted?(): void;
+  /**
+   * The reported device stopped showing the kernel's frames: the WebGPU twin of a WebGL2
+   * kernel failed a call or allocated another id. Called once; `frameSubmitted` stops.
+   */
+  deviceRetired?(reason: string): void;
+  /**
+   * Lets a WebGL2 kernel that can report no device (no WebGPU on the host, so no twin) keep a
+   * journal of its calls within this many bytes instead.
+   */
+  readonly journalBudgetBytes?: number | undefined;
+  /**
+   * Called once, in place of `deviceCreated`, when the kernel keeps a journal. `read` returns
+   * the journal up to the last submitted frame, or why there is none; re-executing it on a
+   * WebGPU kernel under a recorder yields the frame's tape.
+   */
+  journalCreated?(
+    read: () =>
+      | { readonly ok: true; readonly bytes: Uint8Array }
+      | { readonly ok: false; readonly reason: string },
   ): void;
-  registerExternalPipeline(pipeline: import('@forgeax/engine-rhi').RenderPipeline): PipelineId;
+}
+
+export interface KernelSceneLighting {
+  /** Projection helpers compiled into every scene shader registered afterwards. */
+  setProjectionSource(wgsl: string): void;
+  setLightModifiers(ids: KernelSceneLightModifierIds | undefined): void;
+  setLightFunctionAtlas(
+    ids: { readonly atlas: TextureId; readonly info: BufferId } | undefined,
+  ): void;
+  /**
+   * Binds the cloud layer's Beer shadow map for surfaces, or none. The view's
+   * `cloudShadow` input says whether and how a surface reads it.
+   */
+  setCloudShadowMap(id: TextureId | undefined): void;
+  /** Binds the scene multi-probe CubeUV PMREM 2D-array texture and 800-byte probe table uniform buffer. */
+  setReflectionProbes?(
+    ids: { readonly pmremArray: TextureId; readonly table: BufferId } | undefined,
+  ): void;
+  /** Writes tightly packed texels to one mip of one array layer. */
+  writeTextureLayer(
+    id: TextureId,
+    mipLevel: number,
+    layer: number,
+    bytes: Uint8Array,
+  ): Result<void, KernelError>;
 }
 
 export interface KernelDirectCustomDrawTexture {
@@ -393,16 +677,59 @@ export interface KernelDirectClearDesc {
 }
 
 /**
- * Minimal cross-backend kernel execution surface shared by WebGPU/Dawn (`WasmRenderKernel`),
+ * Minimal cross-backend kernel execution surface shared by WebGPU/Dawn and
  * Browser WebGL2 WASM closure (`WasmWgpuRenderKernel`), and Desktop Native
  * (`NativeRenderKernel`). Declarative `CompiledKernelGraph` executes identically on any target
- * implementing this interface without requiring a TS `RhiDevice`.
+ * implementing this interface.
  */
 export interface RenderKernelExecutionTarget {
   readonly backendKind: KernelBackendKind;
   readonly assets?: Partial<KernelAssetApi>;
+  /** Whether this backend supports compute shaders (`DownlevelFlags::COMPUTE_SHADERS` & non-zero workgroups). */
+  readonly supportsCompute?: boolean | (() => boolean);
   /** Whether this backend supports the fixed 4-BGL storage-buffer scene layout (`LAYOUT_FAMILY_SCENE_4BGL`). */
   readonly supportsScene4Bgl?: boolean | (() => boolean);
+  /** Whether this backend carries forward-extras bindings (`17..=21`: HZB, SSR history, SSAO mask, probes). */
+  readonly supportsForwardExtras?: boolean | (() => boolean);
+  /** Whether this backend carries extended-lighting bindings (`8..=13, 15`: light functions, cookies, IES, cloud shadow). */
+  readonly supportsExtendedLighting?: boolean | (() => boolean);
+  readonly supportsDepth32FloatStencil8?: boolean | (() => boolean);
+  readonly supportsRg11b10ufloatRenderable?: boolean | (() => boolean);
+  /** Whether the adapter supports `texture_depth_cube_array` (`@binding(23)` point shadows). */
+  readonly supportsCubeArrayDepth?: boolean | (() => boolean);
+  /** Whether `rgba16float` textures support linear filtering (hardware bilinear LTC LUT sampling). */
+  readonly float16Filterable?: boolean | (() => boolean);
+  readonly r16floatRenderable?: boolean | (() => boolean);
+  readonly rg16floatRenderable?: boolean | (() => boolean);
+  readonly rgba16floatRenderable?: boolean | (() => boolean);
+  readonly rgba32floatRenderable?: boolean | (() => boolean);
+  readonly maxColorAttachments?: number | (() => number);
+  readonly maxColorAttachmentBytesPerSample?: number | (() => number);
+  /** Whether this backend maintains a hardware-ray-traced scene TLAS (`BINDING_KIND_SCENE_TLAS`). */
+  readonly supportsSceneAccel?: boolean | (() => boolean);
+  /** Binds Group 2 typed shadow arrays (`@binding(2)` CSM, `@binding(22)` Spot, `@binding(23)` Point); 0 restores fallback. */
+  setSceneShadowArrays?(
+    csmTexId: TextureId | 0,
+    spotTexId: TextureId | 0,
+    pointTexId: TextureId | 0,
+  ): void;
+  /** Phase-1 compatibility wrapper forwarding single CSM shadow texture id to `setSceneShadowArrays(texId, 0, 0)`. */
+  setSceneShadowMap?(texId: TextureId | 0): void;
+  /** Binds Group 2 Heitz 64x64 `rgba16float` LTC LUT textures (`@binding(24)` Lambert, `@binding(25)` GGX); 0 restores fallback. */
+  setSceneLtcTextures?(lambertTexId: TextureId | 0, ggxTexId: TextureId | 0): void;
+  /** Binds Group 2 inline planar reflection texture (`@binding(26)`) and 112-byte uniform buffer (`@binding(27)`); 0 restores fallback. */
+  setScenePlanarReflection?(reflectionTexId: TextureId | 0, uniformBufId: BufferId | 0): void;
+  /**
+   * Bytes of device memory the kernel holds in its own meshes, textures, buffers, material
+   * uniforms and acceleration structures, as it accounts them. Borrowed textures and graph
+   * transients are not counted. Undefined once the kernel is disposed.
+   */
+  gpuMemoryBytes?(): number | undefined;
+  /**
+   * Resolves when the device has finished everything submitted before this call, and also once
+   * the kernel is disposed or its device is lost, since nothing more completes.
+   */
+  onSubmittedWorkDone?(): Promise<void>;
   /** Physical extent of a backend-owned window, independent of the scene render extent. */
   getWindowPhysicalSize?(): Result<readonly [number, number], KernelError>;
   beginSceneDelta?(minBytes?: number): SceneDeltaWriter;
@@ -414,6 +741,15 @@ export interface RenderKernelExecutionTarget {
   ): Result<FrameRecorder, KernelError>;
   cull(params: KernelCullParams): Result<KernelCullSummary, KernelError>;
   submitFrame(recorder: FrameRecorder): Result<FrameSubmitReceipt, KernelError>;
+  /**
+   * Names GPU passes by the label id they begin with (index 0 is the unnamed pass), so a
+   * frame capture shows graph pass names.
+   */
+  setPassLabels?(labels: readonly string[]): void;
+  /** Enables or disables native GPU timestamp pass timing (opt-in; zero overhead when off). */
+  enablePassTiming?(maxPasses?: number, maxFrames?: number): boolean;
+  /** Returns latest resolved GPU pass timing JSON (schema 1.0), or `''` if unavailable. */
+  takePassTimingJson?(): string;
   preparePipelinedRecorder?(
     frameId: number,
     surfaceWidth: number,
@@ -428,28 +764,65 @@ export interface RenderKernelExecutionTarget {
   ): Result<number, KernelError>;
   readbackTicket?(ticketId: number): Promise<Result<KernelReadbackResult, KernelError>>;
   readbackTicketSync?(ticketId: number): Result<KernelReadbackResult, KernelError>;
+  abortInFlightReadbacks?(): void;
   recoverDevice?(): Result<number, KernelError>;
   flush?(): Result<void, KernelError>;
   trimPoolTextures?(): Result<number, KernelError>;
+  /** Registers a listener invoked before `trimPoolTextures()` reclaims kernel pool resources. */
+  registerTrimListener?(listener: () => void): () => void;
   /** Fast batched single-draw custom GLSL pass bypassing FrameRecorder & RenderGraph. */
   executeDirectCustomDraw?(desc: KernelDirectCustomDrawDesc): Result<void, KernelError>;
   /** Fast batched render-target clear pass bypassing FrameRecorder & RenderGraph. */
   executeDirectClear?(desc: KernelDirectClearDesc): Result<void, KernelError>;
   /** Flushes any deferred batched direct commands to the GPU queue. */
   flushDeferredCommands?(): Result<void, KernelError>;
+  /** Begins a frame batch: the views submitted until it ends are one frame to observers. */
+  beginFrameBatch?(): void;
+  /** Ends the frame batch and reports its submitted views as one frame. */
+  endFrameBatch?(): Result<void, KernelError>;
+  /** Closes every open frame batch after an error; views already submitted stay submitted. */
+  abortFrameBatch?(): void;
+  /** Begins an observer frame scope so helper GPU submits coalesce into one `frameSubmitted`. */
+  beginObserverFrame?(): void;
+  /** Ends an observer frame scope and fires `frameSubmitted` once if any GPU work submitted. */
+  endObserverFrame?(): void;
 }
 
-export interface RenderKernel extends RenderKernelExecutionTarget {
-  readonly backendKind: KernelBackendKind;
-  readonly mode: KernelBackendMode;
-  readonly caps: Readonly<RhiCaps>;
-  readonly device: RhiDevice;
-  readonly assets: KernelAssetApi;
+/** Why an injected fault rejects a frame submit; see `RendererOptions.deviceFaults`. */
+export interface KernelSubmitFault {
+  readonly code?: string | undefined;
+  readonly hint?: string | undefined;
+}
 
-  beginSceneDelta(minBytes?: number): SceneDeltaWriter;
-  commitSceneDelta(writer: SceneDeltaWriter): Result<number, KernelError>;
+/** Transparent sort mode constants matching Rust `kernel-core::draw_list` and pre-deletion `TransparentSortConfig`. */
+export const TRANSPARENT_SORT_MODE_LAYER_Z = 0;
+export const TRANSPARENT_SORT_MODE_LAYER_Y = 1;
+export const TRANSPARENT_SORT_MODE_LAYER_YZ = 2;
+export const TRANSPARENT_SORT_MODE_DISTANCE = 3;
+export const SORT_CONFIG_ENTITY_ORDER_FIRST = 1 << 4;
 
-  /** Returns the physical RHI Texture backing a transient pool slot (useful for readback/tests). */
-  getPoolTexture(poolSlotId: number): Texture | undefined;
-  dispose(): void;
+/**
+ * Packs `(mode, yzAlpha, renderOrderFirst)` into the FXK1 `SceneDelta` `sortConfigBits` word.
+ * Matches `kernel-core::draw_list::pack_transparent_sort_config_bits_ex` bit-for-bit.
+ */
+export function packTransparentSortConfigBits(
+  mode: 0 | 1 | 2 | 3,
+  yzAlpha = 1.0,
+  renderOrderFirst = true,
+): number {
+  const code =
+    mode === TRANSPARENT_SORT_MODE_LAYER_Z
+      ? 1
+      : mode === TRANSPARENT_SORT_MODE_LAYER_Y
+        ? 2
+        : mode === TRANSPARENT_SORT_MODE_LAYER_YZ
+          ? 3
+          : 4;
+  const clamped = Number.isFinite(yzAlpha) ? Math.max(-31.999, Math.min(31.999, yzAlpha)) : 1.0;
+  const q = Math.round(clamped * 1024) & 0xffff;
+  const orderBit =
+    renderOrderFirst || mode !== TRANSPARENT_SORT_MODE_DISTANCE
+      ? SORT_CONFIG_ENTITY_ORDER_FIRST
+      : 0;
+  return (code | (1 << 3) | orderBit | (q << 16)) >>> 0;
 }

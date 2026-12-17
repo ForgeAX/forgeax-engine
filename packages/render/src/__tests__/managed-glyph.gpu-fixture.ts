@@ -1,15 +1,17 @@
 import { World } from '@forgeax/engine-ecs';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import {
+  CAMERA_PROJECTION_ORTHOGRAPHIC,
+  Camera,
+  createRenderPublisher,
+  MeshFilter,
+  MeshRenderer,
+} from '@forgeax/engine-render';
+import { GlyphText } from '@forgeax/engine-render/authoring';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { assert, expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { loadRhiPack } from '../assembly/backend-contract';
-import { createRenderer, exposeRenderer } from '../assembly/factory';
-import { samplerContribution } from '../assets/asset-decoders';
-import { CAMERA_PROJECTION_ORTHOGRAPHIC, Camera, MeshFilter, MeshRenderer } from '../components';
-import { GlyphText } from '../components/glyph-text';
-import { createRenderPublisher } from '../publication/publisher';
+import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim';
 import { encodeRenderPublication, renderPublicationTransfers } from '../publication/record';
 
 /** Font and atlas edits reach native Glyph drawing through local and serialized publications. */
@@ -39,24 +41,27 @@ export async function verifyRuntimeGlyph(mode: 'local' | 'worker', url: string) 
   };
   const identity = { source: 'native-glyph', epoch: 1 };
   let lose: (() => void) | undefined;
-  const implementation = await createRenderer(
+  const constructed = await constructRuntimeRendererHost(
     { width: 64, height: 64, getContext: (kind: string) => (kind === 'webgpu' ? context : null) },
-    mode === 'worker' ? { publicationSource: identity } : {},
+    {
+      ...(mode === 'worker' ? { publicationSource: identity } : {}),
+      deviceFaults: {
+        deviceLost: () =>
+          new Promise((resolve) => {
+            lose = () =>
+              resolve({ reason: 'unknown', message: 'native Glyph recovery regression' });
+          }),
+      },
+    },
     { shaderManifestUrl: url, prepareShaderProgramCompiler },
-    loadRhiPack(webgpu, {
-      deviceLost: () =>
-        new Promise((resolve) => {
-          lose = () => resolve({ reason: 'unknown', message: 'native Glyph recovery regression' });
-        }),
-    }),
   );
-  implementation.onError((error) => failures.push(error));
-  const initialized = await implementation.initialization;
+  assert(constructed.ok, constructed.ok ? undefined : JSON.stringify(constructed.error));
+  const renderer = constructed.value.renderer;
+  renderer.onError((error) => failures.push(error));
+  const initialized = await constructed.value.initialization;
   assert(initialized.ok, initialized.ok ? undefined : JSON.stringify(initialized.error));
-  const renderer = exposeRenderer(implementation);
-  const assets = implementation.assetRegistry,
+  const assets = constructed.value.assets,
     world = new World({ assets });
-  assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
   registerPropagateTransforms(world);
   const attached = mode === 'local' ? renderer.attach(world) : undefined;
   if (attached !== undefined) assert(attached.ok);
@@ -219,15 +224,20 @@ export async function verifyRuntimeGlyph(mode: 'local' | 'worker', url: string) 
     expect(readyFrames).toBe(60);
     expect(failures).toMatchObject([
       {
-        code: 'device-lost',
-        hint: 'device-lost reason: unknown; message: native Glyph recovery regression',
+        code: 'device-operation-failed',
+        detail: {
+          cause: {
+            code: 'device-lost',
+            hint: 'device-lost reason: unknown; message: native Glyph recovery regression',
+          },
+        },
       },
     ]);
     expect(world.hasComponent(label, MeshFilter)).toBe(false);
     expect(world.hasComponent(label, MeshRenderer)).toBe(false);
   } finally {
     publisher?.dispose();
-    assert((await renderer.dispose()).ok);
+    await renderer.dispose();
     target?.destroy();
   }
 }

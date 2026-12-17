@@ -1,6 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import type { Renderer } from '@forgeax/engine-render';
+import type { Renderer, RendererOptions } from '@forgeax/engine-render';
 import {
   ANTIALIAS_NONE,
   BarrelDistortion,
@@ -10,11 +10,9 @@ import {
   MeshRenderer,
   TONEMAP_NONE,
 } from '@forgeax/engine-render';
-import { ok, type RhiDevice } from '@forgeax/engine-rhi';
-import { rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { afterEach, describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';
 
 const PHYSICAL = { width: 128, height: 96 } as const;
@@ -33,6 +31,7 @@ interface ResourceCounter {
   destroys: number;
   createdBytes: number;
   destroyedBytes: number;
+  deviceDestroyed: boolean;
   readonly live: Map<object, ResourceRecord>;
 }
 
@@ -41,6 +40,7 @@ interface ResourceSnapshot {
   readonly destroys: number;
   readonly createdBytes: number;
   readonly destroyedBytes: number;
+  readonly deviceDestroyed: boolean;
   readonly outstandingCount: number;
   readonly outstandingBytes: number;
   readonly outstanding: readonly {
@@ -51,7 +51,14 @@ interface ResourceSnapshot {
 }
 
 function counter(): ResourceCounter {
-  return { creates: 0, destroys: 0, createdBytes: 0, destroyedBytes: 0, live: new Map() };
+  return {
+    creates: 0,
+    destroys: 0,
+    createdBytes: 0,
+    destroyedBytes: 0,
+    deviceDestroyed: false,
+    live: new Map(),
+  };
 }
 
 function snapshot(state: ResourceCounter): ResourceSnapshot {
@@ -63,6 +70,7 @@ function snapshot(state: ResourceCounter): ResourceSnapshot {
     destroys: state.destroys,
     createdBytes: state.createdBytes,
     destroyedBytes: state.destroyedBytes,
+    deviceDestroyed: state.deviceDestroyed,
     outstandingCount: [...state.live.values()].filter((resource) => !resource.destroyed).length,
     outstandingBytes,
     outstanding: [...state.live.values()]
@@ -126,132 +134,101 @@ function extentBytes(desc: {
   return Math.max(0, Math.ceil(mipBytes * samples));
 }
 
-function installResourceInstrumentation(counters: ResourceCounter[]): {
-  readonly resolveSurfaceDevice: (device: RhiDevice) => {
-    readonly ok: true;
-    readonly value: RhiDevice;
-  };
-} {
-  return {
-    resolveSurfaceDevice(device) {
-      const state = counter();
-      counters.push(state);
-      const createBuffer = device.createBuffer.bind(device);
-      device.createBuffer = (desc) => {
-        const result = createBuffer(desc);
-        if (result.ok) {
-          const resource = {
-            kind: 'buffer' as const,
-            bytes: Math.max(0, Number(desc.size ?? 0)),
-            label: desc.label,
-            destroyed: false,
-          };
-          state.creates += 1;
-          state.createdBytes += resource.bytes;
-          state.live.set(result.value as object, resource);
-        }
-        return result;
-      };
-      const createTexture = device.createTexture.bind(device);
-      device.createTexture = (desc) => {
-        const result = createTexture(desc);
-        if (result.ok) {
-          const resource = {
-            kind: 'texture' as const,
-            bytes: extentBytes(desc),
-            label: desc.label,
-            destroyed: false,
-          };
-          state.creates += 1;
-          state.createdBytes += resource.bytes;
-          state.live.set(result.value as object, resource);
-        }
-        return result;
-      };
-      const createQuerySet = device.createQuerySet.bind(device);
-      device.createQuerySet = (desc) => {
-        const result = createQuerySet(desc);
-        if (result.ok) {
-          const resource = {
-            kind: 'query-set' as const,
-            bytes: Math.max(0, Number(desc.count ?? 0)) * 8,
-            label: desc.label,
-            destroyed: false,
-          };
-          state.creates += 1;
-          state.createdBytes += resource.bytes;
-          state.live.set(result.value as object, resource);
-        }
-        return result;
-      };
-      const destroyBuffer = device.destroyBuffer.bind(device);
-      device.destroyBuffer = (value) => {
-        const result = destroyBuffer(value);
-        if (result.ok) {
-          const resource = state.live.get(value as object);
-          if (resource !== undefined && !resource.destroyed) {
-            resource.destroyed = true;
-            state.destroys += 1;
-            state.destroyedBytes += resource.bytes;
-          }
-        }
-        return result;
-      };
-      const destroyTexture = device.destroyTexture.bind(device);
-      device.destroyTexture = (value) => {
-        const result = destroyTexture(value);
-        if (result.ok) {
-          const resource = state.live.get(value as object);
-          if (resource !== undefined && !resource.destroyed) {
-            resource.destroyed = true;
-            state.destroys += 1;
-            state.destroyedBytes += resource.bytes;
-          }
-        }
-        return result;
-      };
-      const destroyQuerySet = device.destroyQuerySet.bind(device);
-      device.destroyQuerySet = (value) => {
-        const result = destroyQuerySet(value);
-        if (result.ok) {
-          const resource = state.live.get(value as object);
-          if (resource !== undefined && !resource.destroyed) {
-            resource.destroyed = true;
-            state.destroys += 1;
-            state.destroyedBytes += resource.bytes;
-          }
-        }
-        return result;
-      };
-      return { ok: true as const, value: device };
-    },
-  };
+function defineWrappedMethod(
+  target: object,
+  name: string,
+  value: (...args: never[]) => unknown,
+): void {
+  Object.defineProperty(target, name, {
+    configurable: true,
+    writable: true,
+    value,
+  });
 }
 
-function createInstrumentedRhi(
+function createResourceLifecycleObserver(
   counters: ResourceCounter[],
-  beforeBuffer?: (descriptor: Parameters<RhiDevice['createBuffer']>[0]) => void,
-): typeof webgpuRhi {
-  const instrumentation = installResourceInstrumentation(counters);
+  hooks?: {
+    readonly beforeBuffer?: (descriptor: GPUBufferDescriptor) => void;
+    readonly beforeTexture?: (descriptor: GPUTextureDescriptor) => void;
+  },
+): NonNullable<RendererOptions['gpuDeviceObserver']> {
   return {
-    ...webgpuRhi,
-    async requestAdapter(options) {
-      const adapter = await webgpuRhi.requestAdapter(options);
-      if (!adapter.ok) return adapter;
-      return ok({
-        ...adapter.value,
-        async requestDevice(options) {
-          const result = await adapter.value.requestDevice(options);
-          if (result.ok) {
-            instrumentation.resolveSurfaceDevice(result.value);
-            const createBuffer = result.value.createBuffer.bind(result.value);
-            result.value.createBuffer = (descriptor) => {
-              beforeBuffer?.(descriptor);
-              return createBuffer(descriptor);
-            };
-          }
-          return result;
-        },
+    deviceCreated(device: GPUDevice) {
+      const state = counter();
+      counters.push(state);
+      const markDestroyed = (resource: ResourceRecord): void => {
+        if (!resource.destroyed) {
+          resource.destroyed = true;
+          state.destroys += 1;
+          state.destroyedBytes += resource.bytes;
+        }
+      };
+      const trackDestroy = (target: { destroy(): void }, resource: ResourceRecord): void => {
+        const origDestroy = target.destroy.bind(target);
+        defineWrappedMethod(target, 'destroy', () => {
+          origDestroy();
+          markDestroyed(resource);
+        });
+      };
+
+      const deviceDestroy = device.destroy.bind(device);
+      defineWrappedMethod(device, 'destroy', () => {
+        deviceDestroy();
+        state.deviceDestroyed = true;
+        // Destroying the owned GPUDevice reclaims all remaining buffers, textures, and query sets
+        // belonging to that device.
+        for (const resource of state.live.values()) markDestroyed(resource);
+      });
+
+      const createBuffer = device.createBuffer.bind(device);
+      defineWrappedMethod(device, 'createBuffer', (desc: GPUBufferDescriptor) => {
+        hooks?.beforeBuffer?.(desc);
+        const buffer = createBuffer(desc);
+        const resource: ResourceRecord = {
+          kind: 'buffer',
+          bytes: Math.max(0, Number(desc.size ?? 0)),
+          label: desc.label,
+          destroyed: false,
+        };
+        state.creates += 1;
+        state.createdBytes += resource.bytes;
+        state.live.set(buffer, resource);
+        trackDestroy(buffer, resource);
+        return buffer;
+      });
+
+      const createTexture = device.createTexture.bind(device);
+      defineWrappedMethod(device, 'createTexture', (desc: GPUTextureDescriptor) => {
+        hooks?.beforeTexture?.(desc);
+        const texture = createTexture(desc);
+        const resource: ResourceRecord = {
+          kind: 'texture',
+          bytes: extentBytes(desc),
+          label: desc.label,
+          destroyed: false,
+        };
+        state.creates += 1;
+        state.createdBytes += resource.bytes;
+        state.live.set(texture, resource);
+        trackDestroy(texture, resource);
+        return texture;
+      });
+
+      const createQuerySet = device.createQuerySet.bind(device);
+      defineWrappedMethod(device, 'createQuerySet', (desc: GPUQuerySetDescriptor) => {
+        const querySet = createQuerySet(desc);
+        const resource: ResourceRecord = {
+          kind: 'query-set',
+          bytes: Math.max(0, Number(desc.count ?? 0)) * 8,
+          label: desc.label,
+          destroyed: false,
+        };
+        state.creates += 1;
+        state.createdBytes += resource.bytes;
+        state.live.set(querySet, resource);
+        trackDestroy(querySet, resource);
+        return querySet;
       });
     },
   };
@@ -322,11 +299,14 @@ describe('barrel distortion resource lifecycle probe', () => {
     const host = await constructRuntimeRendererHost(
       canvas,
       {
-        rhi: createInstrumentedRhi(counters, (descriptor) => {
-          if (descriptor.label === 'pbr-view-ubo') {
-            injected = true;
-            throw new Error('injected failure after builtin mesh allocations');
-          }
+        renderBackend: 'webgpu',
+        gpuDeviceObserver: createResourceLifecycleObserver(counters, {
+          beforeTexture: (descriptor) => {
+            if (descriptor.label === 'standard.default-lut') {
+              injected = true;
+              throw new Error('injected failure after builtin allocations');
+            }
+          },
         }),
       },
       { shaderManifestUrl: '/shaders/manifest.json' },
@@ -343,6 +323,7 @@ describe('barrel distortion resource lifecycle probe', () => {
     if (allocations === undefined) throw new Error('initialization probe did not reach the device');
     const remaining = snapshot(allocations);
     expect(remaining.creates).toBeGreaterThan(0);
+    expect(remaining.deviceDestroyed).toBe(true);
     expect(remaining.outstandingCount).toBe(0);
     expect(remaining.outstandingBytes).toBe(0);
   });
@@ -360,7 +341,7 @@ describe('barrel distortion resource lifecycle probe', () => {
       document.body.append(canvas);
       const host = await constructRuntimeRendererHost(
         canvas,
-        { rhi: createInstrumentedRhi(counters) },
+        { gpuDeviceObserver: createResourceLifecycleObserver(counters) },
         { shaderManifestUrl: '/shaders/manifest.json' },
       );
       expect(host.ok).toBe(true);
@@ -383,7 +364,10 @@ describe('barrel distortion resource lifecycle probe', () => {
           throw new Error('resource probe did not install instrumentation');
         const beforeShutdown = snapshot(beforeCounter);
         expect(
-          beforeShutdown.outstanding.some((resource) => resource.label === 'pbr-view-ubo'),
+          beforeShutdown.outstanding.some(
+            (resource) =>
+              resource.label === 'pbr-view-ubo' || resource.label === 'kernel.4bgl.view-ring',
+          ),
         ).toBe(true);
         const postShutdownEvents: string[] = [];
         let shutdownComplete = false;
@@ -418,6 +402,7 @@ describe('barrel distortion resource lifecycle probe', () => {
         );
         expect(shutdown.ok).toBe(true);
         expect(lateCompletion.ok).toBe(false);
+        expect(afterShutdown.deviceDestroyed).toBe(true);
         expect(afterShutdown.outstandingCount).toBe(0);
         expect(afterShutdown.outstandingBytes).toBe(0);
         expect(afterShutdown.creates).toBe(afterShutdown.destroys);

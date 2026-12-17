@@ -1,7 +1,6 @@
 import { expect, it } from 'vitest';
-import { booleanSolids } from '../boolean.ts';
-import { cylinder } from '../build.ts';
-import { IDENTITY_PLACEMENT, transformShape } from '../transform.ts';
+import { cylinder, IDENTITY_PLACEMENT, transformShape } from '../build.ts';
+import { booleanSolids } from '../ops.ts';
 import { validate } from '../validate.ts';
 
 // A bolt-circle bore whose seam sits at phase 0 (untransformed cylinder). Before the ray fix, radii 6 and 8

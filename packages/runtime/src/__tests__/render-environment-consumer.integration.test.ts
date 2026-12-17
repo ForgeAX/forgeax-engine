@@ -8,7 +8,7 @@ const environmentSource = readFileSync(
 );
 const vfxSource = readFileSync(
   fileURLToPath(
-    new URL('../../../vfx-render/src/feature/gpu-particle-feature.ts', import.meta.url),
+    new URL('../../../vfx/src/render/feature/gpu-particle-feature.ts', import.meta.url),
   ),
   'utf8',
 );

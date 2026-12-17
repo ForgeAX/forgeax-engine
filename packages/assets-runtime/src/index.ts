@@ -12,20 +12,15 @@ export type {
   AnimationClip,
   AnimationGraph,
   AudioClipAsset,
-  EquirectAsset,
-  FontAsset,
   MaterialAsset,
   PackageFetcher,
   PackageResponse,
   ParticleEffectAsset,
-  RenderPipelineAsset,
   SamplerAsset,
   SceneAsset,
   SkeletonAsset,
-  SkinAsset,
   TextureAsset,
   TilesetAsset,
-  VideoAsset,
 } from '@forgeax/engine-types';
 export { defineAssetKind } from './asset-kind.js';
 // ─── AssetRegistry + Asset / MeshAsset type aliases ─────────────────────────
@@ -45,12 +40,6 @@ export { captureAssetPublication } from './capture-publication.js';
 export * from './catalog-source.js';
 // ─── Runtime image byte decoder (tweak-20260714 M1) ──────────────────────────
 export { decodeImageBytes } from './decode-image-bytes.js';
-// ─── Dynamic per-frame texture store ────────────────────────────────────────
-export {
-  adaptDynamicTextureDevice,
-  type DynamicTextureDevice,
-  DynamicTextureStore,
-} from './dynamic-texture-store.js';
 // ─── Asset cluster error model (closed union + classes) ─────────────────────
 export type {
   AssetRuntimeError,
@@ -75,7 +64,6 @@ export {
   terrainContribution,
   textureGeneratorContribution,
 } from './loaders/contributions.js';
-export { MaterialGenerationCache } from './material/generation-cache.js';
 export {
   inspectMaterialRuntime,
   type MaterialRuntimeFailureInfo,
@@ -111,22 +99,6 @@ export {
   sameMaterialContext,
   selectMaterialPassProgram,
 } from './material/runtime-shader.js';
-// ─── Mipmap generation helpers ──────────────────────────────────────────────
-export {
-  blitMipmapsSync,
-  canEncodeMipmapLevel,
-  configureNativeMipmapCompiler,
-  encodeMipmapLevel,
-  encodeMipmaps,
-  getOrCreateMipmapPipeline,
-  type MipmapEncoderWork,
-  type MipmapShaderModuleFactory,
-  type MipmapTextureDescriptor,
-  mipmapCacheSize,
-  mipmapTemporaryByteLength,
-  type NativeMipmapShaderCompiler,
-  prepareMipmaps,
-} from './mipmap-generator.js';
 // ─── Register-time payload validation ───────────────────────────────────────
 export { type TilesetValidateOptions, validateTilesetPayload } from './payload-validate.js';
 export { assetDecoderPlugin, assetsPlugin } from './plugin.js';
@@ -156,3 +128,27 @@ export type { TerrainHeightRange } from './runtime-terrain';
 // structural SceneAsset reconstruction; component references bind at instantiate.
 export { parseScenePayload } from './scene-payload.js';
 export { validateAssetPublication } from './validate-publication.js';
+export * from './video-frame-host';
+export * from './video-frame-worker';
+export {
+  closeFrameSource,
+  type DomVideoSourceOptions,
+  type DomVideoSourceProvider,
+  installDomVideoSourceProvider,
+  isBrowserResolvableVideoUrl,
+  isVideoFrameNotice,
+  isVideoFrameRequest,
+  probeVideoHighPerfUpload,
+  VIDEO_SOURCE_PROVIDER_KEY,
+  type VideoDomUnavailableError,
+  type VideoFrameBridgeError,
+  type VideoFrameBridgeErrorCode,
+  type VideoFrameNotice,
+  type VideoFramePort,
+  type VideoFrameRequest,
+  VideoPlayer,
+  type VideoSourceProvider,
+  videoContribution,
+  videoFrameBridgeError,
+  videoSourceExtent,
+} from './video-source-provider';

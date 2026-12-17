@@ -1,4 +1,4 @@
-import { HostAssemblyError } from '@forgeax/engine-host';
+import { HostAssemblyError } from '@forgeax/engine-devkit/host';
 import { defineTool, toolJsonSchema } from '@forgeax/engine-tool-runtime';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createToolClient } from '../client.js';

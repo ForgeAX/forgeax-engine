@@ -2,17 +2,22 @@
 // Every feature is first tried as the exact operation it calls for; a fail-close routes to a shorter
 // construction (a touching solid of the assembly) and is recorded in `steps`, never hidden.
 import type { Result } from '@forgeax/engine-types';
-import { booleanSolids } from '../../brep/boolean.ts';
-import { box, cylinder, extrude } from '../../brep/build.ts';
-import { draftedPrism } from '../../brep/draft.ts';
-import { filletBox, filletPrism } from '../../brep/fillet.ts';
-import { loft } from '../../brep/loft.ts';
+import {
+  applyPattern,
+  axisRotation,
+  box,
+  circularPattern,
+  cylinder,
+  draftedPrism,
+  extrude,
+  linearPattern,
+  loft,
+  revolveProfile,
+  sweep,
+  transformShape,
+} from '../../brep/build.ts';
 import { measure } from '../../brep/measure.ts';
-import { applyPattern, circularPattern, linearPattern } from '../../brep/pattern.ts';
-import { revolveProfile } from '../../brep/revolve-profile.ts';
-import { revolveShell } from '../../brep/shell.ts';
-import { sweep } from '../../brep/sweep.ts';
-import { axisRotation, transformShape } from '../../brep/transform.ts';
+import { booleanSolids, filletBox, filletPrism, revolveShell } from '../../brep/ops.ts';
 import type { Shape } from '../../brep/types.ts';
 import { validate } from '../../brep/validate.ts';
 import type { P2, P3 } from '../../brep/vec.ts';

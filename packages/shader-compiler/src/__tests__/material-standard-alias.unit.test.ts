@@ -81,5 +81,5 @@ fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });

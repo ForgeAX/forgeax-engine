@@ -35,7 +35,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@forgeax/engine-ddc": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
@@ -47,12 +46,11 @@
   "devDependencies": {
     "@forgeax/engine-animation": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
-    "@forgeax/engine-audio-webaudio": "workspace:*",
+    "@forgeax/engine-audio": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-fbx": "workspace:*",
     "@forgeax/engine-gltf": "workspace:*",
     "@forgeax/engine-image": "workspace:*",
-    "@forgeax/engine-naga": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
@@ -60,7 +58,6 @@
     "@forgeax/engine-ui": "workspace:*",
     "@forgeax/engine-vfx": "workspace:*",
     "@forgeax/engine-vfx-compiler": "workspace:*",
-    "@forgeax/engine-vfx-render": "workspace:*",
     "@types/node": "^20.14.0",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",

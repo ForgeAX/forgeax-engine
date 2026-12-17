@@ -1,14 +1,37 @@
-import { parse, validate } from '@forgeax/engine-naga';
 import { readbackTexturePixels, type WorkEntry } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
+import { parse, validate } from '@forgeax/engine-shader-compiler/naga';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { abortedPreviewError, type PreviewError, previewError } from './errors';
 
-type PreviewDevice = Parameters<typeof createShaderModule>[0];
-type PreviewTexture = Extract<
-  ReturnType<PreviewDevice['createTexture']>,
-  { readonly ok: true }
->['value'];
+export type PreviewShaderCompiler = (
+  device: GPUDevice,
+  descriptor: GPUShaderModuleDescriptor,
+) => Promise<Result<GPUShaderModule, { readonly code: string; readonly hint: string }>>;
+
+async function compilePreviewShaderModule(
+  device: GPUDevice,
+  descriptor: GPUShaderModuleDescriptor,
+): Promise<Result<GPUShaderModule, { readonly code: string; readonly hint: string }>> {
+  try {
+    const module = device.createShaderModule(descriptor);
+    if (typeof module.getCompilationInfo === 'function') {
+      const info = await module.getCompilationInfo();
+      const errors = info.messages.filter((message) => message.type === 'error');
+      if (errors.length > 0) {
+        return err({
+          code: 'shader-compilation-failed',
+          hint: errors.map((m) => `${m.lineNum}:${m.linePos} ${m.message}`).join('; '),
+        });
+      }
+    }
+    return ok(module);
+  } catch (cause) {
+    return err({
+      code: 'shader-compilation-failed',
+      hint: cause instanceof Error ? cause.message : String(cause),
+    });
+  }
+}
 
 const PREVIEW_WIDTH = 256;
 const PREVIEW_HEIGHT = 256;
@@ -140,8 +163,9 @@ export interface ShaderPreviewApplyOptions {
 }
 
 export interface ShaderPreviewBackend {
-  readonly device: PreviewDevice;
-  readonly createShaderModule: typeof createShaderModule;
+  readonly device: GPUDevice;
+  readonly createShaderModule?: PreviewShaderCompiler;
+  readonly owned?: boolean;
 }
 
 export class ShaderPreviewSession {
@@ -238,28 +262,17 @@ export class ShaderPreviewSession {
 
   private async openBackend(): Promise<Result<ShaderPreviewBackend, PreviewError>> {
     try {
-      const adapter = await rhi.requestAdapter();
-      if (!adapter.ok)
+      const adapter = await navigator.gpu.requestAdapter();
+      if (adapter === null)
         return err(
           previewError(
             'preview-not-applicable',
-            `${adapter.error.code}: ${adapter.error.hint}`,
+            'adapter-unavailable: navigator.gpu.requestAdapter() returned null',
             'open the viewer in a WebGPU-capable browser',
           ),
         );
-      const device = await adapter.value.requestDevice();
-      if (!device.ok)
-        return err(
-          previewError(
-            'preview-not-applicable',
-            `${device.error.code}: ${device.error.hint}`,
-            'open the viewer in a WebGPU-capable browser',
-          ),
-        );
-      // A preview owns a fresh device for one Apply. Do not retain it on the
-      // session: the temporary pipeline and its device can become unreachable
-      // as soon as this Apply settles or is aborted.
-      return ok({ device: device.value, createShaderModule });
+      const device = await adapter.requestDevice();
+      return ok({ device, createShaderModule: compilePreviewShaderModule, owned: true });
     } catch (cause) {
       return err(
         previewError(
@@ -323,10 +336,11 @@ export class ShaderPreviewSession {
     if (!drawCall.ok) return drawCall;
 
     const { device } = backend;
-    let target: PreviewTexture | undefined;
+    const compileShader = backend.createShaderModule ?? compilePreviewShaderModule;
+    let target: GPUTexture | undefined;
     try {
       if (isAborted()) return err(abortedPreviewError());
-      const vertexModule = await backend.createShaderModule(device, {
+      const vertexModule = await compileShader(device, {
         code: stages.value.vertex.source,
       });
       if (!vertexModule.ok)
@@ -337,7 +351,7 @@ export class ShaderPreviewSession {
             'fix the vertex WGSL diagnostics, then Apply again',
           ),
         );
-      const fragmentModule = await backend.createShaderModule(device, {
+      const fragmentModule = await compileShader(device, {
         code: stages.value.fragment.source,
       });
       if (!fragmentModule.ok)
@@ -359,24 +373,14 @@ export class ShaderPreviewSession {
             'select a render pipeline with a concrete color target format',
           ),
         );
-      const texture = device.createTexture({
+
+      target = device.createTexture({
         size: { width: PREVIEW_WIDTH, height: PREVIEW_HEIGHT, depthOrArrayLayers: 1 },
         format,
         usage: PREVIEW_TEXTURE_USAGE,
-        dimension: '2d',
-        mipLevelCount: 1,
-        sampleCount: 1,
       });
-      if (!texture.ok)
-        return err(
-          previewError(
-            'preview-pipeline-incompatible',
-            `${texture.error.code}: ${texture.error.hint}`,
-            'select a renderable color target for the selected pipeline',
-          ),
-        );
-      target = texture.value;
-      const targetView = device.createTextureView(target, {
+      const targetView = target.createView({
+        format,
         dimension: '2d',
         aspect: 'all',
         baseMipLevel: 0,
@@ -384,14 +388,6 @@ export class ShaderPreviewSession {
         baseArrayLayer: 0,
         arrayLayerCount: 1,
       });
-      if (!targetView.ok)
-        return err(
-          previewError(
-            'preview-pipeline-incompatible',
-            `${targetView.error.code}: ${targetView.error.hint}`,
-            'select a renderable color target for the selected pipeline',
-          ),
-        );
       const pipeline = device.createRenderPipeline({
         layout: 'auto',
         vertex: {
@@ -406,34 +402,18 @@ export class ShaderPreviewSession {
         },
         primitive: { topology },
       });
-      if (!pipeline.ok)
-        return err(
-          previewError(
-            'preview-pipeline-incompatible',
-            `${pipeline.error.code}: ${pipeline.error.hint}`,
-            'select a pipeline compatible with the selected work preview facts',
-          ),
-        );
       const encoder = device.createCommandEncoder({});
-      if (!encoder.ok)
-        return err(
-          previewError(
-            'preview-pipeline-incompatible',
-            `${encoder.error.code}: ${encoder.error.hint}`,
-            'retry the isolated preview after the device is ready',
-          ),
-        );
-      const pass = encoder.value.beginRenderPass({
+      const pass = encoder.beginRenderPass({
         colorAttachments: [
           {
-            view: targetView.value,
+            view: targetView,
             clearValue: { r: 0, g: 0, b: 0, a: 1 },
             loadOp: 'clear',
             storeOp: 'store',
           },
         ],
       });
-      pass.setPipeline(pipeline.value);
+      pass.setPipeline(pipeline);
       pass.draw(
         drawCall.value.vertexCount,
         drawCall.value.instanceCount,
@@ -441,24 +421,7 @@ export class ShaderPreviewSession {
         drawCall.value.firstInstance,
       );
       pass.end();
-      const commandBuffer = encoder.value.finish();
-      if (!commandBuffer.ok)
-        return err(
-          previewError(
-            'preview-pipeline-incompatible',
-            `${commandBuffer.error.code}: ${commandBuffer.error.hint}`,
-            'retry the isolated preview after the device is ready',
-          ),
-        );
-      const submitted = device.queue.submit([commandBuffer.value]);
-      if (!submitted.ok)
-        return err(
-          previewError(
-            'preview-pipeline-incompatible',
-            `${submitted.error.code}: ${submitted.error.hint}`,
-            'retry the isolated preview after the device is ready',
-          ),
-        );
+      device.queue.submit([encoder.finish()]);
       await device.queue.onSubmittedWorkDone();
       if (isAborted()) return err(abortedPreviewError());
       const pixels = await readbackTexturePixels(device, target, PREVIEW_WIDTH, PREVIEW_HEIGHT, {
@@ -478,7 +441,8 @@ export class ShaderPreviewSession {
         ),
       );
     } finally {
-      if (target !== undefined) device.destroyTexture(target);
+      target?.destroy();
+      if (backend.owned) device.destroy();
     }
   }
 }

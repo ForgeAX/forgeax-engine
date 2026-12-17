@@ -353,14 +353,15 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
   const kinds = new Map<string, KindState>();
   const idle: Slot[] = [];
   const slots = new Set<Slot>();
-  // Inline execution: the whole pool without a factory, or crash-degraded kinds.
-  const inline: Slot = {
-    owner: SLICE_CALLER,
+  const createSlot = (owner: number): Slot => ({
+    owner,
     link: undefined,
     task: undefined,
     sent: new Set(),
     startup: undefined,
-  };
+  });
+  // Inline execution: the whole pool without a factory, or crash-degraded kinds.
+  const inline = createSlot(SLICE_CALLER);
   const prepared: { readonly kind: string; readonly value: unknown }[] = [];
   let slicing = false;
   let nextOwner = SLICE_CALLER + 1;
@@ -451,13 +452,7 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
   /** Start one Worker; it joins `idle` when it reports ready. */
   const spawn = (): void => {
     if (factory === undefined || slots.size >= size || starting()) return;
-    const slot: Slot = {
-      owner: nextOwner++,
-      link: undefined,
-      task: undefined,
-      sent: new Set(),
-      startup: undefined,
-    };
+    const slot = createSlot(nextOwner++);
     const listener: TaskWorkerListener = {
       message: (data) => receive(slot, data),
       error: (cause) => crash(slot, cause),
@@ -554,10 +549,14 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
     pump();
   };
 
-  const startOnWorker = (slot: Slot, task: Task, state: KindState): void => {
+  const startTask = (slot: Slot, task: Task, state: KindState): void => {
     slot.task = task;
     task.started = true;
     state.inFlight++;
+  };
+
+  const startOnWorker = (slot: Slot, task: Task, state: KindState): void => {
+    startTask(slot, task, state);
     const transfer = [...task.transfer];
     if (task.reply !== undefined) transfer.push(task.reply);
     const first = !slot.sent.has(task.kind);
@@ -580,9 +579,7 @@ export function createTaskPool(options: TaskPoolOptions): TaskPool {
   };
 
   const runInline = async (task: Task, state: KindState): Promise<void> => {
-    inline.task = task;
-    task.started = true;
-    state.inFlight++;
+    startTask(inline, task, state);
     const control = { aborted: false };
     task.control = control;
     const context = createTaskContext(control, slicer);
@@ -916,7 +913,7 @@ export function serveTaskWorker(
 }
 
 /** Requester to dispatcher messages for an executor in another realm. */
-export type TaskClientMessage =
+type TaskClientMessage =
   | {
       readonly t: 'submit';
       readonly id: number;
@@ -929,7 +926,7 @@ export type TaskClientMessage =
     }
   | { readonly t: 'cancel'; readonly id: number };
 
-export type TaskServerMessage = {
+type TaskServerMessage = {
   readonly t: 'fail';
   readonly id: number;
   readonly error: unknown;

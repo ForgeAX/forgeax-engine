@@ -249,7 +249,7 @@ test('Browser retains approximately eighty percent of measured work', () => {
 });
 
 test('WaterMesh visibility stays in the core Browser GPU roster', () => {
-  const file = 'packages/runtime/src/__tests__/water-mesh-visibility.browser.test.ts';
+  const file = 'packages/water/src/scene/__tests__/water-mesh-visibility.browser.test.ts';
   assert.ok(coreValidationFiles(browserTestFiles(), core).includes(file));
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   const evidence = workflow.jobs['vitest-browser-shard'].steps.find(
@@ -289,7 +289,7 @@ test('workflow shell and native descendants inherit a zero core limit', {
   skip: process.platform !== 'linux',
 }, () => {
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
-  for (const file of ['sdk-pr-preflight.yml', 'webgpu-compatibility.yml']) {
+  for (const file of ['webgpu-compatibility.yml']) {
     const sibling = parse(readFileSync(`.github/workflows/${file}`, 'utf8'));
     assert.equal(sibling.defaults.run.shell, workflow.defaults.run.shell);
   }

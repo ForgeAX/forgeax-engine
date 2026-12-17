@@ -2,6 +2,7 @@
 //
 // Browser and native transports share the source-built WASM and generated ABI.
 
+import { getFxp1Rapier2DModule, shouldUseNativeFxp1Backend } from '@forgeax/engine-physics/rapier';
 import { PhysicsError } from '@forgeax/engine-types';
 
 /**
@@ -13,8 +14,13 @@ import { PhysicsError } from '@forgeax/engine-types';
 export type Rapier2DModule = any;
 
 let loadingPromise: Promise<Rapier2DModule | PhysicsError> | null = null;
+let nativeLoadingPromise: Promise<Rapier2DModule> | null = null;
 
 export function loadRapier2D(): Promise<Rapier2DModule | PhysicsError> {
+  if (shouldUseNativeFxp1Backend()) {
+    nativeLoadingPromise ??= Promise.resolve(getFxp1Rapier2DModule());
+    return nativeLoadingPromise;
+  }
   if (loadingPromise !== null) return loadingPromise;
 
   loadingPromise = _doLoad();

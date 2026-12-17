@@ -20,6 +20,9 @@ export {
   type MaterialErrorFor,
   type MaterialGenerationVector,
   type MaterialLayerUnsupportedDetail,
+  type MaterialLightFunctionAbiMismatchDetail,
+  type MaterialLightFunctionContractInvalidDetail,
+  type MaterialLightFunctionForbiddenInterfaceDetail,
   type MaterialParallaxContractInvalidDetail,
   type MaterialParameterTypeUnsupportedDetail,
   type MaterialPayloadBoundsDetail,
@@ -31,6 +34,7 @@ export {
   type MaterialTangentRequiredDetail,
   type MaterialTextureCoordinateInvalidDetail,
 } from './errors.js';
+export * from './light-function-model.js';
 export type * from './program-context.js';
 export * from './resolve.js';
 export * from './standard-layer-plan.js';

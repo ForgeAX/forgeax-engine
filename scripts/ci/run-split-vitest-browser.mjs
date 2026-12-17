@@ -37,8 +37,6 @@ const compatibilitySceneBrowserFile =
 const compatibilitySceneBrowserConfig = 'config/vitest.webgpu-scene.config.ts';
 const entityVisibilityBrowserTest =
   'apps/hello/entity-visibility/src/__tests__/visibility.browser.test.ts';
-const r32floatCapabilityGenerationTest =
-  'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts';
 const advancedLightingBrowserFiles = new Set([
   'apps/learn-render/5.advanced-lighting/6.hdr/src/__tests__/onerror-gate.browser.test.ts',
   'apps/learn-render/5.advanced-lighting/7.bloom/src/__tests__/onerror-gate.browser.test.ts',
@@ -166,6 +164,8 @@ const browserProcessIsolatedFiles = new Set([
   iblSpecularBrowserFile,
   transmissionBrowserFile,
   topologyBrowserFile,
+  // A native PCM loop owns its browser audio clock until playback and cleanup finish.
+  'packages/audio/src/webaudio/__tests__/pcm-stream.browser.test.ts',
   // Module-mock and deliberate device-loss isolation.
   thinWrapperThrowBrowserFile,
   'packages/runtime/src/__tests__/backend-selection.browser.test.ts',
@@ -183,7 +183,7 @@ const browserProcessIsolatedFiles = new Set([
   'packages/app/__tests__/render-worker.browser.test.ts',
   'packages/runtime/src/__tests__/multi-camera.browser.test.ts',
 ]);
-const renderingGroupSize = 12;
+const renderingGroupSize = 10;
 function isRenderingBrowserFile(file) {
   return (
     file.startsWith('packages/runtime/src/__tests__/') ||
@@ -347,7 +347,8 @@ function estimatedBrowserFileSeconds(file) {
   // Full native/reference/replay journeys. These are scheduling estimates;
   // unknown-file weights grouped them into a 300 s timeout in run 39384469626.
   // All nine WaterMesh cases completed in 223.2 s before their paired child timed out.
-  if (file === 'packages/runtime/src/__tests__/water-mesh-visibility.browser.test.ts') return 225;
+  if (file === 'packages/water/src/scene/__tests__/water-mesh-visibility.browser.test.ts')
+    return 225;
   if (file === compatibilitySceneBrowserFile) return 90;
   const appSeconds = appNativeBrowserFileSeconds.get(file);
   if (appSeconds !== undefined) return appSeconds;
@@ -413,7 +414,7 @@ export function browserGroupRunOrder(
 }
 
 // Reserve the serial discovery and CSM work on their physical runners.
-export const ciBrowserShardTailSeconds = Object.freeze([90, 90, 0, 0]);
+export const ciBrowserShardTailSeconds = Object.freeze([0, 0, 0, 0]);
 
 export function assignBrowserGroupsToShards(
   groups,
@@ -466,8 +467,7 @@ export function browserTestFiles(directory = rootDir, relativeDirectory = '') {
         excludedDirectories.has(entry.name) ||
         relativePath === 'docs/reports' ||
         relativePath.startsWith('docs/reports/') ||
-        relativePath === 'packages/wgpu-wasm/target' ||
-        relativePath === 'packages/dawn-node/.native-build' ||
+        relativePath === 'packages/render-wasm/target' ||
         relativePath === '.worktrees' ||
         relativePath === '.claude/worktrees' ||
         relativePath.startsWith('.claude/worktrees/')
@@ -489,7 +489,7 @@ export function browserTestFiles(directory = rootDir, relativeDirectory = '') {
 }
 
 export function browserExecutionFiles() {
-  return [...browserTestFiles(), r32floatCapabilityGenerationTest];
+  return [...browserTestFiles()];
 }
 
 function chunk(values, size, fileWeight) {
@@ -499,8 +499,8 @@ function chunk(values, size, fileWeight) {
   for (const file of values) {
     const cost = fileWeight(file);
     // File count alone can fill a five-minute process with several heavy
-    // owners. Use the existing measurements and leave room for host variance.
-    if (group.length && (group.length >= size || seconds + cost > 210)) {
+    // owners. Cap planned batch weight at 180s to amortize cold Vite/Chromium boot while keeping 120s headroom under 300s.
+    if (group.length && (group.length >= size || seconds + cost > 180)) {
       groups.push(group);
       group = [];
       seconds = 0;
@@ -513,7 +513,7 @@ function chunk(values, size, fileWeight) {
   const last = groups.at(-1);
   if (previous?.length > 2 && last?.length === 1) {
     const neighbor = previous.at(-1);
-    if (fileWeight(neighbor) + fileWeight(last[0]) <= 210) {
+    if (fileWeight(neighbor) + fileWeight(last[0]) <= 180) {
       previous.pop();
       last.unshift(neighbor);
     }
@@ -530,8 +530,19 @@ export function planBrowserGroups(
   files = files.filter((file) => !browserHostFiles.has(file));
   const preview = files.filter((file) => file.startsWith('apps/preview/'));
   const isolated = files.filter((file) => browserProcessIsolatedFiles.has(file));
-  const regular = files.filter(
+  const nonIsolated = files.filter(
     (file) => !file.startsWith('apps/preview/') && !browserProcessIsolatedFiles.has(file),
+  );
+  // Keep foreground UI-Blitz tests and exclusive-runner files out of ordinary
+  // chunks so one exclusive file never forces 19 concurrent peers to run single-slot.
+  const foreground = nonIsolated.filter((file) => browserGroupRequiresForeground([file]));
+  const exclusiveRegular = nonIsolated.filter(
+    (file) =>
+      !browserGroupRequiresForeground([file]) && browserGroupRequiresExclusiveRunner([file]),
+  );
+  const regular = nonIsolated.filter(
+    (file) =>
+      !browserGroupRequiresForeground([file]) && !browserGroupRequiresExclusiveRunner([file]),
   );
   const colorLightingCases = regular.filter((file) => file.startsWith(colorLightingCasePrefix));
   const rendering = regular.filter(isRenderingBrowserFile);
@@ -566,6 +577,8 @@ export function planBrowserGroups(
     ),
     ...(preview.length > 0 ? [preview] : []),
     ...isolatedGroups,
+    ...exclusiveRegular.map((file) => [file]),
+    ...chunk(foreground, groupSize, fileWeight),
     ...chunk(colorLightingCases, colorLightingCaseGroupSize, fileWeight),
     ...chunk(rendering, Math.min(groupSize, renderingGroupSize), fileWeight),
     ...chunk(ordinaryRegular, groupSize, fileWeight),

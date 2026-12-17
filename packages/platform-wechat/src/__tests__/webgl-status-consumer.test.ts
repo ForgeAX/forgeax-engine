@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type {
   NativeWgpuImports,
   NativeWgpuInitializer,
-} from '@forgeax/engine-wgpu-wasm/native-host';
+} from '@forgeax/engine-render-wasm/native-host';
 import { expect, it } from 'vitest';
 import { createWechatWgpuHost, type WechatWasmSource } from '../wasm.js';
 
@@ -19,7 +19,8 @@ it('preserves native objects and adapts link and fence status at the actual WASM
       join(temporary, 'node_modules/@forgeax/engine'),
       'dir',
     );
-    const generator = new URL('../../../wgpu-wasm/scripts/native-build.mjs', import.meta.url).href;
+    const generator = new URL('../../../render-wasm/scripts/native-build.mjs', import.meta.url)
+      .href;
     const { buildNativeWgpu } = (await import(/* @vite-ignore */ generator)) as {
       buildNativeWgpu(options: { out: string }): Promise<{ directory: string }>;
     };
@@ -92,7 +93,7 @@ it('preserves native objects and adapts link and fence status at the actual WASM
       WXWebAssembly: {
         instantiate(path, imports) {
           expect(path).toBe('wgpu.wasm');
-          bindings = imports['./wgpu_wasm_bg.js'] ?? {};
+          bindings = imports['./render_wasm_bg.js'] ?? {};
           return WebAssembly.instantiate(bytes, imports as WebAssembly.Imports);
         },
       },

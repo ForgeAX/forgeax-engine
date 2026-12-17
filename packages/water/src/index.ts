@@ -3,12 +3,20 @@ export * from './asset-decoder.js';
 export * from './async-buoyancy.js';
 export * from './body-geometry.js';
 export * from './body-spline.js';
-export * from './brush-manifest.js';
-export * from './brush-terrain.js';
 export * from './buoyancy.js';
-export * from './capability-report.js';
+export {
+  createWaterCapabilityReport,
+  type WaterCapabilityReport,
+  type WaterCapabilityRequest,
+  type WaterCapabilitySelection,
+  type WaterCapabilityStatus,
+  type WaterConfiguration,
+  type WaterDeviceFacts,
+  type WaterQuality,
+  type WaterRendererFacts,
+  type WaterSubfeature,
+} from './capability-report.js';
 export * from './contracts.js';
-export * from './default-water-brush-curve.js';
 export * from './fluid-simulation.js';
 export * from './foam-input.js';
 export * from './material-family.js';
@@ -33,7 +41,6 @@ export {
   selectWaterView,
   WATER_DEFAULT_UNDERWATER_TRACE_FILTER_MASK,
   type WaterIntersection,
-  type WaterViewAudioTransition,
   type WaterViewCandidate,
   type WaterViewError,
   type WaterViewInput,
@@ -55,8 +62,6 @@ export {
   evaluateGerstnerWavesGpuForward,
   type GerstnerEvaluation,
   isWaterBakedSourceAvailable,
-  packCookedGerstnerWaves,
-  packWaterBodyData,
   WATER_BAKED_DESCRIPTOR_STRIDE_BYTES,
   WATER_BODY_DATA_STRIDE_BYTES,
   WATER_GERSTNER_WAVE_STRIDE_BYTES,

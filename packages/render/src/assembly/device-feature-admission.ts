@@ -1,26 +1,21 @@
-import { RAY_QUERY_FEATURE, type RhiAdapter, type RhiDevice, RhiError } from '@forgeax/engine-rhi';
 import {
   STANDARD_PARALLAX_DISPLACEMENT_BIT,
   type StandardSharedTransmissionHost,
   standardMaskHasBit,
   standardSharedTransmissionConflicts,
 } from '@forgeax/engine-shader';
+import {
+  RAY_QUERY_FEATURE,
+  type RhiFeatures,
+  type RhiLimits,
+} from '@forgeax/engine-types/internal/rhi';
 import { ATMOSPHERE_REQUIRED_SAMPLED_TEXTURES } from '../environment/capability';
 import { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '../prepare/extended-lighting/resources';
-import type { RenderInspection } from '../render-contract';
 import type { MaterialSnapshot } from '../render-system-extract';
 import { CUSTOM_DATA_ATTACHMENT_BYTES, DEFERRED_ATTACHMENT_BYTES } from '../standard-attachments';
 import { standardTransmissionValue } from '../transmission/projection';
-import { STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES } from './shader-prewarm-policy';
 
-/** Stock Renderer programs require depth loads; RHI-only compatibility work does not. */
-export function rendererDeviceAdmission(device: Pick<RhiDevice, 'caps'>): RhiError | undefined {
-  if (device.caps.depthTextureLoad) return undefined;
-  return RhiError.featureNotEnabled(
-    'stock Renderer shaders require caps.depthTextureLoad on the admitted device',
-    'use a core WebGPU device or allow Runtime to select the WebGL2 fallback; RHI Compatibility Mode alone does not qualify stock Renderer shaders',
-  );
-}
+const STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES = 21;
 
 // The Standard transmission fragment ABI needs 21 sampled textures across its
 // material, IBL, clustered-light, and SSAO bindings. Ordinary Standard draws
@@ -95,7 +90,7 @@ export function standardParallaxAdmission(
  * provide it; lower-capability devices remain fail-closed at material
  * pipeline admission instead of receiving an invalid WebGPU layout.
  */
-export const STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES = 29;
+export const STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES = 30;
 
 export interface DeviceFeatureAdmission {
   readonly requiredFeatures: GPUFeatureName[];
@@ -121,6 +116,7 @@ function raisedLimit(value: number | undefined, defaultValue: number): number | 
 }
 
 const OPTIONAL_ADAPTER_FEATURES: readonly GPUFeatureName[] = [
+  'depth32float-stencil8',
   'texture-compression-bc',
   'texture-compression-etc2',
   'texture-compression-astc',
@@ -139,13 +135,15 @@ const SAMPLED_TEXTURE_TIERS: readonly number[] = [
   STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES,
 ];
 
-type AdapterFeatureProbe = Pick<RhiAdapter, 'features'> & Partial<Pick<RhiAdapter, 'limits'>>;
+type AdapterFeatureProbe = {
+  readonly features: RhiFeatures;
+  readonly limits?: Partial<RhiLimits> | undefined;
+};
 
 export function deriveDeviceFeatureAdmission(adapter: AdapterFeatureProbe): DeviceFeatureAdmission {
-  const requiredFeatures: GPUFeatureName[] = [
-    'depth32float-stencil8',
-    ...OPTIONAL_ADAPTER_FEATURES.filter((feature) => adapter.features.has(feature)),
-  ];
+  const requiredFeatures: GPUFeatureName[] = OPTIONAL_ADAPTER_FEATURES.filter((feature) =>
+    adapter.features.has(feature),
+  );
   const limits = adapter.limits;
   const colorAttachmentBytes = limits?.maxColorAttachmentBytesPerSample ?? 0;
   const visibleSurface =
@@ -189,66 +187,4 @@ export function deviceOptionsForAdapter(
   return admission.requiredFeatures.length === 0 && admission.requiredLimits === undefined
     ? undefined
     : admission;
-}
-
-export function isTimestampQueryAdmitted(
-  caps: Pick<RhiDevice['caps'], 'timestampQuery' | 'timestampPeriodNanoseconds'>,
-): boolean {
-  return (
-    caps.timestampQuery === true &&
-    caps.timestampPeriodNanoseconds !== null &&
-    Number.isFinite(caps.timestampPeriodNanoseconds) &&
-    caps.timestampPeriodNanoseconds > 0
-  );
-}
-
-type DeviceInfo = NonNullable<RenderInspection['deviceInfo']>;
-
-function inspectDeviceInfo(device: RhiDevice, deviceGeneration: number): DeviceInfo {
-  let adapterInfo: DeviceInfo['adapterInfo'] = null;
-  try {
-    const native = device.nativeDevice();
-    const info = native.ok ? native.value.adapterInfo : undefined;
-    if (info !== undefined && info !== null) {
-      const { vendor, architecture, device: adapterDevice, description, isFallbackAdapter } = info;
-      if (
-        typeof vendor === 'string' &&
-        typeof architecture === 'string' &&
-        typeof adapterDevice === 'string' &&
-        typeof description === 'string'
-      ) {
-        adapterInfo = Object.freeze({
-          vendor,
-          architecture,
-          device: adapterDevice,
-          description,
-          isFallbackAdapter: typeof isFallbackAdapter === 'boolean' ? isFallbackAdapter : null,
-          ...('backend' in info && typeof info.backend === 'string'
-            ? { nativeBackend: info.backend }
-            : {}),
-        });
-      }
-    }
-  } catch {
-    // Missing or inaccessible native metadata remains an unavailable observation.
-  }
-  return Object.freeze({ deviceGeneration, adapterInfo });
-}
-
-/** WebGPU limits may be prototype accessors; publish their numeric POD values. */
-export function inspectDeviceCapabilities(
-  device: RhiDevice,
-  deviceGeneration: number,
-  includeDeviceInfo = true,
-) {
-  const numeric: Record<string, number> = {};
-  for (const key in device.limits) {
-    const value = device.limits[key as keyof typeof device.limits];
-    if (typeof value === 'number') numeric[key] = value;
-  }
-  return {
-    capabilities: Object.freeze({ ...device.caps }),
-    limits: Object.freeze(numeric),
-    ...(includeDeviceInfo ? { deviceInfo: inspectDeviceInfo(device, deviceGeneration) } : {}),
-  };
 }

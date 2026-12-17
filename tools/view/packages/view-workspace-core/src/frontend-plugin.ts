@@ -1,11 +1,11 @@
-import type { FrontendPlatform } from '@forgeax/engine-host/platform';
+import type { FrontendPlatform } from '@forgeax/engine-devkit/host/platform';
 import type { Plugin } from '@forgeax/engine-plugin';
-import type { HostTransportClient } from '@forgeax/engine-host/transport';
+import type { HostTransportClient } from '@forgeax/engine-devkit/host/transport';
 import type { FrontendConfig, ViewFrontendRole } from './frontend-contract.ts';
 import type { ViewWorkspaceClient } from './client.ts';
 export type CoreFrontendConfig = FrontendConfig & { role?: ViewFrontendRole; platform?: FrontendPlatform; window?: Window & typeof globalThis; workspace?: { endpoint?: string; token: string; clientId: string; frontendTicket?: string } };
 declare module '@forgeax/engine-plugin' { interface EngineContextServices { viewOperationClient?: ViewWorkspaceClient; } }
-import { createHostWebSocketClient } from '@forgeax/engine-host/transport';
+import { createHostWebSocketClient } from '@forgeax/engine-devkit/host/transport';
 import { createViewWorkspaceClient, workspaceBrowserEndpoint } from './client.ts';
 import { createProjectSession } from './project-session.ts';
 import { logResourceOpen, observeWorkspaceOpenRequests } from './resource-open.ts';

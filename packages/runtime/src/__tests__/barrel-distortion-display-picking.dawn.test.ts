@@ -13,7 +13,7 @@ import {
 } from '@forgeax/engine-render';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { pickDisplay } from '../../../picking/src/display-picking';
+import { pickDisplay } from '../picking/display-picking';
 import {
   BARREL_GPU_HEIGHT,
   BARREL_GPU_WIDTH,

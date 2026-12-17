@@ -12,8 +12,10 @@ packages:
   - "apps/learn-render/*/*/*"
   - "tools/view"
   - "tools/forgeax-mcp"
+  - "tools/ui-bench"
   - "tools/view/packages/*"
   - "templates/empty"
+  - "templates/game-2d"
   - "templates/game-3d"
 
 allowBuilds:
@@ -38,6 +40,7 @@ linkWorkspacePackages: true
 shellEmulator: true
 minimumReleaseAgeExclude:
   - "@forgeax/*"
+  - css-what@8.1.0
   - minimatch@11.0.10
 patchedDependencies:
   '@actions/glob@0.7.0': patches/@actions__glob@0.7.0.patch
@@ -45,12 +48,15 @@ patchedDependencies:
   vitest@4.1.12: patches/vitest@4.1.12.patch
 
 overrides:
-  # These links keep the private demo runnable without requiring its assets in SDK source installs.
+  # These links keep private demos runnable without requiring their assets in SDK source installs.
+  "@forgeax/app-light-function>@forgeax-assets/light-function": "link:./forgeax-engine-assets/demo-assets/light-function"
+  "@forgeax/app-light-function>@forgeax-assets/light-function-materials": "link:./forgeax-engine-assets/demo-assets/light-function-materials"
   "@forgeax/app-vc-ue5>@forgeax-assets/ue-volumetric-clouds": "link:./forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue"
   "@forgeax/app-vc-ue5>@forgeax-assets/volumetric-clouds": "link:./forgeax-engine-assets/demo-assets/volumetric-clouds"
   "@hono/node-server": "2.1.6"
   body-parser: "^2.4.0"
   cross-spawn: "^7.1.0"
+  css-what: "^8.1.0"
   fast-uri: "^3.1.9"
   follow-redirects: "^1.16.2"
   glob: "^14.0.6"

@@ -138,7 +138,9 @@ where
 /// Whether we should process the descendants of a given element for style
 /// invalidation.
 pub fn should_process_descendants(data: &ElementData) -> bool {
-    !data.styles.is_display_none() && !data.hint.contains(RestyleHint::RESTYLE_DESCENDANTS)
+    data.has_styles()
+        && !data.styles.is_display_none()
+        && !data.hint.contains(RestyleHint::RESTYLE_DESCENDANTS)
 }
 
 /// Propagates the bits after invalidating a descendant child.
@@ -384,16 +386,22 @@ where
                 OriginSet::all()
             };
 
+            let live_has = self.shared_context.stylist.live_has_tokens();
             for (cascade_data, origin) in self.shared_context.stylist.iter_origins() {
                 if document_origins.contains(origin.into()) {
-                    collector
-                        .collect_dependencies_in_invalidation_map(cascade_data.invalidation_map());
+                    collector.collect_dependencies_in_invalidation_map(
+                        cascade_data.invalidation_map(),
+                        Some((cascade_data, live_has)),
+                    );
                 }
             }
 
             for &(data, ref host) in &shadow_rule_datas {
                 collector.matching_context.current_host = Some(*host);
-                collector.collect_dependencies_in_invalidation_map(data.invalidation_map());
+                collector.collect_dependencies_in_invalidation_map(
+                    data.invalidation_map(),
+                    Some((data, live_has)),
+                );
             }
 
             collector.invalidates_self
@@ -466,13 +474,27 @@ where
     E: TElement,
     'selectors: 'a,
 {
-    fn collect_dependencies_in_invalidation_map(&mut self, map: &'selectors InvalidationMap) {
+    fn collect_dependencies_in_invalidation_map(
+        &mut self,
+        map: &'selectors InvalidationMap,
+        has_filter: Option<(&'selectors crate::stylist::CascadeData, &'selectors crate::stylist::LiveHasTokens)>,
+    ) {
         let quirks_mode = self.matching_context.quirks_mode();
+        let dep_allowed = |dep: &Dependency| -> bool {
+            match has_filter {
+                Some((cascade_data, live)) if live.enabled => {
+                    cascade_data.has_requirement_satisfied(&dep.selector, live)
+                },
+                _ => true,
+            }
+        };
         let removed_id = self.removed_id;
         if let Some(id) = removed_id {
             if let Some(deps) = map.id_to_selector.get(id, quirks_mode) {
                 for dep in deps {
-                    self.scan_dependency(dep, false);
+                    if dep_allowed(dep) {
+                        self.scan_dependency(dep, false);
+                    }
                 }
             }
         }
@@ -481,7 +503,9 @@ where
         if let Some(id) = added_id {
             if let Some(deps) = map.id_to_selector.get(id, quirks_mode) {
                 for dep in deps {
-                    self.scan_dependency(dep, false);
+                    if dep_allowed(dep) {
+                        self.scan_dependency(dep, false);
+                    }
                 }
             }
         }
@@ -489,7 +513,9 @@ where
         for class in self.classes_added.iter().chain(self.classes_removed.iter()) {
             if let Some(deps) = map.class_to_selector.get(class, quirks_mode) {
                 for dep in deps {
-                    self.scan_dependency(dep, false);
+                    if dep_allowed(dep) {
+                        self.scan_dependency(dep, false);
+                    }
                 }
             }
         }
@@ -501,7 +527,9 @@ where
         {
             if let Some(deps) = map.custom_state_affecting_selectors.get(state) {
                 for dep in deps {
-                    self.scan_dependency(dep, false);
+                    if dep_allowed(dep) {
+                        self.scan_dependency(dep, false);
+                    }
                 }
             }
         }
@@ -509,7 +537,9 @@ where
         self.snapshot.each_attr_changed(|attribute| {
             if let Some(deps) = map.other_attribute_affecting_selectors.get(attribute) {
                 for dep in deps {
-                    self.scan_dependency(dep, false);
+                    if dep_allowed(dep) {
+                        self.scan_dependency(dep, false);
+                    }
                 }
             }
         });
@@ -748,9 +778,11 @@ pub(crate) fn dependency_may_be_relevant<E: TElement>(
             NormalDependencyInvalidationKind::Element => !already_invalidated_self,
             NormalDependencyInvalidationKind::SlottedElements => element.is_html_slot_element(),
             NormalDependencyInvalidationKind::Parts => element.shadow_root().is_some(),
+            NormalDependencyInvalidationKind::Descendants => {
+                element.first_element_child().is_some() || element.shadow_root().is_some()
+            },
             NormalDependencyInvalidationKind::ElementAndDescendants
-            | NormalDependencyInvalidationKind::Siblings
-            | NormalDependencyInvalidationKind::Descendants => true,
+            | NormalDependencyInvalidationKind::Siblings => true,
         },
     }
 }

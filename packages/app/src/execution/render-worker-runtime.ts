@@ -24,22 +24,14 @@ import { createFullscreenRenderFeature } from '@forgeax/engine-render/authoring'
 import {
   adoptWorkerPublicationMaterials,
   fullscreenRenderFeatureDeclaration,
-  installPublishedLevelPrograms,
   renderGraphCompileCount,
-  retainPublishedLevelAsset,
+  StagedMeshSourceError,
 } from '@forgeax/engine-render/internal';
+import type {
+  BundlerOptions,
+  RendererHostAssembly,
+} from '@forgeax/engine-render/internal/host-contract';
 import { createRhiDebugError, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
-import {
-  type RhiCommandCounts,
-  readRhiCommandCounts,
-  subtractRhiCommandCounts,
-  webGpuPipelineCreationCount,
-} from '@forgeax/engine-rhi-webgpu';
-import {
-  type BundlerOptions,
-  constructRuntimeRendererHost,
-  type RendererHostAssembly,
-} from '@forgeax/engine-runtime/internal/renderer-host';
 import { stagePublicationShaders } from '@forgeax/engine-runtime/internal/shader-publication';
 import { bindLoadProgressScope } from '@forgeax/engine-types';
 import {
@@ -48,15 +40,14 @@ import {
   configurationApplyResponse,
   staleConfiguration,
 } from '../configuration-apply';
-import { freezeConfiguration } from '../configuration-data';
-import type { EngineStartupPlan } from '../configuration-types';
+import type { EngineStartupPlan } from '../configuration-core';
+import { freezeConfiguration } from '../configuration-core';
 import {
   createRhiCapture,
-  createRhiInstrumentation,
   type RhiCapture,
   type RhiRemoteCaptureCompletion,
 } from '../internal/rhi-capture';
-import { attachWorkerRhiRecorder } from '../internal/worker-rhi-capture';
+import { attachWorkerRendererRecorder } from '../internal/worker-renderer-recorder';
 import { DEFAULT_LEVEL_WORK_SLICE_MS } from '../levels/app-level-owner';
 import { type PreparedExecutionBootstrap, prepareBootstrapEntry } from './bootstrap-entry';
 import type {
@@ -79,7 +70,6 @@ import {
 import { RenderClosedLevelRows } from './render-closed-level-rows';
 import { RenderLevelDeviceWork } from './render-level-device-work';
 import { RenderMeshResidency } from './render-mesh-residency';
-import { postRenderWorkerMessage, renderPresentation } from './render-worker-presentation';
 import type {
   CompletedMeshConsumption,
   RenderWorkerInput,
@@ -87,6 +77,15 @@ import type {
   SubmittedFeatureReceipt,
 } from './render-worker-protocol';
 import { createRenderWorkerTaskTurns, yieldRenderWorkerTaskTurn } from './render-worker-task-turn';
+import {
+  createKernelPublishedRendererAdapter,
+  type PublishedLevelHost,
+} from './worker-published-kernel-bridge';
+import {
+  type ConstructWorkerRendererHostParams,
+  constructWorkerRendererHost,
+  type WorkerRendererHostBundlerOptions,
+} from './worker-renderer-host';
 
 const discardSettlement = (): undefined => undefined;
 
@@ -137,21 +136,17 @@ export class RenderDrawTiming {
   private previousEndedAt: number | undefined;
   private startedAt = 0;
   private graphCompilesAtStart = 0;
-  private pipelineCreationsAtStart = 0;
-  private presentationWait = 0;
   intervalMs: number | undefined;
   awaitMs = 0;
   queuedMs = 0;
   stallReason: RenderStallReason | undefined;
   cpuMs = 0;
   graphCompiles = 0;
-  pipelineCreations = 0;
 
   constructor(
     private readonly sources: {
       readonly now: () => number;
       readonly graphCompiles: () => number;
-      readonly pipelineCreations: () => number;
     },
   ) {}
 
@@ -170,31 +165,23 @@ export class RenderDrawTiming {
     this.previousStartedAt = startedAt;
     this.intervalMs = prevStart === undefined ? undefined : startedAt - prevStart;
     this.awaitMs = roundTimingMs(arrivedAt - prevEnd);
-    const prevPresWait = this.presentationWait;
-    this.presentationWait = 0;
-    this.queuedMs = roundTimingMs(startedAt - Math.max(arrivedAt, prevEnd) + prevPresWait);
+    this.queuedMs = roundTimingMs(startedAt - Math.max(arrivedAt, prevEnd));
     this.stallReason =
       prevStart === undefined
         ? undefined
         : renderStallReason(
-            prevEnd - prevStart - prevPresWait,
+            prevEnd - prevStart,
             this.awaitMs,
             this.queuedMs,
             message.engineCreditWaitMs ?? 0,
             message.engineUpdateMs ?? 0,
           );
     this.graphCompilesAtStart = this.sources.graphCompiles();
-    this.pipelineCreationsAtStart = this.sources.pipelineCreations();
-  }
-
-  resumedPresentation(waitBeganAt: number): void {
-    this.presentationWait = this.sources.now() - waitBeganAt;
   }
 
   submit(): void {
-    this.cpuMs = roundTimingMs(this.sources.now() - this.startedAt - this.presentationWait);
+    this.cpuMs = roundTimingMs(this.sources.now() - this.startedAt);
     this.graphCompiles = this.sources.graphCompiles() - this.graphCompilesAtStart;
-    this.pipelineCreations = this.sources.pipelineCreations() - this.pipelineCreationsAtStart;
   }
 
   end(): void {
@@ -332,6 +319,7 @@ import type {
   ExecutionGeometryObservationResult,
   ExecutionHdrObservationResult,
 } from './types';
+import { readLocalGiDiagnostics } from './worker-configuration-bridge';
 import { serializableDetail, workerError } from './worker-error';
 
 class RenderWorkerControlBoundary {
@@ -372,11 +360,9 @@ class RenderWorkerControlBoundary {
   }
 }
 
-const nativeScope = globalThis as unknown as { close(): void };
-const scope = {
-  postMessage: (message: RenderWorkerOutput, transfer?: Transferable[]) =>
-    postRenderWorkerMessage(message, transfer),
-  close: () => nativeScope.close(),
+const scope = globalThis as unknown as {
+  postMessage(message: RenderWorkerOutput, transfer?: Transferable[]): void;
+  close(): void;
 };
 let renderer: Renderer | undefined;
 let meshResidency: RenderMeshResidency | undefined;
@@ -391,10 +377,7 @@ let taskClient: TaskClient | undefined;
 const drawTiming = new RenderDrawTiming({
   now: () => performance.now(),
   graphCompiles: renderGraphCompileCount,
-  pipelineCreations: webGpuPipelineCreationCount,
 });
-/** RHI command counts at the previous submitted frame; per-frame counts are the difference. */
-let previousCommandCounts: RhiCommandCounts | undefined;
 let inspectionWorldIdentity: string | undefined;
 let unsubscribeRenderer: (() => void) | undefined;
 let readyAnnounced = false;
@@ -430,6 +413,8 @@ let completing: Promise<void> = Promise.resolve();
 // predecessor's credit, never after the predecessor's held retirement.
 let crediting: Promise<void> = Promise.resolve();
 let attachment: RecorderAttachment | undefined;
+/** Set when the recorder attaches to the kernel's own WebGPU device and wraps no RHI. */
+let recorderDeviceObserver: ConstructWorkerRendererHostParams['gpuDeviceObserver'];
 let capture: RhiCapture | undefined;
 let captureBoundary: ReturnType<RecorderAttachment['frameBoundary']> | undefined;
 interface CaptureDrawTransaction {
@@ -600,7 +585,8 @@ function inspectRendererDiagnostics():
       frameId: inspection.frame.frameId,
       capabilities: {
         backendKind: inspection.capabilities.backendKind,
-        compute: inspection.capabilities.compute,
+        compute:
+          inspection.capabilities.compute ?? inspection.capabilities.backendKind === 'webgpu',
         storageBuffer: inspection.capabilities.storageBuffer,
       },
       ...(inspection.limits === undefined ? {} : { limits: inspection.limits }),
@@ -618,7 +604,6 @@ function fail(message: FailureMessage, cause: unknown): void {
   if (failed) return;
   failed = true;
   viewportHit?.controller.abort();
-  renderPresentation()?.stop();
   activePreparationAbort?.abort();
   invalidateCaptureRequests();
   terrainReceipts.clear();
@@ -831,6 +816,7 @@ async function completeFrame(
           owned.add(meshConsumption.bindings.buffer);
         transfers = Array.from(owned);
       }
+      const completedGi = readLocalGiDiagnostics(renderer);
       scope.postMessage(
         {
           kind: 'completed',
@@ -850,11 +836,17 @@ async function completeFrame(
           ...(featureTextureReadbacks === undefined ? {} : { featureTextureReadbacks }),
           ...(featureTextureReadbackError === undefined ? {} : { featureTextureReadbackError }),
           ...(meshConsumption === undefined ? {} : { meshConsumption }),
+          ...(completedGi === undefined ? {} : { gi: completedGi }),
           frame,
         },
         transfers,
       );
-      hostPort?.postMessage({ kind: 'render-complete', epoch: message.publication.epoch, frame });
+      hostPort?.postMessage({
+        kind: 'render-complete',
+        epoch: message.publication.epoch,
+        frame,
+        ...(completedGi === undefined ? {} : { gi: completedGi }),
+      });
     };
     publishCompletion();
     // The Host may admit the next frame now; its draw can arrive during a
@@ -1008,7 +1000,6 @@ async function receiveDispose(): Promise<void> {
   terrainReceipts.clear();
   shuttingDown = true;
   viewportHit?.controller.abort();
-  renderPresentation()?.stop();
   pendingClosedLevelRows.length = 0;
   closedLevelTurns.dispose();
   activePreparationAbort?.abort();
@@ -1173,7 +1164,8 @@ function receiveConfiguration(message: ConfigurationApplyRequest): void {
         }
       : applyRenderConfiguration(renderer, message.plan);
   if (result.ok) currentConfiguration = message.plan;
-  scope.postMessage(configurationApplyResponse(message, result));
+  const gi = result.ok ? readLocalGiDiagnostics(renderer) : undefined;
+  scope.postMessage(configurationApplyResponse(message, result, gi));
 }
 
 function receiveBounds(message: Extract<RenderWorkerInput, { kind: 'bounds' }>): void {
@@ -1293,24 +1285,13 @@ function adoptInitPolicies(message: InitMessage): void {
   gpuPassTimingSkippedFrames = 0;
 }
 
-function recorderRendererOptions(
-  recorder: RecorderAttachment | undefined,
-): Pick<RendererOptions, 'rhi' | 'rhiInstrumentation'> {
-  if (recorder === undefined) return {};
-  return {
-    rhi: recorder.backend.rhi,
-    rhiInstrumentation: {
-      ...createRhiInstrumentation(recorder),
-      onFrameBoundary: () => {
-        const current = attachment;
-        if (current === undefined) return;
-        const captureGeneration = current.captureGeneration;
-        if (current.isRecordingCapture(captureGeneration))
-          trackRecordingBoundary(captureGeneration);
-        captureBoundary = current.frameBoundary();
-      },
-    },
-  };
+/** A frame's commands were submitted: count it for an open capture and close the tape. */
+function recorderFrameBoundary(): void {
+  const current = attachment;
+  if (current === undefined) return;
+  const captureGeneration = current.captureGeneration;
+  if (current.isRecordingCapture(captureGeneration)) trackRecordingBoundary(captureGeneration);
+  captureBoundary = current.frameBoundary();
 }
 
 function initRendererOptions(
@@ -1318,7 +1299,6 @@ function initRendererOptions(
   prepared: PreparedExecutionBootstrap,
 ): RendererOptions {
   return {
-    ...recorderRendererOptions(attachment),
     publicationSource: message.identity,
     ...(taskClient === undefined ? {} : { tasks: taskClient }),
     maxRenderShortSide: message.startup?.settings.rendering?.view?.maxRenderShortSide ?? 0,
@@ -1343,9 +1323,10 @@ function initBundlerOptions(message: InitMessage): BundlerOptions {
 }
 
 function isDeviceLostLifecycle(error: SerializedRenderError): boolean {
+  if (!readyAnnounced || renderer?.state() !== 'device-lost') return false;
+  if ((error.code as string) === 'device-lost') return true;
   const detail = error.detail;
   return (
-    readyAnnounced &&
     error.code === 'device-operation-failed' &&
     typeof detail === 'object' &&
     detail !== null &&
@@ -1355,8 +1336,7 @@ function isDeviceLostLifecycle(error: SerializedRenderError): boolean {
     typeof detail.cause === 'object' &&
     detail.cause !== null &&
     'code' in detail.cause &&
-    detail.cause.code === 'device-lost' &&
-    renderer?.state() === 'device-lost'
+    detail.cause.code === 'device-lost'
   );
 }
 
@@ -1480,6 +1460,21 @@ function createFeatureSynchronizer(
   };
 }
 
+function notifyKernelDeviceAdmitted(message: InitMessage, activeRenderer: Renderer): void {
+  if (message.startup?.rendering.profile.renderPath !== 'forward' || failed || shuttingDown) {
+    return;
+  }
+  const inspection = activeRenderer.inspect();
+  if (inspection.capabilities.backendKind !== 'webgpu') return;
+  const maxSampledTexturesPerShaderStage = inspection.limits?.maxSampledTexturesPerShaderStage;
+  scope.postMessage({
+    kind: 'device-admitted',
+    identity: message.identity,
+    capabilities: inspection.capabilities,
+    ...(maxSampledTexturesPerShaderStage === undefined ? {} : { maxSampledTexturesPerShaderStage }),
+  });
+}
+
 async function receiveInit(message: InitMessage): Promise<void> {
   if (renderer !== undefined || busy) throw new Error('Duplicate Render Worker initialization');
   busy = true;
@@ -1494,8 +1489,11 @@ async function receiveInit(message: InitMessage): Promise<void> {
     message.startup,
   );
   if (!prepared.ok) throw prepared.error;
+  recorderDeviceObserver = undefined;
   if (message.rhiCapture === true) {
-    attachment = await attachWorkerRhiRecorder();
+    const recorder = attachWorkerRendererRecorder(message.canvas, recorderFrameBoundary);
+    attachment = recorder.attachment;
+    recorderDeviceObserver = recorder.observer;
     capture = createRhiCapture(attachment);
   }
   const staged = stagedShaderCatalog;
@@ -1504,32 +1502,54 @@ async function receiveInit(message: InitMessage): Promise<void> {
     staged !== undefined && staged.url === message.shaderManifestUrl
       ? await staged.ready
       : undefined;
-  const constructed = await constructRuntimeRendererHost(
-    canvas,
-    initRendererOptions(message, prepared.value),
-    {
-      ...initBundlerOptions(message),
-      ...(admittedShaderCatalog === undefined ? {} : { admittedShaderCatalog }),
-      ...(message.startup?.rendering.profile.renderPath !== 'forward'
+  const rendererOptions = initRendererOptions(message, prepared.value);
+  const onDeviceAdmitted: NonNullable<WorkerRendererHostBundlerOptions>['onDeviceAdmitted'] = ({
+    caps,
+    limits,
+  }) => {
+    if (caps.backendKind !== 'webgpu' || failed || shuttingDown) return;
+    const maxSampledTexturesPerShaderStage = limits.maxSampledTexturesPerShaderStage;
+    scope.postMessage({
+      kind: 'device-admitted',
+      identity: message.identity,
+      capabilities: caps,
+      ...(maxSampledTexturesPerShaderStage === undefined
         ? {}
-        : {
-            onDeviceAdmitted({ caps, limits }) {
-              if (caps.backendKind !== 'webgpu' || failed || shuttingDown) return;
-              const maxSampledTexturesPerShaderStage = limits.maxSampledTexturesPerShaderStage;
-              scope.postMessage({
-                kind: 'device-admitted',
-                identity: message.identity,
-                capabilities: caps,
-                ...(maxSampledTexturesPerShaderStage === undefined
-                  ? {}
-                  : { maxSampledTexturesPerShaderStage }),
-              });
-            },
-          }),
-    },
-  );
-  if (!constructed.ok) throw constructed.error;
-  const activeRenderer = constructed.value.renderer;
+        : { maxSampledTexturesPerShaderStage }),
+    });
+  };
+  const bundler: WorkerRendererHostBundlerOptions = {
+    ...initBundlerOptions(message),
+    ...(admittedShaderCatalog === undefined ? {} : { admittedShaderCatalog }),
+    ...(message.startup?.rendering.profile.renderPath !== 'forward' ? {} : { onDeviceAdmitted }),
+  };
+  const constructed = await constructWorkerRendererHost({
+    canvas: message.canvas,
+    rendererOptions,
+    gpuStub: message.gpuStub,
+    rhiCapture: message.rhiCapture,
+    bundler,
+    ...(recorderDeviceObserver === undefined ? {} : { gpuDeviceObserver: recorderDeviceObserver }),
+    water: prepared.value.water,
+  });
+  let activeRenderer = constructed.renderer;
+  let levelHost: PublishedLevelHost | undefined;
+  if (constructed.architecture === 'kernel' && constructed.kernelHost !== undefined) {
+    const adapted = createKernelPublishedRendererAdapter({
+      baseRenderer: constructed.renderer,
+      assets: constructed.assets,
+      identity: message.identity,
+      dynamicGeometryMeshBudgetBytes: message.dynamicGeometryMeshBudgetBytes,
+      gpuDevice: constructed.gpuDevice,
+      features: prepared.value.features,
+      water: prepared.value.water,
+    });
+    activeRenderer = adapted.renderer;
+    levelHost = adapted.levelHost;
+  }
+  if (constructed.architecture === 'kernel') {
+    notifyKernelDeviceAdmitted(message, activeRenderer);
+  }
   renderer = activeRenderer;
   publicationIdentity = message.identity;
   meshResidency = new RenderMeshResidency(activeRenderer, message.identity, (message) =>
@@ -1540,16 +1560,19 @@ async function receiveInit(message: InitMessage): Promise<void> {
     message.identity,
     message.worldIdentity,
     (asset) => {
-      const retained = retainPublishedLevelAsset(activeRenderer, message.identity, asset);
-      return retained.ok ? retained.value : undefined;
+      const retained = levelHost?.retainAsset(message.identity, asset);
+      return retained?.ok ? retained.value : undefined;
     },
-    (programs) => installPublishedLevelPrograms(activeRenderer, programs),
+    (programs) => {
+      if (levelHost !== undefined) levelHost.installPrograms(programs);
+      else throw new StagedMeshSourceError({ reason: 'native-bridge-unavailable' });
+    },
   );
   levelDeviceWork = new RenderLevelDeviceWork(
-    activeRenderer,
     closedLevelRows,
     (receipt) => scope.postMessage(receipt),
     scheduleClosedLevelRows,
+    levelHost?.prepareLevel,
   );
   unsubscribeRenderer = activeRenderer.subscribe(
     createRendererErrorListener(createInitFailureContext(message)),
@@ -1561,10 +1584,7 @@ async function receiveInit(message: InitMessage): Promise<void> {
     message.featureReadOnlyDepthBatchDiagnostic,
   );
   if (failed || shuttingDown) return;
-  synchronizeFeatures = createFeatureSynchronizer(
-    constructed.value.featureHost,
-    prepared.value.features,
-  );
+  synchronizeFeatures = createFeatureSynchronizer(constructed.featureHost, prepared.value.features);
   busy = false;
   const inspection = activeRenderer.inspect();
   if (failed || shuttingDown) return;
@@ -1573,6 +1593,7 @@ async function receiveInit(message: InitMessage): Promise<void> {
     deviceGeneration: inspection.frame.deviceGeneration,
     capabilities: inspection.capabilities,
     ...(inspection.limits === undefined ? {} : { limits: inspection.limits }),
+    gi: inspection.gi,
   });
   readyAnnounced = true;
 }
@@ -1748,12 +1769,6 @@ function postSubmitted(
 ): void {
   drawTiming.submit();
   const drawIntervalMs = drawTiming.intervalMs;
-  const commandCounts = readRhiCommandCounts();
-  const rhiCommands =
-    previousCommandCounts === undefined
-      ? undefined
-      : subtractRhiCommandCounts(commandCounts, previousCommandCounts);
-  previousCommandCounts = commandCounts;
   const submittedFrame = withFrameReceiptEvidence(
     {
       kind: 'frame-submitted',
@@ -1766,7 +1781,6 @@ function postSubmitted(
       renderAwaitMs: drawTiming.awaitMs,
       renderQueuedMs: drawTiming.queuedMs,
       renderGraphCompiles: drawTiming.graphCompiles,
-      renderPipelineCreations: drawTiming.pipelineCreations,
       ...(message.engineUpdateMs === undefined ? {} : { engineUpdateMs: message.engineUpdateMs }),
       ...(message.engineCreditWaitMs === undefined
         ? {}
@@ -1774,7 +1788,6 @@ function postSubmitted(
       ...(drawTiming.stallReason === undefined
         ? {}
         : { renderStallReason: drawTiming.stallReason }),
-      ...(rhiCommands === undefined ? {} : { rhiCommands }),
       publicationBytes: renderPublicationBytes(message.publication),
       ...(receipt.editorAssistance === undefined
         ? {}
@@ -1830,28 +1843,6 @@ async function deliverGeometryObservation(
   if (geometryRequest === geometry) geometryRequest = undefined;
 }
 
-function drawOnBrowserTurn(
-  presentation: NonNullable<ReturnType<typeof renderPresentation>>,
-  frameRenderer: Renderer,
-  input: Parameters<Renderer['draw']>[0],
-  captureDraw: CaptureDrawTransaction | undefined,
-): ReturnType<Renderer['draw']> | undefined | Promise<ReturnType<Renderer['draw']> | undefined> {
-  const waitBeganAt = performance.now();
-  const scheduled = presentation.run(() => {
-    drawTiming.resumedPresentation(waitBeganAt);
-    if (failed || shuttingDown) return undefined;
-    const previousCaptureDraw = activeCaptureDraw;
-    activeCaptureDraw = captureDraw;
-    try {
-      return frameRenderer.draw(input);
-    } finally {
-      if (activeCaptureDraw === captureDraw) activeCaptureDraw = previousCaptureDraw;
-    }
-  });
-  scheduleClosedLevelRows();
-  return scheduled;
-}
-
 function failDrawRecording(captureDraw: CaptureDrawTransaction | undefined, cause: unknown): void {
   if (failed || shuttingDown) return;
   failCaptureDraw(captureDraw);
@@ -1900,20 +1891,15 @@ async function receiveDraw(message: DrawMessage): Promise<void> {
     );
     const captureDraw = attachment === undefined ? undefined : { recordingGenerations: [] };
     let draw: ReturnType<Renderer['draw']> | undefined;
-    const presentation = renderPresentation();
-    if (presentation !== undefined) {
-      draw = await drawOnBrowserTurn(presentation, frameRenderer, input, captureDraw);
-    } else {
-      const previousCaptureDraw = activeCaptureDraw;
-      activeCaptureDraw = captureDraw;
-      try {
-        draw =
-          renderTaskYield === 'features'
-            ? await drawScheduledPublication(frameRenderer, input)
-            : frameRenderer.draw(input);
-      } finally {
-        if (activeCaptureDraw === captureDraw) activeCaptureDraw = previousCaptureDraw;
-      }
+    const previousCaptureDraw = activeCaptureDraw;
+    activeCaptureDraw = captureDraw;
+    try {
+      draw =
+        renderTaskYield === 'features'
+          ? await drawScheduledPublication(frameRenderer, input)
+          : frameRenderer.draw(input);
+    } finally {
+      if (activeCaptureDraw === captureDraw) activeCaptureDraw = previousCaptureDraw;
     }
     if (draw === undefined) return;
     if (!draw.ok) {
@@ -1974,9 +1960,6 @@ let closedLevelScheduled = false;
 
 function closedLevelTurnAvailable(): boolean {
   if (shuttingDown || failed) return false;
-  // A presentation waiting on a native turn has not started recording. A
-  // queued publication fills transport credit but does not occupy the device.
-  if (renderPresentation()?.waiting === true) return unretiredReceipts < renderPipelineCapacity;
   return drawing === undefined && framesInFlight < renderPipelineCapacity;
 }
 

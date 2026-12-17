@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { booleanSolids } from '../../../src/brep/boolean';
+import { booleanSolids } from '../../../src/brep/ops';
 import { box, cylinder } from '../../../src/brep/build';
 import { quadrangulate } from '../../../src/brep/quad';
 import { renderShape } from '../../brep-kit/index.ts';

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import type { Soup } from '../compute/boolean-ts';
 import { TriangleBvh } from '../compute/bvh';
-import { type Soup, signedDeviation } from '../compute/mesh-query';
 import type { Tuple3 } from '../geom';
+import { signedDeviation } from './helpers/test-only-kernel-wrappers';
 
 function maxUnsignedDistance(from: Soup, to: Soup): number {
   const bvh = new TriangleBvh(to.points, to.corners);

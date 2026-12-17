@@ -28,13 +28,13 @@ import type { EntityHandle } from '@forgeax/engine-ecs';
 
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 
-import { VideoPlayer, VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-graphics-extras';
-import type { VideoSourceProvider } from '@forgeax/engine-graphics-extras';
+import { VideoPlayer, VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-assets-runtime';
+import type { VideoSourceProvider } from '@forgeax/engine-assets-runtime';
 import { Transform } from '@forgeax/engine-scene';
 
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { perspective } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
@@ -138,7 +138,7 @@ void bootstrap(canvas);
 
 export async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   try {
-    const constructed = await constructRuntimeRendererHost(target, {}, forgeaxBundlerAdapter());
+    const constructed = await createKernelCompatRenderer(target, { bundler: forgeaxBundlerAdapter() });
     if (!constructed.ok) throw constructed.error;
     const { renderer, assets } = constructed.value;
     const rendererErrorCodes: string[] = [];

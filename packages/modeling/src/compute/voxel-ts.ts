@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { type RustFxemVoxelOp, rustFxemVoxelJob } from '@forgeax/modeling-kernel';
+import { type RustFxemVoxelOp, rustFxemVoxelJob } from '@forgeax/modeling-kernel/poly';
 import { fullOpErrorToModelingError } from '../bevel';
 import { type ModelingError, modelingError } from '../errors';
 import type { Tuple3 } from '../geom';

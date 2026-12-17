@@ -45,7 +45,7 @@ const HEIGHT_SRC_PATH = resolve(TEXTURES_DIR, 'bricks2_disp.jpg');
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(
     `[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -142,7 +142,7 @@ if (!existsSync(DIFFUSE_SRC_PATH) || !existsSync(NORMAL_SRC_PATH) || !existsSync
 
 const { World } = await import('@forgeax/engine-ecs');
 const { decodeImageFromFile } = await import('@forgeax/engine-image/decode-image-from-file');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Camera, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 
@@ -178,7 +178,7 @@ const MANIFEST_URL = processShaderManifestUrl(DEMO_MANIFEST_PATH);
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas, { bundler: { shaderManifestUrl: MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

@@ -1,12 +1,11 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { quat, type Vec3Like, vec3 } from '@forgeax/engine-math';
-import type { PreparedPath } from '@forgeax/engine-path';
+import type { PreparedPath } from '@forgeax/engine-navigation/path';
 import { ChildOf } from '@forgeax/engine-scene';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { AnimationBindingError, SplineIKError } from './errors';
 import { skeletalMotionWriterEntities } from './skeletal-motion';
 import { SkeletonPose } from './skeleton-pose';
-import { AnimationBindingError } from './solver-errors';
-import { SplineIKError } from './spline-ik-errors';
 import { SplineCurveSampler } from './spline-ik-sampling';
 
 export interface SplineIKControls {

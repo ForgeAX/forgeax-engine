@@ -5,7 +5,7 @@
   "type": "module",
   "license": "Apache-2.0",
   "sideEffects": false,
-  "description": "Realm-neutral ForgeAX audio: ECS components, tick/plugin, backend protocol, POD clips, and closed Host intent transport.",
+  "description": "ECS audio, Host Web Audio playback, and asset import entries for ForgeAX.",
   "exports": {
     "./internal": {
       "types": "./dist/internal.d.ts",
@@ -14,6 +14,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
+    },
+    "./webaudio": {
+      "types": "./dist/webaudio/index.d.ts",
+      "import": "./dist/webaudio/index.mjs"
+    },
+    "./importer": {
+      "types": "./dist/importer/index.d.ts",
+      "import": "./dist/importer/index.mjs"
     },
     "./package.json": "./package.json"
   },
@@ -29,7 +37,8 @@
   "scripts": {
     "build": "tsup",
     "test": "vitest run",
-    "typecheck": "tsc -b"
+    "typecheck": "tsc -b",
+    "test:browser": "vitest run --config vitest.browser.config.ts"
   },
   "dependencies": {
     "@forgeax/engine-assets-runtime": "workspace:*",
@@ -59,8 +68,12 @@
       },
       "spike-report": {
         "enabled": false,
-        "reason": "not a spike package; this is a production MVP per plan-strategy D-1 (dual-package split)"
+        "reason": "Production audio package."
       }
     }
+  },
+  "devDependencies": {
+    "@forgeax/engine-import": "workspace:*",
+    "@forgeax/engine-pack": "workspace:*"
   }
 }

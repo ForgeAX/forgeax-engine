@@ -9,12 +9,26 @@
     "outDir": "./dist",
     "rootDir": "./src",
     "tsBuildInfoFile": "./dist/.tsbuildinfo",
-    "types": ["@webgpu/types", "node"]
+    "types": [
+      "@webgpu/types",
+      "node"
+    ]
   },
-  "include": ["src/**/*"],
+  "include": [
+    "src/**/*"
+  ],
   "references": [
-    { "path": "../pack" },
-    { "path": "../types" },
-    { "path": "../naga" }
+    {
+      "path": "../pack"
+    },
+    {
+      "path": "../shader"
+    },
+    {
+      "path": "../types"
+    },
+    {
+      "path": "../render-wasm"
+    }
   ]
 }

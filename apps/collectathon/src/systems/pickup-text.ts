@@ -5,7 +5,7 @@ import { CoreCollectOrder } from '../system-order';
 // Two-phase per frame:
 //   (1) Read PickupSignal[] (written by core-collect the same frame). For each
 //       signal, spawn a world-space GlyphText "+1" entity at the Core's last-known
-//       world position, scoped to the Play state (despawnOnExit). Track it in a
+//       world position, scoped to the current Play run. Track it in a
 //       closure Map for lifecycle animation.
 //   (2) Iterate the tracked text entities: decrement remaining life, raise pos y
 //       upward at ~1.5 m/s (bubble animation), despawn when life expires.
@@ -21,12 +21,10 @@ import { CoreCollectOrder } from '../system-order';
 // + despawn lifecycle. The Map tracks remaining life; state-scoped despawn on
 // Play exit cleans up stale handles automatically.
 
-import type { EntityHandle, System, World } from '@forgeax/engine-ecs';
+import type { EntityHandle, System, World, WorldScope } from '@forgeax/engine-ecs';
 import { defineSystem } from '@forgeax/engine-ecs';
 import { GlyphText } from '@forgeax/engine-render/authoring';
 import { Transform } from '@forgeax/engine-scene';
-import type { StateToken } from '@forgeax/engine-state';
-import { despawnOnExit } from '@forgeax/engine-state';
 
 import { PICKUP_SIGNAL_KEY } from '../resources';
 import { readDt } from './frame-time';
@@ -38,19 +36,10 @@ const TEXT_LIFETIME = 0.8;
 /** World-space font size for the "+1" label (metres). */
 const FONT_SIZE = 0.15;
 
-/**
- * Build the pickup-text system bound to the MSDF font handle + the Play state
- * token. Factory form mirrors the other gameplay systems -- the closure Map
- * holds active text entity handles and their remaining lifetimes.
- *
- * @param fontHandle shared FontAsset handle (minted by main.ts after
- *   assets.load). When undefined, the system is a no-op
- *   (no font available -- graceful degradation without crashing).
- * @param gameState the GameState token for Play-scoped despawnOnExit.
- */
+/** Active text belongs to the current Play run until it expires. */
 export function createPickupTextSystem(
   fontHandle: AssetHandle<'font'>,
-  gameState: StateToken,
+  run: WorldScope,
 ): System<readonly []> {
   const active: Map<EntityHandle, number> = new Map();
 
@@ -65,7 +54,7 @@ export function createPickupTextSystem(
       if (world.hasResource(PICKUP_SIGNAL_KEY)) {
         const signals = world.getResource(PICKUP_SIGNAL_KEY);
         for (const s of signals) {
-          const e = world
+          const e = run
             .spawn(
               {
                 component: Transform,
@@ -82,7 +71,6 @@ export function createPickupTextSystem(
               },
             )
             .unwrap();
-          despawnOnExit(world, e, gameState, 'Play');
           active.set(e, TEXT_LIFETIME);
         }
         world.insertResource(PICKUP_SIGNAL_KEY, []);

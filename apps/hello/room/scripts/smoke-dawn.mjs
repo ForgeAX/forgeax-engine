@@ -52,7 +52,7 @@ const BASELINE_PATH = resolve(here, 'baseline.png');
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(
     `[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -139,10 +139,8 @@ const mockCanvas = {
 
 // --- 3. Drive engine ECS path (SceneAsset 1-line instantiate; w24 + w25) ----
 
-import { readFileSync as readFileSyncFs } from 'node:fs';
-
 const { createWorldContext, World } = await import('@forgeax/engine-ecs');
-  const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+  const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { Materials, renderComponentsPlugin } = await import('@forgeax/engine-render');
 const { scenePlugin } = await import('@forgeax/engine-scene');
   const {
@@ -157,13 +155,10 @@ const { AssetGuid } = await import('@forgeax/engine-pack/guid');
 const ROOM_PACK_PATH = resolve(here, '..', 'assets', 'room.pack.json');
 const ROOM_SCENE_GUID = '6498c168-6c36-55ae-aa5a-9ed01836ff62';
 
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const MANIFEST_URL = `data:application/octet-stream;base64,${readFileSyncFs(MANIFEST_PATH).toString('base64')}`;
-
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;

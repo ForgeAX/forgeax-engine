@@ -338,7 +338,7 @@ function riverConvexesWithBake(
     !convexes ||
     !topCaps ||
     !lineage ||
-    (lineage.version !== 'water-river-bake/1' && lineage.version !== 'water-river-bake/2') ||
+    lineage.version !== 'water-river-bake/2' ||
     lineage.textureRevision === undefined ||
     lineage.sourceBodyGuid.toLowerCase() !== source.sourceBodyGuid.toLowerCase() ||
     lineage.sourceBodyGeneration !== source.bodyGeneration ||

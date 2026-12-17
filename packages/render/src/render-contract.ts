@@ -3,32 +3,25 @@ import type { World } from '@forgeax/engine-ecs';
 import type { RenderReadLease } from '@forgeax/engine-ecs/projection';
 import type { Vec3 } from '@forgeax/engine-math';
 import type { ProfileFrameToken, Profiler } from '@forgeax/engine-profiler';
+import type { Result, TextureFormat } from '@forgeax/engine-types';
 import type {
-  ColorValueDomain,
-  RenderGraphError,
-  RenderGraphGenerationAllocationInspection,
-  RenderGraphResourceAllocationInspection,
-} from '@forgeax/engine-render-graph';
-import type {
-  BindGroupLayout,
-  Buffer,
-  Result,
   RhiCanvasSurfacePresentationProof,
   RhiCanvasTarget,
   RhiCaps,
-  RhiCommandEncoder,
-  RhiDevice,
   RhiError,
-  RhiInstance,
-  RenderPipeline as RhiRenderPipeline,
-  Sampler,
-  Texture,
-  TextureFormat,
-  TextureView,
-} from '@forgeax/engine-rhi';
-import type { SkinError } from '@forgeax/engine-skinning';
+} from '@forgeax/engine-types/internal/rhi';
+
+type BindGroupLayout = GPUBindGroupLayout;
+type Buffer = GPUBuffer;
+type RhiCommandEncoder = GPUCommandEncoder;
+type RhiDevice = GPUDevice;
+type RhiRenderPipeline = GPURenderPipeline;
+type Sampler = GPUSampler;
+type Texture = GPUTexture;
+type TextureView = GPUTextureView;
+
+import type { SkinError } from '@forgeax/engine-geometry/skinning';
 import type { AssetHandle, ImageError } from '@forgeax/engine-types';
-import type { RhiBackendInstrumentation } from './assembly/backend-contract.js';
 import type { CloudLayerInspection } from './cloud/inspection.js';
 import type { AmbientOcclusionData } from './components/ambient-occlusion.js';
 import type { BarrelDistortionData } from './components/barrel-distortion.js';
@@ -46,15 +39,43 @@ import type { LensFlareSnapshot } from './components/lens-flare.js';
 import type { LightShaftsSnapshot } from './components/light-shafts.js';
 import type { ScreenSpaceReflectionData } from './components/screen-space-reflection.js';
 import type { EnvironmentInspection } from './environment/inspection.js';
-import type { GpuDrivenPreparationError } from './errors/gpu-driven.js';
 import type { RecoveryOutcome, RecoveryPhase } from './errors/recover.js';
 import type { RenderError } from './errors/render.js';
+import type { WaterMeshSourceUnavailableError } from './errors/water-mesh.js';
 import type {
   DepthOfFieldParams,
   DepthOfFieldRequestFailure,
 } from './features/depth-of-field/depth-of-field-params.js';
 import type { RenderFeature, RenderFeatureDiagnostics } from './features/types.js';
-import type { PostProcessShaderEntry } from './fullscreen-post-process-pass.js';
+import type {
+  ColorValueDomain,
+  RenderGraphError,
+  RenderGraphGenerationAllocationInspection,
+  RenderGraphResourceAllocationInspection,
+} from './graph-types.js';
+
+export interface PostProcessShaderEntry {
+  readonly chain?: true;
+  readonly vertexLayout?: 'clip-position-color';
+  readonly depthSampleCount?: 1 | 4;
+  readonly source: string;
+  readonly stage?: import('./features/plan').FullscreenRenderFeatureStage;
+  readonly fragmentEntryPoint?: string | undefined;
+  readonly depthOutput?: GPUTextureFormat | undefined;
+  readonly stencilMask?: 'write' | 'test';
+  readonly params?: { readonly byteSize: number; readonly defaultValue: Uint8Array } | undefined;
+  readonly paramsSource?: 'current-view' | undefined;
+  readonly frameParams?: Uint8Array | undefined;
+  readonly reads?:
+    | readonly (
+        | string
+        | { readonly key: string; readonly sampleType?: string; readonly primary?: true }
+      )[]
+    | undefined;
+  readonly usesView?: boolean | undefined;
+  readonly storageBindings?: readonly number[] | undefined;
+}
+
 import type {
   BloomInspection,
   DepthOfFieldInspection,
@@ -124,7 +145,6 @@ import type {
   IblBindingInspection,
   MeshMaterialBindingObservation,
 } from './mesh-material-bindings.js';
-import type { StandardLightingInspection } from './pipeline/standard-lighting/inspection.js';
 import type { AutoExposureInspection } from './pipeline/standard-output/auto-exposure/inspection.js';
 import type { StandardLutState } from './pipeline/standard-output/lut-state.js';
 import type { StandardProfile } from './pipeline/standard-profile.js';
@@ -136,6 +156,7 @@ import type {
   GpuPassTimingPassIdentity,
 } from './record/gpu-pass-timing/index.js';
 import type { VolumeTimingObservation } from './record/gpu-timing.js';
+import type { StandardLightingInspection } from './standard-lighting-inspection.js';
 import type { SurfaceDynamicInputFrame } from './surface/dynamic-input.js';
 import type { TemporalView } from './temporal/view.js';
 import type { VolumetricFogInspection } from './volume/inspection.js';
@@ -236,6 +257,13 @@ export interface CameraSnapshot {
   readonly far: number;
   /** Camera projection variant used by view and shadow matrix builders. */
   readonly projection: CameraProjection;
+  /** Optional OpenXR-style asymmetric frustum tangents used when `projection === 'asymmetric-fov'`. */
+  readonly asymmetricFov?: {
+    readonly tanLeft: number;
+    readonly tanRight: number;
+    readonly tanUp: number;
+    readonly tanDown: number;
+  };
   readonly orthoLeft: number;
   readonly orthoRight: number;
   readonly orthoBottom: number;
@@ -422,24 +450,17 @@ interface RenderPipelineRuntime {
    * declared for topology inspection but do not allocate or copy anything.
    */
   readonly observationCaptureDomains?: readonly FrameObservationDomain[] | undefined;
-  /** Renderer-owned snapshot queue fed by the resolved linear-HDR scene color. */
-  readonly encodeFramebufferSnapshots?:
-    | ((
-        encoder: import('@forgeax/engine-rhi').RhiCommandEncoder,
-        source: import('./targets/framebuffer-snapshot.js').FramebufferSnapshotSource,
-      ) => void)
-    | undefined;
   /** Runtime-owned shader module factory used by built-in graph producers. */
-  readonly shaderModuleFactory?: import('./pipeline-builder').PipelineBuilderShaderModuleFactory;
+  readonly shaderModuleFactory?: (
+    device: RhiDevice,
+    desc: { readonly label?: string | undefined; readonly code: string },
+  ) => Promise<Result<GPUShaderModule, RhiError>>;
   /** Immediate factory used by same-frame built-in producers after runtime warm-up. */
   readonly immediateShaderModuleFactory?: {
     createShaderModule(input: {
       readonly code: string;
       readonly label?: string | undefined;
-    }): import('@forgeax/engine-types').Result<
-      import('@forgeax/engine-rhi').ShaderModule,
-      RhiError
-    >;
+    }): import('@forgeax/engine-types').Result<GPUShaderModule, RhiError>;
   };
   readonly errorRegistry: { fire(error: RendererError): void };
   /** The installed overlay source; the `debug-overlay` pass reads its prepared outcome, never the source. */
@@ -603,10 +624,6 @@ export interface AtmosphereShaderSources {
  * and never reach into AssetRegistry or World.
  */
 export interface VolumetricFogFrameContext {
-  /** Per-frame accepted-owner footprint; omitted for near-plane/unknown projections. */
-  readonly compositeProjectedBounds?:
-    | import('./volume/composite-scissor').VolumeProjectedBounds
-    | undefined;
   readonly additional?: readonly {
     readonly densityTexture: Texture;
     readonly densityView: TextureView;
@@ -658,13 +675,6 @@ export interface RenderPreparationSchedule {
 export interface RenderInspectionOptions<
   K extends keyof RenderInspection = keyof RenderInspection,
 > {
-  readonly pipelineLibrary?: boolean;
-  /** Start/stop an explicit diagnostic route retention scope. */
-  readonly pipelineLibraryCollection?: boolean;
-  readonly pipelineLibraryLimits?: import('@forgeax/engine-rhi').PipelineLibraryLimits;
-  /** Export only recipes a renderer asked for; recipes compiled solely by an imported library are left out. */
-  readonly pipelineLibraryRequestedOnly?: boolean;
-  readonly runtimeRequests?: boolean;
   /** Select fields before producing scene inventories; omission returns the full snapshot. */
   readonly fields?: readonly K[];
 }
@@ -718,6 +728,12 @@ export interface Renderer {
     inputOwnership?: 'received',
     options?: PublishedMeshPreparationOptions,
   ): Promise<Result<PreparedPublishedMeshResidency, RenderPublicationError | MeshResidencyError>>;
+  /**
+   * Prepare what one live MeshRenderer entity draws with (its mesh, materials and their
+   * textures) before its first rendered frame, a Disabled entity included. Returns false when
+   * this renderer cannot prepare the entity ahead, and its first drawn frame prepares it.
+   */
+  prepareEntityResidency(world: World, entity: import('@forgeax/engine-ecs').EntityHandle): boolean;
   /** Prepare a live MeshAsset's GPU buffers before its first rendered frame. */
   prepareMeshResidency(
     world: World,
@@ -1257,6 +1273,16 @@ export interface RenderObservationInspection {
  * or recreate the Renderer; this projection is not a proof of Browser/Dawn
  * execution.
  */
+/** One published asset the receiving registry refused to create or replace. */
+export interface ReceivedAssetRefusal {
+  /** The asset's handle in the publishing World. */
+  readonly sourceHandle: number;
+  readonly kind: string;
+  readonly guid?: string;
+  /** The registry's error code for the refusal. */
+  readonly code: string;
+}
+
 export interface RenderInspection {
   /** Explicit field selection reads this Renderer's built-in program template cache. */
   readonly shaderTemplates?: ReturnType<
@@ -1272,14 +1298,6 @@ export interface RenderInspection {
   readonly debugOverlay?: DebugOverlayInspection;
   /** Detached viewport debug output inspection; present when requested or when the debug-view extension is installed. */
   readonly viewportOutput?: import('./viewport-output-contract').ViewportOutputInspection;
-  readonly pipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryInspection;
-  /** Complete optional Renderer preparation, including native work and CPU source analysis. */
-  readonly backgroundPipelineLibraryState?: 'running' | 'done' | 'failed';
-  /** Included only by an explicit inspect({pipelineLibrary:true}) export request. */
-  readonly pipelineLibraryManifest?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /** Finite action policy used by the accompanying complete export. */
-  readonly pipelineLibraryCollecting?: boolean;
-  readonly pipelineLibraryPolicy?: Required<import('@forgeax/engine-rhi').PipelineLibraryLimits>;
   readonly views?: readonly import('./inspection-types').CameraViewInspection[];
   readonly state: RendererState;
   /** Bounded detached facts for the current or last recovery attempt. */
@@ -1363,6 +1381,18 @@ export interface RenderInspection {
   readonly instanceCollections: readonly InstanceCollectionInspection[];
   /** Standard MeshAsset dynamic-candidate lifecycle facts. */
   readonly dynamicGeometry?: DynamicGeometryInspection;
+  /**
+   * Published assets this receiver's registry refused. A refusal stays listed until a later row
+   * for the same source handle is accepted or the handle is retired. Absent on a renderer that
+   * reads its World directly.
+   */
+  readonly receivedAssets?: { readonly refused: readonly ReceivedAssetRefusal[] };
+  /**
+   * Device memory the kernel accounts to its own meshes, textures, buffers, material uniforms and
+   * acceleration structures. Borrowed textures and graph transients are not counted. Absent when
+   * the kernel does not report it.
+   */
+  readonly deviceMemory?: { readonly kernelBytes: number };
   readonly meshResidency?: {
     /** Publication Mesh storage charged to this receiver's byte budget, including metadata. */
     readonly publication?: {
@@ -1378,7 +1408,18 @@ export interface RenderInspection {
       readonly retiringBytes: number;
     };
   };
-  readonly textureGeneration?: import('./device/texture-generators').TextureGeneratorInspection;
+  readonly textureGeneration?: {
+    readonly reservedBytes: number;
+    readonly groups: readonly {
+      readonly guid: string;
+      readonly world: string;
+      readonly status: 'preparing' | 'queued' | 'generating' | 'ready' | 'failed';
+      readonly acceptedGeneration?: number;
+      readonly candidateGeneration?: number;
+      readonly hasAccepted: boolean;
+      readonly error?: { readonly code: string; readonly expected: string; readonly hint: string };
+    }[];
+  };
   readonly renderScene: RenderSceneInspection;
   /** Detached logical allocation facts for graph-created render targets. */
   readonly renderGraphResourceAllocation?: RenderGraphResourceAllocationInspection;
@@ -1387,7 +1428,7 @@ export interface RenderInspection {
   /** Detached logical allocation facts across graph generations. */
   readonly renderGraphGenerationAllocation?: RenderGraphGenerationAllocationInspection;
   /** Actual current-view Water pass dependencies and resource descriptors; no inferred backend policy. */
-  readonly waterGraph?: import('./water/capabilities').WaterRenderGraphInspection;
+  readonly waterGraph?: import('./water-inspection').WaterRenderGraphInspection;
   readonly reflectionProbes: ReflectionProbeInspection;
   /** Renderer-owned SSR dependency seam; consumer facts are projected from live owners. */
   readonly ssrDependencies: SsrDependenciesInspection;
@@ -1420,8 +1461,8 @@ export interface RenderInspection {
    * Recovery evidence projected from production owners. Graph, residency,
    * submit, and receipt fields are observations, not recovery test fixtures.
    */
-  readonly recoveryEvidence: import('./view-inspection').RecoveryProductionEvidence & {
-    readonly receipts: import('./view-inspection').RecoveryProductionEvidence['submissions'];
+  readonly recoveryEvidence: import('./graph-types').RecoveryProductionEvidence & {
+    readonly receipts: import('./graph-types').RecoveryProductionEvidence['submissions'];
   };
   /**
    * Output-transform facts from the same committed graph and physical surface.
@@ -1433,12 +1474,8 @@ export interface RenderInspection {
   readonly environment: EnvironmentInspection;
   readonly temporal: TemporalInspection;
   readonly dynamicResolution?: import('./pipeline/dynamic-resolution').DynamicResolutionInspection;
-  readonly diffuseGi?:
-    | import('./raytracing/renderer-diffuse').RayDiffuseInspection
-    | import('./raytracing/renderer-irradiance-field').IrradianceFieldInspection
-    | import('./raytracing/renderer-screen-probe').ScreenProbeInspection
-    | import('./raytracing/renderer-baked-field').BakedFieldInspection;
-  readonly probePlacement?: import('./raytracing/renderer-probe-placement').ProbePlacementInspection;
+  /** Detached, structured Global Illumination status (`LumenHwrt` or `'off'`). */
+  readonly gi: import('./inspection-types').GiDiagnostics;
   readonly bloom: BloomInspection;
   /** Candidate/accepted/LKG facts for the single extendedLighting topology. */
   readonly extendedLighting: LightInspection;
@@ -1453,13 +1490,29 @@ export interface RenderInspection {
   readonly depthOfField?: DepthOfFieldInspection;
   /** Bounded renderer-owned LOD/occlusion facts; absent before a candidate frame. */
   readonly lodOcclusion?: LodOcclusionInspection;
+  /** Cloth and flesh pose drawing; absent when no such entity has been seen. */
+  readonly deformation?: import('./inspection-types').DeformationInspection;
+  /** Skin palette blend modes; absent when no skin is active. */
+  readonly skinning?: import('./inspection-types').SkinningInspection;
 }
 
 export interface RasterPassRequestInspection {
   readonly material: string;
   readonly requestedVariant: string | undefined;
-  readonly shader: import('./pipeline-spec-types').PipelineSpec['shader'];
-  readonly attachments: import('./pipeline-spec-types').PipelineSpec['attachments'];
+  readonly shader: {
+    readonly id: string;
+    readonly passKind: string;
+    readonly variantSet: string | undefined;
+    readonly vertexEntry?: string;
+    readonly fragmentEntry?: string;
+    readonly constants?: Readonly<Record<string, number>> | undefined;
+    readonly vertexConstants?: Readonly<Record<string, number>> | undefined;
+  };
+  readonly attachments: {
+    readonly colorFormats: readonly GPUTextureFormat[];
+    readonly depthFormat: GPUTextureFormat | undefined;
+    readonly sampleCount: 1 | 4;
+  };
   readonly layout: string | undefined;
   readonly waterInfoFormat: string | undefined;
   readonly preparing: boolean;
@@ -1560,7 +1613,7 @@ export type RendererError =
   | RenderGraphError
   | ImageError
   | RenderError
-  | GpuDrivenPreparationError
+  | WaterMeshSourceUnavailableError
   | AssetRuntimeError
   | SkinError
   | PostProcessError;
@@ -1647,42 +1700,6 @@ export const RENDER_SCENE_STATE_PHASE_CATALOG = [
 ] as const;
 
 /**
- * GPU-driven production preparation: plan re-derivation on a topology or
- * payload change, main/shadow filtered plans (LOD selection and visibility),
- * and per-light shadow view updates.
- */
-export const RENDER_GPU_DRIVEN_PREPARE_PHASE_CATALOG = [
-  'record/gpu-driven-prepare',
-  'record/gpu-driven-prepare/plan',
-  'record/gpu-driven-prepare/plan/rows',
-  'record/gpu-driven-prepare/plan/admission',
-  'record/gpu-driven-prepare/filter',
-  'record/gpu-driven-prepare/shadow-views',
-  'record/gpu-driven-prepare/filter/lod',
-  'record/gpu-driven-prepare/filter/lod/projection',
-  'record/gpu-driven-prepare/filter/lod/selection',
-  'record/gpu-driven-prepare/filter/lod/identity',
-  'record/gpu-driven-prepare/filter/main-plan',
-  'record/gpu-driven-prepare/filter/main-plan/groups',
-  'record/gpu-driven-prepare/filter/main-plan/groups/key',
-  'record/gpu-driven-prepare/filter/main-plan/batches',
-  'record/gpu-driven-prepare/filter/counts',
-  'record/gpu-driven-prepare/filter/shadow-ownership',
-  'record/gpu-driven-prepare/filter/shadow-plan',
-  'record/gpu-driven-prepare/filter/shadow-plan/groups',
-  'record/gpu-driven-prepare/filter/shadow-plan/groups/key',
-  'record/gpu-driven-prepare/filter/shadow-plan/batches',
-  'record/gpu-driven-prepare/filter/admission',
-  'record/gpu-driven-prepare/shadow-views/caster-classes',
-  'record/gpu-driven-prepare/shadow-views/project-view',
-  'record/gpu-driven-prepare/shadow-views/project-view/cache-update',
-  'record/gpu-driven-prepare/shadow-views/project-view/lod',
-  'record/gpu-driven-prepare/shadow-views/project-view/lod/projection',
-  'record/gpu-driven-prepare/shadow-views/project-view/lod/selection',
-  'record/gpu-driven-prepare/shadow-views/project-view/lod/identity',
-] as const;
-
-/**
  * Opt-in boundaries inside one `Renderer.draw` call. The observer is a
  * diagnostics seam only: it receives wall-time boundaries and must never be
  * required for rendering correctness. The stage names mirror the existing
@@ -1711,7 +1728,6 @@ export const RENDER_RECORD_PHASE_CATALOG = [
   'record/validation/residency/index-equality',
   'record/validation/residency/index-write',
   'record/validation/residency/ownership-copy',
-  ...RENDER_GPU_DRIVEN_PREPARE_PHASE_CATALOG,
   'record/dispatch-plan',
   'record/uploads',
   'record/bind-groups',
@@ -1781,16 +1797,6 @@ export interface RendererOptions {
    */
   readonly ui?: import('@forgeax/engine-types').UiPaintSource;
 
-  /** Captured exact pipeline recipes, prepared before renderer initialization completes. */
-  readonly pipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /**
-   * Captured recipes prepared after first readiness without blocking it, with a
-   * bounded compilation window. Observe progress through
-   * `inspect().pipelineLibrary.backgroundWarmup`; failures never fail the renderer.
-   */
-  readonly backgroundPipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /** Outstanding native requests for `backgroundPipelineLibrary`: integer 1..4; omission keeps the hardware default. */
-  readonly backgroundPipelineLibraryConcurrency?: number;
   /** Prepare the first visible viewport's Hit Proxy pipelines after its color submission. Default off. */
   readonly viewportHitWarmup?: boolean;
   /** Optional tree-shakeable viewport debug-visualization extension from `@forgeax/engine-render/debug-view`. */
@@ -1822,12 +1828,22 @@ export interface RendererOptions {
    * At least one level always remains. Other textures keep their full chain.
    */
   readonly textureMipSkip?: number;
-  /** Construction-time graph composition; resources and submission remain renderer-owned. */
-  readonly pipeline?: import('./render-pipeline.js').RenderPipeline;
   /** Bind a source session before receiving any publication. */
   readonly publicationSource?: RenderPublicationIdentity;
   /** Producer-owned features installed by the renderer host. */
   readonly features?: readonly RenderFeature<unknown>[] | undefined;
+  /**
+   * Systems installed on the render World this renderer builds from a publication passed to
+   * `draw`, such as `installWaterRenderWorld` from `@forgeax/engine/water/scene`.
+   */
+  readonly receivedWorldSystems?:
+    | readonly import('./publication/received-scene').InstallReceivedWorldSystems[]
+    | undefined;
+  /**
+   * The water this renderer draws: `kernelWater` from `@forgeax/engine/water/render`. Without
+   * it the renderer draws no water surface and runs no water simulation feature.
+   */
+  readonly water?: import('./kernel/kernel-water').CreateKernelWater | undefined;
   /** Standard profile consumed by the single renderer-owned pipeline. */
   readonly standardProfile?: RenderProfile | undefined;
   /**
@@ -1845,10 +1861,9 @@ export interface RendererOptions {
    */
   readonly surfaceAlphaMode?: SurfaceAlphaMode | undefined;
   /**
-   * Serializable backend preference for hosts that cannot pass an `rhi` object
-   * across realms. `'auto'` (default) assembles native WebGPU and makes one
-   * wgpu/WebGL2 attempt after an environment failure; `'webgpu'` never falls
-   * back; `'webgl2'` assembles wgpu/WebGL2 directly. An injected `rhi` wins.
+   * Which host API the renderer's kernel creates its device on. `'auto'` (default)
+   * uses WebGPU and makes one WebGL2 attempt after an environment failure;
+   * `'webgpu'` never falls back; `'webgl2'` uses WebGL2 directly.
    */
   readonly renderBackend?: 'auto' | 'webgpu' | 'webgl2' | undefined;
   /**
@@ -1868,8 +1883,41 @@ export interface RendererOptions {
    * requests abandoned by the original recovery deadline.
    */
   readonly resolveRecoveryCanvas?: (signal: AbortSignal) => Promise<RhiCanvasTarget>;
-  /** Optional host-owned RHI lifecycle instrumentation, such as recording. */
-  readonly rhiInstrumentation?: RhiBackendInstrumentation | undefined;
+  /**
+   * Fixture seam for deterministic failure tests on the device the kernel owns.
+   * `beforeSubmit` runs before each frame's commands are submitted; a returned fault rejects
+   * that frame and nothing is submitted. `deviceLost` is asked once per device and its
+   * promise is treated as that device's loss, beside the real one. Production code omits it.
+   */
+  readonly deviceFaults?:
+    | {
+        beforeSubmit?(): { readonly code?: string; readonly hint?: string } | undefined;
+        deviceLost?(): Promise<{ readonly reason: string; readonly message: string }>;
+      }
+    | undefined;
+  /**
+   * Observes the WebGPU device the renderer's kernel creates for itself. `deviceCreated` runs
+   * before the kernel creates a resource on the device, and again for the device that replaces
+   * a lost one; `frameSubmitted` runs after each frame's commands. A recorder attaches here.
+   * A WebGL2 renderer on a host that also has WebGPU reports the device of a headless WebGPU
+   * twin that draws the same frames; an observer therefore doubles the GPU work there. On
+   * WebGL2 without WebGPU no device exists: with `journalBudgetBytes` the kernel keeps a journal
+   * of its calls instead and `journalCreated` hands over its reader.
+   */
+  readonly gpuDeviceObserver?:
+    | {
+        deviceCreated(device: GPUDevice): void | Promise<void>;
+        frameSubmitted?(): void;
+        /** The WebGPU twin stopped matching the WebGL2 renderer; its device is no longer valid evidence. */
+        deviceRetired?(reason: string): void;
+        readonly journalBudgetBytes?: number | undefined;
+        journalCreated?(
+          read: () =>
+            | { readonly ok: true; readonly bytes: Uint8Array }
+            | { readonly ok: false; readonly reason: string },
+        ): void;
+      }
+    | undefined;
   /** Optional bounded GPU pass timing facts; this is not frame latency. */
   readonly gpuPassTiming?: GpuPassTimingOptions | undefined;
   /**
@@ -1897,26 +1945,6 @@ export interface RendererOptions {
   // excess-property error at compile time pointing them to the third
   // arg (charter P1 progressive disclosure -- the message names
   // BundlerOptions, not a free-form string).
-  /**
-   * M3 D-P4 escape hatch (feat-20260511-rhi-wgpu-impl): explicit
-   * `RhiInstance` injection bypasses the dynamic-import auto-select
-   * facade. When set, `createRenderer` uses this instance verbatim and
-   * neither concrete backend adapter is imported dynamically (charter
-   * proposition 5 discoverable opt-in /
-   * plan-strategy §6 M3 + §7.4 escape hatch + Bevy
-   * `RenderCreation::Manual` partial equivalent).
-   *
-   * Typical use cases:
-   *   - Testing / debugging — inject a deterministic stub.
-   *   - Pinning a specific backend even when the browser adapter is present,
-   *     for cross-shim regression tests.
-   *   - Advanced AI users implementing their own `RhiInstance` shim.
-   *
-   * AI users who want the default behaviour leave this field omitted;
-   * `navigator.gpu` presence/absence drives the dynamic import (see the
-   * `createRenderer` JSDoc for the full auto-select decision tree).
-   */
-  readonly rhi?: RhiInstance | undefined;
 }
 
 // ────────────────────────────────────────────────────────────────────────────

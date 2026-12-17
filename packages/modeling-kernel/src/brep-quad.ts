@@ -1,9 +1,4 @@
 import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
-import {
   encodeFxbr,
   type RustBrepDomainOutcome,
   type RustBrepErrorPayload,
@@ -15,6 +10,22 @@ import {
 } from './brep';
 import type { RustBrepTessellateOptions } from './brep-ops';
 import { RustEditMesh } from './edit-mesh';
+import {
+  align8,
+  BinWriter,
+  requireWasm,
+  reviveNumber,
+  textDecoder,
+  textEncoder,
+} from './ffi-codec';
+import { getNativeModelingExtensionRegistry } from './native-host';
+import {
+  invokeModelingRpc,
+  invokeModelingRpcRaw,
+  MODELING_EXTENSION_NAME,
+  prependU64,
+  WireEncoder,
+} from './protocol';
 import type {
   RustComponentSolveReport,
   RustCrossField,
@@ -23,12 +34,10 @@ import type {
   RustZonePinReport,
 } from './quad';
 import type { RustFxemNames } from './query-export';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { err, KernelError, type KernelResult, ok } from './result';
+import type { ModelingKernelWasmExports } from './wasm-state';
 
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
-
-// ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/brep_quad.rs) ----
+// ---- Wire Constants (matched with kernel-protocol/src/rpc/brep_quad.rs) -----
 
 const QUAD_FLAG_CREASE = 1 << 0;
 const QUAD_FLAG_ISO_QUADRIC = 1 << 1;
@@ -232,51 +241,8 @@ export interface RustBrepFieldQuadsMeshResult {
 
 // ---- Low-Level WASM Staging & Binary Helpers --------------------------------
 
-function align8(n: number): number {
-  return ((n + 7) & ~7) >>> 0;
-}
-
-function reviveNumber(_key: string, value: unknown): unknown {
-  if (value === 'Infinity') return Number.POSITIVE_INFINITY;
-  if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
-  if (value === 'NaN') return Number.NaN;
-  return value;
-}
-
-function requireBrepQuadWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'backend',
-        'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-      ),
-    );
-  }
-  return ok(wasm);
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, data: Uint8Array): number {
-  if (data.byteLength === 0) return 0;
-  const ptr = align8(wasm.mk_scratch_ensure(data.byteLength + 8));
-  new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
-  return ptr;
-}
-
-function readLastBlobBytes(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return new Uint8Array(wasm.memory.buffer, ptr, len).slice();
-}
-
-function readLastBlobDomainError(wasm: ModelingKernelWasmExports): RustBrepErrorPayload {
-  return JSON.parse(textDecoder.decode(readLastBlobBytes(wasm))) as RustBrepErrorPayload;
+function decodeDomainError(bytes: Uint8Array): RustBrepErrorPayload {
+  return JSON.parse(textDecoder.decode(bytes)) as RustBrepErrorPayload;
 }
 
 function readU64Le(bytes: Uint8Array, offset = 0): bigint {
@@ -284,112 +250,63 @@ function readU64Le(bytes: Uint8Array, offset = 0): bigint {
   return dv.getBigUint64(offset, true);
 }
 
-function ensureShapeHandle(
-  wasm: ModelingKernelWasmExports,
-  shape: RustBrepShape,
-): KernelResult<bigint> {
+function ensureShapeHandle(shape: RustBrepShape): KernelResult<bigint> {
   const cached = rustBrepGetCachedHandle(shape);
   if (cached !== undefined) return ok(cached);
-  const fxbr = encodeFxbr(shape);
-  const ptr = stageBytes(wasm, fxbr);
-  const status = wasm.mk_brep_import_fxbr_unchecked(ptr, fxbr.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  const handle = readU64Le(readLastBlobBytes(wasm));
+  const res = invokeModelingRpc('rpc.brep.import_fxbr_unchecked', encodeFxbr(shape));
+  if (!res.ok) return res;
+  const handle = readU64Le(res.value.bytes);
   rustBrepAttachHandle(shape, handle);
   return ok(handle);
 }
 
-function invokeWithShape<T>(
+function ensureWasmShapeHandle(
+  wasm: ModelingKernelWasmExports,
   shape: RustBrepShape,
-  invoke: (wasm: ModelingKernelWasmExports, handle: bigint) => number,
-  decode: (blob: Uint8Array, wasm: ModelingKernelWasmExports) => T,
-): KernelResult<RustBrepDomainOutcome<T>> {
-  const loaded = requireBrepQuadWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const handle = ensureShapeHandle(wasm, shape);
-  if (!handle.ok) return handle;
-  const status = invoke(wasm, handle.value);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) return ok({ ok: false, error: readLastBlobDomainError(wasm) });
-  return ok({ ok: true, value: decode(readLastBlobBytes(wasm), wasm) });
+): KernelResult<{ readonly handle: bigint; readonly temporary: boolean }> {
+  const nativeActive = getNativeModelingExtensionRegistry()?.has(MODELING_EXTENSION_NAME) === true;
+  if (!nativeActive) {
+    const cached = rustBrepGetCachedHandle(shape);
+    if (cached !== undefined) return ok({ handle: cached, temporary: false });
+  }
+  const res = invokeModelingRpc('rpc.brep.import_fxbr_unchecked', encodeFxbr(shape), wasm);
+  if (!res.ok) return res;
+  const handle = readU64Le(res.value.bytes);
+  if (!nativeActive) rustBrepAttachHandle(shape, handle);
+  return ok({ handle, temporary: nativeActive });
 }
 
-class BinWriter {
-  private buf: Uint8Array;
-  private dv: DataView;
-  private pos = 0;
+function invokeWithShape<T>(
+  shape: RustBrepShape,
+  method: `rpc.brep_quad.${string}`,
+  buildPayload: (handle: bigint) => Uint8Array,
+  decode: (blob: Uint8Array) => T,
+): KernelResult<RustBrepDomainOutcome<T>> {
+  const handle = ensureShapeHandle(shape);
+  if (!handle.ok) return handle;
+  const res = invokeModelingRpc(method, buildPayload(handle.value));
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: decodeDomainError(res.value.bytes) });
+  return ok({ ok: true, value: decode(res.value.bytes) });
+}
 
-  constructor(initialCapacity = 128) {
-    this.buf = new Uint8Array(initialCapacity);
-    this.dv = new DataView(this.buf.buffer);
+function invokeWithWasmShape<T>(
+  shape: RustBrepShape,
+  method: `rpc.brep_quad.${string}`,
+  buildPayload: (handle: bigint) => Uint8Array,
+  decode: (blob: Uint8Array, wasm: ModelingKernelWasmExports) => T,
+): KernelResult<RustBrepDomainOutcome<T>> {
+  const wasm = requireWasm();
+  if (wasm instanceof KernelError) return err(wasm);
+  const handle = ensureWasmShapeHandle(wasm, shape);
+  if (!handle.ok) return handle;
+  const res = invokeModelingRpc(method, buildPayload(handle.value.handle), wasm);
+  if (handle.value.temporary) {
+    invokeModelingRpcRaw('rpc.brep.free', prependU64(handle.value.handle), wasm);
   }
-
-  private ensure(extra: number): void {
-    const needed = this.pos + extra;
-    if (needed <= this.buf.byteLength) return;
-    let next = this.buf.byteLength;
-    while (next < needed) next *= 2;
-    const grown = new Uint8Array(next);
-    grown.set(this.buf.subarray(0, this.pos));
-    this.buf = grown;
-    this.dv = new DataView(this.buf.buffer);
-  }
-
-  u8(v: number): void {
-    this.ensure(1);
-    this.buf[this.pos] = v & 0xff;
-    this.pos += 1;
-  }
-
-  u16(v: number): void {
-    this.ensure(2);
-    this.dv.setUint16(this.pos, v >>> 0, true);
-    this.pos += 2;
-  }
-
-  u32(v: number): void {
-    this.ensure(4);
-    this.dv.setUint32(this.pos, v >>> 0, true);
-    this.pos += 4;
-  }
-
-  i32(v: number): void {
-    this.ensure(4);
-    this.dv.setInt32(this.pos, v | 0, true);
-    this.pos += 4;
-  }
-
-  f64(v: number): void {
-    this.ensure(8);
-    this.dv.setFloat64(this.pos, v, true);
-    this.pos += 8;
-  }
-
-  p3(p: RustBrepP3): void {
-    this.f64(p[0]);
-    this.f64(p[1]);
-    this.f64(p[2]);
-  }
-
-  bytes(data: Uint8Array): void {
-    this.ensure(data.byteLength);
-    this.buf.set(data, this.pos);
-    this.pos += data.byteLength;
-  }
-
-  pad8(): void {
-    const rem = this.pos & 7;
-    if (rem === 0) return;
-    const pad = 8 - rem;
-    this.ensure(pad);
-    this.buf.fill(0, this.pos, this.pos + pad);
-    this.pos += pad;
-  }
-
-  finish(): Uint8Array {
-    return this.buf.slice(0, this.pos);
-  }
+  if (!res.ok) return res;
+  if (res.value.status === 1) return ok({ ok: false, error: decodeDomainError(res.value.bytes) });
+  return ok({ ok: true, value: decode(res.value.bytes, wasm) });
 }
 
 // ---- 1. B-Rep Quadrangulation -----------------------------------------------
@@ -447,7 +364,8 @@ export function rustBrepQuadrangulate(
   const payload = encodeQuadPayload(options);
   return invokeWithShape(
     shape,
-    (wasm, h) => wasm.mk_brep_quad_quadrangulate(h, stageBytes(wasm, payload), payload.byteLength),
+    'rpc.brep_quad.quadrangulate',
+    (h) => prependU64(h, payload),
     decodeQuadOutput,
   );
 }
@@ -486,10 +404,10 @@ export function rustBrepQuadrangulateToMesh(
   options: RustBrepQuadOptions,
 ): KernelResult<RustBrepDomainOutcome<RustBrepQuadMeshResult>> {
   const payload = encodeQuadPayload(options);
-  return invokeWithShape(
+  return invokeWithWasmShape(
     shape,
-    (wasm, h) =>
-      wasm.mk_brep_quad_quadrangulate_to_mesh(h, stageBytes(wasm, payload), payload.byteLength),
+    'rpc.brep_quad.quadrangulate_to_mesh',
+    (h) => prependU64(h, payload),
     decodeQuadMeshOutput,
   );
 }
@@ -533,18 +451,15 @@ export function rustBrepMinCostPerfectMatching(
   if (!isValidMatchVertex(n)) return ok({ ok: false, reason: 'bad-edge' });
   const payload = encodeMatchingPayload(n, edges);
   if (payload === null) return ok({ ok: false, reason: 'bad-edge' });
-  const loaded = requireBrepQuadWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
-  const status = wasm.mk_brep_quad_matching(stageBytes(wasm, payload), payload.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  if (status === 1) {
-    const detail = readLastBlobDomainError(wasm).detail as {
+  const res = invokeModelingRpc('rpc.brep_quad.matching', payload);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    const detail = decodeDomainError(res.value.bytes).detail as {
       readonly reason: RustBrepMatchingFailureReason;
     };
     return ok({ ok: false, reason: detail.reason });
   }
-  return ok(decodeMatchingOutput(readLastBlobBytes(wasm)));
+  return ok(decodeMatchingOutput(res.value.bytes));
 }
 
 // ---- 3. Feature-Constrained 4-RoSy Cross Field ------------------------------
@@ -772,8 +687,8 @@ export function rustBrepConstrainedFaceField(
   const payload = encodeConstrainedFieldPayload(options);
   return invokeWithShape(
     shape,
-    (wasm, h) =>
-      wasm.mk_brep_quad_constrained_field(h, stageBytes(wasm, payload), payload.byteLength),
+    'rpc.brep_quad.constrained_field',
+    (h) => prependU64(h, payload),
     decodeConstrainedFieldOutput,
   );
 }
@@ -886,8 +801,13 @@ export function rustBrepFieldQuads(
   const payload = encodeFieldQuadsPayload(options);
   return invokeWithShape(
     shape,
-    (wasm, h) =>
-      wasm.mk_brep_quad_field_quads(h, face >>> 0, stageBytes(wasm, payload), payload.byteLength),
+    'rpc.brep_quad.field_quads',
+    (h) =>
+      new WireEncoder(12 + payload.byteLength)
+        .u64(h)
+        .u32(face >>> 0)
+        .bytes(payload)
+        .finish(),
     decodeFieldQuadsOutput,
   );
 }
@@ -936,15 +856,15 @@ export function rustBrepFieldQuadsToMesh(
   const invalid = validateFieldQuadsArgs(face, options);
   if (invalid !== undefined) return ok(invalid);
   const payload = encodeFieldQuadsPayload(options);
-  return invokeWithShape(
+  return invokeWithWasmShape(
     shape,
-    (wasm, h) =>
-      wasm.mk_brep_quad_field_quads_to_mesh(
-        h,
-        face >>> 0,
-        stageBytes(wasm, payload),
-        payload.byteLength,
-      ),
+    'rpc.brep_quad.field_quads_to_mesh',
+    (h) =>
+      new WireEncoder(12 + payload.byteLength)
+        .u64(h)
+        .u32(face >>> 0)
+        .bytes(payload)
+        .finish(),
     decodeFieldQuadsMeshOutput,
   );
 }
@@ -1028,13 +948,9 @@ export function rustBrepRelaxOwned(
   owned: readonly number[],
   positions: ReadonlyMap<number, RustBrepP3> | ((id: number) => RustBrepP3),
 ): KernelResult<Map<number, RustBrepP3>> {
-  const loaded = requireBrepQuadWasm();
-  if (!loaded.ok) return loaded;
-  const wasm = loaded.value;
   const encoded = encodeRelaxOwnedPayload(quads, owned, positions);
   if (!encoded.ok) return encoded;
-  const payload = encoded.value;
-  const status = wasm.mk_brep_quad_relax_owned(stageBytes(wasm, payload), payload.byteLength);
-  if (status < 0) return err(readKernelError(wasm));
-  return ok(decodeRelaxOwnedOutput(readLastBlobBytes(wasm)));
+  const res = invokeModelingRpc('rpc.brep_quad.relax_owned', encoded.value);
+  if (!res.ok) return res;
+  return ok(decodeRelaxOwnedOutput(res.value.bytes));
 }

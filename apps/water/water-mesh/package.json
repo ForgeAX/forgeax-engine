@@ -26,11 +26,11 @@
   "devDependencies": {
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "typescript": "6.0.3",
-    "vite": "8.3.5"
+    "vite": "8.3.5",
+    "@forgeax/engine-rhi-debug": "workspace:*"
   },
   "forgeax": {
     "metrics": {
@@ -57,5 +57,5 @@
       }
     }
   },
-  "description": "R0\u2013R2 \u00b7 Island watershed, Scene lifecycle, authored geometry, Terrain, WaterMesh, WaterInfo and queries"
+  "description": "R0–R2 · Island watershed, Scene lifecycle, authored geometry, Terrain, WaterMesh, WaterInfo and queries"
 }

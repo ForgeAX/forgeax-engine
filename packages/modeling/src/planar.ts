@@ -1,11 +1,8 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { minOf } from './arrays';
-import { cos } from './dmath';
 import { type ModelingError, modelingError } from './errors';
 import { dot, faceArea, faceCentroid, faceNormal, sub, type Tuple3 } from './geom';
-import { type EditMesh, NONE } from './mesh';
-import type { OpDiagnostic, RoleCounts } from './ops';
-import { type CornerSource, type FaceRewrite, faceCorners, rewriteFaces } from './rewrite';
+import { type CornerChannelName, type EditMesh, NONE } from './mesh';
 
 /** Corner values closer than this are equal (float32 storage of interpolated values). */
 const VALUE_TOLERANCE = 1e-5;
@@ -320,15 +317,6 @@ function removeCollinear(
   return ok(removed);
 }
 
-/** Attribute identity of a face for the public cleanup.planar: slot, origin, flags and tags. */
-export function attributeKey(mesh: EditMesh, f: number): string {
-  const tags = mesh.fTags.subarray(f * mesh.tagWords, (f + 1) * mesh.tagWords).join('.');
-  return `${mesh.fMaterial[f]}|${mesh.fLabel[f]}|${mesh.fRole[f]}|${mesh.fFlags[f]}|${tags}`;
-}
-
-/** Cosine of the widest quad corner, 170 degrees. */
-const STRAIGHT_CORNER = -0.9848;
-
 export interface QuadOptions {
   /** Largest angle in degrees between the two triangles' normals (default 15). */
   readonly maxAngle?: number;
@@ -348,252 +336,174 @@ export interface QuadMetrics {
   readonly highValence: number;
 }
 
-function cross3(a: Tuple3, b: Tuple3): Tuple3 {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+type CornerSource =
+  | { readonly v: number; readonly corner: number }
+  | { readonly v: number; readonly from: number; readonly to: number; readonly t: number }
+  | { readonly v: number; readonly weights: readonly (readonly [number, number])[] };
+
+interface FaceRewrite {
+  readonly face: number;
+  readonly loops: readonly (readonly CornerSource[])[];
 }
 
-function len3(a: Tuple3): number {
-  return Math.sqrt(dot(a, a));
+interface RewriteFaceAttributes {
+  readonly material: number;
+  readonly label: number;
+  readonly role: number;
+  readonly flags: number;
+  readonly tags: readonly number[];
 }
 
-/** Distance between the diagonal lines ac and bd of quad abcd, over the longer diagonal. */
-export function quadPlanarity(p: readonly Tuple3[]): number {
-  const [a, b, c, d] = p as [Tuple3, Tuple3, Tuple3, Tuple3];
-  const u = sub(c, a);
-  const v = sub(d, b);
-  const n = cross3(u, v);
-  const l = len3(n);
-  const diagonal = Math.max(len3(u), len3(v));
-  if (!(l > 0) || !(diagonal > 0)) return Infinity;
-  return Math.abs(dot(sub(b, a), n)) / l / diagonal;
-}
+const rewritePairKey = (a: number, b: number) => (a < b ? `${a},${b}` : `${b},${a}`);
 
-export function quadMetrics(mesh: EditMesh, faces: readonly number[]): QuadMetrics {
-  let quads = 0;
-  let triangles = 0;
-  let quadArea = 0;
-  let area = 0;
-  const planarity: number[] = [];
-  const valence = new Map<number, number>();
-  const boundary = new Set<number>();
-  const chosen = new Set(faces);
-  for (const f of faces) {
-    const halves = mesh.faceHalves(f);
-    const a = faceArea(mesh, f);
-    area += a;
-    if (halves.length === 3) triangles++;
-    if (halves.length === 4) {
-      quads++;
-      quadArea += a;
-      planarity.push(quadPlanarity(mesh.faceVertices(f).map((v) => mesh.position(v))));
+function captureRewriteSnapshot(mesh: EditMesh, rewrites: readonly FaceRewrite[]) {
+  const flags = new Map<string, number>();
+  const attributes = new Map<number, RewriteFaceAttributes>();
+  const before = new Map<CornerChannelName, Map<number, Float32Array | undefined>>();
+  for (const name of mesh.channels.keys()) before.set(name, new Map());
+  const keep = (h: number) => {
+    for (const [name, values] of before) {
+      if (!values.has(h)) values.set(h, mesh.corner(name, h)?.slice());
     }
-    for (const h of halves) {
-      const v = mesh.hVert[h] as number;
-      valence.set(v, (valence.get(v) ?? 0) + 1);
-      if (!chosen.has(mesh.hFace[h ^ 1] as number)) {
-        boundary.add(v);
-        boundary.add(mesh.hVert[h ^ 1] as number);
+  };
+  for (const { face, loops } of rewrites) {
+    for (const h of mesh.faceHalves(face)) {
+      const f = mesh.eFlags[h >> 1] as number;
+      if (f !== 0) {
+        flags.set(
+          rewritePairKey(mesh.hVert[h] as number, mesh.hVert[mesh.hNext[h] as number] as number),
+          f,
+        );
+      }
+    }
+    const tags: number[] = [];
+    for (let w = 0; w < mesh.tagWords; w++)
+      tags.push(mesh.fTags[face * mesh.tagWords + w] as number);
+    attributes.set(face, {
+      material: mesh.fMaterial[face] as number,
+      label: mesh.fLabel[face] as number,
+      role: mesh.fRole[face] as number,
+      flags: mesh.fFlags[face] as number,
+      tags,
+    });
+    for (const loop of loops) {
+      for (const c of loop) {
+        if ('corner' in c) keep(c.corner);
+        else if ('weights' in c) for (const [corner] of c.weights) keep(corner);
+        else {
+          keep(c.from);
+          keep(c.to);
+        }
       }
     }
   }
-  let interior = 0;
-  let regular = 0;
-  let high = 0;
-  for (const [v, k] of [...valence].sort((x, y) => x[0] - y[0])) {
-    if (boundary.has(v)) continue;
-    interior++;
-    if (k >= 3 && k <= 6) regular++;
-    if (k > 6) high++;
-  }
-  planarity.sort((x, y) => x - y);
-  return {
-    quads,
-    triangles,
-    polygons: faces.length - quads - triangles,
-    quadAreaRatio: area > 0 ? quadArea / area : 0,
-    planarityP99:
-      planarity.length === 0
-        ? 0
-        : (planarity[
-            Math.min(planarity.length - 1, Math.floor(planarity.length * 0.99))
-          ] as number),
-    regularValence: interior === 0 ? 1 : regular / interior,
-    highValence: high,
-  };
+  return { flags, attributes, before };
 }
 
-/**
- * Pair adjacent triangles into quads: an interior edge between two triangles of
- * equal attributes, with no author intent (sharp, seam) and continuous corner values, joins
- * when the triangles' normals are within `maxAngle`, the quad is convex with every corner
- * under 170 degrees, and its planarity is within `maxPlanarity`. Triangles with the fewest
- * candidates pair first, each with its best-scoring partner (planarity, bend, corner
- * squareness; ties by edge id), so the result depends only on the mesh. Returns the quads.
- */
-export function pairQuads(
+function writeRewrittenCorner(
   mesh: EditMesh,
-  faces: readonly number[],
-  options: QuadOptions,
-): Result<number, ModelingError> {
-  const maxAngle = options.maxAngle ?? 15;
-  const maxPlanarity = options.maxPlanarity ?? 0.02;
-  if (!(maxAngle >= 0 && maxAngle < 90)) {
-    return err(modelingError('model-invalid-argument', 'maxAngle is in [0, 90)', { maxAngle }));
+  name: CornerChannelName,
+  dim: number,
+  h: number,
+  c: CornerSource,
+  before: ReadonlyMap<CornerChannelName, ReadonlyMap<number, Float32Array | undefined>>,
+): void {
+  const map = before.get(name);
+  if (!map) return;
+  if ('corner' in c) {
+    const value = map.get(c.corner);
+    if (value !== undefined) mesh.setCorner(name, h, value);
+    return;
   }
-  if (!(maxPlanarity >= 0 && Number.isFinite(maxPlanarity))) {
-    return err(
-      modelingError('model-invalid-argument', 'maxPlanarity is finite and >= 0', { maxPlanarity }),
-    );
+  if ('weights' in c) {
+    const value = new Float32Array(dim);
+    for (const [corner, w] of c.weights) {
+      const source = map.get(corner);
+      if (source === undefined) return;
+      for (let k = 0; k < dim; k++) value[k] = (value[k] as number) + (source[k] as number) * w;
+    }
+    mesh.setCorner(name, h, value);
+    return;
   }
-  const minCos = cos((maxAngle * Math.PI) / 180);
-  const chosen = new Set(faces.filter((f) => mesh.faceHalves(f).length === 3));
-  const candidates: { e: number; score: number; loop: CornerSource[]; f: number; g: number }[] = [];
-  for (const f of [...chosen].sort((x, y) => x - y)) {
-    for (const h of mesh.faceHalves(f)) {
-      const g = mesh.hFace[h ^ 1] as number;
-      if (g === NONE || g <= f || !chosen.has(g)) continue;
-      if ((mesh.eFlags[h >> 1] as number) !== 0) continue;
-      if (attributeKey(mesh, f) !== attributeKey(mesh, g)) continue;
-      const twin = h ^ 1;
-      if (!cornersEqual(mesh, h, mesh.hNext[twin] as number)) continue;
-      if (!cornersEqual(mesh, mesh.hNext[h] as number, twin)) continue;
-      const nf = faceNormal(mesh, f);
-      const ng = faceNormal(mesh, g);
-      const bend = dot(nf, ng);
-      if (bend < minCos) continue;
-      // h runs a -> b in f; the quad is a, (g's apex), b, (f's apex).
-      const fApex = mesh.hNext[mesh.hNext[h] as number] as number;
-      const gApex = mesh.hNext[mesh.hNext[twin] as number] as number;
-      const loop: CornerSource[] = [
-        { v: mesh.hVert[h] as number, corner: h },
-        { v: mesh.hVert[gApex] as number, corner: gApex },
-        { v: mesh.hVert[mesh.hNext[h] as number] as number, corner: mesh.hNext[h] as number },
-        { v: mesh.hVert[fApex] as number, corner: fApex },
-      ];
-      const p = loop.map((c) => mesh.position(c.v));
-      const n: Tuple3 = [nf[0] + ng[0], nf[1] + ng[1], nf[2] + ng[2]];
-      let convex = true;
-      let square = 0;
-      for (let i = 0; i < 4; i++) {
-        const prev = p[(i + 3) % 4] as Tuple3;
-        const at = p[i] as Tuple3;
-        const next = p[(i + 1) % 4] as Tuple3;
-        const u = sub(next, at);
-        const w = sub(prev, at);
-        if (dot(cross3(u, w), n) <= 0) convex = false;
-        const l = len3(u) * len3(w);
-        const c = l > 0 ? dot(u, w) / l : -1;
-        // A nearly straight corner makes a degenerate triangle of the other diagonal.
-        if (c < STRAIGHT_CORNER) convex = false;
-        square += Math.abs(c);
-      }
-      if (!convex) continue;
-      const planarity = quadPlanarity(p);
-      if (planarity > maxPlanarity) continue;
-      candidates.push({ e: h >> 1, score: planarity + (1 - bend) + square / 4, loop, f, g });
-    }
+  const from = map.get(c.from);
+  const to = map.get(c.to);
+  if (from === undefined || to === undefined) return;
+  const value = new Float32Array(dim);
+  for (let k = 0; k < dim; k++) {
+    value[k] = (from[k] as number) + ((to[k] as number) - (from[k] as number)) * c.t;
   }
-  candidates.sort((x, y) => x.score - y.score || x.e - y.e);
-  // Fewest-options-first greedy matching: a triangle with one candidate pairs before its
-  // partner spends itself elsewhere, which leaves far fewer triangles than score order alone.
-  const partners = new Map<number, typeof candidates>();
-  for (const c of candidates) {
-    for (const t of [c.f, c.g]) {
-      const list = partners.get(t);
-      if (list === undefined) partners.set(t, [c]);
-      else list.push(c);
-    }
-  }
-  type Candidate = (typeof candidates)[number];
-  const used = new Set<number>();
-  const free = (t: number): Candidate[] =>
-    (partners.get(t) ?? []).filter((c) => !used.has(c.f) && !used.has(c.g));
-  // Min-heap of [free count, best score, best edge, triangle]; stale entries are skipped.
-  type Entry = readonly [number, number, number, number];
-  const heap: Entry[] = [];
-  const less = (a: Entry, b: Entry) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3];
-  const push = (t: number) => {
-    const list = free(t);
-    if (list.length === 0) return;
-    const first = list[0] as Candidate;
-    const entry: Entry = [list.length, first.score, first.e, t];
-    heap.push(entry);
-    for (let i = heap.length - 1; i > 0; ) {
-      const up = (i - 1) >> 1;
-      if (less(heap[up] as Entry, heap[i] as Entry) <= 0) break;
-      [heap[up], heap[i]] = [heap[i] as Entry, heap[up] as Entry];
-      i = up;
-    }
-  };
-  const pop = (): Entry | undefined => {
-    const top = heap[0];
-    const last = heap.pop();
-    if (heap.length > 0 && last !== undefined) {
-      heap[0] = last;
-      for (let i = 0; ; ) {
-        const l = 2 * i + 1;
-        const r = l + 1;
-        let m = i;
-        if (l < heap.length && less(heap[l] as Entry, heap[m] as Entry) < 0) m = l;
-        if (r < heap.length && less(heap[r] as Entry, heap[m] as Entry) < 0) m = r;
-        if (m === i) break;
-        [heap[m], heap[i]] = [heap[i] as Entry, heap[m] as Entry];
-        i = m;
-      }
-    }
-    return top;
-  };
-  for (const t of [...partners.keys()].sort((a, b) => a - b)) push(t);
-  const rewrites: FaceRewrite[] = [];
-  for (let entry = pop(); entry !== undefined; entry = pop()) {
-    const t = entry[3];
-    if (used.has(t)) continue;
-    const list = free(t);
-    const best = list[0];
-    if (best === undefined) continue;
-    if (list.length !== entry[0] || best.e !== entry[2]) {
-      push(t);
-      continue;
-    }
-    used.add(best.f);
-    used.add(best.g);
-    rewrites.push({ face: best.f, loops: [best.loop] }, { face: best.g, loops: [] });
-    for (const c of [...(partners.get(best.f) ?? []), ...(partners.get(best.g) ?? [])]) {
-      for (const other of [c.f, c.g]) if (!used.has(other)) push(other);
-    }
-  }
-  if (rewrites.length === 0) return ok(0);
-  const done = rewriteFaces(mesh, rewrites);
-  if (!done.ok) return done;
-  return ok(rewrites.length / 2);
+  mesh.setCorner(name, h, value);
 }
 
-/** `cleanup.quads`: pairQuads with the no-effect assertion and the quad metrics. */
-export function cleanupQuads(
+function resolveRewrittenEdgeIntent(
+  a: number,
+  b: number,
+  flags: ReadonlyMap<string, number>,
+  parent: ReadonlyMap<number, readonly [number, number]>,
+  origin: ReadonlyMap<number, number>,
+): number {
+  const own = flags.get(rewritePairKey(origin.get(a) ?? a, origin.get(b) ?? b));
+  if (own !== undefined) return own;
+  const pa = parent.get(a);
+  const pb = parent.get(b);
+  const source =
+    pa !== undefined &&
+    (pb === undefined ? pa.includes(b) : rewritePairKey(...pa) === rewritePairKey(...pb))
+      ? pa
+      : pb?.includes(a)
+        ? pb
+        : undefined;
+  return source === undefined ? 0 : (flags.get(rewritePairKey(...source)) ?? 0);
+}
+
+function rewriteFaces(
   mesh: EditMesh,
-  faces: readonly number[],
-  options: QuadOptions,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
-  const before = new Set(mesh.faces());
-  const paired = pairQuads(mesh, faces, options);
-  if (!paired.ok) return paired;
-  if (paired.value === 0) {
-    return err(
-      modelingError(
-        'model-op-no-effect',
-        'cleanup.quads pairs at least two triangles',
-        { faces: faces.length },
-        'raise maxAngle or maxPlanarity; sharp edges, seams and attribute borders never pair',
-      ),
-    );
+  rewrites: readonly FaceRewrite[],
+  parent: ReadonlyMap<number, readonly [number, number]> = new Map(),
+  origin: ReadonlyMap<number, number> = new Map(),
+): Result<number[][], ModelingError> {
+  const { flags, attributes, before } = captureRewriteSnapshot(mesh, rewrites);
+  for (const { face } of rewrites) mesh.removeFace(face);
+  const created: number[][] = [];
+  for (const { face, loops } of rewrites) {
+    const faces: number[] = [];
+    const a = attributes.get(face) as RewriteFaceAttributes;
+    for (const loop of loops) {
+      const added = mesh.addFace(loop.map((c) => c.v));
+      if (!added.ok) return added;
+      const g = added.value;
+      mesh.fMaterial[g] = a.material;
+      mesh.fLabel[g] = a.label;
+      mesh.fRole[g] = a.role;
+      mesh.fFlags[g] = a.flags;
+      for (const [w, word] of a.tags.entries()) mesh.fTags[g * mesh.tagWords + w] = word;
+      const halves = mesh.faceHalves(g);
+      for (const [i, c] of loop.entries()) {
+        for (const [name, channel] of mesh.channels) {
+          writeRewrittenCorner(mesh, name, channel.dim, halves[i] as number, c, before);
+        }
+      }
+      faces.push(g);
+    }
+    created.push(faces);
   }
-  const kept = new Set(faces);
-  const result = mesh.faces().filter((f) => kept.has(f) || !before.has(f));
-  diagnostics.push({
-    severity: 'info',
-    message: `cleanup.quads made ${paired.value} quad(s)`,
-    detail: { paired: paired.value, ...quadMetrics(mesh, result) },
-  });
-  return ok({ quads: paired.value });
+  for (const faces of created) {
+    for (const g of faces) {
+      for (const h of mesh.faceHalves(g)) {
+        const f = resolveRewrittenEdgeIntent(
+          mesh.hVert[h] as number,
+          mesh.hVert[mesh.hNext[h] as number] as number,
+          flags,
+          parent,
+          origin,
+        );
+        if (f !== 0) mesh.eFlags[h >> 1] = f;
+      }
+    }
+  }
+  return ok(created);
+}
+
+function faceCorners(mesh: EditMesh, f: number): CornerSource[] {
+  return mesh.faceHalves(f).map((h) => ({ v: mesh.hVert[h] as number, corner: h }));
 }

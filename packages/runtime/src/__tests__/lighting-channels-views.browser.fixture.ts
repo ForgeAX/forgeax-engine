@@ -1,7 +1,6 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { CHANNEL_SIZE } from './lighting-channels.fixture';
 import { verifyChannelViews } from './lighting-channels-views.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -10,11 +9,11 @@ export async function runLightingChannelViews(mode: 'world' | 'publication') {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = CHANNEL_SIZE;
   document.body.append(canvas);
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = recordKernelDevice(canvas);
   const identity = { source: 'lighting-channels-browser-views', epoch: 1 };
   const host = renderValue(
     await constructRuntimeRendererHost(canvas, {
-      rhi: recorder.backend.rhi,
+      ...recording.options,
       ...(mode === 'publication' ? { publicationSource: identity } : {}),
     }),
   );
@@ -31,13 +30,13 @@ export async function runLightingChannelViews(mode: 'world' | 'publication') {
   try {
     await verifyChannelViews(
       host.renderer,
-      recorder,
+      recording.recorder,
       save,
       mode === 'publication' ? { assets: host.assets, identity } : undefined,
     );
   } finally {
     renderValue(await host.renderer.dispose());
     canvas.remove();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
   }
 }

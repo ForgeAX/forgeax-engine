@@ -5,6 +5,7 @@
 
 import type {
   KernelStandardCameraInput,
+  KernelStandardPlanarCaptureInput,
   TextureId,
   TextureOrTempId,
 } from '@forgeax/engine-render-kernel';
@@ -21,6 +22,7 @@ import {
   RedFormat,
   type RenderTarget,
   RGFormat,
+  type ShadowMapType,
   SRGBColorSpace,
   type Texture,
   type ToneMapping,
@@ -44,6 +46,11 @@ export interface DirectRenderTargetEntry {
   readonly height: number;
 }
 
+export interface DirectPlanarCaptureSpec {
+  readonly capture: KernelStandardPlanarCaptureInput;
+  readonly rawLayerMask: number;
+}
+
 export interface DirectKernelRenderOptions {
   readonly width: number;
   readonly height: number;
@@ -57,8 +64,10 @@ export interface DirectKernelRenderOptions {
   readonly clippingPlane?: readonly [number, number, number, number] | undefined;
   readonly toneMapping: ToneMapping;
   readonly toneMappingExposure: number;
+  readonly honorMaterialToneMapped?: boolean | undefined;
   readonly shadowMapEnabled: boolean;
   readonly shadowMapAutoUpdate?: boolean | undefined;
+  readonly shadowMapType?: ShadowMapType | undefined;
   readonly updateMatrices: boolean;
   readonly renderTarget: RenderTarget | null;
   readonly activeCubeFace?: number | undefined;
@@ -69,10 +78,12 @@ export interface DirectKernelRenderOptions {
   readonly bloom?: KernelStandardCameraInput['bloom'] | undefined;
   readonly fxaa?: boolean | undefined;
   readonly outputEffects?: KernelStandardCameraInput['outputEffects'] | undefined;
+  readonly motionBlur?: KernelStandardCameraInput['motionBlur'] | undefined;
   readonly volumetricFog?: readonly ThreeVolumetricFogOptions[] | undefined;
   readonly tslPostGraph?: DirectTslPostGraphPlan | undefined;
   readonly isReflectorPass?: boolean | undefined;
   readonly isCubeCapturePass?: boolean | undefined;
+  readonly planarCaptures?: readonly DirectPlanarCaptureSpec[] | undefined;
   readonly readbackTicketId?: number | undefined;
   readonly transparentSort?:
     | ((
@@ -107,6 +118,7 @@ export interface DirectRenderPassContext {
   readonly activeMipmapLevel: number;
   readonly shadowEnabled: boolean;
   readonly shadowAutoUpdate: boolean | undefined;
+  readonly shadowMapType: ShadowMapType | undefined;
 }
 
 export function resolveDirectTextureFormat(texture: Texture): GPUTextureFormat {
@@ -238,6 +250,35 @@ export function cropReadbackPixels(
   return cropped;
 }
 
+export function hasNonAlphaOutputEffects(
+  effects: KernelStandardCameraInput['outputEffects'],
+): boolean {
+  if (effects === undefined) return false;
+  for (const key of Object.keys(effects) as (keyof NonNullable<typeof effects>)[]) {
+    if (key === 'propagateAlpha') continue;
+    const value = effects[key];
+    if (value !== undefined && value !== false) return true;
+  }
+  return false;
+}
+
+export function isDirectSwapchainLdrOptionsEligible(
+  options: DirectKernelRenderOptions,
+  isOffscreen: boolean,
+): boolean {
+  if (isOffscreen) return false;
+  if (options.sampleCount === 4) return false;
+  if (options.clearColorOp === 'load' || options.clearDepthOp === 'load') return false;
+  if (options.readbackTicketId !== undefined) return false;
+  if (options.tslPostGraph !== undefined) return false;
+  if (options.ao?.enabled === true || options.bloom?.enabled === true || options.fxaa === true) {
+    return false;
+  }
+  if (options.motionBlur !== undefined) return false;
+  if (hasNonAlphaOutputEffects(options.outputEffects)) return false;
+  return options.volumetricFog === undefined || options.volumetricFog.length === 0;
+}
+
 function isDirectSwapchainLoad(
   options: DirectKernelRenderOptions,
   isOffscreen: boolean,
@@ -248,7 +289,7 @@ function isDirectSwapchainLoad(
   if (options.ao?.enabled === true || options.bloom?.enabled === true || options.fxaa === true) {
     return false;
   }
-  if (options.outputEffects !== undefined) return false;
+  if (options.outputEffects !== undefined || options.motionBlur !== undefined) return false;
   return options.volumetricFog === undefined || options.volumetricFog.length === 0;
 }
 
@@ -294,12 +335,15 @@ export function resolveDirectPassContext(
   const isOffscreen = rtEntry !== undefined;
   const activeColorFormats: readonly GPUTextureFormat[] = isOffscreen
     ? rtEntry.gpuFormats
-    : canvasFrame === undefined && isDirectSwapchainLoad(options, isOffscreen, headless)
+    : canvasFrame === undefined &&
+        (isDirectSwapchainLoad(options, isOffscreen, headless) ||
+          isDirectSwapchainLdrOptionsEligible(options, isOffscreen))
       ? [outputFormat]
       : [hdrFormat];
 
+  const kind = classifyDirectPassKind(options, rtEntry);
   return {
-    kind: classifyDirectPassKind(options, rtEntry),
+    kind,
     rtEntry,
     ...(canvasFrame === undefined ? {} : { canvasFrame }),
     width,
@@ -314,7 +358,8 @@ export function resolveDirectPassContext(
     activeCubeFace: options.activeCubeFace,
     activeMipmapLevel,
     shadowEnabled: options.shadowMapEnabled,
-    shadowAutoUpdate: options.shadowMapAutoUpdate,
+    shadowAutoUpdate: kind === 'reflector' ? false : options.shadowMapAutoUpdate,
+    shadowMapType: options.shadowMapType,
   };
 }
 

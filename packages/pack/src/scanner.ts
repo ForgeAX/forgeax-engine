@@ -1,5 +1,17 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
+
+/** True when `candidate` stays equal to or inside `root` (no parent traversal or cross-root jump). */
+export function isPathWithin(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Normalize a relative path from `root` to `candidate` with forward slashes. */
+export function toPosixRelative(root: string, candidate: string): string {
+  return relative(root, candidate).split(sep).join('/');
+}
+
 import type { ImportSubAsset, PackErrorCode, PackIndexEntry } from '@forgeax/engine-types';
 import {
   findReferenceCycle,
@@ -39,7 +51,7 @@ import {
   type ScriptablePackSourceSnapshot,
 } from './scriptable-pack-source-snapshot.js';
 
-// Minimal Result<T, E> — structurally compatible with @forgeax/engine-rhi Result
+// Minimal Result<T, E> — structurally compatible with @forgeax/engine-types Result
 // but defined locally to avoid a heavy runtime dep in this build-time package.
 export type ScanResult<T, E> =
   | { readonly ok: true; readonly value: T }

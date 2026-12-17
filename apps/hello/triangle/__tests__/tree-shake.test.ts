@@ -2,7 +2,7 @@
 // @perf-budget-skip: scans production code; duration scales with bundle size.
 //
 // Proves AC-12: production build of @forgeax/hello-triangle (which does NOT
-// import @forgeax/engine-debug-draw) contains zero 'DebugDraw' literals in
+// import @forgeax/engine-render/debug-draw) contains zero 'DebugDraw' literals in
 // the dist JS bundle.
 //
 // Prepare the real production bundle, including in a fresh source worktree.
@@ -66,7 +66,7 @@ function filesContaining(root: string, needle: string): string[] {
 
 describe('w27: tree-shake (AC-12)', () => {
   it('hello-triangle source does not import debug-draw', () => {
-    const sourceMatches = filesContaining(join(TRIANGLE_DIR, 'src'), 'engine-debug-draw');
+    const sourceMatches = filesContaining(join(TRIANGLE_DIR, 'src'), 'render/debug-draw');
     expect(sourceMatches).toEqual([]);
   });
 

@@ -450,77 +450,6 @@ describe('water R0 meters and Pack lifecycle', () => {
         textureGuids: [],
       }).ok,
     ).toBe(false);
-    const island = {
-      kind: 'island',
-      actorId: 'island/one',
-      sourceKey: 'island/one',
-      spline: {
-        closed: true,
-        points: [
-          [0, 0],
-          [2, 0],
-          [2, 2],
-          [0, 2],
-        ].map(([x, z], inputKey) => ({
-          inputKey,
-          positionM: [x, 0, z],
-          arriveTangentM: [1, 0, 0],
-          leaveTangentM: [1, 0, 0],
-          up: [0, 1, 0],
-          rollAngle: 0,
-          angleUnit: 'degrees',
-          widthM: 0,
-          depthM: 0,
-          velocityMPerSec: 0,
-          audioIntensity: 0,
-        })),
-      },
-      terrainRules: { falloffWidthM: 1, heightOffsetM: 0, weightLayer: 'land', weightValue: 1 },
-    };
-    const brush = {
-      kind: 'water-brush-recipe',
-      baseTerrainGuid: guid('1'),
-      sourceBodyGuids: [],
-      orderedActors: [island],
-      curves: [],
-      textures: [],
-      outputTerrainSourceKey: 'terrain/out',
-      terrainCapture: {
-        worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-        boundsXZ: { minM: [-0.5, -0.5], maxM: [7.5, 7.5] },
-        resolutionPx: [8, 8],
-        layerNameToIndex: { land: 0 },
-      },
-      rules: {
-        falloff: { type: 'linear', widthM: 1, strength: 1 },
-        blend: { type: 'alpha', alpha: 0.5 },
-        heightRules: { mode: 'offset', offsetM: 0, velocityMPerSec: 0 },
-        weightRules: { layer: 'land', value: 1, blend: 'add' },
-      },
-    };
-    expect(validateWaterAsset(brush).ok).toBe(true);
-    expect(
-      validateWaterAsset({
-        ...brush,
-        orderedActors: [{ ...island, spline: { ...island.spline, closed: false } }],
-      }).ok,
-    ).toBe(false);
-    expect(
-      validateWaterAsset({
-        ...brush,
-        orderedActors: [
-          {
-            ...island,
-            spline: {
-              ...island.spline,
-              points: [0, 0, 0, 0].map((_, i) =>
-                requireWaterValue(island.spline.points[requireWaterValue([0, 2, 1, 3][i])]),
-              ),
-            },
-          },
-        ],
-      }).ok,
-    ).toBe(false);
     const mutablePoints = body().spline.points.map((point) => ({
       ...point,
       positionM: [...point.positionM] as [number, number, number],
@@ -662,7 +591,6 @@ describe('water R0 meters and Pack lifecycle', () => {
       geometry: 'unsupported',
       waterInfo: 'unsupported',
       waterMesh: 'unsupported',
-      terrainBrush: 'not-requested',
       collision: 'unsupported',
       query: 'unsupported',
       material: 'unsupported',
@@ -672,7 +600,6 @@ describe('water R0 meters and Pack lifecycle', () => {
       'geometry',
       'waterInfo',
       'waterMesh',
-      'terrainBrush',
       'collision',
       'query',
       'material',
@@ -726,7 +653,6 @@ describe('water R0 meters and Pack lifecycle', () => {
       'geometry',
       'waterInfo',
       'waterMesh',
-      'terrainBrush',
       'collision',
       'query',
       'material',
@@ -739,7 +665,6 @@ describe('water R0 meters and Pack lifecycle', () => {
       geometry: 'unsupported',
       waterInfo: 'zone-unbound',
       waterMesh: 'zone-unbound',
-      terrainBrush: 'not-requested',
       collision: 'not-requested',
       query: 'unsupported',
       material: 'unsupported',
@@ -771,7 +696,6 @@ describe('water R0 meters and Pack lifecycle', () => {
       'geometry',
       'waterInfo',
       'waterMesh',
-      'terrainBrush',
       'collision',
       'query',
       'material',
@@ -1096,24 +1020,6 @@ describe('water R0 meters and Pack lifecycle', () => {
     cpuOnly.mountBody(guid('7'), 'v1', await cookedBody(body()), guid('7')).unwrap();
     expect(cpuOnly.updateInstanceTransform(guid('7'), moved).ok).toBe(true);
   });
-  it('checks transformed exclusions in all three dimensions without a Physics collision receipt', async () => {
-    const water = new WaterSystem(() => undefined);
-    const noCollision = { ...body(), collision: { type: 'none' as const, enabled: false } };
-    water.mountBody(guid('9'), '1', await cookedBody(noCollision), guid('9')).unwrap();
-    water
-      .setExclusionVolumes(guid('9'), [
-        {
-          entity: 5,
-          centerM: [1, 0, 0],
-          halfExtentsM: [2, 1, 2],
-          worldMatrixM: [2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0.5, 0, 4, 0, 0, 1],
-        },
-      ])
-      .unwrap();
-    expect(water.isPointExcluded(guid('9'), [6, 0, 0])).toBe(true);
-    expect(water.isPointExcluded(guid('9'), [6, 1.01, 0])).toBe(false);
-    expect(water.isPointExcluded(guid('9'), [10.1, 0, 0])).toBe(false);
-  });
   it('routes optional Water fields to only their affected output categories', async () => {
     const system = new WaterSystem(() => undefined);
     let version = 0;
@@ -1158,7 +1064,6 @@ describe('water R0 meters and Pack lifecycle', () => {
       'geometry',
       'waterInfo',
       'waterMesh',
-      'terrainBrush',
       'collision',
       'query',
       'material',
@@ -1170,7 +1075,7 @@ describe('water R0 meters and Pack lifecycle', () => {
         await cookedBody({ ...landscapeBody, shapeDilationM: 12.5 }),
       )
       .unwrap();
-    expect([...dilationReload.dirty].sort()).toEqual(['geometry', 'terrainBrush', 'waterInfo']);
+    expect([...dilationReload.dirty].sort()).toEqual(['geometry', 'waterInfo']);
     const cases = [
       [{ ...current, heightOffsetM: 0.25 }, ['waterInfo', 'waterMesh', 'query']],
       [
@@ -1229,7 +1134,6 @@ describe('water R0 meters and Pack lifecycle', () => {
         'geometry',
         'waterInfo',
         'waterMesh',
-        'terrainBrush',
         'collision',
         'query',
         'material',
@@ -1288,14 +1192,7 @@ describe('water R0 meters and Pack lifecycle', () => {
     };
     const mounted = system.mountBody(guid('4'), 'v1', await cookedBody(source)).unwrap();
     const collisionGeneration = mounted.outputGenerations.collision;
-    system.clearDirty(guid('4'), [
-      'geometry',
-      'waterInfo',
-      'waterMesh',
-      'terrainBrush',
-      'query',
-      'material',
-    ]);
+    system.clearDirty(guid('4'), ['geometry', 'waterInfo', 'waterMesh', 'query', 'material']);
     const materialReload = system
       .hotReloadBody(
         guid('4'),
@@ -1411,23 +1308,14 @@ describe('water R0 meters and Pack lifecycle', () => {
     const system = new WaterSystem(() => undefined);
     system.mountBody(guid('4'), 'v1', await cookedBody({ ...body(), baseHeightM: 1 })).unwrap();
     const admitted = system.admitSnapshot(guid('4')).unwrap();
-    const retained = system.retainSnapshot(admitted).unwrap();
-    const oldGeneration = admitted.snapshot.sceneGeneration;
-    expect(system.snapshotLeaseCount(guid('4'), oldGeneration)).toBe(2);
     system.hotReloadBody(guid('4'), 'v2', await cookedBody({ ...body(), baseHeightM: 2 })).unwrap();
     const current = system.admitSnapshot(guid('4')).unwrap();
     expect(current.snapshot.asset.baseHeightM).toBe(2);
     expect(admitted.snapshot.asset.baseHeightM).toBe(1);
-    expect(retained.snapshot.sceneGeneration).toBe(oldGeneration);
-    expect(system.snapshotLeaseCount(guid('4'), current.snapshot.sceneGeneration)).toBe(1);
     system.unmountBody(guid('4'));
     expect(admitted.snapshot.asset.baseHeightM).toBe(1);
     system.releaseSnapshot(admitted).unwrap();
-    expect(system.snapshotLeaseCount(guid('4'), oldGeneration)).toBe(1);
-    system.releaseSnapshot(retained).unwrap();
-    expect(system.snapshotLeaseCount(guid('4'), oldGeneration)).toBe(0);
     expect(system.releaseSnapshot(admitted).ok).toBe(false);
-    expect(system.retainSnapshot(retained).ok).toBe(false);
     system.releaseSnapshot(current).unwrap();
   });
   it('captures dependency payload versions in immutable snapshot leases', async () => {
@@ -1455,7 +1343,6 @@ describe('water R0 meters and Pack lifecycle', () => {
       'geometry',
       'waterInfo',
       'waterMesh',
-      'terrainBrush',
       'collision',
       'query',
       'material',

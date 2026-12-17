@@ -6,64 +6,49 @@ const captureState = vi.hoisted(() => ({
   owners: new WeakMap<object, DawnOriginalFrameCapture>(),
 }));
 
-async function prepareRecorder() {
+async function prepareRecorder(canvas: HTMLCanvasElement | OffscreenCanvas | null) {
   try {
-    const [{ attachRecorder }, webgpu, { ok }] = await Promise.all([
-      import('@forgeax/engine-rhi-debug'),
-      import('@forgeax/engine-rhi-webgpu'),
-      import('@forgeax/engine-types'),
-    ]);
-    const attached = attachRecorder(webgpu);
-    if (!attached.ok) throw attached.error;
-    return { recorder: attached.value, ok };
+    const { kernelDeviceRecorder } = await import('@forgeax/engine-rhi-debug');
+    const surface = canvas?.getContext('webgpu') ?? undefined;
+    return kernelDeviceRecorder(surface as GPUCanvasContext | undefined);
   } catch (error) {
     console.warn('[original-frame] recorder unavailable', error);
     return undefined;
   }
 }
 
-vi.mock('@forgeax/engine-runtime/internal/renderer-host', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@forgeax/engine-runtime/internal/renderer-host')>();
+vi.mock('@forgeax/engine-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@forgeax/engine-runtime')>();
   const { selectsDawnCapture, DawnOriginalFrameCapture } = await import('./original-frame-capture');
   if (!selectsDawnCapture(process.env.FORGEAX_DAWN_CAPTURE_TEST, expect.getState().testPath))
     return actual;
   return {
     ...actual,
-    constructRuntimeRendererHost: async (
-      ...args: Parameters<typeof actual.constructRuntimeRendererHost>
+    createKernelCompatRenderer: async (
+      ...args: Parameters<typeof actual.createKernelCompatRenderer>
     ) => {
-      const [canvas, options, bundler] = args;
+      const [canvas, options] = args;
       if (
         options?.rhi !== undefined ||
-        options?.rhiInstrumentation?.resolveSurfaceDevice !== undefined ||
+        options?.gpuDeviceObserver !== undefined ||
         (options?.renderBackend !== undefined &&
           options.renderBackend !== 'auto' &&
           options.renderBackend !== 'webgpu')
       ) {
         console.warn(
-          '[original-frame] capture unavailable: constructor has an explicit backend or surface resolver',
+          '[original-frame] capture unavailable: constructor has an explicit backend or observer',
         );
-        return actual.constructRuntimeRendererHost(...args);
+        return actual.createKernelCompatRenderer(...args);
       }
-      const recording = await prepareRecorder();
-      if (recording === undefined) return actual.constructRuntimeRendererHost(...args);
-      const { recorder, ok } = recording;
-      let created: Awaited<ReturnType<typeof actual.constructRuntimeRendererHost>>;
+      const recording = await prepareRecorder(canvas);
+      if (recording === undefined) return actual.createKernelCompatRenderer(...args);
+      const { recorder, observer } = recording;
+      let created: Awaited<ReturnType<typeof actual.createKernelCompatRenderer>>;
       try {
-        created = await actual.constructRuntimeRendererHost(
-          canvas,
-          {
-            ...options,
-            rhi: recorder.backend.rhi,
-            rhiInstrumentation: {
-              ...options?.rhiInstrumentation,
-              resolveSurfaceDevice: (device) =>
-                ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-            },
-          },
-          bundler,
-        );
+        created = await actual.createKernelCompatRenderer(canvas, {
+          ...options,
+          gpuDeviceObserver: observer,
+        });
       } catch (cause) {
         try {
           await recorder.dispose();

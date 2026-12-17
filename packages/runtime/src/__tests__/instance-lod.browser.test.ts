@@ -1,5 +1,5 @@
 import { it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { INSTANCE_LOD_SIZE, verifyInstanceLod } from './instance-lod.fixture';
 import { value } from './lod-transition.fixture';
 

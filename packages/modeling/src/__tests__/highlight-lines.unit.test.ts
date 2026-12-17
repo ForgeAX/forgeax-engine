@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { cross, sub, type Tuple3 } from '../geom';
-import { type HighlightOptions, highlightLines } from '../highlight-lines';
 import { curvePoint, interpolateGrid, type NurbsSurface } from '../nurbs';
 import {
   checkSurfaceQuality,
   type FeatureLine,
+  type HighlightOptions,
+  highlightLines,
   isoparm,
   type NamedSurface,
-} from '../surface-quality';
+} from '../surface-analysis';
 import { buildRight, buildWrong } from './fixtures/quality-body';
 
 /** Surface through samples of `f` on an nu x nv grid of normalized coordinates. */

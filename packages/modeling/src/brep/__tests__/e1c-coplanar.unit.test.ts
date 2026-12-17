@@ -1,9 +1,14 @@
 import { expect, it } from 'vitest';
-import { booleanSolids } from '../boolean.ts';
-import { box, cylinder } from '../build.ts';
+import {
+  box,
+  cylinder,
+  IDENTITY_PLACEMENT,
+  type ProfileSegment,
+  revolveProfile,
+  transformShape,
+} from '../build.ts';
 import { measure } from '../measure.ts';
-import { type ProfileSegment, revolveProfile } from '../revolve-profile.ts';
-import { IDENTITY_PLACEMENT, transformShape } from '../transform.ts';
+import { booleanSolids } from '../ops.ts';
 import type { Frame, Shape } from '../types.ts';
 import { validate } from '../validate.ts';
 

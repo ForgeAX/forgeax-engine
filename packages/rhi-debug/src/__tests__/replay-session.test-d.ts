@@ -1,4 +1,5 @@
-import type { Buffer, RhiDevice, Texture } from '@forgeax/engine-rhi';
+/// <reference types="@webgpu/types" />
+
 import { ok, type Result } from '@forgeax/engine-types';
 import { expectTypeOf } from 'vitest';
 import type { RhiDebugError } from '../errors';
@@ -6,9 +7,14 @@ import type { JsonValue, WorkPipeline } from '../frame-model';
 import type { ReplayExecutionContext } from '../replay/execute';
 import { passCall } from '../replay/execute-support';
 import type { ResourceTable } from '../replay/resources';
-import type { ReplayBackend, ReplaySession, WorkInspection } from '../replay/session';
+import type {
+  ReplayBackend,
+  ReplaySession,
+  ReplayShaderCompiler,
+  WorkInspection,
+} from '../replay/session';
 
-declare const device: RhiDevice;
+declare const device: GPUDevice;
 declare const session: ReplaySession;
 
 const backend: ReplayBackend = {
@@ -18,7 +24,7 @@ const backend: ReplayBackend = {
   },
 };
 
-expectTypeOf(backend.createShaderModule).toBeFunction();
+expectTypeOf(backend.createShaderModule).toEqualTypeOf<ReplayShaderCompiler | undefined>();
 expectTypeOf(session.inspectWork(0)).resolves.toHaveProperty('ok');
 expectTypeOf(session.readResourceAtWork('texture:out', 0)).resolves.toHaveProperty('ok');
 expectTypeOf(session.dispose()).resolves.toHaveProperty('ok');
@@ -29,16 +35,16 @@ expectTypeOf<WorkInspection['indexBuffer']>().not.toBeNever();
 expectTypeOf<WorkInspection['shaders']>().toMatchTypeOf<readonly unknown[] | undefined>();
 expectTypeOf<WorkInspection['resourceIds']>().toEqualTypeOf<readonly string[] | undefined>();
 
-// @ts-expect-error ReplayBackend must not be constructible without shader creation.
-const missingFactory: ReplayBackend = { device };
-void missingFactory;
+// @ts-expect-error ReplayBackend requires a GPUDevice.
+const missingDevice: ReplayBackend = {};
+void missingDevice;
 
 declare const context: ReplayExecutionContext;
 declare const table: ResourceTable;
-declare const texture: Texture;
+declare const texture: GPUTexture;
 
 const buffer = context.table.require('resource', 'buffer', 0, 'writeBuffer');
-expectTypeOf(buffer).toEqualTypeOf<Result<Buffer, RhiDebugError>>();
+expectTypeOf(buffer).toEqualTypeOf<Result<GPUBuffer, RhiDebugError>>();
 // @ts-expect-error A buffer tag cannot publish a texture value.
 table.set('resource', { kind: 'buffer', value: texture });
 // @ts-expect-error Physical kinds are closed; the old role envelope has no typed value.
@@ -74,7 +80,6 @@ passCall(
   },
 );
 
-// The availability discriminator proves the payload without additional field checks.
 declare const pipeline: WorkPipeline;
 if (pipeline.status === 'available') {
   expectTypeOf(pipeline.pipelineHandleId).toEqualTypeOf<string>();

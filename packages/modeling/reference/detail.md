@@ -82,7 +82,7 @@ edges meet there:
   variants: boxes, extruded L/U/T/star profiles, plates with pockets and bosses, frames,
   revolved rims, apex junctions, triangulated parts, double bevels and holed plates from
   `extrudePolygon` holes or `difference`, with widths past the clamp) records in
-  `reports/bevel-spike.json` that every selected edge took effect in all 305 variants
+  `baselines/bevel-spike.json` that every selected edge took effect in all 305 variants
   (11979 edges, 36 clamped) and that all validate without an error or confirmed defect.
   The same report's `booleanSet` bevels every crease above 30 degrees of all 290 boolean
   spike results (width 15 % of the smallest extent, one to three segments): 97.9 % take

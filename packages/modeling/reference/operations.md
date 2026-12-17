@@ -48,6 +48,7 @@ Part of the [`@forgeax/engine/modeling` reference](../README.md).
 | `translate`, `scale`, `rotate` (faces or vertices, optional `{ falloff?, symmetry? }`), `flip`, `delete`, `weld` | none | offsets, positive scale factors, distance; a soft edit moves at least one vertex |
 | `knife({ points, direction?, closed?, through?, snap?, sharp?, seam?, faces? })` | `inside` (closed paths) | 2+ points (3+ closed), a segment length across the sweep, at least one face cut from edge to edge or an edge followed |
 | `tag`, `assign`, `markSharp`, `markSeam`, `uv.project` (`box`, `planar`, `cylinder`) | none | projection `scale` |
+| `color(faces, [r, g, b] \| [r, g, b, a])` | none | linear components in [0, 1]; paints the corner color of the selected faces, unpainted corners export white; one material slot then carries any number of flat finishes in one draw |
 | `markRole(faces, 'form' \| 'detail' \| 'tool')`, `markFloat(faces, float = true)` | none (journal counts per role) | `markRole` writes only the part-role bits and never touches the floating flag, mirrored or edge-round bits; unmarked faces are `form`. `markFloat(sel.all(), false)` is the one way to undo a `details: 'float'` join (a floated shell stays floating through `markRole`); `sel.role(role)` selects, `inspect().roles` counts `form`, `detail`, `tool` and `float` |
 | `featureLine({ name, curve, continuity?, inflections? })` | none (records a feature line; no geometry) | a unique name, a valid NURBS curve, continuity `G0`, `G1` or `G2`; `inflections` ranges `[t0, t1]` with 0 <= t0 < t1 <= 1 |
 | `uv.unwrap({ faces?, method?, seams?, pins?, refine? })`, `uv.pack({ faces?, resolution, padding, rotate?, normalize?, orient?, groups?, tiles?, priority?, fill? })`, `uv.straighten({ edges?, faces?, maxAngle?, maxStretch? })` | none | atlas `resolution` and `padding` (texels) |
@@ -64,7 +65,8 @@ Part of the [`@forgeax/engine/modeling` reference](../README.md).
 
 Faces: `sel.all()`, `tag`, `createdBy(label, role?)`, `material(slot)`, `mirrored()` (faces
 a `mirror` copied), `facing(axis, deg)`, `extreme(axis)`, `inBox`, `side`, `near(point, k)`,
-`thin(maxWidth)`. Face modifiers: `.largest()`, `.smallest()`, `.grow(n)`, `.shrink(n)`,
+`thin(maxWidth)`, `hidden()` (no outside direction of 26 sees the face; also takes covered faces),
+`enclosed()` (wholly inside another closed part; `delete(sel.enclosed())` changes no view). Face modifiers: `.largest()`, `.smallest()`, `.grow(n)`, `.shrink(n)`,
 `.connected('any' | 'smooth')`, `.boundary()`, `.toEdges(include)`, `.toVerts(include)`.
 Edges: `sel.edges.parallel(axis)`, `perpendicular`, `dihedral('>', deg)`, `concave`,
 `sharp`, `meshBoundary`, `all`; `.loop()`, `.ring()`, `.toFaces()`. Any selector combines
@@ -87,7 +89,7 @@ no `center`: their profile coordinates place them.
 | `cone({ radius, height, radialSegments \| tolerance, heightSegments?, openEnded? })` | apex at +height/2 |
 | `sphere({ radius, widthSegments, heightSegments } \| { radius, tolerance })` | quad bands, triangle fans at the poles |
 | `torus({ radius, tube, radialSegments, tubularSegments, angle? } \| { radius, tube, tolerance, angle? })` | ring in XY around +Z, starting at +X |
-| `revolve({ points, segments, angle? })` | `[radius, y]` profile about +Y, starting at +Z |
+| `revolve({ points, segments, angle?, closed? })` | `[radius, y]` profile about +Y, starting at +Z; `closed: true` joins the last point to the first (a ring section that never reaches the axis is otherwise left open) |
 | `extrudePolygon({ points, holes?, depth, steps? })` | `[x, y]` outline and hole outlines, z = 0 to depth |
 
 - Resolution follows size when you give `tolerance` (the largest chord sagitta in meters)

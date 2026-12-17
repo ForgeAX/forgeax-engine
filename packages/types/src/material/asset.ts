@@ -16,7 +16,14 @@ import {
   MATERIAL_ERROR_HINTS,
   type MaterialChildContractInvalidDetail,
   type MaterialError,
+  type MaterialLightFunctionContractInvalidDetail,
 } from './errors.js';
+import {
+  isMaterialLightFunctionDeclaration,
+  LIGHT_FUNCTION_ATLAS_FORMATS,
+  lightFunctionBakePassName,
+  type MaterialLightFunctionDeclaration,
+} from './light-function-model.js';
 import {
   MATERIAL_STATIC_SWITCH_NAMES,
   type MaterialStaticSwitches,
@@ -241,11 +248,16 @@ export type MaterialPassList = readonly [MaterialPass, ...MaterialPass[]];
  * Root-owned material contract. A root owns the pass and parameter schema;
  * descendants select it through `parent` and may only author runtime values.
  */
-export type MaterialDomain = 'surface' | 'decal' | 'volume' | 'post-process';
+export type MaterialDomain = 'surface' | 'decal' | 'light-function' | 'volume' | 'post-process';
 export type MaterialRootDomain = Exclude<MaterialDomain, 'volume'>;
 
 export function isMaterialRootDomain(value: unknown): value is MaterialRootDomain {
-  return value === 'surface' || value === 'decal' || value === 'post-process';
+  return (
+    value === 'surface' ||
+    value === 'decal' ||
+    value === 'light-function' ||
+    value === 'post-process'
+  );
 }
 
 export interface MaterialRootAsset {
@@ -268,6 +280,8 @@ export interface MaterialRootAsset {
   readonly particleInputs?: readonly MaterialParticleInput[];
   /** Engine-owned Surface model and imported implementation. */
   readonly surface?: MaterialSurfaceDeclaration;
+  /** Engine-owned Light Function Atlas shader declaration. Requires `domain: 'light-function'` and is mutually exclusive with `surface`. */
+  readonly lightFunction?: MaterialLightFunctionDeclaration;
 }
 
 /**
@@ -287,6 +301,7 @@ export interface MaterialChildAsset {
   readonly values?: Readonly<Record<string, MaterialValue | null>>;
   readonly particleInputs?: readonly MaterialParticleInput[];
   readonly surface?: never;
+  readonly lightFunction?: never;
 }
 
 /**
@@ -303,6 +318,7 @@ export const MATERIAL_CHILD_FORBIDDEN_FIELDS = [
   'passes',
   'parameters',
   'surface',
+  'lightFunction',
 ] as const;
 export type MaterialChildForbiddenField = (typeof MATERIAL_CHILD_FORBIDDEN_FIELDS)[number];
 
@@ -359,6 +375,20 @@ export class MaterialChildContractError extends Error {
   }
 }
 
+/** Structured loading-boundary failure for an invalid Light Function root material. */
+export class MaterialLightFunctionContractError extends Error {
+  readonly code = 'material-light-function-contract-invalid' as const;
+  readonly expected = MATERIAL_ERROR_EXPECTED['material-light-function-contract-invalid'];
+  readonly hint = MATERIAL_ERROR_HINTS['material-light-function-contract-invalid'];
+  readonly detail: MaterialLightFunctionContractInvalidDetail;
+
+  constructor(detail: Omit<MaterialLightFunctionContractInvalidDetail, 'code'>) {
+    super(`${detail.material}: invalid lightFunction contract (${detail.reason})`);
+    this.name = 'MaterialLightFunctionContractError';
+    this.detail = { code: 'material-light-function-contract-invalid', ...detail };
+  }
+}
+
 function throwForbiddenField(
   owner: MaterialAuthoringErrorDetail['owner'],
   field: string,
@@ -379,6 +409,7 @@ const MATERIAL_ASSET_FIELDS = [
   'values',
   'particleInputs',
   'surface',
+  'lightFunction',
 ];
 
 function assertKnownMaterialFields(value: Record<string, unknown>): void {
@@ -537,6 +568,68 @@ function assertMaterialParticleInputs(particleInputs: unknown, context: string):
   }
 }
 
+const LIGHT_FUNCTION_BAKE_PASS_NAMES = new Set<string>(
+  LIGHT_FUNCTION_ATLAS_FORMATS.map((format) => lightFunctionBakePassName(format)),
+);
+
+function isCookedLightFunctionBakePass(pass: unknown): boolean {
+  if (!isRecord(pass) || typeof pass.name !== 'string') return false;
+  if (!LIGHT_FUNCTION_BAKE_PASS_NAMES.has(pass.name)) return false;
+  try {
+    return (
+      materialPassLightMode(pass as unknown as Pick<MaterialPass, 'renderState'>) ===
+      'LightFunctionBake'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasOnlyCookedLightFunctionBakePasses(passes: unknown): boolean {
+  if (passes === undefined) return true;
+  return Array.isArray(passes) && passes.length > 0 && passes.every(isCookedLightFunctionBakePass);
+}
+
+/** Validate bidirectional `domain: 'light-function'` and `lightFunction` contract rules. */
+export function lightFunctionContractViolation(
+  value: Record<string, unknown>,
+): MaterialLightFunctionContractInvalidDetail['reason'] | undefined {
+  const isLightFunctionDomain = value.domain === 'light-function';
+  const hasLightFunction = value.lightFunction !== undefined;
+  if (!isLightFunctionDomain && !hasLightFunction) return undefined;
+
+  if (value.surface !== undefined) {
+    return 'surface-conflict';
+  }
+  if (!isLightFunctionDomain) {
+    return 'unsupported-domain';
+  }
+  if (!isMaterialLightFunctionDeclaration(value.lightFunction)) {
+    return 'invalid-declaration';
+  }
+  if (
+    value.staticSwitches !== undefined ||
+    value.particleInputs !== undefined ||
+    value.subsurfaceProfile !== undefined
+  ) {
+    return 'invalid-declaration';
+  }
+  if (!hasOnlyCookedLightFunctionBakePasses(value.passes)) {
+    return 'invalid-declaration';
+  }
+  return undefined;
+}
+
+function assertMaterialLightFunction(value: Record<string, unknown>, context: string): void {
+  const reason = lightFunctionContractViolation(value);
+  if (reason === undefined) return;
+  throw new MaterialLightFunctionContractError({
+    material: context,
+    reason,
+    action: 'repair-light-function-contract',
+  });
+}
+
 function assertMaterialSurface(surface: unknown, context: string): void {
   if (surface === undefined) return;
   if (!isRecord(surface)) throw new Error(`${context}: surface must be an object`);
@@ -669,6 +762,7 @@ export function assertMaterialAsset(
     throw new Error(`${context}: invalid colorSpace`);
   }
   assertMaterialParameters(value.parameters, context);
+  assertMaterialLightFunction(value, context);
   assertMaterialPasses(value.passes, context);
   assertMaterialDomain(value, context);
   assertMaterialParticleInputs(value.particleInputs, context);

@@ -5,7 +5,7 @@
  * retains device, resource, graph, recording, and submission ownership.
  */
 
-import type { TextureFormat } from '@forgeax/engine-rhi';
+import type { TextureFormat } from '@forgeax/engine-types';
 import {
   err,
   type MaterialRenderState,
@@ -83,10 +83,7 @@ export interface RenderFeatureWaterMaterialInput {
   readonly bodyGeneration: number;
   readonly zoneGeneration: number;
   readonly programInputs: import('../material-program-inputs').MaterialProgramInputs;
-  readonly surfaceSource?: Pick<
-    import('@forgeax/engine-water').WaterGerstnerSurfaceSource,
-    'model' | 'waveSetDigest'
-  >;
+  readonly surfaceSource?: { readonly model: 'gerstner-fixed/1'; readonly waveSetDigest: string };
 }
 
 export interface RenderFeatureBindingsDescriptor {

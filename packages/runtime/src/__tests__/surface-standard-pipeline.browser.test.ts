@@ -2,12 +2,7 @@ import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createMaterialArtifactDigest } from '@forgeax/engine-pack/material-cook';
 import { decodeMaterialProgramWire } from '@forgeax/engine-pack/runtime';
-import {
-  type FrameReceipt,
-  type FrameReceiptObservation,
-  LightProbe,
-  type Renderer,
-} from '@forgeax/engine-render';
+import type { FrameReceipt, FrameReceiptObservation, Renderer } from '@forgeax/engine-render';
 import { buildFrameModel, decodeTape, type EncodedTape } from '@forgeax/engine-rhi-debug';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -278,7 +273,7 @@ describe('Standard Surface runtime Browser WebGPU provenance', () => {
       JSON.stringify({ kind: 'managed-medium', backend: 'browser', records: managedMedium }),
     );
     const world = new World({ assets });
-    const { mediumMembers, probeDomains } = populateSurfaceWorld(
+    const { mediumMembers } = populateSurfaceWorld(
       world,
       materials,
       createSurfaceWaterInstanceTransforms(),
@@ -333,33 +328,6 @@ describe('Standard Surface runtime Browser WebGPU provenance', () => {
       const pausedTime = 100 / 60;
       const frameTime =
         frame < 50 ? 0.5 : frame < 100 ? frame / 60 : frame < 150 ? pausedTime : (frame - 50) / 60;
-      if (frame === 30) {
-        world
-          .set(probeDomains[0].entity, LightProbe, {
-            irradiance: probeDomains[1].irradiance,
-            radius: 1.0,
-          })
-          .unwrap();
-        world
-          .set(probeDomains[1].entity, LightProbe, {
-            irradiance: probeDomains[0].irradiance,
-            radius: 1.0,
-          })
-          .unwrap();
-      } else if (frame === 40) {
-        world
-          .set(probeDomains[0].entity, LightProbe, {
-            irradiance: probeDomains[0].irradiance,
-            radius: 1.0,
-          })
-          .unwrap();
-        world
-          .set(probeDomains[1].entity, LightProbe, {
-            irradiance: probeDomains[1].irradiance,
-            radius: 1.0,
-          })
-          .unwrap();
-      }
       renderer.setSurfaceDynamicInput({
         ...surfaceDynamicInput,
         ranges:
@@ -531,20 +499,7 @@ describe('Standard Surface runtime Browser WebGPU provenance', () => {
       );
     expect(roiDistance(directCold, gpu)).toBeLessThanOrEqual(SURFACE_PIXEL_EPSILON);
     expect(roiDistance(gpu, directRestored)).toBeLessThanOrEqual(SURFACE_PIXEL_EPSILON);
-    expect(laneRois.get(39)).not.toEqual(directRestored);
-    expect(laneRois.get(49)).toEqual(directRestored);
     expect(renderErrors).toHaveLength(0);
-    const probeRecords = observed.renderScene.probeBlend?.records.filter(
-      (record) => record.accepted,
-    );
-    expect(probeRecords?.length).toBeGreaterThanOrEqual(2);
-    expect(new Set(probeRecords?.map((record) => record.objectKey)).size).toBe(
-      probeRecords?.length,
-    );
-    expect(probeRecords?.every((record) => record.generation >= 0)).toBe(true);
-    expect(new Set(probeRecords?.map((record) => JSON.stringify(record.shPreblend))).size).toBe(
-      probeRecords?.length,
-    );
     expect(observed.perFramePassNames.some((name) => name.toLowerCase().includes('shadow'))).toBe(
       true,
     );
@@ -623,6 +578,21 @@ describe('Standard Surface runtime Browser WebGPU provenance', () => {
   });
 });
 
+// Kernel-owned executors splice the scene light-modulation bindings in place of
+// this fallback block at shader registration without exposing getShaderProgramCode.
+const KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL = `fn kernel_light_in_range(light_index: u32, light: SceneLightGpu, world_pos: vec3<f32>) -> bool {
+  return true;
+}
+fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: vec3<f32>) -> vec3<f32> {
+  return vec3<f32>(1.0);
+}
+fn kernel_cloud_shadow(to_light: vec3<f32>, world_pos: vec3<f32>) -> f32 {
+  return 1.0;
+}
+fn kernel_light_function_uv(light_index: u32, uv: vec2<f32>) -> vec3<f32> {
+  return vec3<f32>(1.0);
+}`;
+
 function assertRuntimeMaterialArtifacts(
   assets: AssetRegistry,
   materials: readonly MaterialAsset[],
@@ -630,24 +600,39 @@ function assertRuntimeMaterialArtifacts(
 ): void {
   const model = buildFrameModel(decodeTape(tape.bytes).unwrap());
   const encoder = new TextEncoder();
-  const fragments = new Set(
-    model.works.flatMap(({ drawCall, pipeline }) =>
-      drawCall === undefined
-        ? []
-        : (pipeline.shaders ?? []).flatMap(({ stage, source }) =>
-            stage === 'fragment' && source !== undefined
-              ? [createMaterialArtifactDigest(encoder.encode(source))]
-              : [],
-          ),
+  const decoder = new TextDecoder();
+  const fragmentSources = [
+    ...new Set(
+      model.works.flatMap(({ drawCall, pipeline }) =>
+        drawCall === undefined
+          ? []
+          : (pipeline.shaders ?? []).flatMap(({ stage, source }) =>
+              stage === 'fragment' && source !== undefined ? [source] : [],
+            ),
+      ),
     ),
+  ];
+  const fragments = new Set(
+    fragmentSources.map((source) => createMaterialArtifactDigest(encoder.encode(source))),
   );
+  const matchesRecordedFragment = (
+    artifact: NonNullable<ReturnType<AssetRegistry['getMaterialArtifact']>>,
+  ) => {
+    if (artifact.digest !== undefined && fragments.has(artifact.digest)) return true;
+    const raw = decoder.decode(artifact.bytes);
+    const splitAt = raw.indexOf(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL);
+    if (splitAt < 0) return false;
+    const prefix = raw.slice(0, splitAt);
+    const suffix = raw.slice(splitAt + KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL.length);
+    return fragmentSources.some((source) => source.startsWith(prefix) && source.endsWith(suffix));
+  };
   const selected = new Set(
     [...assets.shaderRegistry.materialShaderIdentifiers()].flatMap((key) => {
       const artifact = assets.getMaterialArtifact(key);
       const identity = artifact?.metadata?.templateIdentity;
       return typeof identity === 'string' &&
-        artifact?.digest !== undefined &&
-        fragments.has(artifact.digest)
+        artifact !== undefined &&
+        matchesRecordedFragment(artifact)
         ? [identity]
         : [];
     }),

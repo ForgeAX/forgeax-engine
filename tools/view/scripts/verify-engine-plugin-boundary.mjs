@@ -407,9 +407,20 @@ try {
   const client = live.backendHost.transport.connect({ kind: 'cli', sourceId: 'joint-proof' });
   const call = (operation, args = {}) => client.request('engine.workspace.call', { operation, args });
   try {
+    const readRunCamera = async () => {
+      const status = await sameRun();
+      const { result } = await run('eval', [
+        '--revision',
+        startedRun.revision,
+        '--code',
+        'return simulation.observation?.camera.get()',
+      ]);
+      assert.ok(result && typeof result === 'object', JSON.stringify(result));
+      return { frameId: status.frameId, camera: result };
+    };
     const target = { targetId, targetGeneration };
     const beforeCamera = await call('engine.camera.get', target);
-    const { frameId: beforeCameraFrame, ...beforeRunCamera } = await run('camera.get');
+    const { frameId: beforeCameraFrame, camera: beforeRunCamera } = await readRunCamera();
     const interaction = { ...target, interactionId: 'combined-camera-proof' };
     await call('engine.camera.begin', { ...interaction, baseVersion: beforeCamera.version });
     await call('engine.camera.update', { ...interaction, camera: { position: [1, 0, 6], target: [0, 0, 0] } });
@@ -419,7 +430,7 @@ try {
     assert.equal(committed.version, beforeCamera.version + 1);
     assert.deepEqual(await call('engine.camera.commit', commit), committed, 'commit retries must be idempotent');
     await assert.rejects(call('engine.camera.begin', { ...interaction, baseVersion: beforeCamera.version }), /conflict/);
-    const { frameId: afterCameraFrame, ...afterRunCamera } = await run('camera.get');
+    const { frameId: afterCameraFrame, camera: afterRunCamera } = await readRunCamera();
     assert.ok(afterCameraFrame >= beforeCameraFrame);
     assert.deepEqual(afterRunCamera, beforeRunCamera, 'Scene camera must not change the AI camera');
     const abandoned = live.backendHost.transport.connect({ kind: 'cli', sourceId: 'disconnect-proof' });

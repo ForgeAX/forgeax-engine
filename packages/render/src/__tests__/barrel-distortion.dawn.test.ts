@@ -1,10 +1,9 @@
-import type { RhiDevice } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
+import { BARREL_DISTORTION_WGSL } from '@forgeax/engine-shader';
 import { describe, expect, it } from 'vitest';
-import {
-  BARREL_DISTORTION_POST_PROCESS_ID,
-  BARREL_DISTORTION_WGSL,
-} from '../features/barrel-distortion';
+import { createShaderModule, rhi } from '../../../../scripts/test/webgpu-test-harness';
+import type { RhiDevice } from './test-rhi-types.fixture';
+
+const BARREL_DISTORTION_POST_PROCESS_ID = 'forgeax:barrel-distortion';
 
 describe('barrel distortion production shader on Dawn', () => {
   it('compiles both production entries and creates the linear-LDR pipeline', async () => {

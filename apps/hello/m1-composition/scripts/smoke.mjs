@@ -1,4 +1,3 @@
-import { StateSet } from '@forgeax/engine-state';
 import { defineResource as defineEcsResource } from '@forgeax/engine-ecs';
 const ecsM1CompositionPluginBuiltResource = defineEcsResource("m1CompositionPluginBuilt");
 import { defineSystem } from "@forgeax/engine-ecs";
@@ -21,17 +20,8 @@ import {
 import { vec3 } from '@forgeax/engine-math';
 import { ok } from '@forgeax/engine-types';
 import { ChildOf } from '@forgeax/engine-scene';
-import {
-  addOnEnter,
-  addOnExit,
-  defineState,
-  despawnOnExit,
-  getState,
-  setNextState,
-  statePlugin,
-} from '@forgeax/engine-state';
 
-const Mode = defineState('M1CompositionMode', ['menu', 'play']);
+const Mode = defineEcsResource('M1CompositionMode');
 const Position = defineComponent('M1CompositionPosition', { x: 'f32', y: 'f32', z: 'f32' });
 const Marker = defineComponent('M1CompositionMarker', { value: 'u32' });
 const PhaseMarker = defineComponent('M1CompositionPhaseMarker', { value: 'u32' });
@@ -112,6 +102,8 @@ async function main() {
   let secondaryFixedTicks = 0;
   let deferredEntity;
   let deferredBeforeCount;
+  const phase = { current: 'menu', requested: 'menu' };
+  world.insertResource(Mode, phase);
   let playEntity;
   let exitedPlay = 0;
   let faultThrown = false;
@@ -144,23 +136,20 @@ async function main() {
   vec3.add(position, initial, impulse);
   assertResult(world.set(root, Position, { x: position[0], y: position[1], z: position[2] }), 'position set');
 
-  addOnEnter(Mode, 'play', (target) => {
-    playEntity = assertResult(
-      target.spawn({ component: PhaseMarker, data: { value: 1 }}),
-      'play entity spawn',
-    );
-    despawnOnExit(target, playEntity, Mode, 'play');
-  });
-  addOnExit(Mode, 'play', () => {
-    exitedPlay += 1;
-  });
-
   const systemToken1 = defineSystem({
       name: 'm1-update-before-fixed',
-      after: [StateSet],
       before: [FixedUpdate],
       queries: [],
       fn() {
+        if (phase.current !== phase.requested) {
+          if (phase.requested === 'play') {
+            playEntity = world.spawn({ component: PhaseMarker, data: { value: 1 } }).unwrap();
+          } else {
+            world.despawn(playEntity).unwrap();
+            exitedPlay++;
+          }
+          phase.current = phase.requested;
+        }
         scheduleTrace.push('update-before-fixed');
       },
     });
@@ -283,15 +272,16 @@ assertResult(
     'm1-deferred-spawn',
     'm1-update-after-fixed',
   ]);
+  const scheduleIds = new Map([...updateSchedule.anchors, ...updateSchedule.systems].map(({ name, id }) => [name, id]));
   assert.equal(
     updateSchedule.dependencies.some(
-      ([source, target]) => source === 'm1-update-before-fixed' && target === 'm1-input-reader',
+      ([source, target]) => source === scheduleIds.get('m1-update-before-fixed') && target === scheduleIds.get('m1-input-reader'),
     ),
     true,
   );
   assert.equal(
     updateSchedule.dependencies.some(
-      ([source, target]) => source === 'FixedUpdate' && target === 'm1-update-after-fixed',
+      ([source, target]) => source === scheduleIds.get('FixedUpdate') && target === scheduleIds.get('m1-update-after-fixed'),
     ),
     true,
   );
@@ -312,7 +302,7 @@ assertResult(
   const appResult = await createApp({ platform: createSmokePlatform({ width: 1, height: 1 }),
     renderer: makeRenderer(drawCalls),
     world,
-    plugins: [inputBackendPlugin(inputBackend), statePlugin(), inputPlugin(), plugin],
+    plugins: [inputBackendPlugin(inputBackend), inputPlugin(), plugin],
     silenceUnhandledErrors: true,
   });
   assert.equal(appResult.ok, true);
@@ -320,7 +310,7 @@ assertResult(
   const app = appResult.value;
   app.onError((error) => errors.push(error));
   try {
-    assertResult(setNextState(world, Mode, 'play'), 'request play');
+    phase.requested = 'play';
     assertResult(app.start(), 'app start');
     const firstTimestamp = 200;
     clock = firstTimestamp;
@@ -335,13 +325,12 @@ assertResult(
     assert.equal(world.getResource(FixedTime).droppedUpdates, 1);
     assert.equal(world.getResource(FixedTime).droppedSeconds > 0, true);
     assert.deepEqual(inputReadings[0], { jump: true, justPressed: true });
-    assert.equal(assertResult(getState(world, Mode), 'state read'), 'play');
+    assert.equal(world.getResource(Mode).current, 'play');
     assert.equal(playEntity !== undefined, true);
     assert.equal(world.inspect().entityCount, deferredBeforeCount + 1);
     assert.equal([...world.iterDescendants(root)].length, 1);
     assert.equal(world.getResource(ecsM1CompositionPluginBuiltResource), true);
     const pluginNames = [...app.pluginContext.registry.values()].map((runtime) => runtime.name);
-    assert.equal(pluginNames.includes('state'), true);
     assert.equal(pluginNames.includes('input'), true);
     assert.equal(pluginNames.includes('m1-composition'), true);
     assert.equal(drawCalls[0]?.worldCount, 1);
@@ -349,7 +338,7 @@ assertResult(
     console.log('[m1-composition] schedule order: update-before-fixed -> fixed -> fixed -> update-after-fixed');
     console.log('[m1-composition] deferred mutation, state lifecycle, input, hierarchy, and math: PASS');
 
-    assertResult(setNextState(world, Mode, 'menu'), 'request menu');
+    phase.requested = 'menu';
     const systemToken9 = defineSystem({
         name: 'm1-composition-fault',
         after: [systemToken6],
@@ -369,7 +358,7 @@ assertResult(
     pendingFrames.shift()(firstTimestamp + 200);
     assert.equal(errors.some((error) => error.code === 'app-system-update-failed'), true);
     assert.equal(exitedPlay, 1);
-    assert.equal(assertResult(getState(world, Mode), 'state read'), 'menu');
+    assert.equal(world.getResource(Mode).current, 'menu');
     assert.equal(world.get(playEntity, PhaseMarker).ok, false);
     console.log('[m1-composition] single-source App and plugin registry: PASS');
 

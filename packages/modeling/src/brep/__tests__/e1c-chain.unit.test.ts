@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { booleanSolids } from '../boolean';
-import { box, cylinder } from '../build';
+import { box, cylinder, IDENTITY_PLACEMENT, transformShape } from '../build';
+import { booleanSolids } from '../ops';
 import { tessellate } from '../tessellate';
-import { IDENTITY_PLACEMENT, transformShape } from '../transform';
 import type { Shape } from '../types';
 import { validate } from '../validate';
 

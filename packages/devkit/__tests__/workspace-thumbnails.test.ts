@@ -1,6 +1,6 @@
 import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import type { EngineWorkspaceRuntime } from '@forgeax/engine-app';
+import type { EngineWorkspaceRuntime } from '@forgeax/engine-app/workspace';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import { createServer, type ViteDevServer } from 'vite';
 import { expect, it } from 'vitest';

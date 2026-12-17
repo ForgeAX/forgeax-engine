@@ -1,11 +1,7 @@
 import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { DISPLAY_P3_SIZE } from './display-p3.fixture';
 import {
   afterTonemapFixture,
@@ -13,32 +9,27 @@ import {
   verifyAfterTonemapOutput,
   verifyEncodedPostEffects,
 } from './encoded-post-effects.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 it.each([
-  { name: 'webgpu', backend: webgpu, webgl2: false },
-  { name: 'webgl2', backend: wgpu, webgl2: true },
+  { name: 'webgpu', webgl2: false },
+  { name: 'webgl2', webgl2: true },
 ] as const)('chains three encoded effects in the browser on $name', {
   timeout: 180_000,
-}, async ({ name, backend, webgl2 }) => {
+}, async ({ name, webgl2 }) => {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = DISPLAY_P3_SIZE;
   document.body.append(canvas);
-  const descriptor = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-  if (webgl2) Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-  const recorder = attachRecorder(backend).unwrap();
+  const recording = recordKernelDevice(canvas, webgl2 ? 'wgpu-webgl2' : 'webgpu');
   const { features, state } = postEffectFixture();
   const afterTonemap = afterTonemapFixture();
   try {
     const { renderer, initialization } = renderValue(
-      await constructRuntimeRendererHost(canvas, {
+      await createKernelCompatRenderer(canvas, {
+        ...recording.options,
         features: [...features, ...afterTonemap.features],
         standardProfile: { ...DEFAULT_STANDARD_PROFILE },
-        rhi: recorder.backend.rhi,
-        rhiInstrumentation: {
-          resolveSurfaceDevice: (device) =>
-            ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-        },
       }),
     );
     try {
@@ -54,17 +45,19 @@ it.each([
           'base64',
         );
       };
-      await verifyEncodedPostEffects(renderer, recorder, state, save);
-      await verifyAfterTonemapOutput(renderer, recorder, afterTonemap.state, save, webgl2);
+      await verifyEncodedPostEffects(renderer, recording.recorder, state, save);
+      await verifyAfterTonemapOutput(
+        renderer,
+        recording.recorder,
+        afterTonemap.state,
+        save,
+        webgl2,
+      );
     } finally {
       renderValue(await renderer.dispose());
     }
   } finally {
-    (await recorder.dispose()).unwrap();
-    if (webgl2) {
-      if (descriptor) Object.defineProperty(navigator, 'gpu', descriptor);
-      else Reflect.deleteProperty(navigator, 'gpu');
-    }
+    await recording.dispose();
     canvas.remove();
   }
 });

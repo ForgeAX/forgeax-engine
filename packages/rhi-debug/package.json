@@ -22,6 +22,11 @@
       "types": "./dist/browser.d.ts",
       "import": "./dist/browser.mjs"
     },
+    "./vite": {
+      "types": "./dist/vite/index.d.ts",
+      "node": "./dist/vite/index.mjs",
+      "import": "./dist/vite/index.mjs"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",
@@ -39,19 +44,15 @@
   },
   "dependencies": {
     "@forgeax/engine-math": "workspace:*",
-    "@noble/hashes": "^2.2.0",
-    "@forgeax/engine-rhi": "workspace:*",
+    "@forgeax/engine-platform": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
+    "@noble/hashes": "^2.2.0",
+    "@webgpu/types": "^0.1.74",
     "pako": "^1.0.11"
   },
   "devDependencies": {
-    "@forgeax/engine-rhi-null": "workspace:*",
     "@types/node": "^20.14.0",
-    "@webgpu/types": "^0.1.74"
-  },
-  "peerDependencies": {
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
-    "@forgeax/engine-rhi-wgpu": "workspace:*"
+    "vite": "8.3.5"
   },
   "forgeax": {
     "metrics": {
@@ -70,12 +71,20 @@
       },
       "gate": {
         "enabled": false,
-        "reason": "r12-lint runs at repo root via root package.json#scripts.r12-lint; not modelled as a per-package metric gate yet"
+        "reason": "not a benchmark owner; structural and replay performance are verified by dedicated perf/timing gates"
       },
       "spike-report": {
         "enabled": false,
         "reason": "not a spike package"
       }
+    }
+  },
+  "peerDependencies": {
+    "vite": "^7 || ^8"
+  },
+  "peerDependenciesMeta": {
+    "vite": {
+      "optional": true
     }
   }
 }

@@ -1,6 +1,12 @@
 import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
+import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { resolveEngineStartup } from '../configuration';
+import { QUALITY_LEVELS, resolveEngineStartup } from '../configuration';
+import { createEngineConfigurationControl } from '../configuration-control';
+import {
+  createEngineConfigurationStore,
+  GLOBAL_ILLUMINATION_QUALITY_LEVELS,
+} from '../configuration-core';
 
 const ios = { platform: 'ios', model: 'ExamplePhone' } as const;
 const definition = {
@@ -38,6 +44,40 @@ describe('engine startup configuration', () => {
       enabled: true,
       method: 'gtao',
     });
+  });
+
+  it('projects cloud, atmosphere, subsurface, output, and volumetric fog policies from settings.rendering', () => {
+    const startup = resolveEngineStartup(
+      {
+        settings: {
+          rendering: {
+            renderPath: 'forward',
+            cloudMode0Model: 'ue5-desktop',
+            atmosphereLutModel: 'ue5-desktop',
+            realtimeSkyCapture: true,
+            outputContract: 'standard-output-v2',
+            subsurfaceQuality: 'low',
+            volumetricFog: { quality: 'low', depth: 48, tileSize: 16 },
+          },
+        },
+        quality: { base: { kind: 'device-default' } },
+      },
+      ios,
+    ).unwrap();
+    expect(startup.rendering.profile).toMatchObject({
+      renderPath: 'forward',
+      cloudMode0Model: 'ue5-desktop',
+      atmosphereLutModel: 'ue5-desktop',
+      realtimeSkyCapture: true,
+      outputContract: 'standard-output-v2',
+      subsurfaceQuality: 'low',
+      volumetricFog: { quality: 'low', depth: 48, tileSize: 16 },
+    });
+    const badCloud = resolveEngineStartup(
+      { settings: { rendering: { cloudMode0Model: 'invalid' as never } } },
+      ios,
+    );
+    expect(badCloud.ok).toBe(false);
   });
 
   it('carries the project contact-shadow switch to the runtime profile', () => {
@@ -222,5 +262,110 @@ describe('engine startup configuration', () => {
     expect(first).toEqual(last);
     expect(first).not.toEqual(middle);
     expect(definition.deviceProfiles[0].defaults.groups.reflections).toBe('medium');
+  });
+
+  it('toggles globalIllumination between lumen-hwrt and off without breaking QUALITY_LEVELS presets', async () => {
+    expect(QUALITY_LEVELS).toEqual(['low', 'medium', 'high']);
+    expect(GLOBAL_ILLUMINATION_QUALITY_LEVELS).toEqual(['off', 'low', 'medium', 'high']);
+
+    const giConfig = {
+      schemaVersion: 1 as const,
+      quality: { base: { kind: 'preset' as const, preset: 'high' as const } },
+      settings: {
+        rendering: {
+          renderPath: 'deferred' as const,
+          pbr: true,
+          gi: {
+            mode: 'lumen-hwrt' as const,
+            gather: 'screen-probe' as const,
+            raysPerProbe: 2 as const,
+          },
+        },
+      },
+    };
+
+    const initial = resolveEngineStartup(giConfig, {
+      platform: 'macos',
+      runtime: 'browser',
+    }).unwrap();
+    expect(initial.rendering.profile.gi).toMatchObject({
+      mode: 'lumen-hwrt',
+      gather: 'screen-probe',
+      raysPerProbe: 2,
+    });
+
+    let stored: string | undefined;
+    const store = createEngineConfigurationStore({
+      read: () => stored,
+      write: (bytes) => {
+        stored = bytes;
+      },
+    });
+    const appliedProfiles: unknown[] = [];
+    const control = createEngineConfigurationControl(giConfig, initial, {
+      store,
+      apply: async (plan) => {
+        appliedProfiles.push(plan.rendering.profile.gi);
+        return ok(undefined);
+      },
+    });
+
+    const offPlan = (
+      await control.setQuality({
+        base: { kind: 'preset', preset: 'high' },
+        groups: { globalIllumination: 'off' },
+      })
+    ).unwrap();
+    expect(offPlan.effectiveGroups.globalIllumination).toBe('off');
+    expect(offPlan.rendering.profile.gi).toEqual({ mode: 'off' });
+    expect(await store.read()).toEqual({
+      base: { kind: 'preset', preset: 'high' },
+      groups: { globalIllumination: 'off' },
+    });
+
+    const onPlan = (
+      await control.setQuality({
+        base: { kind: 'preset', preset: 'high' },
+        groups: { globalIllumination: 'high' },
+      })
+    ).unwrap();
+    expect(onPlan.effectiveGroups.globalIllumination).toBe('high');
+    expect(onPlan.rendering.profile.gi).toMatchObject({
+      mode: 'lumen-hwrt',
+      gather: 'screen-probe',
+      raysPerProbe: 2,
+    });
+    expect(appliedProfiles).toEqual([
+      { mode: 'off' },
+      expect.objectContaining({ mode: 'lumen-hwrt', gather: 'screen-probe', raysPerProbe: 2 }),
+    ]);
+
+    const capped = resolveEngineStartup(
+      {
+        ...giConfig,
+        deviceProfiles: [
+          {
+            id: 'mobile-no-gi',
+            match: { platform: 'ios' },
+            priority: 5,
+            constraints: { maximumQuality: { globalIllumination: 'off' } },
+          },
+        ],
+      },
+      ios,
+    ).unwrap();
+    expect(capped.effectiveGroups.globalIllumination).toBe('off');
+    expect(capped.rendering.profile.gi).toEqual({ mode: 'off' });
+
+    const invalidNonGiOff = resolveEngineStartup(
+      {
+        quality: {
+          base: { kind: 'preset', preset: 'high' },
+          groups: { shadows: 'off' as never },
+        },
+      },
+      ios,
+    );
+    expect(invalidNonGiOff.ok).toBe(false);
   });
 });

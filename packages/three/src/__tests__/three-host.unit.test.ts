@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { requestAdapterFrom } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
+import { requestAdapterFrom } from '../../../../scripts/test/webgpu-test-harness';
 import { getGpuAdapterInfo } from '../host';
 import { formatRhiAdapterInfo, THREE_HOST_ADAPTER_INFO } from '../host/internal';
 import { getGpuAdapterInfo as getThreeGpuAdapterInfo } from '../host/three';

@@ -1,19 +1,18 @@
 import { encodePng } from '@forgeax/engine-image/png';
 import { ANTIALIAS_NONE, ANTIALIAS_TAA, ANTIALIAS_TSR, Camera } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
+  type RecorderAttachment,
   summarizeFrame,
   tapeDigest,
 } from '@forgeax/engine-rhi-debug';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 import {
   linearQualityFrame,
@@ -45,10 +44,8 @@ function frameCapture(name: string, index: number, steadyFrames: number, rest: n
 }
 
 async function saveCapturedFrame(
-  recorder: ReturnType<typeof attachRecorder> extends { unwrap(): infer R } ? R : never,
-  pending: ReturnType<
-    (ReturnType<typeof attachRecorder> extends { unwrap(): infer R } ? R : never)['captureFrame']
-  >,
+  recorder: RecorderAttachment,
+  pending: ReturnType<RecorderAttachment['captureFrame']>,
   captureName: string,
   canvas: HTMLCanvasElement,
 ) {
@@ -92,21 +89,22 @@ async function route(name: string, aa: number, scale: number, extent = size) {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = extent;
   document.body.append(canvas);
-  const recorder = attachRecorder(wgpu).unwrap();
-  const host = renderValue(
-    await constructRuntimeRendererHost(
-      canvas,
-      {
-        rhi: recorder.backend.rhi,
-        rhiInstrumentation: {
-          resolveSurfaceDevice: (device) =>
-            ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-        },
-      },
-      { shaderManifestUrl: '/shaders/manifest.json' },
-    ),
-  );
-  renderValue(await host.initialization);
+  const recording = recordKernelDevice(canvas, 'wgpu-webgl2');
+  let host: Extract<Awaited<ReturnType<typeof createKernelCompatRenderer>>, { ok: true }>['value'];
+  try {
+    host = renderValue(
+      await createKernelCompatRenderer(canvas, {
+        ...recording.options,
+        bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+      }),
+    );
+    renderValue(await host.initialization);
+  } catch (error) {
+    await recording.dispose();
+    canvas.remove();
+    throw error;
+  }
+  const recorder = recording.recorder;
   const { renderer } = host;
   const world = qualityWorld(aa, scale),
     lease = renderValue(renderer.attach(world));
@@ -172,7 +170,7 @@ async function route(name: string, aa: number, scale: number, extent = size) {
   } finally {
     lease.dispose();
     renderValue(await renderer.dispose());
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     canvas.remove();
   }
 }
@@ -204,61 +202,51 @@ it.each([
 ] as const)('qualifies TAA/TAAU and TSR at scale %s against the same 8x raster integral and motion-stop oracle', {
   timeout: 240_000,
 }, async (scale) => {
-  const saved = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-  Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-  try {
-    const reference = await route(`reference-${scale}`, ANTIALIAS_NONE, 1, size * 8);
-    const taa = await route(`taa-${scale}`, ANTIALIAS_TAA, scale);
-    const tsr = await route(`tsr-${scale}`, ANTIALIAS_TSR, scale);
-    const energy = reference.mean.reduce((s, v) => s + v, 0);
-    const mae = (frame: readonly number[]) =>
-      frame.reduce((s, v, p) => s + Math.abs(v - (reference.mean[p] ?? 0)), 0) / frame.length;
-    const metrics = (r: typeof tsr) => ({
-      mae: mae(r.mean),
-      energyError: Math.abs(r.mean.reduce((s, v) => s + v, 0) - energy) / energy,
-      noise: Math.sqrt(
-        r.frames.reduce(
-          (s, f) => s + f.reduce((t, v, p) => t + (v - (r.mean[p] ?? 0)) ** 2, 0),
-          0,
-        ) /
-          (r.frames.length * r.mean.length),
-      ),
-      completion: r.completion,
-    });
-    if (!tsr.stopped || !tsr.settled) throw new Error('missing motion-stop frame');
-    const a = metrics(taa),
-      b = { ...metrics(tsr), stoppedMae: mae(tsr.stopped), settledMae: mae(tsr.settled) };
-    await save(
-      `quality-${scale}.json`,
-      JSON.stringify(
-        {
-          scale,
-          referenceEnergy: energy,
-          taa: a,
-          tsr: b,
-          timingBoundary:
-            '64 drawReadyFrame completion wall times after 16 warmup frames; recorder attached but capture and observations excluded; not GPU timestamps or game FPS',
-          taaInspection: taa.inspection,
-          tsrInspection: tsr.inspection,
-          taaSamples: taa.completionMs,
-          tsrSamples: tsr.completionMs,
-        },
-        null,
-        2,
-      ),
-    );
-    // Preparation-only receipts must not consume a jitter/history sample.
-    expect(taa.inspection.temporal.frameIndex).toBe(95);
-    expect(tsr.inspection.temporal.frameIndex).toBe(95 + tsrMotionStopFrames(scale));
-    const bound = BOUNDS[scale];
-    for (const key of ['mae', 'energyError', 'noise'] as const)
-      expect(a[key], `taa ${key}`).toBeLessThanOrEqual(bound.taa[key] * 1.05);
-    for (const key of ['mae', 'stoppedMae', 'settledMae', 'energyError', 'noise'] as const)
-      expect(b[key], `tsr ${key}`).toBeLessThanOrEqual(bound.tsr[key] * 1.05);
-  } finally {
-    if (saved) Object.defineProperty(navigator, 'gpu', saved);
-    else Reflect.deleteProperty(navigator, 'gpu');
-  }
+  const reference = await route(`reference-${scale}`, ANTIALIAS_NONE, 1, size * 8);
+  const taa = await route(`taa-${scale}`, ANTIALIAS_TAA, scale);
+  const tsr = await route(`tsr-${scale}`, ANTIALIAS_TSR, scale);
+  const energy = reference.mean.reduce((s, v) => s + v, 0);
+  const mae = (frame: readonly number[]) =>
+    frame.reduce((s, v, p) => s + Math.abs(v - (reference.mean[p] ?? 0)), 0) / frame.length;
+  const metrics = (r: typeof tsr) => ({
+    mae: mae(r.mean),
+    energyError: Math.abs(r.mean.reduce((s, v) => s + v, 0) - energy) / energy,
+    noise: Math.sqrt(
+      r.frames.reduce((s, f) => s + f.reduce((t, v, p) => t + (v - (r.mean[p] ?? 0)) ** 2, 0), 0) /
+        (r.frames.length * r.mean.length),
+    ),
+    completion: r.completion,
+  });
+  if (!tsr.stopped || !tsr.settled) throw new Error('missing motion-stop frame');
+  const a = metrics(taa),
+    b = { ...metrics(tsr), stoppedMae: mae(tsr.stopped), settledMae: mae(tsr.settled) };
+  await save(
+    `quality-${scale}.json`,
+    JSON.stringify(
+      {
+        scale,
+        referenceEnergy: energy,
+        taa: a,
+        tsr: b,
+        timingBoundary:
+          '64 drawReadyFrame completion wall times after 16 warmup frames; recorder attached but capture and observations excluded; not GPU timestamps or game FPS',
+        taaInspection: taa.inspection,
+        tsrInspection: tsr.inspection,
+        taaSamples: taa.completionMs,
+        tsrSamples: tsr.completionMs,
+      },
+      null,
+      2,
+    ),
+  );
+  // Preparation-only receipts must not consume a jitter/history sample.
+  expect(taa.inspection.temporal.frameIndex).toBe(95);
+  expect(tsr.inspection.temporal.frameIndex).toBe(95 + tsrMotionStopFrames(scale));
+  const bound = BOUNDS[scale];
+  for (const key of ['mae', 'energyError', 'noise'] as const)
+    expect(a[key], `taa ${key}`).toBeLessThanOrEqual(bound.taa[key] * 1.05);
+  for (const key of ['mae', 'stoppedMae', 'settledMae', 'energyError', 'noise'] as const)
+    expect(b[key], `tsr ${key}`).toBeLessThanOrEqual(bound.tsr[key] * 1.05);
 });
 
 it.skipIf(import.meta.env.FORGEAX_CI_CORE_VALIDATION === '1')(
@@ -267,34 +255,27 @@ it.skipIf(import.meta.env.FORGEAX_CI_CORE_VALIDATION === '1')(
     timeout: 240_000,
   },
   async () => {
-    const saved = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-    Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-    try {
-      const taa = await route('performance-taau', ANTIALIAS_TAA, 0.5, 512);
-      const tsr = await route('performance-tsr', ANTIALIAS_TSR, 0.5, 512);
-      await save(
-        'performance-512.json',
-        JSON.stringify(
-          {
-            output: [512, 512],
-            inputScale: 0.5,
-            objects: 12,
-            boundary:
-              'completion wall time with recorder attached; use the two captured steady frames for separate replay-device GPU timing',
-            taa: { completion: taa.completion, samples: taa.completionMs },
-            tsr: { completion: tsr.completion, samples: tsr.completionMs },
-          },
-          null,
-          2,
-        ),
-      );
-      expect(taa.completion.count).toBe(64);
-      expect(tsr.completion.count).toBe(64);
-      expect(tsr.inspection.temporal.mode).toBe('tsr');
-      expect(tsr.inspection.temporal.historyValid).toBe(true);
-    } finally {
-      if (saved) Object.defineProperty(navigator, 'gpu', saved);
-      else Reflect.deleteProperty(navigator, 'gpu');
-    }
+    const taa = await route('performance-taau', ANTIALIAS_TAA, 0.5, 512);
+    const tsr = await route('performance-tsr', ANTIALIAS_TSR, 0.5, 512);
+    await save(
+      'performance-512.json',
+      JSON.stringify(
+        {
+          output: [512, 512],
+          inputScale: 0.5,
+          objects: 12,
+          boundary:
+            'completion wall time with recorder attached; use the two captured steady frames for separate replay-device GPU timing',
+          taa: { completion: taa.completion, samples: taa.completionMs },
+          tsr: { completion: tsr.completion, samples: tsr.completionMs },
+        },
+        null,
+        2,
+      ),
+    );
+    expect(taa.completion.count).toBe(64);
+    expect(tsr.completion.count).toBe(64);
+    expect(tsr.inspection.temporal.mode).toBe('tsr');
+    expect(tsr.inspection.temporal.historyValid).toBe(true);
   },
 );

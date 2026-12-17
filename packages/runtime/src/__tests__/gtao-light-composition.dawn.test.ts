@@ -11,12 +11,15 @@ import {
   Skylight,
   TONEMAP_LINEAR,
 } from '@forgeax/engine-render';
-import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import {
+  renderGraphCompileCount,
+  renderOrderedViewBindCount,
+} from '@forgeax/engine-render/internal';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { shaderPublicationUrl } from './shader-manifest-url.fixture';

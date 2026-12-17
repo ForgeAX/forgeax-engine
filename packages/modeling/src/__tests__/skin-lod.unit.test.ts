@@ -11,7 +11,7 @@ import {
   type SkinLodInput,
   type SkinLodOptions,
   type SkinLodResult,
-} from '../skin-lod';
+} from './helpers/skin-lod';
 
 type Slot = readonly [joint: number, weight: number];
 

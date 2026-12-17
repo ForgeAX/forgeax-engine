@@ -199,6 +199,8 @@ impl ContextWgpuCore {
             context: self.clone(),
             id,
             error_sink: Arc::clone(&device.error_sink),
+            #[cfg(feature = "trace")]
+            is_trace_alias: false,
         }
     }
 
@@ -475,6 +477,79 @@ pub struct CoreBuffer {
     pub(crate) context: ContextWgpuCore,
     id: wgc::id::BufferId,
     error_sink: ErrorSink,
+    /// True when this handle owns a temporary hub alias ID created by
+    /// `CoreDevice::live_buffers_for_trace` rather than the caller's primary `BufferId`.
+    #[cfg(feature = "trace")]
+    is_trace_alias: bool,
+}
+
+#[cfg(feature = "trace")]
+impl CoreDevice {
+    pub(crate) fn set_trace(
+        &self,
+        trace: Option<Box<dyn wgc::device::trace::Trace + Send + Sync + 'static>>,
+    ) -> Option<Box<dyn wgc::device::trace::Trace + Send + Sync + 'static>> {
+        self.context.0.device_set_trace(self.id, trace)
+    }
+
+    pub(crate) fn live_buffers_for_trace(
+        &self,
+    ) -> Vec<(
+        core::num::NonZeroUsize,
+        dispatch::DispatchBuffer,
+        wgt::BufferAddress,
+        crate::BufferUsages,
+    )> {
+        self.context
+            .0
+            .device_live_buffers_for_trace(self.id)
+            .into_iter()
+            .map(|(ptr_id, _orig_id, buffer)| {
+                let alias_id = self.context.0.buffer_create_trace_alias(&buffer);
+                let core_buffer = CoreBuffer {
+                    context: self.context.clone(),
+                    id: alias_id,
+                    error_sink: Arc::clone(&self.error_sink),
+                    is_trace_alias: true,
+                };
+                (ptr_id, core_buffer.into(), buffer.size(), buffer.usage())
+            })
+            .collect()
+    }
+
+    pub(crate) fn live_textures_for_trace(
+        &self,
+    ) -> Vec<(
+        core::num::NonZeroUsize,
+        dispatch::DispatchTexture,
+        crate::TextureDescriptor<'static>,
+    )> {
+        self.context
+            .0
+            .device_live_textures_for_trace(self.id)
+            .into_iter()
+            .map(|(ptr_id, _orig_id, texture)| {
+                let alias_id = self.context.0.texture_create_trace_alias(&texture);
+                let desc = texture.desc();
+                let core_texture = CoreTexture {
+                    context: self.context.clone(),
+                    id: alias_id,
+                    error_sink: Arc::clone(&self.error_sink),
+                };
+                let api_desc = crate::TextureDescriptor {
+                    label: None,
+                    size: desc.size,
+                    mip_level_count: desc.mip_level_count,
+                    sample_count: desc.sample_count,
+                    dimension: desc.dimension,
+                    format: desc.format,
+                    usage: desc.usage,
+                    view_formats: &[],
+                };
+                (ptr_id, core_texture.into(), api_desc)
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -1623,6 +1698,8 @@ impl dispatch::DeviceInterface for CoreDevice {
             context: self.context.clone(),
             id,
             error_sink: Arc::clone(&self.error_sink),
+            #[cfg(feature = "trace")]
+            is_trace_alias: false,
         }
         .into()
     }
@@ -2292,6 +2369,11 @@ impl dispatch::BufferInterface for CoreBuffer {
 
 impl Drop for CoreBuffer {
     fn drop(&mut self) {
+        #[cfg(feature = "trace")]
+        if self.is_trace_alias {
+            self.context.0.buffer_drop_trace_alias(self.id);
+            return;
+        }
         self.context.0.buffer_drop(self.id)
     }
 }

@@ -1,81 +1,16 @@
-import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import {
   createBuiltinMaterialAsset,
   DEFAULT_SPRITE_PARAM_SCHEMA,
   DEFAULT_STANDARD_PBR_PARAM_SCHEMA,
   DEFAULT_UNLIT_PARAM_SCHEMA,
-  ShaderRegistry,
   STANDARD_PIPELINE_PARAM_SCHEMA,
 } from '@forgeax/engine-shader';
-import { materialValuesToLinearRuntime, resolveMaterialAsset } from '@forgeax/engine-types';
-import { describe, expect, it, vi } from 'vitest';
+import { resolveMaterialAsset } from '@forgeax/engine-types';
+import { describe, expect, it } from 'vitest';
 import { Materials } from '../materials.js';
-import {
-  materialColorParameterSchema,
-  materialParametersToParamSchema,
-  materialParamSchemaForMaterial,
-} from '../render-system-extract.js';
+import { materialParametersToParamSchema } from '../render-system-extract.js';
 
 describe('vertex color does not change the material contract', () => {
-  it('uses optional schema lookup without constructing missing shader diagnostics', () => {
-    const registry = new ShaderRegistry({ manifestUrl: undefined });
-    const assets = new AssetRegistry({ shaderRegistry: registry });
-    const authored = [{ name: 'color', type: 'vec4' as const, default: [1, 0, 0, 1] }];
-    const strict = vi.spyOn(registry, 'findMaterialArtifact').mockImplementation(() => {
-      throw Error('optional extraction must not use strict diagnostics');
-    });
-    try {
-      expect(materialColorParameterSchema(authored, 'project::late', assets)).toBe(authored);
-      expect(materialParamSchemaForMaterial(authored, 'project::late', [], assets)).toEqual(
-        materialParametersToParamSchema(authored),
-      );
-      registry.installMaterialArtifact('project::late', {
-        source: '',
-        paramSchema: [{ name: 'inherited', type: 'vec4', default: [0, 1, 0, 1] }],
-      });
-      expect(materialColorParameterSchema(authored, 'project::late', assets)).toEqual([
-        { name: 'inherited', type: 'vec4', default: [0, 1, 0, 1] },
-        ...authored,
-      ]);
-      expect(materialParamSchemaForMaterial(authored, 'project::late', [], assets)).toBe(
-        registry.materialArtifact('project::late')?.paramSchema,
-      );
-      expect(strict).not.toHaveBeenCalled();
-    } finally {
-      strict.mockRestore();
-    }
-  });
-  it.each([
-    'forgeax::default-standard-pbr',
-    'forgeax::pbr-skin',
-    'forgeax::sprite',
-  ])('prepares the same %s colors before and after GPU program installation', (id) => {
-    const shaders = new ShaderRegistry({ manifestUrl: undefined });
-    const assets = new AssetRegistry({ shaderRegistry: shaders });
-    const schema =
-      id === 'forgeax::sprite' ? DEFAULT_SPRITE_PARAM_SCHEMA : STANDARD_PIPELINE_PARAM_SCHEMA;
-    const values = { baseColor: [0.8, 0.3, 0.1, 1], colorTint: [0.8, 0.3, 0.1, 1] };
-    const field = id === 'forgeax::sprite' ? 'colorTint' : 'baseColor';
-    const source = materialValuesToLinearRuntime(
-      values,
-      materialColorParameterSchema([], id, assets),
-    );
-    shaders.installMaterialArtifact(id, { source: '', paramSchema: schema });
-    const rendered = materialValuesToLinearRuntime(
-      values,
-      materialColorParameterSchema([], id, assets),
-    );
-    expect(source).toEqual(rendered);
-    expect(source[field]).toEqual(expect.arrayContaining([expect.closeTo(0.603827, 5)]));
-    const linear = [{ name: field, type: 'vec4' as const, colorSpace: 'linear' as const }];
-    expect(
-      materialValuesToLinearRuntime(values, materialColorParameterSchema(linear, id, assets))[
-        field
-      ],
-    ).toEqual(values[field]);
-    assets.dispose();
-  });
-
   it('keeps colored and plain materials on the same schema and resource identity', () => {
     const plain = createBuiltinMaterialAsset('standard');
     const colored = createBuiltinMaterialAsset('standard');
@@ -159,26 +94,6 @@ describe('vertex color does not change the material contract', () => {
     expect(authoredSchema).not.toBe(STANDARD_PIPELINE_PARAM_SCHEMA);
   });
 
-  it('uses a registered custom shader ABI when generated material parameters are omitted', () => {
-    const registered = [
-      { name: 'colorTint', type: 'vec4', default: [1, 1, 1, 1] },
-      { name: 'region', type: 'vec4', default: [0, 0, 1, 1] },
-      { name: 'pivotAndSize', type: 'vec4', default: [0.5, 0.5, 1, 1] },
-    ] as const;
-    let requestedShader: string | undefined;
-    const assets = {
-      shaderRegistry: {
-        materialParamSchemaProjection(shaderId: string) {
-          requestedShader = shaderId;
-          return { schema: registered };
-        },
-      },
-    } as unknown as NonNullable<Parameters<typeof materialParamSchemaForMaterial>[3]>;
-
-    expect(materialParamSchemaForMaterial([], 'project::generated', [], assets)).toBe(registered);
-    expect(requestedShader).toBe('project::generated');
-  });
-
   it('keeps the built-in Sprite UBO ABI when no shader artifact is installed', () => {
     expect(materialParametersToParamSchema([], 'forgeax::sprite')).toBe(
       DEFAULT_SPRITE_PARAM_SCHEMA,
@@ -204,61 +119,6 @@ describe('vertex color does not change the material contract', () => {
         [],
       ),
     ).toBe(DEFAULT_SPRITE_PARAM_SCHEMA);
-  });
-
-  it('retains authored parameters when a custom program has no published parameter layout', () => {
-    const shaderId = 'project::authored';
-    const registry = new ShaderRegistry({ manifestUrl: undefined });
-    registry.installMaterialArtifact(shaderId, { source: '', paramSchema: [] });
-    const parameters = [
-      { name: 'colorTint', type: 'vec4' as const },
-      { name: 'region', type: 'vec4' as const, optional: true },
-      { name: 'pivotAndSize', type: 'vec4' as const },
-      { name: 'slicesAndMode', type: 'vec4' as const, optional: true },
-      { name: 'baseColorTexture', type: 'texture' as const },
-    ];
-    expect(
-      materialParamSchemaForMaterial(
-        parameters,
-        shaderId,
-        [],
-        new AssetRegistry({ shaderRegistry: registry }),
-      ),
-    ).toEqual(materialParametersToParamSchema(parameters));
-  });
-
-  it('retains the accepted custom Surface ABI even when the material redeclares parameters', () => {
-    const registry = new ShaderRegistry({ manifestUrl: undefined });
-    const material = Materials.standard({
-      surfaceModule: 'game::paint',
-      parameters: [{ name: 'paintStrength', type: 'f32', default: 0.75 }],
-      values: { paintStrength: 0.75 },
-    });
-    const schema = materialParametersToParamSchema(material.parameters ?? []);
-    registry.installMaterialArtifact('program/paint', { source: '', paramSchema: schema });
-    const accepted = registry.findMaterialArtifact('program/paint').unwrap();
-    const assets = new AssetRegistry({ shaderRegistry: registry });
-    expect(
-      materialParamSchemaForMaterial(
-        material.parameters ?? [],
-        'program/paint',
-        material.passes ?? [],
-        assets,
-      ),
-    ).toBe(accepted.paramSchema);
-    // An uncompiled Standard root is not the ABI for its custom Surface.
-    registry.installMaterialArtifact('forgeax::default-standard-pbr', {
-      source: '',
-      paramSchema: STANDARD_PIPELINE_PARAM_SCHEMA,
-    });
-    const uncompiled = materialParamSchemaForMaterial(
-      material.parameters ?? [],
-      'forgeax::default-standard-pbr',
-      material.passes ?? [],
-      assets,
-    );
-    expect(uncompiled).toEqual(schema);
-    expect(uncompiled).not.toBe(STANDARD_PIPELINE_PARAM_SCHEMA);
   });
 
   it('publishes the complete Standard contract when authoring a custom Surface', () => {

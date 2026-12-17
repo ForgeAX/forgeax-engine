@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { it } from 'vitest';
 import { type SsiPair, ssiCorpus } from '../../../src/brep/__tests__/ssi/corpus.ts';
 import type { Patch } from '../../../src/brep/__tests__/ssi/wrap.ts';
-import { intersectFaces } from '../../../src/brep/ssi/index.ts';
+import { intersectFaces } from '../../../src/brep/ssi.ts';
 import { surfacePoint } from '../../../src/brep/surfaces.ts';
 import type { P3 } from '../../../src/brep/vec.ts';
 import { surfaceDomain } from '../../../src/nurbs.ts';

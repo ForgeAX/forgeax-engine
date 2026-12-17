@@ -20,8 +20,7 @@ import { World } from '@forgeax/engine-ecs';
 import { Name, Transform } from '@forgeax/engine-scene';
 
 import { perspective } from '@forgeax/engine-render';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
@@ -73,7 +72,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   target.width = Math.max(1, Math.floor(cssW * renderScale));
   target.height = Math.max(1, Math.floor(cssH * renderScale));
 
-  const constructed = await constructRuntimeRendererHost(target, {}, forgeaxBundlerAdapter());
+  const constructed = await createKernelCompatRenderer(target, { bundler: forgeaxBundlerAdapter() });
   if (!constructed.ok) throw constructed.error;
   const { renderer, assets } = constructed.value;
   console.warn('[fractal-pyramid] Standard pipeline active');

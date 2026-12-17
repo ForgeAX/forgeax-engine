@@ -1,11 +1,11 @@
 /** biome-ignore-all lint/suspicious/noConsole: Case progress identifies bounded native capture and replay work. */
 
 import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { afterAll, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { IES_TEST_SIZE, verifyLocalIes } from './ies-local-lights.fixture';
 import { verifyLocalIesReplay } from './ies-local-lights-replay.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';

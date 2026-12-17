@@ -1,26 +1,165 @@
-import type { BindGroup, Buffer, RenderPipeline, Texture, TextureView } from '@forgeax/engine-rhi';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
+import type { TextureFormat } from '@forgeax/engine-types';
 import { expect } from 'vitest';
-import { DeviceScope } from '../device/device-scope';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
+import { samplerDescriptor } from '../gpu-resource';
+import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
+  GPU_TEXTURE_USAGE_COPY_SRC,
+  GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
 } from '../gpu-texture-usage';
-import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_MAP_READ } from '../gpu-usage';
-import type { RenderFrameState } from '../record/frame-snapshot';
 import {
-  commitTemporalGpuSubmit,
-  getTemporalBindGroupResources,
-  getTemporalGpuState,
-  getTemporalParamsBuffer,
-  retireTemporalGpuState,
-  stageTemporalGpuSubmit,
-} from '../temporal/gpu';
+  GPU_BUFFER_USAGE_COPY_DST,
+  GPU_BUFFER_USAGE_MAP_READ,
+  GPU_BUFFER_USAGE_UNIFORM,
+} from '../gpu-usage';
+import type {
+  BindGroup,
+  BindGroupLayout,
+  Buffer,
+  RenderPipeline,
+  Sampler,
+  Texture,
+  TextureView,
+} from './test-rhi-types.fixture';
 
 type TaaScenario = 'feedback' | 'secondary-motion' | 'clipping-recovery';
 type Device = Awaited<ReturnType<typeof requestTaaDevice>>;
-type TemporalState = Extract<ReturnType<typeof getTemporalGpuState>, { mode: 'taa' | 'tsr' }>;
 type TaaInput = { readonly texture: Texture; readonly view: TextureView };
+
+interface TemporalState {
+  readonly mode: 'taa';
+  readonly device: Device;
+  readonly color: readonly [TaaInput, TaaInput];
+  readonly temporal: readonly [TaaInput, TaaInput];
+  readonly stability: readonly [TaaInput, TaaInput];
+  readonly flicker: readonly [TaaInput, TaaInput];
+  readonly params: Buffer;
+  readIndex: 0 | 1;
+  pendingIndex?: 0 | 1;
+  valid: boolean;
+}
+
+interface TemporalBindGroupResources {
+  readonly layout: BindGroupLayout;
+  readonly sampler: Sampler;
+  readonly temporalSampler: Sampler;
+}
+
+function createHistoryPair(
+  device: Device,
+  width: number,
+  height: number,
+  format: TextureFormat,
+): readonly [TaaInput, TaaInput] {
+  const usage =
+    GPU_TEXTURE_USAGE_COPY_SRC |
+    GPU_TEXTURE_USAGE_COPY_DST |
+    GPU_TEXTURE_USAGE_TEXTURE_BINDING |
+    GPU_TEXTURE_USAGE_RENDER_ATTACHMENT;
+  const make = (): TaaInput => {
+    const texture = device
+      .createTexture({
+        size: { width, height, depthOrArrayLayers: 1 },
+        format,
+        textureBindingViewDimension: '2d',
+        usage,
+      })
+      .unwrap();
+    return { texture, view: device.createTextureView(texture, {}).unwrap() };
+  };
+  return [make(), make()];
+}
+
+function createTemporalFeedbackState(device: Device, width: number, height: number): TemporalState {
+  const params = device
+    .createBuffer({
+      size: 48,
+      usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
+    })
+    .unwrap();
+  return {
+    mode: 'taa',
+    device,
+    color: createHistoryPair(device, width, height, 'rgba16float'),
+    temporal: createHistoryPair(device, width, height, 'rgba16float'),
+    stability: createHistoryPair(device, width, height, 'r8unorm'),
+    flicker: createHistoryPair(device, width, height, 'rgba8unorm'),
+    params,
+    readIndex: 0,
+    valid: false,
+  };
+}
+
+function createTemporalBindGroupResources(device: Device): TemporalBindGroupResources {
+  const v = GPU_SHADER_STAGE_FRAGMENT;
+  const layout = device
+    .createBindGroupLayout({
+      label: 'taa-resolve-bind-group',
+      entries: [
+        { binding: 0, visibility: v, texture: { sampleType: 'float', viewDimension: '2d' } },
+        { binding: 1, visibility: v, sampler: { type: 'filtering' } },
+        { binding: 2, visibility: v, texture: { sampleType: 'float', viewDimension: '2d' } },
+        { binding: 3, visibility: v, sampler: { type: 'filtering' } },
+        {
+          binding: 4,
+          visibility: v,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        { binding: 5, visibility: v, sampler: { type: 'non-filtering' } },
+        {
+          binding: 6,
+          visibility: v,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        { binding: 7, visibility: v, sampler: { type: 'non-filtering' } },
+        { binding: 8, visibility: v, buffer: { type: 'uniform' } },
+        { binding: 9, visibility: v, texture: { sampleType: 'float', viewDimension: '2d' } },
+        {
+          binding: 10,
+          visibility: v,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 11,
+          visibility: v,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 12,
+          visibility: v,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        { binding: 13, visibility: v, texture: { sampleType: 'float', viewDimension: '2d' } },
+      ],
+    })
+    .unwrap();
+  return {
+    layout,
+    sampler: device.createSampler(samplerDescriptor(undefined, 'linear')).unwrap(),
+    temporalSampler: device.createSampler(samplerDescriptor(undefined, 'nearest')).unwrap(),
+  };
+}
+
+function stageTemporalGpuSubmit(state: TemporalState): void {
+  state.pendingIndex = state.readIndex === 0 ? 1 : 0;
+}
+
+function commitTemporalGpuSubmit(state: TemporalState): boolean {
+  if (state.pendingIndex === undefined) return false;
+  state.readIndex = state.pendingIndex;
+  state.pendingIndex = undefined;
+  state.valid = true;
+  return true;
+}
+
+function retireTemporalGpuState(state: TemporalState): void {
+  state.device.destroyBuffer(state.params).unwrap();
+  for (const pair of [state.color, state.temporal, state.stability, state.flicker]) {
+    for (const surface of pair) state.device.destroyTexture(surface.texture).unwrap();
+  }
+}
 
 // Four 256-byte readback rows per frame: color, temporal, stability, flicker.
 const FRAME_BYTES = 1024;
@@ -53,8 +192,8 @@ function writePixels(device: Device, input: TaaInput, data: Uint16Array): void {
 interface TaaFeedbackRig {
   readonly device: Device;
   readonly state: TemporalState;
-  readonly inputs: ReturnType<typeof getTemporalBindGroupResources>;
-  readonly params: ReturnType<typeof getTemporalParamsBuffer>;
+  readonly inputs: TemporalBindGroupResources;
+  readonly params: Buffer;
   readonly pipeline: RenderPipeline;
   readonly emptyGroup: BindGroup;
   readonly color: TaaInput;
@@ -353,11 +492,7 @@ function expectScenarioSummary(scenario: TaaScenario, observed: TaaHistoryObserv
   expect(Math.max(...errors.map(Math.abs))).toBeLessThan(0.001);
 }
 
-function createTaaPipeline(
-  device: Device,
-  source: string,
-  layout: ReturnType<typeof getTemporalBindGroupResources>['layout'],
-) {
+function createTaaPipeline(device: Device, source: string, layout: BindGroupLayout) {
   const module = createShaderModuleImmediate(device, { code: source }).unwrap();
   const empty = device.createBindGroupLayout({ entries: [] }).unwrap();
   const emptyGroup = device.createBindGroup({ layout: empty, entries: [] }).unwrap();
@@ -399,18 +534,9 @@ export async function verifyTaaStabilityFeedback(
 ) {
   const frameCount = scenario === 'feedback' ? 528 : 658;
   const device = await requestTaaDevice();
-  const state = getTemporalGpuState(
-    {} as RenderFrameState,
-    device,
-    DeviceScope.create(23, 'taa-feedback'),
-    2,
-    1,
-  );
-  if (state.mode !== 'taa') throw new Error('TAA feedback requires metadata history');
-  const inputs = getTemporalBindGroupResources(state);
-  if (inputs.sampler === null || inputs.temporalSampler === null)
-    throw new Error('Missing TAA samplers');
-  const params = getTemporalParamsBuffer(state);
+  const state = createTemporalFeedbackState(device, 2, 1);
+  const inputs = createTemporalBindGroupResources(device);
+  const params = state.params;
   const { pipeline, emptyGroup } = createTaaPipeline(device, source, inputs.layout);
   const current = Array.from({ length: 3 }, () => createTaaInput(device));
   const readback = device

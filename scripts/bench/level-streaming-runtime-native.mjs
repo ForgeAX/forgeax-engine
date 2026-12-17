@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { resolve } from 'node:path';
-import { create, globals } from '../../packages/dawn-node/src/index.mjs';
+import { create, globals } from 'upstream-webgpu';
 import { ok } from '../../packages/types/dist/index.mjs';
 import { buildEngineShaderManifest } from '../../packages/vite-plugin-shader/dist/index.mjs';
 import { patchDawnAdapterPrototype } from '../ci/normalize-dawn-device-limits.mjs';
@@ -53,6 +53,7 @@ gpu.requestAdapter = async (...args) => {
   return adapter;
 };
 let native, target;
+const surfaceTextures = new WeakSet();
 const canvas = {
   width: 1280,
   height: 720,
@@ -66,6 +67,7 @@ const canvas = {
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
         viewFormats: options.viewFormats ?? [],
       });
+      surfaceTextures.add(target);
     },
     getCurrentTexture() {
       return target;
@@ -117,6 +119,7 @@ let report;
 try {
   report = await runLevelStreamingRuntime({
     canvas,
+    surfaceTextures,
     platform,
     profile,
     producer: fixture.facts,

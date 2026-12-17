@@ -8,15 +8,15 @@ import {
 } from '@forgeax/engine-shader';
 import { ok } from '@forgeax/engine-types';
 import { ParticleEffectPlayer, type ParticleRendererSourceV3 } from '@forgeax/engine-vfx';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { cookParticleCodeEffect } from '@forgeax/engine-vfx-compiler';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
 import {
   buildEngineShaderTemplateManifest,
   publishShaderManifest,
 } from '@forgeax/engine-vite-plugin-shader';
 import { assert, expect, onTestFinished } from 'vitest';
 import { PARTICLE_MESH_VERTEX_BUFFER } from '../../../render/src/features/particle-mesh-layout';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { frameRequest, preparedWorld } from './render-feature-prepared-graphics.fixture';
 
 const manifest = await buildEngineShaderTemplateManifest();

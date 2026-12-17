@@ -1,9 +1,7 @@
-import { type ByteCache, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
+import { type ByteCache, ok, type Result } from '@forgeax/engine-types';
 import type * as exact from './brep';
 import type { SourceSite } from './capture';
 import type { ComputeBackend, ComputeOptions, ComputePolicy } from './compute/job';
-import type { SmoothOptions } from './deform';
-import type { ImplicitSmoothOptions } from './deform-solve';
 import type { Contour, Drawing, ResolvedDrawing } from './drawing';
 import { resolveCurveSpec } from './drawing';
 import {
@@ -15,18 +13,17 @@ import {
 } from './errors';
 import type { ExportOptions, ExportSidecar, NormalMode } from './finish';
 import { checkSnapshotOperand, decodeSnapshot } from './fxem';
-import type { Tuple3 } from './geom';
 import type { EditMesh, PartRole } from './mesh';
-import type { KernelPolicy } from './mesh-store';
+import type { KernelPolicy } from './mesh-store-rust';
+import type { ImplicitSmoothOptions, SmoothOptions } from './model-op-types';
+import type { ValidationReport } from './model-validation';
 import { surfaceDomain, surfacePoint } from './nurbs';
 import type { OpDiagnostic, RepairReport, RoleCounts } from './ops';
 import type { Issue } from './report';
 import type { PlanSeamsOptions } from './seams';
 import { type FaceSelector, Selector, type SelectorUse, type VertSelector } from './selectors';
-import type { FeatureLine, NamedSurface, SurfaceQualityCode } from './surface-quality';
-import type { TrimRegion } from './trim';
-import type { SeamSource } from './uv';
-import type { ValidationReport } from './validate';
+import type { FeatureLine, NamedSurface, SurfaceQualityCode } from './surface-analysis';
+import type { SeamSource, TrimRegion } from './uv';
 
 export type ExactStage = Pick<
   typeof exact,
@@ -454,42 +451,4 @@ export function jobRunOptions(
     ...(budget === undefined ? {} : { budget }),
     ...(cache === undefined ? {} : { cache }),
   };
-}
-
-/** Euclidean distance from point `p` to the closed segment `[a, b]`. */
-export function pointSegmentDistance3(p: Tuple3, a: Tuple3, b: Tuple3): number {
-  const abx = b[0] - a[0];
-  const aby = b[1] - a[1];
-  const abz = b[2] - a[2];
-  const l2 = abx * abx + aby * aby + abz * abz;
-  const t =
-    l2 === 0
-      ? 0
-      : Math.max(
-          0,
-          Math.min(1, ((p[0] - a[0]) * abx + (p[1] - a[1]) * aby + (p[2] - a[2]) * abz) / l2),
-        );
-  const dx = p[0] - (a[0] + abx * t);
-  const dy = p[1] - (a[1] + aby * t);
-  const dz = p[2] - (a[2] + abz * t);
-  return Math.sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-/** Unpack `r16unorm` or RGBA8 `TextureAsset` level-0 texels into a float RGBA buffer. */
-export function unpackAtlasBuffer<T extends Float32Array | Float64Array>(
-  tex: TextureAsset,
-  texels: number,
-  Ctor: new (length: number) => T,
-): T {
-  const out = new Ctor(texels * 4);
-  if (tex.format === 'r16unorm') {
-    const view = new Uint16Array(tex.data.buffer, tex.data.byteOffset, texels);
-    for (let i = 0; i < texels; i++) {
-      out[i * 4] = (view[i] ?? 0) / 65535;
-      out[i * 4 + 3] = 1;
-    }
-  } else {
-    for (let i = 0; i < texels * 4; i++) out[i] = (tex.data[i] ?? 0) / 255;
-  }
-  return out;
 }

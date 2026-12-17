@@ -126,7 +126,7 @@ export function unchangedModuleEdges(root, comparison, path) {
 }
 
 const withoutViewImplementation =
-  /^packages\/(?:animation|audio|ecs|geometry|math|navigation|path|picking|skinning|state)\/src\/(?!(?:.*\/)?(?:__tests__\/|index\.ts$))(?!.*(?:\.test\.|\.d\.ts$)).+\.ts$/;
+  /^packages\/(?:(?:animation|audio|ecs|geometry|math|navigation|state)\/src|runtime\/src\/picking)\/(?!(?:.*\/)?(?:__tests__\/|index\.ts$))(?!.*(?:\.test\.|\.d\.ts$)).+\.ts$/;
 
 export function engineWithoutViewRequired(comparison, keepsModuleEdges = () => false) {
   return (

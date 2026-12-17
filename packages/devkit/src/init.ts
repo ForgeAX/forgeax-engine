@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import devkitPackage from '../package.json' with { type: 'json' };
-import type { SdkManifest } from './sdk.js';
+import type { EngineAuthoringManifest } from './engine-authoring.js';
 import type { CommandResult, InitOptions, ProjectFacts } from './types.js';
 import { completeCommand, failCommand } from './types.js';
 
@@ -16,12 +16,12 @@ const STANDARD_SCRIPTS = {
   typecheck: 'pnpm exec tsc --noEmit',
 } as const;
 
-const SDK_DEV_DEPENDENCIES = {
+const ENGINE_DEV_DEPENDENCIES = {
   '@types/node': '20.19.40',
   '@webgpu/types': '0.1.71',
   tsx: '4.23.1',
   typescript: '6.0.3',
-  vitest: devkitPackage.dependencies.vitest,
+  vitest: devkitPackage.peerDependencies.vitest,
 } as const;
 
 function isEnginePackage(name: string): boolean {
@@ -44,7 +44,7 @@ export interface InitPlan {
 
 function appendInstalledEngineDependencies(
   manifest: Record<string, unknown>,
-  packages: SdkManifest['packages'],
+  packages: EngineAuthoringManifest['packages'],
   dependencyChanges: InitPlan['dependencyChanges'][number][],
 ): void {
   const existingEngineNames = new Set(
@@ -67,7 +67,7 @@ function appendInstalledEngineDependencies(
     manifest.devDependencies !== null && typeof manifest.devDependencies === 'object'
       ? (manifest.devDependencies as Record<string, unknown>)
       : {};
-  for (const [name, version] of Object.entries(SDK_DEV_DEPENDENCIES)) {
+  for (const [name, version] of Object.entries(ENGINE_DEV_DEPENDENCIES)) {
     if (devDependencies[name] === version) continue;
     dependencyChanges.push({
       section: 'devDependencies',
@@ -80,29 +80,12 @@ function appendInstalledEngineDependencies(
 
 export function createInitPlan(
   facts: ProjectFacts,
-  sdk?: Pick<SdkManifest, 'sdkVersion' | 'packages' | 'requirements'>,
-  embedded = false,
+  engine?: Pick<EngineAuthoringManifest, 'engineVersion' | 'packages' | 'requirements'>,
 ): CommandResult<InitPlan> {
   const manifest = structuredClone(facts.packageJson) as Record<string, unknown>;
-  const packageVersions = new Map(sdk?.packages.map((entry) => [entry.name, entry.version]));
+  const packageVersions = new Map(engine?.packages.map((entry) => [entry.name, entry.version]));
   const devkitVersion = packageVersions.get('@forgeax/engine-devkit') ?? devkitPackage.version;
   const dependencyChanges: InitPlan['dependencyChanges'][number][] = [];
-  if (sdk !== undefined && !embedded) {
-    for (const section of ['dependencies', 'devDependencies'] as const) {
-      const dependencies = manifest[section];
-      if (dependencies === null || typeof dependencies !== 'object') continue;
-      const unsupported = Object.keys(dependencies).filter(
-        (name) => !isEnginePackage(name) && !(name in SDK_DEV_DEPENDENCIES),
-      );
-      if (unsupported.length > 0)
-        return failCommand(
-          'sdk-external-dependency-unsupported',
-          'archive-backed init dependencies to belong to the SDK closure',
-          'Remove the external dependency or use a network-backed package workflow explicitly.',
-          { root: facts.root, dependencies: unsupported.sort() },
-        );
-    }
-  }
   for (const section of ['dependencies', 'devDependencies'] as const) {
     const dependencies = manifest[section];
     if (dependencies === null || typeof dependencies !== 'object') continue;
@@ -113,8 +96,8 @@ export function createInitPlan(
       }
     }
   }
-  if (sdk !== undefined)
-    appendInstalledEngineDependencies(manifest, sdk.packages, dependencyChanges);
+  if (engine !== undefined)
+    appendInstalledEngineDependencies(manifest, engine.packages, dependencyChanges);
   const scriptsValue = manifest.scripts;
   const scripts =
     scriptsValue !== null && typeof scriptsValue === 'object'
@@ -146,9 +129,9 @@ export function createInitPlan(
     });
   return completeCommand({
     root: facts.root,
-    version: sdk?.sdkVersion ?? devkitVersion,
-    ...(sdk === undefined ? {} : { pnpmVersion: sdk.requirements.pnpm }),
-    archiveBacked: sdk !== undefined,
+    version: engine?.engineVersion ?? devkitVersion,
+    ...(engine === undefined ? {} : { pnpmVersion: engine.requirements.pnpm }),
+    archiveBacked: engine !== undefined,
     dependencyChanges,
     scriptChanges,
   });
@@ -178,7 +161,7 @@ export async function applyInitPlan(
   for (const change of plan.scriptChanges) scripts[change.name] = change.to;
   manifest.scripts = scripts;
   if (plan.archiveBacked) {
-    if (plan.pnpmVersion === undefined) throw new Error('sdk-pnpm-version-missing');
+    if (plan.pnpmVersion === undefined) throw new Error('engine-pnpm-version-missing');
     manifest.packageManager = `pnpm@${plan.pnpmVersion}`;
   }
   await writeFile(resolve(facts.root, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`);

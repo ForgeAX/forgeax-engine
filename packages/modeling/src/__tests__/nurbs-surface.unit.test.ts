@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { type NurbsSurface, nurbs } from '../nurbs';
-import { checkSurfaceQuality } from '../surface-quality';
+import { checkSurfaceQuality } from '../surface-analysis';
 
 /** Deterministic generator (Park-Miller) so failures reproduce. */
 function rng(seed: number): () => number {

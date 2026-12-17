@@ -1,4 +1,3 @@
-import type { RhiCommandEncoder, RhiDevice, ShaderModule } from '@forgeax/engine-rhi';
 import { expect } from 'vitest';
 import { required } from '../../../ui-blitz/src/__tests__/fixture.js';
 import {
@@ -19,13 +18,13 @@ import { createGpuUiRaster } from '../assembly/gpu-ui-raster.js';
 /** Real RHI execution and readback, shared by Dawn and Chromium. No fabricated
  * pass list or Renderer mock substitutes for the actual Blitz GPU preparation. */
 export async function verifyGpuUiParity(options: {
-  readonly device: RhiDevice;
-  readonly createReplacementDevice: () => Promise<RhiDevice>;
+  readonly device: GPUDevice;
+  readonly createReplacementDevice: () => Promise<GPUDevice>;
   readonly wasm: UiWasmHost;
   readonly font: Uint8Array;
   readonly fontFamily?: string;
   readonly cases?: readonly UiRasterCase[];
-  readonly createShaderModule: (device: RhiDevice, source: string) => Promise<ShaderModule>;
+  readonly createShaderModule: (device: GPUDevice, source: string) => Promise<GPUShaderModule>;
   readonly save?: (
     name: string,
     width: number,
@@ -47,7 +46,7 @@ export async function verifyGpuUiParity(options: {
     encodedPasses: number;
   }[] = [];
 
-  function encode(encoder: RhiCommandEncoder): number {
+  function encode(encoder: GPUCommandEncoder): number {
     // Observe the real command stream; every recorded pass still executes on
     // the actual backend and contributes to the same readback below.
     const begin = encoder.beginRenderPass;
@@ -67,11 +66,9 @@ export async function verifyGpuUiParity(options: {
   async function readback(name: string, width: number, expected: Uint8Array, passes: number) {
     const height = expected.length / width / 4;
     const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
-    const staging = device
-      .createBuffer({ size: bytesPerRow * height, usage: 0x01 | 0x08 })
-      .unwrap();
+    const staging = device.createBuffer({ size: bytesPerRow * height, usage: 0x01 | 0x08 });
     try {
-      const encoder = device.createCommandEncoder().unwrap();
+      const encoder = device.createCommandEncoder();
       const encodedPasses = encode(encoder);
       if (passes === 0) expect(encodedPasses, `${name}: no repeated raster work`).toBe(0);
       else expect(encodedPasses, `${name}: actual raster work`).toBeGreaterThan(0);
@@ -80,17 +77,17 @@ export async function verifyGpuUiParity(options: {
         { buffer: staging, bytesPerRow, rowsPerImage: height },
         { width, height, depthOrArrayLayers: 1 },
       );
-      device.queue.submit([encoder.finish().unwrap()]).unwrap();
+      device.queue.submit([encoder.finish()]);
       const completed = device.queue.onSubmittedWorkDone();
       await completed;
-      const mapped = (await staging.mapAsync(1)).unwrap();
+      await staging.mapAsync(1);
       const actual = new Uint8Array(expected.length);
       try {
-        const bytes = new Uint8Array(mapped.getMappedRange().unwrap());
+        const bytes = new Uint8Array(staging.getMappedRange());
         for (let y = 0; y < height; y++)
           actual.set(bytes.subarray(y * bytesPerRow, y * bytesPerRow + width * 4), y * width * 4);
       } finally {
-        mapped.unmap();
+        staging.unmap();
       }
       await options.save?.(name, width, expected, actual);
       const difference = compareUiRaster(expected, actual);
@@ -106,7 +103,7 @@ export async function verifyGpuUiParity(options: {
       ).toBeGreaterThan(0.05);
       return actual;
     } finally {
-      device.destroyBuffer(staging).unwrap();
+      staging.destroy();
     }
   }
   try {
@@ -218,9 +215,9 @@ export async function verifyGpuUiParity(options: {
     raster.dispose();
     raster.dispose();
     expect(raster.texture, 'disposed raster releases its retained output').toBeUndefined();
-    const encoder = device.createCommandEncoder().unwrap();
+    const encoder = device.createCommandEncoder();
     expect(encode(encoder), 'disposed raster encodes no work').toBe(0);
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     await device.queue.onSubmittedWorkDone();
   }
   return results;

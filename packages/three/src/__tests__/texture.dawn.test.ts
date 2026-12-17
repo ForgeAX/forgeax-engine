@@ -14,6 +14,7 @@ async function createTextureRenderer() {
   const renderer = new WebGPURenderer({
     canvas: target.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     },
   });

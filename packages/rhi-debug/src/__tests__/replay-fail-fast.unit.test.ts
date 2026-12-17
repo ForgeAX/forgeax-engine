@@ -1,10 +1,9 @@
-import { type RhiDevice, RhiError, type RhiQueue } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
-import { err } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
+import { debugFailure } from '../errors';
 import type { Tape } from '../protocol/types';
 import type { ReplayBackend } from '../replay/session';
 import { openReplay } from '../replay/session';
+import { compileStubShaderModule, createStubGpuDevice } from './helpers/stub-gpu-device';
 
 function baseEvents(): Tape['events'] {
   return [
@@ -34,38 +33,9 @@ function tape(events: Tape['events'] = baseEvents()): Tape {
   };
 }
 
-async function device(): Promise<RhiDevice> {
-  const adapter = await rhi.requestAdapter();
-  if (!adapter.ok) throw new Error(adapter.error.hint);
-  const result = await adapter.value.requestDevice();
-  if (!result.ok) throw new Error(result.error.hint);
-  return result.value;
-}
-
-function failure(code: 'webgpu-runtime-error' | 'shader-compile-failed'): RhiError {
-  return new RhiError({
-    code,
-    expected: 'the injected RHI operation succeeds',
-    hint: 'fault fixture',
-  });
-}
-
-function withDeviceOverrides(
-  base: RhiDevice,
-  overrides: Partial<Pick<RhiDevice, 'createBuffer' | 'createCommandEncoder'>> & {
-    readonly queue?: RhiQueue;
-  },
-): RhiDevice {
-  const result = Object.create(base) as RhiDevice;
-  for (const [key, value] of Object.entries(overrides)) {
-    Object.defineProperty(result, key, { configurable: true, value });
-  }
-  return result;
-}
-
 describe('ReplaySession fail-closed executor', () => {
   it('rejects an unenabled WGSL feature before creating replay resources', async () => {
-    const shader = vi.fn(createShaderModule);
+    const shader = vi.fn(compileStubShaderModule);
     const result = await openReplay(
       tape([
         {
@@ -75,7 +45,7 @@ describe('ReplaySession fail-closed executor', () => {
             'enable primitive_index; @fragment fn main(@builtin(primitive_index) p:u32) -> @location(0) u32 { return p; }',
         },
       ]),
-      { device: await device(), createShaderModule: shader },
+      { device: createStubGpuDevice(), createShaderModule: shader },
     );
     expect(result.ok).toBe(false);
     if (!result.ok)
@@ -85,13 +55,15 @@ describe('ReplaySession fail-closed executor', () => {
       });
     expect(shader).not.toHaveBeenCalled();
   });
+
   it('reports create failure with location and does not execute later work', async () => {
-    const base = await device();
-    const laterCreate = vi.fn(() => base.createBuffer({ size: 16, usage: 8 }));
-    const failing = withDeviceOverrides(base, {
-      createBuffer: vi.fn(() => err(failure('webgpu-runtime-error'))),
+    const device = createStubGpuDevice();
+    let calls = 0;
+    device.createBuffer = vi.fn(() => {
+      calls++;
+      throw new Error('webgpu-runtime-error');
     });
-    const backend: ReplayBackend = { device: failing, createShaderModule };
+    const backend: ReplayBackend = { device, createShaderModule: compileStubShaderModule };
     const result = await openReplay(
       tape([
         { kind: 'createBuffer', handleId: 'buf:1', desc: { size: 16, usage: 8 } },
@@ -112,13 +84,19 @@ describe('ReplaySession fail-closed executor', () => {
         expect(inspection.error.detail?.stage).toBe('create');
       }
     }
-    expect(laterCreate).not.toHaveBeenCalled();
+    expect(calls).toBe(1);
   });
 
   it('turns shader factory failure into the first terminal event error', async () => {
     const backend: ReplayBackend = {
-      device: await device(),
-      createShaderModule: async () => err(failure('shader-compile-failed')),
+      device: createStubGpuDevice(),
+      createShaderModule: async () =>
+        debugFailure('replay-event-failed', {
+          eventIndex: 0,
+          kind: 'createShaderModule',
+          stage: 'create',
+          cause: 'shader-compile-failed',
+        }),
     };
     const result = await openReplay(
       tape([
@@ -140,16 +118,11 @@ describe('ReplaySession fail-closed executor', () => {
   });
 
   it('stops at write failures before dispatch', async () => {
-    const base = await device();
-    const queue = Object.create(base.queue) as RhiQueue;
-    Object.defineProperty(queue, 'writeBuffer', {
-      configurable: true,
-      value: vi.fn(() => err(failure('webgpu-runtime-error'))),
+    const device = createStubGpuDevice();
+    device.queue.writeBuffer = vi.fn(() => {
+      throw new Error('webgpu-runtime-error');
     });
-    const backend: ReplayBackend = {
-      device: withDeviceOverrides(base, { queue }),
-      createShaderModule,
-    };
+    const backend: ReplayBackend = { device, createShaderModule: compileStubShaderModule };
     const result = await openReplay(tape(), backend);
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -162,8 +135,8 @@ describe('ReplaySession fail-closed executor', () => {
     }
   });
 
-  it('rejects stale generation reads after a new inspection reset', async () => {
-    const result = await openReplay(tape(), { device: await device(), createShaderModule });
+  it('rejects stale generation reads after dispose and makes dispose idempotent', async () => {
+    const result = await openReplay(tape(), createStubGpuDevice());
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     const first = await result.value.inspectWork(0);

@@ -1,18 +1,17 @@
 // biome-ignore-all lint/style/noNonNullAssertion: fixture indices are checked by their constructors
 import { describe, expect, it } from 'vitest';
-import { highlightLines } from '../../highlight-lines';
 import {
   domain as curveDomain,
   curvePoint,
   surfacePoint as nurbsPoint,
   surfaceCurvature,
 } from '../../nurbs';
-import { checkSurfaceQuality, D09_CLASSES } from '../../surface-quality';
+import { checkSurfaceQuality, D09_CLASSES, highlightLines } from '../../surface-analysis';
 import { box, cone, cylinder, sphere, torus } from '../build';
-import { shapeSurfaces } from '../diagnostics';
-import { filletBox } from '../fillet';
+import { filletBox } from '../ops';
 import { surfaceInverse, surfacePoint } from '../surfaces';
 import type { Shape } from '../types';
+import { shapeSurfaces } from '../validate';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!r.ok) throw new Error(JSON.stringify(r.error));

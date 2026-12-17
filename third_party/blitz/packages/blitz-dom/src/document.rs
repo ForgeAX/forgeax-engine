@@ -212,6 +212,56 @@ pub struct BaseDocument {
     /// every node is treated as damaged on every `resolve`, so the same damage
     /// pipeline reconstructs and relays out the whole tree.
     pub(crate) incremental_layout: bool,
+    /// Whether at least one full Taffy layout pass has completed since creation
+    /// or the last device/viewport change.
+    pub(crate) initial_layout_done: bool,
+    /// Monotonic generation bumped each time `resolve_with_repaint` propagates damage.
+    pub(crate) paint_generation: u64,
+    /// Monotonic generation bumped only when `resolve_layout` (Taffy) actually changes boxes.
+    pub(crate) layout_generation: u64,
+    /// Monotonic per-node geometry version generator for incremental `paint_bounds` and
+    /// `HoistedPaintChild::position` invalidation without full-tree rebuilds.
+    pub(crate) geometry_version_gen: u64,
+    /// Per-phase microsecond breakdown of the last `resolve_with_repaint` call:
+    /// `[style, damage, construct, deferred, layout, transform, paint_tree]`.
+    pub(crate) last_resolve_phases_us: [u32; 7],
+    /// Per-subphase microsecond breakdown + element counters of the last `resolve_stylist` call:
+    /// `[shadow_us, flush_rel_us, traverse_us, anim_gc_us, visited_elems, damaged_elems]`.
+    pub(crate) last_stylo_phases_us: [u32; 6],
+    /// Tracked shadow root nodes to avoid O(N_dom) slab scans in `rebuild_shadow_styles`
+    /// and `style_depends_on_state`.
+    pub(crate) shadow_root_nodes: Vec<NodeId>,
+    /// Tracked elements with non-zero scroll offsets to avoid O(N_dom) slab scans in
+    /// `clamp_scroll_offsets_after_layout`.
+    pub(crate) scrolled_nodes: Vec<NodeId>,
+    /// Persistent Stylo `SelectorCaches` (`nth_index`, `:has()` results, and `:has()` subtree
+    /// bloom filters) reused across sequential incremental style traversals so `:has()` filters
+    /// on root containers (`html`, `#ui`) are not rebuilt from scratch on every frame.
+    pub(crate) persistent_selector_caches: selectors::context::SelectorCaches,
+    pub(crate) selector_caches_nth_dirty: bool,
+    pub(crate) selector_caches_rel_match_dirty: bool,
+    pub(crate) selector_caches_rel_filter_dirty: bool,
+    /// Document-wide refcounts for the small subset of tokens referenced inside positive
+    /// `:has(...)` rules, kept in sync with `self.stylist.live_has_tokens()` for O(1) fast-reject.
+    pub(crate) live_has_class_counts: style::selector_map::PrecomputedHashMap<style::Atom, u32>,
+    pub(crate) live_has_id_counts: style::selector_map::PrecomputedHashMap<style::Atom, u32>,
+    pub(crate) live_has_local_name_counts:
+        style::selector_map::PrecomputedHashMap<style::LocalName, u32>,
+    pub(crate) live_has_attr_counts:
+        style::selector_map::PrecomputedHashMap<style::LocalName, u32>,
+    pub(crate) live_has_non_empty_class_counts:
+        style::selector_map::PrecomputedHashMap<style::Atom, u32>,
+    pub(crate) prev_resolve_has_classes: style::selector_map::PrecomputedHashSet<style::Atom>,
+    pub(crate) prev_resolve_has_ids: style::selector_map::PrecomputedHashSet<style::Atom>,
+    pub(crate) prev_resolve_has_local_names:
+        style::selector_map::PrecomputedHashSet<style::LocalName>,
+    pub(crate) prev_resolve_has_attrs:
+        style::selector_map::PrecomputedHashSet<style::LocalName>,
+    pub(crate) prev_resolve_has_non_empty_classes:
+        style::selector_map::PrecomputedHashSet<style::Atom>,
+    pub(crate) live_has_tokens_need_rebuild: bool,
+    pub(crate) shadow_styles_dirty: bool,
+    pub(crate) stylist_dirty: bool,
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
@@ -229,6 +279,7 @@ pub struct BaseDocument {
 
     /// The id of the root node (a Document node)
     pub(crate) root_node_id: NodeId,
+    modal_dialogs: Vec<NodeId>,
 
     // Stylo
     /// The Stylo engine
@@ -345,6 +396,17 @@ pub struct BaseDocument {
     /// the style traversal and by pseudo-element box construction).
     pub(crate) pending_style_image_nodes: Vec<NodeId>,
 
+    /// Raw encoded image bytes cached by resolved URL for `<image href="...">`
+    /// elements inside inline `<svg>` subtrees.
+    #[cfg(feature = "svg")]
+    pub(crate) svg_external_images: HashMap<String, Arc<Vec<u8>>>,
+    /// In-flight inline `<svg>` external image fetches mapped to waiting `<svg>` nodes.
+    #[cfg(feature = "svg")]
+    pub(crate) svg_external_image_waiters: HashMap<String, Vec<NodeId>>,
+    /// Whether style/SVG image flushing initiated a fetch during the current resolve pass
+    /// whose synchronous response (e.g. `data:` URL) should be drained before layout.
+    pub(crate) pending_sync_image_fetches: bool,
+
     // Tracks in-flight "critical" resources (e.g. stylesheets linked from the `<head>`),
     // keyed by request id
     pub(crate) pending_critical_resources: HashSet<usize>,
@@ -404,6 +466,12 @@ impl BaseDocument {
         // Make sure we turn on stylo features *before* creating the Stylist
         style_config::set_pref!("layout.grid.enabled", true);
         style_config::set_pref!("layout.css.has-selector.enabled", true);
+        style_config::set_pref!("layout.css.at-scope.enabled", true);
+        style_config::set_pref!("layout.css.calc-typed-arithmetic.enabled", true);
+        style_config::set_pref!("layout.css.nth-child-of.enabled", true);
+        style_config::set_pref!("layout.css.line-clamp.enabled", true);
+        style_config::set_pref!("layout.css.starting-style-at-rules.enabled", true);
+        style_config::set_pref!("layout.css.content.alt-text.enabled", true);
         style_config::set_pref!("layout.flexbox.balance", true);
         style_config::set_pref!("layout.unimplemented", true);
         style_config::set_pref!("layout.columns.enabled", true);
@@ -466,6 +534,31 @@ impl BaseDocument {
             pending_device_changes: DeviceChanges::empty(),
             style_threading: config.style_threading,
             incremental_layout: config.incremental.unwrap_or(true),
+            initial_layout_done: false,
+            paint_generation: 1,
+            layout_generation: 1,
+            geometry_version_gen: 1,
+            last_resolve_phases_us: [0; 7],
+            last_stylo_phases_us: [0; 6],
+            shadow_root_nodes: Vec::new(),
+            scrolled_nodes: Vec::new(),
+            persistent_selector_caches: selectors::context::SelectorCaches::default(),
+            selector_caches_nth_dirty: true,
+            selector_caches_rel_match_dirty: true,
+            selector_caches_rel_filter_dirty: true,
+            live_has_class_counts: style::selector_map::PrecomputedHashMap::default(),
+            live_has_id_counts: style::selector_map::PrecomputedHashMap::default(),
+            live_has_local_name_counts: style::selector_map::PrecomputedHashMap::default(),
+            live_has_attr_counts: style::selector_map::PrecomputedHashMap::default(),
+            live_has_non_empty_class_counts: style::selector_map::PrecomputedHashMap::default(),
+            prev_resolve_has_classes: style::selector_map::PrecomputedHashSet::default(),
+            prev_resolve_has_ids: style::selector_map::PrecomputedHashSet::default(),
+            prev_resolve_has_local_names: style::selector_map::PrecomputedHashSet::default(),
+            prev_resolve_has_attrs: style::selector_map::PrecomputedHashSet::default(),
+            prev_resolve_has_non_empty_classes: style::selector_map::PrecomputedHashSet::default(),
+            live_has_tokens_need_rebuild: true,
+            shadow_styles_dirty: false,
+            stylist_dirty: true,
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
@@ -477,6 +570,7 @@ impl BaseDocument {
             thread_font_contexts: ThreadLocal::new(),
             layout_ctx: parley::LayoutContext::new(),
 
+            modal_dialogs: Vec::new(),
             hover_node_id: None,
             hover_hit_node_id: None,
             hover_node_is_text: false,
@@ -505,6 +599,11 @@ impl BaseDocument {
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
+            #[cfg(feature = "svg")]
+            svg_external_images: HashMap::new(),
+            #[cfg(feature = "svg")]
+            svg_external_image_waiters: HashMap::new(),
+            pending_sync_image_fetches: false,
             pending_critical_resources: HashSet::new(),
             resource_errors: Vec::new(),
             controls_to_form: HashMap::new(),
@@ -790,28 +889,163 @@ impl BaseDocument {
     }
 
     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
-        let node = &mut self.nodes[node_id];
-        let did_change = node.element_data_mut().unwrap().set_style_property(
-            name,
-            value,
-            &self.guard,
-            self.url.url_extra_data(),
-        );
-        if did_change {
-            node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
-        }
+        let _ = self.set_style_property_in_place(node_id, name, value, false);
     }
 
     pub fn remove_style_property(&mut self, node_id: NodeId, name: &str) {
-        let node = &mut self.nodes[node_id];
-        let did_change = node.element_data_mut().unwrap().remove_style_property(
-            name,
-            &self.guard,
-            self.url.url_extra_data(),
-        );
-        if did_change {
-            node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+        let _ = self.remove_style_property_in_place(node_id, name);
+    }
+
+    /// Reads a single CSS property's canonical inline value directly from the element's
+    /// `PropertyDeclarationBlock` without serializing or reparsing the `style` attribute.
+    pub fn get_style_property_value(&self, node_id: NodeId, name: &str) -> String {
+        let Some(el) = self.nodes.get(node_id).and_then(|n| n.element_data()) else {
+            return String::new();
+        };
+        el.get_style_property_value(name, &self.guard, &self.url.url_extra_data())
+    }
+
+    /// Reads a single CSS property's inline priority (`"important"` or `""`).
+    pub fn get_style_property_priority(&self, node_id: NodeId, name: &str) -> &'static str {
+        let Some(el) = self.nodes.get(node_id).and_then(|n| n.element_data()) else {
+            return "";
+        };
+        el.get_style_property_priority(name, &self.guard, &self.url.url_extra_data())
+    }
+
+    /// Mutates a single inline CSS property in-place on `PropertyDeclarationBlock` with lazy
+    /// `style` attribute string serialization and exact `[style...]` / `:has([style])` selector
+    /// invalidation.
+    pub fn set_style_property_in_place(
+        &mut self,
+        node_id: NodeId,
+        name: &str,
+        value: &str,
+        important: bool,
+    ) -> crate::node::StyleMutationResult {
+        use crate::node::StyleMutationResult;
+
+        let (in_doc, had_style_attr) = {
+            let Some(node) = self.nodes.get(node_id) else {
+                return StyleMutationResult::Invalid;
+            };
+            let Some(el) = node.element_data() else {
+                return StyleMutationResult::Invalid;
+            };
+            (
+                node.flags.is_in_document(),
+                el.has_attr(local_name!("style")),
+            )
+        };
+
+        let style_local = local_name!("style");
+        let depends_on_style_attr = in_doc && self.style_depends_on_attr(&style_local);
+        let tracks_live_has_style = in_doc
+            && !had_style_attr
+            && self
+                .live_has_attr_counts
+                .contains_key(style::values::GenericAtomIdent::cast(&style_local));
+
+        if depends_on_style_attr {
+            let guard_clone = self.guard.clone();
+            if let Some(el) = self.nodes[node_id].element_data_mut() {
+                el.ensure_style_attr_serialized(&guard_clone);
+            }
+            self.snapshot_node_for_attr(node_id, &style_local);
         }
+        if tracks_live_has_style {
+            self.note_live_has_tokens_for_node(node_id, false);
+        }
+
+        let url_data = self.url.url_extra_data();
+        let guard_clone = self.guard.clone();
+        let result = self.nodes[node_id]
+            .element_data_mut()
+            .unwrap()
+            .set_style_property_with_importance(name, value, important, &guard_clone, &url_data);
+
+        if tracks_live_has_style {
+            self.note_live_has_tokens_for_node(node_id, true);
+        }
+
+        if result == StyleMutationResult::Changed {
+            if depends_on_style_attr {
+                if let Some(el) = self.nodes[node_id].element_data_mut() {
+                    el.ensure_style_attr_serialized(&guard_clone);
+                }
+            }
+            let node = &mut self.nodes[node_id];
+            let hint = if depends_on_style_attr {
+                RestyleHint::RESTYLE_SELF | RestyleHint::RESTYLE_STYLE_ATTRIBUTE
+            } else {
+                RestyleHint::RESTYLE_STYLE_ATTRIBUTE
+            };
+            node.set_restyle_hint(hint);
+            if in_doc {
+                node.mark_damaged();
+                node.mark_ancestors_dirty();
+            }
+        }
+        result
+    }
+
+    /// Removes a CSS property (or shorthand's longhands) in-place and returns `(result, old_value)`.
+    pub fn remove_style_property_in_place(
+        &mut self,
+        node_id: NodeId,
+        name: &str,
+    ) -> (crate::node::StyleMutationResult, String) {
+        use crate::node::StyleMutationResult;
+
+        let in_doc = match self.nodes.get(node_id) {
+            Some(node) if node.is_element() => node.flags.is_in_document(),
+            _ => return (StyleMutationResult::Invalid, String::new()),
+        };
+        let style_local = local_name!("style");
+        let depends_on_style_attr = in_doc && self.style_depends_on_attr(&style_local);
+        if depends_on_style_attr {
+            let guard_clone = self.guard.clone();
+            if let Some(el) = self.nodes[node_id].element_data_mut() {
+                el.ensure_style_attr_serialized(&guard_clone);
+            }
+            self.snapshot_node_for_attr(node_id, &style_local);
+        }
+
+        let url_data = self.url.url_extra_data();
+        let guard_clone = self.guard.clone();
+        let (result, old_val) = self.nodes[node_id]
+            .element_data_mut()
+            .unwrap()
+            .remove_style_property_returning_old(name, &guard_clone, &url_data);
+
+        if result == StyleMutationResult::Changed {
+            if depends_on_style_attr {
+                if let Some(el) = self.nodes[node_id].element_data_mut() {
+                    el.ensure_style_attr_serialized(&guard_clone);
+                }
+            }
+            let node = &mut self.nodes[node_id];
+            let hint = if depends_on_style_attr {
+                RestyleHint::RESTYLE_SELF | RestyleHint::RESTYLE_STYLE_ATTRIBUTE
+            } else {
+                RestyleHint::RESTYLE_STYLE_ATTRIBUTE
+            };
+            node.set_restyle_hint(hint);
+            if in_doc {
+                node.mark_damaged();
+                node.mark_ancestors_dirty();
+            }
+        }
+        (result, old_val)
+    }
+
+    #[inline]
+    pub fn has_custom_widgets_or_subdocs(&self) -> bool {
+        #[cfg(feature = "custom-widget")]
+        if !self.custom_widget_nodes.is_empty() {
+            return true;
+        }
+        !self.sub_document_nodes.is_empty()
     }
 
     pub fn sub_document_node_ids(&self) -> Vec<NodeId> {
@@ -824,6 +1058,7 @@ impl BaseDocument {
             .unwrap()
             .set_sub_document(sub_document);
         self.sub_document_nodes.insert(node_id);
+        self.bump_paint_version_ancestors(node_id);
     }
 
     pub fn remove_sub_document(&mut self, node_id: NodeId) {
@@ -835,6 +1070,7 @@ impl BaseDocument {
         if let Some(load) = self.iframe_loads.remove(&node_id) {
             load.abort_controller.abort();
         }
+        self.bump_paint_version_ancestors(node_id);
     }
 
     /// Poll all sub-documents (see [`Document::poll`]), allowing them to make progress
@@ -1046,6 +1282,12 @@ impl BaseDocument {
     ) -> Option<Node> {
         let mut node = self.remove_node_from_tree(node_id);
         if let Some(node) = &mut node {
+            if node.shadow_host_id().is_some() {
+                self.shadow_root_nodes.retain(|&id| id != node_id);
+            }
+            if !self.scrolled_nodes.is_empty() {
+                self.scrolled_nodes.retain(|&id| id != node_id);
+            }
             on_drop(node_id);
             if let Some(before) = node.before() {
                 self.drop_node_ignoring_parent_with(before, on_drop);
@@ -1120,6 +1362,9 @@ impl BaseDocument {
 
         match &mut data {
             NodeData::Element(elem) | NodeData::AnonymousBlock(elem) => {
+                if elem.style_attr_dirty {
+                    elem.ensure_style_attr_serialized(self.guard());
+                }
                 if let Some(arc) = elem.style_attribute.as_mut() {
                     let read_guard = self.guard().read();
                     let block = arc.read_with(&read_guard);
@@ -1200,6 +1445,112 @@ impl BaseDocument {
 
     pub fn print_subtree(&self, node_id: NodeId) {
         crate::util::walk_tree(0, &self.nodes[node_id]);
+    }
+
+    /// Parse (or re-parse) an inline `<svg>` element, fetching any external
+    /// `<image href="...">` / `<image xlink:href="...">` sub-resources through
+    /// the document's `NetProvider` and resolving cached bytes via a custom
+    /// `usvg::ImageHrefResolver`.
+    #[cfg(feature = "svg")]
+    pub(crate) fn reparse_inline_svg(&mut self, svg_node_id: NodeId) {
+        let Some(node) = self.get_node(svg_node_id) else {
+            return;
+        };
+        let (outer_html, node_id_map) = node.svg_source_with_node_ids();
+
+        // Collect external `<image>` hrefs from the inline `<svg>` DOM subtree.
+        let mut external_hrefs: Vec<String> = Vec::new();
+        let mut stack: Vec<NodeId> = vec![svg_node_id];
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.nodes.get(id) else {
+                continue;
+            };
+            if let Some(el) = n.element_data() {
+                if &*el.name.local == "image" {
+                    for attr in el.attrs.iter() {
+                        let local: &str = &attr.name.local;
+                        if local == "href" || local == "xlink:href" {
+                            let val = attr.value.trim();
+                            if !val.is_empty()
+                                && !val.starts_with("data:")
+                                && !val.starts_with("DATA:")
+                            {
+                                external_hrefs.push(val.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            stack.extend(n.children.iter().copied());
+        }
+
+        for raw_href in external_hrefs {
+            let Some(resolved_url) = self.url.resolve_relative(&raw_href) else {
+                continue;
+            };
+            let key = resolved_url.to_string();
+            if self.svg_external_images.contains_key(&key) {
+                continue;
+            }
+            let waiters = self
+                .svg_external_image_waiters
+                .entry(key.clone())
+                .or_default();
+            let should_fetch = waiters.is_empty();
+            if !waiters.contains(&svg_node_id) {
+                waiters.push(svg_node_id);
+            }
+            if should_fetch {
+                self.pending_sync_image_fetches = true;
+                self.net_provider.fetch(
+                    self.id(),
+                    self.build_request(resolved_url),
+                    ResourceHandler::boxed(
+                        self.tx.clone(),
+                        self.id,
+                        Some(svg_node_id),
+                        self.shell_provider.clone(),
+                        crate::net::SvgExternalImageHandler { url: key },
+                    ),
+                );
+            }
+        }
+
+        let base_url = self.url.clone();
+        let cache = &self.svg_external_images;
+        let resolver = usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(move |href: &str, opts: &usvg::Options| {
+                let resolved = base_url.resolve_relative(href)?;
+                let bytes = cache.get(resolved.as_str())?;
+                crate::util::sniff_usvg_image_kind(Arc::clone(bytes), opts)
+            }),
+        };
+
+        match crate::util::parse_svg_image_with_resolver(outer_html.as_bytes(), resolver) {
+            Ok(svg) => {
+                let svg = svg.with_node_id_map(node_id_map);
+                if let Some(el) = self
+                    .get_node_mut(svg_node_id)
+                    .and_then(|n| n.element_data_mut())
+                {
+                    el.special_data =
+                        SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
+                }
+            }
+            Err(err) => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    node_id = ?svg_node_id,
+                    html = outer_html,
+                    error = ?err,
+                    "SVG parse failed",
+                );
+                #[cfg(not(feature = "tracing"))]
+                let _ = err;
+            }
+        }
     }
 
     pub fn reload_resource_by_href(&mut self, href_to_reload: &str) {
@@ -1303,6 +1654,7 @@ impl BaseDocument {
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
         let old = self.nodes_to_stylesheet.insert(node_id, stylesheet.clone());
         self.stylesheet_generation += 1;
+        self.stylist_dirty = true;
 
         if let Some(old) = old {
             if self.nodes[node_id].containing_shadow_id().is_none() {
@@ -1310,17 +1662,20 @@ impl BaseDocument {
             }
         }
 
-        // Fetch @font-face fonts
-        crate::net::fetch_font_face(
-            self.tx.clone(),
-            self.id,
-            Some(node_id),
-            &stylesheet.0,
-            &self.net_provider,
-            &self.shell_provider,
-            &self.guard.read(),
-            self.abort_signal.as_ref(),
-        );
+        // Resolve `@font-face` `local(...)` sources synchronously and fetch remote URLs
+        let font_plans = {
+            let read_guard = self.guard.read();
+            crate::net::collect_font_face_plans(
+                stylesheet
+                    .0
+                    .contents
+                    .read_with(&read_guard)
+                    .rules(&read_guard)
+                    .iter(),
+                &read_guard,
+            )
+        };
+        self.process_font_face_rules(font_plans, Some(node_id));
 
         // Store data on element
         let element = &mut self.nodes[node_id].element_data_mut().unwrap();
@@ -1361,6 +1716,22 @@ impl BaseDocument {
 
         // Put Reciever back
         self.rx = Some(rx);
+
+        // Drain messages queued for attached iframe sub-documents (e.g. stylesheets,
+        // images, fonts, or nested iframes fetched via the shared NetProvider).
+        if !self.sub_document_nodes.is_empty() {
+            let subdoc_ids: Vec<NodeId> = self.sub_document_nodes.iter().copied().collect();
+            for node_id in subdoc_ids {
+                if let Some(mut sub_doc) = self
+                    .nodes
+                    .get_mut(node_id)
+                    .and_then(|node| node.subdoc_mut())
+                    .map(|doc| doc.inner_mut())
+                {
+                    sub_doc.handle_messages();
+                }
+            }
+        }
     }
 
     pub fn handle_message(&mut self, msg: DocumentEvent) {
@@ -1386,7 +1757,10 @@ impl BaseDocument {
 
         // Stylesheet/font publications belong to their source node. A late
         // response from a removed UI instance must not register old fonts or CSS.
-        if matches!(&res.result, Ok(Resource::Font(..) | Resource::Css(..)))
+        if matches!(
+            &res.result,
+            Ok(Resource::Font(..) | Resource::LocalFont { .. } | Resource::Css(..))
+        )
             && res.node_id.is_some_and(|id| {
                 self.get_node(id)
                     .is_none_or(|node| !node.flags.is_in_document())
@@ -1401,6 +1775,11 @@ impl BaseDocument {
                     .push((res.resolved_url.clone(), err.clone()));
                 if let Some(url) = res.resolved_url.as_ref() {
                     let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
+                    #[cfg(feature = "svg")]
+                    let svg_waiters = self
+                        .svg_external_image_waiters
+                        .remove(url)
+                        .unwrap_or_default();
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         url = url.as_str(),
@@ -1409,7 +1788,13 @@ impl BaseDocument {
                         "Resource load failed"
                     );
                     #[cfg(not(feature = "tracing"))]
-                    let _ = (waiting_nodes, err);
+                    {
+                        let _ = (waiting_nodes, err);
+                        #[cfg(feature = "svg")]
+                        let _ = svg_waiters;
+                    }
+                    #[cfg(all(feature = "tracing", feature = "svg"))]
+                    let _ = svg_waiters;
                 } else {
                     #[cfg(feature = "tracing")]
                     tracing::warn!(error = err.as_str(), "Resource load failed (no url)");
@@ -1454,6 +1839,19 @@ impl BaseDocument {
 
                 self.apply_loaded_image(url, image);
             }
+            #[cfg(feature = "svg")]
+            Resource::SvgExternalImage(url, bytes) => {
+                self.svg_external_images.insert(url.clone(), bytes);
+                if let Some(waiters) = self.svg_external_image_waiters.remove(&url) {
+                    for svg_node_id in waiters {
+                        if self.nodes.get(svg_node_id).is_some() {
+                            self.reparse_inline_svg(svg_node_id);
+                            self.bump_paint_version_ancestors(svg_node_id);
+                        }
+                    }
+                    self.shell_provider.request_redraw();
+                }
+            }
             Resource::DocumentSrc(html) => {
                 let Some(node_id) = res.node_id else {
                     return;
@@ -1461,57 +1859,164 @@ impl BaseDocument {
                 self.apply_iframe_html(node_id, res.request_id, res.resolved_url, &html);
             }
             Resource::Font(bytes, overrides) => {
-                let font = Blob::new(Arc::new(bytes));
-
-                // Build a `FontInfoOverride` from the `@font-face` descriptors
-                // captured during stylesheet parsing. Without this, parley
-                // reads the family name from the TTF's own metadata, which
-                // means CSS `font-family: 'Avenir Book'` won't match a font
-                // file that internally identifies as `Avenir 45 Book`.
-                let weight_override = overrides.weight.map(parley::fontique::FontWeight::new);
-                let info_override = parley::fontique::FontInfoOverride {
-                    family_name: overrides.family_name.as_deref(),
-                    weight: weight_override,
-                    style: overrides.style,
-                    ..Default::default()
-                };
-
-                // TODO: Investigate eliminating double-box
-                let mut global_font_ctx = self.font_ctx.lock().unwrap();
-                let registered = crate::register_font_with_fallback(
-                    &mut global_font_ctx.collection,
-                    font.clone(),
-                    Some(info_override),
-                );
-                if registered.is_empty() {
+                if !self.register_font_bytes(bytes, &overrides) {
                     self.resource_errors
                         .push((res.resolved_url, "Invalid font data".into()));
-                    return;
                 }
-
-                #[cfg(feature = "parallel-construct")]
+            }
+            Resource::LocalFont {
+                local_names,
+                fallback_url,
+                overrides,
+            } => {
+                if !self.register_local_font(&local_names, &overrides)
+                    && let Some((url, format)) = fallback_url
                 {
-                    rayon::broadcast(|_ctx| {
-                        let mut font_ctx = self
-                            .thread_font_contexts
-                            .get_or(|| RefCell::new(Box::new(global_font_ctx.clone())))
-                            .borrow_mut();
-                        crate::register_font_with_fallback(
-                            &mut font_ctx.collection,
-                            font.clone(),
-                            Some(info_override),
-                        );
-                    });
+                    crate::net::dispatch_font_url_fetch(
+                        self.tx.clone(),
+                        self.id,
+                        res.node_id,
+                        url,
+                        format,
+                        overrides,
+                        &self.net_provider,
+                        &self.shell_provider,
+                        self.abort_signal.as_ref(),
+                    );
                 }
-                drop(global_font_ctx);
-
-                // TODO: see if we can only invalidate if resolved fonts may have changed
-                self.invalidate_inline_contexts();
             }
             Resource::None => {
                 // Do nothing
             }
         }
+    }
+
+    /// Process extracted `@font-face` source plans on the document thread:
+    /// resolve leading `local(...)` sources synchronously against `font_ctx`
+    /// and fall back to fetching the first supported `url(...)` source if none match.
+    pub(crate) fn process_font_face_rules(
+        &mut self,
+        plans: Vec<crate::net::FontFacePlan>,
+        node_id: Option<NodeId>,
+    ) {
+        for plan in plans {
+            let resolved_local = !plan.local_names.is_empty()
+                && self.register_local_font(&plan.local_names, &plan.overrides);
+            if !resolved_local
+                && let Some((url, format)) = plan.fallback_url
+            {
+                crate::net::dispatch_font_url_fetch(
+                    self.tx.clone(),
+                    self.id,
+                    node_id,
+                    url,
+                    format,
+                    plan.overrides,
+                    &self.net_provider,
+                    &self.shell_provider,
+                    self.abort_signal.as_ref(),
+                );
+            }
+        }
+    }
+
+    /// Resolve the first matching `local(<name>)` candidate against the document's
+    /// `font_ctx` collection (W3C CSS Fonts 4 §4.3) and register that face under the
+    /// `@font-face` descriptors.
+    fn register_local_font(
+        &mut self,
+        local_names: &[String],
+        overrides: &crate::net::FontFaceOverrides,
+    ) -> bool {
+        let matched = {
+            let mut font_ctx = self.font_ctx.lock().unwrap();
+            find_local_font_bytes(&mut font_ctx, local_names)
+        };
+        let Some(bytes) = matched else {
+            return false;
+        };
+        self.register_font_bytes(blitz_traits::net::Bytes::from(bytes), overrides)
+    }
+
+    /// Register raw SFNT font bytes into the document's font collection (and
+    /// parallel worker thread collections when enabled), applying any CSS Fonts 5
+    /// metric overrides and `@font-face` weight-range descriptors.
+    fn register_font_bytes(
+        &mut self,
+        bytes: blitz_traits::net::Bytes,
+        overrides: &crate::net::FontFaceOverrides,
+    ) -> bool {
+        let bytes = if overrides.ascent_override.is_some()
+            || overrides.descent_override.is_some()
+            || overrides.line_gap_override.is_some()
+        {
+            apply_sfnt_metric_overrides(&bytes, overrides)
+                .map(blitz_traits::net::Bytes::from)
+                .unwrap_or(bytes)
+        } else {
+            bytes
+        };
+        let font = Blob::new(Arc::new(bytes));
+
+        // Build `FontInfoOverride`s from the `@font-face` descriptors
+        // captured during stylesheet parsing. When CSS declares a weight
+        // range (e.g. `font-weight: 100 599` or `100 900`), register the
+        // covered weight stops against the same zero-copy `Arc`-backed
+        // `Blob` so fontique matches every weight in `[min, max]` without
+        // truncating to the lower bound or triggering spurious faux-bold
+        // synthesis (`weight > self.weight + 200`).
+        let weight_stops = font_weight_stops(overrides.weight, overrides.weight_max);
+
+        // TODO: Investigate eliminating double-box
+        let mut global_font_ctx = self.font_ctx.lock().unwrap();
+        let mut any_registered = false;
+        for &weight_override in &weight_stops {
+            let info_override = parley::fontique::FontInfoOverride {
+                family_name: overrides.family_name.as_deref(),
+                weight: weight_override,
+                style: overrides.style,
+                ..Default::default()
+            };
+            let registered = crate::register_font_with_fallback(
+                &mut global_font_ctx.collection,
+                font.clone(),
+                Some(info_override),
+            );
+            if !registered.is_empty() {
+                any_registered = true;
+            }
+        }
+        if !any_registered {
+            return false;
+        }
+
+        #[cfg(feature = "parallel-construct")]
+        {
+            rayon::broadcast(|_ctx| {
+                let mut font_ctx = self
+                    .thread_font_contexts
+                    .get_or(|| RefCell::new(Box::new(global_font_ctx.clone())))
+                    .borrow_mut();
+                for &weight_override in &weight_stops {
+                    let info_override = parley::fontique::FontInfoOverride {
+                        family_name: overrides.family_name.as_deref(),
+                        weight: weight_override,
+                        style: overrides.style,
+                        ..Default::default()
+                    };
+                    crate::register_font_with_fallback(
+                        &mut font_ctx.collection,
+                        font.clone(),
+                        Some(info_override),
+                    );
+                }
+            });
+        }
+        drop(global_font_ctx);
+
+        // TODO: see if we can only invalidate if resolved fonts may have changed
+        self.invalidate_inline_contexts();
+        true
     }
 
     /// Cache a loaded image and apply it to all nodes waiting on it
@@ -1553,7 +2058,7 @@ impl BaseDocument {
                         let images = match image_type {
                             ImageType::Background(_) => &mut el.background_images,
                             ImageType::Mask(_) => &mut el.mask_images,
-                            ImageType::Image => unreachable!(),
+                            ImageType::Image | ImageType::Content => unreachable!(),
                         };
                         images.get_mut(idx)
                     });
@@ -1561,6 +2066,16 @@ impl BaseDocument {
                         layer_image.status = Status::Ok;
                         layer_image.image = image.clone();
                     }
+                }
+                ImageType::Content => {
+                    if let Some(el) = node.element_data_mut() {
+                        if let Some(content_image) = el.content_image.as_mut() {
+                            content_image.status = Status::Ok;
+                            content_image.image = image.clone();
+                        }
+                    }
+                    node.clear_layout_cache();
+                    node.insert_damage(ALL_DAMAGE);
                 }
             }
         }
@@ -1570,17 +2085,31 @@ impl BaseDocument {
     /// an attribute mutation, so that the next style traversal can diff selector matches
     /// then-vs-now and invalidate the affected elements.
     pub fn snapshot_node(&mut self, node_id: NodeId) {
-        self.snapshot_node_impl(node_id, true)
+        self.snapshot_node_impl(node_id, true, None)
+    }
+
+    /// Snapshot the node ahead of mutating a specific attribute `attr_name`.
+    /// Unlike [`Self::snapshot_node`], only the mutated attribute is recorded in
+    /// `changed_attrs` / `class_changed` / `id_changed`, avoiding redundant scans of
+    /// unrelated attribute selectors (e.g. hundreds of `[data-*]` rules when only `class`
+    /// changes) and ensuring newly added attributes are included in `changed_attrs`.
+    pub fn snapshot_node_for_attr(&mut self, node_id: NodeId, attr_name: &markup5ever::LocalName) {
+        self.snapshot_node_impl(node_id, true, Some(attr_name))
     }
 
     /// Snapshot only the node's pre-change [`ElementState`] ahead of a state change
     /// (hover/focus/active/etc). Cheaper than [`Self::snapshot_node`] as it does not
     /// copy attributes or trigger attribute/class/id invalidation work.
     pub fn snapshot_node_state_only(&mut self, node_id: NodeId) {
-        self.snapshot_node_impl(node_id, false)
+        self.snapshot_node_impl(node_id, false, None)
     }
 
-    fn snapshot_node_impl(&mut self, node_id: NodeId, capture_attrs: bool) {
+    fn snapshot_node_impl(
+        &mut self,
+        node_id: NodeId,
+        capture_attrs: bool,
+        specific_attr: Option<&markup5ever::LocalName>,
+    ) {
         let node = &mut self.nodes[node_id];
 
         // Do not snapshot nodes that have never been styled. A snapshot records an element's
@@ -1608,9 +2137,20 @@ impl BaseDocument {
                 .get_mut(&opaque_node_id)
                 .is_none_or(|snapshot| snapshot.attrs.is_none());
 
-        let (attrs, changed_attrs) = if needs_attrs {
+        if needs_attrs
+            && self.nodes[node_id]
+                .element_data()
+                .is_some_and(|el| el.style_attr_dirty)
+        {
+            let guard_clone = self.guard.clone();
+            if let Some(el) = self.nodes[node_id].element_data_mut() {
+                el.ensure_style_attr_serialized(&guard_clone);
+            }
+        }
+
+        let attrs = if needs_attrs {
             let node = &self.nodes[node_id];
-            let attrs: Option<Vec<_>> = node.attrs().map(|attrs| {
+            node.attrs().map(|attrs| {
                 attrs
                     .iter()
                     .map(|attr| {
@@ -1636,39 +2176,79 @@ impl BaseDocument {
 
                         (ident, value)
                     })
-                    .collect()
-            });
-
-            let changed_attrs: Vec<_> = attrs
-                .as_ref()
-                .map(|attrs| attrs.iter().map(|attr| attr.0.name.clone()).collect())
-                .unwrap_or_default();
-
-            (attrs, changed_attrs)
+                    .collect::<Vec<_>>()
+            })
         } else {
-            (None, Vec::new())
+            None
+        };
+
+        let (mark_class, mark_id, mark_other, specific_other) = if !capture_attrs {
+            (false, false, false, None)
+        } else if let Some(attr_name) = specific_attr {
+            if *attr_name == local_name!("class") {
+                (true, false, false, None)
+            } else if *attr_name == local_name!("id") {
+                (false, true, false, None)
+            } else {
+                (false, false, true, Some(GenericAtomIdent(attr_name.clone())))
+            }
+        } else {
+            (true, true, true, None)
         };
 
         if let Some(snapshot) = self.snapshots.get_mut(&opaque_node_id) {
             // The existing snapshot's state is preserved: it records the state before
             // the *first* change since the last style flush.
             if needs_attrs {
+                if specific_attr.is_none() {
+                    if let Some(ref captured) = attrs {
+                        for (ident, _) in captured {
+                            if !snapshot.changed_attrs.iter().any(|a| a == &ident.name) {
+                                snapshot.changed_attrs.push(ident.name.clone());
+                            }
+                        }
+                    }
+                }
                 snapshot.attrs = attrs;
-                snapshot.changed_attrs = changed_attrs;
-                snapshot.class_changed = true;
-                snapshot.id_changed = true;
-                snapshot.other_attributes_changed = true;
+            }
+            if capture_attrs {
+                snapshot.class_changed |= mark_class;
+                snapshot.id_changed |= mark_id;
+                snapshot.other_attributes_changed |= mark_other;
+                if let Some(other_name) = specific_other {
+                    if !snapshot.changed_attrs.iter().any(|a| a == &other_name) {
+                        snapshot.changed_attrs.push(other_name);
+                    }
+                } else if specific_attr.is_none() && !needs_attrs {
+                    if let Some(ref captured) = snapshot.attrs {
+                        for (ident, _) in captured {
+                            if !snapshot.changed_attrs.iter().any(|a| a == &ident.name) {
+                                snapshot.changed_attrs.push(ident.name.clone());
+                            }
+                        }
+                    }
+                }
             }
         } else {
+            let changed_attrs = if let Some(other_name) = specific_other {
+                vec![other_name]
+            } else if capture_attrs && specific_attr.is_none() {
+                attrs
+                    .as_ref()
+                    .map(|attrs| attrs.iter().map(|attr| attr.0.name.clone()).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             self.snapshots.insert(
                 opaque_node_id,
                 ServoElementSnapshot {
                     state: Some(*self.nodes[node_id].element_state()),
                     attrs,
                     changed_attrs,
-                    class_changed: needs_attrs,
-                    id_changed: needs_attrs,
-                    other_attributes_changed: needs_attrs,
+                    class_changed: mark_class,
+                    id_changed: mark_id,
+                    other_attributes_changed: mark_other,
                 },
             );
         }
@@ -1679,11 +2259,44 @@ impl BaseDocument {
     pub fn style_depends_on_state(&self, state: ElementState) -> bool {
         self.stylist.iter_origins().any(|(data, _)| {
             data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
-        }) || self.nodes.iter().any(|(_, node)| {
-            node.shadow_cascade().is_some_and(|data| {
-                data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
-            })
+        }) || self.shadow_root_nodes.iter().any(|&id| {
+            self.nodes
+                .get(id)
+                .and_then(|node| node.shadow_cascade())
+                .is_some_and(|data| {
+                    data.has_state_dependency(state) || data.has_nth_of_state_dependency(state)
+                })
         })
+    }
+
+    /// Returns whether any flushed stylesheet (or shadow cascade) may match an attribute
+    /// selector referencing `local`. Returns `true` conservatively while stylesheets or
+    /// shadow cascades are pending flush.
+    pub(crate) fn style_depends_on_attr(&self, local: &markup5ever::LocalName) -> bool {
+        if !self.initial_layout_done || self.stylist_dirty || self.shadow_styles_dirty {
+            return true;
+        }
+        let key = style::values::GenericAtomIdent(local.clone());
+        let check = |data: &style::stylist::CascadeData| {
+            data.might_have_attribute_dependency(&key)
+                || data.might_have_nth_of_attribute_dependency(&key)
+                || !matches!(
+                    data.might_have_attribute_dependency_in_container(&key),
+                    style::stylesheets::container_rule::ContainerAttributeDependencyKind::None
+                )
+                || data
+                    .relative_selector_invalidation_map()
+                    .other_attribute_affecting_selectors
+                    .get(&key)
+                    .is_some()
+        };
+        self.stylist.iter_origins().any(|(data, _)| check(data))
+            || self.shadow_root_nodes.iter().any(|&id| {
+                self.nodes
+                    .get(id)
+                    .and_then(|node| node.shadow_cascade())
+                    .is_some_and(check)
+            })
     }
 
     /// Apply a state change (hover/focus/active/etc affecting the given [`ElementState`]
@@ -1706,6 +2319,33 @@ impl BaseDocument {
         {
             self.nodes[node_id].set_restyle_hint(RestyleHint::restyle_subtree());
         }
+    }
+
+    /// Modal dialogs paint above the document in activation order.
+    pub fn modal_dialogs(&self) -> &[NodeId] {
+        &self.modal_dialogs
+    }
+
+    pub fn active_modal_dialog(&self) -> Option<NodeId> {
+        self.modal_dialogs.last().copied()
+    }
+
+    pub fn set_dialog_modal(&mut self, id: NodeId, modal: bool) {
+        let registered = self.modal_dialogs.contains(&id);
+        if registered == modal {
+            return;
+        }
+        if modal {
+            self.modal_dialogs.push(id);
+        } else {
+            self.modal_dialogs.retain(|&dialog| dialog != id);
+        }
+        self.snapshot_node_and(id, ElementState::MODAL, |node| {
+            node.element_state_mut().set(ElementState::MODAL, modal);
+            node.set_restyle_hint(RestyleHint::restyle_subtree());
+            node.mark_damaged();
+            node.insert_damage(ALL_DAMAGE);
+        });
     }
 
     // Takes (x, y) co-ordinates (relative to the )
@@ -1963,11 +2603,14 @@ impl BaseDocument {
             return false;
         }
         let mut ancestor = Some(node_id);
+        let modal = self.active_modal_dialog();
+        let mut inside_modal = false;
         while let Some(id) = ancestor {
             let parent = &self.nodes[id];
-            if parent.attr(local_name!("inert")).is_some() {
+            if !inside_modal && parent.attr(local_name!("inert")).is_some() {
                 return false;
             }
+            inside_modal |= modal == Some(id);
             if parent.display_style().is_some_and(|display| {
                 display.inside() == style::values::specified::box_::DisplayInside::None
             }) {
@@ -1975,7 +2618,7 @@ impl BaseDocument {
             }
             ancestor = parent.flat_parent();
         }
-        true
+        modal.is_none() || inside_modal
     }
 
     /// A non-DOM host already hit-tests before dispatching its pointer event.
@@ -2108,9 +2751,14 @@ impl BaseDocument {
             return (None, None);
         }
         let mut scrollbar = None;
-        let hit = self
-            .root_element()
-            .hit_inner(x, y, self.viewport().scale_f64(), &mut scrollbar);
+        let scale = self.viewport().scale_f64();
+        let hit = if let Some(id) = self.active_modal_dialog() {
+            let dialog = &self.nodes[id];
+            let origin = dialog.top_layer_origin();
+            dialog.hit_inner(x - origin.x, y - origin.y, scale, &mut scrollbar)
+        } else {
+            self.root_element().hit_inner(x, y, scale, &mut scrollbar)
+        };
         let scrollbar = scrollbar.filter(|scrollbar| {
             let Some(hit) = hit else { return false };
             let target = scrollbar.scrollbar.node_id;
@@ -2313,6 +2961,354 @@ impl BaseDocument {
     /// mutations or restyles) are reconstructed and have their layout caches
     /// cleared; in non-incremental mode every node is marked damaged at the
     /// start of each `resolve`, so everything is rebuilt each frame.
+    pub fn layout_generation(&self) -> u64 {
+        self.layout_generation
+    }
+
+    pub fn last_resolve_phases_us(&self) -> [u32; 7] {
+        self.last_resolve_phases_us
+    }
+
+    pub fn last_stylo_phases_us(&self) -> [u32; 6] {
+        self.last_stylo_phases_us
+    }
+
+    pub fn is_vertical_writing_mode(&self, node_id: NodeId) -> bool {
+        self.nodes.get(node_id).is_some_and(|node| {
+            node.primary_styles()
+                .is_some_and(|style| style.writing_mode.is_vertical())
+        })
+    }
+
+    /// Fast struct-field lookup for `border-top-left-radius` (horizontal component in CSS px),
+    /// avoiding Stylo CSSOM property-name parsing and string serialization on hot geometry queries.
+    pub fn resolved_border_top_left_radius_px(&self, node_id: NodeId, box_width_css: f32) -> f64 {
+        let Some(node) = self.nodes.get(node_id) else {
+            return 0.0;
+        };
+        let Some(style) = node.primary_styles() else {
+            return 0.0;
+        };
+        let px = style
+            .get_border()
+            .border_top_left_radius
+            .0
+            .width
+            .0
+            .resolve(style::values::computed::CSSPixelLength::new(
+                box_width_css.max(0.0),
+            ))
+            .px();
+        if px.is_finite() && px >= 0.0 {
+            f64::from(px)
+        } else {
+            0.0
+        }
+    }
+
+    /// Resolves four CSS border-corner radii against `(box_w_css, box_h_css)`, clamped to
+    /// `0.5 * min(box_w_css, box_h_css)`. Returns `(max_radius, uniform_circular_radius_opt)`.
+    fn resolve_corner_radii_summary(
+        corners: [&style::values::computed::BorderCornerRadius; 4],
+        box_w_css: f32,
+        box_h_css: f32,
+    ) -> Option<(f64, Option<f64>)> {
+        use style::values::computed::CSSPixelLength;
+        let w = CSSPixelLength::new(box_w_css.max(0.0));
+        let h = CSSPixelLength::new(box_h_css.max(0.0));
+        let max_r = f64::from(box_w_css.min(box_h_css).max(0.0)) * 0.5;
+        let mut first: Option<f64> = None;
+        let mut uniform = true;
+        let mut max_seen = 0.0f64;
+        for c in corners {
+            let rx = f64::from(c.0.width.0.resolve(w).px());
+            let ry = f64::from(c.0.height.0.resolve(h).px());
+            if !rx.is_finite() || !ry.is_finite() || rx < 0.0 || ry < 0.0 {
+                return None;
+            }
+            let rx = rx.min(max_r);
+            let ry = ry.min(max_r);
+            max_seen = max_seen.max(rx).max(ry);
+            match first {
+                None => {
+                    first = Some(rx);
+                    if (rx - ry).abs() > 0.01 {
+                        uniform = false;
+                    }
+                }
+                Some(f) => {
+                    if (rx - f).abs() > 0.01 || (ry - f).abs() > 0.01 {
+                        uniform = false;
+                    }
+                }
+            }
+        }
+        Some((max_seen, uniform.then_some(first.unwrap_or(0.0))))
+    }
+
+    /// Returns `Some(clip_radius_css)` when an element's `clip-path` is 100% representable by
+    /// (or strictly subsumed by) the promoted canvas layer's border-box uniform rounded-rect SDF
+    /// clip (`border-radius`), or `None` when the element must demote to inline painting.
+    fn promoted_canvas_clip_path_radius_px(
+        node: &Node,
+        self_style: &style::properties::ComputedValues,
+        box_w_css: f32,
+        box_h_css: f32,
+    ) -> Option<f64> {
+        use style::values::computed::CSSPixelLength;
+        use style::values::generics::basic_shape::{
+            ClipPath, GenericBasicShape, ShapeBox, ShapeGeometryBox,
+        };
+
+        let is_border_box = |geom: &ShapeGeometryBox| {
+            matches!(
+                geom,
+                ShapeGeometryBox::ElementDependent
+                    | ShapeGeometryBox::StrokeBox
+                    | ShapeGeometryBox::ViewBox
+                    | ShapeGeometryBox::ShapeBox(ShapeBox::BorderBox)
+            )
+        };
+
+        match &self_style.get_svg().clip_path {
+            ClipPath::None => Some(0.0),
+            ClipPath::Box(geom) if is_border_box(geom) => Some(0.0),
+            ClipPath::Shape(basic_shape, geom) if is_border_box(geom) => {
+                let GenericBasicShape::Rect(inset_rect) = &**basic_shape else {
+                    return None;
+                };
+                if !box_w_css.is_finite()
+                    || !box_h_css.is_finite()
+                    || box_w_css <= 0.0
+                    || box_h_css <= 0.0
+                {
+                    return None;
+                }
+                let w = CSSPixelLength::new(box_w_css);
+                let h = CSSPixelLength::new(box_h_css);
+                let top = inset_rect.rect.0.resolve(h).px();
+                let right = inset_rect.rect.1.resolve(w).px();
+                let bottom = inset_rect.rect.2.resolve(h).px();
+                let left = inset_rect.rect.3.resolve(w).px();
+                if !top.is_finite()
+                    || !right.is_finite()
+                    || !bottom.is_finite()
+                    || !left.is_finite()
+                    || top > 0.01
+                    || right > 0.01
+                    || bottom > 0.01
+                    || left > 0.01
+                {
+                    return None;
+                }
+                let (clip_max_r, clip_uniform_r) = Self::resolve_corner_radii_summary(
+                    [
+                        &inset_rect.round.top_left,
+                        &inset_rect.round.top_right,
+                        &inset_rect.round.bottom_right,
+                        &inset_rect.round.bottom_left,
+                    ],
+                    box_w_css,
+                    box_h_css,
+                )?;
+                let border = self_style.get_border();
+                let (_, border_uniform_r) = Self::resolve_corner_radii_summary(
+                    [
+                        &border.border_top_left_radius,
+                        &border.border_top_right_radius,
+                        &border.border_bottom_right_radius,
+                        &border.border_bottom_left_radius,
+                    ],
+                    box_w_css,
+                    box_h_css,
+                )?;
+                let _ = node;
+                if let Some(r_border) = border_uniform_r {
+                    if clip_max_r <= r_border + 0.01 {
+                        Some(r_border)
+                    } else {
+                        clip_uniform_r.map(|r_clip| r_border.max(r_clip))
+                    }
+                } else if clip_max_r <= 0.01 {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves the effective uniform corner radius (in CSS px) for a promoted `<canvas>` layer,
+    /// combining `border-radius` with any compatible zero-inset `clip-path: inset(0 round ...)`.
+    pub fn resolved_promoted_canvas_radius_px(
+        &self,
+        node_id: NodeId,
+        box_w_css: f32,
+        box_h_css: f32,
+    ) -> f64 {
+        let base = self.resolved_border_top_left_radius_px(node_id, box_w_css);
+        let Some(node) = self.nodes.get(node_id) else {
+            return base;
+        };
+        let Some(style) = node.primary_styles() else {
+            return base;
+        };
+        match Self::promoted_canvas_clip_path_radius_px(node, &style, box_w_css, box_h_css) {
+            Some(clip_r) => base.max(clip_r),
+            None => base,
+        }
+    }
+
+    /// Classify whether a `<canvas>` element is hidden, must be painted inline in CSS
+    /// painter's order, or may safely be promoted to an independent GPU layer drawn behind
+    /// the UI overlay.
+    pub fn canvas_promotion_state(&self, node_id: NodeId) -> CanvasPromotionState {
+        use style::computed_values::mix_blend_mode::T as MixBlendMode;
+        use style::computed_values::visibility::T as Visibility;
+        use style::values::computed::image::Image as StyloImage;
+        use style::values::generics::basic_shape::ClipPath;
+
+        let Some(node) = self.nodes.get(node_id) else {
+            return CanvasPromotionState::Hidden;
+        };
+        if !node.has_boxes() {
+            return CanvasPromotionState::Hidden;
+        }
+        let Some(self_style) = node.primary_styles() else {
+            return CanvasPromotionState::Hidden;
+        };
+        if self_style.clone_visibility() != Visibility::Visible {
+            return CanvasPromotionState::Hidden;
+        }
+        let self_effects = self_style.get_effects();
+        if self_effects.opacity <= 0.0 {
+            return CanvasPromotionState::Hidden;
+        }
+        let self_box = self_style.get_box();
+        let has_self_transform = !self_box.transform.0.is_empty()
+            || !matches!(
+                self_box.translate,
+                style::values::generics::transform::GenericTranslate::None
+            )
+            || !matches!(
+                self_box.scale,
+                style::values::generics::transform::GenericScale::None
+            )
+            || !matches!(
+                self_box.rotate,
+                style::values::generics::transform::GenericRotate::None
+            );
+        let layout_size = node.final_layout().size;
+        let clip_path_incompatible = Self::promoted_canvas_clip_path_radius_px(
+            node,
+            &self_style,
+            layout_size.width,
+            layout_size.height,
+        )
+        .is_none();
+        if self_effects.opacity < 1.0
+            || self_effects.mix_blend_mode != MixBlendMode::Normal
+            || !self_effects.filter.0.is_empty()
+            || !self_effects.backdrop_filter.0.is_empty()
+            || clip_path_incompatible
+            || has_self_transform
+        {
+            return CanvasPromotionState::Inline;
+        }
+
+        let mut current = node.flat_parent();
+        while let Some(ancestor_id) = current {
+            let ancestor = &self.nodes[ancestor_id];
+            if let Some(style) = ancestor.primary_styles() {
+                let effects = style.get_effects();
+                if effects.opacity <= 0.0 {
+                    return CanvasPromotionState::Hidden;
+                }
+                if effects.opacity < 1.0
+                    || effects.mix_blend_mode != MixBlendMode::Normal
+                    || !effects.filter.0.is_empty()
+                    || !effects.backdrop_filter.0.is_empty()
+                    || !matches!(style.get_svg().clip_path, ClipPath::None)
+                {
+                    return CanvasPromotionState::Inline;
+                }
+                let bg = style.get_background();
+                let current_color = style.clone_color();
+                let bg_color = bg.background_color.resolve_to_absolute(&current_color);
+                if bg_color.alpha > 0.0
+                    || bg
+                        .background_image
+                        .0
+                        .iter()
+                        .any(|img| !matches!(img, StyloImage::None))
+                {
+                    return CanvasPromotionState::Inline;
+                }
+            }
+            current = ancestor.flat_parent();
+        }
+
+        CanvasPromotionState::Promotable
+    }
+
+    pub fn bump_paint_version_ancestors(&mut self, mut node_id: NodeId) {
+        self.paint_generation = self.paint_generation.wrapping_add(1).max(1);
+        let paint_gen = self.paint_generation;
+        let mut steps = 0usize;
+        while steps < 512 {
+            steps += 1;
+            let Some(node) = self.nodes.get_mut(node_id) else {
+                break;
+            };
+            node.paint_version = paint_gen;
+            let next = node.parent.or_else(|| node.shadow_host_id());
+            let Some(parent_id) = next else {
+                break;
+            };
+            node_id = parent_id;
+        }
+    }
+
+    /// Stamps `geometry_version` along all DOM/layout/containing-block ancestor chains of
+    /// `node_id` so `Node::paint_bounds` and `HoistedPaintChild::position` only recompute on
+    /// ancestors whose geometry actually changed.
+    pub(crate) fn bump_geometry_version_ancestors(&mut self, node_id: NodeId) {
+        self.geometry_version_gen = self.geometry_version_gen.wrapping_add(1).max(1);
+        let geom_gen = self.geometry_version_gen;
+        let mut stack: smallvec::SmallVec<[NodeId; 8]> = smallvec::smallvec![node_id];
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            if steps >= 512 {
+                break;
+            }
+            steps += 1;
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            if node.geometry_version == geom_gen {
+                continue;
+            }
+            node.geometry_version = geom_gen;
+            let dom_parent = node.parent.or_else(|| node.shadow_host_id());
+            let layout_parent = node.layout_parent.get();
+            let oof_cb = node.oof_containing_block.get();
+            if let Some(p) = dom_parent {
+                stack.push(p);
+            }
+            if let Some(lp) = layout_parent {
+                if Some(lp) != dom_parent {
+                    stack.push(lp);
+                }
+            }
+            if let Some(cb) = oof_cb {
+                if Some(cb) != dom_parent && Some(cb) != layout_parent {
+                    stack.push(cb);
+                }
+            }
+        }
+    }
+
     pub fn incremental_layout(&self) -> bool {
         self.incremental_layout
     }
@@ -2346,22 +3342,208 @@ impl BaseDocument {
     }
 
     pub fn is_animating(&self) -> bool {
+        self.has_active_animations || self.clock_drives_paint()
+    }
+
+    /// Returns `true` only when `node_id` and its ENTIRE flattened descendant subtree
+    /// (including shadow trees and `::before`/`::after` pseudo-elements) are resolved with
+    /// non-`visible` CSS `visibility`, AND all active animations/transitions on `node_id`
+    /// mutate strictly non-layout visual/transform properties (never `visibility` or box size).
+    ///
+    /// Crucially preserves CSS `visibility: hidden` parent + `visibility: visible` descendant
+    /// semantics: if ANY descendant has `visibility: visible` (or unresolved style), this
+    /// returns `false` so parent and child animations never miss a single frame.
+    pub(crate) fn is_animation_target_effectively_invisible(
+        &self,
+        node_id: NodeId,
+        set: &style::animation::ElementAnimationSet,
+    ) -> bool {
+        use style::animation::AnimationState;
+        use style::computed_values::visibility::T as StyloVisibility;
+        use style::properties::{LonghandId, PropertyDeclarationId};
+
+        fn is_pure_visual_prop(id: PropertyDeclarationId<'_>) -> bool {
+            let PropertyDeclarationId::Longhand(lh) = id else {
+                return false;
+            };
+            matches!(
+                lh,
+                LonghandId::Opacity
+                    | LonghandId::Transform
+                    | LonghandId::Translate
+                    | LonghandId::Rotate
+                    | LonghandId::Scale
+                    | LonghandId::TransformOrigin
+                    | LonghandId::Color
+                    | LonghandId::BackgroundColor
+                    | LonghandId::BorderTopColor
+                    | LonghandId::BorderRightColor
+                    | LonghandId::BorderBottomColor
+                    | LonghandId::BorderLeftColor
+                    | LonghandId::OutlineColor
+                    | LonghandId::Filter
+                    | LonghandId::BackdropFilter
+                    | LonghandId::BoxShadow
+                    | LonghandId::TextShadow
+            )
+        }
+
+        let Some(root_node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        let Some(root_style) = root_node.primary_styles() else {
+            return false;
+        };
+        if root_style.clone_display().is_none()
+            || root_style.clone_visibility() == StyloVisibility::Visible
+        {
+            return false;
+        }
+
+        for anim in &set.animations {
+            if anim.state != AnimationState::Canceled
+                && !anim.properties_changed().iter().all(is_pure_visual_prop)
+            {
+                return false;
+            }
+        }
+        for trans in &set.transitions {
+            if trans.state != AnimationState::Canceled
+                && !is_pure_visual_prop(trans.property_animation.property_id())
+            {
+                return false;
+            }
+        }
+
+        let mut stack: smallvec::SmallVec<[NodeId; 16]> = smallvec::SmallVec::new();
+        let enqueue_subnodes =
+            |n: &crate::Node, stk: &mut smallvec::SmallVec<[NodeId; 16]>| {
+                if let Some(pe) = n.before() {
+                    stk.push(pe);
+                }
+                if let Some(pe) = n.after() {
+                    stk.push(pe);
+                }
+                if let Some(sr) = n.shadow_root_id() {
+                    stk.push(sr);
+                }
+                for &cid in &n.children {
+                    stk.push(cid);
+                }
+            };
+        enqueue_subnodes(root_node, &mut stack);
+
+        while let Some(cid) = stack.pop() {
+            let Some(child) = self.nodes.get(cid) else {
+                continue;
+            };
+            if child.is_element() || child.is_anonymous() {
+                let Some(st) = child.primary_styles() else {
+                    if child.is_element() {
+                        return false;
+                    }
+                    enqueue_subnodes(child, &mut stack);
+                    continue;
+                };
+                if st.clone_display().is_none() {
+                    continue;
+                }
+                if st.clone_visibility() == StyloVisibility::Visible {
+                    return false;
+                }
+            }
+            enqueue_subnodes(child, &mut stack);
+        }
+
+        true
+    }
+
+    /// Returns the earliest timestamp (in seconds) at which any active animation, transition,
+    /// or clock-driven paint source requires a resolve tick, or `None` when completely idle.
+    pub fn next_animation_wake_secs(&self, now: f64) -> Option<f64> {
+        if !self.initial_layout_done || self.clock_drives_paint() {
+            return Some(now);
+        }
+        if !self.has_active_animations {
+            return None;
+        }
+        let sets = self.animations.sets.read();
+        let mut earliest: Option<f64> = None;
+        let mut consider = |t: f64| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+        for (key, set) in sets.iter() {
+            if !set.needs_animation_ticks() {
+                continue;
+            }
+            let node_id = NodeId::from_u64(key.node.id() as u64);
+            let in_doc = self
+                .nodes
+                .get(node_id)
+                .is_some_and(|node| node.flags.is_in_document());
+            if !in_doc {
+                continue;
+            }
+            if key.pseudo_element.is_none()
+                && self.is_animation_target_effectively_invisible(node_id, set)
+            {
+                if let Some(end) = set.finite_end_wake_time() {
+                    consider(end.max(now));
+                }
+                continue;
+            }
+            if let Some(wake) = set.next_wake_time(now) {
+                consider(wake);
+            }
+        }
+        earliest
+    }
+
+    /// Whether the document requires an immediate clock tick at `now` (in seconds).
+    #[inline]
+    pub fn needs_clock_tick_at(&self, now: f64) -> bool {
+        self.next_animation_wake_secs(now)
+            .is_some_and(|wake| wake <= now)
+    }
+
+    /// Returns true if `node_id` currently owns an active CSS `@keyframes` animation or transition.
+    pub fn has_active_node_animation(&self, node_id: NodeId) -> bool {
+        if !self.has_active_animations {
+            return false;
+        }
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        let key = style::animation::AnimationSetKey::new(style::dom::TNode::opaque(&node), None);
+        self.animations.has_active_animations(&key) || self.animations.has_active_transitions(&key)
+    }
+
+    /// Returns true if `node_id` has an active non-zero scroll offset tracked by the document.
+    pub fn is_active_scroll_container(&self, node_id: NodeId) -> bool {
+        self.scrolled_nodes.contains(&node_id)
+    }
+
+    pub(crate) fn clock_drives_paint(&self) -> bool {
+        self.has_canvas
+            || self.subdoc_is_animating
+            || self.scroll_animation != ScrollAnimationState::None
+            || self.scrollbars_animating()
+            || self.has_animating_widgets()
+    }
+
+    fn has_animating_widgets(&self) -> bool {
         #[cfg(feature = "custom-widget")]
-        let custom_widget_is_animating = self.custom_widget_nodes.iter().any(|&node_id| {
+        return self.custom_widget_nodes.iter().any(|&node_id| {
             self.nodes[node_id]
                 .element_data()
                 .and_then(|el| el.custom_widget_data())
                 .is_some_and(|data| data.widget.requires_redraw())
         });
         #[cfg(not(feature = "custom-widget"))]
-        let custom_widget_is_animating = false;
-
-        self.has_canvas
-            | self.has_active_animations
-            | self.subdoc_is_animating
-            | custom_widget_is_animating
-            | (self.scroll_animation != ScrollAnimationState::None)
-            | self.scrollbars_animating()
+        false
     }
 
     /// Record pending [`DeviceChanges`] and request a redraw so that they are
@@ -2381,6 +3563,7 @@ impl BaseDocument {
         if changes.is_empty() {
             return;
         }
+        self.initial_layout_done = false;
 
         self.set_stylist_device(make_device(
             &self.viewport,
@@ -2538,7 +3721,16 @@ impl BaseDocument {
         let node = &self.nodes[node_id];
 
         if let Some(subdoc) = node.subdoc().map(|doc| doc.inner()) {
-            return subdoc.get_cursor();
+            let sub_has_hover = subdoc
+                .hover_hit_node_id
+                .is_some_and(|id| subdoc.nodes.contains_key(id))
+                || subdoc.get_hover_node_id().is_some();
+            if sub_has_hover {
+                return subdoc.get_cursor();
+            }
+            // When the sub-document has no active hover node yet, fall through to the
+            // iframe element's own CSS `cursor` instead of returning `None` (which signals
+            // `cursor: none` and hides the host cursor).
         }
 
         let style = node.primary_styles()?;
@@ -2654,6 +3846,13 @@ impl BaseDocument {
         if !self.get_node(node_id)?.has_boxes() {
             return Some(BoundingRect::default());
         }
+        // Inline `<svg>` descendants (`<path>`, `<circle>`, `<rect>`, `<use>`, etc.)
+        // have no Taffy layout boxes of their own; resolve their client rect from
+        // the enclosing `<svg>`'s parsed `usvg::Tree`.
+        #[cfg(feature = "svg")]
+        if let Some(rect) = self.inline_svg_descendant_client_rect(node_id, ancestor) {
+            return Some(rect);
+        }
         // Non-atomic inline elements have no layout box of their own: return
         // the union of their per-line-box fragment rects.
         if let Some(rects) = self.inline_fragment_rects(node_id) {
@@ -2672,6 +3871,56 @@ impl BaseDocument {
                 y: snap_to_layout_unit(pos.y as f64 - self.viewport_scroll().y),
                 width: snap_to_layout_unit(size.width as f64),
                 height: snap_to_layout_unit(size.height as f64),
+            },
+            ancestor,
+        ))
+    }
+
+    /// Resolve a viewport (or ancestor-relative) bounding rect for an inline
+    /// `<svg>` descendant element from its enclosing `<svg>`'s `usvg::Tree`.
+    #[cfg(feature = "svg")]
+    fn inline_svg_descendant_client_rect(
+        &self,
+        node_id: NodeId,
+        ancestor: Option<NodeId>,
+    ) -> Option<BoundingRect> {
+        let node = self.get_node(node_id)?;
+        let is_svg_descendant = node.element_data().is_some_and(|el| {
+            el.name.ns == markup5ever::ns!(svg) && el.name.local != local_name!("svg")
+        });
+        if !is_svg_descendant {
+            return None;
+        }
+        let mut cursor = node.parent;
+        let mut svg_id = None;
+        while let Some(pid) = cursor {
+            let parent = self.get_node(pid)?;
+            if parent.data.is_element_with_tag_name(&local_name!("svg")) {
+                svg_id = Some(pid);
+                break;
+            }
+            cursor = parent.parent;
+        }
+        let svg_id = svg_id?;
+        let svg_node = self.get_node(svg_id)?;
+        if !svg_node.has_boxes() {
+            return None;
+        }
+        let svg_data = svg_node
+            .element_data()
+            .filter(|el| el.content_image.is_none())
+            .and_then(|el| el.svg_image_data())?;
+        let local =
+            crate::node::svg_hit::inline_svg_child_local_bounds(svg_node, svg_data, node_id)?;
+        let (svg_pos, _) = self.physical_unrounded_geometry(svg_id);
+        let scroll = self.viewport_scroll();
+        Some(self.transform_client_rect(
+            svg_id,
+            BoundingRect {
+                x: snap_to_layout_unit(svg_pos.x as f64 + local.x0 - scroll.x),
+                y: snap_to_layout_unit(svg_pos.y as f64 + local.y0 - scroll.y),
+                width: snap_to_layout_unit(local.width()),
+                height: snap_to_layout_unit(local.height()),
             },
             ancestor,
         ))
@@ -3064,11 +4313,20 @@ impl BaseDocument {
 
         let viewport = node.text_input_viewport_size();
 
+        let mut non_zero = false;
         if let Some(text_input) = node
             .element_data_mut()
             .and_then(|el| el.text_input_data_mut())
         {
             text_input.clamp_scroll_offset(viewport.width, viewport.height);
+            non_zero = text_input.scroll_offset != 0.0;
+        }
+        if non_zero {
+            if !self.scrolled_nodes.contains(&node_id) {
+                self.scrolled_nodes.push(node_id);
+            }
+        } else if !self.scrolled_nodes.is_empty() {
+            self.scrolled_nodes.retain(|&id| id != node_id);
         }
     }
 
@@ -3355,6 +4613,19 @@ impl BaseDocument {
 
         ranges
     }
+}
+
+/// Compositing eligibility of a `<canvas>` element relative to the UI overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasPromotionState {
+    /// Not visible (no boxes, `visibility != visible`, or `opacity <= 0`).
+    Hidden,
+    /// Visible, but CSS painter's order or visual effects (opaque ancestor
+    /// background, `opacity < 1`, filter, blend mode, clip-path, or transform)
+    /// require painting inline in the UI pass.
+    Inline,
+    /// Safe to promote to an independent hardware compositing layer behind the UI.
+    Promotable,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -3925,6 +5196,320 @@ mod hover_invalidation_tests {
     }
 }
 
+/// Expand a CSS `@font-face` `font-weight` descriptor (`weight`, optional
+/// `weight_max`) into the `FontWeight` stops to register with `fontique`.
+///
+/// For a single weight (`weight_max` is `None` or `<= min`), returns that
+/// single stop. For a range (`min < max`), returns `min`, every standard CSS
+/// 100-step weight strictly inside `(min, max)`, and `max`, so `fontique`
+/// matches every requested weight in `[min, max]` without truncating to `min`
+/// or spuriously synthesizing faux-bold (`requested > face.weight + 200`).
+fn font_weight_stops(
+    weight: Option<f32>,
+    weight_max: Option<f32>,
+) -> Vec<Option<parley::fontique::FontWeight>> {
+    let Some(min) = weight else {
+        return vec![None];
+    };
+    let max = weight_max.unwrap_or(min).max(min);
+    if (max - min).abs() < f32::EPSILON {
+        return vec![Some(parley::fontique::FontWeight::new(min))];
+    }
+    let mut stops = Vec::with_capacity(11);
+    stops.push(Some(parley::fontique::FontWeight::new(min)));
+    for step in [100.0_f32, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0] {
+        if step > min + f32::EPSILON && step < max - f32::EPSILON {
+            stops.push(Some(parley::fontique::FontWeight::new(step)));
+        }
+    }
+    stops.push(Some(parley::fontique::FontWeight::new(max)));
+    stops
+}
+
+/// Apply W3C CSS Fonts Level 5 §4.11 `@font-face` metric overrides
+/// (`ascent-override`, `descent-override`, `line-gap-override`) directly to
+/// an OpenType/TrueType SFNT font's `hhea` and `OS/2` tables so every
+/// downstream text/metrics consumer (Parley, Swash, Skrifa, Fontique)
+/// computes identical line-box metrics to CSS browsers.
+fn apply_sfnt_metric_overrides(
+    bytes: &[u8],
+    overrides: &crate::net::FontFaceOverrides,
+) -> Option<Vec<u8>> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let sfnt_tag = &bytes[0..4];
+    if !matches!(sfnt_tag, b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1") {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let dir_end = 12usize.checked_add(num_tables.checked_mul(16)?)?;
+    if dir_end > bytes.len() {
+        return None;
+    }
+
+    let mut head_loc: Option<(usize, usize, usize)> = None;
+    let mut hhea_loc: Option<(usize, usize, usize)> = None;
+    let mut os2_loc: Option<(usize, usize, usize)> = None;
+
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag = &bytes[rec..rec + 4];
+        let offset = u32::from_be_bytes(bytes[rec + 8..rec + 12].try_into().ok()?) as usize;
+        let length = u32::from_be_bytes(bytes[rec + 12..rec + 16].try_into().ok()?) as usize;
+        let end = offset.checked_add(length)?;
+        if end > bytes.len() {
+            return None;
+        }
+        match tag {
+            b"head" if length >= 54 => head_loc = Some((rec, offset, length)),
+            b"hhea" if length >= 36 => hhea_loc = Some((rec, offset, length)),
+            b"OS/2" if length >= 78 => os2_loc = Some((rec, offset, length)),
+            _ => {}
+        }
+    }
+
+    let (head_rec, head_off, head_len) = head_loc?;
+    let upem = u16::from_be_bytes([bytes[head_off + 18], bytes[head_off + 19]]);
+    if !(16..=16384).contains(&upem) {
+        return None;
+    }
+    if hhea_loc.is_none() && os2_loc.is_none() {
+        return None;
+    }
+
+    let scale_i16 = |pct: f32| -> i16 {
+        (pct * f32::from(upem))
+            .round()
+            .clamp(0.0, f32::from(i16::MAX)) as i16
+    };
+    let ascent = overrides.ascent_override.map(scale_i16);
+    let descent_mag = overrides.descent_override.map(scale_i16);
+    let line_gap = overrides.line_gap_override.map(scale_i16);
+
+    let mut out = bytes.to_vec();
+
+    let sfnt_checksum = |slice: &[u8]| -> u32 {
+        let mut sum = 0u32;
+        let mut chunks = slice.chunks_exact(4);
+        for c in &mut chunks {
+            sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 4];
+            tail[..rem.len()].copy_from_slice(rem);
+            sum = sum.wrapping_add(u32::from_be_bytes(tail));
+        }
+        sum
+    };
+
+    if let Some((rec, off, len)) = hhea_loc {
+        if let Some(a) = ascent {
+            out[off + 4..off + 6].copy_from_slice(&a.to_be_bytes());
+        }
+        if let Some(d) = descent_mag {
+            out[off + 6..off + 8].copy_from_slice(&(-d).to_be_bytes());
+        }
+        if let Some(g) = line_gap {
+            out[off + 8..off + 10].copy_from_slice(&g.to_be_bytes());
+        }
+        let csum = sfnt_checksum(&out[off..off + len]);
+        out[rec + 4..rec + 8].copy_from_slice(&csum.to_be_bytes());
+    }
+
+    if let Some((rec, off, len)) = os2_loc {
+        if let Some(a) = ascent {
+            out[off + 68..off + 70].copy_from_slice(&a.to_be_bytes());
+            out[off + 74..off + 76].copy_from_slice(&(a.max(0) as u16).to_be_bytes());
+        }
+        if let Some(d) = descent_mag {
+            out[off + 70..off + 72].copy_from_slice(&(-d).to_be_bytes());
+            out[off + 76..off + 78].copy_from_slice(&(d.max(0) as u16).to_be_bytes());
+        }
+        if let Some(g) = line_gap {
+            out[off + 72..off + 74].copy_from_slice(&g.to_be_bytes());
+        }
+        let csum = sfnt_checksum(&out[off..off + len]);
+        out[rec + 4..rec + 8].copy_from_slice(&csum.to_be_bytes());
+    }
+
+    // Recompute `head` table checksum (with `checkSumAdjustment` zeroed) and the
+    // whole-font `head.checkSumAdjustment` per OpenType 1.9 so strict font loaders
+    // accept the patched SFNT container.
+    out[head_off + 8..head_off + 12].copy_from_slice(&0u32.to_be_bytes());
+    let head_csum = sfnt_checksum(&out[head_off..head_off + head_len]);
+    out[head_rec + 4..head_rec + 8].copy_from_slice(&head_csum.to_be_bytes());
+    let whole_csum = sfnt_checksum(&out);
+    let adjustment = 0xB1B0_AFBAu32.wrapping_sub(whole_csum);
+    out[head_off + 8..head_off + 12].copy_from_slice(&adjustment.to_be_bytes());
+
+    Some(out)
+}
+
+/// Normalize a font lookup name for PostScript / full-name matching by folding
+/// ASCII case and stripping spaces, hyphens, and underscores.
+fn normalize_font_lookup_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Extract a single standalone SFNT font from either a single-face SFNT buffer
+/// or an OpenType 1.9 TrueType Collection (`ttcf`) at `face_index`.
+fn extract_sfnt_face(data: &[u8], face_index: u32) -> Option<Vec<u8>> {
+    if data.len() < 12 {
+        return None;
+    }
+    if &data[0..4] != b"ttcf" {
+        return (face_index == 0).then(|| data.to_vec());
+    }
+    let num_fonts = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+    if face_index >= num_fonts {
+        return None;
+    }
+    let off_pos = 12usize.checked_add((face_index as usize).checked_mul(4)?)?;
+    if off_pos.checked_add(4)? > data.len() {
+        return None;
+    }
+    let dir_off = u32::from_be_bytes(data[off_pos..off_pos + 4].try_into().ok()?) as usize;
+    if dir_off.checked_add(12)? > data.len() {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([data[dir_off + 4], data[dir_off + 5]]) as usize;
+    let records_end = dir_off
+        .checked_add(12)?
+        .checked_add(num_tables.checked_mul(16)?)?;
+    if records_end > data.len() {
+        return None;
+    }
+
+    let header_len = 12 + num_tables * 16;
+    let mut total_size = header_len;
+    let mut tables = Vec::with_capacity(num_tables);
+    for j in 0..num_tables {
+        let rec = dir_off + 12 + j * 16;
+        let src_off = u32::from_be_bytes(data[rec + 8..rec + 12].try_into().ok()?) as usize;
+        let src_len = u32::from_be_bytes(data[rec + 12..rec + 16].try_into().ok()?) as usize;
+        let src_end = src_off.checked_add(src_len)?;
+        if src_end > data.len() {
+            return None;
+        }
+        let padded = (src_len + 3) & !3;
+        total_size = total_size.checked_add(padded)?;
+        tables.push((rec, src_off, src_len));
+    }
+
+    let mut out = Vec::with_capacity(total_size);
+    out.extend_from_slice(&data[dir_off..dir_off + 12]);
+    out.resize(header_len, 0);
+
+    for (j, (rec, src_off, src_len)) in tables.into_iter().enumerate() {
+        let dst_off = out.len() as u32;
+        let dst_rec = 12 + j * 16;
+        out[dst_rec..dst_rec + 8].copy_from_slice(&data[rec..rec + 8]);
+        out[dst_rec + 8..dst_rec + 12].copy_from_slice(&dst_off.to_be_bytes());
+        out[dst_rec + 12..dst_rec + 16].copy_from_slice(&(src_len as u32).to_be_bytes());
+        out.extend_from_slice(&data[src_off..src_off + src_len]);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+    Some(out)
+}
+
+/// Resolve the first matching `@font-face` `src: local(<name>)` candidate
+/// (W3C CSS Fonts 4 §4.3) from `font_ctx` by matching OpenType `FULL_NAME` or
+/// `POSTSCRIPT_NAME` (plus regular-face `FAMILY_NAME` fallback) within candidate
+/// families whose names match or prefix the requested local face name.
+fn find_local_font_bytes(
+    font_ctx: &mut parley::FontContext,
+    local_names: &[String],
+) -> Option<Vec<u8>> {
+    use skrifa::MetadataProvider as _;
+    use skrifa::string::StringId;
+
+    for raw_name in local_names {
+        let query = raw_name.trim();
+        if query.is_empty() {
+            continue;
+        }
+        let query_norm = normalize_font_lookup_name(query);
+        if query_norm.is_empty() {
+            continue;
+        }
+
+        // Collect candidate family IDs without scanning every font file on disk:
+        // exact family match first, then families whose name (or normalized name)
+        // is a prefix of the requested full/PostScript name (e.g. "PingFang SC" ->
+        // "PingFang SC Semibold" / "PingFangSC-Semibold").
+        let mut candidates = Vec::new();
+        if let Some(exact_id) = font_ctx.collection.family_id(query) {
+            candidates.push(exact_id);
+        }
+        let matching_prefix_names: Vec<String> = font_ctx
+            .collection
+            .family_names()
+            .filter(|fam| {
+                let fam_norm = normalize_font_lookup_name(fam);
+                !fam_norm.is_empty()
+                    && (query_norm.starts_with(&fam_norm) || fam_norm.starts_with(&query_norm))
+            })
+            .map(str::to_string)
+            .collect();
+        for fam in matching_prefix_names {
+            if let Some(fid) = font_ctx.collection.family_id(&fam)
+                && !candidates.contains(&fid)
+            {
+                candidates.push(fid);
+            }
+        }
+
+        for fid in candidates {
+            let Some(family) = font_ctx.collection.family(fid) else {
+                continue;
+            };
+            let single_face = family.fonts().len() == 1;
+            let mut family_fallback: Option<Vec<u8>> = None;
+            for font_info in family.fonts() {
+                let Some(blob) = font_info.load(Some(&mut font_ctx.source_cache)) else {
+                    continue;
+                };
+                let Ok(font_ref) = skrifa::FontRef::from_index(blob.as_ref(), font_info.index())
+                else {
+                    continue;
+                };
+                let matches_id = |id: StringId| -> bool {
+                    font_ref.localized_strings(id).any(|s| {
+                        let s_str: String = s.chars().collect();
+                        s_str.eq_ignore_ascii_case(query)
+                            || normalize_font_lookup_name(&s_str) == query_norm
+                    })
+                };
+                if matches_id(StringId::FULL_NAME) || matches_id(StringId::POSTSCRIPT_NAME) {
+                    if let Some(bytes) = extract_sfnt_face(blob.as_ref(), font_info.index()) {
+                        return Some(bytes);
+                    }
+                } else if family_fallback.is_none()
+                    && (single_face
+                        || (font_info.style() == parley::fontique::FontStyle::Normal
+                            && (font_info.weight().value() - 400.0).abs() < 1.0))
+                    && (matches_id(StringId::FAMILY_NAME)
+                        || matches_id(StringId::TYPOGRAPHIC_FAMILY_NAME)
+                        || family.name().eq_ignore_ascii_case(query))
+                {
+                    family_fallback = extract_sfnt_face(blob.as_ref(), font_info.index());
+                }
+            }
+            if let Some(bytes) = family_fallback {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod font_face_override_tests {
     use super::*;
@@ -3987,6 +5572,7 @@ mod font_face_override_tests {
                     family_name: Some(String::from(ALIAS)),
                     weight: Some(800.0),
                     style: Some(parley::fontique::FontStyle::Italic),
+                    ..Default::default()
                 },
             )),
         };

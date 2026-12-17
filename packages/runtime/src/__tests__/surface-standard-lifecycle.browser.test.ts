@@ -47,9 +47,7 @@ it('restores Standard Surface and VFX after device loss with and without queued 
       evidence.deviceRecovery.oldGeneration,
     );
     expect(evidence.deviceRecovery.staleObservationErrorCode).toBe('frame-receipt-stale');
-    expect(evidence.deviceRecovery.lateObservationErrorCode).toBe(
-      queueVfxContinuationDuringLoss ? 'frame-receipt-stale' : 'device-operation-failed',
-    );
+    expect(evidence.deviceRecovery.lateObservationErrorCode).toBe('frame-receipt-stale');
     if (queueVfxContinuationDuringLoss) {
       expect(evidence.deviceRecovery.observationResourcesBeforeLoss).toBe(0);
     } else {

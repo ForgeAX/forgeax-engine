@@ -8,6 +8,9 @@
 #ifdef SHEEN_AVAILABLE
 #import forgeax_pbr::sheen::{evaluateDirectSheen}
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+#import forgeax_pbr::clearcoat::{evaluateClearcoatDirect}
+#endif
 
 // @forgeax/engine-shader - lighting-punctual.wgsl
 // (feat-20260523-shader-template-instance-split M5 / T02).
@@ -131,8 +134,9 @@ fn spotConeReaches(
 }
 
 // The publication without point shadows uses the compact fixed Spot filter.
+// Mask bits 8..15 so high 16 bits (lightFunctionAtlasLightIndex) never pollute PCF.
 fn spotDefaultShadowParams(metadata : u32) -> vec4<f32> {
-  return vec4<f32>(f32(max(metadata >> 8u, 1u)), 0.0, 6.0, 1.0);
+  return vec4<f32>(f32(max((metadata >> 8u) & 0xffu, 1u)), 0.0, 6.0, 1.0);
 }
 
 // Shared surface parameters for punctual direct-lighting evaluators.
@@ -148,6 +152,45 @@ struct DirectSurface {
   ms              : DirectSpecularView,
   useDirectDfgLut : bool,
 };
+
+// Exact-zero front-hemisphere gate for 3D punctual lights (Point, Spot, and
+// Cluster Directional with toLight = -lightDir).
+// When a punctual source has zero sphere/tube extent (all(source == 0)) and
+// the shading model carries no back-hemisphere lobe (Hair, Eye, Subsurface, or
+// Diffuse Transmission), dot(surface.normal, toLight) <= 0 guarantees both
+// nDotL == 0 and specularNDotL == 0 so evalPunctualBodyLobes is identically 0.
+// NaN-preserving (!(dot(...) <= 0.0)) keeps degenerate inputs on the evaluator.
+fn punctualSurfaceHemisphereReaches(
+  toLight : vec3<f32>,
+  source  : vec4<f32>,
+  surface : DirectSurface,
+) -> bool {
+#ifdef HAIR_SHADING_MODEL
+  return true;
+#else
+#ifdef EYE_SHADING_MODEL
+  return true;
+#else
+  if (subsurfaceMaterial.enabled) {
+    return true;
+  }
+#ifdef DIFFUSE_TRANSMISSION_AVAILABLE
+  if (any(surface.transmission > vec3<f32>(0.0))) {
+    return true;
+  }
+#endif
+  if (!all(source == vec4<f32>(0.0))) {
+    return true;
+  }
+#ifdef CLEARCOAT_AVAILABLE
+  if (surface.ms.clearcoat.factor > 0.0 && !(dot(surface.ms.clearcoat.normal, toLight) <= 0.0)) {
+    return true;
+  }
+#endif
+  return !(dot(surface.normal, toLight) <= 0.0);
+#endif
+#endif
+}
 
 // Shared punctual BRDF body returning brdf *
 // colorTimesIntensity * nDotL * attenuation. Each caller prepares its incident
@@ -208,13 +251,25 @@ fn evalPunctualBodyLobes(
   if (subsurfaceMaterial.enabled) {
     scatter = subsurfaceTransmission(signedNDotL, viewDotLight, 1.0) * colorTimesIntensity * attenuation;
   }
-  let diffuseLit = diffuse * colorTimesIntensity * nDotL * attenuation;
-  let specularLit = specular * (source.energy * specularNDotL) * colorTimesIntensity * attenuation;
+  var diffuseLit = diffuse * colorTimesIntensity * nDotL * attenuation;
+  var specularLit = specular * (source.energy * specularNDotL) * colorTimesIntensity * attenuation;
 #ifdef DIFFUSE_TRANSMISSION_AVAILABLE
-  let transmitted = surface.transmission * thinSurfaceTransmission(signedNDotL, viewDotLight) * colorTimesIntensity * attenuation;
+  var transmitted = surface.transmission * thinSurfaceTransmission(signedNDotL, viewDotLight) * colorTimesIntensity * attenuation;
+#else
+  var transmitted = vec3<f32>(0.0);
+#endif
+#ifdef CLEARCOAT_AVAILABLE
+  if (surface.ms.clearcoat.factor > 0.0) {
+    let cc = evaluateClearcoatDirect(surface.ms.clearcoat, surface.viewDir, source.l, source.energy);
+    scatter = scatter * cc.baseScale;
+    diffuseLit = diffuseLit * cc.baseScale;
+    specularLit = specularLit * cc.baseScale + colorTimesIntensity * (attenuation * cc.coatSpecular);
+    transmitted = transmitted * cc.baseScale;
+  }
+#endif
+#ifdef DIFFUSE_TRANSMISSION_AVAILABLE
   return DirectLobes(scatter + diffuseLit + specularLit + transmitted, diffuseLit, specularLit + transmitted);
 #else
-  // Without the transmission contract every caller passes zero.
   return DirectLobes(scatter + diffuseLit + specularLit, diffuseLit, specularLit);
 #endif
 #endif

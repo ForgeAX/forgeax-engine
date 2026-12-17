@@ -1,10 +1,5 @@
-import type {
-  RenderSurfaceFailureDetail,
-  SurfaceFailureCode,
-  SurfaceFailureKind,
-} from '@forgeax/engine-render-graph';
-import type { RhiError } from '@forgeax/engine-rhi';
 import type { AssetError } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import type { Antialias } from '../components/camera';
 import type { DeviceResourceKind, DeviceScopeReceipt } from '../device/resource-types';
 import type { SunCardinalityError } from '../environment/frame';
@@ -15,6 +10,11 @@ import type {
   RenderFeatureRecovery,
   RenderFeatureStage,
 } from '../features/vocabulary';
+import type {
+  RenderSurfaceFailureDetail,
+  SurfaceFailureCode,
+  SurfaceFailureKind,
+} from '../graph-types';
 import type { AutoExposureError } from '../pipeline/standard-output/auto-exposure/inspection';
 import type { RenderPublicationError } from '../publication/contract';
 import type {
@@ -23,7 +23,18 @@ import type {
   StandardSceneDataContributorProgramFact,
   StandardSceneDataMissingContributor,
 } from '../temporal/scene-data';
-import type { TransmissionCapabilityFact } from '../transmission/backdrop';
+
+type TransmissionCapabilityFact =
+  | 'format'
+  | 'renderAttachment'
+  | 'copySrc'
+  | 'textureBinding'
+  | 'mipView'
+  | 'filteringSampler'
+  | 'bindGroupLayout'
+  | 'msaaResolve'
+  | 'resourceCreation';
+
 import type { CloudLayerError } from './cloud';
 import { defineDetailError, defineRenderError, defineStaticError } from './factory';
 import type { RecoveryOutcome, RecoveryPhase } from './recover';
@@ -75,71 +86,13 @@ export class LifecycleConstructionError extends defineDetailError(
   'inspect detail and cleanupFailures, then recover or rebuild the DeviceScope',
 ) {}
 
-const SURFACE_FAILURE_POLICY: Readonly<
-  Record<SurfaceFailureCode, { readonly expected: string; readonly hint: string }>
-> = {
-  'surface-allocation-failed': {
-    expected: 'the required surface resource can be allocated with its declared format and usage',
-    hint: 'inspect the capability detail, release transient resources, and retry the candidate graph',
-  },
-  'surface-attachment-failed': {
-    expected: 'the float target is renderable as the declared attachment',
-    hint: 'verify float color attachment support and retry without hiding the failure',
-  },
-  'surface-sampled-read-failed': {
-    expected: 'the float target can be sampled by the next post-processing stage',
-    hint: 'verify sampled-read support for the declared format before rebuilding the graph',
-  },
-  'surface-view-domain-failed': {
-    expected: 'surface storage and display views preserve their declared color domains',
-    hint: 'repair the explicit format/domain pair and retry the candidate graph',
-  },
-  'surface-raw-endpoint-failed': {
-    expected: 'the surface presentation endpoint has descriptor, acquisition, and validation proof',
-    hint: 'run the concrete presentation probe; keep the last-known-good surface when proof is absent',
-  },
-};
-
-/** Render-surface failure with an exhaustive code and actionable detail. */
-export class RenderSurfaceError<
-  Code extends SurfaceFailureCode = SurfaceFailureCode,
-> extends Error {
-  readonly code: Code;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderSurfaceFailureDetail;
-
-  constructor(code: Code, detail: RenderSurfaceFailureDetail) {
-    const policy = SURFACE_FAILURE_POLICY[code];
-    if (policy === undefined) throw new Error(`unknown render surface failure code: ${code}`);
-    super(`[RenderSurfaceError ${code}] expected: ${policy.expected}; hint: ${policy.hint}`);
-    this.name = 'RenderSurfaceError';
-    this.code = code;
-    this.expected = policy.expected;
-    this.hint = policy.hint;
-    this.detail = detail;
-  }
-}
-
 export type { RenderSurfaceFailureDetail, SurfaceFailureCode, SurfaceFailureKind };
-
-export type RenderSurfaceExpectedError = {
-  readonly [Code in SurfaceFailureCode]: RenderSurfaceError<Code>;
-}[SurfaceFailureCode];
-
-/** Construct the closed surface error from its failure-stage discriminant. */
-export function createRenderSurfaceError(
-  kind: SurfaceFailureKind,
-  detail: RenderSurfaceFailureDetail,
-): RenderSurfaceExpectedError {
-  return new RenderSurfaceError(`surface-${kind}-failed` as SurfaceFailureCode, detail);
-}
 
 export type LightResourceFailureReason = 'asset' | 'format' | 'capability' | 'capacity';
 
 export interface LightResourceUnavailableDetail {
   readonly entity: number;
-  readonly feature: 'ies' | 'cookie' | 'probe';
+  readonly feature: 'ies' | 'cookie';
   readonly generation: number;
   readonly sourceKey: string;
   readonly reason: LightResourceFailureReason;
@@ -178,20 +131,6 @@ export function createLightResourceUnavailable(input: {
     input.hint,
   );
 }
-
-export interface TemporalFrameSubmitDetail {
-  readonly reason: 'queue-submit-failed';
-}
-
-export class TemporalFrameSubmitError extends defineRenderError(
-  'temporal-frame-submit-rejected',
-  'the staged frame is accepted by queue.submit before temporal facts advance',
-  'inspect the queue submission and retry the frame after the device is available',
-  (reason: 'queue-submit-failed'): readonly [string, TemporalFrameSubmitDetail] => [
-    `temporal-frame-submit-rejected: ${reason}`,
-    { reason },
-  ],
-) {}
 
 export type ShadowInvalidConfigBound =
   | { readonly kind: 'range'; readonly min: number; readonly max: number }
@@ -470,6 +409,30 @@ export class MaterialSampledTextureBudgetExceededError extends defineDetailError
     `material ${detail.materialHandle} needs ${detail.required} sampled textures with ${detail.conflicts.join(', ')}; device limit is ${detail.limit}`,
   'the material sampled-texture bindings fit the device per-stage limit',
   'remove optional material textures, select fitted direct multiscattering, pack shared transmission maps, or use a device with maxSampledTexturesPerShaderStage >= required',
+) {}
+
+export interface MaterialDomainMismatchDetail {
+  readonly entity: number;
+  readonly materialHandle: number;
+  readonly consumer: 'MeshRenderer' | 'LightFunction';
+  readonly expectedDomains: readonly string[];
+  readonly actualDomain: string;
+}
+
+export class MaterialDomainMismatchError extends defineRenderError(
+  'material-domain-mismatch',
+  (detail: MaterialDomainMismatchDetail) => {
+    const expectedList = detail.expectedDomains.join(' or ');
+    return {
+      message: `material-domain-mismatch: ${detail.consumer} on entity ${detail.entity} received '${detail.actualDomain}' material (handle ${detail.materialHandle}); expected ${expectedList}`,
+      expected: `${detail.consumer} material has domain ${expectedList}`,
+      hint:
+        detail.consumer === 'LightFunction'
+          ? "assign a MaterialAsset created with Materials.lightFunction(...) (domain: 'light-function') to LightFunction.material"
+          : 'assign a surface-domain MaterialAsset (Materials.standard / Materials.surface / Materials.unlit) to MeshRenderer.materials',
+      detail,
+    };
+  },
 ) {}
 
 // -- RenderFeature errors ---------------------------------------------------
@@ -1218,7 +1181,7 @@ export interface RendererOperationCause {
 export interface RendererOperationDetailByCode {
   readonly 'frame-submit-rejected': {
     readonly operation: 'draw';
-    readonly stage: import('../assembly/renderer-frame-transaction').RendererFrameStage;
+    readonly stage: 'build' | 'execute' | 'finish' | 'submit';
     readonly accepted: false;
     readonly cause?: RendererOperationCause;
   };
@@ -1875,6 +1838,7 @@ export type RenderError =
   | SkinDemandMissingError
   | MaterialSkinAttrMissingError
   | TransmissionCapabilityMissingError
+  | MaterialDomainMismatchError
   | MaterialSampledTextureBudgetExceededError
   | RenderFeatureError
   | EnvironmentSourceConflictError

@@ -74,6 +74,9 @@ impl PropertyAnimation {
 
     /// Update the given animation at a given point of progress.
     fn calculate_value(&self, progress: f64) -> AnimationValue {
+        if self.from == self.to {
+            return self.from.clone();
+        }
         let progress = self.timing_function_output(progress);
         let procedure = Procedure::Interpolate { progress };
         self.from.animate(&self.to, procedure).unwrap_or_else(|()| {
@@ -599,6 +602,11 @@ pub struct Animation {
     /// Whether or not this animation is new and or has already been tracked
     /// by the script thread.
     pub is_new: bool,
+
+    /// Half-open time interval `[start_secs, end_secs)` during which this
+    /// animation's output is constant and has already been cascaded into the
+    /// element's computed style.
+    pub settled_window: Option<(f64, f64)>,
 }
 
 impl Animation {
@@ -640,6 +648,7 @@ impl Animation {
         if n < 1. {
             return 0.;
         }
+        self.settled_window = None;
 
         match self.iteration_state {
             KeyframesIterationState::Finite(ref mut current, max) => {
@@ -836,6 +845,145 @@ impl Animation {
                 self.state = Running;
             }
         }
+        self.settled_window = None;
+    }
+
+    /// Whether this animation retains its end keyframe after finishing (`forwards` or `both`).
+    #[inline]
+    pub fn fills_forwards(&self) -> bool {
+        matches!(
+            self.fill_mode,
+            AnimationFillMode::Forwards | AnimationFillMode::Both
+        )
+    }
+
+    /// Properties mutated by this keyframes animation.
+    #[inline]
+    pub fn properties_changed(&self) -> &PropertyDeclarationIdSet {
+        &self.properties_changed
+    }
+
+    /// Absolute end timestamp (in seconds) if this animation has a finite iteration count.
+    pub fn finite_end_time(&self) -> Option<f64> {
+        match self.iteration_state {
+            KeyframesIterationState::Finite(current, max) if self.duration.is_finite() => {
+                Some(self.started_at + (max - current).max(0.0) * self.duration)
+            },
+            _ => None,
+        }
+    }
+
+    /// If this animation produces an invariant set of declarations throughout a half-open
+    /// interval `[start_secs, end_secs)` containing `now`, returns that interval.
+    pub fn constant_window_at(&self, now: f64) -> Option<(f64, f64)> {
+        match self.state {
+            AnimationState::Canceled | AnimationState::Paused(_) => {
+                return Some((f64::NEG_INFINITY, f64::INFINITY));
+            },
+            AnimationState::Finished => {
+                let end_time = self.started_at + self.current_iteration_duration();
+                if now >= end_time {
+                    return Some((end_time, f64::INFINITY));
+                }
+            },
+            AnimationState::Pending | AnimationState::Running => {},
+        }
+        if !self.duration.is_finite() || self.duration <= 0.0 {
+            return None;
+        }
+        // Stylo stores CSS `<time>` in `f32` seconds (e.g. `400ms` = `0.4_f32` = `0.40000000596_f64`),
+        // so shrink the sleep horizon by 1 microsecond (`1e-6`s) to wake on the exact host millisecond.
+        const TIME_F32_EPS_SECS: f64 = 2e-7;
+        if now + TIME_F32_EPS_SECS < self.started_at {
+            return Some((f64::NEG_INFINITY, self.started_at - TIME_F32_EPS_SECS));
+        }
+        if self.has_ended(now) {
+            let end_time = self.started_at + self.current_iteration_duration();
+            if now >= end_time {
+                return Some((end_time, f64::INFINITY));
+            }
+        }
+        let end_prog = self.current_iteration_end_progress();
+        let iter_end = self.started_at + end_prog * self.duration;
+        if now >= iter_end {
+            return None;
+        }
+        if self.computed_steps.is_empty() {
+            return Some((self.started_at, iter_end));
+        }
+        let total_progress = ((now - self.started_at) / self.duration)
+            .min(end_prog)
+            .max(0.0);
+        if total_progress >= 1.0 {
+            return None;
+        }
+
+        let num_steps = self.computed_steps.len();
+        let (prev_idx, next_idx, seg_p0, seg_p1) = match self.current_direction {
+            AnimationDirection::Normal => {
+                let next_idx = self
+                    .computed_steps
+                    .iter()
+                    .position(|step| total_progress < step.start_percentage)?;
+                let prev_idx = next_idx.saturating_sub(1);
+                if prev_idx == next_idx {
+                    return None;
+                }
+                let p0 = self.computed_steps[prev_idx].start_percentage;
+                let p1 = self.computed_steps[next_idx].start_percentage.min(end_prog);
+                (prev_idx, next_idx, p0, p1)
+            },
+            AnimationDirection::Reverse => {
+                let next_idx = self
+                    .computed_steps
+                    .iter()
+                    .rev()
+                    .position(|step| total_progress <= 1.0 - step.start_percentage)
+                    .map(|pos| num_steps - pos - 1)?;
+                let prev_idx = if next_idx != num_steps - 1 {
+                    next_idx + 1
+                } else {
+                    return None;
+                };
+                let p0 = 1.0 - self.computed_steps[prev_idx].start_percentage;
+                let p1 = (1.0 - self.computed_steps[next_idx].start_percentage).min(end_prog);
+                (prev_idx, next_idx, p0, p1)
+            },
+            _ => return None,
+        };
+
+        if seg_p1 <= seg_p0 {
+            return None;
+        }
+
+        let reversed = self.current_direction != AnimationDirection::Normal;
+        for property_index in 0..self.number_of_animating_properties {
+            let Some(previous_keyframe) = self.next_relevant_keyframe_for_property_in_direction(
+                property_index,
+                prev_idx,
+                Direction::Backward.relative_to_animation_direction(reversed),
+            ) else {
+                continue;
+            };
+            let Some(next_keyframe) = self.next_relevant_keyframe_for_property_in_direction(
+                property_index,
+                next_idx,
+                Direction::Forward.relative_to_animation_direction(reversed),
+            ) else {
+                continue;
+            };
+            if previous_keyframe.value != next_keyframe.value {
+                return None;
+            }
+        }
+
+        let win_start = self.started_at + seg_p0 * self.duration;
+        let win_end = (self.started_at + seg_p1 * self.duration).min(iter_end) - TIME_F32_EPS_SECS;
+        if now >= win_start && now < win_end {
+            Some((win_start, win_end))
+        } else {
+            None
+        }
     }
 
     /// Fill in an `AnimationValueMap` with values calculated from this animation at
@@ -847,11 +995,19 @@ impl Animation {
         }
 
         // Raw progress ratio of the animation: can be negative (before start) or
-        // >1.0 (after end or during multiple iterations).
+        // >1.0 (after end or during multiple iterations). Snap sub-microsecond `f32` delay
+        // rounding jitter (e.g. `400ms` = `0.40000000596s`) to `0.0` once `Running`.
         let progress = match self.state {
-            AnimationState::Running | AnimationState::Pending | AnimationState::Finished => {
-                (now - self.started_at) / self.duration
+            AnimationState::Running => {
+                let elapsed = if now < self.started_at && (self.started_at - now) <= 2e-7 {
+                    0.0
+                } else {
+                    now - self.started_at
+                };
+                elapsed / self.duration
             },
+            AnimationState::Finished => self.current_iteration_end_progress(),
+            AnimationState::Pending => (now - self.started_at) / self.duration,
             AnimationState::Paused(progress) => progress,
             AnimationState::Canceled => return,
         };
@@ -862,7 +1018,7 @@ impl Animation {
         {
             return;
         }
-        if self.has_ended(now)
+        if (self.state == AnimationState::Finished || self.has_ended(now))
             && self.fill_mode != AnimationFillMode::Forwards
             && self.fill_mode != AnimationFillMode::Both
         {
@@ -1056,6 +1212,10 @@ pub struct Transition {
     /// If this `Transition` has been replaced by a new one this field is
     /// used to help produce better reversed transitions.
     pub reversing_shortening_factor: f64,
+
+    /// Half-open time interval `[start_secs, end_secs)` during which this
+    /// transition's output is constant and already cascaded.
+    pub settled_window: Option<(f64, f64)>,
 }
 
 impl Transition {
@@ -1081,6 +1241,7 @@ impl Transition {
             is_new: true,
             reversing_adjusted_start_value: from,
             reversing_shortening_factor: 1.0,
+            settled_window: None,
         }
     }
 
@@ -1139,6 +1300,7 @@ impl Transition {
         // "* end time is the start time plus the product of the matching transition
         //    duration and the new transition’s reversing shortening factor,"
         self.property_animation.duration *= self.reversing_shortening_factor;
+        self.settled_window = None;
 
         // "* start value is the current value of the property in the running transition,
         //  * end value is the value of the property in the after-change style,"
@@ -1159,6 +1321,41 @@ impl Transition {
     /// canceled due to changes in the style.
     pub fn has_ended(&self, time: f64) -> bool {
         time >= self.start_time + (self.property_animation.duration)
+    }
+
+    /// End timestamp of this transition in seconds.
+    #[inline]
+    pub fn end_time(&self) -> f64 {
+        self.start_time + self.property_animation.duration
+    }
+
+    /// If this transition outputs a constant value over a half-open interval containing `now`,
+    /// returns `[start_secs, end_secs)`.
+    pub fn constant_window_at(&self, now: f64) -> Option<(f64, f64)> {
+        match self.state {
+            AnimationState::Canceled | AnimationState::Paused(_) => {
+                return Some((f64::NEG_INFINITY, f64::INFINITY));
+            },
+            AnimationState::Finished => {
+                let end_time = self.end_time();
+                if now >= end_time {
+                    return Some((end_time, f64::INFINITY));
+                }
+            },
+            AnimationState::Pending | AnimationState::Running => {},
+        }
+        const TIME_F32_EPS_SECS: f64 = 2e-7;
+        if now + TIME_F32_EPS_SECS < self.start_time {
+            return Some((f64::NEG_INFINITY, self.start_time - TIME_F32_EPS_SECS));
+        }
+        let end_time = self.end_time();
+        if self.has_ended(now) && now >= end_time {
+            return Some((end_time, f64::INFINITY));
+        }
+        if self.property_animation.from == self.property_animation.to && now < end_time {
+            return Some((self.start_time, end_time));
+        }
+        None
     }
 
     /// Update the given animation at a given point of progress.
@@ -1254,6 +1451,120 @@ impl ElementAnimationSet {
                 .transitions
                 .iter()
                 .any(|transition| transition.state.needs_to_be_ticked())
+    }
+
+    /// Clears cached plateau/delay windows so the next tick forces a fresh Stylo sample.
+    pub fn clear_settled_windows(&mut self) {
+        for a in &mut self.animations {
+            a.settled_window = None;
+        }
+        for t in &mut self.transitions {
+            t.settled_window = None;
+        }
+    }
+
+    /// Returns `true` if every active animation and transition in this set is currently inside
+    /// a constant plateau (or delay phase) that has already been cascaded into computed style.
+    pub fn is_settled_at(&self, now: f64) -> bool {
+        if self.dirty {
+            return false;
+        }
+        self.animations.iter().all(|a| {
+            a.state == AnimationState::Canceled
+                || (!a.is_new
+                    && a.settled_window.is_some_and(|(s, e)| now >= s && now < e)
+                    && a.constant_window_at(now) == a.settled_window)
+        }) && self.transitions.iter().all(|t| {
+            t.state == AnimationState::Canceled
+                || (!t.is_new
+                    && t.settled_window.is_some_and(|(s, e)| now >= s && now < e)
+                    && t.constant_window_at(now) == t.settled_window)
+        })
+    }
+
+    /// Records the constant plateau/delay windows cascaded at `now`.
+    pub fn mark_settled_at(&mut self, now: f64) {
+        for a in &mut self.animations {
+            if a.state != AnimationState::Canceled {
+                a.settled_window = a.constant_window_at(now);
+            }
+        }
+        for t in &mut self.transitions {
+            if t.state != AnimationState::Canceled {
+                t.settled_window = t.constant_window_at(now);
+            }
+        }
+    }
+
+    /// Returns the earliest timestamp (in seconds) at which this set requires a clock tick,
+    /// or `None` if no future tick is needed. Returns `Some(now)` when actively interpolating.
+    pub fn next_wake_time(&self, now: f64) -> Option<f64> {
+        let mut earliest: Option<f64> = None;
+        let mut consider = |t: f64| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+        for a in &self.animations {
+            if !a.state.needs_to_be_ticked() {
+                continue;
+            }
+            if a.is_new {
+                return Some(now);
+            }
+            match a.settled_window {
+                Some((s, e)) if now >= s && now < e => {
+                    if e.is_finite() {
+                        consider(e);
+                    }
+                },
+                _ => return Some(now),
+            }
+        }
+        for t in &self.transitions {
+            if !t.state.needs_to_be_ticked() {
+                continue;
+            }
+            if t.is_new {
+                return Some(now);
+            }
+            match t.settled_window {
+                Some((s, e)) if now >= s && now < e => {
+                    if e.is_finite() {
+                        consider(e);
+                    }
+                },
+                _ => return Some(now),
+            }
+        }
+        earliest
+    }
+
+    /// Earliest completion timestamp among finite running/pending animations or transitions.
+    pub fn finite_end_wake_time(&self) -> Option<f64> {
+        let mut earliest: Option<f64> = None;
+        let mut consider = |t: f64| {
+            if t.is_finite() {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(t),
+                    None => t,
+                });
+            }
+        };
+        for a in &self.animations {
+            if a.state.needs_to_be_ticked() {
+                if let Some(end) = a.finite_end_time() {
+                    consider(end);
+                }
+            }
+        }
+        for t in &self.transitions {
+            if t.state.needs_to_be_ticked() {
+                consider(t.end_time());
+            }
+        }
+        earliest
     }
 
     /// The number of running animations and transitions for this `ElementAnimationSet`.
@@ -1897,6 +2208,7 @@ pub fn maybe_start_animations<E>(
             current_direction: initial_direction,
             number_of_animating_properties,
             is_new: true,
+            settled_window: None,
         };
 
         // If we started with a negative delay, make sure we iterate the animation if

@@ -5,7 +5,7 @@ import type { LightId, MaterialId, MeshId, RenderObjectId, TextureId } from './h
 import type { KernelStandardLightInput } from './pipeline/types.js';
 
 export const SCENE_DELTA_MAGIC = 0x4658_4b31; // "FXK1"
-export const SCENE_DELTA_VERSION = 1;
+export const SCENE_DELTA_VERSION = 2;
 export const SCENE_DELTA_HEADER_BYTES = 64;
 
 export const DELTA_FLAG_BASELINE = 1 << 0;
@@ -22,6 +22,11 @@ export const OP_UPDATE_MATERIAL_BINDINGS = 0x07;
 export const OP_SET_LIGHTS = 0x08;
 export const OP_SET_ENVIRONMENT = 0x09;
 export const OP_SET_INSTANCES = 0x0a;
+export const OP_SET_CLUSTER_DATA = 0x0b;
+
+export const INSTANCES_FLAG_HAS_COLORS = 1 << 0;
+export const INSTANCES_FLAG_WRITE_INSTANCE_INDEX = 1 << 1;
+export const INSTANCES_FLAG_MATRICES_ARE_WORLD_SPACE = 1 << 2;
 
 export const OBJ_FLAG_VISIBLE = 1 << 0;
 export const OBJ_FLAG_CAST_SHADOW = 1 << 1;
@@ -30,6 +35,7 @@ export const OBJ_FLAG_FRUSTUM_CULLED = 1 << 3;
 export const OBJ_FLAG_TRANSPARENT = 1 << 4;
 export const OBJ_FLAG_MASKED = 1 << 5;
 export const OBJ_FLAG_GPU_DRIVEN = 1 << 6;
+export const OBJ_FLAG_STATIC = 1 << 7;
 
 export const LIGHT_KIND_DIRECTIONAL = 0;
 export const LIGHT_KIND_POINT = 1;
@@ -37,7 +43,7 @@ export const LIGHT_KIND_SPOT = 2;
 export const LIGHT_KIND_RECT = 3;
 
 export const UPSERT_RECORD_WORDS = 14;
-export const LIGHT_RECORD_WORDS = 16;
+export const LIGHT_RECORD_WORDS = 24;
 
 export interface UpsertObjectInput {
   readonly objectId: RenderObjectId;
@@ -72,6 +78,17 @@ export interface SceneInstanceParams {
   objectParamZ?: number | undefined;
   /** Optional first row index to emit when only appended rows need parameter upload. */
   startIndex?: number | undefined;
+}
+
+/** Packed per-object GPU instanced batch payload (`OP_SET_INSTANCES = 0x0A`). */
+export interface SceneInstancedBatchInput {
+  readonly objectId: RenderObjectId;
+  readonly instanceCount: number;
+  readonly paramY?: number | undefined;
+  readonly paramZ?: number | undefined;
+  readonly flags?: number | undefined;
+  readonly matrices?: ArrayLike<number> | undefined;
+  readonly colors?: ArrayLike<number> | undefined;
 }
 
 export interface LightInput {
@@ -122,6 +139,16 @@ export class SceneDeltaWriter {
   private byteCursor = SCENE_DELTA_HEADER_BYTES;
   private opCount = 0;
   private externalResize?: (minBytes: number) => Uint8Array;
+  private clearedScene = false;
+  private readonly rowOps: number[] = [];
+
+  get isSceneClearDelta(): boolean {
+    return this.clearedScene;
+  }
+
+  get sceneRowOps(): readonly number[] {
+    return this.rowOps;
+  }
 
   constructor(initialBytes = 64 * 1024) {
     this.buffer = new ArrayBuffer(initialBytes);
@@ -163,6 +190,8 @@ export class SceneDeltaWriter {
     this.dv.setUint32(60, 0, true);
     this.byteCursor = SCENE_DELTA_HEADER_BYTES;
     this.opCount = 0;
+    this.clearedScene = (flags & DELTA_FLAG_CLEAR_SCENE) !== 0;
+    this.rowOps.length = 0;
     return this;
   }
 
@@ -196,7 +225,9 @@ export class SceneDeltaWriter {
     p += 8;
     for (let i = 0; i < count; i++) {
       const o = objects[i] as UpsertObjectInput;
-      this.dv.setUint32(p, o.objectId >>> 0, true);
+      const objId = o.objectId >>> 0;
+      this.rowOps.push(OP_UPSERT_OBJECTS, objId);
+      this.dv.setUint32(p, objId, true);
       this.dv.setUint32(p + 4, o.meshId >>> 0, true);
       this.dv.setUint32(
         p + 8,
@@ -239,7 +270,9 @@ export class SceneDeltaWriter {
     this.dv.setUint32(p + 4, count >>> 0, true);
     p += 8;
     for (let i = 0; i < count; i++) {
-      this.dv.setUint32(p, (objectIds[i] ?? 0) >>> 0, true);
+      const objId = (objectIds[i] ?? 0) >>> 0;
+      this.rowOps.push(OP_REMOVE_OBJECTS, objId);
+      this.dv.setUint32(p, objId, true);
       p += 4;
     }
     this.byteCursor = p;
@@ -280,8 +313,8 @@ export class SceneDeltaWriter {
       let p = this.beginObjectRows(OP_SET_DRAW_PARAMS, params.length, 36);
       for (const row of params) {
         this.dv.setUint32(p, row.objectId, true);
-        for (let i = 0; i < 8; i++)
-          this.dv.setFloat32(p + 4 + i * 4, row.params[i] as number, true);
+        const rawU32 = new Uint32Array(row.params.buffer, row.params.byteOffset, 8);
+        for (let i = 0; i < 8; i++) this.dv.setUint32(p + 4 + i * 4, rawU32[i] as number, true);
         p += 36;
       }
     }
@@ -381,11 +414,27 @@ export class SceneDeltaWriter {
     if (count === 0) return this;
     let p = this.beginObjectRows(OP_SET_TRANSFORMS, count, 68);
     for (let i = 0; i < count; i++) {
-      this.dv.setUint32(p, (objectIds[i] ?? 0) >>> 0, true);
+      const objId = (objectIds[i] ?? 0) >>> 0;
+      this.rowOps.push(OP_REMOVE_OBJECTS, objId);
+      this.dv.setUint32(p, objId, true);
       p += 4;
     }
     const srcBytes = new Uint8Array(matrices.buffer, matrices.byteOffset, count * 64);
     this.u8.set(srcBytes, p);
+    return this;
+  }
+
+  /**
+   * Zero-loop bulk transfer of a contiguous chunked transform slab (`objectIds` + `matrices`)
+   * directly into `OP_SET_TRANSFORMS`. Free slots (`objectId === 0`) and unchanged 64-byte
+   * matrices are skipped on the Rust side.
+   */
+  setTransformSlab(objectIds: Uint32Array, matrices: Float32Array, count: number): this {
+    if (count <= 0) return this;
+    const p = this.beginObjectRows(OP_SET_TRANSFORMS, count, 68);
+    const idBytes = count * 4;
+    this.u8.set(new Uint8Array(objectIds.buffer, objectIds.byteOffset, idBytes), p);
+    this.u8.set(new Uint8Array(matrices.buffer, matrices.byteOffset, count * 64), p + idBytes);
     return this;
   }
 
@@ -448,6 +497,83 @@ export class SceneDeltaWriter {
     return this;
   }
 
+  private writeLightDirectionOrPointBias(
+    p: number,
+    l: SceneLight,
+    direction: readonly [number, number, number],
+  ): void {
+    const biasLight =
+      l.kind === 'point'
+        ? (l as SceneLight & {
+            readonly shadowBias?: number | undefined;
+            readonly shadowNormalBias?: number | undefined;
+          })
+        : undefined;
+    const hasPointBias =
+      biasLight !== undefined &&
+      (biasLight.shadowBias !== undefined || biasLight.shadowNormalBias !== undefined);
+    this.dv.setFloat32(
+      p + 32,
+      hasPointBias ? (biasLight.shadowBias ?? 0.0025) : direction[0],
+      true,
+    );
+    this.dv.setFloat32(
+      p + 36,
+      hasPointBias ? Math.max(0, biasLight.shadowNormalBias ?? 0.04) : direction[1],
+      true,
+    );
+    this.dv.setFloat32(p + 40, hasPointBias ? 1.0 : direction[2], true);
+  }
+
+  private writeSpotOrDirShadowExtra(p: number, std: KernelStandardLightInput | undefined): void {
+    const shInt = Math.max(0, Math.min(1, std?.shadowIntensity ?? 1.0));
+    const isSpotOrDir = std !== undefined && std.kind !== 'point';
+    const hasBias = isSpotOrDir && std.shadowBias !== undefined && Number.isFinite(std.shadowBias);
+    const hasNormalBias =
+      isSpotOrDir && std.shadowNormalBias !== undefined && Number.isFinite(std.shadowNormalBias);
+    if (hasBias || hasNormalBias) {
+      const shQ = Math.round(shInt * 511);
+      const nbias = hasNormalBias
+        ? Math.max(0, Math.min(1.6383, std.shadowNormalBias as number))
+        : 0;
+      const nbQ = Math.round(nbias * 10000);
+      this.dv.setFloat32(p + 72, -(1 + nbQ * 512 + shQ), true);
+      this.dv.setFloat32(p + 76, hasBias ? (std.shadowBias as number) : 0, true);
+    } else {
+      this.dv.setFloat32(p + 72, shInt, true);
+      this.dv.setFloat32(p + 76, 0, true);
+    }
+  }
+
+  /** Words 16..23 of a light record: cone or rect shape, then the emitting source. */
+  private writeLightShape(p: number, l: SceneLight): void {
+    // Words 16..19: rect half-height axis and length, or [innerConeCos, decay, shadowIntensity/packedBias, shadowBias].
+    const outerCos = l.outerConeCos ?? 0.5;
+    const std = 'lightId' in l ? undefined : l;
+    const rectHalfHeight = std?.kind === 'rect' ? std.rectHalfHeight : undefined;
+    if (std?.kind === 'rect') {
+      this.dv.setFloat32(p + 64, rectHalfHeight?.[0] ?? 0, true);
+      this.dv.setFloat32(p + 68, rectHalfHeight?.[1] ?? 1, true);
+      this.dv.setFloat32(p + 72, rectHalfHeight?.[2] ?? 0, true);
+      this.dv.setFloat32(p + 76, rectHalfHeight?.[3] ?? 0.5, true);
+    } else {
+      const innerCos =
+        std?.innerConeCos !== undefined
+          ? Math.max(outerCos, Math.min(1.0, std.innerConeCos))
+          : Math.min(1.0, outerCos + (1.0 - outerCos) * 0.35);
+      this.dv.setFloat32(p + 64, innerCos, true);
+      this.dv.setFloat32(p + 68, std?.decay ?? 2.0, true);
+      this.writeSpotOrDirShadowExtra(p, std);
+    }
+    // Words 20..23: emitting source half axis and radius.
+    const axis = std?.sourceHalfAxis;
+    const radius = std?.sourceRadius;
+    this.dv.setFloat32(p + 80, axis?.[0] ?? 0, true);
+    this.dv.setFloat32(p + 84, axis?.[1] ?? 0, true);
+    this.dv.setFloat32(p + 88, axis?.[2] ?? 0, true);
+    this.dv.setFloat32(p + 92, radius !== undefined && radius > 0 ? radius : 0, true);
+  }
+
   setLights(lights: readonly SceneLight[]): this {
     const count = lights.length;
     const bytes = 8 + count * LIGHT_RECORD_WORDS * 4;
@@ -456,35 +582,82 @@ export class SceneDeltaWriter {
     this.dv.setUint32(p, OP_SET_LIGHTS, true);
     this.dv.setUint32(p + 4, count >>> 0, true);
     p += 8;
+    let primaryDirIdx = -1;
+    let nonPointSlots = 0;
+    for (let i = 0; i < count; i++) {
+      const l = lights[i] as SceneLight;
+      if (l.kind === 'directional' && l.castShadow === true && l.intensity > 0) {
+        primaryDirIdx = i;
+        nonPointSlots = Math.max(1, Math.min(4, Math.round(l.cascadeCount ?? 1)));
+        break;
+      }
+    }
     for (let i = 0; i < count; i++) {
       const l = lights[i] as SceneLight;
       const raw = 'lightId' in l;
       const position = l.position ?? ORIGIN;
       const direction = l.direction ?? DOWN;
+      let slotMeta = l.cascadeCount ?? 1;
+      if (l.castShadow === true && l.intensity > 0) {
+        if (i === primaryDirIdx) {
+          slotMeta = Math.max(1, Math.min(4, Math.round(l.cascadeCount ?? 1)));
+        } else if (l.kind === 'spot' || l.kind === 'directional') {
+          const explicit =
+            l.cascadeCount !== undefined && l.cascadeCount >= 1 && l.cascadeCount <= 4
+              ? Math.round(l.cascadeCount) - 1
+              : nonPointSlots;
+          if (explicit < 4) {
+            slotMeta = explicit + 1;
+            if (explicit + 1 > nonPointSlots) nonPointSlots = explicit + 1;
+          } else {
+            slotMeta = 0;
+          }
+        }
+      }
       this.dv.setUint32(p, (raw ? l.lightId : l.id) >>> 0, true);
       this.dv.setUint32(
         p + 4,
-        ((lightKind(l.kind) & 0xff) |
-          ((l.castShadow ? 1 : 0) << 8) |
-          (((l.cascadeCount ?? 1) & 0xff) << 16)) >>>
+        ((lightKind(l.kind) & 0xff) | ((l.castShadow ? 1 : 0) << 8) | ((slotMeta & 0xff) << 16)) >>>
           0,
         true,
       );
-      this.dv.setUint32(p + 8, (raw ? (l.layerMask ?? 0xffff_ffff) : 0xffff_ffff) >>> 0, true);
+      this.dv.setUint32(
+        p + 8,
+        (raw ? (l.layerMask ?? 0xffff_ffff) : (l.lightingChannels ?? 0xffff_ffff)) >>> 0,
+        true,
+      );
       this.dv.setFloat32(p + 12, l.range ?? (raw ? Number.POSITIVE_INFINITY : 1e9), true);
       this.dv.setFloat32(p + 16, position[0], true);
       this.dv.setFloat32(p + 20, position[1], true);
       this.dv.setFloat32(p + 24, position[2], true);
       this.dv.setFloat32(p + 28, l.intensity, true);
-      this.dv.setFloat32(p + 32, direction[0], true);
-      this.dv.setFloat32(p + 36, direction[1], true);
-      this.dv.setFloat32(p + 40, direction[2], true);
+      this.writeLightDirectionOrPointBias(p, l, direction);
       this.dv.setFloat32(p + 44, l.outerConeCos ?? 0.5, true);
       this.dv.setFloat32(p + 48, l.color[0], true);
       this.dv.setFloat32(p + 52, l.color[1], true);
       this.dv.setFloat32(p + 56, l.color[2], true);
       this.dv.setUint32(p + 60, 0, true);
+      this.writeLightShape(p, l);
       p += LIGHT_RECORD_WORDS * 4;
+    }
+    this.byteCursor = p;
+    this.opCount += 1;
+    return this;
+  }
+
+  /** Streams packed clustered-lighting u32 buffer `[header(16) | dirIndices | grid | lightIndexList]`. */
+  setClusterData(words: Uint32Array): this {
+    const wordCount = words.length;
+    const payloadBytes = wordCount * 4;
+    this.ensureCapacity(this.byteCursor + 8 + payloadBytes);
+    let p = this.byteCursor;
+    this.dv.setUint32(p, OP_SET_CLUSTER_DATA, true);
+    this.dv.setUint32(p + 4, wordCount >>> 0, true);
+    p += 8;
+    if (payloadBytes > 0) {
+      const srcBytes = new Uint8Array(words.buffer, words.byteOffset, payloadBytes);
+      this.u8.set(srcBytes, p);
+      p += payloadBytes;
     }
     this.byteCursor = p;
     this.opCount += 1;
@@ -538,6 +711,55 @@ export class SceneDeltaWriter {
     return this;
   }
 
+  /**
+   * Attaches (or clears when `instanceCount === 0`) a contiguous instance batch to an existing
+   * `objectId` (`OP_SET_INSTANCES = 0x0A`), avoiding N individual `SceneObject` rows during
+   * frustum culling and draw planning.
+   */
+  setInstances(input: SceneInstancedBatchInput): this {
+    const count = Math.max(0, input.instanceCount | 0);
+    let flags = (input.flags ?? 0) & 0xffff;
+    const hasColors =
+      count > 0 && input.colors !== undefined && (flags & INSTANCES_FLAG_HAS_COLORS) !== 0;
+    if (!hasColors) flags &= ~INSTANCES_FLAG_HAS_COLORS;
+    const payloadBytes = 16 + count * (hasColors ? 76 : 64);
+    this.ensureCapacity(this.byteCursor + 8 + payloadBytes);
+    const p = this.byteCursor;
+    this.dv.setUint32(p, (OP_SET_INSTANCES | (flags << 16)) >>> 0, true);
+    this.dv.setUint32(p + 4, payloadBytes >>> 0, true);
+    this.dv.setUint32(p + 8, input.objectId >>> 0, true);
+    this.dv.setUint32(p + 12, count >>> 0, true);
+    this.dv.setFloat32(p + 16, input.paramY ?? 0, true);
+    this.dv.setFloat32(p + 20, input.paramZ ?? 0, true);
+    let cursor = p + 24;
+    if (count > 0 && input.matrices !== undefined) {
+      const matFloats = count * 16;
+      const mats = input.matrices;
+      if (mats instanceof Float32Array && mats.length >= matFloats) {
+        this.u8.set(new Uint8Array(mats.buffer, mats.byteOffset, matFloats * 4), cursor);
+      } else {
+        for (let i = 0; i < matFloats; i++) {
+          this.dv.setFloat32(cursor + i * 4, mats[i] ?? 0, true);
+        }
+      }
+      cursor += matFloats * 4;
+    }
+    if (hasColors && input.colors !== undefined) {
+      const colFloats = count * 3;
+      const cols = input.colors;
+      if (cols instanceof Float32Array && cols.length >= colFloats) {
+        this.u8.set(new Uint8Array(cols.buffer, cols.byteOffset, colFloats * 4), cursor);
+      } else {
+        for (let i = 0; i < colFloats; i++) {
+          this.dv.setFloat32(cursor + i * 4, cols[i] ?? 1, true);
+        }
+      }
+    }
+    this.byteCursor = p + 8 + payloadBytes;
+    this.opCount += 1;
+    return this;
+  }
+
   /** Own the exact rejected payload across another caller or WASM memory growth. */
   snapshot(): SceneDeltaWriter {
     this.ensureCapacity(this.byteCursor);
@@ -561,7 +783,7 @@ export class SceneDeltaWriter {
   }
 }
 
-/** A receiver's last accepted FXK1 revision and quantized light table. */
+/** A receiver's last accepted FXK1 revision, quantized light table, and sticky transparent sort config. */
 export class KernelScenePublication {
   private acceptedRevision = 0;
   get revision(): number {
@@ -571,8 +793,26 @@ export class KernelScenePublication {
   private previousLights: Uint8Array | undefined;
   private lightOffset = 0;
   private lightLength = 0;
+  private lastCommittedSortConfigBits = 0;
 
-  begin(writer: SceneDeltaWriter, elapsedSeconds = 0, deltaSeconds = 1 / 60): void {
+  get sortConfigBits(): number {
+    return this.lastCommittedSortConfigBits;
+  }
+
+  hasSortConfigChange(sortConfigBits: number | undefined): boolean {
+    return (
+      sortConfigBits !== undefined && sortConfigBits >>> 0 !== this.lastCommittedSortConfigBits
+    );
+  }
+
+  begin(
+    writer: SceneDeltaWriter,
+    elapsedSeconds = 0,
+    deltaSeconds = 1 / 60,
+    sortConfigBits?: number,
+  ): void {
+    const effectiveSortBits =
+      sortConfigBits === undefined ? this.lastCommittedSortConfigBits : sortConfigBits >>> 0;
     writer.reset(
       1,
       this.revision + 1,
@@ -580,6 +820,8 @@ export class KernelScenePublication {
       this.revision === 0 ? DELTA_FLAG_BASELINE : 0,
       elapsedSeconds,
       deltaSeconds,
+      elapsedSeconds,
+      effectiveSortBits,
     );
     this.lightLength = 0;
   }
@@ -601,8 +843,13 @@ export class KernelScenePublication {
   }
 
   accept(writer: SceneDeltaWriter): void {
+    const finished = writer.finish();
+    if (finished.byteLength >= SCENE_DELTA_HEADER_BYTES) {
+      const dv = new DataView(finished.buffer, finished.byteOffset, finished.byteLength);
+      this.lastCommittedSortConfigBits = dv.getUint32(56, true);
+    }
     if (this.lightLength > 0) {
-      const bytes = writer.finish().subarray(this.lightOffset, this.lightOffset + this.lightLength);
+      const bytes = finished.subarray(this.lightOffset, this.lightOffset + this.lightLength);
       if (this.previousLights?.length === bytes.length) this.previousLights.set(bytes);
       else this.previousLights = bytes.slice();
     }
@@ -614,5 +861,6 @@ export class KernelScenePublication {
     this.previousLights = undefined;
     this.pending = undefined;
     this.acceptedRevision = this.lightLength = 0;
+    this.lastCommittedSortConfigBits = 0;
   }
 }

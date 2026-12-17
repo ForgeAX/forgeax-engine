@@ -29,7 +29,11 @@ const FOUR_PI : f32 = 12.566370614359172;
 const VOLUME_LIGHT_PHASE_SCALE : f32 = FOUR_PI;
 
 @group(0) @binding(0) var froxel : texture_2d_array<f32>;
+#ifdef VOLUME_MSAA_DEPTH
+@group(0) @binding(1) var scene_depth : texture_depth_multisampled_2d;
+#else
 @group(0) @binding(1) var scene_depth : texture_depth_2d;
+#endif
 @group(0) @binding(2) var resolved : texture_storage_2d<rgba16float, write>;
 struct VolumeSet { scene : VolumeParams, members : array<VolumeParams, 11>, };
 @group(0) @binding(3) var<uniform> volume_set : VolumeSet;
@@ -39,6 +43,41 @@ var<private> volume_owner : u32;
 @group(0) @binding(5) var froxel_sampler : sampler;
 @group(0) @binding(6) var density : texture_3d<f32>;
 @group(0) @binding(7) var density_sampler : sampler;
+#ifdef VOLUME_KERNEL_PIPELINE
+@group(0) @binding(8) var<storage, read> light_data : array<DirectLightSlot>;
+@group(0) @binding(9) var<uniform> cluster_uniform : ClusterUniform;
+@group(0) @binding(10) var projectorTexture : texture_2d<f32>;
+@group(0) @binding(11) var projectorSampler : sampler;
+@group(0) @binding(12) var atmosphere_transmittance : texture_2d<f32>;
+@group(0) @binding(13) var atmosphere_sampler : sampler;
+@group(0) @binding(14) var lightFunctionAtlasTexture : texture_2d<f32>;
+@group(0) @binding(15) var<storage, read> lightFunctionInfoBuffer : array<LightFunctionAtlasLightInfo>;
+@group(0) @binding(16) var density1 : texture_3d<f32>;
+@group(0) @binding(17) var density2 : texture_3d<f32>;
+@group(0) @binding(18) var density3 : texture_3d<f32>;
+@group(0) @binding(19) var density4 : texture_3d<f32>;
+@group(0) @binding(20) var density5 : texture_3d<f32>;
+@group(0) @binding(21) var density6 : texture_3d<f32>;
+@group(0) @binding(22) var density7 : texture_3d<f32>;
+@group(0) @binding(23) var density8 : texture_3d<f32>;
+@group(0) @binding(24) var density9 : texture_3d<f32>;
+@group(0) @binding(25) var density10 : texture_3d<f32>;
+
+fn evaluate_volume_light_function(world_position : vec3<f32>, lf_index : u32) -> vec3<f32> {
+  if (lf_index == 0u || lf_index >= arrayLength(&lightFunctionInfoBuffer)) {
+    return vec3<f32>(1.0);
+  }
+  return evaluateLightFunctionInfo(
+    lightFunctionInfoBuffer[lf_index],
+    world_position,
+    volume_view.cameraPos,
+    lightFunctionAtlasTexture,
+    projectorSampler,
+    volume_view.lightFunctionAtlas.y,
+    bitcast<u32>(volume_view.lightFunctionAtlas.z),
+  );
+}
+#else
 @group(0) @binding(8) var history_seed : texture_storage_2d<rgba16float, write>;
 @group(0) @binding(9) var temporal_seed : texture_storage_2d<rgba16float, write>;
 @group(0) @binding(10) var<storage, read> light_data : array<DirectLightSlot, 1024>;
@@ -57,6 +96,7 @@ var<private> volume_owner : u32;
 @group(0) @binding(27) var density8 : texture_3d<f32>;
 @group(0) @binding(28) var density9 : texture_3d<f32>;
 @group(0) @binding(29) var density10 : texture_3d<f32>;
+#endif
 
 fn sample_volume_texture(source : texture_3d<f32>, coordinate : vec3<f32>) -> vec4<f32> {
   var uvw = coordinate;
@@ -180,19 +220,26 @@ fn volume_point_radiance(world_position : vec3<f32>) -> vec3<f32> {
   let pointSlot = selected_cluster_light_slot(volume_params.emission.w);
   if (pointSlot < 0) { return vec3<f32>(0.0); }
   let point = light_data[u32(pointSlot)];
-  return evalVolumePoint(
+  var radiance = evalVolumePoint(
   point.position.xyz, point.colorTimesIntensity.xyz, point.position.w, point.colorTimesIntensity.w, world_position,
   );
+#ifdef VOLUME_KERNEL_PIPELINE
+  radiance = radiance * evaluate_volume_light_function(world_position, (point.metadata.x >> 16u) & 0xffffu);
+#endif
+  return radiance;
 }
 
 fn volume_spot_radiance(world_position : vec3<f32>) -> vec3<f32> {
   let spotSlot = selected_cluster_light_slot(volume_params.light_color.w);
   if (spotSlot < 0) { return vec3<f32>(0.0); }
   let spot = light_data[u32(spotSlot)];
-  let radiance = evalVolumeSpot(
+  var radiance = evalVolumeSpot(
   spot.position.xyz, spot.direction.xyz, spot.colorTimesIntensity.xyz,
   spot.colorTimesIntensity.w, spot.direction.w, spot.position.w, decodeSpotDecay(spot.channels.y), world_position,
   );
+#ifdef VOLUME_KERNEL_PIPELINE
+  radiance = radiance * evaluate_volume_light_function(world_position, (spot.metadata.x >> 16u) & 0xffffu);
+#endif
   // Only the renderer-selected projector owner may consume the shared map.
   if (spot.metadata.y == 0xffffffffu || (spot.metadata.y & 0x40000000u) == 0u) {
     return radiance;
@@ -222,6 +269,10 @@ fn volume_light_radiance(world_position : vec3<f32>) -> vec3<f32> {
       // convention exactly once for this physical directional source.
       solar=atmosphere_solar_transmittance(volume_view.atmosphere,atmosphere_position(volume_view.atmosphere,world_position),normalize(-volume_view.lightDir),atmosphere_transmittance,atmosphere_sampler) / FOUR_PI;
     }
+#ifdef VOLUME_KERNEL_PIPELINE
+    let dir_lf = evaluate_volume_light_function(world_position, bitcast<u32>(volume_view.lightFunctionAtlas.x));
+    return volume_params.light_color.xyz * solar * dir_lf;
+#else
     return cloud_apply_direct_solar(
     volume_params.light_color.xyz*solar,
     world_position,
@@ -230,6 +281,7 @@ fn volume_light_radiance(world_position : vec3<f32>) -> vec3<f32> {
     volume_view.cloudShadowUp.xyz,
     volume_view.cloudShadowProjection,
     );
+#endif
   }
   var radiance = vec3<f32>(0.0);
   if (mode == 1u || mode == 3u) {
@@ -429,7 +481,12 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
             // from its signed noise domain. Beer-Lambert optical depth is physical
             // extinction, so the renderer clamps only this consumed density while
             // retaining the authored source expression and its signed diagnostics.
-            let optical_sample = volume_optical_sample(world_position, volume_params.simulation.x);
+            var optical_sample = volume_optical_sample(world_position, volume_params.simulation.x);
+#ifdef VOLUME_KERNEL_PIPELINE
+            if (volume_params.simulation.z > 0.0) {
+              optical_sample = optical_sample * exp(-max(world_position.y - volume_params.simulation.w, 0.0) * volume_params.simulation.z);
+            }
+#endif
             let density_value = optical_sample.a;
             let sample_position = clamp(
             (sample_t - member_interval.x) / member_step - 0.5,
@@ -487,8 +544,10 @@ fn volume_integrate(@builtin(global_invocation_id) id : vec3<u32>) {
   let finite = isFinite(transmittance) && finiteVec3(scattering);
   let result = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(scattering, transmittance), finite);
   textureStore(resolved, id.xy, result);
+#ifndef VOLUME_KERNEL_PIPELINE
   if (volume_set.scene.optics.w < 0.5) {
     textureStore(history_seed, id.xy, result);
     textureStore(temporal_seed, id.xy, result);
   }
+#endif
 }

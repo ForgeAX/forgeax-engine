@@ -1,7 +1,7 @@
 import type { CloudRgb, CloudTracePolicy } from '../contracts';
 import type { ExtractedCloudLayer } from '../extract';
 import { ue5CloudShadowTraceSamples } from '../tracing/policy';
-import { cloudShadowSpatialLayout } from './shadow-spatial-layout';
+import { type CloudShadowSpatialLayout, cloudShadowSpatialLayout } from './shadow-spatial-layout';
 
 export const CLOUD_UNTRACED_DEPTH_METERS = 65_504_000;
 
@@ -604,4 +604,47 @@ export function prepareCloudLight(settings: CloudLightSettings | undefined): Clo
 
 export function cloudConsumerShadow(transmittance: number, strength: number): number {
   return 1 + (transmittance - 1) * Math.min(1, Math.max(0, strength));
+}
+
+export function cloudShadowProjectionFor(cloudLayer: ExtractedCloudLayer | undefined):
+  | (CloudShadowProjection & {
+      readonly baseHeight: number;
+      readonly thickness: number;
+      readonly beerMap?: boolean;
+      readonly ue5ReferenceFarDepthMeters?: number;
+      readonly surfaceStrength?: number;
+      readonly atmosphereStrength?: number;
+      readonly rawResolution: number;
+      readonly spatialLayout: CloudShadowSpatialLayout;
+    })
+  | undefined {
+  if (cloudLayer !== undefined && cloudLayer.shadowMap !== undefined) {
+    const map = cloudLayer.shadowMap;
+    const spatialLayout = cloudShadowSpatialLayout(
+      map.resolution,
+      map.spatialPasses,
+      map.ue5Reference,
+    );
+    return {
+      ...createCloudShadowProjection({
+        center: map.origin,
+        sunDirection: map.directionToLight,
+        range: map.extentMeters,
+        resolution: spatialLayout.filteredResolution,
+      }),
+      origin: map.origin,
+      rawResolution: map.resolution,
+      spatialLayout,
+      right: map.right,
+      up: map.up,
+      lowSun: false,
+      beerMap: true,
+      ...(map.ue5Reference ? { ue5ReferenceFarDepthMeters: map.depthMeters } : {}),
+      surfaceStrength: map.cast ? map.surfaceStrength : 0,
+      atmosphereStrength: map.cast ? (map.atmosphereStrength ?? 1) : 0,
+      baseHeight: cloudLayer.bottomMeters,
+      thickness: cloudLayer.thicknessMeters,
+    };
+  }
+  return undefined;
 }

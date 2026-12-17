@@ -16,20 +16,16 @@ import {
   TONEMAP_ACES_FILMIC,
   TRANSPARENCY_WEIGHTED_BLENDED,
 } from '@forgeax/engine-render';
-import { renderGraphCompileCount } from '@forgeax/engine-render-graph';
-import { attachRecorder, decodeTape, type Tape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
+import { renderGraphCompileCount } from '@forgeax/engine-render/internal';
+import { decodeTape, type Tape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { buildDirectOutputShowcaseScene } from '../../../render/src/__tests__/direct-output-scene.fixture';
-import { constructRendererHost } from '../../../render/src/construct-renderer';
-import { loadRhiPack } from '../backend-selection';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { compactTape } from './compact-tape.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 const WIDTH = 160;
@@ -170,12 +166,9 @@ function measureDepthAttachment(
         stencilStoreOp?: string;
       }
     | undefined,
-  viewId: string | undefined,
-  resolveTexture: (viewId: string | undefined) => TapeTextureInfo | undefined,
+  dTex: TapeTextureInfo | undefined,
 ) {
-  if (!ds) return 0;
-  const dTex = resolveTexture(viewId);
-  if (!dTex) return 0;
+  if (!ds || !dTex) return 0;
   const sizeBytes = dTex.width * dTex.height * bytesPerSample(dTex.format) * dTex.sampleCount;
   return (
     (ds.depthLoadOp === 'load' ? sizeBytes : 0) + (ds.depthStoreOp === 'store' ? sizeBytes : 0)
@@ -190,6 +183,7 @@ function summarizeTapeBandwidth(tape: Tape) {
     label: string;
     colorStoreOps: string[];
     hasResolve: boolean;
+    depthFormat: string | undefined;
     depthStoreOp: string | undefined;
     stencilStoreOp: string | undefined;
   }[] = [];
@@ -213,17 +207,14 @@ function summarizeTapeBandwidth(tape: Tape) {
       (event.colorAttachmentResolveTargetHandleIds as readonly (string | undefined)[]) ?? [],
       resolveTexture,
     );
+    const depthTexture = resolveTexture(event.depthStencilViewHandleId as string | undefined);
     logicalAttachmentBytes +=
-      color.bytes +
-      measureDepthAttachment(
-        desc.depthStencilAttachment,
-        event.depthStencilAttachmentViewHandleId as string | undefined,
-        resolveTexture,
-      );
+      color.bytes + measureDepthAttachment(desc.depthStencilAttachment, depthTexture);
     passDetails.push({
       label: desc.label ?? '',
       colorStoreOps: color.colorStoreOps,
       hasResolve: color.hasResolve,
+      depthFormat: depthTexture?.format,
       depthStoreOp: desc.depthStencilAttachment?.depthStoreOp,
       stencilStoreOp: desc.depthStencilAttachment?.stencilStoreOp,
     });
@@ -234,7 +225,7 @@ function summarizeTapeBandwidth(tape: Tape) {
 function buildTestScene(
   world: World,
   assets: Extract<
-    Awaited<ReturnType<typeof constructRendererHost>>,
+    Awaited<ReturnType<typeof createKernelCompatRenderer>>,
     { ok: true }
   >['value']['assets'],
   options: {
@@ -383,72 +374,32 @@ async function runCase(options: {
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
   document.body.append(canvas);
-  const previousGpu = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-  if (options.backend === 'webgl2') {
-    Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-  }
-  const baseBackend = options.backend === 'webgl2' ? wgpu : webgpu;
-  const wrapRequestAdapter =
-    <T extends (...args: never[]) => Promise<unknown>>(orig: T) =>
-    async (...args: Parameters<T>) => {
-      const adapterResult = (await orig(...args)) as Awaited<
-        ReturnType<typeof baseBackend.requestAdapter>
-      >;
-      if (!adapterResult.ok) return adapterResult;
-      const adapter = adapterResult.value;
-      return ok({
-        ...adapter,
-        async requestDevice(...devArgs: Parameters<typeof adapter.requestDevice>) {
-          const deviceResult = await adapter.requestDevice(...devArgs);
-          if (!deviceResult.ok) return deviceResult;
-          const device = deviceResult.value;
-          Object.defineProperty(device, 'caps', {
-            configurable: true,
-            value: {
-              ...device.caps,
-              rgba16floatRenderable: false,
-              rg11b10ufloatRenderable: false,
-            },
-          });
-          return ok(device);
-        },
-      });
-    };
-  const wrappedBackend = options.stripFloatRt
-    ? {
-        ...baseBackend,
-        requestAdapter: wrapRequestAdapter(baseBackend.requestAdapter),
-        rhi: {
-          ...baseBackend.rhi,
-          requestAdapter: wrapRequestAdapter(baseBackend.rhi.requestAdapter),
-        },
-      }
-    : baseBackend;
-  const recorder = attachRecorder(wrappedBackend).unwrap();
-  let host: Awaited<ReturnType<typeof constructRendererHost>> | undefined;
+  const recording = recordKernelDevice(
+    canvas,
+    options.backend === 'webgl2' ? 'wgpu-webgl2' : 'webgpu',
+  );
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
   try {
-    host = await constructRendererHost(
-      canvas,
-      {
-        surfaceAlphaMode: 'opaque',
-        standardProfile: {
-          ...DEFAULT_STANDARD_PROFILE,
-          renderPath: 'forward',
-          forwardPrepass: options.forwardPrepass,
-          directOutput: options.directOutput,
-          ambientOcclusion: { enabled: options.withUnsupportedRequests === true },
-        },
+    host = await createKernelCompatRenderer(canvas, {
+      ...recording.options,
+      surfaceAlphaMode: 'opaque',
+      standardProfile: {
+        ...DEFAULT_STANDARD_PROFILE,
+        renderPath: 'forward',
+        forwardPrepass: options.forwardPrepass,
+        directOutput: options.directOutput,
+        ambientOcclusion: { enabled: options.withUnsupportedRequests === true },
       },
-      { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
-      loadRhiPack(
-        { ...recorder.backend },
-        {
-          resolveSurfaceDevice: (device) =>
-            ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-        },
-      ),
-    );
+      bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
+    });
     if (!host.ok) throw new Error(JSON.stringify(host.error));
+    renderValue(await host.value.initialization);
+    if (options.stripFloatRt && host.value.kernelRenderer.kernelDeviceCaps !== undefined) {
+      Object.assign(host.value.kernelRenderer.kernelDeviceCaps, {
+        rgba16floatRenderable: false,
+        rg11b10ufloatRenderable: false,
+      });
+    }
     const { renderer, assets } = host.value;
     const world = new World({ assets });
     buildTestScene(world, assets, {
@@ -468,11 +419,12 @@ async function runCase(options: {
     try {
       // Warmup frame
       await draw();
-      // Capture clean display frame (NO observation readback!) for bandwidth & pass topology proof
-      const capture = recorder.captureFrame();
-      (await recorder.frameBoundary()).unwrap();
+      // Capture clean display frame (NO observation readback!) for bandwidth & pass topology proof.
+      // Bandwidth accounting only reads texture/view descriptors and pass storeOps, never replaying seeds.
+      const capture = recording.recorder.captureFrame({ seed: { maxResourceBytes: 0 } });
+      (await recording.recorder.frameBoundary()).unwrap();
       await draw();
-      (await recorder.frameBoundary()).unwrap();
+      (await recording.recorder.frameBoundary()).unwrap();
       const captured = compactTape((await capture).unwrap());
       const tape = decodeTape(captured.bytes).unwrap();
       const bandwidth = summarizeTapeBandwidth(tape);
@@ -502,11 +454,7 @@ async function runCase(options: {
     }
   } finally {
     if (host?.ok) await host.value.renderer.dispose();
-    (await recorder.dispose()).unwrap();
-    if (options.backend === 'webgl2') {
-      if (previousGpu === undefined) delete (navigator as { gpu?: unknown }).gpu;
-      else Object.defineProperty(navigator, 'gpu', previousGpu);
-    }
+    await recording.dispose();
     canvas.remove();
   }
 }
@@ -522,38 +470,25 @@ async function runBackendModes<
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
   document.body.append(canvas);
-  const previousGpu = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-  if (backend === 'webgl2') {
-    Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-  }
-  const baseBackend = backend === 'webgl2' ? wgpu : webgpu;
-  const recorder = attachRecorder(baseBackend).unwrap();
-  let host: Awaited<ReturnType<typeof constructRendererHost>> | undefined;
+  const recording = recordKernelDevice(canvas, backend === 'webgl2' ? 'wgpu-webgl2' : 'webgpu');
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
   try {
     const first = modes[0];
     if (first === undefined) throw new Error('Expected at least one mode');
-    host = await constructRendererHost(
-      canvas,
-      {
-        surfaceAlphaMode: 'opaque',
-        standardProfile: {
-          ...DEFAULT_STANDARD_PROFILE,
-          renderPath: 'forward',
-          forwardPrepass: first.forwardPrepass,
-          directOutput: first.directOutput,
-          ambientOcclusion: { enabled: false },
-        },
+    host = await createKernelCompatRenderer(canvas, {
+      ...recording.options,
+      surfaceAlphaMode: 'opaque',
+      standardProfile: {
+        ...DEFAULT_STANDARD_PROFILE,
+        renderPath: 'forward',
+        forwardPrepass: first.forwardPrepass,
+        directOutput: first.directOutput,
+        ambientOcclusion: { enabled: false },
       },
-      { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
-      loadRhiPack(
-        { ...recorder.backend },
-        {
-          resolveSurfaceDevice: (device) =>
-            ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-        },
-      ),
-    );
+      bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
+    });
     if (!host.ok) throw new Error(JSON.stringify(host.error));
+    renderValue(await host.value.initialization);
     const { renderer, assets } = host.value;
     const world = new World({ assets });
     const camera = buildTestScene(world, assets, { antialias: first.antialias });
@@ -584,10 +519,11 @@ async function runBackendModes<
           .unwrap();
         world.set(camera, Camera, { antialias: mode.antialias }).unwrap();
         await draw();
-        const capture = recorder.captureFrame();
-        (await recorder.frameBoundary()).unwrap();
+        // Topology/bandwidth proof only reads texture descriptors and render-pass storeOps; omit seeds.
+        const capture = recording.recorder.captureFrame({ seed: { maxResourceBytes: 0 } });
+        (await recording.recorder.frameBoundary()).unwrap();
         await draw();
-        (await recorder.frameBoundary()).unwrap();
+        (await recording.recorder.frameBoundary()).unwrap();
         const captured = compactTape((await capture).unwrap());
         const tape = decodeTape(captured.bytes).unwrap();
         const bandwidth = summarizeTapeBandwidth(tape);
@@ -607,11 +543,7 @@ async function runBackendModes<
     }
   } finally {
     if (host?.ok) await host.value.renderer.dispose();
-    (await recorder.dispose()).unwrap();
-    if (backend === 'webgl2') {
-      if (previousGpu === undefined) delete (navigator as { gpu?: unknown }).gpu;
-      else Object.defineProperty(navigator, 'gpu', previousGpu);
-    }
+    await recording.dispose();
     canvas.remove();
   }
 }
@@ -633,8 +565,14 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
 
     // Topology & bandwidth proof on real display frames (no observation readback)
     expect(direct1x.bandwidth.rasterPasses).toBe(1);
-    expect(direct1x.bandwidth.passDetails[0]?.depthStoreOp).toBe('discard');
-    expect(direct1x.bandwidth.passDetails[0]?.stencilStoreOp).toBe('discard');
+    for (const direct of [direct1x, direct4x]) {
+      const pass = direct.bandwidth.passDetails[0];
+      expect(pass?.depthFormat).toMatch(/^depth/);
+      expect(pass?.depthStoreOp).toBe('discard');
+      expect(pass?.stencilStoreOp).toBe(
+        pass?.depthFormat?.endsWith('-stencil8') ? 'discard' : undefined,
+      );
+    }
     expect(direct1x.bandwidth.logicalAttachmentBytes).toBeLessThan(
       hdrNoPrepass.bandwidth.logicalAttachmentBytes,
     );
@@ -645,8 +583,6 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
     expect(direct4x.bandwidth.rasterPasses).toBe(1);
     expect(direct4x.bandwidth.passDetails[0]?.colorStoreOps).toEqual(['discard']);
     expect(direct4x.bandwidth.passDetails[0]?.hasResolve).toBe(true);
-    expect(direct4x.bandwidth.passDetails[0]?.depthStoreOp).toBe('discard');
-    expect(direct4x.bandwidth.passDetails[0]?.stencilStoreOp).toBe('discard');
     // 4x MSAA discard+resolve writes only the 1x swapchain!
     expect(direct4x.bandwidth.logicalAttachmentBytes).toBe(
       direct1x.bandwidth.logicalAttachmentBytes,
@@ -754,29 +690,22 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
       canvas.width = W;
       canvas.height = H;
       document.body.append(canvas);
-      const previousGpu = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-      if (backend === 'webgl2') {
-        Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-      }
-      const baseBackend = backend === 'webgl2' ? wgpu : webgpu;
-      let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>> | undefined;
+      let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
       try {
-        host = await constructRuntimeRendererHost(
-          canvas,
-          {
-            rhi: baseBackend.rhi,
-            surfaceAlphaMode: 'opaque',
-            standardProfile: {
-              ...DEFAULT_STANDARD_PROFILE,
-              renderPath: 'forward',
-              forwardPrepass: false,
-              directOutput: false,
-            },
+        host = await createKernelCompatRenderer(canvas, {
+          renderBackend: backend,
+          surfaceAlphaMode: 'opaque',
+          standardProfile: {
+            ...DEFAULT_STANDARD_PROFILE,
+            renderPath: 'forward',
+            forwardPrepass: false,
+            directOutput: false,
           },
-          { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
-        );
+          bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
+        });
         if (!host.ok) throw new Error(JSON.stringify(host.error));
-        const { renderer, assets } = host.value;
+        const { initialization, renderer, assets } = host.value;
+        renderValue(await initialization);
         const world = new World({ assets });
         const camera = buildDirectOutputShowcaseScene(world, assets, {
           width: W,
@@ -787,6 +716,7 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
           castShadow: true,
         });
         const lease = renderValue(renderer.attach(world));
+        let coldFrame = true;
         const captureMode = async (directOutput: boolean, antialias: number) => {
           renderer
             .setProfile({
@@ -800,7 +730,14 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
           for (let i = 0; i < 2; i++) {
             world.update(1 / 60).unwrap();
             propagateTransforms(world).unwrap();
-            await drawReadyFrame(renderer, { source: lease });
+            // A mode's first frame is the first use of that profile's pipelines; on a
+            // software adapter they compile inside its GPU completion (CI #6069).
+            const firstOfMode = i === 0 ? { stageTimeoutMs: 45_000 } : undefined;
+            const options = coldFrame
+              ? { ...firstOfMode, preparationCompleted: initialization }
+              : firstOfMode;
+            coldFrame = false;
+            await drawReadyFrame(renderer, { source: lease }, undefined, options);
           }
           world.update(1 / 60).unwrap();
           propagateTransforms(world).unwrap();
@@ -821,10 +758,6 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
         }
       } finally {
         if (host?.ok) await host.value.renderer.dispose();
-        if (backend === 'webgl2') {
-          if (previousGpu === undefined) delete (navigator as { gpu?: unknown }).gpu;
-          else Object.defineProperty(navigator, 'gpu', previousGpu);
-        }
         canvas.remove();
       }
     };

@@ -1,15 +1,15 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it } from 'vitest';
 import type { BootstrapResource, Tape } from '../protocol/types';
 import type { ReplayReadbackResult } from '../replay/readback';
 import type { TextureSubresource } from '../replay/session';
 import { openReplay } from '../replay/session';
 import { textureBytesPerTexel } from '../replay/texture-format';
+import { compileStubShaderModule, createStubGpuDevice } from './helpers/stub-gpu-device';
 
 function textureResource(
   handleId: string,
-  format: string,
-  dimension: string,
+  format: GPUTextureFormat,
+  dimension: GPUTextureDimension,
   layers = 1,
 ): BootstrapResource {
   return {
@@ -40,12 +40,8 @@ function tape(bootstrap: readonly BootstrapResource[]): Tape {
   };
 }
 
-async function nullBackend() {
-  const adapter = await rhi.requestAdapter();
-  if (!adapter.ok) throw new Error(adapter.error.hint);
-  const device = await adapter.value.requestDevice();
-  if (!device.ok) throw new Error(device.error.hint);
-  return { device: device.value, createShaderModule };
+function stubBackend() {
+  return { device: createStubGpuDevice(), createShaderModule: compileStubShaderModule };
 }
 
 describe('Replay readback format matrix', () => {
@@ -76,7 +72,7 @@ describe('Replay readback format matrix', () => {
   it('returns descriptor-aware readback-unsupported without allocating staging resources', async () => {
     const result = await openReplay(
       tape([textureResource('texture:compressed', 'bc7-rgba-unorm', '2d')]),
-      await nullBackend(),
+      stubBackend(),
     );
     expect(result.ok).toBe(true);
     if (!result.ok) return;

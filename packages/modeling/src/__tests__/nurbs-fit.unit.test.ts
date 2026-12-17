@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { type NurbsCurve, type NurbsSurface, nurbs } from '../nurbs';
-import { checkSurfaceQuality, curveFairness, isoparm } from '../surface-quality';
+import { checkSurfaceQuality, curveFairness, isoparm } from '../surface-analysis';
 
 const unwrap = <T>(r: { ok: true; value: T } | { ok: false; error: Error }): T => {
   if (!r.ok) throw r.error;

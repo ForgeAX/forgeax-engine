@@ -35,30 +35,11 @@ import {
   rustExtTriangulateReport,
   rustExtTwistReport,
   rustExtWeldReport,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { CREASE_INFINITE, CREASE_STEPS, flagSharpness } from './crease';
 import { pathFrames, samplePath } from './curve';
-import type { CutPlane, PlaneCutOptions } from './cut';
-import {
-  type BendOptions,
-  type CurveDeformOptions,
-  type LatticeOptions,
-  type SmoothOptions,
-  smoothSettings,
-  type TaperOptions,
-  type TwistOptions,
-} from './deform';
-import type {
-  ArapHandle,
-  ArapOptions,
-  DeformSolverOptions,
-  ImplicitSmoothOptions,
-  PinRule,
-} from './deform-solve';
 import { cos, sin } from './dmath';
-import type { ApplyDraftOptions } from './draft';
 import { type ModelingError, modelingError } from './errors';
-import { checkFalloff } from './falloff';
 import {
   type Axis,
   length,
@@ -69,13 +50,36 @@ import {
   triangulateLoop,
 } from './geom';
 import { type EditMesh, NONE } from './mesh';
-import type { EditMeshSoaViews } from './mesh-store';
+import type { EditMeshSoaViews } from './mesh-store-rust';
 import {
   kernelErrorToModelingError,
   type RustEditMeshStore,
   resolveAuthorSelector,
 } from './mesh-store-rust';
-import { resolveRustFaces } from './model-rust';
+import type {
+  ArapHandle,
+  ArapOptions,
+  CutPlane,
+  DeformSolverOptions,
+  ImplicitSmoothOptions,
+  PinRule,
+  PlaneCutOptions,
+  SpherizeOptions,
+} from './model-op-types';
+import {
+  type BendOptions,
+  type CurveDeformOptions,
+  checkFalloff,
+  checkTransform,
+  type LatticeOptions,
+  type SmoothOptions,
+  type SoftOptions,
+  smoothSettings,
+  type TaperOptions,
+  type TwistOptions,
+  type WeightedTransform,
+} from './model-op-types';
+import { internRoles, resolveRustFaces } from './model-rust';
 import {
   type Attribution,
   type OpDiagnostic,
@@ -87,9 +91,7 @@ import {
 import { convexPartition } from './polygon2d';
 import { type ExtrudePolygonOptions, type PolygonOptions, readExtrusionDomain } from './primitives';
 import { type FaceSelector, Selector } from './selectors';
-import type { ShrinkwrapOptions } from './shrinkwrap';
-import { checkTransform, type SoftOptions, type WeightedTransform } from './soft';
-import type { SpherizeOptions } from './spherize';
+import type { ApplyDraftOptions, ShrinkwrapOptions } from './shell';
 import type { Tube } from './sweep';
 
 const ALIVE = 0x80000000;
@@ -105,11 +107,6 @@ const SIGNED_AXIS_ID: Record<SignedAxis, number> = {
 
 function axisId(axis: Axis): number {
   return axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
-}
-
-function internRoles(store: RustEditMeshStore, attribution: Attribution, roles: readonly string[]) {
-  if (attribution.label === 0) return;
-  for (const role of roles) store.internRole(role);
 }
 
 function appendSurfaceTriangles(positions: number[], indices: number[], loop: number[]): void {
@@ -668,10 +665,40 @@ export function rustPolygon(
   return res.ok ? ok({ face: res.value }) : err(kernelErrorToModelingError(res.error));
 }
 
+function snapshotAliveVertices(store: RustEditMeshStore): Uint8Array {
+  const v = store.views();
+  const alive = new Uint8Array(v.vertexHighWater);
+  for (let i = 0; i < v.vertexHighWater; i++) {
+    alive[i] = ((v.vGen[i] ?? 0) & 0x80000000) !== 0 ? 1 : 0;
+  }
+  return alive;
+}
+
+function transformNewVertices(
+  store: RustEditMeshStore,
+  wasAlive: Uint8Array,
+  place: (u: number, v: number, w: number) => Tuple3,
+): void {
+  const v = store.views();
+  const prevHW = wasAlive.length;
+  for (let i = 0; i < v.vertexHighWater; i++) {
+    if (((v.vGen[i] ?? 0) & 0x80000000) === 0) continue;
+    if (i < prevHW && wasAlive[i] === 1) continue;
+    const base = i * 3;
+    const [x, y, z] = place(
+      v.pos[base] as number,
+      v.pos[base + 1] as number,
+      v.pos[base + 2] as number,
+    );
+    store.setPosition(i, x, y, z);
+  }
+}
+
 export function rustExtrudePolygon(
   store: RustEditMeshStore,
   attribution: Attribution,
   options: ExtrudePolygonOptions,
+  place?: (u: number, v: number, w: number) => Tuple3,
 ): Result<RoleCounts, ModelingError> {
   const domain = readExtrusionDomain(options);
   if (!domain.ok) return domain;
@@ -705,6 +732,7 @@ export function rustExtrudePolygon(
     if (!partition.ok) return partition;
     caps = partition.value;
   }
+  const wasAlive = place === undefined ? undefined : snapshotAliveVertices(store);
   internRoles(
     store,
     attribution,
@@ -719,6 +747,9 @@ export function rustExtrudePolygon(
     attribution,
   );
   if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (place !== undefined && wasAlive !== undefined) {
+    transformNewVertices(store, wasAlive, place);
+  }
   const counts: RoleCounts = {
     side: res.value.side,
     top: res.value.top,

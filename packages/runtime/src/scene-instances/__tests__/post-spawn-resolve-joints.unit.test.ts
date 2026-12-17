@@ -7,8 +7,8 @@
 //   - missing joint inside subtree: structured error 'skin-joint-path-unresolved'.
 
 import { World } from '@forgeax/engine-ecs';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { ChildOf, Name } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import type { AssetHandle, SkinAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { postSpawnResolveJoints } from '../../../../render/src/scene-instances/post-spawn-resolve-joints';

@@ -10,7 +10,7 @@ import {
 import {
   connectWebSocketClientEndpoint,
   createWebSocketConnector,
-} from '@forgeax/engine-net-websocket/node';
+} from '@forgeax/engine-net/websocket/node';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { WebSocketServer } from 'ws';

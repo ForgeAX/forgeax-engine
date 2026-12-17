@@ -1,8 +1,12 @@
 import { beforeAll, expect, it } from 'vitest';
-import R from '../pkg/rapier.mjs';
+import { loadRapier3D } from '../src/wasm-loader.js';
 import fixtures from './fixtures/voxel-contact.json';
+import { describeDualBackend } from '../src/__tests__/support/dual-backend.js';
 
-beforeAll(async () => { await R.init(); });
+describeDualBackend('voxel-native', () => {
+// biome-ignore lint/suspicious/noExplicitAny: dual-backend Rapier module
+let R: any;
+beforeAll(async () => { const loaded = await loadRapier3D(); if ('code' in loaded) throw loaded; R = loaded; });
 const size = { x: 0.1, y: 0.1, z: 0.1 };
 const zero = { x: 0, y: 0, z: 0 };
 const identity = { x: 0, y: 0, z: 0, w: 1 };
@@ -139,4 +143,6 @@ it('stops a CCD projectile at a rotated thin voxel wall',()=>{
     const p=body.translation();expect(Object.values(p).every(Number.isFinite)).toBe(true);
     expect(p.x*direction.x+p.z*direction.z).toBeLessThan(.1);
   } finally {world.free();}
+});
+
 });

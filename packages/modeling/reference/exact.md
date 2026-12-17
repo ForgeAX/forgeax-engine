@@ -130,7 +130,7 @@ iteration, so an early exit counts only what ran), `segmentGaps` (segment-gap ca
 `finiteChecks` (numbers visited by the structural finite-value scan). Work that no counter sees is not gated: the
 ear-clipping and Delaunay-flip steps inside `polygon2d` (outside the exact closure), the boolean, intersection, trace
 and NURBS paths beyond their measured cases (the 'Booleans and fillets' scope below), and heap use. Wall time stays with `perf-tiers`.
-`reports/brep-ops.json` records the counts for eight primitive and extrude/revolve cases; `brep-ops.unit.test.ts`
+`baselines/brep-ops.json` records the counts for eight primitive and extrude/revolve cases; `brep-ops.unit.test.ts`
 fails a count more than 10 % above it. The baseline does not ratchet: a smaller count never fails, so after an
 intended speed-up run `node scripts/brep-ops-baseline.ts` and commit the lower numbers, otherwise a later regression
 back to the old value still passes. After any other intended change run the same script and review the diff.

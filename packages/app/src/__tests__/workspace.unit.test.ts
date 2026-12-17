@@ -21,7 +21,6 @@ import {
   createEngineWorkspaceRuntime,
   EngineWorkspaceError,
   type EngineWorkspacePreview,
-  engineWorkspacePlugin,
   inspectEngineWorkspaceAsset,
   loadEngineWorkspaceMaterialSlots,
   projectEngineWorkspaceAssets,
@@ -2075,28 +2074,6 @@ describe('Engine workspace public runtime', () => {
       await api.dispose();
       await runtime.dispose();
     }
-  });
-
-  it('exposes the runtime through the Engine-owned Cordis plugin seam', () => {
-    const runtime = createEngineWorkspaceRuntime({
-      openProject: ({ root, generation }) => projectSessionFixture(root, generation),
-      closeProject: () => undefined,
-      listAssets: () => [],
-      openPreview: () => ({
-        target: {
-          targetId: 'target',
-          sessionId: 'session',
-          worldId: 'world',
-          headed: true,
-          width: 1,
-          height: 1,
-        },
-        getCamera: () => ({ camera: {}, version: 0 }),
-      }),
-    });
-    const plugin = engineWorkspacePlugin(runtime);
-    expect(plugin.name).toBe('forgeax:engine-workspace');
-    expect(plugin.provide).toContain('engineWorkspace');
   });
 });
 

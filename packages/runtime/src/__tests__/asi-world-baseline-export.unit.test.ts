@@ -10,7 +10,7 @@
 //     script cannot be written into a non-existent demo directory.
 //   - R-4 (plan-strategy section 4): even if the demo existed, dawn-node
 //     readback in this environment is blocked by the pre-existing
-//     wgpu_wasm import-binding gate documented in M1-M4 deferred-gate
+//     render_wasm import-binding gate documented in M1-M4 deferred-gate
 //     evidence (apps/preview vite-plugin-shader buildStart hook fails
 //     with WebAssembly import binding mismatch on
 //     __wbg_rhiwgputextureview_unwrap). R-4 fallback maps to "if baseline
@@ -18,7 +18,7 @@
 //     degradation evidence to the task description".
 //
 // This test locks the export-script contract surface so a future
-// follow-up commit (once upstream lands and wgpu_wasm is materialised on
+// follow-up commit (once upstream lands and render_wasm is materialised on
 // the runner) can write the actual `export-baseline.mjs` script with
 // review-friendly mechanical alignment.
 //
@@ -152,7 +152,7 @@ describe('asi-world baseline PNG export script contract (w16, R-NEW-1 + R-4 fall
 });
 
 describe('w16 R-4 + R-NEW-1 fallback documentation', () => {
-  it('declared deferral: dawn-node readback blocked by wgpu_wasm gate documented in M1-M4 implement-progress.jsonl', () => {
+  it('declared deferral: dawn-node readback blocked by render_wasm gate documented in M1-M4 implement-progress.jsonl', () => {
     // The pre-existing environmental gate that blocks `pnpm test:unit`,
     // `pnpm test:browser`, `pnpm test:dawn` (recorded in M1, M2, M3, M4
     // milestone-completed events under `gatesDeferred[].reason`) equally
@@ -162,7 +162,7 @@ describe('w16 R-4 + R-NEW-1 fallback documentation', () => {
     const fallbackEvidence = {
       r4Applied: true,
       reason:
-        'wgpu_wasm import-binding gate (WebAssembly.instantiate __wbg_rhiwgputextureview_unwrap mismatch) blocks dawn-node init; reproducible on main HEAD per M1-M4 deferred-gate proof',
+        'render_wasm import-binding gate (WebAssembly.instantiate __wbg_rhiwgputextureview_unwrap mismatch) blocks dawn-node init; reproducible on main HEAD per M1-M4 deferred-gate proof',
       followUp:
         'w18 falls back to structural-only ECS query assertions (entity counts + drawcall caps + onError=0); pixel diff ε≤0.05 deferred to upstream-landed follow-up',
     };

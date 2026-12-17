@@ -12,8 +12,7 @@ import {
   type PhysicsWorld,
 } from '@forgeax/engine-physics';
 import { Transform } from '@forgeax/engine-scene';
-import { inState } from '@forgeax/engine-state';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 
 const PEDESTAL_SENSOR_RADIUS = 0.82;
 const STATE_NONE = 0;
@@ -280,7 +279,7 @@ export function createRewardChoice(
       const systemToken1 = defineSystem({
         name: 'game-reward-choice',
 sets: [GameRewardChoiceOrder],
-        runIf: inState(GameState, 'Play'),
+        runIf: isPlaying,
         after: [GameEnergyCoreExtractionOrder],
         before: [GameCounterattackOrder],
         queries: [],

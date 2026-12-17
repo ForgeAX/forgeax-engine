@@ -34,7 +34,6 @@ it('shares Standard surface evaluation without importing scene mesh or instance 
         PER_INSTANCE_REGION: false,
         CLUSTER_FORWARD_AVAILABLE: false,
         VERTEX_COLOR_AVAILABLE: false,
-        PROBE_BLEND_AVAILABLE: false,
         EXTENDED_LIGHTING_AVAILABLE: false,
         TRANSMISSION_AVAILABLE: false,
         DIRECTIONAL_PCSS_AVAILABLE: false,
@@ -48,7 +47,7 @@ it('shares Standard surface evaluation without importing scene mesh or instance 
   expect(compiled.value.wgsl).toContain('evaluateStandardSurface');
   for (const name of ['mesh', 'mesh-inputs']) {
     const source = await readFile(
-      new URL(`../../../vfx-render/src/shaders/${name}.wgsl`, import.meta.url),
+      new URL(`../../../vfx/src/shaders/${name}.wgsl`, import.meta.url),
       'utf8',
     );
     for (const clustered of [false, true]) {
@@ -95,7 +94,6 @@ it('shares Standard surface evaluation without importing scene mesh or instance 
           CLUSTER_FORWARD_AVAILABLE: clustered,
           EXTENDED_LIGHTING_AVAILABLE: true,
           TRANSMISSION_AVAILABLE: true,
-          PROBE_BLEND_AVAILABLE: true,
           PROJECTOR_AVAILABLE: true,
           DIRECTIONAL_PCSS_AVAILABLE: true,
           REFLECTION_FALLBACK_AVAILABLE: true,

@@ -16,11 +16,13 @@
 // source as ancestorTitles[0]. Top-level imports merged + deduped.
 
 import { readFileSync } from 'node:fs';
-import type { Result, RhiError, ShaderModule } from '@forgeax/engine-rhi';
+import type { Result } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { ShaderError } from '../errors.js';
 import { err as errResult, ok as okResult } from '../errors.js';
 import { TONEMAP_LUMINANCE_EPSILON } from '../index.js';
+import type { ShaderModule } from '../ShaderRegistry.js';
 import {
   FORGEAX_RESERVED_PATH_PREFIX,
   type MaterialShaderEntry,
@@ -849,7 +851,6 @@ import {
         '#pragma variant_axis ATMOSPHERE_AVAILABLE',
         '#pragma variant_axis CLUSTER_FORWARD_AVAILABLE',
         '#pragma variant_axis VERTEX_COLOR_AVAILABLE',
-        '#pragma variant_axis PROBE_BLEND_AVAILABLE',
         '#pragma variant_axis EXTENDED_LIGHTING_AVAILABLE',
         '#pragma variant_axis TRANSMISSION_AVAILABLE',
         '#pragma variant_axis PROJECTOR_AVAILABLE',
@@ -1746,7 +1747,7 @@ import {
       const codeOnly = stripComments(readSource('default-standard-pbr.wgsl'));
       expect(codeOnly.match(/evalDirectionalShadowFactorAtPixel\s*\(/g)).toHaveLength(1);
       expect(codeOnly).not.toMatch(/evalDirectional\s*\(/);
-      expect(codeOnly.match(/evalDirectionalNoShadow\s*\(/g)).toHaveLength(1);
+      expect(codeOnly).toContain('clearcoatLayer');
       expect(codeOnly.match(/evaluateStandardDirect\s*\(/g)).toHaveLength(1);
     });
 

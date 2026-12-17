@@ -17,11 +17,10 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
   type V7Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { compactTape } from './compact-tape.fixture';
@@ -367,27 +366,56 @@ export async function verifySpecularAaGBuffer(
     const tape = decodeTape(encoded.bytes).unwrap();
     const model = buildFrameModel(tape);
     const geometry = model.works.filter((work) =>
-      work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_gbuffer'),
+      work.pipeline.shaders.some(
+        (shader) =>
+          shader.entryPoint === 'fs_gbuffer' ||
+          (shader.stage === 'fragment' && shader.source?.includes('struct GBufferOut')),
+      ),
     );
     const target = geometry.at(-1);
     if (target?.attachments === null || target === undefined)
       throw new Error('missing fs_gbuffer work');
-    const normalRoughness = target.attachments.colorViewHandleIds[1];
-    const albedoMetallic = target.attachments.colorViewHandleIds[3];
+    const isKernelGbuffer = target.pipeline.shaders.some(
+      (shader) => shader.stage === 'fragment' && shader.source?.includes('struct GBufferOut'),
+    );
+    const normalRoughness = isKernelGbuffer
+      ? target.attachments.colorViewHandleIds[2]
+      : target.attachments.colorViewHandleIds[1];
+    const albedoMetallic = isKernelGbuffer
+      ? target.attachments.colorViewHandleIds[2]
+      : target.attachments.colorViewHandleIds[3];
     if (normalRoughness === undefined || albedoMetallic === undefined)
       throw new Error('missing packed G-buffer');
     const sources = geometry.map(
       (work) => work.pipeline.shaders.find((shader) => shader.stage === 'fragment')?.source ?? '',
     );
     const read = async (source: V7Tape, label: string) => {
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const device = (
-        await adapter.requestDevice(replayDeviceRequest(source, adapter.features, adapter.limits))
-      ).unwrap();
-      const replay = (
-        await openReplay(source, { device, createShaderModule: webgpu.createShaderModule })
-      ).unwrap();
+      const device = (await requestReplayBackend(source, navigator.gpu)).unwrap();
+      const replay = (await openReplay(source, device)).unwrap();
       try {
+        if (isKernelGbuffer) {
+          const reads = (
+            await replay.readAtWorks([{ resourceId: normalRoughness, workIndex: target.workIndex }])
+          ).unwrap();
+          const texels = reads[0]?.unwrap();
+          if (texels === undefined) throw new Error('missing specular-AA readback');
+          if (texels.format !== 'rgba8unorm')
+            throw new Error(`expected rgba8unorm, got ${texels.format}`);
+          save(`${label}-${normalRoughness.replace(':', '-')}.rgba8unorm`, texels.bytes);
+          const count = texels.bytes.byteLength / 4;
+          const roughness: number[] = [];
+          const covered: number[] = [];
+          const albedoMetallicPacked: number[] = [];
+          for (let i = 0; i < count; i++) {
+            const metallicByte = texels.bytes[i * 4] ?? 0;
+            const roughnessByte = texels.bytes[i * 4 + 1] ?? 0;
+            const alphaByte = texels.bytes[i * 4 + 3] ?? 0;
+            roughness.push(roughnessByte);
+            covered.push(alphaByte > 0 ? 1 : 0);
+            albedoMetallicPacked.push((metallicByte << 24) >>> 0);
+          }
+          return { roughness, covered, albedoMetallic: albedoMetallicPacked };
+        }
         const reads = (
           await replay.readAtWorks([
             { resourceId: normalRoughness, workIndex: target.workIndex },

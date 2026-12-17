@@ -9,11 +9,10 @@ import { encodeMaterialProgramWire, validateCookedMaterialRecord } from '@forgea
 import { AssetGuid, type PackageId } from '@forgeax/engine/pack/guid';
 import { createRuntimePackPublication } from '@forgeax/engine/pack/runtime';
 import { type RenderTargetAuthoring, renderComponentsPlugin } from '@forgeax/engine/render';
-import { constructRuntimeRendererHost } from '@forgeax/engine/runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine/runtime';
 import { scenePlugin } from '@forgeax/engine/scene';
 import { createMaterialPackCooker } from '@forgeax/engine/shader-compiler';
 import type { Asset, AssetHandle, MaterialAsset } from '@forgeax/engine/types';
-import { buildEngineShaderTemplateManifest } from '@forgeax/engine/vite-plugin-shader';
 import { drawReadyFrame } from '../../../scripts/test/ready-render-frame.mjs';
 
 /**
@@ -39,10 +38,6 @@ export interface DawnStage {
 }
 
 export async function createDawnStage(width: number, height: number): Promise<DawnStage> {
-  const manifest = await buildEngineShaderTemplateManifest();
-  const manifestUrl = URL.createObjectURL(
-    new Blob([JSON.stringify(manifest)], { type: 'application/json' }),
-  );
   let device: GPUDevice | undefined;
   let target: GPUTexture | undefined;
   const gpu = globalThis.navigator.gpu;
@@ -77,11 +72,27 @@ export async function createDawnStage(width: number, height: number): Promise<Da
     removeEventListener() {},
   } as unknown as HTMLCanvasElement;
   const captureDirectory = process.env.FORGEAX_SHOW_CAPTURE_DIR;
-  const recorder = captureDirectory === undefined ? undefined : (await import('@forgeax/engine/rhi-debug')).attachRecorder(await import('@forgeax/engine/rhi-webgpu')).unwrap();
+  // With a capture directory the recorder attaches to the device the renderer's kernel creates.
+  let recorder: import('@forgeax/engine/rhi-debug').RecorderAttachment | undefined;
   let frameOrdinal = 0;
-  let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>>;
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
   try {
-    host = await constructRuntimeRendererHost(canvas, recorder === undefined ? {} : { rhi: recorder.backend.rhi }, { shaderManifestUrl: manifestUrl });
+    host = await createKernelCompatRenderer(canvas, {
+      width,
+      height,
+      ...(captureDirectory === undefined
+        ? {}
+        : {
+            gpuDeviceObserver: {
+              async deviceCreated(created: GPUDevice) {
+                const { attachGpuDeviceRecorder } = await import('@forgeax/engine/rhi-debug');
+                recorder = (
+                  await attachGpuDeviceRecorder(created, { surface: canvas.getContext('webgpu') as GPUCanvasContext })
+                ).unwrap();
+              },
+            },
+          }),
+    });
   } finally {
     gpu.requestAdapter = requestAdapter;
   }
@@ -114,7 +125,7 @@ export async function createDawnStage(width: number, height: number): Promise<Da
         if (capture !== undefined) (await recorder?.frameBoundary())?.unwrap();
         // The cold Show can rebuild Standard pipelines after geometry promotion.
         // Use its existing scene deadline for the signalled preparation phase.
-        await drawReadyFrame(renderer, { source: lease }, undefined, { timeoutMs: 90_000 }).catch((error: unknown) => {
+        await drawReadyFrame(renderer, { source: lease }, undefined, { stageTimeoutMs: 45_000, timeoutMs: 90_000 }).catch((error: unknown) => {
           // Keep the original readiness failure; diagnose only its bounded
           // recent renderer errors, without collecting more successful frames.
           console.error('show renderer errors at failure:', errors.slice(-8));

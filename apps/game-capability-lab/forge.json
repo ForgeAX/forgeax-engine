@@ -7,6 +7,6 @@
   },
   "assetLibraries": [
     "@forgeax/engine/content",
-    "@forgeax/engine/preview"
+    "@forgeax/engine/devkit"
   ]
 }

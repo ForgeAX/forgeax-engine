@@ -65,16 +65,19 @@ it('derives breaking tendency from the same Gerstner compression at peaks, troug
 ${production('struct', 'WaterBodyData')}
 ${production('struct', 'WaterGerstnerWave')}
 ${production('struct', 'WaterWaveResult')}
+${production('struct', 'WaterWaveShading')}
 @group(0) @binding(0) var<storage, read> waterBodyData: array<WaterBodyData>;
 @group(0) @binding(1) var<storage, read> waterGerstnerWaves: array<WaterGerstnerWave>;
 @group(0) @binding(2) var<storage, read> samples: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> results: array<vec4<f32>>;
 ${production('fn', 'waterWaveSinCos')}
+${production('fn', 'evaluateWaterWaveShading')}
 ${production('fn', 'evaluateWaterWavesAtAttenuation')}
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let sample = samples[id.x];
   let wave = evaluateWaterWavesAtAttenuation(0u, sample.xy, sample.w, sample.z);
-  results[id.x] = vec4<f32>(wave.displacement.y, wave.compression, wave.normal.x, 1.0);
+  let filtered = evaluateWaterWaveShading(0u, sample.xy, sample.w, sample.z, vec2<f32>(10.0, 0.0), vec2<f32>(0.0));
+  results[id.x] = vec4<f32>(wave.displacement.y, wave.compression, filtered.wave.normal.x, filtered.slopeVariance);
 }`,
     });
     expect(
@@ -112,6 +115,8 @@ ${production('fn', 'evaluateWaterWavesAtAttenuation')}
     expect(compression[6]).toBeCloseTo(Math.PI / 10, 5);
     expect(values[0]).toBeCloseTo(0.2, 5);
     expect(values[8]).toBeCloseTo(-0.2, 5);
+    expect(values[6]).toBeCloseTo(0, 5);
+    expect(values[7]).toBeCloseTo(0.5 * ((0.2 * Math.PI) / 5) ** 2, 5);
 
     // M = .4 xx^T + .25 dd^T, d=(.5,sqrt(3)/2): eigenvalues .5 and .15.
     new Uint32Array(body.buffer)[1] = 2;

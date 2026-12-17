@@ -6,8 +6,8 @@ import {
   rustTexPackFloat32,
   rustTexR16Mips,
   rustTexStudioEnvF16,
-} from '@forgeax/modeling-kernel';
-import type { Region2 } from './compute/region-ts';
+} from '@forgeax/modeling-kernel/poly';
+import type { Region2 } from './compute/boolean-ts';
 import { invalidArgument, type ModelingError } from './errors';
 import { kernelErrorToModelingError } from './mesh-store-rust';
 import { type RegionInput, toRegion } from './region2d';

@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { imageImporter } from '@forgeax/engine-image/image-importer';
 import { pluginPack, reloadAssetHost } from '@forgeax/engine-vite-plugin-pack';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
-import vitePluginRhiDebug from '@forgeax/engine-vite-plugin-rhi-debug';
+import vitePluginRhiDebug from '@forgeax/engine-rhi-debug/vite';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 
 const here = dirname(fileURLToPath(import.meta.url));

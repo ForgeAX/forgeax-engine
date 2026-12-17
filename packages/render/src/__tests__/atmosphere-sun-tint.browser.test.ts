@@ -1,8 +1,6 @@
 /// <reference types="@webgpu/types" />
 import { vec3 } from '@forgeax/engine-math';
-import type { Buffer, RhiQueue } from '@forgeax/engine-rhi';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
 import backgroundModule from '../../../shader/src/atmosphere-background.wgsl?raw';
 import coordinates from '../../../shader/src/atmosphere-coordinates.wgsl?raw';
 import lutsModule from '../../../shader/src/atmosphere-luts.wgsl?raw';
@@ -17,9 +15,10 @@ import cloud from '../../../shader/src/cloud.wgsl?raw';
 import common from '../../../shader/src/common.wgsl?raw';
 import fogModule from '../../../shader/src/fog.wgsl?raw';
 import shadowPcf from '../../../shader/src/shadow-pcf.wgsl?raw';
-import { writeViewUbo } from '../record/view-ubo';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 import type { CameraSnapshot } from '../render-contract';
 import { earthAtmosphere } from './atmosphere-fixture';
+import { buildAtmosphereViewPayload } from './atmosphere-view-ubo.fixture';
 
 // The shipped transmittance, multiple-scattering and sky-view tables and the
 // shipped Atmosphere background, rendered on the GPU for a sun 6.9 degrees up
@@ -84,35 +83,17 @@ function viewPayload(color: readonly [number, number, number]): Float32Array {
     bloomRadius: 0,
     clearColor: [0, 0, 0, 1],
   };
-  let payload = new Float32Array();
-  const queue = {
-    writeBuffer: (_buffer: Buffer, offset: number, data: Float32Array) => {
-      if (offset === 0 && payload.length === 0) payload = data.slice();
-      return { ok: true, value: undefined } as const;
-    },
-  } as unknown as RhiQueue;
   // Incoming light travels toward -z: the sun stands low behind the camera (+z).
-  const light = {
-    kind: 'directional',
-    direction: vec3.create(0, -Math.sin(SUN_ELEVATION), -Math.cos(SUN_ELEVATION)),
-    color: vec3.create(color[0] * LUX, color[1] * LUX, color[2] * LUX),
-    intensity: LUX,
-    contactShadowLength: 0,
-  } as never;
-  writeViewUbo(
-    queue,
-    {} as Buffer,
+  return buildAtmosphereViewPayload(
     camera,
-    light,
-    { point: [], spot: [] } as never,
-    [],
-    0,
-    undefined,
-    undefined,
+    {
+      direction: vec3.create(0, -Math.sin(SUN_ELEVATION), -Math.cos(SUN_ELEVATION)),
+      color: vec3.create(color[0] * LUX, color[1] * LUX, color[2] * LUX),
+      contactShadowLength: 0,
+    },
     undefined,
     earthAtmosphere,
   );
-  return payload;
 }
 
 async function compose(entry: string, opticsSource: string): Promise<string> {

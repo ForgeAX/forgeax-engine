@@ -1,6 +1,6 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import type { KernelResult, RustEditMesh, RustImageBuffer } from '@forgeax/modeling-kernel';
-import * as modelingKernel from '@forgeax/modeling-kernel';
+import type { KernelResult, RustEditMesh, RustImageBuffer } from '@forgeax/modeling-kernel/poly';
+import * as modelingKernel from '@forgeax/modeling-kernel/poly';
 import { type ModelingError, modelingError } from './errors';
 import { kernelErrorToModelingError } from './mesh-store-rust';
 

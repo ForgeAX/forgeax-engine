@@ -1,6 +1,5 @@
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
 import { expect, it } from 'vitest';
-import { type DepthPyramidExtent, nextDepthPyramidMipExtent } from '../depth-pyramid/plan';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import { GPU_SHADER_STAGE_COMPUTE } from '../gpu-stage';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
@@ -16,13 +15,26 @@ import {
   GPU_BUFFER_USAGE_STORAGE,
   GPU_BUFFER_USAGE_UNIFORM,
 } from '../gpu-usage';
-import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import {
   createTraceProbeCode,
   depthPyramidProbeImports,
   type Probe,
   readShader,
 } from './depth-pyramid-odd.fixture';
+
+interface DepthPyramidExtent {
+  readonly width: number;
+  readonly height: number;
+}
+
+function nextDepthPyramidMipExtent(extent: DepthPyramidExtent): DepthPyramidExtent {
+  return {
+    width: Math.max(1, Math.floor(extent.width / 2)),
+    height: Math.max(1, Math.floor(extent.height / 2)),
+  };
+}
+
+const VIEW_UNIFORM_BYTES = 1408;
 
 const EMPTY_DEPTH = 1e30;
 

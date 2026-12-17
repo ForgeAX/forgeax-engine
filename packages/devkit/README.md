@@ -3,6 +3,8 @@
 
 # @forgeax/engine-devkit
 
+DevKit owns the [project manifest](src/project/README.md), [frontend and backend hosts](src/host/README.md), and [resource previews](src/preview/README.md). Each has a focused subpath.
+
 Workspace project status optionally includes `preparation`: project and Vite
 setup, Shader input/variant compilation, Pack stages, bounded active sources,
 recent completed sources and host timestamps. Shader counts describe one source,
@@ -77,6 +79,9 @@ closures, WGSL and imported data participate in the source admission identity.
 Factories must not return GPU objects shared across Renderers or hide resource
 creation in a World. A source plugin may provide its exact typed installer through
 Context, preserving resource-token identity across compiled Pack boundaries.
+`devkitAppOptions.water: true` makes every App DevKit generates for the project, its
+execution bootstraps and native Hosts install `appWater` from `@forgeax/engine/water/app`;
+without it the game loads no water module and refuses water content.
 `vfxDependencies` declares selected feature identities whose managed outputs the
 stock particle feature samples; omitted dependencies remain empty. Resource and
 workspace previews do not implicitly install the project's scene features.
@@ -134,7 +139,7 @@ For browser/Tauri platform integrations, author an HTML head fragment and pass `
 
 Browser builds keep the `index.html` entry chunk named `assets/index-*.js`, including asynchronous startup. Internal host and Engine groups retain `engine-*` names and their existing module membership. Platform integrations identify the page entry from HTML; no post-build rename or forwarding module is needed.
 
-`forgeax project check` also dry-cooks authored `*.pack.json` material, texture-generator, particle-effect, cloud-material and cloud-material-instance entries with the real producers, offline, so a mistake such as a `texture2d` parameter type fails with the pack, key and owner hint (`project-assets-invalid`) instead of after a full dev start. `*.pack.ts` packs are reported as skipped. `forgeax asset guid <packageId> <key> [--json]` prints the asset GUID derived for a pack key (UUIDv5 over the package id and key), the same value the cook assigns.
+`forgeax project check` also dry-cooks authored `*.pack.json` material, texture-generator, particle-effect, cloud-material and cloud-material-instance entries with the real producers, offline, so a mistake such as a `texture2d` parameter type fails with the pack, key and owner hint (`project-assets-invalid`) instead of after a full dev start. `*.pack.ts` scene outputs are also validated against built-in and declared `sceneComponents` schemas; non-scene `*.pack.ts` packs that require build-host cookers or plugins are reported in `skipped`. `forgeax asset guid <packageId> <key> [--json]` prints the asset GUID derived for a pack key (UUIDv5 over the package id and key), the same value the cook assigns.
 
 Dev and build provide cloud cookers by default. A cloud Pack supplies its authored
 source and a sibling WGSL file for a program model; DevKit supplies compiler
@@ -460,7 +465,7 @@ generation (a fixed-input snapshot run logs the count only).
 The normal project commands remain available through the `forgeax` CLI:
 
 ```text
-forgeax project new [directory] --template empty|game-3d
+forgeax project new [directory] --template empty|game-2d|game-3d
 forgeax project init
 forgeax project check --json
 forgeax project skill install
@@ -606,11 +611,16 @@ an observation camera, get reports `control`, and release returns control to
 the game. These operations do not save scene edits.
 
 `dev look` is the look-dev loop over the same owner page. Its route admits like
-`capture` (it waits for an edited revision), waits for the startup overlay and two
-fresh submissions, and captures each `--viewports` x `--cameras` view, restoring the
-viewport and releasing the observation camera afterwards. `look-report.ts` computes
-the per-view `metrics` (size and whether the frame is one flat colour) and `findings`
-(renderer error, flat frame) from the composed PNG; the owner keeps
+`capture` (it waits for an edited revision), waits for the startup overlay, for the
+first capture of every reflection probe the Renderer accepted (up to 30 s; probes still
+missing are counted in `pendingReflectionProbes`) and for two fresh submissions, and
+captures each `--viewports` x `--cameras` view, restoring the
+viewport and releasing the observation camera afterwards. Each view returns its
+PNG and pixel size and nothing about the picture; a look whose frame loop submits no new
+frame fails with `live-look-frame-stalled`. `--samples '[[x,y],...]'` adds, per view, the
+HDR value and frontmost surface under those pixels of that view's PNG, read while the
+view's camera and size are still held; there is no separate pixel command, so a sample
+cannot be taken through a different camera than its picture. The owner keeps
 one retained browser across reloads (each runtime page gets a fresh context, because
 development modules are bound to their program session) and serves its project
 children from a stable `.forgeax/generated/dev` root with a `.forgeax/dev/vite`
@@ -764,7 +774,7 @@ or install the addon for a source checkout. A Windows x64 SDK can supply an
 admitted prebuilt addon through its artifact inventory.
 
 ```sh
-pnpm --filter @forgeax/engine-rhi-wgpu-native build:native
+node packages/native-runtime/scripts/build-native-runtime.mjs
 forgeax project build --root templates/game-3d --target native --out-dir dist/native
 node templates/game-3d/dist/native/game.mjs
 ```
@@ -1106,11 +1116,7 @@ the recorded source and import identities; Tauri does not require an HTTP
 ServiceWorker to execute the ordinary vase generator. Unpublished source remains
 an explicit program-admission failure.
 This target does not assemble a native JavaScript runtime with
-the TypeScript World/Renderer and a Rust presentation Surface. The contributor-only
-[Tauri native host fixture](scripts/fixtures/tauri-native-host/README.md) validates
-that composition separately on Linux: Node's ordinary TypeScript World/Renderer,
-the existing native RHI Surface, Tauri's event loop and an HTML/CSS WebView in one
-top-level window. It is not the generated `--target tauri` distribution.
+the TypeScript World/Renderer and a Rust presentation Surface.
 
 ## Generated asset host
 
@@ -1521,8 +1527,8 @@ project.
 `forgeax project package` rebuilds with relative URLs, verifies the complete `forgeax-dist.json` closure,
 and emits a deterministic Web ZIP plus an adjacent SHA-256 file. The archive contains the bundled
 Engine JavaScript/WASM runtime and game assets at its root for HTTPS static or HTML-game hosting;
-it also attaches the project documents `README.md` and `docs/feedback.md` unchanged at those same
-ZIP paths. Both documents are required, so an incomplete game archive fails before the build starts.
+it also attaches `README.md` (and `docs/feedback.md` if present) unchanged at those same
+ZIP paths. `README.md` is required, so a Web ZIP build fails before starting if it is missing.
 It does not contain other author source, `node_modules`, or a local development server. Use
 `forgeax project preview` for local HTTP acceptance. Opening the archived `index.html` through `file://` is
 unsupported.
@@ -1576,11 +1582,11 @@ interfaces, remove variants or require knowledge of the player's device.
 
 #### Compressed delivery documents
 
-Browser build `dist/`, Web ZIP and single HTML store the Catalog, shader manifest, pipeline library and every Pack document
+Browser build `dist/`, Web ZIP and single HTML store the Catalog, shader manifest and every Pack document
 as one zstd frame under its unchanged file name and URL, so any static host serves them
 small without content negotiation. The runtime recognizes the zstd magic bytes where it
 reads these documents from a platform `Response` (Catalog and Pack reads, the
-`ShaderRegistry` manifest fetch, the generated host's pipeline library) and decodes
+`ShaderRegistry` manifest fetch) and decodes
 them before parsing; plain JSON reads unchanged, and a custom `PackageFetcher` keeps
 owning its transport encoding. `forgeax-dist.json` records the stored bytes and hashes.
 `--compress=false` restores plain JSON in either Player format. Single HTML retains the
@@ -1592,7 +1598,7 @@ leaves derived output unverified and must be repaired through the producer and r
 | Web ZIP path | Owner | Purpose |
 |:--|:--|:--|
 | `README.md` | Game project | Human-facing game overview and run instructions |
-| `docs/feedback.md` | Game project | Development issues and Engine/SDK feedback carried with the release |
+| `docs/feedback.md` | Game project (optional) | Optional development notes or feedback, included when present |
 | `index.html`, `forgeax-dist.json`, and declared dist artifacts | DevKit build | Browser runtime and cooked game closure |
 
 `single-html` remains a separate self-contained-file format; the document attachment contract applies
@@ -2405,7 +2411,7 @@ that frames all of them, as `step-NNN.png` frames and a captioned `strip.png`; e
 reports its operation, label, author source line, size and coverage.
 
 The GPU is the shared Node provider (`src/node-gpu.ts`, also used by RHI replay): Dawn
-by default, `FORGEAX_WEBGPU_NODE=wgpu-native` for the native addon. Failures are
+by default, `FORGEAX_RHI_REPLAY_PROVIDER=native` for native Rust `.rhitape` v7 replay. Failures are
 `model-render-backend-unavailable` (no provider or Renderer start),
 `model-render-gpu-error` (any Renderer error event or uncaptured device/validation
 error during the views; detail lists them), `model-render-empty` (a state differs
@@ -2896,8 +2902,9 @@ session handle retain offline Pack inspection, including source identity and
 revision. ScriptablePack inspection does not re-evaluate `build`. Rebuild tools
 are advertised only when the provider supplies a build owner.
 
-`engine.run.start/status/observe/reload/stop/capture/verify/eval/find/focus` and
-`engine.run.camera.*` reuse the live-dev lifecycle with independent resources.
+`engine.run.start/status/observe/reload/stop/capture/verify/eval` reuse the live-dev
+lifecycle with independent resources. A sealed run is driven and checked; scene
+inspection there goes through `eval`.
 They are available through the same ToolApi and `forgeax engine run ...` CLI.
 
 | Boundary | Contract |
@@ -3253,7 +3260,7 @@ inputs. Readiness requires matching input bytes plus the Engine CLI and exported
 Pack. Game template manifests do not install View. SDK init receipt 2.0.0 includes the
 tool input digest; old or partial installations require initialization again.
 
-The embedded View tool's file inventory in `scripts/forgeax/sdk-view.mjs`
+The embedded View tool's file inventory in `scripts/forgeax/engine-view.mjs`
 also owns its public Node probes and their local dependencies. Staging and test
 fixtures consume that same inventory. Installed probes retain their failure
 evidence helper; npm-pack tests load those helpers after removing the source
@@ -3314,63 +3321,6 @@ use the backend's current public owner. View operations similarly appear as
 `forgeax view workspace pack reveal` and `forgeax view workspace summary get`.
 Use `--input` for the operation argument object. Stopped or unreachable backends
 leave offline built-ins discoverable; reading help never starts a backend.
-
-## Collect and prepare gameplay pipelines
-
-Run the real gameplay/settings routes through a live dev instance, read its current
-revision with `forgeax dev status --json`, then export the observed device library:
-
-```sh
-forgeax dev pipelines export --revision <revision> --output assets/pipeline-library.json --json
-```
-
-The command uses the existing revision-fenced live inspection channel and writes JSON
-recipes plus an adjacent `.receipt.json` containing source revision, digest, size, frame
-and compilation counters. Missing coverage and failed exports are explicit. Export
-outside a performance timing window because shader text serialization is diagnostic work.
-`dev pipelines export --limits '{"outputBytes":536870912,"temporaryBytes":4294967296,"entries":65536}'`
-changes only that action's finite policy; the receipt records the actual Renderer
-policy. Failure publishes no partial graph and may be retried. Export describes the
-retained live graph; whole-route collection must hold its dependencies throughout
-the route. A final device cache snapshot is not historical coverage.
-
-A session that starts with an installed library compiles every recipe in it, so a
-plain export on top of that library lists them again whether or not the running
-build still asks for them. `dev pipelines export --requested-only` lists only the
-recipes a renderer asked this device for, through pipeline creation or library
-selection; recipes compiled solely by preparation are left out together with
-the shader sources and layouts only they reference. The receipt records the choice
-as `selection`. The default export is unchanged.
-
-Read that JSON in the project's build-root plugin and provide it as
-`devkitAppOptions.pipelineLibrary`. The generated host emits a separate URL asset, loads
-it before `createApp`, and carries it through either execution placement. Renderer
-readiness awaits native asynchronous preparation. Inspect `pipelineLibrary` after loading
-and gameplay to compare prepared work with newly encountered pipelines.
-`devkitAppOptions.backgroundPipelineLibrary` is emitted as a separate
-`background-pipeline-library.json` URL asset. Its fetch starts before the blocking library
-fetch, a load failure only logs a warning, and the renderer compiles it after readiness
-without blocking startup; observe `pipelineLibrary.backgroundWarmup`. The optional
-`backgroundPipelineLibraryConcurrency` integer (1..4) sets how many native requests of that
-background lane stay outstanding; omission keeps the hardware-based default, and a value
-outside that range fails the build configuration instead of being clamped. See the
-[WebGPU library contract](../rhi-webgpu/README.md#device-pipeline-library) for invalidation,
-device compatibility, memory limits and driver-cache constraints.
-
-During cooking, DevKit canonicalizes exact recipe identities even when the input
-already contains `computeEntryModules`: shader source, sorted binding layouts,
-expanded pipeline layouts, entries, constants and all explicit render state.
-Top-level diagnostic labels do not split identity; first occurrence order and
-labels are retained. Dependency indices are rewritten and original-source compute
-entry aliases remain available for later ordinary requests. Distinct variants and
-unique dependency rows are retained, including rows no retained recipe references,
-except dependencies owned by the completed startup library that the remaining
-background recipes and source-entry aliases no longer reference. Those dependencies
-are omitted from the background output and every remaining index is rewritten.
-After startup normalization, exact startup recipes are omitted from the background
-output; their aliases and dependencies remain available. This removes duplicate
-submission work, not gameplay coverage or map/settings combinations. The format
-stays version 1. Driver compilation still runs on the target device.
 
 The carrier provider consumes Tool Runtime’s `CarrierExecutionRequest` and
 `CarrierStateMachine` directly. `createCarrierProviderService` adds the actual

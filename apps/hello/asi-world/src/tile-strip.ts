@@ -1,7 +1,7 @@
 // Two native Tilemap layers display the complete terrain/object atlas contents.
 import type { App, CanvasAppError } from '@forgeax/engine-app';
 import { createApp } from '@forgeax/engine-app/browser';
-import { encodeTileBits } from '@forgeax/engine-graphics-extras';
+import { encodeTileBits } from '@forgeax/engine-geometry';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
 
 import { CAMERA_PROJECTION_ORTHOGRAPHIC } from '@forgeax/engine-render';

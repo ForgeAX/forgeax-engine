@@ -1,4 +1,4 @@
-import { encodeTileBits } from '@forgeax/engine/graphics-extras';
+import { encodeTileBits } from '@forgeax/engine/geometry';
 import { Tilemap, TilemapSort } from '@forgeax/engine/render/authoring';
 import { Transform } from '@forgeax/engine/scene';
 import type { TilesetAsset } from '@forgeax/engine/types';

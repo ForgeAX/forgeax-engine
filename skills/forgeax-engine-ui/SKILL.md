@@ -69,31 +69,11 @@ Always import from `@forgeax/engine/ui` and its subpaths (never import physical 
 
 ### Core type shapes
 
-```ts
-interface UiAsset {
-  readonly guid: string;
-  readonly html: string;
-  readonly css: string;
-  readonly browserExtensions?: readonly ('backdrop-filter' | 'css')[];
-  readonly sourcePath?: string; // Author-relative path, never a host filesystem path
-  readonly resources?: Readonly<Record<string, UiResource>>; // Verified companion bytes or stream URLs
-  readonly localization?: UiLocalization;
-  readonly actions?: Readonly<Record<string, string>>;
-}
+- `UiAsset`: `{ guid, html, css, browserExtensions?, sourcePath?, resources?, localization?, actions? }`
+- `MountOptions`: `{ root: HTMLElement, layer: number, onAction?: (name: string, event: Event) => void }`
+- `UiInstance`: `{ host: HTMLElement, signal: AbortSignal, resourceUrl(ref): UiResult<string>, dispose(): void }`
 
-interface MountOptions {
-  readonly root: HTMLElement;
-  readonly layer: number; // Non-negative integer mapped to host.style.zIndex
-  readonly onAction?: (name: string, event: Event) => void;
-}
-
-interface UiInstance {
-  readonly host: HTMLElement;       // Owns open host.shadowRoot
-  readonly signal: AbortSignal;     // Aborts on dispose(); attach listeners and cleanup here
-  resourceUrl(reference: string): UiResult<string>; // Resolves declared companion URL safely
-  dispose(): void;                  // Idempotent cleanup
-}
-```
+See [`packages/ui/README.md`](../../packages/ui/README.md) and the compiled plugin example in [`ui-mount.ts`](../../packages/engine/examples/ui-mount.ts).
 
 ---
 
@@ -131,48 +111,7 @@ Keep a paired set of three files in the same directory so the Pack pipeline trac
 
 > `browserExtensions`, `resources`, and `localization` inside `importSettings` are all optional; leave `importSettings: {}` when unused.
 
-Lease the decoder, load by GUID, and mount in a frontend plugin (`ui.pack.ts`):
-
-```ts
-import type { AssetRegistry } from '@forgeax/engine/assets-runtime';
-import type { Plugin } from '@forgeax/engine/plugin';
-import { mountUi, uiAssetContribution } from '@forgeax/engine/ui';
-import type {} from '@forgeax/engine/app';
-
-export const hudPlugin: Plugin.Object<{ readonly asset: string }> = {
-  name: 'game/hud',
-  inject: ['assets', 'gameHost'],
-  async apply(ctx, config) {
-    const assets = ctx.get('assets') as unknown as AssetRegistry;
-    const host = ctx.gameHost!;
-    if (!host.uiRoot) throw new Error('UI plugin requires GameHost.uiRoot in frontend realm');
-
-    await ctx.effect(async function* () {
-      // One uiAssetContribution installation serves multiple UiAssets on the same AssetRegistry;
-      // independent plugin leases are reference-counted on dispose.
-      const lease = assets.installDecoder(uiAssetContribution.kind, uiAssetContribution.decoder);
-      yield () => lease.dispose();
-
-      const loaded = await assets.load(config.asset, uiAssetContribution.kind);
-      if (!loaded.ok) throw loaded.error;
-      const content = assets.read(loaded.value).unwrap();
-      assets.release(loaded.value).unwrap();
-
-      const mounted = mountUi(content, {
-        root: host.uiRoot!,
-        layer: 50,
-        onAction: (action, event) => handleAction(action, event),
-      });
-      if (!mounted.ok) throw mounted.error;
-      const ui = mounted.value;
-      yield () => ui.dispose(); // Idempotent: aborts ui.signal, removes listeners, URLs, host, and font sheet
-
-      const root = ui.host.shadowRoot!;
-      bindBehavior(root, ui, host);
-    });
-  },
-};
-```
+Lease `uiAssetContribution` via `assets.installDecoder(...)`, load the UI asset by GUID, read and release the handle, mount into `host.uiRoot` with `mountUi(content, { root, layer, onAction })`, and yield `ui.dispose()` and `lease.dispose()` inside `ctx.effect(...)`. See the compiled frontend plugin in [`ui-mount.ts`](../../packages/engine/examples/ui-mount.ts).
 
 ### Pattern B: Prepared `.pack.json` or minimal programmatic `UiAsset`
 
@@ -181,30 +120,11 @@ export const hudPlugin: Plugin.Object<{ readonly asset: string }> = {
 
 ### Pattern C: Dynamic lists and popups (`<template data-ui-template>`)
 
-Author reusable item/popup templates in `.ui.html` and clone them in TypeScript:
-
-```ts
-const tpl = root.querySelector<HTMLTemplateElement>('template[data-ui-template="item-row"]');
-const list = root.querySelector<HTMLElement>('[data-ui-part="inventory-list"]');
-if (tpl && list) {
-  const fragment = tpl.content.cloneNode(true) as DocumentFragment;
-  // Populate dynamic strings with textContent, never innerHTML
-  list.append(fragment);
-}
-```
+Author reusable item/popup templates in `.ui.html`, clone `tpl.content.cloneNode(true)` in TypeScript, populate dynamic strings with `textContent` (never `innerHTML`), and append to the target container (`[data-ui-part="..."]`).
 
 ### Pattern D: Mounting a frontend framework island (React / Vue / Preact / Svelte)
 
-Expose a mount node in the asset (conventionally `[data-framework-island]`); game code owns `createRoot`, `unmount`, and any portal target:
-
-```ts
-const island = ui.host.shadowRoot?.querySelector<HTMLElement>('[data-framework-island]');
-if (island) {
-  const appRoot = createRoot(island);
-  appRoot.render(<InventoryPanel signal={ui.signal} />);
-  ui.signal.addEventListener('abort', () => appRoot.unmount(), { once: true });
-}
-```
+Expose a mount node in the asset (conventionally `[data-framework-island]`); game code creates the framework root inside `ui.host.shadowRoot` and unmounts on `ui.signal` `'abort'` (`{ once: true }`).
 
 > Keep framework portals targeting a container inside the same ShadowRoot so styles, pointer-events, and disposal stay scoped.
 
@@ -269,25 +189,10 @@ When an asset explicitly targets browsers only, declare `browserExtensions` in `
 
 ## 7. Cross-realm (Frontend ↔ Engine) messaging contract
 
-Browser projects run in **Worker mode** under COOP/COEP isolation (`roots.engine` in a Worker, `roots.frontend` on the main thread) and fall back to **local single-thread mode** without isolation headers. Following one port rule supports both modes unchanged:
+Browser projects run in **Worker mode** under COOP/COEP isolation (`roots.engine` in a Worker, `roots.frontend` on the main thread) and fall back to **local single-thread mode** without isolation headers. Following one port rule supports both modes unchanged (see [`authoring-plugin-hud.ts`](../../packages/engine/examples/authoring-plugin-hud.ts) and [`ui-mount.ts`](../../packages/engine/examples/ui-mount.ts)):
 
-```ts
-// ========== Frontend UI realm (roots.frontend) ==========
-const port = host.presentationPort ?? host.port; // Works in both Worker (port) and local (presentationPort) modes
-if (port) {
-  port.addEventListener('message', onSnapshot, { signal: ui.signal });
-  port.start(); // Required!
-  port.postMessage({ channel: 'game/hud', kind: 'sync' });
-}
-
-// ========== Engine realm (roots.engine) ==========
-const enginePort = host.port;
-if (enginePort) {
-  enginePort.addEventListener('message', onIntent);
-  enginePort.start();
-  // Remove listener inside ctx.effect cleanup
-}
-```
+- **Frontend (`roots.frontend`)**: read `const port = host.presentationPort ?? host.port`, attach listeners with `{ signal: ui.signal }`, call `port.start()`, and send sync/intent messages via `port.postMessage(...)`.
+- **Engine (`roots.engine`)**: read `host.port`, attach listeners, call `port.start()`, and remove listeners in `ctx.effect` cleanup.
 
 ### Messaging contract rules
 
@@ -303,75 +208,25 @@ if (enginePort) {
 ### 8.1 Private companions and fonts
 
 - Relative image (`PNG`/`JPEG`/`WebP`/`SVG`) and font (`WOFF`/`WOFF2`/`TTF`/`OTF`) references in `.ui.html`/`.ui.css` are packaged automatically as private streamed companions (`delivery: 'stream'`) without blocking UI mount.
-- For dynamically swapped images not referenced in static HTML/CSS, list their relative paths in `.ui.html.meta.json#importSettings.resources` and resolve them via `ui.resourceUrl('images/selected.png')`:
-  ```ts
-  const icon = ui.resourceUrl('images/selected.png');
-  if (icon.ok) img.setAttribute('src', icon.value);
-  ```
+- For dynamically swapped images not referenced in static HTML/CSS, list their relative paths in `.ui.html.meta.json#importSettings.resources`, resolve them via `ui.resourceUrl('images/selected.png')`, and assign `icon.value` when `icon.ok`.
 - `@font-face` rules are lifted by `mountUi` into an instance-owned document stylesheet (browsers do not register faces inside ShadowRoot styles) and removed automatically on `ui.dispose()`.
 
 ### 8.2 Offline localization (`@forgeax/engine/ui/localization`)
 
-Opt-in, fully offline, zero network requests, no global singleton:
-
-```ts
-import { bindUiLocalization, createUiLocalization } from '@forgeax/engine/ui/localization';
-
-const localized = await createUiLocalization(asset, {
-  lng: 'en',
-  onMissingKey: (langs, ns, key) => console.warn('missing i18n key', { langs, ns, key }),
-});
-if (!localized.ok) throw localized.error;
-const i18n = localized.value;
-
-bindUiLocalization(ui, i18n, (t) => {
-  titleEl.textContent = t('hud.title', { score }); // Write textContent/attributes only, never innerHTML
-  ui.host.lang = i18n.resolvedLanguage ?? i18n.language;
-  ui.host.dir = i18n.dir();
-});
-// Switch language: await i18n.changeLanguage('fr-CA');
-// Adopt updated same-GUID revision: await refreshUiLocalization(i18n, nextAsset);
-```
+Opt-in, fully offline, zero network requests, no global singleton: call `createUiLocalization(asset, { lng, onMissingKey })`, bind via `bindUiLocalization(ui, i18n, renderFn)` (updating `textContent`, `ui.host.lang`, and `ui.host.dir`), switch languages with `await i18n.changeLanguage(...)`, and adopt updated same-GUID assets with `await refreshUiLocalization(i18n, nextAsset)`. See [`ui-mount.ts`](../../packages/engine/examples/ui-mount.ts).
 
 - Declare the relative i18next JSON v4 file (`{ fallbackLng, defaultNS, resources }`, <= 1 MiB, <= 16 nesting levels) in `.ui.html.meta.json#importSettings.localization`.
 - Derive typed translation keys in the game project via `declare module 'i18next'` (`CustomTypeOptions`) from that JSON import.
 
 ### 8.3 Synchronous runtime inspection (`inspectUi`)
 
-Works identically on Browser DOM and Blitz (pass the live `BlitzUi` as `reader`); exposed on DevKit pages as `__forgeaxGameInspection.ui(request)`:
-
-```ts
-import { inspectUi } from '@forgeax/engine/ui';
-
-const snap = inspectUi(host.uiRoot, {
-  selector: 'button, [data-ui-part]',
-  styles: ['display', 'pointer-events', 'opacity', 'overflow-y'],
-  point: { x: 120, y: 80 }, // Optional logical viewport hit test
-  limit: 256,               // 1-512, default 256
-});
-// snap.value -> { nodes: [{ path, tag, attributes, text, source, rect, scroll, style, control }], focused, hit, truncated }
-```
+Works identically on Browser DOM and Blitz (pass the live `BlitzUi` as `reader`); exposed on DevKit pages as `__forgeaxGameInspection.ui(request)`. Call `inspectUi(host.uiRoot, { selector, styles, point, limit })` to receive `{ nodes: [{ path, tag, attributes, text, source, rect, scroll, style, control }], focused, hit, truncated }` (see [`ui-mount.ts`](../../packages/engine/examples/ui-mount.ts)).
 
 > `/shadow` segments in `path` cross open ShadowRoots. Paths are snapshot observations only, never retained handles.
 
 ### 8.4 Deterministic browser preview (`@forgeax/engine/ui/preview`)
 
-Captures `{ png, evidence }` only after every readiness gate passes (`viewport`, `deviceScale`, `fonts`, `resources`, `scenario`, `clock`, and empty `console`/`page`/`request` failure arrays):
-
-```ts
-import { captureUiPreview, createDomPartScenario, createUiPreviewSession } from '@forgeax/engine/ui/preview';
-
-const session = createUiPreviewSession({
-  guid,
-  readAsset: (id) => source.read(id),
-  root: previewRoot,
-  rect: { width: 1280, height: 720 },
-  scenario: createDomPartScenario({ requiredParts: ['root', 'score'] }),
-});
-const opened = await session.open();
-if (!opened.ok) throw opened.error;
-const captured = await captureUiPreview(session, browserAdapter);
-```
+Captures `{ png, evidence }` via `createUiPreviewSession({ guid, readAsset, root, rect, scenario: createDomPartScenario({ requiredParts }) })`, `session.open()`, and `captureUiPreview(session, browserAdapter)` only after every readiness gate passes (`viewport`, `deviceScale`, `fonts`, `resources`, `scenario`, `clock`, and empty `console`/`page`/`request` failure arrays). See [`packages/ui/README.md`](../../packages/ui/README.md).
 
 ---
 
@@ -394,13 +249,7 @@ Handle every `UiResult` failure by its closed `UiError.code` and machine-readabl
 
 ## 10. Verification checklist
 
-1. **Headless authoring validation**: `forgeax project check --json` reports project health and `uiAuthoringProfile` without parsing every `.ui.html`/`.ui.css` file; call async `validateUiAuthoring` directly in unit tests to catch HTML/CSS/hook diagnostics before launching a browser:
-   ```ts
-   import { validateUiAuthoring } from '@forgeax/engine/ui/authoring';
-
-   const res = await validateUiAuthoring({ sourcePath: 'hud.ui.html', html, css });
-   if (!res.ok) throw res.error; // inspect res.error.detail.diagnostics
-   ```
+1. **Headless authoring validation**: `forgeax project check --json` reports project health and `uiAuthoringProfile` without parsing every `.ui.html`/`.ui.css` file; call async `validateUiAuthoring({ sourcePath, html, css })` from `@forgeax/engine/ui/authoring` in unit tests to catch HTML/CSS/hook diagnostics (`res.error.detail.diagnostics`) before launching a browser.
 2. **Real interaction verification**: Run `forgeax project play <script> --require-ui --json` (add `--viewports` as needed) to verify real clicks produce actual UI state changes, inactive panels are unclickable and unfocusable, controls are not clipped, and `console`/`page` errors are zero. Do not treat raw HTML text presence as proof of working UI.
 3. **Clean disposal**: Verify stop, reload, and hot-update paths run `ui.dispose()` cleanly without leaking host nodes, timers, listeners, or font stylesheets.
 4. **3D coexistence**: Confirm clicks over non-interactive HUD areas reach the 3D scene, active modals block 3D clicks, and Pointer Lock behaves as intended.

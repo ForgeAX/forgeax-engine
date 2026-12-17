@@ -3,11 +3,14 @@ use core::ffi::CStr;
 use std::path::PathBuf;
 
 use crate::auxil::dxgi::result::HResult;
+use parking_lot::Mutex;
 use thiserror::Error;
 use windows::{
     core::{Interface, PCSTR, PCWSTR},
     Win32::Graphics::Direct3D::{Dxc, Fxc, ID3DBlob, D3D_SHADER_MACRO},
 };
+
+const MAX_POOLED_DXC_COMPILERS: usize = 16;
 
 pub(super) enum CompilerContainer {
     Fxc(CompilerFxc),
@@ -23,15 +26,86 @@ pub(super) struct CompilerFxc {
 pub(super) struct CompilerDynamicDxc {
     max_shader_model: wgt::DxcShaderModel,
     dxc_version: (u32, u32),
-    compiler: Dxc::IDxcCompiler3,
+    // Pool of independent `IDxcCompiler3` instances because DXC's `IDxcCompiler3::Compile`
+    // is not thread-safe on a single instance. MUST be declared BEFORE `dxc` so every COM
+    // interface is released before `dxcompiler.dll` is unloaded on Drop.
+    compilers: Mutex<Vec<Dxc::IDxcCompiler3>>,
     // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
     // Only needed when using dynamic linking.
-    _dxc: DxcLib,
+    dxc: DxcLib,
 }
 
 pub(super) struct CompilerStaticDxc {
     max_shader_model: wgt::DxcShaderModel,
-    compiler: Dxc::IDxcCompiler3,
+    compilers: Mutex<Vec<Dxc::IDxcCompiler3>>,
+}
+
+struct DxcCompilerLease<'a> {
+    pool: &'a Mutex<Vec<Dxc::IDxcCompiler3>>,
+    compiler: Option<Dxc::IDxcCompiler3>,
+}
+
+impl<'a> DxcCompilerLease<'a> {
+    fn acquire_dynamic(dynamic: &'a CompilerDynamicDxc) -> Result<Self, crate::DeviceError> {
+        let compiler = match dynamic.compilers.lock().pop() {
+            Some(existing) => existing,
+            None => dynamic.dxc.create_instance::<Dxc::IDxcCompiler3>()?,
+        };
+        Ok(Self {
+            pool: &dynamic.compilers,
+            compiler: Some(compiler),
+        })
+    }
+
+    #[cfg(static_dxc)]
+    fn acquire_static(static_dxc: &'a CompilerStaticDxc) -> Result<Self, crate::DeviceError> {
+        let compiler = match static_dxc.compilers.lock().pop() {
+            Some(existing) => existing,
+            None => unsafe {
+                dxc_create_instance::<Dxc::IDxcCompiler3>(|clsid, iid, ppv| {
+                    windows_core::HRESULT(mach_dxcompiler_rs::DxcCreateInstance(
+                        clsid.cast(),
+                        iid.cast(),
+                        ppv,
+                    ))
+                })?
+            },
+        };
+        Ok(Self {
+            pool: &static_dxc.compilers,
+            compiler: Some(compiler),
+        })
+    }
+
+    #[cfg(not(static_dxc))]
+    fn acquire_static(static_dxc: &'a CompilerStaticDxc) -> Result<Self, crate::DeviceError> {
+        let compiler = static_dxc
+            .compilers
+            .lock()
+            .pop()
+            .ok_or(crate::DeviceError::Unexpected)?;
+        Ok(Self {
+            pool: &static_dxc.compilers,
+            compiler: Some(compiler),
+        })
+    }
+
+    fn as_compiler(&self) -> &Dxc::IDxcCompiler3 {
+        self.compiler
+            .as_ref()
+            .expect("DXC compiler lease must be active")
+    }
+}
+
+impl Drop for DxcCompilerLease<'_> {
+    fn drop(&mut self) {
+        if let Some(compiler) = self.compiler.take() {
+            let mut guard = self.pool.lock();
+            if guard.len() < MAX_POOLED_DXC_COMPILERS {
+                guard.push(compiler);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -64,8 +138,8 @@ impl CompilerContainer {
         Ok(Self::DynamicDxc(CompilerDynamicDxc {
             max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
             dxc_version: (major, minor),
-            compiler,
-            _dxc: dxc,
+            compilers: Mutex::new(alloc::vec![compiler]),
+            dxc,
         }))
     }
 
@@ -84,7 +158,7 @@ impl CompilerContainer {
 
                 Ok(CompilerContainer::StaticDxc(CompilerStaticDxc {
                     max_shader_model: wgt::DxcShaderModel::V6_7,
-                    compiler,
+                    compilers: Mutex::new(alloc::vec![compiler]),
                 }))
             }
         }
@@ -198,16 +272,30 @@ impl CompilerContainer {
                 full_stage,
                 fxc,
             ),
-            CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
-            | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
-                device,
-                source,
-                source_name,
-                raw_ep,
-                stage_bit,
-                full_stage,
-                compiler,
-            ),
+            CompilerContainer::DynamicDxc(dynamic) => {
+                let lease = DxcCompilerLease::acquire_dynamic(dynamic)?;
+                compile_dxc(
+                    device,
+                    source,
+                    source_name,
+                    raw_ep,
+                    stage_bit,
+                    full_stage,
+                    lease.as_compiler(),
+                )
+            }
+            CompilerContainer::StaticDxc(static_dxc) => {
+                let lease = DxcCompilerLease::acquire_static(static_dxc)?;
+                compile_dxc(
+                    device,
+                    source,
+                    source_name,
+                    raw_ep,
+                    stage_bit,
+                    full_stage,
+                    lease.as_compiler(),
+                )
+            }
         }
     }
 }

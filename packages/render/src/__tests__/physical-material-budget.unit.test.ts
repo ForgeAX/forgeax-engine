@@ -1,289 +1,214 @@
-import type {
-  BindGroup,
-  BindGroupDescriptor,
-  BindGroupLayout,
-  Buffer,
-  RenderPipeline,
-  Sampler,
-  TextureView,
-} from '@forgeax/engine-rhi';
+import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { World } from '@forgeax/engine-ecs';
+import { STANDARD_PARALLAX_DISPLACEMENT_BIT, standardTextureMask } from '@forgeax/engine-shader';
+import { STANDARD_MATERIAL_PARAM_SCHEMA } from '@forgeax/engine-types';
+import { describe, expect, it } from 'vitest';
 import {
-  ShaderRegistry,
-  STANDARD_PIPELINE_PARAM_SCHEMA,
-  standardTextureMask,
-} from '@forgeax/engine-shader';
-import { derive, ok, STANDARD_MATERIAL_PARAM_SCHEMA } from '@forgeax/engine-types';
-import { expect, it } from 'vitest';
-import { STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES } from '../assembly/device-feature-admission';
-import { clusterViewLayoutEntries, FORWARD_SSR_VIEW_LAYOUT_ENTRIES } from '../environment/bindings';
+  deriveDeviceFeatureAdmission,
+  STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES,
+  STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES,
+  standardParallaxAdmission,
+  standardTransmissionAdmission,
+  transmissionBackdropAvailable,
+} from '../assembly/device-feature-admission';
+import {
+  materialSampledTextureBudget,
+  WEBGPU_MIN_SAMPLED_TEXTURES_PER_SHADER_STAGE,
+} from '../material-sampled-texture-budget';
 import { Materials } from '../materials';
-import {
-  buildBindGroupLayoutDescriptor,
-  buildPbrViewBglEntries,
-  omittedStandardMaterialBindings,
-  standardInputField,
-} from '../pbr-pipeline';
-import type { PipelineSpec } from '../pipeline-spec';
-import {
-  createPrimitiveBindGroup,
-  primitiveForPipeline,
-  projectPrimitiveReflectionLayout,
-  retainPipelinePrimitiveReflection,
-} from '../reflection/primitive-bindings';
+import { DEFAULT_STANDARD_PBR_SHADER_ID } from '../pbr-shader-ids';
+import { materialStandardTextureMask } from '../render-system-extract';
+import type { RhiAdapter } from './test-rhi-types.fixture';
 
-it('fits the cooked physical carrier, extended view and clustered SSAO in the device budget', () => {
-  const textureFields = new Set([
-    'baseColorTexture',
-    'metallicRoughnessTexture',
-    'normalTexture',
-    'emissiveTexture',
-    'occlusionTexture',
-    'clearcoatTexture',
-    'clearcoatRoughnessTexture',
-    'clearcoatNormalTexture',
-    'transmissionTexture',
-    'thicknessTexture',
-  ]);
-  const spec: PipelineSpec = {
-    shader: { id: 'sha256:physical-carrier', passKind: 'forward', variantSet: undefined },
-    attachments: { colorFormats: [], depthFormat: undefined, sampleCount: 1 },
-    geometry: { topology: 'triangle-list', vertexLayout: {} },
-    renderState: undefined,
-  };
-  const schema = STANDARD_MATERIAL_PARAM_SCHEMA.filter(
-    (field) => field.type !== 'texture2d' || textureFields.has(field.name),
-  );
-  const registry = new ShaderRegistry({ manifestUrl: undefined });
-  registry.installMaterialArtifact(spec.shader.id, {
-    // Captured cooked ABI: backdrop22 shares prefilterSampler18; sampler21 is absent.
-    source:
-      '@group(1) @binding(18) var shared: sampler; @group(1) @binding(22) var backdrop: texture_2d<f32>;',
-    paramSchema: schema,
+function createDummyTexture(assets: AssetRegistry) {
+  return assets
+    .create({
+      kind: 'texture',
+      format: 'rgba8unorm',
+      colorSpace: 'linear',
+      shape: { viewDimension: '2d', extent: { width: 1, height: 1 } },
+      mips: { kind: 'none' },
+      data: new Uint8Array([255, 255, 255, 255]),
+    })
+    .unwrap();
+}
+
+describe('Standard physical material sampled-texture budget', () => {
+  it('maintains ordered sampled-texture tiers across WebGPU minimum (16), transmission (21), and physical (30)', () => {
+    expect(WEBGPU_MIN_SAMPLED_TEXTURES_PER_SHADER_STAGE).toBe(16);
+    expect(STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES).toBe(21);
+    expect(STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES).toBe(30);
+    expect(transmissionBackdropAvailable(16)).toBe(false);
+    expect(transmissionBackdropAvailable(20)).toBe(false);
+    expect(transmissionBackdropAvailable(21)).toBe(true);
+    expect(transmissionBackdropAvailable(undefined)).toBe(true);
+
+    const probe = (limit: number) =>
+      deriveDeviceFeatureAdmission({
+        features: new Set() as RhiAdapter['features'],
+        limits: { maxSampledTexturesPerShaderStage: limit },
+      }).requiredLimits?.maxSampledTexturesPerShaderStage;
+
+    expect(probe(16)).toBeUndefined();
+    expect(probe(21)).toBe(21);
+    expect(probe(28)).toBe(28);
+    expect(probe(30)).toBe(30);
   });
-  const caps = { storageBuffer: true, extendedLighting: true, transmissionBackdrop: true };
-  const entries = [
-    ...buildPbrViewBglEntries(caps),
-    ...buildBindGroupLayoutDescriptor(spec, {
-      kind: 'pbr-material-merged',
-      registry,
-      caps,
-    }).entries,
-    ...clusterViewLayoutEntries(caps.storageBuffer),
-  ].filter((entry) => (entry.visibility & 2) !== 0);
-  expect(entries.filter((entry) => entry.sampler !== undefined).length).toBeLessThanOrEqual(16);
-  expect(entries.filter((entry) => entry.texture !== undefined).length).toBeLessThanOrEqual(
-    STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES,
-  );
-});
 
-it.each([
-  [16, false, false],
-  [21, false, true],
-  [27, true, true],
-] as const)('fits independent maps and clustered SSAO in the %i-texture profile', (limit, extendedLighting, transmissionBackdrop) => {
-  const caps = {
-    storageBuffer: true,
-    extendedLighting,
-    transmissionBackdrop,
-    projectorAvailable: transmissionBackdrop,
-  };
-  const spec: PipelineSpec = {
-    shader: { id: 'forgeax::default-standard-pbr', passKind: 'forward', variantSet: undefined },
-    attachments: { colorFormats: [], depthFormat: undefined, sampleCount: 1 },
-    geometry: { topology: 'triangle-list', vertexLayout: {} },
-    renderState: undefined,
-  };
-  const materialEntries = buildBindGroupLayoutDescriptor(spec, {
-    kind: 'pbr-material-merged',
-    caps,
-  }).entries;
-  const entries = [
-    ...buildPbrViewBglEntries(caps),
-    ...materialEntries,
-    ...clusterViewLayoutEntries(caps.storageBuffer),
-  ].filter((entry) => (entry.visibility & 2) !== 0);
-  expect(entries.filter((entry) => entry.texture !== undefined).length).toBeLessThanOrEqual(limit);
-  expect(entries.filter((entry) => entry.sampler !== undefined).length).toBeLessThanOrEqual(16);
-  // Removing unavailable transmission maps must never renumber the new maps or IBL.
-  const fullEntries = buildBindGroupLayoutDescriptor(spec, {
-    kind: 'pbr-material-merged',
-    materialParamSchema: STANDARD_PIPELINE_PARAM_SCHEMA,
-  }).entries;
-  const backdropTextureBinding = derive(STANDARD_PIPELINE_PARAM_SCHEMA).userRegionBindingEnd + 7;
-  expect(materialEntries).toEqual(
-    fullEntries.filter(
-      (entry) =>
-        transmissionBackdrop || ![11, 12, 13, 14, backdropTextureBinding].includes(entry.binding),
-    ),
-  );
-});
+  it('fits authored independent maps with clearcoat in the physical device budget', () => {
+    const material = Materials.standard({
+      staticSwitches: { clearcoat: true },
+      baseColor: [1, 1, 1, 1],
+      metallicTexture: 1,
+      roughnessTexture: 2,
+      alphaTexture: 3,
+      clearcoat: 1,
+      clearcoatTexture: 4,
+    });
+    const names = new Set(material.parameters?.map((parameter) => parameter.name));
+    const schema = STANDARD_MATERIAL_PARAM_SCHEMA.filter((field) => names.has(field.name));
+    expect(schema.filter((field) => field.type === 'texture2d').map((field) => field.name)).toEqual(
+      expect.arrayContaining([
+        'metallicTexture',
+        'roughnessTexture',
+        'alphaTexture',
+        'clearcoatTexture',
+      ]),
+    );
 
-it('fits the complete integer Cluster transport and Standard maps in WebGL2 sixteen textures', () => {
-  const caps = {
-    storageBuffer: false,
-    extendedLighting: false,
-    transmissionBackdrop: false,
-    projectorAvailable: false,
-  };
-  const spec: PipelineSpec = {
-    shader: { id: 'forgeax::default-standard-pbr', passKind: 'forward', variantSet: undefined },
-    attachments: { colorFormats: [], depthFormat: undefined, sampleCount: 1 },
-    geometry: { topology: 'triangle-list', vertexLayout: {} },
-    renderState: undefined,
-  };
-  const cluster = clusterViewLayoutEntries(false);
-  expect(cluster.find((entry) => entry.binding === 30)?.texture?.sampleType).toBe('uint');
-  expect(cluster.map((entry) => entry.binding)).toEqual([30, 33]);
-  const reflectionEntries: GPUBindGroupLayoutEntry[] = [];
-  projectPrimitiveReflectionLayout(
-    {
-      createBindGroupLayout(descriptor) {
-        reflectionEntries.push(...descriptor.entries);
-        return ok({} as BindGroupLayout);
-      },
-    },
-    {} as BindGroupLayout,
-    [],
-    0b111,
-  );
-  expect(
-    reflectionEntries.filter((entry) => entry.texture !== undefined).map((entry) => entry.binding),
-  ).toEqual([32]);
-  const entries = [
-    ...buildPbrViewBglEntries(caps),
-    ...buildBindGroupLayoutDescriptor(spec, { kind: 'pbr-material-merged', caps }).entries,
-    ...cluster,
-    ...reflectionEntries,
-  ];
-  // GLES allocates one texture-slot namespace across both shader stages.
-  const stockTextures = entries.filter((entry) => entry.texture !== undefined);
-  expect(stockTextures).toHaveLength(13);
-  // The portable Forward SSR pair shares the sixteen-slot GLES namespace.
-  expect(stockTextures.length + FORWARD_SSR_VIEW_LAYOUT_ENTRIES.length).toBeLessThanOrEqual(16);
-  expect(
-    entries.filter((entry) => entry.texture !== undefined && entry.visibility === 1),
-  ).toHaveLength(1);
-  expect(buildPbrViewBglEntries(caps).some((entry) => [5, 6].includes(entry.binding))).toBe(false);
-});
-
-it('keeps texture bindings owned by non-Standard shaders even when their names match', () => {
-  expect([
-    ...omittedStandardMaterialBindings(['transmissionTexture', 'thicknessTexture'], false, false),
-  ]).toEqual([]);
-});
-
-it('follows actual cooked backdrop binding declarations independently of program names', () => {
-  const fields = [
-    'baseColorTexture',
-    'metallicRoughnessTexture',
-    'normalTexture',
-    'emissiveTexture',
-    'occlusionTexture',
-    'transmissionTexture',
-    'thicknessTexture',
-  ];
-  expect([...omittedStandardMaterialBindings(fields, true, false, false, [18, 22])]).toEqual([21]);
-  expect([...omittedStandardMaterialBindings(fields, true, false, false, [18, 21, 22])]).toEqual(
-    [],
-  );
-});
-
-it('fits authored independent maps with clearcoat in the physical device budget', () => {
-  const material = Materials.standard({
-    staticSwitches: { clearcoat: true },
-    baseColor: [1, 1, 1, 1],
-    metallicTexture: 1,
-    roughnessTexture: 2,
-    alphaTexture: 3,
-    clearcoat: 1,
-    clearcoatTexture: 4,
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const t1 = createDummyTexture(assets);
+    const t2 = createDummyTexture(assets);
+    const t3 = createDummyTexture(assets);
+    const t4 = createDummyTexture(assets);
+    const handle = assets
+      .create(
+        Materials.standard({
+          baseColor: [1, 1, 1, 1],
+          metallicTexture: t1,
+          roughnessTexture: t2,
+          alphaTexture: t3,
+          clearcoat: 1,
+          clearcoatTexture: t4,
+        }),
+      )
+      .unwrap();
+    const budget16 = materialSampledTextureBudget(world, assets, Number(handle), 16);
+    expect(budget16).toBeDefined();
+    expect(budget16?.required).toBeLessThanOrEqual(WEBGPU_MIN_SAMPLED_TEXTURES_PER_SHADER_STAGE);
+    expect(budget16?.transmission).toBe('none');
+    expect(budget16?.conflicts).toEqual([]);
   });
-  const names = new Set(material.parameters?.map((parameter) => parameter.name));
-  const schema = STANDARD_MATERIAL_PARAM_SCHEMA.filter((field) => names.has(field.name));
-  const spec: PipelineSpec = {
-    shader: { id: 'budget::standard-physical', passKind: 'forward', variantSet: undefined },
-    attachments: { colorFormats: [], depthFormat: undefined, sampleCount: 1 },
-    geometry: { topology: 'triangle-list', vertexLayout: {} },
-    renderState: undefined,
-  };
-  const caps = { storageBuffer: true, extendedLighting: true, transmissionBackdrop: true };
-  const entries = [
-    ...buildPbrViewBglEntries(caps),
-    ...buildBindGroupLayoutDescriptor(spec, {
-      kind: 'pbr-material-merged',
-      materialParamSchema: schema,
-      caps,
-    }).entries,
-    ...clusterViewLayoutEntries(caps.storageBuffer),
-  ].filter((entry) => (entry.visibility & 2) !== 0);
-  expect(schema.filter((field) => field.type === 'texture2d').map((field) => field.name)).toEqual(
-    expect.arrayContaining([
-      'metallicTexture',
-      'roughnessTexture',
-      'alphaTexture',
-      'clearcoatTexture',
-    ]),
-  );
-  expect(entries.filter((entry) => entry.sampler !== undefined).length).toBeLessThanOrEqual(16);
-  expect(entries.filter((entry) => entry.texture !== undefined).length).toBeLessThanOrEqual(
-    STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES,
-  );
-});
 
-it('selects the shared normal input from authored presence, with normal taking precedence', () => {
-  const mask = (names: string[]) =>
-    standardTextureMask(names.map((name) => ({ name, type: 'texture2d' as const })));
-  expect(standardInputField('normalTexture', mask(['bumpTexture']))).toBe('bumpTexture');
-  expect(standardInputField('normalTexture', mask(['normalTexture', 'bumpTexture']))).toBe(
-    'normalTexture',
-  );
-  expect(standardInputField('normalTexture', 0)).toBe('normalTexture');
-  expect(standardInputField('normalTexture', undefined)).toBe('normalTexture');
-  expect(standardInputField('baseColorTexture', mask(['bumpTexture']))).toBe('baseColorTexture');
-});
+  it('admits shared transmission within the 16-texture portable budget and reports split-scalar conflicts', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const t1 = createDummyTexture(assets);
+    const t2 = createDummyTexture(assets);
 
-it('keeps IBL intact when shared storage extends the material user region', () => {
-  expect([
-    ...omittedStandardMaterialBindings(
-      ['height', 'weights', 'images'],
-      false,
-      true,
-      false,
-      undefined,
-      8,
-    ),
-  ]).toEqual([14]);
-});
+    const sharedGlass = assets
+      .create(
+        Materials.standard({
+          baseColor: [1, 1, 1, 1],
+          transmission: 0.9,
+          roughness: 0.1,
+        }),
+      )
+      .unwrap();
+    expect(materialSampledTextureBudget(world, assets, Number(sharedGlass), 16)).toEqual({
+      limit: 16,
+      required: 16,
+      transmission: 'shared',
+      conflicts: [],
+      parallax: 'none',
+    });
+    expect(materialSampledTextureBudget(world, assets, Number(sharedGlass), 21)).toEqual({
+      limit: 21,
+      required: 21,
+      transmission: 'dedicated',
+      conflicts: [],
+      parallax: 'none',
+    });
 
-it('projects only the occupied reflection slots for each primitive layout', () => {
-  const issued: BindGroupDescriptor[] = [];
-  const device = {
-    createBindGroupLayout: () => ok({} as BindGroupLayout),
-    createBindGroup: (descriptor: BindGroupDescriptor) => {
-      issued.push(descriptor);
-      return ok({} as BindGroup);
-    },
-  };
-  const layout = {} as BindGroupLayout;
-  const geometry = createPrimitiveBindGroup(device, { layout, entries: [] }).unwrap();
-  const reflection = {
-    prefilterView: {} as TextureView,
-    prefilterSampler: {} as Sampler,
-    intensityBuffer: {} as Buffer,
-  };
-  for (const mask of [1, 2, 3, 4, 5, 6, 7]) {
-    const pipeline = {} as RenderPipeline;
-    retainPipelinePrimitiveReflection(
-      pipeline,
-      projectPrimitiveReflectionLayout(device, layout, [], mask),
+    // Adding split metallic/roughness textures occupies the shared host pairs on 16-texture devices.
+    const conflictingGlass = assets
+      .create(
+        Materials.standard({
+          baseColor: [1, 1, 1, 1],
+          transmission: 0.9,
+          metallicTexture: t1,
+          roughnessTexture: t2,
+        }),
+      )
+      .unwrap();
+    const budget16 = materialSampledTextureBudget(world, assets, Number(conflictingGlass), 16);
+    expect(budget16?.transmission).toBe('exceeded');
+    expect(budget16?.required).toBe(STANDARD_PBR_REQUIRED_SAMPLED_TEXTURES);
+    expect(budget16?.conflicts.length).toBeGreaterThan(0);
+
+    const budget21 = materialSampledTextureBudget(world, assets, Number(conflictingGlass), 21);
+    expect(budget21?.transmission).toBe('dedicated');
+    expect(budget21?.conflicts).toEqual([]);
+  });
+
+  it('downgrades parallax to normal-mapping only when shared transmission reclaims the metallic pair at 16 textures', () => {
+    const parallaxMask =
+      standardTextureMask([{ name: 'displacementTexture', type: 'texture2d' }]) +
+      STANDARD_PARALLAX_DISPLACEMENT_BIT;
+    const transmissiveParallax = {
+      surfaceModel: 'standard' as const,
+      materialShaderId: DEFAULT_STANDARD_PBR_SHADER_ID,
+      paramSnapshot: { transmission: 0.8 },
+      standardTextureMask: parallaxMask,
+    };
+    expect(standardTransmissionAdmission(transmissiveParallax, 16)).toEqual({ kind: 'shared' });
+    expect(standardParallaxAdmission(transmissiveParallax, 16)).toBe('normal-mapping');
+    expect(standardTransmissionAdmission(transmissiveParallax, 21)).toEqual({ kind: 'dedicated' });
+    expect(standardParallaxAdmission(transmissiveParallax, 21)).toBe('parallax');
+
+    const opaqueParallax = {
+      surfaceModel: 'standard' as const,
+      materialShaderId: DEFAULT_STANDARD_PBR_SHADER_ID,
+      paramSnapshot: undefined,
+      standardTextureMask: parallaxMask,
+    };
+    expect(standardParallaxAdmission(opaqueParallax, 16)).toBe('parallax');
+  });
+
+  it('tracks independent authored map presence via standardTextureMask', () => {
+    const mask = (names: string[]) =>
+      standardTextureMask(names.map((name) => ({ name, type: 'texture2d' as const })));
+    const bumpOnly = mask(['bumpTexture']);
+    const normalAndBump = mask(['normalTexture', 'bumpTexture']);
+    const empty = mask([]);
+    expect(empty).toBe(0);
+    expect(bumpOnly).not.toBe(0);
+    expect(normalAndBump & bumpOnly).toBe(bumpOnly);
+    expect(normalAndBump).not.toBe(bumpOnly);
+  });
+  it('enforces Wave E Tier-1 sparse @group(1) texture + sampler budget against device limits', () => {
+    const mat = Materials.standard({
+      staticSwitches: { clearcoat: true },
+      baseColor: [1, 1, 1, 1],
+      baseColorTexture: 1,
+      normalTexture: 2,
+      metallicTexture: 3,
+      roughnessTexture: 4,
+      clearcoat: 1,
+      clearcoatTexture: 5,
+      clearcoatRoughnessTexture: 6,
+      clearcoatNormalTexture: 7,
+      iridescence: 1,
+      iridescenceTexture: 8,
+      iridescenceThicknessTexture: 9,
+    });
+    const mask = materialStandardTextureMask(
+      mat.parameters,
+      DEFAULT_STANDARD_PBR_SHADER_ID,
+      mat.values ?? {},
     );
-    const first = primitiveForPipeline(device, pipeline, geometry, reflection);
-    expect(issued.at(-1)?.entries.map((entry) => entry.binding)).toEqual(
-      [32, 33, 34].filter((_, i) => mask & (1 << i)),
-    );
-    const changed = { ...reflection, prefilterSampler: {} as Sampler };
-    expect(primitiveForPipeline(device, pipeline, geometry, changed) === first).toBe(
-      (mask & 2) === 0,
-    );
-  }
+    expect(mask).not.toBe(0);
+    expect(STANDARD_PHYSICAL_REQUIRED_SAMPLED_TEXTURES).toBe(30);
+  });
 });

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { decodeSnapshot } from '../../fxem';
 import { EDGE_SHARP } from '../../mesh';
 import { type JournalEntry, type Model, model } from '../../model';
-import * as exact from '../index';
+import * as exact from '..';
 import { BREP_LIMITS } from '../types';
 
 /** Closed replay table: a journal entry names an op and plain parameters; unknown ops fail loudly. */

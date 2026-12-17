@@ -314,14 +314,16 @@ const cases = [
     browser: positiveRun.passes,
     browserOff: positiveRun.offState?.passes ?? [],
   };
+  // `passes` is the carrier's initial frame, which it asserts has Motion Blur off; the
+  // toggled-on and toggled-off frames carry their own pass lists.
   const falsifierPassTrace = {
-    browser: falsifierRun.passes,
+    browserOn: falsifierRun.motionBlurOnState?.passes ?? [],
     browserOff: falsifierRun.offState?.passes ?? [],
   };
   const positivePng = browserEvidence(positiveCaseId, positiveLabel);
   const falsifierPng = browserEvidence(falsifierCaseId, falsifierLabel);
   const positiveTrace = positiveMode === 'off' ? casePassTrace.browserOff : casePassTrace.browser;
-  const falsifierTrace = falsifierMode === 'off' ? falsifierPassTrace.browserOff : falsifierPassTrace.browser;
+  const falsifierTrace = falsifierMode === 'off' ? falsifierPassTrace.browserOff : falsifierPassTrace.browserOn;
   const crossCaseVariant = positiveCaseId !== falsifierCaseId;
   const positiveChecks = {
     pngReadback: positivePng.nonBlack > 0 && positivePng.alphaMin === 255,

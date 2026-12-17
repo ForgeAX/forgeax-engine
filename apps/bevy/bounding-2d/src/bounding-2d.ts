@@ -1,5 +1,5 @@
 
-import type { DebugDrawShapes } from '@forgeax/engine-debug-draw';
+import type { DebugDrawShapes } from '@forgeax/engine-render/debug-draw';
 import type { World } from '@forgeax/engine-ecs';
 import { box2, circle2, ray2, vec3 } from '@forgeax/engine-math';
 import { Camera, MeshFilter, MeshRenderer, orthographic } from '@forgeax/engine-render';

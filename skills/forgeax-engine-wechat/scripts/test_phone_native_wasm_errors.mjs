@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { observeNativeWasmErrors } from './phone_native_wasm_errors.js';
 
-const imports = { './wgpu_wasm_bg.js': {} };
+const imports = { './render_wasm_bg.js': {} };
 function result(exports = {}) {
   return { instance: { exports: Object.freeze({
     rhiwgpuqueue_submit() {}, rhiwgpuqueue_writeBuffer() {},

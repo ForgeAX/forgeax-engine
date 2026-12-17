@@ -65,8 +65,6 @@ export async function runSplitLevelBenchmark(
       renderQueuedMs,
       renderStallReason,
       renderGraphCompiles,
-      renderPipelineCreations,
-      rhiCommands,
       publicationBytes,
     } = detail;
     submittedPhases.set(frameId, phase);
@@ -84,8 +82,6 @@ export async function runSplitLevelBenchmark(
       renderQueuedMs,
       renderStallReason,
       renderGraphCompiles,
-      renderPipelineCreations,
-      rhiCommands,
       publicationBytes,
     });
   };
@@ -343,24 +339,12 @@ export function inspectSplitLifecycle(report, profile) {
           renderQueuedMs: frame?.renderQueuedMs,
           renderStallReason: frame?.renderStallReason,
           graphCompiles: frame?.renderGraphCompiles,
-          pipelineCreations: frame?.renderPipelineCreations,
-          bindGroupCreates: frame?.rhiCommands?.bindGroupCreates,
-          bufferCreates: frame?.rhiCommands?.bufferCreates,
-          textureCreates: frame?.rhiCommands?.textureCreates,
         };
       }),
     ),
   );
-  const creation = selections.filter(
-    (value) =>
-      ![
-        value.graphCompiles,
-        value.pipelineCreations,
-        value.bindGroupCreates,
-        value.bufferCreates,
-        value.textureCreates,
-      ].every((count) => count === 0),
-  );
+  // Graph compiles are the only creation count a submitted frame carries.
+  const creation = selections.filter((value) => value.graphCompiles !== 0);
   const budget = profile.budgets;
   const expectedCopies = profile.streetBlock.residentInactiveCopies;
   const checks = [

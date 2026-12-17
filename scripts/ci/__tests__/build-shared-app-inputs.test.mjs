@@ -119,8 +119,8 @@ test('catalog-only recovery ignores the inherited consumer manifest and omits se
       engineShaderManifest: 'shared-app-inputs/shaders/manifest.json',
     });
     assert.deepEqual(
-      readFileSync(join(output, 'compiler', 'wgpu_wasm_bg.wasm')),
-      readFileSync(join(repoRoot, 'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm')),
+      readFileSync(join(output, 'compiler', 'render_wasm_bg.wasm')),
+      readFileSync(join(repoRoot, 'packages/render-wasm/pkg/render_wasm_bg.wasm')),
       'shader output carries the exact producer compiler bytes',
     );
     assert.ok(existsSync(join(output, 'compiler', 'provenance.json')));

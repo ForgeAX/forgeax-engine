@@ -411,11 +411,12 @@ describe('unified CLI', () => {
       'engine',
       'help',
       'model',
+      'native',
       'preview',
       'profile',
       'project',
       'rhi',
-      'sdk',
+      'xr',
     ]);
     expect(nodes.every((node) => !('children' in node))).toBe(true);
 
@@ -712,6 +713,29 @@ describe('unified CLI', () => {
     ]);
     // The candidate was read; the missing baseline is reported by its own path.
     expect(compared).toMatchObject({
+      ok: false,
+      error: { code: 'artifact-read-failed', detail: { path: baseline } },
+    });
+  });
+
+  it('routes rhi diff with positional candidate tape and --compare baseline path', async () => {
+    const root = await fixtureRoot();
+    const candidate = join(root, 'candidate.rhitape');
+    await writeFile(candidate, 'not a tape');
+    const baseline = join(root, 'baseline.rhitape');
+    const diffed = await runUnifiedCli([
+      'rhi',
+      'diff',
+      '--root',
+      root,
+      '--compare',
+      baseline,
+      '--mae-threshold',
+      '0.02',
+      candidate,
+      '--json',
+    ]);
+    expect(diffed).toMatchObject({
       ok: false,
       error: { code: 'artifact-read-failed', detail: { path: baseline } },
     });

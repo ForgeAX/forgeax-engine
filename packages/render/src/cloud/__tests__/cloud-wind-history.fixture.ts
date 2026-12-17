@@ -1,15 +1,15 @@
-import type { Buffer, RhiRenderPipelineOps, Texture } from '@forgeax/engine-rhi';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   readbackTexturePixels,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../../scripts/test/byte-equality.mjs';
+import * as webgpu from '../../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../../scripts/test/webgpu-test-harness';
+import type { Buffer, RhiRenderPipelineOps, Texture } from '../../__tests__/test-rhi-types.fixture';
 import { cloudKernelVertex, loadCloudKernel } from './cloud-mode0-kernels.fixture';
 
 // Exact binary16 inputs and an independent meter-space wind displacement oracle.
@@ -76,7 +76,8 @@ struct CloudHistoryProbeParams { lanes:array<vec4f,11> }
         vertex: { module, entryPoint: 'vs_main', buffers: [] },
         fragment: { module, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
       })
-      .unwrap() as import('@forgeax/engine-rhi').RenderPipeline & RhiRenderPipelineOps;
+      .unwrap() as import('../../__tests__/test-rhi-types.fixture').RenderPipeline &
+      RhiRenderPipelineOps;
     const group1 = device
       .createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
@@ -163,18 +164,8 @@ struct CloudHistoryProbeParams { lanes:array<vec4f,11> }
       );
       expect(work).toBeDefined();
       if (!work) throw new Error('Missing production cloud history kernel probe');
-      const replayAdapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const replayDevice = (
-        await replayAdapter.requestDevice(
-          replayDeviceRequest(tape, replayAdapter.features, replayAdapter.limits),
-        )
-      ).unwrap();
-      const replay = (
-        await openReplay(tape, {
-          device: replayDevice,
-          createShaderModule: webgpu.createShaderModule,
-        })
-      ).unwrap();
+      const replayDevice = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+      const replay = (await openReplay(tape, replayDevice)).unwrap();
       try {
         const inspected = (
           await replay.inspectWork(work.workIndex, ['pipeline', 'bindings', 'pixels'])

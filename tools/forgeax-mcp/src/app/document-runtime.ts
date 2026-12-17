@@ -1,4 +1,4 @@
-import type { FrontendFrame } from '@forgeax/engine-host/platform';
+import type { FrontendFrame } from '@forgeax/engine-devkit/host/platform';
 import { App, type McpUiHostContext } from '@modelcontextprotocol/ext-apps';
 import { AppBridge, PostMessageTransport } from '@modelcontextprotocol/ext-apps/app-bridge';
 import { APP_VERSION, TRANSPORT_TOOL } from '../contract';

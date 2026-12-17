@@ -4,9 +4,9 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { signedDistance } from '../../src/brep/query/distance.ts';
-import { sectionByPlane } from '../../src/brep/query/section.ts';
-import { silhouette } from '../../src/brep/query/silhouette.ts';
+import { signedDistance } from '../../src/brep/query.ts';
+import { sectionByPlane } from '../../src/brep/query.ts';
+import { silhouette } from '../../src/brep/query.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { PART_PALETTE, paletteAt } from '../brep-kit/colors.ts';

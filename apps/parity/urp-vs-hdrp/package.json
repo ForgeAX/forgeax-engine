@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Standard direct-vs-clustered pixel-parity fixture. Renders the same scene (≤4 PointLight) twice through one Standard pipeline with different closed lighting lanes and exposes window.__captureLeft / __captureRight for scripts/bench/pixel-parity.mjs. AC-22: ε ≤ 0.001 ≤4 lights subset.",
+  "description": "Standard direct-vs-clustered pixel-parity fixture. Renders the same scene (\u22644 PointLight) twice through one Standard pipeline with different closed lighting lanes and exposes window.__captureLeft / __captureRight for scripts/bench/pixel-parity.mjs. AC-22: \u03b5 \u2264 0.001 \u22644 lights subset.",
   "exports": {
     ".": {
       "types": "./dist/main.d.ts",
@@ -38,7 +38,7 @@
       },
       "gate": {
         "enabled": false,
-        "reason": "no package-level binary gate; AC-22 ε ≤ 0.001 enforced via scripts/bench/pixel-parity.mjs Standard lanes target"
+        "reason": "no package-level binary gate; AC-22 \u03b5 \u2264 0.001 enforced via scripts/bench/pixel-parity.mjs Standard lanes target"
       },
       "spike-report": {
         "enabled": false,
@@ -50,8 +50,6 @@
     "@forgeax/engine-app": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",

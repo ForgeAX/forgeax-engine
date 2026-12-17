@@ -5,11 +5,10 @@ import {
   DepthOfField,
   DepthOfFieldSideValue,
 } from '@forgeax/engine-render';
-import { rhi as webgl } from '@forgeax/engine-rhi-wgpu';
 import { registerPropagateTransforms } from '@forgeax/engine-scene';
 import { expect, it, vi } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { createDepthOfFieldScene } from './depth-of-field-scene.fixture';
 
 it.each([
@@ -32,18 +31,15 @@ it.each([
   const countTaa = () =>
     compilation?.mock.calls.filter(([descriptor]) => descriptor.code.includes('fn fs_taa_resolve('))
       .length;
-  const host = await constructRuntimeRendererHost(
-    canvas,
-    {
-      ...(backend === 'wgpu-webgl2' ? { rhi: webgl } : {}),
-      standardProfile: {
-        ...DEFAULT_STANDARD_PROFILE,
-        renderPath,
-        ambientOcclusion: { enabled: false },
-      },
+  const host = await createKernelCompatRenderer(canvas, {
+    renderBackend: backend === 'wgpu-webgl2' ? 'webgl2' : 'webgpu',
+    standardProfile: {
+      ...DEFAULT_STANDARD_PROFILE,
+      renderPath,
+      ambientOcclusion: { enabled: false },
     },
-    { shaderManifestUrl: '/shaders/manifest.json' },
-  );
+    bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+  });
   if (!host.ok) {
     compilation?.mockRestore();
     throw host.error;

@@ -1,7 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { World } from '@forgeax/engine/ecs';
-import { pickTile } from '@forgeax/engine/picking';
 import { Tilemap } from '@forgeax/engine/render/authoring';
+import { pickTile } from '@forgeax/engine/runtime/picking';
 import { propagateTransforms, Transform } from '@forgeax/engine/scene';
 import { defineFeature } from '../../lab/feature';
 

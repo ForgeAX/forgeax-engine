@@ -42,7 +42,6 @@ import {
 } from './compute/job';
 import { SKIN_INFLUENCES, tsSkinBackend } from './compute/skin-ts';
 import { atan2, hypot3 } from './dmath';
-import { type DraftFace, draftFace, draftInputs } from './draft';
 import {
   degenerateGeometry,
   failedPrecondition,
@@ -51,7 +50,6 @@ import {
   modelingError,
   modelingFailure,
 } from './errors';
-import { triangleCount } from './face-triangles';
 import { type ClipReport, type ExportReport, exportMesh, type NormalMode } from './finish';
 import { encodeCompactedSnapshot, encodeSnapshot } from './fxem';
 import { type Axis, faceCentroid, faceNormal, facePoints, type Tuple3 } from './geom';
@@ -91,6 +89,7 @@ import {
   type PoseCode,
   type PoseReport,
   type PoseReportOptions,
+  rigStopReport,
   silhouetteFill,
 } from './pose-report';
 import type { Point2 } from './primitives';
@@ -130,9 +129,8 @@ import {
   solveLinear,
 } from './rig-loops';
 import { buildRigManifest, type RigManifest } from './rig-manifest';
-import { type FaceSelector, sel } from './selectors';
-import { SurfaceQuery } from './shrinkwrap';
-import { rigStopReport } from './stops';
+import { type FaceSelector, sel, triangleCount } from './selectors';
+import { type DraftFace, draftFace, draftInputs, SurfaceQuery } from './shell';
 
 export type { Affine, Angles } from './affine';
 export { finite } from './rig-kernel';

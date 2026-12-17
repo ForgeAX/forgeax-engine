@@ -1,7 +1,6 @@
 import { expect, it } from 'vitest';
-import { cloudShadowProjectionFor } from '../../../record/view-topology';
 import type { ExtractedCloudLayer } from '../../extract';
-import { viewCloudShadowProjection } from '../shadow';
+import { cloudShadowProjectionFor, viewCloudShadowProjection } from '../shadow';
 import { cloudShadowSpatialLayout } from '../shadow-spatial-layout';
 
 it.each([

@@ -21,7 +21,6 @@ import {
   startPluginAsset,
 } from '@forgeax/engine/plugin';
 import { MeshFilter, Skylight } from '@forgeax/engine/render';
-import { rhi } from '@forgeax/engine/rhi-null';
 import { Transform, worldDespawnScene } from '@forgeax/engine/scene';
 import { createRuntimePackOptions, prepareRuntimePackDelivery } from './runtime-packs';
 
@@ -57,7 +56,6 @@ export async function open() {
     await createApp(
       canvas,
       {
-        rhi,
         plugins: [createToolApiPlugin()],
         assetCatalog: createCatalogSource({ entries: [] }),
         runtimePacks: options,

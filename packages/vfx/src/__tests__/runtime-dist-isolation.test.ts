@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
@@ -45,6 +45,23 @@ function dependencyNames(manifest: unknown): readonly string[] {
   return dependencies === undefined ? [] : Object.keys(record(dependencies));
 }
 
+function entrySource(entry: string): string {
+  const seen = new Set<string>();
+  function collect(path: string): string {
+    if (seen.has(path)) return '';
+    seen.add(path);
+    const source = readFileSync(path, 'utf8');
+    const dependencies = ts.preProcessFile(source, true, true).importedFiles;
+    return [
+      source,
+      ...dependencies
+        .filter(({ fileName }) => fileName.startsWith('.'))
+        .map(({ fileName }) => collect(resolve(dirname(path), fileName))),
+    ].join('\n');
+  }
+  return collect(entry);
+}
+
 function identifiers(source: string): readonly string[] {
   const names = new Set<string>();
   const visit = (node: ts.Node): void => {
@@ -59,7 +76,6 @@ const runtimeForbiddenDependencies = [
   '@forgeax/engine-vfx-compiler',
   '@forgeax/engine-shader-compiler',
   '@forgeax/engine-naga',
-  '@forgeax/engine-render',
   '@forgeax/engine-rhi',
 ];
 
@@ -91,11 +107,13 @@ describe('VFX runtime/compiler physical boundary', () => {
   });
 
   it('keeps compiler and device symbols out of the built runtime entry', () => {
-    const runtimeDist = readFileSync(resolve(vfxRoot, 'dist', 'index.mjs'), 'utf8');
+    const runtimeDist = entrySource(resolve(vfxRoot, 'dist', 'index.mjs'));
     const runtimeDeclarations = readFileSync(resolve(vfxRoot, 'dist', 'index.d.ts'), 'utf8');
     const compilerDist = readFileSync(resolve(compilerRoot, 'dist', 'index.mjs'), 'utf8');
 
-    expect(runtimeDist).not.toMatch(/engine-vfx-compiler|shader-compiler|engine-naga/);
+    expect(runtimeDist).not.toMatch(
+      /engine-vfx-compiler|shader-compiler|engine-naga|@forgeax\/engine-(?:rhi|render)/,
+    );
     for (const name of ['RenderFeature', 'Renderer', 'RenderGraph', 'GPUDevice', 'RhiDevice'])
       expect(identifiers(runtimeDist)).not.toContain(name);
     expect(runtimeDeclarations).not.toMatch(/engine-vfx-compiler|shader-compiler|engine-naga/);
@@ -117,6 +135,7 @@ describe('VFX runtime/compiler physical boundary', () => {
 
     expect(runtimeSource).not.toMatch(/engine-vfx-compiler|engine-shader-compiler|engine-naga/);
     expect(compilerSource).not.toMatch(/engine-ecs|engine-render|engine-rhi/);
-    expect(runtimeSource).not.toMatch(/import\s*\(.*compiler|import\s*\(.*naga/s);
+    const runtimeImports = ts.preProcessFile(runtimeSource, true, true).importedFiles;
+    for (const { fileName } of runtimeImports) expect(fileName).not.toMatch(/compiler|naga/);
   });
 });

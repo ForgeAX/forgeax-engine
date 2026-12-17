@@ -20,7 +20,7 @@
 //        reads the player's CollidingEntities for an armed sensor = a hit.
 //
 // main.ts spawns 1-3 Guardians at GUARDIAN_SPAWNS positions (clear of Cores and
-// the Portal path) and marks both entities state-scoped (despawnOnExit Play).
+// the Portal path) and marks both entities owned by the current Play run.
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
@@ -91,7 +91,7 @@ function guardianMaterial(): MaterialAsset {
 
 /**
  * Spawn one Guardian (body + attack sensor) at a planar position. Returns both
- * entities so main.ts marks them state-scoped (despawnOnExit Play).
+ * entities so main.ts marks them owned by the current Play run.
  *
  * The body rests at GUARDIAN_HALF_TOTAL so the capsule sits cleanly on the
  * ground (y=0 top). The Guardian starts in patrol mode at waypoint 0.

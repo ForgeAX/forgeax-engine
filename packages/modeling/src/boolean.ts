@@ -5,7 +5,7 @@ import {
   rustMeshBooleanOpFull,
   rustMeshEncodeFxem,
   rustMeshExtractFaces,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { fullOpErrorToModelingError } from './bevel';
 import { jobTriangles, TS_BACKEND_IDENTITY, tsBackend } from './compute/boolean-ts';
 import {
@@ -13,7 +13,6 @@ import {
   type ComputeBackend,
   type ComputeLocation,
   type ComputePolicy,
-  computeCacheKey,
   DEFAULT_WORK_BUDGET,
   type FaceProvenance,
   runComputeJob,
@@ -613,61 +612,13 @@ export function booleanOp(
   if (effectivePolicy === 'native' && context.native === undefined) {
     return nativeCapabilityUnavailable();
   }
-  if (context.native !== undefined && effectivePolicy !== 'ts') {
-    return runInjectedNativeBoolean(
-      mesh,
-      operation,
-      operand,
-      options,
-      attribution,
-      context,
-      diagnostics,
-    );
-  }
-  const faceMap: number[] = [];
-  const targetSynced =
-    'faces' in operand ? syncTsToRust(mesh, { domain: 'face', ids: faceMap }) : syncTsToRust(mesh);
-  if (!targetSynced.ok) return targetSynced;
-  const targetStore = targetSynced.value;
-  let operandStore: RustEditMeshStore | undefined;
-  let operandFaces: number[] | undefined;
-  try {
-    if ('faces' in operand) {
-      operandFaces = [];
-      for (const f of operand.faces) {
-        const rf = faceMap[f];
-        if (rf !== undefined) operandFaces.push(rf);
-      }
-    } else {
-      const opSynced = syncTsToRust(operand.mesh);
-      if (!opSynced.ok) return opSynced;
-      operandStore = opSynced.value;
-    }
-    const cacheInputs =
-      'faces' in operand
-        ? [encodeSnapshot(mesh), new Uint8Array(new Uint32Array(operandFaces ?? []).buffer)]
-        : [encodeSnapshot(mesh), encodeSnapshot(operand.mesh)];
-    const cacheKey = computeCacheKey(
-      { kind: 'boolean', inputs: cacheInputs, params: { operation, tolerance: context.tolerance } },
-      TS_BACKEND_IDENTITY,
-    );
-    const res = booleanFullOnRustStore(
-      targetStore,
-      operandStore,
-      operation,
-      options,
-      attribution,
-      context,
-      diagnostics,
-      operandFaces,
-      cacheKey,
-    );
-    if (!res.ok) return res;
-    const copied = syncRustToTs(targetStore, mesh);
-    if (!copied.ok) return copied;
-    return res;
-  } finally {
-    operandStore?.dispose();
-    targetStore.dispose();
-  }
+  return runInjectedNativeBoolean(
+    mesh,
+    operation,
+    operand,
+    options,
+    attribution,
+    context,
+    diagnostics,
+  );
 }

@@ -1,13 +1,12 @@
 import { encodePng } from '@forgeax/engine-image/png';
 import { halfFloat } from '@forgeax/engine-math';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
-import { linearChannelToSrgb, ok } from '@forgeax/engine-types';
+import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
+import { linearChannelToSrgb } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { base64Bytes } from './helpers/forward-gtao-capture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { PHYSICAL_SKY_IBL_SIZE, verifyPhysicalSkyIbl } from './helpers/physical-sky-ibl';
 
 it.each([
@@ -20,25 +19,22 @@ it.each([
   canvas.width = PHYSICAL_SKY_IBL_SIZE.width;
   canvas.height = PHYSICAL_SKY_IBL_SIZE.height;
   document.body.append(canvas);
-  const recorder = attachRecorder(backend === 'webgpu' ? webgpu : wgpu).unwrap();
+  const recording = recordKernelDevice(canvas, backend);
   let signalLoss: (() => void) | undefined;
-  const created = await constructRuntimeRendererHost(canvas, {
-    rhi: recorder.backend.rhi,
-    rhiInstrumentation: {
+  const created = await createKernelCompatRenderer(canvas, {
+    ...recording.options,
+    deviceFaults: {
       deviceLost: () =>
         new Promise((resolve) => {
           signalLoss = () => {
-            recorder.deviceLost();
             resolve({ reason: 'unknown', message: 'host-injected sky IBL recovery' });
           };
         }),
-      resolveSurfaceDevice: (device) =>
-        ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
     },
   });
   if (!created.ok) {
     canvas.remove();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     throw created.error;
   }
   const save = (name: string, bytes: Uint8Array) =>
@@ -47,11 +43,22 @@ it.each([
       base64Bytes(bytes),
       'base64',
     );
+  // Recovery replaces the kernel's device and recorder; delegate through a proxy
+  // so verifyPhysicalSkyIbl always targets the active recorder.
+  const activeRecorder = new Proxy({} as RecorderAttachment, {
+    get(_target, property) {
+      const current = recording.recorder;
+      const member = Reflect.get(current, property, current);
+      return typeof member === 'function' ? member.bind(current) : member;
+    },
+  });
   try {
+    const initialized = await created.value.initialization;
+    if (!initialized.ok) throw initialized.error;
     expect(created.value.renderer.inspect().capabilities.backendKind).toBe(backend);
     await verifyPhysicalSkyIbl(
       created.value.renderer,
-      recorder,
+      activeRecorder,
       save,
       async (name, capture) => {
         const rgba = new Uint8Array(capture.width * capture.height * 4),
@@ -89,14 +96,14 @@ it.each([
           attempt < 100 && created.value.renderer.state() !== 'device-lost';
           attempt++
         )
-          await new Promise((resolve) => setTimeout(resolve, 0));
+          await new Promise((resolve) => setTimeout(resolve, 10));
         expect(created.value.renderer.state()).toBe('device-lost');
         expect((await created.value.renderer.recover()).ok).toBe(true);
       },
     );
   } finally {
     expect((await created.value.renderer.dispose()).ok).toBe(true);
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     canvas.remove();
   }
 });

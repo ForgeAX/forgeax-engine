@@ -1,5 +1,5 @@
-import { ok } from '@forgeax/engine-rhi';
 import type { CatalogDelta } from '@forgeax/engine-types';
+import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { AssetRegistry } from '../asset-registry';
 import { createCatalogSource } from '../catalog-source';

@@ -42,35 +42,31 @@ export interface VfxInstanceOptions<Values extends VfxValueMap> {
   readonly channels?: readonly ParticleChannelSource[];
 }
 
-export interface VfxInstanceCommitOptions {
+interface VfxInstanceCommitOptions {
   readonly seed: number;
   readonly tick: number;
 }
 
-export interface VfxReplayInput<Values extends VfxValueMap> {
+interface VfxInstanceStep<Values extends VfxValueMap> {
   readonly seed: number;
   readonly tick: number;
   readonly generation: number;
   readonly sequence: number;
-  readonly fingerprint: string;
-  readonly payload: Uint8Array;
   readonly values: Values;
   readonly channelInputs: readonly VfxChannelInput[];
   readonly droppedCount: number;
 }
 
-export interface VfxInstanceCommit<Values extends VfxValueMap> {
-  readonly seed: number;
-  readonly tick: number;
-  readonly generation: number;
-  readonly sequence: number;
-  readonly values: Values;
+export interface VfxReplayInput<Values extends VfxValueMap> extends VfxInstanceStep<Values> {
+  readonly fingerprint: string;
+  readonly payload: Uint8Array;
+}
+
+export interface VfxInstanceCommit<Values extends VfxValueMap> extends VfxInstanceStep<Values> {
   readonly parameterBlock: Uint8Array;
   readonly canonicalPayload: Uint8Array;
   readonly replayInput: VfxReplayInput<Values>;
   readonly patchCount: number;
-  readonly channelInputs: readonly VfxChannelInput[];
-  readonly droppedCount: number;
 }
 
 export interface VfxInstanceError {

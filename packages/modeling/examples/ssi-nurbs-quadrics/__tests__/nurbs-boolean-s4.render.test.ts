@@ -1,12 +1,12 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { booleanSolids } from '../../../src/brep/boolean.ts';
+import { booleanSolids } from '../../../src/brep/ops.ts';
 import { cylinder } from '../../../src/brep/build.ts';
 import { measure } from '../../../src/brep/measure.ts';
 import { quadrangulate } from '../../../src/brep/quad.ts';
-import { sweep } from '../../../src/brep/sweep.ts';
+import { sweep } from '../../../src/brep/build.ts';
 import { tessellate } from '../../../src/brep/tessellate.ts';
-import { transformShape } from '../../../src/brep/transform.ts';
+import { transformShape } from '../../../src/brep/build.ts';
 import { validate } from '../../../src/brep/validate.ts';
 import { meshVolume } from '../../../src/geom.ts';
 import { asPolyMesh } from '../../brep-kit/mesh-scene.ts';

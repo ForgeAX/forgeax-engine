@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { readEngineTemplates } from '../../__tests__/engine-shader-templates.dawn.fixture';
-import { VIEW_UNIFORM_BYTES } from '../../record/view-ubo';
+
+const VIEW_UNIFORM_BYTES = 1408;
 
 const SIZE = 4;
 const STRIDE = 256;

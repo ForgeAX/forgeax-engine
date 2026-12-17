@@ -1,97 +1,18 @@
 # `@forgeax/engine-runtime`
 
-## Water local fluid assembly
+## Contract
 
-The existing Water Scene plugin reconciles `WaterFluidSimulation` components
-into the Scene-local `WaterSystem.fluid` owner. It resolves the specified Body
-generation, saved recipe version and the recipe's ordinary `impulseNoiseGuid`
-dependency; there is no game-side noise loader or parallel RT registry.
-The component's explicit `waveFoamCenterM` joins the same input snapshot as the
-solver transform. Water retains its submitted outer-frame history; Render derives
-the material mapping from that producer rather than a second authored mapping.
-`WaterSceneStatus.waterFluidFailures` reports source-owned, code-discriminated
-admission failures. Render extracts one frame-shared simulation and acknowledges
-queued inputs only after complete graph submission. CPU query and buoyancy
-inputs do not acquire visual RT data. See the [Water entry](../water/README.md#local-fluid-simulation).
-
-## Water River Native collision lifecycle
-
-Runtime keeps a source-owned River's accepted Water snapshot and Native collision
-paired. A saved collision disable or re-enable commits only after the matching
-Native receipt publishes; an empty retirement receipt is required to accept a
-disable, and preparation/admission failures leave the previous River active for
-retry. A material or source-version rebind with unchanged collision geometry
-and full Scene matrix retains the accepted Bake and Native receipt. Replacing
-the River with another Water Body kind requires removing `WaterBodyInstance`,
-waiting for Native source retirement, and then mounting the replacement. See
-the [Water Scene lifecycle contract](../water/README.md#scene-and-material-status).
-
-Durable cold Bake admission requires a loaded `/2` recipe with both its exact
-grid and direct solver-normal textures. Each loaded texture's handle, GUID,
-AssetRegistry revision and value must agree with the recipe pair; the normal
-descriptor also retains its accepted format and basis. The source Body GUID,
-collision-geometry projection and complete Scene matrix must match the current
-River. A historical source Body generation remains valid across a generation
-bump when that geometry and matrix are unchanged; a live capture must match its
-captured Body generation and `sourceFrame`. `/1` remains readable but cannot
-authorize cold publication. Worker completion is supported, while
-feature-texture readback and River Bake publication remain pending because
-those bytes stay receiver-local; capture requests return structured unavailable
-errors. These lineage checks qualify Bake inputs, while visual and selected R8
-acceptance remain separate gates.
-
-`publishWaterRiverBake` captures the exact loaded solver-normal texture version
-with its decoded `/2` grid. `waterSceneRiverBakeNormalTexture` exposes it only
-after that paired Bake becomes the accepted query source; the last accepted
-texture stays readable while a replacement waits for its Native receipt.
-Runtime disposes accepted and candidate texture snapshots when their Bake or
-Water Scene is retired.
-
-## Water fixed-step buoyancy
-
-Gameplay systems use the exported `WaterSceneReconcile`, `WaterContactProbes`,
-`WaterBuoyancy` and `WaterBuoyancyCompletion` ordering tokens for the installed
-Water boundaries. These are the same source-owned sets used by Runtime;
-diagnostic system names do not provide ordering identity. Register application
-systems with `defineSystem`, retain that token for removal, and order fixed
-motion through Physics's `PhysicsSync` and `PhysicsSimulation` tokens.
-
-The existing Water Scene plugin installs `waterBuoyancy` after
-`physicsSyncBackend` and before `physicsStepSimulation`. `WaterPontoonSet`
-binds one ordinary dynamic root body to relative centers or live descendant
-sockets. Physics owns mass, COM, inertia, native point forces and the last
-completed sensor roster; Water owns candidate queries and the synchronous
-source formulas. Presentation matrices never supply a force application point.
-Relative anchors retain signed scale. Socket world centers include the
-descendant hierarchy, while coefficient inputs use the immediate-parent-local
-socket position. The root itself is not a descendant socket.
-An enabled participant without Physics reports `buoyancy-physics-unsupported`.
-Participant cache and disabled wet-state lifetimes are defined in the Water contract.
-
-`WaterBuoyancy.asyncEnabled`, `WaterPontoonSet.useAsyncPath` and an available
-Worker solver select async Water. The same fixed-step owner submits detached
-Water inputs before integration and consumes completed outputs after
-`physicsCollisionSync`. It validates task/root/source generations before
-publishing state or events, retains cancelled native readers until acknowledgement,
-and exposes bounded current/next/alpha selection in `WaterBuoyancyState.async`.
-The backend results clock owns the cutoff; wave query time remains a separate
-input. The synchronous path remains available per participant. Explicit gameplay
-motion commands run after Physics sync and before `waterBuoyancy`, so the force
-snapshot observes the accepted reset/launch pose.
-Changing one root to synchronous cancels only that root's pending tasks. The
-shared solver stays alive while any enabled root opts into async and is released
-when no enabled async roots remain, independently of their query order.
-
-Read `WATER_BUOYANCY_RESOURCE` (`WaterBuoyancyState`) for the complete point
-traces and admitted force events. `splashWakeEvents` publish only after
-`physicsCollisionSync` confirms the exact step and root generation. A VFX
-consumer keeps the event's completed source step and specified Water body
-generation. See the [Water contract](../water/README.md) and
-[R4–R5 app](../../apps/water/r5-gpu-mesh-async-pontoons/README.md).
-
-> [!IMPORTANT]
-> A render tape establishes submitted GPU work and resources. It cannot prove
-> buoyancy forces or sensor candidates; retain the full fixed-step traces too.
+- **Owns** Renderer assembly: from explicit host inputs it selects a backend and services
+  and returns a Renderer (`createKernelRenderer`, `createKernelCompatRenderer`). It reads
+  no bundler metadata and no process environment; tool and platform adapters supply
+  those inputs, and `pnpm check:runtime-boundaries` holds the line.
+- **Entries** are the `exports` of [package.json](package.json): `.` and `./picking`;
+  `./internal/*` serves other Engine packages. Games import through `@forgeax/engine`.
+- **Failures** a caller can expect return a structured `Result` with the closed
+  `RhiErrorCode` and `AssetErrorCode` unions re-exported here.
+- **Below** are topic notes in the order they were added, not a reading order. Start from
+  [Render happy path](#render-happy-path) and
+  [Host entry and frame evidence](#host-entry-and-frame-evidence).
 
 This file documents the Runtime ownership unit. Game authors install the
 umbrella `@forgeax/engine` package and use its public facades, such as
@@ -573,6 +494,39 @@ transport failure. The message labels both attempted backends. Missing WebGPU
 alone does not establish that a WebView cannot run the game. Verify the actual
 host with both backend paths, completed frames, and pixel readback.
 
+The Runtime-selected WebGL2 backend has two executors for the same physical
+command stream. `webgl2Executor: 'render-wasm'` (default) replays it inside
+`render-wasm` in one crossing per frame. `webgl2Executor: 'rhi'` replays it through
+RHI calls. An injected RHI, submit or frame-boundary instrumentation, and timestamp
+timing on a device that supports it keep the RHI executor, because their owners
+observe RHI calls. `KernelRuntimeRenderer.kernelBackendKind` reports the executor
+that actually runs; state it with any WebGL2 profile or capture. The `render-wasm`
+executor has no external-pipeline or light-function binding, no per-frame
+`texture_external` slot resolver, and no RHI Debug capture; select
+`webgl2Executor: 'rhi'` for light-function atlases, `texture_external` material
+slots, or a capture. `webgl2-kernel-executor.browser.test.ts` holds both executors
+to the same canvas pixels on a moving shadowed scene, and
+`webgl2-kernel-executor-resources.browser.test.ts` covers imported external
+textures and in-place index updates on both.
+
+A browser canvas (`HTMLCanvasElement`, or the `OffscreenCanvas` a Worker presents
+to) defaults to `deviceOwner: 'kernel'`: the in-WASM Rust kernel creates the device on
+WebGPU or WebGL2 and presents to the canvas itself, as the native kernel does for its
+window. That renderer has no `RhiDevice` (`KernelRuntimeRenderer.device` is absent).
+It reports device loss, presents Display P3, imports video sources, returns device
+validation errors from the frame that raised them and, on WebGPU, exposes
+`nativeDevice()` and imports a caller `GPUTexture`. A `texture_external` slot samples the
+kernel's copy of its source as an ordinary 2D texture. IES profiles, cooked cookies and
+light-function atlases are kernel resources baked by an ordinary graph pass. `gpuPassTiming`
+times each executed pass with the kernel's own timestamp queries, and `inspect().capabilities`
+reports the kernel's device. Two inputs
+stay at their fallback there: a cookie without a cooked mip chain is identity, and a
+light function with a `texture_external` parameter uses its disabled brightness.
+`deviceOwner: 'rhi'`, an injected `rhi`, `rhiInstrumentation` or
+`webgl2Executor: 'rhi'` selects the route where an `RhiDevice` is created and lent to
+the kernel. `kernel-owned-device.browser.test.ts` holds the kernel-owned device to the
+RHI executor's canvas pixels on both backends.
+
 Always diagnose the final structured error rather than matching the word
 “WebGPU”. Inspect `.code`, `.expected`, `.hint`, and nested backend causes. Asset,
 shader, Pack, permission-policy, and application bootstrap failures belong to
@@ -588,13 +542,13 @@ source and package tests; they are not individual install requirements.
 | Need | Canonical package | Example imports |
 |:--|:--|:--|
 | Transforms and hierarchy | public `@forgeax/engine/scene` (physical owner `@forgeax/engine-scene`) | `Transform`, `GlobalTransform`, `ChildOf`, `scenePlugin` |
-| Joint binding | public `@forgeax/engine/skinning` (physical owner `@forgeax/engine-skinning`) | `Skin`, `resolveSkinJoints` |
+| Joint binding | public `@forgeax/engine/geometry/skinning` (physical owner `@forgeax/engine-geometry/skinning`) | `Skin`, `resolveSkinJoints` |
 | Graph playback | public `@forgeax/engine/animation` (physical owner `@forgeax/engine-animation`) | `AnimationPlayer`, `animationPlugin` |
 | Render vocabulary and frame interpretation | public `@forgeax/engine/render` (physical owner `@forgeax/engine-render`) | `Camera`, `MeshFilter`, `MeshRenderer`, `DirectionalLight`, `Materials`, `Renderer` |
 
 ```ts
 import { GlobalTransform, scenePlugin, Transform } from '@forgeax/engine/scene';
-import { Skin } from '@forgeax/engine/skinning';
+import { Skin } from '@forgeax/engine/geometry/skinning';
 import { animationPlugin, AnimationPlayer } from '@forgeax/engine/animation';
 import { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 
@@ -610,7 +564,7 @@ void [Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer];
 ```mermaid
 flowchart LR
   Scene["scene"] --> App["app host"]
-  Skinning["skinning"] --> App
+  Skinning["geometry/skinning"] --> App
   Animation["animation"] --> App
   Render["render vocabulary and frame interpreter"] --> Runtime["runtime host assembly"]
   Runtime --> App
@@ -629,7 +583,7 @@ shader publication in parallel and forks its own verified catalog into the
 ordinary Renderer assembly. Device startup remains at the App commit boundary.
 The internal `createPublicationAssets` entry waits for catalog readiness before
 returning the source AssetRegistry. See the
-[App execution contract](../app/README.md#execution-tiers).
+[App execution contract](../app/README.md#worker-execution).
 
 ### Planar water capture
 
@@ -667,3 +621,5 @@ targets share this entry; no native package is imported by Runtime. The Host own
 resize and window lifetime, including a replacement `resolveRecoveryCanvas` target.
 
 `createRenderer(canvas, { dynamicGeometryMeshBudgetBytes })` forwards the retained mesh budget to the Render lifecycle. The default is 64 MiB and the bounded maximum is 512 MiB; invalid values return the existing structured construction failure. Inspect `dynamicGeometry.meshBytes` and `maxMeshBytes` to compare use and configured capacity.
+
+See the [picking entry](src/picking/README.md) for `@forgeax/engine/runtime/picking`.

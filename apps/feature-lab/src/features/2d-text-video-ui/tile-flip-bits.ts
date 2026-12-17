@@ -1,4 +1,4 @@
-import { decodeTileBits, encodeTileBits } from '@forgeax/engine/graphics-extras';
+import { decodeTileBits, encodeTileBits } from '@forgeax/engine/geometry';
 import { defineFeature } from '../../lab/feature';
 
 export default defineFeature({

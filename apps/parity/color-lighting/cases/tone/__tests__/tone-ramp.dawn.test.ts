@@ -15,7 +15,7 @@ import {
   TONEMAP_REINHARD,
 } from '@forgeax/engine-render';
 import type { Renderer } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { drawReadyFrame } from '../../../../../../scripts/test/ready-render-frame.mjs';
 import { Transform } from '@forgeax/engine-scene';
@@ -127,7 +127,9 @@ async function captureMode(mode: (typeof TONE_REQUIRED_MODES)[number]): Promise<
   let renderer: Renderer;
   let assets: AssetRegistry;
   try {
-    const created = await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: ENGINE_MANIFEST_URL });
+    const created = await createKernelCompatRenderer(canvas, {
+      bundler: { shaderManifestUrl: ENGINE_MANIFEST_URL },
+    });
     if (!created.ok) throw created.error;
     ({ renderer, assets } = created.value);
   } finally {

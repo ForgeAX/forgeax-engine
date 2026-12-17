@@ -36,7 +36,7 @@ subpackage precedes any read from it.
 ## Packaged native graphics initialization
 
 `createWechatWgpuHost(source, path, surfaces)` implements the native contract owned
-by `wgpu-wasm/native-host`. `source` provides actual wx filesystem operations and
+by `render-wasm/native-host`. `source` provides actual wx filesystem operations and
 WXWebAssembly; `path` is an immutable package-relative `.wasm` or `.wasm.br` path.
 For Brotli, `readCompressedFile` supplies decompressed integrity bytes while
 WXWebAssembly instantiates the exact compressed path. The adapter refuses this
@@ -65,7 +65,7 @@ The [generated-binding regression](src/__tests__/webgl-status-consumer.test.ts)
 checks the real imports, wasm-bindgen's strict boolean conversion, delayed fence
 status refresh, completion enums and preservation of unrelated values and failures.
 
-Generate the binding through `wgpu-wasm/native-build`; do not edit wasm-bindgen
+Generate the binding through `render-wasm/native-build`; do not edit wasm-bindgen
 output in game code. Simulator initialization, native fence completion and pixels
 have been exercised. This boundary alone does not qualify full game/asset/UI boot.
 The [WASM consumer regression](src/__tests__/wasm-consumer.test.ts) drives actual
@@ -102,7 +102,7 @@ const platform = createWechatPlatform({
 
 Call before creating auxiliary canvases, or pass the already-owned main native canvas
 as the second argument. Canvas identity is retained without a DOM constructor check.
-The narrow consumed native shape is defined in [native.ts](src/native.ts).
+The narrow consumed native shape is defined in [wasm.ts](src/wasm.ts).
 
 | Boundary | Behavior |
 |:--|:--|
@@ -331,7 +331,7 @@ retirement. Custom Hosts use that same composition and lifecycle.
 No native Context or audio subscriptions are created until a clip, listener or
 other audio operation needs native nodes. The platform binding owns the Context,
 touch-resume, visibility and available interruption subscriptions; the existing
-[Web Audio owner](../audio-webaudio/README.md) owns decoding, cache, buses and
+[Web Audio owner](../audio/src/webaudio/README.md) owns decoding, cache, buses and
 source/panner/gain nodes. Destroy removes subscriptions, retires those owners and
 closes the native Context. Native failures preserve their cause through `onError`;
 pending transitions are fenced after disposal. A failed resume can be retried by

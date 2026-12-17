@@ -5,13 +5,14 @@
 //   4. `scene.fogNode` (WGSLNodeBuilder-compiled HDR depth fog pass, zero approximation)
 //   5. `RenderPipeline` with real 3-pass `SMAANode` + horizon-based `GTAONode` (zero approximation)
 
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
+import { compileDirectTslPostGraph } from '../direct/direct-tsl-post-compiler';
 import {
   BoxGeometry,
   Color,
   DataTexture,
   DirectionalLight,
+  FogExp2,
   Mesh,
   MeshPhysicalMaterial,
   MeshStandardMaterial,
@@ -26,7 +27,28 @@ import {
   UnsignedByteType,
   WebGPURenderer,
 } from '../index';
-import { color, fog, mrt, rangeFogFactor, step, uv, vec3, vec4 } from '../tsl';
+import {
+  cameraPosition,
+  color,
+  exp,
+  float,
+  fog,
+  length,
+  max,
+  mix,
+  mrt,
+  oneMinus,
+  pass,
+  positionView,
+  positionViewDirection,
+  positionWorld,
+  rangeFogFactor,
+  saturate,
+  step,
+  uv,
+  vec3,
+  vec4,
+} from '../tsl';
 
 function sampleRgba(
   pixels: Uint8Array,
@@ -51,7 +73,6 @@ function createDirectRenderer(size: number): WebGPURenderer {
     forgeax: {
       mode: 'direct-kernel',
       headless: true,
-      backend: { rhi: webgpuRhi, createShaderModuleImmediate },
     },
   });
   renderer.setSize(size, size, false);
@@ -78,6 +99,7 @@ async function renderScreenToRgba(
   renderer: WebGPURenderer,
   scene: Scene,
   camera: PerspectiveCamera,
+  post?: unknown,
 ): Promise<Uint8Array> {
   const r = renderer as unknown as {
     readyDirect: () => {
@@ -95,7 +117,7 @@ async function renderScreenToRgba(
     ) => unknown;
   };
   const host = r.readyDirect();
-  const opts = r.buildDirectRenderOptions(host, scene, camera);
+  const opts = r.buildDirectRenderOptions(host, scene, camera, post);
   const rb = await host.renderAndReadback(scene, camera, opts);
   return rb.pixels;
 }
@@ -333,6 +355,126 @@ describe('Three.js Direct-Kernel Tail Parity (Dawn WebGPU)', () => {
         `near=${JSON.stringify(nearPx)} far=${JSON.stringify(farPx)}`,
       ).toBeGreaterThan(140);
       expect(farPx[2]).toBeGreaterThan(farPx[0] + 40);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  it('evaluates positionWorld directional + height scene.fogNode accurately far from world origin', {
+    timeout: 60000,
+  }, async () => {
+    const size = 128;
+    const renderer = createDirectRenderer(size);
+
+    try {
+      await renderer.init();
+      renderer.clearCompatibilityDiagnostics();
+
+      const scene = new Scene();
+      scene.background = new Color(0x000000);
+
+      // Camera placed far from origin (500, 5, 500) so unpatched quad-origin v_positionWorld
+      // would erroneously evaluate ~707m of fog on the 8m foreground box.
+      const camX = 500;
+      const camY = 5;
+      const camZ = 500;
+      const camera = new PerspectiveCamera(55, 1, 0.1, 6000);
+      camera.position.set(camX, camY, camZ);
+      camera.lookAt(camX, camY, camZ - 100);
+      camera.updateMatrixWorld(true);
+
+      const fogStart = 20.0;
+      const fogDensity = 0.015;
+      const toFrag = positionWorld.sub(cameraPosition);
+      const fDist = length(toFrag);
+      const distEff = max(fDist.sub(fogStart), float(0.0));
+      const fHeight = float(0.25).add(
+        float(0.75).mul(exp(max(positionWorld.y, float(0.0)).mul(-0.08))),
+      );
+      const fFactor = saturate(oneMinus(exp(distEff.mul(fogDensity).mul(fHeight).negate())));
+      (scene as unknown as { fogNode: unknown }).fogNode = fog(vec3(0.1, 0.35, 0.8), fFactor);
+
+      // Left: near unlit red box at 8m (< fogStart=20m) -> MUST stay pure red (zero fog).
+      const nearMat = new MeshStandardMaterial({
+        color: 0x000000,
+        emissive: 0xff0000,
+        emissiveIntensity: 1.0,
+      });
+      const nearBox = new Mesh(new BoxGeometry(3.2, 3.2, 0.2), nearMat);
+      nearBox.position.set(camX - 2.6, camY, camZ - 8);
+
+      // Right lower: far low unlit red box at 120m, y=2 -> strong blue height fog.
+      const farLowBox = new Mesh(new BoxGeometry(36, 36, 0.5), nearMat);
+      farLowBox.position.set(camX + 26, 2, camZ - 120);
+
+      // Right upper: far high unlit red box at 120m, y=42 -> weaker fog due to positionWorld.y height falloff.
+      const farHighBox = new Mesh(new BoxGeometry(36, 28, 0.5), nearMat);
+      farHighBox.position.set(camX + 26, 42, camZ - 120);
+
+      scene.add(nearBox, farLowBox, farHighBox);
+
+      const pixels = await renderScreenToRgba(renderer, scene, camera);
+      const report = renderer.inspectDirectKernel()?.compatibility;
+      expect(report?.droppedBuckets ?? 0).toBe(0);
+      expect(report?.degradedBuckets ?? 0).toBe(0);
+      expect(report?.approximatedBuckets ?? 0).toBe(0);
+
+      const nearPx = sampleRgba(pixels, size, Math.round(0.22 * size), Math.round(0.5 * size));
+      const farLowPx = sampleRgba(pixels, size, Math.round(0.72 * size), Math.round(0.54 * size));
+      const farHighPx = sampleRgba(pixels, size, Math.round(0.72 * size), Math.round(0.22 * size));
+      const skyPx = sampleRgba(pixels, size, 4, 4);
+
+      // Near box must stay pure red (zero origin-distance fog contamination).
+      expect(nearPx[0], `near=${JSON.stringify(nearPx)}`).toBeGreaterThanOrEqual(245);
+      expect(nearPx[2], `near=${JSON.stringify(nearPx)}`).toBeLessThanOrEqual(8);
+
+      // Far low box must show strong blue fog.
+      expect(
+        farLowPx[2],
+        `farLow=${JSON.stringify(farLowPx)} farHigh=${JSON.stringify(farHighPx)}`,
+      ).toBeGreaterThan(150);
+      expect(farLowPx[0]).toBeLessThan(185);
+
+      // Far high box must have noticeably weaker fog than far low box (proving height falloff).
+      expect(
+        farHighPx[0],
+        `farLow=${JSON.stringify(farLowPx)} farHigh=${JSON.stringify(farHighPx)}`,
+      ).toBeGreaterThan(farLowPx[0] + 15);
+      expect(farHighPx[2]).toBeLessThan(farLowPx[2] - 15);
+
+      // Cleared sky (Reverse-Z d == 0.0) must remain pure black.
+      expect(skyPx[0]).toBeLessThanOrEqual(2);
+      expect(skyPx[2]).toBeLessThanOrEqual(2);
+
+      // Verify positionView + positionViewDirection fogNode compiles & renders cleanly on GPU.
+      const viewFogFactor = saturate(
+        positionView.z.negate().div(80.0).mul(positionViewDirection.z.abs().max(0.5)),
+      );
+      (scene as unknown as { fogNode: unknown }).fogNode = fog(
+        mix(vec3(0.1, 0.2, 0.3), vec3(0.3, 0.4, 0.5), float(0.5)),
+        viewFogFactor,
+      );
+      await renderScreenToRgba(renderer, scene, camera);
+      const report2 = renderer.inspectDirectKernel()?.compatibility;
+      expect(report2?.droppedBuckets ?? 0).toBe(0);
+
+      // Verify scene.fogNode takes precedence over scene.fog AND flows into PostProcessing/RenderPipeline.
+      scene.fog = new FogExp2(0x00ff00, 0.05);
+      (scene as unknown as { fogNode: unknown }).fogNode = fog(vec3(0.1, 0.35, 0.8), fFactor);
+      const sp = pass(scene, camera);
+      const tslPostGraph = compileDirectTslPostGraph(
+        sp.getTextureNode('output').mul(vec4(1.0, 1.0, 1.0, 1.0)),
+        scene,
+        camera,
+      );
+      expect(tslPostGraph).toBeDefined();
+      const ppPx = await renderScreenToRgba(renderer, scene, camera, { tslPostGraph });
+      const ppNearPx = sampleRgba(ppPx, size, Math.round(0.22 * size), Math.round(0.5 * size));
+      const ppFarLowPx = sampleRgba(ppPx, size, Math.round(0.72 * size), Math.round(0.54 * size));
+      expect(ppNearPx[0], `ppNear=${JSON.stringify(ppNearPx)}`).toBeGreaterThanOrEqual(245);
+      expect(ppNearPx[1], `ppNear=${JSON.stringify(ppNearPx)}`).toBeLessThanOrEqual(10);
+      expect(ppFarLowPx[2], `ppFarLow=${JSON.stringify(ppFarLowPx)}`).toBeGreaterThan(150);
+      expect(ppFarLowPx[2]).toBeGreaterThan(ppFarLowPx[1] + 20);
     } finally {
       renderer.dispose();
     }

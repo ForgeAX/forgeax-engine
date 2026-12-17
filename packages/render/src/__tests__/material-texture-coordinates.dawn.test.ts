@@ -1,6 +1,6 @@
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
-import { derive } from '@forgeax/engine-types';
+import { derive, type MaterialTextureCoordinates } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import coordinatesSource from '../../../shader/src/texture-coordinates.wgsl?raw';
 import { generateParameterModule } from '../../../shader-compiler/src/material/cook';
 import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
@@ -13,9 +13,31 @@ import {
   GPU_BUFFER_USAGE_MAP_READ,
   GPU_BUFFER_USAGE_UNIFORM,
 } from '../gpu-usage';
-import { writeMaterialTextureCoordinateRecord } from '../material-texture-coordinates';
-import { buildPipelineForMaterialShader } from '../pipeline-builder';
 import { deriveTextureUvScale } from '../render-data';
+
+function writeMaterialTextureCoordinateRecord(
+  target: Float32Array,
+  offset: number,
+  source: MaterialTextureCoordinates | undefined,
+  physicalScale?: readonly [number, number],
+): void {
+  const transform = source?.transform;
+  const physical = physicalScale ?? source?.physicalUvScale;
+  const rotation = transform?.rotation ?? 0;
+  target[offset] = transform?.offset?.[0] ?? 0;
+  target[offset + 1] = transform?.offset?.[1] ?? 0;
+  target[offset + 2] = transform?.scale?.[0] ?? 1;
+  target[offset + 3] = transform?.scale?.[1] ?? 1;
+  target[offset + 4] = source?.set ?? 0;
+  target[offset + 5] = rotation;
+  target[offset + 6] = physical?.[0] ?? 1;
+  target[offset + 7] = physical?.[1] ?? 1;
+  const angle = Math.fround(rotation);
+  target[offset + 8] = Math.cos(angle);
+  target[offset + 9] = Math.sin(angle);
+  target[offset + 10] = transform?.scroll?.[0] ?? 0;
+  target[offset + 11] = transform?.scroll?.[1] ?? 0;
+}
 
 it.each([
   false,
@@ -79,21 +101,19 @@ it.each([
       })
       .unwrap();
     const view = device.createTextureView(output, {}).unwrap();
-    const pipeline = buildPipelineForMaterialShader(
-      'cpu-uv-coefficients',
-      { source, paramSchema: [] },
-      {
-        device,
-        shaderModuleFactory: {
-          createShaderModule: (descriptor) => createShaderModuleImmediate(device, descriptor),
-        },
-        pipelineLayout: layout,
-        colorFormat: 'rgba32float',
-        depthFormat: undefined,
-        vertexBuffers: [],
-      },
-      { cullMode: 'none' },
-    ).unwrap();
+    const module = createShaderModuleImmediate(device, {
+      label: 'cpu-uv-coefficients',
+      code: source,
+    }).unwrap();
+    const pipeline = device
+      .createRenderPipeline({
+        label: 'cpu-uv-coefficients',
+        layout,
+        vertex: { module, entryPoint: 'vs_main', buffers: [] },
+        fragment: { module, entryPoint: 'fs_main', targets: [{ format: 'rgba32float' }] },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      })
+      .unwrap();
     for (const rotation of [0, -0, Math.PI / 2, -Math.PI / 3, 0.713]) {
       const payload = new Float32Array(record.size / 4);
       writeMaterialTextureCoordinateRecord(

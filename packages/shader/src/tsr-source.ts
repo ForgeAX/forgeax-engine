@@ -240,8 +240,10 @@ const opaqueFragment = `// UE 5.8.1 TSRMeasureFlickeringLuma: pre-fog/pre-transl
 @group(0) @binding(1) var<uniform> opaqueParams: vec4<f32>;
 @fragment
 fn tsr_measure_opaque_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+  let maxScene = max(vec2<i32>(textureDimensions(scene)) - vec2<i32>(1), vec2<i32>(0));
+  let scenePixel = clamp(vec2<i32>(position.xy), vec2<i32>(0), maxScene);
   let exposure = tsrExposure(opaqueParams.x);
-  let gluma = tsrFlickerLuma(textureLoad(scene, vec2<i32>(position.xy), 0).rgb * exposure);
+  let gluma = tsrFlickerLuma(textureLoad(scene, scenePixel, 0).rgb * exposure);
   return vec4<f32>(gluma, 0.0, 0.0, 1.0);
 }
 `;

@@ -104,10 +104,10 @@ test('local failure collection is explicit and retains four balanced complete sh
 test('browser host contracts never share a GPU owner group', () => {
   assert.equal(new Set(hostFiles).size, hostFiles.length);
   assert.ok(
-    hostFiles.includes('packages/audio-webaudio/src/__tests__/music-transport.browser.test.ts'),
+    hostFiles.includes('packages/audio/src/webaudio/__tests__/music-transport.browser.test.ts'),
   );
   assert.ok(
-    hostFiles.includes('packages/audio-webaudio/src/__tests__/acoustic-regions.browser.test.ts'),
+    hostFiles.includes('packages/audio/src/webaudio/__tests__/acoustic-regions.browser.test.ts'),
   );
   assert.equal(browserGroupIsHostOnly([]), false);
   assert.equal(browserGroupIsHostOnly(['new-owner.browser.test.ts']), false);
@@ -720,10 +720,7 @@ test('nested render-worker preload failures own a fresh exclusive browser proces
 
 test('the complete environment presentation owner keeps its original deadline in a fresh process', () => {
   const target = 'packages/runtime/src/__tests__/image-environment-presentation.browser.test.ts';
-  const expected = [
-    ...browserTestFiles(),
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
-  ].sort();
+  const expected = [...browserTestFiles()].sort();
   for (const groupSize of [4, 8, 16]) {
     const groups = dryRunGroups(groupSize);
     assert.deepEqual(groups.flat().sort(), expected, 'all browser owners remain scheduled once');
@@ -809,10 +806,7 @@ test('browser discovery preserves repository-relative exclusions while retaining
 test('browser discovery skips owned native build outputs without hiding a source directory named target', () => {
   const root = mkdtempSync(join(tmpdir(), 'forgeax-browser-generated-'));
   const owners = ['packages/render/target/owner.browser.test.ts'];
-  const generated = [
-    'packages/wgpu-wasm/target/generated.browser.test.ts',
-    'packages/dawn-node/.native-build/generated.browser.test.ts',
-  ];
+  const generated = ['packages/render-wasm/target/generated.browser.test.ts'];
   try {
     for (const file of [...owners, ...generated]) {
       mkdirSync(join(root, file, '..'), { recursive: true });
@@ -835,10 +829,7 @@ test('SSAO onerror gate keeps a bounded lavapipe cold-start budget', () => {
 test('hello triangle retains its bootstrap deadline in a fresh process', () => {
   const target =
     'apps/learn-render/1.getting-started/2.hello-triangle/src/__tests__/onerror-gate.browser.test.ts';
-  const expected = [
-    ...browserTestFiles(),
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
-  ].sort();
+  const expected = [...browserTestFiles()].sort();
   for (const groupSize of [4, 8, 16]) {
     const groups = dryRunGroups(groupSize);
     assert.deepEqual(groups.flat().sort(), expected);
@@ -881,11 +872,9 @@ test('all five complete solar scenes conserve the roster and bounded fresh proce
   ];
   const target = targets[0];
   const replay = 'packages/runtime/src/__tests__/volumetric-fog-world-time.browser.test.ts';
-  const r32float =
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts';
   const groups = dryRunGroups();
   const files = groups.flat();
-  const expectedFiles = [...browserTestFiles(), r32float].sort();
+  const expectedFiles = [...browserTestFiles()].sort();
 
   assert.deepEqual([...files].sort(), expectedFiles, 'browser roster must be conserved exactly');
   for (const owner of targets) {
@@ -926,10 +915,7 @@ for (const target of [
   'packages/render/src/__tests__/ssr-gpu-dispatch.browser.test.ts',
 ]) {
   test(`${target} keeps its complete journey in a bounded singleton`, () => {
-    const expectedFiles = [
-      ...browserTestFiles(),
-      'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
-    ].sort();
+    const expectedFiles = [...browserTestFiles()].sort();
     for (const groupSize of [8, 16]) {
       const groups = dryRunGroups(groupSize);
       assert.deepEqual(groups.flat().sort(), expectedFiles, 'preserve the exact browser roster');
@@ -955,10 +941,7 @@ test('real multi-camera Worker capture and replacement owns a bounded browser pr
 });
 
 test('runtime and ray rendering groups retain their roster within four-file process budgets', () => {
-  const expected = [
-    ...browserTestFiles(),
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
-  ].sort();
+  const expected = [...browserTestFiles()].sort();
   for (const groupSize of [8, 16]) {
     const groups = dryRunGroups(groupSize);
     assert.deepEqual(groups.flat().sort(), expected);
@@ -1044,7 +1027,7 @@ test('dynamic geometry keeps its complete journey in a fresh exclusive browser p
 
 test('Wave 1 rendering owners fit within the ordinary browser group budget', () => {
   const groups = dryRunGroups();
-  const water = 'packages/runtime/src/__tests__/water-mesh-visibility.browser.test.ts';
+  const water = 'packages/water/src/scene/__tests__/water-mesh-visibility.browser.test.ts';
   assert.deepEqual(
     groups.filter((group) => group.includes(water)),
     [[water]],
@@ -1300,23 +1283,6 @@ test('two host-loss recovery cycles own a fresh process with no concurrent brows
   assert.deepEqual(
     dryRunGroups().filter((group) => group.includes(target)),
     [[target]],
-  );
-});
-
-test('r32float generation integration is projected into exactly one browser group', () => {
-  const target =
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts';
-  const groups = dryRunGroups();
-  const matchingGroups = groups.filter((group) => group.includes(target));
-  assert.equal(matchingGroups.length, 1);
-  assert.equal(groups.flat().filter((file) => file === target).length, 1);
-
-  const browserRunner = readFileSync('scripts/ci/run-split-vitest-browser.mjs', 'utf8');
-  assert.match(browserRunner, /r32floatCapabilityGenerationTest/);
-  const browserProject = readFileSync('config/vitest-browser-project.ts', 'utf8');
-  assert.ok(
-    browserProject.includes(`'${target}'`),
-    'the browser project must admit the scheduled integration file',
   );
 });
 
@@ -1774,7 +1740,7 @@ test('isolated renderer owners do not share a native browser lifetime', () => {
 });
 
 test('the native PCM loop owner retains a fresh complete browser process', () => {
-  const file = 'packages/audio-webaudio/src/__tests__/pcm-stream.browser.test.ts';
+  const file = 'packages/audio/src/webaudio/__tests__/pcm-stream.browser.test.ts';
   assert.deepEqual(
     dryRunGroups().filter((group) => group.includes(file)),
     [[file]],

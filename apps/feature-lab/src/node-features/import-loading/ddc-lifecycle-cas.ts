@@ -6,7 +6,7 @@ import {
   DdcLifecycle,
   ddcOutputDigest,
   resolveRuntimeDdcRoot,
-} from '@forgeax/engine/ddc';
+} from '@forgeax/engine/pack/ddc';
 import { defineFeature } from '../../lab/feature';
 import { codeOf } from './support/fixture';
 

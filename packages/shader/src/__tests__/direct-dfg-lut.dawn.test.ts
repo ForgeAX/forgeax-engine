@@ -1,12 +1,12 @@
 import { expect, it } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
-import { composeShader } from '../../../naga/src/index';
 import {
   dfgTestReflectance,
   referenceBytes,
   referenceFit,
   referenceFitCompensation,
 } from '../../../shader-compiler/src/__tests__/direct-dfg-reference';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 import { directDfgLutBytes } from '../direct-dfg-lut-data';
 import { brdfShaderImports } from './shader-library.fixture';
 

@@ -1,0 +1,65 @@
+{
+  "fixture": {
+    "parts": 400,
+    "radial": 40,
+    "heightSegments": 16
+  },
+  "host": {
+    "cpu": "AMD EPYC 9K65 192-Core Processor",
+    "cores": 32,
+    "node": "v24.22.0",
+    "loadAverage": 2.44
+  },
+  "parts": 400,
+  "faces": 288800,
+  "triangles": 606400,
+  "gpuVertices": 364800,
+  "lodTriangles": [
+    606400,
+    303200,
+    151600
+  ],
+  "lodTopology": [
+    {
+      "lod": 0,
+      "freeChains": 0,
+      "nonManifoldEdges": 0,
+      "boundarySetEqualsLod0": true
+    },
+    {
+      "lod": 1,
+      "freeChains": 0,
+      "nonManifoldEdges": 0,
+      "boundarySetEqualsLod0": true
+    },
+    {
+      "lod": 2,
+      "freeChains": 0,
+      "nonManifoldEdges": 0,
+      "boundarySetEqualsLod0": true
+    }
+  ],
+  "phasesMs": {
+    "build": 20338.8,
+    "export": 2904.3,
+    "lod": 3722.3,
+    "lodTopology": 1310.7
+  },
+  "totalMs": 28276.1,
+  "memory": {
+    "peakRssMb": 1209.2,
+    "peakHeapUsedMb": 566.4,
+    "gcExposed": true
+  },
+  "extrapolation": {
+    "model": "linear in triangle count, an assumption: super-linear phases make it a lower bound",
+    "targetTriangles": 750000,
+    "factor": 1.237,
+    "phasesMs": {
+      "build": 25159.1,
+      "export": 3592.6,
+      "lod": 4604.5,
+      "lodTopology": 1621.3
+    }
+  }
+}

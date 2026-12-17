@@ -35,6 +35,7 @@ import {
   inspectEngineWorkspaceAsset,
   projectEngineWorkspaceAssets,
   requireWorkspaceCapability,
+  workspaceHintText,
 } from './workspace';
 import type { WorkspaceAssetFieldWrite } from './workspace-asset-authoring';
 import { bindWorkspaceCameraEvents } from './workspace-camera-events';
@@ -53,6 +54,7 @@ import type {
 import {
   type EngineWorkspacePickGranularity,
   engineWorkspaceTargetToolsPlugin,
+  workspacePickRequest,
 } from './workspace-target-tools';
 
 export interface EngineWorkspaceBrowserOptions {
@@ -153,19 +155,6 @@ const READ_ONLY_OPERATIONS = new Set([
   'target.pick',
   'viewport.output.get',
 ]);
-
-/** App error events may carry a structured hint at runtime; keep it readable. */
-function workspaceErrorHintText(hint: unknown, fallback: unknown): string {
-  if (typeof hint === 'string') return hint;
-  if (hint !== undefined && hint !== null) {
-    try {
-      return JSON.stringify(hint) ?? String(hint);
-    } catch {
-      return String(hint);
-    }
-  }
-  return typeof fallback === 'string' ? fallback : String(fallback);
-}
 
 function workspaceCommandFailure(cause: unknown): EngineWorkspaceError {
   if (cause instanceof EngineWorkspaceError) return cause;
@@ -395,7 +384,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         ...('detail' in error ? { detail: error.detail } : {}),
       });
       if (failure || disposed || app.world.execution.health !== 'poisoned') return;
-      const hint = workspaceErrorHintText(error.hint, error.expected);
+      const hint = workspaceHintText(error.hint, error.expected);
       failure = new EngineWorkspaceError(
         error.code,
         error.expected,
@@ -461,6 +450,8 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
       return result;
     };
 
+    const captureTimeoutMs = () => (readyCompleted === undefined ? 30_000 : 10_000);
+
     const capture: NonNullable<EngineWorkspacePreview['capture']> = async (input) => {
       assertAvailable();
       const current = preview;
@@ -472,7 +463,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
         throw new Error(
           'Engine workspace capture dimensions must match the active target dimensions',
         );
-      const deadline = Date.now() + 10_000;
+      const deadline = Date.now() + captureTimeoutMs();
       while (
         !readyCompleted ||
         readyCompleted.frameId <= frameFloor ||
@@ -819,17 +810,7 @@ const workspaceBrowserCommandsPlugin: Plugin.Object<EngineWorkspaceBrowserOption
           throw new TypeError('Picking requires finite output pixels');
         const pick = requireTools(input).pick;
         requireWorkspaceCapability(pick, 'Display picking tools');
-        return pick({
-          x: input.x,
-          y: input.y,
-          ...(input.frameId === undefined ? {} : { frameId: input.frameId }),
-          ...(input.deviceGeneration === undefined
-            ? {}
-            : { deviceGeneration: input.deviceGeneration }),
-          ...(input.viewIdentity === undefined ? {} : { viewIdentity: input.viewIdentity }),
-          ...(input.granularity === undefined ? {} : { granularity: input.granularity }),
-          ...(input.granularity === 'visible-entity' ? { signal: input.signal } : {}),
-        });
+        return pick(workspacePickRequest({ ...input, x: input.x, y: input.y }, input.signal));
       },
       'target.assistance': (input) => {
         if (input.intent === undefined) throw new TypeError('An editor assistance intent');

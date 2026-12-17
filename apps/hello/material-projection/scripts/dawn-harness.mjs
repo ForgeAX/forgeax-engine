@@ -32,7 +32,7 @@ export async function projectionManifest() {
  */
 export async function runProjection({ appRoot, mode, grid = 0, gridLane, timeLanes, frames, timeFrames = false, size = { width, height } }) {
   const { width: targetWidth, height: targetHeight } = size;
-  const { create, globals } = await import('@forgeax/engine-dawn-node');
+  const { create, globals } = await import('upstream-webgpu');
   Object.assign(globalThis, globals);
   if (!globalThis.navigator) Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
   const gpu = create([]);
@@ -87,7 +87,7 @@ export async function runProjection({ appRoot, mode, grid = 0, gridLane, timeLan
   const { createApp } = await import('@forgeax/engine-app/browser');
   const { createDevImportTransport } = await import('@forgeax/engine-runtime');
   const { buildProjectionWorld } = await import(pathToFileURL(resolve(appRoot, 'src', 'scene.ts')).href);
-  const created = await createApp(mockCanvas, { platform: createSmokePlatform(mockCanvas), }, { shaderManifestUrl: manifestUrl, importTransport: createDevImportTransport() });
+  const created = await createApp(mockCanvas, { platform: createSmokePlatform(mockCanvas) }, { shaderManifestUrl: manifestUrl, importTransport: createDevImportTransport() });
   gpu.requestAdapter = originalRequestAdapter;
   if (!created.ok) throw new Error(`createApp failed: ${created.error.code}`);
   const app = created.value;

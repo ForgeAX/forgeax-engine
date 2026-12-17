@@ -10,7 +10,7 @@ import {
 import { materialUsesPlanarReflection } from './capture/planar-material';
 import { materialUsesDirectDfgLut } from './device/direct-dfg-lut';
 import { runtimeMaterialShaderIdForMaterial } from './material-resource';
-import { isCanonicalStandardPbrMaterialShader } from './pbr-pipeline';
+import { isCanonicalStandardPbrMaterialShader } from './pbr-shader-ids';
 import { materialStandardTextureMask } from './render-system-extract';
 
 /** WebGPU's guaranteed `maxSampledTexturesPerShaderStage`: the portable authoring budget. */

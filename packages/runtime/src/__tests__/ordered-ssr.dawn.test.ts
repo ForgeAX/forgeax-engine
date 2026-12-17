@@ -10,7 +10,10 @@ import {
   Skylight,
   TONEMAP_LINEAR,
 } from '@forgeax/engine-render';
-import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
+import {
+  renderGraphCompileCount,
+  renderOrderedViewBindCount,
+} from '@forgeax/engine-render/internal';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';

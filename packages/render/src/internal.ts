@@ -1,56 +1,125 @@
 // Non-stable implementation seam for engine-owned consumers and tests.
+import { getKernelRenderGraphCompileCount } from '@forgeax/engine-render-kernel';
 
-export { renderGraphCompileCount } from '@forgeax/engine-render-graph';
+export function renderGraphCompileCount(): number {
+  return getKernelRenderGraphCompileCount();
+}
+
+export function renderOrderedViewBindCount(): number {
+  return getKernelRenderGraphCompileCount();
+}
+
+export type GraphTargetCaptureReadbackValidation =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code:
+        | 'capture-readback-length'
+        | 'capture-readback-untouched-sentinel'
+        | 'capture-readback-empty'
+        | 'capture-readback-non-finite';
+    };
+
+/** Validate a mapped color capture in its storage format before decoding. */
+export function validateGraphTargetCaptureReadback(input: {
+  readonly format: 'rgba8unorm' | 'rgba16float';
+  readonly bytes: Uint8Array;
+  readonly expectedByteLength: number;
+  readonly sentinel?: Uint8Array;
+  readonly allowZero?: boolean;
+}): GraphTargetCaptureReadbackValidation {
+  const { bytes, expectedByteLength, sentinel, allowZero = false } = input;
+  if (bytes.byteLength !== expectedByteLength) {
+    return { ok: false, code: 'capture-readback-length' };
+  }
+  if (sentinel?.every((value, index) => bytes[index] === value)) {
+    return { ok: false, code: 'capture-readback-untouched-sentinel' };
+  }
+  if (!allowZero && bytes.every((value) => value === 0)) {
+    return { ok: false, code: 'capture-readback-empty' };
+  }
+  if (input.format === 'rgba8unorm') return { ok: true };
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let index = 0;
+  for (; index + 3 < bytes.byteLength; index += 4) {
+    const word = view.getUint32(index, true);
+    if ((word & 0x7c00) === 0x7c00 || (word & 0x7c000000) === 0x7c000000) {
+      return { ok: false, code: 'capture-readback-non-finite' };
+    }
+  }
+  if (index + 1 < bytes.byteLength && (view.getUint16(index, true) & 0x7c00) === 0x7c00) {
+    return { ok: false, code: 'capture-readback-non-finite' };
+  }
+  return { ok: true };
+}
+
+export { deviceOptionsForAdapter } from './assembly/device-feature-admission';
+export {
+  type DirectionalShadowInspectionSource,
+  projectDirectionalShadowInspectionSource,
+} from './assembly/directional-shadow-inspection';
 export {
   createDynamicGeometrySourceHost,
   type DynamicGeometryResidencyPort,
   meshTransfers,
 } from './assembly/dynamic-geometry-host';
-export {
-  installPublishedLevelPrograms,
-  type LevelSourceHost,
-  levelSourceHost,
-  preparePublishedLevel,
-  retainPublishedLevelAsset,
-} from './assembly/level-source-access';
 export type { PublishedLevelPreparation } from './assembly/published-level-preparation';
 export {
   isObsoleteSourceViewFailure,
   type SourceViewPreparation,
 } from './assembly/source-view-preparation';
+export {
+  createViewportHitCapture,
+  type ViewportHitCapture,
+} from './assembly/viewport-hit-proxy';
+export {
+  createViewportHitRequests,
+  type ViewportHitFrameState,
+} from './assembly/viewport-hit-requests';
+// Read by the render entry of the water package.
+export { cameraNearPlaneCornerDistanceM } from './camera-projection-matrix';
 export { assertCameraProjectionOffset, validateCameraPerspectiveFov } from './components/camera';
-export { DeviceScope } from './device/device-scope';
 export { assertTextureMipSkip } from './device/texture-mip-skip';
-export { createLightResourceUnavailable } from './errors/render';
+export {
+  createLightResourceUnavailable,
+  RenderFeatureCapabilityMissingError,
+  RenderFeaturePreparationFailedError,
+  RenderFeatureRegistrationConflictError,
+  RenderFeatureStageFailedError,
+} from './errors/render';
 export { renderMaterialContext } from './extract/material-context';
 export {
   type FullscreenRenderFeatureDeclaration,
   fullscreenRenderFeatureDeclaration,
 } from './features/fullscreen';
+export type { RenderFeatureDrawDeclaration } from './features/plan';
 export {
   isOwnedRenderFeatureProgramData,
   ownRenderFeatureProgramData,
   type RenderFeatureNativePlanBuilder,
   type RenderFeatureNativePlanToken,
 } from './features/prepared-gpu-work';
-export { sourceMaterialProgramDemand } from './material-program-selection';
+export type { RenderFeatureWaterMaterialInput } from './features/prepared-graphics';
+export { captureFeatureSourceAssetVersion } from './features/source';
+export {
+  GPU_TEXTURE_USAGE_COPY_SRC,
+  GPU_TEXTURE_USAGE_STORAGE_BINDING,
+  GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+} from './gpu-texture-usage';
+export { materialProgramInputs, waterProgramEntryPoints } from './material-program-inputs';
+export {
+  materialProgramSelectionsForMaterial,
+  sourceMaterialProgramDemand,
+} from './material-program-selection';
+export {
+  captureMaterialSource,
+  type MaterialSourceReferences,
+  type MaterialSourceSnapshot,
+  materialSourceMatchesCurrent,
+  materialSourceReferences,
+} from './material-source';
 export { resolveMeshMaterialBindings } from './mesh-material-bindings';
-export {
-  deriveExtendedLightingCapability,
-  deriveLtcResourcePlan,
-  EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES,
-  type ExtendedLightingCapabilityResult,
-  type ExtendedLightingResourceCandidate,
-  extendedLightingSampledTextureCapacityAvailable,
-  type LtcResourcePlan,
-} from './prepare/extended-lighting/resources';
-export {
-  createExtendedLightingState,
-  type ExtendedLightingState,
-  projectExtendedLightingInspection,
-  promoteExtendedLightingCandidate,
-  recordExtendedLightingFailure,
-} from './prepare/extended-lighting/state';
+export { prepareAssetPatch } from './publication/asset-patch';
 export { encodeClosedLevelRows, sameClosedLevelRows } from './publication/closed-level-rows';
 export type {
   MeshPipelinePreparation,
@@ -69,17 +138,28 @@ export {
   type PackedRowsMesh,
   packedRowsEligible,
 } from './publication/packed-rows-mesh';
-export { captureLevelMaterialPrograms } from './publication/programs';
+export { captureLevelMaterialPrograms, installPublicationPrograms } from './publication/programs';
+export {
+  createReceivedAssetTable,
+  type ReceivedAssetTable,
+} from './publication/received-asset-table';
+export { receivedAssetRank } from './publication/received-assets';
 export {
   adoptWorkerPublicationMaterials,
   ownReceivedPublicationMaterials,
 } from './publication/received-materials';
 export {
+  applyReceivedScene,
+  bindReceivedCameraTargets,
+  clearReceivedCameraTargets,
+  createReceivedCameraTargets,
+  createReceivedReplica,
+} from './publication/received-scene';
+export {
   type ClosedLevelAssetHold,
   type ClosedLevelAssetPayload,
   type ClosedLevelAssetPublication,
   decodeClosedLevelRows,
-  RenderPublicationReceiver,
 } from './publication/receiver';
 export {
   decodeRenderPublication,
@@ -88,122 +168,8 @@ export {
   publicationAssetPayloadTransfers,
   renderPublicationTiming,
 } from './publication/record';
-export {
-  buildRaySurfaceScene,
-  type RaySurfaceInstance,
-  type RaySurfaceScene,
-} from './raytracing/attributes';
-export type { SurfaceViewProjection } from './raytracing/capture-view';
-export {
-  CARD_LOOKUP_STRIDE,
-  CardLookupStatus,
-  createSdfCardLookup,
-  type SdfCardLookup,
-} from './raytracing/card-lookup';
-export { rebuildCardOwnerIndex } from './raytracing/card-owner-index';
-export * from './raytracing/diffuse-gi';
-export { createRayDisplay, type RayDisplayMode } from './raytracing/display';
-export {
-  createGlobalSdfCardLookup,
-  createGlobalSdfCardLookupRecorder,
-  GLOBAL_CARD_CANDIDATE_STRIDE,
-  GLOBAL_SDF_CARD_LOOKUP_WGSL,
-  GlobalCardCandidateFlags,
-  type GlobalSdfCardLookup,
-  type GlobalSdfCardLookupInputs,
-} from './raytracing/global-card-lookup';
-export {
-  createGlobalSdfComposition,
-  createGlobalSdfCompositionRecorder,
-  GLOBAL_SDF_COMPOSE_WGSL,
-  GLOBAL_SDF_VOXEL_STRIDE,
-  type GlobalSdfComposition,
-  type GlobalSdfCompositionInputs,
-  type GlobalSdfGrid,
-  GlobalSdfVoxelStatus,
-} from './raytracing/global-sdf';
-export {
-  createGlobalSdfQuery,
-  createGlobalSdfQueryRecorder,
-  GLOBAL_SDF_HIT_STRIDE,
-  GLOBAL_SDF_QUERY_WGSL,
-  type GlobalSdfQuery,
-  type GlobalSdfQueryInputs,
-  type GlobalSdfQueryOptions,
-  GlobalSdfQueryStatus,
-} from './raytracing/global-sdf-query';
-export * from './raytracing/irradiance-bake';
-export {
-  IRRADIANCE_FIELD_COVERAGE_BYTES,
-  IRRADIANCE_FIELD_COVERAGE_WGSL,
-} from './raytracing/irradiance-field';
-export {
-  decodeIrradianceVolume,
-  encodeIrradianceVolume,
-  IRRADIANCE_VOLUME_ARTIFACT,
-  IRRADIANCE_VOLUME_FORMAT,
-  IRRADIANCE_VOLUME_KIND,
-  IRRADIANCE_VOLUME_MEDIA_TYPE,
-  type IrradianceProbeRays,
-  type IrradianceVolume,
-  type IrradianceVolumeContent,
-  type IrradianceVolumeError,
-  type IrradianceVolumeErrorCode,
-  type IrradianceVolumeLattice,
-  integrateIrradianceProbes,
-  irradianceProbePosition,
-  irradianceVolumeContribution,
-  irradianceVolumeDigest,
-  irradianceVolumeKind,
-  irradianceVolumeProbeBlocks,
-  sphericalFibonacci,
-  validateIrradianceLattice,
-  validateIrradianceVolume,
-} from './raytracing/irradiance-volume';
-export {
-  createRayPathTracer,
-  createSubmittedRayPathTracer,
-  type RayPathCamera,
-  type RayPathInitialRay,
-  type RayPathMaterial,
-  type RayPathSettings,
-  type RayPathTracer,
-} from './raytracing/path-tracer';
-export {
-  createRasterProbePlacement,
-  type RasterProbePlacementInputs,
-} from './raytracing/probe-placement';
-export * from './raytracing/probe-rays';
-export { createRayReferenceQuery, type RayReferenceQuery } from './raytracing/query';
-export { createRasterRayGenerator, type RasterRayInputs } from './raytracing/raster-source';
-export {
-  buildRayReferenceScene,
-  packReferenceRays,
-  type RayMeshInstance,
-  type RayReferenceError,
-  type RayReferenceScene,
-  type ReferenceHit,
-  type ReferenceRay,
-  traceReferenceRay,
-} from './raytracing/scene';
-export {
-  createSdfQuery,
-  type SdfMeshInstance,
-  type SdfQuery,
-  type SdfQueryOptions,
-  SdfQueryStatus,
-} from './raytracing/sdf-query';
-export { createSoftwareSdfQuery, type SoftwareSdfQuery } from './raytracing/software-sdf-query';
-export {
-  CARD_PLANES,
-  createSurfaceCapture,
-  type SurfaceCapture,
-  type SurfaceCardSource,
-} from './raytracing/surface-cards';
-export {
-  type GraphTargetCaptureReadbackValidation,
-  validateGraphTargetCaptureReadback,
-} from './record/frame-snapshot';
+export { RENDER_WORLD_COMPONENTS } from './publication/render-world-components';
+export { worldRenderResources } from './publication/resource-scope';
 export {
   type GpuPassTimingIntervalSummary,
   summarizeGpuPassTimingIntervals,
@@ -216,28 +182,16 @@ export {
 export { prepareSourceMeshPrograms } from './render-system-extract-tail';
 export { LocalMeshSource } from './scene/local-mesh-source';
 export * from './scene/prepared-mesh-source';
-export {
-  admitProbeContributors,
-  blendLightProbes,
-  scaledProbeWeight,
-} from './scene/probe-blend';
-export { PROBE_BLEND_RECORD_CAPACITY } from './scene/probe-blend-record';
 export type { PublishedLevelMeshInput } from './scene/published-mesh-source';
-export type { SceneComposition } from './scene/scene-composition';
 export {
   type StagedMeshSource,
   StagedMeshSourceError,
   type StagedMeshSourceFailure,
   type StagedMeshSourceStatus,
 } from './scene/staged-mesh-source';
-export { estimateSsrSpatialMemory } from './ssr/resources';
 export { type StreamingMaterialRejection, streamingMaterialRejection } from './streaming-material';
-export { setViewDrawOrder, type ViewDrawOrderSource } from './systems/view-draw-order';
-export { TemporalFrameCoordinator } from './temporal/frame-coordinator';
-export * from './water/underwater-feature';
+export { getTransparentSortConfig } from './systems/transparent-sort-config';
 export {
-  createWaterInfoCaptureDeferralProbe,
-  createWaterInfoSourceFeature,
-  WATER_INFO_FEATURE_IDENTITY,
-  type WaterInfoPublicationInput,
-} from './water/water-info-feature';
+  requireWaterBodyBakedSources,
+  waterMaterialEntryPointReferences,
+} from './water/material-admission';

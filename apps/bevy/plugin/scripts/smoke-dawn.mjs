@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
+import { openDawnCanvas } from '../../scripts/dawn-readback.mjs';
 // bevy-plugin headless dawn smoke — structural-only.
 // Verifies webgpu backend + no RHI errors.
 // Bevy plugin demo has no visible scene; the smoke gate proves the app boots
@@ -10,81 +11,17 @@ import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErr
 import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifest.mjs';
 
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
 const WIDTH = 160;
 const HEIGHT = 120;
 
-let create;
-let globals;
-try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
-} catch (err) {
-  console.error(`[smoke] FAIL - dawn.node import: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-Object.assign(globalThis, globals);
-if (!('navigator' in globalThis) || globalThis.navigator === undefined) {
-  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });
-}
-let gpu;
-try { gpu = create([]); } catch (err) {
-  console.error(`[smoke] FAIL - dawn-node create: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu, configurable: true, writable: true });
-gpu.getPreferredCanvasFormat = () => 'rgba8unorm';
-
-let sharedDevice;
-const _origReqAdapter = globalThis.navigator.gpu.requestAdapter.bind(globalThis.navigator.gpu);
-globalThis.navigator.gpu.requestAdapter = async (opts) => {
-  const raw = await _origReqAdapter(opts);
-  if (raw === null) return raw;
-  const _origReqDev = raw.requestDevice.bind(raw);
-  raw.requestDevice = async (desc) => {
-    const dev = await _origReqDev(desc);
-    if (!sharedDevice) sharedDevice = dev;
-    return dev;
-  };
-  return raw;
-};
-
-let renderTarget;
-function ensureRenderTarget(device, format) {
-  if (renderTarget) return renderTarget;
-  renderTarget = device.createTexture({
-    size: { width: WIDTH, height: HEIGHT, depthOrArrayLayers: 1 },
-    format,
-    usage: 0x10 | 0x01,
-    viewFormats: ['rgba8unorm-srgb'],
-  });
-  return renderTarget;
-}
-const mockCanvas = {
-  width: WIDTH,
-  height: HEIGHT,
-  getContext(kind) {
-    if (kind !== 'webgpu') return null;
-    return {
-      configure(desc) { ensureRenderTarget(desc.device, desc.format ?? 'rgba8unorm'); },
-      unconfigure() {},
-      getCurrentTexture() {
-        if (!renderTarget) ensureRenderTarget(sharedDevice, 'rgba8unorm');
-        return renderTarget;
-      },
-    };
-  },
-  addEventListener() {},
-  removeEventListener() {},
-};
+const dawn = await openDawnCanvas(WIDTH, HEIGHT);
 
 const { World } = await import('@forgeax/engine-ecs');
 const { createRenderer } = await import('@forgeax/engine-runtime');
 
 const here = fileURLToPath(new URL('.', import.meta.url));
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const MANIFEST_URL = processShaderManifestUrl(MANIFEST_PATH);
 
 // Intercept console.log to verify the plugin's message was printed
 const consoleLogCalls = [];
@@ -96,7 +33,7 @@ const _origErr = console.error;
 
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const hostResult = await createKernelCompatRenderer(dawn.canvas);
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } catch (err) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { validateColorDomainConnection } from '../../../../../../packages/render-graph/src/index';
+import { validateColorDomainConnection } from '../../../src/contracts/color-value-domain';
 
 describe('transparency post color domain boundary', () => {
   it('requires an explicit source domain for an LDR destination', () => {

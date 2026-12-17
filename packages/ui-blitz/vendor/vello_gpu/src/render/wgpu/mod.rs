@@ -9,6 +9,8 @@
 only break in edge cases, and some of them are also only related to conversions from f64 to f32."
 )]
 
+mod trim;
+
 use crate::draw::{EXTERNAL_TEXTURE_SLOT_COUNT, ExternalTextureBindings, ExternalTextureRun};
 use crate::render::common::IMAGE_PADDING;
 use crate::util::RangedSlice;
@@ -41,8 +43,6 @@ use crate::{
 use alloc::vec::Vec;
 use alloc::{sync::Arc, vec};
 use core::{fmt::Debug, num::NonZeroU64, ops::Range};
-#[cfg(feature = "text")]
-use glifo::PendingClearRect;
 use hashbrown::{HashMap, hash_map::Entry};
 use vello_common::color::{AlphaColor, Srgb};
 use vello_common::image_cache::{ImageCache, ImageResource};
@@ -170,15 +170,32 @@ pub struct Renderer {
     scratch_buffers: ScratchBuffers,
     layers_config: LayersConfig,
     image_atlas_config: AtlasConfig,
-    #[cfg(feature = "text")]
-    atlas_clear_scratch: Vec<u8>,
+    shared_resources: Resources,
 }
 
 impl Renderer {
     /// Creates another recording context for this renderer. Callers that use the shared
     /// glyph and image atlases must coordinate their allocation through one context.
     pub fn create_recording_resources(&self) -> Resources {
-        Resources::new(self.image_atlas_config)
+        self.shared_resources.share()
+    }
+
+    /// Returns a handle to the single-authority [`Resources`] associated with this renderer.
+    #[must_use]
+    pub fn shared_resources(&self) -> Resources {
+        self.shared_resources.share()
+    }
+
+    /// Returns the normalized [`AtlasConfig`] owned by this renderer.
+    #[must_use]
+    pub fn image_atlas_config(&self) -> AtlasConfig {
+        self.image_atlas_config
+    }
+
+    /// Returns the number of GPU atlas page textures materialized by this renderer.
+    #[must_use]
+    pub fn gpu_atlas_page_count(&self) -> usize {
+        self.programs.resources.atlas_textures.len()
     }
 
     /// Creates a new renderer and its persistent resources.
@@ -210,15 +227,18 @@ impl Renderer {
         let gradient_cache = GradientRampCache::new(max_gradient_cache_size, settings.level);
         let layer_config = settings.memory_settings.layers_config;
 
-        let renderer = Self {
-            image_atlas_config: settings.memory_settings.image_atlas_config,
-            programs: Programs::new(
+        let programs = resources.with_inner(|inner| {
+            Programs::new(
                 device,
-                &resources.image_cache,
+                &inner.image_cache,
                 render_target_config,
                 layer_config,
                 resource_texture_dimension_2d,
-            ),
+            )
+        });
+        let renderer = Self {
+            image_atlas_config: settings.memory_settings.image_atlas_config,
+            programs,
             gradient_cache,
             encoded_paints: Vec::new(),
             paint_idxs: Vec::new(),
@@ -226,8 +246,7 @@ impl Renderer {
             schedule_storage: ScheduleStorage::default(),
             scratch_buffers: ScratchBuffers::default(),
             layers_config: layer_config,
-            #[cfg(feature = "text")]
-            atlas_clear_scratch: Vec::new(),
+            shared_resources: resources.share(),
         };
 
         (renderer, resources)
@@ -288,59 +307,111 @@ impl Renderer {
         texture_bindings: &TextureBindings,
         target_init: TargetInit<'_>,
     ) -> Result<(), RenderError> {
-        #[cfg(feature = "text")]
-        {
-            resources.before_render(
-                self,
-                |renderer, glyph_renderer, atlas_count, atlas_config, atlas_id| {
-                    renderer.render_to_atlas(
-                        glyph_renderer,
-                        atlas_count,
-                        atlas_config,
-                        device,
-                        queue,
-                        atlas_id,
-                        texture_bindings,
-                    )
-                },
-                |renderer, image_cache, upload, dst_x, dst_y| {
-                    renderer.write_to_atlas(
-                        image_cache,
-                        device,
-                        queue,
-                        encoder,
-                        upload.image_id,
-                        &upload.pixmap,
-                        Some([dst_x, dst_y]),
-                    );
-
-                    Ok(())
-                },
-            )?;
-        }
-
-        let result = self.render_scene(
+        self.render_with_maintain(
             scene,
+            resources,
             device,
             queue,
             encoder,
             render_size,
             view,
             depth_view,
-            &resources.image_cache,
-            &scene.encoded_paints,
-            target_init,
-            RootTarget::UserSurface,
             texture_bindings,
-        );
+            target_init,
+            true,
+        )
+    }
 
-        #[cfg(feature = "text")]
-        resources.after_render(self, |renderer, rect| {
-            clear_atlas_region(queue, renderer, rect);
+    /// Render `scene`, advancing glyph-atlas age/eviction maintenance only when `maintain_caches`
+    /// is `true` (so re-rendering an unchanged retained UI scene never ages out its own glyphs).
+    pub fn render_with_maintain(
+        &mut self,
+        scene: &Scene,
+        resources: &mut Resources,
+        device: &Device,
+        queue: &Queue,
+        encoder: &mut CommandEncoder,
+        render_size: &RenderSize,
+        view: &TextureView,
+        depth_view: Option<&TextureView>,
+        texture_bindings: &TextureBindings,
+        target_init: TargetInit<'_>,
+        maintain_caches: bool,
+    ) -> Result<(), RenderError> {
+        resources.with_inner_mut(|inner| {
+            #[cfg(feature = "text")]
+            {
+                let required_atlases = u32::try_from(inner.image_cache.atlas_count()).unwrap_or(0);
+                if required_atlases > 0 {
+                    Programs::maybe_create_atlas_textures(
+                        device,
+                        &mut self.programs.resources,
+                        required_atlases,
+                    );
+                }
+                inner.before_render(
+                    self,
+                    |renderer, glyph_renderer, atlas_count, atlas_config, atlas_id| {
+                        renderer.render_to_atlas(
+                            glyph_renderer,
+                            atlas_count,
+                            atlas_config,
+                            device,
+                            queue,
+                            atlas_id,
+                            texture_bindings,
+                        )
+                    },
+                    |renderer, image_cache, upload, dst_x, dst_y| {
+                        renderer.write_to_atlas(
+                            image_cache,
+                            device,
+                            queue,
+                            encoder,
+                            upload.image_id,
+                            &upload.pixmap,
+                            Some([dst_x, dst_y]),
+                        );
 
-            Ok::<(), RenderError>(())
-        })?;
-        result
+                        Ok(())
+                    },
+                )?;
+            }
+
+            let result = self.render_scene(
+                scene,
+                device,
+                queue,
+                encoder,
+                render_size,
+                view,
+                depth_view,
+                &inner.image_cache,
+                &scene.encoded_paints,
+                target_init,
+                RootTarget::UserSurface,
+                texture_bindings,
+            );
+
+            #[cfg(feature = "text")]
+            if maintain_caches {
+                inner.after_render(self, |renderer, rect| {
+                    renderer.clear_atlas_region(
+                        encoder,
+                        AtlasId::new(rect.page_index),
+                        [rect.x, rect.y],
+                        rect.width,
+                        rect.height,
+                    );
+
+                    Ok::<(), RenderError>(())
+                })?;
+            }
+            #[cfg(not(feature = "text"))]
+            let _ = maintain_caches;
+
+            result
+        })
     }
 
     /// Return the number of GPU filter operations scheduled during the most recent render call.
@@ -543,6 +614,11 @@ impl Renderer {
 
         ctx.finish_root_clear();
 
+        // Flush coalesced strip and instance CPU staging into GPU buffers in one
+        // `queue.write_buffer` per arena (executes before `encoder.finish()` on submit).
+        self.programs.strips_arena.flush(queue);
+        self.programs.instance_arena.flush(queue);
+
         self.gradient_cache.maintain();
 
         Ok(())
@@ -564,14 +640,16 @@ impl Renderer {
         encoder: &mut CommandEncoder,
         writer: &T,
     ) -> vello_common::paint::ImageId {
-        self.upload_image_with(
-            &mut resources.image_cache,
-            device,
-            queue,
-            encoder,
-            writer,
-            IMAGE_PADDING,
-        )
+        resources.with_inner_mut(|inner| {
+            self.upload_image_with(
+                &mut inner.image_cache,
+                device,
+                queue,
+                encoder,
+                writer,
+                IMAGE_PADDING,
+            )
+        })
     }
 
     pub(crate) fn upload_image_with<T: AtlasWriter>(
@@ -637,7 +715,8 @@ impl Renderer {
         encoder: &mut CommandEncoder,
         image_id: vello_common::paint::ImageId,
     ) {
-        if let Some(image_resource) = resources.image_cache.deallocate(image_id) {
+        let deallocated = resources.with_inner_mut(|inner| inner.image_cache.deallocate(image_id));
+        if let Some(image_resource) = deallocated {
             let padding = image_resource.padding;
 
             self.clear_atlas_region(
@@ -899,35 +978,6 @@ impl Renderer {
     }
 }
 
-#[cfg(feature = "text")]
-fn clear_atlas_region(queue: &Queue, renderer: &mut Renderer, rect: &PendingClearRect) {
-    // TODO: Can we optimize this more?
-    let byte_count = rect.width as usize * rect.height as usize * 4;
-    renderer.atlas_clear_scratch.resize(byte_count, 0);
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: renderer.atlas_texture(AtlasId::new(rect.page_index)),
-            mip_level: 0,
-            origin: wgpu::Origin3d {
-                x: rect.x as u32,
-                y: rect.y as u32,
-                z: 0,
-            },
-            aspect: wgpu::TextureAspect::All,
-        },
-        &renderer.atlas_clear_scratch[..byte_count],
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(rect.width as u32 * 4),
-            rows_per_image: None,
-        },
-        Extent3d {
-            width: rect.width as u32,
-            height: rect.height as u32,
-            depth_or_array_layers: 1,
-        },
-    );
-}
 
 /// Defines the GPU resources and pipelines for rendering.
 #[derive(Debug)]
@@ -997,6 +1047,7 @@ struct StripBufferArena {
     buffer: Buffer,
     capacity: u64,
     cursor: u64,
+    staging: Vec<u8>,
 }
 
 fn create_arena_buffer(device: &Device, size: u64) -> Buffer {
@@ -1014,15 +1065,18 @@ impl StripBufferArena {
             buffer: create_arena_buffer(device, 0),
             capacity: 0,
             cursor: 0,
+            staging: Vec::new(),
         }
     }
 
     fn begin_frame(&mut self, device: &Device, frame_size: u64) {
         self.cursor = 0;
+        self.staging.clear();
         if frame_size > self.capacity {
             let new_capacity = frame_size
                 .max(self.capacity * 2)
                 .min(device.limits().max_buffer_size);
+            self.buffer.destroy();
             self.buffer = create_arena_buffer(device, new_capacity);
             self.capacity = new_capacity;
         }
@@ -1033,16 +1087,33 @@ impl StripBufferArena {
         self.cursor = offset + len;
         offset
     }
+
+    fn flush(&mut self, queue: &Queue) {
+        if self.staging.is_empty() {
+            return;
+        }
+        let aligned = self.staging.len().next_multiple_of(COPY_BUFFER_ALIGNMENT as usize);
+        if aligned > self.staging.len() {
+            self.staging.resize(aligned, 0);
+        }
+        queue.write_buffer(&self.buffer, 0, &self.staging);
+    }
 }
 
 /// Reusable per-frame vertex arena for Blend / Clear / Copy / Filter instance buffers.
 ///
-/// Replaces per-pass `device.create_buffer_init(...)` allocations (which become expensive DX12
-/// `CreateCommittedResource` / Metal buffer allocations when scenes contain many filter/clear
-/// passes) with sub-allocated slices uploaded via `queue.write_buffer_with(...)`.
+/// Replaces per-pass `device.create_buffer_init(...)` and per-pass `queue.write_buffer_with(...)`
+/// staging allocations with a coalesced CPU staging buffer flushed once per frame per slab.
+#[derive(Debug)]
+struct InstanceSlab {
+    buffer: Buffer,
+    capacity: u64,
+    staging: Vec<u8>,
+}
+
 #[derive(Debug)]
 struct InstanceBufferArena {
-    slabs: Vec<(Buffer, u64)>,
+    slabs: Vec<InstanceSlab>,
     active: usize,
     cursor: u64,
     total_used: u64,
@@ -1081,55 +1152,69 @@ impl InstanceBufferArena {
                 .next_power_of_two()
                 .max(INITIAL_INSTANCE_ARENA_CAPACITY)
                 .min(max_buf);
-            self.slabs.clear();
-            self.slabs
-                .push((create_instance_arena_buffer(device, coalesced), coalesced));
+            for slab in self.slabs.drain(..) {
+                slab.buffer.destroy();
+            }
+            self.slabs.push(InstanceSlab {
+                buffer: create_instance_arena_buffer(device, coalesced),
+                capacity: coalesced,
+                staging: Vec::new(),
+            });
             self.frame_allocs += 1;
+        } else {
+            for slab in &mut self.slabs {
+                slab.staging.clear();
+            }
         }
         self.active = 0;
         self.cursor = 0;
         self.total_used = 0;
     }
 
-    fn upload(&mut self, device: &Device, queue: &Queue, bytes: &[u8]) -> (usize, Range<u64>) {
+    fn upload(&mut self, device: &Device, _queue: &Queue, bytes: &[u8]) -> (usize, Range<u64>) {
         debug_assert!(!bytes.is_empty());
         let raw_len = bytes.len() as u64;
         let padded_len = raw_len.next_multiple_of(COPY_BUFFER_ALIGNMENT);
         let mut offset = self.cursor.next_multiple_of(INSTANCE_ARENA_ALIGNMENT);
 
-        if self.slabs.is_empty() || offset + padded_len > self.slabs[self.active].1 {
+        if self.slabs.is_empty() || offset + padded_len > self.slabs[self.active].capacity {
             let mut found = None;
             for idx in (self.active + 1)..self.slabs.len() {
-                if padded_len <= self.slabs[idx].1 {
+                if padded_len <= self.slabs[idx].capacity {
                     found = Some(idx);
                     break;
                 }
             }
             if let Some(idx) = found {
                 self.active = idx;
+                self.slabs[idx].staging.clear();
             } else {
-                let prev_cap = self.slabs.last().map_or(0, |(_, cap)| *cap);
+                let prev_cap = self.slabs.last().map_or(0, |s| s.capacity);
                 let max_buf = device.limits().max_buffer_size;
                 let new_cap = padded_len
                     .max(prev_cap.saturating_mul(2))
                     .max(INITIAL_INSTANCE_ARENA_CAPACITY)
                     .min(max_buf);
-                self.slabs
-                    .push((create_instance_arena_buffer(device, new_cap), new_cap));
+                self.slabs.push(InstanceSlab {
+                    buffer: create_instance_arena_buffer(device, new_cap),
+                    capacity: new_cap,
+                    staging: Vec::new(),
+                });
                 self.frame_allocs += 1;
                 self.active = self.slabs.len() - 1;
             }
             offset = 0;
         }
 
-        let buf = &self.slabs[self.active].0;
-        let size = NonZeroU64::new(padded_len).expect("instance payload is non-empty");
-        let mut view = queue
-            .write_buffer_with(buf, offset, size)
-            .expect("instance arena capacity handled before upload");
-        view.slice(..bytes.len()).copy_from_slice(bytes);
-        if padded_len > raw_len {
-            view.slice(bytes.len()..).fill(0);
+        let staging = &mut self.slabs[self.active].staging;
+        let start = offset as usize;
+        let end = (offset + padded_len) as usize;
+        if staging.len() < start {
+            staging.resize(start, 0);
+        }
+        staging.extend_from_slice(bytes);
+        if staging.len() < end {
+            staging.resize(end, 0);
         }
 
         self.cursor = offset + padded_len;
@@ -1137,9 +1222,17 @@ impl InstanceBufferArena {
         (self.active, offset..offset + raw_len)
     }
 
+    fn flush(&mut self, queue: &Queue) {
+        for slab in &self.slabs {
+            if !slab.staging.is_empty() {
+                queue.write_buffer(&slab.buffer, 0, &slab.staging);
+            }
+        }
+    }
+
     #[inline]
     fn slice(&self, slab_idx: usize, range: Range<u64>) -> wgpu::BufferSlice<'_> {
-        self.slabs[slab_idx].0.slice(range)
+        self.slabs[slab_idx].buffer.slice(range)
     }
 }
 
@@ -1922,108 +2015,6 @@ impl Programs {
         }
     }
 
-    fn create_intermediate_texture(
-        device: &Device,
-        size: SizeU16,
-        label: &'static str,
-    ) -> TextureView {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: Extent3d {
-                width: u32::from(size.width()),
-                height: u32::from(size.height()),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-
-        texture.create_view(&TextureViewDescriptor::default())
-    }
-
-    fn prepare_intermediate_textures(&mut self, device: &Device, schedule: &Schedule) {
-        let requirements = schedule.intermediate_texture_requirements();
-        let texture_size = requirements.size;
-        let current_size = self.resources.texture_size;
-        let allocations = requirements.allocations;
-        let layer_pages = allocations.layer_pages;
-        let scratch_required = allocations.scratch;
-        let size_changed = current_size != texture_size;
-
-        if size_changed {
-            self.resources.layer_config_buffer = Self::create_config_buffer(
-                device,
-                u32::from(texture_size.width()),
-                u32::from(texture_size.height()),
-                self.resources.resource_texture_dimension_2d,
-            );
-        }
-
-        for (index, textures) in self.resources.layer_textures.iter_mut().enumerate() {
-            let required_page_count = layer_pages[index];
-            // Note: Currently, `texture_size` only grows across frames, so if this condition
-            // is true it means that the new required size is larger than what we currently have.
-            if size_changed {
-                for texture in textures.iter_mut() {
-                    *texture = Self::create_intermediate_texture(
-                        device,
-                        texture_size,
-                        "Layer Intermediate Texture",
-                    );
-                }
-            }
-
-            textures.extend((textures.len()..required_page_count).map(|_| {
-                Self::create_intermediate_texture(
-                    device,
-                    texture_size,
-                    "Layer Intermediate Texture",
-                )
-            }));
-        }
-        let scratch_changed = (self.resources.scratch_texture.is_some() && size_changed)
-            || (self.resources.scratch_texture.is_none() && scratch_required);
-        if scratch_changed {
-            self.resources.scratch_texture = Some(ScratchTexture::new(
-                Self::create_intermediate_texture(device, texture_size, "Scratch Texture"),
-            ));
-        }
-
-        self.resources.texture_size = texture_size;
-
-        if size_changed {
-            self.clear_layer_bind_group_caches();
-        }
-
-        if scratch_changed {
-            self.update_scratch_bind_groups(device);
-        }
-    }
-
-    fn clear_layer_bind_group_caches(&mut self) {
-        self.strip_layer_bind_groups.clear();
-        self.blend_layer_bind_groups.clear();
-        self.filter_pair_bind_groups.clear();
-    }
-
-    fn update_scratch_bind_groups(&mut self, device: &Device) {
-        let scratch_view = self.resources.scratch_view();
-        let filter_original_bind_group = create_filter_original_texture_bind_group(
-            device,
-            &self.filter_input_bind_group_layouts[1],
-            scratch_view,
-        );
-        let scratch_copy_bind_group =
-            Self::create_copy_bind_group(device, &self.copy_bind_group_layout, scratch_view);
-
-        self.resources.filter_original_bind_group = filter_original_bind_group;
-        self.resources.scratch_copy_bind_group = scratch_copy_bind_group;
-    }
-
     fn create_blend_layer_bind_group(
         device: &Device,
         layout: &BindGroupLayout,
@@ -2313,160 +2304,6 @@ impl Programs {
         }
     }
 
-    fn maybe_resize_filter_tex(
-        &mut self,
-        device: &Device,
-        resource_texture_dimension_2d: u32,
-        filter_context: &FilterContext,
-    ) {
-        let Some(required_filter_height) =
-            filter_context.required_filter_data_height(resource_texture_dimension_2d)
-        else {
-            return;
-        };
-        debug_assert!(
-            self.resources.filter_data_texture.width() == resource_texture_dimension_2d,
-            "Filter texture width must match resource texture dimensions"
-        );
-        let current_filter_height = self.resources.filter_data_texture.height();
-        if required_filter_height > current_filter_height {
-            let required_filter_size =
-                (resource_texture_dimension_2d * required_filter_height) << 4;
-            self.filter_data.resize(required_filter_size as usize, 0);
-
-            let filter_texture = Self::create_filter_data_texture(
-                device,
-                resource_texture_dimension_2d,
-                required_filter_height,
-            );
-            self.resources.filter_data_texture = filter_texture;
-            self.resources.filter_base_bind_group = Self::create_filter_base_bind_group(
-                device,
-                &self.filter_bind_group_layout,
-                &self
-                    .resources
-                    .filter_data_texture
-                    .create_view(&TextureViewDescriptor::default()),
-            );
-        }
-    }
-
-    /// Update the alpha texture size if needed.
-    fn maybe_resize_alphas_tex(
-        &mut self,
-        device: &Device,
-        resource_texture_dimension_2d: u32,
-        alphas_len: usize,
-    ) {
-        let required_alpha_height = u32::try_from(alphas_len)
-            .unwrap()
-            // There are 16 1-byte alpha values per texel.
-            .div_ceil(resource_texture_dimension_2d << 4);
-        debug_assert!(
-            self.resources.alphas_texture.width() == resource_texture_dimension_2d,
-            "Alpha texture width must match resource texture dimensions"
-        );
-        let current_alpha_height = self.resources.alphas_texture.height();
-        if required_alpha_height > current_alpha_height {
-            // We need to resize the alpha texture to fit the new alpha data.
-            assert!(
-                required_alpha_height <= resource_texture_dimension_2d,
-                "Alpha texture height exceeds resource texture dimensions"
-            );
-
-            // The alpha texture encodes 16 1-byte alpha values per texel, with 4 alpha values packed in each channel
-            let alphas_texture = Self::create_alphas_texture(
-                device,
-                resource_texture_dimension_2d,
-                required_alpha_height,
-            );
-            self.resources.alphas_texture = alphas_texture;
-            self.strip_layer_bind_groups.clear();
-            self.blend_layer_bind_groups.clear();
-        }
-    }
-
-    /// Update the encoded paints texture size if needed.
-    fn maybe_resize_encoded_paints_tex(
-        &mut self,
-        device: &Device,
-        resource_texture_dimension_2d: u32,
-        paint_idxs: &[u32],
-    ) {
-        let required_texels = paint_idxs.last().unwrap();
-        let required_encoded_paints_height =
-            required_texels.div_ceil(resource_texture_dimension_2d);
-        debug_assert!(
-            self.resources.encoded_paints_texture.width() == resource_texture_dimension_2d,
-            "Encoded paints texture width must match resource texture dimensions"
-        );
-        let current_encoded_paints_height = self.resources.encoded_paints_texture.height();
-        if required_encoded_paints_height > current_encoded_paints_height {
-            assert!(
-                required_encoded_paints_height <= resource_texture_dimension_2d,
-                "Encoded paints texture height exceeds resource texture dimensions"
-            );
-            let required_encoded_paints_size =
-                (resource_texture_dimension_2d * required_encoded_paints_height) << 4;
-            self.encoded_paints_data
-                .resize(required_encoded_paints_size as usize, 0);
-            let encoded_paints_texture = Self::create_encoded_paints_texture(
-                device,
-                resource_texture_dimension_2d,
-                required_encoded_paints_height,
-            );
-            self.resources.encoded_paints_texture = encoded_paints_texture;
-
-            // Since the encoded paints texture has changed, we need to update the strip bind groups.
-            self.resources.encoded_paints_bind_group = Self::create_encoded_paints_bind_group(
-                device,
-                &self.encoded_paints_bind_group_layout,
-                &self
-                    .resources
-                    .encoded_paints_texture
-                    .create_view(&TextureViewDescriptor::default()),
-            );
-        }
-    }
-
-    /// Update the gradient texture size if needed.
-    fn maybe_resize_gradient_tex(
-        &mut self,
-        device: &Device,
-        resource_texture_dimension_2d: u32,
-        gradient_cache: &GradientRampCache,
-    ) {
-        let gradient_pixels = (gradient_cache.luts_size() / 4) as u32; // 4 bytes per RGBA8 pixel
-        let required_gradient_height = gradient_pixels.div_ceil(resource_texture_dimension_2d);
-        debug_assert!(
-            self.resources.gradient_texture.width() == resource_texture_dimension_2d,
-            "Gradient texture width must match resource texture dimensions"
-        );
-        let current_gradient_height = self.resources.gradient_texture.height();
-        if required_gradient_height > current_gradient_height {
-            assert!(
-                required_gradient_height <= resource_texture_dimension_2d,
-                "Gradient texture height exceeds resource texture dimensions"
-            );
-            let gradient_texture = Self::create_gradient_texture(
-                device,
-                resource_texture_dimension_2d,
-                required_gradient_height,
-            );
-            self.resources.gradient_texture = gradient_texture;
-
-            // Since the gradient texture has changed, we need to update the gradient bind group.
-            self.resources.gradient_bind_group = Self::create_gradient_bind_group(
-                device,
-                &self.gradient_bind_group_layout,
-                &self
-                    .resources
-                    .gradient_texture
-                    .create_view(&TextureViewDescriptor::default()),
-            );
-        }
-    }
-
     /// Update config buffer if dimensions changed.
     fn maybe_update_config_buffer(
         &mut self,
@@ -2491,21 +2328,6 @@ impl Programs {
             buffer.copy_from_slice(bytemuck::bytes_of(&config));
 
             self.render_size = new_render_size.clone();
-        }
-    }
-
-    /// Create any newly allocated atlas textures.
-    fn maybe_create_atlas_textures(
-        device: &Device,
-        resources: &mut GpuResources,
-        required_atlas_count: u32,
-    ) {
-        let (width, height) = resources.atlas_size;
-        while resources.atlas_textures.len() < required_atlas_count as usize {
-            let texture = Self::create_atlas_texture(device, width, height);
-            let texture_view = texture.create_view(&TextureViewDescriptor::default());
-            resources.atlas_textures.push(texture);
-            resources.atlas_texture_views.push(texture_view);
         }
     }
 
@@ -2585,10 +2407,14 @@ impl Programs {
         let rows = used_texels
             .div_ceil(encoded_paints_texture_width as usize)
             .min(encoded_paints_texture_height as usize);
+        let required_bytes = rows * encoded_paints_texture_width as usize * 16;
+        if self.encoded_paints_data.len() < required_bytes {
+            self.encoded_paints_data.resize(required_bytes, 0);
+        }
 
         GpuEncodedPaint::serialize_to_buffer(
             encoded_paints,
-            &mut self.encoded_paints_data[..rows * encoded_paints_texture_width as usize * 16],
+            &mut self.encoded_paints_data[..required_bytes],
         );
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -2597,7 +2423,7 @@ impl Programs {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &self.encoded_paints_data[..rows * encoded_paints_texture_width as usize * 16],
+            &self.encoded_paints_data[..required_bytes],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 // 16 bytes per RGBA32Uint texel (4 u32s × 4 bytes each), equivalent to bit shift of 4
@@ -2623,8 +2449,12 @@ impl Programs {
 
         let used_texels = filter_context.total_texels() as usize;
         let rows = used_texels.div_ceil(width as usize).min(height as usize);
+        let required_bytes = rows * width as usize * 16;
+        if self.filter_data.len() < required_bytes {
+            self.filter_data.resize(required_bytes, 0);
+        }
 
-        filter_context.serialize_to_buffer(&mut self.filter_data[..rows * width as usize * 16]);
+        filter_context.serialize_to_buffer(&mut self.filter_data[..required_bytes]);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: filter_texture,
@@ -2632,7 +2462,7 @@ impl Programs {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &self.filter_data[..rows * width as usize * 16],
+            &self.filter_data[..required_bytes],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width << 4),
@@ -2688,11 +2518,11 @@ impl Programs {
         }
     }
 
-    /// Uploads two strip slices (opaque then alpha) into the frame arena and
-    /// returns the byte range of the uploaded data.
+    /// Stages two strip slices (opaque then alpha) into the coalesced frame arena CPU buffer
+    /// (flushed via one `queue.write_buffer` per frame) and returns the byte range.
     fn upload_strip_pair(
         &mut self,
-        queue: &Queue,
+        _queue: &Queue,
         opaque_strips: &[GpuStrip],
         alpha_strips: RangedSlice<'_, GpuStrip>,
     ) -> Range<u64> {
@@ -2705,20 +2535,15 @@ impl Programs {
 
         let arena = &mut self.strips_arena;
         let offset = arena.alloc(total_len);
-        let size = NonZeroU64::new(total_len).expect("total length is non-zero");
-        // TODO: Consider using a staging belt to avoid an extra staging buffer allocation.
-        let mut view = queue
-            .write_buffer_with(&arena.buffer, offset, size)
-            .expect("Capacity handled in creation");
-        if opaque_len > 0 {
-            view.slice(..opaque_len as usize)
-                .copy_from_slice(bytemuck::cast_slice(opaque_strips));
+        let start = offset as usize;
+        if arena.staging.len() < start {
+            arena.staging.resize(start, 0);
         }
-        let mut pos = opaque_len as usize;
+        if opaque_len > 0 {
+            arena.staging.extend_from_slice(bytemuck::cast_slice(opaque_strips));
+        }
         for strips in alpha_strips.slices() {
-            let bytes = bytemuck::cast_slice(strips);
-            view.slice(pos..pos + bytes.len()).copy_from_slice(bytes);
-            pos += bytes.len();
+            arena.staging.extend_from_slice(bytemuck::cast_slice(strips));
         }
 
         offset..offset + total_len
@@ -3778,35 +3603,38 @@ mod wgpu_backdrop_tests {
                 label: Some("Test Encoder"),
             });
             renderer.programs.depth_cleared_this_frame = false;
-            renderer
-                .prepare_gpu_encoded_paints(
-                    &scene.encoded_paints,
-                    &resources.image_cache,
-                    &bindings,
-                    target_view.texture(),
+            let schedule = resources.with_inner(|inner| {
+                renderer
+                    .prepare_gpu_encoded_paints(
+                        &scene.encoded_paints,
+                        &inner.image_cache,
+                        &bindings,
+                        target_view.texture(),
+                    )
+                    .unwrap();
+                let req_size = renderer
+                    .layers_config
+                    .required_intermediate_texture_size(&scene.recorder)
+                    .unwrap();
+                let tex_size = renderer.programs.resources.texture_size.max(req_size);
+                let cur_allocs = renderer.current_allocations();
+                let paint_resolver =
+                    PaintResolver::new(&scene.encoded_paints, &renderer.paint_idxs)
+                        .with_image_cache(&inner.image_cache);
+                Schedule::try_new_with_options(
+                    &mut renderer.schedule_storage,
+                    scene,
+                    RootTarget::UserSurface,
+                    true,
+                    paint_resolver,
+                    tex_size,
+                    cur_allocs,
+                    renderer.layers_config.max_textures,
+                    false,
+                    mode,
                 )
-                .unwrap();
-            let req_size = renderer
-                .layers_config
-                .required_intermediate_texture_size(&scene.recorder)
-                .unwrap();
-            let tex_size = renderer.programs.resources.texture_size.max(req_size);
-            let cur_allocs = renderer.current_allocations();
-            let paint_resolver = PaintResolver::new(&scene.encoded_paints, &renderer.paint_idxs)
-                .with_image_cache(&resources.image_cache);
-            let schedule = Schedule::try_new_with_options(
-                &mut renderer.schedule_storage,
-                scene,
-                RootTarget::UserSurface,
-                true,
-                paint_resolver,
-                tex_size,
-                cur_allocs,
-                renderer.layers_config.max_textures,
-                false,
-                mode,
-            )
-            .unwrap();
+                .unwrap()
+            });
             renderer
                 .programs
                 .prepare_intermediate_textures(device, &schedule);
@@ -3858,6 +3686,8 @@ mod wgpu_backdrop_tests {
                 RootTarget::UserSurface,
             )
             .unwrap();
+            renderer.programs.strips_arena.flush(queue);
+            renderer.programs.instance_arena.flush(queue);
             queue.submit(core::iter::once(encoder.finish()));
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             if f == 0 {

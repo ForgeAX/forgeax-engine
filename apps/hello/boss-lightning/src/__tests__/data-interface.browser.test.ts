@@ -3,7 +3,7 @@ import {
   createCameraProvider,
   createSceneDepthProvider,
   createVfxRuntimeHost,
-} from '@forgeax/engine-vfx-render';
+} from '@forgeax/engine-vfx/render';
 
 const requirements = [
   {

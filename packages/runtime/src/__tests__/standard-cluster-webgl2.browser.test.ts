@@ -10,7 +10,6 @@ import {
   SpotLight,
 } from '@forgeax/engine-render';
 import { SPRITE_PREMULTIPLIED_ALPHA_BLEND } from '@forgeax/engine-render/authoring';
-import * as backend from '@forgeax/engine-rhi-wgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
@@ -31,10 +30,9 @@ it.each([
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
   document.body.append(canvas);
-  await backend.ensureReady();
   const renderer = (
     await createRenderer(canvas, {
-      rhi: backend.rhi,
+      renderBackend: 'webgl2',
       standardProfile: { ...DEFAULT_STANDARD_PROFILE, lightCount: 256 },
     })
   ).unwrap();

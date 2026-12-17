@@ -4,7 +4,7 @@ import {
   type RustLowpolyFullOptions,
   type RustLowpolyUvOptions,
   rustMeshLowpolyFull,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { silhouetteIoU } from './drawing-check';
 import {
   invalidArgument,

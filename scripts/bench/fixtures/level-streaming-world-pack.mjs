@@ -2,6 +2,10 @@ import { fileURLToPath } from 'node:url';
 import { animationClipContribution } from '../../../packages/animation/dist/index.mjs';
 import { validateAssetPublication } from '../../../packages/assets-runtime/dist/index.mjs';
 import {
+  skeletonContribution,
+  skinContribution,
+} from '../../../packages/geometry/dist/skinning/index.mjs';
+import {
   buildScriptablePack,
   createStandardAssetOutputProducerRegistry,
   prepareRuntimePackContent,
@@ -13,7 +17,6 @@ import {
   PackageId,
   projectScriptablePackSceneComponents,
 } from '../../../packages/pack/dist/scriptable-pack.mjs';
-import { skeletonContribution, skinContribution } from '../../../packages/skinning/dist/index.mjs';
 import { cells } from './level-streaming-landscape.mjs';
 import { levelDecoders } from './level-streaming-pack.mjs';
 import scenery from './pine-basin-scenery.pack.ts';

@@ -11,13 +11,21 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./internal/asset-publication": {
+      "types": "./dist/asset-publication.d.ts",
+      "import": "./dist/asset-publication.mjs"
+    },
+    "./internal/backend-selection": {
+      "types": "./dist/internal-backend-selection.d.ts",
+      "import": "./dist/internal-backend-selection.mjs"
+    },
     "./internal/dev-import-transport": {
       "types": "./dist/dev-import-transport.d.ts",
       "import": "./dist/dev-import-transport.mjs"
     },
     "./internal/renderer-host": {
-      "types": "./dist/renderer-host.d.ts",
-      "import": "./dist/renderer-host.mjs"
+      "types": "./dist/internal-renderer-host-shim.d.ts",
+      "import": "./dist/internal-renderer-host-shim.mjs"
     },
     "./internal/shader-publication": {
       "types": "./dist/shader-publication.d.ts",
@@ -27,7 +35,11 @@
       "types": "./dist/tasks.d.ts",
       "import": "./dist/tasks.mjs"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./picking": {
+      "types": "./dist/picking/index.d.ts",
+      "import": "./dist/picking/index.mjs"
+    }
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
@@ -47,32 +59,23 @@
     "@forgeax/engine-animation": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-audio": "workspace:*",
-    "@forgeax/engine-audio-webaudio": "workspace:*",
     "@forgeax/engine-codec": "workspace:*",
-    "@forgeax/engine-debug-draw": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-font": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
-    "@forgeax/engine-graphics-extras": "workspace:*",
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-navigation": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
-    "@forgeax/engine-water": "workspace:*",
     "@forgeax/engine-pack": "workspace:^",
     "@forgeax/engine-profiler": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
-    "@forgeax/engine-render-graph": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-rhi-null": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
-    "@forgeax/engine-rhi-wgpu": "workspace:*",
+    "@forgeax/engine-render-kernel": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-terrain": "workspace:*",
     "@forgeax/engine-vfx": "workspace:*"
@@ -80,16 +83,16 @@
   "devDependencies": {
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
-    "@forgeax/engine-naga": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-physics-rapier3d": "workspace:*",
-    "@forgeax/engine-state": "workspace:*",
     "@forgeax/engine-vfx-compiler": "workspace:*",
-    "@forgeax/engine-vfx-render": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",
-    "@types/node": "^20.14.0"
+    "@types/node": "^20.14.0",
+    "@forgeax/engine-pack": "workspace:*",
+    "@forgeax/engine-shader": "workspace:*",
+    "@webgpu/types": "^0.1.74"
   },
   "forgeax": {
     "metrics": {

@@ -22,7 +22,6 @@ export { err, ok } from '@forgeax/engine-types';
 export { IMAGE_ERROR_EXPECTED, ImageErrorImpl, imageError } from './errors.js';
 export { decodeHdr } from './hdr-decoder.js';
 export { decodeImageInBrowser } from './image-decoder-browser.js';
-export * from './pixel-surface.js';
 export type { ExistingExternalAssetPackage } from './reimport-reuse-meta.js';
 export { reimportReuseMeta } from './reimport-reuse-meta.js';
 export {

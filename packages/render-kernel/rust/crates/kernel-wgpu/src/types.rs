@@ -69,10 +69,12 @@ mod wire_descriptors {
         pub topology: u8,
         #[serde(default)]
         pub submeshes: Vec<JsSubmeshDesc>,
+        #[serde(default)]
+        pub vertex_streams: Vec<JsMeshVertexStreamDesc>,
         pub label: Option<String>,
     }
 
-    #[derive(Debug, Clone, Deserialize)]
+    #[derive(Debug, Clone, Default, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct JsTextureDesc {
         pub width: u32,
@@ -89,6 +91,12 @@ mod wire_descriptors {
         pub sample_count: u32,
         #[serde(default)]
         pub dimension: Option<String>,
+        #[serde(default)]
+        pub update_texture_id: Option<u32>,
+        #[serde(default)]
+        pub prefilter_env_cubemap: bool,
+        #[serde(default)]
+        pub prefilter_blur_sigma: f32,
         pub label: Option<String>,
     }
 
@@ -110,6 +118,8 @@ mod wire_descriptors {
         pub address_mode_v: Option<String>,
         pub address_mode_w: Option<String>,
         pub compare: Option<String>,
+        #[serde(default)]
+        pub max_anisotropy: Option<u16>,
         pub label: Option<String>,
     }
 
@@ -126,6 +136,15 @@ mod wire_descriptors {
     pub struct JsVertexBufferLayout {
         pub array_stride: u64,
         pub step_mode: Option<String>,
+        pub attributes: Vec<JsVertexAttribute>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsMeshVertexStreamDesc {
+        pub offset: u64,
+        pub size: u64,
+        pub array_stride: u64,
         pub attributes: Vec<JsVertexAttribute>,
     }
 
@@ -204,6 +223,70 @@ mod wire_descriptors {
         pub kind: String,
     }
 
+    /// One entry of a program's declared bind group layout, in WebGPU's
+    /// `GPUBindGroupLayoutEntry` shape. Exactly one of the four members is present.
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsBindGroupLayoutEntry {
+        pub binding: u32,
+        /// `GPUShaderStage` flags. Absent: every stage of the program.
+        #[serde(default)]
+        pub visibility: Option<u32>,
+        #[serde(default)]
+        pub buffer: Option<JsLayoutBuffer>,
+        #[serde(default)]
+        pub sampler: Option<JsLayoutSampler>,
+        #[serde(default)]
+        pub texture: Option<JsLayoutTexture>,
+        #[serde(default)]
+        pub storage_texture: Option<JsLayoutStorageTexture>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsLayoutBuffer {
+        /// `uniform` (default), `storage` or `read-only-storage`.
+        #[serde(default, rename = "type")]
+        pub ty: Option<String>,
+        #[serde(default)]
+        pub has_dynamic_offset: bool,
+        #[serde(default)]
+        pub min_binding_size: Option<u64>,
+        #[serde(default)]
+        pub size: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsLayoutSampler {
+        /// `filtering` (default), `non-filtering` or `comparison`.
+        #[serde(default, rename = "type")]
+        pub ty: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsLayoutTexture {
+        /// `float` (default), `unfilterable-float`, `depth`, `sint` or `uint`.
+        #[serde(default)]
+        pub sample_type: Option<String>,
+        #[serde(default)]
+        pub view_dimension: Option<String>,
+        #[serde(default)]
+        pub multisampled: Option<bool>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsLayoutStorageTexture {
+        /// `write-only` (default), `read-only` or `read-write`.
+        #[serde(default)]
+        pub access: Option<String>,
+        pub format: String,
+        #[serde(default)]
+        pub view_dimension: Option<String>,
+    }
+
     #[derive(Debug, Clone, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct JsCustomMaterialBinding {
@@ -213,6 +296,9 @@ mod wire_descriptors {
         pub texture_id: Option<u32>,
         #[serde(default)]
         pub cube_view: Option<bool>,
+        /// Id of an imported external texture, for bindings of kind `external-texture`.
+        #[serde(default)]
+        pub external_id: Option<u32>,
         #[serde(default)]
         pub sampler_id: Option<u32>,
         #[serde(default)]
@@ -233,12 +319,21 @@ mod wire_descriptors {
         pub layout_family_id: u32,
         #[serde(default)]
         pub custom_material_layout: Option<Vec<JsCustomMaterialLayoutEntry>>,
+        /// Declared layout of every bind group, for programs outside the scene layout family.
+        /// Absent: the pipeline derives its layout from the bindings its entry points
+        /// statically use.
+        #[serde(default)]
+        pub bind_group_layouts: Option<Vec<Vec<JsBindGroupLayoutEntry>>>,
         #[serde(default)]
         pub vertex_buffer_layouts: Vec<JsVertexBufferLayout>,
         #[serde(default)]
         pub color_formats: Vec<String>,
         #[serde(default)]
         pub color_targets: Vec<JsColorTargetDesc>,
+        /// The program declared an empty colour list: it writes depth only. An absent list
+        /// instead means the default single target.
+        #[serde(default)]
+        pub no_color_targets: bool,
         pub depth_format: Option<String>,
         #[serde(default)]
         pub depth_stencil: Option<JsDepthStencilDesc>,
@@ -256,6 +351,10 @@ mod wire_descriptors {
         pub front_face: Option<String>,
         #[serde(default)]
         pub primitive_topology: Option<String>,
+        #[serde(default)]
+        pub max_vertex_stream_count: Option<u32>,
+        #[serde(default)]
+        pub vertex_stream_mask: Option<u32>,
         pub label: Option<String>,
     }
 
@@ -293,6 +392,7 @@ mod wire_descriptors {
 pub use wire_descriptors::{
     JsBlendComponent as NativeBlendComponent, JsBlendState as NativeBlendState,
     JsBufferDesc as NativeBufferDesc, JsColorTargetDesc as NativeColorTargetDesc,
+    JsBindGroupLayoutEntry as NativeBindGroupLayoutEntry,
     JsCustomMaterialBinding as NativeCustomMaterialBinding,
     JsCustomMaterialLayoutEntry as NativeCustomMaterialLayoutEntry,
     JsDepthStencilDesc as NativeDepthStencilDesc, JsMaterialDesc as NativeMaterialDesc,
@@ -300,6 +400,7 @@ pub use wire_descriptors::{
     JsShaderProgramDesc as NativeShaderProgramDesc, JsStencilFaceState as NativeStencilFaceState,
     JsSubmeshDesc as NativeSubmeshDesc,
     JsTextureDesc as NativeTextureDesc, JsVertexAttribute as NativeVertexAttribute,
+    JsMeshVertexStreamDesc as NativeMeshVertexStreamDesc,
     JsVertexBufferLayout as NativeVertexBufferLayout,
 };
 
@@ -332,6 +433,8 @@ pub struct NativeFrameReceipt {
     pub submitted_pass_count: u32,
     pub merged_pass_count: u32,
     pub submitted_draw_count: u32,
+    pub submitted_scene_draw_count: u32,
+    pub submitted_triangle_count: u64,
     pub submitted_indirect_count: u32,
     pub pending_pipeline_count: u32,
     pub first_missing_object_id: u32,
@@ -346,7 +449,8 @@ pub struct NativeFrameReceipt {
     pub submitted_bitmap: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NativeThreadStats {
     pub submitted_frames: u64,
     pub completed_frames: u64,
@@ -356,6 +460,33 @@ pub struct NativeThreadStats {
     pub total_encode_submit_us: f64,
     pub last_plan_us: f64,
     pub last_encode_submit_us: f64,
+    pub total_sync_gpu_us: f64,
+    pub total_encode_us: f64,
+    pub total_vello_ui_us: f64,
+    pub total_acquire_us: f64,
+    pub total_hal_encode_us: f64,
+    pub total_submit_us: f64,
+    pub total_present_us: f64,
+    pub total_gpu_wait_us: f64,
+    pub last_sync_gpu_us: f64,
+    pub last_encode_us: f64,
+    pub last_vello_ui_us: f64,
+    pub last_acquire_us: f64,
+    pub last_hal_encode_us: f64,
+    pub last_submit_us: f64,
+    pub last_present_us: f64,
+    pub last_gpu_wait_us: f64,
+    pub gpu_in_flight_count: u32,
+    pub last_pass_count: u32,
+    pub last_draw_count: u32,
+    pub last_scene_draw_count: u32,
+    pub last_triangle_count: u64,
+    pub vello_ui_raster_count: u64,
+    pub gpu_mesh_count: u32,
+    pub gpu_texture_count: u32,
+    pub gpu_material_count: u32,
+    pub gpu_pool_texture_count: u32,
+    pub frame_bg_cache_len: u32,
     pub dirty_rows_uploaded: u64,
     pub dirty_range_writes: u64,
     pub material_uploads: u64,
@@ -370,7 +501,18 @@ pub struct NativeThreadStats {
     pub texture_compression_bc: bool,
     pub texture_compression_etc2: bool,
     pub texture_compression_astc: bool,
+    pub timestamp_query: bool,
+    pub timestamp_period_ns: f32,
     pub max_texture_array_layers: u32,
+    pub ray_query: bool,
+    pub max_blas_primitive_count: u32,
+    pub supports_fused_native_ui_bg: bool,
+    pub max_blas_geometry_count: u32,
+    pub max_tlas_instance_count: u32,
+    pub rt_blas_count: u32,
+    pub rt_compacted_blas_count: u32,
+    pub rt_tlas_instance_count: u32,
+    pub rt_triangle_count: u32,
 }
 
 pub fn decode_format_code(code: u8) -> wgpu::TextureFormat {
@@ -425,6 +567,10 @@ pub fn decode_format_code(code: u8) -> wgpu::TextureFormat {
             block: wgpu::AstcBlock::B6x6,
             channel: wgpu::AstcChannel::UnormSrgb,
         },
+        39 => wgpu::TextureFormat::Depth32FloatStencil8,
+        40 => wgpu::TextureFormat::R32Uint,
+        41 => wgpu::TextureFormat::Rg32Uint,
+        42 => wgpu::TextureFormat::Rgba32Uint,
         _ => wgpu::TextureFormat::Rgba8Unorm,
     }
 }
@@ -442,12 +588,16 @@ pub fn parse_texture_format(name: &str) -> wgpu::TextureFormat {
         "depth32float" => wgpu::TextureFormat::Depth32Float,
         "depth24plus" => wgpu::TextureFormat::Depth24Plus,
         "depth24plus-stencil8" => wgpu::TextureFormat::Depth24PlusStencil8,
+        "depth32float-stencil8" => wgpu::TextureFormat::Depth32FloatStencil8,
         "r8unorm" => wgpu::TextureFormat::R8Unorm,
         "rg8unorm" => wgpu::TextureFormat::Rg8Unorm,
         "r16float" => wgpu::TextureFormat::R16Float,
         "rg16float" => wgpu::TextureFormat::Rg16Float,
         "r32float" => wgpu::TextureFormat::R32Float,
         "rg32float" => wgpu::TextureFormat::Rg32Float,
+        "r32uint" => wgpu::TextureFormat::R32Uint,
+        "rg32uint" => wgpu::TextureFormat::Rg32Uint,
+        "rgba32uint" => wgpu::TextureFormat::Rgba32Uint,
         "bc7-rgba-unorm" => wgpu::TextureFormat::Bc7RgbaUnorm,
         "bc7-rgba-unorm-srgb" => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
         "bc5-rg-unorm" => wgpu::TextureFormat::Bc5RgUnorm,
@@ -498,12 +648,16 @@ pub fn format_to_webgpu_str(format: wgpu::TextureFormat) -> &'static str {
         wgpu::TextureFormat::Depth32Float => "depth32float",
         wgpu::TextureFormat::Depth24Plus => "depth24plus",
         wgpu::TextureFormat::Depth24PlusStencil8 => "depth24plus-stencil8",
+        wgpu::TextureFormat::Depth32FloatStencil8 => "depth32float-stencil8",
         wgpu::TextureFormat::R8Unorm => "r8unorm",
         wgpu::TextureFormat::Rg8Unorm => "rg8unorm",
         wgpu::TextureFormat::R16Float => "r16float",
         wgpu::TextureFormat::Rg16Float => "rg16float",
         wgpu::TextureFormat::R32Float => "r32float",
         wgpu::TextureFormat::Rg32Float => "rg32float",
+        wgpu::TextureFormat::R32Uint => "r32uint",
+        wgpu::TextureFormat::Rg32Uint => "rg32uint",
+        wgpu::TextureFormat::Rgba32Uint => "rgba32uint",
         wgpu::TextureFormat::Bc7RgbaUnorm => "bc7-rgba-unorm",
         wgpu::TextureFormat::Bc7RgbaUnormSrgb => "bc7-rgba-unorm-srgb",
         wgpu::TextureFormat::Bc6hRgbUfloat => "bc6h-rgb-ufloat",
@@ -549,12 +703,16 @@ pub fn bytes_per_pixel(format: wgpu::TextureFormat) -> u32 {
         | wgpu::TextureFormat::Rg11b10Ufloat
         | wgpu::TextureFormat::Rgb10a2Unorm
         | wgpu::TextureFormat::R32Float
+        | wgpu::TextureFormat::R32Uint
         | wgpu::TextureFormat::Rg16Float
         | wgpu::TextureFormat::Depth32Float
         | wgpu::TextureFormat::Depth24Plus
         | wgpu::TextureFormat::Depth24PlusStencil8 => 4,
-        wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rg32Float => 8,
-        wgpu::TextureFormat::Rgba32Float => 16,
+        wgpu::TextureFormat::Rgba16Float
+        | wgpu::TextureFormat::Rg32Float
+        | wgpu::TextureFormat::Rg32Uint
+        | wgpu::TextureFormat::Depth32FloatStencil8 => 8,
+        wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba32Uint => 16,
         _ => 4,
     }
 }
@@ -646,6 +804,27 @@ pub fn parse_stencil_operation(name: Option<&str>) -> wgpu::StencilOperation {
     }
 }
 
+/// Pipeline stencil state of a shader's depth-stencil descriptor. WebGPU defaults apply to
+/// every omitted member: compare always, every operation keep, both masks all ones.
+pub fn stencil_state(ds: &NativeDepthStencilDesc) -> wgpu::StencilState {
+    let face = |f: &Option<NativeStencilFaceState>| match f {
+        None => wgpu::StencilFaceState::IGNORE,
+        Some(f) => wgpu::StencilFaceState {
+            compare: parse_compare_function(f.compare.as_deref())
+                .unwrap_or(wgpu::CompareFunction::Always),
+            fail_op: parse_stencil_operation(f.fail_op.as_deref()),
+            depth_fail_op: parse_stencil_operation(f.depth_fail_op.as_deref()),
+            pass_op: parse_stencil_operation(f.pass_op.as_deref()),
+        },
+    };
+    wgpu::StencilState {
+        front: face(&ds.stencil_front),
+        back: face(&ds.stencil_back),
+        read_mask: ds.stencil_read_mask.unwrap_or(!0),
+        write_mask: ds.stencil_write_mask.unwrap_or(!0),
+    }
+}
+
 pub fn format_has_stencil(format: wgpu::TextureFormat) -> bool {
     matches!(
         format,
@@ -653,4 +832,122 @@ pub fn format_has_stencil(format: wgpu::TextureFormat) -> bool {
             | wgpu::TextureFormat::Depth32FloatStencil8
             | wgpu::TextureFormat::Stencil8
     )
+}
+
+/// Resolves `wgpu::SamplerDescriptor::anisotropy_clamp` from a `NativeSamplerDesc`.
+/// Matches UE 5.8.1 `RHIUtilities.h::ComputeAnisotropyRT` (`Clamp(..., 1, 16)`) and
+/// `RHI.h::FSamplerStateInitializerRHI::MaxAnisotropy`, plus the WebGPU/wgpu rule that
+/// `anisotropy_clamp > 1` requires mag, min and mipmap filters to all be Linear.
+pub fn resolve_sampler_anisotropy_clamp(
+    max_anisotropy: Option<u16>,
+    mag_filter: wgpu::FilterMode,
+    min_filter: wgpu::FilterMode,
+    mipmap_filter: wgpu::MipmapFilterMode,
+) -> u16 {
+    let requested = max_anisotropy.unwrap_or(1).clamp(1, 16);
+    if requested > 1
+        && mag_filter == wgpu::FilterMode::Linear
+        && min_filter == wgpu::FilterMode::Linear
+        && mipmap_filter == wgpu::MipmapFilterMode::Linear
+    {
+        requested
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod sampler_anisotropy_tests {
+    use super::*;
+    use serde::de::value::{Error as DeError, MapDeserializer};
+    use serde::de::{Deserialize, Deserializer, IntoDeserializer, Visitor};
+    use serde::forward_to_deserialize_any;
+
+    struct OptU16Val(u16);
+
+    impl<'de> Deserializer<'de> for OptU16Val {
+        type Error = DeError;
+        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_u16(self.0)
+        }
+        fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+            visitor.visit_some(self.0.into_deserializer())
+        }
+        forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+            unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+        }
+    }
+
+    impl<'de> IntoDeserializer<'de, DeError> for OptU16Val {
+        type Deserializer = Self;
+        fn into_deserializer(self) -> Self::Deserializer {
+            self
+        }
+    }
+
+    #[test]
+    fn deserializes_max_anisotropy_from_camel_case_key() {
+        let with_aniso = NativeSamplerDesc::deserialize(MapDeserializer::<_, DeError>::new(
+            vec![("maxAnisotropy", OptU16Val(8))].into_iter(),
+        ))
+        .expect("deserialize camelCase maxAnisotropy");
+        assert_eq!(with_aniso.max_anisotropy, Some(8));
+
+        let omitted = NativeSamplerDesc::deserialize(MapDeserializer::<_, DeError>::new(
+            std::iter::empty::<(&str, OptU16Val)>(),
+        ))
+        .expect("deserialize with default max_anisotropy");
+        assert_eq!(omitted.max_anisotropy, None);
+    }
+
+    #[test]
+    fn gates_and_clamps_anisotropy_per_webgpu_filter_contract() {
+        assert_eq!(
+            resolve_sampler_anisotropy_clamp(
+                Some(16),
+                wgpu::FilterMode::Linear,
+                wgpu::FilterMode::Linear,
+                wgpu::MipmapFilterMode::Linear,
+            ),
+            16
+        );
+        assert_eq!(
+            resolve_sampler_anisotropy_clamp(
+                Some(64),
+                wgpu::FilterMode::Linear,
+                wgpu::FilterMode::Linear,
+                wgpu::MipmapFilterMode::Linear,
+            ),
+            16
+        );
+        assert_eq!(
+            resolve_sampler_anisotropy_clamp(
+                Some(0),
+                wgpu::FilterMode::Linear,
+                wgpu::FilterMode::Linear,
+                wgpu::MipmapFilterMode::Linear,
+            ),
+            1
+        );
+        // Nearest mag/min/mipmap must clamp anisotropy back to 1 per WebGPU spec.
+        assert_eq!(
+            resolve_sampler_anisotropy_clamp(
+                Some(8),
+                wgpu::FilterMode::Nearest,
+                wgpu::FilterMode::Linear,
+                wgpu::MipmapFilterMode::Linear,
+            ),
+            1
+        );
+        assert_eq!(
+            resolve_sampler_anisotropy_clamp(
+                Some(8),
+                wgpu::FilterMode::Linear,
+                wgpu::FilterMode::Linear,
+                wgpu::MipmapFilterMode::Nearest,
+            ),
+            1
+        );
+    }
 }

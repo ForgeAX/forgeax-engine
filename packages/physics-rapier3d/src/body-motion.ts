@@ -1,13 +1,10 @@
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { mat4, type Vec3, vec3 } from '@forgeax/engine-math';
 import {
-  type BodyMassProperties,
   type BodyMotion,
-  finitePhysicsVector,
   ManagedPhysicsError,
   type ManagedPhysicsFailure,
   PhysicsError,
-  type PhysicsVector,
 } from '@forgeax/engine-physics';
 import { ChildOf, GlobalTransform } from '@forgeax/engine-scene';
 import { err, ok, type Result } from '@forgeax/engine-types';
@@ -76,49 +73,6 @@ export function writeNativeBodyMotion(
   writeBodyVelocities(body, motion, translationAxes, lockRotation ? 0 : rotationAxes);
 }
 
-export function readBodyMassProperties(
-  body: RapierRigidBody,
-): Result<BodyMassProperties, ManagedPhysicsFailure> {
-  try {
-    const center = body.worldCom(),
-      invMass = body.effectiveInvMass(),
-      inertia = body.effectiveWorldInvInertia();
-    return ok({
-      mass: body.mass(),
-      inverseMass: body.invMass(),
-      centerOfMass: [center.x, center.y, center.z],
-      effectiveInverseMass: [invMass.x, invMass.y, invMass.z],
-      inverseInertia: [
-        inertia.m11,
-        inertia.m12,
-        inertia.m13,
-        inertia.m21,
-        inertia.m22,
-        inertia.m23,
-        inertia.m31,
-        inertia.m32,
-        inertia.m33,
-      ],
-    });
-  } catch (cause) {
-    return ManagedPhysicsError.nativeFailure(cause);
-  }
-}
-
-export function readBodyPointVelocity(
-  body: RapierRigidBody,
-  point: PhysicsVector,
-): Result<PhysicsVector, ManagedPhysicsFailure> {
-  if (!finitePhysicsVector(point, 3))
-    return ManagedPhysicsError.invalidMotion('finite world-space point required');
-  try {
-    const v = body.velocityAtPoint(toRapierVec3(point));
-    return ok([v.x, v.y, v.z]);
-  } catch (cause) {
-    return ManagedPhysicsError.nativeFailure(cause);
-  }
-}
-
 /** Convert a physics world position to the entity's authored local Transform. */
 export function localPositionForWorld3D(
   world: World,
@@ -157,31 +111,95 @@ export interface BodyMotionWriteback {
   rotation: { x: number; y: number; z: number; w: number };
 }
 
-/** Motion projection owns its subscribers and current/previous native frontier.
- * Explicit writes retain one following observation, including a kinematic
- * arrival's final zero velocity. No poses or history are retained here. */
+/**
+ * Zero-allocation packed pose buffer matching FXPR's Poses section wire layout:
+ * 32 bytes (8 x 32-bit words) per active pose:
+ *   word 0 (u32): entityKey
+ *   word 1..3 (f32): px, py, pz
+ *   word 4..7 (f32): qx, qy, qz, qw
+ */
+export interface PackedPoseBuffer {
+  readonly count: number;
+  readonly u32: Uint32Array;
+  readonly f32: Float32Array;
+  readonly baseWord: number;
+}
+
+export class PackedPoseScratch {
+  private buf: ArrayBuffer;
+  u32: Uint32Array;
+  f32: Float32Array;
+  count = 0;
+  private readonly outView: {
+    count: number;
+    u32: Uint32Array;
+    f32: Float32Array;
+    baseWord: number;
+  };
+
+  constructor(initialCapacityPoses = 64) {
+    const cap = Math.max(initialCapacityPoses, 8);
+    this.buf = new ArrayBuffer(cap * 32);
+    this.u32 = new Uint32Array(this.buf);
+    this.f32 = new Float32Array(this.buf);
+    this.outView = { count: 0, u32: this.u32, f32: this.f32, baseWord: 0 };
+  }
+
+  reset(): void {
+    this.count = 0;
+  }
+
+  ensureCapacity(minPoses: number): void {
+    const currentCap = this.buf.byteLength >>> 5;
+    if (minPoses <= currentCap) return;
+    let nextCap = currentCap * 2;
+    while (nextCap < minPoses) nextCap *= 2;
+    const nextBuf = new ArrayBuffer(nextCap * 32);
+    const nextU32 = new Uint32Array(nextBuf);
+    if (this.count > 0) nextU32.set(this.u32.subarray(0, this.count * 8));
+    this.buf = nextBuf;
+    this.u32 = nextU32;
+    this.f32 = new Float32Array(nextBuf);
+    this.outView.u32 = this.u32;
+    this.outView.f32 = this.f32;
+  }
+
+  push(
+    entity: number,
+    px: number,
+    py: number,
+    pz: number,
+    qx: number,
+    qy: number,
+    qz: number,
+    qw: number,
+  ): void {
+    const idx = this.count;
+    this.ensureCapacity(idx + 1);
+    const base = idx * 8;
+    this.u32[base] = entity >>> 0;
+    this.f32[base + 1] = px;
+    this.f32[base + 2] = py;
+    this.f32[base + 3] = pz;
+    this.f32[base + 4] = qx;
+    this.f32[base + 5] = qy;
+    this.f32[base + 6] = qz;
+    this.f32[base + 7] = qw;
+    this.count = idx + 1;
+  }
+
+  view(): PackedPoseBuffer {
+    this.outView.count = this.count;
+    return this.outView;
+  }
+}
+
+/** Motion projection owns its current/previous native frontier.
+ * Explicit writes retain one following observation. */
 export class BodyMotionReadback {
   private pending = new Set<number>();
   private active = new Set<number>();
-  private readonly listeners = new Set<(entity: number) => void>();
-
-  subscribe(listener: (entity: number) => void): () => void {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-
-  readonly notify = (entity: number): void => {
-    if (!this.listeners.size) return;
-    for (const listener of this.listeners) {
-      try {
-        listener(entity);
-      } catch (cause) {
-        console.error('Physics motion observer failed', cause);
-      }
-    }
-  };
+  private readonly packedScratch = new PackedPoseScratch();
 
   enroll(entity: number, followingStep = false): void {
     this.pending.add(entity);
@@ -204,15 +222,10 @@ export class BodyMotionReadback {
     const results: BodyMotionWriteback[] = [],
       pending = this.pending,
       active = this.active;
-    const observing = this.listeners.size !== 0;
     raw.forEachActiveRigidBody(
       (body: { userData: unknown; handle: number; bodyType(): number }) => {
         const entity = body.userData as number;
         if (entities.get(entity)?.bodyHandle !== body.handle) return;
-        // Preserve the original writeback route when no consumer subscribes.
-        // Position kinematics with observers use explicit current/following writes;
-        // Rapier may report them active indefinitely even while unchanged.
-        if (observing && body.bodyType() === types.KinematicPositionBased) return;
         active.add(entity);
         pending.add(entity);
       },
@@ -222,8 +235,7 @@ export class BodyMotionReadback {
       if (record === undefined) continue;
       const body = raw.bodies.get(record.bodyHandle) as RapierRigidBody | null;
       if (!body) continue;
-      this.notify(entity);
-      if (body.bodyType() !== types.Dynamic) continue;
+      if (body.bodyType() !== types.Dynamic || body.isSoftFrame?.() === true) continue;
       const translation = body.translation(),
         rotation = body.rotation();
       results.push({
@@ -238,9 +250,64 @@ export class BodyMotionReadback {
     return results;
   }
 
+  writebackPacked(
+    raw: RapierWorld,
+    entities: ReadonlyMap<number, { bodyHandle: number }>,
+    types: { Dynamic: number; KinematicPositionBased: number },
+  ): PackedPoseBuffer {
+    const pending = this.pending;
+    const active = this.active;
+    const scratch = this.packedScratch;
+    scratch.reset();
+    if (typeof raw.writebackPackedPoses === 'function') {
+      const packed = raw.writebackPackedPoses(
+        pending,
+        active,
+        scratch,
+        entities,
+        types,
+      ) as PackedPoseBuffer;
+      pending.clear();
+      this.pending = active;
+      this.active = pending;
+      return packed;
+    }
+    raw.forEachActiveRigidBody(
+      (body: { userData: unknown; handle: number; bodyType(): number }) => {
+        const entity = body.userData as number;
+        if (entities.get(entity)?.bodyHandle !== body.handle) return;
+        active.add(entity);
+        pending.add(entity);
+      },
+    );
+    for (const entity of pending) {
+      const record = entities.get(entity);
+      if (record === undefined) continue;
+      const body = raw.bodies.get(record.bodyHandle) as RapierRigidBody | null;
+      if (!body) continue;
+      if (body.bodyType() !== types.Dynamic || body.isSoftFrame?.() === true) continue;
+      const translation = body.translation();
+      const rotation = body.rotation();
+      scratch.push(
+        entity,
+        translation.x,
+        translation.y,
+        translation.z,
+        rotation.x,
+        rotation.y,
+        rotation.z,
+        rotation.w,
+      );
+    }
+    pending.clear();
+    this.pending = active;
+    this.active = pending;
+    return scratch.view();
+  }
+
   clear(): void {
-    this.listeners.clear();
     this.pending.clear();
     this.active.clear();
+    this.packedScratch.reset();
   }
 }

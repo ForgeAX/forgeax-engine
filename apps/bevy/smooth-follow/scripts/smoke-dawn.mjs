@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 let smokeAssets;
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import { createSmokeRenderer, drawSmokeFrame, rendererBackend, subscribeSmokeErrors } from "../../scripts/renderer-smoke.mjs";
+import { openDawnCanvas } from '../../scripts/dawn-readback.mjs';
 // bevy-smooth-follow headless dawn smoke — reproduces the app's smooth-follow World
 // in node-dawn and asserts a real lit render THAT MOVES + CONVERGES: a red follower
 // sphere smooth-damps toward a moving blue target sphere, so (1) frames differ over
@@ -60,76 +61,7 @@ const HEIGHT = testQuality.viewport.height;
 const FIXED_DT = 1 / 60;
 
 // --- dawn.node binding setup ---
-let create;
-let globals;
-try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
-} catch (err) {
-  console.error(`[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-Object.assign(globalThis, globals);
-if (!('navigator' in globalThis) || globalThis.navigator === undefined) {
-  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });
-}
-let gpu;
-try {
-  gpu = create([]);
-} catch (err) {
-  console.error(`[smoke] FAIL - dawn-node create([]) failed: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-}
-Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu, configurable: true, writable: true });
-gpu.getPreferredCanvasFormat = () => 'rgba8unorm';
-
-let sharedDevice;
-const originalRequestAdapter = globalThis.navigator.gpu.requestAdapter.bind(globalThis.navigator.gpu);
-globalThis.navigator.gpu.requestAdapter = async (opts) => {
-  const rawAdapter = await originalRequestAdapter(opts);
-  if (rawAdapter === null) return rawAdapter;
-  const originalRequestDevice = rawAdapter.requestDevice.bind(rawAdapter);
-  rawAdapter.requestDevice = async (desc) => {
-    const dev = await originalRequestDevice(desc);
-    if (!sharedDevice) sharedDevice = dev;
-    return dev;
-  };
-  return rawAdapter;
-};
-
-// --- mock canvas + offscreen render target ---
-let renderTarget;
-function ensureRenderTarget(device, format) {
-  if (renderTarget) return renderTarget;
-  renderTarget = device.createTexture({
-    size: { width: WIDTH, height: HEIGHT, depthOrArrayLayers: 1 },
-    format,
-    usage: 0x10 | 0x01,
-    viewFormats: ['rgba8unorm-srgb'],
-  });
-  return renderTarget;
-}
-const mockCanvas = {
-  width: WIDTH,
-  height: HEIGHT,
-  getContext(kind) {
-    if (kind !== 'webgpu') return null;
-    return {
-      configure(desc) {
-        ensureRenderTarget(desc.device, desc.format ?? 'rgba8unorm');
-      },
-      unconfigure() {},
-      getCurrentTexture() {
-        if (!renderTarget) {
-          if (!sharedDevice) throw new Error('no shared device captured');
-          ensureRenderTarget(sharedDevice, 'rgba8unorm');
-        }
-        return renderTarget;
-      },
-    };
-  },
-  addEventListener() {},
-  removeEventListener() {},
-};
+const dawn = await openDawnCanvas(WIDTH, HEIGHT);
 
 // --- build the smooth-follow World via the shared SSOT builder ---
 const { World } = await import('@forgeax/engine-ecs');
@@ -146,14 +78,14 @@ const MANIFEST_URL = processShaderManifestUrl(MANIFEST_PATH);
 
 let renderer;
 try {
-  const hostResult = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const hostResult = await createKernelCompatRenderer(dawn.canvas);
 if (!hostResult.ok) throw hostResult.error;
 ({ renderer, assets: smokeAssets } = hostResult.value);
 } catch (err) {
   console.error(`[smoke] FAIL - createRenderer threw: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 } finally {
-  globalThis.navigator.gpu.requestAdapter = originalRequestAdapter;
+  dawn.release();
 }
 console.log(`[bevy-smooth-follow] backend=${rendererBackend(renderer)}`);
 
@@ -165,30 +97,6 @@ const world = new World({ assets: smokeAssets });
 const worldAttachment1 = renderer.attach(world);
 if (!worldAttachment1.ok) throw worldAttachment1.error;
 buildSmoothFollowWorld(world);
-
-// --- readback helper (copy renderTarget → mapped buffer → tight RGBA) ---
-const bytesPerPixel = 4;
-const bytesPerRow = Math.ceil((WIDTH * bytesPerPixel) / 256) * 256;
-async function capture(device) {
-  await device.queue.onSubmittedWorkDone();
-  const readbackBuffer = device.createBuffer({ size: bytesPerRow * HEIGHT, usage: 0x01 | 0x08 });
-  const enc = device.createCommandEncoder();
-  enc.copyTextureToBuffer(
-    { texture: renderTarget },
-    { buffer: readbackBuffer, bytesPerRow, rowsPerImage: HEIGHT },
-    { width: WIDTH, height: HEIGHT, depthOrArrayLayers: 1 },
-  );
-  device.queue.submit([enc.finish()]);
-  await readbackBuffer.mapAsync(0x01);
-  const raw = new Uint8Array(readbackBuffer.getMappedRange().slice(0));
-  readbackBuffer.unmap();
-  readbackBuffer.destroy();
-  const tight = new Uint8Array(WIDTH * HEIGHT * 4);
-  for (let y = 0; y < HEIGHT; y++) {
-    tight.set(raw.subarray(y * bytesPerRow, y * bytesPerRow + WIDTH * 4), y * WIDTH * 4);
-  }
-  return tight;
-}
 
 // --- drive the frame loop, capturing an EARLY frame and a LATE frame + the
 // follower-target distance at each. The follower starts a full TARGET_RADIUS from
@@ -212,11 +120,11 @@ for (let i = 0; i < SMOKE_MIN_FRAMES; i++) {
   if (!r.ok) console.error(`[smoke] draw frame ${i} error: ${r.error.code}`);
   framesObserved++;
   if (i === CAPTURE_EARLY) {
-    earlyFrame = await capture(sharedDevice);
+    earlyFrame = await dawn.pixels();
     earlyDist = Math.sqrt(followerDistanceSq(world));
   }
   if (i === CAPTURE_LATE) {
-    lateFrame = await capture(sharedDevice);
+    lateFrame = await dawn.pixels();
     lateDist = Math.sqrt(followerDistanceSq(world));
   }
   // Bevy's chained (move_target, move_follower): target moves first, then the
@@ -228,7 +136,7 @@ for (let i = 0; i < SMOKE_MIN_FRAMES; i++) {
   stepFollower(world, FIXED_DT);
   propagateTransforms(world);
 }
-const device = sharedDevice;
+const device = dawn.device;
 if (!device) {
   console.error('[smoke] FAIL - no shared device captured for readback');
   process.exit(1);

@@ -243,7 +243,7 @@ test('compatibility waits for core transfer before its unchanged carrier executi
   assert.match(restore.run, /restore-core-shader-inputs\.mjs/);
   assert.match(restore.run, /--compiler-only --build-packages/);
   assert.equal(
-    carrier.steps.some((step) => step.uses === './.github/actions/prepare-wgpu-wasm'),
+    carrier.steps.some((step) => step.uses === './.github/actions/prepare-render-wasm'),
     false,
   );
   const webkit = carrier.steps.find((step) => step.name?.startsWith('Prepare pinned Linux WebKit'));

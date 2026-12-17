@@ -11,20 +11,17 @@ import {
   type VertexAttributeMap,
 } from '@forgeax/engine-types';
 import {
-  type AllocatedIndexView,
-  type AllocatedVertexViews,
   areaWeightedNormals,
   createKernelMeshBuilder,
   getModelingKernelWasm,
   type AttributeKey as KernelAttributeKey,
   type KernelBackendPolicy,
   type KernelError,
-  type KernelMeshBuilder,
   normalizeFrameNormal,
   PRIMITIVE_TOPOLOGIES,
   type RawMeshData,
   type VertexLayoutDeclaration,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/geometry';
 import { meshAttributeLayout } from './mesh-storage';
 import { computeTangentVec4, writeNormalPlaneTangent } from './tangent';
 import {
@@ -43,17 +40,20 @@ type AttributeView = VertexAttributeArray;
 /** Input shape for one independently drawn submesh. */
 export type MeshBuilderSubmesh = Partial<Submesh>;
 
-/** Mesh-global input for an already assembled stream or incremental authoring. */
-export interface MeshBuilderOptions {
-  readonly sections?: never;
-  readonly attributes?: VertexAttributeMap;
-  readonly indices?: ArrayLike<number>;
-  readonly submeshes?: readonly MeshBuilderSubmesh[];
+interface MeshBuilderOutputOptions {
   readonly materialSlots?: readonly MeshMaterialSlot[];
   /** Execution backend policy (`'auto'` uses Rust WASM when initialized, else TS). */
   readonly backend?: KernelBackendPolicy;
   /** Emit `'interleaved'` to omit duplicate per-channel arrays on the resulting MeshAsset. */
   readonly attributeStorage?: 'interleaved';
+}
+
+/** Mesh-global input for an already assembled stream or incremental authoring. */
+export interface MeshBuilderOptions extends MeshBuilderOutputOptions {
+  readonly sections?: never;
+  readonly attributes?: VertexAttributeMap;
+  readonly indices?: ArrayLike<number>;
+  readonly submeshes?: readonly MeshBuilderSubmesh[];
 }
 
 /** One indexed triangle section, or a reserved draw range with no geometry. */
@@ -63,42 +63,11 @@ export type MeshBuilderSection = { readonly materialSlot: number } & (
 );
 
 /** A batch of sections, each with its own zero-based vertex indices. */
-export interface MeshBuilderSectionsOptions {
+interface MeshBuilderSectionsOptions extends MeshBuilderOutputOptions {
   readonly sections: readonly MeshBuilderSection[];
-  readonly materialSlots?: readonly MeshMaterialSlot[];
   readonly attributes?: never;
   readonly indices?: never;
   readonly submeshes?: never;
-  /** Execution backend policy (`'auto'` uses Rust WASM when initialized, else TS). */
-  readonly backend?: KernelBackendPolicy;
-  /** Emit `'interleaved'` to omit duplicate per-channel arrays on the resulting MeshAsset. */
-  readonly attributeStorage?: 'interleaved';
-}
-
-export interface StagingMeshBuilderOptions {
-  readonly layout: readonly (KernelAttributeKey | VertexLayoutDeclaration)[];
-  readonly materialSlots?: readonly MeshMaterialSlot[];
-  readonly vertexCapacity?: number;
-  readonly indexCapacity?: number;
-  readonly backend?: KernelBackendPolicy;
-}
-
-export interface StagingMeshBuildOptions {
-  /** Emit `'interleaved'` (default) to avoid retaining duplicate per-channel CPU arrays. */
-  readonly attributeStorage?: 'interleaved' | 'channels';
-  /** Dispose the underlying kernel staging buffer automatically after build (default false). */
-  readonly dispose?: boolean;
-}
-
-/** Zero-copy staging MeshBuilder over `@forgeax/modeling-kernel` returning a ForgeaX MeshAsset. */
-export interface StagingMeshBuilder {
-  readonly backend: 'rust' | 'ts';
-  readonly disposed: boolean;
-  allocateVertices(count: number): Result<AllocatedVertexViews, AssetError>;
-  allocateIndices(count: number): Result<AllocatedIndexView, AssetError>;
-  addSubmesh(submesh: MeshBuilderSubmesh): Result<void, AssetError>;
-  build(options?: StagingMeshBuildOptions): Result<MeshAsset, AssetError>;
-  dispose(): void;
 }
 
 export interface MeshBuilder {
@@ -230,6 +199,100 @@ function validateSlots(slots: readonly MeshMaterialSlot[]): Result<void, AssetEr
   return ok(undefined);
 }
 
+const SUBMESH_ALLOWED_KEYS = new Set([
+  'indexOffset',
+  'indexCount',
+  'vertexCount',
+  'topology',
+  'materialSlot',
+]);
+
+function validateSubmeshKeys(
+  candidate: MeshBuilderSubmesh,
+  index: number,
+): Result<void, AssetError> {
+  for (const [key, value] of Object.entries(candidate as Record<string, unknown>)) {
+    if (value === undefined || SUBMESH_ALLOWED_KEYS.has(key)) continue;
+    const hint =
+      key === 'firstIndex'
+        ? 'unknown submesh field "firstIndex"; use "indexOffset" instead'
+        : `unknown submesh field "${key}"; expected one of indexOffset, indexCount, vertexCount, topology, materialSlot`;
+    return failure(`submeshes[${index}].${key}`, value, hint);
+  }
+  return ok(undefined);
+}
+
+function isValidSubmeshBounds(
+  indexOffset: number,
+  submeshIndexCount: number,
+  submeshVertexCount: number,
+  vertexCount: number,
+  materialSlot: number,
+  materialSlotCount: number,
+): boolean {
+  return (
+    Number.isInteger(indexOffset) &&
+    indexOffset >= 0 &&
+    Number.isInteger(submeshIndexCount) &&
+    submeshIndexCount >= 0 &&
+    Number.isInteger(submeshVertexCount) &&
+    submeshVertexCount >= 0 &&
+    submeshVertexCount <= vertexCount &&
+    Number.isInteger(materialSlot) &&
+    materialSlot >= 0 &&
+    materialSlot < materialSlotCount
+  );
+}
+
+function completeSubmeshRange(
+  candidate: MeshBuilderSubmesh | undefined,
+  index: number,
+  vertexCount: number,
+  indexCount: number,
+  materialSlotCount: number,
+): Result<Submesh, AssetError> {
+  const bad = (suffix: string, value: unknown, reason: string) =>
+    failure(`submeshes[${index}]${suffix}`, value, reason);
+  if (candidate === undefined) return bad('', undefined, 'entry is required');
+  const keyCheck = validateSubmeshKeys(candidate, index);
+  if (!keyCheck.ok) return keyCheck;
+  const indexOffset = candidate.indexOffset ?? 0;
+  const submeshIndexCount = candidate.indexCount ?? (indexCount > 0 ? indexCount : 0);
+  const submeshVertexCount = candidate.vertexCount ?? vertexCount;
+  const topology = candidate.topology ?? 'triangle-list';
+  const materialSlot = candidate.materialSlot ?? index;
+  if (!PRIMITIVE_TOPOLOGIES.includes(topology))
+    return bad('.topology', topology, 'must be a WebGPU primitive topology');
+  if (
+    !isValidSubmeshBounds(
+      indexOffset,
+      submeshIndexCount,
+      submeshVertexCount,
+      vertexCount,
+      materialSlot,
+      materialSlotCount,
+    )
+  )
+    return bad('', JSON.stringify(candidate), 'range and material slot are invalid');
+  if (indexCount === 0 && (indexOffset !== 0 || submeshIndexCount !== 0))
+    return bad(
+      '',
+      JSON.stringify(candidate),
+      'non-indexed meshes use indexOffset=0 and indexCount=0',
+    );
+  if (indexCount > 0 && indexOffset + submeshIndexCount > indexCount)
+    return bad('', JSON.stringify(candidate), 'index range exceeds the accumulated index buffer');
+  if (indexCount === 0 && isStripTopology(topology))
+    return bad('.topology', topology, 'strip topology requires an index buffer');
+  return ok({
+    indexOffset,
+    indexCount: submeshIndexCount,
+    vertexCount: submeshVertexCount,
+    topology,
+    materialSlot,
+  });
+}
+
 function completedSubmeshes(
   requested: readonly MeshBuilderSubmesh[],
   vertexCount: number,
@@ -250,47 +313,15 @@ function completedSubmeshes(
       : requested;
   const output: Submesh[] = [];
   for (let index = 0; index < source.length; index += 1) {
-    const candidate = source[index];
-    const bad = (suffix: string, value: unknown, reason: string) =>
-      failure(`submeshes[${index}]${suffix}`, value, reason);
-    if (candidate === undefined) return bad('', undefined, 'entry is required');
-    const indexOffset = candidate.indexOffset ?? 0;
-    const submeshIndexCount = candidate.indexCount ?? (indexCount > 0 ? indexCount : 0);
-    const submeshVertexCount = candidate.vertexCount ?? vertexCount;
-    const topology = candidate.topology ?? 'triangle-list';
-    const materialSlot = candidate.materialSlot ?? index;
-    if (!PRIMITIVE_TOPOLOGIES.includes(topology))
-      return bad('.topology', topology, 'must be a WebGPU primitive topology');
-    if (
-      !Number.isInteger(indexOffset) ||
-      indexOffset < 0 ||
-      !Number.isInteger(submeshIndexCount) ||
-      submeshIndexCount < 0 ||
-      !Number.isInteger(submeshVertexCount) ||
-      submeshVertexCount < 0 ||
-      submeshVertexCount > vertexCount ||
-      !Number.isInteger(materialSlot) ||
-      materialSlot < 0 ||
-      materialSlot >= materialSlotCount
-    )
-      return bad('', JSON.stringify(candidate), 'range and material slot are invalid');
-    if (indexCount === 0 && (indexOffset !== 0 || submeshIndexCount !== 0))
-      return bad(
-        '',
-        JSON.stringify(candidate),
-        'non-indexed meshes use indexOffset=0 and indexCount=0',
-      );
-    if (indexCount > 0 && indexOffset + submeshIndexCount > indexCount)
-      return bad('', JSON.stringify(candidate), 'index range exceeds the accumulated index buffer');
-    if (indexCount === 0 && isStripTopology(topology))
-      return bad('.topology', topology, 'strip topology requires an index buffer');
-    output.push({
-      indexOffset,
-      indexCount: submeshIndexCount,
-      vertexCount: submeshVertexCount,
-      topology,
-      materialSlot,
-    });
+    const entry = completeSubmeshRange(
+      source[index],
+      index,
+      vertexCount,
+      indexCount,
+      materialSlotCount,
+    );
+    if (!entry.ok) return entry;
+    output.push(entry.value);
   }
   return ok(Object.freeze(output));
 }
@@ -947,63 +978,4 @@ export function createMeshBuilder(
   }
   for (const submesh of options.submeshes ?? []) submeshes.push({ ...submesh });
   return { appendVertices, appendIndices, addSubmesh, build };
-}
-
-function mapKernelResult<T>(
-  res:
-    | { readonly ok: true; readonly value: T }
-    | { readonly ok: false; readonly error: Parameters<typeof kernelFailure>[0] },
-): Result<T, AssetError> {
-  return res.ok ? ok(res.value) : kernelFailure(res.error);
-}
-
-/**
- * Create a zero-copy staging builder backed by `@forgeax/modeling-kernel`.
- * Callers write directly into pre-allocated linear-memory staging buffers via
- * `allocateVertices()` / `allocateIndices()` and emit a `MeshAsset` in `build()`.
- */
-export function createStagingMeshBuilder(
-  options: StagingMeshBuilderOptions,
-): Result<StagingMeshBuilder, AssetError> {
-  const materialSlots = copySlots(options.materialSlots);
-  const slotCheck = validateSlots(materialSlots);
-  if (!slotCheck.ok) return slotCheck;
-
-  const kbRes = createKernelMeshBuilder({
-    layout: options.layout,
-    materialSlotNames: materialSlots.map((slot) => slot.slotName),
-    ...(options.vertexCapacity === undefined ? {} : { vertexCapacity: options.vertexCapacity }),
-    ...(options.indexCapacity === undefined ? {} : { indexCapacity: options.indexCapacity }),
-    ...(options.backend === undefined ? {} : { backend: options.backend }),
-  });
-  if (!kbRes.ok) return kernelFailure(kbRes.error);
-  const kb: KernelMeshBuilder = kbRes.value;
-
-  return ok({
-    get backend() {
-      return kb.backend;
-    },
-    get disposed() {
-      return kb.disposed;
-    },
-    allocateVertices: (count: number) => mapKernelResult(kb.allocateVertices(count)),
-    allocateIndices: (count: number) => mapKernelResult(kb.allocateIndices(count)),
-    addSubmesh: (submesh: MeshBuilderSubmesh) => mapKernelResult(kb.addSubmesh(submesh)),
-    build(buildOptions: StagingMeshBuildOptions = {}) {
-      const storage = buildOptions.attributeStorage ?? 'interleaved';
-      const built = kb.build({
-        outputMode: storage === 'interleaved' ? 'interleaved' : 'interleaved-with-channels',
-        ...(buildOptions.dispose === undefined ? {} : { dispose: buildOptions.dispose }),
-      });
-      if (!built.ok) return kernelFailure(built.error);
-      return ok(
-        rawToMeshAsset(
-          built.value,
-          materialSlots,
-          storage === 'interleaved' ? 'interleaved' : undefined,
-        ),
-      );
-    },
-    dispose: () => kb.dispose(),
-  });
 }

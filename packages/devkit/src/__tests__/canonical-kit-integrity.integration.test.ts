@@ -20,7 +20,7 @@ vi.mock('node:module', async (importOriginal) => {
       const resolve = require.resolve;
       require.resolve = Object.assign(
         (id: string, options?: Parameters<typeof resolve>[1]) =>
-          id === '@forgeax/engine-preview/package.json' && kit.packageJson !== ''
+          id === '@forgeax/engine-devkit/package.json' && kit.packageJson !== ''
             ? kit.packageJson
             : resolve(id, options),
         { paths: resolve.paths },
@@ -38,22 +38,19 @@ describe('canonical kit admission', () => {
   beforeAll(async () => {
     temporary = await mkdtemp(join(tmpdir(), 'forgeax-canonical-admission-'));
     const checkout = join(temporary, 'sdk');
-    const preview = join(checkout, 'packages/preview');
+    const preview = join(checkout, 'packages/devkit');
     const script = join(preview, 'scripts/build-canonical-kit.mjs');
     packageKit = join(preview, 'assets/canonical-kit');
     await mkdir(join(preview, 'scripts'), { recursive: true });
     await mkdir(packageKit, { recursive: true });
+    await copyFile(resolve(import.meta.dirname, '../../scripts/build-canonical-kit.mjs'), script);
     await copyFile(
-      resolve(import.meta.dirname, '../../../preview/scripts/build-canonical-kit.mjs'),
-      script,
-    );
-    await copyFile(
-      resolve(import.meta.dirname, '../../../preview/assets/canonical-kit/sky.hdr.meta.json'),
+      resolve(import.meta.dirname, '../../../devkit/assets/canonical-kit/sky.hdr.meta.json'),
       join(packageKit, 'sky.hdr.meta.json'),
     );
     await writeFile(join(checkout, '.forgeax-public-distribution'), 'public SDK\n');
     kit.packageJson = join(preview, 'package.json');
-    await writeFile(kit.packageJson, '{"name":"@forgeax/engine-preview","type":"module"}\n');
+    await writeFile(kit.packageJson, '{"name":"@forgeax/engine-devkit","type":"module"}\n');
     const launcher = join(preview, 'script-launcher');
     await symlink(dirname(script), launcher, process.platform === 'win32' ? 'junction' : 'dir');
     await promisify(execFile)(process.execPath, [join(launcher, 'build-canonical-kit.mjs')], {

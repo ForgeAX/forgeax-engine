@@ -1,12 +1,13 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { EngineConfigurationError, resolveEngineStartup } from './configuration';
-import { ownConfigurationData } from './configuration-data';
-import type {
-  EngineConfigurationDefinition,
-  EngineConfigurationStore,
-  EngineStartupPlan,
-  QualitySelection,
-} from './configuration-types';
+import {
+  type EngineConfigurationDefinition,
+  EngineConfigurationError,
+  type EngineConfigurationStore,
+  type EngineStartupPlan,
+  ownConfigurationData,
+  type QualitySelection,
+  resolveEngineStartup,
+} from './configuration-core';
 
 export interface EngineConfigurationInspection {
   readonly requested: EngineStartupPlan;
@@ -38,6 +39,7 @@ export function createEngineConfigurationControl(
     readonly store?: EngineConfigurationStore;
   },
 ): EngineConfigurationControl & {
+  adoptStartupPlan(plan: EngineStartupPlan): void;
   observe(kind: 'submitted' | 'completed', frame: EngineConfigurationFrame): void;
   dispose(): void;
 } {
@@ -69,6 +71,14 @@ export function createEngineConfigurationControl(
     });
   return {
     inspect,
+    adoptStartupPlan(plan) {
+      if (disposed || plan.revision <= applied.revision) return;
+      requested = plan;
+      applied = plan;
+      pendingRestart = undefined;
+      failure = undefined;
+      void Promise.resolve(target.store?.write(plan.selection)).catch(() => undefined);
+    },
     dispose() {
       disposed = true;
     },

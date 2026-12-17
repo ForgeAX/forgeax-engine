@@ -662,7 +662,7 @@ export function materialInputSourceExpression(
   return undefined;
 }
 
-export function isMaterialInputCompatible(
+function isMaterialInputCompatible(
   fieldType: string,
   inputType: MaterialParticleInput['type'],
 ): boolean {

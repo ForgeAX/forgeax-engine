@@ -1,7 +1,7 @@
 import { ok, type Result } from '@forgeax/engine-types';
 import { pushAll, replaceAll } from './arrays';
 import { degenerateGeometry, failedPrecondition, type ModelingError } from './errors';
-import type { CornerChannelView, EditMeshSoaViews } from './mesh-store';
+import type { CornerChannelView, EditMeshSoaViews } from './mesh-store-rust';
 
 /** Absent element reference in every topology array. */
 export const NONE = -1;

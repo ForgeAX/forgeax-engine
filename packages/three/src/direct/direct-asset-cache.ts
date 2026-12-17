@@ -3,12 +3,10 @@
 
 import {
   type BufferId,
-  buildKernel4BglCustomSurfaceWgsl,
+  computeEnvPmremMipCount,
   type KernelAssetApi,
-  type KernelCustomMaterialLayoutEntry,
   type KernelPrimitiveTopology,
   type KernelStandardMaterialCustomBinding,
-  type KernelStandardMaterialInput,
   type KernelStandardMeshInput,
   type KernelStandardSceneRenderer,
   prefilterEnvironmentCubemapRgba16f,
@@ -24,14 +22,40 @@ import {
   type Camera,
   CubeTexture,
   DepthTexture,
+  DoubleSide,
   type Material,
   type Mesh,
   SRGBColorSpace,
   type Texture,
 } from 'three/src/Three.Core.js';
 
-import { ThreeCompatibilityError } from '../compatibility-error';
 import { filteredEnvironmentSource } from '../environment-source';
+import {
+  type NonTslExtensionCacheHost,
+  resolveCustomShadowShaderKey,
+  resolveNonTslMaterialExtensions,
+  warmNonTslMaterialShaders,
+} from './direct-asset-cache-extensions';
+import {
+  applyExtractedMaterialPropsToEntry,
+  buildKernelMaterialInput,
+  buildMatEnvEntryFields,
+  buildNewEntryCompanionOptions,
+  CustomShaderRefTracker,
+  collectMaterialCustomShaderKeys,
+  type DirectGcCleanupRecord,
+  DirectLightsNodeOverrideTracker,
+  type DirectMatEnvSetupLike,
+  type DirectMeshRefToken,
+  DirectViewportSnapshotTracker,
+  evictGeometryGpuBuffers,
+  evictWeakRefOwnerEntries,
+  invokeAttrUploadCallback,
+  invokePackedMeshUploadCallbacks,
+  recordDirectTextureUploadFailure,
+  registerTslGBufferShaderIfNeeded,
+  validateDirectSampledTextureContract,
+} from './direct-asset-cache-gc';
 import {
   auditDirectGeometryCold,
   auditDirectMaterialCold,
@@ -39,23 +63,34 @@ import {
   describeThreeOwner,
 } from './direct-compat-ledger';
 import {
+  computeWaveEMaterialSignature,
+  hasWaveESecondaryUvChannel,
+} from './direct-extended-materials';
+import {
   applyMorphTargetsToStaging,
   attrVersion,
   buildGeometrySubmeshes,
   buildPointsBillboardIndices,
+  buildUploadMeshSubmeshes,
   computeCustomAttrsVersions,
   type DirectMeshEntry,
   type DirectMorphMeshState,
   extractGeometryIndices,
+  hasAnyMorphTargets,
   morphBaseVertices,
   morphWeightsMatch,
   packCustomAttrsToFloat32,
   packGeometryVertices,
   packPointsBillboardVertices,
+  resolveInPlaceVertexUpdatePayload,
+  splitMeshInputFields,
   type ThreeAttribute,
 } from './direct-geometry-packing';
-import { NORMAL_MATERIAL_SURFACE_WGSL } from './direct-material-blend';
+import { canBlendReduceOpaqueAlpha } from './direct-material-blend';
 import {
+  collectUnboundMaterialTextures,
+  computeMaterialClassBits,
+  computeMaterialUvChannelFast,
   type DirectMaterialEntry,
   type ExtractedMaterialProps,
   existingMaterialScalarsMatch,
@@ -63,29 +98,71 @@ import {
   extractMaterialProps,
   type MaterialTexture,
   type MaterialTextures,
-  materialTextureRefsClean,
+  materialTextureSourcesMatch,
+  packAlphaMapUvParams,
+  primaryMaterialTexture,
+  snapshotMaterialUvTransformInputs,
+  syncMaterialDerivedSteadyFields,
   type ThreeMaterialLike,
 } from './direct-material-packing';
 import {
+  allAuxiliaryTextureUvsAreDefault,
+  buildBoundMaterialTextures,
+  isDefaultTextureUvTransform,
+  matchesBoundTextureReference,
+} from './direct-material-texture-bindings';
+import {
+  classifyStaticTslPlan,
+  collectTslContractChanges,
+  needsTslReuseCheck,
+  pollMaterialUniformChanges,
+  tslMaterialRootsMatch,
+} from './direct-material-tsl-cache';
+import {
+  needsExtraTangentBinding,
+  pipelineStateShaderSuffix,
+  resolveMultiUvSecondaryAttrName,
+} from './direct-multi-uv-maps';
+import {
+  createTrackedUniformNode,
   type DirectCustomAttrBinding,
   type DirectNodeSurfacePlan,
-  directNodeSurfaceTexturesMatchInline,
   extractFallbackNodeColorTexture,
+  FLAT_DYN_AUX_READERS,
+  FLAT_DYN_CAMERA_MATRIX,
+  FLAT_DYN_FRAME_TIME,
+  FLAT_DYN_OBJECT_REF,
+  FLAT_DYN_UPDATE_NODES,
   hasAuthoredSurfaceNodes,
+  packDirectNodeSurfaceAuxParams,
   packDirectNodeSurfaceExtraParams,
+  pollTrackedUniformNode,
   prepareDirectNodeSurface,
   readDirectNodeSurfaceTextures,
-  readDirectNodeSurfaceTexturesInto,
   snapshotSurfaceRoots,
   surfaceRootsMatchSnapshot,
+  type TrackedUniformNode,
 } from './direct-node-surface';
 import {
+  captureStaticMaterialAuditSnapshot,
+  checkStaticMaterialAuditSnapshot,
+  getStaticAuditMode,
+  getStaticAuditSampleBudget,
+  getStaticMaterialMeta,
+  hasAnyStaticMaterials,
+  isMaterialContractAuditStrict,
+  reportMaterialContractAuditViolation,
+  reportStaticAuditViolation,
+  type StaticMaterialMeta,
+} from './direct-static-contract';
+import {
   bakeEquirectCubemapPayload,
+  buildDirectTextureUploadInput,
   buildSamplerSpecForTexture,
   type DirectEnvCubemapEntry,
   type DirectTextureEntry,
-  extractCompressedTexture,
-  extractTexturePayload,
+  type ResolvedDirectEnvCubemap,
+  releaseOneShotUploadedTextureCpu,
 } from './direct-texture-packing';
 import {
   computeGeometryAttrSignature,
@@ -106,214 +183,85 @@ interface DirectStorageBufferEntry {
 interface DirectCustomAttrBufferEntry {
   bufferId: BufferId;
   byteLength: number;
-  staging: Float32Array;
+  readonly slotNames: readonly string[];
   versions: number[];
   lastCheckedEpoch: number;
 }
 
+const STANDARD_GEOMETRY_ATTRS = new Set([
+  'position',
+  'normal',
+  'uv',
+  'uv1',
+  'uv2',
+  'uv3',
+  'tangent',
+  'color',
+  'skinIndex',
+  'skinWeight',
+]);
+
+const MAX_PACK_SCRATCH_FLOATS = 1024 * 1024;
+
+function skinAttributesMatch(
+  entry: DirectMeshEntry,
+  attrs: Record<string, ThreeAttribute | undefined>,
+): boolean {
+  return (
+    entry.skinIdxAttr === attrs.skinIndex &&
+    entry.skinIdxVersion === attrVersion(attrs.skinIndex) &&
+    entry.skinWgtAttr === attrs.skinWeight &&
+    entry.skinWgtVersion === attrVersion(attrs.skinWeight)
+  );
+}
+
+function isAlwaysDynamicTexture(tex: unknown): boolean {
+  if (tex == null || typeof tex !== 'object') return false;
+  const t = tex as {
+    readonly isVideoTexture?: boolean;
+    readonly isRenderTargetTexture?: boolean;
+    readonly isFramebufferTexture?: boolean;
+    readonly isDepthTexture?: boolean;
+  };
+  return (
+    t.isVideoTexture === true ||
+    t.isRenderTargetTexture === true ||
+    t.isFramebufferTexture === true ||
+    t.isDepthTexture === true
+  );
+}
+
+function isVersionTrackedDynamicTexture(tex: unknown): tex is Texture {
+  if (tex == null || typeof tex !== 'object') return false;
+  const t = tex as {
+    readonly isDataTexture?: boolean;
+    readonly isDataArrayTexture?: boolean;
+    readonly isData3DTexture?: boolean;
+    readonly isCanvasTexture?: boolean;
+  };
+  return (
+    t.isDataTexture === true ||
+    t.isDataArrayTexture === true ||
+    t.isData3DTexture === true ||
+    t.isCanvasTexture === true
+  );
+}
+
+function pushMonitoredTexture(
+  list: { readonly tex: Texture; version: number; gpuGen: number }[] | undefined,
+  tex: Texture,
+  gpuGen: number,
+): { readonly tex: Texture; version: number; gpuGen: number }[] {
+  if (list === undefined) return [{ tex, version: tex.version, gpuGen }];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i]?.tex === tex) return list;
+  }
+  list.push({ tex, version: tex.version, gpuGen });
+  return list;
+}
+
 const GPU_BUF_STORAGE = 0x0080;
 const GPU_BUF_COPY_DST = 0x0008;
-
-const MAT_ENV_CUSTOM_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
-  { binding: 1, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 2, kind: 'sampler-filtering', visibility: 'fragment' },
-  { binding: 3, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 4, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 5, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 6, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 7, kind: 'texture-cube', visibility: 'fragment' },
-];
-
-const MAT_SPEC_INTENSITY_CUSTOM_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
-  { binding: 1, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 2, kind: 'sampler-filtering', visibility: 'fragment' },
-  { binding: 3, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 4, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 5, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 6, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 7, kind: 'texture-2d', visibility: 'fragment' },
-];
-
-const MAT_ENV_AND_SPEC_CUSTOM_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
-  ...MAT_ENV_CUSTOM_LAYOUT,
-  { binding: 8, kind: 'texture-2d', visibility: 'fragment' },
-];
-
-const MAT_ALPHA_CUSTOM_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
-  { binding: 1, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 2, kind: 'sampler-filtering', visibility: 'fragment' },
-  { binding: 3, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 4, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 5, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 6, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 7, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 8, kind: 'sampler-filtering', visibility: 'fragment' },
-];
-
-const MAT_MATCAP_ALPHA_CUSTOM_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
-  ...MAT_ALPHA_CUSTOM_LAYOUT,
-  { binding: 9, kind: 'texture-2d', visibility: 'fragment' },
-  { binding: 10, kind: 'sampler-filtering', visibility: 'fragment' },
-];
-
-const MATCAP_DEFAULT_SURFACE_WGSL = `  let mc_view_pos = (u_view.view_mat * vec4<f32>(in.world_pos, 1.0)).xyz;
-  let mc_view_dir = normalize(-mc_view_pos);
-  let mc_x = normalize(vec3<f32>(mc_view_dir.z, 0.0, -mc_view_dir.x));
-  let mc_y = cross(mc_view_dir, mc_x);
-  let mc_vn = normalize((u_view.view_mat * vec4<f32>(n, 0.0)).xyz);
-  let mc_uv_raw = vec2<f32>(dot(mc_x, mc_vn), dot(mc_y, mc_vn)) * 0.495 + vec2<f32>(0.5, 0.5);
-  base = base * vec3<f32>(mix(0.2, 0.8, mc_uv_raw.y));`;
-
-const MATCAP_TEX_SURFACE_WGSL = `  let mc_view_pos = (u_view.view_mat * vec4<f32>(in.world_pos, 1.0)).xyz;
-  let mc_view_dir = normalize(-mc_view_pos);
-  let mc_x = normalize(vec3<f32>(mc_view_dir.z, 0.0, -mc_view_dir.x));
-  let mc_y = cross(mc_view_dir, mc_x);
-  let mc_vn = normalize((u_view.view_mat * vec4<f32>(n, 0.0)).xyz);
-  let mc_uv = vec2<f32>(dot(mc_x, mc_vn), dot(mc_y, mc_vn)) * 0.495 + vec2<f32>(0.5, 0.5);
-  base = base * textureSample(t_matcap, s_matcap, mc_uv).rgb;`;
-
-const ALPHA_MAP_SURFACE_WGSL = `  let am_uv = vec2<f32>(
-    u_mat.extra[0].y * in.uv.x + u_mat.extra[0].w * in.uv.y + u_mat.extra[1].y,
-    u_mat.extra[0].z * in.uv.x + u_mat.extra[1].x * in.uv.y + u_mat.extra[1].z,
-  );
-  alpha = clamp(alpha * textureSample(t_alpha_map, s_alpha_map, am_uv).r, 0.0, 1.0);`;
-
-function buildStandardShadowCullWgsl(): string {
-  return /* wgsl */ `
-struct ShadowViewUniform {
-  view_proj: mat4x4<f32>,
-  light_vp: mat4x4<f32>,
-};
-struct MaterialUniform {
-  albedo: vec4<f32>,
-  pbr_params: vec4<f32>,
-  emissive_occ: vec4<f32>,
-  normal_extra: vec4<f32>,
-  uv_xform0: vec4<f32>,
-  uv_xform1: vec4<f32>,
-  physical0: vec4<f32>,
-  physical1: vec4<f32>,
-  physical2: vec4<f32>,
-};
-struct SceneObjectGpu {
-  world: mat4x4<f32>,
-  params0: vec4<f32>,
-  params1: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> u_view: ShadowViewUniform;
-@group(1) @binding(0) var<uniform> u_mat: MaterialUniform;
-@group(1) @binding(1) var t_albedo: texture_2d<f32>;
-@group(1) @binding(2) var s_albedo: sampler;
-@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-@vertex
-fn vs_shadow(@location(0) pos: vec3<f32>, @location(2) uv: vec2<f32>, @builtin(instance_index) inst: u32) -> VsOut {
-  let obj = s_objects[s_instance_rows[inst]];
-  var o: VsOut;
-  o.pos = u_view.light_vp * (obj.world * vec4<f32>(pos, 1.0));
-  o.uv = uv;
-  return o;
-}
-@fragment
-fn fs_shadow(in: VsOut) {
-  let mat_uv = vec2<f32>(
-    u_mat.uv_xform0.x * in.uv.x + u_mat.uv_xform0.z * in.uv.y + u_mat.uv_xform1.x,
-    u_mat.uv_xform0.y * in.uv.x + u_mat.uv_xform0.w * in.uv.y + u_mat.uv_xform1.y,
-  );
-  let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), (mat_flags & 16u) != 0u);
-  let tex_a = textureSample(t_albedo, s_albedo, sample_uv).a;
-  if ((mat_flags & 2u) != 0u && tex_a <= u_mat.pbr_params.z) {
-    discard;
-  }
-}`;
-}
-
-function buildAlphaMapShadowWgsl(): string {
-  return /* wgsl */ `
-struct ShadowViewUniform {
-  view_proj: mat4x4<f32>,
-  light_vp: mat4x4<f32>,
-};
-struct MaterialUniform {
-  albedo: vec4<f32>,
-  pbr_params: vec4<f32>,
-  emissive_occ: vec4<f32>,
-  normal_extra: vec4<f32>,
-  uv_xform0: vec4<f32>,
-  uv_xform1: vec4<f32>,
-  physical0: vec4<f32>,
-  physical1: vec4<f32>,
-  physical2: vec4<f32>,
-  extra: array<vec4<f32>, 2>,
-};
-struct SceneObjectGpu {
-  world: mat4x4<f32>,
-  params0: vec4<f32>,
-  params1: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> u_view: ShadowViewUniform;
-@group(1) @binding(0) var<uniform> u_mat: MaterialUniform;
-@group(1) @binding(1) var t_albedo: texture_2d<f32>;
-@group(1) @binding(2) var s_albedo: sampler;
-@group(1) @binding(7) var t_alpha_map: texture_2d<f32>;
-@group(1) @binding(8) var s_alpha_map: sampler;
-@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-@vertex
-fn vs_shadow(@location(0) pos: vec3<f32>, @location(2) uv: vec2<f32>, @builtin(instance_index) inst: u32) -> VsOut {
-  let obj = s_objects[s_instance_rows[inst]];
-  var o: VsOut;
-  o.pos = u_view.light_vp * (obj.world * vec4<f32>(pos, 1.0));
-  o.uv = uv;
-  return o;
-}
-@fragment
-fn fs_shadow(in: VsOut) {
-  let mat_uv = vec2<f32>(
-    u_mat.uv_xform0.x * in.uv.x + u_mat.uv_xform0.z * in.uv.y + u_mat.uv_xform1.x,
-    u_mat.uv_xform0.y * in.uv.x + u_mat.uv_xform0.w * in.uv.y + u_mat.uv_xform1.y,
-  );
-  let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), (mat_flags & 16u) != 0u);
-  let am_uv = vec2<f32>(
-    u_mat.extra[0].y * in.uv.x + u_mat.extra[0].w * in.uv.y + u_mat.extra[1].y,
-    u_mat.extra[0].z * in.uv.x + u_mat.extra[1].x * in.uv.y + u_mat.extra[1].z,
-  );
-  let alpha = textureSample(t_albedo, s_albedo, sample_uv).a * textureSample(t_alpha_map, s_alpha_map, am_uv).r;
-  if ((mat_flags & 2u) != 0u && alpha <= u_mat.pbr_params.z) {
-    discard;
-  }
-}`;
-}
-
-interface CachedGeometryAttrSig {
-  readonly keys: readonly string[];
-  readonly values: readonly unknown[];
-  readonly sig: string;
-}
-
-function geoAttrsMatchCache(
-  attrs: Record<string, unknown>,
-  cached: CachedGeometryAttrSig,
-): boolean {
-  const keys = cached.keys;
-  const values = cached.values;
-  let i = 0;
-  for (const k in attrs) {
-    if (i >= keys.length || keys[i] !== k || values[i] !== attrs[k]) return false;
-    i++;
-  }
-  return i === keys.length;
-}
 
 export class ThreeDirectAssetCache {
   private readonly renderer: KernelStandardSceneRenderer;
@@ -329,10 +277,15 @@ export class ThreeDirectAssetCache {
     { entry: DirectMeshEntry; submeshSig: string }
   >();
   private readonly morphMeshes = new WeakMap<Mesh, DirectMorphMeshState>();
+  private readonly morphKeysByGeometry = new WeakMap<BufferGeometry, Set<WeakRef<object>>>();
+  private vertexPackScratch: Float32Array | undefined;
+  private customAttrPackScratch: Float32Array | undefined;
   private readonly pointsBillboardMeshes = new WeakMap<
     object,
     { entry: DirectMeshEntry; vertices: Float32Array; pointCount: number }
   >();
+  private readonly pointsOwnersByGeometry = new WeakMap<BufferGeometry, Set<WeakRef<object>>>();
+  private readonly customShaderRefs = new CustomShaderRefTracker();
   private readonly envCubemaps = new WeakMap<Texture, DirectEnvCubemapEntry>();
   private spriteQuadEntry: DirectMeshEntry | undefined;
   private unwrittenRenderTargetEntry: DirectTextureEntry | undefined;
@@ -348,7 +301,7 @@ export class ThreeDirectAssetCache {
     WeakMap<Material, DirectMaterialEntry>
   >();
   private readonly tslMaterialsByAttr: (
-    | Map<string, WeakMap<Material, DirectMaterialEntry>>
+    | Map<number, WeakMap<Material, DirectMaterialEntry>>
     | undefined
   )[] = [];
   private readonly tslMaterialsByGeo: (
@@ -357,29 +310,13 @@ export class ThreeDirectAssetCache {
   )[] = [];
   private readonly tslPerGeoMaterials = new WeakSet<Material>();
   private readonly tslPlanCache = new WeakMap<Material, Map<string, DirectNodeSurfacePlan>>();
-  private readonly geoAttrSigCache = new WeakMap<BufferGeometry, CachedGeometryAttrSig>();
+  private readonly attrSigToId = new Map<string, number>();
+  private readonly attrSigStrById: string[] = [''];
+  private readonly geoAttrSigIdByGeoId = new Map<number, number>();
+  private nextAttrSigId = 1;
+  private readonly trackedUniformNodesByNode = new WeakMap<object, TrackedUniformNode>();
   private readonly customAttrKeyCache = new WeakMap<DirectCustomAttrBinding, string>();
-  private readonly tslTexScratch: (Texture | undefined)[] = [];
   private readonly registeredTslShaders = new Set<string>();
-  private readonly tslPlanFrameCheck = new WeakMap<
-    Material,
-    Map<
-      DirectNodeSurfacePlan,
-      {
-        epoch: number;
-        externalTexVer: number;
-        rootsOk: boolean;
-        texCount: number;
-        texRefs: (Texture | undefined)[];
-        texVers: number[];
-        extIds: (TextureId | undefined)[];
-      }
-    >
-  >();
-  private readonly tslExtraFrameCache = new WeakMap<
-    Material,
-    Map<string, { epoch: number; rev: number; params: Float32Array }>
-  >();
   private readonly storageBuffers = new WeakMap<object, DirectStorageBufferEntry>();
   private readonly customAttrBuffers = new WeakMap<
     object,
@@ -388,7 +325,6 @@ export class ThreeDirectAssetCache {
   private readonly disposeBoundGeometries = new WeakSet<BufferGeometry>();
   private readonly disposeBoundTextures = new WeakSet<Texture>();
   private readonly disposeBoundMaterials = new WeakSet<Material>();
-  private readonly sharedVariantMaterials = new WeakSet<Material>();
   private readonly materialOwners = new WeakMap<
     Material,
     {
@@ -398,15 +334,35 @@ export class ThreeDirectAssetCache {
   >();
   private readonly ledger: DirectCompatibilityLedger | undefined;
   private readonly kernelAssets: KernelAssetApi | undefined;
+  private readonly gcRegistry: FinalizationRegistry<DirectGcCleanupRecord> | undefined;
+  private readonly gcTokens = new WeakMap<object, Map<object | string, object>>();
   private nextId = 1;
+  private nextTextureGeneration = 1;
   private frameEpoch = 0;
+  private preserveOpaqueAlpha = false;
+  private staticMatAuditCursor = 0;
+  private staticMatAuditSeen = 0;
+  private staticMatAuditChecked = 0;
   private elapsedSeconds = 0;
   private activeCamera: Camera | undefined;
   private viewportWidth = 1280;
   private viewportHeight = 720;
   private viewportRect: readonly [number, number, number, number] | undefined;
+  private readonly viewportSnapshots = new DirectViewportSnapshotTracker();
+  private readonly lightsOverride = new DirectLightsNodeOverrideTracker();
   private externalTexVersion = 0;
+  private flipYRenderTargetBaseColor = false;
   private disposed = false;
+
+  setFlipYRenderTargetBaseColor(flipY: boolean): void {
+    this.flipYRenderTargetBaseColor = flipY;
+  }
+
+  shouldFlipYExternalBaseColor(tex: MaterialTexture | undefined): boolean {
+    return tex?.external === true && (this.flipYRenderTargetBaseColor || tex.source.flipY === true);
+  }
+
+  private readonly extMaterialHost: NonTslExtensionCacheHost;
 
   constructor(
     renderer: KernelStandardSceneRenderer,
@@ -416,11 +372,133 @@ export class ThreeDirectAssetCache {
     this.renderer = renderer;
     this.ledger = ledger;
     this.kernelAssets = kernelAssets;
+    this.extMaterialHost = {
+      renderer: this.renderer,
+      registeredShaders: this.registeredTslShaders,
+      ensureTexture: (tex) => this.ensureTexture(tex),
+      ensureSamplerKeyForTexture: (tex) => this.ensureSamplerKeyForTexture(tex),
+      ensureEnvironmentCubemap: (tex) => this.ensureEnvironmentCubemap(tex),
+      ensureCustomAttrBuffer: (geo, binding) => this.ensureCustomAttrBuffer(geo, binding),
+    };
+    this.gcRegistry =
+      typeof FinalizationRegistry === 'function'
+        ? new FinalizationRegistry<DirectGcCleanupRecord>((record) => {
+            this.handleGcCleanup(record);
+          })
+        : undefined;
+  }
+
+  private handleGcCleanup(record: DirectGcCleanupRecord): void {
+    if (this.disposed) return;
+    switch (record.kind) {
+      case 'texture':
+        this.renderer.removeTexture(record.key);
+        return;
+      case 'material':
+        this.renderer.removeMaterial(record.key);
+        this.customShaderRefs.release(record.shaderKeys, (k) => this.evictUnusedCustomShader(k));
+        return;
+      case 'mesh-ref':
+        record.token.refCount -= 1;
+        if (record.token.refCount <= 0) this.renderer.removeMesh(record.token.key);
+        return;
+      case 'mesh-key':
+        this.renderer.removeMesh(record.key);
+        return;
+      case 'buffer':
+        this.kernelAssets?.destroyBuffer(record.bufferId);
+        return;
+    }
+  }
+
+  private trackGcResource(
+    owner: object,
+    slot: object | string,
+    record: DirectGcCleanupRecord,
+  ): void {
+    const registry = this.gcRegistry;
+    if (registry === undefined) return;
+    let slots = this.gcTokens.get(owner);
+    if (slots === undefined) {
+      slots = new Map<object | string, object>();
+      this.gcTokens.set(owner, slots);
+    } else {
+      const prev = slots.get(slot);
+      if (prev !== undefined) registry.unregister(prev);
+    }
+    const token = {};
+    slots.set(slot, token);
+    registry.register(owner, record, token);
+  }
+
+  private untrackGcSlot(owner: object, slot: object | string): void {
+    const registry = this.gcRegistry;
+    if (registry === undefined) return;
+    const slots = this.gcTokens.get(owner);
+    const prev = slots?.get(slot);
+    if (prev !== undefined) {
+      registry.unregister(prev);
+      slots?.delete(slot);
+    }
+  }
+
+  private untrackAllGcSlots(owner: object): void {
+    const registry = this.gcRegistry;
+    if (registry === undefined) return;
+    const slots = this.gcTokens.get(owner);
+    if (slots === undefined) return;
+    for (const token of slots.values()) {
+      registry.unregister(token);
+    }
+    this.gcTokens.delete(owner);
+  }
+
+  /** Drops reusable CPU vertex/attribute scratch buffers and cached camera reference on trim. */
+  trimScratchBuffers(): void {
+    this.vertexPackScratch = undefined;
+    this.customAttrPackScratch = undefined;
+    this.activeCamera = undefined;
+    this.lightsOverride.clear();
   }
 
   /** Marks this asset cache disposed so deferred Three.js `'dispose'` events become no-ops. */
   dispose(): void {
     this.disposed = true;
+    this.vertexPackScratch = undefined;
+    this.customAttrPackScratch = undefined;
+    this.activeCamera = undefined;
+    this.geoAttrSigIdByGeoId.clear();
+    this.customShaderRefs.clear();
+    this.viewportSnapshots.clear();
+    this.lightsOverride.clear();
+  }
+
+  private acquireVertexPackScratch(neededFloats: number): Float32Array | undefined {
+    // Cap reusable vertex-packing scratch at 4 MiB (1M floats) so huge one-off meshes
+    // do not stay pinned across the lifetime of the cache.
+    if (neededFloats <= 0 || neededFloats > MAX_PACK_SCRATCH_FLOATS) return undefined;
+    if (this.vertexPackScratch === undefined || this.vertexPackScratch.length < neededFloats) {
+      const nextCap = Math.min(
+        MAX_PACK_SCRATCH_FLOATS,
+        Math.max(neededFloats, (this.vertexPackScratch?.length ?? 4096) * 2),
+      );
+      this.vertexPackScratch = new Float32Array(nextCap);
+    }
+    return this.vertexPackScratch.subarray(0, neededFloats);
+  }
+
+  private packCustomAttrsScratch(
+    geometry: BufferGeometry | undefined,
+    slots: DirectCustomAttrBinding['slots'],
+  ): { readonly data: Float32Array; readonly floatCount: number } {
+    const packed = packCustomAttrsToFloat32(geometry, slots, this.customAttrPackScratch);
+    if (
+      packed.data !== this.customAttrPackScratch &&
+      packed.data.length <= MAX_PACK_SCRATCH_FLOATS
+    ) {
+      this.customAttrPackScratch = packed.data;
+    }
+    return packed;
   }
 
   /** Returns true when `texture` has been uploaded to the direct-kernel GPU cache at its current version. */
@@ -429,6 +507,86 @@ export class ThreeDirectAssetCache {
     const existing = this.textures.get(texture);
     if (existing === undefined) return false;
     return existing.external || existing.version === texture.version;
+  }
+
+  private matchUploadedMeshEntry(
+    entry: DirectMeshEntry,
+    geometry: BufferGeometry,
+    uvChannel: number,
+    isNonTriangle: boolean,
+  ): boolean {
+    const attrs = geometry.attributes as Record<string, ThreeAttribute | undefined>;
+    const posVer = attrVersion(attrs.position);
+    const normVer = attrVersion(
+      isNonTriangle && attrs.color !== undefined ? attrs.color : attrs.normal,
+    );
+    const uvAttr = uvChannel > 0 ? attrs[`uv${uvChannel}`] : attrs.uv;
+    const colorVer = attrs.color !== undefined ? attrVersion(attrs.color) : -1;
+    const idxVer = attrVersion((geometry.index ?? undefined) as ThreeAttribute | undefined);
+    return (
+      entry.posVersion === posVer &&
+      entry.normVersion === normVer &&
+      entry.uvVersion === attrVersion(uvAttr) &&
+      entry.colorVersion === colorVer &&
+      entry.idxVersion === idxVer
+    );
+  }
+
+  private findUploadedMesh(geometry: BufferGeometry): boolean {
+    const direct =
+      this.meshes.get(geometry) ??
+      this.groupedMeshes.get(geometry) ??
+      this.skinnedMeshes.get(geometry) ??
+      this.skinnedGroupedMeshes.get(geometry) ??
+      this.batchedMeshes.get(geometry)?.entry;
+    if (direct !== undefined && this.matchUploadedMeshEntry(direct, geometry, 0, false)) {
+      return true;
+    }
+    for (const [key, map] of this.uvChannelMeshes) {
+      const entry = map.get(geometry);
+      if (entry === undefined) continue;
+      const uvIdx = Number(key.slice(key.lastIndexOf('uv') + 2)) || 0;
+      if (this.matchUploadedMeshEntry(entry, geometry, uvIdx, false)) return true;
+    }
+    for (const [key, map] of this.primitiveMeshes) {
+      const entry = map.get(geometry);
+      if (entry === undefined) continue;
+      const isNonTri = !key.startsWith('triangle-list');
+      if (this.matchUploadedMeshEntry(entry, geometry, 0, isNonTri)) return true;
+    }
+    return false;
+  }
+
+  private hasUploadedCustomAttr(
+    byKey: Map<string, DirectCustomAttrBufferEntry> | undefined,
+    name: string,
+    attr: ThreeAttribute,
+  ): boolean {
+    if (byKey === undefined) return false;
+    const ver = attrVersion(attr);
+    for (const entry of byKey.values()) {
+      const idx = entry.slotNames.indexOf(name);
+      if (idx >= 0 && entry.versions[idx] === ver) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Returns true when `geometry` has an up-to-date GPU mesh upload and every custom vertex
+   * attribute present on `geometry` has been uploaded at its current version.
+   */
+  hasUploadedGeometry(geometry: BufferGeometry | null | undefined): boolean {
+    if (geometry == null || this.disposed) return false;
+    if (!this.findUploadedMesh(geometry)) return false;
+    const attrs = geometry.attributes as Record<string, ThreeAttribute | undefined>;
+    const byKey = this.customAttrBuffers.get(geometry);
+    for (const name of Object.keys(attrs)) {
+      if (STANDARD_GEOMETRY_ATTRS.has(name)) continue;
+      const attr = attrs[name];
+      if (attr === undefined) continue;
+      if (!this.hasUploadedCustomAttr(byKey, name, attr)) return false;
+    }
+    return true;
   }
 
   private bindGeometryDispose(geometry: BufferGeometry): void {
@@ -458,6 +616,7 @@ export class ThreeDirectAssetCache {
 
   private evictGeometry(geometry: BufferGeometry): void {
     if (this.disposed) return;
+    this.untrackAllGcSlots(geometry);
     this.evictGeometryFromMap(this.meshes, geometry);
     this.evictGeometryFromMap(this.groupedMeshes, geometry);
     this.evictGeometryFromMap(this.skinnedMeshes, geometry);
@@ -465,14 +624,43 @@ export class ThreeDirectAssetCache {
     for (const map of this.primitiveMeshes.values()) {
       this.evictGeometryFromMap(map, geometry);
     }
-    const customBufs = this.customAttrBuffers.get(geometry);
-    if (customBufs !== undefined) {
-      this.customAttrBuffers.delete(geometry);
-      const assets = this.kernelAssets;
-      if (assets !== undefined) {
-        for (const buf of customBufs.values()) assets.destroyBuffer(buf.bufferId);
-      }
+    for (const map of this.uvChannelMeshes.values()) {
+      this.evictGeometryFromMap(map, geometry);
     }
+    const batched = this.batchedMeshes.get(geometry);
+    if (batched !== undefined) {
+      this.batchedMeshes.delete(geometry);
+      this.releaseReplacedMesh(batched.entry);
+    }
+    evictWeakRefOwnerEntries(
+      this.morphKeysByGeometry,
+      this.morphMeshes,
+      geometry,
+      (state) => state.geometry === geometry,
+      (owner, meshKey) => {
+        this.untrackGcSlot(owner, 'morph');
+        this.renderer.removeMesh(meshKey);
+      },
+    );
+    this.geoAttrSigIdByGeoId.delete(geometry.id);
+    evictWeakRefOwnerEntries(
+      this.pointsOwnersByGeometry,
+      this.pointsBillboardMeshes,
+      geometry,
+      () => true,
+      (owner, meshKey) => {
+        this.untrackGcSlot(owner, 'points-billboard');
+        this.renderer.removeMesh(meshKey);
+      },
+    );
+    const assets = this.kernelAssets;
+    evictGeometryGpuBuffers(
+      geometry,
+      this.customAttrBuffers,
+      this.storageBuffers,
+      assets !== undefined ? (id) => assets.destroyBuffer(id) : undefined,
+      (attr) => this.untrackGcSlot(attr, 'storage-buf'),
+    );
   }
 
   private bindTextureDispose(texture: Texture): void {
@@ -489,11 +677,12 @@ export class ThreeDirectAssetCache {
 
   private evictTexture(texture: Texture): void {
     if (this.disposed) return;
+    this.untrackAllGcSlots(texture);
     let evicted = false;
     const texEntry = this.textures.get(texture);
     if (texEntry !== undefined) {
       this.textures.delete(texture);
-      if (!texEntry.external) this.renderer.removeTexture(texEntry.key);
+      if (!texEntry.external || texEntry.owned === true) this.renderer.removeTexture(texEntry.key);
       evicted = true;
     }
     const envEntry = this.envCubemaps.get(texture);
@@ -517,12 +706,21 @@ export class ThreeDirectAssetCache {
     material.addEventListener('dispose', onDispose);
   }
 
+  private evictUnusedCustomShader(key: string): void {
+    this.registeredTslShaders.delete(key);
+    (
+      this.renderer as { readonly removeCustomShader?: (shaderKey: string) => boolean }
+    ).removeCustomShader?.(key);
+  }
+
   private recordMaterialOwner(
     material: Material,
     cache: WeakMap<Material, DirectMaterialEntry>,
     entry: DirectMaterialEntry,
     replaced: DirectMaterialEntry | undefined,
   ): void {
+    const newShaderKeys = collectMaterialCustomShaderKeys(entry);
+    this.customShaderRefs.acquire(newShaderKeys);
     let list = this.materialOwners.get(material);
     if (list === undefined) {
       list = [];
@@ -531,33 +729,55 @@ export class ThreeDirectAssetCache {
       for (let i = list.length - 1; i >= 0; i--) {
         if (list[i]?.entry === replaced) list.splice(i, 1);
       }
-      if (replaced !== entry) replaced.lastCheckedEpoch = -1;
+      if (replaced !== entry) {
+        replaced.lastCheckedEpoch = -1;
+        this.customShaderRefs.release(collectMaterialCustomShaderKeys(replaced), (k) =>
+          this.evictUnusedCustomShader(k),
+        );
+      }
     }
     list.push({ cache, entry });
-    if (list.length > 1) {
-      this.sharedVariantMaterials.add(material);
-    }
+    this.trackGcResource(material, cache, {
+      kind: 'material',
+      key: entry.key,
+      shaderKeys: newShaderKeys,
+    });
     this.bindMaterialDispose(material);
   }
 
   private evictMaterial(material: Material): void {
     if (this.disposed) return;
+    this.untrackAllGcSlots(material);
+    this.tslPlanCache.delete(material);
     const owners = this.materialOwners.get(material);
     if (owners === undefined) return;
     this.materialOwners.delete(material);
-    this.sharedVariantMaterials.delete(material);
     for (let i = 0; i < owners.length; i++) {
       const item = owners[i];
       if (item === undefined) continue;
       if (item.cache.get(material) === item.entry) item.cache.delete(material);
       item.entry.lastCheckedEpoch = -1;
       this.renderer.removeMaterial(item.entry.key);
+      this.customShaderRefs.release(collectMaterialCustomShaderKeys(item.entry), (k) =>
+        this.evictUnusedCustomShader(k),
+      );
     }
   }
 
   /** Current per-frame validation epoch used by scene sinks for zero-call fast-path hits. */
   get currentEpoch(): number {
     return this.frameEpoch;
+  }
+
+  /**
+   * Configures whether alpha-reducing custom blend states should preserve `dst.a = 1.0`
+   * when rendering directly to an opaque canvas (`alpha: false`).
+   */
+  setPreserveOpaqueAlpha(enabled: boolean): void {
+    if (this.preserveOpaqueAlpha !== enabled) {
+      this.preserveOpaqueAlpha = enabled;
+      this.frameEpoch += 1;
+    }
   }
 
   /** Updates elapsed time (seconds) and active camera/viewport exposed to TSL material nodes on direct-kernel. */
@@ -573,6 +793,44 @@ export class ThreeDirectAssetCache {
     if (viewportWidth !== undefined && viewportWidth > 0) this.viewportWidth = viewportWidth;
     if (viewportHeight !== undefined && viewportHeight > 0) this.viewportHeight = viewportHeight;
     this.viewportRect = viewportRect;
+    this.viewportSnapshots.beginFrame();
+    this.lightsOverride.beginFrame();
+  }
+
+  /** Returns per-light channel override bits for active `NodeMaterial.lightsNode` subsets this frame. */
+  buildActiveLightsNodeChannelMap(): ReadonlyMap<object, number> | undefined {
+    return this.lightsOverride.buildChannelMap();
+  }
+
+  /** Registers an on-demand allocator for the current pass's readable opaque scene depth snapshot. */
+  setOpaqueDepthSnapshotProvider(provider: (() => TextureId | undefined) | undefined): void {
+    this.viewportSnapshots.setDepthProvider(provider);
+  }
+
+  /** Registers an on-demand allocator for the current pass's readable opaque scene color snapshot. */
+  setOpaqueColorSnapshotProvider(provider: (() => TextureId | undefined) | undefined): void {
+    this.viewportSnapshots.setColorProvider(provider);
+  }
+
+  /** True when at least one resolved material in the current pass samples `viewportDepthTexture`. */
+  get usedViewportDepthThisFrame(): boolean {
+    return this.viewportSnapshots.usedDepthThisFrame;
+  }
+
+  /** True when at least one resolved material in the current pass samples `viewportSharedTexture` / `viewportTexture`. */
+  get usedViewportColorThisFrame(): boolean {
+    return this.viewportSnapshots.usedColorThisFrame;
+  }
+
+  /** Unbinds cached proxy textures pointing at opaque scene depth/color snapshots. */
+  clearViewportDepthBindings(): void {
+    this.viewportSnapshots.clearBindings((tex) => this.unbindRenderTargetTexture(tex));
+  }
+
+  private ensureViewportDepthBound(plan: DirectNodeSurfacePlan | undefined): void {
+    this.viewportSnapshots.ensureBound(plan, this.textures, (tex, id, isDepth) =>
+      this.bindRenderTargetTexture(tex, id, isDepth, 1),
+    );
   }
 
   /** Monotonic counter incremented whenever an external RenderTarget texture is bound or unbound. */
@@ -582,6 +840,14 @@ export class ThreeDirectAssetCache {
 
   /** Advances the per-frame deduplication epoch so shared geometries/materials/textures are validated at most once per frame. */
   beginFrameEpoch(): void {
+    if (getStaticAuditMode() === 'sample') {
+      this.staticMatAuditCursor =
+        this.staticMatAuditSeen > 0
+          ? (this.staticMatAuditCursor + this.staticMatAuditChecked) % this.staticMatAuditSeen
+          : 0;
+      this.staticMatAuditSeen = 0;
+      this.staticMatAuditChecked = 0;
+    }
     this.frameEpoch += 1;
   }
 
@@ -591,6 +857,7 @@ export class ThreeDirectAssetCache {
     textureId: TextureId,
     isDepthTexture = false,
     mipLevelCount?: number,
+    isReverseZDepth = false,
   ): void {
     const existing = this.textures.get(texture);
     const key = existing?.key ?? `three-rt-tex-${this.nextId++}`;
@@ -602,12 +869,26 @@ export class ThreeDirectAssetCache {
       version: texture.version,
       external: true,
       isDepthTexture: isDepthTexture || texture instanceof DepthTexture,
+      ...(isReverseZDepth ? { isReverseZDepth: true } : {}),
       mipLevelCount,
       lastCheckedEpoch: this.frameEpoch,
+      gpuGeneration: this.nextTextureGeneration++,
+      samplerKey: this.ensureSamplerKeyForTexture(texture),
+      flipY: texture.flipY === true,
     };
     this.textures.set(texture, entry);
-    this.envCubemaps.delete(texture);
+    this.evictEnvCubemapEntry(texture);
     this.externalTexVersion += 1;
+  }
+
+  private evictEnvCubemapEntry(texture: Texture): void {
+    const envEntry = this.envCubemaps.get(texture);
+    if (envEntry === undefined) return;
+    this.envCubemaps.delete(texture);
+    if (envEntry.owned) {
+      this.untrackGcSlot(texture, 'env-cube');
+      this.renderer.removeTexture(envEntry.key);
+    }
   }
 
   unbindRenderTargetTexture(texture: Texture): void {
@@ -615,12 +896,18 @@ export class ThreeDirectAssetCache {
     if (existing === undefined || !existing.external) return;
     this.renderer.unregisterExternalTexture(existing.key);
     this.textures.delete(texture);
-    this.envCubemaps.delete(texture);
+    this.evictEnvCubemapEntry(texture);
     this.externalTexVersion += 1;
   }
 
   ensureSamplerKeyForTexture(texture: Texture | null | undefined): string | undefined {
     if (texture == null) return undefined;
+    if (
+      typeof this.renderer.getSamplerId !== 'function' ||
+      typeof this.renderer.ensureSampler !== 'function'
+    ) {
+      return undefined;
+    }
     const spec = buildSamplerSpecForTexture(texture);
     if (this.renderer.getSamplerId(spec.key) !== undefined) return spec.key;
     const res = this.renderer.ensureSampler(spec.key, spec.desc);
@@ -630,7 +917,9 @@ export class ThreeDirectAssetCache {
 
   ensureSamplerIdForTexture(texture: Texture | null | undefined): SamplerId | undefined {
     const key = this.ensureSamplerKeyForTexture(texture);
-    return key === undefined ? undefined : this.renderer.getSamplerId(key);
+    return key === undefined || typeof this.renderer.getSamplerId !== 'function'
+      ? undefined
+      : this.renderer.getSamplerId(key);
   }
 
   ensureSpriteQuadMesh(): DirectMeshEntry | undefined {
@@ -722,6 +1011,14 @@ export class ThreeDirectAssetCache {
       vertices: packed.vertices,
       pointCount: packed.pointCount,
     });
+    let geoOwners = this.pointsOwnersByGeometry.get(geometry);
+    if (geoOwners === undefined) {
+      geoOwners = new Set<WeakRef<object>>();
+      this.pointsOwnersByGeometry.set(geometry, geoOwners);
+    }
+    geoOwners.add(new WeakRef(owner));
+    this.bindGeometryDispose(geometry);
+    this.trackGcResource(owner, 'points-billboard', { kind: 'mesh-key', key: entry.key });
     return entry;
   }
 
@@ -739,9 +1036,11 @@ export class ThreeDirectAssetCache {
     if (!this.renderer.ensureMesh(input).ok) return undefined;
     const record = this.renderer.getMeshRecord(input.key);
     if (record === undefined) return undefined;
+    const refToken: DirectMeshRefToken = { key: input.key, refCount: 1 };
     return {
       key: input.key,
       record,
+      refToken,
       posVersion,
       normVersion,
       uvVersion,
@@ -751,6 +1050,9 @@ export class ThreeDirectAssetCache {
       drawRangeCount,
       refCount: 1,
       lastCheckedEpoch: this.frameEpoch,
+      ...(record.hasSplitStreams === true && input.vertexStreams !== undefined
+        ? { splitStreamCount: input.vertexStreams.length }
+        : {}),
       ...(sharedAttrs === undefined ? {} : { sharedAttrs }),
     };
   }
@@ -816,11 +1118,16 @@ export class ThreeDirectAssetCache {
         if (!upd.ok || !upd.value) return false;
       }
       (idx as unknown as { clearUpdateRanges?: () => void }).clearUpdateRanges?.();
+      invokeAttrUploadCallback(idx);
       return true;
     }
     const full = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
     const upd = this.renderer.updateMeshIndices(existing.key, full, 0);
-    return upd.ok && upd.value;
+    if (upd.ok && upd.value) {
+      invokeAttrUploadCallback(idx);
+      return true;
+    }
+    return false;
   }
 
   private tryUpdateMeshIndicesOrRangeInPlace(
@@ -833,7 +1140,7 @@ export class ThreeDirectAssetCache {
   ): boolean {
     const rangeChanged =
       existing.drawRangeStart !== drawStart || existing.drawRangeCount !== drawCount;
-    if (rangeChanged && existing.refCount > 1) return false;
+    if (rangeChanged && (existing.refToken?.refCount ?? existing.refCount) > 1) return false;
     if (existing.idxVersion !== idxVer) {
       if (!this.uploadIndexAttributeDelta(existing, geometry)) return false;
       existing.idxVersion = idxVer;
@@ -925,13 +1232,7 @@ export class ThreeDirectAssetCache {
     ) {
       return undefined;
     }
-    if (
-      skinned &&
-      (existing.skinIdxAttr !== attrs.skinIndex ||
-        existing.skinIdxVersion !== attrVersion(attrs.skinIndex) ||
-        existing.skinWgtAttr !== attrs.skinWeight ||
-        existing.skinWgtVersion !== attrVersion(attrs.skinWeight))
-    ) {
+    if (skinned && !skinAttributesMatch(existing, attrs)) {
       return undefined;
     }
     if (
@@ -969,9 +1270,17 @@ export class ThreeDirectAssetCache {
   ): DirectMeshEntry | undefined {
     const shared = this.findSharedTriangleMesh(geometry, posVer, normVer, uvVer, idxVer);
     if (shared === undefined) return undefined;
-    shared.refCount += 1;
+    if (shared.refToken !== undefined) {
+      shared.refToken.refCount += 1;
+      shared.refCount = shared.refToken.refCount;
+    } else {
+      shared.refCount += 1;
+    }
     shared.lastCheckedEpoch = this.frameEpoch;
     cache.set(geometry, shared);
+    if (shared.refToken !== undefined) {
+      this.trackGcResource(geometry, cache, { kind: 'mesh-ref', token: shared.refToken });
+    }
     this.bindGeometryDispose(geometry);
     return shared;
   }
@@ -992,6 +1301,48 @@ export class ThreeDirectAssetCache {
       drawStart === 0 &&
       !Number.isFinite(drawCount)
     );
+  }
+
+  /**
+   * Direct steady-state validation for a previously cached rigid triangle-list `DirectMeshEntry`,
+   * avoiding `selectMeshWeakMap` + `WeakMap.get(geometry)` on every frame when the caller already
+   * holds the cached entry on `TrackedMeshState.lastMeshEntry`.
+   */
+  validateCachedSingleMeshEntry(
+    existing: DirectMeshEntry,
+    geometry: BufferGeometry,
+    uvChannel = 0,
+    skinned = false,
+  ): DirectMeshEntry | undefined {
+    if (existing.lastCheckedEpoch === this.frameEpoch) return existing;
+    if (existing.lastCheckedEpoch === -1) {
+      return this.ensureMesh(geometry, skinned, false, 'triangle-list', false, uvChannel);
+    }
+    const attrs = geometry.attributes as Record<string, ThreeAttribute | undefined>;
+    const posVer = attrVersion(attrs.position);
+    const normVer = attrVersion(attrs.normal);
+    const uvAttr = uvChannel > 0 ? attrs[`uv${uvChannel}`] : attrs.uv;
+    const uvVer = attrVersion(uvAttr);
+    const colorAttr = attrs.color;
+    const colorVer = colorAttr !== undefined ? attrVersion(colorAttr) : -1;
+    const idxVer = attrVersion((geometry.index ?? undefined) as ThreeAttribute | undefined);
+    const drawStart = geometry.drawRange.start;
+    const drawCount = geometry.drawRange.count;
+    if (
+      existing.posVersion === posVer &&
+      existing.normVersion === normVer &&
+      existing.uvVersion === uvVer &&
+      (existing.colorVersion ?? -1) === colorVer &&
+      existing.colorAttr === colorAttr &&
+      existing.idxVersion === idxVer &&
+      existing.drawRangeStart === drawStart &&
+      existing.drawRangeCount === drawCount &&
+      (!skinned || skinAttributesMatch(existing, attrs))
+    ) {
+      existing.lastCheckedEpoch = this.frameEpoch;
+      return existing;
+    }
+    return this.ensureMesh(geometry, skinned, false, 'triangle-list', false, uvChannel);
   }
 
   ensureMesh(
@@ -1118,13 +1469,21 @@ export class ThreeDirectAssetCache {
       prev.entry.lastCheckedEpoch = this.frameEpoch;
       return prev.entry;
     }
-    const packed = packGeometryVertices(geometry, false, 'triangle-list');
+    const packed = packGeometryVertices(
+      geometry,
+      false,
+      'triangle-list',
+      undefined,
+      0,
+      this.renderer.supportsScene4Bgl,
+    );
     const indices = extractGeometryIndices(geometry, packed.vertexCount, false);
     const key = `three-batched-${this.nextId++}`;
     const entry = this.registerMesh(
       {
         key,
         vertices: packed.vertices,
+        ...splitMeshInputFields(packed),
         skinned: false,
         topology: 'triangle-list',
         indices,
@@ -1142,8 +1501,16 @@ export class ThreeDirectAssetCache {
       undefined,
     );
     if (entry === undefined) return prev?.entry;
+    invokePackedMeshUploadCallbacks(geometry, false, 0, true);
     this.releaseReplacedMesh(prev?.entry);
     this.batchedMeshes.set(geometry, { entry, submeshSig });
+    if (entry.refToken !== undefined) {
+      this.trackGcResource(geometry, this.batchedMeshes, {
+        kind: 'mesh-ref',
+        token: entry.refToken,
+      });
+    }
+    this.bindGeometryDispose(geometry);
     return entry;
   }
 
@@ -1169,8 +1536,12 @@ export class ThreeDirectAssetCache {
     ) {
       return undefined;
     }
+    const uploadVerts = resolveInPlaceVertexUpdatePayload(existing, packed);
+    if (uploadVerts === undefined) return undefined;
     existing.stagingVertices = packed.vertices;
-    const upd = this.renderer.updateMeshVertices(existing.key, packed.vertices, packed);
+    existing.stagingSplitVertices =
+      existing.record.hasSplitStreams === true ? packed.splitVertexData : undefined;
+    const upd = this.renderer.updateMeshVertices(existing.key, uploadVerts, packed);
     if (!upd.ok || !upd.value) return undefined;
     existing.posVersion = posVer;
     existing.normVersion = normVer;
@@ -1182,8 +1553,16 @@ export class ThreeDirectAssetCache {
 
   private releaseReplacedMesh(existing: DirectMeshEntry | undefined): void {
     if (existing === undefined) return;
-    existing.refCount -= 1;
-    if (existing.refCount <= 0) {
+    let remaining: number;
+    if (existing.refToken !== undefined) {
+      existing.refToken.refCount -= 1;
+      remaining = existing.refToken.refCount;
+      existing.refCount = remaining;
+    } else {
+      existing.refCount -= 1;
+      remaining = existing.refCount;
+    }
+    if (remaining <= 0) {
       const posAttr = existing.sharedAttrs?.[0];
       if (posAttr !== undefined && posAttr !== null && typeof posAttr === 'object') {
         const bucket = this.sharedTriangleMeshes.get(posAttr);
@@ -1194,6 +1573,11 @@ export class ThreeDirectAssetCache {
         }
       }
       existing.sharedAttrs = undefined;
+      existing.colorAttr = undefined;
+      existing.skinIdxAttr = undefined;
+      existing.skinWgtAttr = undefined;
+      existing.stagingVertices = undefined;
+      existing.stagingSplitVertices = undefined;
       existing.lastCheckedEpoch = -1;
       this.renderer.removeMesh(existing.key);
     }
@@ -1217,6 +1601,23 @@ export class ThreeDirectAssetCache {
     else this.sharedTriangleMeshes.set(posAttr, [entry]);
   }
 
+  private resolveVertexPackStaging(
+    geometry: BufferGeometry,
+    existing: DirectMeshEntry | undefined,
+    skinned: boolean,
+  ): Float32Array | undefined {
+    const posAttr = geometry.getAttribute('position') as ThreeAttribute | undefined;
+    return (
+      existing?.stagingVertices ??
+      (existing === undefined &&
+      this.renderer.retainsForRecovery === false &&
+      posAttr !== undefined &&
+      posAttr.count > 0
+        ? this.acquireVertexPackScratch(posAttr.count * (skinned ? 20 : 12))
+        : undefined)
+    );
+  }
+
   private uploadMeshEntry(
     cache: WeakMap<BufferGeometry, DirectMeshEntry>,
     geometry: BufferGeometry,
@@ -1236,12 +1637,25 @@ export class ThreeDirectAssetCache {
     uvChannel = 0,
     wireframe = false,
   ): DirectMeshEntry | undefined {
+    if (existing !== undefined) {
+      this.geoAttrSigIdByGeoId.delete(geometry.id);
+      existing.geoAttrSigId = undefined;
+    }
+    const reuseVertices = this.resolveVertexPackStaging(geometry, existing, skinned);
+    const allowSplit = this.renderer.supportsScene4Bgl && !wireframe && !closeLineLoop;
+    const allowCompressed =
+      allowSplit &&
+      (this.renderer as { readonly supportsCompressedVertexStreams?: boolean })
+        .supportsCompressedVertexStreams === true;
     const packed = packGeometryVertices(
       geometry,
       skinned,
       topology,
-      existing?.stagingVertices,
+      reuseVertices,
       uvChannel,
+      allowSplit,
+      existing?.stagingSplitVertices,
+      allowCompressed,
     );
     const indices = extractGeometryIndices(geometry, packed.vertexCount, closeLineLoop, wireframe);
     const indexCount = indices?.length ?? 0;
@@ -1265,21 +1679,18 @@ export class ThreeDirectAssetCache {
       updated.skinIdxVersion = attrVersion(attrsRec.skinIndex);
       updated.skinWgtAttr = attrsRec.skinWeight;
       updated.skinWgtVersion = attrVersion(attrsRec.skinWeight);
+      invokePackedMeshUploadCallbacks(geometry, skinned, uvChannel, false);
       return updated;
     }
 
-    const submeshes =
-      closeLineLoop || wireframe
-        ? [
-            {
-              firstIndex: 0,
-              indexCount,
-              baseVertex: 0,
-              firstVertex: 0,
-              vertexCount: packed.vertexCount,
-            },
-          ]
-        : buildGeometrySubmeshes(geometry, packed.vertexCount, indexCount, grouped);
+    const submeshes = buildUploadMeshSubmeshes(
+      geometry,
+      packed.vertexCount,
+      indexCount,
+      grouped,
+      closeLineLoop,
+      wireframe,
+    );
     const key = `three-mesh-${this.nextId++}`;
     const attrs = geometry.attributes;
     const sharedAttrs =
@@ -1290,6 +1701,7 @@ export class ThreeDirectAssetCache {
       {
         key,
         vertices: packed.vertices,
+        ...splitMeshInputFields(packed),
         skinned,
         topology,
         indices,
@@ -1313,12 +1725,16 @@ export class ThreeDirectAssetCache {
     entry.skinIdxVersion = attrVersion(attrsRec.skinIndex);
     entry.skinWgtAttr = attrsRec.skinWeight;
     entry.skinWgtVersion = attrVersion(attrsRec.skinWeight);
+    invokePackedMeshUploadCallbacks(geometry, skinned, uvChannel, true);
     if (existing === undefined && this.ledger !== undefined && !this.renderer.supportsScene4Bgl) {
       auditDirectGeometryCold(geometry, this.ledger);
     }
     this.releaseReplacedMesh(existing);
     this.recordSharedTriangleMesh(attrs.position, sharedAttrs, entry);
     cache.set(geometry, entry);
+    if (entry.refToken !== undefined) {
+      this.trackGcResource(geometry, cache, { kind: 'mesh-ref', token: entry.refToken });
+    }
     this.bindGeometryDispose(geometry);
     return entry;
   }
@@ -1347,6 +1763,7 @@ export class ThreeDirectAssetCache {
     geometry: BufferGeometry,
     influences: readonly number[],
     skinned: boolean,
+    affectsShadow = true,
   ): DirectMeshEntry | undefined {
     if (morphWeightsMatch(influences, existing.lastWeights)) {
       return existing.entry;
@@ -1360,7 +1777,12 @@ export class ThreeDirectAssetCache {
       stride,
       existing.entry.record.vertexCount,
     );
-    const updated = this.renderer.updateMeshVertices(existing.entry.key, existing.stagingVertices);
+    const updated = this.renderer.updateMeshVertices(
+      existing.entry.key,
+      existing.stagingVertices,
+      undefined,
+      affectsShadow,
+    );
     if (!updated.ok || !updated.value) return undefined;
     if (existing.lastWeights.length !== influences.length)
       existing.lastWeights = new Float64Array(influences.length);
@@ -1375,6 +1797,7 @@ export class ThreeDirectAssetCache {
     instanceIndex: number,
     influences: readonly number[],
     geometry: BufferGeometry,
+    affectsShadow = true,
   ): DirectMeshEntry | undefined {
     let keys = this.instanceMorphKeys.get(owner);
     if (keys === undefined) {
@@ -1393,6 +1816,7 @@ export class ThreeDirectAssetCache {
       false,
       false,
       `inst.${instanceIndex}`,
+      affectsShadow,
     );
   }
 
@@ -1413,6 +1837,7 @@ export class ThreeDirectAssetCache {
       skinned,
       useGroups,
       String(mesh.id),
+      mesh.castShadow,
     );
   }
 
@@ -1423,9 +1848,9 @@ export class ThreeDirectAssetCache {
     skinned: boolean,
     useGroups: boolean,
     labelSuffix: string,
+    affectsShadow = true,
   ): DirectMeshEntry | undefined {
-    const morphPos = geometry.morphAttributes.position;
-    if (morphPos === undefined || morphPos.length === 0) {
+    if (!hasAnyMorphTargets(geometry)) {
       return this.ensureMesh(geometry, skinned, useGroups);
     }
     const grouped = useGroups && geometry.groups.length > 0;
@@ -1438,11 +1863,17 @@ export class ThreeDirectAssetCache {
       existing !== undefined &&
       this.isMorphCacheCompatible(existing, geometry, skinned, grouped, posVer, normVer, idxVer)
     ) {
-      const updated = this.refreshMorphStaging(existing, geometry, influences, skinned);
+      const updated = this.refreshMorphStaging(
+        existing,
+        geometry,
+        influences,
+        skinned,
+        affectsShadow,
+      );
       if (updated !== undefined) return updated;
     }
 
-    const packed = packGeometryVertices(geometry, skinned, 'triangle-list');
+    const packed = packGeometryVertices(geometry, skinned, 'triangle-list', undefined, 0, false);
     const staging = packed.vertices;
     const baseVertices = morphBaseVertices(staging, skinned ? 20 : 12, packed.vertexCount);
     applyMorphTargetsToStaging(
@@ -1483,6 +1914,14 @@ export class ThreeDirectAssetCache {
       geometry,
       grouped,
     });
+    this.trackGcResource(cacheKey, 'morph', { kind: 'mesh-key', key: entry.key });
+    let geoRefs = this.morphKeysByGeometry.get(geometry);
+    if (geoRefs === undefined) {
+      geoRefs = new Set<WeakRef<object>>();
+      this.morphKeysByGeometry.set(geometry, geoRefs);
+    }
+    geoRefs.add(new WeakRef(cacheKey));
+    this.bindGeometryDispose(geometry);
     return entry;
   }
 
@@ -1490,21 +1929,40 @@ export class ThreeDirectAssetCache {
     source: Texture,
     faceSize: number,
     rgba16fBytes: Uint8Array,
-  ):
-    | { readonly textureId: TextureId; readonly mipCount: number; readonly prefiltered: boolean }
-    | undefined {
+    blurSigma = 0,
+  ): ResolvedDirectEnvCubemap | undefined {
     const dim = Math.max(4, Math.floor(faceSize));
-    const pmrem = prefilterEnvironmentCubemapRgba16f(rgba16fBytes, dim);
+    const useNativePrefilter = this.renderer.supportsNativeEnvPrefilter === true;
     const key = `three-env-cube-${this.nextId++}`;
+    let outFaceSize: number;
+    let outMipCount: number;
+    let outData: Uint8Array;
+    if (useNativePrefilter) {
+      const layout = computeEnvPmremMipCount(dim);
+      outFaceSize = layout.faceSize;
+      outMipCount = layout.mipCount;
+      outData = rgba16fBytes;
+    } else {
+      const pmrem = prefilterEnvironmentCubemapRgba16f(rgba16fBytes, dim);
+      outFaceSize = pmrem.faceSize;
+      outMipCount = pmrem.mipCount;
+      outData = pmrem.data;
+    }
     const res = this.renderer.ensureTexture({
       key,
-      width: pmrem.faceSize,
-      height: pmrem.faceSize,
-      data: pmrem.data,
+      width: outFaceSize,
+      height: outFaceSize,
+      data: outData,
       format: TEXTURE_FORMAT_RGBA16_FLOAT as TextureFormatCode,
       arrayLayerCount: 6,
-      mipLevelCount: pmrem.mipCount,
+      mipLevelCount: outMipCount,
       generateMips: false,
+      ...(useNativePrefilter
+        ? {
+            prefilterEnvCubemap: true,
+            ...(blurSigma > 0 ? { prefilterBlurSigma: blurSigma } : {}),
+          }
+        : {}),
       label: `three.env-cube.captured.${source.id}`,
     });
     if (!res.ok) return undefined;
@@ -1515,26 +1973,32 @@ export class ThreeDirectAssetCache {
     this.envCubemaps.set(source, {
       key,
       textureId: res.value,
-      mipCount: pmrem.mipCount,
+      faceSize: outFaceSize,
+      mipCount: outMipCount,
       prefiltered: true,
       version: source.version,
       owned: true,
     });
+    this.trackGcResource(source, 'env-cube', { kind: 'texture', key });
     this.bindTextureDispose(source);
-    return { textureId: res.value, mipCount: pmrem.mipCount, prefiltered: true };
+    return {
+      textureId: res.value,
+      faceSize: outFaceSize,
+      mipCount: outMipCount,
+      prefiltered: true,
+    };
   }
 
   ensureEnvironmentCubemap(
     texture: Texture | null | undefined,
-  ):
-    | { readonly textureId: TextureId; readonly mipCount: number; readonly prefiltered: boolean }
-    | undefined {
+  ): ResolvedDirectEnvCubemap | undefined {
     if (texture == null) return undefined;
     const source = filteredEnvironmentSource(texture) ?? texture;
     const cached = this.envCubemaps.get(source);
     if (cached !== undefined && cached.version === source.version) {
       return {
         textureId: cached.textureId,
+        faceSize: cached.faceSize,
         mipCount: cached.mipCount,
         prefiltered: cached.prefiltered,
       };
@@ -1561,13 +2025,14 @@ export class ThreeDirectAssetCache {
       this.envCubemaps.set(source, {
         key: texEntry.key,
         textureId: texEntry.textureId,
+        faceSize: dim,
         mipCount,
         prefiltered: false,
         version: source.version,
         owned: false,
       });
       this.bindTextureDispose(source);
-      return { textureId: texEntry.textureId, mipCount, prefiltered: false };
+      return { textureId: texEntry.textureId, faceSize: dim, mipCount, prefiltered: false };
     }
     const img = source.image as
       | { width?: number; height?: number; data?: ArrayBufferView }
@@ -1577,6 +2042,7 @@ export class ThreeDirectAssetCache {
       img,
       source.flipY !== false,
       source.colorSpace === SRGBColorSpace,
+      this.renderer.supportsNativeEnvPrefilter === true,
     );
     if (baked === undefined) return undefined;
     const key = `three-env-cube-${this.nextId++}`;
@@ -1589,6 +2055,7 @@ export class ThreeDirectAssetCache {
       arrayLayerCount: 6,
       mipLevelCount: baked.mipCount,
       generateMips: !baked.prefiltered,
+      ...(baked.prefilterEnvCubemap ? { prefilterEnvCubemap: true } : {}),
       label: `three.env-cube.${source.id}`,
     });
     if (!res.ok) return undefined;
@@ -1598,67 +2065,20 @@ export class ThreeDirectAssetCache {
     this.envCubemaps.set(source, {
       key,
       textureId: res.value,
+      faceSize: baked.faceSize,
       mipCount: baked.mipCount,
       prefiltered: baked.prefiltered,
       version: source.version,
       owned: true,
     });
+    this.trackGcResource(source, 'env-cube', { kind: 'texture', key });
     this.bindTextureDispose(source);
-    return { textureId: res.value, mipCount: baked.mipCount, prefiltered: baked.prefiltered };
-  }
-
-  private recordTextureUploadFailure(
-    texture: Texture,
-    res: { readonly ok: false; readonly error: { readonly message: string } } | undefined,
-  ): void {
-    if (this.ledger === undefined) return;
-    const texRec = texture as unknown as Record<string, unknown>;
-    const unsupportedKind =
-      texRec.isData3DTexture === true ||
-      texRec.isDataArrayTexture === true ||
-      texRec.isCompressedArrayTexture === true ||
-      texRec.isVideoTexture === true ||
-      texRec.isCompressedTexture === true;
-    if (!unsupportedKind) return;
-    const owner = describeThreeOwner(texture);
-    this.ledger.recordOnce(texture, {
-      severity: 'dropped',
-      subsystem: 'texture',
-      code: 'unsupported-texture-upload',
-      detail:
-        res !== undefined
-          ? `${owner}: ${res.error.message}`
-          : `${owner} format/image unsupported by direct-kernel`,
-      owner,
-    });
-  }
-
-  private validateSampledTextureContract(
-    texture: Texture,
-    existing: DirectTextureEntry | undefined,
-  ): void {
-    if ((texture as { readonly isFramebufferTexture?: boolean }).isFramebufferTexture === true) {
-      throw new ThreeCompatibilityError(
-        'three-unsupported',
-        'Texture shape/source kind is unsupported: FramebufferTexture cannot be sampled directly',
-        'Render to an offscreen RenderTarget instead of sampling CanvasTarget.colorTexture.',
-      );
-    }
-    if (
-      texture.isRenderTargetTexture === true &&
-      existing !== undefined &&
-      existing.external &&
-      (existing.mipLevelCount ?? 1) <= 1
-    ) {
-      const f = Number(texture.minFilter);
-      if (f === 1004 || f === 1005 || f === 1007 || f === 1008) {
-        throw new ThreeCompatibilityError(
-          'three-unsupported',
-          'Mipmap filtering on a RenderTarget texture requires generateMipmaps: true',
-          'Create the RenderTarget with generateMipmaps: true or use LinearFilter/NearestFilter.',
-        );
-      }
-    }
+    return {
+      textureId: res.value,
+      faceSize: baked.faceSize,
+      mipCount: baked.mipCount,
+      prefiltered: baked.prefiltered,
+    };
   }
 
   private ensureBlackPlaceholderTexture(texture: Texture): DirectTextureEntry | undefined {
@@ -1682,6 +2102,7 @@ export class ThreeDirectAssetCache {
           external: false,
           isDepthTexture: false,
           lastCheckedEpoch: this.frameEpoch,
+          gpuGeneration: 0,
         };
       }
     }
@@ -1702,11 +2123,12 @@ export class ThreeDirectAssetCache {
     srgb: boolean,
   ): void {
     const existing = this.textures.get(texture);
-    const key = `three-ext-tex-${this.nextId++}`;
+    const canReuse = existing?.owned === true && typeof this.renderer.updateTexture === 'function';
+    const key = canReuse ? existing.key : `three-ext-tex-${this.nextId++}`;
     const format = (
       srgb ? TEXTURE_FORMAT_RGBA8_UNORM_SRGB : TEXTURE_FORMAT_RGBA8_UNORM
     ) as TextureFormatCode;
-    const res = this.renderer.ensureTexture({
+    const res = this.renderer[canReuse ? 'updateTexture' : 'ensureTexture']({
       key,
       width,
       height,
@@ -1716,7 +2138,11 @@ export class ThreeDirectAssetCache {
       label: texture.name || `three.ext.${texture.id}`,
     });
     if (!res.ok) return;
-    if (existing !== undefined && !existing.external) {
+    if (canReuse && res.value === existing.textureId) {
+      this.updateReusedTextureEntry(texture, existing);
+      return;
+    }
+    if (!canReuse && existing !== undefined && (!existing.external || existing.owned === true)) {
       this.renderer.removeTexture(existing.key);
     }
     this.textures.set(texture, {
@@ -1725,20 +2151,32 @@ export class ThreeDirectAssetCache {
       textureId: res.value,
       version: texture.version,
       external: true,
+      owned: true,
       isDepthTexture: false,
       lastCheckedEpoch: this.frameEpoch,
+      gpuGeneration: this.nextTextureGeneration++,
+      samplerKey: this.ensureSamplerKeyForTexture(texture),
+      flipY: texture.flipY === true,
     });
+    this.trackGcResource(texture, 'texture', { kind: 'texture', key });
+    this.bindTextureDispose(texture);
     this.externalTexVersion += 1;
   }
 
-  ensureTexture(texture: Texture | null | undefined): DirectTextureEntry | undefined {
-    if (texture == null) return undefined;
-    const existing = this.textures.get(texture);
-    this.validateSampledTextureContract(texture, existing);
+  private resolveSteadyOrDeferredTexture(
+    texture: Texture,
+    existing: DirectTextureEntry | undefined,
+  ): DirectTextureEntry | undefined {
     if (existing !== undefined && existing.lastCheckedEpoch === this.frameEpoch) {
       return existing;
     }
-    if (existing !== undefined && (existing.external || existing.version === texture.version)) {
+    if (
+      existing !== undefined &&
+      (existing.external ||
+        existing.version === texture.version ||
+        (texture.userData as { _cpuReleased?: boolean } | undefined)?._cpuReleased === true)
+    ) {
+      existing.version = texture.version;
       existing.lastCheckedEpoch = this.frameEpoch;
       return existing;
     }
@@ -1756,46 +2194,38 @@ export class ThreeDirectAssetCache {
     if (texture.isRenderTargetTexture === true) {
       return existing ?? this.ensureBlackPlaceholderTexture(texture);
     }
-    const compressed = extractCompressedTexture(texture);
-    const key = `three-tex-${this.nextId++}`;
+    return undefined;
+  }
+
+  ensureTexture(texture: Texture | null | undefined): DirectTextureEntry | undefined {
+    if (texture == null) return undefined;
+    const existing = this.textures.get(texture);
+    validateDirectSampledTextureContract(texture, existing);
+    const steady = this.resolveSteadyOrDeferredTexture(texture, existing);
+    if (steady !== undefined) return steady;
+    const canReuse =
+      existing !== undefined &&
+      !existing.external &&
+      typeof this.renderer.updateTexture === 'function';
+    const key = canReuse ? existing.key : `three-tex-${this.nextId++}`;
+    const uploadInput = buildDirectTextureUploadInput(texture, key);
     const res =
-      compressed !== undefined
-        ? this.renderer.ensureTexture({
-            key,
-            width: compressed.width,
-            height: compressed.height,
-            data: compressed.bytes,
-            format: compressed.format,
-            mipLevelCount: compressed.mipLevelCount,
-            ...(compressed.arrayLayerCount === undefined
-              ? {}
-              : { arrayLayerCount: compressed.arrayLayerCount }),
-            generateMips: false,
-            label: texture.name || `three.ctex.${texture.id}`,
-          })
-        : (() => {
-            const extracted = extractTexturePayload(texture);
-            if (extracted === undefined) return undefined;
-            return this.renderer.ensureTexture({
-              key,
-              width: extracted.width,
-              height: extracted.height,
-              data: extracted.data,
-              format: extracted.format,
-              arrayLayerCount: extracted.arrayLayerCount,
-              ...(extracted.mipLevelCount === undefined
-                ? {}
-                : { mipLevelCount: extracted.mipLevelCount }),
-              generateMips: extracted.generateMips,
-              label: texture.name || `three.tex.${texture.id}`,
-            });
-          })();
+      uploadInput === undefined
+        ? undefined
+        : this.renderer[canReuse ? 'updateTexture' : 'ensureTexture'](uploadInput);
     if (res === undefined || !res.ok) {
-      this.recordTextureUploadFailure(texture, res);
+      recordDirectTextureUploadFailure(this.ledger, texture, res);
       return existing ?? this.ensureBlackPlaceholderTexture(texture);
     }
     texture.onUpdate?.(texture);
-    if (existing !== undefined && !existing.external) {
+    if (this.renderer.supportsNativeEnvPrefilter === true) {
+      releaseOneShotUploadedTextureCpu(texture);
+    }
+    if (canReuse && res.value === existing.textureId) {
+      this.updateReusedTextureEntry(texture, existing);
+      return existing;
+    }
+    if (!canReuse && existing !== undefined && !existing.external) {
       this.renderer.removeTexture(existing.key);
     }
     const entry: DirectTextureEntry = {
@@ -1806,27 +2236,165 @@ export class ThreeDirectAssetCache {
       external: false,
       isDepthTexture: texture instanceof DepthTexture,
       lastCheckedEpoch: this.frameEpoch,
+      gpuGeneration: this.nextTextureGeneration++,
+      samplerKey: this.ensureSamplerKeyForTexture(texture),
+      flipY: texture.flipY === true,
     };
     this.textures.set(texture, entry);
+    this.trackGcResource(texture, 'texture', { kind: 'texture', key });
     this.bindTextureDispose(texture);
     return entry;
   }
 
-  private getGeometryAttrSignature(geometry?: BufferGeometry): string {
-    if (geometry === undefined) return computeGeometryAttrSignature(undefined);
-    const attrs = geometry.attributes as Record<string, unknown> | undefined;
-    if (attrs === undefined) return computeGeometryAttrSignature(undefined);
-    const cached = this.geoAttrSigCache.get(geometry);
-    if (cached !== undefined && geoAttrsMatchCache(attrs, cached)) return cached.sig;
-    const keys: string[] = [];
-    const values: unknown[] = [];
-    for (const k in attrs) {
-      keys.push(k);
-      values.push(attrs[k]);
+  private updateReusedTextureEntry(texture: Texture, existing: DirectTextureEntry): void {
+    const nextSamplerKey = this.ensureSamplerKeyForTexture(texture);
+    const nextFlipY = texture.flipY === true;
+    if (nextSamplerKey !== existing.samplerKey || nextFlipY !== existing.flipY) {
+      existing.samplerKey = nextSamplerKey;
+      existing.flipY = nextFlipY;
+      existing.gpuGeneration = this.nextTextureGeneration++;
+    }
+    existing.version = texture.version;
+    existing.lastCheckedEpoch = this.frameEpoch;
+  }
+
+  private internAttrSignature(sig: string): number {
+    let id = this.attrSigToId.get(sig);
+    if (id === undefined) {
+      id = this.nextAttrSigId++;
+      this.attrSigToId.set(sig, id);
+      this.attrSigStrById[id] = sig;
+    }
+    return id;
+  }
+
+  private getGeometryAttrSignatureId(
+    geometry?: BufferGeometry,
+    meshEntry?: DirectMeshEntry,
+    forceRecompute = false,
+  ): number {
+    if (geometry === undefined) {
+      return this.internAttrSignature(computeGeometryAttrSignature(undefined));
+    }
+    const strictAudit = isMaterialContractAuditStrict();
+    const prevId = meshEntry?.geoAttrSigId ?? this.geoAttrSigIdByGeoId.get(geometry.id);
+    if (!forceRecompute && !strictAudit && prevId !== undefined) {
+      if (meshEntry !== undefined && meshEntry.geoAttrSigId !== prevId) {
+        meshEntry.geoAttrSigId = prevId;
+      }
+      return prevId;
     }
     const sig = computeGeometryAttrSignature(geometry);
-    this.geoAttrSigCache.set(geometry, { keys, values, sig });
-    return sig;
+    const sigId = this.internAttrSignature(sig);
+    if (strictAudit && !forceRecompute && prevId !== undefined && prevId !== sigId) {
+      const owner = describeThreeOwner(geometry);
+      const prevSig = this.attrSigStrById[prevId] ?? '';
+      const detail = `geometry "${owner}" mutated attribute layout (${prevSig} -> ${sig}) while cached without material.needsUpdate = true`;
+      reportMaterialContractAuditViolation(`geo-attr:${geometry.id}:${sig}`, detail);
+      this.ledger?.record({
+        severity: 'degraded',
+        subsystem: 'geometry',
+        code: 'material-contract-violation',
+        detail,
+        owner,
+      });
+    }
+    this.geoAttrSigIdByGeoId.set(geometry.id, sigId);
+    this.bindGeometryDispose(geometry);
+    if (meshEntry !== undefined) meshEntry.geoAttrSigId = sigId;
+    return sigId;
+  }
+
+  private getGeometryAttrSignature(geometry?: BufferGeometry, forceRecompute = false): string {
+    const id = this.getGeometryAttrSignatureId(geometry, undefined, forceRecompute);
+    return this.attrSigStrById[id] ?? '';
+  }
+
+  private resolveTrackedUniformNodes(
+    plan: DirectNodeSurfacePlan,
+  ): readonly TrackedUniformNode[] | undefined {
+    const unique = plan.flatUniformPlan?.uniqueUniformNodes;
+    if (unique === undefined || unique.length === 0) return undefined;
+    const out: TrackedUniformNode[] = new Array(unique.length);
+    for (let i = 0; i < unique.length; i++) {
+      const spec = unique[i];
+      if (spec === undefined) continue;
+      const existing = this.trackedUniformNodesByNode.get(spec.node);
+      if (existing !== undefined && existing.valueKind === spec.valueKind) {
+        if (existing.lastPolledEpoch !== this.frameEpoch) {
+          pollTrackedUniformNode(existing, this.frameEpoch);
+        }
+        out[i] = existing;
+      } else {
+        const created = createTrackedUniformNode(spec.node, spec.valueKind);
+        created.lastPolledEpoch = this.frameEpoch;
+        created.lastChangedEpoch = this.frameEpoch;
+        if (existing === undefined) {
+          this.trackedUniformNodesByNode.set(spec.node, created);
+        }
+        out[i] = created;
+      }
+    }
+    return out;
+  }
+
+  private waveEMaterialBindingsMatch(
+    existing: DirectMaterialEntry,
+    material: ThreeMaterialLike,
+    geometry: BufferGeometry | undefined,
+  ): boolean {
+    if (existing.waveESignature === undefined) return true;
+    return (
+      computeWaveEMaterialSignature(this.extMaterialHost, material, geometry) ===
+        existing.waveESignature &&
+      (existing.waveETexRefs?.every(
+        (texture, index) =>
+          texture === undefined || texture.version === existing.waveETexVers?.[index],
+      ) ??
+        true)
+    );
+  }
+
+  private syncBoundTextures(existing: DirectMaterialEntry, material: ThreeMaterialLike): boolean {
+    if (!materialTextureSourcesMatch(existing.textures, material)) return false;
+    const list = existing.boundTextures;
+    if (list === undefined) return true;
+    const extChanged = existing.lastExternalTexVer !== this.externalTexVersion;
+    for (let i = 0; i < list.length; i++) {
+      const bt = list[i];
+      if (bt === undefined) continue;
+      if (!matchesBoundTextureReference(bt)) return false;
+      if (bt.envSrc !== undefined) {
+        if (bt.tex.version !== bt.version || (extChanged && !this.envCubemaps.has(bt.envSrc))) {
+          return false;
+        }
+        continue;
+      }
+      const tex = bt.tex;
+      if (bt.isPrimaryMap && (tex.flipY === true) !== bt.flipY) {
+        return false;
+      }
+      if (
+        existing.tslAuxTexDefaultOnly === true &&
+        ((tex.flipY === true) !== bt.flipY || !isDefaultTextureUvTransform(tex))
+      ) {
+        existing.tslAuxTexDefaultOnly = false;
+      }
+      if (extChanged) {
+        const cached = this.textures.get(tex);
+        if ((cached?.gpuGeneration ?? 0) !== bt.gpuGen) return false;
+      }
+      if (tex.version !== bt.version) {
+        if (!this.refreshBoundTexture(tex, bt.gpuGen)) return false;
+        bt.version = tex.version;
+      }
+    }
+    return true;
+  }
+
+  private refreshBoundTexture(tex: Texture, gpuGeneration: number): boolean {
+    const uploaded = this.ensureTexture(tex);
+    return uploaded?.version === tex.version && uploaded.gpuGeneration === gpuGeneration;
   }
 
   private static materialVariantSlot(
@@ -1881,16 +2449,25 @@ export class ThreeDirectAssetCache {
       const slot = ThreeDirectAssetCache.materialVariantSlot(skinned, mirrored, cullOverride);
       let bySig = this.tslMaterialsByAttr[slot];
       if (bySig === undefined) {
-        bySig = new Map<string, WeakMap<Material, DirectMaterialEntry>>();
+        bySig = new Map<number, WeakMap<Material, DirectMaterialEntry>>();
         this.tslMaterialsByAttr[slot] = bySig;
       }
-      const sig = this.getGeometryAttrSignature(geometry);
-      let map = bySig.get(sig);
+      const sigId = this.getGeometryAttrSignatureId(geometry);
+      let map = bySig.get(sigId);
       if (map === undefined) {
         map = new WeakMap<Material, DirectMaterialEntry>();
-        bySig.set(sig, map);
+        bySig.set(sigId, map);
       }
       return map;
+    }
+    if (
+      geometry !== undefined &&
+      (this.tslPerGeoMaterials.has(material) ||
+        resolveMultiUvSecondaryAttrName(material as ThreeMaterialLike, geometry) !== undefined ||
+        hasWaveESecondaryUvChannel(material as ThreeMaterialLike, geometry) ||
+        needsExtraTangentBinding(material as ThreeMaterialLike, geometry))
+    ) {
+      return this.getTslGeoMaterialCache(skinned, geometry, mirrored, cullOverride);
     }
     if (cullOverride !== undefined) {
       const slot = ThreeDirectAssetCache.materialVariantSlot(skinned, mirrored, cullOverride);
@@ -1905,17 +2482,202 @@ export class ThreeDirectAssetCache {
     return skinned ? this.skinnedMaterials : this.materials;
   }
 
-  private auxMaterialTexturesPresent(existing: DirectMaterialEntry): boolean {
-    if (existing.alphaMap != null && !this.textures.has(existing.alphaMap)) return false;
-    if (existing.matcapMap != null && !this.textures.has(existing.matcapMap)) return false;
-    if (existing.specIntensityMap != null && !this.textures.has(existing.specIntensityMap)) {
+  /**
+   * Classifies a cached material entry into 3 tiers for the static-retention contract:
+   * - `1`: static-safe (any bound `DataTexture` / `CanvasTexture` is recorded in
+   *        `entry.staticMonitoredTextures` and checked via O(1) `.version` compare).
+   * - `2`: uniform-only dynamic (`uniform-node` / `frame-time` / `camera-matrix` readers only;
+   *        refreshed via fast extra-param packing without full material validation).
+   * - `3`: full dynamic (viewport depth/color, lightsOverride, reflectors, storage buffers,
+   *        `updateNodes`, or always-dynamic textures like `VideoTexture` / `RenderTargetTexture`).
+   *
+   * Note: `object-ref` readers write per-object `instanceParams` (not material `extraParams`) and
+   * therefore do NOT make a material dynamic.
+   */
+  classifyStaticMaterial(entry: DirectMaterialEntry, material: Material): 1 | 2 | 3 {
+    const cached = entry.staticDynamicFlag;
+    if (cached === 1 || cached === 2 || cached === 3) return cached;
+    let tier: 1 | 2 | 3 = 1;
+    let monitored: { readonly tex: Texture; version: number; gpuGen: number }[] | undefined;
+
+    const inspectTex = (tex: Texture | null | undefined): void => {
+      if (tex == null) return;
+      if (isAlwaysDynamicTexture(tex)) {
+        tier = 3;
+        return;
+      }
+      if (isVersionTrackedDynamicTexture(tex)) {
+        monitored = pushMonitoredTexture(
+          monitored,
+          tex,
+          this.textures.get(tex)?.gpuGeneration ?? 0,
+        );
+      }
+    };
+
+    const plan = entry.tslPlan;
+    if (plan !== undefined) {
+      tier = classifyStaticTslPlan(plan);
+      const tslTexRefs = entry.tslTexRefs;
+      if (tslTexRefs !== undefined) {
+        for (let i = 0; i < tslTexRefs.length; i++) {
+          inspectTex(tslTexRefs[i]);
+        }
+      }
+    }
+
+    const m = material as ThreeMaterialLike;
+    inspectTex(m.map);
+    inspectTex(m.emissiveMap);
+    inspectTex(m.roughnessMap);
+    inspectTex(m.metalnessMap);
+    inspectTex(m.normalMap);
+    inspectTex(m.aoMap);
+    inspectTex(m.alphaMap);
+    inspectTex(m.bumpMap);
+    inspectTex(m.lightMap);
+    inspectTex(m.envMap);
+    inspectTex(m.clearcoatMap);
+    inspectTex(m.matcap);
+    inspectTex(m.specularIntensityMap);
+
+    entry.staticMonitoredTextures = monitored;
+    entry.staticDynamicFlag = tier;
+    return tier;
+  }
+
+  /**
+   * Returns true if the material has dynamic uniforms or always-dynamic textures (tier 2 or 3).
+   */
+  isDynamicMaterialEntry(entry: DirectMaterialEntry, material: Material): boolean {
+    return this.classifyStaticMaterial(entry, material) !== 1;
+  }
+
+  hasMonitoredTextureChanged(entry: DirectMaterialEntry): boolean {
+    const list = entry.staticMonitoredTextures;
+    if (list === undefined) return false;
+    for (let i = 0; i < list.length; i++) {
+      const mt = list[i];
+      if (mt === undefined || mt.tex.version === mt.version) continue;
+      const synced = this.ensureTexture(mt.tex);
+      if (
+        synced === undefined ||
+        synced.version !== mt.tex.version ||
+        synced.gpuGeneration !== mt.gpuGen
+      ) {
+        return true;
+      }
+      mt.version = mt.tex.version;
+    }
+    return false;
+  }
+
+  syncMonitoredTextureVersions(entry: DirectMaterialEntry): void {
+    const list = entry.staticMonitoredTextures;
+    if (list === undefined) return;
+    for (let i = 0; i < list.length; i++) {
+      const mt = list[i];
+      if (mt !== undefined) {
+        mt.version = mt.tex.version;
+        mt.gpuGen = this.textures.get(mt.tex)?.gpuGeneration ?? 0;
+      }
+    }
+  }
+
+  /**
+   * Fast per-frame uniform refresh for tier-2 static materials (`uniform-node` / `frame-time` /
+   * `camera-matrix` only). Uses the scene-level deduplicated `UniformNode` table so shared
+   * uniforms are polled at most once per frame across all static and dynamic materials.
+   */
+  refreshUniformOnlyStaticMaterial(entry: DirectMaterialEntry, material: Material): boolean {
+    if (entry.lastCheckedEpoch === -1) return false;
+    if (entry.lastMaterialVersion !== material.version) return false;
+    if (entry.lastExternalTexVer !== this.externalTexVersion) return false;
+    if (this.hasMonitoredTextureChanged(entry)) return false;
+    if (entry.lastCheckedEpoch === this.frameEpoch) return true;
+    const plan = entry.tslPlan;
+    const extra = entry.tslExtraParams;
+    if (plan === undefined || extra === undefined) return false;
+    const tslState = this.syncTslExtraParams(entry, material, plan, true);
+    if (tslState === 'dirty-params' && !this.renderer.updateMaterialExtraParams(entry.key, extra)) {
       return false;
     }
-    if (existing.matEnvMap != null) {
-      const src = filteredEnvironmentSource(existing.matEnvMap) ?? existing.matEnvMap;
-      if (!this.envCubemaps.has(src)) return false;
-    }
+    entry.lastCheckedEpoch = this.frameEpoch;
     return true;
+  }
+
+  private tryHitStaticMaterialFastPath(
+    existing: DirectMaterialEntry,
+    material: Material,
+    geometry?: BufferGeometry,
+    meshEntry?: DirectMeshEntry,
+  ): DirectMaterialEntry | undefined {
+    if (!hasAnyStaticMaterials()) return undefined;
+    const staticMeta = getStaticMaterialMeta(material);
+    if (staticMeta === undefined || !staticMeta.isStatic || staticMeta.dirty) return undefined;
+    if (existing.lastMaterialVersion !== material.version) return undefined;
+    if (existing.lastExternalTexVer !== this.externalTexVersion) return undefined;
+    const tier = this.classifyStaticMaterial(existing, material);
+    if (tier === 3) return undefined;
+    if (this.hasMonitoredTextureChanged(existing)) return undefined;
+    if (existing.tslPlan !== undefined && existing.tslAttrSigId !== undefined) {
+      const sigId = this.getGeometryAttrSignatureId(geometry, meshEntry);
+      if (sigId !== existing.tslAttrSigId) return undefined;
+    }
+    if (tier === 2 && !this.refreshUniformOnlyStaticMaterial(existing, material)) {
+      return undefined;
+    }
+    this.auditStaticFastPath(existing, material, staticMeta);
+    existing.lastCheckedEpoch = this.frameEpoch;
+    return existing;
+  }
+
+  private auditStaticFastPath(
+    existing: DirectMaterialEntry,
+    material: Material,
+    staticMeta: StaticMaterialMeta,
+  ): void {
+    const auditMode = getStaticAuditMode();
+    if (auditMode !== 'off' && existing.lastCheckedEpoch !== this.frameEpoch) {
+      if (staticMeta.auditSnapshot === undefined) {
+        staticMeta.auditSnapshot = captureStaticMaterialAuditSnapshot(material);
+      } else if (auditMode === 'strict') {
+        const detail = checkStaticMaterialAuditSnapshot(material, staticMeta.auditSnapshot);
+        if (detail !== undefined) reportStaticAuditViolation(detail);
+      } else {
+        const idx = this.staticMatAuditSeen++;
+        if (
+          idx >= this.staticMatAuditCursor &&
+          this.staticMatAuditChecked < getStaticAuditSampleBudget()
+        ) {
+          this.staticMatAuditChecked += 1;
+          const detail = checkStaticMaterialAuditSnapshot(material, staticMeta.auditSnapshot);
+          if (detail !== undefined) reportStaticAuditViolation(detail);
+        }
+      }
+    }
+  }
+
+  private finalizeStaticMaterialValidated(
+    material: Material,
+    entry: DirectMaterialEntry | undefined,
+  ): DirectMaterialEntry | undefined {
+    if (entry !== undefined) {
+      this.syncMonitoredTextureVersions(entry);
+      if (hasAnyStaticMaterials()) {
+        const staticMeta = getStaticMaterialMeta(material);
+        if (staticMeta?.isStatic && staticMeta.dirty) {
+          entry.staticDynamicFlag = undefined;
+          entry.staticMonitoredTextures = undefined;
+          staticMeta.dirty = false;
+          staticMeta.auditSnapshot =
+            getStaticAuditMode() !== 'off'
+              ? captureStaticMaterialAuditSnapshot(material)
+              : undefined;
+        }
+      }
+    }
+    return entry;
   }
 
   /**
@@ -1931,6 +2693,7 @@ export class ThreeDirectAssetCache {
     geometry?: BufferGeometry,
     mirrored = false,
     cullOverride?: 'back' | 'front',
+    meshEntry?: DirectMeshEntry,
   ): DirectMaterialEntry | undefined {
     if (existing.lastCheckedEpoch === -1) {
       return this.ensureMaterial(
@@ -1942,27 +2705,31 @@ export class ThreeDirectAssetCache {
         cullOverride,
       );
     }
-    if (
-      existing.tslPlan !== undefined &&
-      this.getGeometryAttrSignature(geometry) !== existing.tslPlan.attrSignature
-    ) {
-      return this.ensureMaterial(
-        material,
-        skinned,
-        primitiveTopology,
-        geometry,
-        mirrored,
-        cullOverride,
-      );
+    const staticHit = this.tryHitStaticMaterialFastPath(existing, material, geometry, meshEntry);
+    if (staticHit !== undefined) return staticHit;
+    if (existing.tslPlan !== undefined && existing.tslAttrSigId !== undefined) {
+      const sigId = this.getGeometryAttrSignatureId(geometry, meshEntry);
+      if (sigId !== existing.tslAttrSigId) {
+        return this.ensureMaterial(
+          material,
+          skinned,
+          primitiveTopology,
+          geometry,
+          mirrored,
+          cullOverride,
+        );
+      }
     }
     if (
       existing.lastCheckedEpoch === this.frameEpoch &&
-      existing.lastExternalTexVer === this.externalTexVersion
+      existing.lastExternalTexVer === this.externalTexVersion &&
+      existing.lastMaterialVersion === material.version
     ) {
+      this.ensureViewportDepthBound(existing.tslPlan);
+      this.lightsOverride.recordActive(material, existing.tslPlan);
       return existing;
     }
     const m = material as ThreeMaterialLike;
-    if (m.map != null) this.validateSampledTextureContract(m.map, this.textures.get(m.map));
     const reused = this.tryReuseExistingMaterial(
       existing,
       material,
@@ -1973,15 +2740,78 @@ export class ThreeDirectAssetCache {
       mirrored,
       cullOverride,
     );
-    if (reused !== undefined) return reused;
-    return this.ensureMaterial(
+    if (reused !== undefined) return this.finalizeStaticMaterialValidated(material, reused);
+    return this.finalizeStaticMaterialValidated(
       material,
-      skinned,
-      primitiveTopology,
-      geometry,
-      mirrored,
-      cullOverride,
+      this.ensureMaterial(material, skinned, primitiveTopology, geometry, mirrored, cullOverride),
     );
+  }
+
+  private auditMaterialContract(
+    existing: DirectMaterialEntry,
+    material: Material,
+    m: ThreeMaterialLike,
+    skinned: boolean,
+    primitiveTopology: KernelPrimitiveTopology,
+    mirrored: boolean,
+    cullOverride: 'back' | 'front' | undefined,
+  ): boolean {
+    const reasons: string[] = [];
+    collectUnboundMaterialTextures(existing.textures, m, reasons);
+    if (
+      !existingMaterialStructureMatches(
+        existing,
+        m,
+        skinned,
+        undefined,
+        mirrored,
+        cullOverride,
+        this.preserveOpaqueAlpha,
+      )
+    ) {
+      if (existing.rawSide !== m.side) reasons.push(`side (${existing.rawSide} -> ${m.side})`);
+      if (existing.rawShadowSide !== m.shadowSide) {
+        reasons.push(`shadowSide (${String(existing.rawShadowSide)} -> ${String(m.shadowSide)})`);
+      }
+      if (existing.depthWrite !== m.depthWrite) {
+        reasons.push(`depthWrite (${existing.depthWrite} -> ${m.depthWrite})`);
+      }
+      if (existing.depthTest !== m.depthTest) {
+        reasons.push(`depthTest (${existing.depthTest} -> ${m.depthTest})`);
+      }
+      if (existing.transparent !== (m.transparent === true)) {
+        reasons.push(`transparent (${existing.transparent} -> ${m.transparent === true})`);
+      }
+      if (existing.alphaCutoff > 0 !== m.alphaTest > 0) {
+        reasons.push(`alphaTest>0 (${existing.alphaCutoff > 0} -> ${m.alphaTest > 0})`);
+      }
+      if (reasons.length === 0) reasons.push('pipeline/blend/stencil/aux-map structure changed');
+    }
+    collectTslContractChanges(existing, material, primitiveTopology, reasons);
+    if (reasons.length === 0) return true;
+    const owner = describeThreeOwner(material);
+    const reasonText = reasons.join(', ');
+    const detail = `material "${owner}" (version=${material.version}) mutated [${reasonText}] without material.needsUpdate = true`;
+    reportMaterialContractAuditViolation(`mat:${material.id}:${reasonText}`, detail);
+    this.ledger?.record({
+      severity: 'degraded',
+      subsystem: 'material-prop',
+      code: 'material-contract-violation',
+      detail,
+      owner,
+    });
+    return false;
+  }
+
+  private validateMaterialMap(material: ThreeMaterialLike): void {
+    const map = material.map;
+    if (
+      map != null &&
+      ((map as { readonly isFramebufferTexture?: boolean }).isFramebufferTexture === true ||
+        map.isRenderTargetTexture === true)
+    ) {
+      validateDirectSampledTextureContract(map, this.textures.get(map));
+    }
   }
 
   private tryReuseExistingMaterial(
@@ -1993,20 +2823,58 @@ export class ThreeDirectAssetCache {
     geometry: BufferGeometry | undefined,
     mirrored: boolean,
     cullOverride: 'back' | 'front' | undefined,
-    outTextures?: { value: MaterialTextures | undefined },
   ): DirectMaterialEntry | undefined {
-    const tslState = this.checkTslReuseState(existing, material, primitiveTopology, geometry);
-    if (tslState === 'incompatible') return undefined;
-    const texRefsClean = materialTextureRefsClean(existing, m, this.externalTexVersion);
-    const textures = texRefsClean ? undefined : this.resolveMaterialTextures(m);
-    if (outTextures !== undefined) outTextures.value = textures;
+    this.validateMaterialMap(m);
     if (
-      !(texRefsClean || this.auxMaterialTexturesPresent(existing)) ||
-      !existingMaterialStructureMatches(existing, m, skinned, textures, mirrored, cullOverride)
+      existing.lastMaterialVersion !== material.version ||
+      existing.skinned !== skinned ||
+      existing.mirroredFrontFace !== mirrored ||
+      existing.cullOverride !== cullOverride ||
+      (existing.blendState !== undefined &&
+        (this.preserveOpaqueAlpha
+          ? canBlendReduceOpaqueAlpha(existing.blendState)
+          : existing.blendKey.endsWith(':opaque-a')))
     ) {
       return undefined;
     }
-    if (textures !== undefined) existing.textures = textures;
+    const structureMatches = isMaterialContractAuditStrict()
+      ? this.auditMaterialContract(
+          existing,
+          material,
+          m,
+          skinned,
+          primitiveTopology,
+          mirrored,
+          cullOverride,
+        )
+      : existingMaterialStructureMatches(
+          existing,
+          m,
+          skinned,
+          undefined,
+          mirrored,
+          cullOverride,
+          this.preserveOpaqueAlpha,
+        );
+    if (!structureMatches) return undefined;
+    if (
+      !this.syncBoundTextures(existing, m) ||
+      !this.waveEMaterialBindingsMatch(existing, m, geometry) ||
+      !tslMaterialRootsMatch(existing, material, primitiveTopology)
+    ) {
+      return undefined;
+    }
+    const tslPlan = existing.tslPlan;
+    let tslState: 'incompatible' | 'clean' | 'dirty-params' = 'clean';
+    if (tslPlan !== undefined) {
+      if (needsTslReuseCheck(existing, tslPlan)) {
+        tslState = this.checkTslReuseState(existing, material, geometry);
+        if (tslState === 'incompatible') return undefined;
+      }
+    }
+    existing.uvChannel = computeMaterialUvChannelFast(m);
+    existing.twoPassDoubleSide =
+      m.side === DoubleSide && existing.transparent && m.forceSinglePass !== true;
     existing.lastExternalTexVer = this.externalTexVersion;
     existing.lastCheckedEpoch = this.frameEpoch;
     this.syncReusedMaterialParams(
@@ -2018,6 +2886,7 @@ export class ThreeDirectAssetCache {
       mirrored,
       cullOverride,
     );
+    this.syncMonitoredTextureVersions(existing);
     return existing;
   }
 
@@ -2084,17 +2953,22 @@ export class ThreeDirectAssetCache {
       cullOverride,
     );
     const existing = cache.get(material);
+    if (existing !== undefined) {
+      const staticHit = this.tryHitStaticMaterialFastPath(existing, material, geometry);
+      if (staticHit !== undefined) return staticHit;
+    }
     if (
       existing !== undefined &&
       existing.lastCheckedEpoch === this.frameEpoch &&
-      existing.lastExternalTexVer === this.externalTexVersion
+      existing.lastExternalTexVer === this.externalTexVersion &&
+      existing.lastMaterialVersion === material.version
     ) {
+      this.ensureViewportDepthBound(existing.tslPlan);
+      this.lightsOverride.recordActive(material, existing.tslPlan);
       return existing;
     }
 
     const m = material as ThreeMaterialLike;
-    if (m.map != null) this.validateSampledTextureContract(m.map, this.textures.get(m.map));
-    const resolvedTex: { value: MaterialTextures | undefined } = { value: undefined };
     if (existing !== undefined) {
       const reused = this.tryReuseExistingMaterial(
         existing,
@@ -2105,21 +2979,23 @@ export class ThreeDirectAssetCache {
         geometry,
         mirrored,
         cullOverride,
-        resolvedTex,
       );
-      if (reused !== undefined) return reused;
+      if (reused !== undefined) return this.finalizeStaticMaterialValidated(material, reused);
     }
 
-    return this.registerNewMaterialEntry(
-      m,
-      skinned,
-      primitiveTopology,
-      resolvedTex.value ?? this.resolveMaterialTextures(m),
-      cache,
-      existing,
-      geometry,
-      mirrored,
-      cullOverride,
+    return this.finalizeStaticMaterialValidated(
+      material,
+      this.registerNewMaterialEntry(
+        m,
+        skinned,
+        primitiveTopology,
+        this.resolveMaterialTextures(m),
+        cache,
+        existing,
+        geometry,
+        mirrored,
+        cullOverride,
+      ),
     );
   }
 
@@ -2158,6 +3034,7 @@ export class ThreeDirectAssetCache {
       version: ver,
       lastCheckedEpoch: this.frameEpoch,
     });
+    this.trackGcResource(attr, 'storage-buf', { kind: 'buffer', bufferId: created.value });
     return created.value;
   }
 
@@ -2213,8 +3090,7 @@ export class ThreeDirectAssetCache {
         existing.lastCheckedEpoch = this.frameEpoch;
         return existing.bufferId;
       }
-      const packed = packCustomAttrsToFloat32(geometry, slots, existing.staging);
-      existing.staging = packed.data;
+      const packed = this.packCustomAttrsScratch(geometry, slots);
       const byteLen = packed.floatCount * 4;
       if (byteLen <= existing.byteLength) {
         assets.writeBuffer(
@@ -2223,13 +3099,20 @@ export class ThreeDirectAssetCache {
           new Uint8Array(packed.data.buffer, packed.data.byteOffset, byteLen),
         );
         existing.lastCheckedEpoch = this.frameEpoch;
+        if (geometry !== undefined) {
+          for (const slot of slots) {
+            invokeAttrUploadCallback(
+              geometry.getAttribute(slot.name) as ThreeAttribute | undefined,
+            );
+          }
+        }
         return existing.bufferId;
       }
       assets.destroyBuffer(existing.bufferId);
     }
     const versions: number[] = [];
     computeCustomAttrsVersions(geometry, slots, versions);
-    const packed = packCustomAttrsToFloat32(geometry, slots);
+    const packed = this.packCustomAttrsScratch(geometry, slots);
     const byteLen = Math.max(16, packed.floatCount * 4);
     const created = assets.createBuffer(
       { size: byteLen, usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST, label: 'three.tsl.custom-attrs' },
@@ -2239,11 +3122,20 @@ export class ThreeDirectAssetCache {
     byKey.set(cacheKey, {
       bufferId: created.value,
       byteLength: byteLen,
-      staging: packed.data,
+      slotNames: slots.map((s) => s.name),
       versions,
       lastCheckedEpoch: this.frameEpoch,
     });
-    if (geometry !== undefined) this.bindGeometryDispose(geometry);
+    this.trackGcResource(ownerKey, `custom-attr:${cacheKey}`, {
+      kind: 'buffer',
+      bufferId: created.value,
+    });
+    if (geometry !== undefined) {
+      this.bindGeometryDispose(geometry);
+      for (const slot of slots) {
+        invokeAttrUploadCallback(geometry.getAttribute(slot.name) as ThreeAttribute | undefined);
+      }
+    }
     return created.value;
   }
 
@@ -2276,6 +3168,18 @@ export class ThreeDirectAssetCache {
         textureKey: entry?.key,
         ...(tb.wgslType === 'texture_cube<f32>' ? { cubeView: true } : {}),
       });
+    }
+    if (plan.extraSamplerBindings !== undefined) {
+      for (let i = 0; i < plan.extraSamplerBindings.length; i++) {
+        const sb = plan.extraSamplerBindings[i];
+        if (sb === undefined) continue;
+        const smpTex = sb.texSlot >= 0 ? tslSlots[sb.texSlot] : undefined;
+        out.push({
+          binding: sb.group1Binding,
+          kind: 'sampler',
+          samplerKey: this.ensureSamplerKeyForTexture(smpTex),
+        });
+      }
     }
     const storageIds: (BufferId | undefined)[] = [];
     for (let i = 0; i < plan.storageBindings.length; i++) {
@@ -2349,10 +3253,12 @@ export class ThreeDirectAssetCache {
     let bySig = this.tslPlanCache.get(material);
     const cached = bySig?.get(planKey);
     if (cached !== undefined && surfaceRootsMatchSnapshot(material, cached.rootsSnapshot)) {
+      this.ensureViewportDepthBound(cached);
       return cached;
     }
     const plan = prepareDirectNodeSurface(material, skinned, this.ledger, geometry);
     if (plan !== undefined) {
+      this.ensureViewportDepthBound(plan);
       if (bySig === undefined) {
         bySig = new Map();
         this.tslPlanCache.set(material, bySig);
@@ -2362,44 +3268,62 @@ export class ThreeDirectAssetCache {
     return plan;
   }
 
-  private resolveTslMaterialSetup(
+  private registerTslShadowShaderIfNeeded(
     material: Material,
     skinned: boolean,
-    primitiveTopology: KernelPrimitiveTopology,
-    existingPlan?: DirectNodeSurfacePlan,
-    existingExtraParams?: Float32Array,
-    geometry?: BufferGeometry,
-  ):
-    | {
-        readonly plan: DirectNodeSurfacePlan;
-        readonly extraParams: Float32Array;
-        readonly tslTexRefs: readonly (Texture | undefined)[];
-        readonly tslTexVers: readonly number[];
-      }
-    | undefined {
-    if (
-      primitiveTopology !== 'triangle-list' ||
-      !this.renderer.supportsScene4Bgl ||
-      !hasAuthoredSurfaceNodes(material)
-    ) {
+    plan: DirectNodeSurfacePlan,
+    props?: ExtractedMaterialProps,
+  ): string | undefined {
+    if (plan.shadowShaderKey === undefined || plan.shadowWgsl === undefined) {
       return undefined;
     }
-    const attrSig = this.getGeometryAttrSignature(geometry);
-    const canReusePlan =
-      existingPlan !== undefined &&
-      existingPlan.attrSignature === attrSig &&
-      surfaceRootsMatchSnapshot(material, existingPlan.rootsSnapshot);
-    const plan = canReusePlan
-      ? existingPlan
-      : this.lookupOrPrepareTslPlan(material, skinned, attrSig, geometry);
-    if (plan === undefined) return undefined;
-    if (!this.registeredTslShaders.has(plan.shaderKey)) {
-      const reg = this.renderer.registerCustomShader(plan.shaderKey, plan.wgsl, {
+    const matProps =
+      props ?? extractMaterialProps(material, false, undefined, this.preserveOpaqueAlpha);
+    const mNode = material as { readonly positionNode?: unknown; readonly vertexNode?: unknown };
+    const isFragCutoutOnly =
+      plan.shadowHasFragment === true && mNode.positionNode == null && mNode.vertexNode == null;
+
+    const shCol =
+      isFragCutoutOnly && material.shadowSide === null
+        ? matProps.cullMode
+        : matProps.shadowCullMode;
+    const shadowKey = `${plan.shadowShaderKey}:${shCol}`;
+    if (this.registeredTslShaders.has(shadowKey)) return shadowKey;
+    const shReg = this.renderer.registerCustomShader(shadowKey, plan.shadowWgsl, {
+      skinned,
+      colorFormats: [],
+      cullMode: shCol,
+      vertexEntryPoint: 'vs_shadow',
+      ...(plan.shadowHasFragment === true ? { fragmentEntryPoint: 'fs_shadow' } : {}),
+      ...(plan.customMaterialLayout === undefined
+        ? {}
+        : { customMaterialLayout: plan.customMaterialLayout }),
+      label: shadowKey,
+    });
+    if (!shReg.ok) return undefined;
+    this.registeredTslShaders.add(shadowKey);
+    return shadowKey;
+  }
+
+  private registerTslPlanShaders(
+    plan: DirectNodeSurfacePlan,
+    skinned: boolean,
+    material: Material,
+    props?: ExtractedMaterialProps,
+  ): { readonly shaderKey: string; readonly shadowShaderKey?: string | undefined } | undefined {
+    const suffix = props !== undefined ? pipelineStateShaderSuffix(props) : '';
+    const shaderKey = suffix.length > 0 ? `${plan.shaderKey}${suffix}` : plan.shaderKey;
+    if (!this.registeredTslShaders.has(shaderKey)) {
+      const reg = this.renderer.registerCustomShader(shaderKey, plan.wgsl, {
         skinned,
         ...(plan.customMaterialLayout === undefined
           ? {}
           : { customMaterialLayout: plan.customMaterialLayout }),
-        label: plan.shaderKey,
+        ...(props?.blendState === undefined ? {} : { blendState: props.blendState }),
+        ...(props?.alphaToCoverage ? { alphaToCoverage: true } : {}),
+        ...(props?.colorWrite === false ? { colorWrite: false } : {}),
+        ...(props?.depthStencil === undefined ? {} : { depthStencil: props.depthStencil }),
+        label: shaderKey,
       });
       if (!reg.ok) {
         this.ledger?.record({
@@ -2411,27 +3335,82 @@ export class ThreeDirectAssetCache {
         });
         return undefined;
       }
-      this.registeredTslShaders.add(plan.shaderKey);
+      this.registeredTslShaders.add(shaderKey);
     }
-    if (
-      plan.shadowShaderKey !== undefined &&
-      plan.shadowWgsl !== undefined &&
-      !this.registeredTslShaders.has(plan.shadowShaderKey)
-    ) {
-      const shReg = this.renderer.registerCustomShader(plan.shadowShaderKey, plan.shadowWgsl, {
-        skinned,
-        colorFormats: [],
-        vertexEntryPoint: 'vs_shadow',
-        ...(plan.shadowHasFragment === true ? { fragmentEntryPoint: 'fs_shadow' } : {}),
-        ...(plan.customMaterialLayout === undefined
-          ? {}
-          : { customMaterialLayout: plan.customMaterialLayout }),
-        label: plan.shadowShaderKey,
-      });
-      if (shReg.ok) {
-        this.registeredTslShaders.add(plan.shadowShaderKey);
+    const shadowShaderKey = this.registerTslShadowShaderIfNeeded(material, skinned, plan, props);
+    registerTslGBufferShaderIfNeeded(
+      this.renderer,
+      this.registeredTslShaders,
+      skinned,
+      plan,
+      props,
+    );
+    return { shaderKey, ...(shadowShaderKey === undefined ? {} : { shadowShaderKey }) };
+  }
+
+  /**
+   * Warm shader/TSL compilation for a detached material without uploading any GPU textures,
+   * meshes, or material uniform buffers into VRAM. Used by `warmSubtreeAssets` so background
+   * streaming eliminates shader-compilation hitches without pre-uploading off-scene assets.
+   */
+  warmMaterialShadersOnly(
+    material: Material,
+    skinned: boolean,
+    primitiveTopology: KernelPrimitiveTopology = 'triangle-list',
+    geometry?: BufferGeometry,
+  ): DirectNodeSurfacePlan | undefined {
+    if (primitiveTopology !== 'triangle-list' || !this.renderer.supportsScene4Bgl) {
+      return undefined;
+    }
+    const m = material as ThreeMaterialLike;
+    const props = extractMaterialProps(m, false, undefined, this.preserveOpaqueAlpha);
+    if (hasAuthoredSurfaceNodes(m)) {
+      const attrSig = this.getGeometryAttrSignature(geometry);
+      const plan = this.lookupOrPrepareTslPlan(material, skinned, attrSig, geometry);
+      if (plan === undefined) return undefined;
+      if (this.registerTslPlanShaders(plan, skinned, material, props) === undefined)
+        return undefined;
+      return plan;
+    }
+    warmNonTslMaterialShaders(this.extMaterialHost, m, props, skinned, primitiveTopology, geometry);
+    return undefined;
+  }
+
+  private resolveTslMaterialSetup(
+    material: Material,
+    skinned: boolean,
+    primitiveTopology: KernelPrimitiveTopology,
+    props: ExtractedMaterialProps,
+    existingPlan?: DirectNodeSurfacePlan,
+    existingExtraParams?: Float32Array,
+    geometry?: BufferGeometry,
+  ):
+    | {
+        readonly plan: DirectNodeSurfacePlan;
+        readonly shaderKey: string;
+        readonly shadowShaderKey?: string | undefined;
+        readonly extraParams: Float32Array;
+        readonly tslTexRefs: readonly (Texture | undefined)[];
       }
+    | undefined {
+    if (
+      primitiveTopology !== 'triangle-list' ||
+      !this.renderer.supportsScene4Bgl ||
+      !hasAuthoredSurfaceNodes(material)
+    ) {
+      return undefined;
     }
+    const attrSig = this.getGeometryAttrSignature(geometry, true);
+    const canReusePlan =
+      existingPlan !== undefined &&
+      existingPlan.attrSignature === attrSig &&
+      surfaceRootsMatchSnapshot(material, existingPlan.rootsSnapshot);
+    const plan = canReusePlan
+      ? existingPlan
+      : this.lookupOrPrepareTslPlan(material, skinned, attrSig, geometry);
+    if (plan === undefined) return undefined;
+    const registered = this.registerTslPlanShaders(plan, skinned, material, props);
+    if (registered === undefined) return undefined;
     const extraParams =
       canReusePlan &&
       existingExtraParams !== undefined &&
@@ -2448,13 +3427,17 @@ export class ThreeDirectAssetCache {
       this.viewportHeight,
       this.viewportRect,
     );
+    this.lightsOverride.packOverrideInto(material, plan, extraParams);
     const tslTexRefs = readDirectNodeSurfaceTextures(plan, material);
-    const tslTexVers = tslTexRefs.map((t) => (t !== undefined ? t.version : -1));
-    return { plan, extraParams, tslTexRefs, tslTexVers };
-  }
-
-  private cachedTextureId(texture: Texture | undefined): TextureId | undefined {
-    return texture === undefined ? undefined : this.textures.get(texture)?.textureId;
+    return {
+      plan,
+      shaderKey: registered.shaderKey,
+      ...(registered.shadowShaderKey === undefined
+        ? {}
+        : { shadowShaderKey: registered.shadowShaderKey }),
+      extraParams,
+      tslTexRefs,
+    };
   }
 
   private resolveEffectiveMaterialTextures(
@@ -2476,21 +3459,21 @@ export class ThreeDirectAssetCache {
   private pickPrimaryMaterialTexture(
     m: ThreeMaterialLike,
     tslSlots: readonly (Texture | undefined)[] | undefined,
+    primarySamplerSlot?: number,
   ): Texture | null | undefined {
+    if (
+      primarySamplerSlot !== undefined &&
+      primarySamplerSlot >= 0 &&
+      tslSlots?.[primarySamplerSlot] !== undefined
+    ) {
+      return tslSlots[primarySamplerSlot];
+    }
     if (tslSlots !== undefined) {
       for (let i = 0; i < tslSlots.length; i++) {
         if (tslSlots[i] !== undefined) return tslSlots[i];
       }
     }
-    return (
-      m.map ??
-      m.alphaMap ??
-      m.normalMap ??
-      m.roughnessMap ??
-      m.metalnessMap ??
-      m.emissiveMap ??
-      m.aoMap
-    );
+    return primaryMaterialTexture(m);
   }
 
   private buildTslEntryFields(
@@ -2499,9 +3482,9 @@ export class ThreeDirectAssetCache {
     tsl:
       | {
           readonly plan: DirectNodeSurfacePlan;
+          readonly shaderKey: string;
           readonly extraParams: Float32Array;
           readonly tslTexRefs: readonly (Texture | undefined)[];
-          readonly tslTexVers: readonly number[];
         }
       | undefined,
     customBind:
@@ -2516,12 +3499,21 @@ export class ThreeDirectAssetCache {
       const hasCustomAttrs =
         tsl.plan.customInstAttrBinding !== undefined ||
         tsl.plan.customVertAttrBinding !== undefined;
+      const tslAuxTexDefaultOnly = allAuxiliaryTextureUvsAreDefault(
+        tsl.plan.flatUniformPlan,
+        tsl.tslTexRefs,
+        m,
+      );
       return {
         tslPlan: tsl.plan,
+        tslAttrSigId: this.internAttrSignature(tsl.plan.attrSignature),
+        tslShaderKey: tsl.shaderKey,
         tslExtraParams: tsl.extraParams,
+        trackedUniformNodes: this.resolveTrackedUniformNodes(tsl.plan),
+        lastTslUniformSyncEpoch: this.frameEpoch,
+        lastPackedElapsedSeconds: this.elapsedSeconds,
+        ...(tslAuxTexDefaultOnly ? { tslAuxTexDefaultOnly: true } : {}),
         tslTexRefs: tsl.tslTexRefs,
-        tslTexVers: tsl.tslTexVers,
-        tslExternalTexIds: tsl.tslTexRefs.map((texture) => this.cachedTextureId(texture)),
         ...(customBind?.storageIds === undefined ? {} : { tslStorageIds: customBind.storageIds }),
         ...(customBind?.customBindings === undefined
           ? {}
@@ -2535,419 +3527,6 @@ export class ThreeDirectAssetCache {
     return {};
   }
 
-  private ensureMaterialExtShader(
-    skinned: boolean,
-    hasEnv: boolean,
-    hasSpec: boolean,
-  ): string | undefined {
-    const suffix = skinned ? 'skinned' : 'rigid';
-    const shaderKey =
-      hasEnv && hasSpec
-        ? `three-mat-env-spec-${suffix}`
-        : hasEnv
-          ? `three-mat-env-${suffix}`
-          : `three-mat-spec-${suffix}`;
-    if (this.registeredTslShaders.has(shaderKey)) return shaderKey;
-    const extraBindingsWgsl =
-      hasEnv && hasSpec
-        ? '@group(1) @binding(7) var t_mat_env_cube: texture_cube<f32>;\n@group(1) @binding(8) var t_spec_intensity: texture_2d<f32>;'
-        : hasEnv
-          ? '@group(1) @binding(7) var t_mat_env_cube: texture_cube<f32>;'
-          : '@group(1) @binding(7) var t_spec_intensity: texture_2d<f32>;';
-    const layout =
-      hasEnv && hasSpec
-        ? MAT_ENV_AND_SPEC_CUSTOM_LAYOUT
-        : hasEnv
-          ? MAT_ENV_CUSTOM_LAYOUT
-          : MAT_SPEC_INTENSITY_CUSTOM_LAYOUT;
-    const wgsl = buildKernel4BglCustomSurfaceWgsl({
-      skinned,
-      extraVec4Count: 1,
-      extraGroup1BindingsWgsl: extraBindingsWgsl,
-      fsSurfaceWgsl: hasSpec
-        ? '  specular_intensity = max(u_mat.extra[0].w, 0.0) * textureSample(t_spec_intensity, s_albedo, mat_uv).a;'
-        : '',
-      useMaterialEnvCube: hasEnv,
-    });
-    const reg = this.renderer.registerCustomShader(shaderKey, wgsl, {
-      skinned,
-      customMaterialLayout: layout,
-      label: shaderKey,
-    });
-    if (!reg.ok) return undefined;
-    this.registeredTslShaders.add(shaderKey);
-    return shaderKey;
-  }
-
-  private buildMaterialExtBindings(
-    effectiveTextures: MaterialTextures,
-    samplerKey: string | undefined,
-    envCube: ReturnType<ThreeDirectAssetCache['ensureEnvironmentCubemap']>,
-    specTex: ReturnType<ThreeDirectAssetCache['ensureTexture']>,
-  ): KernelStandardMaterialCustomBinding[] {
-    const bindings: KernelStandardMaterialCustomBinding[] = [
-      { binding: 1, kind: 'texture', textureKey: effectiveTextures.mapTex?.key },
-      { binding: 2, kind: 'sampler', samplerKey },
-      { binding: 3, kind: 'texture', textureKey: effectiveTextures.normTex?.key },
-      { binding: 4, kind: 'texture', textureKey: effectiveTextures.mrTex?.key },
-      { binding: 5, kind: 'texture', textureKey: effectiveTextures.emTex?.key },
-      { binding: 6, kind: 'texture', textureKey: effectiveTextures.aoTex?.key },
-    ];
-    if (envCube !== undefined) {
-      bindings.push({
-        binding: 7,
-        kind: 'texture',
-        textureId: envCube.textureId,
-        cubeView: true,
-      });
-    }
-    if (specTex !== undefined) {
-      bindings.push({
-        binding: envCube !== undefined ? 8 : 7,
-        kind: 'texture',
-        textureKey: specTex.key,
-      });
-    }
-    return bindings;
-  }
-
-  private ensureShadowCullShader(cullMode: 'back' | 'front' | 'none'): string | undefined {
-    const key = `three-mat-shadow-cull-${cullMode}`;
-    if (this.registeredTslShaders.has(key)) return key;
-    const reg = this.renderer.registerCustomShader(key, buildStandardShadowCullWgsl(), {
-      vertexEntryPoint: 'vs_shadow',
-      fragmentEntryPoint: 'fs_shadow',
-      colorFormats: [],
-      cullMode,
-      label: key,
-    });
-    if (!reg.ok) return undefined;
-    this.registeredTslShaders.add(key);
-    return key;
-  }
-
-  private ensureAlphaMapShadowShader(
-    hasMatcapTex: boolean,
-    cullMode: 'back' | 'front' | 'none',
-  ): string | undefined {
-    const key = hasMatcapTex
-      ? `three-mat-matcap-alpha-shadow-${cullMode}`
-      : `three-mat-alpha-shadow-${cullMode}`;
-    if (this.registeredTslShaders.has(key)) return key;
-    const reg = this.renderer.registerCustomShader(key, buildAlphaMapShadowWgsl(), {
-      vertexEntryPoint: 'vs_shadow',
-      fragmentEntryPoint: 'fs_shadow',
-      colorFormats: [],
-      cullMode,
-      customMaterialLayout: hasMatcapTex ? MAT_MATCAP_ALPHA_CUSTOM_LAYOUT : MAT_ALPHA_CUSTOM_LAYOUT,
-      label: key,
-    });
-    if (!reg.ok) return undefined;
-    this.registeredTslShaders.add(key);
-    return key;
-  }
-
-  private buildMatcapOrAlphaWgsl(
-    skinned: boolean,
-    isMatcap: boolean,
-    hasMatcapTex: boolean,
-    hasAlpha: boolean,
-  ): {
-    readonly wgsl: string;
-    readonly layout: readonly KernelCustomMaterialLayoutEntry[] | undefined;
-  } {
-    const bindings: string[] = [];
-    if (hasAlpha) {
-      bindings.push(
-        '@group(1) @binding(7) var t_alpha_map: texture_2d<f32>;',
-        '@group(1) @binding(8) var s_alpha_map: sampler;',
-      );
-    }
-    if (hasMatcapTex) {
-      const bTex = hasAlpha ? 9 : 7;
-      const bSmp = hasAlpha ? 10 : 8;
-      bindings.push(
-        `@group(1) @binding(${bTex}) var t_matcap: texture_2d<f32>;`,
-        `@group(1) @binding(${bSmp}) var s_matcap: sampler;`,
-      );
-    }
-    const parts: string[] = [];
-    if (isMatcap) {
-      parts.push(hasMatcapTex ? MATCAP_TEX_SURFACE_WGSL : MATCAP_DEFAULT_SURFACE_WGSL);
-    }
-    if (hasAlpha) parts.push(ALPHA_MAP_SURFACE_WGSL);
-    const layout =
-      hasAlpha && hasMatcapTex
-        ? MAT_MATCAP_ALPHA_CUSTOM_LAYOUT
-        : hasAlpha || hasMatcapTex
-          ? MAT_ALPHA_CUSTOM_LAYOUT
-          : undefined;
-    const wgsl = buildKernel4BglCustomSurfaceWgsl({
-      skinned,
-      extraVec4Count: 2,
-      ...(bindings.length > 0 ? { extraGroup1BindingsWgsl: bindings.join('\n') } : {}),
-      fsSurfaceWgsl: parts.join('\n'),
-      ...(isMatcap ? { unlit: true } : {}),
-    });
-    return { wgsl, layout };
-  }
-
-  private ensureMatcapOrAlphaShader(
-    skinned: boolean,
-    isMatcap: boolean,
-    hasMatcapTex: boolean,
-    hasAlpha: boolean,
-    props: ExtractedMaterialProps,
-  ): string | undefined {
-    const suffix = `${skinned ? 's' : 'r'}:${props.blendKey}:${props.alphaToCoverage ? 'a2c' : 'no'}`;
-    const mcTag = isMatcap ? (hasMatcapTex ? 'matcap-tex' : 'matcap-def') : '';
-    const kind = mcTag.length > 0 ? (hasAlpha ? `${mcTag}-alpha` : mcTag) : 'alpha';
-    const shaderKey = `three-mat-${kind}-${suffix}`;
-    if (this.registeredTslShaders.has(shaderKey)) return shaderKey;
-    const { wgsl, layout } = this.buildMatcapOrAlphaWgsl(skinned, isMatcap, hasMatcapTex, hasAlpha);
-    const reg = this.renderer.registerCustomShader(shaderKey, wgsl, {
-      skinned,
-      ...(layout === undefined ? {} : { customMaterialLayout: layout }),
-      ...(props.blendState === undefined ? {} : { blendState: props.blendState }),
-      ...(props.alphaToCoverage ? { alphaToCoverage: true } : {}),
-      label: shaderKey,
-    });
-    if (!reg.ok) return undefined;
-    this.registeredTslShaders.add(shaderKey);
-    return shaderKey;
-  }
-
-  private packAlphaMapUvParams(alphaMap: Texture | undefined): Float32Array {
-    const extraParams = new Float32Array(8);
-    if (alphaMap !== undefined) {
-      if (alphaMap.matrixAutoUpdate) alphaMap.updateMatrix();
-      const e = alphaMap.matrix.elements;
-      extraParams[1] = e[0] ?? 1;
-      extraParams[2] = e[1] ?? 0;
-      extraParams[3] = e[3] ?? 0;
-      extraParams[4] = e[4] ?? 1;
-      extraParams[5] = e[6] ?? 0;
-      extraParams[6] = e[7] ?? 0;
-      return extraParams;
-    }
-    extraParams[1] = 1;
-    extraParams[4] = 1;
-    return extraParams;
-  }
-
-  private buildMatcapOrAlphaBindings(
-    effectiveTextures: MaterialTextures,
-    samplerKey: string | undefined,
-    alphaMap: Texture | undefined,
-    alphaTexKey: string | undefined,
-    matcapMap: Texture | undefined,
-    matcapTexKey: string | undefined,
-  ): KernelStandardMaterialCustomBinding[] | undefined {
-    if (alphaTexKey === undefined && matcapTexKey === undefined) return undefined;
-    const bindings: KernelStandardMaterialCustomBinding[] = [
-      { binding: 1, kind: 'texture', textureKey: effectiveTextures.mapTex?.key },
-      { binding: 2, kind: 'sampler', samplerKey },
-      { binding: 3, kind: 'texture', textureKey: effectiveTextures.normTex?.key },
-      { binding: 4, kind: 'texture', textureKey: effectiveTextures.mrTex?.key },
-      { binding: 5, kind: 'texture', textureKey: effectiveTextures.emTex?.key },
-      { binding: 6, kind: 'texture', textureKey: effectiveTextures.aoTex?.key },
-    ];
-    if (alphaTexKey !== undefined) {
-      bindings.push(
-        { binding: 7, kind: 'texture', textureKey: alphaTexKey },
-        {
-          binding: 8,
-          kind: 'sampler',
-          samplerKey: this.ensureSamplerKeyForTexture(alphaMap) ?? samplerKey,
-        },
-      );
-    }
-    if (matcapTexKey !== undefined) {
-      const slot = alphaTexKey !== undefined ? 9 : 7;
-      bindings.push(
-        { binding: slot, kind: 'texture', textureKey: matcapTexKey },
-        {
-          binding: slot + 1,
-          kind: 'sampler',
-          samplerKey: this.ensureSamplerKeyForTexture(matcapMap) ?? samplerKey,
-        },
-      );
-    }
-    return bindings;
-  }
-
-  private resolveMatcapOrAlphaSetup(
-    m: ThreeMaterialLike,
-    props: ExtractedMaterialProps,
-    skinned: boolean,
-    primitiveTopology: KernelPrimitiveTopology,
-    effectiveTextures: MaterialTextures,
-    samplerKey: string | undefined,
-  ):
-    | {
-        readonly shaderKey: string;
-        readonly shadowShaderKey?: string | undefined;
-        readonly extraParams: Float32Array;
-        readonly customBindings?: readonly KernelStandardMaterialCustomBinding[] | undefined;
-        readonly alphaMap?: Texture | undefined;
-        readonly alphaMapVer?: number | undefined;
-        readonly matcapMap?: Texture | undefined;
-        readonly matcapMapVer?: number | undefined;
-      }
-    | undefined {
-    const isMatcap = m.isMeshMatcapMaterial === true;
-    const alphaMap = m.alphaMap ?? undefined;
-    if (
-      (!isMatcap && alphaMap === undefined) ||
-      primitiveTopology !== 'triangle-list' ||
-      !this.renderer.supportsScene4Bgl
-    ) {
-      return undefined;
-    }
-    const matcapMap = isMatcap ? (m.matcap ?? undefined) : undefined;
-    const matcapTex = matcapMap !== undefined ? this.ensureTexture(matcapMap) : undefined;
-    const alphaTex = alphaMap !== undefined ? this.ensureTexture(alphaMap) : undefined;
-    const hasAlpha = alphaTex !== undefined;
-    const hasMatcapTex = matcapTex !== undefined;
-    const shaderKey = this.ensureMatcapOrAlphaShader(
-      skinned,
-      isMatcap,
-      hasMatcapTex,
-      hasAlpha,
-      props,
-    );
-    if (shaderKey === undefined) return undefined;
-    const shadowShaderKey = hasAlpha
-      ? this.ensureAlphaMapShadowShader(hasMatcapTex, props.shadowCullMode)
-      : undefined;
-    const extraParams = this.packAlphaMapUvParams(alphaMap);
-    const customBindings = this.buildMatcapOrAlphaBindings(
-      effectiveTextures,
-      samplerKey,
-      alphaMap,
-      alphaTex?.key,
-      matcapMap,
-      matcapTex?.key,
-    );
-    return {
-      shaderKey,
-      ...(shadowShaderKey === undefined ? {} : { shadowShaderKey }),
-      extraParams,
-      ...(customBindings === undefined ? {} : { customBindings }),
-      ...(alphaMap !== undefined ? { alphaMap, alphaMapVer: alphaMap.version } : {}),
-      ...(matcapMap !== undefined ? { matcapMap, matcapMapVer: matcapMap.version } : {}),
-    };
-  }
-
-  private resolveMaterialEnvCubeSetup(
-    m: ThreeMaterialLike,
-    skinned: boolean,
-    primitiveTopology: KernelPrimitiveTopology,
-    effectiveTextures: MaterialTextures,
-    samplerKey: string | undefined,
-  ):
-    | {
-        readonly shaderKey: string;
-        readonly extraParams: Float32Array;
-        readonly customBindings: readonly KernelStandardMaterialCustomBinding[];
-        readonly envMap?: Texture | undefined;
-        readonly envMapVer?: number | undefined;
-        readonly specIntensityMap?: Texture | undefined;
-        readonly specIntensityMapVer?: number | undefined;
-        readonly specIntensityScalar?: number | undefined;
-      }
-    | undefined {
-    const envMap = m.envMap ?? undefined;
-    const specMap = m.specularIntensityMap ?? undefined;
-    if (
-      (envMap === undefined && specMap === undefined) ||
-      primitiveTopology !== 'triangle-list' ||
-      !this.renderer.supportsScene4Bgl
-    ) {
-      return undefined;
-    }
-    const envCube = envMap !== undefined ? this.ensureEnvironmentCubemap(envMap) : undefined;
-    const specTex = specMap !== undefined ? this.ensureTexture(specMap) : undefined;
-    if (envCube === undefined && specTex === undefined) return undefined;
-
-    const shaderKey = this.ensureMaterialExtShader(
-      skinned,
-      envCube !== undefined,
-      specTex !== undefined,
-    );
-    if (shaderKey === undefined) return undefined;
-
-    const customBindings = this.buildMaterialExtBindings(
-      effectiveTextures,
-      samplerKey,
-      envCube,
-      specTex,
-    );
-    const specScalar = m.specularIntensity ?? 1.0;
-    return {
-      shaderKey,
-      extraParams: new Float32Array([
-        envCube !== undefined ? 1.0 : 0.0,
-        envCube !== undefined ? Math.max(0, envCube.mipCount - 1) : 0.0,
-        envCube?.prefiltered ? 1.0 : 0.0,
-        specScalar,
-      ]),
-      customBindings,
-      ...(envCube !== undefined && envMap !== undefined
-        ? { envMap, envMapVer: envMap.version }
-        : {}),
-      ...(specTex !== undefined && specMap !== undefined
-        ? {
-            specIntensityMap: specMap,
-            specIntensityMapVer: specMap.version,
-            specIntensityScalar: specScalar,
-          }
-        : {}),
-    };
-  }
-
-  private buildMatEnvEntryFields(
-    matEnv:
-      | {
-          readonly shaderKey: string;
-          readonly extraParams: Float32Array;
-          readonly customBindings?: readonly KernelStandardMaterialCustomBinding[] | undefined;
-          readonly envMap?: Texture | undefined;
-          readonly envMapVer?: number | undefined;
-          readonly specIntensityMap?: Texture | undefined;
-          readonly specIntensityMapVer?: number | undefined;
-          readonly specIntensityScalar?: number | undefined;
-          readonly alphaMap?: Texture | undefined;
-          readonly alphaMapVer?: number | undefined;
-          readonly matcapMap?: Texture | undefined;
-          readonly matcapMapVer?: number | undefined;
-        }
-      | undefined,
-  ): Partial<DirectMaterialEntry> {
-    if (matEnv === undefined) return {};
-    return {
-      matEnvCubeShaderKey: matEnv.shaderKey,
-      matEnvCubeExtraParams: matEnv.extraParams,
-      ...(matEnv.customBindings === undefined ? {} : { matEnvCubeBindings: matEnv.customBindings }),
-      ...(matEnv.envMap === undefined
-        ? {}
-        : { matEnvMap: matEnv.envMap, matEnvMapVer: matEnv.envMapVer }),
-      ...(matEnv.specIntensityMap === undefined
-        ? {}
-        : {
-            specIntensityMap: matEnv.specIntensityMap,
-            specIntensityMapVer: matEnv.specIntensityMapVer,
-            specIntensityScalar: matEnv.specIntensityScalar,
-          }),
-      ...(matEnv.alphaMap === undefined
-        ? {}
-        : { alphaMap: matEnv.alphaMap, alphaMapVer: matEnv.alphaMapVer }),
-      ...(matEnv.matcapMap === undefined
-        ? {}
-        : { matcapMap: matEnv.matcapMap, matcapMapVer: matEnv.matcapMapVer }),
-    };
-  }
-
   private buildMaterialEntryRecord(
     key: string,
     materialId: DirectMaterialEntry['materialId'],
@@ -2959,121 +3538,72 @@ export class ThreeDirectAssetCache {
     textures: MaterialTextures,
     tsl: ReturnType<ThreeDirectAssetCache['resolveTslMaterialSetup']>,
     customBind: ReturnType<ThreeDirectAssetCache['buildTslCustomBindings']> | undefined,
-    matEnv: Parameters<ThreeDirectAssetCache['buildMatEnvEntryFields']>[0],
+    matEnv: DirectMatEnvSetupLike | undefined,
     geometry?: BufferGeometry,
     customShadowShaderKey?: string,
+    cullOverride?: 'back' | 'front',
   ): DirectMaterialEntry {
     const rec = this.renderer.getMaterialRecord(key);
     const tslFields = this.buildTslEntryFields(m, primitiveTopology, tsl, customBind, geometry);
-    return {
+    const boundTextures = buildBoundMaterialTextures(
+      m,
+      textures,
+      tsl?.plan,
+      tsl?.tslTexRefs,
+      matEnv,
+      this.textures,
+    );
+    const entry: DirectMaterialEntry = {
       key,
       materialId,
       ...props,
       baseColor: [...props.baseColor],
       emissive: [...props.emissive],
       sheenColor: [...props.sheenColor],
+      specularColor: [...props.specularColor],
       uvTransform: [...props.uvTransform],
       skinned,
+      cullOverride,
+      rawSide: m.side,
+      rawShadowSide: m.shadowSide,
+      lastMaterialVersion: m.version,
       queue: rec?.queue ?? (props.transparent ? 3000 : props.masked ? 2450 : 2000),
+      samplerKey,
+      canDiscard: rec?.canDiscard ?? (props.masked || props.alphaCutoff > 0 || props.alphaHash),
+      tslCanDiscard:
+        rec?.canDiscard === true && !props.masked && props.alphaCutoff <= 0 && !props.alphaHash,
       samplerId: samplerKey === undefined ? undefined : this.renderer.getSamplerId(samplerKey),
       textures,
+      flipYMap: textures.mapTex?.source.flipY === true,
       lastExternalTexVer: this.externalTexVersion,
+      ...(boundTextures === undefined ? {} : { boundTextures }),
       ...tslFields,
-      ...this.buildMatEnvEntryFields(matEnv),
+      ...(tsl?.plan.deferredGbufferShaderKey === undefined
+        ? {}
+        : { customDeferredGbufferShaderKey: tsl.plan.deferredGbufferShaderKey }),
+      ...(tsl?.plan.screenShadowShaderKey === undefined
+        ? {}
+        : { customScreenShadowShaderKey: tsl.plan.screenShadowShaderKey }),
+      ...(tsl?.plan.depthPrepassShaderKey === undefined
+        ? {}
+        : { customDepthPrepassShaderKey: tsl.plan.depthPrepassShaderKey }),
+      ...(tsl?.plan.forwardOnlyInDeferred ? { forwardOnlyInDeferred: true } : {}),
+      ...buildMatEnvEntryFields(matEnv),
       ...(customShadowShaderKey === undefined ? {} : { customShadowShaderKey }),
       lastCheckedEpoch: this.frameEpoch,
+      cachedSetupEnvFn: undefined,
+      cachedSetupEnvFlags: 0,
+      uvSnapTex: null,
+      uvSnapNums: undefined,
+      matClassBits: computeMaterialClassBits(m, props),
+      uvChannel: 0,
+      twoPassDoubleSide: false,
+      steadyBaseFlags: 0,
+      steadySpecialMask: 0,
     };
-  }
-
-  private resolveBuiltInPipelineShader(
-    props: ExtractedMaterialProps,
-    skinned: boolean,
-    primitiveTopology: KernelPrimitiveTopology,
-  ): { readonly shaderKey: string; readonly extraParams: Float32Array } | undefined {
-    if (primitiveTopology !== 'triangle-list' || !this.renderer.supportsScene4Bgl) {
-      return undefined;
-    }
-    const needsCustom =
-      props.isNormalMaterial ||
-      props.blendState !== undefined ||
-      props.alphaToCoverage ||
-      !props.colorWrite ||
-      props.depthStencil !== undefined;
-    if (!needsCustom) return undefined;
-    const shaderKey = `three-mat-pipe:${skinned ? 's' : 'r'}:${props.isNormalMaterial ? 'n' : 'p'}:${props.blendKey}:${props.alphaToCoverage ? 'a2c' : 'no'}:${props.colorWrite ? 'cw' : 'ncw'}:${props.stencilKey}`;
-    if (!this.registeredTslShaders.has(shaderKey)) {
-      const wgsl = buildKernel4BglCustomSurfaceWgsl({
-        skinned,
-        extraVec4Count: 0,
-        fsSurfaceWgsl: props.isNormalMaterial ? NORMAL_MATERIAL_SURFACE_WGSL : '',
-        ...(props.isNormalMaterial ? { unlit: true } : {}),
-      });
-      const reg = this.renderer.registerCustomShader(shaderKey, wgsl, {
-        skinned,
-        ...(props.blendState === undefined ? {} : { blendState: props.blendState }),
-        ...(props.alphaToCoverage ? { alphaToCoverage: true } : {}),
-        ...(!props.colorWrite ? { colorWrite: false } : {}),
-        ...(props.depthStencil === undefined ? {} : { depthStencil: props.depthStencil }),
-        label: shaderKey,
-      });
-      if (!reg.ok) return undefined;
-      this.registeredTslShaders.add(shaderKey);
-    }
-    return { shaderKey, extraParams: new Float32Array(0) };
-  }
-
-  private resolveNonTslMaterialExtensions(
-    m: ThreeMaterialLike,
-    props: ExtractedMaterialProps,
-    skinned: boolean,
-    primitiveTopology: KernelPrimitiveTopology,
-    effectiveTextures: MaterialTextures,
-    samplerKey: string | undefined,
-  ) {
-    const matcapAlpha = this.resolveMatcapOrAlphaSetup(
-      m,
-      props,
-      skinned,
-      primitiveTopology,
-      effectiveTextures,
-      samplerKey,
-    );
-    if (matcapAlpha !== undefined)
-      return { extMat: matcapAlpha, shadowKey: matcapAlpha.shadowShaderKey };
-    const matEnv = this.resolveMaterialEnvCubeSetup(
-      m,
-      skinned,
-      primitiveTopology,
-      effectiveTextures,
-      samplerKey,
-    );
-    if (matEnv !== undefined) return { extMat: matEnv, shadowKey: undefined };
-    const pipeShader = this.resolveBuiltInPipelineShader(props, skinned, primitiveTopology);
-    return { extMat: pipeShader, shadowKey: undefined };
-  }
-
-  private resolveCustomShadowShaderKey(
-    m: ThreeMaterialLike,
-    props: ExtractedMaterialProps,
-    skinned: boolean,
-    primitiveTopology: KernelPrimitiveTopology,
-    tslShadowKey: string | undefined,
-    extShadowKey: string | undefined,
-  ): string | undefined {
-    const explicit = tslShadowKey ?? extShadowKey;
-    if (explicit !== undefined) return explicit;
-    if (
-      primitiveTopology !== 'triangle-list' ||
-      skinned ||
-      !this.renderer.supportsScene4Bgl ||
-      props.shadowCullMode === 'none'
-    ) {
-      return undefined;
-    }
-    if (m.shadowSide == null && props.shadowCullMode === props.cullMode) {
-      return undefined;
-    }
-    return this.ensureShadowCullShader(props.shadowCullMode);
+    syncMaterialDerivedSteadyFields(entry, m);
+    snapshotMaterialUvTransformInputs(entry, m);
+    return entry;
   }
 
   private registerNewMaterialEntry(
@@ -3087,7 +3617,7 @@ export class ThreeDirectAssetCache {
     mirrored = false,
     cullOverride?: 'back' | 'front',
   ): DirectMaterialEntry | undefined {
-    const props = extractMaterialProps(m, mirrored, cullOverride);
+    const props = extractMaterialProps(m, mirrored, cullOverride, this.preserveOpaqueAlpha);
     if (existing === undefined && this.ledger !== undefined) {
       auditDirectMaterialCold(m, this.ledger);
     }
@@ -3097,6 +3627,7 @@ export class ThreeDirectAssetCache {
       m,
       skinned,
       primitiveTopology,
+      props,
       prevPlan,
       prevExtra,
       geometry,
@@ -3112,7 +3643,7 @@ export class ThreeDirectAssetCache {
         : textures;
     const effectiveTextures = this.resolveEffectiveMaterialTextures(m, baseTextures, tslSlots);
     const samplerKey = this.ensureSamplerKeyForTexture(
-      fallbackTex ?? this.pickPrimaryMaterialTexture(m, tslSlots),
+      fallbackTex ?? this.pickPrimaryMaterialTexture(m, tslSlots, tsl?.plan.primarySamplerSlot),
     );
     const customBind =
       tsl !== undefined
@@ -3126,26 +3657,29 @@ export class ThreeDirectAssetCache {
         : undefined;
     const nonTsl =
       tsl === undefined
-        ? this.resolveNonTslMaterialExtensions(
+        ? resolveNonTslMaterialExtensions(
+            this.extMaterialHost,
             m,
             props,
             skinned,
             primitiveTopology,
             effectiveTextures,
             samplerKey,
+            geometry,
           )
         : undefined;
     const extMat = nonTsl?.extMat;
-    const customShadowKey = this.resolveCustomShadowShaderKey(
+    const customShadowKey = resolveCustomShadowShaderKey(
+      this.extMaterialHost,
       m,
       props,
       skinned,
       primitiveTopology,
-      tsl?.plan.shadowShaderKey,
+      tsl?.shadowShaderKey,
       nonTsl?.shadowKey,
     );
     const key = `three-mat-${this.nextId++}`;
-    const input = this.buildMaterialInput(
+    const input = buildKernelMaterialInput(
       key,
       m,
       props,
@@ -3153,11 +3687,13 @@ export class ThreeDirectAssetCache {
       primitiveTopology,
       samplerKey,
       effectiveTextures,
-      tsl?.plan.shaderKey ?? extMat?.shaderKey,
+      this.shouldFlipYExternalBaseColor(effectiveTextures.mapTex),
+      tsl?.shaderKey ?? extMat?.shaderKey,
       tsl?.extraParams ?? extMat?.extraParams,
-      customBind?.customBindings ??
-        (extMat !== undefined && 'customBindings' in extMat ? extMat.customBindings : undefined),
+      customBind?.customBindings ?? extMat?.customBindings,
       customShadowKey,
+      props.transparent ? undefined : tsl?.plan.gbufferShaderKey,
+      buildNewEntryCompanionOptions(tsl?.plan, extMat),
     );
     const res = this.renderer.ensureMaterial(input);
     if (!res.ok) return existing;
@@ -3179,6 +3715,7 @@ export class ThreeDirectAssetCache {
       extMat,
       geometry,
       customShadowKey,
+      cullOverride,
     );
     this.storeRegisteredMaterialEntry(
       m,
@@ -3207,9 +3744,13 @@ export class ThreeDirectAssetCache {
   ): void {
     let targetCache = cache;
     if (
-      tsl !== undefined &&
       geometry !== undefined &&
-      (tsl.plan.customInstAttrBinding !== undefined || tsl.plan.customVertAttrBinding !== undefined)
+      ((tsl !== undefined &&
+        (tsl.plan.customInstAttrBinding !== undefined ||
+          tsl.plan.customVertAttrBinding !== undefined)) ||
+        resolveMultiUvSecondaryAttrName(material as ThreeMaterialLike, geometry) !== undefined ||
+        hasWaveESecondaryUvChannel(material as ThreeMaterialLike, geometry) ||
+        needsExtraTangentBinding(material as ThreeMaterialLike, geometry))
     ) {
       this.tslPerGeoMaterials.add(material);
       targetCache = this.getTslGeoMaterialCache(skinned, geometry, mirrored, cullOverride);
@@ -3219,120 +3760,84 @@ export class ThreeDirectAssetCache {
       }
     }
     targetCache.set(material, entry);
-    this.recordMaterialOwner(
-      material,
-      targetCache,
-      entry,
-      targetCache === cache ? existing : undefined,
-    );
+    this.recordMaterialOwner(material, targetCache, entry, existing);
   }
 
-  private getTslPlanFrameSnapshot(material: Material, plan: DirectNodeSurfacePlan) {
-    let byPlan = this.tslPlanFrameCheck.get(material);
-    let snap = byPlan?.get(plan);
-    if (
-      snap !== undefined &&
-      snap.epoch === this.frameEpoch &&
-      snap.externalTexVer === this.externalTexVersion
-    ) {
-      return snap;
-    }
-    const rootsOk = surfaceRootsMatchSnapshot(material, plan.rootsSnapshot);
-    const texCount = rootsOk
-      ? readDirectNodeSurfaceTexturesInto(plan, material, this.tslTexScratch)
-      : 0;
-    if (snap === undefined) {
-      snap = {
-        epoch: this.frameEpoch,
-        externalTexVer: this.externalTexVersion,
-        rootsOk,
-        texCount,
-        texRefs: new Array(texCount),
-        texVers: new Array(texCount),
-        extIds: new Array(texCount),
-      };
-      if (byPlan === undefined) {
-        byPlan = new Map();
-        this.tslPlanFrameCheck.set(material, byPlan);
-      }
-      byPlan.set(plan, snap);
-    } else {
-      snap.epoch = this.frameEpoch;
-      snap.externalTexVer = this.externalTexVersion;
-      snap.rootsOk = rootsOk;
-      snap.texCount = texCount;
-      snap.texRefs.length = texCount;
-      snap.texVers.length = texCount;
-      snap.extIds.length = texCount;
-    }
-    for (let i = 0; i < texCount; i++) {
-      const t = this.tslTexScratch[i];
-      snap.texRefs[i] = t;
-      snap.texVers[i] = t !== undefined ? t.version : -1;
-      snap.extIds[i] = this.cachedTextureId(t);
-    }
-    return snap;
-  }
-
-  private tslSnapshotTexturesMatch(
+  private reflectorTexturesMatch(
     existing: DirectMaterialEntry,
-    snap: ReturnType<ThreeDirectAssetCache['getTslPlanFrameSnapshot']>,
+    plan: DirectNodeSurfacePlan,
   ): boolean {
     const refs = existing.tslTexRefs;
-    const vers = existing.tslTexVers;
-    if (refs === undefined || vers === undefined) return true;
-    if (snap.texCount !== refs.length) return false;
-    const externalBindingsChanged = existing.lastExternalTexVer !== this.externalTexVersion;
-    for (let i = 0; i < snap.texCount; i++) {
-      if (snap.texRefs[i] !== refs[i] || snap.texVers[i] !== vers[i]) return false;
-      if (externalBindingsChanged && snap.extIds[i] !== existing.tslExternalTexIds?.[i]) {
+    if (refs === undefined) return true;
+    const bindings = plan.textureBindings;
+    for (let i = 0; i < bindings.length; i++) {
+      const b = bindings[i];
+      if (b?.reflectorBase !== undefined && b.reflectorBase.textureNode.value !== refs[b.slot]) {
         return false;
       }
     }
     return true;
   }
 
-  private readonly boundCachedTextureId = (t: Texture | undefined): number | undefined =>
-    this.cachedTextureId(t);
-
-  private hasTslBufferBindings(plan: DirectNodeSurfacePlan): boolean {
-    return (
-      plan.storageBindings.length > 0 ||
-      plan.customInstAttrBinding !== undefined ||
-      plan.customVertAttrBinding !== undefined
-    );
-  }
-
-  private checkSingleVariantTslReuse(
+  private syncTslExtraParams(
     existing: DirectMaterialEntry,
     material: Material,
     plan: DirectNodeSurfacePlan,
-    geometry?: BufferGeometry,
-  ): 'incompatible' | 'clean' | 'dirty-params' {
-    if (!surfaceRootsMatchSnapshot(material, plan.rootsSnapshot)) return 'incompatible';
-    const refs = existing.tslTexRefs;
-    const vers = existing.tslTexVers;
-    if (
-      refs !== undefined &&
-      vers !== undefined &&
-      !directNodeSurfaceTexturesMatchInline(
-        plan,
-        material,
-        refs,
-        vers,
-        existing.lastExternalTexVer !== this.externalTexVersion,
-        existing.tslExternalTexIds,
-        this.boundCachedTextureId,
-      )
-    ) {
-      return 'incompatible';
-    }
-    if (this.hasTslBufferBindings(plan) && !this.tslStorageBuffersUnchanged(existing, geometry)) {
-      return 'incompatible';
-    }
+    dynamicOnly: boolean,
+  ): 'clean' | 'dirty-params' {
     const extra = existing.tslExtraParams;
-    if (
-      extra !== undefined &&
+    if (extra === undefined) return 'clean';
+    const flat = plan.flatUniformPlan;
+    let changed = false;
+    if (flat !== undefined && flat.dynamicKindMask !== undefined) {
+      const mask = flat.dynamicKindMask;
+      if (mask === 0 && plan.lightsOverrideExtraSlot === undefined) {
+        return 'clean';
+      }
+      const uniformChanged = pollMaterialUniformChanges(existing, this.frameEpoch);
+      const frameTimeDirty =
+        (mask & FLAT_DYN_FRAME_TIME) !== 0 &&
+        existing.lastPackedElapsedSeconds !== this.elapsedSeconds;
+      const otherDynamic =
+        (mask & (FLAT_DYN_CAMERA_MATRIX | FLAT_DYN_OBJECT_REF | FLAT_DYN_UPDATE_NODES)) !== 0;
+      if (uniformChanged || frameTimeDirty || otherDynamic) {
+        const packDynOnly = dynamicOnly || (mask & FLAT_DYN_UPDATE_NODES) === 0;
+        if (
+          packDirectNodeSurfaceExtraParams(
+            material,
+            plan,
+            this.elapsedSeconds,
+            extra,
+            this.activeCamera,
+            this.viewportWidth,
+            this.viewportHeight,
+            this.viewportRect,
+            packDynOnly,
+          )
+        ) {
+          changed = true;
+        }
+        existing.lastTslUniformSyncEpoch = this.frameEpoch;
+        existing.lastPackedElapsedSeconds = this.elapsedSeconds;
+      }
+      if (
+        !dynamicOnly &&
+        (mask & FLAT_DYN_AUX_READERS) !== 0 &&
+        existing.tslAuxTexDefaultOnly !== true
+      ) {
+        if (
+          packDirectNodeSurfaceAuxParams(
+            material,
+            plan,
+            this.elapsedSeconds,
+            extra,
+            this.activeCamera,
+          )
+        ) {
+          changed = true;
+        }
+      }
+    } else if (
       packDirectNodeSurfaceExtraParams(
         material,
         plan,
@@ -3342,122 +3847,42 @@ export class ThreeDirectAssetCache {
         this.viewportWidth,
         this.viewportHeight,
         this.viewportRect,
+        dynamicOnly,
       )
     ) {
-      return 'dirty-params';
+      changed = true;
     }
-    return 'clean';
+    if (
+      plan.lightsOverrideExtraSlot !== undefined &&
+      this.lightsOverride.packOverrideInto(material, plan, extra)
+    ) {
+      changed = true;
+    }
+    return changed ? 'dirty-params' : 'clean';
   }
 
   private checkTslReuseState(
     existing: DirectMaterialEntry,
     material: Material,
-    primitiveTopology: KernelPrimitiveTopology,
     geometry?: BufferGeometry,
   ): 'incompatible' | 'clean' | 'dirty-params' {
     const plan = existing.tslPlan;
-    if (plan === undefined) {
-      if (primitiveTopology === 'triangle-list' && hasAuthoredSurfaceNodes(material)) {
-        if (
-          existing.tslFailedRootsSnapshot !== undefined &&
-          surfaceRootsMatchSnapshot(material, existing.tslFailedRootsSnapshot)
-        ) {
-          return 'clean';
-        }
-        return 'incompatible';
-      }
-      return 'clean';
+    if (plan === undefined) return 'clean';
+    if (plan.usesViewportDepth === true || plan.usesViewportColor === true) {
+      this.ensureViewportDepthBound(plan);
     }
-    if (!this.sharedVariantMaterials.has(material)) {
-      return this.checkSingleVariantTslReuse(existing, material, plan, geometry);
+    if (plan.reflectors.length > 0 && !this.reflectorTexturesMatch(existing, plan)) {
+      return 'incompatible';
     }
-    const snap = this.getTslPlanFrameSnapshot(material, plan);
     if (
-      !snap.rootsOk ||
-      !this.tslSnapshotTexturesMatch(existing, snap) ||
-      (this.hasTslBufferBindings(plan) && !this.tslStorageBuffersUnchanged(existing, geometry))
+      (plan.storageBindings.length > 0 ||
+        plan.customInstAttrBinding !== undefined ||
+        plan.customVertAttrBinding !== undefined) &&
+      !this.tslStorageBuffersUnchanged(existing, geometry)
     ) {
       return 'incompatible';
     }
-    const extra = existing.tslExtraParams;
-    if (extra !== undefined && this.packCachedTslExtraParams(existing, material, plan, extra)) {
-      return 'dirty-params';
-    }
-    return 'clean';
-  }
-
-  private static syncExtraParamsFromSnapshot(
-    existing: DirectMaterialEntry,
-    out: Float32Array,
-    cached: { readonly rev: number; readonly params: Float32Array },
-  ): boolean {
-    if (existing.tslExtraParamsRev === cached.rev) return false;
-    const src = cached.params;
-    if (existing.tslExtraParamsRev === undefined) {
-      let changed = false;
-      for (let i = 0; i < out.length; i++) {
-        const v = src[i] as number;
-        if (out[i] !== v) {
-          out[i] = v;
-          changed = true;
-        }
-      }
-      existing.tslExtraParamsRev = cached.rev;
-      return changed;
-    }
-    out.set(src);
-    existing.tslExtraParamsRev = cached.rev;
-    return true;
-  }
-
-  private packCachedTslExtraParams(
-    existing: DirectMaterialEntry,
-    material: Material,
-    plan: DirectNodeSurfacePlan,
-    out: Float32Array,
-  ): boolean {
-    let byShader = this.tslExtraFrameCache.get(material);
-    let cached = byShader?.get(plan.shaderKey);
-    if (
-      cached !== undefined &&
-      cached.epoch === this.frameEpoch &&
-      cached.params.length === out.length
-    ) {
-      return ThreeDirectAssetCache.syncExtraParamsFromSnapshot(existing, out, cached);
-    }
-    if (cached !== undefined && cached.params.length === out.length) {
-      const changed = packDirectNodeSurfaceExtraParams(
-        material,
-        plan,
-        this.elapsedSeconds,
-        cached.params,
-        this.activeCamera,
-        this.viewportWidth,
-        this.viewportHeight,
-        this.viewportRect,
-      );
-      cached.epoch = this.frameEpoch;
-      if (changed) cached.rev += 1;
-      return ThreeDirectAssetCache.syncExtraParamsFromSnapshot(existing, out, cached);
-    }
-    const changed = packDirectNodeSurfaceExtraParams(
-      material,
-      plan,
-      this.elapsedSeconds,
-      out,
-      this.activeCamera,
-      this.viewportWidth,
-      this.viewportHeight,
-      this.viewportRect,
-    );
-    if (byShader === undefined) {
-      byShader = new Map();
-      this.tslExtraFrameCache.set(material, byShader);
-    }
-    cached = { epoch: this.frameEpoch, rev: 1, params: new Float32Array(out) };
-    byShader.set(plan.shaderKey, cached);
-    existing.tslExtraParamsRev = 1;
-    return changed;
+    return this.syncTslExtraParams(existing, material, plan, false);
   }
 
   private materialTexture(source: Texture | null | undefined): MaterialTexture {
@@ -3475,6 +3900,26 @@ export class ThreeDirectAssetCache {
     };
   }
 
+  private repackTslMaterialScalars(existing: DirectMaterialEntry, material: Material): void {
+    if (existing.tslPlan !== undefined && existing.tslExtraParams !== undefined) {
+      packDirectNodeSurfaceExtraParams(
+        material,
+        existing.tslPlan,
+        this.elapsedSeconds,
+        existing.tslExtraParams,
+        this.activeCamera,
+        this.viewportWidth,
+        this.viewportHeight,
+        this.viewportRect,
+      );
+      if (existing.tslPlan.lightsOverrideExtraSlot !== undefined) {
+        this.lightsOverride.packOverrideInto(material, existing.tslPlan, existing.tslExtraParams);
+      }
+      existing.lastTslUniformSyncEpoch = this.frameEpoch;
+      existing.lastPackedElapsedSeconds = this.elapsedSeconds;
+    }
+  }
+
   private refreshMaterialScalars(
     existing: DirectMaterialEntry,
     material: Material,
@@ -3484,131 +3929,52 @@ export class ThreeDirectAssetCache {
     mirrored = false,
     cullOverride?: 'back' | 'front',
   ): void {
-    const props = extractMaterialProps(material, mirrored, cullOverride);
+    const props = extractMaterialProps(material, mirrored, cullOverride, this.preserveOpaqueAlpha);
+    this.repackTslMaterialScalars(existing, material);
     const alphaMap = (material as ThreeMaterialLike).alphaMap ?? undefined;
     if (alphaMap !== undefined && existing.matEnvCubeExtraParams !== undefined) {
-      existing.matEnvCubeExtraParams.set(this.packAlphaMapUvParams(alphaMap));
+      existing.matEnvCubeExtraParams.set(packAlphaMapUvParams(alphaMap));
     }
-    const input = this.buildMaterialInput(
+    const input = buildKernelMaterialInput(
       existing.key,
       material,
       props,
       skinned,
       primitiveTopology,
-      undefined,
+      existing.samplerKey,
       tex,
-      existing.tslPlan?.shaderKey ?? existing.matEnvCubeShaderKey,
+      this.shouldFlipYExternalBaseColor(tex.mapTex),
+      existing.tslShaderKey ?? existing.tslPlan?.shaderKey ?? existing.matEnvCubeShaderKey,
       existing.tslExtraParams ?? existing.matEnvCubeExtraParams,
       existing.tslCustomBindings ?? existing.matEnvCubeBindings,
       existing.customShadowShaderKey ?? existing.tslPlan?.shadowShaderKey,
+      props.transparent ? undefined : existing.tslPlan?.gbufferShaderKey,
+      {
+        customDeferredGbufferShaderKey:
+          existing.customDeferredGbufferShaderKey ?? existing.tslPlan?.deferredGbufferShaderKey,
+        customDepthPrepassShaderKey:
+          existing.customDepthPrepassShaderKey ?? existing.tslPlan?.depthPrepassShaderKey,
+        customScreenShadowShaderKey:
+          existing.customScreenShadowShaderKey ?? existing.tslPlan?.screenShadowShaderKey,
+        forwardOnlyInDeferred:
+          existing.forwardOnlyInDeferred === true ||
+          existing.tslPlan?.forwardOnlyInDeferred === true,
+        suppressBuiltInTransmission:
+          existing.overridesTransmission === true || existing.tslPlan?.hasNodeTransmission === true,
+      },
     );
-    this.renderer.ensureMaterial(input);
-    existing.baseColor[0] = props.baseColor[0];
-    existing.baseColor[1] = props.baseColor[1];
-    existing.baseColor[2] = props.baseColor[2];
-    existing.baseColor[3] = props.baseColor[3];
-    existing.emissive[0] = props.emissive[0];
-    existing.emissive[1] = props.emissive[1];
-    existing.emissive[2] = props.emissive[2];
-    existing.roughness = props.roughness;
-    existing.metallic = props.metallic;
-    existing.clearcoat = props.clearcoat;
-    existing.clearcoatRoughness = props.clearcoatRoughness;
-    existing.sheen = props.sheen;
-    existing.sheenColor[0] = props.sheenColor[0];
-    existing.sheenColor[1] = props.sheenColor[1];
-    existing.sheenColor[2] = props.sheenColor[2];
-    existing.sheenRoughness = props.sheenRoughness;
-    existing.ior = props.ior;
-    existing.transmission = props.transmission;
-    existing.anisotropy = props.anisotropy;
-    existing.anisotropyRotation = props.anisotropyRotation;
-    existing.specularIntensity = props.specularIntensity;
-    existing.alphaCutoff = props.alphaCutoff;
-    existing.normalScale = props.normalScale;
-    existing.normalScaleY = props.normalScaleY;
-    existing.occlusionStrength = props.occlusionStrength;
-    existing.envMapIntensity = props.envMapIntensity;
-    existing.fog = props.fog;
-    existing.vertexColors = props.vertexColors;
-    existing.flatShading = props.flatShading;
-    existing.alphaHash = props.alphaHash;
-    existing.alphaToCoverage = props.alphaToCoverage;
-    existing.premultipliedAlpha = props.premultipliedAlpha;
-    existing.noBlending = props.noBlending;
-    existing.uvTransform[0] = props.uvTransform[0];
-    existing.uvTransform[1] = props.uvTransform[1];
-    existing.uvTransform[2] = props.uvTransform[2];
-    existing.uvTransform[3] = props.uvTransform[3];
-    existing.uvTransform[4] = props.uvTransform[4];
-    existing.uvTransform[5] = props.uvTransform[5];
-  }
-
-  private buildMaterialInput(
-    key: string,
-    material: Material,
-    props: ExtractedMaterialProps,
-    skinned: boolean,
-    primitiveTopology: KernelPrimitiveTopology,
-    samplerKey: string | undefined,
-    tex: MaterialTextures,
-    customShaderKey?: string,
-    extraParams?: Float32Array,
-    customBindings?: readonly KernelStandardMaterialCustomBinding[],
-    customShadowShaderKey?: string,
-  ): KernelStandardMaterialInput {
-    return {
-      key,
-      baseColor: props.baseColor,
-      emissive: props.emissive,
-      roughness: props.roughness,
-      metallic: props.metallic,
-      clearcoat: props.clearcoat,
-      clearcoatRoughness: props.clearcoatRoughness,
-      sheen: props.sheen,
-      sheenColor: props.sheenColor,
-      sheenRoughness: props.sheenRoughness,
-      ior: props.ior,
-      transmission: props.transmission,
-      anisotropy: props.anisotropy,
-      anisotropyRotation: props.anisotropyRotation,
-      specularIntensity: props.specularIntensity,
-      normalScale: props.normalScale,
-      normalScaleY: props.normalScaleY,
-      occlusionStrength: props.occlusionStrength,
-      envMapIntensity: props.envMapIntensity,
-      alphaMode: props.transparent ? 'blend' : props.masked ? 'mask' : 'opaque',
-      alphaCutoff: props.alphaCutoff,
-      ...(!props.transparent && props.stencilWrite && !props.colorWrite ? { queue: 1900 } : {}),
-      transparent: props.transparent,
-      additive: props.additive,
-      unlit: props.unlit,
-      fog: props.fog,
-      vertexColors: props.vertexColors,
-      flatShading: props.flatShading,
-      alphaHash: props.alphaHash,
-      alphaToCoverage: props.alphaToCoverage,
-      premultipliedAlpha: props.premultipliedAlpha,
-      noBlending: props.noBlending,
-      depthWrite: props.depthWrite,
-      depthTest: props.depthTest,
-      doubleSided: props.doubleSided,
-      cullMode: props.cullMode,
-      uvTransform: props.uvTransform,
-      skinned,
-      ...(customShaderKey === undefined ? {} : { customShaderKey }),
-      ...(customShadowShaderKey === undefined ? {} : { customShadowShaderKey }),
-      ...(extraParams === undefined ? {} : { extraParams }),
-      ...(customBindings === undefined ? {} : { customBindings }),
-      ...(primitiveTopology === 'triangle-list' ? {} : { primitiveTopology }),
-      ...(samplerKey === undefined ? {} : { samplerKey }),
-      ...(tex.mapTex?.external === true ? { flipYBaseColor: true } : {}),
-      baseColorTextureKey: tex.mapTex?.key,
-      normalTextureKey: tex.normTex?.key,
-      metallicRoughnessTextureKey: tex.mrTex?.key,
-      emissiveTextureKey: tex.emTex?.key,
-      occlusionTextureKey: tex.aoTex?.key,
-      label: material.name || `three.mat.${material.id}`,
-    };
+    const res = this.renderer.ensureMaterial(input);
+    if (res.ok) {
+      if (res.value !== existing.materialId) {
+        existing.materialId = res.value;
+      }
+      const rec = this.renderer.getMaterialRecord(existing.key);
+      if (rec !== undefined) existing.queue = rec.queue;
+    }
+    applyExtractedMaterialPropsToEntry(existing, props, tex.mapTex?.source.flipY === true);
+    syncMaterialDerivedSteadyFields(existing, material as ThreeMaterialLike);
+    snapshotMaterialUvTransformInputs(existing, material as ThreeMaterialLike);
+    existing.cachedSetupEnvFn = undefined;
+    existing.cachedSetupEnvFlags = 0;
   }
 }

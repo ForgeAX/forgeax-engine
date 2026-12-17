@@ -1,6 +1,19 @@
-import { createRequire } from 'node:module';
 import { _setZstdEncoderImporter, compressZstd } from '@forgeax/engine-codec/encode';
+import { Zstd } from '@hpcc-js/wasm-zstd';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+function createHpccEncoder() {
+  let instance: Awaited<ReturnType<typeof Zstd.load>> | undefined;
+  return {
+    async init() {
+      instance = await Zstd.load();
+    },
+    compress(buf: Uint8Array, level?: number) {
+      if (instance === undefined) throw new Error('zstd encoder not initialized');
+      return instance.compress(buf, level);
+    },
+  };
+}
 
 function makeBytes(size: number): Uint8Array {
   const bytes = new Uint8Array(size);
@@ -20,13 +33,13 @@ afterEach(() => {
 
 describe('zstd encoder deferred-init singleton', () => {
   it('does not initialize until the first compression', () => {
-    const importer = vi.fn(() => createRequire(import.meta.url)('@bokuweb/zstd-wasm'));
+    const importer = vi.fn(() => createHpccEncoder());
     _setZstdEncoderImporter(importer);
     expect(importer).not.toHaveBeenCalled();
   });
 
   it('shares one WASM init across concurrent first compressions', async () => {
-    const importer = vi.fn(() => createRequire(import.meta.url)('@bokuweb/zstd-wasm'));
+    const importer = vi.fn(() => createHpccEncoder());
     _setZstdEncoderImporter(importer);
     const input = makeBytes(65536);
     const results = await Promise.all(Array.from({ length: 8 }, () => compressZstd(input)));

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { buildNativeWgpu } from '../../../../packages/wgpu-wasm/scripts/native-build.mjs';
+import { buildNativeWgpu } from '../../../../packages/render-wasm/scripts/native-build.mjs';
 
 const modulePath = process.env.FORGEAX_PLAYWRIGHT_MODULE;
 const packagePath = process.env.FORGEAX_GPU_WASM_PKG;
@@ -32,7 +32,7 @@ test('real published wgpu WASM uses the opt-in Browser Host projection and prese
     format: 'esm',
     platform: 'browser',
     target: 'es2022',
-    alias: { '@forgeax/engine/wgpu-wasm/native-host': noble },
+    alias: { '@forgeax/engine/render-wasm/native-host': noble },
   });
   const host = await build({
     entryPoints: [
@@ -83,7 +83,7 @@ test('real published wgpu WASM uses the opt-in Browser Host projection and prese
   t.after(() => browser.close());
   const origin = `http://127.0.0.1:${server.address().port}`;
   const evidence = {
-    kind: 'real-wgpu-wasm-software-webgl2-contract',
+    kind: 'real-render-wasm-software-webgl2-contract',
     browser: browser.version(),
     canonical: receipt.canonical,
   };

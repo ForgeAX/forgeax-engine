@@ -1,5 +1,5 @@
 import { PhysicsWorldResource } from '@forgeax/engine-physics';
-import { PathFollowOrder } from "@forgeax/engine-path";
+import { PathFollowOrder } from "@forgeax/engine-navigation/path";
 import { PhysicsStepSimulation, PhysicsSyncBackend } from "@forgeax/engine-physics-rapier3d";
 import { defineSystem } from "@forgeax/engine-ecs";
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
@@ -13,7 +13,7 @@ import { createApp } from '@forgeax/engine-app/browser';
 import { type EntityHandle, FixedTime, FixedUpdate } from '@forgeax/engine-ecs';
 import { quat, vec3 } from '@forgeax/engine-math';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import { createPathSample, DesiredPathPose, Path, PathFollower, pathPlugin, preparePath } from '@forgeax/engine-path';
+import { createPathSample, DesiredPathPose, Path, PathFollower, pathPlugin, preparePath } from '@forgeax/engine-navigation/path';
 import { CharacterController, Collider, RigidBody, RigidBodyTypeValue } from '@forgeax/engine-physics';
 import physics3d from '@forgeax/engine-physics-rapier3d';
 import { Camera, Materials, MeshFilter, MeshRenderer, perspective } from '@forgeax/engine-render';
@@ -33,8 +33,7 @@ const canvas = document.querySelector<HTMLCanvasElement>('#app') as HTMLCanvasEl
 const app = (
   await createApp(
     canvas,
-    {
-      plugins: [pathPlugin(), physics3d],
+    { plugins: [pathPlugin(), physics3d],
       ...(import.meta.env.DEV && runtimeBinding ? { assetRuntimeBinding: runtimeBinding } : {}),
       time: { fixedDeltaSeconds: 1 / 60 },
     },

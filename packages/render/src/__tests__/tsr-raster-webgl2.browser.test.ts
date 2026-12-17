@@ -1,5 +1,5 @@
 import { afterAll, beforeAll } from 'vitest';
-import * as wgpu from '../../../rhi-wgpu/src/index';
+import * as wgpu from './kernel-webgl2-rhi.fixture';
 import { registerTsrFeedbackCases } from './tsr-feedback-cases.fixture';
 
 const canvas = document.createElement('canvas');
@@ -18,10 +18,4 @@ afterAll(() => {
 
 // Every existing HDR, motion-sign falsifier, flicker and geometry assertion
 // executes on the real no-compute backend with the production fragment shaders.
-registerTsrFeedbackCases(
-  {
-    ...wgpu,
-    rhi: { ...wgpu.rhi, requestAdapter: (options) => wgpu.rhi.requestAdapter(options, canvas) },
-  },
-  'raster',
-);
+registerTsrFeedbackCases(wgpu, 'raster');

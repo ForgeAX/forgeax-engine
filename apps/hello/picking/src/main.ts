@@ -24,12 +24,11 @@ import { World } from '@forgeax/engine-ecs';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 
 import { perspective } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { Materials } from '@forgeax/engine-render';
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 
-import { pick, pickVertex, pickVertexOnEntity, type VertexHit } from '@forgeax/engine-picking';
+import { pick, pickVertex, pickVertexOnEntity, type VertexHit } from '@forgeax/engine-runtime/picking';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
@@ -43,7 +42,7 @@ bootstrap(canvas).catch((err: unknown) => {
 });
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
-  const constructed = await constructRuntimeRendererHost(target, {}, forgeaxBundlerAdapter());
+  const constructed = await createKernelCompatRenderer(target, { bundler: forgeaxBundlerAdapter() });
   if (!constructed.ok) throw constructed.error;
   const renderer = constructed.value.renderer;
 const world = new World({ assets: constructed.value.assets });

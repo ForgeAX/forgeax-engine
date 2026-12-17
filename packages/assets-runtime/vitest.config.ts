@@ -8,7 +8,7 @@ export default defineProject({
     // Exclude `*.browser.test.ts` — those are owned by the root `browser`
     // vitest project (see repo-root vitest.config.ts). Without this, the
     // node project picks them up and fails (no `createImageBitmap` /
-    // `OffscreenCanvas` in node env). Mirrors packages/audio-webaudio and
+    // `OffscreenCanvas` in node env). Mirrors packages/audio and
     // packages/runtime policy.
     exclude: ['**/node_modules/**', '**/dist/**', '**/*.browser.test.ts', '**/*.browser-no-webgpu.test.ts'],
     typecheck: {

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
+import { GameProjectSchema, PluginRealmSchema } from '@forgeax/engine-devkit/project';
 import { AssetGuid, parsePackSourceJson } from '@forgeax/engine-pack/source';
-import { GameProjectSchema, PluginRealmSchema } from '@forgeax/engine-project';
 import { discoverPluginAssets } from './build/plugin-assets.js';
 import { isFilesystemPathWithin, writeFileAtomic } from './filesystem-path.js';
 import { commandError, readProjectFacts } from './project.js';

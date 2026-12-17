@@ -36,12 +36,12 @@ import {
   createCatalogSource,
 } from '@forgeax/engine-assets-runtime';
 import { audioPlugin } from '@forgeax/engine-audio';
-import { webAudioPlugin } from '@forgeax/engine-audio-webaudio';
+import { webAudioPlugin } from '@forgeax/engine-audio/webaudio';
+import { skinningPlugin } from '@forgeax/engine-geometry/skinning';
 import { decodeCatalogWire } from '@forgeax/engine-pack';
 import type { PluginPrograms } from '@forgeax/engine-plugin';
 import { buildProfileModel, createProfiler } from '@forgeax/engine-profiler';
 import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { skinningPlugin } from '@forgeax/engine-skinning';
 import { type CatalogEntry, ImportError } from '@forgeax/engine-types';
 import { uiAssetContribution } from '@forgeax/engine-ui';
 import { createPreviewInspection } from './preview-inspection';

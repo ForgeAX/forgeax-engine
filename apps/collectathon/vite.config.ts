@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { fbxImporter } from '@forgeax/engine-fbx';
 import { gltfImporter } from '@forgeax/engine-gltf';
-import { audioImporter } from '@forgeax/engine-audio-webaudio/audio-importer';
+import { audioImporter } from '@forgeax/engine-audio/importer';
 import { imageImporter } from '@forgeax/engine-image/image-importer';
 import { fontImporter } from '@forgeax/engine-font/font-importer';
 import { createMaterialPackCooker } from '@forgeax/engine-shader-compiler';
@@ -25,7 +25,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = resolve(here, '..', '..');
 const assetRoots = [
   resolve(monorepoRoot, 'forgeax-engine-assets/vendor/fbx-test'),
-  resolve(monorepoRoot, 'packages/preview/assets/canonical-kit'),
+  resolve(monorepoRoot, 'packages/devkit/assets/canonical-kit'),
   resolve(monorepoRoot, 'forgeax-engine-assets/collectathon-audio'),
   resolve(monorepoRoot, 'forgeax-engine-assets/dejavu-fonts'),
 ];

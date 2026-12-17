@@ -3,7 +3,7 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { AssetGuid, decodeCatalogWire, decodeMaterialProgramWire } from '@forgeax/engine-pack';
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
+import { buildFrameModel, decodeTape, kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
 import type {
   AssetHandle,
@@ -11,14 +11,12 @@ import type {
   PackIndexEntry,
   RuntimeAssetBinding,
 } from '@forgeax/engine-types';
-import { ok } from '@forgeax/engine-types';
 import { ParticleEffectPlayer } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { loadBackendPack } from '../backend-selection';
 import { createDevImportTransport } from '../dev-import-transport';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 
 const inspect = (value: unknown) =>
   JSON.stringify(value, (_key, item) =>
@@ -35,39 +33,36 @@ export async function verifyMaterialPublication(options: {
   const errors: unknown[] = [];
   let device: GPUDevice | undefined;
   let target: GPUTexture | undefined;
+  let configured: GPUCanvasConfiguration | undefined;
   let surfaceFormat: GPUTextureFormat = 'rgba8unorm';
+  const context = {
+    configure(config: GPUCanvasConfiguration) {
+      device = config.device;
+      configured = config;
+      surfaceFormat = config.format;
+      device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
+      target = device.createTexture({
+        size: [64, 64],
+        format: config.format,
+        viewFormats: [config.format === 'bgra8unorm' ? 'bgra8unorm-srgb' : 'rgba8unorm-srgb'],
+        usage: 0x10 | 0x01,
+      });
+    },
+    unconfigure() {
+      configured = undefined;
+    },
+    getConfiguration: () => configured ?? null,
+    getCurrentTexture: () => target,
+  };
   const canvas = {
     width: 64,
     height: 64,
-    getContext: () => ({
-      configure(config: GPUCanvasConfiguration) {
-        device = config.device;
-        surfaceFormat = config.format;
-        device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
-        target = device.createTexture({
-          size: [64, 64],
-          format: config.format,
-          viewFormats: [config.format === 'bgra8unorm' ? 'bgra8unorm-srgb' : 'rgba8unorm-srgb'],
-          usage: 0x10 | 0x01,
-        });
-      },
-      unconfigure() {},
-      getCurrentTexture: () => target,
-    }),
+    getContext: () => context,
     addEventListener() {},
     removeEventListener() {},
   };
   const transport = createDevImportTransport(options.binding);
-  const backend = await loadBackendPack({});
-  if (!backend.ok) throw backend.error;
-  if (backend.value.createShaderModule === undefined)
-    throw new Error('missing backend shader factory');
-  const recording = attachRecorder({
-    ...backend.value,
-    createShaderModule: backend.value.createShaderModule,
-  });
-  if (!recording.ok) throw recording.error;
-  const recorder = recording.value;
+  const recording = kernelDeviceRecorder(context as unknown as GPUCanvasContext);
   const vfx = createVfxRuntimeHost({
     camera: {
       read: () => ({
@@ -82,21 +77,18 @@ export async function verifyMaterialPublication(options: {
     canvas,
     {
       features: [vfx.feature],
-      rhi: recorder.backend.rhi,
-      rhiInstrumentation: {
-        resolveSurfaceDevice(device) {
-          const unwrapped = recorder.backend.unwrapDeviceForSurface(device);
-          if (!unwrapped.ok) throw unwrapped.error;
-          return ok(unwrapped.value);
-        },
-      },
+      gpuDeviceObserver: recording.observer,
     },
     {
       shaderManifestUrl: options.shaderManifestUrl,
       importTransport: transport,
     },
   );
-  if (!constructed.ok) throw constructed.error;
+  if (!constructed.ok) {
+    await recording.dispose();
+    throw constructed.error;
+  }
+  const recorder = recording.recorder;
   const { renderer, assets } = constructed.value;
   renderer.subscribe((event) => {
     if (event.kind === 'error') errors.push(event.error);
@@ -552,9 +544,8 @@ export async function verifyMaterialPublication(options: {
   } finally {
     const disposed = await renderer.dispose();
     target?.destroy();
-    device?.destroy();
     if (!disposed.ok) errors.push(disposed.error);
-    await recorder.dispose();
+    await recording.dispose();
   }
   expect(errors, inspect(errors)).toEqual([]);
 }

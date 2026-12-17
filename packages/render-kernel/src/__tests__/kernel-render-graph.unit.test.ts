@@ -1,9 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { FrameRecorder } from '../command-stream.js';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import { ok } from '../errors.js';
 import {
   compileKernelRenderPipeline,
-  createRenderKernel,
+  createDebugDrawKernelFeature,
+  type KernelAssetApi,
   type KernelRenderFeature,
   KernelRenderGraphBuilder,
   type KernelRenderPipeline,
@@ -12,6 +14,8 @@ import {
   type SamplerId,
   type ShaderProgramId,
 } from '../index.js';
+import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 interface TestPipelineFrame {
   readonly quadMesh: MeshId;
@@ -318,6 +322,43 @@ function registerSharedTestAssets(assets: {
 }
 
 describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom RenderFeature)', () => {
+  it('lets a pass sample one mip of a texture while writing another, and nothing wider', () => {
+    const compile = (
+      read: { baseMipLevel: number; mipLevelCount?: number } | undefined,
+      mipLevel: number | (() => number),
+    ) => {
+      const builder = new KernelRenderGraphBuilder<undefined>();
+      const chain = builder
+        .createTexture('chain', { format: 'r32float', mipLevelCount: 3 })
+        .unwrap();
+      builder
+        .addRasterPass('mip0', {
+          colorAttachments: [{ target: chain, mipLevel: 0, loadOp: 'clear' }],
+          encode() {},
+        })
+        .unwrap();
+      builder
+        .addRasterPass('reduce', {
+          reads: [read === undefined ? chain : builder.view(chain, read)],
+          colorAttachments: [{ target: chain, mipLevel, loadOp: 'clear' }],
+          encode() {},
+        })
+        .unwrap();
+      return builder.compile({ surfaceSize: { width: 64, height: 64 } });
+    };
+    // The reduction step of a mip chain: sample mip 0, write mip 1.
+    expect(compile({ baseMipLevel: 0, mipLevelCount: 1 }, 1).ok).toBe(true);
+    for (const refused of [
+      compile({ baseMipLevel: 1, mipLevelCount: 1 }, 1), // the mip being written
+      compile({ baseMipLevel: 0 }, 1), // a view that reaches the written mip
+      compile(undefined, 1), // the whole texture
+      compile({ baseMipLevel: 0, mipLevelCount: 1 }, () => 1), // a mip known only per frame
+    ]) {
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.error.code).toBe('kernel-pass-resource-conflict');
+    }
+  });
+
   it('validates uninitialized reads, same-pass conflicts, RAW/WAR deps, MSAA auto-discard, and raster batching', () => {
     // 1. Uninitialized transient texture read must fail compilation
     const b1 = new KernelRenderGraphBuilder<undefined>();
@@ -376,6 +417,132 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
     expect(info.dependencies.some((d) => d.kind === 'RAW' && d.resource === 'resolved-color')).toBe(
       true,
     );
+
+    // 4. Multi-pass MSAA chain (clear -> load -> load, storeOp:'auto') merges into 1 physical
+    //    beginRenderPass with resolveTarget on the batch, loadOp:'clear', and storeOp:'discard'.
+    const b4 = new KernelRenderGraphBuilder<undefined>();
+    const chainMsaa = b4
+      .createTexture('chain-msaa', { format: 'rgba16float', sampleCount: 4 })
+      .unwrap();
+    const chainResolved = b4.createTexture('chain-resolved', { format: 'rgba16float' }).unwrap();
+    const chainDepth = b4
+      .createTexture('chain-depth', { format: 'depth32float', sampleCount: 4 })
+      .unwrap();
+    for (const [idx, passName] of ['sky', 'opaque', 'transparent'].entries()) {
+      b4.addRasterPass(passName, {
+        colorAttachments: [
+          {
+            target: chainMsaa,
+            resolveTarget: chainResolved,
+            loadOp: idx === 0 ? 'clear' : 'load',
+            storeOp: 'auto',
+          },
+        ],
+        depthAttachment: {
+          target: chainDepth,
+          loadOp: idx === 0 ? 'clear' : 'load',
+          storeOp: 'store',
+          clearDepth: 0,
+        },
+        encode() {},
+      }).unwrap();
+    }
+    const c4 = b4.compile({ surfaceSize: { width: 64, height: 64 } }).unwrap();
+    const rec4 = new FrameRecorder();
+    const begin4 = vi.spyOn(rec4, 'beginRenderPass');
+    c4.record(rec4, undefined);
+    expect(begin4).toHaveBeenCalledTimes(1);
+    expect(begin4.mock.calls[0]?.[0]?.colorAttachments[0]).toMatchObject({
+      loadOp: 'clear',
+      storeOp: 'discard',
+    });
+    expect(begin4.mock.calls[0]?.[0]?.colorAttachments[0]?.resolveTarget).toBeDefined();
+    const info4 = c4.inspect();
+    expect(info4.rasterBatches).toHaveLength(1);
+    expect(info4.rasterBatches[0]?.name).toBe('sky + opaque + transparent');
+    expect(info4.rasterBatches[0]?.colorAttachments[0]).toMatchObject({
+      loadOp: 'clear',
+      storeOp: 'discard',
+      resolveTarget: 'chain-resolved',
+    });
+    expect(info4.passes[2]?.autoDiscardedAttachments).toEqual(['chain-msaa']);
+
+    // 5. Unmerged multi-pass MSAA chain (separated by an unrelated copy barrier) still resolves
+    //    storeOp:'auto' -> 'discard' on the final loadOp:'load' writer when dead after resolve.
+    const b5 = new KernelRenderGraphBuilder<undefined>();
+    const splitMsaa = b5
+      .createTexture('split-msaa', { format: 'rgba8unorm', sampleCount: 4 })
+      .unwrap();
+    const splitResolved = b5.createTexture('split-resolved', { format: 'rgba8unorm' }).unwrap();
+    const unrelatedSrc = b5.createTexture('unrelated-src', { format: 'rgba8unorm' }).unwrap();
+    const unrelatedDst = b5.createTexture('unrelated-dst', { format: 'rgba8unorm' }).unwrap();
+    b5.addRasterPass('seed-unrelated', {
+      colorAttachments: [{ target: unrelatedSrc, loadOp: 'clear', storeOp: 'store' }],
+      encode() {},
+    }).unwrap();
+    b5.addRasterPass('msaa-first', {
+      colorAttachments: [
+        { target: splitMsaa, resolveTarget: splitResolved, loadOp: 'clear', storeOp: 'auto' },
+      ],
+      encode() {},
+    }).unwrap();
+    b5.addCopyTexturePass('unrelated-barrier', {
+      source: unrelatedSrc,
+      destination: unrelatedDst,
+    }).unwrap();
+    b5.addRasterPass('msaa-final', {
+      colorAttachments: [
+        { target: splitMsaa, resolveTarget: splitResolved, loadOp: 'load', storeOp: 'auto' },
+      ],
+      encode() {},
+    }).unwrap();
+    const c5 = b5.compile({ surfaceSize: { width: 64, height: 64 } }).unwrap();
+    const rec5 = new FrameRecorder();
+    const begin5 = vi.spyOn(rec5, 'beginRenderPass');
+    c5.record(rec5, undefined);
+    // seed-unrelated (1) + msaa-first (2) + msaa-final (3); barrier prevents batching msaa-first + msaa-final.
+    expect(begin5).toHaveBeenCalledTimes(3);
+    expect(begin5.mock.calls[1]?.[0]?.colorAttachments[0]).toMatchObject({
+      loadOp: 'clear',
+      storeOp: 'store',
+    });
+    expect(begin5.mock.calls[1]?.[0]?.colorAttachments[0]?.resolveTarget).toBeUndefined();
+    expect(begin5.mock.calls[2]?.[0]?.colorAttachments[0]).toMatchObject({
+      loadOp: 'load',
+      storeOp: 'discard',
+    });
+    expect(begin5.mock.calls[2]?.[0]?.colorAttachments[0]?.resolveTarget).toBeDefined();
+
+    // 6. Conditional (`when`) predicates break batching cleanly while unconditional peers stay merged.
+    const b6 = new KernelRenderGraphBuilder<{ readonly runMiddle: boolean }>();
+    const rt6 = b6.createTexture('rt6', { format: 'rgba8unorm' }).unwrap();
+    b6.addRasterPass('p0', {
+      colorAttachments: [{ target: rt6, loadOp: 'clear', storeOp: 'store' }],
+      encode() {},
+    }).unwrap();
+    b6.addRasterPass('p1-cond', {
+      when: (frame) => frame.runMiddle,
+      colorAttachments: [{ target: rt6, loadOp: 'load', storeOp: 'store' }],
+      encode() {},
+    }).unwrap();
+    b6.addRasterPass('p2', {
+      colorAttachments: [{ target: rt6, loadOp: 'load', storeOp: 'store' }],
+      encode() {},
+    }).unwrap();
+    b6.addRasterPass('p3', {
+      colorAttachments: [{ target: rt6, loadOp: 'load', storeOp: 'store' }],
+      encode() {},
+    }).unwrap();
+    const c6 = b6.compile({ surfaceSize: { width: 64, height: 64 } }).unwrap();
+    expect(c6.inspect().rasterBatches.map((b) => b.name)).toEqual(['p0', 'p1-cond', 'p2 + p3']);
+    const rec6Skip = new FrameRecorder();
+    const begin6Skip = vi.spyOn(rec6Skip, 'beginRenderPass');
+    c6.record(rec6Skip, { runMiddle: false });
+    expect(begin6Skip).toHaveBeenCalledTimes(2);
+    const rec6Run = new FrameRecorder();
+    const begin6Run = vi.spyOn(rec6Run, 'beginRenderPass');
+    c6.record(rec6Run, { runMiddle: true });
+    expect(begin6Run).toHaveBeenCalledTimes(3);
   });
 
   it('tracks both native UI accesses and rejects a backdrop that aliases its output', () => {
@@ -409,6 +576,52 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
         { kind: 'RAW', resource: 'ui', fromPass: 'draw-ui', toPass: 'composite' },
       ]),
     );
+  });
+
+  it('tracks fused low-res 3D background reads and emits 4-word CMD_RASTER_NATIVE_UI', () => {
+    const builder = new KernelRenderGraphBuilder<undefined>();
+    const format = { format: 'rgba8unorm' } as const;
+    const lowResScene = builder.createTexture('low-res-3d', format).unwrap();
+    const swapchain = builder.importTexture('swapchain', format, () => 0 as never).unwrap();
+    const ui = builder.importTexture('ui', format, () => 1 as never).unwrap();
+    expect(
+      builder.addNativeUiPass('bad-bg-alias', {
+        backdrop: swapchain,
+        output: ui,
+        background: swapchain,
+      }).ok,
+    ).toBe(false);
+    builder
+      .addRasterPass('draw-3d', {
+        colorAttachments: [{ target: lowResScene, loadOp: 'clear' }],
+        encode() {},
+      })
+      .unwrap();
+    let synced = false;
+    builder
+      .addNativeUiPass('fused-ui', {
+        backdrop: swapchain,
+        output: ui,
+        background: lowResScene,
+        when: () => {
+          synced = true;
+          return true;
+        },
+      })
+      .unwrap();
+    const compiled = builder.compile({ surfaceSize: { width: 128, height: 128 } }).unwrap();
+    const { dependencies } = compiled.inspect();
+    expect(dependencies).toEqual(
+      expect.arrayContaining([
+        { kind: 'RAW', resource: 'low-res-3d', fromPass: 'draw-3d', toPass: 'fused-ui' },
+      ]),
+    );
+    const rec = new FrameRecorder();
+    const uiSpy = vi.spyOn(rec, 'rasterNativeUi');
+    compiled.record(rec, undefined);
+    expect(synced).toBe(true);
+    expect(uiSpy).toHaveBeenCalledTimes(1);
+    expect(uiSpy.mock.calls[0]?.[2]).toBeDefined();
   });
 
   const runNative = isNativeRenderKernelAvailable() ? it : it.skip;
@@ -484,39 +697,22 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
       }
 
       // --- 2. Optional Dawn WebGPU cross-backend parity check using the EXACT same compiled graph ---
-      let dawnDevice: import('@forgeax/engine-rhi').RhiDevice | undefined;
-      let dawnShaderFactory: import('../contract.js').KernelCreateShaderModuleImmediate | undefined;
+      let wasmKernel: WasmWgpuRenderKernel | undefined;
       try {
         if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
-          const dawn = await import('@forgeax/engine-dawn-node');
-          const gpu = dawn.create([]);
+          const dawn = await import('upstream-webgpu');
           Object.defineProperty(globalThis, 'navigator', {
-            value: { gpu },
+            value: { gpu: dawn.create([]) },
             configurable: true,
             writable: true,
           });
         }
-        const webgpu = await import('@forgeax/engine-rhi-webgpu');
-        const adapterRes = await webgpu.webgpuRhi.requestAdapter();
-        if (adapterRes.ok) {
-          const devRes = await adapterRes.value.requestDevice();
-          if (devRes.ok) {
-            dawnDevice = devRes.value;
-            dawnShaderFactory = webgpu.createShaderModuleImmediate;
-          }
-        }
+        wasmKernel = await createOwnedHeadlessKernel();
       } catch {
-        // Dawn toolchain optional for unit tests per AGENTS.md
+        // Dawn is optional for this native-only test.
       }
 
-      if (dawnDevice !== undefined && dawnShaderFactory !== undefined) {
-        const wasmKernel = (
-          await createRenderKernel({
-            device: dawnDevice,
-            createShaderModuleImmediate: dawnShaderFactory,
-            backend: 'wasm',
-          })
-        ).unwrap();
+      if (wasmKernel !== undefined) {
         try {
           const assets = registerSharedTestAssets(wasmKernel.assets);
           compiled
@@ -544,4 +740,73 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
       }
     },
   );
+
+  it('keeps DebugDrawKernelFeature when() pure and skips empty frames without draining bound sources', () => {
+    const assets: KernelAssetApi = {
+      registerShaderProgram: () => ok(1 as ShaderProgramId),
+      createBuffer: () => ok(1 as never),
+      writeBuffer() {},
+      destroyBuffer() {},
+    } as unknown as KernelAssetApi;
+
+    let pending = false;
+    let takeCalls = 0;
+    const packed = new Uint8Array(32);
+    const dbg = createDebugDrawKernelFeature(assets, {
+      source: {
+        hasPending: () => pending,
+        take() {
+          takeCalls++;
+          if (!pending) return null;
+          pending = false;
+          return { bytes: packed, vertexCount: 2 };
+        },
+      },
+    }).unwrap();
+
+    let capturedWhen: ((frame: unknown) => boolean) | undefined;
+    let capturedPrepare: ((frame: unknown, res: unknown) => void) | undefined;
+    const fakeBuilder = {
+      addRasterPass(
+        _name: string,
+        desc: { when?: (f: unknown) => boolean; prepare?: (f: unknown, r: unknown) => void },
+      ) {
+        capturedWhen = desc.when;
+        capturedPrepare = desc.prepare;
+        return ok(undefined);
+      },
+    };
+    const installed = dbg.feature.install(
+      fakeBuilder as never,
+      {
+        sceneColor: {} as never,
+        sceneDepth: {} as never,
+      } as never,
+    );
+    expect(installed.ok).toBe(true);
+    expect(capturedWhen).toBeDefined();
+    expect(capturedPrepare).toBeDefined();
+
+    // Empty source skips the pass without calling take().
+    expect(capturedWhen?.({})).toBe(false);
+    expect(takeCalls).toBe(0);
+
+    // Repeated when() checks never consume the staged batch.
+    pending = true;
+    expect(capturedWhen?.({})).toBe(true);
+    expect(capturedWhen?.({})).toBe(true);
+    expect(takeCalls).toBe(0);
+
+    // prepare() consumes the batch once.
+    const frame = { camera: { viewProj: new Float32Array(16), exposure: 1 } };
+    const res = {
+      writeUniform: () => ({ offset: 0, length: 80 }),
+      beginBindingSet: () => ({ bindUniformSlice: () => ({ finish: () => 1 }) }),
+    };
+    capturedPrepare?.(frame, res);
+    expect(takeCalls).toBe(1);
+    expect(dbg.vertexCount).toBe(2);
+    expect(capturedWhen?.({})).toBe(true);
+    dbg.dispose();
+  });
 });

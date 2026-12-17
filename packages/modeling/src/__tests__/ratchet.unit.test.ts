@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
 import { recipes } from '../recipes';
-import { ratchetPawlAngle } from '../recipes/ratchet';
+import { ratchetPawlAngle } from '../recipes/locking';
 import { rig } from '../rig';
 import { sel } from '../selectors';
 import { corners, expectClean } from './recipe-contract';

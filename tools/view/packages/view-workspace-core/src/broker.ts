@@ -1,7 +1,7 @@
-import type { EngineWorkspaceRuntime, EngineWorkspacePreview, EngineWorkspacePlay, EngineWorkspaceProjectHandle, EngineWorkspaceCameraResult, PackDraftRequest, PackDraftReply } from '@forgeax/engine/app';
+import type { EngineWorkspaceRuntime, EngineWorkspacePreview, EngineWorkspacePlay, EngineWorkspaceProjectHandle, EngineWorkspaceCameraResult, PackDraftRequest, PackDraftReply } from '@forgeax/engine/app/workspace';
 import type { ToolApi, ToolCallerIdentity } from '@forgeax/engine-tool-runtime';
 import type { WorkspaceAsset, WorkspaceInspection, WorkspaceOpenRequest, WorkspaceSceneSelection, WorkspaceState, WorkspaceSummary, WorkspacePages, WorkspacePackReveal, WorkspacePreview, WorkspaceRequest, WorkspaceResourceOpen, WorkspaceTab } from './contract.ts';
-import type { HostCallerIdentity, HostTransportServer } from '@forgeax/engine-host/transport';
+import type { HostCallerIdentity, HostTransportServer } from '@forgeax/engine-devkit/host/transport';
 import { workspaceDiagnosticRecord } from './command-error.ts';
 import { randomUUID } from 'node:crypto';
 import { runWorkspaceToolApi } from './tool-runtime.ts';

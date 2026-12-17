@@ -1,5 +1,6 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
+  type KernelResult,
   type RustFullOpError,
   type RustFxemRemeshDirection,
   type RustFxemRemeshFlow,
@@ -7,7 +8,7 @@ import {
   rustMeshEncodeFxem,
   rustMeshRemeshJob,
   rustMeshVoxelJob,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { fullOpErrorToModelingError } from './bevel';
 import {
   type BooleanContext,
@@ -28,6 +29,7 @@ import {
   type QuadricKind,
   type RemeshConstraints,
   type RemeshDirection,
+  type RemeshJobParams,
   type VoxelSign,
   WorkMeter,
 } from './compute/job';
@@ -36,14 +38,14 @@ import { decodeSdf } from './compute/voxel-ts';
 import {
   degenerateGeometry,
   invalidArgument,
-  type ModelingError,
+  ModelingError,
   modelingError,
   modelingFailure,
 } from './errors';
 import { checkSnapshotOperand } from './fxem';
 import { cross, dot, length, newell, sub, type Tuple3 } from './geom';
 import { type EditMesh, NONE } from './mesh';
-import type { EditMeshSoaViews } from './mesh-store';
+import type { EditMeshSoaViews } from './mesh-store-rust';
 import {
   adoptRustMesh,
   decodeFxemToRustStore,
@@ -53,6 +55,12 @@ import {
   syncTsToRust,
 } from './mesh-store-rust';
 import { decodeOperand, type OpReport, pickDefined, poisonedOperand } from './model-helpers';
+import type {
+  PreserveOptions,
+  RemeshOptions,
+  SimplifyOptions,
+  TilingOptions,
+} from './model-op-types';
 import {
   type Attribution,
   type OpDiagnostic,
@@ -61,13 +69,12 @@ import {
   requirePositive,
   requireSegments,
 } from './ops';
-import type { PreserveOptions, RemeshOptions, SimplifyOptions, TilingOptions } from './remesh';
 import { type FaceSelector, Selector } from './selectors';
 import { perspectiveFrame } from './views';
 import {
-  gridToMesh,
   jobDiagnostic,
   type ProcessContext,
+  runProcessJob,
   SdfGrid,
   type VoxelFillOptions,
   type VoxelizeOptions,
@@ -76,8 +83,6 @@ import {
   type VoxelSurfaceOperation,
   type VoxelSurfaceOptions,
   type VoxelUnionOptions,
-  voxelize,
-  voxelRebuild,
 } from './voxel';
 
 const ALIVE = 0x80000000;
@@ -110,11 +115,31 @@ export function decodeOperandToRustStore(
   return decodeFxemToRustStore(bytes);
 }
 
-export function hasFaceHoles(store: RustEditMeshStore): boolean {
-  return store.views().faceHighWater !== store.faceCount;
+const NATIVE_HINT =
+  "install the native modeling toolchain (forgeax toolchain install modeling), or use compute: 'auto' to fall back to the TypeScript baseline";
+
+type ComputeRoute = 'rust' | 'native';
+
+function resolveComputeRoute(
+  kind: 'remesh' | 'voxel',
+  context: ProcessContext,
+  options: { readonly compute?: ComputePolicy },
+): Result<ComputeRoute, ModelingError> {
+  const policy = options.compute ?? context.policy;
+  if (policy === 'ts') return ok('rust');
+  if (context.native?.supports(kind) === true) return ok('native');
+  if (policy === 'native') {
+    return modelingFailure(
+      'model-capability-unavailable',
+      `a native compute backend for '${kind}' is installed`,
+      { kind, policy, backend: 'native' },
+      NATIVE_HINT,
+    );
+  }
+  return ok('rust');
 }
 
-export function hasAnyHoles(store: RustEditMeshStore): boolean {
+function hasAnyHoles(store: RustEditMeshStore): boolean {
   const v = store.views();
   return (
     v.vertexHighWater !== store.vertexCount ||
@@ -185,6 +210,58 @@ export function isCanonicalStore(store: RustEditMeshStore): boolean {
     } while (h !== start && h !== NONE);
   }
   return nextVert === store.vertexCount;
+}
+
+function minFaceHalfStart(v: EditMeshSoaViews, start: number): number {
+  let best = start;
+  let bestV = v.hVert[start] ?? 0;
+  let h = v.hNext[start] ?? NONE;
+  while (h !== start && h !== NONE) {
+    const vid = v.hVert[h] ?? 0;
+    if (compareStoreVertPos(v.pos, vid, bestV) < 0) {
+      best = h;
+      bestV = vid;
+    }
+    h = v.hNext[h] ?? NONE;
+  }
+  return best;
+}
+
+function canonicalStoreMaps(store: RustEditMeshStore): {
+  readonly faceMap: Int32Array;
+  readonly vertexMap: Int32Array;
+} {
+  const v = store.views();
+  const ordered: { readonly f: number; readonly start: number }[] = [];
+  for (let f = 0; f < v.faceHighWater; f++) {
+    if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;
+    const start = v.fHalf[f] ?? NONE;
+    if (start !== NONE) ordered.push({ f, start: minFaceHalfStart(v, start) });
+  }
+  ordered.sort((a, b) => compareStoreFaceOrder(v, a.f, a.start, b.f, b.start) || a.f - b.f);
+  const faceMap = new Int32Array(v.faceHighWater).fill(NONE);
+  const vertexMap = new Int32Array(v.vertexHighWater).fill(NONE);
+  let nextVert = 0;
+  for (let idx = 0; idx < ordered.length; idx++) {
+    const item = ordered[idx] as { readonly f: number; readonly start: number };
+    faceMap[item.f] = idx;
+    let h = item.start;
+    do {
+      const vid = v.hVert[h] ?? NONE;
+      if (vid !== NONE && vertexMap[vid] === NONE) vertexMap[vid] = nextVert++;
+      h = v.hNext[h] ?? NONE;
+    } while (h !== item.start && h !== NONE);
+  }
+  return { faceMap, vertexMap };
+}
+
+function fxemFaceList(
+  faceCount: number,
+  faceMap: Int32Array,
+  faces: readonly number[],
+): number[] | 'all' {
+  if (faces.length === faceCount) return 'all';
+  return faces.map((f) => faceMap[f] as number).sort((a, b) => a - b);
 }
 
 export function liveFaceIds(store: RustEditMeshStore): number[] {
@@ -363,6 +440,17 @@ export function mapRustFullOpError(error: RustFullOpError, budget?: number): Mod
     }
   }
   return mapped;
+}
+
+export function readRustJob<T>(
+  result: KernelResult<
+    | { readonly ok: true; readonly value: T }
+    | { readonly ok: false; readonly error: RustFullOpError }
+  >,
+  budget?: number,
+): T | ModelingError {
+  if (!result.ok) return kernelErrorToModelingError(result.error);
+  return result.value.ok ? result.value.value : mapRustFullOpError(result.value.error, budget);
 }
 
 // =========================================================================
@@ -756,10 +844,105 @@ function prepareRemeshInputStore(
   return ok({ inputStore: canon.value, ownedInput: true });
 }
 
-function runRemeshOnRustStore(
+function mapRemeshDirection(
+  dir: RemeshDirection | undefined,
+  faceMap: Int32Array,
+  vertexMap: Int32Array,
+): RemeshDirection | undefined {
+  if (dir === undefined) return undefined;
+  return {
+    ...dir,
+    guides:
+      dir.guides === 'principal'
+        ? 'principal'
+        : dir.guides.map((g) =>
+            g.faces === undefined ? g : { ...g, faces: g.faces.map((f) => faceMap[f] as number) },
+          ),
+    ...(dir.constrain === undefined
+      ? {}
+      : { constrain: dir.constrain.map((v) => vertexMap[v] as number) }),
+  };
+}
+
+function toRustRemeshParams(
+  params: Omit<RemeshJobParams, 'faces'>,
+  effFaces: readonly number[] | undefined,
+  workBudget: number,
+): RustFxemRemeshParams {
+  const { silhouette, direction, ...rest } = params;
+  return {
+    ...rest,
+    ...(effFaces === undefined ? {} : { faces: effFaces }),
+    ...(silhouette === undefined
+      ? {}
+      : { silhouetteEyes: silhouette.eyes, silhouetteWeight: silhouette.weight }),
+    ...(direction === undefined ? {} : { direction: toRustDirection(direction) }),
+    workBudget,
+  };
+}
+
+function verifyRemeshResult(
+  inputStore: RustEditMeshStore,
+  outStore: RustEditMeshStore,
+  effFaces: readonly number[],
+  origin: Int32Array,
+  status: 'ok' | 'partial',
+  locations: readonly unknown[],
+  report: ComputeJobReport,
+  preserveLabels: boolean,
+): Result<
+  {
+    readonly outStore: RustEditMeshStore;
+    readonly report: ComputeJobReport;
+    readonly processed: number;
+  },
+  ModelingError
+> {
+  const srcViews = inputStore.views();
+  const outFaces = liveFaceIds(outStore);
+  const chosen = new Set(effFaces);
+  const unmapped = countUnmappedRemeshFaces(srcViews, origin, outFaces.length);
+  if (unmapped > 0 || status === 'partial') {
+    outStore.dispose();
+    return err(
+      modelingError(
+        'model-op-no-effect',
+        'every remeshed face maps back to an input face and the result is manifold',
+        {
+          backend: report.backend,
+          unmappedFaces: unmapped,
+          locations: locations.slice(0, 8),
+        },
+        'the backend broke the remesh contract; rerun with compute: ts to compare',
+      ),
+    );
+  }
+  if (preserveLabels) {
+    const survived = checkRemeshLabelsSurvived(
+      inputStore,
+      srcViews,
+      outStore,
+      outFaces,
+      effFaces,
+      chosen,
+      origin,
+    );
+    if (!survived.ok) {
+      outStore.dispose();
+      return survived;
+    }
+  }
+  let processed = 0;
+  for (let i = 0; i < outFaces.length; i++) {
+    if (chosen.has(origin[i] ?? -1)) processed++;
+  }
+  return ok({ outStore, report, processed });
+}
+
+function runNativeRemeshOnRustStore(
   store: RustEditMeshStore,
   faces: readonly number[],
-  params: Omit<RustFxemRemeshParams, 'faces' | 'workBudget'>,
+  params: Omit<RemeshJobParams, 'faces'>,
   context: ProcessContext,
   options: { readonly compute?: ComputePolicy; readonly budget?: number },
 ): Result<
@@ -770,65 +953,92 @@ function runRemeshOnRustStore(
   },
   ModelingError
 > {
+  const { faceMap, vertexMap } = canonicalStoreMaps(store);
+  const encoded = encodeStoreFxem(store);
+  if (!encoded.ok) return encoded;
+  const input = encoded.value;
+  const mappedFaces = fxemFaceList(store.faceCount, faceMap, faces);
+  const mappedDir = mapRemeshDirection(params.direction, faceMap, vertexMap);
+  const jobParams: RemeshJobParams = {
+    ...params,
+    faces: mappedFaces,
+    ...(mappedDir === undefined ? {} : { direction: mappedDir }),
+  };
+  const job = runProcessJob(
+    { kind: 'remesh', inputs: [input], params: jobParams },
+    context,
+    options,
+  );
+  if (!job.ok) return job;
+  const outRes = decodeFxemToRustStore(job.value.outputs[0] ?? new Uint8Array());
+  if (!outRes.ok) return outRes;
+  const srcRes = decodeFxemToRustStore(input);
+  if (!srcRes.ok) {
+    outRes.value.dispose();
+    return srcRes;
+  }
+  try {
+    const effFaces = mappedFaces === 'all' ? liveFaceIds(srcRes.value) : mappedFaces;
+    const origin = job.value.provenance[0]?.face ?? new Int32Array(0);
+    return verifyRemeshResult(
+      srcRes.value,
+      outRes.value,
+      effFaces,
+      origin,
+      job.value.status,
+      job.value.locations,
+      job.value.report,
+      params.constraints.label !== 'free',
+    );
+  } finally {
+    srcRes.value.dispose();
+  }
+}
+
+function runRemeshOnRustStore(
+  store: RustEditMeshStore,
+  faces: readonly number[],
+  params: Omit<RemeshJobParams, 'faces'>,
+  context: ProcessContext,
+  options: { readonly compute?: ComputePolicy; readonly budget?: number },
+): Result<
+  {
+    readonly outStore: RustEditMeshStore;
+    readonly report: ComputeJobReport;
+    readonly processed: number;
+  },
+  ModelingError
+> {
+  const route = resolveComputeRoute('remesh', context, options);
+  if (!route.ok) return route;
+  if (route.value === 'native') {
+    return runNativeRemeshOnRustStore(store, faces, params, context, options);
+  }
   const all = faces.length === store.faceCount;
   const budget = effectiveBudget(context, options);
-  const prepared = prepareRemeshInputStore(store, all, params.direction);
+  const rustDir = params.direction === undefined ? undefined : toRustDirection(params.direction);
+  const prepared = prepareRemeshInputStore(store, all, rustDir);
   if (!prepared.ok) return prepared;
   const { inputStore, ownedInput } = prepared.value;
   try {
     const effFaces = ownedInput ? liveFaceIds(inputStore) : faces;
-    const fullParams: RustFxemRemeshParams = {
-      ...params,
-      ...(all ? {} : { faces: effFaces }),
-      workBudget: budget,
-    };
+    const fullParams = toRustRemeshParams(params, all ? undefined : effFaces, budget);
     const fp = fingerprintRustStore(inputStore);
     const raw = rustMeshRemeshJob(inputStore.rustMesh, fullParams);
-    if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-    if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-    const res = raw.value.value;
+    const res = readRustJob(raw, budget);
+    if (res instanceof ModelingError) return err(res);
     const outStore = adoptRustMesh(res.output, res.names);
-    const srcViews = inputStore.views();
-    const outFaces = liveFaceIds(outStore);
-    const chosen = new Set(effFaces);
-    const origin = res.faceProvenance;
-    const unmapped = countUnmappedRemeshFaces(srcViews, origin, outFaces.length);
     const report = makeRustJobReport('remesh', [fp], params, res.workSpent, res.metrics);
-    if (unmapped > 0 || res.status === 'partial') {
-      outStore.dispose();
-      return err(
-        modelingError(
-          'model-op-no-effect',
-          'every remeshed face maps back to an input face and the result is manifold',
-          {
-            backend: report.backend,
-            unmappedFaces: unmapped,
-            locations: res.locations.slice(0, 8),
-          },
-          'the backend broke the remesh contract; rerun with compute: ts to compare',
-        ),
-      );
-    }
-    if (params.constraints?.label !== 'free') {
-      const survived = checkRemeshLabelsSurvived(
-        inputStore,
-        srcViews,
-        outStore,
-        outFaces,
-        effFaces,
-        chosen,
-        origin,
-      );
-      if (!survived.ok) {
-        outStore.dispose();
-        return survived;
-      }
-    }
-    let processed = 0;
-    for (let i = 0; i < outFaces.length; i++) {
-      if (chosen.has(origin[i] ?? -1)) processed++;
-    }
-    return ok({ outStore, report, processed });
+    return verifyRemeshResult(
+      inputStore,
+      outStore,
+      effFaces,
+      res.faceProvenance,
+      res.status,
+      res.locations,
+      report,
+      params.constraints.label !== 'free',
+    );
   } finally {
     if (ownedInput) inputStore.dispose();
   }
@@ -979,8 +1189,10 @@ export function simplifyOnRustStore(
       ...(silhouette === undefined
         ? {}
         : {
-            silhouetteEyes: silhouette.views.map((v) => [v.eye[0], v.eye[1], v.eye[2]] as Tuple3),
-            silhouetteWeight: silhouette.weight,
+            silhouette: {
+              eyes: silhouette.views.map((v) => [v.eye[0], v.eye[1], v.eye[2]] as Tuple3),
+              weight: silhouette.weight,
+            },
           }),
     },
     context,
@@ -1111,7 +1323,7 @@ export function remeshOnRustStore(
       smoothing,
       ...(options.clearance === undefined ? {} : { clearance: options.clearance }),
       ...(options.adaptive === undefined ? {} : { adaptive: options.adaptive }),
-      ...(direction.value === undefined ? {} : { direction: toRustDirection(direction.value) }),
+      ...(direction.value === undefined ? {} : { direction: direction.value }),
     },
     context,
     options,
@@ -1187,7 +1399,7 @@ export function cleanupTilingOnRustStore(
       operation: 'tiling',
       constraints: constraints.value,
       ...params,
-      ...(direction.value === undefined ? {} : { direction: toRustDirection(direction.value) }),
+      ...(direction.value === undefined ? {} : { direction: direction.value }),
     },
     context,
     options,
@@ -1254,6 +1466,102 @@ function encodeStoreFxem(store: RustEditMeshStore): Result<Uint8Array, ModelingE
   return res.ok ? ok(res.value) : err(kernelErrorToModelingError(res.error));
 }
 
+function runNativeVoxelizeOnRustStore(
+  store: RustEditMeshStore,
+  faces: readonly number[],
+  voxelSize: number,
+  band: number,
+  sign: VoxelSign,
+  options: VoxelizeOptions,
+  context: ProcessContext,
+): Result<
+  {
+    readonly bytes: Uint8Array;
+    readonly sourceFxem: Uint8Array;
+    readonly report: ComputeJobReport;
+  },
+  ModelingError
+> {
+  const { faceMap } = canonicalStoreMaps(store);
+  const sourceFxem = encodeStoreFxem(store);
+  if (!sourceFxem.ok) return sourceFxem;
+  const job = runProcessJob(
+    {
+      kind: 'voxel',
+      inputs: [sourceFxem.value],
+      params: {
+        operation: 'sdf',
+        faces: fxemFaceList(store.faceCount, faceMap, faces),
+        voxelSize,
+        band,
+        sign,
+      },
+    },
+    context,
+    options,
+  );
+  if (!job.ok) return job;
+  return ok({
+    bytes: job.value.outputs[0] ?? new Uint8Array(),
+    sourceFxem: sourceFxem.value,
+    report: job.value.report,
+  });
+}
+
+function executeVoxelizeJob(
+  route: ComputeRoute,
+  store: RustEditMeshStore,
+  faces: readonly number[],
+  voxelSize: number,
+  band: number,
+  sign: VoxelSign,
+  options: VoxelizeOptions,
+  context: ProcessContext,
+): Result<
+  {
+    readonly bytes: Uint8Array;
+    readonly sourceFxem: Uint8Array;
+    readonly report: ComputeJobReport;
+  },
+  ModelingError
+> {
+  if (route === 'native') {
+    return runNativeVoxelizeOnRustStore(store, faces, voxelSize, band, sign, options, context);
+  }
+  const all = faces.length === store.faceCount;
+  const budget = effectiveBudget(context, options);
+  const fp = fingerprintRustStore(store);
+  const raw = rustMeshVoxelJob(store.rustMesh, {
+    operation: 'sdf',
+    ...(all ? {} : { faces }),
+    voxelSize,
+    band,
+    sign,
+    workBudget: budget,
+  });
+  const result = readRustJob(raw, budget);
+  if (result instanceof ModelingError) return err(result);
+  if (result.kind !== 'sdf') {
+    return err(modelingError('model-internal', 'voxel sdf job returns an FXSD grid', {}));
+  }
+  const sourceFxem = encodeStoreFxem(store);
+  if (!sourceFxem.ok) return sourceFxem;
+  const report = makeRustJobReport(
+    'voxel',
+    [fp],
+    {
+      operation: 'sdf',
+      faces: all ? 'all' : faces,
+      voxelSize,
+      band,
+      sign,
+    },
+    result.workSpent,
+    result.metrics,
+  );
+  return ok({ bytes: result.sdfBytes, sourceFxem: sourceFxem.value, report });
+}
+
 /** Handle-resident `voxel.fromMesh` directly on a `RustEditMeshStore` (zero JS `EditMesh`). */
 export function voxelizeOnRustStore(
   store: RustEditMeshStore,
@@ -1268,41 +1576,23 @@ export function voxelizeOnRustStore(
   if (!band.ok) return band;
   const sign = checkVoxelSign(options.sign);
   if (!sign.ok) return sign;
-  const all = faces.length === store.faceCount;
-  const budget = effectiveBudget(context, options);
-  const fp = fingerprintRustStore(store);
-  const raw = rustMeshVoxelJob(store.rustMesh, {
-    operation: 'sdf',
-    ...(all ? {} : { faces }),
-    voxelSize: h.value,
-    band: band.value,
-    sign: sign.value,
-    workBudget: budget,
-  });
-  if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-  if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-  if (raw.value.value.kind !== 'sdf') {
-    return err(modelingError('model-internal', 'voxel sdf job returns an FXSD grid', {}));
-  }
-  const bytes = raw.value.value.sdfBytes;
+  const route = resolveComputeRoute('voxel', context, options);
+  if (!route.ok) return route;
+  const ran = executeVoxelizeJob(
+    route.value,
+    store,
+    faces,
+    h.value,
+    band.value,
+    sign.value,
+    options,
+    context,
+  );
+  if (!ran.ok) return ran;
+  const { bytes, sourceFxem, report } = ran.value;
   const data = decodeSdf(bytes);
   if (!data.ok) return data;
-  const sourceFxem = encodeStoreFxem(store);
-  if (!sourceFxem.ok) return sourceFxem;
-  const metrics = raw.value.value.metrics;
-  const report = makeRustJobReport(
-    'voxel',
-    [fp],
-    {
-      operation: 'sdf',
-      faces: all ? 'all' : faces,
-      voxelSize: h.value,
-      band: band.value,
-      sign: sign.value,
-    },
-    raw.value.value.workSpent,
-    metrics,
-  );
+  const metrics = report.metrics;
   if ((metrics.insideSamples ?? 0) === 0) {
     diagnostics.push({
       severity: 'warn',
@@ -1320,7 +1610,7 @@ export function voxelizeOnRustStore(
       origin: data.value.origin,
     }),
   );
-  return ok(new SdfGrid(data.value, bytes, sourceFxem.value));
+  return ok(new SdfGrid(data.value, bytes, sourceFxem));
 }
 
 function copySourceFaceTagsToDst(
@@ -1559,6 +1849,66 @@ function checkVoxelSurfaceStore(
   return ok(undefined);
 }
 
+function executeVoxelToMeshJob(
+  route: ComputeRoute,
+  grid: SdfGrid,
+  sourceStore: RustEditMeshStore,
+  iso: number,
+  options: VoxelMeshOptions,
+  context: ProcessContext,
+): Result<
+  {
+    readonly surfStore: RustEditMeshStore;
+    readonly provenance: Int32Array;
+    readonly report: ComputeJobReport;
+  },
+  ModelingError
+> {
+  const jobParams = {
+    operation: 'mesh' as const,
+    faces: 'all' as const,
+    voxelSize: grid.voxelSize,
+    band: grid.band,
+    sign: 'winding' as const,
+    iso,
+    ...pickDefined(options, ['smooth', 'sharp']),
+  };
+  const inputs = options.sharp === true ? [grid._bytes, grid._source] : [grid._bytes];
+  if (route === 'native') {
+    const job = runProcessJob({ kind: 'voxel', inputs, params: jobParams }, context, options);
+    if (!job.ok) return job;
+    const surf = decodeFxemToRustStore(job.value.outputs[0] ?? new Uint8Array());
+    if (!surf.ok) return surf;
+    return ok({
+      surfStore: surf.value,
+      provenance: job.value.provenance[0]?.face ?? new Int32Array(0),
+      report: job.value.report,
+    });
+  }
+  const budget = effectiveBudget(context, options);
+  const raw = rustMeshVoxelJob(
+    options.sharp === true ? sourceStore.rustMesh : undefined,
+    {
+      operation: 'mesh',
+      voxelSize: grid.voxelSize,
+      band: grid.band,
+      sign: 'winding',
+      iso,
+      ...pickDefined(options, ['smooth', 'sharp']),
+      workBudget: budget,
+    },
+    grid._bytes,
+  );
+  const result = readRustJob(raw, budget);
+  if (result instanceof ModelingError) return err(result);
+  if (result.kind !== 'mesh') {
+    return err(modelingError('model-internal', 'voxel mesh job returns a surface mesh', {}));
+  }
+  const surfStore = adoptRustMesh(result.output, result.names);
+  const report = makeRustJobReport('voxel', inputs, jobParams, result.workSpent, result.metrics);
+  return ok({ surfStore, provenance: result.faceProvenance, report });
+}
+
 /** Handle-resident `voxel.toMesh` directly onto a `RustEditMeshStore`. */
 export function voxelToMeshOnRustStore(
   store: RustEditMeshStore,
@@ -1588,58 +1938,22 @@ export function voxelToMeshOnRustStore(
       'rebuild the grid with a wider band',
     );
   }
+  const route = resolveComputeRoute('voxel', context, options);
+  if (!route.ok) return route;
   const sourceRes = decodeFxemToRustStore(grid._source);
   if (!sourceRes.ok) return sourceRes;
   const sourceStore = sourceRes.value;
   try {
-    const budget = effectiveBudget(context, options);
-    const jobParams = {
-      operation: 'mesh' as const,
-      faces: 'all' as const,
-      voxelSize: grid.voxelSize,
-      band: grid.band,
-      sign: 'winding' as const,
-      iso: iso.value,
-      ...pickDefined(options, ['smooth', 'sharp']),
-    };
-    const raw = rustMeshVoxelJob(
-      options.sharp === true ? sourceStore.rustMesh : undefined,
-      {
-        operation: 'mesh',
-        voxelSize: grid.voxelSize,
-        band: grid.band,
-        sign: 'winding',
-        iso: iso.value,
-        ...pickDefined(options, ['smooth', 'sharp']),
-        workBudget: budget,
-      },
-      grid._bytes,
-    );
-    if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-    if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-    if (raw.value.value.kind !== 'mesh') {
-      return err(modelingError('model-internal', 'voxel mesh job returns a surface mesh', {}));
-    }
-    const surfStore = adoptRustMesh(raw.value.value.output, raw.value.value.names);
+    const ran = executeVoxelToMeshJob(route.value, grid, sourceStore, iso.value, options, context);
+    if (!ran.ok) return ran;
+    const { surfStore, provenance, report } = ran.value;
     try {
-      const report = makeRustJobReport(
-        'voxel',
-        options.sharp === true ? [grid._bytes, grid._source] : [grid._bytes],
-        jobParams,
-        raw.value.value.workSpent,
-        raw.value.value.metrics,
-      );
-      const checked = checkVoxelSurfaceStore(
-        'voxel.toMesh',
-        surfStore,
-        raw.value.value.faceProvenance,
-        report,
-      );
+      const checked = checkVoxelSurfaceStore('voxel.toMesh', surfStore, provenance, report);
       if (!checked.ok) return checked;
       const placed = appendVoxelSurfaceToRustStore(
         store,
         surfStore,
-        raw.value.value.faceProvenance,
+        provenance,
         sourceStore,
         attribution,
         explicitMaterial,
@@ -1678,6 +1992,7 @@ function countOpenEdgesTouchingFaces(srcV: EditMeshSoaViews, faces: readonly num
 function replaceVoxelPartialFaces(
   store: RustEditMeshStore,
   surfStore: RustEditMeshStore,
+  sourceStore: RustEditMeshStore,
   faces: readonly number[],
   provenance: Int32Array,
   attribution: Attribution,
@@ -1710,7 +2025,7 @@ function replaceVoxelPartialFaces(
     nextStore,
     surfStore,
     provenance,
-    store,
+    sourceStore,
     attribution,
     explicitMaterial,
   );
@@ -1720,6 +2035,114 @@ function replaceVoxelPartialFaces(
     return app;
   }
   return ok({ next: nextStore, placed: app.value });
+}
+
+function executeVoxelRebuildJob(
+  route: ComputeRoute,
+  op: string,
+  store: RustEditMeshStore,
+  faces: readonly number[],
+  operation: VoxelSurfaceOperation,
+  cfg: {
+    readonly voxelSize: number;
+    readonly band: number;
+    readonly sign: VoxelSign;
+    readonly radius: number;
+    readonly distance: number;
+    readonly options: VoxelUnionOptions | VoxelOffsetOptions | VoxelFillOptions;
+  },
+  context: ProcessContext,
+): Result<
+  {
+    readonly surfStore: RustEditMeshStore;
+    readonly sourceStore: RustEditMeshStore;
+    readonly ownsSource: boolean;
+    readonly provenance: Int32Array;
+    readonly report: ComputeJobReport;
+  },
+  ModelingError
+> {
+  const extraParams = {
+    ...(operation === 'union' ? { radius: cfg.radius } : {}),
+    ...(operation === 'offset' ? { distance: cfg.distance } : {}),
+    ...pickDefined(cfg.options, ['smooth', 'sharp']),
+  };
+  if (route === 'native') {
+    const { faceMap } = canonicalStoreMaps(store);
+    const encoded = encodeStoreFxem(store);
+    if (!encoded.ok) return encoded;
+    const job = runProcessJob(
+      {
+        kind: 'voxel',
+        inputs: [encoded.value],
+        params: {
+          operation,
+          faces: fxemFaceList(store.faceCount, faceMap, faces),
+          voxelSize: cfg.voxelSize,
+          band: cfg.band,
+          sign: cfg.sign,
+          ...extraParams,
+        },
+      },
+      context,
+      cfg.options,
+    );
+    if (!job.ok) return job;
+    const surf = decodeFxemToRustStore(job.value.outputs[0] ?? new Uint8Array());
+    if (!surf.ok) return surf;
+    const src = decodeFxemToRustStore(encoded.value);
+    if (!src.ok) {
+      surf.value.dispose();
+      return src;
+    }
+    return ok({
+      surfStore: surf.value,
+      sourceStore: src.value,
+      ownsSource: true,
+      provenance: job.value.provenance[0]?.face ?? new Int32Array(0),
+      report: job.value.report,
+    });
+  }
+  const all = faces.length === store.faceCount;
+  const rustOp = operation === 'fill' ? 'fill-holes' : operation;
+  const budget = effectiveBudget(context, cfg.options);
+  const fp = fingerprintRustStore(store);
+  const raw = rustMeshVoxelJob(store.rustMesh, {
+    operation: rustOp,
+    ...(all ? {} : { faces }),
+    voxelSize: cfg.voxelSize,
+    band: cfg.band,
+    sign: cfg.sign,
+    ...extraParams,
+    workBudget: budget,
+  });
+  const result = readRustJob(raw, budget);
+  if (result instanceof ModelingError) return err(result);
+  if (result.kind !== 'mesh') {
+    return err(modelingError('model-internal', `${op} returns a surface mesh`, {}));
+  }
+  const surfStore = adoptRustMesh(result.output, result.names);
+  const report = makeRustJobReport(
+    'voxel',
+    [fp],
+    {
+      operation,
+      faces: all ? 'all' : faces,
+      voxelSize: cfg.voxelSize,
+      band: cfg.band,
+      sign: cfg.sign,
+      ...extraParams,
+    },
+    result.workSpent,
+    result.metrics,
+  );
+  return ok({
+    surfStore,
+    sourceStore: store,
+    ownsSource: false,
+    provenance: result.faceProvenance,
+    report,
+  });
 }
 
 /** Handle-resident `voxel.union / offset / fillHoles` directly on a `RustEditMeshStore`. */
@@ -1736,88 +2159,68 @@ export function voxelRebuildOnRustStore(
   const op = operation === 'fill' ? 'voxel.fillHoles' : `voxel.${operation}`;
   const valid = validateVoxelRebuildOptions(operation, options);
   if (!valid.ok) return valid;
+  const route = resolveComputeRoute('voxel', context, options);
+  if (!route.ok) return route;
   const { voxelSize, band, sign, radius, distance } = valid.value;
   const srcV = store.views();
   const closedBefore = storeIsClosed(srcV);
   const volumeBefore = closedBefore ? storeFacesVolume(srcV, faces) : 0;
   const openEdges = countOpenEdgesTouchingFaces(srcV, faces);
   const all = faces.length === store.faceCount;
-  const rustOp = operation === 'fill' ? 'fill-holes' : operation;
-  const budget = effectiveBudget(context, options);
-  const fp = fingerprintRustStore(store);
-  const extraParams = {
-    ...(operation === 'union' ? { radius } : {}),
-    ...(operation === 'offset' ? { distance } : {}),
-    ...pickDefined(options, ['smooth', 'sharp']),
-  };
-  const raw = rustMeshVoxelJob(store.rustMesh, {
-    operation: rustOp,
-    ...(all ? {} : { faces }),
-    voxelSize,
-    band,
-    sign,
-    ...extraParams,
-    workBudget: budget,
-  });
-  if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-  if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-  if (raw.value.value.kind !== 'mesh') {
-    return err(modelingError('model-internal', `${op} returns a surface mesh`, {}));
-  }
-  const surfStore = adoptRustMesh(raw.value.value.output, raw.value.value.names);
-  const provenance = raw.value.value.faceProvenance;
-  const report = makeRustJobReport(
-    'voxel',
-    [fp],
-    { operation, faces: all ? 'all' : faces, voxelSize, band, sign, ...extraParams },
-    raw.value.value.workSpent,
-    raw.value.value.metrics,
-  );
-  const checked = checkVoxelSurfaceStore(op, surfStore, provenance, report);
-  if (!checked.ok) {
-    surfStore.dispose();
-    return checked;
-  }
-  const volumeAfter = storeFacesVolume(surfStore.views(), liveFaceIds(surfStore));
-  let nextStore: RustEditMeshStore;
-  let placed: { readonly faces: number; readonly unmapped: number };
-  if (all) {
-    placed = applyVoxelAttributesInPlace(
-      surfStore,
+  const cfg = { voxelSize, band, sign, radius, distance, options };
+  const ran = executeVoxelRebuildJob(route.value, op, store, faces, operation, cfg, context);
+  if (!ran.ok) return ran;
+  const { surfStore, sourceStore, ownsSource, provenance, report } = ran.value;
+  try {
+    const checked = checkVoxelSurfaceStore(op, surfStore, provenance, report);
+    if (!checked.ok) {
+      surfStore.dispose();
+      return checked;
+    }
+    const volumeAfter = storeFacesVolume(surfStore.views(), liveFaceIds(surfStore));
+    let nextStore: RustEditMeshStore;
+    let placed: { readonly faces: number; readonly unmapped: number };
+    if (all) {
+      placed = applyVoxelAttributesInPlace(
+        surfStore,
+        sourceStore,
+        provenance,
+        attribution,
+        explicitMaterial,
+        store.labelNames,
+        store.roleNames,
+        store.materialNames,
+        store.tagNames,
+      );
+      nextStore = surfStore;
+    } else {
+      const replaced = replaceVoxelPartialFaces(
+        store,
+        surfStore,
+        sourceStore,
+        faces,
+        provenance,
+        attribution,
+        explicitMaterial,
+      );
+      if (!replaced.ok) return replaced;
+      nextStore = replaced.value.next;
+      placed = replaced.value.placed;
+    }
+    emitVoxelRebuildDiagnostics(
+      op,
+      operation,
       store,
-      provenance,
-      attribution,
-      explicitMaterial,
-      store.labelNames,
-      store.roleNames,
-      store.materialNames,
-      store.tagNames,
-    );
-    nextStore = surfStore;
-  } else {
-    const replaced = replaceVoxelPartialFaces(
-      store,
-      surfStore,
       faces,
-      provenance,
-      attribution,
-      explicitMaterial,
+      cfg,
+      { closedBefore, volumeBefore, volumeAfter, openEdges, unmapped: placed.unmapped },
+      report,
+      diagnostics,
     );
-    if (!replaced.ok) return replaced;
-    nextStore = replaced.value.next;
-    placed = replaced.value.placed;
+    return ok({ next: nextStore, roles: { surface: placed.faces } });
+  } finally {
+    if (ownsSource) sourceStore.dispose();
   }
-  emitVoxelRebuildDiagnostics(
-    op,
-    operation,
-    store,
-    faces,
-    { voxelSize, band, sign, radius, distance, options },
-    { closedBefore, volumeBefore, volumeAfter, openEdges, unmapped: placed.unmapped },
-    report,
-    diagnostics,
-  );
-  return ok({ next: nextStore, roles: { surface: placed.faces } });
 }
 
 function emitVoxelRebuildDiagnostics(
@@ -1930,20 +2333,6 @@ function booleanCacheKeyForStores(
   );
 }
 
-/** True when a boolean can run directly on live Rust handles without an injected JS native backend. */
-export function canRunBooleanOnRust(
-  _targetStore: RustEditMeshStore,
-  _operandStore: RustEditMeshStore | undefined,
-  _operation: BooleanOperation,
-  options: BooleanOptions,
-  context: BooleanContext,
-): boolean {
-  const effectivePolicy = options.compute ?? context.policy;
-  if (effectivePolicy === 'native') return false;
-  if (context.native !== undefined && effectivePolicy !== 'ts') return false;
-  return true;
-}
-
 /**
  * Handle-resident full-contract boolean (`union`, `difference`, `intersection`, `splitBy`):
  * executes preconditions, `details` (`weld`/`float`/`omit`), floating passenger preservation,
@@ -1985,10 +2374,7 @@ export function booleanOnRustStore(
 // =========================================================================
 
 export interface ModelVoxelHost {
-  getMesh(): EditMesh;
-  liveRustStore(): RustEditMeshStore | undefined;
   processContext(): ProcessContext;
-  ensureRustAuthority(): void;
   runRust(
     op: string,
     args: unknown,
@@ -2021,31 +2407,6 @@ export interface ModelVoxelHost {
       attribution: Attribution,
     ) => Result<{ readonly next: RustEditMeshStore; readonly roles: RoleCounts }, ModelingError>,
   ): OpReport;
-  run(
-    op: string,
-    args: unknown,
-    placement: object,
-    body: (
-      attribution: Attribution,
-      diagnostics: OpDiagnostic[],
-    ) => Result<RoleCounts, ModelingError>,
-  ): OpReport;
-  runOn(
-    op: string,
-    faces: FaceSelector,
-    args: object,
-    body: (
-      ids: number[],
-      attribution: Attribution,
-      diagnostics: OpDiagnostic[],
-    ) => Result<RoleCounts, ModelingError>,
-  ): OpReport;
-  processOn(
-    op: string,
-    faces: FaceSelector | undefined,
-    options: object,
-    body: (ids: number[], diagnostics: OpDiagnostic[]) => Result<RoleCounts, ModelingError>,
-  ): OpReport;
 }
 
 /** Construct the `model.voxel` operator facade bound to a `Model` session host. */
@@ -2061,24 +2422,9 @@ export function createModelVoxelOps(host: ModelVoxelHost) {
     },
   ): OpReport => {
     const ctx = host.processContext();
-    const live = host.liveRustStore();
-    if (canRunDirectRustJob(ctx, options) && (live === undefined || !hasFaceHoles(live))) {
-      return host.runRustSwap(op, faces, options, (store, ids, diagnostics, attribution) =>
-        voxelRebuildOnRustStore(
-          store,
-          ids,
-          operation,
-          options,
-          attribution,
-          options.material !== undefined,
-          ctx,
-          diagnostics,
-        ),
-      );
-    }
-    const body = (ids: number[], attribution: Attribution, diagnostics: OpDiagnostic[]) =>
-      voxelRebuild(
-        host.getMesh(),
+    return host.runRustSwap(op, faces, options, (store, ids, diagnostics, attribution) =>
+      voxelRebuildOnRustStore(
+        store,
         ids,
         operation,
         options,
@@ -2086,44 +2432,27 @@ export function createModelVoxelOps(host: ModelVoxelHost) {
         options.material !== undefined,
         ctx,
         diagnostics,
-      );
-    const report =
-      faces === undefined
-        ? host.run(op, options, options, (attribution, diagnostics) =>
-            body(host.getMesh().faces(), attribution, diagnostics),
-          )
-        : host.runOn(op, faces, options, body);
-    if (report.status === 'ok') host.ensureRustAuthority();
-    return report;
+      ),
+    );
   };
   return {
     /** Narrow-band signed distance grid of faces (default all); the mesh is unchanged. */
     fromMesh: (faces: FaceSelector | undefined, options: VoxelizeOptions): SdfGrid => {
       let grid = SdfGrid.empty;
       const ctx = host.processContext();
-      const live = host.liveRustStore();
-      if (canRunDirectRustJob(ctx, options) && (live === undefined || !hasFaceHoles(live))) {
-        const body = (store: RustEditMeshStore, ids: number[], diagnostics: OpDiagnostic[]) => {
-          const built = voxelizeOnRustStore(store, ids, options, ctx, diagnostics);
-          if (!built.ok) return built;
-          grid = built.value;
-          return ok({});
-        };
-        if (faces === undefined) {
-          host.runRust('voxel.fromMesh', options, {}, (store, _a, diagnostics) =>
-            body(store, liveFaceIds(store), diagnostics),
-          );
-        } else {
-          host.runRustSelected('voxel.fromMesh', faces, options, body);
-        }
-        return grid;
-      }
-      host.processOn('voxel.fromMesh', faces, options, (ids, diagnostics) => {
-        const built = voxelize(host.getMesh(), ids, options, ctx, diagnostics);
+      const body = (store: RustEditMeshStore, ids: number[], diagnostics: OpDiagnostic[]) => {
+        const built = voxelizeOnRustStore(store, ids, options, ctx, diagnostics);
         if (!built.ok) return built;
         grid = built.value;
         return ok({});
-      });
+      };
+      if (faces === undefined) {
+        host.runRust('voxel.fromMesh', options, {}, (store, _a, diagnostics) =>
+          body(store, liveFaceIds(store), diagnostics),
+        );
+      } else {
+        host.runRustSelected('voxel.fromMesh', faces, options, body);
+      }
       return grid;
     },
     /** Append the iso surface of a grid (Surface Nets), role `surface`. */
@@ -2137,22 +2466,9 @@ export function createModelVoxelOps(host: ModelVoxelHost) {
     ): OpReport => {
       const summary = { grid: { dims: grid?.dims, voxelSize: grid?.voxelSize }, ...options };
       const ctx = host.processContext();
-      if (canRunDirectRustJob(ctx, options)) {
-        return host.runRust('voxel.toMesh', summary, options, (store, attribution, diagnostics) =>
-          voxelToMeshOnRustStore(
-            store,
-            grid,
-            options,
-            attribution,
-            options.material !== undefined,
-            ctx,
-            diagnostics,
-          ),
-        );
-      }
-      const report = host.run('voxel.toMesh', summary, options, (attribution, diagnostics) =>
-        gridToMesh(
-          host.getMesh(),
+      return host.runRust('voxel.toMesh', summary, options, (store, attribution, diagnostics) =>
+        voxelToMeshOnRustStore(
+          store,
           grid,
           options,
           attribution,
@@ -2161,8 +2477,6 @@ export function createModelVoxelOps(host: ModelVoxelHost) {
           diagnostics,
         ),
       );
-      if (report.status === 'ok') host.ensureRustAuthority();
-      return report;
     },
     /** Replace faces (default all) by the smooth union of their parts (blend `radius`, 0 is hard). */
     union: (
@@ -2203,13 +2517,11 @@ export interface ModelBooleanPeer {
 
 export interface ModelBooleanHost<P extends ModelBooleanPeer> {
   readonly failed: boolean;
-  readonly mesh: EditMesh;
   readonly context: BooleanContext;
   isSelf(peer: P): boolean;
   isPeer(operand: unknown): operand is P;
   liveRustStore(): RustEditMeshStore | undefined;
   swapRustStore(next: RustEditMeshStore): void;
-  ensureRustAuthority(): void;
   joinCarrier(
     part: P | Uint8Array,
     mesh: EditMesh | RustEditMeshStore | undefined,
@@ -2224,11 +2536,14 @@ export interface ModelBooleanHost<P extends ModelBooleanPeer> {
       diagnostics: OpDiagnostic[],
     ) => Result<RoleCounts, ModelingError>,
   ): OpReport;
-  run(
+  runBridge(
     op: string,
-    args: unknown,
+    faces: FaceSelector | undefined,
+    args: object,
     placement: object,
     body: (
+      mesh: EditMesh,
+      ids: number[],
       attribution: Attribution,
       diagnostics: OpDiagnostic[],
     ) => Result<RoleCounts, ModelingError>,
@@ -2333,50 +2648,54 @@ function executeInjectedNativeBoolean<P extends ModelBooleanPeer>(
   operand: P | Uint8Array | FaceSelector,
   options: BooleanOptions,
 ): OpReport {
-  const report = host.run(op, { ...described, ...options }, options, (attribution, diagnostics) => {
-    let target: { readonly mesh: EditMesh } | { readonly faces: readonly number[] };
-    let adopt = () => {};
-    if (operand instanceof Selector) {
-      const ids = (operand as FaceSelector).resolve(host.mesh);
-      if (!ids.ok) return ids;
-      target = { faces: ids.value };
-    } else if (host.isPeer(operand)) {
-      if (host.isSelf(operand)) {
-        return err(
-          modelingError(
-            'model-invalid-argument',
-            'the operand is another session, an FXEM snapshot or a selection',
-            {},
-          ),
-        );
+  return host.runBridge(
+    op,
+    undefined,
+    { ...described, ...options },
+    options,
+    (mesh, _ids, attribution, diagnostics) => {
+      let target: { readonly mesh: EditMesh } | { readonly faces: readonly number[] };
+      let adopt = () => {};
+      if (operand instanceof Selector) {
+        const ids = (operand as FaceSelector).resolve(mesh);
+        if (!ids.ok) return ids;
+        target = { faces: ids.value };
+      } else if (host.isPeer(operand)) {
+        if (host.isSelf(operand)) {
+          return err(
+            modelingError(
+              'model-invalid-argument',
+              'the operand is another session, an FXEM snapshot or a selection',
+              {},
+            ),
+          );
+        }
+        if (operand.poisoned !== undefined) return err(poisonedOperand(operand.poisoned));
+        const joined = host.joinCarrier(operand, undefined);
+        if (!joined.ok) return joined;
+        adopt = joined.value;
+        target = { mesh: operand.editMesh };
+      } else {
+        const decoded = decodeOperand(operand);
+        if (!decoded.ok) return decoded;
+        const joined = host.joinCarrier(operand, decoded.value);
+        if (!joined.ok) return joined;
+        adopt = joined.value;
+        target = { mesh: decoded.value };
       }
-      if (operand.poisoned !== undefined) return err(poisonedOperand(operand.poisoned));
-      const joined = host.joinCarrier(operand, undefined);
-      if (!joined.ok) return joined;
-      adopt = joined.value;
-      target = { mesh: operand.editMesh };
-    } else {
-      const decoded = decodeOperand(operand);
-      if (!decoded.ok) return decoded;
-      const joined = host.joinCarrier(operand, decoded.value);
-      if (!joined.ok) return joined;
-      adopt = joined.value;
-      target = { mesh: decoded.value };
-    }
-    const combined = booleanOp(
-      host.mesh,
-      operation,
-      target,
-      options,
-      attribution,
-      host.context,
-      diagnostics,
-    );
-    if (combined.ok) adopt();
-    return combined;
-  });
-  if (report.status === 'ok') host.ensureRustAuthority();
-  return report;
+      const combined = booleanOp(
+        mesh,
+        operation,
+        target,
+        options,
+        attribution,
+        host.context,
+        diagnostics,
+      );
+      if (combined.ok) adopt();
+      return combined;
+    },
+  );
 }
 
 /** Execute `Model.{union,difference,intersection,splitBy}` directly on live Rust handles. */

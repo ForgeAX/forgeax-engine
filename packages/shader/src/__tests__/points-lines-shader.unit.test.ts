@@ -39,7 +39,7 @@ describe('points-lines triangle expansion shader contract', () => {
 
   it('keeps the portable source free of compute and runtime compiler dependencies', () => {
     expect(source).not.toMatch(/@compute|var<storage>|storage-read|indirect/);
-    expect(source).not.toMatch(/engine-(?:naga|shader-compiler|wgpu-wasm)/);
+    expect(source).not.toMatch(/engine-(?:naga|shader-compiler|render-wasm)/);
     expect(source).not.toMatch(/fn\s+(?:compile|compose|reflect)/);
   });
 });

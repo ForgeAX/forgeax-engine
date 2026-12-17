@@ -21,14 +21,14 @@
 //   (m4-b) `packages/rhi/src` 0 hits of `_internal_getRawDevice`. The
 //          interface package has no field of that name; this gate freezes
 //          that property post-M4.
-//   (m4-c) `packages/rhi-webgpu/src/index.ts` does NOT contain the literal
+//   (m4-c) `packages/rhi-debug/src/webgpu-adapter/index.ts` does NOT contain the literal
 //          `export { _internal_getRawDevice }` (the escape hatch re-export
 //          line removed in w29). The function definition still lives in
 //          `./device.ts` because the in-package createShaderModule factory
 //          + makeCanvasContext.configure shim translation both consume it
 //          internally - those uses are NOT subject to this gate (charter
 //          proposition 5 consistent abstraction: the reverse lookup is
-//          fully internal to packages/rhi-webgpu/src and no longer surfaces
+//          fully internal to packages/rhi-debug/src/webgpu-adapter and no longer surfaces
 //          across the package boundary).
 //   (m4-d) `apps/hello/triangle/src/main.ts` contains the `acquireCanvasContext(`
 //          call site (proves the migration target is wired in, not just the
@@ -39,7 +39,7 @@
 // plan-strategy line 309 / D-P3 M4 -> M6 topological constraint):
 //   - apps/hello/cube/scripts/smoke-dawn.mjs (smoke harness, renamed-import
 //     form `{ _internal_getRawDevice: captureRawDevice, rhi }`)
-//   - packages/rhi-webgpu/src/__tests__/dawn-real-gpu.dawn.test.ts (dawn-
+//   - packages/rhi-debug/src/webgpu-adapter/__tests__/dawn-real-gpu.dawn.test.ts (dawn-
 //     only pushErrorScope / popErrorScope probing fixture; sibling-internal
 //     import from `../device`)
 //   - packages/engine/__tests__/webgpu-backend.dawn.test.ts (comment-only
@@ -115,10 +115,10 @@ function record(id, status, note) {
   }
 }
 
-// (m4-c) packages/rhi-webgpu/src/index.ts does NOT contain the cross-
+// (m4-c) packages/rhi-debug/src/webgpu-adapter/index.ts does NOT contain the cross-
 // package re-export literal `export { _internal_getRawDevice }`.
 {
-  const fp = join(REPO_ROOT, 'packages/rhi-webgpu/src/index.ts');
+  const fp = join(REPO_ROOT, 'packages/rhi-debug/src/webgpu-adapter/index.ts');
   const text = readFileSync(fp, 'utf8');
   const lines = text.split('\n');
   const offending = [];
@@ -132,13 +132,13 @@ function record(id, status, note) {
     record(
       'm4-c',
       'PASS',
-      `packages/rhi-webgpu/src/index.ts has no cross-package re-export of ${SYMBOL}`,
+      `packages/rhi-debug/src/webgpu-adapter/index.ts has no cross-package re-export of ${SYMBOL}`,
     );
   } else {
     record(
       'm4-c',
       'FAIL',
-      `packages/rhi-webgpu/src/index.ts still has cross-package re-export (M4 violation):\n${offending.join('\n')}`,
+      `packages/rhi-debug/src/webgpu-adapter/index.ts still has cross-package re-export (M4 violation):\n${offending.join('\n')}`,
     );
   }
 }

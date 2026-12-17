@@ -15,19 +15,21 @@ import {
   Skylight,
 } from '@forgeax/engine-render';
 import { TransparentSort } from '@forgeax/engine-render/authoring';
-import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
 import {
-  attachRecorder,
-  buildFrameModel,
-  decodeTape,
-  summarizePasses,
-} from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+  renderGraphCompileCount,
+  renderOrderedViewBindCount,
+} from '@forgeax/engine-render/internal';
+import { buildFrameModel, decodeTape, summarizePasses } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { type AssetHandle, ok, RenderQueue } from '@forgeax/engine-types';
 import { assert, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost, type RendererHostAssembly } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import {
+  constructRuntimeRendererHost,
+  type RendererHostAssembly,
+} from '../internal-renderer-host-shim';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -382,7 +384,11 @@ it('preserves two physical views under continuous edits with GPU indirect drawin
           const model = buildFrameModel(tape);
           const passes = summarizePasses(model);
           writeFileSync(`${EVIDENCE}/${geometryLane}-passes.json`, JSON.stringify(passes, null, 2));
-          const mains = passes.filter(({ label }) => label?.split(' + ').includes('main'));
+          const mains = passes.filter(({ label }) =>
+            label
+              ?.split(' + ')
+              .some((name) => name === 'main' || name === 'standard-forward-opaque'),
+          );
           expect(mains).toHaveLength(2);
           const indirect = model.works.filter(({ kind }) => kind === 'drawIndexedIndirect');
           expect(indirect.length > 0).toBe(geometryLane === 'automatic');

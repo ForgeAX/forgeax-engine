@@ -57,6 +57,7 @@ import { cookGltfMeshCards, cookGltfMeshDistanceField } from './mesh-derived.js'
 import { groupMeshPrimitives } from './mesh-primitives.js';
 import type { GltfDoc, GltfMaterialIr, GltfParseOptions } from './parse-gltf.js';
 import { GLTF_UV_SET_COUNT, gltfMeshUvSet, parseGlb, parseGltf } from './parse-gltf.js';
+import { pruneGltfSkinJoints } from './prune-skin-joints';
 import { deriveGltfSkeletonGeometry } from './skeleton-geometry';
 import { gltfTextureContentIdentity } from './texture-content.js';
 
@@ -419,7 +420,8 @@ function subAssetGuidsByKind(
   return new Map(subAssets.filter((s) => s.kind === kind).map((s) => [s.sourceIndex, s.guid]));
 }
 
-function createImportSession(ctx: ImportContext, source: GltfDoc): GltfImportSession {
+function createImportSession(ctx: ImportContext, authored: GltfDoc): GltfImportSession {
+  const source = pruneGltfSkinJoints(authored);
   const primitivesByMesh = groupMeshPrimitives(source.meshes);
   const skeletonGuidBySourceIndex = subAssetGuidsByKind(ctx.subAssets, 'skeleton');
   const doc = deriveGltfSkeletonGeometry(source, primitivesByMesh, skeletonGuidBySourceIndex);

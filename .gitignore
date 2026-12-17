@@ -69,9 +69,12 @@ apps/**/*.tsbuildinfo
 !apps/preview/research-head/albedo.png
 !apps/preview/research-head/normal.png
 
+# Modeling reference renders accompany the tool-library drawings and link checks.
+!packages/modeling/reference/images/tool-library/render/T-*.png
+
 # Generated together from the selected Preview environment source.
-packages/preview/assets/canonical-kit/sky.hdr
-packages/preview/assets/canonical-kit/cook-receipt.json
+packages/devkit/assets/canonical-kit/sky.hdr
+packages/devkit/assets/canonical-kit/cook-receipt.json
 
 # vedios
 *.mp4
@@ -137,3 +140,6 @@ tools/view-plugins/rhi-debug/viewer.css
 # ROI25 generated evidence is retained locally and published in engine-harness
 # with its existing LFS evidence route; Engine source keeps its zero-binary gate.
 /docs/reports/roi25/
+
+# Local integrity game softlinks (live under build/game-integrity-tests)
+apps/integrity/

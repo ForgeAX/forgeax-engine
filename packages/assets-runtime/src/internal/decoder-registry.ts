@@ -48,6 +48,10 @@ export class DecoderRegistry {
       throw new TypeError(
         `asset decoder for "${kind.kind}" must provide synchronous prepare(value, context)`,
       );
+    if (decoder.validate !== undefined && typeof decoder.validate !== 'function')
+      throw new TypeError(
+        `asset decoder for "${kind.kind}" must provide synchronous validate(value)`,
+      );
     const normalizedDecoder = decoder as AssetDecoder<unknown>;
     const existing = this.dispatch.get(kind.kind);
     if (existing !== undefined) {
@@ -92,6 +96,20 @@ export class DecoderRegistry {
 
   canPrepare(kind: string): boolean {
     return this.dispatch.get(kind)?.decoder.prepare !== undefined;
+  }
+
+  /** The owner decoder's payload validation. A kind without one is refused, never admitted unchecked. */
+  validate(kind: string, value: unknown): Result<unknown, AssetError> {
+    const validate = this.disposed ? undefined : this.dispatch.get(kind)?.decoder.validate;
+    if (validate === undefined)
+      return err(
+        new AssetError({
+          code: 'asset-invalid-value',
+          expected: `an installed decoder that validates kind "${kind}"`,
+          hint: `install the owner decoder of kind "${kind}" before admitting its content`,
+        }),
+      );
+    return validate(value);
   }
 
   prepare(

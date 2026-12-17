@@ -44,7 +44,6 @@ it.each(
         STORAGE_BUFFER_AVAILABLE: storage,
         GPU_DRIVEN_SCENE_INDEX_AVAILABLE: false,
         CLUSTER_FORWARD_AVAILABLE: pointShadows,
-        PROBE_BLEND_AVAILABLE: false,
         TRANSMISSION_AVAILABLE: transmission,
         ALPHA_MASK: false,
         CLIPPING_PLANES: false,

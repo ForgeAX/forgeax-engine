@@ -7,7 +7,7 @@ import {
   type RenderResult,
   SHADOW_ATLAS_DEFAULT_LAYERS,
 } from '@forgeax/engine-render';
-import type { RendererFeatureAssemblyHost } from '@forgeax/engine-render/internal/construct-renderer';
+import type { RendererFeatureAssemblyHost } from '@forgeax/engine-render/internal/host-contract';
 import { err, ok, type Result } from '@forgeax/engine-types';
 
 export interface RenderFeatureHost {

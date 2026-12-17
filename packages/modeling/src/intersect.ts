@@ -1,16 +1,9 @@
 import {
-  type RustEditMesh,
-  rustCornerContact,
-  rustEdgeContact,
-  rustMeshContactPairs,
   rustMeshEdgeComponents,
   rustMeshFaceContacts,
-  rustMeshHandleContactPairs,
-  rustMeshHandleEdgeComponents,
-  rustMeshHandleFaceContacts,
   rustPointTriangleDistance,
   rustTriangleContact,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { encodeDenseSnapshotWithMaps } from './fxem';
 import { faceCentroid, type Tuple3, windingNumber } from './geom';
 import { EditMesh } from './mesh';
@@ -83,23 +76,6 @@ function rebuildCleanSnapshot(mesh: EditMesh): {
 /** Exact contact class of two triangles that share no vertex. */
 export function triangleContact(t1: readonly P[], t2: readonly P[], tolerance = 0): Contact {
   const res = rustTriangleContact(t1, t2, tolerance);
-  if (!res.ok) throw kernelErrorToModelingError(res.error);
-  return res.value;
-}
-
-/**
- * Contact beyond the shared corner of two triangles that share exactly one vertex,
- * each given with that vertex first.
- */
-export function cornerContact(t1: readonly P[], t2: readonly P[], tolerance = 0): Contact {
-  const res = rustCornerContact(t1, t2, tolerance);
-  if (!res.ok) throw kernelErrorToModelingError(res.error);
-  return res.value;
-}
-
-/** Two triangles that share an edge only meet beyond it when folded flat onto each other. */
-export function edgeContact(t1: readonly P[], t2: readonly P[], tolerance = 0): Contact {
-  const res = rustEdgeContact(t1, t2, tolerance);
   if (!res.ok) throw kernelErrorToModelingError(res.error);
   return res.value;
 }
@@ -300,71 +276,6 @@ export function faceContacts(
     return { faces: a < b ? [a, b] : [b, a], contact: c.contact };
   });
   return { contacts, total: res.value.total };
-}
-
-/** Deterministic sorted face contact pairs touching at least one face in `faces`. */
-export function contactPairs(
-  mesh: EditMesh,
-  faces: ReadonlySet<number> | readonly number[],
-  tolerance: number,
-): [number, number][] {
-  if (mesh.faceCount === 0) return [];
-  const { bytes, faceMap } = encodeDenseSnapshotWithMaps(mesh);
-  const mapped = faceMap === undefined ? faces : mapFacesForward(faces, faceMap);
-  if (isEmptyFaces(mapped)) return [];
-  const res = rustMeshContactPairs(bytes, mapped, tolerance);
-  if (!res.ok) throw kernelErrorToModelingError(res.error);
-  if (faceMap === undefined) return res.value;
-  const inv = buildInverseFaceMap(faceMap, mesh.faceCount);
-  const pairs = res.value.map(([fa, fb]): [number, number] => {
-    const a = inv[fa] as number;
-    const b = inv[fb] as number;
-    return a < b ? [a, b] : [b, a];
-  });
-  pairs.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  return pairs;
-}
-
-/** @internal Edge-connected components directly on a live `RustEditMesh` handle. */
-export function componentsOnRustMesh(mesh: RustEditMesh): {
-  of: Map<number, number>;
-  faces: number[][];
-  closed: boolean[];
-} {
-  if (mesh.counts().faceCount === 0) return { of: new Map(), faces: [], closed: [] };
-  const res = rustMeshHandleEdgeComponents(mesh);
-  if (!res.ok) throw kernelErrorToModelingError(res.error);
-  return res.value;
-}
-
-/** @internal Exact face contacts directly on a live `RustEditMesh` handle. */
-export function faceContactsOnRustMesh(
-  mesh: RustEditMesh,
-  limit: number,
-  tolerance: number,
-  only?: ReadonlySet<number>,
-): { contacts: FaceContact[]; total: number } {
-  if (mesh.counts().faceCount === 0) return { contacts: [], total: 0 };
-  if (only !== undefined && only.size === 0) return { contacts: [], total: 0 };
-  const res = rustMeshHandleFaceContacts(mesh, {
-    limit,
-    tolerance,
-    ...(only === undefined ? {} : { only }),
-  });
-  if (!res.ok) throw kernelErrorToModelingError(res.error);
-  return res.value;
-}
-
-/** @internal Deterministic sorted face contact pairs directly on a live `RustEditMesh` handle. */
-export function contactPairsOnRustMesh(
-  mesh: RustEditMesh,
-  faces: ReadonlySet<number> | readonly number[],
-  tolerance: number,
-): [number, number][] {
-  if (mesh.counts().faceCount === 0 || isEmptyFaces(faces)) return [];
-  const res = rustMeshHandleContactPairs(mesh, { faces, tolerance });
-  if (!res.ok) throw kernelErrorToModelingError(res.error);
-  return res.value;
 }
 
 /** @internal Order-free key of a face pair. */

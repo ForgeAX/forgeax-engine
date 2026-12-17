@@ -2653,6 +2653,7 @@ const PARITY_HELD_ELSEWHERE: ReadonlySet<string> = new Set([
   'disconnect',
   'dissolve',
   'duplicate',
+  'extrudeContour',
   'extrudePolygon',
   'fromShape',
   'hole',

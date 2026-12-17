@@ -64,8 +64,8 @@ function describeOrdinaryAsset(
   switch (ordinaryAssetKind) {
     case 'cloth':
       return 'ClothAsset';
-    case 'soft-body':
-      return 'SoftBodyAsset';
+    case 'flesh':
+      return 'FleshAsset';
     case 'mesh':
       return 'MeshAsset';
     case 'texture':
@@ -106,6 +106,8 @@ function describeOrdinaryAsset(
           case 'navigation-mesh':
           case 'terrain':
             return 'TerrainAsset';
+          case 'world':
+            return 'WorldAsset';
           case 'particle-effect':
             return 'ParticleEffectAsset';
           case 'water-body':
@@ -114,8 +116,6 @@ function describeOrdinaryAsset(
             return 'WaterZoneAsset';
           case 'water-wave-set':
             return 'WaterWaveSetAsset';
-          case 'water-brush-recipe':
-            return 'WaterBrushRecipeAsset';
           case 'water-simulation-recipe':
             return 'WaterSimulationRecipeAsset';
           default: {
@@ -139,7 +139,7 @@ const ASSET_MEMBER_NAMES = [
   'SceneAsset',
   'SkeletonAsset',
   'ClothAsset',
-  'SoftBodyAsset',
+  'FleshAsset',
   'SkinAsset',
   'AnimationClip',
   'AnimationGraph',
@@ -152,7 +152,6 @@ const ASSET_MEMBER_NAMES = [
   'WaterBodyAsset',
   'WaterZoneAsset',
   'WaterWaveSetAsset',
-  'WaterBrushRecipeAsset',
   'WaterSimulationRecipeAsset',
 ] as const;
 

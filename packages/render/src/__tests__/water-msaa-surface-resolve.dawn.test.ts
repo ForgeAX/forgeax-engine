@@ -1,5 +1,8 @@
+import {
+  SINGLE_LAYER_MEDIUM_MSAA_PAIRED_WGSL,
+  SINGLE_LAYER_MEDIUM_MSAA_RAW_DEPTH_WGSL,
+} from '@forgeax/engine-shader';
 import { expect, it } from 'vitest';
-import { SINGLE_LAYER_MEDIUM_MSAA_SURFACE_PROGRAMS } from '../pipeline/single-layer-medium-passes';
 
 const seedSource = `
 @vertex fn vs_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4f {
@@ -7,7 +10,7 @@ const seedSource = `
   return vec4f(corners[vertex], 0, 1);
 }
 struct Output {
-  @location(0) motion: vec4f,
+  @location(0) color: vec4f,
   @builtin(frag_depth) depth: f32,
 }
 @fragment fn fs_main(@builtin(sample_index) sample: u32) -> Output {
@@ -19,7 +22,7 @@ struct Output {
 it.each([
   false,
   true,
-])('resolves the same nearest Water sample with motion demand %s', async (motion) => {
+])('resolves the same nearest Water sample with paired color output %s', async (paired) => {
   const adapter = await navigator.gpu.requestAdapter();
   if (adapter === null) throw new Error('Dawn adapter unavailable');
   const device = await adapter.requestDevice({
@@ -43,27 +46,19 @@ it.each([
   };
   const stride = 256;
   const readback = device.createBuffer({
-    size: 3 * stride,
+    size: 2 * stride,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
   });
   try {
     device.pushErrorScope('validation');
     const sourceDepth = make(depthFormat, 4, false);
-    const sourceMotion = make('rgba16float', 4, false);
-    const selected = make('r32uint', 1, true);
+    const sourceColor = make('rgba16float', 4, false);
     const rawDepth = make('r32float', 1, true);
-    const resolvedDepth = make(depthFormat, 1, false);
-    const resolvedMotion = motion ? make('rgba16float', 1, true) : undefined;
+    const resolvedColor = paired ? make('rgba16float', 1, true) : undefined;
     const seed = device.createShaderModule({ code: seedSource });
-    const resolveProgram = SINGLE_LAYER_MEDIUM_MSAA_SURFACE_PROGRAMS.find(
-      ({ name }) =>
-        name ===
-        (motion
-          ? 'forgeax.single-layer-medium-msaa-surface'
-          : 'forgeax.single-layer-medium-msaa-depth'),
-    );
-    if (resolveProgram === undefined) throw new Error('Water resolve program unavailable');
-    const resolve = device.createShaderModule({ code: resolveProgram.source });
+    const resolve = device.createShaderModule({
+      code: paired ? SINGLE_LAYER_MEDIUM_MSAA_PAIRED_WGSL : SINGLE_LAYER_MEDIUM_MSAA_RAW_DEPTH_WGSL,
+    });
     const depthStencil = {
       format: depthFormat,
       depthWriteEnabled: true,
@@ -82,13 +77,8 @@ it.each([
       fragment: {
         module: resolve,
         entryPoint: 'fs_main',
-        targets: [
-          { format: 'r32uint' },
-          ...(motion ? [{ format: 'rgba16float' as const }] : []),
-          { format: 'r32float' },
-        ],
+        targets: [...(paired ? [{ format: 'rgba16float' as const }] : []), { format: 'r32float' }],
       },
-      depthStencil,
     });
     const color = (texture: GPUTexture): GPURenderPassColorAttachment => ({
       view: texture.createView(),
@@ -106,7 +96,7 @@ it.each([
     });
     const encoder = device.createCommandEncoder();
     const seedPass = encoder.beginRenderPass({
-      colorAttachments: [color(sourceMotion)],
+      colorAttachments: [color(sourceColor)],
       depthStencilAttachment: depth(sourceDepth),
     });
     seedPass.setPipeline(seedPipeline);
@@ -114,11 +104,9 @@ it.each([
     seedPass.end();
     const resolvePass = encoder.beginRenderPass({
       colorAttachments: [
-        color(selected),
-        ...(resolvedMotion === undefined ? [] : [color(resolvedMotion)]),
+        ...(resolvedColor === undefined ? [] : [color(resolvedColor)]),
         color(rawDepth),
       ],
-      depthStencilAttachment: depth(resolvedDepth),
     });
     resolvePass.setPipeline(resolvePipeline);
     resolvePass.setBindGroup(
@@ -126,29 +114,32 @@ it.each([
       device.createBindGroup({
         layout: resolvePipeline.getBindGroupLayout(1),
         entries: [
+          ...(paired ? [{ binding: 0, resource: sourceColor.createView() }] : []),
           { binding: 3, resource: sourceDepth.createView({ aspect: 'depth-only' }) },
-          ...(motion ? [{ binding: 5, resource: sourceMotion.createView() }] : []),
         ],
       }),
     );
     resolvePass.draw(3);
     resolvePass.end();
-    for (const [index, texture] of [selected, rawDepth, resolvedMotion].entries()) {
-      if (texture !== undefined)
-        encoder.copyTextureToBuffer(
-          { texture },
-          { buffer: readback, offset: index * stride, bytesPerRow: stride },
-          size,
-        );
+    encoder.copyTextureToBuffer(
+      { texture: rawDepth },
+      { buffer: readback, offset: 0, bytesPerRow: stride },
+      size,
+    );
+    if (resolvedColor !== undefined) {
+      encoder.copyTextureToBuffer(
+        { texture: resolvedColor },
+        { buffer: readback, offset: stride, bytesPerRow: stride },
+        size,
+      );
     }
     device.queue.submit([encoder.finish()]);
     const validation = await device.popErrorScope();
     if (validation !== null) throw new Error(validation.message);
     await readback.mapAsync(GPUMapMode.READ);
     const result = new DataView(readback.getMappedRange());
-    expect(result.getUint32(0, true)).toBe(2);
-    expect(result.getFloat32(stride, true)).toBe(0.875);
-    if (motion) expect(result.getUint16(2 * stride, true)).toBe(0x4200); // fp16 3
+    expect(result.getFloat32(0, true)).toBe(0.875);
+    if (paired) expect(result.getUint16(stride, true)).toBe(0x4200); // fp16 3 (sample index 2)
   } finally {
     readback.destroy();
     for (const texture of textures) texture.destroy();

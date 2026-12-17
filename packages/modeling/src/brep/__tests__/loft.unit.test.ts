@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { cos, sin } from '../../dmath';
-import { loft } from '../loft';
+import { loft } from '../build';
 import { measure } from '../measure';
 import { tessellate } from '../tessellate';
 import type { Frame } from '../types';

@@ -10,8 +10,7 @@ import type {
   WorkMeter,
 } from './job';
 import { runSolveJob } from './sparse';
-import { runStraightenJob } from './uv-straighten';
-import { runPackJob, runUnwrapJob } from './uv-ts';
+import { runPackJob, runStraightenJob, runUnwrapJob } from './uv-ts';
 
 /**
  * TypeScript baseline of the solve and UV jobs: CG / Jacobi-PCG / CGLS sparse solves,

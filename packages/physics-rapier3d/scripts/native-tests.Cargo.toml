@@ -5,6 +5,9 @@ edition = "2021"
 
 [workspace]
 
+[features]
+parallel = ["rapier3d/parallel", "parry3d/parallel"]
+
 [dependencies]
 parry3d = { path = "../parry/crates/parry3d", default-features = false, features = ["required-features", "std", "alloc", "serde-serialize"] }
 rapier3d = { path = "../rapier/crates/rapier3d", features = ["serde-serialize"] }

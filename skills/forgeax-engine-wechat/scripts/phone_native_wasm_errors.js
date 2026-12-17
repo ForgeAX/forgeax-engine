@@ -237,7 +237,7 @@ export function observeNativeWasmErrors(owner, options) {
         var path = arguments[0];
         var matches = false;
         try {
-          var imports = arguments[1], namespace = imports && Object.getOwnPropertyDescriptor(imports, './wgpu_wasm_bg.js');
+          var imports = arguments[1], namespace = imports && Object.getOwnPropertyDescriptor(imports, './render_wasm_bg.js');
           matches = !!(namespace && 'value' in namespace && namespace.value && typeof namespace.value === 'object');
         } catch (ignored) {}
         notify(path, 'load');

@@ -1,0 +1,12 @@
+{
+  "id": "astral-clocktower-demo",
+  "name": "Astral Clocktower Demo",
+  "schemaVersion": "3.0.0",
+  "assetRoots": ["assets"],
+  "assetLibraries": ["@forgeax/engine/content"],
+  "roots": {
+    "engine": "b6b5d963-2625-52d4-ba91-1dc70c7254f3",
+    "frontend": "97c74304-e7df-5e5e-aad6-adc6d3cc3a92",
+    "build": "c8c46d45-d59a-5b79-9f5b-d085f48a6c50"
+  }
+}

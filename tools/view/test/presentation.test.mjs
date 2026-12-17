@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, it } from 'node:test';
-import { createHostTransport } from '@forgeax/engine-host/transport';
+import { createHostTransport } from '@forgeax/engine-devkit/host/transport';
 import { ViewWorkspaceBroker } from '../packages/view-workspace-core/src/broker.ts';
 import { ViewWorkspaceClient } from '../packages/view-workspace-core/src/client.ts';
 import { createViewPageHost, createViewPageTypeRegistry } from '../packages/viewer/src/host/page-registry.ts';

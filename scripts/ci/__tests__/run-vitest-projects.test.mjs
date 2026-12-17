@@ -138,11 +138,17 @@ test('Node contract files stay in their explicit runner while Vitest keeps its o
   );
   for (const [name, nodeFiles, vitestControl] of [
     [
-      'wgpu-wasm',
+      'render-wasm',
       ['native-build', 'production-csp', 'source-key'],
       'scripts/__tests__/provenance.test.mjs',
     ],
-    ['rhi-wgpu-native', ['verify-conformance-report', 'windows-artifact']],
+    [
+      'render-kernel',
+      [
+        '../ray-query/__tests__/verify-conformance-report',
+        '../ray-query/__tests__/windows-artifact',
+      ],
+    ],
   ]) {
     const packageRoot = path.join(root, 'packages', name);
     const context = await createVitest('test', {

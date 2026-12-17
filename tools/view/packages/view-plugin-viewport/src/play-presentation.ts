@@ -1,5 +1,5 @@
 import type { Context } from '@forgeax/engine-plugin';
-import { createBrowserFrame } from '@forgeax/engine-host/platform';
+import { createBrowserFrame } from '@forgeax/engine-devkit/host/platform';
 import type { WorkspaceState } from '@forgeax/view-workspace-core/contract';
 export type PlayPresentation = { attach: (element: HTMLElement) => () => void };
 declare module '@forgeax/engine-plugin' { interface EngineContextServices { viewPlayPresentation: PlayPresentation; } }

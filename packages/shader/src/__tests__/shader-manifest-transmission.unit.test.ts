@@ -1,6 +1,7 @@
-import { ok, type ShaderModule } from '@forgeax/engine-rhi';
+import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { ShaderRegistry, type ShaderRegistryDevice } from '../index.js';
+import type { ShaderModule } from '../ShaderRegistry.js';
 
 function dataUrl(payload: unknown): string {
   return `data:application/json,${encodeURIComponent(JSON.stringify(payload))}`;

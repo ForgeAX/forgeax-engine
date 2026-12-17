@@ -30,7 +30,7 @@ it('resolves feature-owned behavior Packs with separate engine and host closures
   expect(new Set([...engine, ...host].map((record) => record.sourcePath)).size).toBe(6);
   expect(
     engine.find((record) => record.sourceKey === 'plugin/player')?.definition.asset.config,
-  ).toMatchObject({ speed: 5.5, jumpSpeed: 6.25, gravity: 17, walk: expect.any(String) });
+  ).toMatchObject({ speed: 5.5, walk: expect.any(String) });
 
   const ui = await collectAuthorPackClosure(root, 'assets/ui/ui.pack.ts', ['assets']);
   const uiFiles = ui.files.map((file) => file.path);

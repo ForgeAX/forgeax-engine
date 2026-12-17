@@ -1,5 +1,4 @@
-import { defineResource } from '@forgeax/engine-ecs';
-import { StateSet } from "@forgeax/engine-state";
+import { defineResource, defineSystemSet } from '@forgeax/engine-ecs';
 import { defineSystem } from "@forgeax/engine-ecs";
 import {
   FixedTime,
@@ -7,37 +6,30 @@ import {
   Update,
   type World,
 } from '@forgeax/engine-ecs';
-import {
-  addOnEnter,
-  defineState,
-  getState,
-  inState,
-  setNextState,
-  type StateErrorCode,
-} from '@forgeax/engine-state';
 import type { Context } from '@forgeax/engine-plugin';
 
-export const GameState = defineState('GameDefaultPhase', ['Play', 'Victory', 'Defeat', 'Reset'] as const);
+export const GameplayPhaseUpdate = defineSystemSet({ name: 'gameplay-phase-update' });
+export const isPlaying = (world: World): boolean => world.getResource(GAMEPLAY_STATE_WITNESS_KEY).phase === 'Play';
 export const GAMEPLAY_STATE_WITNESS_KEY = defineResource<GameplayStateWitness>("gameDefaultStateWitness");
 
 export type GameplayPhase = 'Play' | 'Victory' | 'Defeat' | 'Reset';
 
 export interface GameplayStateWitness {
-  phase: GameplayPhase | 'unknown';
+  phase: GameplayPhase;
   updateTicks: number;
   fixedTicks: number;
   simulationSeconds: number;
   victoryTransitions: number;
   defeatTransitions: number;
   resetTransitions: number;
-  lastErrorCode?: StateErrorCode;
+  lastErrorCode?: 'invalid-variant';
 }
 
 export interface GameplayStateHandle {
   requestVictory(): void;
   requestDefeat(): void;
   requestReset(): void;
-  requestInvalid(): StateErrorCode | undefined;
+  requestInvalid(): 'invalid-variant' | undefined;
   snapshot(): GameplayStateWitness;
 }
 
@@ -71,57 +63,48 @@ export function installGameplayState(ctx: GameplayStateContext): GameplayStateHa
     ctx.world.insertResource(GAMEPLAY_STATE_WITNESS_KEY, { ...witness(), ...patch });
   };
 
-  const request = (variant: GameplayPhase): void => {
-    const result = setNextState(ctx.world, GameState, variant);
-    if (!result.ok) patchWitness({ lastErrorCode: result.error.code });
+  let pending: GameplayPhase | undefined;
+  const request = (variant: string): 'invalid-variant' | undefined => {
+    switch (variant) {
+      case 'Play': case 'Victory': case 'Defeat': case 'Reset':
+        pending = variant;
+        return;
+      default:
+        patchWitness({ lastErrorCode: 'invalid-variant' });
+        return 'invalid-variant';
+    }
   };
-
   ctx.onPhaseChange?.('Play');
-  ctx.context.effect(() => {
-    const disposers = [
-      addOnEnter(GameState, 'Play', () => ctx.onPhaseChange?.('Play')),
-      addOnEnter(GameState, 'Victory', () => {
-        ctx.onTerminal?.();
-        patchWitness({ victoryTransitions: witness().victoryTransitions + 1 });
-        ctx.onPhaseChange?.('Victory');
-      }),
-      addOnEnter(GameState, 'Defeat', () => {
-        ctx.onTerminal?.();
-        patchWitness({ defeatTransitions: witness().defeatTransitions + 1 });
-        ctx.onPhaseChange?.('Defeat');
-      }),
-      addOnEnter(GameState, 'Reset', (world) => {
-        patchWitness({ resetTransitions: witness().resetTransitions + 1 });
-        ctx.onPhaseChange?.('Reset');
-        ctx.reset();
-        const result = setNextState(world, GameState, 'Play');
-        if (!result.ok) patchWitness({ lastErrorCode: result.error.code });
-      }),
-    ];
-    return () => {
-      for (const dispose of disposers.reverse()) dispose();
-    };
-  }, 'game-default/state-hooks');
-
   ctx.context.effect(() => {
     const systemToken1 = defineSystem({
       name: 'game-state-witness',
       queries: [],
-      after: [StateSet],
+      sets: [GameplayPhaseUpdate],
       before: [FixedUpdate],
       fn: () => {
-        const current = getState(ctx.world, GameState);
-        patchWitness({
-          updateTicks: witness().updateTicks + 1,
-          phase: current.ok && (current.value === 'Play' || current.value === 'Victory' || current.value === 'Defeat' || current.value === 'Reset') ? current.value : 'unknown',
-        });
+        const current = witness();
+        current.updateTicks++;
+        const next = pending;
+        pending = undefined;
+        if (next === undefined || next === current.phase) return;
+        current.phase = next;
+        switch (next) {
+          case 'Victory': current.victoryTransitions++; ctx.onTerminal?.(); break;
+          case 'Defeat': current.defeatTransitions++; ctx.onTerminal?.(); break;
+          case 'Reset': current.resetTransitions++; break;
+        }
+        ctx.onPhaseChange?.(next);
+        if (next === 'Reset') {
+          ctx.reset();
+          pending = 'Play';
+        }
       },
     });
 ctx.world.addSystem(Update, systemToken1).unwrap();
     const systemToken2 = defineSystem({
       name: 'game-fixed-simulation',
       queries: [],
-      runIf: inState(GameState, 'Play'),
+      runIf: isPlaying,
       fn: (world) => {
         const fixed = world.getResource(FixedTime);
         const current = witness();
@@ -140,10 +123,7 @@ ctx.world.addSystem(FixedUpdate, systemToken2).unwrap();
     requestDefeat() { request('Defeat'); },
     requestReset() { request('Reset'); },
     requestInvalid() {
-      const result = setNextState(ctx.world, GameState, 'NotARealPhase' as never);
-      if (result.ok) return undefined;
-      patchWitness({ lastErrorCode: result.error.code });
-      return result.error.code;
+      return request('NotARealPhase');
     },
     snapshot() { return { ...witness() }; },
   };

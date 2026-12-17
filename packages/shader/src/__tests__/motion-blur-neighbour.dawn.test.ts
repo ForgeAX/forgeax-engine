@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 
 it('retains two perpendicular one-pixel movers beside a static receiver and rejects an occluded mover', async () => {
   const adapter = await navigator.gpu.requestAdapter();

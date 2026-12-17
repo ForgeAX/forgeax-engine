@@ -75,8 +75,8 @@ const ENGINE_REFRESH_HOURS = Number(process.env.FORGEAX_SHOW_ENGINE_REFRESH_HOUR
 const FULL_JOURNEY_HOURS = Number(process.env.FORGEAX_SHOW_FULL_JOURNEY_HOURS ?? 3);
 /** Engine packages that only build, cook or package (never in the page's runtime bundle). */
 const BUILD_SIDE = new Set([
-  'devkit', 'import', 'pack', 'ddc', 'shader-compiler', 'naga', 'vfx-compiler', 'mesh-io', 'image',
-  'vite-plugin-pack', 'vite-plugin-shader', 'vite-plugin-rhi-debug', 'modeling',
+  'devkit', 'import', 'pack', 'ddc', 'shader-compiler', 'vfx-compiler', 'mesh-io', 'image',
+  'vite-plugin-pack', 'vite-plugin-shader', 'modeling',
 ]);
 const env = {
   ...process.env,
@@ -234,7 +234,7 @@ function ensureLaneRepo(lane) {
   log('create lane worktree', lane.repo);
   sh('git', ['worktree', 'add', '--detach', '--force', lane.repo, 'HEAD']);
   // The git-ignored WASM payload is not part of a fresh checkout.
-  const wasm = 'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm';
+  const wasm = 'packages/render-wasm/pkg/render_wasm_bg.wasm';
   if (existsSync(join(repo, wasm))) {
     mkdirSync(dirname(join(lane.repo, wasm)), { recursive: true });
     sh('cp', ['-a', join(repo, wasm), join(lane.repo, wasm)]);

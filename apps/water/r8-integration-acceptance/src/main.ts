@@ -4,12 +4,30 @@ import { defineSystem } from '@forgeax/engine/ecs';
 import { InputFrameStartScan } from '@forgeax/engine/input';
 import { PhysicsSimulation, PhysicsSync, PhysicsWorldResource } from '@forgeax/engine/physics';
 import {
+  cookWaterAsset,
+  rotateWaterVector,
+  WATER_BUOYANCY_RESOURCE,
   WATER_SYSTEM_RESOURCE,
+  WATER_VISUAL_CONTACTS_RESOURCE,
+  type WaterAdvancedSimulation,
+  type WaterBuoyancyState,
+  type WaterCapabilitySelection,
+  type WaterOceanPatch,
+  WaterQueryFlags,
+  type WaterSystem,
+  type WaterVisualContactState,
+  waterAdvancedOutputNames,
+  waterOceanPatchOutputNames,
+} from '@forgeax/engine/water';
+import {
   WaterBuoyancy,
   WaterBuoyancyCompletion,
   WaterContactProbes,
   WaterSceneReconcile,
-} from '@forgeax/engine/runtime';
+  waterSceneSnapshot,
+  waterSceneZoneSnapshot,
+} from '@forgeax/engine/water/scene';
+import { inspectWaterRenderCapabilities } from '@forgeax/engine/water/render';
 import type {
   MaterialValue,
   ParticleEffectAsset,
@@ -23,6 +41,7 @@ import {
   bodyEvidence,
   completedCpuWaterMesh,
   configurationCapabilityReport,
+  inspectDeviceFacts,
   configurationEvidence,
   configurationRendererFacts,
   configurationZoneSettings,
@@ -67,11 +86,9 @@ import type { Plugin } from '@forgeax/engine/plugin';
 import {
   ANTIALIAS_TAA,
   Camera,
-  createWaterFluidFeature,
   DEFAULT_STANDARD_PROFILE,
   DirectionalLight,
   type FrameReceipt,
-  inspectWaterRenderCapabilities,
   MeshFilter,
   MeshRenderer,
   perspective,
@@ -85,15 +102,6 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine/render';
-import { createWaterInfoCaptureDeferralProbe } from '@forgeax/engine/render/internal';
-import { inspectRhiDeviceFacts } from '@forgeax/engine/rhi';
-import {
-  WATER_BUOYANCY_RESOURCE,
-  WATER_VISUAL_CONTACTS_RESOURCE,
-  type WaterBuoyancyState,
-  waterSceneSnapshot,
-  waterSceneZoneSnapshot,
-} from '@forgeax/engine/runtime';
 import {
   readPresentationWorldMatrix,
   sceneEntity,
@@ -106,19 +114,7 @@ import {
   worldResolveSceneEntity,
 } from '@forgeax/engine/scene';
 import { ParticleEffectPlayer } from '@forgeax/engine/vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine/vfx-render';
-import {
-  cookWaterAsset,
-  rotateWaterVector,
-  type WaterAdvancedSimulation,
-  type WaterCapabilitySelection,
-  type WaterOceanPatch,
-  WaterQueryFlags,
-  type WaterSystem,
-  type WaterVisualContactState,
-  waterAdvancedOutputNames,
-  waterOceanPatchOutputNames,
-} from '@forgeax/engine/water';
+import { createVfxRuntimeHost } from '@forgeax/engine/vfx/render';
 import {
   type RuntimeFormField,
   type RuntimeFormFields,
@@ -136,17 +132,7 @@ import {
 import { COAST_SHIP_MASS_RIG } from '../assets/ship-rig';
 import { mountCoastControls } from './control-panel';
 import { sampleWaterEntryAttachment, type WaterEntryAttachment } from './entry-attachment';
-import {
-  COAST_FOAM_CAPTURE,
-  COAST_FOAM_DECAY_PER_SECOND,
-  COAST_MESH_PROFILES,
-  COAST_SEED,
-  COAST_SHIP_ROUTE,
-  IRON_BALL_MASS_KG,
-  IRON_BALL_RADIUS_M,
-  SUN_DIRECTION,
-  WATER_R8_PACKAGE,
-} from './identity';
+import { COAST_FOAM_DECAY_PER_SECOND, COAST_MESH_PROFILES, COAST_SEED, COAST_SHIP_ROUTE, IRON_BALL_MASS_KG, IRON_BALL_RADIUS_M, SUN_DIRECTION, WATER_R8_PACKAGE } from './identity';
 import {
   ironBallPhysics,
   ironBallSubmerged,
@@ -161,6 +147,7 @@ import {
   type WaterQualityPreset,
 } from './quality-presets';
 import { DEFAULT_SHIP_HANDLING, readShipHelmInput, stepShipHelm } from './ship-handling';
+import { appWater } from '@forgeax/engine/water/app';
 import './style.css';
 
 type Vector = [number, number, number];
@@ -265,7 +252,6 @@ async function main() {
       },
     },
   });
-  const waterInfoProbe = createWaterInfoCaptureDeferralProbe();
   let onReceiptCompleted: ((event: R8FrameCompletion) => void) | undefined;
   const profilePhysics3dPlugin: Plugin = {
     name: 'water-r8-profiled-physics',
@@ -278,21 +264,12 @@ async function main() {
     await createApp(
       canvas,
       {
+        water: appWater,
         // R8 retains at most four complete source flights and rejects larger
         // readback rosters before GPU allocation.
         featureTextureReadbackBudgetBytes: 64 * 1024 * 1024 * 4,
         plugins: [profilePhysics3dPlugin],
-        features: [
-          waterInfoProbe.feature,
-          vfxHost.feature,
-          createWaterFluidFeature({
-            contactFoam: {
-              resolution: COAST_FOAM_CAPTURE.resolution,
-              decayPerSecond: COAST_FOAM_DECAY_PER_SECOND,
-              strengthPerMps: 0.08,
-            },
-          }),
-        ],
+        features: [vfxHost.feature],
         uiRoot: element('controls-panel'),
         pointerLockAllowed: () => false,
         profiler,
@@ -1058,7 +1035,7 @@ async function main() {
       ]),
       settings,
       async.execution,
-      inspectRhiDeviceFacts(inspection.capabilities, inspection.limits ?? {}),
+      inspectDeviceFacts(inspection.capabilities, inspection.limits ?? {}),
       renderer,
       physicsFacts(),
       element<HTMLInputElement>('local-water-enabled').checked,
@@ -1133,7 +1110,6 @@ async function main() {
     requestedMode,
     activeMode,
     transaction: transaction ? transactionEvidence(transaction) : null,
-    producerFaults: { waterInfoCapture: waterInfoProbe.inspect() },
     completedFrames,
     completedReceipt,
     capability: latest ? capabilities(requestedMode, latest) : null,
@@ -1236,7 +1212,7 @@ async function main() {
     };
     if (acceptUnchangedQualityPreset() === undefined) return;
     const current = app.renderer.inspect();
-    const facts = inspectRhiDeviceFacts(current.capabilities, current.limits ?? {});
+    const facts = inspectDeviceFacts(current.capabilities, current.limits ?? {});
     const admitConfigurationMode = () => {
       const prerequisite = unavailableModes[mode];
       if (prerequisite) {
@@ -1461,18 +1437,6 @@ async function main() {
           .unwrap();
       else world.removeComponent(zone, WaterZoneInstance).unwrap();
       zoneRemoved = !zoneRemoved;
-    } else if (kind === 'water-info-delay') {
-      const publication = latest?.waterGraph?.waterInfo?.[0];
-      if (!publication) {
-        record('water-info-delay-unavailable', { reason: 'no-completed-water-info' });
-        return;
-      }
-      waterInfoProbe.deferNextCapture({
-        viewIdentity: publication.viewIdentity,
-        deviceGeneration: publication.deviceGeneration,
-      });
-      await fault('ocean');
-      record('water-info-delay-requested', waterInfoProbe.inspect());
     } else if (kind === 'ocean') {
       const ocean = requireDemoValue(bodies[0], 'accepted authored scene member'),
         source = requireDemoValue(originalBodies[0], 'accepted authored scene member');
@@ -1621,7 +1585,6 @@ async function main() {
           async: buoyancy().async,
           shipPosition: position(),
           zone: water().zoneSnapshots(),
-          producerFaults: { waterInfoCapture: waterInfoProbe.inspect() },
         },
         json,
         2,

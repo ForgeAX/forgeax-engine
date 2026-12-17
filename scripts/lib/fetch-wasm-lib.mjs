@@ -1,5 +1,5 @@
 // fetch-wasm-lib.mjs — Shared GitHub Release fetch helpers for the three
-// per-package fetch-wasm.mjs scripts (wgpu-wasm, codec, fbx).
+// per-package fetch-wasm.mjs scripts (render-wasm, codec, fbx).
 //
 // SSOT for: FetchError, parseGitOrigin, getGitOrigin, authHeaders (explicit
 // env token only — never extracts raw credentials via `gh auth token`),
@@ -396,7 +396,7 @@ function logFallback(log, operation, error, transport) {
  * @param {string} repo
  * @param {string} tag - e.g. "wasm-artifacts"
  * @param {{ pkgLabel: string, buildHint: string, env?: object, fetchImpl?: Function, commandRunner?: Function, platform?: string, log?: Function }} opts
- *        pkgLabel — human-readable name for error messages (e.g. "wgpu-wasm")
+ *        pkgLabel — human-readable name for error messages (e.g. "render-wasm")
  *        buildHint — local build fallback command for error messages
  */
 export async function getReleaseByTag(owner, repo, tag, opts) {

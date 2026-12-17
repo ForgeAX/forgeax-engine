@@ -375,7 +375,6 @@ export function installGameplaySystems(ctx: GameplaySystemsContext): void {
     camera: ctx.camera,
     getMode: ctx.getMode,
     applyPanCamera: ctx.applyPanCamera,
-    worldScoreText: ctx.worldScoreText,
     videoTexturePanel: ctx.videoTexturePanel,
   });
 }

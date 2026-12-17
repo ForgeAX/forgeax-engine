@@ -223,7 +223,7 @@ if (violations.length > 0) {
       'docs/2026-05-30-repo-slimming-history-rewrite.md §1 + §10). Move the ' +
       'file into the forgeax-engine-assets submodule (smoke-baselines/<demo>/, ' +
       'demo-assets/<demo>/, learn-opengl/, ...) and reference it from there, or ' +
-      'rebuild it from source at CI time (wasm via packages/wgpu-wasm/build.sh). ' +
+      'rebuild it from source at CI time (wasm via packages/render-wasm/build.sh). ' +
       'For a fixture, synthesise the bytes in-memory at test time instead of ' +
       'committing them (see packages/image/.../make-fixture.ts). If this is ' +
       'genuinely a text file mis-flagged by the content sniff, add its ' +

@@ -5,7 +5,6 @@ import { test } from 'node:test';
 
 const root = resolve(import.meta.dirname, '../../..');
 const consumerRoots = [
-  'packages/project/src',
   'packages/devkit/src',
   'packages/engine/src',
   'apps/preview',
@@ -17,9 +16,8 @@ const consumerFiles = [
   'pnpm-workspace.yaml',
   'pnpm-lock.yaml',
   'bun.lock',
-  'scripts/forgeax/sdk-lib.mjs',
-  'scripts/forgeax/build-sdk.mjs',
-  'scripts/forgeax/verify-sdk.mjs',
+  'scripts/forgeax/engine-package-lib.mjs',
+  'scripts/forgeax/pack-engine.mjs',
   'scripts/game-default-capability-audit.mjs',
   'apps/game-capability-lab/assets/plugins/target-profile-importer.ts',
 ];
@@ -32,7 +30,7 @@ const retiredTokens = [
   'forgeax.assets',
 ];
 
-const allowedContractFiles = new Set(['packages/devkit/src/project/lint.ts']);
+const allowedContractFiles = new Set();
 
 function isHistoricalInput(file) {
   return file.includes('/__tests__/');

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { box } from '../build';
-import { filletBox } from '../fillet';
+import { filletBox } from '../ops';
 import { quadrangulate } from '../quad';
 import type { Shape } from '../types';
 import { g1RowContinuity } from './quad-g1-metric-support';

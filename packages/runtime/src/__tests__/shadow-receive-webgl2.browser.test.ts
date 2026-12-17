@@ -1,36 +1,25 @@
 import { encodePng } from '@forgeax/engine-image/png';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
-import { constructRendererHost } from '../../../render/src/construct-renderer';
-import { loadRhiPack } from '../backend-selection';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { verifyChannelShadows } from './lighting-channels-shadow.fixture';
 
 it('applies object receive toggles to real WebGL2 directional and spot shadows', async () => {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
   document.body.append(canvas);
-  const saved = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-  Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-  const recorder = attachRecorder(wgpu).unwrap();
-  let host: Awaited<ReturnType<typeof constructRendererHost>> | undefined;
+  const recording = recordKernelDevice(canvas, 'wgpu-webgl2');
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
   try {
-    host = await constructRendererHost(
-      canvas,
-      undefined,
-      { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
-      loadRhiPack(
-        { ...recorder.backend },
-        {
-          resolveSurfaceDevice: (device) =>
-            ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-        },
-      ),
-    );
+    host = await createKernelCompatRenderer(canvas, {
+      ...recording.options,
+      bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
+    });
     if (!host.ok) throw new Error(JSON.stringify(host.error));
+    const initialized = await host.value.initialization;
+    if (!initialized.ok) throw initialized.error;
     expect(host.value.renderer.inspect().capabilities.backendKind).toBe('wgpu-webgl2');
     const save = async (name: string, bytes: Uint8Array) => {
       let binary = '';
@@ -40,7 +29,7 @@ it('applies object receive toggles to real WebGL2 directional and spot shadows',
     };
     await verifyChannelShadows(
       host.value.renderer,
-      recorder,
+      recording.recorder,
       async (name, tape, image, facts) => {
         await save(`${name}.rhitape`, tape.bytes);
         await save(`${name}.json`, new TextEncoder().encode(JSON.stringify(facts)));
@@ -64,9 +53,7 @@ it('applies object receive toggles to real WebGL2 directional and spot shadows',
     );
   } finally {
     if (host?.ok) await host.value.renderer.dispose();
-    (await recorder.dispose()).unwrap();
-    if (saved === undefined) Reflect.deleteProperty(navigator, 'gpu');
-    else Object.defineProperty(navigator, 'gpu', saved);
+    await recording.dispose();
     canvas.remove();
   }
 }, 120_000);

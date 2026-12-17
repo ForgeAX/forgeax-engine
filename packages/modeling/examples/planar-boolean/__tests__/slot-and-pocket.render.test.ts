@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { Result } from '@forgeax/engine-types';
 import { it } from 'vitest';
-import { booleanSolids } from '../../../src/brep/boolean.ts';
+import { booleanSolids } from '../../../src/brep/ops.ts';
 import { box } from '../../../src/brep/build.ts';
 import { measure } from '../../../src/brep/measure.ts';
 import { makeFrame } from '../../../src/brep/surfaces.ts';

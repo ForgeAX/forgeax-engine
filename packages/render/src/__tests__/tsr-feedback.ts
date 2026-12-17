@@ -1,13 +1,14 @@
-import type { BindGroup, RhiDevice, Texture, TextureView } from '@forgeax/engine-rhi';
-import type { RenderPipelineFrame } from '../render-pipeline';
-import { flickerTerms } from '../temporal/gpu';
-import { TSR_ANALYSIS_FORMATS, TSR_PARAMS_BYTES } from '../tsr/layout';
+import type { BindGroup, RhiDevice, Texture, TextureView } from './test-rhi-types.fixture';
 import {
   createTsrProgram,
   createTsrRasterProgram,
+  flickerTerms,
+  type RenderPipelineFrame,
+  TSR_ANALYSIS_FORMATS,
+  TSR_PARAMS_BYTES,
   type TsrStage,
   tsrStageWorkgroupSize,
-} from '../tsr/program';
+} from './tsr-program.fixture';
 
 const ACTIVE_STAGES: readonly TsrStage[] = [
   'dilate',

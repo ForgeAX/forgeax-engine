@@ -8,7 +8,7 @@ import { parse } from 'yaml';
 import { nativeActionSteps } from './native-action.fixture.mjs';
 
 test('verified native releases resolve external actions only inside the recovery branch', () => {
-  for (const owner of ['wgpu-wasm', 'ui-blitz', 'fbx-wasm', 'codec-wasm', 'rapier-wasm']) {
+  for (const owner of ['render-wasm', 'ui-blitz', 'fbx-wasm', 'codec-wasm', 'rapier-wasm']) {
     const steps = nativeActionSteps(owner);
     const current = steps.findIndex((step) => step.id === 'current');
     const fallback = steps.findIndex((step) => step.id === 'fallback');

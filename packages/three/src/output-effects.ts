@@ -1,4 +1,5 @@
 import type { LensEffectsData, LensEffectsSnapshot } from '@forgeax/engine-render';
+import { NoToneMapping, type ToneMapping } from 'three/src/Three.Core.js';
 import { invalid } from './errors';
 
 const CAMERA_TEMPERATURE_MIN = 1000;
@@ -79,4 +80,98 @@ export function resolveThreeOutputEffects(options: ThreeOutputEffectsOptions): T
     ...effects,
     lens: resolveThreeLensEffects(lens),
   };
+}
+
+export interface ContextNodeLike {
+  readonly isContextNode?: boolean;
+  readonly value?: Record<string, unknown> | null;
+  getFlowContextData?(): Record<string, unknown> | null | undefined;
+}
+
+interface RenderOutputNodeLike {
+  readonly isRenderOutputNode?: boolean;
+  /** @internal Three.js compatibility fallback when getToneMapping is absent. */
+  readonly _toneMapping?: ToneMapping | null;
+  readonly outputColorSpace?: string | null;
+  getToneMapping?(): ToneMapping | null | undefined;
+}
+
+const CONTEXT_OUTPUT_PROBE_NODE = { isNode: true };
+const CONTEXT_BUILDER_TONE_MAPPED = { material: { toneMapped: true, premultipliedAlpha: false } };
+const CONTEXT_BUILDER_UNTONED = { material: { toneMapped: false, premultipliedAlpha: false } };
+
+interface ResolvedContextOutput {
+  readonly toneMapping: ToneMapping;
+  readonly outputColorSpace: string;
+  readonly honorMaterialToneMapped: boolean;
+}
+
+/**
+ * Extracts effective output toneMapping and color space from a standard Three.js r187
+ * `renderer.contextNode` (`context({ getOutput: (outputNode, builder) => renderOutput(...) })`).
+ */
+export function resolveContextNodeOutput(
+  contextNode: unknown,
+  fallbackToneMapping: ToneMapping,
+  fallbackColorSpace: string,
+): ResolvedContextOutput {
+  if (contextNode == null || typeof contextNode !== 'object') {
+    return {
+      toneMapping: fallbackToneMapping,
+      outputColorSpace: fallbackColorSpace,
+      honorMaterialToneMapped: false,
+    };
+  }
+  const node = contextNode as ContextNodeLike;
+  const ctxData =
+    typeof node.getFlowContextData === 'function' ? node.getFlowContextData() : node.value;
+  const getOutput = ctxData?.getOutput;
+  if (typeof getOutput !== 'function') {
+    return {
+      toneMapping: fallbackToneMapping,
+      outputColorSpace: fallbackColorSpace,
+      honorMaterialToneMapped: false,
+    };
+  }
+  try {
+    const fn = getOutput as (
+      outputNode: unknown,
+      builder: unknown,
+    ) => RenderOutputNodeLike | null | undefined;
+    const mapped = fn(CONTEXT_OUTPUT_PROBE_NODE, CONTEXT_BUILDER_TONE_MAPPED);
+    if (mapped == null || mapped.isRenderOutputNode !== true) {
+      return {
+        toneMapping: fallbackToneMapping,
+        outputColorSpace: fallbackColorSpace,
+        honorMaterialToneMapped: false,
+      };
+    }
+    const rawTm =
+      typeof mapped.getToneMapping === 'function' ? mapped.getToneMapping() : mapped._toneMapping;
+    const toneMapping: ToneMapping = typeof rawTm === 'number' ? rawTm : fallbackToneMapping;
+    const outputColorSpace =
+      typeof mapped.outputColorSpace === 'string' && mapped.outputColorSpace.length > 0
+        ? mapped.outputColorSpace
+        : fallbackColorSpace;
+    let honorMaterialToneMapped = false;
+    if (toneMapping !== NoToneMapping) {
+      const untoned = fn(CONTEXT_OUTPUT_PROBE_NODE, CONTEXT_BUILDER_UNTONED);
+      if (untoned != null && untoned.isRenderOutputNode === true) {
+        const untonedTm =
+          typeof untoned.getToneMapping === 'function'
+            ? untoned.getToneMapping()
+            : untoned._toneMapping;
+        if (untonedTm === NoToneMapping) {
+          honorMaterialToneMapped = true;
+        }
+      }
+    }
+    return { toneMapping, outputColorSpace, honorMaterialToneMapped };
+  } catch {
+    return {
+      toneMapping: fallbackToneMapping,
+      outputColorSpace: fallbackColorSpace,
+      honorMaterialToneMapped: false,
+    };
+  }
 }

@@ -1,5 +1,6 @@
 import type { RecordStore } from '@forgeax/engine-platform';
-import { createBrowserSaveRecords } from '@forgeax/engine-platform-browser';
+import { createBrowserSaveRecords } from '@forgeax/engine-platform/browser';
+import { parseToolJsonSchema, type ToolJsonSchema } from '@forgeax/engine-tool-runtime';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { GameProjectionValue } from './game-context';
 
@@ -9,9 +10,17 @@ export interface GameSave {
 }
 
 export interface GameSaveFailure {
-  readonly code: 'invalid-slot' | 'invalid-save' | 'storage-unavailable';
+  /**
+   * `unsupported-version` comes only from a {@link GameSaveFormat}: the stored
+   * save is newer than the format, or older than its first migration.
+   */
+  readonly code: 'invalid-slot' | 'invalid-save' | 'unsupported-version' | 'storage-unavailable';
   readonly slot: string;
   readonly cause?: unknown;
+  /** Stored version, for `unsupported-version`. */
+  readonly version?: number;
+  /** Where the data left the declared shape, for a format's `invalid-save`. */
+  readonly reason?: string;
 }
 
 export interface GameSaves {
@@ -111,4 +120,89 @@ export function createBrowserGameSaves(
   projectId: string,
 ): GameSaves {
   return createRecordGameSaves(createBrowserSaveRecords(readFactory, projectId));
+}
+
+/** Upgrades the data of one stored version to the next version. */
+export type GameSaveMigration = (data: GameProjectionValue) => GameProjectionValue;
+
+export interface GameSaveFormatOptions {
+  /** Version written by this build of the game; a positive integer. */
+  readonly version: number;
+  /** Shape of the current version's data, in the JSON Schema subset tools use. */
+  readonly schema: ToolJsonSchema;
+  /**
+   * `migrations[n]` upgrades version `n` data to version `n + 1`. The entries
+   * must run without a gap from the oldest supported version to `version - 1`.
+   */
+  readonly migrations?: Readonly<Record<number, GameSaveMigration>>;
+}
+
+/** One save shape of a game: what it writes now and which older versions it still reads. */
+export interface GameSaveFormat<Data> {
+  readonly version: number;
+  /**
+   * Read a slot as current-version data. Older supported versions are upgraded in
+   * memory; the slot is rewritten only by the next `write`.
+   */
+  read(saves: GameSaves, slot: string): Promise<Result<Data | null, GameSaveFailure>>;
+  /** Write current-version data. Data outside the declared shape is refused. */
+  write(saves: GameSaves, slot: string, data: Data): Promise<Result<void, GameSaveFailure>>;
+}
+
+/**
+ * Declare a save shape once and read or write it through `GameHost.saves`.
+ *
+ * ```ts
+ * const Progress = defineGameSaveFormat<{ level: number; coins: number }>({
+ *   version: 2,
+ *   schema: {
+ *     type: 'object',
+ *     required: ['level', 'coins'],
+ *     properties: { level: { type: 'integer', minimum: 1 }, coins: { type: 'integer', minimum: 0 } },
+ *   },
+ *   migrations: { 1: (old) => ({ ...(old as { level: number }), coins: 0 }) },
+ * });
+ * const loaded = await Progress.read(host.saves, 'progress');
+ * ```
+ */
+export function defineGameSaveFormat<Data>(options: GameSaveFormatOptions): GameSaveFormat<Data> {
+  const { version, schema } = options;
+  const migrations = options.migrations ?? {};
+  if (!Number.isSafeInteger(version) || version < 1)
+    throw new RangeError('A game save format version must be a positive integer');
+  const declared = Object.keys(migrations).map(Number);
+  if (declared.some((from) => !Number.isSafeInteger(from) || from < 1 || from >= version))
+    throw new RangeError(`Game save migrations must start from versions 1 to ${version - 1}`);
+  const oldest = declared.length === 0 ? version : Math.min(...declared);
+  for (let from = oldest; from < version; from++)
+    if (typeof migrations[from] !== 'function')
+      throw new RangeError(`Game save format ${version} has no migration from version ${from}`);
+  const check = (data: unknown) => parseToolJsonSchema<Data>(data, schema);
+  return {
+    version,
+    async read(saves, slot) {
+      const stored = await saves.read(slot);
+      if (!stored.ok) return stored;
+      if (stored.value === null) return ok(null);
+      const from = stored.value.version;
+      if (from > version || from < oldest)
+        return err({ code: 'unsupported-version', slot, version: from });
+      let data = stored.value.data;
+      try {
+        for (let step = from; step < version; step++)
+          data = (migrations[step] as GameSaveMigration)(data);
+      } catch (cause) {
+        return err({ code: 'invalid-save', slot, version: from, cause });
+      }
+      const parsed = check(data);
+      return parsed.ok
+        ? ok(parsed.value)
+        : err({ code: 'invalid-save', slot, version: from, reason: parsed.error });
+    },
+    async write(saves, slot, data) {
+      const parsed = check(data);
+      if (!parsed.ok) return err({ code: 'invalid-save', slot, reason: parsed.error });
+      return saves.write(slot, { version, data: data as GameProjectionValue });
+    },
+  };
 }

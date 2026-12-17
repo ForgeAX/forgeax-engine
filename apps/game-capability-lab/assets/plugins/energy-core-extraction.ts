@@ -19,8 +19,7 @@ import {
 } from '@forgeax/engine-physics';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { Name, Transform } from '@forgeax/engine-scene';
-import { inState } from '@forgeax/engine-state';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 
 const CORE_SENSOR_RADIUS = 0.58;
 const BEACON_SENSOR_RADIUS = 0.9;
@@ -327,7 +326,7 @@ export function createEnergyCoreExtraction(
       physics = ctx.physics;
       const systemToken1 = defineSystem({ sets: [GameEnergyCoreExtractionOrder],
         name: 'game-energy-core-extraction',
-        runIf: inState(GameState, 'Play'),
+        runIf: isPlaying,
         after: [PhysicsCollisionSync, GamePlayerMovementOrder, GameHealthPickupCollectionOrder],
         before: [GameCounterattackOrder],
         queries: [],

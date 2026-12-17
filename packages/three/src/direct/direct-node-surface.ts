@@ -1,8 +1,13 @@
+import { time as tslTimeNode } from 'three/src/Three.TSL.js';
 // Compiles Three.js r187 TSL materials (NodeMaterial subclasses AND standard materials with
 // authored TSL roots) into 4-BGL WGSL shaders for RenderKernel's `KernelStandardSceneRenderer`
 // using Three.js's official `WGSLNodeBuilder` as the single TSL -> WGSL authority.
 
 import {
+  buildForwardDepthPrepassCustomWgsl,
+  buildForwardScreenShadowReceiverWgsl,
+  buildKernel4BglCustomDeferredGbufferWgsl,
+  buildKernel4BglCustomGBufferWgsl,
   buildKernel4BglCustomShadowWgsl,
   buildKernel4BglCustomSurfaceWgsl,
   type Kernel4BglCustomVarying,
@@ -10,30 +15,64 @@ import {
 } from '@forgeax/engine-render-kernel';
 import { MeshBasicNodeMaterial } from 'three/src/materials/nodes/NodeMaterials.js';
 import NodeFrame from 'three/src/nodes/core/NodeFrame.js';
-import WGSLNodeBuilder from 'three/src/renderers/webgpu/nodes/WGSLNodeBuilder.js';
 import {
   type BufferGeometry,
-  type Camera,
   type Material,
   Mesh,
   type Object3D,
-  PerspectiveCamera,
-  Scene,
+  type PerspectiveCamera,
+  type Scene,
   type Texture,
 } from 'three/src/Three.Core.js';
-import {
-  cameraViewMatrix,
-  float,
-  outputStruct,
-  time as tslTimeNode,
-  vec4,
-} from 'three/src/Three.TSL.js';
 import { type DirectCompatibilityLedger, describeThreeOwner } from './direct-compat-ledger';
+import {
+  type CompiledCustomLightingModel,
+  compileCustomLightingModel,
+} from './direct-node-surface-lighting';
+import { compileFlatUniformPlan } from './direct-node-surface-packer';
+import {
+  type AuthoredSlotMap,
+  applyReceivedShadowWgslHook,
+  buildActiveFloatRanges,
+  buildAuthoredSlotLayout,
+  buildCastShadowSlotWgsl,
+  buildFsSpecularOverrideWgsl,
+  buildFsSurfaceAssignments,
+  buildNodeSlotFinishLightingWgsl,
+  buildNodeSlotIndirectLightingWgsl,
+  collectModelScopeMap,
+  collectObjectReferenceMap,
+  copyBaseMaterialProps,
+  DIRECT_SURFACE_ROOTS,
+  detectCustomMaterialHooks,
+  emitObjectRefRead,
+  FORGEAX_IRIDESCENCE_HELPER_WGSL,
+  getFallbackSceneAndCamera,
+  isModelTransformNode,
+  snapshotSurfaceRoots,
+  uniformItemFloatCount,
+} from './direct-node-surface-slots';
+import {
+  buildTslTemplateWalk,
+  cacheCompiledTslPlan,
+  clearDirectNodeSurfaceTemplateCache,
+  getDirectNodeSurfaceTemplateCacheStats,
+  recordTslTemplateMiss,
+  tryInstantiateCachedTslPlan,
+} from './direct-node-surface-template';
+import {
+  type DirectTslTemplateStore,
+  flushDirectTslTemplateDiskCache,
+  getDirectTslDiskCacheStats,
+  setDirectTslTemplateStore,
+} from './direct-tsl-disk-cache';
 import {
   buildCompileProxyGeometry,
   computeGeometryAttrSignature,
+  createConcreteWgslNodeBuilder,
   createThreeWgslBuilderHost,
-  type DirectWgslNodeBuilderLike,
+  foldConstantScreenDerivativesInWgsl,
+  restoreStandardZInWgsl,
   splitTopLevelWgslDecls,
   type ThreeBindGroupLike,
   type ThreeBindingLike,
@@ -41,9 +80,11 @@ import {
   type ThreeWgslBuilderHost,
 } from './direct-tsl-wgsl-host';
 
+const DIRECT_TSL_CMP_SAMPLERS: ReadonlySet<string> = new Set(['s_tsl_cmp']);
+
 export type DirectTextureSlotIndex = number;
 
-const SLOT_TEXTURE_IDENTS = [
+export const SLOT_TEXTURE_IDENTS = [
   't_albedo',
   't_normal',
   't_metallic_roughness',
@@ -51,24 +92,12 @@ const SLOT_TEXTURE_IDENTS = [
   't_occlusion',
 ] as const;
 
+function wgslIdentForSlot(slot: number): string {
+  return slot < 5 ? (SLOT_TEXTURE_IDENTS[slot] as string) : `t_tsl_${slot}`;
+}
+
 const STANDARD_SLOT_BINDINGS = [1, 3, 4, 5, 6] as const;
 const MAX_CUSTOM_TEXTURE_SLOTS = 14;
-
-export const DIRECT_SURFACE_ROOTS = [
-  'colorNode',
-  'opacityNode',
-  'alphaTestNode',
-  'normalNode',
-  'roughnessNode',
-  'metalnessNode',
-  'emissiveNode',
-  'aoNode',
-  'positionNode',
-  'castShadowNode',
-  'mrtNode',
-  'fragmentNode',
-  'outputNode',
-] as const;
 
 const ALLOWED_VERTEX_ATTRS = new Set(['position', 'normal', 'uv', 'tangent', 'color']);
 const MAX_EXTRA_VEC4 = 1024;
@@ -99,6 +128,7 @@ export interface DirectNodeSurfaceTextureBinding {
   readonly textureNode?: { readonly value?: unknown } | undefined;
   readonly materialRef?: DirectMaterialRefBinding | undefined;
   readonly reflectorBase?: DirectReflectorBaseLike | undefined;
+  readonly viewportKind?: 'depth' | 'color' | undefined;
 }
 
 export interface DirectNodeSurfaceStorageBinding {
@@ -119,7 +149,7 @@ export interface DirectCustomAttrBinding {
   readonly slots: readonly DirectCustomAttrSlot[];
 }
 
-interface MaterialUniformSource {
+export interface MaterialUniformSource {
   readonly kind: 'uniforms-group' | 'uniform-buffer';
   readonly raw: ThreeBindingLike;
   readonly baseFloatOffset: number;
@@ -131,7 +161,7 @@ interface MaterialUniformSource {
   cachedF32?: Float32Array | undefined;
 }
 
-type FlatUniformValueKind =
+export type FlatUniformValueKind =
   | 'float'
   | 'int'
   | 'uint'
@@ -148,9 +178,9 @@ type FlatUniformValueKind =
   | 'mat3'
   | 'mat4';
 
-type FlatCameraMatrixProp = 'matrixWorldInverse' | 'projectionMatrix' | 'matrixWorld';
+export type FlatCameraMatrixProp = 'matrixWorldInverse' | 'projectionMatrix' | 'matrixWorld';
 
-type FlatUniformSource =
+export type FlatUniformSource =
   | { readonly kind: 'uniform-node'; readonly node: { readonly value?: unknown } }
   | { readonly kind: 'frame-time' }
   | { readonly kind: 'camera-matrix'; readonly prop: FlatCameraMatrixProp }
@@ -169,16 +199,50 @@ type FlatUniformSource =
       readonly properties: readonly string[];
     };
 
-interface FlatUniformReader {
+export interface FlatUniformReader {
   readonly dstOffset: number;
   readonly endOffset: number;
   readonly valueKind: FlatUniformValueKind;
   readonly source: FlatUniformSource;
 }
 
-interface FlatUniformPlan {
+export interface UniqueFlatUniformNode {
+  readonly node: { readonly value?: unknown };
+  readonly valueKind: FlatUniformValueKind;
+}
+
+export interface TrackedUniformNode {
+  readonly node: { readonly value?: unknown };
+  readonly valueKind: FlatUniformValueKind;
+  readonly snapshot: Float32Array;
+  lastPolledEpoch: number;
+  lastChangedEpoch: number;
+}
+
+export const FLAT_DYN_UNIFORM_NODE = 1;
+export const FLAT_DYN_FRAME_TIME = 2;
+export const FLAT_DYN_CAMERA_MATRIX = 4;
+export const FLAT_DYN_OBJECT_REF = 8;
+export const FLAT_DYN_UPDATE_NODES = 16;
+export const FLAT_DYN_AUX_READERS = 32;
+export const FLAT_DYN_AUX_TEX_ONLY = 64;
+
+export interface FlatUniformPlan {
   readonly updateNodes: readonly unknown[];
   readonly readers: readonly FlatUniformReader[];
+  readonly readerOps?: Uint8Array | undefined;
+  readonly dynamicReaders?: readonly FlatUniformReader[] | undefined;
+  readonly dynamicReaderOps?: Uint8Array | undefined;
+  readonly auxReaders?: readonly FlatUniformReader[] | undefined;
+  readonly auxReaderOps?: Uint8Array | undefined;
+  readonly uniqueUniformNodes?: readonly UniqueFlatUniformNode[] | undefined;
+  readonly dynamicKindMask?: number | undefined;
+}
+
+export interface DirectNodeSurfaceSamplerBinding {
+  readonly group1Binding: number;
+  readonly texSlot: number;
+  readonly visibility: 'vertex' | 'fragment' | 'vertex-fragment';
 }
 
 export interface DirectNodeSurfacePlan {
@@ -188,14 +252,29 @@ export interface DirectNodeSurfacePlan {
   readonly shadowShaderKey?: string | undefined;
   readonly shadowWgsl?: string | undefined;
   readonly shadowHasFragment?: boolean | undefined;
+  readonly gbufferShaderKey?: string | undefined;
+  readonly gbufferWgsl?: string | undefined;
+  readonly deferredGbufferShaderKey?: string | undefined;
+  readonly deferredGbufferWgsl?: string | undefined;
+  readonly screenShadowShaderKey?: string | undefined;
+  readonly screenShadowWgsl?: string | undefined;
+  readonly depthPrepassShaderKey?: string | undefined;
+  readonly depthPrepassWgsl?: string | undefined;
+  readonly forwardOnlyInDeferred?: boolean | undefined;
+  readonly hasNodeTransmission?: boolean | undefined;
   readonly extraVec4Count: number;
   readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
   readonly textureBindings: readonly DirectNodeSurfaceTextureBinding[];
   readonly maxTextureSlot: number;
+  readonly primarySamplerSlot?: number | undefined;
+  readonly extraSamplerBindings?: readonly DirectNodeSurfaceSamplerBinding[] | undefined;
   readonly storageBindings: readonly DirectNodeSurfaceStorageBinding[];
   readonly customInstAttrBinding?: DirectCustomAttrBinding | undefined;
   readonly customVertAttrBinding?: DirectCustomAttrBinding | undefined;
   readonly reflectors: readonly DirectReflectorBaseLike[];
+  readonly usesViewportDepth?: boolean | undefined;
+  readonly usesViewportColor?: boolean | undefined;
+  readonly lightsOverrideExtraSlot?: number | undefined;
   readonly objectRefProp?: string | undefined;
   readonly usesFrameTime: boolean;
   readonly usesCamera: boolean;
@@ -218,27 +297,12 @@ interface ThreeUniformNodeLike {
   readonly name?: string;
 }
 
-interface ThreeUniformItemLike {
+export interface ThreeUniformItemLike {
   readonly name: string;
   readonly offset: number;
   readonly node?: ThreeUniformNodeLike;
   readonly nodeUniform?: { readonly node?: ThreeUniformNodeLike };
   getType(): string;
-}
-
-let sharedFallbackScene: Scene | undefined;
-let sharedFallbackCamera: PerspectiveCamera | undefined;
-
-function getFallbackSceneAndCamera(): {
-  readonly scene: Scene;
-  readonly camera: PerspectiveCamera;
-} {
-  if (sharedFallbackScene === undefined) sharedFallbackScene = new Scene();
-  if (sharedFallbackCamera === undefined) {
-    sharedFallbackCamera = new PerspectiveCamera(60, 16 / 9, 0.1, 1000);
-    sharedFallbackCamera.updateMatrixWorld();
-  }
-  return { scene: sharedFallbackScene, camera: sharedFallbackCamera };
 }
 
 function getReflectorBase(node: unknown): DirectReflectorBaseLike | undefined {
@@ -259,26 +323,27 @@ function getReflectorBase(node: unknown): DirectReflectorBaseLike | undefined {
 export function hasAuthoredSurfaceNodes(material: Material): boolean {
   const rec = material as unknown as Record<string, unknown>;
   for (let i = 0; i < DIRECT_SURFACE_ROOTS.length; i++) {
-    const val = rec[DIRECT_SURFACE_ROOTS[i] as string];
-    if (val !== null && val !== undefined) return true;
+    if (rec[DIRECT_SURFACE_ROOTS[i] as string] != null) return true;
   }
-  return false;
-}
-
-export function snapshotSurfaceRoots(material: Material): readonly unknown[] {
-  const rec = material as unknown as Record<string, unknown>;
-  return DIRECT_SURFACE_ROOTS.map((r) => rec[r]);
+  const hooks = detectCustomMaterialHooks(material);
+  return hooks.hasCustomSpecular || hooks.hasCustomVariants || hooks.hasCustomLightingModel;
 }
 
 export function surfaceRootsMatchSnapshot(
   material: Material,
   snapshot: readonly unknown[],
 ): boolean {
+  if (snapshot.length !== DIRECT_SURFACE_ROOTS.length + 3) return false;
   const rec = material as unknown as Record<string, unknown>;
   for (let i = 0; i < DIRECT_SURFACE_ROOTS.length; i++) {
     if (rec[DIRECT_SURFACE_ROOTS[i] as string] !== snapshot[i]) return false;
   }
-  return true;
+  const offset = DIRECT_SURFACE_ROOTS.length;
+  return (
+    (rec.transparent === true) === snapshot[offset] &&
+    Number(rec.alphaTest ?? 0) > 0 === snapshot[offset + 1] &&
+    (rec.alphaHash === true) === snapshot[offset + 2]
+  );
 }
 
 function hashString(text: string): string {
@@ -290,220 +355,6 @@ function hashString(text: string): string {
     h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
   }
   return `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
-}
-
-interface AuthoredSlotMap {
-  readonly unlit: boolean;
-  readonly hasColor: boolean;
-  readonly hasOpacity: boolean;
-  readonly hasNormal: boolean;
-  readonly hasPbr: boolean;
-  readonly hasRoughness: boolean;
-  readonly hasMetalness: boolean;
-  readonly hasAo: boolean;
-  readonly hasAlphaTest: boolean;
-  readonly hasEmissive: boolean;
-  readonly hasPosition: boolean;
-  readonly hasCastShadow: boolean;
-  readonly hasCustomFrag: boolean;
-  readonly colorSlot: number;
-  readonly normalSlot: number;
-  readonly pbrSlot: number;
-  readonly emissiveSlot: number;
-  readonly castShadowSlot: number;
-  readonly fragmentNode: unknown;
-}
-
-function copyBaseMaterialProps(src: Material, dst: MeshBasicNodeMaterial): void {
-  const s = src as unknown as Record<string, unknown>;
-  const d = dst as unknown as Record<string, unknown>;
-  const keys = [
-    'color',
-    'opacity',
-    'alphaTest',
-    'roughness',
-    'metalness',
-    'emissive',
-    'emissiveIntensity',
-    'map',
-    'normalMap',
-    'roughnessMap',
-    'metalnessMap',
-    'emissiveMap',
-    'aoMap',
-    'side',
-    'vertexColors',
-    'transparent',
-    'fog',
-  ];
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i] as string;
-    if (s[k] !== undefined) d[k] = s[k];
-  }
-}
-
-function buildColorSlotNode(
-  rec: Record<string, unknown>,
-  hasColor: boolean,
-  hasOpacity: boolean,
-): unknown {
-  if (hasColor && hasOpacity) {
-    const col = vec4(rec.colorNode as never) as unknown as {
-      readonly xyz: unknown;
-      readonly w: { mul(rhs: unknown): unknown };
-    };
-    return vec4(col.xyz as never, col.w.mul(float(rec.opacityNode as never)) as never);
-  }
-  if (hasColor) return vec4(rec.colorNode as never);
-  return vec4(1.0, 1.0, 1.0, float(rec.opacityNode as never));
-}
-
-function buildPbrSlotNode(
-  rec: Record<string, unknown>,
-  flags: {
-    readonly hasRoughness: boolean;
-    readonly hasMetalness: boolean;
-    readonly hasAo: boolean;
-    readonly hasAlphaTest: boolean;
-  },
-): unknown {
-  return vec4(
-    flags.hasRoughness ? float(rec.roughnessNode as never) : float(-1.0),
-    flags.hasMetalness ? float(rec.metalnessNode as never) : float(-1.0),
-    flags.hasAo ? float(rec.aoNode as never) : float(-1.0),
-    flags.hasAlphaTest ? float(rec.alphaTestNode as never) : float(-1.0),
-  );
-}
-
-function extractMrtOutputNodes(rec: Record<string, unknown>): Record<string, unknown> | undefined {
-  const mrtObj = rec.mrtNode as
-    | { readonly outputNodes?: Record<string, unknown> }
-    | null
-    | undefined;
-  if (mrtObj == null || typeof mrtObj !== 'object') return undefined;
-  const out = mrtObj.outputNodes;
-  return out != null && typeof out === 'object' ? out : undefined;
-}
-
-function resolveEffectiveSurfaceRec(rec: Record<string, unknown>): Record<string, unknown> {
-  const mrtOut = extractMrtOutputNodes(rec);
-  if (mrtOut === undefined) return rec;
-  return {
-    ...rec,
-    colorNode: rec.colorNode ?? mrtOut.output ?? mrtOut.diffuseColor,
-    normalNode: rec.normalNode ?? mrtOut.normal,
-    roughnessNode: rec.roughnessNode ?? mrtOut.roughness,
-    metalnessNode: rec.metalnessNode ?? mrtOut.metalness,
-    emissiveNode: rec.emissiveNode ?? mrtOut.emissive,
-  };
-}
-
-function buildAuthoredSlotLayout(material: Material): AuthoredSlotMap {
-  const rec = material as unknown as Record<string, unknown>;
-  const customFrag = rec.fragmentNode ?? rec.outputNode;
-  const hasPosition = rec.positionNode != null;
-  const hasCastShadow = rec.castShadowNode != null;
-
-  if (customFrag != null) {
-    const members: unknown[] = [vec4(customFrag as never)];
-    let castShadowSlot = -1;
-    if (hasCastShadow) {
-      castShadowSlot = members.length;
-      members.push(vec4(rec.castShadowNode as never));
-    }
-    return {
-      unlit: true,
-      hasColor: true,
-      hasOpacity: true,
-      hasNormal: false,
-      hasPbr: false,
-      hasRoughness: false,
-      hasMetalness: false,
-      hasAo: false,
-      hasAlphaTest: false,
-      hasEmissive: false,
-      hasPosition,
-      hasCastShadow,
-      hasCustomFrag: true,
-      colorSlot: 0,
-      normalSlot: -1,
-      pbrSlot: -1,
-      emissiveSlot: -1,
-      castShadowSlot,
-      fragmentNode: outputStruct(...(members as [never, ...never[]])),
-    };
-  }
-
-  const effectiveRec = resolveEffectiveSurfaceRec(rec);
-  const hasColor = effectiveRec.colorNode != null;
-  const hasOpacity = effectiveRec.opacityNode != null;
-  const hasNormal = effectiveRec.normalNode != null;
-  const hasRoughness = effectiveRec.roughnessNode != null;
-  const hasMetalness = effectiveRec.metalnessNode != null;
-  const hasAo = effectiveRec.aoNode != null;
-  const hasAlphaTest = effectiveRec.alphaTestNode != null;
-  const hasPbr = hasRoughness || hasMetalness || hasAo || hasAlphaTest;
-  const hasEmissive = effectiveRec.emissiveNode != null;
-
-  const members: unknown[] = [];
-  let colorSlot = -1;
-  let normalSlot = -1;
-  let pbrSlot = -1;
-  let emissiveSlot = -1;
-  let castShadowSlot = -1;
-
-  if (hasColor || hasOpacity) {
-    colorSlot = members.length;
-    members.push(buildColorSlotNode(effectiveRec, hasColor, hasOpacity));
-  }
-  if (hasNormal) {
-    normalSlot = members.length;
-    const worldN = (
-      vec4(effectiveRec.normalNode as never, 0.0).mul(cameraViewMatrix) as unknown as {
-        xyz: { normalize(): unknown };
-      }
-    ).xyz.normalize();
-    members.push(vec4(worldN as never, 0.0));
-  }
-  if (hasPbr) {
-    pbrSlot = members.length;
-    members.push(
-      buildPbrSlotNode(effectiveRec, { hasRoughness, hasMetalness, hasAo, hasAlphaTest }),
-    );
-  }
-  if (hasEmissive) {
-    emissiveSlot = members.length;
-    members.push(
-      vec4((vec4(effectiveRec.emissiveNode as never) as { xyz: unknown }).xyz as never, 1.0),
-    );
-  }
-  if (hasCastShadow) {
-    castShadowSlot = members.length;
-    members.push(vec4(rec.castShadowNode as never));
-  }
-  if (members.length === 0) members.push(vec4(1.0, 1.0, 1.0, 1.0));
-
-  return {
-    unlit: material.type === 'MeshBasicMaterial' || material.type === 'MeshBasicNodeMaterial',
-    hasColor,
-    hasOpacity,
-    hasNormal,
-    hasPbr,
-    hasRoughness,
-    hasMetalness,
-    hasAo,
-    hasAlphaTest,
-    hasEmissive,
-    hasPosition,
-    hasCastShadow,
-    hasCustomFrag: false,
-    colorSlot,
-    normalSlot,
-    pbrSlot,
-    emissiveSlot,
-    castShadowSlot,
-    fragmentNode: outputStruct(...(members as [never, ...never[]])),
-  };
 }
 
 function emitScalarOrVecUniformRead(t: string, slot: number, lane: number): string | undefined {
@@ -610,7 +461,7 @@ function collectUniformBufferArrays(
   }
 }
 
-function extractDeclarations(vsWgsl: string, fsWgsl: string): ExtractedDeclarations {
+export function extractDeclarations(vsWgsl: string, fsWgsl: string): ExtractedDeclarations {
   const structs = new Map<string, string>();
   const privVars = new Map<string, string>();
   const helperFns = new Map<string, string>();
@@ -668,6 +519,7 @@ interface MutableTexSlot {
   readonly textureNode?: { readonly value?: unknown } | undefined;
   readonly materialRef?: DirectMaterialRefBinding | undefined;
   readonly reflectorBase?: DirectReflectorBaseLike | undefined;
+  readonly viewportKind?: 'depth' | 'color' | undefined;
 }
 
 interface MutableStorageSlot {
@@ -679,10 +531,20 @@ interface MutableStorageSlot {
   readonly name: string;
 }
 
+interface MutableSamplerSlot {
+  readonly group1Binding: number;
+  readonly ident: string;
+  readonly texSlot: number;
+  visibility: StageVis;
+}
+
 interface MappedResourcesResult {
   readonly textureBindings: readonly DirectNodeSurfaceTextureBinding[];
   readonly textureUniformSources: ReadonlyMap<object, FlatUniformSource>;
   readonly maxTextureSlot: number;
+  readonly hijackedStdSlots: readonly [boolean, boolean, boolean, boolean, boolean];
+  readonly primarySamplerSlot?: number | undefined;
+  readonly extraSamplerBindings?: readonly DirectNodeSurfaceSamplerBinding[] | undefined;
   readonly storageBindings: readonly DirectNodeSurfaceStorageBinding[];
   readonly customInstAttrBinding?: DirectCustomAttrBinding | undefined;
   readonly customVertAttrBinding?: DirectCustomAttrBinding | undefined;
@@ -697,11 +559,15 @@ interface ResourceMapState {
   nextExtraSlot: number;
   nextExtraBinding: number;
   anyVertexSampler: boolean;
+  primarySamplerKey: string | undefined;
+  primarySamplerSlot: number;
   cmpSamplerBinding: number;
   cmpSamplerVis: StageVis;
   readonly usedStdSlots: [boolean, boolean, boolean, boolean, boolean];
   readonly reservedStdSlots: readonly [boolean, boolean, boolean, boolean, boolean];
   readonly texSlots: MutableTexSlot[];
+  readonly extraSamplerSlots: MutableSamplerSlot[];
+  readonly samplerByKey: Map<string, MutableSamplerSlot>;
   readonly storageSlots: MutableStorageSlot[];
   readonly reflectors: DirectReflectorBaseLike[];
   readonly identRewrites: [string, string][];
@@ -761,6 +627,84 @@ function mergeExistingTextureSlot(
   return existing;
 }
 
+function assignNewTextureSlot(
+  state: ResourceMapState,
+  wgslType: SupportedTexWgslType,
+): { readonly slot: number; readonly group1Binding: number; readonly ident: string } {
+  const freeStdSlot = wgslType === 'texture_2d<f32>' ? claimFreeStandardSlot(state) : -1;
+  if (freeStdSlot >= 0) {
+    return {
+      slot: freeStdSlot,
+      group1Binding: STANDARD_SLOT_BINDINGS[freeStdSlot] as number,
+      ident: SLOT_TEXTURE_IDENTS[freeStdSlot] as string,
+    };
+  }
+  const slot = state.nextExtraSlot++;
+  if (slot >= MAX_CUSTOM_TEXTURE_SLOTS) {
+    throw new Error(`exceeded ${MAX_CUSTOM_TEXTURE_SLOTS} direct TSL texture slots`);
+  }
+  return {
+    slot,
+    group1Binding: state.nextExtraBinding++,
+    ident: `t_tsl_${slot}`,
+  };
+}
+
+function registerNewTextureSlot(
+  state: ResourceMapState,
+  varName: string,
+  rec: MutableTexSlot,
+  refl: DirectReflectorBaseLike | undefined,
+  allowTexDedup: boolean,
+  tex: Texture | undefined,
+): void {
+  state.texSlots.push(rec);
+  state.slotByVar.set(varName, rec);
+  if (refl !== undefined) {
+    state.slotByReflector.set(refl, rec);
+    if (!state.reflectors.includes(refl)) state.reflectors.push(refl);
+  } else if (allowTexDedup && tex !== undefined) {
+    state.slotByTex.set(tex, rec);
+  }
+}
+
+function resolveViewportTextureKind(
+  texNode: unknown,
+  tex: Texture | undefined,
+): 'depth' | 'color' | undefined {
+  if (tex === undefined) return undefined;
+  const n = texNode as
+    | {
+        readonly isOutputTextureNode?: boolean;
+        readonly isViewportSharedTextureNode?: boolean;
+        readonly isViewportTextureNode?: boolean;
+        readonly referenceNode?: {
+          readonly isOutputTextureNode?: boolean;
+          readonly isViewportSharedTextureNode?: boolean;
+          readonly isViewportTextureNode?: boolean;
+        } | null;
+      }
+    | null
+    | undefined;
+  const isViewportNode =
+    n?.isOutputTextureNode === true ||
+    n?.isViewportSharedTextureNode === true ||
+    n?.isViewportTextureNode === true ||
+    n?.referenceNode?.isOutputTextureNode === true ||
+    n?.referenceNode?.isViewportSharedTextureNode === true ||
+    n?.referenceNode?.isViewportTextureNode === true;
+  if (!isViewportNode) return undefined;
+  if ((tex as Texture & { readonly isDepthTexture?: boolean }).isDepthTexture === true) {
+    return 'depth';
+  }
+  if (
+    (tex as Texture & { readonly isFramebufferTexture?: boolean }).isFramebufferTexture === true
+  ) {
+    return 'color';
+  }
+  return undefined;
+}
+
 function allocTextureSlot(
   state: ResourceMapState,
   varName: string,
@@ -768,36 +712,25 @@ function allocTextureSlot(
   stage: 'vertex' | 'fragment',
   raw: ThreeBindingLike,
 ): MutableTexSlot {
-  const texNode = raw.textureNode as { readonly value?: unknown } | undefined;
+  const texNode = raw.textureNode as
+    | { readonly value?: unknown; readonly mergeable?: boolean }
+    | undefined;
   const refl = getReflectorBase(texNode);
   const matRef =
     refl === undefined
       ? resolveMaterialRefForTexNode(texNode, state.materialRefByTexNode)
       : undefined;
+  const allowTexDedup = matRef === undefined && texNode?.mergeable !== false;
   const tex = raw.texture;
+  const viewportKind = resolveViewportTextureKind(texNode, tex);
   const existing =
     (refl !== undefined ? state.slotByReflector.get(refl) : undefined) ??
-    (tex !== undefined ? state.slotByTex.get(tex) : undefined) ??
+    (allowTexDedup && tex !== undefined ? state.slotByTex.get(tex) : undefined) ??
     state.slotByVar.get(varName);
   if (existing !== undefined && existing.wgslType === wgslType) {
     return mergeExistingTextureSlot(existing, varName, stage, texNode);
   }
-  const freeStdSlot = wgslType === 'texture_2d<f32>' ? claimFreeStandardSlot(state) : -1;
-  let slot: number;
-  let group1Binding: number;
-  let ident: string;
-  if (freeStdSlot >= 0) {
-    slot = freeStdSlot;
-    group1Binding = STANDARD_SLOT_BINDINGS[slot] as number;
-    ident = SLOT_TEXTURE_IDENTS[slot] as string;
-  } else {
-    slot = state.nextExtraSlot++;
-    if (slot >= MAX_CUSTOM_TEXTURE_SLOTS) {
-      throw new Error(`exceeded ${MAX_CUSTOM_TEXTURE_SLOTS} direct TSL texture slots`);
-    }
-    group1Binding = state.nextExtraBinding++;
-    ident = `t_tsl_${slot}`;
-  }
+  const { slot, group1Binding, ident } = assignNewTextureSlot(state, wgslType);
   const rec: MutableTexSlot = {
     slot,
     group1Binding,
@@ -813,19 +746,89 @@ function allocTextureSlot(
         ? {}
         : { textureNode: texNode }),
     ...(refl === undefined ? {} : { reflectorBase: refl }),
+    ...(viewportKind === undefined ? {} : { viewportKind }),
   };
-  state.texSlots.push(rec);
-  state.slotByVar.set(varName, rec);
-  if (refl !== undefined) {
-    state.slotByReflector.set(refl, rec);
-    if (!state.reflectors.includes(refl)) state.reflectors.push(refl);
-  } else if (tex !== undefined) {
-    state.slotByTex.set(tex, rec);
-  }
+  registerNewTextureSlot(state, varName, rec, refl, allowTexDedup, tex);
   return rec;
 }
 
-function scanStageTextureAndSamplerDecls(
+function findTexSlotForSampler(
+  state: ResourceMapState,
+  varName: string,
+  raw: ThreeBindingLike,
+): MutableTexSlot | undefined {
+  const texNode = raw.textureNode as object | undefined;
+  if (texNode !== undefined) {
+    for (let i = 0; i < state.texSlots.length; i++) {
+      const s = state.texSlots[i] as MutableTexSlot;
+      if (s.rawTextureNodes.includes(texNode)) return s;
+    }
+  }
+  if (varName.endsWith('_sampler')) {
+    const baseName = varName.slice(0, -'_sampler'.length);
+    const byName = state.slotByVar.get(baseName);
+    if (byName !== undefined) return byName;
+  }
+  const tex = raw.texture;
+  if (tex !== undefined) {
+    for (let i = 0; i < state.texSlots.length; i++) {
+      const s = state.texSlots[i] as MutableTexSlot;
+      if (s.texture === tex) return s;
+    }
+  }
+  return undefined;
+}
+
+function buildSamplerDedupeKey(
+  raw: ThreeBindingLike,
+  matchedSlot: MutableTexSlot | undefined,
+): string {
+  if (matchedSlot?.materialRef !== undefined) {
+    return `matref:${matchedSlot.slot}`;
+  }
+  const tex = (raw.texture ?? matchedSlot?.texture) as
+    | {
+        readonly wrapS?: number;
+        readonly wrapT?: number;
+        readonly magFilter?: number;
+        readonly minFilter?: number;
+        readonly anisotropy?: number;
+      }
+    | undefined;
+  if (tex !== undefined) {
+    return `cfg:${tex.wrapS ?? 1001}:${tex.wrapT ?? 1001}:${tex.magFilter ?? 1006}:${tex.minFilter ?? 1008}:${tex.anisotropy ?? 1}`;
+  }
+  return 'default';
+}
+
+function scanStageTextureDecls(
+  wgsl: string,
+  stage: 'vertex' | 'fragment',
+  bindGroups: readonly ThreeBindGroupLike[],
+  state: ResourceMapState,
+): void {
+  const declRe =
+    /@binding\(\s*(\d+)\s*\)\s*@group\(\s*(\d+)\s*\)\s*var\s+(\w+)\s*:\s*([\w<>]+)\s*;/g;
+  for (const m of wgsl.matchAll(declRe)) {
+    const raw = bindGroups[Number(m[2])]?.bindings[Number(m[1])];
+    if (raw === undefined) continue;
+    const varName = m[3] as string;
+    const wgslDeclType = m[4] as string;
+    if (!wgslDeclType.startsWith('texture_')) continue;
+    if (
+      wgslDeclType !== 'texture_2d<f32>' &&
+      wgslDeclType !== 'texture_cube<f32>' &&
+      wgslDeclType !== 'texture_2d_array<f32>' &&
+      wgslDeclType !== 'texture_depth_2d'
+    ) {
+      throw new Error(`unsupported texture dimension in 4-BGL surface: ${wgslDeclType}`);
+    }
+    const rec = allocTextureSlot(state, varName, wgslDeclType, stage, raw);
+    state.identRewrites.push([varName, rec.ident]);
+  }
+}
+
+function scanStageSamplerDecls(
   wgsl: string,
   stage: 'vertex' | 'fragment',
   bindGroups: readonly ThreeBindGroupLike[],
@@ -839,8 +842,33 @@ function scanStageTextureAndSamplerDecls(
     const varName = m[3] as string;
     const wgslDeclType = m[4] as string;
     if (wgslDeclType === 'sampler') {
-      if (stage === 'vertex') state.anyVertexSampler = true;
-      state.identRewrites.push([varName, 's_albedo']);
+      const matchedSlot = findTexSlotForSampler(state, varName, raw);
+      const key = buildSamplerDedupeKey(raw, matchedSlot);
+      if (state.primarySamplerKey === undefined || state.primarySamplerKey === key) {
+        state.primarySamplerKey = key;
+        if (state.primarySamplerSlot < 0 && matchedSlot !== undefined) {
+          state.primarySamplerSlot = matchedSlot.slot;
+        }
+        if (stage === 'vertex') state.anyVertexSampler = true;
+        state.identRewrites.push([varName, 's_albedo']);
+      } else {
+        let extra = state.samplerByKey.get(key);
+        if (extra === undefined) {
+          const group1Binding = state.nextExtraBinding++;
+          const ident = `s_tsl_smp_${state.extraSamplerSlots.length}`;
+          extra = {
+            group1Binding,
+            ident,
+            texSlot: matchedSlot?.slot ?? -1,
+            visibility: stage,
+          };
+          state.extraSamplerSlots.push(extra);
+          state.samplerByKey.set(key, extra);
+        } else {
+          extra.visibility = mergeVisibility(extra.visibility, stage);
+        }
+        state.identRewrites.push([varName, extra.ident]);
+      }
       continue;
     }
     if (wgslDeclType === 'sampler_comparison') {
@@ -851,19 +879,7 @@ function scanStageTextureAndSamplerDecls(
         state.cmpSamplerVis = mergeVisibility(state.cmpSamplerVis, stage);
       }
       state.identRewrites.push([varName, 's_tsl_cmp']);
-      continue;
     }
-    if (!wgslDeclType.startsWith('texture_')) continue;
-    if (
-      wgslDeclType !== 'texture_2d<f32>' &&
-      wgslDeclType !== 'texture_cube<f32>' &&
-      wgslDeclType !== 'texture_2d_array<f32>' &&
-      wgslDeclType !== 'texture_depth_2d'
-    ) {
-      throw new Error(`unsupported texture dimension in 4-BGL surface: ${wgslDeclType}`);
-    }
-    const rec = allocTextureSlot(state, varName, wgslDeclType, stage, raw);
-    state.identRewrites.push([varName, rec.ident]);
   }
 }
 
@@ -962,6 +978,7 @@ function buildCustomGroup1Descriptors(
     hasVertexTex ||
     hasExtraTex ||
     state.anyVertexSampler ||
+    state.extraSamplerSlots.length > 0 ||
     state.cmpSamplerBinding >= 0 ||
     state.storageSlots.length > 0 ||
     customInstAttrs.length > 0 ||
@@ -970,6 +987,15 @@ function buildCustomGroup1Descriptors(
 
   const layout = buildBaseGroup1LayoutEntries(state);
   const wgslLines: string[] = [];
+  for (let i = 0; i < state.extraSamplerSlots.length; i++) {
+    const smp = state.extraSamplerSlots[i] as MutableSamplerSlot;
+    layout.push({
+      binding: smp.group1Binding,
+      visibility: smp.visibility,
+      kind: 'sampler-filtering',
+    });
+    wgslLines.push(`@group(1) @binding(${smp.group1Binding}) var ${smp.ident}: sampler;`);
+  }
   if (state.cmpSamplerBinding >= 0) {
     layout.push({
       binding: state.cmpSamplerBinding,
@@ -1080,9 +1106,8 @@ function computeReservedStdTextureSlots(
   return [
     !slots.hasColor && m.map != null,
     !slots.hasNormal && m.normalMap != null,
-    !slots.hasRoughness &&
-      !slots.hasMetalness &&
-      (m.roughnessMap != null || m.metalnessMap != null),
+    (!slots.hasRoughness && m.roughnessMap != null) ||
+      (!slots.hasMetalness && m.metalnessMap != null),
     !slots.hasEmissive && m.emissiveMap != null,
     !slots.hasAo && m.aoMap != null,
   ];
@@ -1130,11 +1155,15 @@ function mapMaterialResources(
     nextExtraSlot: 5,
     nextExtraBinding: 7,
     anyVertexSampler: false,
+    primarySamplerKey: undefined,
+    primarySamplerSlot: -1,
     cmpSamplerBinding: -1,
     cmpSamplerVis: 'fragment',
     usedStdSlots: [false, false, false, false, false],
     reservedStdSlots,
     texSlots: [],
+    extraSamplerSlots: [],
+    samplerByKey: new Map(),
     storageSlots: [],
     reflectors: [],
     identRewrites: [],
@@ -1145,8 +1174,10 @@ function mapMaterialResources(
     hoistedStructNames: new Set(),
     materialRefByTexNode,
   };
-  scanStageTextureAndSamplerDecls(fsWgsl, 'fragment', bindGroups, state);
-  scanStageTextureAndSamplerDecls(vsWgsl, 'vertex', bindGroups, state);
+  scanStageTextureDecls(fsWgsl, 'fragment', bindGroups, state);
+  scanStageTextureDecls(vsWgsl, 'vertex', bindGroups, state);
+  scanStageSamplerDecls(fsWgsl, 'fragment', bindGroups, state);
+  scanStageSamplerDecls(vsWgsl, 'vertex', bindGroups, state);
   scanStageStorageDecls(fsWgsl, 'fragment', bindGroups, state);
   scanStageStorageDecls(vsWgsl, 'vertex', bindGroups, state);
 
@@ -1167,6 +1198,7 @@ function mapMaterialResources(
       ...(t.textureNode === undefined ? {} : { textureNode: t.textureNode }),
       ...(t.materialRef === undefined ? {} : { materialRef: t.materialRef }),
       ...(t.reflectorBase === undefined ? {} : { reflectorBase: t.reflectorBase }),
+      ...(t.viewportKind === undefined ? {} : { viewportKind: t.viewportKind }),
     };
     textureBindings.push(binding);
     registerTextureNodeUniformSources(t.rawTextureNodes, binding, textureUniformSources);
@@ -1177,10 +1209,27 @@ function mapMaterialResources(
     visibility: s.visibility,
     attribute: s.attribute,
   }));
+  const extraSamplerBindings: DirectNodeSurfaceSamplerBinding[] = state.extraSamplerSlots.map(
+    (s) => ({
+      group1Binding: s.group1Binding,
+      texSlot: s.texSlot,
+      visibility: s.visibility,
+    }),
+  );
+  const hijackedStdSlots: readonly [boolean, boolean, boolean, boolean, boolean] = [
+    state.usedStdSlots[0] && !state.reservedStdSlots[0],
+    state.usedStdSlots[1] && !state.reservedStdSlots[1],
+    state.usedStdSlots[2] && !state.reservedStdSlots[2],
+    state.usedStdSlots[3] && !state.reservedStdSlots[3],
+    state.usedStdSlots[4] && !state.reservedStdSlots[4],
+  ];
   return {
     textureBindings,
     textureUniformSources,
     maxTextureSlot,
+    hijackedStdSlots,
+    ...(state.primarySamplerSlot >= 0 ? { primarySamplerSlot: state.primarySamplerSlot } : {}),
+    ...(extraSamplerBindings.length > 0 ? { extraSamplerBindings } : {}),
     storageBindings,
     reflectors: state.reflectors,
     identRewrites: state.identRewrites,
@@ -1200,7 +1249,7 @@ function mapMaterialResources(
   };
 }
 
-function applyIdentRewrites(
+export function applyIdentRewrites(
   code: string,
   rewrites: readonly (readonly [string, string])[],
 ): string {
@@ -1214,7 +1263,7 @@ function applyIdentRewrites(
   return out;
 }
 
-const LOADER_PLACEHOLDER = '__FORGEAX_UNIFORM_LOADER__';
+export const LOADER_PLACEHOLDER = '__FORGEAX_UNIFORM_LOADER__';
 
 interface UniformPackPlan {
   readonly extraVec4Count: number;
@@ -1237,6 +1286,7 @@ interface UniformLoaderAccumulator {
   usesFrameTime: boolean;
   objectRefProp: string | undefined;
   readonly objectRefByUniformNode: ReadonlyMap<object, string>;
+  readonly modelScopeByUniformNode: ReadonlyMap<object, string>;
   readonly kernelOnlyCameraPosNodes: Set<object>;
   readonly skippedDeadNodes: Set<object>;
   readonly skippedDeadGroupNames: Set<string>;
@@ -1245,33 +1295,79 @@ interface UniformLoaderAccumulator {
   readonly privateUniformDecls: string[];
   readonly fsStmts: string[];
   readonly vsStmts: string[];
+  readonly sentinelExprByNode?: ReadonlyMap<object, string> | undefined;
+  readonly groupNamePrefix?: string | undefined;
 }
 
-function collectObjectReferenceMap(updateNodes: readonly unknown[]): Map<object, string> {
-  const out = new Map<object, string>();
-  for (let i = 0; i < updateNodes.length; i++) {
-    const n = updateNodes[i] as ThreeUniformNodeLike | null | undefined;
-    if (
-      n != null &&
-      n.object === null &&
-      typeof n.property === 'string' &&
-      typeof n.uniformType === 'string' &&
-      n.node !== null &&
-      n.node !== undefined &&
-      typeof n.node === 'object'
-    ) {
-      out.set(n.node, n.property);
-    }
+function resolveModelUniformScope(
+  node: ThreeUniformNodeLike | undefined,
+  acc: UniformLoaderAccumulator,
+): string | undefined {
+  if (node === undefined) return undefined;
+  if (isModelTransformNode(node) && typeof node.scope === 'string') return node.scope;
+  return acc.modelScopeByUniformNode.get(node as unknown as object);
+}
+
+function isKernelFrameTimeItem(
+  item: ThreeUniformItemLike,
+  node: ThreeUniformNodeLike | undefined,
+): boolean {
+  return (node as unknown) === (tslTimeNode as unknown) && item.getType() === 'float';
+}
+
+function emitBuiltinUniformItemLoad(
+  gName: string,
+  item: ThreeUniformItemLike,
+  node: ThreeUniformNodeLike | undefined,
+  acc: UniformLoaderAccumulator,
+): boolean {
+  const sentinelExpr =
+    node !== undefined ? acc.sentinelExprByNode?.get(node as unknown as object) : undefined;
+  if (sentinelExpr !== undefined) {
+    acc.fsStmts.push(`  ${gName}.${item.name} = ${sentinelExpr};`);
+    return true;
   }
-  return out;
+  if (item.name === 'cameraPosition') {
+    acc.fsStmts.push(`  ${gName}.${item.name} = u_view.camera_pos_exposure.xyz;`);
+    acc.vsStmts.push(`  ${gName}.${item.name} = u_view.camera_pos_exposure.xyz;`);
+    return true;
+  }
+  if (item.name === 'cameraViewMatrix') {
+    acc.fsStmts.push(`  ${gName}.${item.name} = u_view.view_mat;`);
+    acc.vsStmts.push(`  ${gName}.${item.name} = u_view.view_mat;`);
+    return true;
+  }
+  if (isKernelFrameTimeItem(item, node)) {
+    acc.fsStmts.push(`  ${gName}.${item.name} = u_view.frame_time_viewport.x;`);
+    acc.vsStmts.push(`  ${gName}.${item.name} = u_view.frame_time_viewport.x;`);
+    acc.usesFrameTime = true;
+    return true;
+  }
+  return false;
 }
 
-function emitObjectRefRead(t: string): string | undefined {
-  if (t === 'uint') return 'u32(max(obj_ref_val, 0.0) + 0.5)';
-  if (t === 'int') return 'i32(round(obj_ref_val))';
-  if (t === 'float') return 'obj_ref_val';
-  if (t === 'bool') return '(obj_ref_val != 0.0)';
-  return undefined;
+function emitModelOrDefaultUniformLoad(
+  gName: string,
+  item: ThreeUniformItemLike,
+  modelScope: string | undefined,
+  readExpr: string | undefined,
+  acc: UniformLoaderAccumulator,
+): void {
+  const vsModelExpr =
+    modelScope === 'worldMatrix'
+      ? 'world_mat'
+      : modelScope === 'normalMatrix'
+        ? 'normal_mat'
+        : modelScope === 'position'
+          ? 'world_mat[3].xyz'
+          : undefined;
+  if (vsModelExpr !== undefined) {
+    acc.vsStmts.push(`  ${gName}.${item.name} = ${vsModelExpr};`);
+    if (readExpr !== undefined) acc.fsStmts.push(`  ${gName}.${item.name} = ${readExpr};`);
+  } else if (readExpr !== undefined) {
+    acc.fsStmts.push(`  ${gName}.${item.name} = ${readExpr};`);
+    acc.vsStmts.push(`  ${gName}.${item.name} = ${readExpr};`);
+  }
 }
 
 function emitUniformItemLoad(
@@ -1279,18 +1375,10 @@ function emitUniformItemLoad(
   baseVec4: number,
   item: ThreeUniformItemLike,
   acc: UniformLoaderAccumulator,
+  vsOnly = false,
 ): void {
   const node = item.node ?? item.nodeUniform?.node;
-  if (item.name === 'cameraPosition') {
-    acc.fsStmts.push(`  ${gName}.${item.name} = u_view.camera_pos_exposure.xyz;`);
-    acc.vsStmts.push(`  ${gName}.${item.name} = u_view.camera_pos_exposure.xyz;`);
-    return;
-  }
-  if (item.name === 'cameraViewMatrix') {
-    acc.fsStmts.push(`  ${gName}.${item.name} = u_view.view_mat;`);
-    acc.vsStmts.push(`  ${gName}.${item.name} = u_view.view_mat;`);
-    return;
-  }
+  if (emitBuiltinUniformItemLoad(gName, item, node, acc)) return;
   if (
     item.name === 'cameraProjectionMatrix' ||
     item.name === 'cameraWorldMatrix' ||
@@ -1301,41 +1389,17 @@ function emitUniformItemLoad(
   if (node?.scope === 'time' || item.name.toLowerCase().includes('time')) {
     acc.usesFrameTime = true;
   }
-  const readExpr = emitUniformItemRead(baseVec4, item);
+  const readExpr = vsOnly ? undefined : emitUniformItemRead(baseVec4, item);
   const refProp =
     node !== undefined ? acc.objectRefByUniformNode.get(node as unknown as object) : undefined;
   const refExpr = refProp !== undefined ? emitObjectRefRead(item.getType()) : undefined;
   if (refProp !== undefined && refExpr !== undefined && acc.objectRefProp === undefined) {
     acc.objectRefProp = refProp;
     acc.vsStmts.push(`  ${gName}.${item.name} = ${refExpr};`);
-    acc.fsStmts.push(`  ${gName}.${item.name} = ${readExpr};`);
-  } else if (node?.isModelNode === true && node.scope === 'worldMatrix') {
-    acc.vsStmts.push(`  ${gName}.${item.name} = world_mat;`);
-    acc.fsStmts.push(`  ${gName}.${item.name} = ${readExpr};`);
-  } else if (node?.isModelNode === true && node.scope === 'normalMatrix') {
-    acc.vsStmts.push(`  ${gName}.${item.name} = normal_mat;`);
-    acc.fsStmts.push(`  ${gName}.${item.name} = ${readExpr};`);
-  } else {
-    acc.fsStmts.push(`  ${gName}.${item.name} = ${readExpr};`);
-    acc.vsStmts.push(`  ${gName}.${item.name} = ${readExpr};`);
+    if (readExpr !== undefined) acc.fsStmts.push(`  ${gName}.${item.name} = ${readExpr};`);
+    return;
   }
-}
-
-function buildActiveFloatRanges(
-  floatLength: number,
-  skipped: readonly (readonly [number, number])[],
-): readonly number[] | undefined {
-  if (skipped.length === 0) return undefined;
-  const sorted = [...skipped].sort((a, b) => a[0] - b[0]);
-  const out: number[] = [];
-  let cursor = 0;
-  for (let i = 0; i < sorted.length; i++) {
-    const [start, end] = sorted[i] as readonly [number, number];
-    if (start > cursor) out.push(cursor, Math.min(start, floatLength));
-    if (end > cursor) cursor = end;
-  }
-  if (cursor < floatLength) out.push(cursor, floatLength);
-  return out;
+  emitModelOrDefaultUniformLoad(gName, item, resolveModelUniformScope(node, acc), readExpr, acc);
 }
 
 function isKernelProvidedVsOnlyItem(
@@ -1345,10 +1409,8 @@ function isKernelProvidedVsOnlyItem(
   acc: UniformLoaderAccumulator,
 ): boolean {
   if (usedInFs) return false;
-  if (
-    node?.isModelNode === true &&
-    (node.scope === 'worldMatrix' || node.scope === 'normalMatrix')
-  ) {
+  const modelScope = resolveModelUniformScope(node, acc);
+  if (modelScope === 'worldMatrix' || modelScope === 'normalMatrix' || modelScope === 'position') {
     return true;
   }
   const refProp =
@@ -1356,45 +1418,29 @@ function isKernelProvidedVsOnlyItem(
   return refProp !== undefined && emitObjectRefRead(item.getType()) !== undefined;
 }
 
-function uniformSmallFloatCount(t: string): number {
-  if (t === 'float' || t === 'int' || t === 'uint' || t === 'bool') return 1;
-  if (t === 'vec2' || t === 'ivec2' || t === 'uvec2' || t === 'bvec2') return 2;
-  return 0;
-}
-
-function uniformWideFloatCount(t: string): number {
-  if (t === 'vec3' || t === 'ivec3' || t === 'uvec3' || t === 'bvec3' || t === 'color') return 3;
-  if (t === 'vec4' || t === 'ivec4' || t === 'uvec4' || t === 'bvec4') return 4;
-  return 0;
-}
-
-function uniformItemFloatCount(t: string): number {
-  if (t === 'mat2') return 8;
-  if (t === 'mat3') return 12;
-  if (t === 'mat4') return 16;
-  return uniformSmallFloatCount(t) || uniformWideFloatCount(t);
-}
-
 function collectLiveUniformGroupItems(
   gName: string,
   items: readonly ThreeUniformItemLike[],
   activeCode: string,
-  usedInFs: boolean,
+  fsCode: string,
   acc: UniformLoaderAccumulator,
 ): {
   readonly liveItems: readonly ThreeUniformItemLike[];
   readonly liveExtraItems: readonly ThreeUniformItemLike[];
+  readonly vsOnlyItems: ReadonlySet<ThreeUniformItemLike>;
   readonly skippedRanges: readonly (readonly [number, number])[];
   readonly extraItemCount: number;
 } {
   const liveItems: ThreeUniformItemLike[] = [];
   const liveExtraItems: ThreeUniformItemLike[] = [];
+  const vsOnlyItems = new Set<ThreeUniformItemLike>();
   const skippedRanges: [number, number][] = [];
   let extraItemCount = 0;
   for (let ui = 0; ui < items.length; ui++) {
     const item = items[ui] as ThreeUniformItemLike;
     const node = item.node ?? item.nodeUniform?.node;
-    const itemUsed = new RegExp(`\\b${gName}\\.${item.name}\\b`).test(activeCode);
+    const itemRe = new RegExp(`\\b${gName}\\.${item.name}\\b`);
+    const itemUsed = itemRe.test(activeCode);
     const fCount = uniformItemFloatCount(item.getType());
     if (!itemUsed) {
       if (node !== undefined) acc.skippedDeadNodes.add(node as unknown as object);
@@ -1402,10 +1448,17 @@ function collectLiveUniformGroupItems(
       continue;
     }
     liveItems.push(item);
-    if (item.name === 'cameraPosition' || item.name === 'cameraViewMatrix') {
+    if (node !== undefined && acc.sentinelExprByNode?.has(node as unknown as object)) {
+      acc.skippedDeadNodes.add(node as unknown as object);
+      if (fCount > 0) skippedRanges.push([item.offset, item.offset + fCount]);
+    } else if (item.name === 'cameraPosition' || item.name === 'cameraViewMatrix') {
       if (node !== undefined) acc.kernelOnlyCameraPosNodes.add(node as unknown as object);
       if (fCount > 0) skippedRanges.push([item.offset, item.offset + fCount]);
-    } else if (isKernelProvidedVsOnlyItem(item, node, usedInFs, acc)) {
+    } else if (isKernelFrameTimeItem(item, node)) {
+      if (node !== undefined) acc.skippedDeadNodes.add(node as unknown as object);
+      if (fCount > 0) skippedRanges.push([item.offset, item.offset + fCount]);
+    } else if (isKernelProvidedVsOnlyItem(item, node, itemRe.test(fsCode), acc)) {
+      vsOnlyItems.add(item);
       if (node !== undefined) acc.skippedDeadNodes.add(node as unknown as object);
       if (fCount > 0) skippedRanges.push([item.offset, item.offset + fCount]);
     } else {
@@ -1414,7 +1467,7 @@ function collectLiveUniformGroupItems(
       if (node !== undefined) acc.extraUsedNodes.add(node as unknown as object);
     }
   }
-  return { liveItems, liveExtraItems, skippedRanges, extraItemCount };
+  return { liveItems, liveExtraItems, vsOnlyItems, skippedRanges, extraItemCount };
 }
 
 function appendUniformGroupLoader(
@@ -1424,7 +1477,8 @@ function appendUniformGroupLoader(
   fsCode: string,
   acc: UniformLoaderAccumulator,
 ): void {
-  const gName = raw.name ?? '';
+  const rawName = raw.name ?? '';
+  const gName = acc.groupNamePrefix !== undefined ? `${acc.groupNamePrefix}${rawName}` : rawName;
   if (!declaredUniformVars.has(gName)) return;
   const groupObj = raw as ThreeBindingLike & {
     readonly uniforms?: readonly ThreeUniformItemLike[];
@@ -1444,13 +1498,8 @@ function appendUniformGroupLoader(
   // Reading `byteLength` triggers Three.js `UniformsGroup` lazy offset layout so
   // `collectLiveUniformGroupItems` sees real `item.offset` values rather than 0.
   const byteLen = Math.max(16, groupObj.byteLength ?? 16);
-  const { liveItems, liveExtraItems, skippedRanges, extraItemCount } = collectLiveUniformGroupItems(
-    gName,
-    items,
-    activeCode,
-    gRe.test(fsCode),
-    acc,
-  );
+  const { liveItems, liveExtraItems, vsOnlyItems, skippedRanges, extraItemCount } =
+    collectLiveUniformGroupItems(gName, items, activeCode, fsCode, acc);
   acc.privateUniformDecls.push(`var<private> ${gName} : ${gName}Struct;`);
   const needsExtraBuffer = items.length === 0 || extraItemCount > 0;
   let baseVec4 = 0;
@@ -1475,7 +1524,8 @@ function appendUniformGroupLoader(
     acc.skippedDeadGroupNames.add(gName);
   }
   for (let ui = 0; ui < liveItems.length; ui++) {
-    emitUniformItemLoad(gName, baseVec4, liveItems[ui] as ThreeUniformItemLike, acc);
+    const item = liveItems[ui] as ThreeUniformItemLike;
+    emitUniformItemLoad(gName, baseVec4, item, acc, vsOnlyItems.has(item));
   }
 }
 
@@ -1525,7 +1575,7 @@ function appendUniformBufferLoader(
   acc.vsStmts.push(loopStmt);
 }
 
-function buildUniformLoaders(
+export function buildUniformLoaders(
   vsWgsl: string,
   fsWgsl: string,
   activeCode: string,
@@ -1533,6 +1583,9 @@ function buildUniformLoaders(
   bindGroups: readonly ThreeBindGroupLike[],
   uniformBufferDecls: ExtractedDeclarations['uniformBufferDecls'],
   updateNodes: readonly unknown[],
+  initialCursorVec4 = 0,
+  sentinelExprByNode?: ReadonlyMap<object, string>,
+  groupNamePrefix?: string,
 ): UniformPackPlan {
   const combined = `${vsWgsl}\n${fsWgsl}`;
   const declaredUniformVars = new Set<string>();
@@ -1541,11 +1594,12 @@ function buildUniformLoaders(
     declaredUniformVars.add(m[1] as string);
   }
   const acc: UniformLoaderAccumulator = {
-    cursorVec4: 0,
+    cursorVec4: initialCursorVec4,
     usesCamera: false,
     usesFrameTime: false,
     objectRefProp: undefined,
     objectRefByUniformNode: collectObjectReferenceMap(updateNodes),
+    modelScopeByUniformNode: collectModelScopeMap(updateNodes),
     kernelOnlyCameraPosNodes: new Set(),
     skippedDeadNodes: new Set(),
     skippedDeadGroupNames: new Set(),
@@ -1554,6 +1608,8 @@ function buildUniformLoaders(
     privateUniformDecls: [],
     fsStmts: [],
     vsStmts: [],
+    ...(sentinelExprByNode === undefined ? {} : { sentinelExprByNode }),
+    ...(groupNamePrefix === undefined ? {} : { groupNamePrefix }),
   };
 
   for (let gi = 0; gi < bindGroups.length; gi++) {
@@ -1694,16 +1750,78 @@ function buildCustomAttrPrologue(
   return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 
+const FORGEAX_DERIV_TB_HELPER_WGSL = /* wgsl */ `fn forgeax_world_tangent(
+  n_in: vec3<f32>,
+  wt: vec4<f32>,
+  q0: vec3<f32>,
+  q1: vec3<f32>,
+  st0: vec2<f32>,
+  st1: vec2<f32>,
+) -> vec3<f32> {
+  if (abs(wt.w) > 0.5 && dot(wt.xyz, wt.xyz) > 1e-10) {
+    return normalize(wt.xyz);
+  }
+  let frame_sign = select(-1.0, 1.0, dot(cross(q0, q1), n_in) >= 0.0);
+  let q1perp = cross(q1, n_in) * frame_sign;
+  let q0perp = cross(n_in, q0) * frame_sign;
+  let t_vec = q1perp * st0.x + q0perp * st1.x;
+  let len2 = dot(t_vec, t_vec);
+  if (len2 > 1e-12) {
+    return t_vec * inverseSqrt(len2);
+  }
+  let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_in.y) > 0.99);
+  return normalize(cross(up, n_in));
+}
+fn forgeax_world_bitangent(
+  n_in: vec3<f32>,
+  wt: vec4<f32>,
+  q0: vec3<f32>,
+  q1: vec3<f32>,
+  st0: vec2<f32>,
+  st1: vec2<f32>,
+) -> vec3<f32> {
+  if (abs(wt.w) > 0.5 && dot(wt.xyz, wt.xyz) > 1e-10) {
+    return normalize(cross(n_in, wt.xyz) * wt.w);
+  }
+  let frame_sign = select(-1.0, 1.0, dot(cross(q0, q1), n_in) >= 0.0);
+  let q1perp = cross(q1, n_in) * frame_sign;
+  let q0perp = cross(n_in, q0) * frame_sign;
+  let b_vec = q1perp * st0.y + q0perp * st1.y;
+  let len2 = dot(b_vec, b_vec);
+  if (len2 > 1e-12) {
+    return b_vec * inverseSqrt(len2);
+  }
+  let t_fb = forgeax_world_tangent(n_in, wt, q0, q1, st0, st1);
+  return normalize(cross(n_in, t_fb));
+}`;
+
+const FORGEAX_VIEW_DIR_HELPER_WGSL = /* wgsl */ `fn forgeax_view_dir(
+  world_pos: vec3<f32>,
+  view_mat: mat4x4<f32>,
+  view_proj: mat4x4<f32>,
+) -> vec3<f32> {
+  let vp_row3 = vec3<f32>(view_proj[0].w, view_proj[1].w, view_proj[2].w);
+  if (dot(vp_row3, vp_row3) < 1e-8) {
+    return vec3<f32>(0.0, 0.0, 1.0);
+  }
+  let d = -(view_mat * vec4<f32>(world_pos, 1.0)).xyz;
+  let len2 = dot(d, d);
+  return select(vec3<f32>(0.0, 0.0, 1.0), d * inverseSqrt(len2), len2 > 1e-12);
+}`;
+
 function mapBuiltinVaryingExpr(
   paramName: string,
   needsLocalPos: { value: boolean },
+  needsDerivTb?: { value: boolean },
+  needsViewDir?: { value: boolean },
 ): string | undefined {
   if (paramName === 'v_positionWorld') return 'in.world_pos';
   if (paramName === 'v_positionView') {
     return '(u_view.view_mat * vec4<f32>(in.world_pos, 1.0)).xyz';
   }
   if (paramName === 'v_positionViewDirection') {
-    return '(-(u_view.view_mat * vec4<f32>(in.world_pos, 1.0)).xyz)';
+    if (needsViewDir !== undefined) needsViewDir.value = true;
+    return 'forgeax_view_dir(in.world_pos, u_view.view_mat, u_view.view_proj)';
   }
   if (paramName === 'positionLocal' || paramName === 'v_positionLocal') {
     needsLocalPos.value = true;
@@ -1713,16 +1831,21 @@ function mapBuiltinVaryingExpr(
     return 'normalize((u_view.view_mat * vec4<f32>(raw_n, 0.0)).xyz)';
   }
   if (paramName === 'v_normalWorldGeometry' || paramName === 'v_normalWorld') return 'raw_n';
-  if (paramName === 'v_tangentWorld') return 'in.world_t.xyz';
-  if (paramName === 'v_tangentView') {
-    return 'select(vec3<f32>(1.0, 0.0, 0.0), normalize((u_view.view_mat * vec4<f32>(in.world_t.xyz, 0.0)).xyz), dot(in.world_t.xyz, in.world_t.xyz) > 1e-10)';
+  if (paramName === 'v_tangentWorld') {
+    if (needsDerivTb !== undefined) needsDerivTb.value = true;
+    return 'forgeax_world_tangent(raw_n, in.world_t, dpos_dx, dpos_dy, duv_dx, duv_dy)';
   }
-  if (paramName === 'v_hairTanView') {
-    return '(u_view.view_mat * vec4<f32>(in.world_t.xyz, 0.0)).xyz';
+  if (paramName === 'v_tangentView' || paramName === 'v_hairTanView') {
+    if (needsDerivTb !== undefined) needsDerivTb.value = true;
+    return 'normalize((u_view.view_mat * vec4<f32>(forgeax_world_tangent(raw_n, in.world_t, dpos_dx, dpos_dy, duv_dx, duv_dy), 0.0)).xyz)';
   }
-  if (paramName === 'v_bitangentWorld') return '(cross(raw_n, in.world_t.xyz) * in.world_t.w)';
-  if (paramName === 'v_bitangentView') {
-    return 'select(vec3<f32>(0.0, 1.0, 0.0), normalize((u_view.view_mat * vec4<f32>(cross(raw_n, in.world_t.xyz) * in.world_t.w, 0.0)).xyz), dot(in.world_t.xyz, in.world_t.xyz) > 1e-10 && abs(in.world_t.w) > 0.5)';
+  if (paramName === 'v_bitangentWorld') {
+    if (needsDerivTb !== undefined) needsDerivTb.value = true;
+    return 'forgeax_world_bitangent(raw_n, in.world_t, dpos_dx, dpos_dy, duv_dx, duv_dy)';
+  }
+  if (paramName === 'v_bitangentView' || paramName === 'v_hairBitanView') {
+    if (needsDerivTb !== undefined) needsDerivTb.value = true;
+    return 'normalize((u_view.view_mat * vec4<f32>(forgeax_world_bitangent(raw_n, in.world_t, dpos_dx, dpos_dy, duv_dx, duv_dy), 0.0)).xyz)';
   }
   return undefined;
 }
@@ -1735,19 +1858,21 @@ function mapSimpleNodeVaryingExpr(
 ): string | undefined {
   const assignRe = new RegExp(`varyings\\.${paramName}\\s*=\\s*([^;]+);`);
   const rhs = assignRe.exec(vsWgsl)?.[1]?.trim();
+  if (rhs === undefined) return undefined;
   if (rhs === 'uv') return 'in.uv';
   if (rhs === 'color') {
     return paramType === 'vec4<f32>' ? 'vec4<f32>(in.v_color, 1.0)' : 'in.v_color';
   }
-  if (rhs === 'vec4<f32>( color, 1.0 )' || rhs === 'vec4<f32>(color, 1.0)') {
+  if (/^vec4<f32>\(\s*color\s*,\s*1(?:\.0)?f?\s*\)$/.test(rhs)) {
     return 'vec4<f32>(in.v_color, 1.0)';
   }
-  if (rhs === 'normal') return 'raw_n';
+  // Do not alias object-space `normal` or `tangent` to world-space `raw_n` / `in.world_t`:
+  // TSL shaders reading `normalLocal` / `tangentLocal` (e.g. rotated building weathering)
+  // require true object-space attributes forwarded via `extraVaryings`.
   if (rhs === 'position' || rhs === 'positionLocal') {
     needsLocalPos.value = true;
     return 'in.local_pos';
   }
-  if (rhs === 'tangent') return 'in.world_t';
   return undefined;
 }
 
@@ -1755,14 +1880,117 @@ interface ExtractedFragmentEval {
   readonly fnWgsl: string;
   readonly callArgs: readonly string[];
   readonly needsLocalPos: boolean;
+  readonly needsDerivTb: boolean;
+  readonly needsViewDir: boolean;
   readonly extraVaryings: readonly Kernel4BglCustomVarying[];
 }
 
-function buildFragmentEvalFunction(
+export interface TrackedVaryingNodeInfo {
+  readonly byNode: Map<object, string>;
+  readonly byInnerNode: Map<object, string>;
+  readonly byName: Map<string, { readonly node: object; readonly innerNode?: object | undefined }>;
+}
+
+export function trackBuilderVaryingNodes(builder: unknown): TrackedVaryingNodeInfo {
+  const byNode = new Map<object, string>();
+  const byInnerNode = new Map<object, string>();
+  const byName = new Map<
+    string,
+    { readonly node: object; readonly innerNode?: object | undefined }
+  >();
+  const b = builder as {
+    getVaryingFromNode?: (
+      node: unknown,
+      name?: string | null,
+      type?: string | null,
+      interpolationType?: string | null,
+      interpolationSampling?: string | null,
+    ) => unknown;
+  };
+  const orig = b.getVaryingFromNode;
+  if (typeof orig === 'function') {
+    b.getVaryingFromNode = function (
+      this: unknown,
+      node: unknown,
+      name?: string | null,
+      type?: string | null,
+      interpolationType?: string | null,
+      interpolationSampling?: string | null,
+    ) {
+      const res = orig.call(this, node, name, type, interpolationType, interpolationSampling) as
+        | { readonly name?: unknown }
+        | null
+        | undefined;
+      if (node !== null && typeof node === 'object' && typeof res?.name === 'string') {
+        const vName = res.name;
+        byNode.set(node, vName);
+        const inner = (node as { readonly node?: unknown }).node;
+        const innerObj = inner !== null && typeof inner === 'object' ? inner : undefined;
+        if (innerObj !== undefined && !byInnerNode.has(innerObj)) {
+          byInnerNode.set(innerObj, vName);
+        }
+        if (!byName.has(vName)) {
+          byName.set(vName, { node, ...(innerObj === undefined ? {} : { innerNode: innerObj }) });
+        }
+      }
+      return res;
+    };
+  }
+  return { byNode, byInnerNode, byName };
+}
+
+export function mapDirectVertexInputExpr(stageRhs: string, stageVs: string): string | undefined {
+  let expr = stageRhs.trim();
+  for (let hop = 0; hop < 3; hop++) {
+    if (!/^nodeVar\d+$/.test(expr)) break;
+    const defMatch = new RegExp(`(?:let\\s+)?${expr}(?:\\s*:\\s*[\\w<>]+)?\\s*=\\s*([^;]+);`).exec(
+      stageVs,
+    );
+    if (defMatch?.[1] === undefined) break;
+    expr = defMatch[1].trim();
+  }
+  const m = /^(position|normal|uv)(?:\.([xyzwrgba]{1,4}))?$/.exec(expr);
+  if (m === null) return undefined;
+  const base = m[1] === 'position' ? 'pos' : (m[1] as string);
+  const swz = m[2];
+  return swz !== undefined ? `${base}.${swz}` : base;
+}
+
+function extractMainDeclaredVaryings(
+  vsWgsl: string,
+  vsVaryingsStruct: string | undefined,
+): Map<string, { readonly type: string; readonly rhs?: string | undefined }> {
+  const out = new Map<string, { readonly type: string; readonly rhs?: string | undefined }>();
+  if (vsVaryingsStruct === undefined) return out;
+  const fieldRe = /(\w+)\s*:\s*([\w<>]+)\s*,?/g;
+  const bodyMatch = /\{([\s\S]*)\}/.exec(vsVaryingsStruct);
+  const body = bodyMatch?.[1] ?? '';
+  for (const m of body.matchAll(fieldRe)) {
+    const name = m[1] as string;
+    const type = m[2] as string;
+    if (name === 'Vertex') continue;
+    const assignRe = new RegExp(`varyings\\.${name}\\s*=\\s*([^;]+);`);
+    const rhs = assignRe.exec(vsWgsl)?.[1]?.trim();
+    out.set(name, { type, ...(rhs !== undefined ? { rhs } : {}) });
+  }
+  return out;
+}
+
+export type SharedVaryingResolver = (
+  pName: string,
+  pType: string,
+  interpRaw: string | undefined,
+  stageVs: string,
+) => string | undefined;
+
+export function buildFragmentEvalFunction(
   fsWgsl: string,
   vsWgsl: string,
   fsLoaderBody: string,
   identRewrites: readonly (readonly [string, string])[],
+  fnName = 'forgeax_tsl_eval',
+  outStructName = 'ForgeaxTslOut',
+  sharedVaryingResolver?: SharedVaryingResolver,
 ): ExtractedFragmentEval {
   const fnMatch = /@fragment\s+fn\s+main\s*\(([\s\S]*?)\)\s*->\s*\w+\s*\{([\s\S]*)\}\s*$/.exec(
     fsWgsl,
@@ -1778,6 +2006,8 @@ function buildFragmentEvalFunction(
   const callArgs: string[] = [];
   const extraVaryings: Kernel4BglCustomVarying[] = [];
   const needsLocalPos = { value: false };
+  const needsDerivTb = { value: false };
+  const needsViewDir = { value: false };
   const paramRe =
     /@(?:location\(\s*\d+\s*\)|builtin\(\s*(\w+)\s*\))\s*(?:@interpolate\(\s*([^)]+)\s*\)\s*)?(\w+)\s*:\s*([\w<>]+)/g;
   for (const m of rawParams.matchAll(paramRe)) {
@@ -1792,13 +2022,14 @@ function buildFragmentEvalFunction(
       callArgs.push('is_front');
     } else {
       const mapped =
-        mapBuiltinVaryingExpr(pName, needsLocalPos) ??
-        mapSimpleNodeVaryingExpr(pName, pType, vsWgsl, needsLocalPos);
+        mapBuiltinVaryingExpr(pName, needsLocalPos, needsDerivTb, needsViewDir) ??
+        mapSimpleNodeVaryingExpr(pName, pType, vsWgsl, needsLocalPos) ??
+        sharedVaryingResolver?.(pName, pType, interpRaw, vsWgsl);
       if (mapped !== undefined) {
         callArgs.push(mapped);
       } else {
-        if (extraVaryings.length >= 8) {
-          throw new Error(`exceeded 8 custom vertex varyings (${pName})`);
+        if (extraVaryings.length >= 16) {
+          throw new Error(`exceeded 16 custom vertex varyings (${pName})`);
         }
         const needsFlat =
           interpRaw !== undefined ||
@@ -1816,12 +2047,19 @@ function buildFragmentEvalFunction(
     }
   }
 
-  const fnWgsl = /* wgsl */ `fn forgeax_tsl_eval(${formalParams.join(', ')}) -> ForgeaxTslOut {
-  var output : ForgeaxTslOut;
+  const fnWgsl = /* wgsl */ `fn ${fnName}(${formalParams.join(', ')}) -> ${outStructName} {
+  var output : ${outStructName};
 ${fsLoaderBody}
 ${body}
 }`;
-  return { fnWgsl, callArgs, needsLocalPos: needsLocalPos.value, extraVaryings };
+  return {
+    fnWgsl,
+    callArgs,
+    needsLocalPos: needsLocalPos.value,
+    needsDerivTb: needsDerivTb.value,
+    needsViewDir: needsViewDir.value,
+    extraVaryings,
+  };
 }
 
 function extractVsVaryingsStruct(vsWgsl: string): string | undefined {
@@ -1834,18 +2072,71 @@ function extractVsVaryingsStruct(vsWgsl: string): string | undefined {
   return `struct ForgeaxTslVsVaryings {\n${cleanedFields}\n};`;
 }
 
+const DEAD_VS_SCRATCH_VAR_RE =
+  /^(?:VERTEX_\w+|modelViewMatrix|v_positionView|v_normalViewGeometry|normalViewGeometry|positionLocal|normalLocal)$/;
+
+function isDeadVsStatementLine(
+  line: string,
+  index: number,
+  lines: readonly string[],
+  keepVaryings: ReadonlySet<string>,
+): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length === 0 || !trimmed.endsWith(';')) return false;
+  const varyAssign = /^varyings\.(\w+)\s*=/.exec(trimmed);
+  if (varyAssign !== null) {
+    const field = varyAssign[1] as string;
+    if (keepVaryings.has(field)) return false;
+    const readRe = new RegExp(`\\bvaryings\\.${field}\\b`);
+    for (let j = 0; j < lines.length; j++) {
+      if (j !== index && readRe.test(lines[j] as string)) return false;
+    }
+    return true;
+  }
+  const letAssign = /^let\s+(\w+)\s*(?::[^=]+)?=/.exec(trimmed);
+  const varAssign = letAssign === null ? /^(\w+)\s*=/.exec(trimmed) : null;
+  const ident = letAssign?.[1] ?? varAssign?.[1];
+  if (ident === undefined) return false;
+  if (letAssign === null && !DEAD_VS_SCRATCH_VAR_RE.test(ident)) return false;
+  const identRe = new RegExp(`\\b${ident}\\b`);
+  for (let j = 0; j < lines.length; j++) {
+    if (j !== index && identRe.test(lines[j] as string)) return false;
+  }
+  return true;
+}
+
+function stripDeadVertexVaryingStatements(body: string, keepVaryings: ReadonlySet<string>): string {
+  const lines = body.split('\n');
+  for (let pass = 0; pass < 8; pass++) {
+    let removed = false;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (isDeadVsStatementLine(lines[i] as string, i, lines, keepVaryings)) {
+        lines[i] = '';
+        removed = true;
+      }
+    }
+    if (!removed) break;
+  }
+  return lines.join('\n');
+}
+
 function buildVertexVaryingsEvalFunction(
   vsWgsl: string,
   vsLoaderBody: string,
   identRewrites: readonly (readonly [string, string])[],
   hasVsVaryingsStruct: boolean,
+  extraVaryings: readonly Kernel4BglCustomVarying[],
   customAttrPrologue = '',
 ): string | undefined {
   const fnMatch = /@vertex\s+fn\s+main\s*\(([\s\S]*?)\)\s*->\s*\w+\s*\{([\s\S]*)\}\s*$/.exec(
     vsWgsl,
   );
   if (!hasVsVaryingsStruct || fnMatch === null) return undefined;
-  const fullBody = applyIdentRewrites(fnMatch[2] ?? '', identRewrites);
+  const keepVaryings = new Set(extraVaryings.map((v) => v.name));
+  const fullBody = stripDeadVertexVaryingStatements(
+    applyIdentRewrites(fnMatch[2] ?? '', identRewrites),
+    keepVaryings,
+  );
   return /* wgsl */ `fn forgeax_tsl_varyings(
   position: vec3<f32>,
   normal: vec3<f32>,
@@ -1864,6 +2155,46 @@ ${fullBody}
 }`;
 }
 
+function resolveVertexPositionDeformBindings(
+  deformStmts: string,
+  localVarLines: string[],
+  usesVaryingsPos: boolean,
+  hasPositionLocalVar: boolean,
+  hasNormalLocalVar: boolean,
+): { readonly initNormal: string; readonly retPos: string; readonly retNormal: string } {
+  const usesBarePos = !usesVaryingsPos || /(?<!\.)\bpositionLocal\b/.test(deformStmts);
+  const hasLocalPosDecl =
+    hasPositionLocalVar || localVarLines.some((l) => /\bvar\s+positionLocal\b/.test(l));
+  if (usesBarePos && !hasLocalPosDecl) {
+    localVarLines.push('  var positionLocal : vec3<f32>;');
+  }
+  const usesVaryingsNormal = /\bvaryings\.normalLocal\b/.test(deformStmts);
+  const usesBareNormal =
+    !usesVaryingsNormal &&
+    (hasNormalLocalVar ||
+      localVarLines.some((l) => /\bvar\s+normalLocal\b/.test(l)) ||
+      /(?<!\.)\bnormalLocal\b/.test(deformStmts));
+  const hasLocalNormDecl =
+    hasNormalLocalVar || localVarLines.some((l) => /\bvar\s+normalLocal\b/.test(l));
+  if (usesBareNormal && !hasLocalNormDecl) {
+    localVarLines.push('  var normalLocal : vec3<f32>;');
+  }
+  const initNormal = usesVaryingsNormal
+    ? /\bvaryings\.normalLocal\s*=\s*normal\s*;/.test(deformStmts)
+      ? ''
+      : '  varyings.normalLocal = normal;\n'
+    : usesBareNormal
+      ? '  normalLocal = normal;\n'
+      : '';
+  const retPos = usesVaryingsPos ? 'varyings.positionLocal' : 'positionLocal';
+  const retNormal = usesVaryingsNormal
+    ? 'varyings.normalLocal'
+    : usesBareNormal
+      ? 'normalLocal'
+      : 'normal';
+  return { initNormal, retPos, retNormal };
+}
+
 function buildVertexPositionEvalFunction(
   vsWgsl: string,
   vsLoaderBody: string,
@@ -1878,7 +2209,10 @@ function buildVertexPositionEvalFunction(
   );
   if (fnMatch === null) return undefined;
   const fullBody = fnMatch[2] ?? '';
-  const startIdx = fullBody.indexOf('positionLocal = position;');
+  const varyingsPosIdx = fullBody.indexOf('varyings.positionLocal = position;');
+  const barePosIdx = fullBody.indexOf('positionLocal = position;');
+  const usesVaryingsPos = varyingsPosIdx >= 0;
+  const startIdx = usesVaryingsPos ? varyingsPosIdx : barePosIdx;
   if (startIdx < 0) return undefined;
   const localVarLines: string[] = [];
   if (hasVsVaryingsStruct) {
@@ -1888,12 +2222,17 @@ function buildVertexPositionEvalFunction(
   for (const m of headerSlice.matchAll(/^\s*(var\s+\w+\s*:\s*[^;]+;)/gm)) {
     localVarLines.push(`  ${m[1] as string}`);
   }
-  const hasLocalPosDecl =
-    hasPositionLocalVar || localVarLines.some((l) => /\bvar\s+positionLocal\b/.test(l));
-  if (!hasLocalPosDecl) {
-    localVarLines.push('  var positionLocal : vec3<f32>;');
-  }
   const afterStart = fullBody.slice(startIdx);
+  // Never truncate before the final positionLocal/normalLocal deformation statement:
+  // when `positionNode` reads `positionWorld`, Three.js emits an intermediate
+  // `varyings.v_positionWorld = ...` before writing the displaced `positionLocal`.
+  let minEndIdx = 0;
+  const assignRe = /(?:varyings\.)?(?:positionLocal|normalLocal)\s*=\s*[^;]+;/g;
+  let assignMatch = assignRe.exec(afterStart);
+  while (assignMatch !== null) {
+    minEndIdx = assignMatch.index + assignMatch[0].length;
+    assignMatch = assignRe.exec(afterStart);
+  }
   const stopMarkers = [
     'varyings.v_positionWorld',
     'modelViewMatrix =',
@@ -1902,21 +2241,17 @@ function buildVertexPositionEvalFunction(
   ];
   let stopIdx = afterStart.length;
   for (let i = 0; i < stopMarkers.length; i++) {
-    const pos = afterStart.indexOf(stopMarkers[i] as string);
+    const pos = afterStart.indexOf(stopMarkers[i] as string, minEndIdx);
     if (pos >= 0 && pos < stopIdx) stopIdx = pos;
   }
   const deformStmts = applyIdentRewrites(afterStart.slice(0, stopIdx), identRewrites);
-  const usesNormalLocal =
-    hasNormalLocalVar ||
-    localVarLines.some((l) => /\bvar\s+normalLocal\b/.test(l)) ||
-    /\bnormalLocal\b/.test(deformStmts);
-  const hasLocalNormDecl =
-    hasNormalLocalVar || localVarLines.some((l) => /\bvar\s+normalLocal\b/.test(l));
-  if (usesNormalLocal && !hasLocalNormDecl) {
-    localVarLines.push('  var normalLocal : vec3<f32>;');
-  }
-  const initNormal = usesNormalLocal ? '  normalLocal = normal;\n' : '';
-  const retNormal = usesNormalLocal ? 'normalLocal' : 'normal';
+  const { initNormal, retPos, retNormal } = resolveVertexPositionDeformBindings(
+    deformStmts,
+    localVarLines,
+    usesVaryingsPos,
+    hasPositionLocalVar,
+    hasNormalLocalVar,
+  );
   const localDeclBlock = localVarLines.length > 0 ? `${localVarLines.join('\n')}\n` : '';
   return /* wgsl */ `struct ForgeaxTslVsPos {
   pos: vec3<f32>,
@@ -1936,61 +2271,69 @@ fn forgeax_tsl_position(
 ) -> ForgeaxTslVsPos {
 ${localDeclBlock}${customAttrPrologue}${vsLoaderBody}
 ${initNormal}${deformStmts}
-  return ForgeaxTslVsPos(positionLocal, ${retNormal});
+  return ForgeaxTslVsPos(${retPos}, ${retNormal});
 }`;
 }
 
-function buildFsSurfaceAssignments(slots: AuthoredSlotMap, callArgs: readonly string[]): string {
-  const lines: string[] = [];
-  lines.push(`  let tsl_out = forgeax_tsl_eval(${callArgs.join(', ')});`);
-  if (slots.hasCustomFrag) {
-    lines.push(`  base = tsl_out.m0.rgb;`);
-    lines.push(`  alpha = clamp(tsl_out.m0.a, 0.0, 1.0);`);
-    return lines.join('\n');
-  }
-  if (slots.colorSlot >= 0) {
-    const m = `tsl_out.m${slots.colorSlot}`;
-    if (slots.hasColor) lines.push(`  base = ${m}.rgb * in.tint.rgb;`);
-    if (slots.hasOpacity) {
-      lines.push(`  alpha = clamp(${m}.a * in.tint.a, 0.0, 1.0);`);
-    } else if (slots.hasColor) {
-      lines.push(`  alpha = clamp(${m}.a * u_mat.albedo.a * in.tint.a, 0.0, 1.0);`);
-    }
-  }
-  if (slots.normalSlot >= 0) {
-    const m = `tsl_out.m${slots.normalSlot}`;
-    lines.push(`  let tsl_n_len = length(${m}.xyz);`);
-    lines.push(`  n = select(n, ${m}.xyz / tsl_n_len, tsl_n_len > 1e-5);`);
-  }
-  if (slots.pbrSlot >= 0) {
-    const m = `tsl_out.m${slots.pbrSlot}`;
-    if (slots.hasRoughness) lines.push(`  roughness = clamp(${m}.x, 0.045, 1.0);`);
-    if (slots.hasMetalness) lines.push(`  metallic = clamp(${m}.y, 0.0, 1.0);`);
-    if (slots.hasAo) lines.push(`  ao = clamp(${m}.z, 0.0, 1.0);`);
-    if (slots.hasAlphaTest) {
-      lines.push(`  alpha_cutoff = ${m}.w;`);
-      lines.push('  if ((mat_flags & 512u) == 0u && alpha <= alpha_cutoff) { discard; }');
-    }
-  }
-  if (slots.hasEmissive && slots.emissiveSlot >= 0) {
-    lines.push(`  emissive = tsl_out.m${slots.emissiveSlot}.rgb;`);
-  }
-  return lines.join('\n');
+function buildVertexClipEvalFunction(
+  vsWgsl: string,
+  vsLoaderBody: string,
+  identRewrites: readonly (readonly [string, string])[],
+  hasVsVaryingsStruct: boolean,
+  customAttrPrologue = '',
+): string | undefined {
+  const fnMatch = /@vertex\s+fn\s+main\s*\(([\s\S]*?)\)\s*->\s*\w+\s*\{([\s\S]*)\}\s*$/.exec(
+    vsWgsl,
+  );
+  if (!hasVsVaryingsStruct || fnMatch === null) return undefined;
+  const rewrittenBody = applyIdentRewrites(fnMatch[2] ?? '', identRewrites).replace(
+    /return\s+varyings\s*;/,
+    'return varyings.builtinClipSpace;',
+  );
+  if (!rewrittenBody.includes('varyings.builtinClipSpace')) return undefined;
+  return /* wgsl */ `fn forgeax_tsl_vertex_clip(
+  position: vec3<f32>,
+  normal: vec3<f32>,
+  uv: vec2<f32>,
+  tangent: vec4<f32>,
+  color: vec3<f32>,
+  instanceIndex: u32,
+  vertexIndex: u32,
+  world_mat: mat4x4<f32>,
+  normal_mat: mat3x3<f32>,
+  obj_ref_val: f32,
+) -> vec4<f32> {
+  var varyings : ForgeaxTslVsVaryings;
+${customAttrPrologue}${vsLoaderBody}
+${rewrittenBody}
+}`;
 }
 
 function buildCustomSurfaceHelperParts(
+  slots: AuthoredSlotMap,
   decls: ExtractedDeclarations,
   resMapped: MappedResourcesResult,
   uniforms: UniformPackPlan,
   fragEval: ReturnType<typeof buildFragmentEvalFunction>,
   vsVaryingsStruct: string | undefined,
   vsPosFn: string | undefined,
+  vsClipFn: string | undefined,
   vsVarFn: string | undefined,
+  customLighting?: CompiledCustomLightingModel,
 ): string {
   const rewrittenHelpers = Array.from(decls.helperFns.values()).map((fn) =>
     applyIdentRewrites(fn, resMapped.identRewrites),
   );
   const helperParts: string[] = [];
+  if (slots.iridescenceSlot >= 0) {
+    helperParts.push(FORGEAX_IRIDESCENCE_HELPER_WGSL);
+  }
+  if (fragEval.needsDerivTb || customLighting?.needsDerivTb === true) {
+    helperParts.push(FORGEAX_DERIV_TB_HELPER_WGSL);
+  }
+  if (fragEval.needsViewDir || customLighting?.needsViewDir === true) {
+    helperParts.push(FORGEAX_VIEW_DIR_HELPER_WGSL);
+  }
   for (const [sName, sDef] of decls.structs) {
     if (!resMapped.hoistedStructNames.has(sName)) {
       helperParts.push(sDef);
@@ -2002,40 +2345,34 @@ function buildCustomSurfaceHelperParts(
     ...rewrittenHelpers,
     fragEval.fnWgsl,
   );
-  if (vsVaryingsStruct !== undefined && (vsPosFn !== undefined || vsVarFn !== undefined)) {
+  if (customLighting !== undefined && customLighting.helperWgsl.length > 0) {
+    helperParts.push(customLighting.helperWgsl);
+  }
+  if (
+    vsVaryingsStruct !== undefined &&
+    (vsPosFn !== undefined || vsClipFn !== undefined || vsVarFn !== undefined)
+  ) {
     helperParts.push(vsVaryingsStruct);
   }
   if (vsPosFn !== undefined) helperParts.push(vsPosFn);
+  if (vsClipFn !== undefined) helperParts.push(vsClipFn);
   if (vsVarFn !== undefined) helperParts.push(vsVarFn);
   return helperParts.join('\n');
 }
 
-function assembleCustomSurfaceWgsl(
+function buildCustomSurfaceVsHooks(
   skinned: boolean,
-  materialAlphaTest: number,
-  slots: AuthoredSlotMap,
-  decls: ExtractedDeclarations,
-  resMapped: MappedResourcesResult,
-  uniforms: UniformPackPlan,
+  passVertexIndex: boolean,
   fragEval: ReturnType<typeof buildFragmentEvalFunction>,
-  vsVaryingsStruct: string | undefined,
   vsPosFn: string | undefined,
+  vsClipFn: string | undefined,
   vsVarFn: string | undefined,
+  directVaryingExprs?: ReadonlyMap<string, string>,
 ): {
-  readonly wgsl: string;
-  readonly shadowWgsl?: string | undefined;
-  readonly shadowHasFragment: boolean;
+  readonly vsDeformWgsl?: string;
+  readonly vsClipOverrideWgsl?: string;
+  readonly vsExtraVaryingsWgsl?: string;
 } {
-  const helperWgsl = buildCustomSurfaceHelperParts(
-    decls,
-    resMapped,
-    uniforms,
-    fragEval,
-    vsVaryingsStruct,
-    vsPosFn,
-    vsVarFn,
-  );
-  const passVertexIndex = resMapped.customVertAttrBinding !== undefined;
   const vidxExpr = passVertexIndex ? 'vertex_idx' : '0u';
   const transformMat = skinned ? 'skin_mat' : 'obj.world';
   const vsDeformWgsl =
@@ -2049,50 +2386,480 @@ function assembleCustomSurfaceWgsl(
           `  local_n = _tsl_pos_out.normal;`,
         ].join('\n')
       : undefined;
-  const vsExtraVaryingsWgsl =
-    vsVarFn !== undefined
+  const vsClipOverrideWgsl =
+    vsClipFn !== undefined
       ? [
-          `  let _tsl_vvcol = select(vec3<f32>(1.0, 1.0, 1.0), tangent.xyz, tangent.w > 1.5);`,
-          `  let _tsl_vnmat = mat3x3<f32>(${transformMat}[0].xyz, ${transformMat}[1].xyz, ${transformMat}[2].xyz);`,
-          `  let _tsl_vinst = u32(max(obj.params1.x, 0.0) + 0.5);`,
-          `  let _tsl_vs_out = forgeax_tsl_varyings(pos, normal, uv, tangent, _tsl_vvcol, _tsl_vinst, ${vidxExpr}, ${transformMat}, _tsl_vnmat, obj.params1.y);`,
-          ...fragEval.extraVaryings.map((v) => `  out.${v.name} = _tsl_vs_out.${v.name};`),
+          `  let _tsl_cvcol = select(vec3<f32>(1.0, 1.0, 1.0), tangent.xyz, tangent.w > 1.5);`,
+          `  let _tsl_cnmat = mat3x3<f32>(${transformMat}[0].xyz, ${transformMat}[1].xyz, ${transformMat}[2].xyz);`,
+          `  let _tsl_cinst = u32(max(obj.params1.x, 0.0) + 0.5);`,
+          `  out.pos = forgeax_tsl_vertex_clip(pos, normal, uv, tangent, _tsl_cvcol, _tsl_cinst, ${vidxExpr}, ${transformMat}, _tsl_cnmat, obj.params1.y);`,
         ].join('\n')
       : undefined;
+  let vsExtraVaryingsWgsl: string | undefined;
+  if (vsVarFn !== undefined) {
+    vsExtraVaryingsWgsl = [
+      `  let _tsl_vvcol = select(vec3<f32>(1.0, 1.0, 1.0), tangent.xyz, tangent.w > 1.5);`,
+      `  let _tsl_vnmat = mat3x3<f32>(${transformMat}[0].xyz, ${transformMat}[1].xyz, ${transformMat}[2].xyz);`,
+      `  let _tsl_vinst = u32(max(obj.params1.x, 0.0) + 0.5);`,
+      `  let _tsl_vs_out = forgeax_tsl_varyings(pos, normal, uv, tangent, _tsl_vvcol, _tsl_vinst, ${vidxExpr}, ${transformMat}, _tsl_vnmat, obj.params1.y);`,
+      ...fragEval.extraVaryings.map((v) => {
+        const directExpr = directVaryingExprs?.get(v.name);
+        return directExpr !== undefined
+          ? `  out.${v.name} = ${directExpr};`
+          : `  out.${v.name} = _tsl_vs_out.${v.name};`;
+      }),
+    ].join('\n');
+  } else if (directVaryingExprs !== undefined && directVaryingExprs.size > 0) {
+    const directLines: string[] = [];
+    for (let i = 0; i < fragEval.extraVaryings.length; i++) {
+      const v = fragEval.extraVaryings[i] as Kernel4BglCustomVarying;
+      const directExpr = directVaryingExprs.get(v.name);
+      if (directExpr !== undefined) {
+        directLines.push(`  out.${v.name} = ${directExpr};`);
+      }
+    }
+    if (directLines.length > 0) {
+      vsExtraVaryingsWgsl = directLines.join('\n');
+    }
+  }
+  return {
+    ...(vsDeformWgsl === undefined ? {} : { vsDeformWgsl }),
+    ...(vsClipOverrideWgsl === undefined ? {} : { vsClipOverrideWgsl }),
+    ...(vsExtraVaryingsWgsl === undefined ? {} : { vsExtraVaryingsWgsl }),
+  };
+}
 
-  const fsSurfaceWgsl = buildFsSurfaceAssignments(slots, fragEval.callArgs);
-  const surfaceOptions = {
+function buildCustomLightingSurfaceHooks(
+  slots: AuthoredSlotMap,
+  customLighting: CompiledCustomLightingModel | undefined,
+): {
+  readonly fsDirectLightingPreLoopWgsl?: string;
+  readonly fsDirectLightingDeltaWgsl?: string;
+  readonly fsIndirectLightingWgsl?: string;
+  readonly fsFinishLightingWgsl?: string;
+} {
+  const fsIndirectLightingWgsl = buildNodeSlotIndirectLightingWgsl(
+    slots,
+    customLighting?.fsIndirectLightingWgsl,
+  );
+  const fsFinishLightingWgsl = buildNodeSlotFinishLightingWgsl(
+    slots,
+    customLighting?.fsFinishLightingWgsl,
+  );
+  return {
+    ...(customLighting?.fsDirectLightingPreLoopWgsl === undefined
+      ? {}
+      : { fsDirectLightingPreLoopWgsl: customLighting.fsDirectLightingPreLoopWgsl }),
+    ...(customLighting?.fsDirectLightingDeltaWgsl === undefined
+      ? {}
+      : { fsDirectLightingDeltaWgsl: customLighting.fsDirectLightingDeltaWgsl }),
+    ...(fsIndirectLightingWgsl === undefined ? {} : { fsIndirectLightingWgsl }),
+    ...(fsFinishLightingWgsl === undefined ? {} : { fsFinishLightingWgsl }),
+  };
+}
+
+function needsCustomGBufferShader(
+  slots: AuthoredSlotMap,
+  resMapped: MappedResourcesResult,
+  alphaTestActive: boolean,
+): boolean {
+  return (
+    slots.hasColor ||
+    slots.normalSlot >= 0 ||
+    slots.hasRoughness ||
+    slots.hasMetalness ||
+    slots.hasAo ||
+    slots.hasCustomFrag ||
+    slots.hasPosition ||
+    slots.hasVertexClip ||
+    alphaTestActive ||
+    resMapped.hijackedStdSlots.some(Boolean)
+  );
+}
+
+function applySurfaceReverseZDepthCompat(
+  rawHelperWgsl: string,
+  resMapped: MappedResourcesResult,
+): string {
+  const sanitizedWgsl = foldConstantScreenDerivativesInWgsl(rawHelperWgsl);
+  const viewportDepthVars = new Set<string>();
+  for (let i = 0; i < resMapped.textureBindings.length; i++) {
+    const tb = resMapped.textureBindings[i] as DirectNodeSurfaceTextureBinding;
+    if (tb.viewportKind === 'depth') viewportDepthVars.add(wgslIdentForSlot(tb.slot));
+  }
+  const hasCmpSampler =
+    resMapped.customMaterialLayout?.some((e) => e.kind === 'sampler-comparison') === true;
+  if (viewportDepthVars.size === 0 && !hasCmpSampler) return sanitizedWgsl;
+  return restoreStandardZInWgsl(sanitizedWgsl, {
+    ...(viewportDepthVars.size > 0 ? { depthValueVars: viewportDepthVars } : {}),
+    ...(hasCmpSampler ? { shadowCompareSamplers: DIRECT_TSL_CMP_SAMPLERS } : {}),
+  });
+}
+
+function adaptDeferredGbufferCustomWgsl(rawWgsl: string): string {
+  return rawWgsl
+    .replace('  let alpha = clamp(', '  var alpha = clamp(')
+    .replace(
+      '  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));',
+      '  var alpha_cutoff = u_mat.pbr_params.z;\n  var emissive = u_mat.emissive_occ.rgb * emissive_tex;\n  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));',
+    )
+    .replace('  let emissive = u_mat.emissive_occ.rgb * emissive_tex;\n', '');
+}
+
+function isTslForwardOnlyInDeferred(
+  slots: AuthoredSlotMap,
+  customLighting: CompiledCustomLightingModel | undefined,
+  lightsOverrideExtraSlot: number | undefined,
+): boolean {
+  return (
+    slots.unlit ||
+    slots.hasCustomFrag ||
+    customLighting !== undefined ||
+    lightsOverrideExtraSlot !== undefined ||
+    slots.envSlot >= 0 ||
+    slots.receivedShadowSlot0 >= 0 ||
+    slots.sheenSlot >= 0 ||
+    slots.iridescenceSlot >= 0 ||
+    slots.clearcoatSlot >= 0 ||
+    slots.anisoSlot >= 0 ||
+    slots.specularSlot >= 0 ||
+    slots.hasBackdrop ||
+    slots.hasTransmissionNode
+  );
+}
+
+function buildOptionalTslDepthPrepassWgsl(
+  diagPrefix: string,
+  skinned: boolean,
+  slots: AuthoredSlotMap,
+  alphaTestActive: boolean,
+  passVertexIndex: boolean,
+  extraVec4Count: number,
+  extraGroup1BindingsWgsl: string | undefined,
+  helperWgsl: string,
+  vsDeformWgsl: string | undefined,
+): string | undefined {
+  if (
+    !slots.hasPosition ||
+    slots.hasVertexClip ||
+    alphaTestActive ||
+    passVertexIndex ||
+    vsDeformWgsl === undefined ||
+    /\bt_(?:normal|metallic_roughness|emissive)\b/.test(helperWgsl) ||
+    /\bvertexIndex\b/.test(vsDeformWgsl)
+  ) {
+    return undefined;
+  }
+  return `${diagPrefix}${buildForwardDepthPrepassCustomWgsl({
+    skinned,
+    extraVec4Count,
+    ...(extraGroup1BindingsWgsl === undefined ? {} : { extraGroup1BindingsWgsl }),
+    helperWgsl,
+    vsDeformWgsl,
+  })}`;
+}
+
+function buildOptionalTslGbufferWgsls(
+  diagPrefix: string,
+  surfaceOptions: Parameters<typeof buildKernel4BglCustomSurfaceWgsl>[0],
+  slots: AuthoredSlotMap,
+  resMapped: MappedResourcesResult,
+  alphaTestActive: boolean,
+  forwardOnlyInDeferred: boolean,
+): { readonly gbufferWgsl: string | undefined; readonly deferredGbufferWgsl: string | undefined } {
+  if (!needsCustomGBufferShader(slots, resMapped, alphaTestActive)) {
+    return { gbufferWgsl: undefined, deferredGbufferWgsl: undefined };
+  }
+  const gbufferOptions = {
+    ...surfaceOptions,
+    skipStdSamples: {
+      albedo: resMapped.hijackedStdSlots[0],
+      normal: resMapped.hijackedStdSlots[1],
+      mr: resMapped.hijackedStdSlots[2],
+      occlusion: resMapped.hijackedStdSlots[4],
+    },
+  };
+  const gbufferWgsl = `${diagPrefix}${buildKernel4BglCustomGBufferWgsl(gbufferOptions)}`;
+  const deferredGbufferWgsl = forwardOnlyInDeferred
+    ? undefined
+    : adaptDeferredGbufferCustomWgsl(
+        `${diagPrefix}${buildKernel4BglCustomDeferredGbufferWgsl(gbufferOptions)}`,
+      );
+  return { gbufferWgsl, deferredGbufferWgsl };
+}
+
+function canEmitTslScreenShadowWgsl(
+  skinned: boolean,
+  forwardOnlyInDeferred: boolean,
+  hasVertexClip: boolean,
+  passVertexIndex: boolean,
+  extraVaryingCount: number,
+  helperWgsl: string,
+  vsDeformWgsl: string | undefined,
+  fsSurfaceWgsl: string,
+): boolean {
+  if (
+    skinned ||
+    forwardOnlyInDeferred ||
+    hasVertexClip ||
+    passVertexIndex ||
+    extraVaryingCount > 0
+  ) {
+    return false;
+  }
+  if (vsDeformWgsl !== undefined && /\bvertex_index\b/.test(vsDeformWgsl)) return false;
+  return (
+    !fsSurfaceWgsl.includes('in.obj_params') &&
+    !fsSurfaceWgsl.includes('in.obj_meta.w') &&
+    !helperWgsl.includes('in.obj_params') &&
+    !helperWgsl.includes('in.obj_meta.w')
+  );
+}
+
+function buildOptionalTslScreenShadowWgsl(
+  diagPrefix: string,
+  skinned: boolean,
+  forwardOnlyInDeferred: boolean,
+  slots: AuthoredSlotMap,
+  passVertexIndex: boolean,
+  extraVaryingCount: number,
+  extraVec4Count: number,
+  extraGroup1BindingsWgsl: string | undefined,
+  helperWgsl: string,
+  vsDeformWgsl: string | undefined,
+  fsSurfaceWgsl: string,
+): string | undefined {
+  if (
+    !canEmitTslScreenShadowWgsl(
+      skinned,
+      forwardOnlyInDeferred,
+      slots.hasVertexClip,
+      passVertexIndex,
+      extraVaryingCount,
+      helperWgsl,
+      vsDeformWgsl,
+      fsSurfaceWgsl,
+    )
+  ) {
+    return undefined;
+  }
+  return `${diagPrefix}${buildForwardScreenShadowReceiverWgsl({
+    extraVec4Count,
+    ...(extraGroup1BindingsWgsl === undefined ? {} : { extraGroup1BindingsWgsl }),
+    helperWgsl,
+    ...(vsDeformWgsl === undefined ? {} : { vsDeformWgsl }),
+    fsSurfaceWgsl,
+  })}`;
+}
+
+function buildCustomSurfaceKernelOptions(
+  skinned: boolean,
+  passVertexIndex: boolean,
+  slots: AuthoredSlotMap,
+  resMapped: MappedResourcesResult,
+  uniforms: UniformPackPlan,
+  fragEval: ReturnType<typeof buildFragmentEvalFunction>,
+  helperWgsl: string,
+  vsHooks: ReturnType<typeof buildCustomSurfaceVsHooks>,
+  fsSurfaceWgsl: string,
+  fsSpecularOverrideWgsl: string | undefined,
+  customLighting: CompiledCustomLightingModel | undefined,
+  lightsOverrideExtraSlot: number | undefined,
+): Parameters<typeof buildKernel4BglCustomSurfaceWgsl>[0] {
+  return {
     skinned,
     extraVec4Count: uniforms.extraVec4Count,
     ...(resMapped.extraGroup1BindingsWgsl === undefined
       ? {}
       : { extraGroup1BindingsWgsl: resMapped.extraGroup1BindingsWgsl }),
     helperWgsl,
-    ...(vsDeformWgsl === undefined ? {} : { vsDeformWgsl }),
+    ...vsHooks,
     ...(fragEval.extraVaryings.length === 0 ? {} : { extraVaryings: fragEval.extraVaryings }),
-    ...(vsExtraVaryingsWgsl === undefined ? {} : { vsExtraVaryingsWgsl }),
     fsSurfaceWgsl,
+    ...(fsSpecularOverrideWgsl === undefined ? {} : { fsSpecularOverrideWgsl }),
+    ...buildCustomLightingSurfaceHooks(slots, customLighting),
     unlit: slots.unlit,
-    passLocalPos: fragEval.needsLocalPos,
+    passLocalPos: fragEval.needsLocalPos || customLighting?.needsLocalPos === true,
     ...(passVertexIndex ? { passVertexIndex: true } : {}),
+    customObjectParamsXY: true,
+    ...(lightsOverrideExtraSlot === undefined ? {} : { lightsOverrideExtraSlot }),
   };
-  const diagPrefix = decls.hasDerivativeDiag ? 'diagnostic( off, derivative_uniformity );\n' : '';
-  const wgsl = `${diagPrefix}${buildKernel4BglCustomSurfaceWgsl(surfaceOptions)}`;
-  const alphaTestActive =
-    slots.hasAlphaTest || slots.hasCastShadow || (materialAlphaTest > 0 && slots.hasOpacity);
-  const needsCustomShadow = slots.hasPosition || alphaTestActive;
+}
+
+function isTslAlphaTestActive(slots: AuthoredSlotMap, materialAlphaTest: number): boolean {
+  if (slots.hasAlphaTest || slots.hasMask || slots.hasCastShadow) return true;
+  return materialAlphaTest > 0 && (slots.hasOpacity || slots.hasPosition || slots.hasVertexClip);
+}
+
+function buildOptionalTslShadowWgsl(
+  diagPrefix: string,
+  surfaceOptions: Parameters<typeof buildKernel4BglCustomSurfaceWgsl>[0],
+  slots: AuthoredSlotMap,
+  alphaTestActive: boolean,
+  fsSurfaceWgsl: string,
+): string | undefined {
+  const needsCustomShadow = slots.hasPosition || slots.hasVertexClip || alphaTestActive;
+  if (!needsCustomShadow) return undefined;
   const fsShadowWgsl =
     slots.hasCastShadow && slots.castShadowSlot >= 0
-      ? `${fsSurfaceWgsl}\n  let _tsl_cs = tsl_out.m${slots.castShadowSlot};\n  alpha = clamp(_tsl_cs.a, 0.0, 1.0);\n  alpha_cutoff = max(alpha_cutoff, 0.5);`
+      ? buildCastShadowSlotWgsl(fsSurfaceWgsl, slots.castShadowSlot)
       : fsSurfaceWgsl;
-  const shadowWgsl = needsCustomShadow
-    ? `${diagPrefix}${buildKernel4BglCustomShadowWgsl({
-        ...surfaceOptions,
-        alphaTest: alphaTestActive,
-        fsShadowWgsl,
-      })}`
-    : undefined;
-  return { wgsl, shadowWgsl, shadowHasFragment: alphaTestActive };
+  return `${diagPrefix}${buildKernel4BglCustomShadowWgsl({
+    ...surfaceOptions,
+    alphaTest: alphaTestActive,
+    fsShadowWgsl,
+  })}`;
+}
+
+function assembleCustomSurfaceWgsl(
+  skinned: boolean,
+  materialAlphaTest: number,
+  materialTransparent: boolean,
+  materialAlphaHash: boolean,
+  slots: AuthoredSlotMap,
+  decls: ExtractedDeclarations,
+  resMapped: MappedResourcesResult,
+  uniforms: UniformPackPlan,
+  fragEval: ReturnType<typeof buildFragmentEvalFunction>,
+  vsVaryingsStruct: string | undefined,
+  vsPosFn: string | undefined,
+  vsClipFn: string | undefined,
+  vsVarFn: string | undefined,
+  customLighting?: CompiledCustomLightingModel,
+  lightsOverrideExtraSlot?: number,
+  directVaryingExprs?: ReadonlyMap<string, string>,
+): {
+  readonly wgsl: string;
+  readonly shadowWgsl?: string | undefined;
+  readonly shadowHasFragment: boolean;
+  readonly gbufferWgsl?: string | undefined;
+  readonly deferredGbufferWgsl?: string | undefined;
+  readonly screenShadowWgsl?: string | undefined;
+  readonly depthPrepassWgsl?: string | undefined;
+  readonly forwardOnlyInDeferred: boolean;
+  readonly hasNodeTransmission: boolean;
+} {
+  const helperWgsl = applySurfaceReverseZDepthCompat(
+    buildCustomSurfaceHelperParts(
+      slots,
+      decls,
+      resMapped,
+      uniforms,
+      fragEval,
+      vsVaryingsStruct,
+      vsPosFn,
+      vsClipFn,
+      vsVarFn,
+      customLighting,
+    ),
+    resMapped,
+  );
+  const passVertexIndex = resMapped.customVertAttrBinding !== undefined;
+  const vsHooks = buildCustomSurfaceVsHooks(
+    skinned,
+    passVertexIndex,
+    fragEval,
+    vsPosFn,
+    vsClipFn,
+    vsVarFn,
+    directVaryingExprs,
+  );
+  const seedDiffuseColor = decls.privVars.has('DiffuseColor');
+  const fsSurfaceWgsl = buildFsSurfaceAssignments(
+    slots,
+    fragEval.callArgs,
+    resMapped.hijackedStdSlots,
+    seedDiffuseColor,
+  );
+  const fsSpecularOverrideWgsl = buildFsSpecularOverrideWgsl(slots);
+  const canDiscardInSurface =
+    slots.hasAlphaTest ||
+    slots.hasMask ||
+    materialAlphaTest > 0 ||
+    materialAlphaHash ||
+    fsSurfaceWgsl.includes('discard;');
+  const surfaceOptions = {
+    ...buildCustomSurfaceKernelOptions(
+      skinned,
+      passVertexIndex,
+      slots,
+      resMapped,
+      uniforms,
+      fragEval,
+      helperWgsl,
+      vsHooks,
+      fsSurfaceWgsl,
+      fsSpecularOverrideWgsl,
+      customLighting,
+      lightsOverrideExtraSlot,
+    ),
+    opaqueNoDiscard: !materialTransparent && !canDiscardInSurface,
+    noTransparentAerial: !materialTransparent,
+  };
+  const diagPrefix =
+    decls.hasDerivativeDiag || customLighting?.hasDerivativeDiag === true
+      ? 'diagnostic( off, derivative_uniformity );\n'
+      : '';
+  const wgsl = applyReceivedShadowWgslHook(
+    `${diagPrefix}${buildKernel4BglCustomSurfaceWgsl(surfaceOptions)}`,
+    slots,
+  );
+  const alphaTestActive = isTslAlphaTestActive(slots, materialAlphaTest);
+  const shadowWgsl = buildOptionalTslShadowWgsl(
+    diagPrefix,
+    surfaceOptions,
+    slots,
+    alphaTestActive,
+    fsSurfaceWgsl,
+  );
+  const forwardOnlyInDeferred = isTslForwardOnlyInDeferred(
+    slots,
+    customLighting,
+    lightsOverrideExtraSlot,
+  );
+  const depthPrepassWgsl = buildOptionalTslDepthPrepassWgsl(
+    diagPrefix,
+    skinned,
+    slots,
+    alphaTestActive,
+    passVertexIndex,
+    uniforms.extraVec4Count,
+    resMapped.extraGroup1BindingsWgsl,
+    helperWgsl,
+    vsHooks.vsDeformWgsl,
+  );
+  const { gbufferWgsl, deferredGbufferWgsl } = buildOptionalTslGbufferWgsls(
+    diagPrefix,
+    surfaceOptions,
+    slots,
+    resMapped,
+    alphaTestActive,
+    forwardOnlyInDeferred,
+  );
+  const screenShadowWgsl = buildOptionalTslScreenShadowWgsl(
+    diagPrefix,
+    skinned,
+    forwardOnlyInDeferred,
+    slots,
+    passVertexIndex,
+    fragEval.extraVaryings.length,
+    uniforms.extraVec4Count,
+    resMapped.extraGroup1BindingsWgsl,
+    helperWgsl,
+    vsHooks.vsDeformWgsl,
+    fsSurfaceWgsl,
+  );
+  return {
+    wgsl,
+    shadowWgsl,
+    shadowHasFragment: alphaTestActive,
+    gbufferWgsl,
+    deferredGbufferWgsl,
+    screenShadowWgsl,
+    depthPrepassWgsl,
+    forwardOnlyInDeferred,
+    hasNodeTransmission: slots.hasTransmissionNode || slots.hasBackdrop,
+  };
 }
 
 function shouldSkipSurfaceUpdateNode(n: object, uniforms: UniformPackPlan): boolean {
@@ -2110,10 +2877,10 @@ function shouldSkipSurfaceUpdateNode(n: object, uniforms: UniformPackPlan): bool
   ) {
     return true;
   }
-  return uNode.isModelNode === true && uniforms.skippedDeadGroupNames.has('object');
+  return isModelTransformNode(uNode) && uniforms.skippedDeadGroupNames.has('object');
 }
 
-function filterSurfaceUpdateNodes(
+export function filterSurfaceUpdateNodes(
   rawNodes: readonly unknown[],
   uniforms: UniformPackPlan,
 ): unknown[] {
@@ -2125,6 +2892,118 @@ function filterSurfaceUpdateNodes(
     updateNodes.push(n);
   }
   return updateNodes;
+}
+
+interface FinalizedCompanionKeys {
+  readonly shadowShaderKey: string | undefined;
+  readonly gbufferShaderKey: string | undefined;
+  readonly deferredGbufferShaderKey: string | undefined;
+  readonly screenShadowShaderKey: string | undefined;
+  readonly depthPrepassShaderKey: string | undefined;
+}
+
+function buildFinalizedCompanionShaderFields(
+  assembled: ReturnType<typeof assembleCustomSurfaceWgsl>,
+  keys: FinalizedCompanionKeys,
+): Partial<DirectNodeSurfacePlan> {
+  const shadowFields =
+    assembled.shadowWgsl === undefined || keys.shadowShaderKey === undefined
+      ? {}
+      : {
+          shadowShaderKey: keys.shadowShaderKey,
+          shadowWgsl: assembled.shadowWgsl,
+          shadowHasFragment: assembled.shadowHasFragment,
+        };
+  const gbufFields =
+    assembled.gbufferWgsl === undefined || keys.gbufferShaderKey === undefined
+      ? {}
+      : {
+          gbufferShaderKey: keys.gbufferShaderKey,
+          gbufferWgsl: assembled.gbufferWgsl,
+        };
+  return {
+    ...shadowFields,
+    ...gbufFields,
+    ...buildFinalizedWaveEShaderFields(assembled, keys),
+  };
+}
+
+function buildFinalizedWaveEShaderFields(
+  assembled: ReturnType<typeof assembleCustomSurfaceWgsl>,
+  keys: FinalizedCompanionKeys,
+): Partial<DirectNodeSurfacePlan> {
+  return {
+    ...(assembled.deferredGbufferWgsl === undefined || keys.deferredGbufferShaderKey === undefined
+      ? {}
+      : {
+          deferredGbufferShaderKey: keys.deferredGbufferShaderKey,
+          deferredGbufferWgsl: assembled.deferredGbufferWgsl,
+        }),
+    ...(assembled.screenShadowWgsl === undefined || keys.screenShadowShaderKey === undefined
+      ? {}
+      : {
+          screenShadowShaderKey: keys.screenShadowShaderKey,
+          screenShadowWgsl: assembled.screenShadowWgsl,
+        }),
+    ...(assembled.depthPrepassWgsl === undefined || keys.depthPrepassShaderKey === undefined
+      ? {}
+      : {
+          depthPrepassShaderKey: keys.depthPrepassShaderKey,
+          depthPrepassWgsl: assembled.depthPrepassWgsl,
+        }),
+    ...(assembled.forwardOnlyInDeferred ? { forwardOnlyInDeferred: true } : {}),
+    ...(assembled.hasNodeTransmission ? { hasNodeTransmission: true } : {}),
+  };
+}
+
+function hashCompanionSlot(
+  stage: string,
+  skinned: boolean,
+  wgsl: string | undefined,
+): string | undefined {
+  if (wgsl === undefined) return undefined;
+  return `three-wgsl-${stage}:${skinned ? 's' : 'r'}:${hashString(wgsl)}`;
+}
+
+function computeFinalizedCompanionKeys(
+  skinned: boolean,
+  assembled: ReturnType<typeof assembleCustomSurfaceWgsl>,
+): FinalizedCompanionKeys {
+  return {
+    shadowShaderKey: hashCompanionSlot('shadow', skinned, assembled.shadowWgsl),
+    gbufferShaderKey: hashCompanionSlot('gbuffer', skinned, assembled.gbufferWgsl),
+    deferredGbufferShaderKey: hashCompanionSlot('dgbuffer', skinned, assembled.deferredGbufferWgsl),
+    screenShadowShaderKey: hashCompanionSlot('fss', skinned, assembled.screenShadowWgsl),
+    depthPrepassShaderKey: hashCompanionSlot('prepass', skinned, assembled.depthPrepassWgsl),
+  };
+}
+
+function buildFinalizedResourceFields(
+  resMapped: MappedResourcesResult,
+): Partial<DirectNodeSurfacePlan> {
+  return {
+    ...(resMapped.customMaterialLayout === undefined
+      ? {}
+      : { customMaterialLayout: resMapped.customMaterialLayout }),
+    ...(resMapped.primarySamplerSlot === undefined
+      ? {}
+      : { primarySamplerSlot: resMapped.primarySamplerSlot }),
+    ...(resMapped.extraSamplerBindings === undefined
+      ? {}
+      : { extraSamplerBindings: resMapped.extraSamplerBindings }),
+    ...(resMapped.customInstAttrBinding === undefined
+      ? {}
+      : { customInstAttrBinding: resMapped.customInstAttrBinding }),
+    ...(resMapped.customVertAttrBinding === undefined
+      ? {}
+      : { customVertAttrBinding: resMapped.customVertAttrBinding }),
+    ...(resMapped.textureBindings.some((tb) => tb.viewportKind === 'depth')
+      ? { usesViewportDepth: true }
+      : {}),
+    ...(resMapped.textureBindings.some((tb) => tb.viewportKind === 'color')
+      ? { usesViewportColor: true }
+      : {}),
+  };
 }
 
 function finalizeDirectNodeSurfacePlan(params: {
@@ -2140,14 +3019,11 @@ function finalizeDirectNodeSurfacePlan(params: {
   readonly scene: Scene;
   readonly camera: PerspectiveCamera;
   readonly mesh: Mesh;
+  readonly lightsOverrideExtraSlot?: number | undefined;
 }): DirectNodeSurfacePlan {
   const { material, bridgeMat, skinned, assembled, resMapped, uniforms, host } = params;
   const wgsl = assembled.wgsl;
-  const shadowWgsl = assembled.shadowWgsl;
-  const shadowShaderKey =
-    shadowWgsl !== undefined
-      ? `three-wgsl-shadow:${skinned ? 's' : 'r'}:${hashString(shadowWgsl)}`
-      : undefined;
+  const companionKeys = computeFinalizedCompanionKeys(skinned, assembled);
   const updateNodes = filterSurfaceUpdateNodes(params.rawUpdateNodes, uniforms);
   const flatUniformPlan = compileFlatUniformPlan(
     updateNodes,
@@ -2156,6 +3032,7 @@ function finalizeDirectNodeSurfacePlan(params: {
     resMapped.textureUniformSources,
     bridgeMat,
     uniforms.extraVec4Count,
+    material,
   );
   const frame = new NodeFrame();
   frame.renderer = host.renderer as never;
@@ -2168,24 +3045,16 @@ function finalizeDirectNodeSurfacePlan(params: {
     shaderKey: `three-wgsl-surface:${skinned ? 's' : 'r'}:${hashString(wgsl)}`,
     attrSignature: params.attrSignature,
     wgsl,
-    ...(shadowShaderKey === undefined ? {} : { shadowShaderKey }),
-    ...(shadowWgsl === undefined
-      ? {}
-      : { shadowWgsl, shadowHasFragment: assembled.shadowHasFragment }),
+    ...buildFinalizedCompanionShaderFields(assembled, companionKeys),
+    ...buildFinalizedResourceFields(resMapped),
     extraVec4Count: uniforms.extraVec4Count,
-    ...(resMapped.customMaterialLayout === undefined
-      ? {}
-      : { customMaterialLayout: resMapped.customMaterialLayout }),
     textureBindings: resMapped.textureBindings,
     maxTextureSlot: resMapped.maxTextureSlot,
     storageBindings: resMapped.storageBindings,
-    ...(resMapped.customInstAttrBinding === undefined
-      ? {}
-      : { customInstAttrBinding: resMapped.customInstAttrBinding }),
-    ...(resMapped.customVertAttrBinding === undefined
-      ? {}
-      : { customVertAttrBinding: resMapped.customVertAttrBinding }),
     reflectors: resMapped.reflectors,
+    ...(params.lightsOverrideExtraSlot === undefined
+      ? {}
+      : { lightsOverrideExtraSlot: params.lightsOverrideExtraSlot }),
     ...(uniforms.objectRefProp === undefined ? {} : { objectRefProp: uniforms.objectRefProp }),
     usesFrameTime: uniforms.usesFrameTime,
     usesCamera: uniforms.usesCamera,
@@ -2198,10 +3067,56 @@ function finalizeDirectNodeSurfacePlan(params: {
   };
 }
 
+function buildRawVertexEvalFunctions(
+  slots: AuthoredSlotMap,
+  vsWgsl: string,
+  loaderPlaceholder: string,
+  identRewrites: readonly (readonly [string, string])[],
+  privVars: { has(key: string): boolean },
+  hasVsVaryings: boolean,
+  extraVaryings: readonly Kernel4BglCustomVarying[],
+  customAttrPrologue: string,
+) {
+  return {
+    vsPosRaw: slots.hasPosition
+      ? buildVertexPositionEvalFunction(
+          vsWgsl,
+          loaderPlaceholder,
+          identRewrites,
+          privVars.has('positionLocal'),
+          privVars.has('normalLocal'),
+          hasVsVaryings,
+          customAttrPrologue,
+        )
+      : undefined,
+    vsClipRaw: slots.hasVertexClip
+      ? buildVertexClipEvalFunction(
+          vsWgsl,
+          loaderPlaceholder,
+          identRewrites,
+          hasVsVaryings,
+          customAttrPrologue,
+        )
+      : undefined,
+    vsVarRaw:
+      extraVaryings.length > 0
+        ? buildVertexVaryingsEvalFunction(
+            vsWgsl,
+            loaderPlaceholder,
+            identRewrites,
+            hasVsVaryings,
+            extraVaryings,
+            customAttrPrologue,
+          )
+        : undefined,
+  };
+}
+
 function compileSurfaceWithWgslBuilder(
   material: Material,
   skinned: boolean,
   geometry?: BufferGeometry,
+  ledger?: DirectCompatibilityLedger,
 ): DirectNodeSurfacePlan {
   const host = createThreeWgslBuilderHost({ lightingEnabled: false });
   const { scene, camera } = getFallbackSceneAndCamera();
@@ -2210,18 +3125,19 @@ function compileSurfaceWithWgslBuilder(
 
   const slots = buildAuthoredSlotLayout(material);
   if (slots.hasPosition) {
-    (bridgeMat as unknown as { positionNode: unknown }).positionNode = (
-      material as unknown as { positionNode: unknown }
-    ).positionNode;
+    (bridgeMat as unknown as { positionNode: unknown }).positionNode = slots.effectivePositionNode;
+  }
+  if (slots.hasVertexClip) {
+    (bridgeMat as unknown as { vertexNode: unknown }).vertexNode = (
+      material as unknown as { vertexNode: unknown }
+    ).vertexNode;
   }
   (bridgeMat as unknown as { fragmentNode: unknown }).fragmentNode = slots.fragmentNode;
 
   const { signature: attrSignature, proxy: compileGeo } = buildCompileProxyGeometry(geometry);
   const mesh = new Mesh(compileGeo, bridgeMat);
-  const builder = new WGSLNodeBuilder(
-    mesh,
-    host.renderer as never,
-  ) as unknown as DirectWgslNodeBuilderLike;
+  const builder = createConcreteWgslNodeBuilder(mesh, host.renderer);
+  const mainVaryings = trackBuilderVaryingNodes(builder);
   builder.scene = scene as never;
   builder.camera = camera as never;
   builder.build();
@@ -2267,36 +3183,25 @@ function compileSurfaceWithWgslBuilder(
     resMapped.identRewrites,
   );
   const vsVaryingsStruct = extractVsVaryingsStruct(vsWgsl);
-  const vsPosRaw = slots.hasPosition
-    ? buildVertexPositionEvalFunction(
-        vsWgsl,
-        LOADER_PLACEHOLDER,
-        resMapped.identRewrites,
-        decls.privVars.has('positionLocal'),
-        decls.privVars.has('normalLocal'),
-        vsVaryingsStruct !== undefined,
-        customAttrPrologue,
-      )
-    : undefined;
-  const vsVarRaw =
-    fragEvalRaw.extraVaryings.length > 0
-      ? buildVertexVaryingsEvalFunction(
-          vsWgsl,
-          LOADER_PLACEHOLDER,
-          resMapped.identRewrites,
-          vsVaryingsStruct !== undefined,
-          customAttrPrologue,
-        )
-      : undefined;
+  const { vsPosRaw, vsClipRaw, vsVarRaw } = buildRawVertexEvalFunctions(
+    slots,
+    vsWgsl,
+    LOADER_PLACEHOLDER,
+    resMapped.identRewrites,
+    decls.privVars,
+    vsVaryingsStruct !== undefined,
+    fragEvalRaw.extraVaryings,
+    customAttrPrologue,
+  );
   const rewrittenHelperParts = Array.from(decls.helperFns.values()).map((fn) =>
     applyIdentRewrites(fn, resMapped.identRewrites),
   );
   const fsCode = [fragEvalRaw.fnWgsl, ...fragEvalRaw.callArgs, ...rewrittenHelperParts].join('\n');
   const activeCode =
-    vsPosRaw !== undefined || vsVarRaw !== undefined
-      ? `${fsCode}\n${vsPosRaw ?? ''}\n${vsVarRaw ?? ''}`
+    vsPosRaw !== undefined || vsClipRaw !== undefined || vsVarRaw !== undefined
+      ? `${fsCode}\n${vsPosRaw ?? ''}\n${vsClipRaw ?? ''}\n${vsVarRaw ?? ''}`
       : fsCode;
-  const uniforms = buildUniformLoaders(
+  const baseUniforms = buildUniformLoaders(
     vsWgsl,
     fsWgsl,
     activeCode,
@@ -2305,15 +3210,77 @@ function compileSurfaceWithWgslBuilder(
     decls.uniformBufferDecls,
     builder.updateNodes,
   );
+  const mainExtraVaryings: Kernel4BglCustomVarying[] = [...fragEvalRaw.extraVaryings];
+  const mainDeclaredVaryings = extractMainDeclaredVaryings(vsWgsl, vsVaryingsStruct);
+  const directVaryingExprs = new Map<string, string>();
+  const customLighting = compileCustomLightingModel({
+    material,
+    host,
+    scene,
+    camera,
+    compileGeo,
+    mainTextureBindings: resMapped.textureBindings,
+    mainExtraVaryings,
+    mainDeclaredVaryings,
+    mainVaryings,
+    directVaryingExprs,
+    initialCursorVec4: baseUniforms.extraVec4Count,
+    ledger,
+  });
+  const vsBuilderVaryings = mainExtraVaryings.filter((v) => !directVaryingExprs.has(v.name));
+  const finalVsVarRaw =
+    vsBuilderVaryings.length > fragEvalRaw.extraVaryings.length
+      ? buildVertexVaryingsEvalFunction(
+          vsWgsl,
+          LOADER_PLACEHOLDER,
+          resMapped.identRewrites,
+          vsVaryingsStruct !== undefined,
+          vsBuilderVaryings,
+          customAttrPrologue,
+        )
+      : vsVarRaw;
+  const mergedUniforms: UniformPackPlan =
+    customLighting !== undefined
+      ? {
+          ...baseUniforms,
+          extraVec4Count: Math.max(baseUniforms.extraVec4Count, customLighting.extraVec4Count),
+          uniformSources: [...baseUniforms.uniformSources, ...customLighting.uniformSources],
+          usesCamera: baseUniforms.usesCamera || customLighting.usesCamera,
+          usesFrameTime: baseUniforms.usesFrameTime || customLighting.usesFrameTime,
+          extraUsedNodes: new Set([
+            ...baseUniforms.extraUsedNodes,
+            ...customLighting.extraUsedNodes,
+          ]),
+        }
+      : baseUniforms;
+  const rawLightsNode = (
+    material as unknown as { readonly lightsNode?: { readonly getLights?: unknown } | null }
+  ).lightsNode;
+  const hasLightsOverride = rawLightsNode != null && typeof rawLightsNode.getLights === 'function';
+  const lightsOverrideExtraSlot = hasLightsOverride ? mergedUniforms.extraVec4Count : undefined;
+  const uniforms: UniformPackPlan = hasLightsOverride
+    ? { ...mergedUniforms, extraVec4Count: mergedUniforms.extraVec4Count + 3 }
+    : mergedUniforms;
+  const rawUpdateNodes =
+    customLighting !== undefined
+      ? [...builder.updateNodes, ...customLighting.updateNodes]
+      : builder.updateNodes;
   const fragEval: ExtractedFragmentEval = {
     ...fragEvalRaw,
+    extraVaryings: mainExtraVaryings,
     fnWgsl: fragEvalRaw.fnWgsl.replace(LOADER_PLACEHOLDER, uniforms.fsLoaderBody),
   };
   const vsPosFn = vsPosRaw?.replace(LOADER_PLACEHOLDER, uniforms.vsLoaderBody);
-  const vsVarFn = vsVarRaw?.replace(LOADER_PLACEHOLDER, uniforms.vsLoaderBody);
+  const vsClipFn = vsClipRaw?.replace(LOADER_PLACEHOLDER, uniforms.vsLoaderBody);
+  const vsVarFn = finalVsVarRaw?.replace(LOADER_PLACEHOLDER, uniforms.vsLoaderBody);
+  const materialTransparent = material.transparent === true;
+  const materialAlphaHash =
+    (material as Material & { readonly alphaHash?: boolean }).alphaHash === true;
   const assembled = assembleCustomSurfaceWgsl(
     skinned,
     material.alphaTest ?? 0,
+    materialTransparent,
+    materialAlphaHash,
     slots,
     decls,
     resMapped,
@@ -2321,7 +3288,11 @@ function compileSurfaceWithWgslBuilder(
     fragEval,
     vsVaryingsStruct,
     vsPosFn,
+    vsClipFn,
     vsVarFn,
+    customLighting,
+    lightsOverrideExtraSlot,
+    directVaryingExprs,
   );
   return finalizeDirectNodeSurfacePlan({
     material,
@@ -2331,668 +3302,13 @@ function compileSurfaceWithWgslBuilder(
     assembled,
     resMapped,
     uniforms,
-    rawUpdateNodes: builder.updateNodes,
+    rawUpdateNodes,
     host,
     scene,
     camera,
     mesh,
+    lightsOverrideExtraSlot,
   });
-}
-
-const MAX_TSL_PLAN_TEMPLATES = 512;
-const MAX_TSL_TEMPLATE_DEPTH = 64;
-const MAX_TSL_TEMPLATE_NODES = 2048;
-
-const TSL_SKIP_NODE_KEYS = new Set<string>([
-  'id',
-  'uuid',
-  '_uuid',
-  '_cacheKey',
-  '_cacheKeyVersion',
-  '_inspectorNode',
-  '_matrixUniform',
-  '_flipYUniform',
-  '_samplerComparison',
-  '_mergeable',
-  'version',
-  'updateType',
-  'updateBeforeType',
-  'updateAfterType',
-  'global',
-  'stackTrace',
-  'parents',
-  'isNode',
-]);
-
-interface TslTemplateLeaves {
-  readonly uniformNodes: object[];
-  readonly textureNodes: object[];
-  readonly storageAttrs: ThreeStorageAttributeLike[];
-}
-
-interface TslTemplateWalkCtx {
-  readonly material: Material;
-  readonly visited: Map<object, number>;
-  readonly parts: string[];
-  readonly leaves: TslTemplateLeaves;
-}
-
-interface TslTemplateWalkResult {
-  readonly key: string;
-  readonly leaves: TslTemplateLeaves;
-}
-
-type TslTemplateTextureBindingSpec =
-  | {
-      readonly kind: 'material-ref';
-      readonly base: DirectNodeSurfaceTextureBinding;
-    }
-  | {
-      readonly kind: 'shared-texture-node';
-      readonly base: DirectNodeSurfaceTextureBinding;
-    }
-  | {
-      readonly kind: 'texture-node';
-      readonly leafIndex: number;
-      readonly useBase: boolean;
-      readonly base: DirectNodeSurfaceTextureBinding;
-    };
-
-type TslTemplateFlatSourceSpec =
-  | { readonly kind: 'uniform-leaf'; readonly leafIndex: number }
-  | { readonly kind: 'texture-matrix'; readonly tbIndex: number }
-  | { readonly kind: 'texture-flipy'; readonly tbIndex: number }
-  | { readonly kind: 'static'; readonly source: FlatUniformSource };
-
-interface TslTemplateFlatReaderSpec {
-  readonly dstOffset: number;
-  readonly endOffset: number;
-  readonly valueKind: FlatUniformValueKind;
-  readonly source: TslTemplateFlatSourceSpec;
-}
-
-interface TslTemplateStorageBindingSpec {
-  readonly leafIndex: number;
-  readonly base: DirectNodeSurfaceStorageBinding;
-}
-
-interface TslPlanTemplate {
-  readonly shaderKey: string;
-  readonly attrSignature: string;
-  readonly wgsl: string;
-  readonly shadowShaderKey?: string | undefined;
-  readonly shadowWgsl?: string | undefined;
-  readonly shadowHasFragment?: boolean | undefined;
-  readonly extraVec4Count: number;
-  readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
-  readonly maxTextureSlot: number;
-  readonly customInstAttrBinding?: DirectCustomAttrBinding | undefined;
-  readonly customVertAttrBinding?: DirectCustomAttrBinding | undefined;
-  readonly objectRefProp?: string | undefined;
-  readonly usesFrameTime: boolean;
-  readonly usesCamera: boolean;
-  readonly uniformCount: number;
-  readonly textureCount: number;
-  readonly storageCount: number;
-  readonly textureSpecs: readonly TslTemplateTextureBindingSpec[];
-  readonly storageSpecs: readonly TslTemplateStorageBindingSpec[];
-  readonly readerSpecs: readonly TslTemplateFlatReaderSpec[];
-}
-
-const tslFnIds = new WeakMap<object, number>();
-let nextTslFnId = 1;
-const tslPlanTemplates = new Map<string, TslPlanTemplate>();
-let tslTemplateHits = 0;
-let tslTemplateMisses = 0;
-let sharedTemplateHost: ThreeWgslBuilderHost | undefined;
-let sharedTemplateFrame: NodeFrame | undefined;
-
-export function getDirectNodeSurfaceTemplateCacheStats(): {
-  readonly size: number;
-  readonly hits: number;
-  readonly misses: number;
-} {
-  return {
-    size: tslPlanTemplates.size,
-    hits: tslTemplateHits,
-    misses: tslTemplateMisses,
-  };
-}
-
-function getSharedTemplateRuntime(): {
-  readonly host: ThreeWgslBuilderHost;
-  readonly frame: NodeFrame;
-} {
-  if (sharedTemplateHost === undefined || sharedTemplateFrame === undefined) {
-    const host = createThreeWgslBuilderHost({ lightingEnabled: false });
-    const { scene, camera } = getFallbackSceneAndCamera();
-    const frame = new NodeFrame();
-    frame.renderer = host.renderer as never;
-    frame.scene = scene as never;
-    frame.camera = camera as never;
-    sharedTemplateHost = host;
-    sharedTemplateFrame = frame;
-  }
-  return { host: sharedTemplateHost, frame: sharedTemplateFrame };
-}
-
-function getTslFunctionId(fn: object): number {
-  const existing = tslFnIds.get(fn);
-  if (existing !== undefined) return existing;
-  const id = nextTslFnId++;
-  tslFnIds.set(fn, id);
-  return id;
-}
-
-function describeTslTextureSignature(val: unknown): string {
-  if (val === null || val === undefined || typeof val !== 'object') return 'none';
-  const t = val as Record<string, unknown>;
-  if (t.isTexture !== true) return 'other';
-  const kind =
-    t.isCubeTexture === true
-      ? 'cube'
-      : t.isDataArrayTexture === true || t.isCompressedArrayTexture === true
-        ? 'arr'
-        : t.isDepthTexture === true
-          ? 'depth'
-          : t.isVideoTexture === true || t.isExternalTexture === true
-            ? 'ext'
-            : '2d';
-  const rt = t.isRenderTargetTexture === true || t.isFramebufferTexture === true ? 1 : 0;
-  const cs = typeof t.colorSpace === 'string' ? t.colorSpace : '';
-  const fy = t.flipY === false ? 0 : 1;
-  const ch = typeof t.channel === 'number' ? t.channel : 0;
-  return `${kind}:${rt}:${cs}:${fy}:${ch}`;
-}
-
-function describeUniformValueKind(val: unknown): string {
-  if (val === null) return 'null';
-  const t = typeof val;
-  if (t !== 'object') return t;
-  const r = val as Record<string, unknown>;
-  if (r.isColor === true) return 'color';
-  if (r.isVector2 === true) return 'vec2';
-  if (r.isVector3 === true) return 'vec3';
-  if (r.isVector4 === true) return 'vec4';
-  if (r.isMatrix3 === true) return 'mat3';
-  if (r.isMatrix4 === true) return 'mat4';
-  if (r.isTexture === true) return `tex(${describeTslTextureSignature(val)})`;
-  return (r.constructor as { readonly name?: string } | undefined)?.name ?? 'obj';
-}
-
-function appendMathValueSignature(r: Record<string, unknown>, parts: string[]): boolean {
-  if (r.isVector2 === true) {
-    parts.push(`v2(${String(r.x)},${String(r.y)})`);
-    return true;
-  }
-  if (r.isVector3 === true) {
-    parts.push(`v3(${String(r.x)},${String(r.y)},${String(r.z)})`);
-    return true;
-  }
-  if (r.isVector4 === true) {
-    parts.push(`v4(${String(r.x)},${String(r.y)},${String(r.z)},${String(r.w)})`);
-    return true;
-  }
-  if (r.isColor === true) {
-    parts.push(`c(${String(r.r)},${String(r.g)},${String(r.b)})`);
-    return true;
-  }
-  if ((r.isMatrix3 === true || r.isMatrix4 === true) && Array.isArray(r.elements)) {
-    parts.push(`m(${(r.elements as readonly number[]).join(',')})`);
-    return true;
-  }
-  return false;
-}
-
-function appendPlainObjectSignature(
-  obj: Record<string, unknown>,
-  ctx: TslTemplateWalkCtx,
-  depth: number,
-): boolean {
-  const keys = Object.keys(obj).sort();
-  ctx.parts.push('{');
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i] as string;
-    ctx.parts.push(`${k}=`);
-    if (!appendTslValueSignature(obj[k], ctx, depth + 1)) return false;
-    ctx.parts.push(',');
-  }
-  ctx.parts.push('}');
-  return true;
-}
-
-function appendTslValueSignature(val: unknown, ctx: TslTemplateWalkCtx, depth: number): boolean {
-  if (depth > MAX_TSL_TEMPLATE_DEPTH) return false;
-  if (val === null) {
-    ctx.parts.push('null');
-    return true;
-  }
-  const t = typeof val;
-  if (t === 'undefined') {
-    ctx.parts.push('undef');
-    return true;
-  }
-  if (t === 'number') {
-    ctx.parts.push(Object.is(val, -0) ? '-0' : String(val));
-    return true;
-  }
-  if (t === 'string' || t === 'boolean') {
-    ctx.parts.push(`${t[0]}:${String(val)}`);
-    return true;
-  }
-  if (t === 'function') {
-    ctx.parts.push(`fn#${getTslFunctionId(val as object)}`);
-    return true;
-  }
-  if (t !== 'object') return false;
-  if (Array.isArray(val)) {
-    ctx.parts.push('[');
-    for (let i = 0; i < val.length; i++) {
-      if (!appendTslValueSignature(val[i], ctx, depth + 1)) return false;
-      ctx.parts.push(',');
-    }
-    ctx.parts.push(']');
-    return true;
-  }
-  const r = val as Record<string, unknown>;
-  if (r.isNode === true) return appendTslNodeSignature(r, ctx, depth + 1);
-  if (appendMathValueSignature(r, ctx.parts)) return true;
-  const proto = Object.getPrototypeOf(val);
-  if (proto === Object.prototype || proto === null) {
-    return appendPlainObjectSignature(r, ctx, depth);
-  }
-  return false;
-}
-
-function appendNodePropertiesSignature(
-  node: Record<string, unknown>,
-  skipValue: boolean,
-  ctx: TslTemplateWalkCtx,
-  depth: number,
-): boolean {
-  const keys = Object.keys(node).sort();
-  ctx.parts.push('(');
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i] as string;
-    if (TSL_SKIP_NODE_KEYS.has(k)) continue;
-    if (skipValue && (k === 'value' || k === '_value')) continue;
-    if (k === 'material' && node.isMaterialReferenceNode === true) continue;
-    ctx.parts.push(`${k}:`);
-    if (!appendTslValueSignature(node[k], ctx, depth + 1)) return false;
-    ctx.parts.push(';');
-  }
-  ctx.parts.push(')');
-  return true;
-}
-
-function isDisallowedTemplateNode(node: Record<string, unknown>, material: Material): boolean {
-  if (Object.hasOwn(node, 'update')) return true;
-  if (node.target != null && typeof node.updateBefore === 'function') return true;
-  if (node.isMaterialReferenceNode === true) {
-    return node.material != null && node.material !== material;
-  }
-  return node.isReferenceNode === true || node.isReferenceBaseNode === true;
-}
-
-function appendTslNodeSignature(
-  node: Record<string, unknown>,
-  ctx: TslTemplateWalkCtx,
-  depth: number,
-): boolean {
-  if (depth > MAX_TSL_TEMPLATE_DEPTH || ctx.visited.size >= MAX_TSL_TEMPLATE_NODES) return false;
-  const prevId = ctx.visited.get(node);
-  if (prevId !== undefined) {
-    ctx.parts.push(`#${prevId}`);
-    return true;
-  }
-  if (isDisallowedTemplateNode(node, ctx.material)) return false;
-  const id = ctx.visited.size;
-  ctx.visited.set(node, id);
-  const ctor = node.constructor as { readonly type?: string; readonly name?: string } | undefined;
-  ctx.parts.push(`N${id}<${ctor?.type ?? ctor?.name ?? ''}|${String(node.nodeType ?? '')}>`);
-
-  if (node.isTextureNode === true) {
-    ctx.leaves.textureNodes.push(node);
-    ctx.parts.push(`T[${describeTslTextureSignature(node.value)}]`);
-    return appendNodePropertiesSignature(node, true, ctx, depth);
-  }
-  if (node.isStorageBufferNode === true) {
-    const attr = node.value as ThreeStorageAttributeLike | undefined;
-    if (attr == null || typeof attr !== 'object') return false;
-    ctx.leaves.storageAttrs.push(attr);
-    const arrName = (
-      attr.array as { readonly constructor?: { readonly name?: string } } | undefined
-    )?.constructor?.name;
-    ctx.parts.push(`S[${String(attr.itemSize ?? 0)}:${arrName ?? ''}]`);
-    return appendNodePropertiesSignature(node, true, ctx, depth);
-  }
-  if (node.isUniformNode === true && node.isConstNode !== true) {
-    ctx.leaves.uniformNodes.push(node);
-    ctx.parts.push(`U[${describeUniformValueKind(node.value)}]`);
-    return appendNodePropertiesSignature(node, true, ctx, depth);
-  }
-  return appendNodePropertiesSignature(node, false, ctx, depth);
-}
-
-function buildTslTemplateWalk(
-  material: Material,
-  skinned: boolean,
-  attrSignature: string,
-): TslTemplateWalkResult | undefined {
-  const m = material as unknown as Record<string, unknown>;
-  const isBasic = m.isMeshBasicMaterial === true || m.isMeshBasicNodeMaterial === true;
-  const alphaTestPos = Number(m.alphaTest ?? 0) > 0;
-  const header = [
-    skinned ? 's' : 'r',
-    attrSignature,
-    String(m.type ?? ''),
-    isBasic ? '1' : '0',
-    alphaTestPos ? '1' : '0',
-    m.vertexColors === true ? '1' : '0',
-    m.transparent === true ? '1' : '0',
-    m.fog === false ? '0' : '1',
-    String(m.side ?? 0),
-    describeTslTextureSignature(m.map),
-    describeTslTextureSignature(m.normalMap),
-    describeTslTextureSignature(m.roughnessMap),
-    describeTslTextureSignature(m.metalnessMap),
-    describeTslTextureSignature(m.emissiveMap),
-    describeTslTextureSignature(m.aoMap),
-  ].join('|');
-  const ctx: TslTemplateWalkCtx = {
-    material,
-    visited: new Map(),
-    parts: [header, '||'],
-    leaves: { uniformNodes: [], textureNodes: [], storageAttrs: [] },
-  };
-  for (let i = 0; i < DIRECT_SURFACE_ROOTS.length; i++) {
-    const key = DIRECT_SURFACE_ROOTS[i] as string;
-    const root = m[key];
-    if (root == null) continue;
-    ctx.parts.push(`${key}=`);
-    if (!appendTslValueSignature(root, ctx, 0)) return undefined;
-    ctx.parts.push('|');
-  }
-  return { key: ctx.parts.join(''), leaves: ctx.leaves };
-}
-
-function findTextureLeafMatch(
-  target: object,
-  textureNodes: readonly object[],
-): { readonly leafIndex: number; readonly useBase: boolean } | undefined {
-  for (let i = 0; i < textureNodes.length; i++) {
-    const leaf = textureNodes[i] as { getBase?: () => unknown };
-    if (leaf === target) return { leafIndex: i, useBase: false };
-    if (typeof leaf.getBase === 'function' && leaf.getBase() === target) {
-      return { leafIndex: i, useBase: true };
-    }
-  }
-  return undefined;
-}
-
-function mapTemplateTextureSpecs(
-  bindings: readonly DirectNodeSurfaceTextureBinding[],
-  leaves: TslTemplateLeaves,
-): TslTemplateTextureBindingSpec[] | undefined {
-  const specs: TslTemplateTextureBindingSpec[] = [];
-  for (let i = 0; i < bindings.length; i++) {
-    const tb = bindings[i] as DirectNodeSurfaceTextureBinding;
-    if (tb.reflectorBase !== undefined) return undefined;
-    if (tb.materialRef !== undefined) {
-      if (tb.materialRef.explicitMaterial !== undefined) return undefined;
-      specs.push({
-        kind: 'material-ref',
-        base: {
-          name: tb.name,
-          slot: tb.slot,
-          group1Binding: tb.group1Binding,
-          wgslType: tb.wgslType,
-          visibility: tb.visibility,
-          materialRef: tb.materialRef,
-        },
-      });
-      continue;
-    }
-    if (tb.textureNode === undefined) return undefined;
-    const match = findTextureLeafMatch(tb.textureNode, leaves.textureNodes);
-    if (match === undefined) {
-      // TextureNode captured inside a shared-identity Fn closure (same JS Function object => same node).
-      specs.push({ kind: 'shared-texture-node', base: tb });
-      continue;
-    }
-    specs.push({
-      kind: 'texture-node',
-      leafIndex: match.leafIndex,
-      useBase: match.useBase,
-      base: {
-        name: tb.name,
-        slot: tb.slot,
-        group1Binding: tb.group1Binding,
-        wgslType: tb.wgslType,
-        visibility: tb.visibility,
-      },
-    });
-  }
-  return specs;
-}
-
-function mapTemplateFlatSource(
-  source: FlatUniformSource,
-  leaves: TslTemplateLeaves,
-  textureBindings: readonly DirectNodeSurfaceTextureBinding[],
-): TslTemplateFlatSourceSpec | undefined {
-  if (source.kind === 'uniform-node') {
-    const leafIndex = leaves.uniformNodes.indexOf(source.node);
-    // Unmatched UniformNode inside a shared-identity Fn closure is shared across all callers of that Fn.
-    return leafIndex >= 0 ? { kind: 'uniform-leaf', leafIndex } : { kind: 'static', source };
-  }
-  if (source.kind === 'frame-time' || source.kind === 'camera-matrix') {
-    return { kind: 'static', source };
-  }
-  if (source.kind === 'material-ref') {
-    return source.explicitMaterial === undefined ? { kind: 'static', source } : undefined;
-  }
-  if (source.kind === 'texture-matrix' || source.kind === 'texture-flipy') {
-    const tbIndex = textureBindings.indexOf(source.binding);
-    return tbIndex >= 0 ? { kind: source.kind, tbIndex } : undefined;
-  }
-  return undefined;
-}
-
-function hasInlineCustomAttrs(binding: DirectCustomAttrBinding | undefined): boolean {
-  if (binding === undefined) return false;
-  for (let i = 0; i < binding.slots.length; i++) {
-    if (binding.slots[i]?.inlineAttribute !== undefined) return true;
-  }
-  return false;
-}
-
-function compileTemplateFromPlan(
-  plan: DirectNodeSurfacePlan,
-  leaves: TslTemplateLeaves,
-): TslPlanTemplate | undefined {
-  const flatPlan = plan.flatUniformPlan;
-  if (flatPlan === undefined || flatPlan.updateNodes.length > 0 || plan.reflectors.length > 0) {
-    return undefined;
-  }
-  if (
-    hasInlineCustomAttrs(plan.customInstAttrBinding) ||
-    hasInlineCustomAttrs(plan.customVertAttrBinding)
-  ) {
-    return undefined;
-  }
-  const textureSpecs = mapTemplateTextureSpecs(plan.textureBindings, leaves);
-  if (textureSpecs === undefined) return undefined;
-  const storageSpecs: TslTemplateStorageBindingSpec[] = [];
-  for (let i = 0; i < plan.storageBindings.length; i++) {
-    const sb = plan.storageBindings[i] as DirectNodeSurfaceStorageBinding;
-    const leafIndex = leaves.storageAttrs.indexOf(sb.attribute);
-    if (leafIndex < 0) return undefined;
-    storageSpecs.push({ leafIndex, base: sb });
-  }
-  const readerSpecs: TslTemplateFlatReaderSpec[] = [];
-  for (let i = 0; i < flatPlan.readers.length; i++) {
-    const r = flatPlan.readers[i] as FlatUniformReader;
-    const mapped = mapTemplateFlatSource(r.source, leaves, plan.textureBindings);
-    if (mapped === undefined) return undefined;
-    readerSpecs.push({
-      dstOffset: r.dstOffset,
-      endOffset: r.endOffset,
-      valueKind: r.valueKind,
-      source: mapped,
-    });
-  }
-  return {
-    shaderKey: plan.shaderKey,
-    attrSignature: plan.attrSignature,
-    wgsl: plan.wgsl,
-    shadowShaderKey: plan.shadowShaderKey,
-    shadowWgsl: plan.shadowWgsl,
-    shadowHasFragment: plan.shadowHasFragment,
-    extraVec4Count: plan.extraVec4Count,
-    customMaterialLayout: plan.customMaterialLayout,
-    maxTextureSlot: plan.maxTextureSlot,
-    customInstAttrBinding: plan.customInstAttrBinding,
-    customVertAttrBinding: plan.customVertAttrBinding,
-    objectRefProp: plan.objectRefProp,
-    usesFrameTime: plan.usesFrameTime,
-    usesCamera: plan.usesCamera,
-    uniformCount: leaves.uniformNodes.length,
-    textureCount: leaves.textureNodes.length,
-    storageCount: leaves.storageAttrs.length,
-    textureSpecs,
-    storageSpecs,
-    readerSpecs,
-  };
-}
-
-function rebindTemplateTextureBindings(
-  specs: readonly TslTemplateTextureBindingSpec[],
-  textureNodes: readonly object[],
-): DirectNodeSurfaceTextureBinding[] {
-  const textureBindings: DirectNodeSurfaceTextureBinding[] = [];
-  for (let i = 0; i < specs.length; i++) {
-    const spec = specs[i] as TslTemplateTextureBindingSpec;
-    if (spec.kind === 'material-ref' || spec.kind === 'shared-texture-node') {
-      textureBindings.push(spec.base);
-      continue;
-    }
-    const rawLeaf = textureNodes[spec.leafIndex] as {
-      readonly value?: unknown;
-      getBase?: () => unknown;
-    };
-    const targetNode = (
-      spec.useBase && typeof rawLeaf.getBase === 'function' ? rawLeaf.getBase() : rawLeaf
-    ) as { readonly value?: unknown };
-    const texVal = targetNode?.value;
-    textureBindings.push({
-      ...spec.base,
-      textureNode: targetNode,
-      ...(texVal != null && typeof texVal === 'object' ? { texture: texVal as Texture } : {}),
-    });
-  }
-  return textureBindings;
-}
-
-function rebindTemplateFlatReaders(
-  specs: readonly TslTemplateFlatReaderSpec[],
-  uniformNodes: readonly object[],
-  textureBindings: readonly DirectNodeSurfaceTextureBinding[],
-): FlatUniformReader[] {
-  const readers: FlatUniformReader[] = [];
-  for (let i = 0; i < specs.length; i++) {
-    const spec = specs[i] as TslTemplateFlatReaderSpec;
-    const src = spec.source;
-    let boundSource: FlatUniformSource;
-    if (src.kind === 'uniform-leaf') {
-      boundSource = {
-        kind: 'uniform-node',
-        node: uniformNodes[src.leafIndex] as { readonly value?: unknown },
-      };
-    } else if (src.kind === 'texture-matrix') {
-      boundSource = {
-        kind: 'texture-matrix',
-        binding: textureBindings[src.tbIndex] as DirectNodeSurfaceTextureBinding,
-      };
-    } else if (src.kind === 'texture-flipy') {
-      boundSource = {
-        kind: 'texture-flipy',
-        binding: textureBindings[src.tbIndex] as DirectNodeSurfaceTextureBinding,
-      };
-    } else {
-      boundSource = src.source;
-    }
-    readers.push({
-      dstOffset: spec.dstOffset,
-      endOffset: spec.endOffset,
-      valueKind: spec.valueKind,
-      source: boundSource,
-    });
-  }
-  return readers;
-}
-
-function instantiatePlanFromTemplate(
-  tmpl: TslPlanTemplate,
-  material: Material,
-  leaves: TslTemplateLeaves,
-): DirectNodeSurfacePlan | undefined {
-  if (
-    leaves.uniformNodes.length !== tmpl.uniformCount ||
-    leaves.textureNodes.length !== tmpl.textureCount ||
-    leaves.storageAttrs.length !== tmpl.storageCount
-  ) {
-    return undefined;
-  }
-  const textureBindings = rebindTemplateTextureBindings(tmpl.textureSpecs, leaves.textureNodes);
-  const storageBindings: DirectNodeSurfaceStorageBinding[] = tmpl.storageSpecs.map((spec) => ({
-    name: spec.base.name,
-    group1Binding: spec.base.group1Binding,
-    visibility: spec.base.visibility,
-    attribute: leaves.storageAttrs[spec.leafIndex] as ThreeStorageAttributeLike,
-  }));
-  const readers = rebindTemplateFlatReaders(tmpl.readerSpecs, leaves.uniformNodes, textureBindings);
-  const { host, frame } = getSharedTemplateRuntime();
-  return {
-    shaderKey: tmpl.shaderKey,
-    attrSignature: tmpl.attrSignature,
-    wgsl: tmpl.wgsl,
-    ...(tmpl.shadowShaderKey === undefined ? {} : { shadowShaderKey: tmpl.shadowShaderKey }),
-    ...(tmpl.shadowWgsl === undefined
-      ? {}
-      : { shadowWgsl: tmpl.shadowWgsl, shadowHasFragment: tmpl.shadowHasFragment }),
-    extraVec4Count: tmpl.extraVec4Count,
-    ...(tmpl.customMaterialLayout === undefined
-      ? {}
-      : { customMaterialLayout: tmpl.customMaterialLayout }),
-    textureBindings,
-    maxTextureSlot: tmpl.maxTextureSlot,
-    storageBindings,
-    ...(tmpl.customInstAttrBinding === undefined
-      ? {}
-      : { customInstAttrBinding: tmpl.customInstAttrBinding }),
-    ...(tmpl.customVertAttrBinding === undefined
-      ? {}
-      : { customVertAttrBinding: tmpl.customVertAttrBinding }),
-    reflectors: [],
-    ...(tmpl.objectRefProp === undefined ? {} : { objectRefProp: tmpl.objectRefProp }),
-    usesFrameTime: tmpl.usesFrameTime,
-    usesCamera: tmpl.usesCamera,
-    rootsSnapshot: snapshotSurfaceRoots(material),
-    host,
-    frame,
-    updateNodes: [],
-    uniformSources: [],
-    flatUniformPlan: { updateNodes: [], readers },
-  };
-}
-
-function storeTslPlanTemplate(key: string, tmpl: TslPlanTemplate): void {
-  if (tslPlanTemplates.size >= MAX_TSL_PLAN_TEMPLATES) {
-    const oldest = tslPlanTemplates.keys().next().value;
-    if (oldest !== undefined) tslPlanTemplates.delete(oldest);
-  }
-  tslPlanTemplates.set(key, tmpl);
 }
 
 export function prepareDirectNodeSurface(
@@ -3005,22 +3321,13 @@ export function prepareDirectNodeSurface(
   const attrSignature = computeGeometryAttrSignature(geometry);
   const walk = buildTslTemplateWalk(material, skinned, attrSignature);
   if (walk !== undefined) {
-    const cached = tslPlanTemplates.get(walk.key);
-    if (cached !== undefined) {
-      const instantiated = instantiatePlanFromTemplate(cached, material, walk.leaves);
-      if (instantiated !== undefined) {
-        tslTemplateHits += 1;
-        return instantiated;
-      }
-    }
+    const instantiated = tryInstantiateCachedTslPlan(walk, material);
+    if (instantiated !== undefined) return instantiated;
   }
-  tslTemplateMisses += 1;
+  recordTslTemplateMiss();
   try {
-    const plan = compileSurfaceWithWgslBuilder(material, skinned, geometry);
-    if (walk !== undefined) {
-      const tmpl = compileTemplateFromPlan(plan, walk.leaves);
-      if (tmpl !== undefined) storeTslPlanTemplate(walk.key, tmpl);
-    }
+    const plan = compileSurfaceWithWgslBuilder(material, skinned, geometry, ledger);
+    if (walk !== undefined) cacheCompiledTslPlan(walk, plan);
     return plan;
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -3040,706 +3347,23 @@ export function prepareDirectNodeSurface(
   }
 }
 
-let cachedI32Out: Float32Array | undefined;
-let cachedI32View: Int32Array | undefined;
-let cachedU32Out: Float32Array | undefined;
-let cachedU32View: Uint32Array | undefined;
-
-function getOutI32(out: Float32Array): Int32Array {
-  if (cachedI32Out !== out || cachedI32View === undefined) {
-    cachedI32Out = out;
-    cachedI32View = new Int32Array(out.buffer, out.byteOffset, out.length);
-  }
-  return cachedI32View;
-}
-
-function getOutU32(out: Float32Array): Uint32Array {
-  if (cachedU32Out !== out || cachedU32View === undefined) {
-    cachedU32Out = out;
-    cachedU32View = new Uint32Array(out.buffer, out.byteOffset, out.length);
-  }
-  return cachedU32View;
-}
-
-interface FlatUniformItemLike extends ThreeUniformItemLike {
-  readonly isNumberUniform?: boolean;
-  readonly isVector2Uniform?: boolean;
-  readonly isVector3Uniform?: boolean;
-  readonly isVector4Uniform?: boolean;
-  readonly isColorUniform?: boolean;
-  readonly isMatrix3Uniform?: boolean;
-  readonly isMatrix4Uniform?: boolean;
-}
-
-function classifyFlatScalarOrVecKind(
-  item: FlatUniformItemLike,
-  t: string,
-): FlatUniformValueKind | undefined {
-  if (item.isNumberUniform === true) {
-    if (t === 'int') return 'int';
-    if (t === 'uint') return 'uint';
-    if (t === 'float' || t === 'bool') return 'float';
-    return undefined;
-  }
-  if (item.isVector2Uniform === true) {
-    if (t === 'ivec2') return 'ivec2';
-    if (t === 'uvec2') return 'uvec2';
-    if (t === 'vec2') return 'vec2';
-    return undefined;
-  }
-  if (item.isVector3Uniform === true) {
-    if (t === 'ivec3') return 'ivec3';
-    if (t === 'uvec3') return 'uvec3';
-    if (t === 'vec3') return 'vec3';
-    return undefined;
-  }
-  if (item.isVector4Uniform === true) {
-    if (t === 'ivec4') return 'ivec4';
-    if (t === 'uvec4') return 'uvec4';
-    if (t === 'vec4') return 'vec4';
-    return undefined;
-  }
-  return undefined;
-}
-
-function classifyFlatUniformValueKind(
-  item: ThreeUniformItemLike,
-): FlatUniformValueKind | undefined {
-  const u = item as FlatUniformItemLike;
-  const t = item.getType();
-  const scalarOrVec = classifyFlatScalarOrVecKind(u, t);
-  if (scalarOrVec !== undefined) return scalarOrVec;
-  if (u.isColorUniform === true && (t === 'color' || t === 'vec3')) return 'color';
-  if (u.isMatrix3Uniform === true && t === 'mat3') return 'mat3';
-  if (u.isMatrix4Uniform === true && t === 'mat4') return 'mat4';
-  return undefined;
-}
-
-function flatUniformKindFloatCount(kind: FlatUniformValueKind): number {
-  if (kind === 'float' || kind === 'int' || kind === 'uint') return 1;
-  if (kind === 'vec2' || kind === 'ivec2' || kind === 'uvec2') return 2;
-  if (kind === 'vec3' || kind === 'ivec3' || kind === 'uvec3' || kind === 'color') return 3;
-  if (kind === 'vec4' || kind === 'ivec4' || kind === 'uvec4') return 4;
-  return kind === 'mat3' ? 12 : 16;
-}
-
-interface FlatReferenceNodeLike {
-  readonly isMaterialReferenceNode?: boolean;
-  readonly property?: string;
-  readonly properties?: readonly string[];
-  readonly material?: Material | null;
-  readonly object?: object | null;
-  readonly count?: number | null;
-  readonly node?: unknown;
-}
-
-function isNoOpFlatUpdateNode(
-  n: object,
-  ctorType: string | undefined,
-  extraUsedNodes: ReadonlySet<object>,
-): boolean {
-  if (
-    ctorType === 'UniformGroupNode' &&
-    (n as { readonly isUniformGroup?: boolean }).isUniformGroup === true
-  ) {
-    return true;
-  }
-  return ctorType === 'ModelNode' && !extraUsedNodes.has(n);
-}
-
-function bindFlatReferenceNode(
-  r: FlatReferenceNodeLike,
-  ctorType: string | undefined,
-  bridgeMat: Material,
-  refSources: Map<object, FlatUniformSource>,
-): boolean {
-  if (r.count != null || typeof r.property !== 'string') return false;
-  const props =
-    Array.isArray(r.properties) && r.properties.length > 0 ? r.properties : [r.property];
-  const prop0 = props[0] as string;
-  if (ctorType === 'MaterialReferenceNode' && r.isMaterialReferenceNode === true) {
-    if (r.node != null && typeof r.node === 'object') {
-      const explicit = r.material != null && r.material !== bridgeMat ? r.material : undefined;
-      refSources.set(r.node, {
-        kind: 'material-ref',
-        prop0,
-        properties: props,
-        ...(explicit === undefined ? {} : { explicitMaterial: explicit }),
-      });
-    }
-    return true;
-  }
-  if (
-    (ctorType === 'ReferenceNode' || ctorType === 'ReferenceBaseNode') &&
-    r.object != null &&
-    typeof r.object === 'object'
-  ) {
-    if (r.node != null && typeof r.node === 'object') {
-      refSources.set(r.node, { kind: 'object-ref', target: r.object, prop0, properties: props });
-    }
-    return true;
-  }
-  return false;
-}
-
-function matchCameraMatrixUniformProp(n: object): FlatCameraMatrixProp | undefined {
-  const u = n as {
-    readonly isUniformNode?: boolean;
-    readonly name?: string;
-    readonly groupNode?: { readonly name?: string } | null;
-  };
-  if (u.isUniformNode !== true || u.groupNode?.name !== 'render') return undefined;
-  if (u.name === 'cameraViewMatrix') return 'matrixWorldInverse';
-  if (u.name === 'cameraProjectionMatrix') return 'projectionMatrix';
-  if (u.name === 'cameraWorldMatrix') return 'matrixWorld';
-  return undefined;
-}
-
-function classifyFlatUpdateNode(
-  n: object,
-  bridgeMat: Material,
-  extraUsedNodes: ReadonlySet<object>,
-  textureUniformSources: ReadonlyMap<object, FlatUniformSource>,
-  frameTimeNodes: Set<object>,
-  cameraMatrixNodes: Map<object, FlatCameraMatrixProp>,
-  refSources: Map<object, FlatUniformSource>,
-): boolean {
-  if (n === (tslTimeNode as unknown)) {
-    frameTimeNodes.add(n);
-    return true;
-  }
-  if (textureUniformSources.has(n)) return true;
-  const camProp = matchCameraMatrixUniformProp(n);
-  if (camProp !== undefined) {
-    cameraMatrixNodes.set(n, camProp);
-    return true;
-  }
-  if (Object.hasOwn(n, 'update')) return false;
-  const proto = Object.getPrototypeOf(n) as { constructor?: { readonly type?: string } } | null;
-  const ctorType = proto?.constructor?.type;
-  if (isNoOpFlatUpdateNode(n, ctorType, extraUsedNodes)) return true;
-  return bindFlatReferenceNode(n as FlatReferenceNodeLike, ctorType, bridgeMat, refSources);
-}
-
-function resolveFlatItemSource(
-  node: object,
-  frameTimeNodes: ReadonlySet<object>,
-  cameraMatrixNodes: ReadonlyMap<object, FlatCameraMatrixProp>,
-  textureUniformSources: ReadonlyMap<object, FlatUniformSource>,
-  refSources: ReadonlyMap<object, FlatUniformSource>,
-): FlatUniformSource | undefined {
-  if (frameTimeNodes.has(node)) return { kind: 'frame-time' };
-  const camProp = cameraMatrixNodes.get(node);
-  if (camProp !== undefined) return { kind: 'camera-matrix', prop: camProp };
-  const texSrc = textureUniformSources.get(node);
-  if (texSrc !== undefined) return texSrc;
-  const refSrc = refSources.get(node);
-  if (refSrc !== undefined) return refSrc;
-  const u = node as { readonly isUniformNode?: boolean; readonly value?: unknown };
-  if (u.isUniformNode === true) {
-    return { kind: 'uniform-node', node: u };
-  }
-  return undefined;
-}
-
-function compileFlatUniformPlan(
-  updateNodes: readonly unknown[],
-  uniformSources: readonly MaterialUniformSource[],
-  extraUsedNodes: ReadonlySet<object>,
-  textureUniformSources: ReadonlyMap<object, FlatUniformSource>,
-  bridgeMat: Material,
-  extraVec4Count: number,
-): FlatUniformPlan | undefined {
-  const frameTimeNodes = new Set<object>();
-  const cameraMatrixNodes = new Map<object, FlatCameraMatrixProp>();
-  const refSources = new Map<object, FlatUniformSource>();
-  const remainingUpdateNodes: unknown[] = [];
-  for (let i = 0; i < updateNodes.length; i++) {
-    const n = updateNodes[i];
-    if (n === null || typeof n !== 'object') continue;
-    if (
-      !classifyFlatUpdateNode(
-        n,
-        bridgeMat,
-        extraUsedNodes,
-        textureUniformSources,
-        frameTimeNodes,
-        cameraMatrixNodes,
-        refSources,
-      )
-    ) {
-      remainingUpdateNodes.push(n);
-    }
-  }
-  const maxFloats = extraVec4Count * 4;
-  const readers: FlatUniformReader[] = [];
-  for (let s = 0; s < uniformSources.length; s++) {
-    const src = uniformSources[s] as MaterialUniformSource;
-    if (src.kind !== 'uniforms-group' || src.liveExtraItems === undefined) return undefined;
-    const items = src.liveExtraItems;
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i] as ThreeUniformItemLike;
-      const valueKind = classifyFlatUniformValueKind(item);
-      if (valueKind === undefined) return undefined;
-      const node = item.node ?? item.nodeUniform?.node;
-      if (node === undefined || node === null || typeof node !== 'object') return undefined;
-      const source = resolveFlatItemSource(
-        node as unknown as object,
-        frameTimeNodes,
-        cameraMatrixNodes,
-        textureUniformSources,
-        refSources,
-      );
-      if (source === undefined) return undefined;
-      const dstOffset = src.baseFloatOffset + item.offset;
-      const endOffset = dstOffset + flatUniformKindFloatCount(valueKind);
-      if (dstOffset < 0 || endOffset > maxFloats) {
-        return undefined;
-      }
-      readers.push({ dstOffset, endOffset, valueKind, source });
-    }
-  }
-  return { updateNodes: remainingUpdateNodes, readers };
-}
-
-function readTextureFlipY(tex: Texture | undefined): number {
-  if (tex === undefined) return 0;
-  const t = tex as Texture & {
-    readonly isRenderTargetTexture?: boolean;
-    readonly isFramebufferTexture?: boolean;
-    readonly isDepthTexture?: boolean;
-  };
-  if (
-    t.isRenderTargetTexture === true ||
-    t.isFramebufferTexture === true ||
-    t.isDepthTexture === true
-  ) {
-    return 1;
-  }
-  if (typeof ImageBitmap !== 'undefined' && t.image instanceof ImageBitmap && t.flipY === true) {
-    return 1;
-  }
-  return 0;
-}
-
-function readFlatSourceValue(
-  material: Material,
-  source: FlatUniformSource,
-  frameTimeSeconds: number,
-  camera: Camera | undefined,
-): unknown {
-  if (source.kind === 'uniform-node') return source.node.value;
-  if (source.kind === 'frame-time') return frameTimeSeconds;
-  if (source.kind === 'camera-matrix') {
-    return camera !== undefined ? camera[source.prop] : undefined;
-  }
-  if (source.kind === 'texture-matrix') {
-    const tex = resolveDirectNodeSurfaceBindingTexture(source.binding, material);
-    if (tex === undefined) return undefined;
-    if (tex.matrixAutoUpdate === true) tex.updateMatrix();
-    return tex.matrix;
-  }
-  if (source.kind === 'texture-flipy') {
-    return readTextureFlipY(resolveDirectNodeSurfaceBindingTexture(source.binding, material));
-  }
-  const root =
-    source.kind === 'material-ref' ? (source.explicitMaterial ?? material) : source.target;
-  if (source.properties.length === 1) {
-    return (root as unknown as Record<string, unknown>)[source.prop0];
-  }
-  return readMaterialRefValue(root as Material, source.properties);
-}
-
-function writeF32Slot(out: Float32Array, idx: number, value: number): boolean {
-  const f = Math.fround(value);
-  if (out[idx] === f) return false;
-  out[idx] = f;
-  return true;
-}
-
-function writeI32Slot(out: Float32Array, idx: number, value: number): boolean {
-  const view = getOutI32(out);
-  const v = value | 0;
-  if (view[idx] === v) return false;
-  view[idx] = v;
-  return true;
-}
-
-function writeU32Slot(out: Float32Array, idx: number, value: number): boolean {
-  const view = getOutU32(out);
-  const v = value >>> 0;
-  if (view[idx] === v) return false;
-  view[idx] = v;
-  return true;
-}
-
-function writeFlatVec2(
-  kind: 'vec2' | 'ivec2' | 'uvec2',
-  v: { readonly x: number; readonly y: number },
-  out: Float32Array,
-  dst: number,
-): boolean {
-  const writer = kind === 'vec2' ? writeF32Slot : kind === 'ivec2' ? writeI32Slot : writeU32Slot;
-  const c0 = writer(out, dst, v.x);
-  const c1 = writer(out, dst + 1, v.y);
-  return c0 || c1;
-}
-
-function writeFlatVec3(
-  kind: 'vec3' | 'ivec3' | 'uvec3',
-  v: { readonly x: number; readonly y: number; readonly z: number },
-  out: Float32Array,
-  dst: number,
-): boolean {
-  const writer = kind === 'vec3' ? writeF32Slot : kind === 'ivec3' ? writeI32Slot : writeU32Slot;
-  const c0 = writer(out, dst, v.x);
-  const c1 = writer(out, dst + 1, v.y);
-  const c2 = writer(out, dst + 2, v.z);
-  return c0 || c1 || c2;
-}
-
-function writeFlatVec4(
-  kind: 'vec4' | 'ivec4' | 'uvec4',
-  v: { readonly x: number; readonly y: number; readonly z: number; readonly w: number },
-  out: Float32Array,
-  dst: number,
-): boolean {
-  const writer = kind === 'vec4' ? writeF32Slot : kind === 'ivec4' ? writeI32Slot : writeU32Slot;
-  const c0 = writer(out, dst, v.x);
-  const c1 = writer(out, dst + 1, v.y);
-  const c2 = writer(out, dst + 2, v.z);
-  const c3 = writer(out, dst + 3, v.w);
-  return c0 || c1 || c2 || c3;
-}
-
-function writeFlatMatrix(
-  kind: 'mat3' | 'mat4',
-  v: { readonly elements?: ArrayLike<number> },
-  out: Float32Array,
-  dst: number,
-): boolean {
-  const e = v.elements;
-  if (e === undefined) return false;
-  if (kind === 'mat3') {
-    let changed = false;
-    if (writeF32Slot(out, dst, e[0] as number)) changed = true;
-    if (writeF32Slot(out, dst + 1, e[1] as number)) changed = true;
-    if (writeF32Slot(out, dst + 2, e[2] as number)) changed = true;
-    if (writeF32Slot(out, dst + 4, e[3] as number)) changed = true;
-    if (writeF32Slot(out, dst + 5, e[4] as number)) changed = true;
-    if (writeF32Slot(out, dst + 6, e[5] as number)) changed = true;
-    if (writeF32Slot(out, dst + 8, e[6] as number)) changed = true;
-    if (writeF32Slot(out, dst + 9, e[7] as number)) changed = true;
-    if (writeF32Slot(out, dst + 10, e[8] as number)) changed = true;
-    return changed;
-  }
-  let changed = false;
-  for (let k = 0; k < 16; k++) {
-    if (writeF32Slot(out, dst + k, e[k] as number)) changed = true;
-  }
-  return changed;
-}
-
-function writeFlatReaderValue(
-  kind: FlatUniformValueKind,
-  val: unknown,
-  out: Float32Array,
-  dst: number,
-): boolean {
-  if (kind === 'float') return writeF32Slot(out, dst, val as number);
-  if (kind === 'int') return writeI32Slot(out, dst, val as number);
-  if (kind === 'uint') return writeU32Slot(out, dst, val as number);
-  if (val === null || val === undefined || typeof val !== 'object') return false;
-  if (kind === 'color') {
-    const c = val as { readonly r: number; readonly g: number; readonly b: number };
-    const c0 = writeF32Slot(out, dst, c.r);
-    const c1 = writeF32Slot(out, dst + 1, c.g);
-    const c2 = writeF32Slot(out, dst + 2, c.b);
-    return c0 || c1 || c2;
-  }
-  if (kind === 'vec2' || kind === 'ivec2' || kind === 'uvec2') {
-    return writeFlatVec2(kind, val as { readonly x: number; readonly y: number }, out, dst);
-  }
-  if (kind === 'vec3' || kind === 'ivec3' || kind === 'uvec3') {
-    return writeFlatVec3(
-      kind,
-      val as { readonly x: number; readonly y: number; readonly z: number },
-      out,
-      dst,
-    );
-  }
-  if (kind === 'vec4' || kind === 'ivec4' || kind === 'uvec4') {
-    return writeFlatVec4(
-      kind,
-      val as { readonly x: number; readonly y: number; readonly z: number; readonly w: number },
-      out,
-      dst,
-    );
-  }
-  return writeFlatMatrix(kind, val as { readonly elements?: ArrayLike<number> }, out, dst);
-}
-
-function packFlatUniformReaders(
-  material: Material,
-  readers: readonly FlatUniformReader[],
-  frameTimeSeconds: number,
-  camera: Camera | undefined,
-  out: Float32Array,
-): boolean {
-  let changed = false;
-  const outLen = out.length;
-  for (let i = 0; i < readers.length; i++) {
-    const r = readers[i] as FlatUniformReader;
-    if (r.endOffset > outLen) continue;
-    const val = readFlatSourceValue(material, r.source, frameTimeSeconds, camera);
-    if (writeFlatReaderValue(r.valueKind, val, out, r.dstOffset)) {
-      changed = true;
-    }
-  }
-  return changed;
-}
-
-function runSurfaceUpdateNodes(
-  material: Material,
-  plan: DirectNodeSurfacePlan,
-  nodes: readonly unknown[],
-  frameTimeSeconds: number,
-  camera: Camera | undefined,
-  viewportWidth: number,
-  viewportHeight: number,
-  viewportRect: readonly [number, number, number, number] | undefined,
-): void {
-  if (viewportRect !== undefined) {
-    plan.host.setViewport(
-      viewportWidth,
-      viewportHeight,
-      viewportRect[0],
-      viewportRect[1],
-      viewportRect[2],
-      viewportRect[3],
-    );
-  } else {
-    plan.host.setViewport(viewportWidth, viewportHeight);
-  }
-  if (camera !== undefined) {
-    plan.frame.camera = camera as never;
-  }
-  plan.frame.material = material as never;
-  plan.frame.time = frameTimeSeconds;
-  plan.frame.frameId += 1;
-  plan.frame.renderId += 1;
-  for (let i = 0; i < nodes.length; i++) {
-    plan.frame.updateNode(nodes[i] as never);
-  }
-}
-
-function copyUniformFloatRange(
-  f32: Float32Array,
-  out: Float32Array,
-  base: number,
-  start: number,
-  end: number,
-): boolean {
-  let changed = false;
-  for (let i = start; i < end; i++) {
-    const nextVal = f32[i] as number;
-    if (out[base + i] !== nextVal) {
-      out[base + i] = nextVal;
-      changed = true;
-    }
-  }
-  return changed;
-}
-
-export function packDirectNodeSurfaceExtraParams(
-  material: Material,
-  plan: DirectNodeSurfacePlan,
-  frameTimeSeconds: number,
-  out: Float32Array,
-  camera?: Camera,
-  viewportWidth = 1280,
-  viewportHeight = 720,
-  viewportRect?: readonly [number, number, number, number],
-): boolean {
-  const flatPlan = plan.flatUniformPlan;
-  if (flatPlan !== undefined) {
-    if (flatPlan.updateNodes.length > 0) {
-      runSurfaceUpdateNodes(
-        material,
-        plan,
-        flatPlan.updateNodes,
-        frameTimeSeconds,
-        camera,
-        viewportWidth,
-        viewportHeight,
-        viewportRect,
-      );
-    }
-    return packFlatUniformReaders(
-      material,
-      flatPlan.readers,
-      frameTimeSeconds,
-      camera ?? (plan.frame.camera as unknown as Camera | undefined),
-      out,
-    );
-  }
-  if (plan.updateNodes.length > 0) {
-    runSurfaceUpdateNodes(
-      material,
-      plan,
-      plan.updateNodes,
-      frameTimeSeconds,
-      camera,
-      viewportWidth,
-      viewportHeight,
-      viewportRect,
-    );
-  }
-
-  let changed = false;
-  for (let s = 0; s < plan.uniformSources.length; s++) {
-    const src = plan.uniformSources[s] as MaterialUniformSource;
-    src.raw.update?.();
-    const buf = src.raw.buffer;
-    if (buf === undefined) continue;
-    let f32: Float32Array;
-    if (buf instanceof Float32Array) {
-      f32 = buf;
-    } else {
-      if (src.cachedBuf !== buf || src.cachedF32 === undefined) {
-        src.cachedBuf = buf;
-        src.cachedF32 = new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength >>> 2);
-      }
-      f32 = src.cachedF32;
-    }
-    const base = src.baseFloatOffset;
-    const len = Math.min(src.floatLength, f32.length, out.length - base);
-    const ranges = src.activeFloatRanges;
-    if (ranges === undefined) {
-      if (copyUniformFloatRange(f32, out, base, 0, len)) changed = true;
-    } else {
-      for (let r = 0; r < ranges.length; r += 2) {
-        const start = ranges[r] as number;
-        const end = Math.min(ranges[r + 1] as number, len);
-        if (start < end && copyUniformFloatRange(f32, out, base, start, end)) changed = true;
-      }
-    }
-  }
-  return changed;
-}
-
-export function extractFallbackNodeColorTexture(material: Material): Texture | undefined {
-  const root = (material as unknown as { readonly colorNode?: unknown }).colorNode;
-  if (root === null || root === undefined || typeof root !== 'object') return undefined;
-  const seen = new Set<object>();
-  const queue: unknown[] = [root];
-  let steps = 0;
-  while (queue.length > 0 && steps < 128) {
-    const cur = queue.shift();
-    if (cur === null || typeof cur !== 'object' || seen.has(cur)) continue;
-    seen.add(cur);
-    steps += 1;
-    const r = cur as Record<string, unknown>;
-    if (r.isTextureNode === true && r.value !== null && typeof r.value === 'object') {
-      const tex = r.value as { readonly isTexture?: boolean };
-      if (tex.isTexture === true) return tex as unknown as Texture;
-    }
-    for (const k of ['node', 'aNode', 'bNode', 'cNode', 'inputNode', 'sourceNode']) {
-      if (r[k] !== undefined) queue.push(r[k]);
-    }
-    if (Array.isArray(r.nodes)) queue.push(...r.nodes);
-  }
-  return undefined;
-}
-
-function readMaterialRefValue(
-  material: Material | undefined,
-  properties: readonly string[],
-): unknown {
-  let cur: unknown = material;
-  for (let i = 0; i < properties.length; i++) {
-    if (cur === null || cur === undefined || typeof cur !== 'object') return undefined;
-    cur = (cur as Record<string, unknown>)[properties[i] as string];
-  }
-  return cur;
-}
-
-function resolveDirectNodeSurfaceBindingTexture(
-  binding: DirectNodeSurfaceTextureBinding,
-  material: Material | undefined,
-): Texture | undefined {
-  let liveVal: unknown;
-  if (binding.reflectorBase !== undefined) {
-    liveVal = binding.reflectorBase.textureNode.value;
-  } else if (binding.materialRef !== undefined) {
-    liveVal =
-      readMaterialRefValue(
-        binding.materialRef.explicitMaterial ?? material,
-        binding.materialRef.properties,
-      ) ?? binding.texture;
-  } else {
-    liveVal = binding.textureNode?.value ?? binding.texture;
-  }
-  return liveVal !== null && liveVal !== undefined && typeof liveVal === 'object'
-    ? (liveVal as Texture)
-    : undefined;
-}
-
-export function readDirectNodeSurfaceTexturesInto(
-  plan: DirectNodeSurfacePlan,
-  material: Material | undefined,
-  out: (Texture | undefined)[],
-): number {
-  const slotCount = Math.max(5, plan.maxTextureSlot + 1);
-  if (out.length < slotCount) out.length = slotCount;
-  for (let i = 0; i < slotCount; i++) out[i] = undefined;
-  for (let i = 0; i < plan.textureBindings.length; i++) {
-    const binding = plan.textureBindings[i] as DirectNodeSurfaceTextureBinding;
-    const liveVal = resolveDirectNodeSurfaceBindingTexture(binding, material);
-    if (liveVal !== undefined) out[binding.slot] = liveVal;
-  }
-  return slotCount;
-}
-
-export function readDirectNodeSurfaceTextures(
-  plan: DirectNodeSurfacePlan,
-  material?: Material,
-): readonly (Texture | undefined)[] {
-  const slots: (Texture | undefined)[] = [];
-  readDirectNodeSurfaceTexturesInto(plan, material, slots);
-  return slots;
-}
-
-/**
- * Zero-allocation inline check comparing live TSL texture bindings against a cached
- * `DirectMaterialEntry`'s bound refs, versions, and optional external texture IDs.
- */
-export function directNodeSurfaceTexturesMatchInline(
-  plan: DirectNodeSurfacePlan,
-  material: Material,
-  refs: readonly (Texture | undefined)[],
-  vers: readonly number[],
-  externalBindingsChanged: boolean,
-  extIds: readonly (number | undefined)[] | undefined,
-  getCachedTexId: (t: Texture | undefined) => number | undefined,
-): boolean {
-  const bindings = plan.textureBindings;
-  if (bindings.length === 0) return true;
-  const slotCount = Math.max(5, plan.maxTextureSlot + 1);
-  if (refs.length !== slotCount) return false;
-  let nonNullLive = 0;
-  for (let i = 0; i < bindings.length; i++) {
-    const b = bindings[i] as DirectNodeSurfaceTextureBinding;
-    const live = resolveDirectNodeSurfaceBindingTexture(b, material);
-    const slot = b.slot;
-    if (live !== refs[slot]) return false;
-    if ((live !== undefined ? live.version : -1) !== vers[slot]) return false;
-    if (externalBindingsChanged && getCachedTexId(live) !== extIds?.[slot]) return false;
-    if (live !== undefined) nonNullLive += 1;
-  }
-  let nonNullRefs = 0;
-  for (let i = 0; i < slotCount; i++) {
-    if (refs[i] !== undefined) nonNullRefs += 1;
-  }
-  return nonNullLive === nonNullRefs;
-}
+export {
+  createTrackedUniformNode,
+  extractFallbackNodeColorTexture,
+  findDirectNodeSurfaceTextureRefMismatch,
+  packDirectNodeSurfaceAuxParams,
+  packDirectNodeSurfaceExtraParams,
+  pollTrackedUniformNode,
+  readDirectNodeSurfaceTextures,
+  readDirectNodeSurfaceTexturesInto,
+} from './direct-node-surface-packer';
+export {
+  clearDirectNodeSurfaceTemplateCache,
+  DIRECT_SURFACE_ROOTS,
+  type DirectTslTemplateStore,
+  flushDirectTslTemplateDiskCache,
+  getDirectNodeSurfaceTemplateCacheStats,
+  getDirectTslDiskCacheStats,
+  setDirectTslTemplateStore,
+  snapshotSurfaceRoots,
+};

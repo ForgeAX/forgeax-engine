@@ -35,9 +35,8 @@ test('direct source production replaces an inherited small heap before compiler 
       export const sharedShaderReceipt = () => ({fixture: true});
     `,
     );
-    for (const owner of ['shader', 'vfx-render'])
-      write(`packages/${owner}/src/fixture.wgsl`, 'fixture');
-    write('packages/vfx-render/src/shaders/fixture.wgsl', 'fixture');
+    for (const owner of ['shader', 'vfx']) write(`packages/${owner}/src/fixture.wgsl`, 'fixture');
+    write('packages/vfx/src/shaders/fixture.wgsl', 'fixture');
     write(
       'node_modules/@forgeax/engine-vite-plugin-shader/package.json',
       '{"type":"module","exports":"./index.mjs"}',
@@ -62,7 +61,7 @@ test('direct source production replaces an inherited small heap before compiler 
         const expected = Number(process.env.FIXTURE_HEAP ?? '8192');
         if (getHeapStatistics().heap_size_limit < expected * 1024 * 1024) throw Error('inherited heap reached compiler');
         if (!process.execArgv.includes('--trace-warnings')) throw Error('lost parent options');
-        if (process.env.FORGEAX_SHADER_COMPILE_WORKERS !== (process.env.FIXTURE_WORKERS ?? '4')) throw Error('unbounded compiler pool');
+        if (process.env.FORGEAX_SHADER_COMPILE_WORKERS !== (process.env.FIXTURE_WORKERS ?? '7')) throw Error('unbounded compiler pool');
         const shaders = join(options.build.outDir, 'shaders');
         mkdirSync(shaders, {recursive: true});
         writeFileSync(join(shaders, 'manifest.json'), '{}');
@@ -77,7 +76,13 @@ test('direct source production replaces an inherited small heap before compiler 
     };
     const result = spawnSync(
       process.execPath,
-      ['--trace-warnings', 'scripts/build-shared-inputs.mjs', '--out', 'fixture-output'],
+      [
+        '--trace-warnings',
+        'scripts/build-shared-inputs.mjs',
+        '--compiled-shaders',
+        '--out',
+        'fixture-output',
+      ],
       {
         cwd: root,
         encoding: 'utf8',
@@ -94,6 +99,7 @@ test('direct source production replaces an inherited small heap before compiler 
         '--trace-warnings',
         '--max-old-space-size=4096',
         'scripts/build-shared-inputs.mjs',
+        '--compiled-shaders',
         '--out',
         'explicit-output',
       ],
@@ -105,15 +111,15 @@ test('direct source production replaces an inherited small heap before compiler 
           ...environment,
           FORGEAX_SHADER_COMPILE_WORKERS: '99',
           FIXTURE_HEAP: '4096',
-          FIXTURE_WORKERS: '4',
+          FIXTURE_WORKERS: '7',
         },
       },
     );
     assert.equal(explicit.status, 0, explicit.stdout + explicit.stderr);
-    assert.doesNotMatch(explicit.stdout, /source budget:/);
+    assert.match(explicit.stdout, /source budget: heap=4096 MiB workers=7/);
     const cached = spawnSync(
       process.execPath,
-      ['scripts/build-shared-inputs.mjs', '--out', 'fixture-output'],
+      ['scripts/build-shared-inputs.mjs', '--compiled-shaders', '--out', 'fixture-output'],
       {
         cwd: root,
         encoding: 'utf8',

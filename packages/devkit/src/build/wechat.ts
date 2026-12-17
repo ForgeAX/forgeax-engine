@@ -14,7 +14,7 @@ import {
   nativeConfigurationControlSource,
 } from '../host/engine-configuration';
 import { gameProjectionSource } from '../host/game-projection-source.js';
-import { hostStartupDocument, hostStartupScript } from '../host/startup-source.js';
+import { hostStartupScript, nativeStartupDocument } from '../host/startup-source.js';
 import { type HostVersions, hostVersions } from '../host/versions.js';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { BuildOptions, ProjectFacts } from '../types.js';
@@ -76,7 +76,7 @@ async function consumeStartupPresentation(outDir: string): Promise<{
   };
 }
 
-/** Native package preparation consumes the same SDK-owned payloads as public source builds. */
+/** Native package preparation consumes the same Engine-owned payloads as public source builds. */
 export async function prepareWechatBuild(
   facts: ProjectFacts,
   generated: string,
@@ -156,7 +156,7 @@ register(launch);`,
     name: 'forgeax:wechat-package',
     enforce: 'pre',
     resolveId(id, importer) {
-      if (id === '@forgeax/engine-wgpu-wasm') return WECHAT_WGPU_MODULE;
+      if (id === '@forgeax/engine-render-wasm') return WECHAT_WGPU_MODULE;
       if (importer?.startsWith(native) && id.startsWith('@noble/hashes/'))
         return wgpuRequire?.resolve(id) ?? null;
       return null;
@@ -185,8 +185,10 @@ export async function ensureReady() { await bindings.nativeWgpuReady(); return b
         '@forgeax/engine',
         resolve(facts.root, 'package.json'),
       );
-      // SDK native owners may be nested dependencies of the selected umbrella.
-      const wgpuRoot = dirname(await packageManifest('@forgeax/engine-wgpu-wasm', engineManifest));
+      // Engine native owners may be nested dependencies of the selected umbrella.
+      const wgpuRoot = dirname(
+        await packageManifest('@forgeax/engine-render-wasm', engineManifest),
+      );
       const payloads = await Promise.all(
         nativeWasmPackages(physics).map(async (part) => ({
           ...part,
@@ -329,26 +331,40 @@ function observeProgress(event) {
   ]);
 }
 
-/** Count deployed bytes, including the completed distribution manifest. */
+/**
+ * Count deployed bytes, including the completed distribution manifest. A package over
+ * a limit names its largest directories, two levels deep, so the owner of the excess
+ * is visible without unpacking the build.
+ */
 export async function verifyWechatPackageBudget(outDir: string): Promise<void> {
   let total = 0;
   let main = 0;
+  const groups = new Map<string, number>();
   async function count(directory: string): Promise<void> {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const path = resolve(directory, entry.name);
       if (entry.isDirectory()) await count(path);
       else {
         const bytes = (await stat(path)).size;
+        const segments = relative(outDir, path).split(sep);
         total += bytes;
-        if (relative(outDir, path).split(sep)[0] !== 'payload') main += bytes;
+        if (segments[0] !== 'payload') main += bytes;
+        const group = segments.slice(0, Math.min(2, segments.length - 1)).join('/') || '.';
+        groups.set(group, (groups.get(group) ?? 0) + bytes);
       }
     }
   }
   await count(outDir);
-  if (main > 4 * 1024 * 1024 || total > 20 * 1024 * 1024)
+  if (main > 4 * 1024 * 1024 || total > 20 * 1024 * 1024) {
+    const largest = [...groups]
+      .sort((left, right) => right[1] - left[1])
+      .slice(0, 4)
+      .map(([group, bytes]) => `${group} ${bytes}`)
+      .join(', ');
     throw new Error(
-      `WeChat package exceeds deployment limits: main ${main}/4194304 bytes, total ${total}/20971520 bytes`,
+      `WeChat package exceeds deployment limits: main ${main}/4194304 bytes, total ${total}/20971520 bytes; largest: ${largest}`,
     );
+  }
 }
 
 export function wechatHostSource(
@@ -364,9 +380,9 @@ export function wechatHostSource(
   const assembly = nativeHostSource(appOptions, { target: 'wechat', rhiDebug, cpuProfile });
   return `import { createWechatPlatform, createWechatWasmHost, createWechatWgpuHost, createWechatInputBackend, createWechatAudioBackend, createWechatPackageFetcher, createWechatRecordStore, createWechatFileStore } from '@forgeax/engine/platform-wechat';
 import { inspectUi } from '@forgeax/engine/ui';
-import { ensureReady, rhi } from '@forgeax/engine/rhi-wgpu';
+import { ensureKernelModuleReady as ensureReady } from '@forgeax/engine/render-kernel';
 import * as nativeWgpu from ${JSON.stringify(resolve(native, 'wgpu-native.mjs'))};
-${rhiDebug ? "import { attachRecorder } from '@forgeax/engine/rhi-debug';\nimport { createRhiCapture, createRhiInstrumentation } from '@forgeax/engine/app';\nimport { createShaderModule, createShaderModuleImmediate } from '@forgeax/engine/rhi-wgpu';" : ''}
+${rhiDebug ? "import { createKernelDeviceRecorder, createRhiCapture } from '@forgeax/engine/app';" : ''}
 ${cpuProfile ? "import { createProfiler } from '@forgeax/engine/profiler';" : ''}
 import { inspectPluginFiber } from '@forgeax/engine/plugin';
 import { audioBackendPlugin, audioPlugin } from '@forgeax/engine/audio';
@@ -484,7 +500,7 @@ async function boot(identity, reload) {
   const uiLifetime = new AbortController(); releases.push(() => uiLifetime.abort());
   ui = await createBlitzUi({
     wasm: uiWasm ??= createWechatWasmHost(native, 'payload/wasm/ui.wasm.br').unwrap(),
-    html: ${JSON.stringify(hostStartupDocument(facts.name, loadingLabels, versions, appOptions.startupUi).replace('</head>', '<link rel="stylesheet" href="ui-fonts/index.css"></head>'))},
+    html: ${JSON.stringify(nativeStartupDocument(facts.name, loadingLabels, versions, appOptions.startupUi))},
     width: canvas.width, height: canvas.height, pixelRatio: display.pixelRatio,
     font: new Uint8Array(await (await fetcher('https://forgeax.package/ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2')).arrayBuffer()), fontFamily: 'Noto Sans SC Variable',
     resources: { baseUrl: 'https://forgeax.package/', read: async (url, signal) => new Uint8Array(await (await fetcher(url, { signal })).arrayBuffer()) },
@@ -501,7 +517,7 @@ async function boot(identity, reload) {
   startup.bindInput(enabled => input.setInputAllowed?.(enabled));
   advance('wgpu');
   await ensureReady({ initFn: async () => { await nativeWgpu.initializeNativeWgpu(wgpuHost ??= createWechatWgpuHost(native, 'payload/wasm/wgpu.wasm.br', [canvas]).unwrap()); return nativeWgpu; } });
-  ${rhiDebug ? `const recorder = value(attachRecorder({ rhi, createShaderModule, createShaderModuleImmediate })); releases.push(async () => value(await recorder.dispose())); const rhiCapture = createRhiCapture(recorder);` : ''}
+  ${rhiDebug ? `const recording = createKernelDeviceRecorder(() => undefined, async () => { throw new Error('a WeChat kernel has no WebGPU device to record'); }); releases.push(async () => value(await recording.attachment.dispose())); const rhiCapture = createRhiCapture(recording.attachment);` : ''}
   advance('graphics');
   ${assembly.graphics}
   releases.push(() => graphics.renderer.dispose());
@@ -544,7 +560,7 @@ async function boot(identity, reload) {
     value(await graphics.initialization); if (closed || generation !== identity) return;
     advance('scene');
     const module = await import('./wechat-game.ts'); if (closed || generation !== identity) return;
-    gameLoading = module.activate({ app, graphics, ui, canvas, gameProjection, saves, files, generation: identity, signal: lifetime.signal, active: () => !closed && generation === identity });
+    gameLoading = module.activate({ app, graphics, ui, canvas, virtualControls: gameInput.virtualControls, gameProjection, saves, files, generation: identity, signal: lifetime.signal, active: () => !closed && generation === identity });
     game = await gameLoading;
     if (closed || generation !== identity) { await game.dispose(); return; }
     if (appStartupErrors.length > 0) throw appStartupErrors[0];

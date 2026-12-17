@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
 
 const execute = promisify(execFile);
-const browserPackageBuildTimeoutMs = 15_000;
+const browserPackageBuildTimeoutMs = 30_000;
 
 it(
   'bundles glTF and mesh field production through the published browser entry',

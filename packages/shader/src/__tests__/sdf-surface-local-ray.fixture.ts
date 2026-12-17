@@ -1,5 +1,5 @@
-import { surfaceDyadic } from '../../../render/src/__tests__/raytracing/sdf-surface-intersection.fixture';
 import { SDF_SURFACE_LOCAL_RAY_WGSL } from '../sdf-surface-intersection-wgsl';
+import { surfaceDyadic } from './sdf-surface-intersection.fixture';
 import {
   type LocalRayExactVector,
   type LocalRayFraction,

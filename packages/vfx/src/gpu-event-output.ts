@@ -1,7 +1,7 @@
 import { defineResource, type World } from '@forgeax/engine-ecs';
 import { err, ok } from '@forgeax/engine-types';
 
-export const VFX_GPU_OUTPUT_CHANNELS = 16;
+const VFX_GPU_OUTPUT_CHANNELS = 16;
 export const VFX_GPU_OUTPUT_HEADER_BYTES = 16 + VFX_GPU_OUTPUT_CHANNELS * 16;
 export interface VfxGpuOutputEvent {
   readonly channel: number;

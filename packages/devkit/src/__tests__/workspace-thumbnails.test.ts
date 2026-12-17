@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import type { EngineWorkspaceRuntime } from '@forgeax/engine-app';
+import type { EngineWorkspaceRuntime } from '@forgeax/engine-app/workspace';
 import type { CatalogEntry } from '@forgeax/engine-types';
 import { afterEach, expect, it, vi } from 'vitest';
 import {

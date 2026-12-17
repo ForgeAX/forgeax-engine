@@ -33,7 +33,7 @@ import {
   projectStandardSurfacePasses,
 } from './assembly/material/surface-projection';
 import { definedProps } from './gpu-resource';
-import { cloud, postProcess } from './material-domains';
+import { cloud, lightFunction, postProcess } from './material-domains';
 import { shadowCasterRenderState } from './material-render-state';
 
 export type MaterialTransmissionValidationReason = 'non-finite' | 'range' | 'shape';
@@ -204,6 +204,11 @@ export const SPRITE_PREMULTIPLIED_ALPHA_BLEND: GPUBlendState = {
 export const ADDITIVE_BLEND: GPUBlendState = {
   color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
   alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' },
+};
+
+const STRAIGHT_ALPHA_BLEND: GPUBlendState = {
+  color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
 };
 
 const UNLIT_MODULE = 'forgeax_material::unlit';
@@ -463,10 +468,41 @@ interface UnlitOpts {
 }
 
 /** Unlit shading modes; the value is the `shading` scalar the unlit module reads. */
-const UNLIT_SHADING = { color: 0, normal: 1, matcap: 2, displayNormal: 3 } as const;
+const UNLIT_SHADING = {
+  color: 0,
+  normal: 1,
+  matcap: 2,
+  displayNormal: 3,
+  lightFunctionPreview: 4,
+  lightFunctionSphericalPreview: 5,
+} as const;
 
 function unlit(rgba: MaterialColorInput4, opts?: UnlitOpts): MaterialRootAsset {
   return unlitMaterial('unlit', rgba, UNLIT_SHADING.color, opts);
+}
+
+/**
+ * Preview-only transparent surface material that samples the baked Light Function Atlas
+ * slot 0 directly by mesh UV (`mode: 'uv'`, default for 2D light functions) or object-space
+ * spherical direction (`mode: 'spherical'`, for `texture_cube` / `texture_3d` light functions)
+ * so black/zero regions render transparent and the pattern rotates with the preview mesh.
+ */
+function lightFunctionPreview(opts?: {
+  readonly mode?: 'uv' | 'spherical';
+  readonly cullMode?: 'none' | 'front' | 'back';
+}): MaterialRootAsset {
+  const shading =
+    opts?.mode === 'spherical'
+      ? UNLIT_SHADING.lightFunctionSphericalPreview
+      : UNLIT_SHADING.lightFunctionPreview;
+  return unlitMaterial('lightFunctionPreview', [1, 1, 1, 1], shading, {
+    renderState: {
+      blend: STRAIGHT_ALPHA_BLEND,
+      depthWriteEnabled: false,
+      cullMode: opts?.cullMode ?? 'none',
+    },
+    queue: RenderQueue.Transparent,
+  });
 }
 
 function applyAlphaValues(
@@ -480,7 +516,7 @@ function applyAlphaValues(
 }
 
 function unlitMaterial(
-  factory: 'unlit' | 'matcap' | 'normal',
+  factory: 'unlit' | 'matcap' | 'normal' | 'lightFunctionPreview',
   rgba: MaterialColorInput4,
   shading: (typeof UNLIT_SHADING)[keyof typeof UNLIT_SHADING],
   authored?: UnlitOpts,
@@ -999,6 +1035,10 @@ function applyOptionalStandardValues(
   for (const key of LINEAR_COLOR3_OPT_KEYS) {
     const value = opts[key];
     if (value !== undefined) values[key] = linearColorFromInput(value, 3);
+  }
+  const rawEmissiveAlias = (opts as { readonly emissiveColor?: MaterialColorInput3 }).emissiveColor;
+  if (values.emissive === undefined && rawEmissiveAlias !== undefined) {
+    values.emissive = linearColorFromInput(rawEmissiveAlias, 3);
   }
   if (opts.normalScale !== undefined) values.normalScale = [...opts.normalScale];
   if (opts.normalMapSpace === 'object') values.normalMapSpace = 1;
@@ -1676,6 +1716,8 @@ function decal(options: DecalOptions): MaterialRootAsset {
 
 export const Materials = {
   decal,
+  lightFunction,
+  lightFunctionPreview,
   volume: { cloud },
   postProcess,
   surface,

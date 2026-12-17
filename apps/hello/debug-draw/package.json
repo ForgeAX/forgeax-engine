@@ -18,7 +18,7 @@
     "metrics": {
       "bundle-size": {
         "enabled": false,
-        "reason": "vite app bundle shape is downstream of @forgeax/engine-debug-draw size tracked at the package level"
+        "reason": "vite app bundle shape is downstream of @forgeax/engine-render/debug-draw size tracked at the package level"
       },
       "fps": {
         "enabled": true,
@@ -27,7 +27,7 @@
       },
       "bench": {
         "enabled": false,
-        "reason": "debug-draw demo is a correctness exemplar; bench focus stays on @forgeax/engine-debug-draw unit tests"
+        "reason": "debug-draw demo is a correctness exemplar; bench focus stays on @forgeax/engine-render/debug-draw unit tests"
       },
       "gate": {
         "enabled": true,
@@ -41,22 +41,18 @@
   },
   "dependencies": {
     "@forgeax/engine-app": "workspace:*",
-    "@forgeax/engine-debug-draw": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
-    "@forgeax/engine-scene": "workspace:*",
-    "@forgeax/engine-types": "workspace:*"
+    "@forgeax/engine-scene": "workspace:*"
   },
   "devDependencies": {
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "pngjs": "^7.0.0",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*",
-    "@webgpu/types": "^0.1.74"
+    "@webgpu/types": "^0.1.74",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

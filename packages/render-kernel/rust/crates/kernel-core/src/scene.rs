@@ -5,7 +5,7 @@ use crate::pso::FastBuildHasher;
 use std::collections::HashMap;
 
 pub const SCENE_DELTA_MAGIC: u32 = 0x4658_4B31; // "FXK1"
-pub const SCENE_DELTA_VERSION: u32 = 1;
+pub const SCENE_DELTA_VERSION: u32 = 2;
 pub const SCENE_DELTA_HEADER_BYTES: usize = 64;
 
 pub const DELTA_FLAG_BASELINE: u32 = 1 << 0;
@@ -22,6 +22,33 @@ pub const OP_UPDATE_MATERIAL_BINDINGS: u16 = 0x07;
 pub const OP_SET_LIGHTS: u16 = 0x08;
 pub const OP_SET_ENVIRONMENT: u16 = 0x09;
 pub const OP_SET_INSTANCES: u16 = 0x0A;
+pub const OP_SET_CLUSTER_DATA: u16 = 0x0B;
+
+/// Flags encoded in the upper 16 bits of `OP_SET_INSTANCES` `word0`.
+pub const INSTANCE_FLAG_HAS_COLORS: u16 = 1 << 0;
+pub const INSTANCE_FLAG_WRITE_INDEX: u16 = 1 << 1;
+pub const INSTANCE_FLAG_WORLD_SPACE: u16 = 1 << 2;
+
+/// High-bit tag in `PHYS_DRAW*` `first_instance` indicating an `InstanceBatch` offset
+/// inside `Scene4BglState`'s pre-filled batch identity region of `instance_rows_buf`.
+pub const BATCH_INSTANCE_BIT: u32 = 0x8000_0000;
+
+/// Retained bulk instance batch attached to a single `SceneObject` (`object_id`).
+/// Allows a Three.js `InstancedMesh` with tens of thousands of instances to participate
+/// in culling and draw-list planning as 1 object row instead of exploding into N rows.
+#[derive(Debug, Clone)]
+pub struct InstanceBatch {
+    pub count: u32,
+    pub batch_row_offset: u32,
+    pub batch_row_capacity: u32,
+    pub dirty: bool,
+    pub matrices_local: bool,
+    pub write_instance_index: bool,
+    pub param_y: f32,
+    pub param_z: f32,
+    pub matrices: Vec<[f32; 16]>,
+    pub colors: Vec<[f32; 3]>,
+}
 
 pub const OBJ_FLAG_VISIBLE: u32 = 1 << 0;
 pub const OBJ_FLAG_CAST_SHADOW: u32 = 1 << 1;
@@ -30,13 +57,14 @@ pub const OBJ_FLAG_FRUSTUM_CULLED: u32 = 1 << 3;
 pub const OBJ_FLAG_TRANSPARENT: u32 = 1 << 4;
 pub const OBJ_FLAG_MASKED: u32 = 1 << 5;
 pub const OBJ_FLAG_GPU_DRIVEN: u32 = 1 << 6;
+pub const OBJ_FLAG_STATIC: u32 = 1 << 7;
 
 pub const LIGHT_KIND_DIRECTIONAL: u8 = 0;
 pub const LIGHT_KIND_POINT: u8 = 1;
 pub const LIGHT_KIND_SPOT: u8 = 2;
 
 pub const UPSERT_RECORD_WORDS: usize = 14;
-pub const LIGHT_RECORD_WORDS: usize = 16;
+pub const LIGHT_RECORD_WORDS: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaError {
@@ -112,6 +140,10 @@ pub struct LightRecord {
     pub intensity: f32,
     pub color: [f32; 3],
     pub outer_cone_cos: f32,
+    /// Rect: unit half-height axis and length. Others: `[inner_cone_cos, decay, shadow_intensity, 0]`.
+    pub extra: [f32; 4],
+    /// Emitting source half axis and radius.
+    pub source_ext: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -173,10 +205,19 @@ pub struct RetainedRenderScene {
     pub materials: SlotTable<MaterialMeta>,
     pub lights: Vec<LightRecord>,
     pub lights_dirty: bool,
+    /// Packed clustered-lighting u32 buffer `[header(16) | dirIndices | grid | lightIndexList]`.
+    pub cluster_data: Vec<u32>,
+    pub cluster_data_dirty: bool,
     pub environment: EnvironmentState,
     /// Flat GPU joint palette storage updated incrementally by `OP_SET_SKIN_JOINTS`.
     pub skin_joints: Vec<[f32; 16]>,
     pub skin_dirty_ranges: Vec<(u32, u32)>,
+    /// Bulk `InstancedMesh` batches keyed by owning `object_id` (`OP_SET_INSTANCES`).
+    pub instance_batches: HashMap<u32, InstanceBatch, FastBuildHasher>,
+    pub total_batch_instances: u32,
+    live_batch_capacity: u32,
+    batch_free_ranges: Vec<(u32, u32)>,
+    batch_layout_dirty: bool,
 }
 
 impl Default for RetainedRenderScene {
@@ -222,9 +263,16 @@ impl RetainedRenderScene {
             materials: SlotTable::with_capacity(256),
             lights: Vec::with_capacity(64),
             lights_dirty: false,
+            cluster_data: Vec::new(),
+            cluster_data_dirty: false,
             environment: EnvironmentState::default(),
             skin_joints: Vec::with_capacity(64),
             skin_dirty_ranges: Vec::with_capacity(16),
+            instance_batches: HashMap::with_capacity_and_hasher(64, FastBuildHasher),
+            total_batch_instances: 0,
+            live_batch_capacity: 0,
+            batch_free_ranges: Vec::with_capacity(16),
+            batch_layout_dirty: false,
         }
     }
 
@@ -252,7 +300,128 @@ impl RetainedRenderScene {
         self.draw_params.clear();
         self.clear_dirty_rows();
         self.object_to_row.clear();
+        self.instance_batches.clear();
+        self.total_batch_instances = 0;
+        self.live_batch_capacity = 0;
+        self.batch_free_ranges.clear();
+        self.batch_layout_dirty = false;
         self.trim_idle_scratch();
+    }
+
+    /// Returns a freed batch slice `[offset .. offset + len)` to the sorted coalesced free list
+    /// and trims any trailing free span touching `total_batch_instances`, without moving any
+    /// surviving batch or marking untouched static batches dirty.
+    fn free_batch_range(&mut self, offset: u32, len: u32) {
+        if len == 0 || offset == u32::MAX {
+            return;
+        }
+        self.live_batch_capacity = self.live_batch_capacity.saturating_sub(len);
+        let pos = self
+            .batch_free_ranges
+            .partition_point(|&(off, _)| off < offset);
+        let new_off = offset;
+        let mut new_len = len;
+        let merge_left = pos > 0 && {
+            let (lo, ll) = self.batch_free_ranges[pos - 1];
+            lo.saturating_add(ll) == new_off
+        };
+        let merge_right = pos < self.batch_free_ranges.len() && {
+            let (ro, _) = self.batch_free_ranges[pos];
+            new_off.saturating_add(new_len) == ro
+        };
+        match (merge_left, merge_right) {
+            (true, true) => {
+                let (lo, ll) = self.batch_free_ranges[pos - 1];
+                let (_, rl) = self.batch_free_ranges[pos];
+                self.batch_free_ranges[pos - 1] =
+                    (lo, ll.saturating_add(new_len).saturating_add(rl));
+                self.batch_free_ranges.remove(pos);
+            }
+            (true, false) => {
+                let (lo, ll) = self.batch_free_ranges[pos - 1];
+                self.batch_free_ranges[pos - 1] = (lo, ll.saturating_add(new_len));
+            }
+            (false, true) => {
+                let (_, rl) = self.batch_free_ranges[pos];
+                new_len = new_len.saturating_add(rl);
+                self.batch_free_ranges[pos] = (new_off, new_len);
+            }
+            (false, false) => {
+                self.batch_free_ranges.insert(pos, (new_off, new_len));
+            }
+        }
+        while let Some(&(last_off, last_len)) = self.batch_free_ranges.last() {
+            if last_off.saturating_add(last_len) >= self.total_batch_instances {
+                self.batch_free_ranges.pop();
+                self.total_batch_instances = last_off;
+            } else {
+                break;
+            }
+        }
+        if self.instance_batches.is_empty() {
+            self.batch_free_ranges.clear();
+            self.total_batch_instances = 0;
+            self.live_batch_capacity = 0;
+        }
+    }
+
+    /// Allocates a non-overlapping batch slice of length `len` using best-fit reuse from the
+    /// free list (or tail append), keeping all existing batches at their stable `batch_row_offset`.
+    fn alloc_batch_range(&mut self, len: u32) -> u32 {
+        let mut best_idx: Option<usize> = None;
+        let mut best_cap = u32::MAX;
+        for (idx, &(_, cap)) in self.batch_free_ranges.iter().enumerate() {
+            if cap >= len && cap < best_cap {
+                best_idx = Some(idx);
+                best_cap = cap;
+                if cap == len {
+                    break;
+                }
+            }
+        }
+        self.live_batch_capacity = self.live_batch_capacity.saturating_add(len);
+        if let Some(idx) = best_idx {
+            let (off, cap) = self.batch_free_ranges[idx];
+            if cap == len {
+                self.batch_free_ranges.remove(idx);
+            } else {
+                self.batch_free_ranges[idx] = (off + len, cap - len);
+            }
+            return off;
+        }
+        let off = self.total_batch_instances;
+        self.total_batch_instances = self.total_batch_instances.saturating_add(len);
+        off
+    }
+
+    /// Ensures non-overlapping `batch_row_offset` slots for all retained `InstanceBatch`es.
+    /// Stable free-list allocation avoids shifting surviving batches when a single batch is
+    /// added, removed, or resized; dense compaction runs only when forced or when fragmentation
+    /// exceeds 50% above 4,096 rows.
+    pub fn ensure_batch_layout(&mut self) -> u32 {
+        let severely_fragmented = self.total_batch_instances > 4096
+            && self.live_batch_capacity.saturating_mul(2) < self.total_batch_instances;
+        if !self.batch_layout_dirty && !severely_fragmented {
+            return self.total_batch_instances;
+        }
+        let mut ids: Vec<u32> = self.instance_batches.keys().copied().collect();
+        ids.sort_unstable();
+        let mut cursor = 0u32;
+        for id in ids {
+            if let Some(batch) = self.instance_batches.get_mut(&id) {
+                if batch.batch_row_offset != cursor {
+                    batch.batch_row_offset = cursor;
+                    batch.dirty = true;
+                }
+                batch.batch_row_capacity = batch.count;
+                cursor = cursor.saturating_add(batch.count);
+            }
+        }
+        self.batch_free_ranges.clear();
+        self.live_batch_capacity = cursor;
+        self.total_batch_instances = cursor;
+        self.batch_layout_dirty = false;
+        cursor
     }
 
     #[inline]
@@ -359,6 +528,42 @@ impl RetainedRenderScene {
         stale
     }
 
+    /// Directly updates an object's 4×4 world transform, recomputes world AABB, and marks the row dirty.
+    /// Returns `false` if `object_id == 0`, the object is absent, or all 16 f32 bits are unchanged.
+    #[inline]
+    pub fn set_object_transform_direct(&mut self, object_id: u32, mat: [f32; 16]) -> bool {
+        if object_id == 0 {
+            return false;
+        }
+        let Some(&row) = self.object_to_row.get(&object_id) else {
+            return false;
+        };
+        let prev = &mut self.transforms[row];
+        let mut changed = false;
+        for i in 0..16 {
+            if prev[i].to_bits() != mat[i].to_bits() {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        *prev = mat;
+        let (wmin, wmax) = transform_aabb(self.local_aabb_min[row], self.local_aabb_max[row], prev);
+        self.world_aabb_min[row] = wmin;
+        self.world_aabb_max[row] = wmax;
+        self.mark_row_dirty(row);
+        if !self.instance_batches.is_empty() {
+            if let Some(batch) = self.instance_batches.get_mut(&object_id) {
+                if batch.matrices_local {
+                    batch.dirty = true;
+                }
+            }
+        }
+        true
+    }
+
     /// Applies a binary FXK1 `SceneDelta` buffer in-place with zero intermediate object allocation.
     pub fn apply_scene_delta(&mut self, bytes: &[u8]) -> Result<u32, DeltaError> {
         if bytes.len() < SCENE_DELTA_HEADER_BYTES || (bytes.len() & 3) != 0 {
@@ -391,6 +596,8 @@ impl RetainedRenderScene {
             self.clear_objects();
             self.lights.clear();
             self.lights_dirty = true;
+            self.cluster_data.clear();
+            self.cluster_data_dirty = true;
         }
 
         self.epoch = epoch;
@@ -480,14 +687,35 @@ impl RetainedRenderScene {
                         return Err(DeltaError::MalformedPayload);
                     }
                     let mat_base = cursor + id_bytes;
-                    for i in 0..count_or_len {
-                        let object_id = read_u32(bytes, cursor + i * 4);
+                    // Bounds were checked for the whole op above; slice once so the row
+                    // loop reads ids and matrices without per-element checks.
+                    let ids = &bytes[cursor..mat_base];
+                    let mats = &bytes[mat_base..mat_base + mat_bytes];
+                    // Only instanced objects own a batch; most scenes have none.
+                    let has_batches = !self.instance_batches.is_empty();
+                    for (i, id) in ids.chunks_exact(4).enumerate() {
+                        let object_id = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
+                        if object_id == 0 {
+                            continue;
+                        }
                         if let Some(&row) = self.object_to_row.get(&object_id) {
-                            let m_off = mat_base + i * 64;
-                            let m = &mut self.transforms[row];
-                            for k in 0..16 {
-                                m[k] = read_f32(bytes, m_off + k * 4);
+                            let src = &mats[i * 64..i * 64 + 64];
+                            let mut next = [0.0f32; 16];
+                            for (dst, value) in next.iter_mut().zip(src.chunks_exact(4)) {
+                                *dst = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
                             }
+                            let m = &mut self.transforms[row];
+                            let mut changed = false;
+                            for k in 0..16 {
+                                if next[k].to_bits() != m[k].to_bits() {
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                            if !changed {
+                                continue;
+                            }
+                            *m = next;
                             let (wmin, wmax) = transform_aabb(
                                 self.local_aabb_min[row],
                                 self.local_aabb_max[row],
@@ -496,6 +724,13 @@ impl RetainedRenderScene {
                             self.world_aabb_min[row] = wmin;
                             self.world_aabb_max[row] = wmax;
                             self.mark_row_dirty(row);
+                            if has_batches {
+                                if let Some(batch) = self.instance_batches.get_mut(&object_id) {
+                                    if batch.matrices_local {
+                                        batch.dirty = true;
+                                    }
+                                }
+                            }
                         }
                     }
                     cursor += id_bytes + mat_bytes;
@@ -588,6 +823,18 @@ impl RetainedRenderScene {
                             intensity,
                             color,
                             outer_cone_cos,
+                            extra: [
+                                read_f32(bytes, base + 64),
+                                read_f32(bytes, base + 68),
+                                read_f32(bytes, base + 72),
+                                read_f32(bytes, base + 76),
+                            ],
+                            source_ext: [
+                                read_f32(bytes, base + 80),
+                                read_f32(bytes, base + 84),
+                                read_f32(bytes, base + 88),
+                                read_f32(bytes, base + 92),
+                            ],
                         });
                     }
                     cursor += needed;
@@ -652,7 +899,7 @@ impl RetainedRenderScene {
                     }
                     cursor += aligned;
                 }
-                OP_UPDATE_MATERIAL_BINDINGS | OP_SET_INSTANCES => {
+                OP_UPDATE_MATERIAL_BINDINGS => {
                     // Fixed byte length encoded in count_or_len (4-byte aligned)
                     let aligned = (count_or_len + 3) & !3;
                     if cursor + aligned > end {
@@ -660,10 +907,121 @@ impl RetainedRenderScene {
                     }
                     cursor += aligned;
                 }
+                OP_SET_INSTANCES => {
+                    // Header: word0 = OP_SET_INSTANCES | (op_flags << 16), word1 = payload byte length.
+                    // Payload: [object_id: u32, instance_count: u32, param_y: f32, param_z: f32,
+                    //           matrices: f32[16 * count], optional colors: f32[3 * count]].
+                    let aligned = (count_or_len + 3) & !3;
+                    if aligned < 16 || cursor + aligned > end {
+                        return Err(DeltaError::MalformedPayload);
+                    }
+                    let op_flags = (word0 >> 16) as u16;
+                    let has_colors = (op_flags & INSTANCE_FLAG_HAS_COLORS) != 0;
+                    let write_index = (op_flags & INSTANCE_FLAG_WRITE_INDEX) != 0;
+                    let matrices_local = (op_flags & INSTANCE_FLAG_WORLD_SPACE) == 0;
+                    let object_id = read_u32(bytes, cursor);
+                    let inst_count = read_u32(bytes, cursor + 4);
+                    let param_y = read_f32(bytes, cursor + 8);
+                    let param_z = read_f32(bytes, cursor + 12);
+                    let n = inst_count as usize;
+                    let mat_bytes = n.saturating_mul(64);
+                    let col_bytes = if has_colors { n.saturating_mul(12) } else { 0 };
+                    if 16usize.saturating_add(mat_bytes).saturating_add(col_bytes) > aligned {
+                        return Err(DeltaError::MalformedPayload);
+                    }
+                    if inst_count == 0 {
+                        if let Some(old) = self.instance_batches.remove(&object_id) {
+                            self.free_batch_range(old.batch_row_offset, old.batch_row_capacity);
+                        }
+                    } else {
+                        let mat_base = cursor + 16;
+                        let col_base = mat_base + mat_bytes;
+                        let existing_slot = self
+                            .instance_batches
+                            .get(&object_id)
+                            .map(|prev| (prev.batch_row_offset, prev.batch_row_capacity));
+                        let (row_offset, row_capacity) = match existing_slot {
+                            Some((off, cap)) if inst_count <= cap => {
+                                if cap > 64 && inst_count.saturating_mul(2) < cap {
+                                    // Release trailing slack without relocating `off` or other batches.
+                                    self.free_batch_range(off + inst_count, cap - inst_count);
+                                    (off, inst_count)
+                                } else {
+                                    (off, cap)
+                                }
+                            }
+                            Some((old_off, old_cap)) => {
+                                self.free_batch_range(old_off, old_cap);
+                                (self.alloc_batch_range(inst_count), inst_count)
+                            }
+                            None => (self.alloc_batch_range(inst_count), inst_count),
+                        };
+                        let batch = self.instance_batches.entry(object_id).or_insert_with(|| {
+                            InstanceBatch {
+                                count: inst_count,
+                                batch_row_offset: row_offset,
+                                batch_row_capacity: row_capacity,
+                                dirty: true,
+                                matrices_local,
+                                write_instance_index: write_index,
+                                param_y,
+                                param_z,
+                                matrices: Vec::with_capacity(n),
+                                colors: Vec::with_capacity(if has_colors { n } else { 0 }),
+                            }
+                        });
+                        batch.count = inst_count;
+                        batch.batch_row_offset = row_offset;
+                        batch.batch_row_capacity = row_capacity;
+                        batch.dirty = true;
+                        batch.matrices_local = matrices_local;
+                        batch.write_instance_index = write_index;
+                        batch.param_y = param_y;
+                        batch.param_z = param_z;
+                        batch.matrices.clear();
+                        batch.matrices.reserve(n);
+                        for i in 0..n {
+                            let off = mat_base + i * 64;
+                            let mut m = [0.0f32; 16];
+                            for k in 0..16 {
+                                m[k] = read_f32(bytes, off + k * 4);
+                            }
+                            batch.matrices.push(m);
+                        }
+                        batch.colors.clear();
+                        if has_colors {
+                            batch.colors.reserve(n);
+                            for i in 0..n {
+                                let off = col_base + i * 12;
+                                batch.colors.push([
+                                    read_f32(bytes, off),
+                                    read_f32(bytes, off + 4),
+                                    read_f32(bytes, off + 8),
+                                ]);
+                            }
+                        }
+                    }
+                    cursor += aligned;
+                }
+                OP_SET_CLUSTER_DATA => {
+                    let word_count = count_or_len;
+                    let needed = word_count.saturating_mul(4);
+                    if cursor + needed > end {
+                        return Err(DeltaError::MalformedPayload);
+                    }
+                    self.cluster_data.clear();
+                    self.cluster_data.reserve(word_count);
+                    for w in 0..word_count {
+                        self.cluster_data.push(read_u32(bytes, cursor + w * 4));
+                    }
+                    self.cluster_data_dirty = true;
+                    cursor += needed;
+                }
                 _ => return Err(DeltaError::MalformedPayload),
             }
         }
 
+        self.ensure_batch_layout();
         Ok(self.revision)
     }
 
@@ -703,6 +1061,10 @@ impl RetainedRenderScene {
             self.local_aabb_min[row] = local_min;
             self.local_aabb_max[row] = local_max;
             let (wmin, wmax) = transform_aabb(local_min, local_max, &self.transforms[row]);
+            // GPU copies of the bounds follow the dirty rows.
+            if self.world_aabb_min[row] != wmin || self.world_aabb_max[row] != wmax {
+                self.mark_row_dirty(row);
+            }
             self.world_aabb_min[row] = wmin;
             self.world_aabb_max[row] = wmax;
             return;
@@ -732,6 +1094,9 @@ impl RetainedRenderScene {
     }
 
     fn remove_object(&mut self, object_id: u32) {
+        if let Some(old) = self.instance_batches.remove(&object_id) {
+            self.free_batch_range(old.batch_row_offset, old.batch_row_capacity);
+        }
         let Some(row) = self.object_to_row.remove(&object_id) else {
             return;
         };

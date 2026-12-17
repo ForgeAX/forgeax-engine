@@ -10,7 +10,6 @@ import {
   renderPublicationTransfers,
 } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   encodeTape,
@@ -20,15 +19,27 @@ import {
   type WorkEntry,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { scenePlugin, Transform } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
 import { expect, it, onTestFailed } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { compactTape } from './compact-tape.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { renderValue } from './standard-gbuffer-replay.fixture';
+
+function defineWrappedMethod(
+  target: object,
+  name: string,
+  value: (...args: never[]) => unknown,
+): void {
+  Object.defineProperty(target, name, {
+    configurable: true,
+    writable: true,
+    value,
+  });
+}
 
 async function save(name: string, bytes: Uint8Array) {
   let binary = '';
@@ -106,57 +117,63 @@ it.each([
   };
   paint('#ff0000', '#0000ff');
   const texture = new CanvasTexture(canvas, { flipY: !quad });
-  const recorder = attachRecorder(webgpu).unwrap();
   const identity = { source: 'canvas-native-publication', epoch: 1 };
   const uploads: number[] = [],
     destroyed: number[] = [];
   const errors: unknown[] = [];
   let lose: (() => void) | undefined;
   let publisher: ReturnType<typeof createRenderPublisher> | undefined;
+  const recording = recordKernelDevice(display, 'webgpu', (device) => {
+    device.addEventListener('uncapturederror', (event) => {
+      errors.push(event.error.message);
+    });
+    const generation = uploads.length;
+    uploads.push(0);
+    destroyed.push(0);
+    const textures = new Set<GPUTexture>();
+    const create = device.createTexture.bind(device);
+    defineWrappedMethod(device, 'createTexture', (descriptor: GPUTextureDescriptor) => {
+      const gpuTexture = create(descriptor);
+      if (descriptor.label === 'dynamic-texture') {
+        textures.add(gpuTexture);
+        const destroy = gpuTexture.destroy.bind(gpuTexture);
+        defineWrappedMethod(gpuTexture, 'destroy', () => {
+          if (textures.delete(gpuTexture)) destroyed[generation] = (destroyed[generation] ?? 0) + 1;
+          destroy();
+        });
+      }
+      return gpuTexture;
+    });
+    const copy = device.queue.copyExternalImageToTexture.bind(device.queue);
+    defineWrappedMethod(
+      device.queue,
+      'copyExternalImageToTexture',
+      (
+        sourceInfo: GPUCopyExternalImageSourceInfo,
+        destination: GPUCopyExternalImageDestInfo,
+        copySize: GPUExtent3DStrict,
+      ) => {
+        uploads[generation] = (uploads[generation] ?? 0) + 1;
+        copy(sourceInfo, destination, copySize);
+      },
+    );
+  });
   observe('renderer-construction');
   const host = renderValue(
     await constructRuntimeRendererHost(
       display,
       {
-        rhi: recorder.backend.rhi,
+        ...recording.options,
         ...(published ? { publicationSource: identity } : {}),
-        rhiInstrumentation: {
-          resolveSurfaceDevice: (device) => {
-            const surfaceDevice = recorder.backend.unwrapDeviceForSurface(device).unwrap();
-            webgpu
-              ._internal_getRawDevice(surfaceDevice)
-              ?.addEventListener('uncapturederror', (event) => {
-                errors.push(event.error.message);
-              });
-            return ok(surfaceDevice);
-          },
-          deviceLost(device) {
-            const generation = uploads.length;
-            uploads.push(0);
-            destroyed.push(0);
-            const textures = new Set<object>();
-            const create = device.createTexture.bind(device),
-              destroy = device.destroyTexture.bind(device);
-            device.createTexture = (descriptor) => {
-              const result = create(descriptor);
-              if (result.ok && descriptor.label === 'dynamic-texture') textures.add(result.value);
-              return result;
-            };
-            device.destroyTexture = (value) => {
-              if (textures.delete(value)) destroyed[generation] = (destroyed[generation] ?? 0) + 1;
-              return destroy(value);
-            };
-            const copy = device.queue.copyExternalImageToTexture.bind(device.queue);
-            device.queue.copyExternalImageToTexture = (...args) => {
-              uploads[generation] = (uploads[generation] ?? 0) + 1;
-              return copy(...args);
-            };
+        deviceFaults: {
+          deviceLost() {
             return new Promise((resolve) => {
-              if (generation === 0)
+              if (lose === undefined) {
                 lose = () => {
-                  recorder.deviceLost();
+                  recording.recorder.deviceLost();
                   resolve({ reason: 'unknown', message: 'canvas recovery regression' });
                 };
+              }
             });
           },
         },
@@ -271,10 +288,10 @@ it.each([
     expect(await pixels('not-dirty')).toEqual(first);
     expect(uploads).toEqual([1]);
     texture.update();
-    const pendingUpload = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const pendingUpload = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     await draw();
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     const uploadTape = (await pendingUpload).unwrap();
     await save(`${kind}-upload.rhitape`, compactTape(uploadTape).bytes);
     expect(
@@ -294,10 +311,10 @@ it.each([
     await draw(3);
     expect(uploads).toEqual([3]);
     expect(destroyed).toEqual([1]);
-    const resizeCapture = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const resizeCapture = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     await draw();
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     await save(`${kind}-resized.rhitape`, compactTape((await resizeCapture).unwrap()).bytes);
     const resized = await pixels('resized');
     await save(
@@ -319,10 +336,10 @@ it.each([
     // Capture the consuming frame with seeded current texture bytes. External-image
     // upload events remain structurally inspectable, but are not replayable in v7.
     observe('recovery-capture');
-    const pending = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const pending = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     await draw();
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     const captured = (await pending).unwrap();
     await save(`${kind}-recovered.rhitape`, compactTape(captured).bytes);
     const tape = decodeTape(captured.bytes).unwrap(),
@@ -537,7 +554,7 @@ it.each([
     observe('world-dispose');
     await owner.fiber.dispose();
     observe('recorder-dispose');
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     display.remove();
   }
   observe('case-complete');
@@ -567,32 +584,37 @@ it('minifies a Canvas checker in linear light and falsifies a base-level-only vi
       await constructRuntimeRendererHost(
         display,
         {
-          rhi: webgpu.rhi,
-          rhiInstrumentation: {
-            deviceLost(device) {
-              const textures = new Set<object>();
+          renderBackend: 'webgpu',
+          gpuDeviceObserver: {
+            deviceCreated(device) {
               const create = device.createTexture.bind(device);
-              const view = device.createTextureView.bind(device);
-              device.createTexture = (descriptor) => {
-                const result = create(descriptor);
-                if (result.ok && descriptor.label === 'dynamic-texture') {
+              defineWrappedMethod(device, 'createTexture', (descriptor: GPUTextureDescriptor) => {
+                const gpuTexture = create(descriptor);
+                if (descriptor.label === 'dynamic-texture') {
                   expect(descriptor.mipLevelCount).toBe(11);
-                  textures.add(result.value);
+                  const createView = gpuTexture.createView.bind(gpuTexture);
+                  // Negative control keeps upload and mip generation, but prevents the
+                  // material from sampling them. Internal single-level views stay intact.
+                  defineWrappedMethod(
+                    gpuTexture,
+                    'createView',
+                    (viewDescriptor?: GPUTextureViewDescriptor) =>
+                      createView(
+                        baseOnly &&
+                          (viewDescriptor?.baseMipLevel === undefined ||
+                            (viewDescriptor.baseMipLevel === 0 &&
+                              (viewDescriptor.mipLevelCount === undefined ||
+                                viewDescriptor.mipLevelCount > 1)))
+                          ? { ...viewDescriptor, mipLevelCount: 1 }
+                          : viewDescriptor,
+                      ),
+                  );
                 }
-                return result;
-              };
-              // Negative control keeps upload and mip generation, but prevents the
-              // material from sampling them. Internal single-level views stay intact.
-              device.createTextureView = (value, descriptor) =>
-                view(
-                  value,
-                  baseOnly && textures.has(value) && descriptor?.baseMipLevel === undefined
-                    ? { ...descriptor, mipLevelCount: 1 }
-                    : descriptor,
-                );
-              const raw = webgpu._internal_getRawDevice(device);
-              raw?.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
-              return new Promise(() => {});
+                return gpuTexture;
+              });
+              device.addEventListener('uncapturederror', (event) => {
+                errors.push(event.error.message);
+              });
             },
           },
         },

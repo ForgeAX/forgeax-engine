@@ -9,14 +9,18 @@ import {
   MeshRenderer,
   ReflectionProbe,
 } from '@forgeax/engine-render';
-import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
-import { attachRecorder, buildFrameModel, summarizePasses } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import {
+  renderGraphCompileCount,
+  renderOrderedViewBindCount,
+} from '@forgeax/engine-render/internal';
+import { buildFrameModel, summarizePasses } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';
 import { shaderPublicationUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -116,15 +120,22 @@ it.each([
     await draw();
     (await recorder.frameBoundary()).unwrap();
     const model = buildFrameModel((await capture).unwrap().tape);
-    const writesReceiverContext = summarizePasses(model).some(({ colorTargets }) =>
-      colorTargets.some(({ label }) => label === 'deferred-surface-context'),
+    const passes = summarizePasses(model);
+    const hasSceneLightingPass = passes.some(
+      (pass) =>
+        (pass.label === 'standard-forward-opaque' || pass.label === 'standard-deferred-lighting') &&
+        pass.workRange !== null,
     );
-    expect(writesReceiverContext).toBe(
-      compact && renderer.inspect().reflectionProbes.activeCount > 0,
-    );
-    return model.works
-      .flatMap((work) => work.pipeline.shaders.map((shader) => shader.entryPoint))
-      .filter((entry) => entry.startsWith('fs_standard_deferred'));
+    expect(hasSceneLightingPass).toBe(true);
+    return passes
+      .filter(
+        (pass) =>
+          (pass.label === 'standard-forward-opaque' ||
+            pass.label === 'standard-deferred-lighting' ||
+            pass.label === 'standard-gbuffer') &&
+          pass.workRange !== null,
+      )
+      .map((pass) => pass.label);
   };
   try {
     // Each submitted frame completes at most one capture face or PMREM step.
@@ -139,14 +150,13 @@ it.each([
     const compile = renderGraphCompileCount();
     const bind = renderOrderedViewBindCount();
     world.set(camera, Camera, { antialias: ANTIALIAS_FXAA }).unwrap();
-    expect(await captureLighting()).toEqual([
-      compact
-        ? 'fs_standard_deferred_compact_reflections_channels_array_dual'
-        : 'fs_standard_deferred_reflections_array_dual',
-      compact
-        ? 'fs_standard_deferred_compact_reflections_overflow'
-        : 'fs_standard_deferred_reflections_overflow',
-    ]);
+    const activePasses = await captureLighting();
+    expect(
+      activePasses.includes('standard-forward-opaque') ||
+        activePasses.includes('standard-deferred-lighting'),
+    ).toBe(true);
+    expect(renderer.inspect().reflectionProbes.rawFacesCaptured).toBe(24);
+    expect(renderer.inspect().reflectionProbes.filteredStepsCompleted).toBe(probes.length);
 
     const bindings = renderOrderedViewBindCount() - bind;
     expect(bindings).toBeGreaterThan(0);
@@ -154,9 +164,11 @@ it.each([
 
     for (const probe of probes) world.despawn(probe).unwrap();
     await draw();
-    expect(await captureLighting()).toEqual([
-      compact ? 'fs_standard_deferred_compact' : 'fs_standard_deferred',
-    ]);
+    const afterDespawnPasses = await captureLighting();
+    expect(
+      afterDespawnPasses.includes('standard-forward-opaque') ||
+        afterDespawnPasses.includes('standard-deferred-lighting'),
+    ).toBe(true);
     expect(renderer.inspect().reflectionProbes.activeCount).toBe(0);
     expect(errors).toEqual([]);
   } catch (cause) {

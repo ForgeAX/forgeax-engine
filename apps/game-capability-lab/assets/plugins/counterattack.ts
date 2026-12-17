@@ -11,9 +11,8 @@ import {
 } from '@forgeax/engine-ecs';
 import { CollidingEntities, type PhysicsWorld } from '@forgeax/engine-physics';
 import { Transform } from '@forgeax/engine-scene';
-import { inState } from '@forgeax/engine-state';
 import { ResetPose } from './components/gameplay';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 import type { RewardChoiceHandle } from './reward-choice';
 
 export const PLAYER_MAX_HEALTH = 3;
@@ -251,7 +250,7 @@ export function createCounterattack(
     consequenceContext = ctx;
     const systemToken1 = defineSystem({ sets: [GameCounterattackOrder],
       name: 'game-counterattack',
-      runIf: inState(GameState, 'Play'),
+      runIf: isPlaying,
       after: [PhysicsCollisionSync, GamePlayerMovementOrder],
       queries: [],
       fn: () => {

@@ -767,7 +767,7 @@ async function webgl2SurfaceEvidence(
   if (rhiCapture.preCapturePixels === undefined)
     gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
   if (searchParam('pixelExport') === '1') {
-    // The wgpu-wasm GL surface presents readPixels row zero as the canvas
+    // The render-wasm GL surface presents readPixels row zero as the canvas
     // top row; exporting it with a second flip reverses authored textures.
     await exportPixels(
       'webgl2',

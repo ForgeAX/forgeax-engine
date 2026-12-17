@@ -1,25 +1,50 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
-  projectUvLoops,
+  type RustEditMesh,
   type RustPackJobParamsInput,
   type RustUvChartJobResult,
+  type RustUvPackJobResult,
+  rustMeshEdgeConnectedFaceGroups,
+  rustMeshUvOverlapPairs,
   rustUvChartMesh,
+  rustUvMeasureMesh,
   rustUvPackMesh,
+  rustUvPackMeshes,
   rustUvStraightenMesh,
   rustUvUnwrapMesh,
-} from '@forgeax/modeling-kernel';
-import type { ComputeJobReport } from './compute/job';
-import { failedPrecondition, invalidArgument, type ModelingError, modelingFailure } from './errors';
-import { triangulateLoop } from './geom';
+} from '@forgeax/modeling-kernel/poly';
 import {
-  type CornerChannelName,
-  EDGE_SEAM,
-  EDGE_SHARP,
-  type EditMesh,
-  FACE_MIRRORED,
-  NONE,
-} from './mesh';
-import { kernelErrorToModelingError, type RustEditMeshStore } from './mesh-store-rust';
+  type ComputeJobKind,
+  type ComputeJobReport,
+  type ComputePolicy,
+  resolveBackend,
+} from './compute/job';
+import { tsUvBackend } from './compute/uv-backend';
+import {
+  MAX_PART_RATIO,
+  type PartDensity,
+  type PartList,
+  partList,
+  validParts,
+} from './compute/uv-ts';
+import { flagSharpness } from './crease';
+import { cos } from './dmath';
+import {
+  failedPrecondition,
+  invalidArgument,
+  ModelingError,
+  modelingError,
+  modelingFailure,
+} from './errors';
+import { isRespectSharp, type NormalMode } from './finish';
+import { dot, newell, normalize, type Tuple3, triangulateLoop } from './geom';
+import { type CornerChannelName, EDGE_SEAM, EDGE_SHARP, FACE_MIRRORED, NONE } from './mesh';
+import type { EditMeshSoaViews } from './mesh-store-rust';
+import {
+  kernelErrorToModelingError,
+  type RustEditMeshStore,
+  syncTsToRust,
+} from './mesh-store-rust';
 import {
   definedProps,
   describePlan,
@@ -30,74 +55,52 @@ import {
 } from './model-helpers';
 import { rustUvProject } from './model-rust';
 import {
-  canRunDirectRustJob,
   effectiveBudget,
   fingerprintRustStore,
   liveFaceIds,
   makeRustJobReport,
-  mapRustFullOpError,
+  readRustJob,
   resolveStoreSelector,
   storeFaceHalves,
   storeHasTag,
   storePosition,
 } from './model-rust-jobs';
-import {
-  type Attribution,
-  type OpDiagnostic,
-  type ProjectOptions,
-  type RoleCounts,
-  requirePositive,
-  uvProjectionReport,
-} from './ops';
-import { orient2d } from './predicates';
-import { type PlanSeamsOptions, planSeams } from './seams';
+import type { Attribution, OpDiagnostic, ProjectOptions, RoleCounts } from './ops';
+import { type PlanSeamsOptions, planSeamsOnRustStore } from './seams';
 import type { FaceSelector } from './selectors';
 import {
   type AutoUvOptions,
-  autoUv,
+  type Carrier,
+  type ChannelOptions,
+  channelOpOnRustStore,
+  checkWrittenOnRustStore,
+  collectPatchTagIdsOnStore,
+  type FromPatchOptions,
+  type LightmapOptions,
+  lightmapOnRustStore,
   type PackOptions,
-  packUv,
   paddingTexels,
   type SeamSource,
   type StraightenOptions,
   type SwatchUvOptions,
-  seamSelection,
-  straightenUv,
-  swatchUv,
+  swatchUvOnRustStore,
   type TrimUvOptions,
-  trimUv,
+  trimUvOnRustStore,
   type UnwrapOptions,
   type UvChannel,
   type UvContext,
   type UvPadding,
-  unwrapUv,
+  uvFromPatchOnRustStore,
 } from './uv';
-import {
-  type Carrier,
-  type ChannelOptions,
-  channelOp,
-  type LightmapOptions,
-  lightmapUv,
-} from './uv-channel';
-import { type FromPatchOptions, uvFromPatch } from './uv-patch';
 
 export interface ModelUvHost {
   getTolerance(): number;
-  hasRustMesh(): boolean;
   liveRustStore(): RustEditMeshStore | undefined;
-  getMesh(): EditMesh;
   hasSurfaces(): boolean;
   domainChannel(): CornerChannelName;
   setDomainChannel(channel: CornerChannelName): void;
   carrier(): Carrier;
   uvContext(): UvContext;
-  noteCarrierWrite(
-    op: string,
-    ids: readonly number[],
-    channel: CornerChannelName | undefined,
-    diagnostics: OpDiagnostic[],
-  ): void;
-  ensureRustAuthority(): void;
   runRust(
     op: string,
     args: unknown,
@@ -108,300 +111,255 @@ export interface ModelUvHost {
       diagnostics: OpDiagnostic[],
     ) => Result<RoleCounts, ModelingError>,
   ): OpReport;
-  run(
-    op: string,
-    args: unknown,
-    placement: object,
-    body: (
-      attribution: Attribution,
-      diagnostics: OpDiagnostic[],
-    ) => Result<RoleCounts, ModelingError>,
-  ): OpReport;
-  runOn(
-    op: string,
-    faces: FaceSelector,
-    args: object,
-    body: (
-      ids: number[],
-      attribution: Attribution,
-      diagnostics: OpDiagnostic[],
-    ) => Result<RoleCounts, ModelingError>,
-  ): OpReport;
 }
 
-/**
- * Write UVs by projecting positions via the Rust kernel (`projectUvLoops`).
- */
-function projectUv(
-  mesh: EditMesh,
-  faces: readonly number[],
-  options: ProjectOptions,
-  tolerance: number,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
-  const s = requirePositive('scale', options.scale);
-  if (!s.ok) return s;
-  const channel = options.channel ?? 'uv0';
-  const count = faces.reduce((sum, f) => sum + (mesh.fLen[f] as number), 0);
-  const points = new Float64Array(count * 3);
-  const halves = new Int32Array(count);
-  const endOfFace = new Uint32Array(faces.length);
-  let corner = 0;
-  for (const [i, face] of faces.entries()) {
-    for (const h of mesh.faceHalves(face)) {
-      const offset = (mesh.hVert[h] as number) * 3;
-      points.set(mesh.pos.subarray(offset, offset + 3), corner * 3);
-      halves[corner++] = h;
-    }
-    endOfFace[i] = corner;
-  }
-  const result = projectUvLoops(points, endOfFace, options, tolerance);
-  if (!result.ok) return err(kernelErrorToModelingError(result.error));
-  const { corners, flat } = result.value;
-  for (let i = 0; i < count; i++) {
-    mesh.setCorner(channel, halves[i] as number, corners.subarray(i * 2, i * 2 + 2));
-  }
-  return uvProjectionReport(faces.length, flat, diagnostics);
+function recordArgs(faces: FaceSelector | undefined, args: object): object {
+  return faces === undefined ? args : { selector: faces.description, ...args };
+}
+
+function resolveTargetFaces(
+  store: RustEditMeshStore,
+  faces: FaceSelector | undefined,
+): Result<{ readonly ids: number[]; readonly subset: boolean }, ModelingError> {
+  if (faces === undefined) return ok({ ids: liveFaceIds(store), subset: false });
+  const resolved = resolveStoreSelector(store, faces);
+  if (!resolved.ok) return resolved;
+  return ok({ ids: resolved.value, subset: true });
 }
 
 /** Construct the `model.uv` operator facade bound to a `Model` session host. */
+function checkUvBackendPolicy(
+  ctx: ReturnType<ModelUvHost['uvContext']>,
+  compute: ComputePolicy | undefined,
+  kind: ComputeJobKind,
+): Result<void, ModelingError> {
+  if (ctx.signal?.aborted === true) {
+    return err(modelingError('model-cancelled', 'the modeling signal is not aborted', { kind }));
+  }
+  const backend = resolveBackend(kind, compute ?? ctx.policy, tsUvBackend, ctx.native);
+  if (!backend.ok) return backend;
+  return ok(undefined);
+}
+
 export function createModelUvOps(host: ModelUvHost) {
-  const keepRust = (report: OpReport): OpReport => {
-    if (report.status === 'ok') host.ensureRustAuthority();
-    return report;
-  };
   return {
     project: (options: ProjectOptions & { readonly faces?: FaceSelector }): OpReport => {
-      const faces = options.faces;
-      if (!host.hasSurfaces()) {
-        return host.runRust('uv.project', options, {}, (store, _attr, diagnostics) =>
-          rustUvProject(store, options, host.getTolerance(), diagnostics),
+      return host.runRust('uv.project', options, {}, (store, _attr, diagnostics) => {
+        let selected: ReadonlySet<number> | undefined;
+        if (options.faces !== undefined && host.hasSurfaces()) {
+          const ids = resolveStoreSelector(store, options.faces);
+          if (ids.ok) selected = new Set(ids.value);
+        }
+        noteCarrierWriteOnRustStore(
+          'uv.project',
+          store,
+          options.channel,
+          host.carrier(),
+          diagnostics,
+          selected,
         );
-      }
-      if (faces === undefined) {
-        return keepRust(
-          host.run('uv.project', options, {}, (_attribution, diagnostics) => {
-            host.noteCarrierWrite(
-              'uv.project',
-              host.getMesh().faces(),
-              options.channel,
-              diagnostics,
-            );
-            return projectUv(
-              host.getMesh(),
-              host.getMesh().faces(),
-              options,
-              host.getTolerance(),
-              diagnostics,
-            );
-          }),
-        );
-      }
-      return keepRust(
-        host.runOn('uv.project', faces, options, (ids, _attribution, diagnostics) => {
-          host.noteCarrierWrite('uv.project', ids, options.channel, diagnostics);
-          return projectUv(host.getMesh(), ids, options, host.getTolerance(), diagnostics);
-        }),
-      );
+        return rustUvProject(store, options, host.getTolerance(), diagnostics);
+      });
     },
     unwrap: (options: UnwrapOptions & { readonly faces?: FaceSelector } = {}): OpReport => {
       const args =
         options.seams === undefined ? options : { ...options, seams: describeSeams(options.seams) };
       const faces = options.faces;
-      if (faces === undefined && canRunDirectRustJob(host.uvContext(), options)) {
-        return host.runRust('uv.unwrap', args, {}, (store, _attribution, diagnostics) =>
-          unwrapOnRustStore(store, options, host.uvContext(), host.carrier(), diagnostics),
+      return host.runRust('uv.unwrap', recordArgs(faces, args), {}, (store, _attr, diagnostics) => {
+        const policyOk = checkUvBackendPolicy(host.uvContext(), options.compute, 'uv.unwrap');
+        if (!policyOk.ok) return policyOk;
+
+        const target = resolveTargetFaces(store, faces);
+        if (!target.ok) return target;
+        return unwrapOnRustStore(
+          store,
+          target.value.ids,
+          target.value.subset,
+          options,
+          host.uvContext(),
+          host.carrier(),
+          diagnostics,
         );
-      }
-      const body = (ids: number[], diagnostics: OpDiagnostic[]) => {
-        host.noteCarrierWrite('uv.unwrap', ids, options.channel, diagnostics);
-        const seams = seamSelection(host.getMesh(), options.seams);
-        if (!seams.ok) return seams;
-        return unwrapUv(host.getMesh(), ids, options, seams.value, host.uvContext(), diagnostics);
-      };
-      if (faces === undefined) {
-        return keepRust(
-          host.run('uv.unwrap', args, {}, (_attribution, diagnostics) =>
-            body(host.getMesh().faces(), diagnostics),
-          ),
-        );
-      }
-      return keepRust(
-        host.runOn('uv.unwrap', faces, args, (ids, _attribution, diagnostics) =>
-          body(ids, diagnostics),
-        ),
-      );
+      });
     },
     plan: (options: PlanSeamsOptions & { readonly faces?: FaceSelector } = {}): OpReport => {
-      const body = (ids: number[], diagnostics: OpDiagnostic[]) =>
-        planSeams(host.getMesh(), ids, options, host.uvContext(), diagnostics);
       const args = describePlan(options);
       const faces = options.faces;
-      if (faces === undefined) {
-        return keepRust(
-          host.run('uv.plan', args, {}, (_attribution, diagnostics) =>
-            body(host.getMesh().faces(), diagnostics),
-          ),
-        );
-      }
-      return keepRust(
-        host.runOn('uv.plan', faces, args, (ids, _attribution, diagnostics) =>
-          body(ids, diagnostics),
-        ),
-      );
+      return host.runRust('uv.plan', recordArgs(faces, args), {}, (store, _attr, diagnostics) => {
+        let ids: number[] | undefined;
+        if (faces !== undefined) {
+          const resolved = resolveStoreSelector(store, faces);
+          if (!resolved.ok) return resolved;
+          ids = resolved.value;
+        }
+        return planSeamsOnRustStore(store, ids, options, host.uvContext(), diagnostics);
+      });
     },
     fromPatch: (options: FromPatchOptions & { readonly faces?: FaceSelector }): OpReport => {
-      const read = (ids: number[], diagnostics: OpDiagnostic[]) =>
-        uvFromPatch(host.getMesh(), ids, options, diagnostics, host.domainChannel());
       const faces = options.faces;
-      if (faces === undefined) {
-        return host.run('uv.fromPatch', options, {}, (_attribution, diagnostics) =>
-          read(host.getMesh().faces(), diagnostics),
-        );
-      }
-      return host.runOn('uv.fromPatch', faces, options, (ids, _attribution, diagnostics) =>
-        read(ids, diagnostics),
+      return host.runRust(
+        'uv.fromPatch',
+        recordArgs(faces, options),
+        {},
+        (store, _attr, diagnostics) => {
+          const target = resolveTargetFaces(store, faces);
+          if (!target.ok) return target;
+          return uvFromPatchOnRustStore(
+            store,
+            target.value.ids,
+            options,
+            diagnostics,
+            host.domainChannel(),
+          );
+        },
       );
     },
     channel: (options: ChannelOptions & { readonly faces?: FaceSelector }): OpReport => {
-      const body = (ids: number[]) => channelOp(host.getMesh(), ids, options, host.carrier());
       const faces = options.faces;
-      if (faces === undefined)
-        return host.run('uv.channel', options, {}, () => body(host.getMesh().faces()));
-      return host.runOn('uv.channel', faces, options, (ids) => body(ids));
+      return host.runRust('uv.channel', recordArgs(faces, options), {}, (store) => {
+        const target = resolveTargetFaces(store, faces);
+        if (!target.ok) return target;
+        return channelOpOnRustStore(store, target.value.ids, options, host.carrier());
+      });
     },
     lightmap: (options: LightmapOptions): OpReport => {
-      return keepRust(
-        host.run('uv.lightmap', options, {}, (_attribution, diagnostics) =>
-          lightmapUv(
-            host.getMesh(),
-            host.getMesh().faces(),
-            options,
-            host.uvContext(),
-            diagnostics,
-            host.carrier(),
-            (channel) => host.setDomainChannel(channel),
-          ),
-        ),
-      );
+      return host.runRust('uv.lightmap', options, {}, (store, _attr, diagnostics) => {
+        const policyOk = checkUvBackendPolicy(host.uvContext(), undefined, 'uv.pack');
+        if (!policyOk.ok) return policyOk;
+
+        const all = liveFaceIds(store);
+        const carrier = host.carrier();
+        return lightmapOnRustStore(
+          store,
+          all,
+          options,
+          carrier,
+          (channel) => host.setDomainChannel(channel),
+          (packOpts) =>
+            packOnRustStore(
+              store,
+              all,
+              false,
+              packOpts,
+              host.uvContext(),
+              { channel: carrier.channel, surfaces: [] },
+              diagnostics,
+            ),
+          diagnostics,
+        );
+      });
     },
     straighten: (options: StraightenOptions & { readonly faces?: FaceSelector } = {}): OpReport => {
       const args =
         options.edges === undefined ? options : { ...options, edges: options.edges.description };
       const faces = options.faces;
-      if (
-        faces === undefined &&
-        (options.channel ?? 'uv0') === 'uv0' &&
-        canRunDirectRustJob(host.uvContext(), options)
-      ) {
-        return host.runRust('uv.straighten', args, {}, (store, _attribution, diagnostics) =>
-          straightenOnRustStore(store, options, host.uvContext(), host.carrier(), diagnostics),
-        );
-      }
-      const body = (ids: number[], diagnostics: OpDiagnostic[]) => {
-        host.noteCarrierWrite('uv.straighten', ids, options.channel, diagnostics);
-        const edges =
-          options.edges === undefined ? undefined : options.edges.resolve(host.getMesh());
-        if (edges !== undefined && !edges.ok) return edges;
-        return straightenUv(
-          host.getMesh(),
-          ids,
-          options,
-          edges?.value,
-          host.uvContext(),
-          diagnostics,
-        );
-      };
-      if (faces === undefined) {
-        return keepRust(
-          host.run('uv.straighten', args, {}, (_attribution, diagnostics) =>
-            body(host.getMesh().faces(), diagnostics),
-          ),
-        );
-      }
-      return keepRust(
-        host.runOn('uv.straighten', faces, args, (ids, _attribution, diagnostics) =>
-          body(ids, diagnostics),
-        ),
+      return host.runRust(
+        'uv.straighten',
+        recordArgs(faces, args),
+        {},
+        (store, _attr, diagnostics) => {
+          const policyOk = checkUvBackendPolicy(host.uvContext(), options.compute, 'uv.straighten');
+          if (!policyOk.ok) return policyOk;
+
+          const target = resolveTargetFaces(store, faces);
+          if (!target.ok) return target;
+          return straightenOnRustStore(
+            store,
+            target.value.ids,
+            target.value.subset,
+            options,
+            host.uvContext(),
+            host.carrier(),
+            diagnostics,
+          );
+        },
       );
     },
     pack: (options: PackOptions & { readonly faces?: FaceSelector }): OpReport => {
       const faces = options.faces;
-      const live = host.liveRustStore();
-      if (live !== undefined && canRunPackOnRustStore(live, options, host.uvContext())) {
-        return host.runRust('uv.pack', options, {}, (store, _attribution, diagnostics) =>
-          packOnRustStore(store, options, host.uvContext(), host.carrier(), diagnostics),
-        );
-      }
-      if (faces === undefined) {
-        return keepRust(
-          host.run('uv.pack', options, {}, (_attribution, diagnostics) => {
-            host.noteCarrierWrite('uv.pack', host.getMesh().faces(), options.channel, diagnostics);
-            return packUv(
-              host.getMesh(),
-              host.getMesh().faces(),
-              options,
-              host.uvContext(),
-              diagnostics,
-            );
-          }),
-        );
-      }
-      return keepRust(
-        host.runOn('uv.pack', faces, options, (ids, _attribution, diagnostics) => {
-          host.noteCarrierWrite('uv.pack', ids, options.channel, diagnostics);
-          return packUv(host.getMesh(), ids, options, host.uvContext(), diagnostics);
-        }),
+      return host.runRust(
+        'uv.pack',
+        recordArgs(faces, options),
+        {},
+        (store, _attr, diagnostics) => {
+          const policyOk = checkUvBackendPolicy(host.uvContext(), options.compute, 'uv.pack');
+          if (!policyOk.ok) return policyOk;
+
+          const target = resolveTargetFaces(store, faces);
+          if (!target.ok) return target;
+          return packOnRustStore(
+            store,
+            target.value.ids,
+            target.value.subset,
+            options,
+            host.uvContext(),
+            host.carrier(),
+            diagnostics,
+          );
+        },
       );
     },
     auto: (options: AutoUvOptions & { readonly faces?: FaceSelector }): OpReport => {
       const faces = options.faces;
-      const live = host.liveRustStore();
-      if (live !== undefined && canRunAutoUvOnRustStore(live, options, host.uvContext())) {
-        return host.runRust('uv.auto', options, {}, (store, _attribution, diagnostics) =>
-          autoUvOnRustStore(store, options, host.uvContext(), host.carrier(), diagnostics),
-        );
-      }
-      if (faces === undefined) {
-        return keepRust(
-          host.run('uv.auto', options, {}, (_attribution, diagnostics) => {
-            host.noteCarrierWrite('uv.auto', host.getMesh().faces(), options.channel, diagnostics);
-            return autoUv(
-              host.getMesh(),
-              host.getMesh().faces(),
-              options,
-              host.uvContext(),
-              diagnostics,
-            );
-          }),
-        );
-      }
-      return keepRust(
-        host.runOn('uv.auto', faces, options, (ids, _attribution, diagnostics) => {
-          host.noteCarrierWrite('uv.auto', ids, options.channel, diagnostics);
-          return autoUv(host.getMesh(), ids, options, host.uvContext(), diagnostics);
-        }),
+      return host.runRust(
+        'uv.auto',
+        recordArgs(faces, options),
+        {},
+        (store, _attr, diagnostics) => {
+          const policyOk = checkUvBackendPolicy(host.uvContext(), options.compute, 'uv.chart');
+          if (!policyOk.ok) return policyOk;
+
+          const target = resolveTargetFaces(store, faces);
+          if (!target.ok) return target;
+          return autoUvOnRustStore(
+            store,
+            target.value.ids,
+            target.value.subset,
+            options,
+            host.uvContext(),
+            host.carrier(),
+            diagnostics,
+          );
+        },
       );
     },
     trim: (options: TrimUvOptions & { readonly faces: FaceSelector }): OpReport => {
-      return host.runOn(
+      return host.runRust(
         'uv.trim',
-        options.faces,
-        trimArgs(options),
-        (ids, _attribution, diagnostics) => {
-          host.noteCarrierWrite('uv.trim', ids, options.channel, diagnostics);
-          return trimUv(host.getMesh(), ids, options, diagnostics);
+        recordArgs(options.faces, trimArgs(options)),
+        {},
+        (store, _attr, diagnostics) => {
+          const resolved = resolveStoreSelector(store, options.faces);
+          if (!resolved.ok) return resolved;
+          noteCarrierWriteOnRustStore(
+            'uv.trim',
+            store,
+            options.channel,
+            host.carrier(),
+            diagnostics,
+            new Set(resolved.value),
+          );
+          return trimUvOnRustStore(store, resolved.value, options, diagnostics);
         },
       );
     },
     swatch: (options: SwatchUvOptions & { readonly faces: FaceSelector }): OpReport => {
-      return host.runOn(
+      return host.runRust(
         'uv.swatch',
-        options.faces,
-        trimArgs(options),
-        (ids, _attribution, diagnostics) => {
-          host.noteCarrierWrite('uv.swatch', ids, options.channel, diagnostics);
-          return swatchUv(host.getMesh(), ids, options, diagnostics);
+        recordArgs(options.faces, trimArgs(options)),
+        {},
+        (store, _attr, diagnostics) => {
+          const resolved = resolveStoreSelector(store, options.faces);
+          if (!resolved.ok) return resolved;
+          noteCarrierWriteOnRustStore(
+            'uv.swatch',
+            store,
+            options.channel,
+            host.carrier(),
+            diagnostics,
+            new Set(resolved.value),
+          );
+          return swatchUvOnRustStore(store, resolved.value, options, diagnostics);
         },
       );
     },
@@ -413,10 +371,13 @@ export function createModelUvOps(host: ModelUvHost) {
 // =========================================================================
 
 const ALIVE = 0x80000000;
-const UV_CHANNEL_IDS: Readonly<Record<UvChannel, number>> = { uv0: 0, uv1: 1 };
+const UV_CHANNEL_IDS: Readonly<Record<UvChannel, 0 | 1>> = { uv0: 0, uv1: 1 };
 const ISLAND_DETAIL_LIMIT = 32;
 const DISTORTION_WARN = 4;
 const RECTIFY_WARN = 1.25;
+const MAX_OVERLAP_PASSES = 8;
+const MAX_PACK_TILES = 64;
+const UV_FORWARD_KEYS = ['channel', 'compute', 'budget'] as const;
 
 interface UnwrapIslandSummary {
   readonly faces: number;
@@ -426,24 +387,7 @@ interface UnwrapIslandSummary {
   readonly overlaps?: number;
 }
 
-function collectCarrierTagIds(store: RustEditMeshStore, surfaces: Carrier['surfaces']): number[] {
-  const tagIds: number[] = [];
-  for (const s of surfaces) {
-    const exactIdx = store.internTag(s.name, false);
-    if (exactIdx >= 0) tagIds.push(exactIdx);
-    const prefix = `${s.name}.`;
-    for (let i = 0; i < store.tagNames.length; i++) {
-      if ((store.tagNames[i] as string).startsWith(prefix)) tagIds.push(i);
-    }
-  }
-  return tagIds;
-}
-
-function faceHasSetChannel(
-  v: ReturnType<RustEditMeshStore['views']>,
-  chSet: Uint8Array,
-  face: number,
-): boolean {
+function faceHasSetChannel(v: EditMeshSoaViews, chSet: Uint8Array, face: number): boolean {
   const start = v.fHalf[face] ?? NONE;
   if (start === NONE) return false;
   let h = start;
@@ -460,16 +404,18 @@ function noteCarrierWriteOnRustStore(
   channel: CornerChannelName | undefined,
   carrier: Carrier,
   diagnostics: OpDiagnostic[],
+  selected?: ReadonlySet<number>,
 ): void {
   const target = channel ?? 'uv0';
   if (target !== carrier.channel || carrier.surfaces.length === 0) return;
   const ch = store.channelViews(target);
   if (ch === undefined) return;
-  const tagIds = collectCarrierTagIds(store, carrier.surfaces);
+  const tagIds = collectPatchTagIdsOnStore(store, carrier.surfaces);
   if (tagIds.length === 0) return;
   const v = store.views();
   for (let f = 0; f < v.faceHighWater; f++) {
     if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;
+    if (selected !== undefined && !selected.has(f)) continue;
     if (!tagIds.some((t) => storeHasTag(v, f, t))) continue;
     if (!faceHasSetChannel(v, ch.set, f)) continue;
     diagnostics.push({
@@ -481,12 +427,10 @@ function noteCarrierWriteOnRustStore(
   }
 }
 
-function hasMirroredFacesOnStore(store: RustEditMeshStore): boolean {
+function hasMirroredFacesOnStore(store: RustEditMeshStore, faces: readonly number[]): boolean {
   const v = store.views();
-  for (let f = 0; f < v.faceHighWater; f++) {
-    if (((v.fGen[f] ?? 0) & ALIVE) !== 0 && ((v.fFlags[f] ?? 0) & FACE_MIRRORED) !== 0) {
-      return true;
-    }
+  for (const f of faces) {
+    if (((v.fFlags[f] ?? 0) & FACE_MIRRORED) !== 0) return true;
   }
   return false;
 }
@@ -509,14 +453,14 @@ function checkStoreResolutionPadding(options: {
 
 function requireStoreFaceUvs(
   store: RustEditMeshStore,
+  faces: readonly number[],
   channel: UvChannel,
   subject: string,
   hint: string,
 ): Result<void, ModelingError> {
   const v = store.views();
   const ch = store.channelViews(channel);
-  for (let f = 0; f < v.faceHighWater; f++) {
-    if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;
+  for (const f of faces) {
     const start = v.fHalf[f] ?? NONE;
     if (start === NONE) continue;
     let h = start;
@@ -530,70 +474,16 @@ function requireStoreFaceUvs(
   return ok(undefined);
 }
 
-function inspectFaceUvOrientation(
-  values: Float32Array,
-  halves: readonly number[],
-  indices: readonly number[],
-): { readonly zero: boolean; readonly inverted: boolean } {
-  let zero = false;
-  let inverted = false;
-  for (let i = 0; i < indices.length; i += 3) {
-    const h0 = halves[indices[i] as number] as number;
-    const h1 = halves[indices[i + 1] as number] as number;
-    const h2 = halves[indices[i + 2] as number] as number;
-    const turn = orient2d(
-      values[h0 * 2] ?? 0,
-      values[h0 * 2 + 1] ?? 0,
-      values[h1 * 2] ?? 0,
-      values[h1 * 2 + 1] ?? 0,
-      values[h2 * 2] ?? 0,
-      values[h2 * 2 + 1] ?? 0,
-    );
-    if (turn === 0) zero = true;
-    if (turn < 0) inverted = true;
-  }
-  return { zero, inverted };
-}
-
-function checkWrittenOnRustStore(
-  store: RustEditMeshStore,
-  channel: UvChannel,
-  op: string,
-  diagnostics: OpDiagnostic[],
-): void {
-  const v = store.views();
-  const ch = store.channelViews(channel);
-  if (ch === undefined) return;
-  let flat = 0;
-  let flipped = 0;
-  for (let f = 0; f < v.faceHighWater; f++) {
-    if (((v.fGen[f] ?? 0) & ALIVE) === 0) continue;
-    const halves = storeFaceHalves(v, f);
-    if (halves.length < 3) continue;
-    const pts = halves.map((h) => storePosition(v, v.hVert[h] ?? 0));
-    const indices = halves.length === 3 ? [0, 1, 2] : triangulateLoop(pts);
-    if (indices === undefined) continue;
-    const check = inspectFaceUvOrientation(ch.values, halves, indices);
-    if (check.zero) flat++;
-    if (check.inverted) flipped++;
-  }
-  if (flat > 0 || flipped > 0) {
-    diagnostics.push({
-      severity: 'warn',
-      message: `${op}: ${flat} face(s) have zero-area and ${flipped} face(s) inverted UV triangles; add seams or check the faces for slivers`,
-      detail: { zeroArea: flat, flipped },
-    });
-  }
-}
-
 function crossedEdgesOnRustStore(
   store: RustEditMeshStore,
+  faces: readonly number[],
   channel: UvChannel,
   flags: number,
 ): number {
   const v = store.views();
   const ch = store.channelViews(channel);
   if (ch === undefined) return 0;
+  const inFaces = new Set(faces);
   let crossing = 0;
   const edgeHW = v.halfHighWater >> 1;
   for (let e = 0; e < edgeHW; e++) {
@@ -602,7 +492,7 @@ function crossedEdgesOnRustStore(
     const h1 = h0 + 1;
     const f0 = v.hFace[h0] ?? NONE;
     const f1 = v.hFace[h1] ?? NONE;
-    if (f0 === NONE || f1 === NONE) continue;
+    if (f0 === NONE || f1 === NONE || !inFaces.has(f0) || !inFaces.has(f1)) continue;
     const n0 = v.hNext[h0] ?? NONE;
     const n1 = v.hNext[h1] ?? NONE;
     if (n0 === NONE || n1 === NONE) continue;
@@ -638,15 +528,10 @@ function applyTempSeamsOnStore(
   const edgeHW = v.halfHighWater >> 1;
   const saved = new Uint8Array(v.eFlags.subarray(0, edgeHW));
   const extra = extraEdges.length > 0 ? new Set(extraEdges) : undefined;
+  const hardFlags = seams === 'sharp' ? EDGE_SEAM | EDGE_SHARP : EDGE_SEAM;
   for (let e = 0; e < edgeHW; e++) {
     const fl = saved[e] ?? 0;
-    const isSeam =
-      seams === 'sharp'
-        ? (fl & (EDGE_SEAM | EDGE_SHARP)) !== 0 || extra?.has(e) === true
-        : seams === undefined || seams === 'marked'
-          ? (fl & EDGE_SEAM) !== 0 || extra?.has(e) === true
-          : extra?.has(e) === true;
-    v.eFlags[e] = isSeam ? EDGE_SEAM : 0;
+    v.eFlags[e] = (fl & hardFlags) !== 0 || extra?.has(e) === true ? EDGE_SEAM : 0;
   }
   return saved;
 }
@@ -670,14 +555,14 @@ function emitUnwrapDiagnostics(
   refine: 'slim' | undefined,
   islands: readonly UnwrapIslandSummary[],
   faceIsland: Int32Array,
-  liveFaces: readonly number[],
+  targetFaces: readonly number[],
   report: ComputeJobReport,
   diagnostics: OpDiagnostic[],
 ): void {
   const firstFace = new Map<number, number>();
-  for (let i = 0; i < faceIsland.length && i < liveFaces.length; i++) {
-    const island = faceIsland[i] as number;
-    if (!firstFace.has(island)) firstFace.set(island, liveFaces[i] as number);
+  for (const f of targetFaces) {
+    const island = faceIsland[f] ?? NONE;
+    if (island !== NONE && !firstFace.has(island)) firstFace.set(island, f);
   }
   const indexed = islands.map((island, index) => ({
     index,
@@ -781,6 +666,8 @@ function validateUnwrapStoreOptions(options: UnwrapOptions): Result<
 
 function unwrapOnRustStore(
   store: RustEditMeshStore,
+  targetFaces: readonly number[],
+  isSubset: boolean,
   options: UnwrapOptions,
   context: UvContext,
   carrier: Carrier,
@@ -788,7 +675,14 @@ function unwrapOnRustStore(
   extraSeams: readonly number[] = [],
   start?: 'expmap',
 ): Result<RoleCounts, ModelingError> {
-  noteCarrierWriteOnRustStore('uv.unwrap', store, options.channel, carrier, diagnostics);
+  noteCarrierWriteOnRustStore(
+    'uv.unwrap',
+    store,
+    options.channel,
+    carrier,
+    diagnostics,
+    isSubset ? new Set(targetFaces) : undefined,
+  );
   const seamEdges = resolveSeamSelectionOnStore(store, options.seams);
   if (!seamEdges.ok) return seamEdges;
   const validated = validateUnwrapStoreOptions(options);
@@ -810,11 +704,11 @@ function unwrapOnRustStore(
       ...(start === undefined ? {} : { start }),
       ...(options.refine === undefined ? {} : { refine: options.refine }),
       channelId,
+      ...(isSubset ? { faces: targetFaces } : {}),
       budget,
     });
-    if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-    if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-    const res = raw.value.value;
+    const res = readRustJob(raw, budget);
+    if (res instanceof ModelingError) return err(res);
     const report = makeRustJobReport(
       'uv.unwrap',
       [fp],
@@ -828,40 +722,31 @@ function unwrapOnRustStore(
       res.workSpent,
       res.metrics,
     );
-    checkWrittenOnRustStore(store, channel, 'uv.unwrap', diagnostics);
-    const liveFaces = liveFaceIds(store);
+    checkWrittenOnRustStore(store, targetFaces, channel, 'uv.unwrap', diagnostics);
     emitUnwrapDiagnostics(
       method,
       options.refine,
       res.islands as unknown as readonly UnwrapIslandSummary[],
       res.faceIsland,
-      liveFaces,
+      targetFaces,
       report,
       diagnostics,
     );
-    return ok({ unwrapped: liveFaces.length });
+    return ok({ unwrapped: targetFaces.length });
   } finally {
     restoreEdgeFlagsOnStore(store, saved);
   }
 }
 
-function canRunPackOnRustStore(
-  store: RustEditMeshStore,
-  options: PackOptions & { readonly faces?: unknown },
+function buildPackRustParams(
+  options: PackOptions,
   context: UvContext,
-): boolean {
-  if (!canRunDirectRustJob(context, options)) return false;
-  if (options.faces !== undefined) return false;
-  if ((options.channel ?? 'uv0') !== 'uv0') return false;
-  if ((options.with?.length ?? 0) > 0) return false;
-  if ((options.resolveOverlaps ?? 0) !== 0) return false;
-  if (options.stack === 'mirrored') return false;
-  const parts = options.density?.parts;
-  if (parts !== undefined && Object.keys(parts).length > 0) return false;
-  return !hasMirroredFacesOnStore(store);
-}
-
-function buildPackRustParams(options: PackOptions, context: UvContext): RustPackJobParamsInput {
+  parts: PartList | undefined,
+  channelId: 0 | 1,
+  faces: readonly number[] | undefined,
+  hasMirrored: boolean,
+  writeOnlyIndex?: number,
+): RustPackJobParamsInput {
   const rotate = options.rotate ?? true;
   const tiles = options.tiles;
   const byTag = (a: readonly [string, unknown], b: readonly [string, unknown]) =>
@@ -877,7 +762,7 @@ function buildPackRustParams(options: PackOptions, context: UvContext): RustPack
     normalize: options.normalize ?? true,
     ...pickDefined(options, ['method', 'orient', 'stack', 'snap', 'groups', 'fill']),
     rotateStep: typeof rotate === 'object' ? rotate.step : undefined,
-    mirrorTolerance: options.stack === 'mirrored' ? context.tolerance : undefined,
+    mirrorTolerance: options.stack === 'mirrored' || hasMirrored ? context.tolerance : undefined,
     tiles:
       tiles === undefined
         ? undefined
@@ -894,12 +779,14 @@ function buildPackRustParams(options: PackOptions, context: UvContext): RustPack
         : definedProps({
             target: options.density.target,
             tolerance: options.density.tolerance ?? 0,
+            parts,
           }),
+    channelId,
+    writeOnlyIndex,
+    faces,
     budget: effectiveBudget(context, options),
   }) as RustPackJobParamsInput;
 }
-
-const MAX_PACK_TILES = 64;
 
 function validatePackTilesParams(
   tiles: NonNullable<RustPackJobParamsInput['tiles']>,
@@ -935,6 +822,7 @@ function validatePackTilesParams(
 
 function validatePackDensityParam(
   density: RustPackJobParamsInput['density'],
+  normalize: boolean,
 ): Result<void, ModelingError> {
   if (density === undefined) return ok(undefined);
   const targetOk =
@@ -944,11 +832,21 @@ function validatePackDensityParam(
     density.tolerance >= 0 &&
     density.tolerance < 1 &&
     (density.target !== undefined || density.tolerance === 0);
-  if (targetOk && tolOk) return ok(undefined);
-  return invalidArgument(
-    'density is { target > 0 texels per meter, tolerance in [0, 1) } (tolerance needs a target)',
-    { density },
-  );
+  if (!(targetOk && tolOk)) {
+    return invalidArgument(
+      'density is { target > 0 texels per meter, tolerance in [0, 1) } (tolerance needs a target)',
+      { density },
+    );
+  }
+  const parts = density.parts;
+  if (parts !== undefined && !(normalize && validParts(parts))) {
+    return invalidArgument(
+      `density parts are tag names with multipliers above 0 that, with the base 1, span at most ${MAX_PART_RATIO}x, on normalized islands`,
+      { parts, normalize },
+      `give each tag a finite multiplier > 0 (1 = the base density) with largest / smallest (1 included) at most ${MAX_PART_RATIO}; keep normalize on`,
+    );
+  }
+  return ok(undefined);
 }
 
 function validatePackRustExtras(
@@ -985,7 +883,7 @@ function validatePackRustExtras(
       fill: params.fill,
     });
   }
-  return validatePackDensityParam(params.density);
+  return validatePackDensityParam(params.density, params.normalize);
 }
 
 function validatePackOrientAndStack(params: RustPackJobParamsInput): Result<void, ModelingError> {
@@ -1005,6 +903,14 @@ function validatePackOrientAndStack(params: RustPackJobParamsInput): Result<void
     params.stack !== 'mirrored'
   ) {
     return invalidArgument("stack is a boolean or 'mirrored'", { stack: params.stack });
+  }
+  if (
+    params.mirrorTolerance !== undefined &&
+    !(Number.isFinite(params.mirrorTolerance) && params.mirrorTolerance >= 0)
+  ) {
+    return invalidArgument('mirrorTolerance is a finite number of at least 0', {
+      mirrorTolerance: params.mirrorTolerance,
+    });
   }
   if (params.rotateStep !== undefined && params.rotateStep !== 90 && params.rotateStep !== 45) {
     return invalidArgument('rotate step is 90 or 45 degrees', { step: params.rotateStep });
@@ -1031,73 +937,534 @@ function validatePackRustParams(params: RustPackJobParamsInput): Result<void, Mo
   return validatePackRustExtras(params, method);
 }
 
+function partOfFacesOnViews(
+  v: EditMeshSoaViews,
+  faces: readonly number[],
+  ids: readonly number[],
+): { readonly part: number; readonly mixed: boolean } {
+  let best = ids.length;
+  let most = 0;
+  let present = 0;
+  for (const [k, id] of ids.entries()) {
+    if (id < 0) continue;
+    let count = 0;
+    for (const f of faces) if (storeHasTag(v, f, id)) count++;
+    if (count > 0) present++;
+    if (count > most) {
+      most = count;
+      best = k;
+    }
+  }
+  return { part: best, mixed: present > 1 };
+}
+
+function storeFaceAreas(
+  v: EditMeshSoaViews,
+  values: Float32Array,
+  f: number,
+): readonly [number, number] {
+  const halves = storeFaceHalves(v, f);
+  if (halves.length < 3) return [0, 0];
+  const pts = halves.map((h) => storePosition(v, v.hVert[h] ?? 0));
+  const n = newell(pts);
+  const a3 = 0.5 * Math.sqrt(dot(n, n));
+  const indices = halves.length === 3 ? [0, 1, 2] : triangulateLoop(pts);
+  let au = 0;
+  if (indices !== undefined) {
+    for (let i = 0; i < indices.length; i += 3) {
+      const h0 = halves[indices[i] as number] as number;
+      const h1 = halves[indices[i + 1] as number] as number;
+      const h2 = halves[indices[i + 2] as number] as number;
+      const u0 = values[h0 * 2] ?? 0;
+      const v0 = values[h0 * 2 + 1] ?? 0;
+      const u1 = values[h1 * 2] ?? 0;
+      const v1 = values[h1 * 2 + 1] ?? 0;
+      const u2 = values[h2 * 2] ?? 0;
+      const v2 = values[h2 * 2 + 1] ?? 0;
+      au += Math.abs((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0)) / 2;
+    }
+  }
+  return [a3, au];
+}
+
+function summarizePartTable(
+  v: EditMeshSoaViews,
+  islandFaces: readonly (readonly number[])[],
+  islandAreas: readonly { readonly area3d: number; readonly areaUv: number }[],
+  tagIds: readonly number[],
+  parts: PartList,
+  resolution: number,
+  metrics: Readonly<Record<string, number>>,
+) {
+  let mixed = 0;
+  const sums = Array.from({ length: parts.length + 1 }, () => ({ n: 0, a3: 0, au: 0 }));
+  for (let i = 0; i < islandFaces.length; i++) {
+    const owner = partOfFacesOnViews(v, islandFaces[i] as readonly number[], tagIds);
+    if (owner.mixed) mixed++;
+    const s = sums[owner.part] as { n: number; a3: number; au: number };
+    const area = islandAreas[i] as { readonly area3d: number; readonly areaUv: number };
+    s.n++;
+    s.a3 += area.area3d;
+    s.au += area.areaUv;
+  }
+  const base = metrics.texelsPerUnit ?? 0;
+  const rows = sums
+    .map((s, k): PartDensity & { readonly ratio: number } => {
+      const listed = parts[k];
+      const texelsPerMeter = s.a3 > 0 ? resolution * Math.sqrt(s.au / s.a3) : 0;
+      return {
+        part: listed === undefined ? null : listed[0],
+        multiplier: listed === undefined ? 1 : listed[1],
+        islands: s.n,
+        area3d: s.a3,
+        texelsPerMeter,
+        ratio: base > 0 ? texelsPerMeter / base : 0,
+      };
+    })
+    .filter((r) => r.part !== null || r.islands > 0);
+  return { mixed, rows };
+}
+
+function partTableOnRustStore(
+  store: RustEditMeshStore,
+  targetFaces: readonly number[],
+  isSubset: boolean,
+  channel: UvChannel,
+  channelId: 0 | 1,
+  parts: PartList,
+  resolution: number,
+  metrics: Readonly<Record<string, number>>,
+) {
+  const v = store.views();
+  const tagIds = parts.map(([tag]) => store.internTag(tag, false));
+  if (!isSubset) {
+    const measured = rustUvMeasureMesh(store.rustMesh, channelId);
+    if (!measured.ok || !measured.value.ok) return undefined;
+    const m = measured.value.value;
+    const islandFaces: number[][] = m.islands.map(() => []);
+    for (const f of targetFaces) {
+      const island = m.faceIsland[f] ?? NONE;
+      if (island !== NONE) (islandFaces[island] as number[]).push(f);
+    }
+    return summarizePartTable(v, islandFaces, m.islands, tagIds, parts, resolution, metrics);
+  }
+  const grouped = rustMeshEdgeConnectedFaceGroups(store.rustMesh, {
+    faces: targetFaces,
+    rule: { kind: 'joined-corner', channelId, coordinates: 2 },
+    order: 'input',
+  });
+  const ch = store.channelViews(channel);
+  if (!grouped.ok || ch === undefined) return undefined;
+  const islandFaces = grouped.value.map((g) => Array.from(g));
+  const islandAreas = islandFaces.map((fs) => {
+    let area3d = 0;
+    let areaUv = 0;
+    for (const f of fs) {
+      const [a3, au] = storeFaceAreas(v, ch.values, f);
+      area3d += a3;
+      areaUv += au;
+    }
+    return { area3d, areaUv };
+  });
+  return summarizePartTable(v, islandFaces, islandAreas, tagIds, parts, resolution, metrics);
+}
+
+function collectPackPeers(
+  store: RustEditMeshStore,
+  options: PackOptions,
+  channel: UvChannel,
+): Result<
+  {
+    readonly meshList: RustEditMesh[];
+    readonly fingerprints: Uint8Array[];
+    readonly tempStores: RustEditMeshStore[];
+    readonly own: number;
+  },
+  ModelingError
+> {
+  const sessions = options.with ?? [];
+  const meshList: RustEditMesh[] = [];
+  const fingerprints: Uint8Array[] = [];
+  const tempStores: RustEditMeshStore[] = [];
+  let own = 0;
+  const ownFp = fingerprintRustStore(store);
+  if (!sessions.some((m) => m._liveRustStore() === store)) {
+    meshList.push(store.rustMesh);
+    fingerprints.push(ownFp);
+  }
+  for (const other of sessions) {
+    if (other._liveRustStore() === store) {
+      own = meshList.length;
+      meshList.push(store.rustMesh);
+      fingerprints.push(ownFp);
+      continue;
+    }
+    if (other.poisoned !== undefined) {
+      for (const t of tempStores) t.dispose();
+      return err(other.poisoned);
+    }
+    let otherStore = other._liveRustStore();
+    if (otherStore === undefined) {
+      const synced = syncTsToRust(other.editMesh);
+      if (!synced.ok) {
+        for (const t of tempStores) t.dispose();
+        return synced;
+      }
+      otherStore = synced.value;
+      tempStores.push(otherStore);
+    }
+    const otherUvs = requireStoreFaceUvs(
+      otherStore,
+      liveFaceIds(otherStore),
+      channel,
+      'face of every shared session',
+      'unwrap the other sessions before packing them together',
+    );
+    if (!otherUvs.ok) {
+      for (const t of tempStores) t.dispose();
+      return otherUvs;
+    }
+    meshList.push(otherStore.rustMesh);
+    fingerprints.push(fingerprintRustStore(otherStore));
+  }
+  return ok({ meshList, fingerprints, tempStores, own });
+}
+
+function emitPackMirrorDiagnostics(
+  store: RustEditMeshStore,
+  targetFaces: readonly number[],
+  channel: UvChannel,
+  options: PackOptions,
+  res: RustUvPackJobResult,
+  own: number,
+  diagnostics: OpDiagnostic[],
+): void {
+  const followers = new Set<number>();
+  if (options.stack === 'mirrored' && own === 0) {
+    for (const f of targetFaces) {
+      const island = res.faceIsland[f] ?? NONE;
+      if (island !== NONE && res.placements[island]?.mirrored === true) followers.add(f);
+    }
+  }
+  const mirror = res.mirror;
+  const partnerMap = new Map<number, number>();
+  const reflected = new Set<number>();
+  if (mirror !== undefined) {
+    for (const [copy, orig] of mirror.partner) {
+      partnerMap.set(copy, orig);
+      if (!followers.has(copy)) reflected.add(copy);
+    }
+  }
+  const unstacked = checkWrittenOnRustStore(
+    store,
+    targetFaces,
+    channel,
+    'uv.pack',
+    diagnostics,
+    followers,
+    reflected,
+  );
+  if (unstacked.length > 0) {
+    const stacking = options.stack === 'mirrored';
+    const unpairedCount = mirror?.unpaired.length ?? 0;
+    diagnostics.push({
+      severity: 'warn',
+      message: `uv.pack: ${unstacked.length} mirrored face(s) carry the reflected UVs of their partner (from uv.plan mirror 'mirrored') but ${
+        stacking
+          ? `were not stacked on it: ${
+              unpairedCount > 0
+                ? `${unpairedCount} copy face(s) reflect no original face, so the pairing is partial`
+                : "its island does not cover the same faces as its partner's island"
+            }`
+          : "were not stacked, because the pack stacks mirrored islands only with stack 'mirrored'"
+      }; the island keeps its own texels and its triangles stay inverted. ${
+        stacking
+          ? "Repair the copy and re-plan, or plan with mirror 'unique'"
+          : "Pack with stack 'mirrored', or plan with mirror 'unique'"
+      }`,
+      detail: {
+        reflectedUnstacked: unstacked.length,
+        unpairedCopies: unpairedCount,
+        faces: unstacked.slice(0, ISLAND_DETAIL_LIMIT),
+      },
+    });
+  }
+  if (followers.size > 0 && mirror !== undefined) {
+    const odd = mirror.asymmetric.filter((f) => followers.has(f));
+    if (odd.length > 0) {
+      diagnostics.push({
+        severity: 'warn',
+        message: `uv.pack: ${odd.length} mirrored face(s) share texels with a partner that has another material or tag set; give the copy its own island (plan with mirror 'unique') or make the halves equal`,
+        detail: {
+          faces: odd.slice(0, ISLAND_DETAIL_LIMIT).map((f) => ({
+            face: f,
+            partner: partnerMap.get(f),
+          })),
+        },
+      });
+    }
+  }
+}
+
+function emitPackPartWarnings(
+  table: ReturnType<typeof partTableOnRustStore>,
+  diagnostics: OpDiagnostic[],
+): void {
+  if (table === undefined) return;
+  const empty = table.rows.filter((r) => r.part !== null && r.islands === 0).map((r) => r.part);
+  if (empty.length > 0) {
+    diagnostics.push({
+      severity: 'warn',
+      message: `uv.pack density parts ${empty.join(', ')} match no island: no face carries the tag`,
+      detail: { parts: empty },
+    });
+  }
+  if (table.mixed > 0) {
+    diagnostics.push({
+      severity: 'warn',
+      message: `uv.pack: ${table.mixed} island(s) carry faces of several density parts and take the majority part; cut the part borders as seams (uv.plan tagBorders)`,
+      detail: { islands: table.mixed },
+    });
+  }
+}
+
+function packOnceOnRustStore(
+  store: RustEditMeshStore,
+  targetFaces: readonly number[],
+  isSubset: boolean,
+  options: PackOptions,
+  context: UvContext,
+  diagnostics: OpDiagnostic[],
+): Result<RoleCounts, ModelingError> {
+  const channel = options.channel ?? 'uv0';
+  const channelId = UV_CHANNEL_IDS[channel];
+  const checked = checkStoreResolutionPadding(options);
+  if (!checked.ok) return checked;
+  const ownUvs = requireStoreFaceUvs(
+    store,
+    targetFaces,
+    channel,
+    'packed face',
+    'unwrap (m.uv.unwrap) or project (m.uv.project) these faces before packing',
+  );
+  if (!ownUvs.ok) return ownUvs;
+  const peers = collectPackPeers(store, options, channel);
+  if (!peers.ok) return peers;
+  const { meshList, fingerprints, tempStores, own } = peers.value;
+  try {
+    const parts = partList(options.density?.parts);
+    const hasMirrored = hasMirroredFacesOnStore(store, targetFaces);
+    const rustParams = buildPackRustParams(
+      options,
+      context,
+      parts,
+      channelId,
+      isSubset ? targetFaces : undefined,
+      hasMirrored,
+      meshList.length > 1 ? own : undefined,
+    );
+    const valid = validatePackRustParams(rustParams);
+    if (!valid.ok) return valid;
+    const raw =
+      meshList.length === 1
+        ? rustUvPackMesh(store.rustMesh, rustParams)
+        : rustUvPackMeshes(meshList, rustParams);
+    const res = readRustJob(raw, rustParams.budget);
+    if (res instanceof ModelingError) return err(res);
+    const {
+      budget: _unusedBudget,
+      channelId: _unusedCh,
+      writeOnlyIndex: _unusedWoi,
+      faces: _unusedFaces,
+      mirrorTolerance: _unusedMt,
+      ...cacheBase
+    } = rustParams;
+    const cacheParams = definedProps({
+      ...cacheBase,
+      mirrorTolerance: options.stack === 'mirrored' ? context.tolerance : undefined,
+    });
+    const report = makeRustJobReport(
+      'uv.pack',
+      fingerprints,
+      cacheParams,
+      res.workSpent,
+      res.metrics,
+    );
+    emitPackMirrorDiagnostics(store, targetFaces, channel, options, res, own, diagnostics);
+    const table =
+      parts === undefined
+        ? undefined
+        : partTableOnRustStore(
+            store,
+            targetFaces,
+            isSubset,
+            channel,
+            channelId,
+            parts,
+            options.resolution,
+            report.metrics,
+          );
+    diagnostics.push({
+      severity: 'info',
+      message: `uv.pack placed ${res.placements.length} island(s) in a ${options.resolution} texel atlas on the ${report.backend} backend (${report.quality})`,
+      detail: {
+        ...uvReportSummary(report),
+        ...(options.stack === undefined || options.stack === false
+          ? {}
+          : {
+              pairs: report.metrics.stacked,
+              mirroredPairs: report.metrics.mirrored,
+              unpaired: report.metrics.mirrorUnpaired,
+              texelsSaved: Math.round(report.metrics.texelsSaved ?? 0),
+            }),
+        ...(table === undefined ? {} : { parts: table.rows }),
+      },
+    });
+    emitPackPartWarnings(table, diagnostics);
+    return ok({ packed: targetFaces.length });
+  } finally {
+    for (const t of tempStores) t.dispose();
+  }
+}
+
 function packOnRustStore(
   store: RustEditMeshStore,
+  targetFaces: readonly number[],
+  isSubset: boolean,
   options: PackOptions,
   context: UvContext,
   carrier: Carrier,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  noteCarrierWriteOnRustStore('uv.pack', store, options.channel, carrier, diagnostics);
-  const checked = checkStoreResolutionPadding(options);
-  if (!checked.ok) return checked;
-  const ownUvs = requireStoreFaceUvs(
+  noteCarrierWriteOnRustStore(
+    'uv.pack',
     store,
-    'uv0',
-    'packed face',
-    'unwrap (m.uv.unwrap) or project (m.uv.project) these faces before packing',
+    options.channel,
+    carrier,
+    diagnostics,
+    isSubset ? new Set(targetFaces) : undefined,
   );
-  if (!ownUvs.ok) return ownUvs;
-  const rustParams = buildPackRustParams(options, context);
-  const valid = validatePackRustParams(rustParams);
-  if (!valid.ok) return valid;
-  const fp = fingerprintRustStore(store);
-  const raw = rustUvPackMesh(store.rustMesh, rustParams);
-  if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-  if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, rustParams.budget));
-  const res = raw.value.value;
-  const { budget: _unused, ...cacheParams } = rustParams;
-  const report = makeRustJobReport('uv.pack', [fp], cacheParams, res.workSpent, res.metrics);
-  checkWrittenOnRustStore(store, 'uv0', 'uv.pack', diagnostics);
-  diagnostics.push({
-    severity: 'info',
-    message: `uv.pack placed ${res.placements.length} island(s) in a ${options.resolution} texel atlas on the ${report.backend} backend (${report.quality})`,
-    detail: {
-      ...uvReportSummary(report),
-      ...(options.stack === undefined || options.stack === false
-        ? {}
-        : {
-            pairs: report.metrics.stacked,
-            mirroredPairs: report.metrics.mirrored,
-            unpaired: report.metrics.mirrorUnpaired,
-            texelsSaved: Math.round(report.metrics.texelsSaved ?? 0),
-          }),
-    },
-  });
-  return ok({ packed: store.faceCount });
+  const passes = options.resolveOverlaps ?? 0;
+  if (!Number.isInteger(passes) || passes < 0 || passes > MAX_OVERLAP_PASSES) {
+    return invalidArgument(`resolveOverlaps is an integer in [0, ${MAX_OVERLAP_PASSES}]`, {
+      resolveOverlaps: options.resolveOverlaps,
+    });
+  }
+  if (passes === 0) {
+    return packOnceOnRustStore(store, targetFaces, isSubset, options, context, diagnostics);
+  }
+  const channel = options.channel ?? 'uv0';
+  const channelId = UV_CHANNEL_IDS[channel];
+  let scratch: OpDiagnostic[] = [];
+  let packed = packOnceOnRustStore(store, targetFaces, isSubset, options, context, scratch);
+  const overlapQuery = () =>
+    rustMeshUvOverlapPairs(store.rustMesh, isSubset ? targetFaces : undefined, channelId);
+  let pairsRes = packed.ok ? overlapQuery() : ok<[number, number][]>([]);
+  if (!pairsRes.ok) return err(kernelErrorToModelingError(pairsRes.error));
+  let pairs = pairsRes.value;
+  const before = scratch.find((d) => d.severity === 'info')?.detail?.metrics as
+    | { islands?: number; texelsPerMeter?: number }
+    | undefined;
+  let used = 0;
+  while (packed.ok && pairs.length > 0 && used < passes) {
+    used++;
+    const split = new Set<number>(pairs.flat());
+    const v = store.views();
+    const cuts = new Set<number>();
+    for (const f of split) for (const h of storeFaceHalves(v, f)) cuts.add(h >> 1);
+    const flattened = unwrapOnRustStore(
+      store,
+      [...split].sort((a, b) => a - b),
+      true,
+      { method: 'lscm', seams: 'marked', ...pickDefined(options, UV_FORWARD_KEYS) },
+      context,
+      { channel: carrier.channel, surfaces: [] },
+      [],
+      [...cuts].sort((a, b) => a - b),
+    );
+    if (!flattened.ok) return flattened;
+    scratch = [];
+    packed = packOnceOnRustStore(store, targetFaces, isSubset, options, context, scratch);
+    pairsRes = packed.ok ? overlapQuery() : ok<[number, number][]>([]);
+    if (!pairsRes.ok) return err(kernelErrorToModelingError(pairsRes.error));
+    pairs = pairsRes.value;
+  }
+  if (!packed.ok) return packed;
+  for (const d of scratch) {
+    diagnostics.push(
+      d.severity === 'info'
+        ? {
+            ...d,
+            detail: {
+              ...d.detail,
+              overlaps: pairs.length,
+              overlapPasses: used,
+              islandsBefore: before?.islands,
+              texelsPerMeterBefore: before?.texelsPerMeter,
+            },
+          }
+        : d,
+    );
+  }
+  if (pairs.length > 0) {
+    diagnostics.push({
+      severity: 'warn',
+      message: `uv.pack: ${pairs.length} triangle pair(s) still overlap in UV after ${used} repair pass(es); raise resolveOverlaps or add seams that cut these faces`,
+      detail: {
+        overlaps: pairs.length,
+        overlapPasses: used,
+        faces: pairs.slice(0, ISLAND_DETAIL_LIMIT),
+      },
+    });
+  }
+  return packed;
 }
 
-function canRunAutoUvOnRustStore(
-  store: RustEditMeshStore,
-  options: AutoUvOptions & { readonly faces?: unknown },
-  context: UvContext,
-): boolean {
-  if (!canRunDirectRustJob(context, options)) return false;
-  if (options.faces !== undefined) return false;
-  if ((options.channel ?? 'uv0') !== 'uv0') return false;
-  if (typeof options.respectSharp === 'object' && options.respectSharp !== null) return false;
-  const packOpts: PackOptions = {
-    ...options.pack,
-    resolution: options.resolution,
-    padding: options.padding,
-    ...pickDefined(options, ['channel', 'compute', 'budget']),
+function storeFaceNormal(v: EditMeshSoaViews, f: number): Tuple3 {
+  const halves = storeFaceHalves(v, f);
+  const pts = halves.map((h) => storePosition(v, v.hVert[h] ?? 0));
+  return normalize(newell(pts));
+}
+
+function collectShadingHardEdgesOnStore(
+  v: EditMeshSoaViews,
+  savedFlags: Uint8Array,
+  faces: readonly number[],
+  normals: NormalMode,
+): number[] {
+  const inside = new Set(faces);
+  const cosLimit = normals.mode === 'autoSmooth' ? cos((normals.angle * Math.PI) / 180) - 1e-12 : 0;
+  const normalCache = new Map<number, Tuple3>();
+  const getNormal = (f: number): Tuple3 => {
+    let n = normalCache.get(f);
+    if (n === undefined) {
+      n = storeFaceNormal(v, f);
+      normalCache.set(f, n);
+    }
+    return n;
   };
-  return canRunPackOnRustStore(store, packOpts, context);
+  const hard = new Set<number>();
+  for (const f of faces) {
+    for (const h of storeFaceHalves(v, f)) {
+      const other = v.hFace[h ^ 1] ?? NONE;
+      if (other === NONE || !inside.has(other)) continue;
+      const e = h >> 1;
+      if (hard.has(e)) continue;
+      if (
+        normals.mode === 'flat' ||
+        flagSharpness(savedFlags[e] ?? 0) === Infinity ||
+        (normals.mode === 'autoSmooth' && dot(getNormal(f), getNormal(other)) < cosLimit)
+      ) {
+        hard.add(e);
+      }
+    }
+  }
+  return [...hard].sort((a, b) => a - b);
 }
 
 function validateAutoUvStoreOptions(options: AutoUvOptions): Result<
   {
-    readonly respectSharp: boolean;
+    readonly respectSharp: boolean | NormalMode;
     readonly maxCharts: number;
     readonly maxDistortion: number;
     readonly maxNormalDeviation: number;
@@ -1105,7 +1472,7 @@ function validateAutoUvStoreOptions(options: AutoUvOptions): Result<
   ModelingError
 > {
   const respectSharp = options.respectSharp === undefined ? true : options.respectSharp;
-  if (typeof respectSharp !== 'boolean') {
+  if (!isRespectSharp(respectSharp)) {
     return invalidArgument('respectSharp is a boolean or a NormalMode', { respectSharp });
   }
   const checked = checkStoreResolutionPadding(options);
@@ -1142,18 +1509,30 @@ function lastInfoMetrics(
 
 function autoUvOnRustStore(
   store: RustEditMeshStore,
+  targetFaces: readonly number[],
+  isSubset: boolean,
   options: AutoUvOptions,
   context: UvContext,
   carrier: Carrier,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  noteCarrierWriteOnRustStore('uv.auto', store, options.channel, carrier, diagnostics);
+  noteCarrierWriteOnRustStore(
+    'uv.auto',
+    store,
+    options.channel,
+    carrier,
+    diagnostics,
+    isSubset ? new Set(targetFaces) : undefined,
+  );
   const validated = validateAutoUvStoreOptions(options);
   if (!validated.ok) return validated;
   const { respectSharp, maxCharts, maxDistortion, maxNormalDeviation } = validated.value;
-  const hardFlags = EDGE_SEAM | (respectSharp ? EDGE_SHARP : 0);
+  const hardMode = typeof respectSharp === 'object' ? respectSharp : undefined;
+  const hardFlags = EDGE_SEAM | (respectSharp === true ? EDGE_SHARP : 0);
+  const channel = options.channel ?? 'uv0';
+  const channelId = UV_CHANNEL_IDS[channel];
   const budget = effectiveBudget(context, options);
-  const saved = applyTempSeamsOnStore(store, respectSharp ? 'sharp' : 'marked', []);
+  const saved = applyTempSeamsOnStore(store, respectSharp === true ? 'sharp' : 'marked', []);
   const fp = fingerprintRustStore(store);
   let chartRes: RustUvChartJobResult;
   let unwrapMetrics: Readonly<Record<string, number>> = {};
@@ -1163,24 +1542,32 @@ function autoUvOnRustStore(
       maxDistortion,
       maxNormalDeviation,
       applySeams: true,
+      channelId,
+      ...(isSubset ? { faces: targetFaces } : {}),
       budget,
     });
-    if (!charted.ok) return err(kernelErrorToModelingError(charted.error));
-    if (!charted.value.ok) return err(mapRustFullOpError(charted.value.error));
-    chartRes = charted.value.value;
+    const result = readRustJob(charted, budget);
+    if (result instanceof ModelingError) return err(result);
+    chartRes = result;
+    const extraHard =
+      hardMode === undefined
+        ? []
+        : collectShadingHardEdgesOnStore(store.views(), saved, targetFaces, hardMode);
     const unwrapStart = diagnostics.length;
     const unwrapped = unwrapOnRustStore(
       store,
+      targetFaces,
+      isSubset,
       definedProps({
         method: options.method ?? 'lscm',
         refine: options.refine,
         seams: 'marked' as SeamSource,
-        ...pickDefined(options, ['channel', 'compute', 'budget']),
+        ...pickDefined(options, UV_FORWARD_KEYS),
       }),
       context,
       { channel: carrier.channel, surfaces: [] },
       diagnostics,
-      [],
+      extraHard,
       'expmap',
     );
     if (!unwrapped.ok) return unwrapped;
@@ -1191,11 +1578,13 @@ function autoUvOnRustStore(
   const packStart = diagnostics.length;
   const packed = packOnRustStore(
     store,
+    targetFaces,
+    isSubset,
     {
       ...options.pack,
       resolution: options.resolution,
       padding: options.padding,
-      ...pickDefined(options, ['channel', 'compute', 'budget']),
+      ...pickDefined(options, UV_FORWARD_KEYS),
     },
     context,
     { channel: carrier.channel, surfaces: [] },
@@ -1203,7 +1592,7 @@ function autoUvOnRustStore(
   );
   if (!packed.ok) return packed;
   const packMetrics = lastInfoMetrics(diagnostics, packStart);
-  const crossing = crossedEdgesOnRustStore(store, 'uv0', hardFlags);
+  const crossing = crossedEdgesOnRustStore(store, targetFaces, channel, hardFlags);
   if (crossing > 0) {
     return modelingFailure(
       'model-op-no-effect',
@@ -1241,20 +1630,32 @@ function autoUvOnRustStore(
       pack: packMetrics,
     },
   });
-  return ok({ charted: store.faceCount });
+  return ok({ charted: targetFaces.length });
 }
 
 function straightenOnRustStore(
   store: RustEditMeshStore,
+  targetFaces: readonly number[],
+  isSubset: boolean,
   options: StraightenOptions,
   context: UvContext,
   carrier: Carrier,
   diagnostics: OpDiagnostic[],
 ): Result<RoleCounts, ModelingError> {
-  noteCarrierWriteOnRustStore('uv.straighten', store, options.channel, carrier, diagnostics);
+  const channel = options.channel ?? 'uv0';
+  const channelId = UV_CHANNEL_IDS[channel];
+  noteCarrierWriteOnRustStore(
+    'uv.straighten',
+    store,
+    options.channel,
+    carrier,
+    diagnostics,
+    isSubset ? new Set(targetFaces) : undefined,
+  );
   const hasUvs = requireStoreFaceUvs(
     store,
-    'uv0',
+    targetFaces,
+    channel,
     'straightened face',
     'unwrap (m.uv.unwrap) or project (m.uv.project) these faces before straightening',
   );
@@ -1278,11 +1679,12 @@ function straightenOnRustStore(
       maxAngle,
       maxStretch,
       ...(chosen === undefined ? {} : { selected: true }),
+      channelId,
+      ...(isSubset ? { faces: targetFaces } : {}),
       budget,
     });
-    if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-    if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-    const res = raw.value.value;
+    const res = readRustJob(raw, budget);
+    if (res instanceof ModelingError) return err(res);
     const report = makeRustJobReport(
       'uv.straighten',
       [fp],
@@ -1290,7 +1692,7 @@ function straightenOnRustStore(
       res.workSpent,
       res.metrics,
     );
-    checkWrittenOnRustStore(store, 'uv0', 'uv.straighten', diagnostics);
+    checkWrittenOnRustStore(store, targetFaces, channel, 'uv.straighten', diagnostics);
     const islands = res.islands;
     const metrics = report.metrics;
     const kept = islands.filter((i) =>

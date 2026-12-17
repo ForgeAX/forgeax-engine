@@ -2,19 +2,15 @@ import {
   buildFrameModel,
   decodeTape,
   openReplay,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
 
 /** Fresh-device raw readbacks of cloud transport and composition, before output mapping. */
 export async function replayAtmosphereIntermediates(bytes: Uint8Array) {
   const tape = decodeTape(bytes).unwrap();
   const model = buildFrameModel(tape);
-  const adapter = (await rhi.requestAdapter()).unwrap();
-  const device = (
-    await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-  ).unwrap();
-  const replay = (await openReplay(tape, { device, createShaderModule })).unwrap();
+  const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+  const replay = (await openReplay(tape, device)).unwrap();
   const rows = [];
   try {
     const cloud = model.works.find(

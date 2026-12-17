@@ -6,11 +6,10 @@ import {
   createSphereGeometry,
 } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
-import { disposePluginFiber, type Plugin } from '@forgeax/engine-plugin';
 import { MeshFilter } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import type { App } from './types';
-import { EngineWorkspaceError, requireWorkspaceCapability } from './workspace';
+import { requireWorkspaceCapability } from './workspace';
 
 export type MaterialPreviewMesh = 'sphere' | 'cylinder' | 'plane' | 'cube';
 export interface MaterialPreviewState {
@@ -28,11 +27,6 @@ export interface MaterialPreviewControl {
   }): MaterialPreviewState | Promise<MaterialPreviewState>;
   reset(): MaterialPreviewState | Promise<MaterialPreviewState>;
 }
-declare module '@forgeax/engine-plugin' {
-  interface EngineContextServices {
-    engineWorkspaceMaterialPreview?: MaterialPreviewControl;
-  }
-}
 
 function geometry(mesh: MaterialPreviewMesh) {
   switch (mesh) {
@@ -49,84 +43,88 @@ function geometry(mesh: MaterialPreviewMesh) {
   }
 }
 
-/** One native child of a material preview; the authored material is never mutated. */
-export const workspaceMaterialPreviewPlugin: Plugin.Object<{ readonly entity: EntityHandle }> = {
-  name: 'forgeax:workspace-material-preview',
-  inject: ['world', 'assets'],
-  provide: ['engineWorkspaceMaterialPreview'],
-  apply(ctx, { entity }) {
-    const world = ctx.world,
-      assets = ctx.assets;
-    if (!assets) throw new TypeError('Material preview requires the runtime asset owner');
-    const originalFilter = { ...world.get(entity, MeshFilter).unwrap() };
-    const original = Array.from(world.get(entity, Transform).unwrap().quat);
-    const center = Array.from(world.get(entity, Transform).unwrap().pos);
-    const handle = assets.create(geometry('sphere')).unwrap();
-    assets.retain(originalFilter.assetHandle, 'mesh').unwrap();
-    let available = true;
-    let mesh: MaterialPreviewMesh = 'sphere';
-    ctx.effect(() => () => {
+export async function createWorkspaceMaterialPreview(
+  app: Pick<App, 'world' | 'assets'>,
+  entity: EntityHandle,
+  initialMesh: MaterialPreviewMesh = 'sphere',
+  companionEntities: readonly EntityHandle[] = [],
+) {
+  const { world, assets } = app;
+  if (!assets) throw new TypeError('Material preview requires the runtime asset owner');
+  const companions = companionEntities.filter((other) => other !== entity);
+  const originalFilter = { ...world.get(entity, MeshFilter).unwrap() };
+  const originalCompanionFilters = companions.map((other) => ({
+    entity: other,
+    filter: { ...world.get(other, MeshFilter).unwrap() },
+  }));
+  const original = Array.from(world.get(entity, Transform).unwrap().quat);
+  const center = Array.from(world.get(entity, Transform).unwrap().pos);
+  const handle = assets.create(geometry(initialMesh)).unwrap();
+  assets.retain(originalFilter.assetHandle, 'mesh').unwrap();
+  for (const entry of originalCompanionFilters)
+    assets.retain(entry.filter.assetHandle, 'mesh').unwrap();
+  let available = true;
+  let mesh: MaterialPreviewMesh = initialMesh;
+  world.set(entity, MeshFilter, { assetHandle: handle }).unwrap();
+  for (const other of companions) world.set(other, MeshFilter, { assetHandle: handle }).unwrap();
+  const get = (): MaterialPreviewState => {
+    requireWorkspaceCapability(available, 'A live material preview');
+    return {
+      mesh,
+      rotation: Array.from(world.get(entity, Transform).unwrap().quat),
+      center: [...center],
+      radius: 1,
+    };
+  };
+  const setRotation = (nextQuat: readonly number[]) => {
+    world.set(entity, Transform, { quat: nextQuat }).unwrap();
+    for (const other of companions) {
+      if (world.get(other, Transform).ok) world.set(other, Transform, { quat: nextQuat }).unwrap();
+    }
+  };
+  const material: MaterialPreviewControl = {
+    get,
+    set(next) {
+      get();
+      if (next !== mesh) {
+        assets.replace(handle, geometry(next)).unwrap();
+        mesh = next;
+      }
+      return get();
+    },
+    rotate({ yaw, pitch }) {
+      const current = get();
+      if (![yaw, pitch].every((value) => typeof value === 'number' && Number.isFinite(value)))
+        throw new TypeError('Material rotation requires finite yaw and pitch in radians');
+      const rotation = quat.rotateAxis(quat.create(), current.rotation, [0, 1, 0], yaw);
+      quat.rotateAxis(rotation, rotation, [1, 0, 0], pitch);
+      setRotation(Array.from(rotation));
+      return get();
+    },
+    reset() {
+      get();
+      setRotation(original);
+      return get();
+    },
+  };
+  return {
+    material,
+    async close() {
+      if (!available) return;
       available = false;
       if (world.get(entity, MeshFilter).ok) world.set(entity, MeshFilter, originalFilter).unwrap();
       if (world.get(entity, Transform).ok)
         world.set(entity, Transform, { quat: original }).unwrap();
+      for (const entry of originalCompanionFilters) {
+        if (world.get(entry.entity, MeshFilter).ok)
+          world.set(entry.entity, MeshFilter, entry.filter).unwrap();
+        if (world.get(entry.entity, Transform).ok)
+          world.set(entry.entity, Transform, { quat: original }).unwrap();
+      }
       assets.release(handle).unwrap();
       assets.release(originalFilter.assetHandle).unwrap();
-    });
-    world.set(entity, MeshFilter, { assetHandle: handle }).unwrap();
-    const get = (): MaterialPreviewState => {
-      requireWorkspaceCapability(available, 'A live material preview plugin');
-      return {
-        mesh,
-        rotation: Array.from(world.get(entity, Transform).unwrap().quat),
-        center: [...center],
-        radius: 1,
-      };
-    };
-    ctx.provide('engineWorkspaceMaterialPreview', {
-      get,
-      set(next) {
-        get();
-        if (next !== mesh) {
-          assets.replace(handle, geometry(next)).unwrap();
-          mesh = next;
-        }
-        return get();
-      },
-      rotate({ yaw, pitch }) {
-        get();
-        if (![yaw, pitch].every((value) => typeof value === 'number' && Number.isFinite(value)))
-          throw new TypeError('Material rotation requires finite yaw and pitch in radians');
-        const transform = world.get(entity, Transform).unwrap();
-        const rotation = quat.rotateAxis(quat.create(), transform.quat, [0, 1, 0], yaw);
-        quat.rotateAxis(rotation, rotation, [1, 0, 0], pitch);
-        world.set(entity, Transform, { quat: Array.from(rotation) }).unwrap();
-        return get();
-      },
-      reset() {
-        get();
-        world.set(entity, Transform, { quat: original }).unwrap();
-        return get();
-      },
-    });
-  },
-};
-
-export async function createWorkspaceMaterialPreview(app: App, entity: EntityHandle) {
-  const scope = app.pluginContext.isolate('engineWorkspaceMaterialPreview');
-  const fiber = scope.plugin(workspaceMaterialPreviewPlugin, { entity });
-  await fiber.await();
-  const material = fiber.ctx.get('engineWorkspaceMaterialPreview');
-  requireWorkspaceCapability(material, 'The material preview service');
-  return {
-    material,
-    async close() {
-      const result = await disposePluginFiber(fiber);
-      if (result.cleanup !== 'completed')
-        throw new EngineWorkspaceError(
-          'engine-workspace-plugin-cleanup-failed',
-          'Material preview cleanup to finish',
-        );
+      for (const entry of originalCompanionFilters)
+        assets.release(entry.filter.assetHandle).unwrap();
     },
   };
 }

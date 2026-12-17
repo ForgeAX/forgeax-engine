@@ -24,10 +24,11 @@ const EXACT_F32_MAX = '3.4028234663852885981170418348451692544e38f';
  * other numeric token families remain byte-identical.
  */
 export function canonicalizePortableWgsl(source: string): string {
-  // A long decimal has at least 20 integer digits. A rounded finite maximum
-  // starts with the significant digits 3402823, with at most one decimal point.
+  // A long decimal has at least 20 whole integer digits with no leading dot.
+  // A rounded finite maximum in (F32_MAX, F32_OVERFLOW_MIDPOINT) starts with
+  // significant digits 34028234 or 34028235, with at most one decimal point.
   // The token scanner still owns comments, boundaries and exact rounding.
-  if (!/[0-9]{20}f|3\.?4\.?0\.?2\.?8\.?2\.?3/.test(source)) return source;
+  if (!/(?:^|[^0-9.])[1-9][0-9]{19,}f|3\.?4\.?0\.?2\.?8\.?2\.?3\.?[45]/.test(source)) return source;
   let unchangedFrom = 0;
   let result = '';
   let index = 0;

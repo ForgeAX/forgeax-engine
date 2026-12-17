@@ -353,9 +353,9 @@ export async function buildGameplayBenchmark({
   const inputDigests = new Map(),
     sourceInputs = new Map();
   const focusedSources = {
-    '#host-platform': 'platform-browser/src/index.ts',
+    '#host-platform': 'platform/src/browser/index.ts',
     '#host-input': 'input/src/browser-backend.ts',
-    '#host-audio': 'audio-webaudio/src/host-audio-consumer.ts',
+    '#host-audio': 'audio/src/webaudio/host-audio-consumer.ts',
   };
   const result = await build({
     absWorkingDir: out,

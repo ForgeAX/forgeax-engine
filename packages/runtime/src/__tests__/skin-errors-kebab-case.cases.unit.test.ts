@@ -1,12 +1,12 @@
 // @ts-nocheck — remaining legacy assertions are migrated separately.
 // biome-ignore-all lint/complexity/noUselessLoneBlockStatements: source test block isolation
 import type { AssetRuntimeErrorCode } from '@forgeax/engine-assets-runtime';
-import type { RenderErrorCode } from '@forgeax/engine-render';
-import type { SkinErrorCode } from '@forgeax/engine-skinning';
+import type { SkinErrorCode } from '@forgeax/engine-geometry/skinning';
 import {
   SkinInstancesCoexistForbiddenError,
   SkinJointPathUnresolvedError,
-} from '@forgeax/engine-skinning';
+} from '@forgeax/engine-geometry/skinning';
+import type { RenderErrorCode } from '@forgeax/engine-render';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 afterEach(() => vi.restoreAllMocks());

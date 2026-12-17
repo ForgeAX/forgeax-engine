@@ -41,7 +41,7 @@ const addonPathArg = process.argv.find((a) => a.startsWith('--addon='));
 const addonPath = addonPathArg ? addonPathArg.slice('--addon='.length) : undefined;
 
 if (!isNativeRenderKernelAvailable(addonPath)) {
-  console.error('[render-kernel-desktop] Native addon not found. Build with: pnpm --filter @forgeax/engine-render-kernel build:native');
+  console.error('[render-kernel-desktop] Native addon not found. Build with: pnpm --filter @forgeax/engine-native-runtime build:native');
   process.exit(1);
 }
 
@@ -209,6 +209,8 @@ struct SceneLightGpu {
   direction_intensity: vec4<f32>,
   color_outer_cos: vec4<f32>,
   flags_meta: vec4<u32>,
+  extra: vec4<f32>,
+  source_ext: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_view: ViewUniform;

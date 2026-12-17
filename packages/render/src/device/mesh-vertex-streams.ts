@@ -1,10 +1,9 @@
 import type { MeshVertexStreamRange } from '@forgeax/engine-geometry';
-import type { Buffer, RenderPipeline, RhiRenderCommands } from '@forgeax/engine-rhi';
 
 /** A resident allocation may expose several streams without duplicating storage. */
 export function bindMeshVertexStreams(
-  commands: Pick<RhiRenderCommands, 'setVertexBuffer'>,
-  buffer: Buffer,
+  commands: Pick<GPURenderCommandsMixin, 'setVertexBuffer'>,
+  buffer: GPUBuffer,
   streams: readonly MeshVertexStreamRange[] | undefined,
 ): number {
   if (streams === undefined) {
@@ -22,14 +21,14 @@ export function bindMeshVertexStreams(
 /** Vertex slots belong to the encoder. Setting slot zero leaves every upper
  * slot bound, including across points, compute-produced and depth draws. */
 export class PassMeshVertexBindings {
-  private baseBuffer: Buffer | undefined;
+  private baseBuffer: GPUBuffer | undefined;
   private baseOffset = 0;
   private baseSize: number | undefined;
-  private readonly upperSlots: { buffer: Buffer; offset: number; size: number }[] = [];
+  private readonly upperSlots: { buffer: GPUBuffer; offset: number; size: number }[] = [];
 
-  constructor(private readonly commands: Pick<RhiRenderCommands, 'setVertexBuffer'>) {}
+  constructor(private readonly commands: Pick<GPURenderCommandsMixin, 'setVertexBuffer'>) {}
 
-  bindSingle(buffer: Buffer): void {
+  bindSingle(buffer: GPUBuffer): void {
     if (this.baseBuffer === buffer && this.baseSize === undefined) return;
     this.commands.setVertexBuffer(0, buffer);
     this.baseBuffer = buffer;
@@ -38,9 +37,9 @@ export class PassMeshVertexBindings {
   }
 
   bind(
-    buffer: Buffer,
+    buffer: GPUBuffer,
     streams: readonly MeshVertexStreamRange[] | undefined,
-    pipeline?: RenderPipeline,
+    pipeline?: GPURenderPipeline,
   ): void {
     if (streams === undefined) {
       this.bindSingle(buffer);
@@ -79,19 +78,19 @@ export class PassMeshVertexBindings {
   }
 }
 
-const positionOnlyPipelines = new WeakSet<RenderPipeline>();
+const positionOnlyPipelines = new WeakSet<GPURenderPipeline>();
 const positionRanges = new WeakMap<
   readonly MeshVertexStreamRange[],
   readonly MeshVertexStreamRange[]
 >();
 
 /** The material builder records which admitted PSO consumes a position-only binding. */
-export function markPositionOnlyMeshPipeline(pipeline: RenderPipeline): void {
+export function markPositionOnlyMeshPipeline(pipeline: GPURenderPipeline): void {
   positionOnlyPipelines.add(pipeline);
 }
 
 export function meshVertexStreamsForPipeline(
-  pipeline: RenderPipeline,
+  pipeline: GPURenderPipeline,
   streams: readonly MeshVertexStreamRange[] | undefined,
 ): readonly MeshVertexStreamRange[] | undefined {
   if (streams === undefined || !positionOnlyPipelines.has(pipeline)) return streams;

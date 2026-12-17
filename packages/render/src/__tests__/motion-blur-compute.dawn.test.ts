@@ -1,5 +1,5 @@
+import { MOTION_BLUR_COMPUTE_WGSL } from '@forgeax/engine-shader';
 import { expect, it } from 'vitest';
-import { MOTION_BLUR_COMPUTE_WGSL } from '../features/motion-blur/motion-blur-feature';
 
 // The ordinary render project intentionally does not install browser WebGPU
 // globals. Keep this maintained Dawn assertion portable across the `render`

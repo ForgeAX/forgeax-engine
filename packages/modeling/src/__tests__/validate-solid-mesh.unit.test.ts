@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { EditMesh } from '../mesh';
-import { validateMesh } from '../validate';
+import { validateMesh } from '../model-validation';
 
 /** Unit cube with outward winding: volume +1, every edge closed. */
 function cube(): EditMesh {

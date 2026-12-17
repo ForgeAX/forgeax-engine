@@ -2,7 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { bakeMaps, createBakeCooker, type Model, model, type Rig } from '@forgeax/engine-modeling';
 import { PackageId } from '@forgeax/engine-pack/guid';
 import { executePackBuild } from '@forgeax/engine-pack/source';
-import { skinVertexPosition } from '@forgeax/engine-skinning';
+import { skinVertexPosition } from '@forgeax/engine-geometry/skinning';
 import type { MeshAsset, SkeletonAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { attachSourceLines, recordingSessions } from '../../case/record';

@@ -3,7 +3,6 @@ import type { AssetHandle } from '@forgeax/engine-types';
 import { Disabled, FixedUpdate, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { MeshRenderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { inState } from '@forgeax/engine-state';
 import { quat } from '@forgeax/engine-runtime';
 import {
   Projectile,
@@ -12,7 +11,7 @@ import {
   projectileAllegianceFromValue,
 } from './components/gameplay';
 import type { EnergyCoreExtractionHandle } from './energy-core-extraction';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 import type { ProjectileImpactOutcome } from './projectile-impact';
 import type { ProjectilePresentation } from './projectile-presentation';
 import type { SentinelEncounterReadiness } from './sentinel-authorship';
@@ -193,7 +192,7 @@ export function createSentinelRangedThreat(args: {
   const installSystem = (): void => {
     const systemToken1 = defineSystem({
       name: 'game-sentinel-cadence',
-      runIf: inState(GameState, 'Play'),
+      runIf: isPlaying,
       queries: [],
       fn: (_world, _queries, commands) => {
         const disabled = args.world.get(args.entity, Disabled).ok;

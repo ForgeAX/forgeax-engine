@@ -618,7 +618,7 @@ export function featureCases(THREE: typeof ThreeCore & { ClippingGroup: typeof C
         required(mesh.morphTargetInfluences)[0] = 0.8;
       };
     },
-    'skin-lit': (scene) => litSkin(THREE, scene, false),
+    'skin-lit': (scene) => litSkin(THREE, scene, 'mixed'),
     'transparent-order': (scene) => {
       const group = new THREE.Group();
       group.renderOrder = 3;
@@ -686,7 +686,7 @@ export function featureCases(THREE: typeof ThreeCore & { ClippingGroup: typeof C
         material.opacity = 0.75;
       };
     },
-    'skin-lit-rigid': (scene) => litSkin(THREE, scene, true),
+    'skin-lit-rigid': (scene) => litSkin(THREE, scene, 'rigid'),
     'physical-stock-map': (scene) => {
       const material = new THREE.MeshPhysicalMaterial({
         clearcoat: 0.8,
@@ -716,10 +716,16 @@ export function featureCases(THREE: typeof ThreeCore & { ClippingGroup: typeof C
         material.map = map;
       };
     },
+    'skin-lit-identity-bind': (scene) => litSkin(THREE, scene, 'mixed-identity-bind'),
   } satisfies Readonly<Record<string, (scene: ThreeCore.Scene) => () => void>>;
 }
 
-function litSkin(THREE: typeof ThreeCore, scene: ThreeCore.Scene, rigid: boolean) {
+function litSkin(
+  THREE: typeof ThreeCore,
+  scene: ThreeCore.Scene,
+  variant: 'mixed' | 'rigid' | 'mixed-identity-bind',
+) {
+  const rigid = variant === 'rigid';
   const geometry = new THREE.BoxGeometry(1.1, 1.5, 0.6),
     position = geometry.getAttribute('position');
   geometry.setAttribute(
@@ -752,8 +758,9 @@ function litSkin(THREE: typeof ThreeCore, scene: ThreeCore.Scene, rigid: boolean
     tip = new THREE.Bone();
   root.add(tip);
   mesh.add(root);
-  mesh.position.x = -0.25;
+  if (variant !== 'mixed-identity-bind') mesh.position.x = -0.25;
   mesh.bind(new THREE.Skeleton([root, tip]));
+  mesh.position.x = -0.25;
   mesh.scale.set(1.2, 1.2, 1.2);
   scene.add(mesh);
   const sun = new THREE.DirectionalLight(0xffffff, 3);

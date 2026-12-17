@@ -61,10 +61,14 @@ interface Layout {
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..');
 const roundUp = (align: number, value: number) => Math.ceil(value / align) * align;
 
+// Concatenated / __FX_TPL_N__ template sub-fragments externalized from render-kernel & render
+// are validated as composed programs by render-kernel Dawn/Naga suites rather than as standalone modules.
+const CONCATENATED_ASSET_DIRS = new Set(['__tests__', 'kernel', 'render-assets']);
+
 function wgslFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) return entry.name === '__tests__' ? [] : wgslFiles(path);
+    if (entry.isDirectory()) return CONCATENATED_ASSET_DIRS.has(entry.name) ? [] : wgslFiles(path);
     return entry.name.endsWith('.wgsl') ? [path] : [];
   });
 }

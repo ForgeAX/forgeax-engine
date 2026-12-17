@@ -1,7 +1,7 @@
-import { composeShader } from '@forgeax/engine-naga';
 import { fnv1aUtf16 } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { compileShader, createShaderProgramCompiler } from '../index.js';
+import { composeShader } from '../naga/index.js';
 import { canonicalizePortableWgsl } from '../wgsl-compat.js';
 import { EXACT_F32_MAX, F32_BOUNDARY_SOURCE } from './wgsl-f32-boundary.fixture.js';
 

@@ -1,7 +1,7 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
-import vitePluginRhiDebug from '@forgeax/engine-vite-plugin-rhi-debug';
+import vitePluginRhiDebug from '@forgeax/engine-rhi-debug/vite';
 import { defineConfig } from 'vite';
 
 const here = dirname(fileURLToPath(import.meta.url));

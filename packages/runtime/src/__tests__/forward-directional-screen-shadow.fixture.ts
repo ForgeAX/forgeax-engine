@@ -4,6 +4,7 @@ import {
   createPlaneGeometry,
   packInterleavedVertexAttributes,
 } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   ANTIALIAS_MSAA,
   Camera,
@@ -21,13 +22,13 @@ import {
   Skylight,
   SpotLight,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { compactTape } from './compact-tape.fixture';
 import { luminanceRgba16f } from './contact-shadow.fixture';
 import { offscreenCanvas } from './hdr-evidence.fixture';
@@ -1161,7 +1162,11 @@ function verifyDepthOnlyProjection(frame: ShadowFrame) {
   const projection = frame.model.works.filter((work) => {
     const descriptor = work.pipeline.descriptor as { desc?: { label?: string } } | undefined;
     const label = descriptor?.desc?.label;
-    return label === 'forward-directional-shadow' || label?.startsWith('forward-shadow-');
+    return (
+      label === 'forward-directional-shadow' ||
+      label?.startsWith('forward-directional-shadow.') ||
+      label?.startsWith('forward-shadow-')
+    );
   });
   expect(projection.length).toBeGreaterThan(0);
   for (const work of projection) {

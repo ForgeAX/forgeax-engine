@@ -35,7 +35,7 @@ export default definePack({
 
 const GAME = `import type {} from '@forgeax/engine/app';
 import type {} from '@forgeax/engine/assets-runtime';
-import { Time, Update, defineSystem } from '@forgeax/engine/ecs';
+import { FixedTime, Time, Update, defineSystem } from '@forgeax/engine/ecs';
 import { INPUT_SNAPSHOT_RESOURCE_KEY, type InputSnapshot } from '@forgeax/engine/input';
 import { quat } from '@forgeax/engine/math';
 import type { Plugin } from '@forgeax/engine/plugin';
@@ -54,6 +54,11 @@ export const game: Plugin.Object<{ readonly mesh: string; readonly material: str
     const material = (await assets.load(assets.parseGuid(config.material), 'material')).unwrap();
     // A three-minute round clock whose timeout is the loss screen.
     const state = { presses: 0, heldFrames: 0, clicks: 0, click: null as null | { x: number; y: number }, frames: 0, clock: 0, charge: 0, phase: 'playing' };
+    const chargeTrace = {
+      downEdges: 0, upEdges: 0, heldUpdates: 0, focusResetsWhileCharging: 0,
+      firstFixedTick: null as number | null, lastFixedTick: null as number | null,
+      heldUnscaledSeconds: 0, longestUnscaledDelta: 0, cappedUpdates: 0,
+    };
     ctx.effect(function* () {
       yield () => {
         assets.release(mesh).unwrap();
@@ -67,17 +72,37 @@ export const game: Plugin.Object<{ readonly mesh: string; readonly material: str
           { component: MeshRenderer, data: { materials: [material] } }).unwrap(),
       ];
       yield () => { for (const entity of entities) world.despawn(entity).unwrap(); };
-      const unregister = host.gameProjection?.registerRead({ id: 'fixture.state', title: 'Play fixture', read: () => ({ ...state }) });
+      const unregister = host.gameProjection?.registerRead({
+        id: 'fixture.state', title: 'Play fixture',
+        read: () => ({
+          ...state,
+          ...(chargeTrace.downEdges || chargeTrace.heldUpdates ? { chargeTrace: { ...chargeTrace } } : {}),
+        }),
+      });
       yield () => unregister?.();
       const inputSystem = defineSystem({ name: 'play-fixture/input', queries: [], fn() {
         const input = world.getResource(INPUT_SNAPSHOT_RESOURCE_KEY);
+        const time = world.getResource(Time);
         state.frames += 1;
-        state.clock += world.getResource(Time).delta;
+        state.clock += time.delta;
         if (state.clock >= 180) state.phase = 'lost';
         if (input.keyboard.justPressedCode('KeyD')) state.presses += 1;
         if (input.keyboard.downCode('KeyW')) state.heldFrames += 1;
         // Charges one unit per second of game time while KeyC is held.
-        if (input.keyboard.downCode('KeyC')) state.charge += world.getResource(Time).delta;
+        if (input.keyboard.justPressedCode('KeyC')) chargeTrace.downEdges += 1;
+        if (input.keyboard.upCode('KeyC')) chargeTrace.upEdges += 1;
+        if (input.focusReset && state.charge > 0 && state.charge < 1)
+          chargeTrace.focusResetsWhileCharging += 1;
+        if (input.keyboard.downCode('KeyC')) {
+          const tick = world.getResource(FixedTime).tick;
+          chargeTrace.firstFixedTick ??= tick;
+          chargeTrace.lastFixedTick = tick;
+          chargeTrace.heldUpdates += 1;
+          chargeTrace.heldUnscaledSeconds += time.unscaledDelta;
+          chargeTrace.longestUnscaledDelta = Math.max(chargeTrace.longestUnscaledDelta, time.unscaledDelta);
+          if (time.unscaledDelta * time.scale > time.maxDeltaSeconds) chargeTrace.cappedUpdates += 1;
+          state.charge += time.delta;
+        }
         const size = host.drawingBufferSize();
         if (input.mouse.justPressed(0) && input.mouse.position !== undefined && size.width > 0) {
           state.clicks += 1;
@@ -536,17 +561,20 @@ it(
 it(
   'reaches the same terminal state in real time and at a fourfold time scale on fixed steps',
   async () => {
-    const real = await playCommand({ root, script: 'scripts/timed.mjs', detail: true });
+    // This journey checks input and clock semantics, not high-resolution throughput.
+    // Keep real rendering on both clocks without paying for the default large viewports in PR CI.
+    const timed = {
+      root,
+      script: 'scripts/timed.mjs',
+      detail: true,
+      ...(process.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT === '1' ? { viewports: '384x216' } : {}),
+    };
+    const real = await playCommand(timed);
     expect(real, JSON.stringify(real)).toMatchObject({ ok: true, value: { passed: true } });
     const realReport = (real as { value: PlayReport }).value;
     expect(realReport.timeScale).toBe(1);
     expect(realReport.final).toBeUndefined();
-    const fast = await playCommand({
-      root,
-      script: 'scripts/timed.mjs',
-      detail: true,
-      timeScale: 4,
-    });
+    const fast = await playCommand({ ...timed, timeScale: 4 });
     expect(fast, JSON.stringify(fast)).toMatchObject({
       ok: true,
       value: { passed: true, timeScale: 4, final: false, nonFinal: ['time scale 4'] },
@@ -562,6 +590,11 @@ it(
     const fastReturned = fastReport.returned as Timed;
     expect(fastReturned.terminal).toEqual(realReturned.terminal);
     expect(fastReturned.terminal).toEqual({ presses: 3, charged: true, phase: 'playing' });
+    expect(realReport.state).toMatchObject({ chargeTrace: { downEdges: 1 } });
+    expect(fastReport.state).toMatchObject({ chargeTrace: { downEdges: 1 } });
+    process.stderr.write(
+      `[play-charge] ${JSON.stringify({ real: realReport.state, fixed: fastReport.state })}\n`,
+    );
     // Lockstep: wait(2000) steps exactly 120 frames, and nothing moves between helpers.
     expect(fastReturned.restGameSeconds).toBeCloseTo(2, 6);
     expect(fastReturned.restWallMs).toBeLessThan(realReturned.restWallMs);
@@ -650,6 +683,55 @@ it(
     expect(externalReport.externalRequests).toEqual([
       'https://example.com/forgeax-release-probe.json',
     ]);
+  },
+  PLAY_E2E_TIMEOUT_MS,
+);
+
+// The shipped 2D starter, unedited: its own playthrough wins the level with real keys.
+it(
+  'wins the game-2d template with real keys in a browser and restarts it',
+  async () => {
+    const game = await mkdtemp(resolve(tmpdir(), 'forgeax-template-game-2d-'));
+    try {
+      await cp(resolve(import.meta.dirname, '../../../../templates/game-2d'), game, {
+        recursive: true,
+        filter: (source) =>
+          !/(^|[\\/])(node_modules|dist|\.forgeax|artifacts)([\\/]|$)/.test(source),
+      });
+      await installPackAuthorDependencies(game, ['engine']);
+      const result = await playCommand({
+        root: game,
+        script: 'scripts/playthrough.mjs',
+        headless: true,
+      });
+      expect(result, JSON.stringify(result)).toMatchObject({
+        ok: true,
+        value: {
+          passed: true,
+          steps: 4,
+          returned: { coins: 3, totalCoins: 3 },
+          state: { phase: 'playing', coins: 0, run: 1 },
+          rendered: true,
+          errors: { console: 0, page: 0 },
+        },
+      });
+      const report = JSON.parse(
+        await readFile(resolve(game, 'artifacts/play/scripts/playthrough/play.json'), 'utf8'),
+      ) as PlayReport;
+      // Every captured frame shows the level, not one flat colour.
+      expect(report.screenshots.map((shot) => [shot.name, shot.rendered])).toEqual([
+        ['start', true],
+        ['first-coin', true],
+        ['won', true],
+        ['restarted', true],
+        ['final', true],
+        ['viewport 1280x600', true],
+      ]);
+      const keep = process.env.FORGEAX_TEMPLATE_E2E_ARTIFACTS;
+      if (keep !== undefined) await cp(resolve(game, 'artifacts'), keep, { recursive: true });
+    } finally {
+      await rm(game, { recursive: true, force: true });
+    }
   },
   PLAY_E2E_TIMEOUT_MS,
 );

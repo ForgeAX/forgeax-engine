@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Context} from '@forgeax/engine-plugin';
-import {createFrontendPlatformPlugin} from '@forgeax/engine-host/platform';
+import {createFrontendPlatformPlugin} from '@forgeax/engine-devkit/host/platform';
 
 test('native Fiber replacement retains one platform owner and removal revokes its capability', async () => {
  const context=new Context();

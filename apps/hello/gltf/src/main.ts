@@ -28,8 +28,7 @@ import {
   runtimeBinding,
 } from '@forgeax/apps-shared/asset-runtime-config';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { renderComponentsPlugin } from '@forgeax/engine-render';
 import { scenePlugin } from '@forgeax/engine-scene';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
@@ -49,14 +48,12 @@ bootstrap(canvas).catch((err: unknown) => {
 });
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
-  const constructed = await constructRuntimeRendererHost(
-    target,
-    {},
-    {
+  const constructed = await createKernelCompatRenderer(target, {
+    bundler: {
       ...forgeaxBundlerAdapter(),
       importTransport: createRuntimeAssetImportTransport(runtimeBinding),
     },
-  );
+  });
   if (!constructed.ok) throw constructed.error;
   const { renderer, assets } = constructed.value;
   console.warn('[gltf] Standard pipeline active');

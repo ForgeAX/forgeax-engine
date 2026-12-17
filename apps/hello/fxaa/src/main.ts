@@ -59,7 +59,6 @@ import {
   type DarkGradientRhiBackendKind,
 } from './dark-gradient-fixture';
 import { createDarkGradientTexture, darkGradientQuad } from '../scripts/dark-gradient-scene.mjs';
-import { runMipmapPipelineProbe } from './mipmap-pipeline-probe';
 import { createDarkGradientSampler, type DarkGradientPhase } from './dark-gradient-sampler';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 const BUILTIN_CUBE = createPrimitiveMesh('cube').unwrap();
@@ -119,10 +118,6 @@ function readDarkGradientRoute(): DarkGradientLane | undefined {
   if (params.get('fixture') !== 'dark-gradient') return undefined;
   const lane = params.get('lane');
   return lane === 'clustered' ? 'clustered' : 'direct';
-}
-
-function isMipmapPipelineProbeRoute(): boolean {
-  return new URLSearchParams(globalThis.location.search).get('fixture') === 'mipmap-pipeline';
 }
 
 function readDarkGradientBackendHint(): DarkGradientBackend | undefined {
@@ -273,12 +268,6 @@ bootstrap(canvas).catch((err: unknown) => {
 });
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
-  if (isMipmapPipelineProbeRoute()) {
-    target.width = 4;
-    target.height = 4;
-    await runMipmapPipelineProbe(target);
-    return;
-  }
   // Step 1: createApp(canvas, opts) -- one-screen takeoff.
   const darkGradientLane = readDarkGradientRoute();
   const darkGradientBackendHint = readDarkGradientBackendHint();

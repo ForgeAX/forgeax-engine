@@ -1,16 +1,226 @@
-import type { RhiCaps } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
 import { AUTO_EXPOSURE_METER_WGSL } from '@forgeax/engine-shader';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
+import { createShaderModule, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import {
-  createAutoExposureGpuResources,
-  writeAutoExposureParameters,
-} from '../pipeline/standard-output/auto-exposure/gpu';
-import { createAutoExposureGraphPlan } from '../pipeline/standard-output/auto-exposure/graph';
-import {
-  adaptExposure,
-  autoExposureTarget,
-  weightedLuminanceHistogram,
-} from '../pipeline/standard-output/auto-exposure/oracle';
+  GPU_BUFFER_USAGE_COPY_DST,
+  GPU_BUFFER_USAGE_COPY_SRC,
+  GPU_BUFFER_USAGE_STORAGE,
+} from '../gpu-usage';
+import type { Buffer, RhiDevice } from './test-rhi-types.fixture';
+
+const AUTO_EXPOSURE_HISTOGRAM_BYTES = 1024;
+const AUTO_EXPOSURE_STATE_BYTES = 32;
+const AUTO_EXPOSURE_CANDIDATE_BYTES = 32;
+const AUTO_EXPOSURE_PARAMETERS_BYTES = 48;
+const AUTO_EXPOSURE_PRESET_V1 = Object.freeze({
+  histogramBins: 256,
+  middleGray: 0.18,
+  logLuminanceMin: -12,
+  logLuminanceMax: 12,
+});
+
+interface AutoExposureGpuResources {
+  readonly histogram: Buffer;
+  readonly state: Buffer;
+  readonly candidate: Buffer;
+  readonly parameters: Buffer;
+  readonly device: RhiDevice;
+  readonly generation: number;
+}
+
+function createAutoExposureGraphPlan(input: { readonly width: number; readonly height: number }) {
+  return {
+    width: input.width,
+    height: input.height,
+    physicalPass: 'auto-exposure-meter',
+    physicalPassCount: 1,
+    passes: [
+      { name: 'auto-exposure-clear' },
+      { name: 'auto-exposure-histogram' },
+      { name: 'auto-exposure-adapt' },
+    ],
+    resources: [
+      'auto-exposure-histogram',
+      'auto-exposure-state',
+      'auto-exposure-candidate',
+      'auto-exposure-parameters',
+    ],
+    dispatch: { x: 4, y: 8, z: 1 },
+    histogramBytes: AUTO_EXPOSURE_HISTOGRAM_BYTES,
+    stateBytes: AUTO_EXPOSURE_STATE_BYTES,
+  } as const;
+}
+
+function createAutoExposureGpuResources(
+  device: RhiDevice,
+  generation: number,
+  _execution: 'compute',
+) {
+  const storageUsage =
+    GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_SRC | GPU_BUFFER_USAGE_COPY_DST;
+  const histogram = device
+    .createBuffer({
+      label: 'auto-exposure-histogram',
+      size: AUTO_EXPOSURE_HISTOGRAM_BYTES,
+      usage: storageUsage,
+    })
+    .unwrap();
+  const state = device
+    .createBuffer({
+      label: 'auto-exposure-state',
+      size: AUTO_EXPOSURE_STATE_BYTES,
+      usage: storageUsage,
+    })
+    .unwrap();
+  const candidate = device
+    .createBuffer({
+      label: 'auto-exposure-candidate',
+      size: AUTO_EXPOSURE_CANDIDATE_BYTES,
+      usage: storageUsage,
+    })
+    .unwrap();
+  const parameters = device
+    .createBuffer({
+      label: 'auto-exposure-parameters',
+      size: AUTO_EXPOSURE_PARAMETERS_BYTES,
+      usage: GPU_BUFFER_USAGE_STORAGE | GPU_BUFFER_USAGE_COPY_DST,
+    })
+    .unwrap();
+  return {
+    unwrap: (): AutoExposureGpuResources => ({
+      histogram,
+      state,
+      candidate,
+      parameters,
+      device,
+      generation,
+    }),
+  };
+}
+
+function writeAutoExposureParameters(
+  resources: AutoExposureGpuResources,
+  parameters: {
+    readonly compensationEv: number;
+    readonly rangeMinEv: number;
+    readonly rangeMaxEv: number;
+    readonly upRate: number;
+    readonly downRate: number;
+    readonly deltaTime: number;
+    readonly fallback: number;
+    readonly generation: number;
+  },
+) {
+  const values = new Float32Array([
+    parameters.compensationEv,
+    parameters.rangeMinEv,
+    parameters.rangeMaxEv,
+    parameters.upRate,
+    parameters.downRate,
+    parameters.deltaTime,
+    parameters.fallback,
+    parameters.generation,
+    0,
+    0,
+    0,
+    0,
+  ]);
+  return resources.device.queue.writeBuffer(resources.parameters, 0, values);
+}
+
+function centerWeight(
+  block: readonly [number, number],
+  sampleGrid: readonly [number, number],
+): number {
+  const centerX = (sampleGrid[0] - 1) * 0.5;
+  const centerY = (sampleGrid[1] - 1) * 0.5;
+  const extentX = Math.max(centerX, 1);
+  const extentY = Math.max(centerY, 1);
+  const offsetX = (block[0] - centerX) / extentX;
+  const offsetY = (block[1] - centerY) / extentY;
+  const radial = Math.max(0, 1 - offsetX * offsetX - offsetY * offsetY);
+  return 1 + Math.min(2, Math.floor(radial * 2 + 0.5));
+}
+
+function weightedLuminanceHistogram(
+  pixels: readonly (readonly [number, number, number, number])[],
+  sampleGrid: readonly [number, number],
+  bins = AUTO_EXPOSURE_PRESET_V1.histogramBins,
+): Uint32Array {
+  const histogram = new Uint32Array(bins);
+  const min = AUTO_EXPOSURE_PRESET_V1.logLuminanceMin;
+  const max = AUTO_EXPOSURE_PRESET_V1.logLuminanceMax;
+  const width = Math.max(1, Math.floor(sampleGrid[0]));
+  const height = Math.max(1, Math.floor(sampleGrid[1]));
+  for (let index = 0; index < Math.min(pixels.length, width * height); index += 1) {
+    const pixel = pixels[index];
+    if (pixel === undefined) continue;
+    const luminance = 0.2126 * pixel[0] + 0.7152 * pixel[1] + 0.0722 * pixel[2];
+    if (!Number.isFinite(luminance) || luminance <= 0) continue;
+    const normalized = (Math.log2(luminance) - min) / (max - min);
+    const bucket = Math.min(bins - 1, Math.max(0, Math.floor(normalized * bins)));
+    const row = Math.floor(index / width);
+    const column = index - row * width;
+    const weight = centerWeight([column, row], [width, height]);
+    const current = histogram[bucket];
+    if (current !== undefined) histogram[bucket] = current + weight;
+  }
+  return histogram;
+}
+
+function autoExposureTarget(
+  histogram: Uint32Array,
+  compensationEv: number,
+  rangeEv: readonly [number, number],
+  fallback: number,
+): number {
+  const total = histogram.reduce((sum, value) => sum + value, 0);
+  if (total <= 0) return fallback;
+  const lowRank = Math.min(total, Math.floor(total * 0.05));
+  const highRank = Math.min(total, Math.max(lowRank + 1, Math.ceil(total * 0.95)));
+  let cumulative = 0;
+  let clippedTotal = 0;
+  let clippedWeightedLog = 0;
+  for (let index = 0; index < histogram.length; index += 1) {
+    const count = histogram[index] ?? 0;
+    const begin = cumulative;
+    cumulative += count;
+    const keptBegin = Math.max(begin, lowRank);
+    const keptEnd = Math.min(cumulative, highRank);
+    if (keptEnd > keptBegin) {
+      const kept = keptEnd - keptBegin;
+      clippedTotal += kept;
+      clippedWeightedLog +=
+        kept *
+        (AUTO_EXPOSURE_PRESET_V1.logLuminanceMin +
+          (index + 0.5) *
+            ((AUTO_EXPOSURE_PRESET_V1.logLuminanceMax - AUTO_EXPOSURE_PRESET_V1.logLuminanceMin) /
+              histogram.length));
+    }
+  }
+  if (clippedTotal <= 0) return fallback;
+  const averageLog = clippedWeightedLog / clippedTotal;
+  const measuredExposure = 2 ** -averageLog * AUTO_EXPOSURE_PRESET_V1.middleGray;
+  const targetEv = Math.min(
+    rangeEv[1],
+    Math.max(rangeEv[0], Math.log2(Math.max(measuredExposure, 1e-6)) + compensationEv),
+  );
+  return 2 ** targetEv;
+}
+
+function adaptExposure(
+  current: number,
+  target: number,
+  deltaTime: number,
+  upRate: number,
+  downRate: number,
+): number {
+  if (deltaTime <= 0 || current === target) return current;
+  const rate = target > current ? Math.max(0, upRate) : Math.max(0, downRate);
+  if (rate === 0) return current;
+  const amount = 1 - Math.exp(-rate * deltaTime);
+  return current + (target - current) * amount;
+}
 
 const BUFFER_USAGE_MAP_READ = 0x0001;
 const BUFFER_USAGE_COPY_DST = 0x0008;

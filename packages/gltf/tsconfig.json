@@ -17,7 +17,9 @@
   "include": [
     "src/**/*"
   ],
-  "exclude": ["src/**/__tests__/**/*.ts"],
+  "exclude": [
+    "src/**/__tests__/**/*.ts"
+  ],
   "references": [
     {
       "path": "../assets-runtime"
@@ -35,13 +37,13 @@
       "path": "../types"
     },
     {
-      "path": "../skinning"
+      "path": "../geometry"
     },
     {
       "path": "../animation"
     },
     {
-      "path": "../picking"
+      "path": "../runtime"
     }
   ]
 }

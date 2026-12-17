@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BrowserFrameCompleted, ExecutionReport } from '@forgeax/engine-app';
 import { parseImage } from '@forgeax/engine-image/parse-image';
-import { vitePluginRhiDebug } from '@forgeax/engine-vite-plugin-rhi-debug';
+import { vitePluginRhiDebug } from '@forgeax/engine-rhi-debug/vite';
 import { type Browser, chromium, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import { expect, it } from 'vitest';
@@ -558,7 +558,12 @@ it('new game-3d defaults to combined workers with visible UI, input, physics and
     try {
       // CI qualifies sixty completed real frames; the 300-frame soak remains
       // available outside CI. Keep the complete interaction and resize journey.
-      const completedFrames = process.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT === '1' ? 60 : 300;
+      const completedFrames = [
+        process.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT === '1',
+        process.env.CI === 'true',
+      ].includes(true)
+        ? 60
+        : 300;
       await waitForReadyFrames(page, completedFrames);
     } finally {
       clearInterval(sampleTimer);

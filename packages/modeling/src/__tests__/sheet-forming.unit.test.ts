@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SheetMetalSpec } from '../sheet';
-import { SHEET_MATERIALS, type SheetMaterial, sheetForming } from '../sheet-forming';
+import { SHEET_MATERIALS, type SheetMaterial, sheetForming } from './helpers/sheet-forming';
 
 const rect = (x0: number, y0: number, x1: number, y1: number) =>
   [

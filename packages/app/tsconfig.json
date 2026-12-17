@@ -28,12 +28,6 @@
       "path": "../audio"
     },
     {
-      "path": "../audio-webaudio"
-    },
-    {
-      "path": "../debug-draw"
-    },
-    {
       "path": "../ecs"
     },
     {
@@ -58,19 +52,10 @@
       "path": "../remote"
     },
     {
-      "path": "../rhi"
-    },
-    {
       "path": "../rhi-debug"
     },
     {
-      "path": "../rhi-null"
-    },
-    {
       "path": "../runtime"
-    },
-    {
-      "path": "../state"
     },
     {
       "path": "../types"
@@ -79,19 +64,13 @@
       "path": "../tool-runtime"
     },
     {
-      "path": "../picking"
-    },
-    {
       "path": "../import"
     },
     {
       "path": "../platform"
     },
     {
-      "path": "../platform-browser"
-    },
-    {
-      "path": "../preview"
+      "path": "../render"
     }
   ],
   "exclude": [

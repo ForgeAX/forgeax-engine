@@ -93,7 +93,12 @@ export function validateTextureShape(
   let heightRead = false;
   let slicesRead = false;
   const dimension = shape.viewDimension;
-  const slices = dimension === '3d' ? 'depth' : dimension === '2d-array' ? 'layers' : undefined;
+  const slices =
+    dimension === '3d'
+      ? 'depth'
+      : dimension === '2d-array' || dimension === 'cube'
+        ? 'layers'
+        : undefined;
   // Consume all authored values before reporting the first failure, including
   // getters after an invalid field. Avoid an entries array and a pair per axis.
   for (const field in fields) {
@@ -122,7 +127,46 @@ export function validateTextureShape(
       ),
     );
   }
+  if (shape.viewDimension === 'cube') {
+    if (shape.extent.layers !== 6) {
+      return err(
+        textureError(
+          'texture-shape-invalid',
+          {
+            code: 'texture-shape-invalid',
+            viewDimension: 'cube',
+            extent,
+            field: 'layers',
+          },
+          'cube layers must equal 6 (+X, -X, +Y, -Y, +Z, -Z)',
+        ),
+      );
+    }
+    if (shape.extent.width !== shape.extent.height) {
+      return err(
+        textureError(
+          'texture-shape-invalid',
+          {
+            code: 'texture-shape-invalid',
+            viewDimension: 'cube',
+            extent,
+            field: 'height',
+          },
+          'cube faces must be square (width === height)',
+        ),
+      );
+    }
+  }
 
+  return validateTextureLayoutOptions(shape, dimension, mips, format);
+}
+
+function validateTextureLayoutOptions(
+  shape: TextureShape,
+  dimension: TextureShape['viewDimension'],
+  mips: TextureMipPolicy | CustomTextureMipPolicy | undefined,
+  format: GPUTextureFormat | undefined,
+): Result<void, TextureError> {
   if (mips?.kind === 'packed' && !isPosInt(mips.levelCount))
     return mipPolicyError(
       shape.viewDimension,

@@ -1,5 +1,5 @@
 import type { Plugin } from '@forgeax/engine-plugin';
-import type { EngineWorkspaceTarget } from '@forgeax/engine/app';
+import type { EngineWorkspaceTarget } from '@forgeax/engine/app/workspace';
 import type { WorkspacePreview, WorkspaceState, WorkspaceTarget } from '@forgeax/view-workspace-core/contract';
 import { VIEW_WORKSPACE_TAB_ID } from '@forgeax/view-workspace-core/contract';
 import { reportWorkspaceCommandError } from '@forgeax/view-workspace-core/command-error';

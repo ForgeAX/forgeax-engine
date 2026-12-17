@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
 import { expect, it } from 'vitest';
-import { DeviceScope } from '../device/device-scope';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
+import { samplerDescriptor } from '../gpu-resource';
 import { GPU_SHADER_STAGE_COMPUTE } from '../gpu-stage';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
@@ -15,12 +15,6 @@ import {
   GPU_BUFFER_USAGE_STORAGE,
   GPU_BUFFER_USAGE_UNIFORM,
 } from '../gpu-usage';
-import type { RenderFrameState } from '../record/frame-snapshot';
-import {
-  getTemporalBindGroupResources,
-  getTemporalGpuState,
-  retireTemporalGpuState,
-} from '../temporal/gpu';
 
 it('preserves an in-neighborhood chromatic history instead of forcing each jitter sample color', async () => {
   // Execute the production helper on the GPU. A red/blue subpixel edge can
@@ -34,15 +28,7 @@ it('preserves an in-neighborhood chromatic history instead of forcing each jitte
   expect(start).toBeGreaterThanOrEqual(0);
   const historyCoordinateFunction = ssr.slice(start, ssr.indexOf('\n}', start) + 2);
   const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-  const state = getTemporalGpuState(
-    {} as RenderFrameState,
-    device,
-    DeviceScope.create(21, 'taa-sampling-probe'),
-    2,
-    1,
-  );
-  const sampler = getTemporalBindGroupResources(state).sampler;
-  if (sampler === null) throw new Error('Missing production TAA color sampler');
+  const sampler = device.createSampler(samplerDescriptor(undefined, 'linear')).unwrap();
   const texture = device
     .createTexture({
       size: { width: 2, height: 1, depthOrArrayLayers: 1 },
@@ -339,6 +325,5 @@ fn probeClip(current : vec3<f32>, neighbors : array<vec3<f32>, 8>, history : vec
     device.destroyTexture(diagonal).unwrap();
     device.destroyTexture(footprint).unwrap();
     device.destroyTexture(temporalTexture).unwrap();
-    retireTemporalGpuState(state);
   }
 });

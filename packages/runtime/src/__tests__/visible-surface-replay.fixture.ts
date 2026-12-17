@@ -1,6 +1,7 @@
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { halfFloat } from '@forgeax/engine-math';
+import type { RendererOptions } from '@forgeax/engine-render';
 import {
   Camera,
   Instances,
@@ -11,10 +12,7 @@ import {
   resolveVisibleSurface,
   ShadowParticipation,
 } from '@forgeax/engine-render';
-import type { RhiBackendInstrumentation } from '@forgeax/engine-render/internal/construct-renderer';
-import { RhiError } from '@forgeax/engine-rhi';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   encodeTape,
@@ -24,14 +22,14 @@ import {
   replayDeviceRequest,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { compactTape } from './compact-tape.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { testAssets } from './helpers/runtime-assets';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
@@ -250,7 +248,6 @@ export async function verifyVisibleSurfaceReplay(
   save: Save,
   manifestUrl?: string,
 ) {
-  const recorder = attachRecorder(webgpu).unwrap();
   let native: GPUDevice | undefined;
   const gpuErrors: string[] = [];
   let surface: GPUTexture | undefined;
@@ -258,15 +255,14 @@ export async function verifyVisibleSurfaceReplay(
   let rejectSubmit = false;
   let loseDevice: (() => void) | undefined;
   let onObservationMapped: (() => Promise<void>) | undefined;
-  const instrumentation: RhiBackendInstrumentation = {
+  const deviceFaults: NonNullable<RendererOptions['deviceFaults']> = {
     beforeSubmit() {
       if (!rejectSubmit) return undefined;
       rejectSubmit = false;
-      return new RhiError({
+      return {
         code: 'queue-submit-failed',
-        expected: 'injected visible-surface submission failure',
         hint: 'retry the uncommitted frame',
-      });
+      };
     },
     deviceLost: () =>
       new Promise((resolve) => {
@@ -276,87 +272,62 @@ export async function verifyVisibleSurfaceReplay(
             message: 'host-injected visible-surface recovery; no driver reset claimed',
           });
       }),
-    onDeviceLost: () => recorder.deviceLost(),
   };
-  const backend = {
-    ...recorder.backend.rhi,
-    requestAdapter: async (...args: Parameters<typeof recorder.backend.rhi.requestAdapter>) => {
-      const result = await recorder.backend.rhi.requestAdapter(...args);
-      if (!result.ok) return result;
-      const adapter = result.value;
-      return ok(
-        new Proxy(adapter, {
-          get(target, key) {
-            if (key === 'requestDevice')
-              return async (...request: Parameters<typeof adapter.requestDevice>) => {
-                const created = await adapter.requestDevice(...request);
-                if (created.ok) {
-                  native = webgpu._internal_getRawDevice(
-                    recorder.backend.unwrapDeviceForSurface(created.value).unwrap(),
-                  );
-                  expect(native).toBeDefined();
-                  if (native !== undefined) {
-                    native.addEventListener('uncapturederror', (event) =>
-                      gpuErrors.push(event.error.message),
-                    );
-                    const createBuffer = native.createBuffer.bind(native);
-                    native.createBuffer = (descriptor) => {
-                      const buffer = createBuffer(descriptor);
-                      if (descriptor.label === 'visible-surface-observation-readback') {
-                        const mapAsync = buffer.mapAsync.bind(buffer);
-                        buffer.mapAsync = async (...args) => {
-                          await mapAsync(...args);
-                          const pause = onObservationMapped;
-                          onObservationMapped = undefined;
-                          await pause?.();
-                        };
-                      }
-                      return buffer;
-                    };
-                    const temporalViews = new WeakMap<GPUTexture | GPUTextureView, GPUTexture>();
-                    const createTexture = native.createTexture.bind(native);
-                    native.createTexture = (descriptor) => {
-                      const texture = createTexture(descriptor);
-                      if (descriptor.label === 'visible-surface') surface = texture;
-                      if (descriptor.label === 'standard-scene-temporal') {
-                        temporalViews.set(texture, texture);
-                        const createView = texture.createView.bind(texture);
-                        texture.createView = (options) => {
-                          const view = createView(options);
-                          temporalViews.set(view, texture);
-                          return view;
-                        };
-                      }
-                      return texture;
-                    };
-                    const createEncoder = native.createCommandEncoder.bind(native);
-                    native.createCommandEncoder = (options) => {
-                      const encoder = createEncoder(options);
-                      const beginRenderPass = encoder.beginRenderPass.bind(encoder);
-                      encoder.beginRenderPass = (descriptor) => {
-                        for (const attachment of descriptor.colorAttachments) {
-                          if (attachment !== null)
-                            temporal = temporalViews.get(attachment.view) ?? temporal;
-                        }
-                        return beginRenderPass(descriptor);
-                      };
-                      return encoder;
-                    };
-                  }
-                }
-                return created;
-              };
-            const value = Reflect.get(target, key, target);
-            return typeof value === 'function' ? value.bind(target) : value;
-          },
-        }),
-      );
-    },
-  };
+  const recording = recordKernelDevice(null, 'webgpu', (created) => {
+    native = created;
+    surface = undefined;
+    temporal = undefined;
+    created.addEventListener('uncapturederror', (event) => gpuErrors.push(event.error.message));
+    const createBuffer = created.createBuffer.bind(created);
+    created.createBuffer = (descriptor) => {
+      const buffer = createBuffer(descriptor);
+      if (
+        descriptor.label === 'visible-surface-observation-readback' ||
+        descriptor.label === 'kernel.ticket-readback'
+      ) {
+        const mapAsync = buffer.mapAsync.bind(buffer);
+        buffer.mapAsync = async (...args) => {
+          await mapAsync(...args);
+          const pause = onObservationMapped;
+          onObservationMapped = undefined;
+          await pause?.();
+        };
+      }
+      return buffer;
+    };
+    const temporalViews = new WeakMap<GPUTexture | GPUTextureView, GPUTexture>();
+    const createTexture = created.createTexture.bind(created);
+    created.createTexture = (descriptor) => {
+      const texture = createTexture(descriptor);
+      if (descriptor.label === 'visible-surface') surface = texture;
+      if (descriptor.label === 'standard-scene-temporal') {
+        temporalViews.set(texture, texture);
+        const createView = texture.createView.bind(texture);
+        texture.createView = (options) => {
+          const view = createView(options);
+          temporalViews.set(view, texture);
+          return view;
+        };
+      }
+      return texture;
+    };
+    const createEncoder = created.createCommandEncoder.bind(created);
+    created.createCommandEncoder = (options) => {
+      const encoder = createEncoder(options);
+      const beginRenderPass = encoder.beginRenderPass.bind(encoder);
+      encoder.beginRenderPass = (descriptor) => {
+        for (const attachment of descriptor.colorAttachments) {
+          if (attachment !== null) temporal = temporalViews.get(attachment.view) ?? temporal;
+        }
+        return beginRenderPass(descriptor);
+      };
+      return encoder;
+    };
+  });
   const host = renderValue(
     await constructRuntimeRendererHost(
       canvas,
-      { rhi: backend, rhiInstrumentation: instrumentation },
+      { ...recording.options, deviceFaults },
       manifestUrl === undefined ? undefined : { shaderManifestUrl: manifestUrl },
     ),
   );
@@ -488,11 +459,11 @@ export async function verifyVisibleSurfaceReplay(
       world.set(entity, ShadowParticipation, { receive: receiveShadows }).unwrap();
       for (let i = 0; i < 8; i++) await draw();
       renderValue(requestObservation(['visible-surface']));
-      const pending = recorder.captureFrame();
-      (await recorder.frameBoundary()).unwrap();
+      const pending = recording.recorder.captureFrame();
+      (await recording.recorder.frameBoundary()).unwrap();
       const capturedReceipt = await draw(true);
       const temporalLive = await readTemporal(lane);
-      (await recorder.frameBoundary()).unwrap();
+      (await recording.recorder.frameBoundary()).unwrap();
       const captured = (await pending).unwrap();
       await save(`${lane}.rhitape`, compactTape(captured).bytes);
       await save(
@@ -518,10 +489,10 @@ export async function verifyVisibleSurfaceReplay(
         world.set(entity, MeshRenderer, { materials: [solid, cutout] }).unwrap();
         for (let i = 0; i < 4; i++) await draw();
         renderValue(requestObservation(['visible-surface']));
-        const maskPending = recorder.captureFrame();
-        (await recorder.frameBoundary()).unwrap();
+        const maskPending = recording.recorder.captureFrame();
+        (await recording.recorder.frameBoundary()).unwrap();
         const maskReceipt = await draw(true);
-        (await recorder.frameBoundary()).unwrap();
+        (await recording.recorder.frameBoundary()).unwrap();
         await save(`${lane}-masked.rhitape`, compactTape((await maskPending).unwrap()).bytes);
         const maskResult = renderValue(
           await renderer.observe(maskReceipt, { include: ['visible-surface'] }),
@@ -589,8 +560,12 @@ export async function verifyVisibleSurfaceReplay(
             contextRead.bytes.byteOffset,
             contextRead.bytes.byteLength / 4,
           );
+          const contextStride = Math.max(
+            1,
+            Math.round(contexts.length / (read.bytes.byteLength / 16)),
+          );
           for (const pixel of covered)
-            expect(((contexts[pixel] ?? 0) & 0x800000) === 0).toBe(receiveShadows);
+            expect(((contexts[pixel * contextStride] ?? 0) & 0x800000) === 0).toBe(receiveShadows);
           await save(`${lane}-lighting-context.r32uint`, contextRead.bytes);
           if (lane === 'automatic') {
             if (binding?.resourceId == null || addressRead === undefined)
@@ -733,10 +708,10 @@ export async function verifyVisibleSurfaceReplay(
     const occluded = await snapshot('occlusion-hidden');
     expect(occluded.covered).toBeGreaterThan(1000);
     world.set(occluder, Transform, { pos: [20, 0, -2] }).unwrap();
-    const revealCapture = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const revealCapture = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     const revealed = await snapshot('occlusion-reveal');
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     const revealBytes = (await revealCapture).unwrap().bytes;
     await save('occlusion-reveal.rhitape', revealBytes);
     expect(revealed.covered).toBe(unobscured.covered);
@@ -747,10 +722,10 @@ export async function verifyVisibleSurfaceReplay(
     const prior = resolveVisibleSurface(before.surface, 3, 0).unwrap();
     if (prior === undefined) throw new Error('missing prior surface');
     world.set(entity, Instances, { transforms: new Float32Array(identity(0.8)) }).unwrap();
-    const instanceCapture = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const instanceCapture = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     const reduced = await snapshot('instance-removed');
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     await save('instance-removed.rhitape', compactTape((await instanceCapture).unwrap()).bytes);
     expect(reduced.surface.records.length).toBe(64);
     expect(reduced.covered).toBe(before.covered / 2);
@@ -787,11 +762,11 @@ export async function verifyVisibleSurfaceReplay(
       const instanceMoved = await snapshot(`instances-moved-${lane}`);
       expect(instanceMoved.motion[0]).toBeCloseTo(0.2 / (3.95 * Math.tan(Math.PI / 6) * 2), 3);
       expect(instanceMoved.motion[3]).toBe(0);
-      const settledCapture = recorder.captureFrame();
-      (await recorder.frameBoundary()).unwrap();
+      const settledCapture = recording.recorder.captureFrame();
+      (await recording.recorder.frameBoundary()).unwrap();
       const name = `instances-settled-${lane}`;
       const instanceSettled = await snapshot(name);
-      (await recorder.frameBoundary()).unwrap();
+      (await recording.recorder.frameBoundary()).unwrap();
       const bytes = (await settledCapture).unwrap().bytes;
       await save(`${name}.rhitape`, bytes);
       await save(
@@ -819,10 +794,10 @@ export async function verifyVisibleSurfaceReplay(
     world.set(entity, MeshRenderer, { materials: [solid, solid] }).unwrap();
     await draw();
     world.set(camera, Transform, { pos: [0.3, 0, 0] }).unwrap();
-    const motionCapture = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const motionCapture = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     const moved = await snapshot('camera-moved');
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     const motionTapeBytes = (await motionCapture).unwrap().bytes;
     await save('camera-moved.rhitape', motionTapeBytes);
     await verifyTemporalReplay('camera-moved', motionTapeBytes, moved.temporalBytes, save);
@@ -982,10 +957,10 @@ export async function verifyVisibleSurfaceReplay(
     renderValue(await renderer.recover());
     lostNative?.destroy();
     expect(Object.is(native, lostNative)).toBe(false);
-    const recoveryCapture = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const recoveryCapture = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     const cold = await snapshot('recovery-cold');
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     const recoveryBytes = (await recoveryCapture).unwrap().bytes;
     await save('recovery-cold.rhitape', recoveryBytes);
     expect(cold.covered).toBe(reused.covered);
@@ -1041,7 +1016,7 @@ export async function verifyVisibleSurfaceReplay(
     );
     unsubscribe();
     renderValue(await renderer.dispose());
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     native?.destroy();
   }
 }

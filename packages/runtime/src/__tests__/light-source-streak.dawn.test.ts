@@ -10,14 +10,10 @@ import {
   perspective,
   SpotLight,
 } from '@forgeax/engine-render';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
-import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
-import { offscreenCanvas } from './hdr-evidence.fixture';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { testAssets } from './helpers/runtime-assets';
-import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { type LinearImage, readRgba, renderFogFrames } from './translucent-fog.fixture';
 
 /**
@@ -28,7 +24,6 @@ import { type LinearImage, readRgba, renderFogFrames } from './translucent-fog.f
  * camera, by the representative-point specular. The floor is metallic, so
  * every lit pixel is specular.
  */
-const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
 const SIZE = 96;
 const EYE = [0, 1.6, 0] as const;
 const LOOK = [0, 0.2, -8] as const;
@@ -155,12 +150,11 @@ it.each([
     timeout: 180_000,
   },
   async (path, kind) => {
-    const target = offscreenCanvas(SIZE);
-    const built = await constructRuntimeRendererHost(
-      target.canvas,
-      { rhi: webgpu.rhi },
-      { shaderManifestUrl: manifestUrl },
-    );
+    const built = await createKernelCompatRenderer(null, {
+      width: SIZE,
+      height: SIZE,
+      outputFormat: 'rgba8unorm',
+    });
     if (!built.ok) throw new Error(JSON.stringify(built.error));
     const host = built.value;
     try {
@@ -188,7 +182,6 @@ it.each([
       expect(tube.bottom, summary).toBeGreaterThan(point.bottom);
     } finally {
       host.renderer.dispose();
-      target.destroy();
     }
   },
 );

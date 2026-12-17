@@ -18,10 +18,7 @@
 // the smoke feeds viewport coordinates straight in.
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 
-import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import { readShaderManifestText } from '../../../../scripts/lib/shader-manifest.mjs';
 
 const SMOKE_DURATION_MS = Number.parseInt(process.env.SMOKE_DURATION_MS ?? '5000', 10);
 const SMOKE_MIN_FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
@@ -36,7 +33,7 @@ const HEIGHT = 150;
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(`[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
@@ -116,9 +113,9 @@ const mockCanvas = {
 // --- 3. Drive engine ECS path ---
 
   const { World } = await import('@forgeax/engine-ecs');
-  const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+  const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
   const { createBoxGeometry } = await import('@forgeax/engine-geometry');
-  const { pick } = await import('@forgeax/engine-picking');
+  const { pick } = await import('@forgeax/engine-runtime/picking');
 const { Materials } = await import('@forgeax/engine-render');
   const {
     Camera,
@@ -129,17 +126,10 @@ const { Materials } = await import('@forgeax/engine-render');
   } = await import('@forgeax/engine-render');
   const { propagateTransforms, Transform } = await import('@forgeax/engine-scene');
 
-const here = dirname(fileURLToPath(import.meta.url));
-const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');
-const MANIFEST_URL = URL.createObjectURL(
-  new Blob([readShaderManifestText(MANIFEST_PATH)], { type: 'application/json' }),
-);
-process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
-
 let renderer;
 let assets;
 try {
-  const constructed = await constructRuntimeRendererHost(mockCanvas, {}, { shaderManifestUrl: MANIFEST_URL });
+  const constructed = await createKernelCompatRenderer(mockCanvas);
   if (!constructed.ok) throw constructed.error;
   renderer = constructed.value.renderer;
   assets = constructed.value.assets;
@@ -222,7 +212,7 @@ console.log(`[picking] cornerMiss=${cornerMiss === undefined ? 'undefined' : `en
 
 // --- 7. M18 live vertex recovery contract ---
 
-const { pickVertex, pickVertexOnEntity } = await import('@forgeax/engine-picking');
+const { pickVertex, pickVertexOnEntity } = await import('@forgeax/engine-runtime/picking');
 const centerX = WIDTH / 2;
 const centerY = HEIGHT / 2;
 const m18Failures = [];

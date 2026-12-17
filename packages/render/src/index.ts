@@ -33,6 +33,7 @@ export type {
   LodOcclusionReceiptViewObservation,
   LodOcclusionReceiptViewState,
 } from './inspection-types';
+
 // @forgeax/engine-render — AI-facing render vocabulary.
 //
 // The root is deliberately small: ECS render components, grouped closed
@@ -41,6 +42,7 @@ export type {
 // implementations, builtin feature factories, and diagnostic class names are
 // owner-local implementation details.
 
+export { BARREL_DISTORTION_WGSL_COORDINATE } from '@forgeax/engine-shader';
 export {
   ClippingContractError,
   type ClippingOptions,
@@ -49,8 +51,7 @@ export {
   normalizeClippingPlanes,
   withClipping,
 } from '@forgeax/engine-types';
-export type { RhiBackendInstrumentation } from './assembly/backend-contract';
-export { validateRenderProfile } from './assembly/renderer-facade.js';
+export { validateRenderProfile } from './assembly/renderer-profile.js';
 export * from './assets/asset-decoders.js';
 export * from './bake-data.js';
 export {
@@ -65,6 +66,11 @@ export {
   mapSceneToDisplay,
   mapSceneUvToDisplayUv,
 } from './barrel-distortion.js';
+export {
+  type AsymmetricFovTangents,
+  asymmetricPerspectiveReverseZ,
+  cameraLensProjection,
+} from './camera-projection.js';
 export type { CapsuleShadowInspection } from './capsule-shadow/inspection.js';
 export type {
   CapsuleShadowFallbackReason,
@@ -82,11 +88,7 @@ export { buildPlanarReflectionView, type PlanarReflectionViewInput } from './cap
 export { CLOUD_LAYER_FEATURE_IDENTITY } from './cloud/contracts.js';
 export { type ExtractedCloudLayer, extractStandardCloudLayer } from './cloud/extract.js';
 export * from './cloud/inspection.js';
-export {
-  type CloudShadowProjection,
-  createCloudShadowProjection,
-  projectCloudShadowUv,
-} from './cloud/lighting/shadow.js';
+export type { CloudShadowProjection } from './cloud/lighting/shadow.js';
 export * from './components/ambient-occlusion.js';
 export { Atmosphere } from './components/atmosphere.js';
 export * from './components/barrel-distortion.js';
@@ -127,6 +129,7 @@ export {
   CAMERA_EXPOSURE_MODE_AUTO,
   CAMERA_EXPOSURE_MODE_AUTO_UE,
   CAMERA_EXPOSURE_MODE_MANUAL,
+  CAMERA_PROJECTION_ASYMMETRIC_FOV,
   CAMERA_PROJECTION_ORTHOGRAPHIC,
   CAMERA_PROJECTION_PERSPECTIVE,
   CAMERA_TEMPERATURE_MAX,
@@ -171,8 +174,23 @@ export { Instances, type InstancesData } from './components/instances.js';
 export { Layer } from './components/layer.js';
 export * from './components/lens-effects.js';
 export * from './components/lens-flare.js';
+export {
+  DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS,
+  LIGHT_FUNCTION_UV_MODE_VALUE,
+  LightFunction,
+  type LightFunctionAtlasDebugPreviewLayout,
+  LightFunctionAtlasSettings,
+  type LightFunctionAtlasSettingsData,
+  type LightFunctionAtlasSettingsPatch,
+  type LightFunctionAtlasSlotAssignment,
+  type LightFunctionAtlasSlotResolution,
+  LightFunctionAtlasStats,
+  type LightFunctionAtlasStatsData,
+  readLightFunctionAtlasSettings,
+  readLightFunctionAtlasStats,
+  setLightFunctionAtlasSettings,
+} from './components/light-function.js';
 export * from './components/light-helpers.js';
-export { LightProbe } from './components/light-probe.js';
 export {
   LIGHT_SHAFTS_BOUNDS,
   LightShafts,
@@ -208,8 +226,7 @@ export { SortKey } from './components/sort-key.js';
 export { SpotLight } from './components/spot-light.js';
 export * from './components/visibility.js';
 export { ProjectedDecal, ProjectedDecalInvalidError } from './decals/component';
-export { Cloth, clothPoseWriter, SoftBody, softBodyPoseWriter } from './deformation/component';
-export { createClothFeature, createSoftBodyFeature } from './deformation/feature';
+export { clothPoseWriter, fleshPoseWriter } from './deformation/component';
 export {
   installRenderAblationDevtools,
   parseRenderAblation,
@@ -256,7 +273,6 @@ export * from './errors/cloud.js';
 export * from './errors/component-validation';
 // Public structured operation failure union. Concrete error classes stay
 // behind the Renderer Result/event boundary.
-export * from './errors/gpu-driven';
 export type {
   BarrelDistortionInvalidParameterDetail,
   DynamicResolutionError,
@@ -266,6 +282,7 @@ export type {
   ExternalTextureStateInvalidReason,
   FramebufferSnapshotFailedDetail,
   FramebufferSnapshotFailureReason,
+  MaterialDomainMismatchDetail,
   MaterialSampledTextureBudgetExceededDetail,
   ReflectionProbeBudgetExceededDetail,
   RenderError,
@@ -294,6 +311,7 @@ export {
   LensEffectsInvalidParameterError,
   LensFlareInvalidParameterError,
   LightShaftsInvalidParameterError,
+  MaterialDomainMismatchError,
   MaterialSampledTextureBudgetExceededError,
   OwnerStageFailedError,
   RendererOperationError,
@@ -301,7 +319,6 @@ export {
   TaaCapsInsufficientError,
   VolumeOwnerBudgetExceededError,
 } from './errors/render.js';
-export * from './examples/single-layer-medium-surface.js';
 export type {
   EnvironmentFrame,
   EnvironmentSource,
@@ -313,14 +330,6 @@ export {
   type VisibilityResolution,
   type VisibilitySnapshot,
 } from './extract/visibility.js';
-export {
-  BARREL_DISTORTION_FEATURE_IDENTITY,
-  BARREL_DISTORTION_POST_PROCESS_ID,
-  BARREL_DISTORTION_WGSL,
-  BARREL_DISTORTION_WGSL_COORDINATE,
-  type BarrelDistortionFeatureFrame,
-  createBarrelDistortionRenderFeature,
-} from './features/barrel-distortion.js';
 export {
   DEFAULT_DEPTH_OF_FIELD_PARAMS,
   DEPTH_OF_FIELD_PARAMS_BYTE_SIZE,
@@ -417,47 +426,54 @@ export type {
   RenderFeatureViewContext,
 } from './features/types.js';
 export { glyphTextGeometry } from './glyph-geometry';
-export * from './ibl/kernel-cache.js';
 export type {
-  BarrelDistortionInspection,
-  BloomInspection,
-  DepthOfFieldInspection,
-  DepthOfFieldInspectionStatus,
-  FrameCacheCounters,
-  GpuDrivenLane,
-  GpuDrivenLaneReason,
-  GpuDrivenLaneSummary,
-  GpuDrivenPreparationFailureInspection,
-  GpuDrivenProductionInspection,
-  GpuDrivenStructureMetrics,
-  LightInspection,
-  LodOcclusionInspection,
-  MaterialTextureSourceInspection,
-  MotionBlurExecutionPass,
-  MotionBlurExecutionReceipt,
-  MotionBlurInspection,
-  MotionBlurInspectionLane,
-  MotionBlurInspectionStatus,
-  ReflectionFallbackFailureStage,
-  ReflectionFallbackInspection,
-  ReflectionFallbackReadbackReceipt,
-  ReflectionFallbackReceipt,
-  ReflectionFallbackRecoveryAction,
-  ReflectionProbeInspection,
-  ReflectionProbeSelectionInspection,
-  RenderFeatureGraphInspection,
-  RenderFeatureHostInspection,
-  RenderFrameCacheInspection,
-  ShadowCacheStatistics,
-  ShadowRasterInspection,
-  ShadowRasterViewInspection,
-  ShadowViewIdentity,
-  ShadowViewInvalidationReason,
-  ShadowViewKind,
-  ShadowWorkloadCommands,
-  ShadowWorkloadObservation,
-  ShadowWorkloadPass,
-  TransmissionInspection,
+  RenderGraphGenerationAllocationInspection,
+  RenderGraphResourceAllocationInspection,
+} from './graph-types.js';
+export {
+  type BarrelDistortionInspection,
+  type BloomInspection,
+  type DepthOfFieldInspection,
+  type DepthOfFieldInspectionStatus,
+  type FrameCacheCounters,
+  type GiDiagnostics,
+  type GiEffectiveMode,
+  type GiFallbackReason,
+  type GiRequestedMode,
+  type GpuDrivenLane,
+  type GpuDrivenLaneReason,
+  type GpuDrivenLaneSummary,
+  type GpuDrivenProductionInspection,
+  type GpuDrivenStructureMetrics,
+  type LightInspection,
+  type LodOcclusionInspection,
+  LUMEN_HWRT_FEATURE_IDENTITY,
+  type MaterialTextureSourceInspection,
+  type MotionBlurExecutionPass,
+  type MotionBlurExecutionReceipt,
+  type MotionBlurInspection,
+  type MotionBlurInspectionLane,
+  type MotionBlurInspectionStatus,
+  type ReflectionFallbackFailureStage,
+  type ReflectionFallbackInspection,
+  type ReflectionFallbackReadbackReceipt,
+  type ReflectionFallbackReceipt,
+  type ReflectionFallbackRecoveryAction,
+  type ReflectionProbeInspection,
+  type ReflectionProbeSelectionInspection,
+  type RenderFeatureGraphInspection,
+  type RenderFeatureHostInspection,
+  type RenderFrameCacheInspection,
+  type ShadowCacheStatistics,
+  type ShadowRasterInspection,
+  type ShadowRasterViewInspection,
+  type ShadowViewIdentity,
+  type ShadowViewInvalidationReason,
+  type ShadowViewKind,
+  type ShadowWorkloadCommands,
+  type ShadowWorkloadObservation,
+  type ShadowWorkloadPass,
+  type TransmissionInspection,
 } from './inspection-types.js';
 export {
   type InstanceBackendKind,
@@ -470,7 +486,11 @@ export {
   type InstanceSubmissionLane,
   InstanceTransformsError,
 } from './instances';
-export { describeMaterial, type PostProcessMaterialOptions } from './material-domains.js';
+export {
+  describeMaterial,
+  type LightFunctionMaterialOptions,
+  type PostProcessMaterialOptions,
+} from './material-domains.js';
 export { MaterialResource } from './material-resource';
 export * from './material-sampled-texture-budget';
 export {
@@ -500,6 +520,8 @@ export {
 } from './mesh-material-bindings.js';
 export {
   classifyOitDraw,
+  OIT_ACCUMULATE_PASS,
+  OIT_COMPOSITE_PASS,
   OIT_INELIGIBLE_REASONS,
   type OitDrawEligibility,
   type OitIneligibleReason,
@@ -518,12 +540,6 @@ export {
 } from './output-color-space.js';
 export type { DynamicResolutionInspection } from './pipeline/dynamic-resolution';
 export type { RenderExtent } from './pipeline/render-extent.js';
-export type {
-  StandardAmbientOcclusionInspection,
-  StandardClusterTransportInspection,
-  StandardLightingInspection,
-  StandardNoLocalLightingInspection,
-} from './pipeline/standard-lighting/inspection.js';
 export type {
   AutoExposureCapabilityUnavailableDetail,
   AutoExposureError,
@@ -555,26 +571,13 @@ export type {
 // pipeline helpers remain behind the package boundary.
 export {
   DEFAULT_STANDARD_PROFILE,
-  type StandardBakedDiffuseGi,
-  type StandardCardCapture,
-  type StandardDiffuseGi,
-  type StandardExactDiffuseGi,
-  type StandardGlobalSdfRegion,
-  type StandardIrradianceField,
-  type StandardIrradianceFieldGi,
-  type StandardProbeClipmap,
-  type StandardProbeGlobal,
-  type StandardProbePlacement,
-  type StandardProbePlacementSeed,
-  type StandardScreenProbeGi,
-  type StandardScreenProbes,
+  type StandardGiLumenMode,
+  type StandardGiProfile,
+  type StandardLumenHwrtGi,
   type StandardVolumetricFogProfile,
   type StandardVolumetricFogQuality,
+  XR_MOBILE_FORWARD_PROFILE,
 } from './pipeline/standard-profile.js';
-export {
-  OIT_ACCUMULATE_PASS,
-  OIT_COMPOSITE_PASS,
-} from './pipeline/standard-transparency.js';
 export { renderComponentsPlugin } from './plugin.js';
 export {
   inspectPointShadow,
@@ -593,6 +596,10 @@ export {
   type RenderPublicationIdentity,
 } from './publication/contract';
 export { createRenderPublisher, type RenderPublicationCandidate } from './publication/publisher';
+export type {
+  InstallReceivedWorldSystems,
+  ReceivedWorldSystems,
+} from './publication/received-scene';
 export {
   type RenderPublicationMessage,
   type RenderPublicationSide,
@@ -617,18 +624,12 @@ export {
   textureMipSkipForQuality,
   validateRenderQualityLimits,
 } from './quality.js';
-export * from './raytracing/diffuse-gi-tier.js';
 export {
-  IRRADIANCE_VOLUME_KIND,
-  type IrradianceVolume,
-  type IrradianceVolumeError,
-  type IrradianceVolumeErrorCode,
-  irradianceVolumeContribution,
-  irradianceVolumeKind,
-  validateIrradianceVolume,
-} from './raytracing/irradiance-volume.js';
-export type { BakedFieldInspection } from './raytracing/renderer-baked-field.js';
-export { resolveVisibleSurface, type VisibleSurfaceIdentity } from './raytracing/visible-surface';
+  resolveVisibleSurface,
+  type VisibleSurfaceIdentity,
+  type VisibleSurfaceProjection,
+  type VisibleSurfaceSource,
+} from './raytracing/visible-surface.js';
 /**
  * Public bounded GPU pass facts. Use the single `gpuPassTiming` opt-in,
  * `draw()` receipt, and `observe(receipt, { include: ['timings'] })` route.
@@ -654,11 +655,6 @@ export type {
   GpuPassTimingUnmeasuredEntry,
 } from './record/gpu-pass-timing/index.js';
 export * from './record/gpu-pass-timing/sky-summary.js';
-// Runtime contract: leases, frame receipts, detached inspection, profile,
-// lifecycle state, and the single renderer event stream.
-export * from './reflection/filter.js';
-export * from './reflection/gpu-table.js';
-export * from './reflection/inspection.js';
 export {
   admitReflectionProbe,
   DEFAULT_REFLECTION_PROBE_LIMITS,
@@ -667,8 +663,6 @@ export {
   type ReflectionProbeAdmissionLimits,
   type ReflectionProbeFact,
   type ReflectionProbeInput,
-  ReflectionProbeProjection,
-  type ReflectionProbeProjectionSnapshot,
   type ReflectionProbeSelection,
   type ReflectionProbeSelectionResult,
   type SkylightSelection,
@@ -781,9 +775,14 @@ export {
   projectSsrSpatialInspection,
   serializeSsrSpatialInspection,
 } from './ssr/inspection.js';
+export type {
+  StandardAmbientOcclusionInspection,
+  StandardClusterTransportInspection,
+  StandardLightingInspection,
+  StandardNoLocalLightingInspection,
+} from './standard-lighting-inspection.js';
 export * from './surface/dynamic-input.js';
 export { publishSurfaceDynamicInput, surfaceDynamicInputOf } from './surface/frame-source';
-export * from './surface/gpu-driven.js';
 export type { SurfaceGpuIndirectParameters } from './surface/submission-observation.js';
 export { getActiveCamera, setActiveCamera } from './systems/active-camera.js';
 export type {
@@ -853,7 +852,6 @@ export {
   isExternalTextureSource,
 } from './textures/external-texture';
 export { tilemapGeometry } from './tilemap-geometry';
-export * from './transmission/single-layer-medium.js';
 export type { ViewportHitRequest, ViewportHitResult } from './viewport-hit';
 export {
   defaultViewportOutputInspection,
@@ -894,22 +892,14 @@ export {
   volumetricFogImportance,
 } from './volume/extract.js';
 export * from './volume/inspection.js';
-export {
-  inspectWaterRenderCapabilities,
-  type WaterRenderCapabilities,
-  type WaterRenderGraphInspection,
-} from './water/capabilities.js';
-export {
-  createWaterFluidFeature,
-  WATER_ADVANCED_FEATURE_IDENTITY,
-  type WaterFluidFeatureOptions,
-} from './water/fluid-feature';
-export type { WaterFluidFoamOptions } from './water/fluid-foam';
-export { waterGerstnerSurfaceBindings } from './water/surface-source.js';
-export {
-  createWaterInfoFeature,
-  type WaterInfoDescriptorRow,
-  type WaterInfoFramePublication,
-  waterInfoDescriptorRow,
-  waterInfoFramePublication,
-} from './water/water-info-feature.js';
+export type {
+  WaterFluidDescriptorInspection,
+  WaterGraphPassAccess,
+  WaterGraphPassInspection,
+  WaterGraphResourceDescriptor,
+  WaterGraphResourceInspection,
+  WaterInfoDescriptorInspection,
+  WaterInfoPublicationInspection,
+  WaterInfoSourceAvailability,
+  WaterRenderGraphInspection,
+} from './water-inspection.js';

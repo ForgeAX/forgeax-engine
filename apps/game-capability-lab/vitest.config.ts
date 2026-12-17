@@ -19,6 +19,7 @@ export default defineProject({
       '__tests__/target-relay.test.ts',
       '__tests__/gameplay-state.test.ts',
       '__tests__/video-texture-panel.test.ts',
+      '__tests__/world-score-text.test.ts',
       '__tests__/gameplay-aim.test.ts',
       '__tests__/gameplay-input.integration.test.ts',
       '__tests__/counterattack.test.ts',

@@ -18,16 +18,10 @@ export const monorepoRoot = resolve(appRoot, '..', '..', '..');
 export const shaderSourceDir = resolve(monorepoRoot, 'packages/shader/src');
 
 /**
- * Install the Node `navigator.gpu`: dawn.node by default, or the native wgpu GPU with
- * hardware Ray Query when `FORGEAX_WEBGPU_NODE=wgpu-native`
- * (`FORGEAX_WGPU_NATIVE_RAY_QUERY=off` withholds Ray Query on that same device).
+ * Install the Node `navigator.gpu` via upstream Dawn (`dawn.node`).
  */
 export async function installDawn() {
-  if (process.env.FORGEAX_WEBGPU_NODE === 'wgpu-native') {
-    const { installNavigatorGpu } = await import('@forgeax/engine-rhi-wgpu-native');
-    return installNavigatorGpu().unwrap();
-  }
-  const { create, globals } = await import('@forgeax/engine-dawn-node');
+  const { create, globals } = await import('upstream-webgpu');
   Object.assign(globalThis, globals);
   if (!globalThis.navigator)
     Object.defineProperty(globalThis, 'navigator', {
@@ -226,8 +220,8 @@ export function hdrToRgb(observation, width, height) {
 
 /**
  * One ordinary Renderer over a procedural or caller-spawned World. With
- * `capture`, the RHI Debug recorder wraps the backend exactly as App does for
- * FORGEAX_ENGINE_RHI_DEBUG=1, and `recorder` drives one-frame tapes. `onDevice` sees the
+ * `capture`, the RHI Debug recorder attaches to the renderer's own device and `recorder`
+ * drives one-frame tapes. `onDevice` sees the
  * native device at canvas configuration, before the Renderer allocates resources.
  */
 export async function createGiRenderer({
@@ -238,46 +232,33 @@ export async function createGiRenderer({
   maxPasses = 2048,
   onDevice = () => {},
 }) {
-  const { constructRuntimeRendererHost } = await import(
-    '@forgeax/engine-runtime/internal/renderer-host'
-  );
+  const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
   const errors = [];
   const canvas = createCanvas(width, height, (device) => {
     device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
     onDevice(device);
   });
-  let recorder;
-  const rhiOptions = {};
-  if (capture) {
-    const webgpu = await import('@forgeax/engine-rhi-webgpu');
-    const { attachRecorder } = await import('@forgeax/engine-rhi-debug');
-    recorder = attachRecorder({
-      rhi: webgpu.rhi,
-      createShaderModule: webgpu.createShaderModule,
-      createShaderModuleImmediate: webgpu.createShaderModuleImmediate,
-    }).unwrap();
-    rhiOptions.rhi = recorder.backend.rhi;
-    rhiOptions.rhiInstrumentation = {
-      resolveSurfaceDevice: (device) => recorder.backend.unwrapDeviceForSurface(device),
-      onFrameBoundary: () => void recorder.frameBoundary(),
-      onDeviceLost: () => recorder.deviceLost(),
-    };
-  }
-  const constructed = await constructRuntimeRendererHost(
-    canvas,
-    {
-      ...rhiOptions,
-      ...(timing ? { gpuPassTiming: { maxPassesPerFrame: maxPasses } } : {}),
-    },
-    { shaderManifestUrl: await engineManifestUrl() },
-  );
+  const recording = capture
+    ? (await import('@forgeax/engine-rhi-debug')).kernelDeviceRecorder()
+    : undefined;
+  const constructed = await createKernelCompatRenderer(canvas, {
+      ...(recording === undefined
+        ? {}
+        : {
+            gpuDeviceObserver: {
+              deviceCreated: recording.observer.deviceCreated,
+              frameSubmitted: () => void recording.recorder.frameBoundary(),
+              deviceRetired: () => recording.recorder.deviceLost(),
+            },
+          }),
+      ...(timing ? { gpuPassTiming: { maxPassesPerFrame: maxPasses } } : {}), bundler: { shaderManifestUrl: await engineManifestUrl() } });
   if (!constructed.ok)
     throw new Error(`renderer bootstrap failed: ${JSON.stringify(constructed.error)}`);
   const { renderer, assets } = constructed.value;
   renderer.subscribe((event) => {
     if (event.kind === 'error') errors.push(event.error);
   });
-  return { renderer, assets, canvas, errors, recorder };
+  return { renderer, assets, canvas, errors, recorder: recording?.recorder };
 }
 
 /** Read the presentation texture the last frame wrote, tightly packed RGBA8. */
@@ -320,8 +301,7 @@ export function summarizeTimings(frames) {
       byPass.set(pass.passName, list);
     }
   const passes = [...byPass].map(([name, ms]) => ({ name, ms: median(ms), frames: ms.length }));
-  const isGi = (name) =>
-    /ray|diffuse-gi|diffuse_gi|irradiance|probe|reconstruct|baked-field/i.test(name);
+  const isGi = (name) => /lumen|ray|gi/i.test(name);
   const intervals = complete.map(({ frame }) => {
     const summary = (passes) => {
       const result = summarizeGpuPassTimingIntervals(passes, frame.timestampPeriodNanoseconds);
@@ -407,7 +387,7 @@ export async function publishMaterials(world, assets, cooked) {
 }
 
 export function directProfile(original) {
-  const { diffuseGi: _previous, ...profile } = original;
+  const { gi: _previous, ...profile } = original;
   return {
     ...profile,
     renderPath: 'deferred',
@@ -415,6 +395,7 @@ export function directProfile(original) {
     ambientOcclusion: { enabled: false },
     pbr: true,
     visibleSurface: true,
+    gi: { mode: 'off' },
   };
 }
 
@@ -433,17 +414,8 @@ export async function createFrameDriver({ renderer, world, lease }) {
     if (!observed.ok) throw new Error(`observe failed: ${JSON.stringify(observed.error)}`);
     return { receipt, observed: observed.value };
   };
-  const settle = async (timeoutMs = 180000) => {
-    const started = performance.now();
-    while (performance.now() - started < timeoutMs) {
-      await draw();
-      const state = renderer.inspect().diffuseGi;
-      if (state === undefined) return;
-      if (state.state === 'failed') throw new Error(`diffuse GI failed: ${JSON.stringify(state)}`);
-      if (state.state === 'ready' && state.submittedFrames > 0) return;
-      await new Promise((r) => setTimeout(r, 0));
-    }
-    throw new Error(`diffuse GI did not settle: ${JSON.stringify(renderer.inspect().diffuseGi)}`);
+  const settle = async () => {
+    await draw();
   };
   return { draw, observe, settle };
 }

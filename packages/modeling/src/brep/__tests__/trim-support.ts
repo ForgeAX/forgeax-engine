@@ -1,8 +1,8 @@
 import type { ModelingError } from '../../errors';
 import { interpolate, type NurbsCurve, type NurbsSurface } from '../../nurbs';
-import { type LoopEdge, ShapeAssembler } from '../assembler';
 import type { Frame, PCurve, Shape } from '../types';
 import { cross3, type P3 } from '../vec';
+import { type LoopEdge, ShapeAssembler } from './helpers/assembler';
 
 type Tup3 = [number, number, number];
 const asTuple = (p: P3): Tup3 => [p[0], p[1], p[2]];

@@ -1,7 +1,7 @@
 import { createMaterialArtifactDigest, serializeCookedMaterialRecord } from '@forgeax/engine-pack';
-import { ok } from '@forgeax/engine-rhi';
 import { ShaderRegistry, type ShaderRegistryDevice } from '@forgeax/engine-shader';
 import type { MaterialAsset, MaterialParameter } from '@forgeax/engine-types';
+import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { AssetRegistry } from '../asset-registry.js';
 import { runtimeAssets } from '../internal/runtime-assets.js';

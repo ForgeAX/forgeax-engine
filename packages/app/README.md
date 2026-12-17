@@ -1,5 +1,22 @@
 # @forgeax/engine-app
 
+## Contract
+
+- **Owns** the frame loop and the execution layout: it drives a World and a Renderer on
+  the main thread or in Engine and Render Workers, admits frames and reports their
+  progress. `createApp(canvas, options, bundler)` from `./browser` is the browser entry;
+  `.` is host-neutral and takes native host facts from the caller.
+- **Lifecycle**: `start()`, `pause()`, `stepFrame(dt)` and `stop()` return a `Result`.
+  `app.execution.report()` is the current frame, Worker and fault state.
+  `app.execution.inspectRenderer({ fields })` reads renderer facts from whichever thread
+  owns the Renderer.
+- **Entries** are the `exports` of [package.json](package.json): `.`, `./browser`,
+  `./configuration`, `./host-adapter` and `./texture-view`; `./internal` serves other
+  Engine packages. Games import through `@forgeax/engine`.
+- **Below** are topic notes in the order they were added, not a reading order. Start from
+  [Frame-loop responsibility](#frame-loop-responsibility),
+  [Worker execution](#worker-execution) and [Level streaming](#level-streaming).
+
 When an Engine Worker stops on a gameplay system error, the Host exposes
 `app-system-update-failed` with the qualified system name and original cause.
 The World remains poisoned after a possible partial write and must be rebuilt
@@ -110,6 +127,18 @@ and Render participation. Use the separate `picture` when the execution route
 reports a completed selection frame. On shutdown, outstanding requests settle
 and the App drains its Level owners before destroying their asset context.
 
+Only a request changes what participates. When the Renderer's Views change, an
+active Level with a valid source stays `active`, with its rows and its
+collision in place, while its View preparation is made again; `current` is
+`false` until that completes. A Level whose source is no longer valid retires
+and is prepared from the start.
+
+`level.prioritize(n)` orders the preparation and retirement work of Levels
+against each other: the lowest number runs first. Levels start at 0.
+`levels.exchangeVisual({ show, hide })` replaces prepared Levels with active
+ones at one participation boundary. Exchanges that arrive together run in
+arrival order, one boundary each, and a Level takes part in one at a time.
+
 The initial content contract covers cooked static Scene assets with supported
 opaque or masked rendering and the existing Rapier3D static shapes. Scene
 source, actual Renderer-native demand, and required colliders qualify together.
@@ -121,33 +150,141 @@ rebuild, the new gameplay plugin instance creates its own Level handles.
 
 ### World streaming
 
-Use `createWorldStreaming(levels, { grid, cells })` in the World realm. Each
-Cell identifies cooked Scene content by GUID and describes its conservative
-XZ bounds, participation role, and optional layer or visual replacement group.
-The runtime builds the paged index incrementally from these records. The
-alternative `scene` input partitions a static keyed Scene with per-entity
-placement metadata. It groups parents and declared hard references and
-publishes a derived Scene through the realm's Runtime Pack producer when
-selected. Binary assets follow their existing references and load paths.
+A streamed world is cooked at build time from one ordinary Scene and opened at
+run time by the GUID of its manifest.
 
-The game submits spatial demand with `setSource` and advances the streamer
-with `step()` during World updates. A source specifies its position,
-preparation and active radii, and can specialize its coverage for visuals
-or collision. An unresolved query retains its previous complete selection.
-Overlapping sources for the same Cell share a Level. `setLayer` controls
-semantic participation.
+```ts
+// In a Pack build (`*.pack.ts`): the cook returns assets by source key.
+import { cookWorld } from '@forgeax/engine-app/world-cook';
 
-A visual replacement group has one proxy and one or more detail Cells. Its
-current representation continues until the whole next representation is
-prepared. The App submits the group exchange at one participation boundary
-and a split Renderer confirms the same completed frame for the members.
+const cooked = cookWorld({
+  packageId,
+  scene: authoredWorld,
+  resolve: (guid) => assetsByGuid.get(guid),
+  cellSize: 64,
+  detail: { activeRadius: 150, preparedRadius: 300, hysteresis: 40 },
+  proxies: {
+    activeRadius: 4000,
+    preparedRadius: 4500,
+    scenes: { town: { scene: townProxy, region: [0, 0, 512, 512] } },
+  },
+  limits: { cellBytes: 32 << 20, cellEntities: 20_000 },
+}).unwrap();
+return { ...otherOutputs, ...cooked.outputs };
+```
 
-Read `inspectEntry(source, point)` immediately before entering at a fixed
-step. It checks the source's latest resolved selection and actual static
-collision participation around the point. The game can also test the shape
-at the destination. Retain a temporary destination source until the regular
-player source has taken over that point. Close the streamer to cancel
-unpublished work and request retirement of its Levels.
+```ts
+// In the game: stream it around every StreamingAnchor.
+import { StreamingAnchor, worldStreamingPlugin } from '@forgeax/engine-app';
+
+const streaming = worldStreamingPlugin({ world: worldGuid, contentByteBudget: 512 << 20 });
+world.addComponent(camera, { component: StreamingAnchor, data: {} });
+```
+
+The cook divides the Scene by its root entities. A root and everything
+parented under it stay together, and so do roots that refer to each other
+through a field named in `entityReferences` (`ChildOf.parent` always counts).
+Their bounds come from mesh bounds, `Instances` transforms, collider shapes and
+nested Scenes; an entity's own origin counts only when its group places nothing
+else. Static content goes to a grid level by its size (`cellSize * 2^level`
+covers its larger ground extent) and to the cell under its bounds centre.
+Content wider than the highest level (`maxLevel`, default 4), roots without a
+`Transform` and roots `persistent` selects go to one Scene that stays loaded
+with the world. A trimesh collider wider than a cell is divided: each triangle
+goes to the level-0 cell under its centroid as a collision-only mesh, and the
+entity keeps what it draws.
+
+A root group is a gameplay object when any entity carries `WorldObject`, a
+component outside the static Level vocabulary, a non-static `RigidBody`,
+non-static `Mobility`, a sensor, or a material static streaming refuses. Objects
+go to the level-0 cell under them, in that cell's object Scene, and their roots
+carry `WorldObject { id }`: the key of the group's first root.
+
+Objects are kept across streaming. A point is supported when every detail cell
+whose bounds hold it is active (a proxy supports nothing). An object is placed
+only on supported ground. When a cell under it is about to leave, or it moves
+onto ground that is not supported, its state is collected with
+`rootsToSceneAsset` into a record and it is removed; the record waits for that
+cell and is placed again, as a new entity, once its ground is supported. An
+object the game despawns stays destroyed. Every object of a cell's object Scene
+keeps that Scene's assets loaded while it is placed.
+
+```ts
+// In a plugin with `inject: ['worldStreaming']`:
+const world = ctx.worldStreaming;
+await world.settle([x - 32, z - 32, x + 32, z + 32]); // behind a covered screen
+const id = world.adopt(spawnedRoot).unwrap(); // a runtime spawn becomes 'spawn/<n>'
+const save = world.snapshot(); // JSON: records, destroyed ids, the spawn count
+world.restore(save).unwrap();
+```
+
+`ready(region)` holds when every detail cell over the ground rectangle is
+active and drawn and every object that belongs there is placed; `settle`
+resolves `true` once it does, or `false` if the world closes first. Only
+cells near an anchor become active, so move an anchor there first.
+`snapshot()` lists every object that has left its authored state; objects not
+listed come back as authored. `restore` removes the placed objects and places
+the snapshot's. `adopt` makes a root entity the game spawned an object; its
+assets stay the game's to keep loaded. `inspect().objects` counts placed,
+waiting and destroyed objects.
+
+Each authored proxy becomes a cell on its own layer. A detail cell whose bounds
+centre lies over a proxy's `region` (default: the ground under the proxy
+Scene) replaces it. The manifest lists every cell's bounds and the weight of
+every asset any cell holds, so streaming never loads a cell to learn its place
+or its size. Identical input gives identical output, byte for byte; a cell over
+a limit fails the cook with the cell and the measured value.
+
+A cell's distance is measured from the nearest anchor to its bounds. A cell is
+made `active` at or inside its layer's `activeRadius` and kept `prepared` at or
+inside `preparedRadius`; it keeps either state for a further `hysteresis`
+meters after leaving. Cells beyond that unload.
+
+`maxPreparing` bounds the cells loading at once and admits the nearest first.
+`maxActivationsPerUpdate` bounds the prepared cells shown per update. Level
+work follows the same order through `Level.prioritize`: cells that must show
+come first, nearest first, then cells that are leaving, then cells that are
+only kept prepared.
+
+A cell whose Level fails is reported in `cell(id).failure` and tried again
+while it stays wanted: after half a second, then after twice as long each
+time, up to thirty seconds. `cell(id).attempts` counts the failures since the
+cell last succeeded, and `inspect().failed` the cells waiting to be tried.
+Leaving range forgets the failure. The manifest, the persistent Scene and a
+cell's object Scene are retried the same way; `inspect().manifest` is present
+until the world is open.
+
+`contentByteBudget` bounds the bytes of cell assets the world keeps, by the
+manifest's weights (the binary buffers of each asset's payload, as the cook
+measured them). An asset several kept cells hold counts once. Cells that must
+be active, or are held for a group swap, always stay; `inspect().budget`
+reports `overBudget` when they alone exceed the limit. Cells that are only kept
+prepared stay nearest first while what they add fits, and the rest are not
+loaded, or are unloaded, and marked `cell(id).evicted`; they return when they
+fit or must be shown. `inspect().evictions` counts loaded cells unloaded this
+way. Because every weight is known before loading, a first visit stays inside
+the budget.
+
+Cells that replace the same proxy form its replacement group. When any of them
+comes inside its active radius, all of them are prepared while the proxy stays
+visible, and the whole group is then swapped with `LevelService.exchangeVisual`
+at one participation boundary. Leaving reverses the swap once the proxy is
+prepared. The picture therefore shows the proxy or its whole group, never both
+and never neither. A cell that fails keeps the proxy visible until a later
+attempt succeeds. An exchange the Level service refuses, for example because
+the Views changed after the group was prepared, leaves the visible side in
+place and is asked again with the same delays; `inspect().exchangeRefusals`
+counts them and `inspect().exchangeFailure` holds the latest cause until an
+exchange completes.
+
+Inject `worldStreaming` to read `inspect()` and `cell(id)`. Without the plugin,
+`createWorldStreaming({ levels, world, objects })` returns the scheduler for a
+manifest you already hold; call `update(anchorPositions)` once per frame with
+`[x, y, z]` per anchor, and pass a `WorldObjectHost` to place objects.
+
+Acceptance under movement: `node scripts/bench/level-streaming-world-drive.mjs <report.json>`
+drives the Pine Basin world on cruise and checks completed-frame intervals, waits for
+streaming and memory on each return to the start against `level-streaming-profile.json`.
 
 Renderer inspection field selection reaches the Render owner before inventory
 production and structured cloning. Use `execution.inspectRenderer({ fields:
@@ -283,22 +420,21 @@ animation. An explicitly assembled World selects
 
 ## Engine workspace provider
 
-The public workspace exports are the Engine-owned seam consumed by external
-host clients:
+`@forgeax/engine/app/workspace` (`@forgeax/engine-app/workspace`) is the Engine-owned
+seam consumed by tool Hosts such as DevKit and View. It is a separate entry: the
+game entry `@forgeax/engine/app` exports none of it, and a game does not import it.
 
 ```ts
 import {
   createEngineWorkspaceProvider,
   createEngineWorkspaceRuntime,
-  engineWorkspacePlugin,
-} from '@forgeax/engine-app';
+} from '@forgeax/engine-app/workspace';
 
 const provider = createEngineWorkspaceProvider({
   openProjectSession: ({ root, signal }) => projectHost.openHeadedSession({ root, signal }),
 });
 const workspace = createEngineWorkspaceRuntime(provider);
-const workspacePlugin = engineWorkspacePlugin(workspace);
-// Include workspacePlugin in the Engine Host's normal plugin assembly.
+// Bind workspace sessions through the embedding host's normal assembly.
 ```
 
 `openProjectSession` is an explicit integration boundary. This package owns the
@@ -342,7 +478,14 @@ Payload bytes are not GPU allocation measurements. Current project
 binding. These facts contain no World handles or vertex buffers.
 
 App assembly installs Runtime's default domain decoders even when the asset
-Registry and Renderer are supplied separately. Concurrent preview material
+Registry and Renderer are supplied separately. Water is an addon an App installs
+only when asked (since 0.8): pass `water: appWater` from `@forgeax/engine/water/app`
+to `createApp`, or return it as `water` from the execution bootstrap, which every
+Worker realm reads for itself. App then installs the Water Scene plugin, which leases
+the water decoders from that Registry, gives each Renderer `water.kernel`, publishes
+the water source features to a render Worker and reconciles water on the World that
+Worker receives. Without it App loads no water module, draws no water, and the
+Registry refuses water content with an error naming the missing decoder. Concurrent preview material
 loads return asset handles directly, wait for every load to settle, and release
 all acquired grants on failure. No World asset registration is required.
 
@@ -705,7 +848,7 @@ The artifact is lazy: `byteLength` and `chunks(n)` are free, while `digest` and
 `bytes` are computed on first access. `captureFrame({ seed: { maxResourceBytes } })`
 omits oversized initial contents. `app.rhiCapture.upload(artifact, { runId,
 endpoint?, signal?, chunkBytes?, chunkAttempts? })` streams the tape to the
-`vite-plugin-rhi-debug` chunk routes with bounded memory and per-chunk digests,
+`@forgeax/engine-rhi-debug/vite` chunk routes with bounded memory and per-chunk digests,
 resumes by `runId`, and resolves to the server-verified path and digest.
 
 App owns only the optional capture capability. Replay, readback, PNG output,
@@ -714,7 +857,7 @@ the live App surface does not grow a second replay cache or inspection API.
 
 ## WebGPU stub
 
-`createApp(canvas, { gpuStub: profile })` installs the `rhi-webgpu` WebGPU stub
+`createApp(canvas, { gpuStub: profile })` installs App's WebGPU stub (`installWebGpuStub`)
 in the main realm before capability probing and forwards the same profile to the
 Engine and Render Worker realms, which install it before creating a Renderer.
 Execution selection treats Worker WebGPU as available. The App keeps the ordinary
@@ -1220,10 +1363,10 @@ therefore remains the owner of its feature and lifecycle:
 
 ```ts
 import { createApp } from '@forgeax/engine-app/browser';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 
 declare const canvas: HTMLCanvasElement;
-declare const camera: import('@forgeax/engine-vfx-render').ParticleRenderCameraSource;
+declare const camera: import('@forgeax/engine-vfx/render').ParticleRenderCameraSource;
 declare const bundler: import('@forgeax/engine-app').BundlerOptions;
 
 const vfxHost = createVfxRuntimeHost({ camera });
@@ -1457,7 +1600,7 @@ Pass optional capabilities as native Cordis plugins. Providers are explicit:
 
 ```ts
 import { audioPlugin } from '@forgeax/engine-audio';
-import { webAudioPlugin } from '@forgeax/engine-audio-webaudio';
+import { webAudioPlugin } from '@forgeax/engine-audio/webaudio';
 import physics3d from '@forgeax/engine-physics-rapier3d';
 
 const result = await createApp(canvas, {
@@ -1481,6 +1624,36 @@ unused audio/physics or escape to the root. Cordis `inject`, `provide`, `effect`
 assemble-form host still owns the World and renderer objects it supplied, while
 the App owns the Cordis realm it assembled around them.
 
+## Gameplay tests without a browser
+
+`createGameTest({ plugins })` builds a World with the scene hierarchy, the
+input scan and the plugins you pass, and no renderer, window or assets. It is the
+same World, schedules and plugin realm a running game uses, so a rule written as
+a system or a `world` / `physics` plugin runs unchanged.
+
+```ts
+import { createGameTest } from '@forgeax/engine/app';
+import physics3d from '@forgeax/engine/physics-rapier3d';
+
+const game = await createGameTest({ plugins: [physics3d, myGamePlugin] });
+game.input.press('d');
+game.step(60); // 60 fixed steps, the same on every machine
+expect(game.world.get(player, Transform).unwrap().pos[0]).toBeGreaterThan(3);
+await game.dispose();
+```
+
+| Member | Meaning |
+|:--|:--|
+| `world`, `context` | The World and its plugin realm (`context.plugin(...)` adds more) |
+| `input` | Scripted input: `press`, `release`, `setButton`, `addMovement`, `addWheel` |
+| `step(frames = 1)` | Runs that many updates of exactly one fixed step; a failed update throws |
+| `dispose()` | Disposes every plugin in reverse order |
+
+Run these with `pnpm test` or `forgeax project test`. They cover rules and
+simulation only. Plugins that need a canvas, loaded assets, UI or audio are not
+activated by it, and pixels, loading and browser input still need `project play`
+and `dev verify`; a passing gameplay test never replaces those.
+
 ## API index
 
 Canvas construction uses `@forgeax/engine-app/browser`; the package root exposes
@@ -1488,6 +1661,7 @@ the realm-neutral assembly with an explicit platform lease.
 
 | Entry | Shape | Purpose |
 |:--|:--|:--|
+| `createGameTest(options?)` | `Promise<GameTest>` | A renderer-free World with scene, scripted input and the given plugins, for gameplay tests in Node. |
 | `createApp(canvas, options?, bundler?)` | `Promise<Result<App, CanvasAppError>>` | Creates the canvas-form World, renderer, plugins, input, and frame loop. |
 | `createApp({ platform, renderer, world, plugins?, ... })` | `Promise<Result<App, AssembleAppError>>` | Assembles host-owned renderer and World without replacing their policy. |
 | `CreateAppOptions.time` | `TimePolicy` | Policy used only for the newly created canvas-form World. |
@@ -1526,7 +1700,7 @@ most every 100 ms, so the stub and a real GPU report the same work.
 |:--|:--|:--|
 | `engine-code` | Generated host module start (the cover counts page script bytes before it) | 1 |
 | `workers` | Engine Worker spawn/start, Renderer creation, Render Worker start | workers and renderers started |
-| `downloads` | Every package read (catalog, Pack, artifact, Bundle range, loader binary) and the pipeline library document | files; bytes from `Content-Length` (transfer size) |
+| `downloads` | Every package read (catalog, Pack, artifact, Bundle range, loader binary) | files; bytes from `Content-Length` (transfer size) |
 | `assets` | Every new `AssetRegistry.load` (decode, programs and adoption included) | assets loaded |
 | `pipelines` | Pipeline-library preparation (whole batch upfront) and every async pipeline compilation | pipelines compiled |
 | `scene` | Plugin bootstrap, root activation and World commit | 1 per realm creation |
@@ -1601,7 +1775,7 @@ format probe and temporal submit receipt have had a chance to publish.
 
 ## Remote component discovery
 
-Quick start in a Node or dawn-node host:
+Quick start in a Node (`upstream-webgpu`) host:
 
 ```ts
 import { createApp } from '@forgeax/engine-app';
@@ -1656,6 +1830,87 @@ Root mount failures cross Cordis as native Errors carrying the original `code`,
 `expected`, `hint` and `detail`, including the original nested cause. The native
 startup barrier retains that Error in `PluginStartupError.detail.cause`; preserving
 these diagnostics does not repair the underlying asset or activation failure.
+
+### Game channel: World state to UI, UI commands to World
+
+A game's World plugin and UI plugin may run in different realms (Engine Worker and
+page). `GameHost.port` (World) and `GameHost.presentationPort ?? GameHost.port`
+(UI) are the two ends of one `MessagePort` pair. `defineGameChannel` gives that
+pair one typed contract instead of hand-written message shapes:
+
+```ts
+// shared/hud.ts -- imported by both plugins
+import { defineGameChannel } from '@forgeax/engine/app';
+export type HudCommand = { readonly kind: 'pause' };
+export const Hud = defineGameChannel<{ health: number; score: number }, HudCommand>('my-game/hud', {
+  command: (value): value is HudCommand =>
+    typeof value === 'object' && value !== null && (value as { kind?: unknown }).kind === 'pause',
+});
+
+// World plugin
+const hud = Hud.publish(host.port);            // dispose() in the plugin's cleanup
+hud.set({ health, score });                    // call every frame; posts only on change
+hud.onCommand((command) => { /* validated */ });
+
+// UI plugin
+const hud = Hud.subscribe(host.presentationPort ?? host.port);
+hud.onState((state) => { /* current state now, then every change */ });
+hud.send({ kind: 'pause' });
+```
+
+- State is one flat record of structured-cloneable values. `set` compares each
+  field with `Object.is` against its own copy, so the caller may reuse or rebuild
+  the record freely; round numbers the UI shows rounded, or every frame differs.
+- Nothing is posted until a UI subscribes. A UI that mounts late or remounts is
+  sent the current state.
+- Commands arrive as untyped data from another realm. Only values the `command`
+  guard accepts reach `onCommand`; the rest are counted in `rejectedCommands`.
+  A channel declared without a guard delivers no commands.
+- Several channels can share the port; each sees only its own name. The port is
+  borrowed: `dispose()` stops listening and leaves it open for the Host.
+- On-screen controls do not need a channel; they write `GameHost.virtualControls`.
+
+### Game saves and save formats
+
+`GameHost.saves` stores one JSON record per slot for the project (IndexedDB in a
+browser, the platform record store on desktop and Player hosts). A slot holds
+`{ version, data }`; slot names match `[a-z0-9][a-z0-9_-]{0,63}` and a record is at
+most 1 MiB. `read` and `write` return a `Result` with `invalid-slot`,
+`invalid-save` or `storage-unavailable`.
+
+Declare the shape once with `defineGameSaveFormat` instead of checking `data` by
+hand. The format validates what is read and written and upgrades older saves:
+
+```ts
+import { defineGameSaveFormat } from '@forgeax/engine/app';
+
+const Progress = defineGameSaveFormat<{ level: number; coins: number }>({
+  version: 2,
+  schema: {
+    type: 'object',
+    required: ['level', 'coins'],
+    properties: { level: { type: 'integer', minimum: 1 }, coins: { type: 'integer', minimum: 0 } },
+  },
+  // migrations[n] turns version n data into version n + 1 data.
+  migrations: { 1: (old) => ({ ...(old as { level: number }), coins: 0 }) },
+});
+
+const loaded = await Progress.read(host.saves, 'progress'); // Result<data | null, failure>
+await Progress.write(host.saves, 'progress', { level: 3, coins: 40 });
+```
+
+- `schema` is the JSON Schema subset tools use: `type`, `properties`, `required`,
+  `additionalProperties`, `items`, `enum`, `const`, `minimum`, `maximum`,
+  `minLength`, `minItems`, `maxItems`.
+- Shipping a changed shape means raising `version` and adding the migration from
+  the previous one. Migrations must cover every version from the oldest supported
+  one without a gap; a gap throws when the format is defined.
+- `read` upgrades in memory and does not rewrite the slot. A save newer than the
+  format, or older than its first migration, is `unsupported-version` with the
+  stored `version`. Data that does not match, or a migration that throws, is
+  `invalid-save` with `reason` naming the field. Decide what the player sees for
+  each; do not overwrite an unsupported save without asking.
+- `write` refuses data outside the schema before touching storage.
 
 ### Runtime Pack assembly
 
@@ -1797,9 +2052,9 @@ disposes only that newly created Fiber. Explicit successful disposal reports
 
 ## Host streaming audio observations
 
-`execution.report().audio.streaming`, when available, carries aggregate encoded/PCM/pending bytes, pending reads and underruns from the existing Host consumer. Main and Engine Worker frame paths share the same closed intents. Pool Workers receive no audio objects. Rebuild replaces the consumer and fences old reads; [the audio owner](../audio-webaudio/README.md#long-audio-through-source-meta-and-guid) defines buffering/control/failure semantics.
+`execution.report().audio.streaming`, when available, carries aggregate encoded/PCM/pending bytes, pending reads and underruns from the existing Host consumer. Main and Engine Worker frame paths share the same closed intents. Pool Workers receive no audio objects. Rebuild replaces the consumer and fences old reads; [the audio owner](../audio/src/webaudio/README.md#long-audio-through-source-meta-and-guid) defines buffering/control/failure semantics.
 
-`AppHostAdapter.createHostAudio` is the Host-only consumer factory for shared native bus effects, including local Apps without an execution bootstrap. App passes the resolved device/project `settings.audio.host` after startup configuration, calls it again on rebuild, and never serializes it into Worker initialization. Return a fresh consumer per generation; read [the Host assembly example](../audio-webaudio/README.md#app-host-effect-assembly). The legacy `execution.createHostAudio` binding is deprecated for removal in 0.7; supplying both bindings fails before construction.
+`AppHostAdapter.createHostAudio` is the Host-only consumer factory for shared native bus effects, including local Apps without an execution bootstrap. App passes the resolved device/project `settings.audio.host` after startup configuration, calls it again on rebuild, and never serializes it into Worker initialization. Return a fresh consumer per generation; read [the Host assembly example](../audio/src/webaudio/README.md#app-host-effect-assembly). The legacy `execution.createHostAudio` binding is deprecated for removal in 0.7; supplying both bindings fails before construction.
 
 Generated game Hosts expose the current consumer's engine through borrowed
 `GameHost.audio` and resolve the native `executionHostAudioFactory` service for
@@ -1892,35 +2147,8 @@ complete WeChat project/RHI/UI/Worker target is qualified. See
 
 ## Renderer inspection through public App eval
 
-`inspectRenderer({pipelineLibraryCollection:true})` starts an explicit route retention
-scope on the current Renderer generation; `false` releases it. Inspection reports
-`pipelineLibraryCollecting`. A device change or disposal ends the scope, so collectors
-must verify that it is still active before declaring a full current-device route.
-The option is diagnostic and is not enabled during ordinary play.
-
-Startup/background libraries retain immutable realm-local source owners; transport
-borrows the portable full-text representation. Receiving realms keep raw strings
-whole without runtime fragmentation or eager source hashing. No cross-Worker string
-sharing is assumed. A startup `pipelineLibrary`
-remains owned by the Host and the active Renderer.
-With a Render Worker, the Engine Worker forwards it during initialization and
-retains only the remaining startup facts. The Host resupplies the library for
-Renderer replacement and World rebuild, so releasing the Engine Worker's copy
-does not remove recovery input. A failed or disposed child startup releases its
-one-shot forwarding field as well.
-
 `app.remoteEval` executes in the selected Engine realm. Its `execution` root
-exposes `inspectRenderer({ signal?, fields?, pipelineLibrary?, pipelineLibraryLimits?, pipelineLibraryRequestedOnly?, runtimeRequests? })` (type `ExecutionRendererInspectionContext`):
-
-`pipelineLibraryLimits` travels through the existing inspection request to the
-single export action, including independent Render Workers. Its failure retains the
-structured cause and does not change ordinary drawing or device recovery. A complete
-export includes `pipelineLibraryPolicy` so a consumer can declare a matching finite
-input policy. `pipelineLibraryRequestedOnly` travels the same way and selects only
-recipes the renderer asked for in this session.
-
-`runtimeRequests:true` selects cached bounded demand history and omits the legacy
-full pending recipe list, avoiding uncached Shader hashing in this incident read.
+exposes `inspectRenderer({ signal?, fields? })` (type `ExecutionRendererInspectionContext`):
 
 ```js
 return await execution.inspectRenderer();
@@ -1932,10 +2160,10 @@ its existing child transport with request, World, source and epoch fences.
 Unavailable, cancelled, lost or disposed sessions fail explicitly. Reading does
 not draw, release credit, enable recording or change execution placement. Clone
 failure is returned, never filtered into a partial successful inspection.
-An explicit `fields: ['state', 'frame', 'pipelineLibrary']` selects those actual
+An explicit `fields: ['state', 'frame', 'profile']` selects those actual
 owner fields before structured cloning and child transport. The return type is
 the corresponding `Pick<RenderInspection, K>`; omission keeps the complete
-snapshot. Use this bounded counter read for whole-session pipeline diagnostics
+snapshot. Use this bounded read
 instead of repeatedly cloning unrelated scene and resource inventories.
 Failures use the closed AppError `app-renderer-inspection-unavailable` with
 canonical guidance and `detail.reason`/`cause`; they are returned to the observer,
@@ -1962,8 +2190,6 @@ already completed successfully; early observation/prefix failures still drain
 both promises before closing video frames or retiring the receipt.
 
 `rhiCapture.captureFrame()` artifacts include `submittedFrame`. The App awaits the issued receipt completion for the recorded generation before publishing a capture. Missing submissions or retired generations remain unavailable; a prior `lastReceipt` never certifies a new capture.
-
-`createApp(canvas, { backgroundPipelineLibrary, backgroundPipelineLibraryConcurrency })` sets how many native requests of the background library stay outstanding. The value is an integer from 1 to 4 and travels with the App options to the Renderer's background prepare; omission keeps the hardware-based default. It is not clamped: an out-of-range value is rejected by the RHI and reported through the background failure path, while the renderer stays alive.
 
 `createApp(canvas, { dynamicGeometryMeshBudgetBytes })` forwards the explicit retained dynamic mesh byte budget to Render. It remains POD through Engine and Render Worker startup; omission retains 64 MiB. Render validates positive safe integers up to 512 MiB and owns admission, fence retirement, and recovery.
 

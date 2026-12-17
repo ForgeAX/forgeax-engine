@@ -92,11 +92,11 @@ describe('engine API tiers', () => {
     if (root !== undefined) await rm(root, { recursive: true, force: true });
   });
 
-  async function tiersWith(source) {
+  async function tiersWith(source, members = [{ directory: 'ecs' }, { directory: 'rhi' }]) {
     root = await mkdtemp(join(tmpdir(), 'engine-api-tiers-'));
     await mkdir(join(root, 'packages/engine'), { recursive: true });
     await writeFile(join(root, 'packages/engine/api-tiers.json'), JSON.stringify(source));
-    return engineApiTiers(root, [{ directory: 'ecs' }, { directory: 'rhi' }]);
+    return engineApiTiers(root, members);
   }
 
   it('maps every public member to one tier', async () => {
@@ -118,5 +118,38 @@ describe('engine API tiers', () => {
     await expect(tiersWith({ game: ['ecs', 'npc'], internal: ['rhi'] })).rejects.toThrow(
       'engine-api-tier-stale: npc',
     );
+  });
+
+  it('lets a game package depend on an addon only through a recorded edge', async () => {
+    const source = { game: ['ecs'], addon: ['water'], internal: ['rhi'] };
+    const water = { directory: 'water', dependencies: ['@forgeax/engine-ecs'] };
+    const rhi = { directory: 'rhi', dependencies: ['@forgeax/engine-water'] };
+    const ecs = {
+      directory: 'ecs',
+      dependencies: ['@forgeax/engine-water', '@forgeax/engine-rhi', 'vitest'],
+    };
+    const recorded = { ...source, addonDependencies: { ecs: ['water'] } };
+    // Only game packages are held to the rule: the internal package needs no record.
+    expect((await tiersWith(recorded, [ecs, rhi, water])).get('water')).toBe('addon');
+    await expect(tiersWith(source, [ecs, rhi, water])).rejects.toThrow(
+      'engine-api-tier-addon-dependency: ecs -> water',
+    );
+    await expect(tiersWith(recorded, [{ directory: 'ecs' }, rhi, water])).rejects.toThrow(
+      'engine-api-tier-addon-dependency-stale: ecs -> water',
+    );
+    await expect(
+      tiersWith({ ...source, addonDependencies: { rhi: ['water'] } }, [
+        { directory: 'ecs' },
+        rhi,
+        water,
+      ]),
+    ).rejects.toThrow('engine-api-tier-addon-dependency-stale: rhi -> water');
+    await expect(
+      tiersWith({ ...recorded, addonDependencies: { ecs: ['water'], npc: ['water'] } }, [
+        ecs,
+        rhi,
+        water,
+      ]),
+    ).rejects.toThrow('engine-api-tier-addon-dependency-stale: npc');
   });
 });

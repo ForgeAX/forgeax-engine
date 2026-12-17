@@ -1,6 +1,6 @@
 import { PhysicsWorld2DResource } from '@forgeax/engine-physics';
 import type { World as EcsWorld } from '@forgeax/engine-ecs';
-import { World } from '@forgeax/engine-ecs';
+import { defineSystem, FixedUpdate, World } from '@forgeax/engine-ecs';
 import {
   Collider,
   ColliderShapeValue,
@@ -8,11 +8,13 @@ import {
   RigidBodyTypeValue,
   registerPhysicsComponents,
 } from '@forgeax/engine-physics';
-import { GlobalTransform, Transform } from '@forgeax/engine-scene';
+import { ChildOf, GlobalTransform, registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
-import { createRapier2DPhysicsWorld, registerPhysicsSystems2D } from '../src/rapier-physics-world-2d';
+import { createRapier2DPhysicsWorld, PhysicsWriteback2D, registerPhysicsSystems2D } from '../src/rapier-physics-world-2d';
 import { loadRapier2D } from '../src/wasm-loader';
+import { describeDualBackend } from '../src/__tests__/support/dual-backend.js';
 
+describeDualBackend('active-body-writeback', () => {
 const SETTLE_TICKS = 180;
 
 async function loadOrSkip() {
@@ -55,13 +57,30 @@ function transformPos(world: World, entity: number): readonly number[] {
 }
 
 function countTransformWrites(world: EcsWorld) {
-  const spy = vi.spyOn(world, 'set');
+  const query = world.query({ read: [Transform], changed: [Transform] }).unwrap();
+  for (const _row of query) {
+    /* consume earlier publications */
+  }
+  let count = 0;
+  const setSpy = vi.spyOn(world, 'set');
+  const observer = defineSystem({
+    name: 'observe-2d-writeback-publications',
+    queries: [],
+    after: [PhysicsWriteback2D],
+    fn: () => {
+      for (const _row of query) count++;
+    },
+  });
+  world.addSystem(FixedUpdate, observer).unwrap();
   return {
     stop: () => {
-      const count = spy.mock.calls.filter(
-        (call) => (call[1] as { name?: string }).name === Transform.name,
-      ).length;
-      spy.mockRestore();
+      world.removeSystem(FixedUpdate, observer).unwrap();
+      expect(
+        setSpy.mock.calls.filter(
+          (call) => (call[1] as { name?: string }).name === Transform.name,
+        ),
+      ).toHaveLength(0);
+      setSpy.mockRestore();
       return count;
     },
   };
@@ -138,4 +157,31 @@ describe('active-body 2D physics writeback', () => {
 
     expect(transformPos(world, sleeper)).toEqual([3, 0, 0]);
   });
+
+  it('projects parented dynamic body poses into local Transform SoA without world.set calls', async () => {
+    const RAPIER = await loadOrSkip();
+    if (!RAPIER) return;
+    const world = prepareWorld();
+    world.components.register(ChildOf).unwrap();
+    const pw = createRapier2DPhysicsWorld(RAPIER);
+    world.insertResource(PhysicsWorld2DResource, pw);
+    registerPropagateTransforms(world);
+    registerPhysicsSystems2D(world);
+    const parent = world.spawn({ component: Transform, data: { pos: [10, 5, 2] } }).unwrap();
+    const child = world
+      .spawn(
+        { component: Transform, data: { pos: [0, 4, 0] } },
+        { component: ChildOf, data: { parent } },
+        { component: RigidBody, data: { type: RigidBodyTypeValue.dynamic, gravityScale: 1 } },
+        { component: Collider, data: { shape: ColliderShapeValue.cuboid, halfExtents: [0.5, 0.5, 0.5] } },
+      )
+      .unwrap();
+    tick(world, 4);
+    const localPos = transformPos(world, child);
+    expect(localPos[0]).toBeCloseTo(0, 4);
+    expect(localPos[1]).toBeLessThan(4);
+    expect(localPos[2]).toBeCloseTo(0, 4);
+  });
+});
+
 });

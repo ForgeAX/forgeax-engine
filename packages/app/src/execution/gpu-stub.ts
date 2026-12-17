@@ -1,4 +1,4 @@
-import { installWebGpuStub, type WebGpuStubProfile } from '@forgeax/engine-rhi-webgpu';
+import { installWebGpuStub, type WebGpuStubProfile } from './webgpu-stub';
 
 /** App options or realm init messages that may carry the WebGPU stub profile. */
 interface GpuStubCarrier {

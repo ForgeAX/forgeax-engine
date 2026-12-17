@@ -42,7 +42,6 @@ function smokeAppBuilds(entries) {
 // Pure CPU owners consume their own inputs and package outputs, not Engine profiles.
 const packageOnlyUnitOwners = new Set([
   '@forgeax/engine-content',
-  '@forgeax/engine-naga',
   '@forgeax/engine-shader-compiler',
   '@forgeax/engine-modeling',
   ...packageOnlyNodeAppProjects,
@@ -55,7 +54,6 @@ const packageOnlyUnitFiles = new Set([
   'packages/import/src/__tests__/meta-pack-ddc.integration.test.ts',
   'packages/pack/src/__tests__/runtime-publication.unit.test.ts',
   'packages/devkit/src/tools/__tests__/model-render-target.unit.test.ts',
-  'packages/render/src/__tests__/managed-scene-recording.integration.test.ts',
   ...[
     'manifest-reflection-sharing',
     'manifest-publication',
@@ -87,12 +85,9 @@ const sourceOnlyNodeFiles = new Set([
   'scripts/ci/__tests__/recover-repair-shader-inputs.test.mjs',
   'scripts/ci/__tests__/run-split-vitest-browser.test.mjs',
   'scripts/ci/__tests__/run-with-runner-cpu-affinity.test.mjs',
-  'scripts/ci/__tests__/sdk-shader-artifacts.test.mjs',
   'scripts/ci/__tests__/setup-node-pnpm.test.mjs',
   'scripts/ci/__tests__/source-budget-progress.test.mjs',
   'scripts/ci/__tests__/view-diagnostic-workload.test.mjs',
-  'scripts/forgeax/__tests__/sdk-candidate-native-inputs.test.mjs',
-  'scripts/forgeax/__tests__/sdk-pr-preflight.test.mjs',
   'scripts/lib/__tests__/vite-http-readiness.test.mjs',
 ]);
 
@@ -363,7 +358,7 @@ async function prepareFocus(plan, assetsSourceRoot, run) {
     return run(buildArgs);
   }
   // Semantic receipts validate current inputs and every generated output.
-  for (const owner of ['wgpu-wasm', 'fbx', 'codec'])
+  for (const owner of ['render-wasm', 'fbx', 'codec'])
     await run([`packages/${owner}/scripts/ensure-wasm.mjs`]);
   for (const dimension of ['2d', '3d']) {
     try {

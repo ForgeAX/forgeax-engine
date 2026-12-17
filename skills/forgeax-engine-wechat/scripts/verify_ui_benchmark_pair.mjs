@@ -60,7 +60,7 @@ try {
   );
   for (const [nativePath, browserPath] of [
     ['ui/ui.wasm.br', 'ui.wasm'],
-    ['ui/wgpu.wasm.br', 'pkg/wgpu_wasm_bg.wasm'],
+    ['ui/wgpu.wasm.br', 'pkg/render_wasm_bg.wasm'],
   ]) {
     const decoded = brotliDecompressSync(await readFile(join(wechat, nativePath)));
     check(
@@ -86,7 +86,7 @@ try {
       (path) =>
         path.endsWith('/wasm-browser.ts') ||
         path.endsWith('/browser-host.js') ||
-        path === 'packages/wgpu-wasm/src/index.ts',
+        path === 'packages/render-wasm/src/index.ts',
     ),
   );
   report.workloadIdentity = nativeInputs.workloadIdentity;

@@ -14,19 +14,19 @@ import {
 
 import { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer, perspective, renderComponentsPlugin } from '@forgeax/engine-render';
 import {
-  attachRecorder,
+  attachGpuDeviceRecorder,
   buildFrameModel,
   decodeTape,
   encodeTape,
   openReplay,
-  replayDeviceRequest,
   type WorkEntry,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
-import { skinningPlugin } from '@forgeax/engine-skinning';
+import { buildKernelVerticesFromMeshAsset } from '@forgeax/engine-render/kernel';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
+import { skinningPlugin } from '@forgeax/engine-geometry/skinning';
 import { propagateTransforms, Transform, scenePlugin } from '@forgeax/engine-scene';
-import { type MeshAsset, ok } from '@forgeax/engine-types';
+import type { MeshAsset } from '@forgeax/engine-types';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { fixtures } from 'virtual:mesh-io-fixtures';
 import { MESH_IO_LOGICAL_FRAMES, meshIoFrameIndices } from './frame-profile';
@@ -43,26 +43,47 @@ function difference(a: Uint8Array, b: Uint8Array): number {
   return changed;
 }
 
-function matchesImportedVertices(
-  mesh: MeshAsset,
-  bindings: WorkEntry['vertexBuffers'],
-  bytes: Uint8Array,
-): boolean {
+// Meshes share pooled GPU pages. A draw addresses its mesh by the bound offset plus the
+// base vertex (vertices) and by the bound offset plus the first index (indices).
+function drawnVertexStart(draw: WorkEntry): number | undefined {
+  const position = draw.vertexBuffers[0];
+  if (position === undefined || position.slot !== 0) return undefined;
+  const call = draw.drawCall as { readonly baseVertex?: number };
+  const descriptor = draw.pipeline.descriptor as
+    | { readonly desc?: { readonly vertex?: { readonly buffers?: readonly { readonly arrayStride: number }[] } } }
+    | undefined;
+  const stride = descriptor?.desc?.vertex?.buffers?.[0]?.arrayStride ?? 0;
+  return position.offset + (call.baseVertex ?? 0) * stride;
+}
+
+function drawnIndexBytes(draw: WorkEntry, bytes: Uint8Array, byteLength: number): Uint8Array {
+  const index = draw.indexBuffer;
+  const call = draw.drawCall as { readonly firstIndex?: number };
+  const start = (index?.offset ?? 0) + (call.firstIndex ?? 0) * (index?.format === 'uint32' ? 4 : 2);
+  return bytes.subarray(start, start + byteLength);
+}
+
+function drawnVertexBytes(draw: WorkEntry, page: Uint8Array, byteLength: number): Uint8Array | undefined {
+  const start = drawnVertexStart(draw);
+  if (start === undefined || start + byteLength > page.length) return undefined;
+  return page.subarray(start, start + byteLength);
+}
+
+// The renderer draws an imported mesh from the kernel vertex its asset sync uploads: twelve
+// floats (a mesh with vertex colors carries them in the tangent lane) plus the skin lanes.
+function uploadedVertices(mesh: MeshAsset, draw: WorkEntry): Float32Array {
+  return draw.vertexBuffers.length === 1 ? buildKernelVerticesFromMeshAsset(mesh).vertices : mesh.vertices;
+}
+
+function matchesImportedVertices(mesh: MeshAsset, draw: WorkEntry, page: Uint8Array): boolean {
+  const bindings = draw.vertexBuffers;
   const position = bindings[0];
-  if (
-    position === undefined ||
-    position.slot !== 0 ||
-    position.offset !== 0 ||
-    bytes.length !== mesh.vertices.byteLength
-  )
-    return false;
-  const source = new Uint8Array(
-    mesh.vertices.buffer,
-    mesh.vertices.byteOffset,
-    mesh.vertices.byteLength,
-  );
+  const expected = uploadedVertices(mesh, draw);
+  const bytes = drawnVertexBytes(draw, page, expected.byteLength);
+  if (position === undefined || bytes === undefined) return false;
+  const source = new Uint8Array(expected.buffer, expected.byteOffset, expected.byteLength);
   if (bindings.length === 1)
-    return (position.size ?? bytes.length) === bytes.length && difference(bytes, source) === 0;
+    return (position.size ?? bytes.length) >= bytes.length && difference(bytes, source) === 0;
 
   const layout = deriveVertexLayoutProjection(mesh.attributes);
   const count = deriveVertexCount(mesh.vertices, layout);
@@ -73,8 +94,8 @@ function matchesImportedVertices(
     return (
       binding?.slot === slot &&
       binding.bufferHandleId === position.bufferHandleId &&
-      binding.offset === offset &&
-      binding.size === size
+      binding.offset === position.offset + offset &&
+      (binding.size ?? size) === size
     );
   });
   if (!rangesMatch) return false;
@@ -92,9 +113,11 @@ function importedMeshDraws(draws: readonly WorkEntry[]) {
   for (const draw of draws) {
     const position = draw.vertexBuffers[0];
     if (position === undefined || draw.indexBuffer === null) continue;
-    const previous = result.get(position.bufferHandleId);
+    // One entry per mesh allocation: a pooled page holds several meshes.
+    const key = `${position.bufferHandleId}@${drawnVertexStart(draw)}`;
+    const previous = result.get(key);
     if (previous === undefined || previous.draw.vertexBuffers.length < draw.vertexBuffers.length)
-      result.set(position.bufferHandleId, { draw, index: draw.indexBuffer });
+      result.set(key, { draw, index: draw.indexBuffer });
   }
   return result;
 }
@@ -109,6 +132,24 @@ Object.assign(window, { meshIoReadFile: (name: string, offset: number) => {
   if (file === undefined) throw new Error(`missing evidence ${name}`);
   return encodeBase64(file.bytes.subarray(offset, offset + 1024 * 1024));
 } });
+
+// The recorder attaches to the device the renderer's kernel creates.
+async function createRecordedRenderer(canvas: HTMLCanvasElement) {
+  let attached: Awaited<ReturnType<typeof attachGpuDeviceRecorder>> | undefined;
+  const host = value(await createKernelCompatRenderer(canvas, {
+    surfaceAlphaMode: 'premultiplied',
+    gpuPassTiming: {},
+    gpuDeviceObserver: {
+      async deviceCreated(device) {
+        attached = await attachGpuDeviceRecorder(device, { surface: canvas.getContext('webgpu') as GPUCanvasContext });
+      },
+    },
+    bundler: { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },
+  }));
+  const reported = attached as Awaited<ReturnType<typeof attachGpuDeviceRecorder>> | undefined;
+  if (reported === undefined) throw new Error('the renderer reported no GPU device to record');
+  return { host, recorder: reported.unwrap() };
+}
 
 async function run() {
   const info = (await navigator.gpu.requestAdapter())?.info;
@@ -126,13 +167,7 @@ async function run() {
     panel.innerHTML = `<h2>${fixture.label}</h2><canvas width="320" height="240"></canvas><div class="status">Loading Catalog…</div>`;
     document.querySelector('#grid')!.append(panel);
     const canvas = panel.querySelector('canvas')!;
-    const recorder = attachRecorder(webgpu).unwrap();
-    const host = value(await constructRuntimeRendererHost(canvas, {
-      surfaceAlphaMode: 'premultiplied',
-      gpuPassTiming: {},
-      rhi: recorder.backend.rhi,
-      rhiInstrumentation: { resolveSurfaceDevice: (device) => ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()) },
-    }, { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) }));
+    const { host, recorder } = await createRecordedRenderer(canvas);
     // This driver creates these devices. Preserve the submitted image before
     // retiring the renderer; the gallery must not retain per-scene GPU timing pools.
     const liveNative = value(host.renderer.nativeDevice());
@@ -252,21 +287,32 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
     const selected = draws.at(-1)!;
     const resource = selected.attachments!.colorResolveViewHandleIds[0] ?? selected.attachments!.colorViewHandleIds[0];
     if (resource === undefined) throw new Error('missing drawn scene target');
-    const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const device = (await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))).unwrap();
-    const replayNative = device.nativeDevice().unwrap();
+    const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+    const replayNative = device.gpuDevice;
     replayNative.pushErrorScope('validation');
-    const replay = (await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })).unwrap();
+    const replay = (await openReplay(tape, device)).unwrap();
     let replayChangedBytes = -1;
     let inspection: unknown;
     const geometryChecks: unknown[] = [];
     try {
       inspection = (await replay.inspectWork(selected.workIndex, ['pipeline', 'bindings'])).unwrap();
-      for (const [bufferId, { draw, index }] of importedMeshDraws(draws)) {
-        const vertexRead = (await replay.readResourceAtWork(bufferId, draw.workIndex)).unwrap();
-        const indexRead = (await replay.readResourceAtWork(index.bufferHandleId, draw.workIndex)).unwrap();
-        const match = loadedMeshes.find((mesh) => matchesImportedVertices(mesh, draw.vertexBuffers, vertexRead.bytes));
-        if (match?.indices === undefined) throw new Error('GPU vertex bytes do not match an imported canonical mesh');
+      for (const { draw, index } of importedMeshDraws(draws).values()) {
+        const bufferId = draw.vertexBuffers[0]!.bufferHandleId;
+        const vertexPage = (await replay.readResourceAtWork(bufferId, draw.workIndex)).unwrap();
+        const indexPage = (await replay.readResourceAtWork(index.bufferHandleId, draw.workIndex)).unwrap();
+        const match = loadedMeshes.find((mesh) => matchesImportedVertices(mesh, draw, vertexPage.bytes));
+        if (match?.indices === undefined) throw new Error(
+            `GPU vertex bytes do not match an imported canonical mesh: ${JSON.stringify({
+              fixture: fixture.id,
+              bindings: draw.vertexBuffers,
+              draw: draw.drawCall,
+              start: drawnVertexStart(draw),
+              pageBytes: vertexPage.bytes.length,
+              meshBytes: loadedMeshes.map((mesh) => mesh.vertices.byteLength),
+            })}`,
+          );
+        const vertexRead = { bytes: drawnVertexBytes(draw, vertexPage.bytes, uploadedVertices(match, draw).byteLength)! };
+        const indexRead = { bytes: drawnIndexBytes(draw, indexPage.bytes, match.indices.byteLength) };
         const indexDelta = difference(indexRead.bytes, new Uint8Array(match.indices.buffer, match.indices.byteOffset, match.indices.byteLength));
         if (indexDelta !== 0) throw new Error(`GPU index bytes differ from imported mesh: ${indexDelta}`);
         geometryChecks.push({
@@ -301,11 +347,10 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
     }) }).unwrap();
     save(`${fixture.id}/missing-draw.rhitape`, falsified);
     const falsifierTape = decodeTape(falsified).unwrap();
-    const controlAdapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const controlDevice = (await controlAdapter.requestDevice(replayDeviceRequest(falsifierTape, controlAdapter.features, controlAdapter.limits))).unwrap();
-    const control = (await openReplay(falsifierTape, { device: controlDevice, createShaderModule: webgpu.createShaderModule })).unwrap();
+    const controlDevice = (await requestReplayBackend(falsifierTape, navigator.gpu)).unwrap();
+    const control = (await openReplay(falsifierTape, controlDevice)).unwrap();
     let falsifierChangedBytes = 0;
-    const controlNative = controlDevice.nativeDevice().unwrap();
+    const controlNative = controlDevice.gpuDevice;
     controlNative.pushErrorScope('validation');
     try {
       const read = (await control.readResourceAtWork(resource, model.works.at(-1)!.workIndex)).unwrap();

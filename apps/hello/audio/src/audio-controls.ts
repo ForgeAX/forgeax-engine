@@ -2,7 +2,7 @@ import { defineSystem } from "@forgeax/engine-ecs";
 import type { AssetHandle } from '@forgeax/engine-types';
 import type { App } from '@forgeax/engine-app';
 import { AudioSource } from '@forgeax/engine-audio';
-import type { WebAudioEngine } from '@forgeax/engine-audio-webaudio';
+import type { WebAudioEngine } from '@forgeax/engine-audio/webaudio';
 import { Update } from '@forgeax/engine-ecs';
 
 

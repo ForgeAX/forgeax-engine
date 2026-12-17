@@ -1,17 +1,22 @@
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createPlaneGeometry } from '@forgeax/engine-geometry';
 import { mat4 } from '@forgeax/engine-math';
+import {
+  ANTIALIAS_TAA,
+  Camera,
+  type CameraSnapshot,
+  DirectionalLight,
+  Materials,
+  MeshFilter,
+  MeshRenderer,
+  type RenderFeature,
+} from '@forgeax/engine-render';
 import { buildFrameModel, decodeTape, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
-import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { ok } from '@forgeax/engine-types';
-import { createRenderer, exposeRenderer } from '../assembly/factory';
-import { ANTIALIAS_TAA, Camera, DirectionalLight, MeshFilter, MeshRenderer } from '../components';
-import type { RenderFeature } from '../features/types';
-import { Materials } from '../materials';
-import { computeProjectionMatrix } from '../record/helpers';
-import type { CameraSnapshot } from '../render-contract';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim';
+import { computeProjectionMatrix } from '../camera-projection-matrix';
 
 const SIZE = 64;
 const SHADER = 'test.post-process-depth';
@@ -138,7 +143,9 @@ async function verifyCoverageTape(
     (work) =>
       work.passIndex === coverage?.passIndex &&
       work.kind.endsWith('Indirect') === gpu &&
-      work.pipeline.shaders.some(({ entryPoint }) => entryPoint === 'fs_coverage'),
+      work.pipeline.shaders.some(
+        ({ entryPoint }) => entryPoint === 'fs_coverage' || entryPoint === 'fs_depth_masked',
+      ),
   );
   if (work === undefined)
     throw new Error(
@@ -213,23 +220,20 @@ export async function verifyPostProcessDepth(
     },
     unconfigure() {},
   };
-  const host = await createRenderer(
+  const constructed = await constructRuntimeRendererHost(
     {
       width: SIZE,
       height: SIZE,
       getContext: (kind: string) => (kind === 'webgpu' ? context : null),
     },
-    { features: [feature] },
-    { shaderManifestUrl: url, prepareShaderProgramCompiler },
-    recorder?.backend ?? webgpu,
+    {
+      rhi: (recorder?.backend ?? webgpu).rhi,
+      features: [feature],
+    },
+    { shaderManifestUrl: url },
   );
-  host.onError((error) => failures.push(error));
-  const initialized = await host.initialization;
-  if (!initialized.ok) {
-    await host.dispose();
-    throw initialized.error;
-  }
-  const renderer = exposeRenderer(host);
+  if (!constructed.ok) throw constructed.error;
+  const { renderer, assets } = constructed.value;
   const observations: { projection: string; frames: number }[] = [];
   try {
     if (witness !== undefined) {
@@ -239,8 +243,7 @@ export async function verifyPostProcessDepth(
       });
       if (!configured.ok) throw configured.error;
     }
-    const assets = host.assetRegistry,
-      world = new World({ assets });
+    const world = new World({ assets });
     const attachment = renderer.attach(world);
     if (!attachment.ok) throw attachment.error;
     const lease = attachment.value;

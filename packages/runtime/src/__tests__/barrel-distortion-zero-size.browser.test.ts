@@ -3,7 +3,7 @@ import type { Renderer } from '@forgeax/engine-render';
 import { ANTIALIAS_NONE, BarrelDistortion, Camera, TONEMAP_NONE } from '@forgeax/engine-render';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 const WIDTH = 96;
 const HEIGHT = 64;
@@ -32,11 +32,9 @@ it('keeps a zero-size surface out of the accepted barrel frame and resumes after
   let unsubscribe: (() => void) | undefined;
   const errors: string[] = [];
   try {
-    const host = await constructRuntimeRendererHost(
-      canvas,
-      {},
-      { shaderManifestUrl: '/shaders/manifest.json' },
-    );
+    const host = await createKernelCompatRenderer(canvas, {
+      bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+    });
     expect(host.ok).toBe(true);
     if (!host.ok) throw host.error;
     renderer = host.value.renderer;

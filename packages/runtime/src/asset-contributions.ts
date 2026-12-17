@@ -6,19 +6,20 @@ import {
   subsurfaceProfileContribution,
   terrainContribution,
   textureGeneratorContribution,
+  videoContribution,
 } from '@forgeax/engine-assets-runtime';
 import { audioContribution } from '@forgeax/engine-audio';
 import { fontContribution } from '@forgeax/engine-font';
 import {
   clothAssetContribution,
+  fleshAssetContribution,
   meshAssetContribution,
-  softBodyAssetContribution,
+  tilesetContribution,
 } from '@forgeax/engine-geometry';
-import { tilesetContribution, videoContribution } from '@forgeax/engine-graphics-extras';
+import { skeletonContribution, skinContribution } from '@forgeax/engine-geometry/skinning';
 import { equirectContribution, textureContribution } from '@forgeax/engine-image';
 import { navigationMeshContribution } from '@forgeax/engine-navigation';
 import {
-  irradianceVolumeContribution,
   materialContribution,
   renderPipelineContribution,
   samplerContribution,
@@ -27,11 +28,9 @@ import {
   cloudMaterialDecoder,
   cloudMaterialInstanceDecoder,
 } from '@forgeax/engine-render/authoring';
-import { sceneAssetContribution } from '@forgeax/engine-scene';
-import { skeletonContribution, skinContribution } from '@forgeax/engine-skinning';
+import { sceneAssetContribution, worldAssetContribution } from '@forgeax/engine-scene';
 import type { AssetDecoderContributionRef, AssetKind } from '@forgeax/engine-types';
 import { particleEffectContribution } from '@forgeax/engine-vfx';
-import { waterAssetDecoderContributions } from '@forgeax/engine-water';
 
 /**
  * The built-in decoder set assembled by the host/runtime boundary.
@@ -41,13 +40,12 @@ import { waterAssetDecoderContributions } from '@forgeax/engine-water';
  * it with kinds owned by the application or its plugins.
  */
 const typedDefaultAssetDecoderContributions = [
-  softBodyAssetContribution,
+  fleshAssetContribution,
   clothAssetContribution,
   meshAssetContribution,
   materialContribution,
   cloudMaterialDecoder,
   cloudMaterialInstanceDecoder,
-  irradianceVolumeContribution,
   sceneAssetContribution,
   textureContribution,
   textureGeneratorContribution,
@@ -66,7 +64,7 @@ const typedDefaultAssetDecoderContributions = [
   particleEffectContribution,
   terrainContribution,
   navigationMeshContribution,
-  ...waterAssetDecoderContributions,
+  worldAssetContribution,
   iesProfileContribution,
   subsurfaceProfileContribution,
 ] as const;

@@ -175,7 +175,6 @@ async function readSlots(
     host.context.device,
     host.context.table,
     slots.map((slot) => requests[slot] as BatchReadRequest),
-    host.context.createShaderModule,
   );
   if (signal?.aborted) return aborted();
   for (const [index, slot] of slots.entries()) {
@@ -315,8 +314,12 @@ async function submitSegment(
   const command = encoder.resource.value;
   const groups = closeReplayDebugGroups(context, begin.cmdHandleId, work.eventIndex, command);
   if (!groups.ok) return groups;
-  const finished = command.finish();
-  if (!finished.ok) return eventFailure(work.eventIndex, begin, 'finish', finished.error);
+  let finished: GPUCommandBuffer;
+  try {
+    finished = command.finish();
+  } catch (cause) {
+    return eventFailure(work.eventIndex, begin, 'finish', cause);
+  }
   const uploads = await replayPendingUploads(
     context,
     work.eventIndex + 1,
@@ -324,8 +327,11 @@ async function submitSegment(
     earlyWrites,
   );
   if (!uploads.ok) return uploads;
-  const submitted = context.queue.submit([finished.value]);
-  if (!submitted.ok) return eventFailure(work.eventIndex, begin, 'submit', submitted.error);
+  try {
+    context.queue.submit([finished]);
+  } catch (cause) {
+    return eventFailure(work.eventIndex, begin, 'submit', cause);
+  }
   await context.queue.onSubmittedWorkDone();
   return ok(undefined);
 }

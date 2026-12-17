@@ -16,22 +16,20 @@ import {
   type RenderWorldLease,
 } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   type FrameModel,
+  kernelDeviceRecorder,
   type V7Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, scenePlugin } from '@forgeax/engine-scene';
 import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { createWave1RenderingRecipe } from '../../../../scripts/dev-verify/wave1-rendering/recipe';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { loadBackendPack } from '../backend-selection';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';
 
 interface ScreenshotPixels {
@@ -376,32 +374,20 @@ it('captures one shadow layout tape and isolates jagged shadow casters', async (
   canvas.style.height = '320px';
   document.body.appendChild(canvas);
 
-  const backend = await loadBackendPack({});
-  if (!backend.ok) throw backend.error;
-  if (backend.value.createShaderModule === undefined) {
-    throw new Error('wave1-shadow-diagnostic: backend shader factory unavailable');
-  }
-  const recording = attachRecorder({
-    ...backend.value,
-    createShaderModule: backend.value.createShaderModule,
-  });
-  if (!recording.ok) throw recording.error;
-  const recorder = recording.value;
+  const surface = canvas.getContext('webgpu') ?? undefined;
+  const recording = kernelDeviceRecorder(surface);
   const rendererResult = await constructRuntimeRendererHost(
     canvas,
     {
-      rhi: recorder.backend.rhi,
-      rhiInstrumentation: {
-        resolveSurfaceDevice(device) {
-          const unwrapped = recorder.backend.unwrapDeviceForSurface(device);
-          if (!unwrapped.ok) throw unwrapped.error;
-          return ok(unwrapped.value);
-        },
-      },
+      gpuDeviceObserver: recording.observer,
     },
     { shaderManifestUrl: '/shaders/manifest.json' },
   );
-  if (!rendererResult.ok) throw rendererResult.error;
+  if (!rendererResult.ok) {
+    await recording.dispose();
+    throw rendererResult.error;
+  }
+  const recorder = recording.recorder;
   const renderer = rendererResult.value.renderer;
   const world = new World();
   const scene = await createWorldContext(world, [scenePlugin()]);
@@ -626,8 +612,7 @@ it('captures one shadow layout tape and isolates jagged shadow casters', async (
     if (canonicalFloorHandle !== undefined)
       testAssets(world).release(canonicalFloorHandle).unwrap();
     await scene.fiber.dispose();
-    const recorderDisposed = await recorder.dispose();
-    expect(recorderDisposed.ok, inspect(recorderDisposed)).toBe(true);
+    await recording.dispose();
     canvas.remove();
   }
 }, 120000);

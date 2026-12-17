@@ -1228,7 +1228,8 @@ pub enum Canvas {
 pub struct BrowserGpuPropertyInaccessible;
 
 /// Returns the browser's gpu object or `Err(BrowserGpuPropertyInaccessible)` if
-/// the current context is neither the main thread nor a dedicated worker.
+/// the current context has no `navigator`: it is neither the main thread, a dedicated
+/// worker, nor another host that exposes `globalThis.navigator`.
 ///
 /// If WebGPU is not supported, the Gpu property may (!) be `undefined`,
 /// and so this function will return `Ok(None)`.
@@ -1253,7 +1254,16 @@ pub fn get_browser_gpu_property(
             .navigator();
         ext_bindings::NavigatorGpu::gpu(&navigator)
     } else {
-        return Err(BrowserGpuPropertyInaccessible);
+        // A host that is neither a page nor a worker (Node with a WebGPU binding, Deno)
+        // exposes the provider on `globalThis.navigator` when it has one.
+        let navigator = js_sys::Reflect::get(&global, &JsValue::from_str("navigator"))
+            .map_err(|_| BrowserGpuPropertyInaccessible)?;
+        if navigator.is_undefined() || navigator.is_null() {
+            return Err(BrowserGpuPropertyInaccessible);
+        }
+        js_sys::Reflect::get(&navigator, &JsValue::from_str("gpu"))
+            .map_err(|_| BrowserGpuPropertyInaccessible)?
+            .unchecked_into()
     };
     Ok(DefinedNonNullJsValue::new(maybe_undefined_gpu))
 }
@@ -1397,6 +1407,8 @@ pub struct WebTexture {
 
 #[derive(Debug, Clone)]
 pub struct WebExternalTexture {
+    /// The browser's `GPUExternalTexture`, imported by the caller.
+    pub(crate) inner: webgpu_sys::GpuExternalTexture,
     /// Unique identifier for this ExternalTexture.
     ident: crate::cmp::Identifier,
 }
@@ -1868,6 +1880,18 @@ impl WebDevice {
     ///
     /// The caller is responsible for asserting that `texture` was produced by
     /// the same underlying `GpuDevice` as `self`.
+    /// Wraps a `GPUExternalTexture` the caller imported on the same `GpuDevice`.
+    pub(crate) fn wrap_imported_external_texture(
+        &self,
+        external_texture: webgpu_sys::GpuExternalTexture,
+    ) -> dispatch::DispatchExternalTexture {
+        WebExternalTexture {
+            inner: external_texture,
+            ident: crate::cmp::Identifier::create(),
+        }
+        .into()
+    }
+
     pub(crate) fn wrap_external_texture(
         &self,
         texture: webgpu_sys::GpuTexture,
@@ -2241,8 +2265,11 @@ impl dispatch::DeviceInterface for WebDevice {
                 crate::BindingResource::AccelerationStructureArray(_) => {
                     unimplemented!("Raytracing not implemented for web")
                 }
-                crate::BindingResource::ExternalTexture(_) => {
-                    unimplemented!("ExternalTexture not implemented for web")
+                crate::BindingResource::ExternalTexture(external_texture) => {
+                    webgpu_sys::GpuBindGroupEntry::new_with_gpu_external_texture(
+                        binding.binding,
+                        &external_texture.inner.as_webgpu().inner,
+                    )
                 }
             })
             .collect::<Vec<webgpu_sys::GpuBindGroupEntry>>();
@@ -3030,12 +3057,12 @@ impl Drop for WebTexture {
 
 impl dispatch::ExternalTextureInterface for WebExternalTexture {
     fn destroy(&self) {
-        unimplemented!("ExternalTexture not implemented for web");
+        // The browser expires a GPUExternalTexture itself; there is nothing to destroy.
     }
 }
 impl Drop for WebExternalTexture {
     fn drop(&mut self) {
-        unimplemented!("ExternalTexture not implemented for web");
+        // Nothing to release: the browser owns the imported frame's lifetime.
     }
 }
 
@@ -3261,6 +3288,10 @@ impl dispatch::CommandEncoderInterface for WebCommandEncoder {
                         let resolve_target_view = &rt.inner.as_webgpu().inner;
                         mapped_color_attachment
                             .set_resolve_target_gpu_texture_view(resolve_target_view);
+                    }
+                    if let Some(depth_slice) = ca.depth_slice {
+                        // Required by WebGPU for a 3D colour attachment.
+                        mapped_color_attachment.set_depth_slice(depth_slice);
                     }
                     mapped_color_attachment.set_store_op(map_store_op(ca.ops.store));
 

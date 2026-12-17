@@ -22,34 +22,15 @@ function run(label, args, extraEnv = {}) {
 }
 
 try {
-  run('null/runtime lifecycle + injected renderer recovery', [
-    '--filter',
-    '@forgeax/engine-runtime',
+  run('runtime lifecycle + injected renderer recovery', [
     'exec',
     'vitest',
     'run',
-    'src/__tests__/rhi-null-renderer-lifecycle.unit.test.ts',
-    'src/__tests__/rhi-null-command-flow.unit.test.ts',
-    'src/__tests__/rhi-null-noop-behavior.unit.test.ts',
-    'src/__tests__/renderer-health.unit.test.ts',
-    'src/__tests__/renderer-recover.unit.test.ts',
-  ]);
-
-  run('wgpu structured contracts', [
-    '--filter',
-    '@forgeax/engine-rhi-wgpu',
-    'exec',
-    'vitest',
-    'run',
-    'src/__tests__/rhi-wgpu.unit.test.ts',
-  ]);
-
-  run('browser submit recovery', [
-    'exec',
-    'node',
-    'scripts/ci/run-split-vitest-browser.mjs',
-    '--file',
-    'packages/rhi-wgpu/src/__tests__/submit-error-fanout.browser.test.ts',
+    '--project',
+    'dawn',
+    'packages/runtime/src/__tests__/renderer-lifecycle.dawn.test.ts',
+    'packages/runtime/src/__tests__/renderer-command-flow.dawn.test.ts',
+    'packages/runtime/src/__tests__/renderer-recover.dawn.test.ts',
   ]);
 
   run('browser/driver device-loss recovery', [
@@ -58,13 +39,13 @@ try {
     'smoke:browser-device-loss',
   ]);
 
-  run('Dawn unsupported fallback rejection', [
+  run('Dawn device-loss recovery', [
     'exec',
     'vitest',
     'run',
     '--project',
     'dawn',
-    'packages/runtime/src/__tests__/video-extract-bindgroup.dawn.test.ts',
+    'packages/runtime/src/__tests__/renderer-device-loss-recovery.dawn.test.ts',
   ]);
 
   run('Dawn resize/resource churn', ['--filter', '@forgeax/hello-bloom', 'smoke']);

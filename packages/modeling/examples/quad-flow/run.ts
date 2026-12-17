@@ -2,8 +2,8 @@
 
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { solveIntegerOffsets } from '../../src/quad/integer-flow.ts';
-import type { TriMesh } from '../../src/quad/trimesh.ts';
+import { solveIntegerOffsets } from '../../src/quad/remesh.ts';
+import type { TriMesh } from '../../src/quad/__tests__/helpers/trimesh';
 import { contactSheet, renderShape } from '../brep-kit/index.ts';
 import { chamferBox, flangedTee } from '../quad-field/models.ts';
 import { alignedPositionField } from './aligned-field.ts';

@@ -1,3 +1,4 @@
+import { mipDimension } from '@forgeax/engine-types';
 import type { FrameModel, FramePass, JsonValue, ResourceEntry, WorkEntry } from './frame-model';
 import { projectTextureExtent } from './texel-layout';
 
@@ -50,15 +51,13 @@ const isRecord = (value: JsonValue | undefined | null): value is JsonRecord =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** Descriptor `desc` payload of a create event, when it has one. */
-function descOf(entry: ResourceEntry | undefined): JsonRecord | undefined {
-  const descriptor = entry?.descriptor;
-  if (!isRecord(descriptor)) return undefined;
-  const desc = descriptor.desc;
+function descOf(descriptor: JsonValue | undefined): JsonRecord | undefined {
+  const desc = isRecord(descriptor) ? descriptor.desc : undefined;
   return isRecord(desc) ? desc : undefined;
 }
 
-function labelOf(entry: ResourceEntry | undefined): string | null {
-  const label = descOf(entry)?.label;
+function labelOf(desc: JsonRecord | undefined): string | null {
+  const label = desc?.label;
   return typeof label === 'string' && label.length > 0 ? label : null;
 }
 
@@ -73,8 +72,8 @@ function extentOf(
   if (size === undefined || typeof mip !== 'number' || !Number.isInteger(mip) || mip < 0)
     return { width: null, height: null };
   return {
-    width: Math.max(1, Math.floor(size.width / 2 ** mip)),
-    height: Math.max(1, Math.floor(size.height / 2 ** mip)),
+    width: mipDimension(size.width, mip),
+    height: mipDimension(size.height, mip),
   };
 }
 
@@ -87,12 +86,12 @@ function targetOf(
   const source = isRecord(viewDescriptor) ? viewDescriptor.sourceHandleId : undefined;
   const textureId = typeof source === 'string' ? source : null;
   const texture = textureId === null ? undefined : resources.get(textureId);
-  const desc = descOf(texture);
-  const viewDesc = descOf(view);
+  const desc = descOf(texture?.descriptor);
+  const viewDesc = descOf(viewDescriptor);
   return {
     viewId,
     textureId,
-    label: labelOf(texture) ?? labelOf(view),
+    label: labelOf(desc) ?? labelOf(viewDesc),
     ...extentOf(desc, viewDesc?.baseMipLevel ?? 0),
     format:
       typeof viewDesc?.format === 'string'
@@ -103,35 +102,26 @@ function targetOf(
   };
 }
 
-function pipelineLabel(work: WorkEntry): string {
+/** Per-work pipeline label for `summary.works[]` and pass counts. */
+export function workPipelineLabel(work: WorkEntry): string {
   const { pipeline } = work;
-  if (pipeline.status !== 'available') return `<${pipeline.reason}>`;
-  const desc = isRecord(pipeline.descriptor) ? pipeline.descriptor.desc : undefined;
-  const label = isRecord(desc) ? desc.label : undefined;
-  return typeof label === 'string' && label.length > 0 ? label : (pipeline.pipelineHandleId ?? '?');
+  return pipeline.status === 'available'
+    ? (labelOf(descOf(pipeline.descriptor)) ?? pipeline.pipelineHandleId ?? '?')
+    : `<${pipeline.reason}>`;
 }
 
-/** The `desc.label` of the pass's begin command. */
-function passLabel(model: FrameModel, pass: FramePass): string | null {
-  const first = pass.commandIndices[0];
-  const params = first === undefined ? undefined : model.commands[first]?.params;
-  const desc = isRecord(params) ? params.desc : undefined;
-  const label = isRecord(desc) ? desc.label : undefined;
-  return typeof label === 'string' && label.length > 0 ? label : null;
-}
-
-function tally(values: readonly string[]): readonly PassPipelineCount[] {
-  const counts = new Map<string, number>();
-  for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
-  return [...counts]
+function passWorkCounts(works: readonly WorkEntry[]) {
+  const workCounts: Record<string, number> = {};
+  const countsByPipeline = new Map<string, number>();
+  for (const work of works) {
+    workCounts[work.kind] = (workCounts[work.kind] ?? 0) + 1;
+    const label = workPipelineLabel(work);
+    countsByPipeline.set(label, (countsByPipeline.get(label) ?? 0) + 1);
+  }
+  const pipelines = [...countsByPipeline]
     .map(([label, count]) => ({ label, count }))
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
-}
-
-function workCountsOf(works: readonly WorkEntry[]): Readonly<Record<string, number>> {
-  const counts: Record<string, number> = {};
-  for (const work of works) counts[work.kind] = (counts[work.kind] ?? 0) + 1;
-  return counts;
+  return { workCounts, pipelines };
 }
 
 function resourceIndex(model: FrameModel): ReadonlyMap<string, ResourceEntry> {
@@ -154,23 +144,17 @@ export function summarizePasses(model: FrameModel): readonly PassSummary[] {
     return {
       passIndex: pass.passIndex,
       kind: pass.kind,
-      label: passLabel(model, pass),
+      label: labelOf(descOf(model.commands[pass.commandIndices[0] ?? -1]?.params)),
       colorTargets: pass.colorAttachmentViewHandleIds.map((id) => targetOf(resources, id)),
       depthTarget:
         pass.depthStencilViewHandleId === null
           ? null
           : targetOf(resources, pass.depthStencilViewHandleId),
-      workCounts: workCountsOf(works),
       workRange:
         first === undefined || last === undefined ? null : [first.workIndex, last.workIndex],
-      pipelines: tally(works.map(pipelineLabel)),
+      ...passWorkCounts(works),
     };
   });
-}
-
-/** Per-work pipeline label for `summary.works[]`. */
-export function workPipelineLabel(work: WorkEntry): string {
-  return pipelineLabel(work);
 }
 
 function targetText(target: PassTargetSummary): string {
@@ -211,8 +195,8 @@ export function summarizeResources(model: FrameModel, pattern: RegExp): readonly
     if (entry.kind !== 'texture' && entry.kind !== 'buffer' && entry.kind !== 'texture-view')
       continue;
     const view = entry.kind === 'texture-view' ? targetOf(resources, entry.resourceId) : undefined;
-    const desc = descOf(entry);
-    const label = view?.label ?? labelOf(entry);
+    const desc = descOf(entry.descriptor);
+    const label = view?.label ?? labelOf(desc);
     if (label === null || !pattern.test(label)) continue;
     rows.push({
       resourceId: entry.resourceId,

@@ -5,8 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { Disabled } from '@forgeax/engine-ecs';
 import {
   Camera,
@@ -65,13 +64,13 @@ const difference = (a, b) => {
 };
 try {
   for (const renderPath of ['forward', 'deferred']) {
-    const recorder = attachRecorder(webgpu).unwrap();
+    const recording = kernelDeviceRecorder();
     const h = await terrainHarness({
       width: 960,
       height: 540,
       backendArgs: ['backend=metal'],
       appOptions: {
-        rhi: recorder.backend.rhi,
+        gpuDeviceObserver: recording.observer,
         ssrIdentity,
         standardProfile: {
           ...DEFAULT_STANDARD_PROFILE,
@@ -81,10 +80,10 @@ try {
       },
     });
     const capture = async (name) => {
-      const pending = recorder.captureFrame();
-      (await recorder.frameBoundary()).unwrap();
+      const pending = recording.recorder.captureFrame();
+      (await recording.recorder.frameBoundary()).unwrap();
       const { receipt } = await h.frame();
-      (await recorder.frameBoundary()).unwrap();
+      (await recording.recorder.frameBoundary()).unwrap();
       const recorded = (await pending).unwrap();
       writeFileSync(resolve(dir, `${name}.rhitape`), recorded.bytes);
       const model = buildFrameModel(decodeTape(recorded.bytes).unwrap());
@@ -293,7 +292,7 @@ try {
       report.cases.push({ name: `${renderPath}-hidden`, query: hiddenQuery });
     } finally {
       await h.dispose();
-      (await recorder.dispose()).unwrap();
+      await recording.dispose();
     }
   }
   report.status = 'PASS';

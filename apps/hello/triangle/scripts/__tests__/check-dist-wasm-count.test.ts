@@ -3,14 +3,14 @@
 //
 // AC-06 main-path 0-wasm invariant: the static import graph rooted at
 // dist/index.html's `<script type="module" src=...>` entry MUST NOT reach
-// any build-core symbol (`wgpu_wasm` / `@forgeax/engine-wgpu-wasm` / `@forgeax/engine-naga`).
+// any build-core symbol (`render_wasm` / `@forgeax/engine-render-wasm` / `@forgeax/engine-shader-compiler/naga`).
 // Dynamic `import(...)` edges are deliberately ignored — vite emits them as
 // lazy chunks, which is the documented main-path 0-wasm behavior.
 //
 // Six cases (4 in-memory fixtures + 2 happy-path against real dist):
 //   (1) clean static graph                                  -> exit 0
-//   (2) static import leaks wgpu_wasm symbol                -> exit 1
-//   (3) static import leaks @forgeax/engine-naga symbol            -> exit 1
+//   (2) static import leaks render_wasm symbol                -> exit 1
+//   (3) static import leaks @forgeax/engine-shader-compiler/naga symbol            -> exit 1
 //   (4) dynamic import containing build-core symbol (legal) -> exit 0
 //   (5) missing dist/index.html                             -> exit 2
 //   (6) real apps/hello/triangle/dist                       -> exit 0 (smoke)
@@ -26,7 +26,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-const repoRoot = resolve(__dirname, '..', '..', '..', '..');
+const repoRoot = resolve(__dirname, '..', '..', '..', '..', '..');
 const gateScript = resolve(repoRoot, 'apps/hello/triangle/scripts/check-dist-wasm-count.mjs');
 
 interface RunResult {
@@ -78,35 +78,35 @@ describe('check-dist-wasm-count.mjs — ship-runtime 0-wasm gate', () => {
     expect(r.stdout).toMatch(/AC-06 ship-runtime 0-wasm OK/);
   });
 
-  it('(2) static import leaks wgpu_wasm symbol -> exit 1', () => {
+  it('(2) static import leaks render_wasm symbol -> exit 1', () => {
     buildFixture(tmpRoot, {
       'index.html': '<script type="module" src="/assets/main.js"></script>',
       'assets/main.js': 'import "./chunk.js"; from"./chunk.js"',
-      'assets/chunk.js': 'export const wgpu_wasm = 1;',
+      'assets/chunk.js': 'export const render_wasm = 1;',
     });
     const r = runGate(tmpRoot);
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/AC-06 ship-runtime 0-wasm FAIL/);
-    expect(r.stderr).toMatch(/wgpu_wasm/);
+    expect(r.stderr).toMatch(/render_wasm/);
   });
 
-  it('(3) static import leaks @forgeax/engine-naga symbol -> exit 1', () => {
+  it('(3) static import leaks @forgeax/engine-shader-compiler/naga symbol -> exit 1', () => {
     buildFixture(tmpRoot, {
       'index.html': '<script type="module" src="/assets/main.js"></script>',
       'assets/main.js': 'import "./chunk.js"; from"./chunk.js"',
-      'assets/chunk.js': 'import { parse } from "@forgeax/engine-naga"; export { parse };',
+      'assets/chunk.js': 'import { parse } from "@forgeax/engine-shader-compiler/naga"; export { parse };',
     });
     const r = runGate(tmpRoot);
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/AC-06 ship-runtime 0-wasm FAIL/);
-    expect(r.stderr).toMatch(/@forgeax\/engine-naga/);
+    expect(r.stderr).toMatch(/@forgeax\/engine-shader-compiler/);
   });
 
   it('(4) dynamic import with build-core symbol is legal -> exit 0', () => {
     buildFixture(tmpRoot, {
       'index.html': '<script type="module" src="/assets/main.js"></script>',
       'assets/main.js': 'import("./lazy.js").then(m => m.go())',
-      'assets/lazy.js': 'export const wgpu_wasm = 1; export const go = () => wgpu_wasm;',
+      'assets/lazy.js': 'export const render_wasm = 1; export const go = () => render_wasm;',
     });
     const r = runGate(tmpRoot);
     expect(r.status).toBe(0);

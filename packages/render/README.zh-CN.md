@@ -13,7 +13,7 @@ Render 把 World 的场景与资产事实投影为持久渲染场景，通过 Re
 |:--|:--|
 | 构造并提交画面 | [公开帧契约](README.md#public-frame-contract)与[常规渲染路径](README.md#render-happy-path) |
 | 理解场景提取 | [持久渲染场景](README.md#persistent-render-scene)：Renderer 消费 World 的变化，避免另建场景权威 |
-| 等待并观察结果 | [稳定场景提交](README.md#stable-scene-submissions)：完成回执对应特定帧，提交不等于 GPU 已完成 |
+| 等待并观察结果 | [稳定场景提交](README.md)：完成回执对应特定帧，提交不等于 GPU 已完成 |
 | 跨执行域传输 | [渲染发布](README.md#render-publication)：捕获精确资产版本，接纳后推进源游标 |
 | 分析缺失物体 | [可见性契约](README.md#visibility-contract)与[语义场景数据](README.md#semantic-scene-data) |
 | 读取完成帧材质事实 | [材质绘制观察](README.md#material-draw-observation-for-completed-frames) |
@@ -36,7 +36,7 @@ Render 把 World 的场景与资产事实投影为持久渲染场景，通过 Re
 | 点、线与实例 | [点线创作](README.md#points-and-lines-authoring)、[点线运行时](README.md#points-and-lines-runtime-contract)、[World 实例与 CPU 包围体](README.md#world-owned-instances-and-cpu-bounds) |
 | 网格与 LOD | [动态网格候选](README.md#standard-dynamic-meshasset-candidates)、[普通网格与 LOD 组合](README.md#ordinary-meshasset--lod-composition)、[相邻 LOD 覆盖](README.md#adjacent-lod-coverage) |
 | 透明 | [顺序无关透明](README.md#order-independent-transparency)、[Alpha Hash](README.md#alpha-hash) |
-| 折射与薄片 | [透射与折射](README.md#transmission-and-refraction-route)、[薄叶漫透射](README.md#diffuse-transmission-thin-foliage)、[次表面扩散](README.md#subsurface-surface-diffusion) |
+| 折射与薄片 | [透射与折射](README.md#transmission-and-refraction-route)、[薄叶漫透射](README.md#diffuse-transmission-thin-foliage)、[次表面扩散](README.md#subsurface-profile) |
 | 扩展输出 | [材质 MRT](README.md#public-material-mrt)、[颜色写入与深度偏移](README.md#material-color-writes-and-polygon-depth-offset)、[输出与阴影投影](README.md#material-output-and-shadow-projection) |
 | 地形、文字与贴花 | [地形提交](README.md#landscape-terrain-submission)、[GlyphText](README.md#native-glyphtext-assets)、[投射贴花](README.md#projected-decals) |
 
@@ -51,9 +51,9 @@ Render 把 World 的场景与资产事实投影为持久渲染场景，通过 Re
 | 接触与角色阴影 | [屏幕空间接触阴影](README.md#screen-space-contact-shadows)、[胶囊角色阴影](README.md#capsule-character-shadows) |
 | 大气、雾与云 | [大气与空气透视](README.md#atmosphere-and-aerial-perspective)、[体积雾](README.md#volumetricfog-authoring-world-time-and-recovery)、[体积云](README.md#volumetric-cloud-authoring-and-transport) |
 | 环境项 | [恒定环境辐照](README.md#constant-ambient-irradiance)、[半球环境光](README.md#hemisphere-ambient) |
-| 全局光照 | [辐照场漫反射 GI](README.md#irradiance-field-diffuse-gi-lumen-lite)、[烘焙辐照体积](README.md#baked-irradiance-volume-build-time-light-bake)、[屏幕探针 GI](README.md#screen-probe-diffuse-gi) |
-| 反射 | [SSR 准入与检查](README.md#ssr-admission-and-bounded-inspection)、[动态反射探针](README.md#dynamic-reflection-probes)、[平面反射](README.md#planar-reflection-capture)、[轻量世界反射](README.md#lite-reflections-world-traced-specular-indirect) |
-| 距离场与光线查询 | [世界遍历](README.md#world-traversal-seam-global-sdf-or-hardware-ray-query)、[有界距离场组合](README.md#bounded-world-distance-field-composition) |
+| 全局光照 | [全局光照（Lumen HWRT）](README.md#global-illumination-lumen-hwrt) |
+| 反射 | [SSR 准入与检查](README.md#ssr-admission-and-bounded-inspection)、[动态反射探针](README.md#dynamic-reflection-probes)、[平面反射](README.md#planar-reflection-capture)、[Lumen HWRT 反射](README.md#global-illumination-lumen-hwrt) |
+| 距离场与光线查询 | [有界距离场组合](README.md#bounded-world-distance-field-composition) |
 
 局部、屏幕空间、世界空间与烘焙技术各有准入和回退边界。不能从某条参考路径的通过推断另一条路径已完成；优先读取所选功能的检查结果和对应真实帧证据。
 
@@ -87,4 +87,4 @@ Render 把 World 的场景与资产事实投影为持久渲染场景，通过 Re
 
 先读取 `renderer.inspect()` 与结构化错误，沿所属模块修复源输入，再提交并检查新的完成回执。保持设备、图、帧和资产 generation 对齐；不要把旧回执、缺失 PNG、RhiNull 结果或 CPU 时间当作新画面的 GPU 证据。
 
-相关包：[Types](../types/README.zh-CN.md)、[Shader](../shader/README.zh-CN.md)、[RHI](../rhi/README.zh-CN.md)、[DevKit](../devkit/README.zh-CN.md)。
+相关包：[Types](../types/README.zh-CN.md)、[Shader](../shader/README.zh-CN.md)、RHI、[DevKit](../devkit/README.zh-CN.md)。

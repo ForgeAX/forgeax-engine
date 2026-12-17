@@ -14,6 +14,8 @@ description: >-
 
 ForgeAX Water spans `@forgeax/engine/water` (assets, system state, queries, buoyancy, simulation contracts), `@forgeax/engine/scene` (scene instances and contact probes), `@forgeax/engine/render` (WaterInfo, WaterMesh, Single-Layer Water, underwater post-processing, fluid features), and `@forgeax/engine/water/caustics`.
 
+Water is an App addon (since 0.8). Pass `water: appWater` from `@forgeax/engine/water/app` to `createApp`, or return it as `water` from an execution bootstrap; a DevKit project declares `devkitAppOptions.water: true` in its build root instead. Without it the App loads no water code, draws no water, and water assets fail to load with an error naming the missing decoder.
+
 Do not fake simulated water with plain translucent boxes or planes. Pick the matching Engine capability from the table below:
 
 | Scene need | Engine capability | Primary entry / API |
@@ -90,6 +92,10 @@ Optical parameters use inverse meters (`perM`) or dimensionless ratios:
 - **Volume color and clarity**: `absorptionPerM`, `scatteringPerM`, `waterAlbedo`, `phaseG`.
 - **Reflections and detail normals**: `roughness`, `fresnelRoughness`, `specular`, `normalStrength`, `normalTilingM`, `normalSpeed`, `distantNormalTilingM`, `distantNormalStrength`. Open oceans typically keep moderate roughness and detail normals rather than mirror-flat plastic shading.
 - **Refraction**: `refractionPixelNormalStrength`, `refractionDistanceM`, `refractionDepthBias` (gated by `waterRefraction`, `waterReflections`, `waterSsr`).
+  The Water raster pass keeps the original opaque color/depth texel when it
+  lacks a finite submerged receiver or the displaced footprint leaves the
+  framebuffer or crosses the local water interface. A valid displaced
+  footprint supplies both the sampled radiance and the optical endpoint.
 - **River flow and `flowmapSpeed` scaling**: `riverNormalTilingM`, `flowmapSpeed`, `flowmapDepthBiasM`, `flowmapDepthDensityPerM`, `flowmapDetectionVelocityMPerSec`, and `maximumFlowVelocityMPerSec` (default `10.24`). The shader multiplies flow offset by **`100.0`** (`flow = flowMPerSec * 100.0 * depthResponse.x * flowmapSpeed`), so normal `flowmapSpeed` values are **`0.002–0.006`** (engine default `0.002`). Setting `0.1+` over-stretches river normals by 50x into flat grey smears.
 
 > [!IMPORTANT]
@@ -117,90 +123,7 @@ Single-Layer Water exposes three independent foam channels configurable per body
 
 ### Natural ocean and foam reference starting point
 
-Use this calibrated 16-wave breeze ocean setup as a proven starting point, and freely adapt scale, palette, and roughness to your project's art direction:
-
-```ts
-// 1) Multi-octave wind ocean waves (16 waves, sum(steepness) < 1.0)
-const oceanWaves: WaterWaveSetSource = {
-  kind: 'water-wave-set',
-  waveSource: {
-    kind: 'generated',
-    seed: 1337,
-    generatorId: SIMPLE_GERSTNER_WAVE_GENERATOR_ID,
-    generatorVersion: SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION,
-    generatorConfig: {
-      count: 16,
-      randomness: 0.8,
-      wavelengthMinM: 1.3,
-      wavelengthMaxM: 19,
-      wavelengthFalloff: 2,
-      amplitudeMinM: 0.006, // scale amplitudes proportionally for diorama/miniature scenes
-      amplitudeMaxM: 0.16,
-      amplitudeFalloff: 2.5,
-      windAngleDegrees: 35,
-      directionAngularSpreadDegrees: 65,
-      largeWaveSteepness: 0.0625,
-      smallWaveSteepness: 0.03,
-      steepnessFalloff: 1,
-    },
-  },
-  depthMaskM: 0, // keep 0 for same-level multi-body joins to prevent estuary amplitude steps
-  maxWaveHeightM: 1.2, // keep synced with WaterBody.maxWaveHeightM
-  timeSource: 'scene-clock',
-};
-
-// 2) Shared optical base (place on root so directly joined bodies stay color-continuous)
-const oceanOpticalBase = {
-  absorptionPerM: [0.26, 0.085, 0.045],
-  scatteringPerM: [0.005, 0.016, 0.028],
-  waterAlbedo: [0.85, 0.9, 0.93],
-  roughness: 0.12,
-  fresnelRoughness: 0.2,
-  specular: 0.23,
-  normalTilingM: 3.3,
-  normalStrength: 0.22,
-  distantNormalStrength: 0.25,
-  refractionPixelNormalStrength: 1.04,
-};
-
-// 3A) Path A (recommended): paired with a high-porosity cellular foam height + normal texture
-const porousFoamPreset = {
-  foamAmount: 0.95,
-  foamRoughness: 0.72,
-  foamEmissiveColor: [0.16, 0.17, 0.18],
-  foamScatteringPerM: [0.35, 0.38, 0.42],
-  foamPower: 0.55,
-  foamBoost: 0.55,
-  foamHeightBias: -0.22,
-  foamContrast: 0.55,
-  foamDepthMinimumM: 0.06,
-  foamTextureBlendMinimum: 2,
-  surfaceCrestFoamAmount: 0.5, // set 0 on calm inland lakes/rivers
-  surfaceCrestFoamCompressionMinimum: 0.12, // raise if whitecaps stretch into long bands
-  surfaceCrestFoamCompressionRange: 0.16,
-  sceneDepthFoamAmount: 0.85,
-  sceneDepthFoamWidthM: 0.85,
-};
-
-// 3B) Path B: paired with dense stock EngineContent.water.textures.foam
-const stockTextureFoamPreset = {
-  foamAmount: 0.65,
-  foamRoughness: 0.72,
-  foamEmissiveColor: [0.14, 0.15, 0.16],
-  foamScatteringPerM: [0.32, 0.35, 0.38],
-  foamPower: 0.95,
-  foamBoost: 0.52,
-  foamHeightBias: -0.48,
-  foamContrast: 0.65,
-  foamDepthMinimumM: 0.06,
-  foamTextureBlendMinimum: 2,
-  surfaceCrestFoamAmount: 0.42,
-  surfaceCrestFoamCompressionMinimum: 0.15,
-  surfaceCrestFoamCompressionRange: 0.2,
-  sceneDepthFoamAmount: 0.65,
-  sceneDepthFoamWidthM: 0.55,
-};
-```
+A calibrated 16-wave breeze ocean setup (`oceanWaves`, `oceanOpticalBase`, `porousFoamPreset` for Path A, and `stockTextureFoamPreset` for Path B) is maintained as a typechecked reference module in [`water-ocean-preset.ts`](../../packages/engine/examples/water-ocean-preset.ts). Adapt scale, palette, and roughness to your project's art direction.
 
 ### Underwater rendering
 
@@ -236,7 +159,7 @@ Choose one of the two supported architectures explicitly:
 - **Buoyancy (sync and async)**: attach `WaterPontoonSet` (`configurationVersion: 1`, 1–32 pontoons, relative or descendant socket anchors) to a rigid body root. Enable `WaterBuoyancy.asyncEnabled` plus root `useAsyncPath` for Worker-solved buoyancy. Consume `WaterBuoyancy.splashWakeEvents` after Physics writeback to trigger splash and wake VFX.
 - **Contact probes and local fluid simulation**: attach `WaterContactProbeSet` to submerged rocks, pilings, pier posts, and hulls, and mount `createWaterFluidFeature({ contactFoam: { resolution, decayPerSecond, strengthPerMps } })` as a RenderFeature (via `devkitAppOptions.renderFeatures` in DevKit projects or directly in custom hosts). For dynamic ripples and shallow wakes, attach `WaterFluidSimulation` bound to a `water-simulation-recipe` (`system: 'fluid-simulation'`, `configurationVersion: 2` Ripple or Shallow), inject waves via `enqueueImpulse`, and optionally enable `waveFoam`.
 - **Advanced shallow, River Bake, and World Ocean FFT**: author `water-advanced` Pack recipes (`createAdvancedSimulation`, `prepareWaterRiverBake`, `requestOceanPatch`). World Ocean Patch supports `ocean-spectrum-fft/2` and `mode-projected-gravity/1` (entry displacement `entryWaveMultiplier`, sailing flux `surfaceTransportMultiplier`, `enqueueWaveImpulse`, residual buoyancy queries via `configureOceanPatchQueries`, and `configurationVersion: 2` `visualNormalDetailFft`). Bind outputs via `renderFeatureTextureSource` with `waterAdvancedOutputNames`/`waterOceanPatchOutputNames` and static switches (`waterShallowSimulation`, `waterShallowAdditive`, `waterOceanPatch`, `waterVisualNormalDetail`).
-- **Caustics and shared Gerstner surface**: use `createWaterGerstnerCausticsFeature` and `createWaterCausticsReceiverFeature` from `@forgeax/engine/water/caustics` (preserve `...materialShaderSourceRoots()` when adding caustics shader roots). For custom shaders tracking fixed-height Lake/Ocean Gerstner waves, bind `waterGerstnerSurfaceSource` via `waterGerstnerSurfaceBindings` and call `forgeax_material::water_waves::sampleWaterGerstnerSurface` in WGSL.
+- **Caustics and shared Gerstner surface**: use `createWaterGerstnerCausticsFeature` and `createWaterCausticsReceiverFeature` from `@forgeax/engine/water/caustics` (preserve `...materialShaderSourceRoots()` when adding caustics shader roots). For custom shaders tracking fixed-height Lake/Ocean Gerstner waves, bind `waterGerstnerSurfaceSource` via `waterGerstnerSurfaceBindings` (from `@forgeax/engine/water/render`) and call `forgeax_material::water_waves::sampleWaterGerstnerSurface` in WGSL.
 
 ## WaterMesh runtime, switching, and fallback
 

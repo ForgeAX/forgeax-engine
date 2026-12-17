@@ -4,7 +4,7 @@
 // typecheck) can resolve @forgeax/engine-codec without an emcc toolchain and,
 // crucially, without the multi-minute -O3 basis_universal encoder compile.
 //
-// Like @forgeax/engine-wgpu-wasm, the codec pkg/ carries multiple files (two
+// Like @forgeax/engine-render-wasm, the codec pkg/ carries multiple files (two
 // emscripten glue .mjs + two .wasm, nested one level under encode/) that cannot
 // be regenerated from a single .wasm, so the release asset is the WHOLE pkg/
 // packed as a content-keyed .tar.gz; this script downloads and extracts it into

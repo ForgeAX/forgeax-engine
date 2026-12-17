@@ -1,161 +1,189 @@
-import { ok } from '@forgeax/engine-rhi';
-import type { MaterialShaderArtifact } from '@forgeax/engine-shader';
-import type { MaterialRenderState } from '@forgeax/engine-types';
-import { describe, expect, it, vi } from 'vitest';
 import {
-  createRasterPipelines,
-  type RasterPipelineShape,
-} from '../gpu-driven/production-raster-classes';
-import { maskedInEarlyPassVariantSet } from '../material-alpha-mask';
-import { seededDepthRenderState } from '../material-render-state';
-
-// A published scene-index Standard row of the masked forward lane.
-const MASKED =
-  'ALPHA_MASK=true+CLIPPING_PLANES=true+DIRECTIONAL_SHADOW_SIMPLE=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=true+LEAN_LIGHTING=false+LOD_DITHER=false';
-const OPAQUE =
-  'ALPHA_MASK=false+CLIPPING_PLANES=false+DIRECTIONAL_SHADOW_SIMPLE=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=true+LEAN_LIGHTING=false+LOD_DITHER=false';
-const OPAQUE_SIMPLE = OPAQUE.replace(
-  'DIRECTIONAL_SHADOW_SIMPLE=false',
-  'DIRECTIONAL_SHADOW_SIMPLE=true',
-).replace('LEAN_LIGHTING=false', 'LEAN_LIGHTING=true');
-
-const seeded = (state: MaterialRenderState | undefined, alphaMask = true) =>
-  seededDepthRenderState(state, alphaMask);
+  createKernelStandardPipeline,
+  KernelRenderGraphBuilder,
+  type KernelStandardGraphTopology,
+  type KernelStandardPipelineFrame,
+  LAYOUT_FAMILY_SCENE_4BGL,
+  PASS_TAG_FORWARD_OPAQUE,
+  packPsoKeyInto,
+  RENDER_STATE_ALPHA_TO_COVERAGE,
+  RENDER_STATE_CULL_BACK,
+  RENDER_STATE_DEPTH_ALWAYS,
+  RENDER_STATE_DEPTH_COMPARE_HI,
+  RENDER_STATE_DEPTH_EQUAL,
+  RENDER_STATE_DEPTH_GREATER,
+  RENDER_STATE_DEPTH_GREATER_EQUAL,
+  RENDER_STATE_DEPTH_LESS,
+  RENDER_STATE_DEPTH_LESS_EQUAL,
+  RENDER_STATE_DEPTH_WRITE,
+  RENDER_STATE_SEEDED_EQUAL,
+} from '@forgeax/engine-render-kernel';
+import type { MaterialRenderState } from '@forgeax/engine-types';
+import { describe, expect, it } from 'vitest';
+import { materialAlphaMask } from '../material-alpha-mask';
+import {
+  materialDepthStencil,
+  seededDepthMasked,
+  seededDepthRenderState,
+} from '../material-render-state';
 
 describe('alpha test only in the depth prepass (UE r.EarlyZPassOnlyMaterialMasking)', () => {
-  it('drops the alpha discard only for a seeded masked writer tested equal', () => {
-    expect(maskedInEarlyPassVariantSet(MASKED, undefined, seeded(undefined), undefined)).toBe(
-      OPAQUE,
-    );
-    for (const entry of ['fs_main', 'fs_opaque', 'fs_forward_screen'])
-      expect(maskedInEarlyPassVariantSet(MASKED, {}, seeded({}), entry)).toBe(OPAQUE);
+  it('classifies alpha-masked materials solely from positive alphaCutoff or alphaHash > 0.5', () => {
+    expect(materialAlphaMask(undefined)).toBe(false);
+    expect(materialAlphaMask({})).toBe(false);
+    expect(materialAlphaMask({ alphaCutoff: 0, alphaHash: 0 })).toBe(false);
+    expect(materialAlphaMask({ alphaCutoff: 0, alphaHash: 0.5 })).toBe(false);
+    expect(materialAlphaMask({ alphaCutoff: 0.5 })).toBe(true);
+    expect(materialAlphaMask({ alphaHash: 1 })).toBe(true);
+    expect(materialAlphaMask({ alphaHash: 0.51 })).toBe(true);
   });
 
-  it('keeps the discard when the main pass is not seeded by the same alpha test', () => {
-    // Not seeded: the authored `less` + write state.
-    expect(maskedInEarlyPassVariantSet(MASKED, undefined, undefined, undefined)).toBe(MASKED);
-    expect(maskedInEarlyPassVariantSet(MASKED, {}, {}, undefined)).toBe(MASKED);
-    // Seeded as opaque (`less-equal`): the prepass did not alpha-test this draw.
-    expect(maskedInEarlyPassVariantSet(MASKED, {}, seeded({}, false), undefined)).toBe(MASKED);
-    // An authored `equal` is not the seed: nothing proves the prepass ran its alpha test.
+  it('promotes seeded masked writers to Reverse-Z equal with depthWriteEnabled: false', () => {
+    const seededOpaque = seededDepthRenderState(undefined, false);
+    expect(seededOpaque).toMatchObject({ depthCompare: 'less-equal', depthWriteEnabled: false });
+    expect(materialDepthStencil('depth32float-stencil8', seededOpaque)).toMatchObject({
+      depthCompare: 'greater-equal',
+      depthWriteEnabled: false,
+    });
+
+    const seededMasked = seededDepthRenderState(undefined, true);
+    expect(seededMasked).toMatchObject({ depthCompare: 'equal', depthWriteEnabled: false });
+    expect(materialDepthStencil('depth32float-stencil8', seededMasked)).toMatchObject({
+      depthCompare: 'equal',
+      depthWriteEnabled: false,
+    });
+    expect(seededDepthMasked(undefined, true)).toBe(true);
+    expect(seededDepthMasked({}, true)).toBe(true);
+  });
+
+  it('keeps non-seeded, authored-equal, and non-depth-writing draws out of the EZPMM branch', () => {
+    // Opaque draw is never treated as masked-seeded.
+    expect(seededDepthMasked(undefined, false)).toBe(false);
+    expect(seededDepthMasked({}, false)).toBe(false);
+
+    // An authored `equal` is not a default-depth writer seeded by the prepass.
     const authoredEqual: MaterialRenderState = { depthCompare: 'equal', depthWriteEnabled: false };
-    expect(maskedInEarlyPassVariantSet(MASKED, authoredEqual, authoredEqual, undefined)).toBe(
-      MASKED,
-    );
-    // A no-write material is not in the prepass.
+    expect(seededDepthMasked(authoredEqual, true)).toBe(false);
+    expect(seededDepthRenderState(authoredEqual, true)).toBe(authoredEqual);
+
+    // A no-write material did not write depth in the prepass.
     const noWrite: MaterialRenderState = { depthWriteEnabled: false };
-    expect(maskedInEarlyPassVariantSet(MASKED, noWrite, seeded(noWrite), undefined)).toBe(MASKED);
+    expect(seededDepthMasked(noWrite, true)).toBe(false);
+    expect(seededDepthRenderState(noWrite, true)).toMatchObject({
+      depthCompare: 'less-equal',
+      depthWriteEnabled: false,
+    });
+
+    // Explicit `less-equal` or `always` preserves its non-masked behavior.
+    const lessEqual: MaterialRenderState = { depthCompare: 'less-equal', depthWriteEnabled: true };
+    expect(seededDepthMasked(lessEqual, true)).toBe(false);
+    expect(seededDepthRenderState(lessEqual, true)).toMatchObject({
+      depthCompare: 'less-equal',
+      depthWriteEnabled: false,
+    });
+
+    const always: MaterialRenderState = { depthCompare: 'always', depthWriteEnabled: true };
+    expect(seededDepthMasked(always, true)).toBe(false);
+    expect(seededDepthRenderState(always, true)).toBe(always);
   });
 
-  it('keeps the discard for alpha-to-coverage, blending and non-colour entries', () => {
-    const a2c: MaterialRenderState = { alphaToCoverageEnabled: true };
-    expect(maskedInEarlyPassVariantSet(MASKED, a2c, seeded(a2c), undefined)).toBe(MASKED);
-    // A transparent override of the seeded state (blend after seeding).
-    const blended = { ...seeded({}), blend: {} } as MaterialRenderState;
-    expect(maskedInEarlyPassVariantSet(MASKED, {}, blended, undefined)).toBe(MASKED);
-    // Depth write restored after seeding (transparent depth write).
-    const rewrite = { ...seeded({}), depthWriteEnabled: true } as MaterialRenderState;
-    expect(maskedInEarlyPassVariantSet(MASKED, {}, rewrite, undefined)).toBe(MASKED);
-    for (const entry of ['fs_ao_input', 'fs_gbuffer', 'fs_temporal', 'fs_nearest_layer'])
-      expect(maskedInEarlyPassVariantSet(MASKED, {}, seeded({}), entry)).toBe(MASKED);
-  });
-
-  it('leaves opaque, authored and LOD cross-fade keys to their own discard axes', () => {
-    expect(maskedInEarlyPassVariantSet(OPAQUE, {}, seeded({}), undefined)).toBe(OPAQUE);
-    // A cooked custom Surface does not declare the axis.
-    expect(maskedInEarlyPassVariantSet('', {}, seeded({}), undefined)).toBe('');
-    expect(maskedInEarlyPassVariantSet(undefined, {}, seeded({}), undefined)).toBeUndefined();
-    // LOD cross-fade keeps LOD_DITHER; receiving-view clipping is reselected separately.
-    const lod = MASKED.replace('LOD_DITHER=false', 'LOD_DITHER=true');
-    expect(maskedInEarlyPassVariantSet(lod, {}, seeded({}), undefined)).toBe(
-      lod
-        .replace('ALPHA_MASK=true', 'ALPHA_MASK=false')
-        .replace('CLIPPING_PLANES=true', 'CLIPPING_PLANES=false'),
+  it('encodes 3-bit Reverse-Z depthCompare and EZPMM seeded-equal bits without bit collisions', () => {
+    const compareValues = [
+      RENDER_STATE_DEPTH_LESS_EQUAL,
+      RENDER_STATE_DEPTH_GREATER_EQUAL,
+      RENDER_STATE_DEPTH_LESS,
+      RENDER_STATE_DEPTH_ALWAYS,
+      RENDER_STATE_DEPTH_EQUAL,
+      RENDER_STATE_DEPTH_GREATER,
+    ];
+    expect(new Set(compareValues).size).toBe(compareValues.length);
+    // Bit 7 (`RENDER_STATE_DEPTH_COMPARE_HI`) distinguishes `equal` and `greater` without shifting bits 0..6.
+    expect(RENDER_STATE_DEPTH_EQUAL & RENDER_STATE_DEPTH_COMPARE_HI).toBe(
+      RENDER_STATE_DEPTH_COMPARE_HI,
     );
-  });
-});
+    expect(RENDER_STATE_DEPTH_GREATER & RENDER_STATE_DEPTH_COMPARE_HI).toBe(
+      RENDER_STATE_DEPTH_COMPARE_HI,
+    );
+    expect(RENDER_STATE_DEPTH_WRITE).toBe(1);
+    expect(RENDER_STATE_SEEDED_EQUAL & RENDER_STATE_ALPHA_TO_COVERAGE).toBe(0);
+    expect(RENDER_STATE_SEEDED_EQUAL & RENDER_STATE_DEPTH_EQUAL).toBe(0);
 
-describe('GPU-driven seeded raster class', () => {
-  const shapeFor = (
-    variantSet: string,
-    renderState?: MaterialRenderState,
-    dedicatedDepth = false,
-  ) => {
-    const pipeline = vi.fn((..._args: unknown[]) => ok({}));
-    // The adapter is opaque here: only the selected artifact and state matter.
-    const shape = {
-      raster: { pipeline },
-      predepthCovered: renderState?.alphaToCoverageEnabled !== true,
-      prepared: { mesh: { layoutProjection: {} }, batch: { key: { topology: 'triangle-list' } } },
-      artifact: {
-        material: 'forgeax::default-standard-pbr',
-        variantSet,
-        program: {
-          entryPoints: dedicatedDepth
-            ? [{ name: 'fs_depth_masked', stage: 'fragment', bindings: [] }]
-            : [],
-        },
-      },
-      deformation: 'rigid',
-      format: 'rgba16float',
-      sampleCount: 1,
-      rendererRecording: true,
-      shaderUvSetCount: 1,
-      stripIndexFormat: undefined,
-      standardSurfaceDiscards: 0,
-      layoutProjection: undefined,
-      topology: undefined,
-      renderState,
-      standardTextureMask: undefined,
-      preparationFactory: undefined,
-      visibleSurface: false,
-      directionalShadowSimple: true,
-      leanLighting: true,
-    } as unknown as RasterPipelineShape;
-    const calls = () =>
-      pipeline.mock.calls.map((call) => ({
-        variantSet: (call[7] as MaterialShaderArtifact).variantSet,
-        state: call[6] as MaterialRenderState | undefined,
-        fragmentEntry: (call[7] as MaterialShaderArtifact).fragmentEntry,
-      }));
-    return { pipelines: createRasterPipelines(shape), calls };
-  };
-
-  it('draws a seeded masked row with the discard-free program under equal / no write', () => {
-    for (const entry of [undefined, 'fs_opaque', 'fs_forward_screen']) {
-      const { pipelines, calls } = shapeFor(MASKED);
-      expect(pipelines(entry, false, true)(['rgba16float']).ok).toBe(true);
-      const [call] = calls();
-      // The discard-free key takes the simple receiver like any opaque row.
-      expect(call?.variantSet).toBe(OPAQUE_SIMPLE);
-      expect(call?.state?.depthCompare).toBe('equal');
-      expect(call?.state?.depthWriteEnabled).toBe(false);
-    }
+    // Seeded masked BasePass PSO key (Equal, no depth write) is distinct from unseeded masked (GreaterEqual + write)
+    // and seeded opaque (GreaterEqual, no write).
+    const unseededMasked = new Uint32Array(4);
+    const seededOpaque = new Uint32Array(4);
+    const seededMasked = new Uint32Array(4);
+    packPsoKeyInto(
+      unseededMasked,
+      0,
+      10,
+      1,
+      2,
+      PASS_TAG_FORWARD_OPAQUE,
+      LAYOUT_FAMILY_SCENE_4BGL,
+      RENDER_STATE_DEPTH_GREATER_EQUAL | RENDER_STATE_DEPTH_WRITE | RENDER_STATE_CULL_BACK,
+      0,
+    );
+    packPsoKeyInto(
+      seededOpaque,
+      0,
+      10,
+      1,
+      2,
+      PASS_TAG_FORWARD_OPAQUE,
+      LAYOUT_FAMILY_SCENE_4BGL,
+      RENDER_STATE_DEPTH_GREATER_EQUAL | RENDER_STATE_CULL_BACK,
+      0,
+    );
+    packPsoKeyInto(
+      seededMasked,
+      0,
+      10,
+      1,
+      2,
+      PASS_TAG_FORWARD_OPAQUE,
+      LAYOUT_FAMILY_SCENE_4BGL,
+      RENDER_STATE_DEPTH_EQUAL | RENDER_STATE_CULL_BACK,
+      0,
+    );
+    expect(Array.from(seededMasked)).not.toEqual(Array.from(unseededMasked));
+    expect(Array.from(seededMasked)).not.toEqual(Array.from(seededOpaque));
   });
 
-  it('keeps the alpha discard outside the seeded pass and for alpha-to-coverage', () => {
-    const plain = shapeFor(MASKED);
-    expect(plain.pipelines()(['rgba16float']).ok).toBe(true);
-    expect(plain.pipelines('fs_opaque')(['rgba16float']).ok).toBe(true);
-    expect(plain.calls().map((call) => call.variantSet)).toEqual([MASKED, MASKED]);
-    const a2c = shapeFor(MASKED, { alphaToCoverageEnabled: true });
-    expect(a2c.pipelines(undefined, false, true)(['rgba16float']).ok).toBe(true);
-    expect(a2c.calls()[0]?.variantSet).toBe(MASKED);
-    expect(a2c.calls()[0]?.state?.depthCompare).toBeUndefined();
-    expect(a2c.calls()[0]?.state?.depthWriteEnabled).toBeUndefined();
-  });
+  it('wires Forward opaque to load prepass-seeded scene depth when forwardPrepass is active', () => {
+    const topology: KernelStandardGraphTopology = {
+      hdrFormat: 'rgba16float',
+      outputFormat: 'bgra8unorm',
+      headless: false,
+      forwardPrepass: true,
+      prepassMode: 'single-sample',
+      supportsScene4Bgl: true,
+      supportsCompute: true,
+      supportsDepth32FloatStencil8: true,
+      hasShadowLight: false,
+      shadowAtlasDim: 512,
+      hasSkybox: false,
+      hasTransparent: false,
+      aoEnabled: true,
+      bloomEnabled: false,
+      fxaaEnabled: false,
+    };
+    const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+    createKernelStandardPipeline(topology).build(builder, []).unwrap();
+    const info = builder
+      .compile({ surfaceSize: { width: 320, height: 180 } })
+      .unwrap()
+      .inspect();
 
-  it('selects the colorless coverage entry for the primary depth pass', () => {
-    const { pipelines, calls } = shapeFor(OPAQUE, undefined, true);
-    expect(pipelines('fs_depth_masked')([]).ok).toBe(true);
-    expect(calls().map((call) => call.fragmentEntry)).toEqual(['fs_depth_masked']);
-  });
-
-  it('keeps an opaque seeded row on less-equal with its simple receiver', () => {
-    const { pipelines, calls } = shapeFor(OPAQUE);
-    expect(pipelines(undefined, false, true)(['rgba16float']).ok).toBe(true);
-    const [call] = calls();
-    expect(call?.state?.depthCompare).toBe('less-equal');
-    expect(call?.variantSet).toBe(OPAQUE_SIMPLE);
+    const prepass = info.passes.find(
+      (p) => p.name === 'standard-scene-surface-data' || p.name === 'standard-depth-prepass',
+    );
+    const opaque = info.passes.find((p) => p.name === 'standard-forward-opaque');
+    expect(prepass).toBeDefined();
+    expect(prepass?.colorAttachments).toEqual([]);
+    expect(prepass?.depthAttachment?.loadOp).toBe('clear');
+    expect(opaque).toBeDefined();
+    expect(opaque?.depthAttachment?.loadOp).toBe('load');
+    expect(opaque?.depthAttachment?.target).toBe(prepass?.depthAttachment?.target);
   });
 });

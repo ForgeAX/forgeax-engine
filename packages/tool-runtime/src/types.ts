@@ -27,20 +27,6 @@ export interface ToolCallerIdentity {
 export const TOOL_EVIDENCE_KINDS = ['rhi-tape', 'profile-capture', 'png'] as const;
 export type ToolEvidenceKind = (typeof TOOL_EVIDENCE_KINDS)[number];
 
-/** Stable subject identity carried by a domain contribution, never a live handle. */
-export interface ToolSubjectRef {
-  readonly kind: string;
-  readonly guid: string;
-}
-
-/** The portable preview contract shared by descriptor, terminal and artifact readers. */
-export interface ToolPreviewContract {
-  readonly realm: ToolRealm;
-  readonly subject: ToolSubjectRef;
-  readonly snapshot: SnapshotRef;
-  readonly requiredEvidence: readonly ToolEvidenceKind[];
-}
-
 /** Resource census captured after a lexical ToolRun lease has terminated. */
 export interface ToolCleanupCensus {
   readonly worlds: number;
@@ -119,8 +105,6 @@ export interface ToolDescriptor<TArgs = unknown, TResult = unknown> {
   readonly capabilities?: readonly string[];
   readonly errors?: readonly string[];
   readonly example?: JsonValue;
-  /** Domain preview descriptors bind a subject and snapshot without exposing live state. */
-  readonly preview?: ToolPreviewContract;
 }
 
 export interface ToolSnapshotInput {
@@ -165,7 +149,7 @@ export type ToolExecutor<TArgs, TResult> = (
   context: ToolExecutionContext,
 ) => ToolExecutorResult<TResult>;
 
-export type ToolExecutorValue<TResult> =
+type ToolExecutorValue<TResult> =
   | TResult
   | ToolTerminal<TResult>
   | {
@@ -286,8 +270,6 @@ type ToolFailure<Code extends string, Detail> = Readonly<{
 }>;
 
 export type ToolRuntimeError =
-  | ToolFailure<'tool-bootstrap-not-clone-safe', { readonly message: string }>
-  | ToolFailure<'tool-migration-live-state', { readonly path: string; readonly key: string }>
   | ToolFailure<'tool-invalid-args', { readonly message: string; readonly value: JsonValue }>
   | ToolFailure<
       'tool-capability-unavailable',

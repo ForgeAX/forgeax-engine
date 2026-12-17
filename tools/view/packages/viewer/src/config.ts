@@ -1,9 +1,9 @@
 import type { Plugin, Context } from '@forgeax/engine-plugin';
-import type { EngineWorkspacePresentation } from '@forgeax/engine/app';
+import type { EngineWorkspacePresentation } from '@forgeax/engine/app/workspace';
 import type { FrontendConfig, SlotRegistry, ViewFrontendRole } from '@forgeax/view-workspace-core/frontend-contract';
 import type { createViewPageTypeRegistry } from './host/page-registry.ts';
 
-import type { FrontendPlatform } from '@forgeax/engine-host/platform';
+import type { FrontendPlatform } from '@forgeax/engine-devkit/host/platform';
 
 export type ViewFrontendConfig = FrontendConfig & {
   /** Supplied by the authenticated Host root descriptor, never inferred from page URL. */

@@ -1,6 +1,6 @@
 import type { World } from '@forgeax/engine-ecs';
 import type { AnimationClip } from '@forgeax/engine-types';
-import { AnimationPlaybackError } from './playback-errors';
+import { AnimationPlaybackError } from './errors';
 
 export interface PlaybackInterval {
   readonly clip: AnimationClip;
@@ -10,6 +10,8 @@ export interface PlaybackInterval {
   readonly to: number;
   readonly looping: boolean;
   readonly advance: number;
+  /** Graph clip reached through an `add` node's additive branch. */
+  readonly additive?: boolean;
 }
 
 export function playbackInterval(

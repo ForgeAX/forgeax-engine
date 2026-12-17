@@ -132,8 +132,15 @@ const capabilityCells = [
   [{ bc: true, etc2: true, astc: true }, 'all'],
 ] as const;
 
-function expectedLdrTarget(srgb: boolean, arm: string): string {
+function expectedLdrTarget(
+  srgb: boolean,
+  arm: string,
+  model: 'etc1s' | 'uastc-ldr' = 'uastc-ldr',
+): string {
   const suffix = srgb ? '-srgb' : '';
+  if (model === 'etc1s' && (arm === 'etc' || arm === 'all')) {
+    return `etc2-rgba8unorm${suffix}`;
+  }
   switch (arm) {
     case 'bc':
     case 'all':
@@ -184,14 +191,16 @@ describe('KTX2/Basis capability matrix', () => {
   });
 
   it.each([
-    [{ bc: true, etc2: true, astc: true }, 'bc7-rgba-unorm-srgb'],
-    [{ bc: false, etc2: false, astc: true }, 'astc-4x4-unorm-srgb'],
-    [{ bc: false, etc2: true, astc: false }, 'etc2-rgba8unorm-srgb'],
-    [{ bc: false, etc2: false, astc: false }, 'rgba8unorm-srgb'],
-  ] as const)('selects a deterministic LDR target or explicit RGBA fallback', (caps, target) => {
+    [{ bc: true, etc2: true, astc: true }, 'etc1s', true, 'etc2-rgba8unorm-srgb'],
+    [{ bc: true, etc2: true, astc: true }, 'etc1s', false, 'etc2-rgb8unorm-srgb'],
+    [{ bc: true, etc2: true, astc: true }, 'uastc-ldr', true, 'bc7-rgba-unorm-srgb'],
+    [{ bc: false, etc2: false, astc: true }, 'etc1s', true, 'astc-4x4-unorm-srgb'],
+    [{ bc: false, etc2: true, astc: false }, 'etc1s', true, 'etc2-rgba8unorm-srgb'],
+    [{ bc: false, etc2: false, astc: false }, 'etc1s', true, 'rgba8unorm-srgb'],
+  ] as const)('selects a deterministic LDR target or explicit RGBA fallback', (caps, model, hasAlpha, target) => {
     expect(
       selectTranscodeTarget(
-        { model: 'etc1s', srgb: true, channels: 'rgba' },
+        { model, srgb: true, channels: 'rgba', hasAlpha },
         caps as TranscodeCaps,
       ),
     ).toBe(target);
@@ -215,7 +224,9 @@ describe('KTX2/Basis capability matrix', () => {
           caps,
         );
         expect(target, `${input.id}:${arm}`).toBe(
-          input.model === 'uastc-hdr' ? expectedHdrTarget(arm) : expectedLdrTarget(input.srgb, arm),
+          input.model === 'uastc-hdr'
+            ? expectedHdrTarget(arm)
+            : expectedLdrTarget(input.srgb, arm, input.model),
         );
       }
     }

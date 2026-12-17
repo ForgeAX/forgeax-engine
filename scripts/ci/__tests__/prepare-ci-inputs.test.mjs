@@ -13,8 +13,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
-import { resolveAsset } from '../../../packages/wgpu-wasm/scripts/content-key.mjs';
-import { verifyProvenance } from '../../../packages/wgpu-wasm/scripts/provenance.mjs';
+import { resolveAsset } from '../../../packages/render-wasm/scripts/content-key.mjs';
+import { verifyProvenance } from '../../../packages/render-wasm/scripts/provenance.mjs';
 import { runnerResources, shaderProducerHeapSize } from '../../lib/runner-resources.mjs';
 import { main, prepareInputs, sourceAppBuilds } from '../prepare-ci-inputs.mjs';
 
@@ -427,7 +427,7 @@ for (const mutation of ['none', 'wasm', 'glue', 'source', 'core-missing']) {
     const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
     const source = await resolveAsset();
     const compiler = join(root, 'producer');
-    const destination = join(root, 'packages/wgpu-wasm/pkg');
+    const destination = join(root, 'packages/render-wasm/pkg');
     const put = (path, bytes) => {
       mkdirSync(join(path, '..'), { recursive: true });
       writeFileSync(path, bytes);
@@ -435,7 +435,7 @@ for (const mutation of ['none', 'wasm', 'glue', 'source', 'core-missing']) {
     const wasm = 'producer-specific wasm bytes';
     const glue = 'producer-specific glue bytes';
     const coreGlue = 'previous-specific glue bytes';
-    const rawGlue = join(root, 'packages/wgpu-wasm/dist/wgpu_wasm_glue.bytes');
+    const rawGlue = join(root, 'packages/render-wasm/dist/render_wasm_glue.bytes');
     const provenance = {
       schemaVersion: 'wgpu-wasm-provenance/1',
       sourceContentKey: `sha256-${source.sha256}`,
@@ -463,7 +463,7 @@ for (const mutation of ['none', 'wasm', 'glue', 'source', 'core-missing']) {
     const contract = {
       artifactClasses: {
         'engine-dist': {
-          fileClasses: ['packages/fixture/dist', 'packages/preview/assets/canonical-kit'],
+          fileClasses: ['packages/fixture/dist', 'packages/devkit/assets/canonical-kit'],
           transferArtifact: 'core-build',
         },
         'shared-engine-shaders': {
@@ -475,17 +475,17 @@ for (const mutation of ['none', 'wasm', 'glue', 'source', 'core-missing']) {
     };
     try {
       put(join(root, 'scripts/ci/build-artifact-contract.json'), JSON.stringify(contract));
-      put(join(destination, 'wgpu_wasm_bg.wasm'), wasm);
-      put(join(destination, 'wgpu_wasm.js'), coreGlue);
+      put(join(destination, 'render_wasm_bg.wasm'), wasm);
+      put(join(destination, 'render_wasm.js'), coreGlue);
       put(join(destination, 'provenance.json'), JSON.stringify(coreProvenance));
       put(rawGlue, coreGlue);
       await verifyProvenance({ pkgDirectory: destination });
       assert.equal(coreProvenance.sourceContentKey, provenance.sourceContentKey);
       assert.notEqual(coreProvenance.compilerFingerprint, provenance.compilerFingerprint);
       assert.equal(Buffer.byteLength(coreGlue), Buffer.byteLength(glue));
-      put(join(root, 'packages/preview/src/kit.ts'), 'authored source');
-      put(join(compiler, 'wgpu_wasm_bg.wasm'), mutation === 'wasm' ? 'tampered' : wasm);
-      put(join(compiler, 'wgpu_wasm.js'), mutation === 'glue' ? 'tampered' : glue);
+      put(join(root, 'packages/devkit/src/preview/kit.ts'), 'authored source');
+      put(join(compiler, 'render_wasm_bg.wasm'), mutation === 'wasm' ? 'tampered' : wasm);
+      put(join(compiler, 'render_wasm.js'), mutation === 'glue' ? 'tampered' : glue);
       if (mutation === 'source') {
         provenance.sourceContentKey = 'stale source';
         provenance.compilerFingerprint = fingerprint(provenance);
@@ -512,14 +512,14 @@ for (const mutation of ['none', 'wasm', 'glue', 'source', 'core-missing']) {
               if (args[args.indexOf('--artifact-ids') + 1] === '1') {
                 stage = path;
                 if (mutation === 'core-missing') return { status: 1, failure: 'missing core' };
-                cpSync(destination, join(stage, 'packages/wgpu-wasm/pkg'), { recursive: true });
-                put(join(stage, 'packages/wgpu-wasm/dist/wgpu_wasm_glue.bytes'), coreGlue);
+                cpSync(destination, join(stage, 'packages/render-wasm/pkg'), { recursive: true });
+                put(join(stage, 'packages/render-wasm/dist/render_wasm_glue.bytes'), coreGlue);
                 put(join(stage, 'packages/fixture/dist/index.mjs'), 'current build');
                 put(
-                  join(stage, 'packages/preview/assets/canonical-kit/kit.json'),
+                  join(stage, 'packages/devkit/assets/canonical-kit/kit.json'),
                   'generated canonical kit',
                 );
-                put(join(stage, 'packages/preview/src/kit.ts'), 'untrusted staged source');
+                put(join(stage, 'packages/devkit/src/preview/kit.ts'), 'untrusted staged source');
               }
             } else if (script.endsWith('unpack-shared-app-inputs.mjs')) {
               put(
@@ -543,25 +543,25 @@ for (const mutation of ['none', 'wasm', 'glue', 'source', 'core-missing']) {
         if (mutation === 'core-missing')
           await assert.rejects(preparation, /source recovery requested/);
         else assert.equal((await preparation).source, 'artifact');
-        assert.equal(readFileSync(join(destination, 'wgpu_wasm_bg.wasm'), 'utf8'), wasm);
-        assert.equal(readFileSync(join(destination, 'wgpu_wasm.js'), 'utf8'), glue);
+        assert.equal(readFileSync(join(destination, 'render_wasm_bg.wasm'), 'utf8'), wasm);
+        assert.equal(readFileSync(join(destination, 'render_wasm.js'), 'utf8'), glue);
         assert.equal(readFileSync(rawGlue, 'utf8'), glue);
         await verifyProvenance({ pkgDirectory: destination });
         assert.equal(recovered, mutation === 'core-missing');
         if (mutation === 'core-missing') return;
         assert.equal(
-          readFileSync(join(root, 'packages/preview/assets/canonical-kit/kit.json'), 'utf8'),
+          readFileSync(join(root, 'packages/devkit/assets/canonical-kit/kit.json'), 'utf8'),
           'generated canonical kit',
         );
         assert.equal(
-          readFileSync(join(root, 'packages/preview/src/kit.ts'), 'utf8'),
+          readFileSync(join(root, 'packages/devkit/src/preview/kit.ts'), 'utf8'),
           'authored source',
         );
       } else {
         await assert.rejects(preparation, /source recovery requested/);
         assert.equal(recovered, true);
-        assert.equal(readFileSync(join(destination, 'wgpu_wasm_bg.wasm'), 'utf8'), wasm);
-        assert.equal(readFileSync(join(destination, 'wgpu_wasm.js'), 'utf8'), coreGlue);
+        assert.equal(readFileSync(join(destination, 'render_wasm_bg.wasm'), 'utf8'), wasm);
+        assert.equal(readFileSync(join(destination, 'render_wasm.js'), 'utf8'), coreGlue);
         assert.equal(readFileSync(rawGlue, 'utf8'), coreGlue);
       }
     } finally {

@@ -24,16 +24,37 @@
   },
   "parityMatrix": {
     "statusIndex": "report/color-lighting-parity/status-index.json",
-    "requiredBackends": ["browser-webgpu", "dawn", "chromium-webgl2"],
-    "requiredPipelines": ["standard"]
+    "requiredBackends": [
+      "browser-webgpu",
+      "dawn",
+      "chromium-webgl2"
+    ],
+    "requiredPipelines": [
+      "standard"
+    ]
   },
   "forgeax": {
     "metrics": {
-      "bundle-size": { "enabled": false, "reason": "M0 gate fixture; bundle size is not a parity contract." },
-      "fps": { "enabled": false, "reason": "M0 captures one bounded frame per adapter." },
-      "bench": { "enabled": false, "reason": "CaseReport records per-case analytic and ROI parity evidence, not an aggregate pixel-diff benchmark." },
-      "gate": { "enabled": true, "command": "pnpm bench:color-lighting-parity" },
-      "spike-report": { "enabled": false, "reason": "M0 is a contract gate, not a rendering spike." }
+      "bundle-size": {
+        "enabled": false,
+        "reason": "M0 gate fixture; bundle size is not a parity contract."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "M0 captures one bounded frame per adapter."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "CaseReport records per-case analytic and ROI parity evidence, not an aggregate pixel-diff benchmark."
+      },
+      "gate": {
+        "enabled": true,
+        "command": "pnpm bench:color-lighting-parity"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "M0 is a contract gate, not a rendering spike."
+      }
     }
   },
   "dependencies": {
@@ -42,10 +63,7 @@
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-render-graph": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",

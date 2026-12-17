@@ -3,7 +3,7 @@ import {
   type RustBvhVec3,
   type RustTriangleBvh,
   type RustTriBvhRayHit,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 
 /**
  * Triangle bounding volume hierarchy of the bake job (design 4.1 `bake` baseline):

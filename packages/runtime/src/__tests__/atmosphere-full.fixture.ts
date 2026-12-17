@@ -15,16 +15,14 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { compactTape } from './compact-tape.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 const WIDTH = 97,
@@ -78,28 +76,24 @@ function assertVacuumForeground(vacuum: Uint8Array, off: Uint8Array): void {
 }
 
 /** Real Renderer and production materials on each backend; measurements are completed images, not CPU-rendered references. */
-export async function fullAtmosphereCases(backend: 'webgpu' | 'wgpu-webgl2') {
+export async function fullAtmosphereCases(
+  backend: 'webgpu' | 'wgpu-webgl2',
+  readyFrameOptions?: { readonly stageTimeoutMs?: number; readonly timeoutMs?: number },
+) {
   const canvas = document.createElement('canvas');
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
   document.body.append(canvas);
-  const previous = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-  if (backend === 'wgpu-webgl2')
-    Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-  const recorder = attachRecorder(backend === 'webgpu' ? webgpu : wgpu).unwrap();
-  let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>> | undefined;
+  const recording = recordKernelDevice(canvas, backend);
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
   let lossRequested = false,
     lossErrors = 0;
   try {
-    host = await constructRuntimeRendererHost(canvas, {
-      rhi: recorder.backend.rhi,
-      rhiInstrumentation: {
-        onDeviceLost: () => recorder.deviceLost(),
-        resolveSurfaceDevice: (device) =>
-          ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-      },
+    host = await createKernelCompatRenderer(canvas, {
+      ...recording.options,
     });
     if (!host.ok) throw host.error;
+    renderValue(await host.value.initialization);
     const { renderer, assets } = host.value;
     expect(renderer.inspect().capabilities.backendKind).toBe(backend);
     const gl = backend === 'wgpu-webgl2' ? canvas.getContext('webgl2') : null;
@@ -219,6 +213,7 @@ export async function fullAtmosphereCases(backend: 'webgpu' | 'wgpu-webgl2') {
       if (event.kind !== 'error') return;
       const cause = (event.error as { detail?: { cause?: { code?: string } } }).detail?.cause;
       if (lossRequested && cause?.code === 'device-lost') {
+        recording.recorder.deviceLost();
         lossErrors++;
         return;
       }
@@ -229,7 +224,12 @@ export async function fullAtmosphereCases(backend: 'webgpu' | 'wgpu-webgl2') {
     const draw = async (observe = false) => {
       world.update(1 / 60).unwrap();
       propagateTransforms(world).unwrap();
-      return drawReadyFrame(renderer, request, observe ? ['final-display'] : undefined);
+      return drawReadyFrame(
+        renderer,
+        request,
+        observe ? ['final-display'] : undefined,
+        readyFrameOptions,
+      );
     };
     const sample = async (name: string) => {
       const receipt = await draw(true);
@@ -264,15 +264,15 @@ export async function fullAtmosphereCases(backend: 'webgpu' | 'wgpu-webgl2') {
       return bytes;
     };
     const capture = async (name: string) => {
-      const pending = recorder.captureFrame();
-      (await recorder.frameBoundary()).unwrap();
+      const pending = recording.recorder.captureFrame();
+      (await recording.recorder.frameBoundary()).unwrap();
       let failure: unknown;
       try {
         await draw();
       } catch (cause) {
         failure = cause;
       } finally {
-        (await recorder.frameBoundary()).unwrap();
+        (await recording.recorder.frameBoundary()).unwrap();
       }
       const tape = compactTape((await pending).unwrap());
       await saveAtmosphere(`${backend}-${name}.rhitape`, tape.bytes);
@@ -476,10 +476,10 @@ export async function fullAtmosphereCases(backend: 'webgpu' | 'wgpu-webgl2') {
         const extension = canvas.getContext('webgl2')?.getExtension('WEBGL_lose_context');
         if (!extension) throw new Error('Actual WebGL context-loss extension required');
         lossRequested = true;
-        const captureGeneration = recorder.captureGeneration;
+        const captureGeneration = recording.recorder.captureGeneration;
         extension.loseContext();
         await expect.poll(() => renderer.state()).toBe('device-lost');
-        expect(recorder.captureGeneration).toBe(captureGeneration + 1);
+        expect(recording.recorder.captureGeneration).toBe(captureGeneration + 1);
         const restored = new Promise<void>((resolve) =>
           canvas.addEventListener('webglcontextrestored', () => resolve(), { once: true }),
         );
@@ -521,9 +521,7 @@ export async function fullAtmosphereCases(backend: 'webgpu' | 'wgpu-webgl2') {
     }
   } finally {
     if (host?.ok) renderValue(await host.value.renderer.dispose());
-    (await recorder.dispose()).unwrap();
-    if (previous === undefined) Reflect.deleteProperty(navigator, 'gpu');
-    else Object.defineProperty(navigator, 'gpu', previous);
+    await recording.dispose();
     canvas.remove();
   }
 }

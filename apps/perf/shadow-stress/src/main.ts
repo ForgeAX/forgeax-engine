@@ -32,7 +32,7 @@ import {
 } from '@forgeax/engine-render';
 import { TransparentSort } from '@forgeax/engine-render/authoring';
 import { Mobility, MobilityKindValue, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import type { MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import {
@@ -400,8 +400,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
   const profiler = createProfiler({ allocationReport: profilerAllocations });
   const appResult = await createApp(
     target,
-    {
-      profiler,
+    { profiler,
       ...config.rendererConfig,
       time: { fixedDeltaSeconds: FIXED_DELTA_SECONDS, maxStepsPerUpdate: 4, maxDeltaSeconds: 0.1 },
     },

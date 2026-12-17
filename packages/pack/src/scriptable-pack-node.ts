@@ -32,7 +32,9 @@ import {
 } from './scriptable-pack-transpile-text.js';
 import {
   projectFailure,
+  type ScriptablePackLoadTask,
   type ScriptablePackPackageBinding,
+  type SerializedScriptablePackBuildContext,
   type StructuredFailure,
 } from './scriptable-pack-wire.js';
 
@@ -70,11 +72,6 @@ export interface ScriptablePackModuleExecutor {
   dispose?(reason: 'complete' | 'timeout' | 'failure'): void | Promise<void>;
 }
 
-interface SerializedScriptablePackBuildContext {
-  readonly packageId: readonly number[];
-  readonly values?: Readonly<Record<string, unknown>>;
-}
-
 interface WorkerBackedScriptablePackExecutor {
   readonly supportsPackParameters: true;
 }
@@ -97,12 +94,6 @@ export async function inventoryScriptablePackSource(
   snapshot = createScriptablePackSourceSnapshot(),
 ): Promise<readonly ScriptablePackSourceClosureEntry[]> {
   return snapshot.inventory(sourcePath, initialSourceText, resolveImport);
-}
-
-function serializeFailure(value: unknown): StructuredFailure {
-  return value !== null && typeof value === 'object'
-    ? projectFailure(value)
-    : { message: String(value) };
 }
 
 function hydrateThrownFailure(failure: StructuredFailure, message: string): Error {
@@ -275,7 +266,7 @@ class WorkerScriptablePackExecutor
             ? {}
             : { packageBinding: options.packageBinding }),
           ...(options.staticOnly === true ? { staticOnly: true } : {}),
-        });
+        } satisfies ScriptablePackLoadTask);
       } catch (error) {
         this.pendingLoad = undefined;
         rejectLoad(error);
@@ -380,7 +371,9 @@ class WorkerScriptablePackExecutor
             kind: 'asset-result',
             readId: value.readId,
             result:
-              result.ok === true ? result : { ...result, error: serializeFailure(result.error) },
+              result.ok === true
+                ? result
+                : { ...result, error: projectFailure(result.error, true) },
           }),
         )
         .catch((error: unknown) => {

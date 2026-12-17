@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { holedPlate, wavyPatch } from '../../../examples/trimmed-faces/models';
 import { tessellate, tessellateSampled } from '../../brep/tessellate';
 import { cross as cross3, dot as dot3, sub as sub3, normalize as unit3 } from '../../geom';
-import { constrainedFaceField } from '../constrained-field';
-import type { Vec3 } from '../trimesh';
+import { constrainedFaceField } from '../remesh';
+import type { Vec3 } from './helpers/trimesh';
 
 function vec(values: Float64Array, i: number): Vec3 {
   const o = 3 * i;

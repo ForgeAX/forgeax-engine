@@ -4,19 +4,31 @@
  * extract/record dependency graph.
  */
 
-import type { RenderGraphResourceAllocationInspection } from '@forgeax/engine-render-graph';
 import type { MaterialSurfacePassKind } from '@forgeax/engine-types';
-import { type BarrelDistortionMapping, freezeBarrelDistortionMapping } from './barrel-distortion';
+import type { BarrelDistortionMapping } from './barrel-distortion';
 import type { DirectionalShadowFilterLabel } from './components/directional-shadow-filter';
-import type {
-  GpuDrivenPreparationErrorCode,
-  GpuDrivenPreparationErrorDetail,
-} from './errors/gpu-driven';
 import type { DepthOfFieldRequestFailure } from './features/depth-of-field/depth-of-field-params';
-import type { GBufferOrderDiagnosticInspection } from './gpu-driven/gbuffer-order-diagnostic';
-import type { ShadowCasterClassInspection } from './gpu-driven/shadow-caster-classes';
-import type { ShadowViewInspection } from './gpu-driven/shadow-views';
+import type { RenderGraphResourceAllocationInspection } from './graph-types';
+
+export type GBufferOrderDiagnosticInspection = Readonly<Record<string, unknown>>;
+
 import type { PointsLinesInspection } from './points-lines/inspection';
+
+export interface ShadowViewInspection {
+  readonly preparation?: Readonly<Record<string, unknown>>;
+  readonly shadowBundles?: Readonly<Record<string, unknown>>;
+  readonly identity: ShadowViewIdentity;
+  readonly cache: 'hit' | 'invalidated' | 'rebuilt';
+  readonly invalidationReason?: ShadowViewInvalidationReason;
+  readonly generation: number;
+  readonly sourceRevision: number;
+  readonly candidateCount: number;
+  readonly batchCount: number;
+  readonly resourceGeneration: number;
+  readonly graphGeneration: number;
+  readonly [key: string]: unknown;
+}
+
 import type { SsrAdmissionIdentity } from './ssr/admission';
 import type { SsrSpatialInspection } from './ssr/inspection';
 import type { SurfaceGpuIndirectParameters } from './surface/submission-observation';
@@ -140,14 +152,6 @@ interface ResourceClassSplitFields {
   readonly resourceClassSplitReasons?: readonly string[];
 }
 
-export function projectLightInspection(input: LightInspectionInput): LightInspection {
-  return Object.freeze({ ...input, failureKeys: [...input.failureKeys] });
-}
-
-export function lightInspectionIdentity(topology: string, generation: number): string {
-  return `${topology}:generation-${generation}`;
-}
-
 export type BloomGraphStatus = 'empty' | 'valid' | 'invalid';
 
 export interface BloomInspection {
@@ -169,25 +173,6 @@ export interface BloomInspection {
   readonly generation: number;
   readonly state: 'off' | 'active' | 'retiring';
 }
-
-export const emptyBloomInspection = (): BloomInspection => ({
-  graphStatus: 'empty',
-  enabled: false,
-  levelCount: 0,
-  levelDimensions: [],
-  horizontalPassCount: 0,
-  verticalPassCount: 0,
-  targetCount: 0,
-  targetBytes: 0,
-  resourceCount: 0,
-  passCount: 0,
-  encodeCount: 0,
-  bindGroupCount: 0,
-  uploadCount: 0,
-  residentChildBytes: 0,
-  generation: 0,
-  state: 'off',
-});
 export type { TransmissionInspection } from './transmission/inspection';
 
 export interface BatchTopologyInspection extends ResourceClassSplitFields {
@@ -282,7 +267,13 @@ export interface SharedFeatureGraphInspection {
 export interface RenderFeatureGraphInspection {
   readonly sharedFrame?: SharedFeatureGraphInspection;
   /** Initial candidate warm lookups only; final currentness rechecks do not inflate these totals. */
-  readonly candidatePipelines?: import('./record/candidate-pipeline-preparation').CandidatePipelinePreparationInspection;
+  readonly candidatePipelines?: {
+    readonly warmAttempts: number;
+    readonly warmReady: number;
+    readonly warmQueued: number;
+    readonly unavailableDemand: number;
+    readonly unsupportedGraph: number;
+  };
   /** Monotonic revision of the last completely validated feature plan set. */
   readonly planRevision: number;
   readonly signatureValidationCalls: number;
@@ -325,7 +316,16 @@ export interface RenderFeatureGraphInspection {
   readonly rejected: number;
   readonly abandoned: number;
   /** Separately compiled view-local work; Host signatures and preparation remain measured above. */
-  readonly transientViewGraphs?: import('./features/transient-view-graph').TransientViewGraphInspection;
+  readonly transientViewGraphs?: {
+    readonly selectedPlans: number;
+    readonly childBuilds: number;
+    readonly childBuildCpuMs: number;
+    readonly childCompiles: number;
+    readonly childCompileCpuMs: number;
+    readonly childFailures: number;
+    readonly commandFrames: number;
+    readonly commandPasses: number;
+  };
   readonly last: {
     readonly planSignature: string;
     readonly topologyKey: string | undefined;
@@ -344,86 +344,34 @@ export interface BarrelDistortionInspection extends FrameGenerationStamp {
   readonly lastKnownGood: boolean;
 }
 
-export type BarrelDistortionInspectionInput = Omit<BarrelDistortionInspection, 'extent'>;
+/** Canonical feature identity for Lumen Hardware Ray-Traced GI in `featureDiagnostics`. */
+export const LUMEN_HWRT_FEATURE_IDENTITY = 'kernel.lumen-hwrt' as const;
 
-/** Project one immutable, public barrel frame context. */
-export function projectBarrelDistortionInspection(
-  input: BarrelDistortionInspectionInput,
-): BarrelDistortionInspection {
-  const effectiveMapping =
-    input.effectiveMapping === undefined
-      ? undefined
-      : freezeBarrelDistortionMapping(input.effectiveMapping);
-  return Object.freeze({
-    ...input,
-    effectiveMapping,
-    extent:
-      effectiveMapping === undefined
-        ? undefined
-        : Object.freeze({ width: effectiveMapping.width, height: effectiveMapping.height }),
-  });
+export type GiRequestedMode = 'off' | 'lumen-hwrt';
+export type GiEffectiveMode = 'off' | 'lumen-hwrt';
+
+export type GiFallbackReason =
+  | 'disabled-by-config'
+  | 'backend-has-no-ray-query'
+  | 'adapter-lacks-feature'
+  | 'native-tlas-unavailable'
+  | 'feature-init-failed';
+
+/** Detached, structured GI status reported by both `KernelRenderHost` and `Renderer.inspect().gi`. */
+export interface GiDiagnostics {
+  readonly requestedMode: GiRequestedMode;
+  readonly effectiveMode: GiEffectiveMode;
+  readonly gather: import('./pipeline/standard-profile').StandardGiLumenMode | null;
+  readonly fallbackReason: GiFallbackReason | null;
+  readonly active: boolean;
+  readonly activePasses: readonly string[];
+  readonly error?: string | undefined;
 }
 
 /** Detached material texture-source probe accounting for the last extract. */
 export interface MaterialTextureSourceInspection {
   readonly sourceFieldsVisited: number;
   readonly producerRoutes: Readonly<Record<string, number>>;
-}
-
-export interface ProbeBlendRecordInspection {
-  readonly objectKey: number;
-  readonly generation: number;
-  readonly localBlendFraction: number;
-  readonly shPreblend: readonly number[];
-  readonly byteLength: number;
-  readonly candidate: boolean;
-  readonly accepted: boolean;
-  readonly lastKnownGood: boolean;
-  readonly sentinel: string | undefined;
-  readonly probeBlendIndex: number;
-  readonly contributors: readonly {
-    readonly identity: string;
-    readonly distance: number;
-    readonly radius: number;
-    readonly coverage: number;
-    readonly q: number;
-    readonly qHat: number;
-    readonly alpha: number;
-  }[];
-  readonly qHatSum: number;
-  readonly rStar: number;
-  readonly fallbackReason: string | undefined;
-}
-
-export interface ProbeSkyInspection {
-  readonly available: boolean;
-  readonly identity: string | undefined;
-  readonly sourceKey: string | undefined;
-  readonly irradiance: readonly [number, number, number];
-  readonly fallbackReason: string | undefined;
-}
-
-export interface ProbeBlendInspection {
-  readonly activeContributorCount: number;
-  readonly admittedProbeCount: number;
-  readonly coverage: number;
-  readonly skyResidualFraction: number;
-  readonly finite: boolean;
-  readonly errorCode: 'capacity-exceeded' | 'invalid-admitted-prefix' | undefined;
-  readonly records: readonly ProbeBlendRecordInspection[];
-  readonly sky: ProbeSkyInspection;
-  readonly dirtyVisitCount: number;
-  readonly dirtyReasons: readonly string[];
-  readonly receipt: {
-    readonly activeIdentities: readonly string[];
-    readonly admittedIdentities: readonly string[];
-    readonly rejectedIdentities: readonly string[];
-    readonly stableOrder: readonly string[];
-    readonly capacity: number;
-    readonly scaleRadius: number;
-    readonly finite: boolean;
-    readonly overflowReason: 'active-count-exceeds-capacity' | undefined;
-  };
 }
 
 export interface GpuSceneTableInspection {
@@ -497,13 +445,6 @@ export type GpuDrivenLaneReason =
  * owner and recovery machine-readable at the same boundary as the lane
  * decision; callers never need to parse an RhiError hint or shader name.
  */
-export interface GpuDrivenPreparationFailureInspection {
-  readonly code: GpuDrivenPreparationErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: GpuDrivenPreparationErrorDetail;
-}
-
 /**
  * One bounded aggregate; never includes a per-draw/live renderer object.
  * Every count uses the same concrete `(drawItem, view-pass)` key unit. `drawCount`
@@ -523,8 +464,6 @@ export interface GpuDrivenLaneSummary {
   readonly totalDrawCount: number;
   readonly claimedDrawCount: number;
   readonly residualDrawCount: number;
-  /** First bounded producer failure for a blocked lane, when available. */
-  readonly failure?: GpuDrivenPreparationFailureInspection;
 }
 
 /**
@@ -585,8 +524,6 @@ export interface GpuDrivenProductionInspection
   readonly planRebuildCandidates: number;
   /** Existing shadow casters that switched between the static and dynamic layer this frame. */
   readonly shadowCasterFlips: number;
-  /** Classification attempts and population before per-view caster selection. */
-  readonly shadowCasterClassification: ShadowCasterClassInspection;
   /** Prepared GPU view candidate/batch counts and dirty regions; submit decisions use shadowRaster. */
   readonly shadowViews: readonly ShadowViewInspection[];
   /** Settled dynamic shadow casters waiting for the next static-layer promotion window. */
@@ -679,7 +616,7 @@ export interface DirectionalShadowInspectionError {
 /** Bounded, detached Directional shadow facts for AI-readable inspection. */
 export interface DirectionalShadowInspection {
   /** The Forward display receiver installed with the accepted graph. */
-  readonly forwardReceiver?: import('./pipeline/forward-shadow-admission').ForwardShadowInspection;
+  readonly forwardReceiver?: Readonly<Record<string, unknown>>;
   /** RenderCommit attempt identity, not GPU completion or a successful FrameReceipt. */
   readonly settlement?: {
     readonly scope: 'settled-view-record-attempt';
@@ -718,7 +655,7 @@ export interface ShadowViewIdentity {
   /** Optional point-light index when `index` identifies the cube face. */
   readonly face?: number;
   /** A distinct directional output for one opaque Terrain receiver instance. */
-  readonly terrainReceiver?: import('./terrain/shadow-family').TerrainShadowReceiver;
+  readonly terrainReceiver?: { readonly entityKey: number };
   /**
    * `'static'` names the retained layer holding only casters that have not
    * changed recently; the view itself (no layer) composes that layer with
@@ -813,7 +750,18 @@ export interface ShadowWorkloadPass extends ShadowViewDecisionBase {
   readonly indirectActual: 'unobserved';
   readonly bundleContents: 'unobserved';
   /** Historical readback with its own producer identity; never this pass's current work. */
-  readonly lastCullingObservation?: import('./gpu-driven/view-gpu').GpuDrivenCullingObservation;
+  readonly lastCullingObservation?: {
+    readonly producer: unknown;
+    readonly resourceGeneration: number;
+    readonly indirectBufferIdentity: number;
+    readonly planRevision: number;
+    readonly candidateCount: number;
+    readonly batchCount: number;
+    readonly visible: number;
+    readonly overflow: boolean;
+    readonly texelCulled: number;
+    readonly cameraCulled: number;
+  };
 }
 
 /** Frozen at successful submission, never reconstructed from latest inspection. */
@@ -947,7 +895,22 @@ export interface ReflectionFallbackInspection {
 }
 
 export interface ReflectionProbeInspection {
-  readonly pmremArrays?: import('./reflection/pmrem-array').PmremArrayPoolInspection;
+  readonly pmremArrays?: {
+    readonly activeBytes: number;
+    readonly migrationBytes: number;
+    readonly retiringBytes: number;
+    readonly scratchBytes: number;
+    readonly totalBytes: number;
+    readonly classes: readonly {
+      readonly key: string;
+      readonly size: number;
+      readonly capacity: number;
+      readonly leasedLayers: number;
+      readonly generation: number;
+      readonly pendingGrowth: boolean;
+    }[];
+    readonly admissionFailure?: 'byte-budget' | 'layer-limit' | 'native-resource-failed';
+  };
   readonly rawCaptureBytes?: number;
   readonly lastResourceAdmission?: 'ready' | 'waiting-for-retirement';
   readonly workBudgetPerFrame?: number;
@@ -1108,8 +1071,6 @@ export interface PersistentRenderSceneInspection {
     readonly derives: number;
     readonly invalidations: number;
   };
-  /** Numeric probe ownership facts; no GPU handles or object graph references. */
-  readonly probeBlend?: ProbeBlendInspection;
   readonly topology: BatchTopologyInspection;
   readonly gpu:
     | { readonly status: 'inactive' }
@@ -1210,7 +1171,7 @@ export interface RenderFrameCacheInspection {
     /** Draw calls generated by the recorder in cacheable segments, including hits. */
     readonly visitedDraws?: number;
     readonly preparedHits?: number;
-    readonly geometry?: import('./record/geometry-recording').GeometryRecordingTotals;
+    readonly geometry?: Record<string, Partial<Record<string, { ranges: number; draws: number }>>>;
   };
 }
 
@@ -1237,6 +1198,47 @@ export interface CameraViewInspection {
   readonly temporal: import('./temporal/inspection').TemporalInspection;
   readonly frustum: { readonly total: number; readonly culled: number };
   readonly visibility: { readonly explicitlyHidden: number };
-  /** This view's diffuse GI lane; field budgets are split across views (`share`). */
-  readonly diffuseGi?: import('./render-contract').RenderInspection['diffuseGi'];
+}
+
+/** Renderer-owned facts about `Skin` palette publication. */
+export interface SkinningInspection {
+  /** Skinned entities with a published palette. */
+  readonly skinned: number;
+  /** Distinct palettes: entities with the same skeleton, joint list and blend share one. */
+  readonly palettes: number;
+  /** Entities whose palette is published as dual quaternions. */
+  readonly dualQuaternion: number;
+  /**
+   * `Skin.dualQuaternion` entities blended linearly because a joint has shear,
+   * reflection or non-uniform scale; `joint` is the first such skin joint index.
+   */
+  readonly linearFallback: readonly { readonly entity: number; readonly joint: number }[];
+  /**
+   * Work of the last sync: joint world matrices read, palettes rebuilt and palettes
+   * uploaded. A frame in which no joint moved reads and uploads nothing.
+   */
+  readonly lastSync: {
+    readonly jointReads: number;
+    readonly paletteBuilds: number;
+    readonly uploads: number;
+  };
+}
+
+/** Why a `Cloth` / `Flesh` entity is drawn in its rest mesh instead of its pose. */
+export type DeformationRejection =
+  | 'binding-asset-unavailable'
+  | 'display-mesh-unavailable'
+  | 'display-mesh-mismatch'
+  | 'display-mesh-layout-unsupported'
+  | 'mesh-upload-failed'
+  | 'cloth-and-flesh-on-one-entity';
+
+/** Renderer-owned facts about `Cloth` / `Flesh` pose drawing. */
+export interface DeformationInspection {
+  /** Entities drawn from their control pose. */
+  readonly posed: number;
+  /** In-place vertex uploads since the renderer was created. */
+  readonly uploads: number;
+  /** Entities drawn in their rest mesh, with the reason. */
+  readonly rejected: readonly { readonly entity: number; readonly reason: DeformationRejection }[];
 }

@@ -2,7 +2,7 @@ import type { EcsError, EntityHandle } from '@forgeax/engine-ecs';
 import type { SceneEntityRef } from '@forgeax/engine-types';
 import { DomainError } from '@forgeax/engine-types';
 
-export type SceneErrorCode = 'hierarchy-broken' | 'hierarchy-cycle';
+export type SceneErrorCode = 'hierarchy-broken' | 'hierarchy-cycle' | 'tween-binding-invalid';
 
 /** Scene-instantiation failures owned by the scene package. */
 export type SceneInstanceErrorCode = 'component-not-defined' | 'scene-override-type-mismatch';

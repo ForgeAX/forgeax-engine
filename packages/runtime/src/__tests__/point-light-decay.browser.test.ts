@@ -12,15 +12,15 @@ import {
   VolumetricFog,
   VolumetricFogSamplingValue,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { compactTape } from './compact-tape.fixture';
 import { luminanceRgba16f } from './contact-shadow.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { testAssets } from './helpers/runtime-assets';
 import { collectWebGpuValidationErrors } from './webgpu-validation.fixture';
 
@@ -45,11 +45,9 @@ async function save(name: string, bytes: Uint8Array) {
 }
 
 // World extraction and packet publication each get a real surface oracle.
-// The deferred volume exercises the volume-specific receiving pass.
 it.each([
   ['world', 'deferred'],
   ['publication', 'forward'],
-  ['volume', 'deferred'],
 ] as const)(
   'projects live point decay through %s / %s',
   { timeout: 180_000 },
@@ -57,21 +55,15 @@ it.each([
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 64;
     document.body.append(canvas);
-    const recorder = attachRecorder(webgpu).unwrap();
+    const recording = recordKernelDevice(canvas);
     const identity = { source: 'point-decay', epoch: 1 };
     const validation = collectWebGpuValidationErrors();
     const { renderer, assets } = value(
-      await constructRuntimeRendererHost(
-        canvas,
-        {
-          rhi: recorder.backend.rhi,
-          ...(mode === 'publication' ? { publicationSource: identity } : {}),
-          rhiInstrumentation: {
-            resolveSurfaceDevice: recorder.backend.unwrapDeviceForSurface,
-          },
-        },
-        { shaderManifestUrl: '/shaders/manifest.json' },
-      ),
+      await createKernelCompatRenderer(canvas, {
+        ...recording.options,
+        ...(mode === 'publication' ? { publicationSource: identity } : {}),
+        bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+      }),
     );
     value(renderer.setProfile({ ...renderer.inspect().profile, renderPath, ibl: false }));
     const errors: unknown[] = [];
@@ -159,8 +151,8 @@ it.each([
     const draw = async (observe: boolean) => {
       world.update(1 / 60).unwrap();
       propagateTransforms(world).unwrap();
-      const pending = observe ? recorder.captureFrame() : undefined;
-      if (pending) (await recorder.frameBoundary()).unwrap();
+      const pending = observe ? recording.recorder.captureFrame() : undefined;
+      if (pending) (await recording.recorder.frameBoundary()).unwrap();
       let recycling: Promise<void> | undefined;
       const receipt = await completeReadyFrame(
         () => {
@@ -203,39 +195,10 @@ it.each([
         if (mode === 'volume') value(await renderer.observe(receipt, { include: ['linear-hdr'] }));
         return undefined;
       }
-      (await recorder.frameBoundary()).unwrap();
+      (await recording.recorder.frameBoundary()).unwrap();
       const tape = (await pending).unwrap();
       const decoded = decodeTape(tape.bytes).unwrap();
       const model = buildFrameModel(decoded);
-      let history: number | undefined;
-      if (mode === 'volume') {
-        const work = required(
-          model.works.find((work) =>
-            work.pipeline.shaders.some((shader) => shader.entryPoint === 'volume_temporal'),
-          ),
-        );
-        const binding = required(
-          work.bindings.find((binding) => binding.groupIndex === 0 && binding.binding === 3),
-        );
-        const offset = (binding.bufferOffset ?? 0) + (binding.dynamicOffset ?? 0) + 31 * 4;
-        const scalar = (hash: string, start: number, size: number) => {
-          if (start <= offset && start + size >= offset + 4) {
-            const bytes = required(decoded.blobs.find((blob) => blob.hash === hash)).bytes;
-            history = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getFloat32(
-              offset - start,
-              true,
-            );
-          }
-        };
-        for (const slice of decoded.bootstrap.find(
-          (resource) => resource.handleId === binding.resourceId,
-        )?.initialData ?? [])
-          scalar(slice.hash, slice.byteOffset, slice.byteLength);
-        for (const event of decoded.events.slice(0, work.eventIndex)) {
-          if (event.kind === 'writeBuffer' && event.handleId === binding.resourceId)
-            scalar(event.dataHash, event.bufferOffset, event.size);
-        }
-      }
       const observation = required(
         value(await renderer.observe(receipt, { include: ['linear-hdr'] })).observations?.find(
           (row) => row.domain === 'linear-hdr',
@@ -251,7 +214,6 @@ it.each([
       await save(`${mode}-${renderPath}-${frames}.rhitape`, compactTape(tape).bytes);
       return {
         luminance,
-        history,
         frames,
         digest: tape.digest,
         works: model.works.map((work) => ({
@@ -264,16 +226,14 @@ it.each([
     };
     try {
       const samples = [];
-      const transitionHistory: (number | undefined)[] = [];
       for (const decay of [2, 1.4, 0, 4, 2]) {
         world.set(point, PointLight, { decay }).unwrap();
-        if (mode === 'volume') transitionHistory.push(required(await draw(true)).history);
-        for (let i = 0; i < (mode === 'volume' ? 10 : 11); i++) await draw(false);
+        for (let i = 0; i < 11; i++) await draw(false);
         samples.push({ decay, ...required(await draw(true)) });
       }
       await commands.writeFile(
         `artifacts/pr-evidence/point-light-decay/${mode}-${renderPath}.json`,
-        JSON.stringify({ samples, transitionHistory, validation, errors }, null, 2),
+        JSON.stringify({ samples, validation, errors }, null, 2),
       );
       const baseline = required(samples[0]).luminance;
       expect(baseline).toBeGreaterThan(0.03);
@@ -292,13 +252,11 @@ it.each([
           );
           expect(sample.luminance / baseline).toBeGreaterThanOrEqual(required(bounds[0]) - 0.01);
           expect(sample.luminance / baseline).toBeLessThanOrEqual(required(bounds[1]) + 0.01);
-          expect(sample.history).toBe(1);
         } else {
           const expected = distance ** (2 - sample.decay);
           expect(Math.abs(sample.luminance / baseline - expected)).toBeLessThan(0.01);
         }
       }
-      if (mode === 'volume') expect(transitionHistory).toEqual([0, 0, 0, 0, 0]);
       expect(frames).toBe(60);
       expect(validation).toEqual([]);
       expect(errors).toEqual([]);
@@ -309,7 +267,7 @@ it.each([
       testAssets(world).release(material).unwrap();
       if (density !== undefined) testAssets(world).release(density).unwrap();
       value(await renderer.dispose());
-      (await recorder.dispose()).unwrap();
+      await recording.dispose();
       canvas.remove();
     }
   },

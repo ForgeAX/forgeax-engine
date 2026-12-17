@@ -4,7 +4,7 @@
 
 An intent backend reports `contextState: 'unavailable'` and `activeSourceCount: null` until Host feedback arrives. These values mean no observation, not suspended playback or zero voices. App sends one serialized Host snapshot on each admitted Worker frame, including preparation, music, cache, streaming and error facts. Worker queries observe that snapshot; it can lag native playback by a frame. Transport failures remain local errors. Use the Host execution report for the current playback owner.
 
-> **Realm-neutral declarative audio subsystem.** Owns `AudioSource`, `AudioListener`, the ECS tick/plugin, the `AudioBackend` protocol, POD clip publications, and the closed intent vocabulary. Browser playback lives in `@forgeax/engine-audio-webaudio` and always remains Host-owned.
+> **Realm-neutral declarative audio subsystem.** Owns `AudioSource`, `AudioListener`, the ECS tick/plugin, the `AudioBackend` protocol, POD clip publications, and the closed intent vocabulary. Browser playback lives in `@forgeax/engine-audio/webaudio` and always remains Host-owned.
 
 ## Core surface
 
@@ -81,6 +81,49 @@ Transport admission failures throw `AudioError` and remain observable in backend
 |:--|:--|:--|
 | _(none)_ | -- | Marker component. Attach to the entity whose `GlobalTransform.world` (16-float column-major mat4, written by propagateTransforms) drives Web Audio listener position/orientation. Only the first `AudioListener` entity in the World is synced per frame (E-3). |
 
+## Sound cues
+
+A cue is a one-shot game sound: footsteps, a jump, a pickup, a UI click. Game code
+calls `play()` wherever the event happens and the cue keeps it well-behaved.
+
+```ts
+import { AUDIO_ENGINE_RESOURCE_KEY, createSoundCuePlayer } from '@forgeax/engine/audio';
+import { EngineContent } from '@forgeax/engine/content';
+
+const audio = world.getResource(AUDIO_ENGINE_RESOURCE_KEY);
+const s = EngineContent.sounds;
+const clips = (await host.assets.loadMany([s['step-1'], s['step-2'], s['step-3']], 'audio')).unwrap();
+const footstep = createSoundCuePlayer(world, audio, host.assets, clips, {
+  volume: 0.6, pitchVariation: 0.08, cooldownSeconds: 0.12, maxVoices: 2,
+});
+footstep.play();            // flat
+footstep.play([x, y, z]);   // 3D at a world position
+// cleanup: footstep.dispose(), then release the clips
+```
+
+| `SoundCue` field | Default | Meaning |
+|:--|:--|:--|
+| `volume` | `1` | Linear gain |
+| `volumeVariation` | `0` | Each play scales volume by a random factor in `[1 - v, 1]` |
+| `pitchVariation` | `0` | Each play uses a playback rate in `[1 - v, 1 + v]` (max `0.5`) |
+| `cooldownSeconds` | `0` | A play requested sooner after the last accepted one is dropped; `play()` returns false |
+| `maxVoices` | `4` | Sources the cue may have playing at once (1..16) |
+| `bus` | `'sfx'` | Target bus |
+
+- With several clips a play never repeats the previous clip.
+- The cue owns at most `maxVoices` voice entities and reuses them in turn: when all
+  are busy the oldest is restarted. Triggering a cue every frame cannot grow the
+  number of sources.
+- Cooldown is measured on World time (`Time.elapsed`), so it pauses and scales
+  with the game.
+- Variation comes from a generator seeded per player (last argument, default `1`),
+  so a replayed session sounds the same.
+- The same call works on the Host backend and in an Engine Worker.
+- Looping ambience and music are not cues: use `AudioSource` or the music transport.
+
+`@forgeax/engine/content` ships a starter set (`EngineContent.sounds`): `jump`,
+`land`, `step-1..3`, `pickup`, `confirm`, `cancel`, `hit`, `error`.
+
 ## Bus control via AudioEngine Resource
 
 ```ts
@@ -107,7 +150,7 @@ audio.configureBuses([
 audio.setBus(entityId, 'voice');
 ```
 
-Read [the Host routing and streaming contract](../audio-webaudio/README.md#configurable-buses-and-shared-effects) for effect ownership, publication limits and actual playback status. Configuration/control intents express requests; `getState().lastError` reports Host refusal. `prepareAudioBuses()` returns a validated immutable declaration snapshot. Worker publication and the Host graph consume those same named bus/send values, including prototype accessors. Worker publication retention defaults to 64 MiB and 256 source keys; identical content sends no repeat bytes/index, while replacement republishes it.
+Read [the Host routing and streaming contract](./src/webaudio/README.md#configurable-buses-and-shared-effects) for effect ownership, publication limits and actual playback status. Configuration/control intents express requests; `getState().lastError` reports Host refusal. `prepareAudioBuses()` returns a validated immutable declaration snapshot. Worker publication and the Host graph consume those same named bus/send values, including prototype accessors. Worker publication retention defaults to 64 MiB and 256 source keys; identical content sends no repeat bytes/index, while replacement republishes it.
 
 ## Acoustic regions
 
@@ -134,7 +177,7 @@ declares `sceneComponents: [Transform, AcousticRegion, AudioSource, AudioListene
 Import/Cook externalizes clip GUIDs and Catalog loading/Scene instantiation restores
 them. Bus/send IDs name the existing configured graph. Configure that graph and its
 Host effect factory before regional activation; regions never create buses or
-native effects. See the [saved public consumer](../audio-webaudio/bench/acoustic/rooms.pack.ts).
+native effects. See the [Host contract](src/webaudio/README.md#acoustic-route-consumption).
 
 | Field | Semantics |
 |:--|:--|
@@ -206,7 +249,7 @@ Each error carries 4-field structured surface: `.code` / `.expected` / `.hint` /
 
 ## Related packages
 
-- [`@forgeax/engine-audio-webaudio`](../audio-webaudio) -- Host implementation (`createWebAudioBackend`, `createHostAudioConsumer`)
+- [`@forgeax/engine-audio/webaudio`](src/webaudio/README.md) -- Host implementation (`createWebAudioBackend`, `createHostAudioConsumer`)
 - [`@forgeax/engine-ecs`](../ecs) -- `defineComponent`, World, Entity, System, Resource
 - [`@forgeax/engine-app`](../app) -- `createApp({ plugins: [audioPlugin()] })` injection
 - [`@forgeax/engine-types`](../types) -- `AudioErrorCode`, `AudioError`, `AudioClipAsset` type definitions SSOT

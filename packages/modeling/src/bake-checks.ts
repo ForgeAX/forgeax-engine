@@ -4,8 +4,8 @@ import { cos, sin } from './dmath';
 import { type NormalMode, smoothAcross, uvContinuous } from './finish';
 import { faceArea, facePoints } from './geom';
 import { type EditMesh, NONE } from './mesh';
+import type { ValidationCode } from './model-validation';
 import type { Issue } from './report';
-import type { ValidationCode } from './validate';
 
 /**
  * The BK-V check catalogue, one union over two stages. `validate({ bake })`

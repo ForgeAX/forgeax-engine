@@ -6,7 +6,7 @@ import type { FileStore } from '@forgeax/engine-platform';
 // owns all non-ECS teardown through Fiber effects.
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import type { WebAudioEngine } from '@forgeax/engine-audio-webaudio';
+import type { WebAudioEngine } from '@forgeax/engine-audio/webaudio';
 import type { EntityHandle } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
 import type { Renderer } from '@forgeax/engine-render';
@@ -98,8 +98,32 @@ export interface GameHost {
   readonly presentationPort?: MessagePort;
   /** The realm-local AssetRegistry. */
   readonly assets: AssetRegistry;
-  /** Source realms expose World/assets; presentation Hosts expose local App controls. */
-  readonly app: Pick<App, 'world' | 'assets'> | App | ExecutionApp;
+  /** Source realms expose World/assets (and configuration when configured); presentation Hosts expose local App controls. */
+  readonly app:
+    | (Pick<App, 'world' | 'assets'> & {
+        readonly configuration?: import('./configuration-control').EngineConfigurationControl;
+      })
+    | App
+    | ExecutionApp;
+  /**
+   * Read-only diagnostic projection of the active Renderer's Global Illumination
+   * status (`RenderInspection['gi']`), available across local and Worker realms.
+   */
+  readonly readGiDiagnostics?: () => import('@forgeax/engine-render').GiDiagnostics | undefined;
+  /**
+   * Cross-realm read-only Renderer inspection (`RenderInspection` field projection),
+   * available in Engine Worker, presentation Host, and local single-realm modes.
+   */
+  readonly inspectRenderer?: <
+    K extends
+      keyof import('@forgeax/engine-render').RenderInspection = keyof import('@forgeax/engine-render').RenderInspection,
+  >(
+    options?: import('./execution/types').ExecutionRendererInspectionOptions<K>,
+  ) => Promise<
+    import('./execution/types').ExecutionRendererInspectionResult<
+      Pick<import('@forgeax/engine-render').RenderInspection, K>
+    >
+  >;
   /**
    * Controlled UI container for this presentation realm. UI plugins require this
    * mount and create nodes through its ownerDocument; it may be a real browser
@@ -121,6 +145,12 @@ export interface GameHost {
    * that only runs top-down games).
    */
   readonly setPointerLockAllowed?: (allowed: boolean) => void;
+  /**
+   * On-screen control writer of this presentation realm. UI code holds sticks and
+   * buttons here; the game reads them as input actions in whichever realm runs it.
+   * Absent in source-only realms and on hosts without a virtual-control input layer.
+   */
+  readonly virtualControls?: import('@forgeax/engine-input').VirtualControls;
   /**
    * Optional presentation fullscreen control (present on native desktop hosts).
    * Toggles borderless fullscreen on the active monitor and reports the current state.

@@ -42,7 +42,7 @@
         "@forgeax/engine-runtime",
         "@forgeax/engine-shader",
         "@forgeax/engine-shader-compiler",
-        "@forgeax/engine-render-graph",
+        "@forgeax/engine-render-kernel",
         "@forgeax/engine-vite-plugin-shader",
         "@forgeax/engine-rhi-debug"
       ],

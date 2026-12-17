@@ -34,7 +34,7 @@ it.each([
     const generated = await readFile(resolve(root, '.forgeax/generated/main.ts'), 'utf8');
     const execution = generated.match(/startupTimeoutMs:\s*([^\n]+),\s*bootstrap: new URL/)?.[1];
     const activation = generated.match(
-      /const mounted = await activateExecutionRoot\(ctx, \{\s*guid: engineRoot,\s*\}, (.+)\);/,
+      /const mounted = await activateExecutionRoot\(ctx, \{\s*guid: engineRoot,?\s*\}, (\{[^}]+\})\);/,
     )?.[1];
     expect(execution).toBeDefined();
     expect(activation).toBeDefined();

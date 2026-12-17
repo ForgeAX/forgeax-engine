@@ -1,8 +1,8 @@
 import { Disabled, World } from '@forgeax/engine-ecs';
 import { ChildOf, Name, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
+import { AnimationBindingError } from '../errors';
 import { SkeletonPose, SkeletonTransformReader } from '../skeleton-pose';
-import { AnimationBindingError } from '../solver-errors';
 
 describe('skeletal motion Transform reads', () => {
   it('reads live columns across value writes, row migration, and disabled fallback', () => {

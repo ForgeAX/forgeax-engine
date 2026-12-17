@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { draft } from '../draft';
 import type { Tuple3 } from '../geom';
 import { model } from '../model';
 import { sweepOverlap } from '../motion-space';
 import { type PosePath, rig } from '../rig';
 import { sel } from '../selectors';
+import { draft } from '../shell';
 
 const VOXEL = 0.01;
 

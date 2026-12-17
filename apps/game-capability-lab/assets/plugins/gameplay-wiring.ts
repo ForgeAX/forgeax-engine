@@ -254,5 +254,5 @@ export function installGameplayWiring(args: GameplayWiringArgs): void {
     });
   }
 
-  installFallbackSystems({ world, camera, player: targets.player, initX: targets.initX, initZ: targets.initZ, getMode, worldScoreText: session.worldScoreText, videoTexturePanel: targets.videoTexturePanel });
+  installFallbackSystems({ world, camera, player: targets.player, initX: targets.initX, initZ: targets.initZ, getMode, videoTexturePanel: targets.videoTexturePanel });
 }

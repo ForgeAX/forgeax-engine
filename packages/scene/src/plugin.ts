@@ -8,13 +8,16 @@ import {
 } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { ChildOf, Children } from './components/children';
+import { Cloth, Flesh } from './components/deformation';
 import { Mobility, MobilityKindValue } from './components/mobility';
 import { MorphWeights, Name } from './components/name';
+import { Timer, Tween } from './components/timer';
 import { GlobalTransform, Transform } from './components/transform';
 import {
   WaterBodyInstance,
   WaterContactProbeSet,
   WaterExclusionVolume,
+  WaterFluidImpulseStream,
   WaterFluidSimulation,
   WaterPontoonSet,
   WaterShallowCollider,
@@ -24,6 +27,7 @@ import {
 import { emitMobilityDiagnostic } from './mobility-diagnostics';
 import { TransformInterpolation } from './presentation';
 import { registerPropagateTransforms } from './systems/propagate-transforms';
+import { registerTimers } from './systems/timers';
 
 const STATIC_MOVED_QUERIES = new WeakMap<
   World,
@@ -72,18 +76,23 @@ function registerMobilityStaticMoved(world: World): () => void {
 const SCENE_COMPONENTS: readonly Component[] = [
   ChildOf,
   Children,
+  Cloth,
+  Flesh,
   Mobility,
   MorphWeights,
   Name,
   Transform,
   GlobalTransform,
   TransformInterpolation,
+  Timer,
+  Tween,
   WaterBodyInstance,
   WaterZoneInstance,
   WaterTerrainProvider,
   WaterExclusionVolume,
   WaterPontoonSet,
   WaterFluidSimulation,
+  WaterFluidImpulseStream,
   WaterContactProbeSet,
   WaterShallowCollider,
 ];
@@ -102,6 +111,7 @@ export function scenePlugin(): Plugin {
     apply(ctx) {
       ctx.effect(() => registerSceneComponents(ctx.world), 'scene/components');
       ctx.effect(() => registerPropagateTransforms(ctx.world), 'scene/propagate-transforms');
+      ctx.effect(() => registerTimers(ctx.world), 'scene/timers');
       ctx.effect(() => registerMobilityStaticMoved(ctx.world), 'scene/mobility-static-moved');
     },
   };

@@ -1,4 +1,4 @@
-﻿import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
+﻿import { runtimeAssetReference, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type {
   Component,
   EntityHandle,
@@ -10,17 +10,31 @@ import type {
 import { readRenderArrayView, routeWorldError } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { type Mat4, mat4, type Vec3, vec3 } from '@forgeax/engine-math';
-import { RhiError } from '@forgeax/engine-rhi';
-import { GlobalTransform, Transform } from '@forgeax/engine-scene';
+import {
+  GlobalTransform,
+  Transform,
+  WaterBodyInstance,
+  WaterZoneInstance,
+} from '@forgeax/engine-scene';
 import { createPresentationMatrixReader } from '@forgeax/engine-scene/internal';
-import type { AssetHandle, IesProfileAsset, TextureAsset } from '@forgeax/engine-types';
+import { Terrain } from '@forgeax/engine-terrain';
+import type {
+  AssetHandle,
+  IesProfileAsset,
+  MaterialAsset,
+  TerrainAsset,
+  TextureAsset,
+  WaterBodyAsset,
+} from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { packedPointShadowMatrices } from '../capture/cube-views';
 import { type ExtractedCloudLayer, extractStandardCloudLayer } from '../cloud/extract';
 import { selectCloudLightingEnvironment } from '../cloud/lighting/environment';
 import {
   Atmosphere,
   DirectionalLight,
-  LightProbe,
+  Layer,
+  LightFunction,
   PointLight,
   PointLightShadow,
   RectAreaLight,
@@ -34,7 +48,6 @@ import {
   type LightValidationError,
   resolvePunctualShadowFarPlane,
   validateDirectionalLightData,
-  validateLightProbeData,
   validateRectAreaLightData,
 } from '../components/light-helpers';
 import { validateChannelMask } from '../components/lighting-channels';
@@ -58,12 +71,12 @@ import {
   type LightTextureSource,
   prepareCookieProjection,
 } from '../prepare/extended-lighting/spot-modifiers';
+import type { LightFunctionSnapshot } from '../prepare/light-function-atlas/types';
 import type {
   DirectionalCsmConfig,
   DirectionalLightSnapshot,
   ExtractedFrame,
   IesProfileSnapshot,
-  LightProbeSnapshot,
   LightRoster,
   PointLightSnapshot,
   PointShadowSnapshot,
@@ -85,9 +98,11 @@ import {
 import type { EnvironmentLightingReader } from './environment-frame-gate';
 import {
   createEnvironmentQuery,
+  noteEnvironmentInputs,
   noteEnvironmentPose,
   readEnvironmentPose,
 } from './environment-gate';
+import { readDirectLightFunction } from './light-function';
 
 const extractDirectionalLightsQuery = createEnvironmentQuery({ read: [DirectionalLight] });
 const extractPointLightsQuery = createEnvironmentQuery({ read: [PointLight] });
@@ -106,7 +121,6 @@ const extractSkylightQuery = createEnvironmentQuery({
   read: [Skylight],
   optional: [GlobalTransform],
 });
-const extractLightProbesQuery = createEnvironmentQuery({ read: [LightProbe, GlobalTransform] });
 const extractSkyboxQuery = createEnvironmentQuery({ read: [SkyboxBackground] });
 const environmentCandidatesOfQuery = createEnvironmentQuery({
   read: [Atmosphere],
@@ -155,6 +169,8 @@ export function extractWorldEnvironment(
     cameras[0]?.position,
   );
   const cloudLayer = extractCloudLayerOrRoute(world, worldInternal);
+  const { waterBodies, waterZones } = extractPublishedWaterInstances(world);
+  const terrains = extractPublishedTerrains(world);
 
   const auxiliaryCameras = cameraRoles.auxiliary;
   const cubeCameras = collectCubeCameraSnapshots(world);
@@ -186,7 +202,6 @@ export function extractWorldEnvironment(
   // camera culling so the direct extraction path and persistent composition
   // retain the same shadow-only rule.
   const { skylight, skylightCount } = extractSkylight(world);
-  const lightProbes = extractLightProbes(world, worldInternal);
   const { skybox, skyboxCount } = extractSkybox(world);
   const environment = selectWorldEnvironment(world, skylight, skybox, directional, fog);
 
@@ -220,9 +235,11 @@ export function extractWorldEnvironment(
           },
     skylight,
     skylightCount,
-    lightProbes,
     skybox,
     skyboxCount,
+    ...(waterBodies === undefined ? {} : { waterBodies }),
+    ...(waterZones === undefined ? {} : { waterZones }),
+    ...(terrains === undefined ? {} : { terrains }),
   };
 }
 
@@ -240,7 +257,8 @@ function extractWorldLighting(
   },
   worldInternal: WorldInternalView,
 ): WorldLightingPart {
-  const sun = extractDirectionalLights(world, worldInternal);
+  noteEnvironmentInputs(world, [LightFunction]);
+  const sun = extractDirectionalLights(world, context.assets, worldInternal);
   const directionalShadowError = validateDirectionalShadow(sun, worldInternal);
 
   const iesProfiles = new Map<number, IesProfileSnapshot>();
@@ -249,7 +267,7 @@ function extractWorldLighting(
   // every consumer of the same asset reads the same prepared mip chain.
   const lightTextureSlices = new Map<number, number>();
   const cache = sourceLightingCache(world, context.environmentGate);
-  const points = extractPointLights(world, worldInternal, iesProfiles, cache);
+  const points = extractPointLights(world, context.assets, worldInternal, iesProfiles, cache);
   const spotSnapshots = extractSpotLights(
     world,
     context,
@@ -259,6 +277,7 @@ function extractWorldLighting(
   );
   const rectSnapshots = extractRectAreaLights(
     world,
+    context.assets,
     worldInternal,
     iesProfiles,
     lightTextureSlices,
@@ -402,7 +421,12 @@ function directionalShadowFieldsOf(columns: DirectionalColumns, row: number) {
  * never decides which light shadows. There is one CSM: further castShadow
  * lights are reported as `ignoredDirectionalShadowCasters` for the record-stage warn.
  */
-function extractDirectionalLights(world: World, worldInternal: WorldInternalView) {
+
+function extractDirectionalLights(
+  world: World,
+  assets: PreparedExtractContext['assets'],
+  worldInternal: WorldInternalView,
+) {
   let primary: DirectionalLightSnapshot | undefined;
   let shadowFields: ReturnType<typeof directionalShadowFieldsOf> | undefined;
   const additional: DirectionalLightSnapshot[] = [];
@@ -418,6 +442,7 @@ function extractDirectionalLights(world: World, worldInternal: WorldInternalView
       const entity = entities[row] as EntityHandle;
       const offset = row * 3;
       const intensity = columns.intensity[row] as number;
+      const lightFunction = readDirectLightFunction(world, entity, assets, worldInternal);
       const snapshot: DirectionalLightSnapshot = {
         kind: 'directional',
         lightingChannels: channels,
@@ -436,6 +461,7 @@ function extractDirectionalLights(world: World, worldInternal: WorldInternalView
         perPixelAtmosphereTransmittance: columns.perPixelAtmosphereTransmittance[row] === 1,
         contactShadowLength: columns.contactShadowLength[row] as number,
         sourceAngle: columns.sourceAngle[row] as number,
+        ...(lightFunction === undefined ? {} : { lightFunction }),
       };
       count++;
       const casts = columns.castShadow[row] === 1;
@@ -588,6 +614,7 @@ function reusablePointSnapshot(
   return (
     snapshot !== undefined &&
     snapshot.iesProfileHandle === undefined &&
+    snapshot.lightFunction === undefined &&
     snapshot.position === position &&
     snapshot.color === color &&
     Object.is(snapshot.intensity, intensity) &&
@@ -612,6 +639,22 @@ function pointSourceAxis(
   return length > 1e-8
     ? projectedPointVector(previous, x / length, y / length, z / length)
     : projectedPointVector(previous, 0, 1, 0);
+}
+
+/** The axis identity also carries the length: a new length is a new axis. */
+function pointSourceAxisForSnapshot(
+  snapshot: PointLightSnapshot | undefined,
+  sourceLength: number,
+  worldMat: ArrayLike<number> | undefined,
+  offset: number,
+): Vec3 | undefined {
+  if (!(sourceLength > 0)) return undefined;
+  const previous = snapshot?.sourceLength === sourceLength ? snapshot.sourceAxis : undefined;
+  return pointSourceAxis(previous, worldMat, offset);
+}
+
+function lightFunctionFields(lightFunction: LightFunctionSnapshot | undefined) {
+  return lightFunction === undefined ? undefined : { lightFunction };
 }
 
 /** IES profiles orient by the light's local X/Y axes. */
@@ -663,6 +706,7 @@ function projectedPointVector(previous: Vec3 | undefined, x: number, y: number, 
 /** Publish immutable rows in query order. An ordinary edit replaces only its row. */
 function extractPointLights(
   world: World,
+  assets: PreparedExtractContext['assets'],
   worldInternal: WorldInternalView,
   iesProfiles: Map<number, IesProfileSnapshot>,
   owner: SourceLightingCache,
@@ -700,6 +744,7 @@ function extractPointLights(
       const decay = Math.fround(sourceDecay);
       const invRangeSquared = computeInvRangeSquared(columns.range[row] as number);
       const profile = columns.iesProfile.get(row);
+      const lightFunction = readDirectLightFunction(world, entity, assets, worldInternal);
       let snapshot = previous[count];
       if (snapshot !== undefined && snapshot.entity !== entity && reordered === undefined) {
         reordered = new Map();
@@ -708,17 +753,10 @@ function extractPointLights(
       if (snapshot?.entity !== entity) snapshot = reordered?.get(entity);
       const position = projectedPointVector(snapshot?.position, x, y, z);
       const color = projectedPointVector(snapshot?.color, r, g, b);
-      // The axis identity also carries the length: a new length is a new axis.
-      const sourceAxis =
-        sourceLength > 0
-          ? pointSourceAxis(
-              snapshot?.sourceLength === sourceLength ? snapshot.sourceAxis : undefined,
-              pose,
-              offset,
-            )
-          : undefined;
+      const sourceAxis = pointSourceAxisForSnapshot(snapshot, sourceLength, pose, offset);
+      const hasLightProjection = Boolean(profile) || lightFunction !== undefined;
       if (
-        profile ||
+        hasLightProjection ||
         !reusablePointSnapshot(
           snapshot,
           position,
@@ -731,7 +769,7 @@ function extractPointLights(
           sourceAxis,
         )
       ) {
-        const axes = profile ? iesAxesOf(pose, offset) : undefined;
+        const axes = hasLightProjection ? iesAxesOf(pose, offset) : undefined;
         snapshot = {
           kind: 'point',
           entity,
@@ -746,6 +784,7 @@ function extractPointLights(
             ? resolveIesProfile(world, worldInternal, iesProfiles, profile, entity)
             : undefined),
           ...axes,
+          ...(lightFunction === undefined ? {} : { lightFunction }),
         };
       }
       if (next === undefined && snapshot !== previous[count]) next = previous.slice(0, count);
@@ -1045,6 +1084,8 @@ function extractSpotLights(
         );
       }
 
+      const lightFunction = readDirectLightFunction(world, entity, context.assets, worldInternal);
+
       spotSnapshots.push({
         kind: 'spot',
         lightingChannels: sLightingChannels,
@@ -1094,6 +1135,7 @@ function extractSpotLights(
         shadowFilter: c.shadowFilter[r] as number,
         shadowBiasMode: c.shadowBiasMode[r] as number,
         ...spotProjectorIdentityFields(projector),
+        ...lightFunctionFields(lightFunction),
       });
     }
   }
@@ -1166,6 +1208,7 @@ function resolveRectSourceTexture(
 
 function extractRectAreaLights(
   world: World,
+  assets: PreparedExtractContext['assets'],
   worldInternal: WorldInternalView,
   iesProfiles: Map<number, IesProfileSnapshot>,
   lightTextureSlices: Map<number, number>,
@@ -1219,6 +1262,7 @@ function extractRectAreaLights(
         lightSourceTexture !== undefined && Number(lightSourceTexture) > 0
           ? resolveRectSourceTexture(world, worldInternal, lightTextureSlices, lightSourceTexture)
           : {};
+      const lightFunction = readDirectLightFunction(world, entity, assets, worldInternal);
       rectSnapshots.push({
         kind: 'rect-area',
         entity,
@@ -1233,6 +1277,7 @@ function extractRectAreaLights(
         axisY: frame.axisY,
         ...resolveIesProfile(world, worldInternal, iesProfiles, lightIesProfile, entity),
         ...sourceTexture,
+        ...(lightFunction === undefined ? {} : { lightFunction }),
       });
     }
   }
@@ -1547,44 +1592,6 @@ function extractSkylight(world: World) {
   return { skylight, skylightCount };
 }
 
-const NO_LIGHT_PROBES: readonly LightProbeSnapshot[] = Object.freeze([]);
-
-function extractLightProbes(
-  world: World,
-  worldInternal: WorldInternalView,
-): readonly LightProbeSnapshot[] {
-  const lightProbeQuery = extractLightProbesQuery(world).unwrap();
-  let lightProbes: LightProbeSnapshot[] | undefined;
-  lightProbeQuery.forEach((row) => {
-    const probeIrradiance = readRenderArrayView(
-      world,
-      row.entity,
-      LightProbe,
-      'irradiance',
-    ) as Float32Array;
-    const probeRadius = world[worldRead].getFieldValue(row.entity, LightProbe, 'radius') as number;
-    const validation = validateLightProbeData({
-      irradiance: probeIrradiance,
-      radius: probeRadius,
-    });
-    if (!validation.ok) {
-      routeExtractError(worldInternal, validation.error, 'RenderSystem.extract (light-probe)');
-      return;
-    }
-    const transform = readEnvironmentPose(world, row.entity);
-    if (transform === undefined) return;
-    lightProbes ??= [];
-    lightProbes.push({
-      identity: String(row.entity),
-      position: [transform[12] ?? 0, transform[13] ?? 0, transform[14] ?? 0],
-      radius: probeRadius,
-      irradiance: new Float32Array(probeIrradiance),
-      admitted: true,
-    });
-  });
-  return lightProbes ?? NO_LIGHT_PROBES;
-}
-
 /**
  * feat-20260531-skybox-env-background M2 / w5: first archetype hit wins
  * (mirrors Skylight pattern); multi-entity once-warn in record stage uses
@@ -1719,4 +1726,254 @@ function selectWorldEnvironment(
     throw environmentSelection.error;
   }
   return environmentSelection.value;
+}
+
+export interface PublishedWaterBodyEntry {
+  readonly entityKey: number;
+  readonly body: number;
+  readonly world: Float32Array;
+  readonly layer: number;
+  /** Additional GUID-resolved handles (surface material chain, waveSet, textures) for worker closure. */
+  readonly extraAssetHandles?: readonly number[];
+}
+
+export interface PublishedWaterZoneEntry {
+  readonly entityKey: number;
+  readonly zone: number;
+  readonly world: Float32Array;
+}
+
+const waterBodyInstanceQuery = createEnvironmentQuery({
+  read: [WaterBodyInstance],
+  optional: [Transform, GlobalTransform, Layer],
+});
+const waterZoneInstanceQuery = createEnvironmentQuery({
+  read: [WaterZoneInstance],
+  optional: [Transform, GlobalTransform],
+});
+
+function readEntityWorldMatrix(world: World, entity: EntityHandle): Float32Array {
+  const out = mat4.create();
+  const gt = world.get(entity, GlobalTransform);
+  if (gt.ok && gt.value.world.length >= 16) {
+    out.set(gt.value.world.subarray(0, 16));
+    return out;
+  }
+  const tr = world.get(entity, Transform);
+  if (tr.ok) {
+    const q = tr.value.quat;
+    const s = tr.value.scale;
+    const p = tr.value.pos;
+    mat4.compose(out, p, q, s);
+  }
+  return out;
+}
+
+function collectWaterBodyClosureHandles(world: World, bodyHandle: number): number[] | undefined {
+  const registry = world.assets;
+  if (registry === undefined) return undefined;
+  const records = runtimeAssets(registry);
+  const bodyRes = records.resolveStoredAsset<WaterBodyAsset>(bodyHandle);
+  if (!bodyRes.ok || bodyRes.value.kind !== 'water-body') return undefined;
+  const body = bodyRes.value;
+  const handles = new Set<number>();
+  const addGuid = (guid: string | undefined): number | undefined => {
+    if (typeof guid !== 'string' || guid.length === 0) return undefined;
+    const h = runtimeAssetReference(registry, guid);
+    if (h !== undefined && h > 0) {
+      handles.add(h);
+      return h;
+    }
+    return undefined;
+  };
+  addGuid(body.waveSetGuid);
+  let matCursor = addGuid(body.surfaceMaterialGuid);
+  const visited = new Set<number>();
+  while (matCursor !== undefined && !visited.has(matCursor) && visited.size < 16) {
+    visited.add(matCursor);
+    const matRes = records.resolveStoredAsset<MaterialAsset>(matCursor);
+    if (!matRes.ok || matRes.value.kind !== 'material') break;
+    const mat = matRes.value;
+    const vals = mat.values as Record<string, unknown> | undefined;
+    if (vals !== undefined) {
+      for (const v of Object.values(vals)) {
+        if (typeof v === 'string') addGuid(v);
+        else if (v !== null && typeof v === 'object') {
+          const rec = v as { readonly texture?: unknown; readonly guid?: unknown };
+          if (typeof rec.texture === 'number' && rec.texture > 0) handles.add(rec.texture);
+          else if (typeof rec.texture === 'string') addGuid(rec.texture);
+          if (typeof rec.guid === 'string') addGuid(rec.guid);
+        }
+      }
+    }
+    const depRes = records.dependencies(matCursor);
+    if (depRes.ok) {
+      for (const d of depRes.value) handles.add(d);
+    }
+    const parentRef = (mat as { readonly parent?: unknown }).parent;
+    if (typeof parentRef === 'string') matCursor = addGuid(parentRef);
+    else if (typeof parentRef === 'number' && parentRef > 0) {
+      handles.add(parentRef);
+      matCursor = parentRef;
+    } else {
+      matCursor = undefined;
+    }
+  }
+  return handles.size > 0 ? [...handles] : undefined;
+}
+
+function extractPublishedWaterInstances(world: World): {
+  readonly waterBodies?: readonly PublishedWaterBodyEntry[];
+  readonly waterZones?: readonly PublishedWaterZoneEntry[];
+} {
+  let waterBodies: PublishedWaterBodyEntry[] | undefined;
+  let waterZones: PublishedWaterZoneEntry[] | undefined;
+  const bq = waterBodyInstanceQuery(world);
+  if (bq.ok) {
+    const batches = bq.value.batches();
+    if (batches.ok) {
+      for (const batch of batches.value) {
+        const entities = batch.entities;
+        const rows = batch.kind === 'indexed' ? batch.rows : undefined;
+        const first = batch.kind === 'range' ? batch.start : 0;
+        const layerCol = batch.read(Layer, 'value');
+        for (let ordinal = 0; ordinal < batch.count; ordinal++) {
+          const r = rows === undefined ? first + ordinal : (rows[ordinal] as number);
+          const entity = entities[r] as EntityHandle;
+          const bodyHandle = Number(
+            world[worldRead].getFieldValue(entity, WaterBodyInstance, 'body'),
+          );
+          if (!(bodyHandle > 0)) continue;
+          const layerVal = layerCol !== undefined ? layerCol[r] : undefined;
+          const layer = typeof layerVal === 'number' ? layerVal : 0;
+          const extraAssetHandles = collectWaterBodyClosureHandles(world, bodyHandle);
+          waterBodies ??= [];
+          waterBodies.push({
+            entityKey: entity,
+            body: bodyHandle,
+            world: readEntityWorldMatrix(world, entity),
+            layer,
+            ...(extraAssetHandles === undefined ? {} : { extraAssetHandles }),
+          });
+        }
+      }
+    }
+  }
+  const zq = waterZoneInstanceQuery(world);
+  if (zq.ok) {
+    const batches = zq.value.batches();
+    if (batches.ok) {
+      for (const batch of batches.value) {
+        const entities = batch.entities;
+        const rows = batch.kind === 'indexed' ? batch.rows : undefined;
+        const first = batch.kind === 'range' ? batch.start : 0;
+        for (let ordinal = 0; ordinal < batch.count; ordinal++) {
+          const r = rows === undefined ? first + ordinal : (rows[ordinal] as number);
+          const entity = entities[r] as EntityHandle;
+          const zoneHandle = Number(
+            world[worldRead].getFieldValue(entity, WaterZoneInstance, 'zone'),
+          );
+          if (!(zoneHandle > 0)) continue;
+          waterZones ??= [];
+          waterZones.push({
+            entityKey: entity,
+            zone: zoneHandle,
+            world: readEntityWorldMatrix(world, entity),
+          });
+        }
+      }
+    }
+  }
+  return {
+    ...(waterBodies === undefined ? {} : { waterBodies }),
+    ...(waterZones === undefined ? {} : { waterZones }),
+  };
+}
+
+export interface PublishedTerrainEntry {
+  readonly entityKey: number;
+  readonly asset: number;
+  readonly lod0Diameter: number;
+  readonly forcedLod: number;
+  readonly world: Float32Array;
+  readonly extraAssetHandles?: readonly number[];
+}
+
+function collectTerrainClosureHandles(world: World, terrainHandle: number): number[] | undefined {
+  const registry = world.assets;
+  if (registry === undefined) return undefined;
+  const records = runtimeAssets(registry);
+  const terrainRes = records.resolveStoredAsset<TerrainAsset>(terrainHandle);
+  if (!terrainRes.ok || terrainRes.value.kind !== 'terrain') return undefined;
+  const asset = terrainRes.value;
+  const handles = new Set<number>();
+  const addRef = (ref: unknown): number | undefined => {
+    if (typeof ref === 'number' && ref > 0) {
+      handles.add(ref);
+      return ref;
+    }
+    if (typeof ref === 'string' && ref.length > 0) {
+      const h = runtimeAssetReference(registry, ref);
+      if (h !== undefined && h > 0) {
+        handles.add(h);
+        return h;
+      }
+    }
+    return undefined;
+  };
+  const depRes = records.dependencies(terrainHandle);
+  if (depRes.ok) {
+    for (const d of depRes.value) handles.add(d);
+  }
+  for (const layer of asset.layers) {
+    let matCursor = addRef(layer.material);
+    if (layer.blend === 'height') addRef(layer.height);
+    const visited = new Set<number>();
+    while (matCursor !== undefined && !visited.has(matCursor) && visited.size < 16) {
+      visited.add(matCursor);
+      const mDeps = records.dependencies(matCursor);
+      if (mDeps.ok) {
+        for (const d of mDeps.value) handles.add(d);
+      }
+      const matRes = records.resolveStoredAsset<MaterialAsset>(matCursor);
+      if (!matRes.ok || matRes.value.kind !== 'material') break;
+      const vals = matRes.value.values as Record<string, unknown> | undefined;
+      if (vals !== undefined) {
+        for (const v of Object.values(vals)) {
+          if (typeof v === 'string') addRef(v);
+          else if (v !== null && typeof v === 'object') {
+            const rec = v as { readonly texture?: unknown; readonly guid?: unknown };
+            addRef(rec.texture);
+            addRef(rec.guid);
+          }
+        }
+      }
+      matCursor = addRef((matRes.value as { readonly parent?: unknown }).parent);
+    }
+  }
+  return handles.size > 0 ? [...handles] : undefined;
+}
+
+function extractPublishedTerrains(world: World): readonly PublishedTerrainEntry[] | undefined {
+  const terrainComp =
+    (world.components.resolve(Terrain.name) as typeof Terrain | undefined) ?? Terrain;
+  const q = world.query({ read: [terrainComp], optional: [Transform, GlobalTransform] });
+  if (!q.ok) return undefined;
+  let out: PublishedTerrainEntry[] | undefined;
+  q.value.forEach((row) => {
+    const comp = row.get(terrainComp);
+    const handle = Number(comp.asset);
+    if (!(handle > 0)) return;
+    const extraAssetHandles = collectTerrainClosureHandles(world, handle);
+    out ??= [];
+    out.push({
+      entityKey: row.entity,
+      asset: handle,
+      lod0Diameter: comp.lod0Diameter,
+      forcedLod: comp.forcedLod,
+      world: readEntityWorldMatrix(world, row.entity),
+      ...(extraAssetHandles === undefined ? {} : { extraAssetHandles }),
+    });
+  });
+  return out;
 }

@@ -45,6 +45,8 @@ const KIND_ICONS: Record<string, LucideIcon> = {
   material: Paintbrush,
   texture: Image,
   image: Image,
+  'gpu-texture': Image,
+  'texture-generator': Image,
   equirect: Globe,
   'cube-texture': Globe,
   sampler: Layers,

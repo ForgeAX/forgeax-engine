@@ -38,6 +38,9 @@ const expectedCodes = [
   'material-surface-forbidden-interface',
   'material-parallax-contract-invalid',
   'material-layer-unsupported',
+  'material-light-function-contract-invalid',
+  'material-light-function-abi-mismatch',
+  'material-light-function-forbidden-interface',
 ] as const;
 
 const expectedPolicy = {
@@ -55,7 +58,7 @@ const expectedPolicy = {
   },
   'material-child-contract-invalid': {
     expected: 'a parent-bearing material child contains only parent and authored values',
-    hint: 'remove colorSpace, passes, parameters, and surface from the child; let the MaterialTable root provide the effective contract',
+    hint: 'remove colorSpace, passes, parameters, surface, and lightFunction from the child; let the MaterialTable root provide the effective contract',
   },
   'material-no-effective-pass': {
     expected: 'the resolved material has at least one pass',
@@ -155,6 +158,21 @@ const expectedPolicy = {
     expected:
       'the Standard program selected for the material evaluates every authored physical layer',
     hint: 'bind the material to a cooked Standard alias that declares the named layer (or keep it on Forward), or remove the authored values',
+  },
+  'material-light-function-contract-invalid': {
+    expected:
+      "a Light Function root material declares domain 'light-function' paired with a valid lightFunction.module and no conflicting surface, authored passes, staticSwitches, particleInputs, or subsurfaceProfile",
+    hint: "set domain: 'light-function' with a valid lightFunction.module and remove any conflicting surface, authored passes, staticSwitches, particleInputs, or subsurfaceProfile before publishing the material",
+  },
+  'material-light-function-abi-mismatch': {
+    expected:
+      'the Light Function module exports fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32>',
+    hint: 'repair the authored evaluate_light_function export to match LightFunctionInput -> vec3<f32> and recook the material',
+  },
+  'material-light-function-forbidden-interface': {
+    expected:
+      'the Light Function module declares no stage entry, resource binding, or forbidden sceneDepth/GBuffer/worldPosition reads',
+    hint: 'remove the forbidden interface from the Light Function source and recook the material',
   },
 } satisfies Record<MaterialErrorCode, { expected: string; hint: string }>;
 

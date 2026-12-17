@@ -13,7 +13,7 @@
 
 export type { VertexAttributePackDetail } from '@forgeax/engine-types';
 export { decodeMeshBinary, normalizeMeshPayload } from './assets/mesh-binary';
-export { meshAssetContribution, meshAssetDecoder, meshAssetKind } from './assets/mesh-decoder';
+export { meshAssetContribution, meshAssetDecoder } from './assets/mesh-decoder';
 export * from './assets/primitive-mesh';
 export { MeshBinAssetError, type UnpackedMeshBin, unpackMeshBin } from './assets/unpack-mesh-bin';
 export {
@@ -21,7 +21,12 @@ export {
   meshFromInterleaved,
   PROCEDURAL_FLOATS_PER_VERTEX,
 } from './box';
-export { bakeClothSurface, clothAssetContribution, clothNodeFrame } from './cloth';
+export {
+  type BakeClothOptions,
+  bakeClothSurface,
+  clothAssetContribution,
+  clothNodeFrame,
+} from './cloth';
 export type { PolygonShape } from './contour';
 export {
   createCapsuleGeometry,
@@ -30,6 +35,10 @@ export {
   createTorusGeometry,
 } from './cylinder';
 export { createDecalGeometry, type DecalGeometryOptions } from './decal';
+export {
+  createDeformationEvaluator,
+  type DeformationEvaluator,
+} from './deformation-evaluate';
 export * from './dim2';
 export type {
   DistanceFieldError,
@@ -55,6 +64,7 @@ export { distanceFieldTexel } from './distance-field-bricks';
 // Edge factories return Result<MeshAsset, AssetError>; threshold units are degrees.
 export { createEdgesGeometry, createWireframeGeometry } from './edges';
 export { createExtrusionGeometry, type ExtrusionOptions } from './extrusion';
+export { type BakeFleshOptions, bakeFlesh, fleshAssetContribution } from './flesh';
 export { isFiniteAabb, withMeshAabb } from './mesh-aabb.js';
 export * from './mesh-builder';
 export * from './mesh-card-artifact';
@@ -88,12 +98,12 @@ export { createPlaneGeometry } from './plane';
 export * from './polyhedron';
 export * from './procedural';
 export { createProfileSweepGeometry, type ProfileSweepOptions } from './profile-sweep';
-export { bakeSoftBody, softBodyAssetContribution } from './soft-body';
 export { createSphereGeometry } from './sphere';
 export { computeTangentVec4, writeNormalPlaneTangent } from './tangent';
 export { decodeTangentFrame32, encodeTangentFrame32 } from './tangent-frame32';
 export * from './teapot';
 export { createTerrainGrids } from './terrain-grid.js';
+export { decodeTileBits, encodeTileBits, tilesetContribution } from './tileset-decoder';
 export {
   buildMeshAttributeMapForUvSets,
   captureVertexLayoutProjection,
@@ -117,7 +127,6 @@ export {
   VertexAttributePackError,
   type VertexLayoutProjection,
   type VertexLayoutProjectionAttribute,
-  type VertexLayoutProjectionMaskError,
   vertexLayoutHasColor,
   visitStaticMeshWordSpans,
   visitVertexUvAliases,

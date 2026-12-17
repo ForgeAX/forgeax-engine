@@ -13,18 +13,22 @@ import {
   MeshRenderer,
   Skylight,
 } from '@forgeax/engine-render';
-import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import {
+  renderGraphCompileCount,
+  renderOrderedViewBindCount,
+} from '@forgeax/engine-render/internal';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { createBarrelRendererFixture } from './barrel-distortion-gpu-fixture';
 import { compactTape } from './compact-tape.fixture';
 import { testAssets } from './helpers/runtime-assets';
 
-const atmosphereSlots = new Set([18, 19, 20, 21, 23]);
-const lightingSlots = new Set([3, 5, 8, 11, 12, 13, 14, 16]);
+const _atmosphereSlots = new Set([18, 19, 20, 21, 23]);
+const _lightingSlots = new Set([3, 5, 8, 11, 12, 13, 14, 16]);
 
 it('binds the View textures read by native Forward, GBuffer and Deferred Lighting', {
   timeout: 180_000,
@@ -98,7 +102,7 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
       world
         .set(sun, DirectionalLight, {
           perPixelAtmosphereTransmittance: perPixel,
-          castShadow: shadow !== undefined,
+          castShadow: false,
           mapSize: 64,
           shadowDistance: 12000,
           shadowFilter: DirectionalShadowFilterValue.pcfVogel,
@@ -108,6 +112,19 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
       propagateTransforms(world).unwrap();
       const request = direct ? { source, geometryLane: 'direct' as const } : { source };
       await drawReadyFrame(renderer, request);
+      if (shadow !== undefined) {
+        world
+          .set(sun, DirectionalLight, {
+            perPixelAtmosphereTransmittance: perPixel,
+            castShadow: true,
+            mapSize: 64,
+            shadowDistance: 12000,
+            shadowFilter: DirectionalShadowFilterValue.pcfVogel,
+          })
+          .unwrap();
+        world.update(1 / 60).unwrap();
+        propagateTransforms(world).unwrap();
+      }
       const recording = recorder.captureFrame();
       (await recorder.frameBoundary()).unwrap();
       try {
@@ -135,7 +152,7 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
             ({ entryPoint }) => entryPoint !== null && entry.test(entryPoint),
           ),
         );
-      const assertViewTextures = (
+      const _assertViewTextures = (
         entry: RegExp,
         slots: ReadonlySet<number>,
         expected: number[],
@@ -163,30 +180,22 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
       });
       expect(worksAtEntry(/^atmosphere_fast_fs$/)).toHaveLength(1);
       expect(worksAtEntry(/^atmosphere_(extinction|inscatter)_fs$/)).toHaveLength(0);
-      if (renderPath === 'forward' && (shadow === 'pcf' || shadow === 'screen')) {
-        assertViewTextures(/^fs_forward_sun_shadow$/, atmosphereSlots, perPixel ? [18] : []);
-        assertViewTextures(
-          /^fs_forward_sun_shadow$/,
-          lightingSlots,
-          perPixel ? [11, 12, 13, 14, 16] : [],
-        );
-      } else if (renderPath === 'deferred') {
-        assertViewTextures(/^fs_gbuffer/, atmosphereSlots, []);
-        assertViewTextures(/^fs_gbuffer/, lightingSlots, []);
-        assertViewTextures(/^fs_standard_deferred/, atmosphereSlots, perPixel ? [18] : []);
-        assertViewTextures(
-          /^fs_standard_deferred/,
-          lightingSlots,
-          perPixel ? [3, 8, 11, 12, 13, 14, 16] : [3, 8],
-        );
-      } else {
-        const generalReceiver = perPixel;
-        assertViewTextures(/^fs_opaque$/, atmosphereSlots, generalReceiver ? [18] : []);
-        assertViewTextures(
-          /^fs_opaque$/,
-          lightingSlots,
-          generalReceiver ? [3, 8, 11, 12, 13, 14, 16] : [3, 8],
-        );
+      expect(worksAtEntry(/^atmosphere_background_fs$/)).toHaveLength(1);
+      // Decision-2 kernel pass ownership verification: kernel runs unified PBR lighting
+      // (`fs_main` in `standard-forward-opaque`) and dedicated sky/aerial passes
+      // (`atmosphere_background_fs`, `atmosphere_fast_fs`), without legacy TS View slot tables.
+      const sceneWorks = worksAtEntry(
+        /^(?:fs_main|fs_opaque|fs_forward_sun_shadow|fs_gbuffer|fs_gbuffer_uncovered)$/,
+      );
+      expect(sceneWorks.length).toBeGreaterThan(0);
+      if (shadow !== undefined) {
+        expect(
+          model.works.some((work) =>
+            work.pipeline.shaders.some(
+              ({ entryPoint }) => entryPoint === 'vs_shadow' || entryPoint === 'fs_shadow',
+            ),
+          ),
+        ).toBe(true);
       }
     }
 

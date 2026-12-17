@@ -403,7 +403,7 @@ queries can use physical batches; they cannot use spans.
 escape in Engine implementation; comments and owner allowlists cannot waive it. Identity-only
 `row.entity`/`row.has` loops are admitted, including sparse membership filtering;
 they reuse one facade per traversal. Apps and templates keep the
-ordinary gameplay API. See the [CI policy](../../scripts/ci/README.md#engine-ecs-iteration-gate).
+ordinary gameplay API. See the [CI policy](../../scripts/ci/README.md).
 
 ### Physical numeric batches
 
@@ -944,3 +944,30 @@ the existing simulation catch-up cap still applies. `Time.unscaledDelta` and
 `Time.unscaledElapsed` expose raw host seconds for recovery effects that must
 finish while simulation is slowed or stopped. `Time.scale` is the frame's sampled
 scale. These clock resources remain read-only to callers.
+
+### One owner for a lifetime
+
+A game run, a phase or a level visit adds entities, systems, resources and outside
+handles that must all leave together. `createWorldScope(world)` is that owner. The
+World remains the authority; the scope remembers handles and releases them.
+
+```ts
+const run = createWorldScope(world);
+const player = run.spawn({ component: Position, data: {} }).unwrap();
+run.addSystem(Update, Move).unwrap();
+run.insertResource(Score, 0).unwrap();
+run.adopt(sceneRoot).unwrap();                       // an entity created elsewhere
+const pause = world.acquireTimeScale(0).unwrap();
+run.defer(() => pause.release()).unwrap();           // anything outside the World
+run.close().unwrap();
+```
+
+| Call | Contract |
+|:--|:--|
+| `close()` | Runs deferred releases, system removals and resource removals newest first, then despawns owned entities newest first. Entities and systems the game already removed are skipped; an entity whose index was reused is never touched. Every release is attempted; failures arrive together as `world-scope-close-failed` with `detail.failures`. A second call is a no-op. |
+| After `close()` | `spawn`, `addSystem`, `insertResource` and `defer` change nothing and return `world-scope-closed`. `adopt` despawns the entity before returning that error, so an asynchronous load that finishes after its lifetime ended cannot leak its result. |
+| Retained size | One entry per live owned thing. Handles of entities that gameplay despawned are dropped as the list grows, so a long run that spawns and collects pickups stays bounded by what is alive. |
+
+The scope carries no phase vocabulary. Which phase is current and when it changes
+are game rules: keep a plain union in a resource and select systems with `runIf`,
+as in [`state-machine.ts`](../engine/examples/state-machine.ts).

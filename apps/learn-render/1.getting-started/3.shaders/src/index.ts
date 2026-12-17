@@ -62,8 +62,7 @@ import { captureCanvasPixels } from '@forgeax/apps-shared/canvas-capture';
 
 import { Transform } from '@forgeax/engine-scene';
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import playShaderSrc from './shaders/play.wgsl?raw';
@@ -169,7 +168,7 @@ void bootstrap(canvas);
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   try {
-    const created = await constructRuntimeRendererHost(target, {}, forgeaxBundlerAdapter());
+    const created = await createKernelCompatRenderer(target, { bundler: forgeaxBundlerAdapter() });
     if (!created.ok) {
       console.error('[learn-render 1.3 shaders] renderer construction failed:', created.error);
       return;

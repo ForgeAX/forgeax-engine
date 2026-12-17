@@ -72,13 +72,14 @@ export function createNativeSponzaStartup(mode, startedAt, now = () => performan
       begin('field');
       begin('screen-probe');
     },
-    observeFrame({ presentationReady, qualified, diffuseGi }, drawStarted, at) {
+    observeFrame({ presentationReady, qualified, gi }, drawStarted, at) {
       if (outcome !== 'loading') return;
       if (presentationReady) finish('scene-frame', at);
-      if (diffuseGi.fieldState === 'ready') finish('field', at);
-      if (diffuseGi.state === 'ready') finish('screen-probe', at);
+      if (gi?.active || gi?.state === 'ready') {
+        finish('field', at);
+        finish('screen-probe', at);
+      }
       if (!qualified) return;
-      // The accepted GI receipt proves both producers were available for this frame.
       finish('field', at);
       finish('screen-probe', at);
       begin('gi-frame', drawStarted);

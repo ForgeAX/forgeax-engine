@@ -19,13 +19,12 @@ import {
 import { Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
 import {
-  attachRecorder,
+  kernelDeviceRecorder,
+  requestReplayBackend,
   buildFrameModel,
   decodeTape,
   openReplay,
-  replayDeviceRequest,
 } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-webgpu';
 
 import { terrainHarness } from './harness.mjs';
 const dir = resolve(
@@ -61,13 +60,13 @@ phase('native-module-ready');
 try {
   for (const renderPath of ['forward', 'deferred']) {
     phase('before-harness', { renderPath });
-    const recorder = attachRecorder(backend).unwrap();
+    const recording = kernelDeviceRecorder();
     const h = await terrainHarness({
       width: 640,
       height: 480,
       backendArgs: ['backend=metal'],
       appOptions: {
-        rhi: recorder.backend.rhi,
+        gpuDeviceObserver: recording.observer,
         standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath, ambientOcclusion: { enabled: false } },
       },
     });
@@ -148,10 +147,10 @@ try {
           h.app.world.set(h.subjects.terrain, Terrain, { forcedLod: 2 }).unwrap();
           await h.frame();
           h.app.world.set(h.subjects.terrain, Terrain, { forcedLod: 0 }).unwrap();
-          const pending = recorder.captureFrame();
-          (await recorder.frameBoundary()).unwrap();
+          const pending = recording.recorder.captureFrame();
+          (await recording.recorder.frameBoundary()).unwrap();
           await h.frame();
-          (await recorder.frameBoundary()).unwrap();
+          (await recording.recorder.frameBoundary()).unwrap();
           const artifact = (await pending).unwrap(),
             tape = decodeTape(artifact.bytes).unwrap(),
             model = buildFrameModel(tape);
@@ -224,22 +223,17 @@ try {
           }
           phase('before-replay-device', { renderPath, name });
           const replayProvider = create(['backend=metal']);
-          const adapter = (await backend.requestAdapterFrom(replayProvider)).unwrap();
-          const device = (
-            await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-          ).unwrap();
+          const device = (await requestReplayBackend(tape, replayProvider)).unwrap();
           let replay;
           phase('replay-device-ready', { renderPath, name });
           const errors = [];
-          device
-            .nativeDevice()
-            .unwrap()
+          device.gpuDevice
             .addEventListener('uncapturederror', (event) => errors.push(event.error.message));
           let nonzeroDepth = 0,
             carrierPixels = 0;
           try {
             replay = (
-              await openReplay(tape, { device, createShaderModule: backend.createShaderModule })
+              await openReplay(tape, device)
             ).unwrap();
             phase('replay-ready', { renderPath, name });
             for (const region of regions.values()) {
@@ -294,14 +288,14 @@ try {
               }
               assert(carrierPixels > 2000, 'empty GBuffer cannot prove PCSS routing');
             }
-            await device.queue.onSubmittedWorkDone();
+            await device.gpuDevice.queue.onSubmittedWorkDone();
             assert.deepEqual(errors, []);
           } finally {
             phase('before-replay-dispose', { renderPath, name });
             try {
               if (replay) (await replay.dispose()).unwrap();
             } finally {
-              device.nativeDevice().unwrap().destroy();
+              device.gpuDevice.destroy();
               // Keep the native provider strongly reachable until device work
               // and disposal finish; do not infer crash recovery from this.
               assert(replayProvider);
@@ -331,7 +325,7 @@ try {
     } finally {
       phase('before-harness-dispose', { renderPath });
       await h.dispose();
-      (await recorder.dispose()).unwrap();
+      await recording.dispose();
       phase('harness-disposed', { renderPath });
     }
   }

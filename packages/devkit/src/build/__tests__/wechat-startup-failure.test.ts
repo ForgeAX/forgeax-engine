@@ -3,13 +3,14 @@ import { runInNewContext } from 'node:vm';
 import { canvasAspectPlugin } from '@forgeax/engine-app';
 import { AssetRegistry, assetsPlugin } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
+import { makeCompositeBackend } from '@forgeax/engine-input';
 import type { Context, Plugin } from '@forgeax/engine-plugin';
 import { inspectPluginFiber } from '@forgeax/engine-plugin';
 import { Camera, orthographic, perspective, type RendererOptions } from '@forgeax/engine-render';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { DEFAULT_LOAD_PROGRESS_LABELS } from '@forgeax/engine-types';
 import { ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import { gameVfxSource } from '../../game-vfx-source.js';
@@ -59,11 +60,7 @@ async function host(
   ).code;
   const createGameRenderFeatures = runInNewContext(`${featureCode}\ncreateGameRenderFeatures`, {});
   const captures: { captureFrame(): Promise<unknown>; dispose(): Promise<{ ok: true }> }[] = [];
-  const backend = {};
-  const nativeRhi = {};
-  const createShaderModule = vi.fn();
-  const createShaderModuleImmediate = vi.fn();
-  const instrument = {};
+  const observers: object[] = [];
   const listeners = new Set<(error: unknown) => void>();
   const emitError = (error: unknown) => {
     for (const listener of listeners) listener(error);
@@ -168,19 +165,12 @@ async function host(
       ensureReady: async () => {
         captureLifecycle.push('ready');
       },
-      rhi: nativeRhi,
-      createShaderModule,
-      createShaderModuleImmediate,
-      attachRecorder: (selected: unknown) => {
+      createKernelDeviceRecorder: (surface: () => unknown) => {
         expect(captureLifecycle.at(-1)).toBe('ready');
-        expect(selected).toEqual({
-          rhi: nativeRhi,
-          createShaderModule,
-          createShaderModuleImmediate,
-        });
+        // A WeChat canvas has no WebGPU surface to record.
+        expect(surface()).toBeUndefined();
         let finish: ((value: unknown) => void) | undefined;
         const recorder = {
-          backend: { rhi: backend },
           captureFrame: () =>
             new Promise((resolve) => {
               finish = resolve;
@@ -192,16 +182,19 @@ async function host(
           },
         };
         captures.push(recorder);
-        return { ok: true, value: recorder };
+        const observer = {};
+        observers.push(observer);
+        return { observer, attachment: recorder };
       },
       createRhiCapture: (recorder: unknown) => recorder,
-      createRhiInstrumentation: () => instrument,
-      constructRuntimeRendererHost: async (_canvas: unknown, options: RendererOptions) => {
+      kernelWater: () => undefined,
+      createKernelCompatRenderer: async (_canvas: unknown, options: RendererOptions) => {
         graphicsOptions.push(options);
-        if (rhiDebug) {
-          expect(options.rhi).toBe(backend);
-          expect(options.rhiInstrumentation).toBe(instrument);
-        }
+        // The kernel owns the device on the canvas's WebGL2 context; no RHI is lent.
+        expect(options.renderBackend).toBe('webgl2');
+        expect('rhi' in options).toBe(false);
+        expect('rhiInstrumentation' in options).toBe(false);
+        expect(options.gpuDeviceObserver).toBe(rhiDebug ? observers.at(-1) : undefined);
         return {
           ok: true,
           value: {
@@ -253,6 +246,7 @@ async function host(
       imports: {},
       programHost: {},
       inputBackendPlugin: () => ({ name: 'test-input-backend', apply() {} }),
+      makeCompositeBackend,
       inputPlugin: () => ({ name: 'test-input', apply() {} }),
       audioBackendPlugin: (backend: unknown) => ({
         name: 'test-audio-backend',
@@ -451,7 +445,9 @@ describe('native Host startup failure ownership', () => {
 
   it('omits recorder code and capture fields from ordinary publication', () => {
     const source = wechatHostSource({ name: 'Published game' } as ProjectFacts, '/native');
-    expect(source).not.toMatch(/attachRecorder|rhiCapture|rhiInstrumentation|engine\/rhi-debug/);
+    expect(source).not.toMatch(
+      /createKernelDeviceRecorder|rhiCapture|gpuDeviceObserver|rhiInstrumentation|engine\/rhi-debug/,
+    );
   });
 
   it('shares the diagnostic recorder and releases a pending old capture before replacement', async () => {

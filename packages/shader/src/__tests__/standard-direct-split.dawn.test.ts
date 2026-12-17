@@ -1,13 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
+import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
 import {
   composeShader,
   emit_reflection,
   parse,
   parseReflectionWire,
   validate,
-} from '../../../naga/src/index';
-import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
+} from '../../../shader-compiler/src/naga/index';
 import { brdfShaderImports } from './shader-library.fixture';
 
 const source = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
@@ -153,7 +153,7 @@ fn referencePoint(lightPos: vec3<f32>, radiance: vec3<f32>, worldPos: vec3<f32>,
   let ms = prepareDirectSpecularView(alpha, max(nv, 1e-5), f0, false);
   let positiveNL = max(nl, 0.0);
   let specular = d_ggx(terms.x, alpha) * v_smith(ms.nDotV, positiveNL, alpha) * f_schlick(terms.y, f0)
-    + directMultiScatterFromView(ms, positiveNL, f0, false);
+    * (vec3<f32>(1.0) + directMultiScatterFromView(ms, positiveNL, f0, false));
   let brdf = (1.0 - 0.3) * baseColor / 3.14159265 + specular;
   return brdf * radiance * max(nl, 0.0) * evalDistanceAttenuation(dSquared, 0.01, 2.0, 1e-4);
 }
@@ -283,6 +283,7 @@ fn view_apply_direct_solar(v: View, radiance: vec3<f32>, position: vec3<f32>) ->
             'forgeax_standard::cluster_layout': source('standard-cluster-layout.wgsl'),
             'forgeax_pbr::lighting_punctual': source('lighting-punctual.wgsl'),
             'forgeax_pbr::lighting_spot_modifiers': source('lighting-spot-modifiers.wgsl'),
+            'forgeax_pbr::lighting_light_function': source('lighting-light-function.wgsl'),
             'forgeax_pbr::lighting_spot_projector': source('lighting-spot-projector.wgsl'),
             'forgeax_pbr::lighting_ies_profile': source('lighting-ies-profile.wgsl'),
             'forgeax_pbr::lighting_rect_area': source('lighting-rect-area.wgsl'),

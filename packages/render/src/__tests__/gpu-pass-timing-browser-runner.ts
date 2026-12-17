@@ -1,8 +1,8 @@
 import { World } from '@forgeax/engine-ecs';
-import { rhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { createRenderer, exposeRenderer } from '../assembly/factory.js';
+import { rhi } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim.js';
 import { Camera } from '../components/camera.js';
 import type { GpuPassTimingFrame } from '../record/gpu-pass-timing/contract.js';
 import type { FrameReceipt, Renderer, RenderWorldLease } from '../render-contract.js';
@@ -62,7 +62,7 @@ async function createBrowserTimingFixture(timingEnabled: boolean): Promise<Brows
   document.body.append(canvas);
   let renderer: Renderer | undefined;
   try {
-    const implementation = await createRenderer(
+    const constructed = await constructRuntimeRendererHost(
       canvas,
       timingEnabled
         ? {
@@ -72,9 +72,10 @@ async function createBrowserTimingFixture(timingEnabled: boolean): Promise<Brows
         : { rhi },
       { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
     );
-    const ready = await implementation.initialization;
+    if (!constructed.ok) throw new Error(`${constructed.error.code}: ${constructed.error.hint}`);
+    const ready = await constructed.value.initialization;
     if (!ready.ok) throw new Error(`${ready.error.code}: ${ready.error.hint}`);
-    renderer = exposeRenderer(implementation);
+    renderer = constructed.value.renderer;
     const world = new World();
     const attached = renderer.attach(world);
     if (!attached.ok) throw new Error(attached.error.hint);
@@ -225,14 +226,15 @@ export async function runBrowserGpuPassTiming(
   canvas.height = 64;
   document.body.append(canvas);
   if (options.suppressRaster === true) canvas.style.visibility = 'hidden';
-  const implementation = await createRenderer(
+  const constructed = await constructRuntimeRendererHost(
     canvas,
     { rhi, gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 2, retentionFrames: 8 } },
     { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
   );
-  const ready = await implementation.initialization;
+  if (!constructed.ok) throw new Error(`${constructed.error.code}: ${constructed.error.hint}`);
+  const ready = await constructed.value.initialization;
   if (!ready.ok) throw new Error(`${ready.error.code}: ${ready.error.hint}`);
-  const renderer = exposeRenderer(implementation);
+  const renderer = constructed.value.renderer;
   const world = new World();
   const attached = renderer.attach(world);
   if (!attached.ok) throw new Error(attached.error.hint);

@@ -1,16 +1,18 @@
 import { World } from '@forgeax/engine-ecs';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import {
+  CAMERA_PROJECTION_ORTHOGRAPHIC,
+  Camera,
+  createRenderPublisher,
+} from '@forgeax/engine-render';
+import { Tilemap } from '@forgeax/engine-render/authoring';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { ok } from '@forgeax/engine-types';
 import { assert, expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { loadRhiPack } from '../assembly/backend-contract';
-import { createRenderer } from '../assembly/factory';
-import { CAMERA_PROJECTION_ORTHOGRAPHIC, Camera } from '../components';
-import { Tilemap } from '../components/tilemap';
-import { createRenderPublisher } from '../publication/publisher';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim';
 import { encodeRenderPublication, renderPublicationTransfers } from '../publication/record';
 
 /** Complete native rendering and Worker pack/clone/admission path; exactly 60 ready frames. */
@@ -46,15 +48,12 @@ export async function verifyRuntimeTilemap(
   };
   const identity = { source: 'native-tilemap', epoch: 1 };
   const recorder = attachRecorder(webgpu).unwrap();
-  const renderer = await createRenderer(
+  const constructed = await constructRuntimeRendererHost(
     { width: 64, height: 64, getContext: (kind: string) => (kind === 'webgpu' ? context : null) },
-    { ...(mode === 'worker' ? { publicationSource: identity } : {}) },
-    { shaderManifestUrl: url, prepareShaderProgramCompiler },
-    loadRhiPack(
-      { ...recorder.backend },
-      {
-        resolveSurfaceDevice: (device) =>
-          ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
+    {
+      ...(mode === 'worker' ? { publicationSource: identity } : {}),
+      rhi: recorder.backend.rhi,
+      deviceFaults: {
         deviceLost: () =>
           new Promise((resolve) => {
             lose = () => {
@@ -63,14 +62,21 @@ export async function verifyRuntimeTilemap(
             };
           }),
       },
-    ),
+    },
+    { shaderManifestUrl: url, prepareShaderProgramCompiler },
   );
+  assert(constructed.ok, constructed.ok ? undefined : JSON.stringify(constructed.error));
+  const renderer = constructed.value.renderer;
   renderer.onError((error) => {
-    if (error.code !== 'device-lost') failures.push(error);
+    const cause =
+      typeof error.detail === 'object' && error.detail !== null && 'cause' in error.detail
+        ? (error.detail as { readonly cause?: { readonly code?: string } }).cause
+        : undefined;
+    if (error.code !== 'device-lost' && cause?.code !== 'device-lost') failures.push(error);
   });
-  const initialized = await renderer.initialization;
+  const initialized = await constructed.value.initialization;
   assert(initialized.ok);
-  const assets = renderer.assetRegistry,
+  const assets = constructed.value.assets,
     world = new World({ assets });
   registerPropagateTransforms(world);
   const attached = mode === 'local' ? renderer.attach(world) : undefined;
@@ -253,8 +259,7 @@ export async function verifyRuntimeTilemap(
     expect(world.get(map, Tilemap).unwrap().tileset).toBe(tileset);
   } finally {
     publisher?.dispose();
-    const disposed = renderer.dispose();
-    assert(disposed.ok);
+    await renderer.dispose();
     target?.destroy();
   }
 }

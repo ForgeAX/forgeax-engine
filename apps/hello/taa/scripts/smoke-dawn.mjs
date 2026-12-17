@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { hasOutputEncoding } from './smoke-browser-observations.mjs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 
 // The TAA carrier owns a real Dawn smoke instead of a provider-shaped placeholder.
@@ -305,7 +306,7 @@ const adapterFacts = {
 };
 const { World } = await import('@forgeax/engine-ecs');
 await import('@forgeax/engine-runtime');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const assets = await import('@forgeax/engine-assets-runtime');
 const render = await import('@forgeax/engine-render');
 const scene = await import('@forgeax/engine-scene');
@@ -702,13 +703,12 @@ async function runDawnFeatureWorkload(kind) {
   const lutSidecar = await readAuthoritativeLutSidecar();
   const originalFetch = installFixtureFetch();
 
-  const hostResult = await constructRuntimeRendererHost(
-    shim.mockCanvas,
-    timingCaptureEnabled
+  const hostResult = await createKernelCompatRenderer(shim.mockCanvas, {
+    ...(timingCaptureEnabled
       ? { gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 8, retentionFrames: 8 } }
-      : {},
-    { shaderManifestUrl },
-  );
+      : {}),
+    bundler: { shaderManifestUrl },
+  });
   if (!hostResult.ok) throw hostResult.error;
   const renderer = hostResult.value.renderer;
   const assetRegistry = hostResult.value.assets;
@@ -854,7 +854,7 @@ if (workloadKind !== 'none') {
 }
 
 const { renderer, assets: sceneAssets, errors } = await bootRenderer({
-  createRenderer: constructRuntimeRendererHost,
+  createRenderer: (canvas, opts, bundler) => createKernelCompatRenderer(canvas, { ...opts, bundler }),
   mockCanvas: shim.mockCanvas,
   shaderManifestUrl,
 });
@@ -972,30 +972,35 @@ function resolveTemporalInputRoute({ passNames, temporalTarget, textures, width,
     return 'scene-data';
   }
 
-  const hasTexture = (label, formats) =>
+  const hasTexture = (labels, formats) =>
     textures.some(
       (texture) =>
-        texture.label === label &&
+        labels.includes(texture.label) &&
         formats.includes(texture.format) &&
         texture.width === width &&
         texture.height === height &&
         texture.sampleCount === 1,
     );
+  const hasDepthPrepass =
+    passNames.includes('standard-depth-prepass') ||
+    passNames.includes('standard-forward-depth-prepass');
   if (
-    passNames.includes('standard-depth-prepass') &&
+    hasDepthPrepass &&
     passNames.includes('standard-depth-velocity') &&
-    hasTexture('scene-depth', ['depth32float', 'depth32float-stencil8']) &&
-    hasTexture('scene-velocity', ['r32uint'])
+    hasTexture(['scene-depth', 'standard-scene-depth'], ['depth32float', 'depth32float-stencil8']) &&
+    hasTexture(['scene-velocity', 'standard-scene-velocity'], ['r32uint'])
   ) {
     return 'depth-velocity';
   }
   return undefined;
 }
 
-function temporalSourcePasses(route) {
-  return route === 'depth-velocity'
-    ? ['standard-depth-prepass', 'standard-depth-velocity']
-    : ['standard-scene-data'];
+function temporalSourcePasses(route, passNames = []) {
+  if (route !== 'depth-velocity') return ['standard-scene-data'];
+  const depthPrepass = passNames.includes('standard-depth-prepass')
+    ? 'standard-depth-prepass'
+    : 'standard-forward-depth-prepass';
+  return [depthPrepass, 'standard-depth-velocity'];
 }
 
 if (trackedDevice !== undefined) {
@@ -1270,13 +1275,17 @@ if (isolatedCaptureMode !== undefined) {
     pipeline: stableFrameResourceEvents.filter((event) => event.kind === 'pipeline').length,
   };
   const isolatedRequiredPasses = [
-    ...temporalSourcePasses(isolatedTemporalInputRoute),
+    ...temporalSourcePasses(isolatedTemporalInputRoute, isolatedInspection.perFramePassNames),
     ...temporalPasses,
-    'output-transform',
   ];
   const isolatedMissingPasses = isolatedRequiredPasses.filter(
     (pass) => !isolatedInspection.perFramePassNames.includes(pass),
   );
+  // The final pass is `standard-grade` on the Standard pipeline and `output-transform` on the
+  // portable one; either satisfies the contract.
+  if (!hasOutputEncoding(isolatedInspection.perFramePassNames)) {
+    isolatedMissingPasses.push('output-encoding');
+  }
   if (isolatedCaptureMode === 'on' && !isolatedInspection.perFramePassNames.includes('motion-blur')) {
     isolatedMissingPasses.push('motion-blur');
   }
@@ -1306,7 +1315,9 @@ if (isolatedCaptureMode !== undefined) {
     temporalInputRoute: isolatedTemporalInputRoute ?? null,
     temporalTarget: isolatedTarget ?? null,
     temporalInputTextures: isolatedFirstFrameTextures.filter((texture) =>
-      ['scene-depth', 'scene-velocity'].includes(texture.label),
+      ['scene-depth', 'standard-scene-depth', 'scene-velocity', 'standard-scene-velocity'].includes(
+        texture.label,
+      ),
     ),
     creation: isolatedStableCreation,
     passes: [...isolatedInspection.perFramePassNames],
@@ -1413,7 +1424,7 @@ const stableCreation = {
 };
 const temporal = inspection.temporal;
 const requiredPasses = [
-  ...temporalSourcePasses(temporalInputRoute),
+  ...temporalSourcePasses(temporalInputRoute, inspection.perFramePassNames),
   ...temporalPasses,
   'motion-blur',
   'standard-grade',
@@ -1448,7 +1459,7 @@ const report = {
     offNonBlackSamples,
     roiDelta,
     offEnergy,
-    offOutputPass: offInspection.perFramePassNames.includes('output-transform'),
+    offOutputPass: hasOutputEncoding(offInspection.perFramePassNames),
     threshold: 0.005,
     verdict: !requiresRoiDifference || (roiDelta > 0.005 && offEnergy > 0) ? 'pass' : 'fail',
   },
@@ -1464,7 +1475,9 @@ const report = {
     velocityTargets: onVelocityTargets,
     firstFrameTextures,
     temporalInputTextures: firstFrameTextures.filter((texture) =>
-      ['scene-depth', 'scene-velocity'].includes(texture.label),
+      ['scene-depth', 'standard-scene-depth', 'scene-velocity', 'standard-scene-velocity'].includes(
+        texture.label,
+      ),
     ),
   },
   creation: stableCreation,

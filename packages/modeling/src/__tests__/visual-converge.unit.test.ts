@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { type ConvergeEntry, converge } from '../tools/visual-converge';
+import { type ConvergeEntry, converge } from '../tools/visual-tools';
 
 const e = (fidelity: number, extra: Partial<ConvergeEntry> = {}): ConvergeEntry => ({
   fidelity,

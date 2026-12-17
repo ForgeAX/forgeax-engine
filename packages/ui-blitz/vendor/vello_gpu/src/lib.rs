@@ -91,6 +91,8 @@
 )]
 
 extern crate alloc;
+#[cfg(any(feature = "std", feature = "wgpu", feature = "text"))]
+extern crate std;
 
 pub(crate) mod blend;
 pub(crate) mod copy;
@@ -127,6 +129,8 @@ pub use render::{ClearSettings, Config, GpuStrip, RenderSize, TargetInit};
 pub const FRAME_BACKDROP_TEXTURE: TextureId = TextureId(u64::MAX);
 pub use resources::Resources;
 pub use scene::{LayersConfig, MemorySettings, RenderSettings, Scene};
+#[cfg(feature = "text")]
+pub use glifo::{Glyph, GlyphCacheConfig, GlyphRunBackend};
 #[cfg(feature = "text")]
 pub use text::{GlyphRunBuilder, GpuGlyphRunBackend};
 pub use util::DimensionConstraints;

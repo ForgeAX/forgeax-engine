@@ -2,7 +2,7 @@
  * @forgeax/engine-fbx WASM runtime: initFbxWasm / parseFbx over the ufbx
  * emcc glue. Both browser and Node resolve through the same self-loading glue.
  *
- * WASM asset resolution (mirrors @forgeax/engine-wgpu-wasm):
+ * WASM asset resolution (mirrors @forgeax/engine-render-wasm):
  * - Browser / Vite: new URL() resolves to a fetch-able asset URL.
  * - Node runtime: the emcc glue is built with ENVIRONMENT=web,node, so it
  *   self-loads the .wasm via fs from the locateFile URL — no manual

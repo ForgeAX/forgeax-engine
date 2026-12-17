@@ -53,14 +53,12 @@
     "@forgeax/engine-types": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "@forgeax/engine-scene": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
     "meshoptimizer": "^0.20.0",
     "draco3dgltf": "1.5.7",
     "@types/draco3d": "1.4.10"
   },
   "devDependencies": {
     "@forgeax/engine-assets-runtime": "workspace:*",
-    "@forgeax/engine-picking": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@types/node": "^20.14.0"

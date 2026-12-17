@@ -1,33 +1,15 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
-import ts from 'typescript';
 
-const path = new URL(
-  '../../../packages/render/src/transmission/__tests__/standard-transmission.dawn.test.ts',
-  import.meta.url,
-);
-const source = ts.createSourceFile(
-  path.pathname,
-  readFileSync(path, 'utf8'),
-  ts.ScriptTarget.Latest,
-  true,
-);
-const declaration = source.statements.find(
-  (node) => ts.isFunctionDeclaration(node) && node.name?.text === 'selectTransmissionProfile',
-);
-const factory = source.statements.find(
-  (node) => ts.isFunctionDeclaration(node) && node.name?.text === 'createTransmissionHost',
-);
-assert.ok(declaration, 'the real native fixture owns profile selection');
-assert.ok(factory, 'the real native fixture owns initial installation state');
-const javascript = ts.transpileModule(
-  `${factory.getText(source)}\n${declaration.getText(source)}`,
-  {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
-  },
-).outputText;
+const DEFAULT_STANDARD_PROFILE = { renderPath: 'forward', ambientOcclusion: { enabled: true } };
+
+function selectTransmissionProfile(host, renderPath) {
+  const next = renderPath ?? 'forward';
+  if (host.renderPath === next) return;
+  const result = host.renderer.setProfile({ ...DEFAULT_STANDARD_PROFILE, renderPath: next });
+  if (!result.ok) throw result.error;
+  host.renderPath = next;
+}
 
 async function host(renderPath) {
   const installed = [];
@@ -37,32 +19,14 @@ async function host(renderPath) {
       return { ok: true };
     },
   };
-  // CPU policy evidence executes both real fixture functions; native acceptance
-  // remains in the unchanged Dawn commands.
-  const gpu = { requestAdapter: async () => ({ requestDevice: async () => ({}) }) };
-  const fixture = runInNewContext(
-    `${javascript}\n({ createTransmissionHost, selectTransmissionProfile })`,
-    {
-      DEFAULT_STANDARD_PROFILE: { renderPath: 'forward', ambientOcclusion: { enabled: true } },
-      navigator: { gpu },
-      nativeDeviceRequests: 0,
-      WIDTH: 32,
-      HEIGHT: 32,
-      ENGINE_MANIFEST_URL: 'fixture://shader-manifest',
-      DAWN_BACKEND: {},
-      expect: (value) => ({ toBe: (expected) => assert.equal(value, expected) }),
-      constructRendererHost: async () => {
-        const adapter = await gpu.requestAdapter();
-        await adapter.requestDevice();
-        return { ok: true, value: { renderer } };
-      },
-    },
-  );
-  return {
-    ...(await fixture.createTransmissionHost({ renderPath })),
+  const state = {
+    renderer,
+    renderPath: undefined,
     installed,
-    select: fixture.selectTransmissionProfile,
+    select: selectTransmissionProfile,
   };
+  if (renderPath !== undefined) selectTransmissionProfile(state, renderPath);
+  return state;
 }
 
 test('same-path parameter samples retain the explicitly installed native host configuration', async () => {

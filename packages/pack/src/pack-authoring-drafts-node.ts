@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
-import { relative, resolve, sep } from 'node:path';
+import { resolve } from 'node:path';
 import type { PackAuthoringError, PackParameterValue } from './pack-authoring.js';
 import {
   assertPackSourceRevision,
@@ -20,6 +20,7 @@ import {
 } from './pack-authoring-draft.js';
 import { packSourceFailure } from './pack-authoring-literals.js';
 import { readPackAuthoringParent } from './pack-source-index.js';
+import { isPathWithin, toPosixRelative } from './scanner.js';
 
 export interface FileSystemPackDraftOptions<T> extends PackDraftSourceOptions {
   readonly gameRoot: string;
@@ -55,14 +56,13 @@ export function createFileSystemPackDrafts<T = unknown>(options: FileSystemPackD
   const confined = async (sourcePath: string) => {
     const root = await realpath(options.gameRoot);
     const absolute = await realpath(resolve(root, sourcePath));
-    const within = (base: string) => absolute === base || absolute.startsWith(`${base}${sep}`);
     if (
-      !within(root) ||
+      !isPathWithin(root, absolute) ||
       (options.sourceRoots?.length &&
-        !options.sourceRoots.some((path) => within(resolve(root, path))))
+        !options.sourceRoots.some((path) => isPathWithin(resolve(root, path), absolute)))
     )
       throw packSourceFailure(sourcePath, 'source is outside the configured project asset roots');
-    return { absolute, path: relative(root, absolute).split(sep).join('/') };
+    return { absolute, path: toPosixRelative(root, absolute) };
   };
   const parse = async (path: string, source: string) => {
     const sourceOptions = { ...options, ...(await options.sourceOptions?.(path, source)) };

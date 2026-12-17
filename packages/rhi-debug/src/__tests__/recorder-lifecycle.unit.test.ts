@@ -1,19 +1,10 @@
-import type { RhiInstance } from '@forgeax/engine-rhi';
-import { describe, expect, it, vi } from 'vitest';
-import { attachRecorder, type RecordableBackend } from '../recorder/session';
-
-function backend(): RecordableBackend {
-  return {
-    rhi: {
-      requestAdapter: vi.fn(() => Promise.resolve({ ok: false as const, error: {} })),
-    } as unknown as RhiInstance,
-    createShaderModule: vi.fn(),
-  };
-}
+import { describe, expect, it } from 'vitest';
+import { attachGpuDeviceRecorder } from '../recorder/gpu-device';
+import { createStubGpuDevice } from './helpers/stub-gpu-device';
 
 describe('RecorderSession lifecycle', () => {
   it('turns device loss into a terminal failure and permits a fresh generation', async () => {
-    const attached = attachRecorder(backend());
+    const attached = await attachGpuDeviceRecorder(createStubGpuDevice());
     expect(attached.ok).toBe(true);
     if (!attached.ok) return;
 
@@ -28,7 +19,7 @@ describe('RecorderSession lifecycle', () => {
   });
 
   it('makes dispose idempotent and rejects later captures without throwing', async () => {
-    const attached = attachRecorder(backend());
+    const attached = await attachGpuDeviceRecorder(createStubGpuDevice());
     expect(attached.ok).toBe(true);
     if (!attached.ok) return;
 

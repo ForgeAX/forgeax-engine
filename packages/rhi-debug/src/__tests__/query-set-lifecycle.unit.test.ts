@@ -1,11 +1,10 @@
-import type { RhiDevice } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it } from 'vitest';
 import { decodeTape, encodeTape } from '../protocol/codec';
 import type { RhiCallEvent, Tape } from '../protocol/types';
 import { validateTape } from '../protocol/validation';
 import type { ReplayBackend } from '../replay/session';
 import { openReplay } from '../replay/session';
+import { compileStubShaderModule, createStubGpuDevice } from './helpers/stub-gpu-device';
 
 const events: readonly RhiCallEvent[] = [
   { kind: 'createQuerySet', handleId: 'query-set:1', desc: { type: 'occlusion', count: 1 } },
@@ -79,12 +78,8 @@ function inspectTape(queryEvents: readonly RhiCallEvent[]): Tape {
   return tape(inspectEvents);
 }
 
-async function nullBackend(): Promise<ReplayBackend> {
-  const adapter = await rhi.requestAdapter();
-  if (!adapter.ok) throw new Error(adapter.error.hint);
-  const device = await adapter.value.requestDevice();
-  if (!device.ok) throw new Error(device.error.hint);
-  return { device: device.value, createShaderModule };
+function stubBackend(): ReplayBackend {
+  return { device: createStubGpuDevice(), createShaderModule: compileStubShaderModule };
 }
 
 function bootstrapBufferTape(withInitialData: boolean): Tape {
@@ -125,13 +120,13 @@ function bootstrapBufferTape(withInitialData: boolean): Tape {
   };
 }
 
-async function trackingBackend(): Promise<{
+function trackingBackend(): {
   readonly backend: ReplayBackend;
   readonly usages: number[];
-}> {
-  const backend = await nullBackend();
+} {
+  const backend = stubBackend();
   const usages: number[] = [];
-  const device = backend.device as RhiDevice;
+  const device = backend.device;
   const createBuffer = device.createBuffer.bind(device);
   device.createBuffer = (desc) => {
     usages.push(desc.usage ?? 0);
@@ -187,7 +182,7 @@ describe('QuerySet occlusion tape lifecycle', () => {
       inspectTape([
         { kind: 'beginOcclusionQuery', passHandleId: 'render-pass:inspect', queryIndex: 0 },
       ]),
-      await nullBackend(),
+      stubBackend(),
     );
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
@@ -196,7 +191,7 @@ describe('QuerySet occlusion tape lifecycle', () => {
   });
 
   it('finalizes a selected pass without inventing an occlusion query', async () => {
-    const opened = await openReplay(inspectTape([]), await nullBackend());
+    const opened = await openReplay(inspectTape([]), stubBackend());
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
     const inspection = await opened.value.inspectWork(0);
@@ -206,7 +201,7 @@ describe('QuerySet occlusion tape lifecycle', () => {
   it('returns a structured error for a mismatched occlusion-query closure', async () => {
     const opened = await openReplay(
       inspectTape([{ kind: 'endOcclusionQuery', passHandleId: 'render-pass:other' }]),
-      await nullBackend(),
+      stubBackend(),
     );
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
@@ -216,25 +211,23 @@ describe('QuerySet occlusion tape lifecycle', () => {
   });
 
   it('keeps the captured usage when bootstrap initialData seeds through creation mapping', async () => {
-    const tracked = await trackingBackend();
+    const tracked = trackingBackend();
     const opened = await openReplay(bootstrapBufferTape(true), tracked.backend);
     expect(opened.ok).toBe(true);
     if (!opened.ok) return;
     expect((await opened.value.inspectWork(0)).ok).toBe(true);
-    // Creation mapping restores the bytes without queue.writeBuffer, so the
-    // replay must not mutate the captured usage with a replay-only COPY_DST.
     expect(tracked.usages).toEqual([0x204]);
   });
 
   it('does not add replay-only COPY_DST to an unseeded or already writable buffer', async () => {
-    const unseeded = await trackingBackend();
+    const unseeded = trackingBackend();
     const openedUnseeded = await openReplay(bootstrapBufferTape(false), unseeded.backend);
     expect(openedUnseeded.ok).toBe(true);
     if (!openedUnseeded.ok) return;
     expect((await openedUnseeded.value.inspectWork(0)).ok).toBe(true);
     expect(unseeded.usages).toEqual([0x204]);
 
-    const alreadyWritable = await trackingBackend();
+    const alreadyWritable = trackingBackend();
     const tapeWithWritableBuffer = bootstrapBufferTape(true);
     const bootstrap = tapeWithWritableBuffer.bootstrap[0];
     if (bootstrap === undefined) return;

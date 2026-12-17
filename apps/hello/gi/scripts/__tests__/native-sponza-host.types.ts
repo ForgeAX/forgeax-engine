@@ -1,13 +1,13 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { Renderer } from '@forgeax/engine-render';
-import type { RendererHostAssembly } from '@forgeax/engine-render/internal/construct-renderer';
+import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
 
 import type { createNativeSponzaRendererHost } from '../native-sponza-renderer.mjs';
 import { inspectNativeSponzaGi } from '../native-sponza-renderer.mjs';
 
 export function nativeGiInspectionUsesPublicUnion(
-  inspection: ReturnType<Renderer['inspect']>['diffuseGi'],
-): 'ray-query' | 'global-sdf' | undefined {
+  inspection: ReturnType<Renderer['inspect']>['gi'],
+): 'ray-query' | 'off' {
   return inspectNativeSponzaGi(inspection).traversal;
 }
 

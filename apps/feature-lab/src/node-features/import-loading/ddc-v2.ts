@@ -8,7 +8,7 @@ import {
   defaultBuildCacheRoot,
   resolveRuntimeDdcRoot,
   semanticDdcKey,
-} from '@forgeax/engine/ddc';
+} from '@forgeax/engine/pack/ddc';
 import { defineFeature } from '../../lab/feature';
 
 const GUID = '019f1a00-0000-7000-8000-0000000001d1';

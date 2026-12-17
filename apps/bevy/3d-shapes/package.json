@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Reproduction of Bevy's `3d_shapes` example (a gallery row of procedural primitives) \u2014 exercises all 7 @forgeax/engine-geometry factories incl. the new createCapsuleGeometry, standard-PBR + PointLight via direct world.spawn.",
+  "description": "Reproduction of Bevy's `3d_shapes` example (a gallery row of procedural primitives) — exercises all 7 @forgeax/engine-geometry factories incl. the new createCapsuleGeometry, standard-PBR + PointLight via direct world.spawn.",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
@@ -55,10 +55,10 @@
   },
   "devDependencies": {
     "@forgeax/engine-image": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*"
+    "@forgeax/engine-rhi-debug": "workspace:*",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

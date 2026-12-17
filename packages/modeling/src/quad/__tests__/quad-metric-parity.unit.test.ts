@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { EvalMesh } from '../../../scripts/quad-eval/mesh.ts';
 import { evaluate } from '../../../scripts/quad-eval/metrics.ts';
 import { EditMesh } from '../../mesh';
-import { qualityOf } from '../quality';
+import { qualityOf } from './helpers/quality';
 
 function evalMesh(mesh: EditMesh): EvalMesh {
   return {

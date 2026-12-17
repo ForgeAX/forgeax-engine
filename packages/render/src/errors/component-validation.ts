@@ -42,16 +42,6 @@ const SPAWN_LIGHT_INVALID_BOUNDS_POLICY = {
     hint: (componentName: string, got: number | readonly number[]) =>
       `${componentName}.height must be a finite positive meter value (got ${got})`,
   },
-  irradiance: {
-    expected: 'irradiance is a finite 27-value SH vector',
-    hint: (componentName: string, got: number | readonly number[]) =>
-      `${componentName}.irradiance must contain 27 finite SH values (got ${JSON.stringify(got)})`,
-  },
-  radius: {
-    expected: 'radius is finite and >= R_MIN',
-    hint: (componentName: string, got: number | readonly number[]) =>
-      `${componentName}.radius must be a finite value >= R_MIN (got ${got})`,
-  },
   range: {
     expected: 'range >= 0 or Number.POSITIVE_INFINITY',
     hint: (componentName: string, got: number | readonly number[]) =>

@@ -1,5 +1,4 @@
 import { createRayDisplay, createRayPathTracer } from '../../../packages/render/dist/internal.mjs';
-import { RenderGraphBuilder } from '../../../packages/render-graph/dist/index.mjs';
 import { readbackTexturePixels } from '../../../packages/rhi-debug/dist/index.mjs';
 import { readBuffer } from '../scene/render.mjs';
 import { createGltfResources } from './resources.mjs';
@@ -20,7 +19,7 @@ export async function renderGltf(
     camera = { origin: [-8, 1.6, 0], target: [2, 3, 0], up: [0, 1, 0], verticalFov: 1.05 },
     light = 1,
     exposure = 1,
-    graphOwned = true,
+    graphOwned = false,
   } = options;
   const owned = [],
     tracers = [],
@@ -28,7 +27,6 @@ export async function renderGltf(
     outputs = [];
   const resources = await createGltfResources(device, compile, prepared, load, progress);
   const { scene, resolveTexture } = resources;
-  let compiled;
   try {
     progress('Preparing full-scene reference');
     for (const bounces of [1, 2]) {
@@ -80,29 +78,11 @@ export async function renderGltf(
       owned.push(texture);
       outputs.push({ texture, view: device.createTextureView(texture, {}).unwrap() });
     }
-    if (graphOwned) {
-      const graph = new RenderGraphBuilder();
-      const textures = resources.importTextures(graph);
-      tracers.forEach((tracer, index) => {
-        tracer
-          .addSampleToGraph(graph, {
-            label: `gltf.${index + 1}-bounce`,
-            buffers: new Map(),
-            textures,
-            reset: false,
-          })
-          .unwrap();
-      });
-      compiled = graph
-        .compile({ device, surfaceSize: { width: resolution, height: resolution } })
-        .unwrap();
-    }
     const timing = [];
     const record = async () => {
       const started = performance.now();
       const encoder = device.createCommandEncoder({}).unwrap();
-      if (compiled) compiled.execute({ encoder }).unwrap();
-      else for (const tracer of tracers) tracer.recordSample(encoder).unwrap();
+      for (const tracer of tracers) tracer.recordSample(encoder).unwrap();
       const encoded = performance.now();
       device.queue.submit([encoder.finish().unwrap()]).unwrap();
       await device.queue.onSubmittedWorkDone();

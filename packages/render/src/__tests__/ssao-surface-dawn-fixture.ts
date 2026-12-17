@@ -14,7 +14,47 @@ import {
   GPU_BUFFER_USAGE_MAP_READ,
   GPU_BUFFER_USAGE_UNIFORM,
 } from '../gpu-usage';
-import { generateSsaoKernel, generateSsaoNoise } from '../ssao-buffers';
+
+const SSAO_KERNEL_SAMPLE_COUNT = 64;
+const SSAO_NOISE_SIZE = 16;
+
+function mulberry32(seed: number): () => number {
+  let state = seed | 0;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function generateSsaoKernel(seed = 0): Float32Array<ArrayBuffer> {
+  const rand = mulberry32(seed);
+  const kernel = new Float32Array(SSAO_KERNEL_SAMPLE_COUNT * 4);
+  for (let i = 0; i < SSAO_KERNEL_SAMPLE_COUNT; i++) {
+    const x = rand() * 2 - 1;
+    const y = rand() * 2 - 1;
+    const z = rand();
+    const len = Math.sqrt(x * x + y * y + z * z);
+    const radius = rand();
+    const scale = 0.1 + 0.9 * (i / SSAO_KERNEL_SAMPLE_COUNT) ** 2;
+    kernel[i * 4] = (x / len) * radius * scale;
+    kernel[i * 4 + 1] = (y / len) * radius * scale;
+    kernel[i * 4 + 2] = (z / len) * radius * scale;
+  }
+  return kernel;
+}
+
+function generateSsaoNoise(seed = 0): Float32Array<ArrayBuffer> {
+  const rand = mulberry32(seed);
+  const noise = new Float32Array(SSAO_NOISE_SIZE * 4);
+  for (let i = 0; i < noise.length; i += 4) {
+    noise[i] = rand() * 2 - 1;
+    noise[i + 1] = rand() * 2 - 1;
+    noise[i + 3] = 1;
+  }
+  return noise;
+}
 
 export type SsaoSurfaceAlgorithm = 'ssao' | 'gtao';
 export type SsaoSurfaceScene =

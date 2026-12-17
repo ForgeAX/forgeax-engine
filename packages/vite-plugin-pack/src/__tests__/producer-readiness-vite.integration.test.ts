@@ -1,8 +1,13 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { gunzipSync, gzip } from 'node:zlib';
-import { type DdcEntry, DdcEntryStore, DdcLifecycle, ddcOutputDigest } from '@forgeax/engine-ddc';
 import { decodeCatalogWire } from '@forgeax/engine-pack';
+import {
+  type DdcEntry,
+  DdcEntryStore,
+  DdcLifecycle,
+  ddcOutputDigest,
+} from '@forgeax/engine-pack/ddc';
 import { createStandaloneRuntimeAssetBinding, type Importer } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { temporaryDirectories } from '../../../../scripts/test/temporary-directories.mjs';

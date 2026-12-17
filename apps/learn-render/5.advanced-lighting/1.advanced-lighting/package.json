@@ -38,7 +38,9 @@
       }
     },
     "rhiDebug": {
-      "riskFamilies": ["lighting-shadows"]
+      "riskFamilies": [
+        "lighting-shadows"
+      ]
     }
   },
   "dependencies": {
@@ -47,8 +49,6 @@
     "@forgeax/engine-geometry": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
-    "@forgeax/engine-rhi-wgpu": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
@@ -60,7 +60,6 @@
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "playwright": "^1.50.0",

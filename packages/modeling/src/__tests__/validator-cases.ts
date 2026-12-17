@@ -3,8 +3,8 @@ import { gunzipSync } from 'node:zlib';
 import type { MeshAsset } from '@forgeax/engine-types';
 import type { DesignedContact } from '../interference';
 import { type Model, model } from '../model';
+import type { ValidateOptions } from '../model-validation';
 import { sel } from '../selectors';
-import type { ValidateOptions } from '../validate';
 import { installed } from './fixtures/frozen-builds';
 
 /** Defect classes of the design 15 regression set. */

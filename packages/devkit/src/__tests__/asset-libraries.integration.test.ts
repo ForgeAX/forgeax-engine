@@ -103,13 +103,13 @@ const contentGuids = [
 
 describe('forge.json assetLibraries', () => {
   it('admits the generated Preview environment through an explicit library declaration', async () => {
-    const root = await project(['@forgeax/engine/preview']);
+    const root = await project(['@forgeax/engine/devkit']);
     const facts = await readProjectFacts(root);
     if (!facts.ok) throw facts.error;
     expect(facts.value.assetLibraries).toEqual([
       {
-        specifier: '@forgeax/engine/preview',
-        root: await realpath(resolve(engineRoot, '../preview/assets/canonical-kit')),
+        specifier: '@forgeax/engine/devkit',
+        root: await realpath(resolve(engineRoot, '../devkit/assets/canonical-kit')),
       },
     ]);
     const rows = await catalogRows(root);

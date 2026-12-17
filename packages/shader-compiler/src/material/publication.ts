@@ -172,6 +172,17 @@ function materialDomainFields(material: MaterialAsset) {
   return material.domain === undefined ? {} : { domain: material.domain };
 }
 
+function materialCompilerProvenance(input: MaterialPublicationInput) {
+  return {
+    compilerFingerprint: input.compilerFingerprint ?? 'unavailable',
+    wasm: input.wasm ?? {
+      sourceContentKey: 'unavailable',
+      artifactSha256: 'unavailable',
+      glueSha256: 'unavailable',
+    },
+  };
+}
+
 export function cookedRecord(
   input: MaterialPublicationInput,
   resolved: MaterialAsset,
@@ -190,6 +201,7 @@ export function cookedRecord(
       layerPlanIdentity,
       ...domain,
       surface: resolved.surface ?? null,
+      ...(resolved.lightFunction === undefined ? {} : { lightFunction: resolved.lightFunction }),
       staticSwitches: resolved.staticSwitches ?? null,
     }),
   );
@@ -212,12 +224,7 @@ export function cookedRecord(
     materialPublicationIdentity: publicationDigest(
       JSON.stringify({ guid: input.guid, values: resolved.values ?? {} }),
     ),
-    compilerFingerprint: input.compilerFingerprint ?? 'unavailable',
-    wasm: input.wasm ?? {
-      sourceContentKey: 'unavailable',
-      artifactSha256: 'unavailable',
-      glueSha256: 'unavailable',
-    },
+    ...materialCompilerProvenance(input),
     artifactDigest,
     valueGeneration: input.valueGeneration ?? 1,
     dependencyGeneration: input.dependencyGeneration ?? 1,
@@ -258,6 +265,7 @@ export function cookedRecord(
       values: resolved.values ?? {},
       ...domain,
       ...(resolved.surface === undefined ? {} : { surface: resolved.surface }),
+      ...(resolved.lightFunction === undefined ? {} : { lightFunction: resolved.lightFunction }),
       ...(resolved.staticSwitches === undefined ? {} : { staticSwitches: resolved.staticSwitches }),
     },
     refs,

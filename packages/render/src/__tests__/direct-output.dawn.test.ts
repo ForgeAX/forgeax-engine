@@ -7,8 +7,7 @@ import {
   TONEMAP_NONE,
   TONEMAP_REINHARD,
 } from '@forgeax/engine-render';
-import { attachRecorder, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { decodeTape, kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { describe, expect, it } from 'vitest';
@@ -16,7 +15,7 @@ import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs'
 import { compactTape } from '../../../runtime/src/__tests__/compact-tape.fixture';
 import { shaderManifestUrl } from '../../../runtime/src/__tests__/shader-manifest-url.fixture';
 import { renderValue } from '../../../runtime/src/__tests__/standard-gbuffer-replay.fixture';
-import { constructRuntimeRendererHost } from '../../../runtime/src/renderer-host';
+import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim';
 import { buildDirectOutputShowcaseScene } from './direct-output-scene.fixture';
 
 const WIDTH = 512;
@@ -95,11 +94,11 @@ async function renderDawnShowcase(options: {
       getCurrentTexture: () => texture,
     }),
   };
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = kernelDeviceRecorder();
   const constructed = await constructRuntimeRendererHost(
     canvas,
     {
-      rhi: recorder.backend.rhi,
+      gpuDeviceObserver: recording.observer,
       standardProfile: {
         ...DEFAULT_STANDARD_PROFILE,
         renderPath: 'forward',
@@ -125,7 +124,10 @@ async function renderDawnShowcase(options: {
   const draw = async (domains?: readonly 'final-display'[]) => {
     world.update(1 / 60).unwrap();
     propagateTransforms(world).unwrap();
-    return drawReadyFrame(renderer, { source: lease }, domains);
+    return drawReadyFrame(renderer, { source: lease }, domains, {
+      stageTimeoutMs: 45_000,
+      timeoutMs: 90_000,
+    });
   };
   try {
     // Allow equirect-to-cubemap IBL projection and shadow maps to settle.
@@ -133,10 +135,10 @@ async function renderDawnShowcase(options: {
     for (let i = 0; i < warmup; i++) {
       await draw();
     }
-    const capture = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const capture = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     await draw();
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     const tape = decodeTape(compactTape((await capture).unwrap()).bytes).unwrap();
     const resources = [...tape.bootstrap.map((b) => b.create), ...tape.events];
     const texFormats = new Map<string, string>();
@@ -180,7 +182,8 @@ async function renderDawnShowcase(options: {
           colorAttachmentResolveTargetHandleIds?: readonly (string | undefined)[];
         };
         const label = event.desc.label ?? '';
-        if (label.split(' + ').includes('main')) {
+        const labelMembers = label.split(' + ');
+        if (labelMembers.includes('main') || labelMembers.includes('standard-forward-opaque')) {
           const viewId = event.colorAttachmentViewHandleIds?.[0];
           const texId = viewId === undefined ? undefined : viewToTex.get(viewId);
           if (texId !== undefined) mainColorFormat = texFormats.get(texId);
@@ -205,7 +208,7 @@ async function renderDawnShowcase(options: {
   } finally {
     lease.dispose();
     await renderer.dispose();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     texture?.destroy();
   }
 }

@@ -1,9 +1,9 @@
 # Three.js objects on the Forgeax renderer
 
 `@forgeax/engine/three` targets **Three.js 0.187.0 `WebGPURenderer`, using WebGPU**.
-It reuses Three's CPU objects and projects them into Forgeax Scene, Geometry,
-Material, Skin and managed assets. Forgeax owns the render graph, GPU submission,
-resource lifetime and RHI capture. The package does not ship a Three GPU
+It reuses Three's CPU objects and writes them straight to the RenderKernel as
+scene deltas: no ECS World and no `packages/render` round trip sits between a Three
+scene and the kernel. Forgeax owns GPU submission, resource lifetime and RHI capture. The package does not ship a Three GPU
 renderer. Shader programs are cooked at build time, except GLSL `ShaderPass`
 fragments, which are translated on first use.
 
@@ -144,12 +144,13 @@ non-null targets.
 | When changing | Start in this package | Behavior to preserve |
 |:--|:--|:--|
 | r187 exports, declarations, loaders and CPU addons | [Public facade](src/index.ts), [CPU exports](src/cpu.ts), [bundled Three sources](tsup.config.ts), [API inventory](scripts/audit-api.mjs) | Imports must resolve to the same constructor family. A name or type match establishes API availability. Native consumption needs a behavioral check. |
-| Rendering or mounting into an existing World | [Renderer](src/renderer.ts), [mount](src/interop.ts), [scene projection](src/scene.ts) | Both entrances project the same source semantics. The host of a mixed World controls simulation and submission. See [World ownership](#share-a-native-world). |
-| Draw preparation and view selection | [Frame state](src/scene-state.ts), [mesh planning](src/scene-mesh-planning.ts), [view selection and order](src/scene-view.ts) | Scene projection owns ECS publication. Planning selects draw inputs and the view applies Three-specific ordering where required. |
-| Direct Three field edits, hierarchy, camera and view-dependent draws | [Change observation](src/source-changes.ts), [field storage](src/source-fields.ts), [owned collections](src/source-collections.ts), [camera](src/camera.ts) | Strict reads and opt-in tracking preserve source identity, publication order and visibility. Each projection consumes changes independently. See [tracking](#change-driven-scene-projection). |
-| Geometry, instances, animation poses and lights | [Geometry](src/geometry.ts), [instances](src/instance-geometry.ts), [skinning](src/skinning.ts), [shared skeletons](src/skeleton-changes.ts), [shadows](src/shadow.ts) | Publish native inputs. Keep Three-specific view selection and ordering where observable. Native Render owns eligible culling and command recording. |
-| Materials, live inputs, textures and leases | [Material projection](src/material.ts), [Surface producer](src/build/surface.ts), [Surface binding](src/node-surface.ts), [textures](src/texture.ts), [resource cache](src/shared-assets.ts) | Cook structural shader changes in the build. Publish admitted live values at runtime and retire shared assets through their owner. See [Surface contracts](#cooked-surface-expressions). |
-| Composer, targets, readback and environment capture | [Composer](src/addons/postprocessing/EffectComposer.ts), [render targets](src/render-targets.ts), [environment](src/environment.ts) | Preserve pass order, target readiness and the point where results become visible to later consumers. See [Composer](#three-addon-post-processing) and [target ordering](#ordered-hdr-targets-and-cube-environments). |
+| Rendering a Three scene | [Renderer](src/renderer.ts), [WebGL-named entry](src/webgl-renderer.ts), [kernel host](src/direct/direct-renderer-host.ts) | Both renderer names drive one RenderKernel host. No ECS World or entity mirror sits between the Three scene and the kernel. |
+| Attaching a Three scene to a shared kernel renderer | [Scene source](src/direct/direct-scene-source.ts), [transform binding](src/direct/transform-binding.ts) | The host owns simulation and submission. Only explicitly bound objects synchronize, in one direction. |
+| Scene walk, culling and draw order | [Scene sink](src/direct/direct-scene-sink.ts), [frustum culling](src/direct/direct-frustum-cull.ts), [transparent order](src/direct/direct-transparent-sort.ts) | The walk writes changed rows as binary scene deltas. Culling follows `Frustum.intersectsObject()`. |
+| Geometry, materials, textures and GPU lifetime | [Geometry](src/direct/direct-geometry-packing.ts), [materials](src/direct/direct-material-packing.ts), [textures](src/direct/direct-texture-packing.ts), [asset cache](src/direct/direct-asset-cache.ts) | Each packer is the one authority for its payload. The cache owns GPU resource lifetime. |
+| TSL materials | [Node surface](src/direct/direct-node-surface.ts) | TSL roots compile to WGSL for the kernel's standard scene renderer. |
+| Post-processing and composer | [Render pipeline](src/direct/direct-render-pipeline.ts), [TSL post compiler](src/direct/direct-tsl-post-compiler.ts), [Composer](src/addons/postprocessing/EffectComposer.ts) | Preserve pass order and the point where a result becomes visible to later consumers. |
+| Environment capture | [Cube capture](src/direct/direct-cube-capture.ts), [PMREM and CubeCamera entry](src/webgl-environment.ts) | Six faces are captured into one HDR target and filtered natively. |
 
 **Hierarchy and transforms.** Scene consumes finite authored local TRS and preserves the source hierarchy with `ChildOf`. Scene derives `Children` and composes `GlobalTransform`, including affine world transforms inherited from non-uniformly scaled parents. The same pass writes back to the Three matrix cache. Rounded source quaternions are accepted as authored.
 
@@ -306,21 +307,6 @@ reflective edits such as deleting fields, redefining accessors, changing prototy
 or freezing observed objects. If objects are shared, switch every observing
 projection to strict mode before these operations. Final release restores the
 property descriptors with their current values.
-
-Inspect `renderer.inspect().sourceWork` or `mount.sourceWork()` for the last successful
-projection. It reports the mode, world-pose authority, resident nodes, retained view bindings, source nodes prepared
-(excluding the scene root and active camera), mesh plans, distinct material uses,
-changed transforms, moved draws checked for view reuse (`viewPoseChecks`), retained transparent ranks shifted by dynamic draws (`retainedRankUpdates`), tracked joint matrices examined (`jointReads`), foreign-input checks and parent-roster entries examined.
-These counts describe CPU compatibility work. Native rendering and per-view GPU
-work have their own measurements. After building this package, reproduce CPU
-samples and retained heap for each combination of scene and mode from the repository root.
-
-```sh
-node --expose-gc packages/three/scripts/measure-source-projection.mjs mixed tracked
-```
-
-The script accepts `meshes`, `mixed`, `lod`, `lod-posed`, `indices` or `custom-indices` and `strict`, `tracked` or `tracked-existing`. The last mode constructs ordinary objects first and opts in the completed scene. The two index workloads publish the same 300,000-index geometry after a version change. The custom case installs the stock getter as an own method to exercise general dispatch. The `lod` workload places one LOD with a moving transparent mesh beside 9,999 static transparent meshes. The `lod-posed` variant gives each static mesh a distinct starting rotation and position. Run each mode in a fresh process. `totalMiB` measures the JS heap increment from before scene creation through mount after GC. `retainedMiB` isolates the mount increment. The script also times
-source edits plus `mount.sync()` with a real World and a stub presentation endpoint.
 
 The source objects own their mutable state. Use ordinary `needsUpdate`, geometry
 attributes, material properties, skeleton poses, morph weights and disposal.
@@ -858,45 +844,28 @@ The native renderer consumes the source `frustumCulled` setting in both draw lan
 
 ## Share a native World
 
-`mountThreeScene({ world, renderer, scene, camera })` projects into an existing
-World and borrows its asset owner and initialized renderer. Assemble the renderer
-with the public `createThreePipeline()` and install the normal runtime asset
-decoder contributions. The runnable [mixed example](example/mixed.ts) shows the
-complete public setup (`example/mixed.html`).
+`createThreeSceneSource(renderer, { namespace })` attaches a Three scene to an existing
+`KernelStandardSceneRenderer` as its own scene source, beside the native World's
+`EcsSceneSource`. Both draw in one frame: one shadow atlas, one opaque pass, one
+transparent order and one present. No ECS entity mirrors a Three object.
 
 ```ts
-const mount = (await THREE.mountThreeScene({ world, renderer, scene, camera })).unwrap();
-// Once per host input update, before native simulation:
-mount.sync().unwrap();
-const selected = mount.entityFor(camera).unwrap();
-// After scheduled native simulation and transform propagation:
-const result = renderer.draw({
-  source: mount.source,
-  camera: { entityKey: selected },
-  geometryLane: 'direct',
-});
-if (!result.ok) throw result.error;
-// Later: releases source entities and leases; native entities remain.
-mount.dispose().unwrap();
+const three = THREE.createThreeSceneSource(renderer, { namespace: 'three' }).unwrap();
+// Each frame, after the host's own simulation:
+three.sync(scene, { camera }).unwrap();
+// The host submits the frame through its renderer.
+// Later: releases this source's partition; the renderer and the World remain.
+three.dispose();
 ```
 
-The host owns the frame loop, simulation, propagation and rendering. The mount
-never ticks the World or submits a frame; keep its borrowed `source` lease alive
-until unmount. Source objects retain authority over their projected components.
-Native entities can share depth, lighting, shadows and projected asset handles;
-static colliders and business components may be attached to source entities.
-Native references retain shared assets after unmount through the existing asset
-owner. Source removal also removes any components attached to that source entity.
-
-This surface allows one mount, one Three camera and one global Three
-environment per World. The mount owns the native edges mirrored from the Three
-hierarchy. Read `Transform` for the projected local pose and `GlobalTransform`
-after host propagation for the world pose. The mount rejects externally edited
-hierarchy edges, native children on source entities, and dynamic physics writers
-on source entities. CPU-backed resources follow the compatibility contract. Mixed mode does
-not provide external/video texture import, custom Scene render callbacks,
-reverse Object3D proxies, automatic pose writeback or Worker object transport.
-Strict synchronization discovers direct source edits during submission. Opt-in tracking consumes field notifications and reevaluates the inputs that require a view or an explicit check. Both routes skip unchanged component writes and resource replacements. Native entities outside the mount retain their own update path. This is an experimental, bounded interoperation surface.
+The host owns the frame loop and submission. `sync` writes the scene into this
+source's partition and never submits or presents. Three lights stay out of the
+kernel scene unless `publishLights` is true. `extractCamera(camera, options)` and
+`extractFog(scene)` return the kernel inputs for a host that draws through the Three
+camera, and `compatibilityReport()` lists what the direct path did not translate.
+A Three-led host does the reverse: `WebGPURenderer.getKernelSceneRenderer()` returns
+the renderer to attach an `EcsSceneSource` to. Both directions are accepted by
+[the unified scene source test](src/__tests__/unified-scene-source.dawn.test.ts).
 
 ## Pending textures and shadows
 

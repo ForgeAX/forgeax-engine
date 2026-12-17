@@ -68,8 +68,78 @@ export function findReferenceCycle<T>(
   return undefined;
 }
 
+/** Spring stiffness expressed as natural frequency (Hz) and damping ratio. */
+export interface DeformableSpringParams {
+  readonly naturalFrequency: number;
+  readonly dampingRatio: number;
+}
+
+/** Shared particle and contact physics properties for cloth and flesh assets. */
+export interface DeformableCommonPhysics {
+  readonly particleMass?: number;
+  readonly particleRadius?: number;
+  readonly linearDamping?: number;
+  readonly friction?: number;
+  readonly restitution?: number;
+  readonly selfContacts?: boolean;
+}
+
+/** Named fabrics. Each supplies every cloth value that is not authored explicitly. */
+export type ClothPreset = 'silk' | 'cotton' | 'denim' | 'leather' | 'rubber';
+
+/**
+ * Physics properties authored on a cloth asset. An empty block, or none, is `cotton`: it hangs
+ * at its authored size and settles, at any control-mesh resolution. `preset` and `arealDensity`
+ * are the ordinary controls; the per-node fields override what they derive.
+ */
+export interface ClothPhysics extends DeformableCommonPhysics {
+  /** Named fabric. Default `cotton`. */
+  readonly preset?: ClothPreset;
+  /** Mass per unit area in kg/m². Node mass is derived from the mesh area. */
+  readonly arealDensity?: number;
+  /** Per-node stretch spring. Overrides the preset's resolution-independent stiffness. */
+  readonly stretch?: DeformableSpringParams;
+  readonly bend?: DeformableSpringParams;
+  /** Optional anisotropic warp/weft/shear weave; replaces uniform stretch when set. */
+  readonly anisotropic?: {
+    readonly warp: DeformableSpringParams;
+    readonly weft: DeformableSpringParams;
+    readonly shear: DeformableSpringParams;
+  };
+  /**
+   * Resist stretching only: the sheet folds, drapes and streams freely, like a flag or a net,
+   * but may keep moving after it has been disturbed. The default is threads that resist both
+   * ways with softer diagonal (shear) springs: stiffer in its own plane, and it comes to rest.
+   */
+  readonly tensionOnly?: boolean;
+}
+
+/** Constitutive physics properties authored on a tetrahedral flesh asset. */
+export interface FleshPhysics extends DeformableCommonPhysics {
+  readonly solver?: 'constraints' | 'fem';
+  readonly cellModel?: 'volume' | 'corotational' | 'neohookean';
+  readonly stretch?: DeformableSpringParams;
+  readonly volumeSoftness?: DeformableSpringParams;
+  readonly shapeMatchingSoftness?: DeformableSpringParams;
+  readonly youngModulus?: number;
+  readonly poissonRatio?: number;
+  readonly elasticDampingRatio?: number;
+  readonly deformationDamping?: number;
+  readonly volumePreservation?: boolean;
+  readonly volumeFactor?: number;
+  readonly plasticYield?: number;
+  readonly plasticCreep?: number;
+  readonly plasticMax?: number;
+}
+
+/** Control-node annotations authored alongside rest topology (indices in 0..N-1). */
+export interface DeformableTopologyAnnotations {
+  readonly pinnedNodes?: readonly number[];
+  readonly anchors?: Readonly<Record<string, readonly number[]>>;
+}
+
 /** Single-layer triangular surface, baked in the display mesh's local space. */
-export interface ClothAsset {
+export interface ClothAsset extends DeformableTopologyAnnotations {
   readonly kind: 'cloth';
   readonly version: 1;
   readonly meshGuid: string;
@@ -77,17 +147,19 @@ export interface ClothAsset {
   readonly rest: readonly number[];
   readonly triangles: readonly number[];
   readonly bindings: readonly number[];
+  readonly physics?: ClothPhysics;
 }
 
 /** Embedded LOD0 display surface in a positively oriented tetrahedral control volume. */
-export interface SoftBodyAsset {
-  readonly kind: 'soft-body';
+export interface FleshAsset extends DeformableTopologyAnnotations {
+  readonly kind: 'flesh';
   readonly version: 1;
   readonly meshGuid: string;
   readonly meshSignature: string;
   readonly rest: readonly number[];
   readonly tetrahedra: readonly number[];
   readonly bindings: readonly number[];
+  readonly physics?: FleshPhysics;
 }
 
 /** Non-cryptographic FNV-1a recurrence over numeric words (bytes are one case). */

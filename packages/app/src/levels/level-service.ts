@@ -91,6 +91,12 @@ export interface LevelStatus {
   /** Whether the observed active or prepared state is valid now. */
   readonly current: boolean;
   readonly members: number;
+  /**
+   * CPU bytes of the asset closure this Level holds, as the asset owner accounts them: mesh
+   * vertex and index data, texture pixels and the other asset data. Present while it holds one.
+   * An asset shared with another Level counts in both.
+   */
+  readonly contentBytes?: number;
   /** Current request has crossed the source participation boundary. */
   readonly sourceAccepted: boolean;
   /** Current request has crossed the Render participation boundary. */
@@ -109,6 +115,11 @@ export interface LevelRequest {
 
 export interface Level {
   request(target: LevelTarget): Result<LevelRequest, LevelError>;
+  /**
+   * Orders this Level's preparation and retirement work against other Levels: lower runs first.
+   * Levels start at 0. The order of participation changes at the boundary is unaffected.
+   */
+  prioritize(priority: number): void;
   inspect(): LevelStatus;
 }
 
@@ -123,7 +134,10 @@ export interface LevelService {
     readonly scene: AssetGuid | string;
     readonly releaseCache?: boolean;
   }): Result<Level, LevelError>;
-  /** Replace one prepared visual representation at a single participation boundary. */
+  /**
+   * Replace one prepared representation at a single participation boundary. Static collision of
+   * the Levels switches at that boundary with their render source.
+   */
   exchangeVisual(input: LevelVisualExchange): Result<Promise<Result<void, LevelError>>, LevelError>;
 }
 
@@ -176,8 +190,10 @@ interface CandidateLease {
 function candidatePhase(status: LevelCandidateStatus): LevelPhase {
   switch (status.phase) {
     case 'prepared':
+      return status.current ? 'prepared' : 'preparing';
     case 'active':
-      return status.current ? status.phase : 'preparing';
+      // Stale Views are refreshed in place; the Level keeps participating meanwhile.
+      return 'active';
     case 'activating':
     case 'deactivating':
     case 'failed':
@@ -320,6 +336,7 @@ class ManagedLevel implements Level {
   private failure: LevelError | undefined;
   private cleanupFailure: LevelError | undefined;
   private resetActivation = false;
+  private priority = 0;
 
   constructor(
     private readonly service: AppLevelService,
@@ -350,6 +367,11 @@ class ManagedLevel implements Level {
     return this.snapshot(this.candidate?.level.inspect());
   }
 
+  prioritize(priority: number): void {
+    this.priority = priority;
+    this.candidate?.level.prioritize(priority);
+  }
+
   private phase(state: LevelCandidateStatus | undefined): LevelPhase {
     if (this.candidate?.stopping || this.cleanupFailure !== undefined) return 'unloading';
     if (state !== undefined) return candidatePhase(state);
@@ -371,6 +393,9 @@ class ManagedLevel implements Level {
       phase: this.phase(state),
       current,
       members: state?.members ?? 0,
+      ...(state !== undefined && state.contentBytes > 0
+        ? { contentBytes: state.contentBytes }
+        : {}),
       sourceAccepted:
         this.target === 'active' &&
         !this.resetActivation &&
@@ -379,7 +404,7 @@ class ManagedLevel implements Level {
           state?.phase === 'reverting-activation'),
       renderAccepted:
         this.target === 'active' && !this.resetActivation && state?.phase === 'active',
-      collisionAccepted: current && state?.collisionAccepted === true,
+      collisionAccepted: state?.collisionAccepted === true,
       ...(current && state?.phase === 'active' && state.renderSelection?.active === true
         ? { picture: state.renderSelection }
         : {}),
@@ -456,7 +481,8 @@ class ManagedLevel implements Level {
       this.sendTarget(lease, 'unloaded');
       return;
     }
-    if (state.phase === 'active' && invalidated) this.resetActivation = true;
+    // A Level whose source is still valid keeps its participation while its Views are
+    // prepared again: only a request changes what participates.
     if (state.phase === 'prepared' && state.current) this.resetActivation = false;
     if (!this.sendTarget(lease, this.resetActivation ? 'prepared' : this.target)) return;
     if (!this.resetActivation && state.phase === this.target && state.current)
@@ -493,6 +519,7 @@ class ManagedLevel implements Level {
       });
       if (started.ok) {
         lease = { level: started.value, handle: result.value, stopping: false };
+        lease.level.prioritize(this.priority);
         this.candidate = lease;
         hold = undefined;
       } else {

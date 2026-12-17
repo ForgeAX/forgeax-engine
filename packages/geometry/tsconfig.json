@@ -26,6 +26,9 @@
     },
     {
       "path": "../modeling-kernel"
+    },
+    {
+      "path": "../plugin"
     }
   ],
   "exclude": [

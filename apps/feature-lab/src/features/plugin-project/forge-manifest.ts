@@ -3,7 +3,7 @@ import {
   GameProjectSchema,
   loadGameProject,
   loadGameProjectSync,
-} from '@forgeax/engine/project';
+} from '@forgeax/engine/devkit/project';
 import { defineFeature } from '../../lab/feature';
 
 const GUID = '0f8fad5b-d9cb-469f-a165-70867728950e';

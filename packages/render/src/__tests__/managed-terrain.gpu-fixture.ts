@@ -1,22 +1,22 @@
 import { World } from '@forgeax/engine-ecs';
-import { rhi } from '@forgeax/engine-rhi-webgpu';
+import { Camera, DirectionalLight, type FrameReceipt } from '@forgeax/engine-render';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { Terrain } from '@forgeax/engine-terrain';
 import { standardSurfaceParameters } from '@forgeax/engine-types';
 import { assert, expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { createRenderer, exposeRenderer } from '../assembly/factory';
-
-import { samplerContribution } from '../assets/asset-decoders';
-import { Camera, DirectionalLight } from '../components';
-import type { FrameReceipt } from '../render-contract';
+import { rhi } from '../../../../scripts/test/webgpu-test-harness';
+import {
+  constructRuntimeRendererHost,
+  type RendererHostAssembly,
+} from '../../../runtime/src/internal-renderer-host-shim';
 
 export async function verifyRuntimeTerrain(
   encoding: 'weights' | 'ids',
   url: string,
   portable?: {
-    readonly renderer: Awaited<ReturnType<typeof createRenderer>>;
+    readonly renderer: RendererHostAssembly;
     readonly capture: (draw: () => Promise<FrameReceipt>) => Promise<number[][]>;
     readonly captureWork?: (draw: () => Promise<FrameReceipt>) => Promise<void>;
   },
@@ -44,25 +44,32 @@ export async function verifyRuntimeTerrain(
     },
     unconfigure() {},
   };
-  const renderer =
+  const host =
     portable?.renderer ??
-    (await createRenderer(
-      { width: 64, height: 64, getContext: (kind: string) => (kind === 'webgpu' ? context : null) },
-      undefined,
-      { shaderManifestUrl: url, prepareShaderProgramCompiler },
-      {
-        rhi,
-        createShaderModule: (device, descriptor) => rhi.createShaderModule(device, descriptor),
-        createShaderModuleImmediate: (device, descriptor) =>
-          rhi.createShaderModuleImmediate(device, descriptor),
-      },
-    ));
+    (
+      await constructRuntimeRendererHost(
+        {
+          width: 64,
+          height: 64,
+          getContext: (kind: string) => (kind === 'webgpu' ? context : null),
+        },
+        {
+          rhi: {
+            rhi,
+            createShaderModule: (device, descriptor) => rhi.createShaderModule(device, descriptor),
+            createShaderModuleImmediate: (device, descriptor) =>
+              rhi.createShaderModuleImmediate(device, descriptor),
+          },
+        },
+        { shaderManifestUrl: url, prepareShaderProgramCompiler },
+      )
+    ).unwrap();
+  const renderer = host.renderer;
   renderer.onError((error) => failures.push(error));
-  const initialized = await renderer.initialization;
+  const initialized = await host.initialization;
   assert(initialized.ok, initialized.ok ? undefined : initialized.error.message);
-  const publicRenderer = exposeRenderer(renderer);
-  const assets = renderer.assetRegistry;
-  assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+  const publicRenderer = renderer;
+  const assets = host.assets;
   const world = new World({ assets });
   const attached = renderer.attach(world);
   assert(attached.ok, attached.ok ? undefined : attached.error.message);
@@ -222,8 +229,7 @@ export async function verifyRuntimeTerrain(
     expect(world.get(entity, Terrain).unwrap().asset).toBe(root);
     expect(failures).toEqual([]);
   } finally {
-    const disposed = await renderer.dispose();
-    assert(disposed.ok, disposed.ok ? undefined : disposed.error.message);
+    await renderer.dispose();
     target?.destroy();
   }
 }

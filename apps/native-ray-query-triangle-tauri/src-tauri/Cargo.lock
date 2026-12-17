@@ -895,7 +895,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 name = "forgeax-native-ray-query-triangle"
 version = "0.0.0"
 dependencies = [
- "forgeax-rhi-wgpu-native",
+ "forgeax-wgpu-ray-query",
  "pollster",
  "serde",
  "serde_json",
@@ -904,7 +904,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "forgeax-rhi-wgpu-native"
+name = "forgeax-wgpu-ray-query"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
@@ -2936,9 +2936,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

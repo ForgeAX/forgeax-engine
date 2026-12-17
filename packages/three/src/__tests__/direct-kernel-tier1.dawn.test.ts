@@ -78,12 +78,9 @@ import {
   uv,
   vec3,
 } from '@forgeax/engine/three/tsl';
-import {
-  createRenderKernel,
-  type RenderKernelExecutionTarget,
-} from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
+import type { RenderKernelExecutionTarget } from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
 
 function sampleRgba(
   bytes: Uint8Array,
@@ -600,17 +597,7 @@ describe('Three.js Direct-to-RenderKernel Tier 1 suite (Dawn WebGPU)', () => {
     }
 
     // 2. Uniform-buffer fallback (supportsScene4Bgl = false, mirroring WebGL2 non-4BGL path)
-    const adapterRes = await webgpuRhi.requestAdapter({});
-    if (!adapterRes.ok) throw adapterRes.error;
-    const deviceRes = await adapterRes.value.requestDevice({});
-    if (!deviceRes.ok) throw deviceRes.error;
-    const realKernelRes = await createRenderKernel({
-      device: deviceRes.value,
-      createShaderModuleImmediate,
-      backend: 'wasm',
-    });
-    if (!realKernelRes.ok) throw realKernelRes.error;
-    const realKernel = realKernelRes.value;
+    const realKernel = await createOwnedHeadlessKernel();
     const fallbackTarget: RenderKernelExecutionTarget = {
       assets: realKernel.assets,
       backendKind: realKernel.backendKind,
@@ -1258,10 +1245,28 @@ describe('Three.js Direct-to-RenderKernel Tier 1 suite (Dawn WebGPU)', () => {
       )) as Uint8Array;
       const topLod0 = sampleRgba(lod0Pixels, 32, 16, 4);
       const botLod0 = sampleRgba(lod0Pixels, 32, 16, 28);
-      expect(topLod0[0]).toBeGreaterThan(200);
-      expect(topLod0[2]).toBeLessThan(20);
-      expect(botLod0[2]).toBeGreaterThan(200);
-      expect(botLod0[0]).toBeLessThan(20);
+      expect(topLod0[2]).toBeGreaterThan(200);
+      expect(topLod0[0]).toBeLessThan(20);
+      expect(botLod0[0]).toBeGreaterThan(200);
+      expect(botLod0[2]).toBeLessThan(20);
+
+      reflRT.texture.flipY = true;
+      renderer.setRenderTarget(outRT);
+      await renderer.renderAsync(consumerScene, orthoCam);
+      await renderer.waitForGPU();
+      const flippedPixels = (await renderer.readRenderTargetPixelsAsync(
+        outRT,
+        0,
+        0,
+        32,
+        32,
+      )) as Uint8Array;
+      const topFlipped = sampleRgba(flippedPixels, 32, 16, 4);
+      const botFlipped = sampleRgba(flippedPixels, 32, 16, 28);
+      expect(topFlipped[0]).toBeGreaterThan(200);
+      expect(topFlipped[2]).toBeLessThan(20);
+      expect(botFlipped[2]).toBeGreaterThan(200);
+      expect(botFlipped[0]).toBeLessThan(20);
 
       // 2. scene.environment cubemap specular IBL + toggle off to null
       const rt = new RenderTarget(64, 64);

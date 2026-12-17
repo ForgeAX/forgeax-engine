@@ -10,7 +10,7 @@ import {
   model,
   resolveBakeCages,
   sel,
-} from '../index';
+} from '..';
 
 function makeMixedArmorPair() {
   const high = model();

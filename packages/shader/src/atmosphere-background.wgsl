@@ -9,13 +9,9 @@
 @group(0) @binding(3) var transmittance: texture_2d<f32>;
 @group(0) @binding(4) var multiple: texture_2d<f32>;
 
-// The visible disc spreads the sun illuminance over its solid angle, which at
-// the default 0.004675 rad radius is about 1.45e4 x lightColor. Its radiance is
-// bounded at SUN_DISC_PEAK x lightColor: still far above the sky, so the disc
-// reads as the brightest thing on screen, but finite enough that bloom and
-// temporal filters do not smear it over the frame. Larger discs (1/solidAngle
-// below the bound) keep the energy-conserving value.
-const SUN_DISC_PEAK : f32 = 100.0;
+// FP16 finite HDR safety ceiling for the physical solid-angle solar disc
+// (UE 5.8.1 SkyAtmosphereCommon.ush:270-287).
+const SUN_DISC_HDR_MAX : f32 = 65000.0;
 
 @vertex
 fn atmosphere_background_vs(@builtin(vertex_index) vertexIndex: u32) -> FullscreenOutput {
@@ -33,6 +29,8 @@ fn atmosphere_background_fs(input: FullscreenOutput) -> @location(0) vec4<f32> {
   }
   // Display air radiance only, as in Unreal's Ground=false sky integration.
   // Ground albedo feeds multiple scattering; visible terrain is scene geometry.
+  // Non-UE5 LUT mode scales unit-luminance sky LUT by solar luminance; UE5 LUT mode bakes
+  // full RGB outer-space illuminance (`view.lightColor`) directly into `sky`.
   let skyLight=atmosphere_sun_luminance(view.lightColor);
   var radiance = textureSampleLevel(sky, filtering, uv, 0.0).rgb * select(skyLight, vec3f(1.0), ue5);
   // Orthographic rays have distinct origins; orbit views avoid a ground-view LUT.
@@ -43,11 +41,16 @@ fn atmosphere_background_fs(input: FullscreenOutput) -> @location(0) vec4<f32> {
   }
   let radius=view.atmosphereControl.y;
   if radius>0.0 {
+    // UE 5.8.1 SkyAtmosphereCommon.ush:270-287 solid-angle soft-edge solar disc:
+    // L_disc = (OuterSpaceIlluminance / solidAngle) * TransmittanceToSun * antiAliasedEdge.
     let angle=acos(clamp(dot(ray.direction,sun),-1.0,1.0));
-    let edge=1.0-smoothstep(radius-max(fwidth(angle),1e-6),radius+max(fwidth(angle),1e-6),angle);
-    let solidAngle=4.0*3.14159265359*pow(sin(radius*0.5),2.0);
-    let peak=min(1.0/max(solidAngle,1e-12),SUN_DISC_PEAK);
-    radiance+=view.lightColor*atmosphere_solar_transmittance(view.atmosphere,origin,ray.direction,transmittance,filtering)*edge*peak;
+    let halfWidth=max(fwidth(angle),1e-6);
+    let edge=1.0-smoothstep(radius-halfWidth,radius+halfWidth,angle);
+    if edge>0.0 {
+      let solidAngle=4.0*3.14159265359*pow(sin(radius*0.5),2.0);
+      let discLuminance=view.lightColor/max(solidAngle,1e-12);
+      radiance+=min(discLuminance*atmosphere_solar_transmittance(view.atmosphere,origin,ray.direction,transmittance,filtering)*edge,vec3<f32>(SUN_DISC_HDR_MAX));
+    }
   }
   return vec4<f32>(clampLinearHdr(radiance),1.0);
 }

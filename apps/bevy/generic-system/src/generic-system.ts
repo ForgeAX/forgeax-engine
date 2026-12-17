@@ -4,7 +4,7 @@
 // The state transition remains explicit, while the query/command body is shared.
 
 
-import { defineSystem } from "@forgeax/engine-ecs";
+import { defineResource, defineSystem } from "@forgeax/engine-ecs";
 import {
   Time,
   Update,
@@ -17,20 +17,14 @@ import {
 } from '@forgeax/engine-ecs';
 import { Camera, Materials, MeshFilter, MeshRenderer, orthographic } from '@forgeax/engine-render';
 
-import {
-  getPreviousState,
-  getState,
-  setNextState,
-  defineState,
-  type StateTokenVariant,
-} from '@forgeax/engine-state';
 import { Transform } from '@forgeax/engine-scene';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 
 
-export const AppState = defineState('GenericSystemAppState', ['menu', 'in-game'] as const);
+type Phase = 'menu' | 'in-game';
+const AppState = defineResource<{ current: Phase; previous: Phase }>('GenericSystemPhase');
 export const TextToPrint = defineComponent('GenericSystemTextToPrint', {});
 export const PrinterTick = defineComponent('GenericSystemPrinterTick', { ticks: 'f32' });
 export const MenuClose = defineComponent('GenericSystemMenuClose', {});
@@ -76,17 +70,16 @@ const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).u
     .unwrap();
 }
 
-function exiting(variant: StateTokenVariant<typeof AppState>) {
+function exiting(variant: Phase) {
   return (world: World): boolean => {
-    const previous = getPreviousState(world, AppState);
-    const current = getState(world, AppState);
-    return previous.ok && current.ok && previous.value === variant && current.value !== variant;
+    const { previous, current } = world.getResource(AppState);
+    return previous === variant && current !== variant;
   };
 }
 
 function cleanupSystem<T extends Component<string, ComponentSchema>>(
   marker: T,
-  leaving: StateTokenVariant<typeof AppState>,
+  leaving: Phase,
   label: string,
   cleanupLog: string[],
 ): System<readonly [{ readonly with: readonly [T] }]> {
@@ -104,6 +97,7 @@ function cleanupSystem<T extends Component<string, ComponentSchema>>(
 }
 
 export function buildGenericSystemWorld(world: World): GenericSystemState {
+  world.insertResource(AppState, { current: 'menu', previous: 'menu' });
   const cleanupLog: string[] = [];
   spawnMarker(world, MenuClose, [MENU_CLOSE_X, 0, 0], [0.15, 0.65, 1, 1]);
   spawnMarker(world, LevelUnload, [LEVEL_UNLOAD_X, 0, 0], [1, 0.35, 0.15, 1]);
@@ -120,13 +114,15 @@ export function buildGenericSystemWorld(world: World): GenericSystemState {
     name: 'generic-state-transitions',
     queries: [],
     fn: (world) => {
+      const phase = world.getResource(AppState);
+      phase.previous = phase.current;
       state.elapsed += world.getResource(Time).delta;
       if (!firstTransition && state.elapsed >= 0.6) {
         firstTransition = true;
-        setNextState(world, AppState, 'in-game');
+        phase.current = 'in-game';
       } else if (firstTransition && !secondTransition && state.elapsed >= 1.6) {
         secondTransition = true;
-        setNextState(world, AppState, 'menu');
+        phase.current = 'menu';
       }
     },
   });
@@ -137,8 +133,7 @@ world.addSystem(Update, systemToken1).unwrap();
 }
 
 export function readGenericSystemState(world: World, state: GenericSystemState): GenericSystemSnapshot {
-  const current = getState(world, AppState);
-  state.currentState = current.ok ? current.value : 'unknown';
+  state.currentState = world.getResource(AppState).current;
   state.remaining = 3 - state.cleanupLog.length;
   return {
     elapsed: state.elapsed,

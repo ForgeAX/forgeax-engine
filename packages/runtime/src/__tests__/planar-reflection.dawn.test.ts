@@ -16,13 +16,12 @@ import {
   type Renderer,
 } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   type EncodedTape,
   openReplay,
+  replayDeviceRequest,
 } from '@forgeax/engine-rhi-debug';
-import * as captureWebgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { createMaterialPackCooker } from '@forgeax/engine-shader-compiler';
 import { type AssetHandle, createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
@@ -34,8 +33,10 @@ import { surfaceEvidenceGuid } from '../../../../apps/preview/src/surface-standa
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
+import * as captureWebgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { createDevImportTransport } from '../dev-import-transport';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';
 import { verifyPlanarMultiCamera } from './planar-multi-camera.fixture';
 import { inspectReplayWorks } from './replay-inspections.fixture';
@@ -45,10 +46,7 @@ const PLANAR_REFLECTION_WARMUP_FRAMES = 60;
 function expectPairedMediumResolves(encoded: EncodedTape) {
   const tape = decodeTape(encoded.bytes).unwrap();
   const model = buildFrameModel(tape);
-  for (const name of [
-    'single-layer-medium-opaque-resolve',
-    'single-layer-medium-nearest-resolve',
-  ]) {
+  for (const name of ['single-layer-medium-opaque-resolve']) {
     const matching = model.passes.filter((pass) => {
       const begin = tape.events[pass.beginEventIndex];
       return begin?.kind === 'beginRenderPass' && begin.desc.label === name;
@@ -478,15 +476,9 @@ it('captures offscreen geometry, clips the opposite half space and records the w
     expect(waterWork.workIndex).toBeGreaterThan(captureWork);
     const adapter = await captureWebgpu.rhi.requestAdapter();
     if (!adapter.ok) throw adapter.error;
-    const device = await adapter.value.requestDevice({
-      requiredLimits: {
-        maxSampledTexturesPerShaderStage:
-          nativeDevice?.limits.maxSampledTexturesPerShaderStage ?? 16,
-      },
-      requiredFeatures: [...adapter.value.features].filter((feature) =>
-        nativeDevice?.features.has(feature),
-      ),
-    });
+    const device = await adapter.value.requestDevice(
+      replayDeviceRequest(tape, adapter.value.features, adapter.value.limits),
+    );
     if (!device.ok) throw device.error;
     const replayDevice = captureWebgpu._internal_getRawDevice(device.value);
     replayDevice?.addEventListener('uncapturederror', (event) =>

@@ -3,7 +3,6 @@ import {
   type CookedMaterialRecord,
   type MaterialCookProgramContext,
   type MaterialRasterSourcePublication,
-  materialLayerPlanIdentity,
   type SourceCookedMaterialRecord,
   validateCookedMaterialRecord,
 } from '@forgeax/engine-pack/material-cook';
@@ -143,39 +142,6 @@ const nonEmpty = (v: unknown): v is string => typeof v === 'string' && v.length 
 const nonEmptyStrings = (v: unknown): v is readonly string[] =>
   Array.isArray(v) && v.every(nonEmpty);
 
-function completeReceiptField(
-  record: CookedMaterialRecord | SourceCookedMaterialRecord,
-): string | undefined {
-  const r = record.receipt;
-  if (
-    !nonEmptyStrings(r.sourceClosure) ||
-    r.sourceClosure.length !== record.sourceClosure?.length ||
-    r.sourceClosure.some((p, i) => p !== record.sourceClosure?.[i])
-  )
-    return 'receipt.sourceClosure';
-  if (
-    !nonEmpty(r.profile) ||
-    !nonEmpty(r.compilerVersion) ||
-    !nonEmpty(r.identity.cookIdentity) ||
-    r.identity.artifactDigest !== record.artifactDigest ||
-    r.identity.cookGeneration !== record.publicationGeneration
-  )
-    return 'receipt';
-  if (
-    !nonEmpty(r.identity.layoutIdentity) ||
-    r.derivedInterface?.layoutIdentity !== r.identity.layoutIdentity
-  )
-    return 'receipt.identity.layoutIdentity';
-  try {
-    const expected = materialLayerPlanIdentity(record);
-    return expected !== undefined && r.derivedInterface.layerPlanIdentity !== expected
-      ? 'receipt.derivedInterface.layerPlanIdentity'
-      : undefined;
-  } catch {
-    return 'resolved.layerPlanIdentity';
-  }
-}
-
 function completeTupleField(
   record: CookedMaterialRecord | SourceCookedMaterialRecord,
 ): string | undefined {
@@ -197,7 +163,14 @@ function completeTupleField(
     Array.isArray(pc.values)
   )
     return 'parameterContract';
-  return completeReceiptField(record);
+  const closure = record.receipt.sourceClosure;
+  if (
+    !nonEmptyStrings(closure) ||
+    closure.length !== record.sourceClosure.length ||
+    closure.some((p, i) => p !== record.sourceClosure?.[i])
+  )
+    return 'receipt.sourceClosure';
+  return undefined;
 }
 
 /** The compact record and original source declaration have passed their Pack validators. */

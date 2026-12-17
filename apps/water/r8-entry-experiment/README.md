@@ -13,7 +13,7 @@ the local wave footprint visible without changing launch or solver parameters.
 
 `window.__waterR8Entry` exposes launch, query, entry and renderer facts. See
 [Water](../../../packages/water/README.md) and
-[VFX](../../../packages/vfx-render/README.md) owners.
+[VFX](../../../packages/vfx/src/render/README.md) owners.
 
 The v2 recipe also publishes the independent visual normal FFT. Its authored
 noise is an ordinary loaded texture dependency; the visible water material consumes

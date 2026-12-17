@@ -96,6 +96,8 @@ it('keeps 512 untextured transparent draws resident while the camera moves', {
   });
   for (let i = 0; i < 512; i++) {
     const mesh = new THREE.Mesh(geometry, material);
+    // Preserve the 512-draw sorting workload when the camera moves.
+    mesh.frustumCulled = false;
     mesh.position.set(((i % 24) - 12) * 0.08, (Math.floor(i / 24) - 10) * 0.08, (i % 5) * 0.04);
     scene.add(mesh);
   }

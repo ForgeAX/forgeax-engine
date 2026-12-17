@@ -19,7 +19,7 @@
 // stay intact). See packages/rhi-debug/README.md.
 
 import { resolve } from 'node:path';
-import vitePluginRhiDebug from '@forgeax/engine-vite-plugin-rhi-debug';
+import vitePluginRhiDebug from '@forgeax/engine-rhi-debug/vite';
 import { type ForgeAXShaderOptions, forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
 // defineConfig is taken from vitest/config (not vite) so the returned config may
 // carry the `test` field; importing it from 'vite' rejects `test` as an unknown

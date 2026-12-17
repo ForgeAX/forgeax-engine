@@ -1,5 +1,4 @@
 // @forgeax/engine-runtime — CPU cluster-forward binner (M3 pure functions)
-// feat-20260608-cluster-lighting.
 //
 // Transplants Bevy's clustered_forward CPU math skeleton (research Finding 1)
 // from WGSL to pure TypeScript. Four internal pure functions ported from
@@ -26,7 +25,7 @@
 // Grid: {x,y,z} each in [1, 64] integers (validated at install time).
 
 import { type Mat4, type Vec3, vec3 } from '@forgeax/engine-math';
-import { ok, type Result } from '@forgeax/engine-rhi';
+import { ok, type Result } from '@forgeax/engine-types';
 
 // ── types ──────────────────────────────────────────────────────────────────
 

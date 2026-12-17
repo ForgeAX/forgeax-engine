@@ -1,10 +1,5 @@
 import { err, type Result } from '@forgeax/engine-types';
-import {
-  rustBrepMeasure,
-  rustBrepMeasureTrimmedFace,
-  rustBrepMeasureTrimmedVolume,
-  rustBrepMeasureVolume,
-} from '@forgeax/modeling-kernel';
+import { rustBrepMeasure, rustBrepMeasureTrimmedFace } from '@forgeax/modeling-kernel';
 import type { ModelingError } from '../errors';
 import { unwrapBrepDomain } from './ops';
 import { precheckJsShape } from './structure';
@@ -32,27 +27,11 @@ export interface TrimmedFaceMeasure {
   readonly moment: P3;
 }
 
-/** Oriented volume of a trimmed face: bit-equal to `measureTrimmedFace(...).volume`. */
-export function measureTrimmedVolume(shape: Shape, faceIndex: number): number {
-  const res = unwrapBrepDomain(rustBrepMeasureTrimmedVolume(shape, faceIndex));
-  if (!res.ok) throw res.error;
-  return res.value;
-}
-
 /** Green-boundary integrals on the face's oriented loops, including every hole and degenerate trim. */
 export function measureTrimmedFace(shape: Shape, faceIndex: number): TrimmedFaceMeasure {
   const res = unwrapBrepDomain(rustBrepMeasureTrimmedFace(shape, faceIndex));
   if (!res.ok) throw res.error;
   return res.value;
-}
-
-/** Shell volumes alone, without integrating area or moments. */
-export function measureVolume(
-  shape: Shape,
-): Result<{ readonly volume: number; readonly shells: readonly number[] }, ModelingError> {
-  const guard = precheckJsShape(shape);
-  if (guard !== undefined) return err(brepError(guard.code, guard.message, guard.ids));
-  return unwrapBrepDomain(rustBrepMeasureVolume(shape));
 }
 
 /** Closed-form area and divergence-theorem volume per face, summed per shell; no tessellation. */

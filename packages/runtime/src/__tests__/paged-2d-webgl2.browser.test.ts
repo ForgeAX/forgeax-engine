@@ -1,11 +1,10 @@
 import { encodePng } from '@forgeax/engine-image/png';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
-import { ok } from '@forgeax/engine-types';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { halfToFloat } from './contact-shadow.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { verifyPaged2d } from './paged-2d.fixture';
 
 it.each([
@@ -21,23 +20,16 @@ it.each([
   canvas.style.height = '384px';
   canvas.style.imageRendering = 'pixelated';
   document.body.append(canvas);
-  const saved = Object.getOwnPropertyDescriptor(navigator, 'gpu');
-  Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-  const recorder = attachRecorder(wgpu).unwrap();
-  let host: Awaited<ReturnType<typeof constructRuntimeRendererHost>> | undefined;
+  const recording = recordKernelDevice(canvas, 'wgpu-webgl2');
+  let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
   try {
-    host = await constructRuntimeRendererHost(
-      canvas,
-      {
-        rhi: recorder.backend.rhi,
-        rhiInstrumentation: {
-          resolveSurfaceDevice: (device) =>
-            ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-        },
-      },
-      { shaderManifestUrl: '/shaders/manifest.json' },
-    );
+    host = await createKernelCompatRenderer(canvas, {
+      ...recording.options,
+      bundler: { shaderManifestUrl: '/shaders/manifest.json' },
+    });
     if (!host.ok) throw new Error(JSON.stringify(host.error));
+    const initialized = await host.value.initialization;
+    if (!initialized.ok) throw initialized.error;
     expect(host.value.renderer.inspect().capabilities.backendKind).toBe('wgpu-webgl2');
     const save = async (name: string, bytes: Uint8Array) => {
       let binary = '';
@@ -48,7 +40,7 @@ it.each([
     await verifyPaged2d(
       host.value.renderer,
       host.value.assets,
-      recorder,
+      recording.recorder,
       kind,
       async (name, tape, pixels) => {
         await save(`${name}.rhitape`, tape.bytes);
@@ -88,9 +80,7 @@ it.each([
     );
   } finally {
     if (host?.ok) await host.value.renderer.dispose();
-    (await recorder.dispose()).unwrap();
-    if (saved === undefined) Reflect.deleteProperty(navigator, 'gpu');
-    else Object.defineProperty(navigator, 'gpu', saved);
+    await recording.dispose();
     canvas.remove();
   }
 }, 120_000);

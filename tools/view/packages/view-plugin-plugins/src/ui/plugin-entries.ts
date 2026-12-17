@@ -1,4 +1,4 @@
-import type { FrontendAssemblyState } from '@forgeax/engine-host';
+import type { FrontendAssemblyState } from '@forgeax/engine-devkit/host';
 import type { InspectorSources, InspectorSource } from '../runtime.ts';
 import { workspaceDiagnosticRecord } from '@forgeax/view-workspace-core/command-error';
 export type PluginEntry = { sourceId: string; entryId: string; module: string; label: string; kind: string; assetGuid?: string; program?: string; realm?: string; version: string; state: string; tags: string[]; operations: string[]; commands: string[] };

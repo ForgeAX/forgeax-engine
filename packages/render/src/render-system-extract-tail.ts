@@ -19,10 +19,15 @@ import {
   isFiniteAabb,
   type MeshDrawDescription,
 } from '@forgeax/engine-geometry';
+import {
+  JointCountMismatchError,
+  SkeletonResolveFailedError,
+  Skin,
+  SkinInstancesCoexistForbiddenError,
+} from '@forgeax/engine-geometry/skinning';
 import { box3, frustum } from '@forgeax/engine-math';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
-import { RhiError } from '@forgeax/engine-rhi';
 import {
   ChildOf,
   GlobalTransform,
@@ -31,13 +36,13 @@ import {
   readPresentationWorldMatrix,
   WaterBodyInstance,
 } from '@forgeax/engine-scene';
-import { mobilityFromRow } from '@forgeax/engine-scene/internal';
 import {
-  JointCountMismatchError,
-  SkeletonResolveFailedError,
-  Skin,
-  SkinInstancesCoexistForbiddenError,
-} from '@forgeax/engine-skinning';
+  mobilityFromRow,
+  type WaterMeshDrawSelection,
+  type WaterMeshInput,
+  type WaterMeshOwnerSelection,
+  WaterRenderSource,
+} from '@forgeax/engine-scene/internal';
 import type {
   Asset,
   AssetHandle,
@@ -46,14 +51,7 @@ import type {
   SkeletonAsset,
 } from '@forgeax/engine-types';
 import { ASSET_ERROR_HINTS, AssetError, materialProgramUsesSkin, ok } from '@forgeax/engine-types';
-import type { WaterMeshViewInput, WaterSystem } from '@forgeax/engine-water';
-import { WATER_SYSTEM_RESOURCE } from '@forgeax/engine-water';
-import {
-  buildWaterZoneMeshViewForRenderer,
-  createWaterMeshLayoutReceipt,
-  waterZoneMeshViewForRenderer,
-} from '@forgeax/engine-water/internal';
-import { materialRasterSourceFacts } from './assembly/material/assembly';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { buildCameraFrusta } from './camera-frusta';
 import { setPlanarCaptureDemand } from './capture/planar-material';
 import {
@@ -73,31 +71,26 @@ import {
 } from './components';
 import { CAMERA_VIEW_DEFAULTS, cameraViewExtent } from './components/camera-view';
 import { GpuMeshVertexSource } from './components/gpu-mesh-vertex-source';
+import { readLightFunctionAtlasSettings } from './components/light-function';
 import { validateChannelMask } from './components/lighting-channels';
 import { type StereoEye, stereoEyeCameras, stereoEyeViewport } from './components/stereo-camera';
 import { ProjectedDecalInvalidError } from './decals/component';
 import { extractProjectedDecals } from './decals/extract';
-import {
-  CLOTH_FEATURE,
-  Cloth,
-  deformationResource,
-  SOFT_BODY_FEATURE,
-  SoftBody,
-} from './deformation/component';
+import { Cloth, Flesh } from './deformation/component';
 import { meshSlotBindingDeps } from './entity-materials';
 import {
   SpriteInstancesCountMismatchError,
   SpriteInstancesMutuallyExclusiveWithInstancesError,
   SpriteInstancesRequiresSpriteShaderError,
 } from './errors/component-validation';
-import { GpuDrivenPreparationError } from './errors/gpu-driven';
 import {
   createLightResourceUnavailable,
+  MaterialDomainMismatchError,
   MaterialSkinAttrMissingError,
   SkinMaterialMismatchError,
 } from './errors/render';
+import { WaterMeshSourceUnavailableError } from './errors/water-mesh';
 import { createEnvironmentQuery } from './extract/environment-gate';
-import { buildGpuDrivenDraws } from './extract/gpu-driven';
 import { extractWorldEnvironment } from './extract/world-environment';
 import { captureHiddenEntities, NO_HIDDEN_ENTITY_REPORTS } from './features/hidden-entity-reports';
 import { MotionBlurValidationError } from './features/motion-blur/motion-blur-params';
@@ -121,7 +114,7 @@ import {
   resolveMeshMaterialBindings,
 } from './mesh-material-bindings';
 import { morphChannels } from './morph-attributes';
-import { isStandardPbrSkinMaterialShader } from './pbr-pipeline';
+import { isStandardPbrSkinMaterialShader } from './pbr-shader-ids';
 import { expandPointsLinesBounds } from './points-lines/bounds';
 import type { PointsLinesRetainedSnapshot, PointsLinesStyle } from './points-lines/snapshot';
 import { IES_SLICE_CAPACITY } from './prepare/extended-lighting/resources';
@@ -176,7 +169,7 @@ import { captureMaterialOverrides } from './scene/mesh-materials';
 import { renderSourceLayout } from './scene/render-source';
 import { buildShadowFrusta } from './scene/shadow-visibility';
 import { sharedAabb } from './scene/shared-aabb';
-import type { SkinBindingInput } from './scene/skin-scene-inputs';
+import type { SkinBindingInput } from './scene/skin-inputs';
 import { spriteUvRegion } from './sprite-region';
 import {
   expandDisplacementBounds,
@@ -185,17 +178,10 @@ import {
 import { getActiveCamera } from './systems/active-camera';
 import { extractTerrainSources } from './terrain/source.js';
 import { extractTilemapSources } from './tilemap-source';
-import {
-  buildWaterGpuMeshZone,
-  type WaterGpuMeshDraw,
-  type WaterGpuMeshZone,
-} from './water/gpu-mesh-source';
 import { requireWaterBodyBakedSources } from './water/material-admission';
 import {
   offsetWaterMeshAdmissionDraw,
   ownWaterMaterialAdmissionSource,
-  ownWaterMaterialOwner,
-  retainWaterMeshCandidateAdmissionDraw,
 } from './water/mesh-source-admission';
 
 const collectPostProcessParamsQuery = createEnvironmentQuery({ with: [PostProcessParams] });
@@ -224,7 +210,6 @@ function routeExtractError(
 const SOURCE_EXTRACT_FORWARD_KEYS = [
   'materialContext',
   'materialProgramDemand',
-  'getMaterialShaderArtifact',
   'instanceCollections',
   'environmentGate',
   'cameraSource',
@@ -258,6 +243,7 @@ export function extractSource(
       cull: options.cull === 'none' ? 'none' : 'self',
       renderables: typeof request === 'object' ? 'full' : request,
       retainHidden: options.retainHidden ?? typeof request === 'object',
+      isolateMaterialSlotFailures: true,
       ...copyDefined(options, SOURCE_EXTRACT_FORWARD_KEYS),
       ...(assets !== undefined ? { assets } : {}),
       ...(materialSnapshotContexts !== undefined ? { materialSnapshotContexts } : {}),
@@ -302,7 +288,6 @@ const SOURCE_ENV_OPTIONAL_KEYS = [
   'reflectionProbes',
   'volumetricFog',
   'cloudLayer',
-  'lightProbes',
   'fogFailure',
 ] as const;
 /** Retain each unchanged environment entry even when another entry changes. */
@@ -351,7 +336,6 @@ function emptyExtractedFrame(): ExtractedFrame {
     dispatch: [],
     skylight: undefined,
     skylightCount: 0,
-    lightProbes: [],
     skybox: undefined,
     skyboxCount: 0,
     fog: undefined,
@@ -559,20 +543,27 @@ export function extractFrame(world: World, context: PreparedExtractContext): Ext
     cubeCameras: environment.cubeCameras,
     reflectionProbes: environment.reflectionProbes,
     lights: environment.lights,
+    lightFunctionAtlasSettings: readLightFunctionAtlasSettings(world),
+    activeCamera: getActiveCamera(world),
     environment: environment.environment,
     environmentReady: true,
     ...(environment.volumetricFog === undefined
       ? {}
       : { volumetricFog: environment.volumetricFog }),
     ...(environment.cloudLayer === undefined ? {} : { cloudLayer: environment.cloudLayer }),
+    ...(environment.waterBodies === undefined ? {} : { waterBodies: environment.waterBodies }),
+    ...(environment.waterZones === undefined ? {} : { waterZones: environment.waterZones }),
+    ...(environment.terrains === undefined ? {} : { terrains: environment.terrains }),
     renderables: scope?.renderables ?? EMPTY_FRAME_ROWS,
+    ...(scope !== undefined && scope.failedMaterialSlots.length > 0
+      ? { failedMaterialSlots: scope.failedMaterialSlots }
+      : {}),
     ...(scope?.waterMeshOwnerRefresh === undefined
       ? {}
       : { waterMeshOwnerRefreshes: [scope.waterMeshOwnerRefresh] }),
     dispatch: scope === undefined ? EMPTY_FRAME_ROWS : sortDispatchByQueue(scope.dispatch),
     skylight: environment.skylight,
     skylightCount: environment.skylightCount,
-    lightProbes: environment.lightProbes,
     skybox: environment.skybox,
     skyboxCount: environment.skyboxCount,
     fog,
@@ -616,8 +607,8 @@ function extractGeometry(
     extractMeshRenderers(scope);
     extractDerivedRenderSources(scope);
   }
-  const water = world.hasResource(WATER_SYSTEM_RESOURCE)
-    ? world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE)
+  const water = world.hasResource(WaterRenderSource)
+    ? world.getResource(WaterRenderSource)
     : undefined;
   if (water !== undefined || context.waterMeshSourceState?.system !== undefined) {
     scope ??= createWorldExtraction(world, context, worldInternal, lights, cameras);
@@ -637,6 +628,7 @@ function createWorldExtraction(
 ) {
   const renderables: RenderableSnapshot[] = [];
   const dispatch: DispatchEntry[] = [];
+  const failedMaterialSlots: import('./render-system-extract').FailedMaterialSlot[] = [];
   const materialLanes = new Map<string, MaterialLane>();
   const materialTextureSources: MaterialTextureSourceStats = {
     sourceFieldsVisited: 0,
@@ -656,6 +648,7 @@ function createWorldExtraction(
     materialTextureSources,
     renderables,
     dispatch,
+    failedMaterialSlots,
     waterMeshOwnerRefresh: undefined as
       | NonNullable<ExtractedFrame['waterMeshOwnerRefreshes']>[number]
       | undefined,
@@ -857,17 +850,6 @@ function extractDerivedRenderSources(scope: WorldExtraction): void {
       explicitlyHidden,
     );
 }
-
-type WaterOwnerMeshDraw =
-  | {
-      readonly materialKey: string;
-      readonly draw: import('@forgeax/engine-water').WaterMeshOwnerDraw;
-    }
-  | {
-      readonly materialKey: string;
-      readonly gpu: WaterGpuMeshDraw;
-      readonly source: WaterGpuMeshZone;
-    };
 
 function waterMeshSourceAtMaterialOffset(
   source: WaterMeshOwnerSource['source'],
@@ -1094,7 +1076,7 @@ function findWaterMeshMaterial(
   return undefined;
 }
 
-function resolveWaterMeshDisplayViews(scope: WorldExtraction, water: WaterSystem) {
+function resolveWaterMeshDisplayViews(scope: WorldExtraction) {
   const { context } = scope;
   const cameraRoster =
     context.view !== undefined
@@ -1115,7 +1097,7 @@ function resolveWaterMeshDisplayViews(scope: WorldExtraction, water: WaterSystem
       camerasByView.set(renderFeatureViewIdentity(camera), { camera, frustumResolved });
     }
   }
-  const views = Array.from(camerasByView, ([viewIdentity, { camera, frustumResolved }]) => {
+  return Array.from(camerasByView, ([viewIdentity, { camera, frustumResolved }]) => {
     const packedFrustum = frustumResolved ? buildCameraFrusta([camera])[0] : undefined;
     const frustumPlanes =
       packedFrustum === undefined
@@ -1128,20 +1110,10 @@ function resolveWaterMeshDisplayViews(scope: WorldExtraction, water: WaterSystem
             ] as const,
             distance: packedFrustum[planeIndex * 4 + 3] ?? 0,
           }));
-    return { viewIdentity, camera, packedFrustum, frustumPlanes };
+    return { viewIdentity, position: camera.position, packedFrustum, frustumPlanes };
   }).sort((left, right) =>
     left.viewIdentity < right.viewIdentity ? -1 : left.viewIdentity > right.viewIdentity ? 1 : 0,
   );
-  if (context.view === undefined)
-    water.retireWaterMeshViewsExcept(views.map((view) => view.viewIdentity));
-  return views;
-}
-
-function parseSceneEntityGuid(guid: string): EntityHandle | undefined {
-  const match = /^scene-entity:(\d+)$/.exec(guid);
-  if (match === null) return undefined;
-  const entity = Number(match[1]) as EntityHandle;
-  return Number.isSafeInteger(entity) ? entity : undefined;
 }
 
 function isLiveVisibleWaterEntity(scope: WorldExtraction, entity: EntityHandle): boolean {
@@ -1149,20 +1121,6 @@ function isLiveVisibleWaterEntity(scope: WorldExtraction, entity: EntityHandle):
     scope.world.hasComponent(entity, WaterBodyInstance) &&
     scope.visibility?.effective(entity) !== 'hidden'
   );
-}
-
-function waterTargetFormat(format: string): 'rgba16float' | 'rgba32float' {
-  return format === 'rgba32f' ? 'rgba32float' : 'rgba16float';
-}
-
-function waterOwnerRosterKey(
-  bodyGuid: string,
-  bodyGeneration: number,
-  zoneGuid: string,
-  zoneGeneration: number,
-  format: string,
-): string {
-  return JSON.stringify([bodyGuid, bodyGeneration, zoneGuid, zoneGeneration, format]);
 }
 
 function routeWaterPrepError(
@@ -1173,50 +1131,13 @@ function routeWaterPrepError(
 ): void {
   routeExtractError(
     scope,
-    new GpuDrivenPreparationError('resource-not-ready', {
+    new WaterMeshSourceUnavailableError({
       reason: 'water-mesh-publication-missing',
-      owner: 'geometry',
       expected,
       ...(actual === undefined ? {} : { actual }),
     }),
     tag,
   );
-}
-
-function waterDrawTransitions(draw: import('@forgeax/engine-water').WaterMeshOwnerDraw) {
-  return draw.instances.flatMap((instance, instanceIndex) =>
-    instance.transitionRenderIndex === 0 ||
-    instance.transitionBodyGuid === undefined ||
-    instance.transitionBodyGeneration === undefined
-      ? []
-      : [
-          Object.freeze({
-            instanceIndex,
-            bodyGuid: instance.transitionBodyGuid,
-            bodyGeneration: instance.transitionBodyGeneration,
-          }),
-        ],
-  );
-}
-
-function waterDrawLocalAabb(
-  draw: import('@forgeax/engine-water').WaterMeshOwnerDraw,
-): Float32Array {
-  let minX = Infinity,
-    minY = Infinity,
-    minZ = Infinity,
-    maxX = -Infinity,
-    maxY = -Infinity,
-    maxZ = -Infinity;
-  for (const instance of draw.instances) {
-    minX = Math.min(minX, instance.originXZ[0]);
-    minY = Math.min(minY, instance.yMinM);
-    minZ = Math.min(minZ, instance.originXZ[1]);
-    maxX = Math.max(maxX, instance.originXZ[0] + instance.extentXZ[0]);
-    maxY = Math.max(maxY, instance.yMaxM);
-    maxZ = Math.max(maxZ, instance.originXZ[1] + instance.extentXZ[1]);
-  }
-  return new Float32Array([minX, minY, minZ, maxX, maxY, maxZ]);
 }
 
 type WaterMaterialFailure =
@@ -1227,99 +1148,31 @@ type WaterSourceDraw = NonNullable<
   RenderableSnapshot['waterMeshSource']
 >['views'][number]['draws'][number];
 
-function computeWaterMeshInputKey(
+/** Every fact the accepted WaterMesh owners depend on: the water side's and the renderer's. */
+function waterMeshInputKey(
   scope: WorldExtraction,
-  water: WaterSystem,
-  bodySnapshots: ReturnType<WaterSystem['snapshots']>,
+  input: WaterMeshInput,
   views: ReturnType<typeof resolveWaterMeshDisplayViews>,
-  zones: ReturnType<WaterSystem['zoneSnapshots']>,
   ownerRows: WaterMeshOwnerRows,
   materialWorld: ReturnType<typeof worldRenderResources>,
-  waterBodiesPresent: boolean,
-): { readonly inputKey: string; readonly ownerRostersByView: Map<string, ReadonlySet<string>> } {
+): string {
   const { world } = scope;
-  const bodyFacts = bodySnapshots.map((body) => {
-    const entity = parseSceneEntityGuid(body.guid);
+  const entityFacts = input.bodyEntities.map((key) => {
+    const entity = key as EntityHandle | undefined;
     if (entity !== undefined) ownerRows.include(entity);
     const entityLive = entity !== undefined && world.hasComponent(entity, WaterBodyInstance);
-    const visibility = entityLive ? (scope.visibility?.effective(entity) ?? 'visible') : 'missing';
-    const receipt = (kind: 'geometry' | 'waterInfo') => {
-      const value = body.outputReceipts[kind];
-      return value === undefined ? null : [value.outputGeneration, value.digest];
-    };
     return [
-      body.guid,
-      body.sourceVersion,
-      body.sceneGeneration,
-      body.binding.kind,
-      body.binding.kind === 'bound' ? body.binding.zoneGuid : (body.binding.requestedGuid ?? null),
-      body.binding.kind === 'bound' ? body.binding.zoneGeneration : 0,
-      body.asset.flags.affectsWaterMesh,
-      body.asset.renderOptions?.visible !== false,
       entityLive,
-      visibility,
-      body.outputs.geometry,
-      body.outputGenerations.geometry,
-      body.dirty.has('geometry'),
-      receipt('geometry'),
-      body.outputs.waterInfo,
-      body.outputGenerations.waterInfo,
-      body.dirty.has('waterInfo'),
-      receipt('waterInfo'),
+      entityLive ? (scope.visibility?.effective(entity) ?? 'visible') : 'missing',
     ];
   });
   const viewFacts = views.map((view) => [
     view.viewIdentity,
-    ...view.camera.position,
+    ...view.position,
     view.packedFrustum === undefined ? null : Array.from(view.packedFrustum),
   ]);
-  const zoneFacts = zones.map((zone) => [
-    zone.guid,
-    zone.generation,
-    ...zone.worldMatrixM,
-    zone.asset.extentM.spanXM,
-    zone.asset.extentM.spanZM,
-    zone.asset.tileSizeM,
-    zone.asset.tessellationFactor,
-    zone.asset.lodScale,
-    zone.asset.waterInfo.format,
-    zone.asset.farExtentM ?? null,
-    zone.asset.farMaterialGuid ?? null,
-    zone.asset.gpuMesh ?? null,
-  ]);
-  const ownerRostersByView = new Map<string, ReadonlySet<string>>();
-  const ownerRosterFacts = waterBodiesPresent
-    ? views.map((view) => {
-        const ownerKeys = water
-          .waterMeshOwnerRoster(view.viewIdentity)
-          .map((o) =>
-            waterOwnerRosterKey(
-              o.bodyGuid,
-              o.bodyGeneration,
-              o.zoneGuid,
-              o.zoneGeneration,
-              o.waterInfoFormat,
-            ),
-          )
-          .sort();
-        ownerRostersByView.set(view.viewIdentity, new Set(ownerKeys));
-        return [view.viewIdentity, ownerKeys];
-      })
-    : null;
-  const materialKeys = new Set<string>();
-  for (const body of bodySnapshots) {
-    if (!body.asset.flags.affectsWaterMesh) continue;
-    for (const key of [
-      body.asset.surfaceMaterialGuid,
-      body.asset.riverToLakeTransitionMaterialGuid,
-      body.asset.riverToOceanTransitionMaterialGuid,
-    ])
-      if (key !== undefined) materialKeys.add(key);
-  }
-  for (const zone of zones)
-    if (zone.asset.farMaterialGuid !== undefined) materialKeys.add(zone.asset.farMaterialGuid);
   const materialRecords = world.assets === undefined ? undefined : runtimeAssets(world.assets);
-  const materialFacts = [...materialKeys].sort().map((key) => {
+  const materialFacts = input.materialGuids.map((key) => {
     const handle = materialWorld.handleForGuid(key);
     if (handle === undefined) return [key, null];
     const asset = materialWorld.resolveAsset(handle);
@@ -1337,22 +1190,12 @@ function computeWaterMeshInputKey(
     }
     return [key, handle, asset.ok ? asset.value.kind : null, revisions];
   });
-  return {
-    ownerRostersByView,
-    inputKey: JSON.stringify([
-      waterBodiesPresent ? viewFacts : null,
-      bodyFacts,
-      zoneFacts,
-      ownerRosterFacts,
-      materialFacts,
-      water.bakedQueryRevision,
-    ]),
-  };
+  return `${JSON.stringify([input.bodiesPresent ? viewFacts : null, entityFacts, materialFacts])}\n${input.key}`;
 }
 
 function resolveWaterDrawMaterialIndex(
   scope: WorldExtraction,
-  water: WaterSystem,
+  water: WaterRenderSource,
   ownerGuid: string,
   bodyGeneration: number,
   materialKey: string,
@@ -1366,19 +1209,12 @@ function resolveWaterDrawMaterialIndex(
 ): { readonly index: number } | { readonly failure: WaterMaterialFailure } {
   const handle = resolveRuntimeAssetReference(materialWorld, materialKey, 'material');
   if (handle === undefined || scope.assets == null) {
-    const body = water.snapshot(ownerGuid);
-    const dependency =
-      body?.sceneGeneration === bodyGeneration
-        ? body.dependencies.find((item) => item.guid === materialKey && item.kind === 'material')
-        : undefined;
+    const pending = water.materialDependencyPending(ownerGuid, bodyGeneration, materialKey);
     const rawHandle = materialWorld.handleForGuid(materialKey);
     const resolved = rawHandle === undefined ? undefined : materialWorld.resolveAsset(rawHandle);
     return {
       failure: {
-        kind:
-          dependency?.status === 'pending' && (resolved === undefined || !resolved.ok)
-            ? 'pending'
-            : 'missing',
+        kind: pending && (resolved === undefined || !resolved.ok) ? 'pending' : 'missing',
         key: materialKey,
       },
     };
@@ -1414,74 +1250,33 @@ function resolveWaterDrawMaterialIndex(
   }
 }
 
-function buildWaterSourceDraw(
-  selection: WaterOwnerMeshDraw,
+function waterSourceDraw(
+  selection: WaterMeshDrawSelection,
   worldIdentity: string,
-  owner: {
-    readonly bodyGuid: string;
-    readonly bodyGeneration: number;
-    readonly zoneGuid: string;
-    readonly zoneGeneration: number;
-  },
+  owner: WaterMeshOwnerSelection,
   viewIdentity: string,
   materialIndex: number,
-  transitions: ReturnType<typeof waterDrawTransitions> | undefined,
-): WaterSourceDraw | undefined {
-  const draw = 'draw' in selection ? selection.draw : undefined;
-  const scopedDrawKey = JSON.stringify([
-    worldIdentity,
-    owner.bodyGuid,
-    owner.bodyGeneration,
-    owner.zoneGuid,
-    owner.zoneGeneration,
-    viewIdentity,
-    draw?.drawKey ??
-      ('gpu' in selection ? [selection.gpu.zoneKey, selection.gpu.materialBucket] : undefined),
-  ]);
-  if ('gpu' in selection) {
-    const { source } = selection;
-    const bytes = new Uint8Array(0);
-    return Object.freeze({
-      drawKey: scopedDrawKey,
-      materialIndex,
-      mesh: source.mesh,
-      localAabb: new Float32Array([
-        source.originXZ[0],
-        source.yMin,
-        source.originXZ[1],
-        source.originXZ[0] + source.extentXZ[0],
-        source.yMax,
-        source.originXZ[1] + source.extentXZ[1],
-      ]),
-      instanceCount: 1,
-      gpu: selection.gpu,
-      bytes,
-      coverageBytes: bytes,
-      layout: createWaterMeshLayoutReceipt(bytes, bytes),
-      transitionTargets: Object.freeze([]),
-    });
-  }
-  if (draw === undefined) return undefined;
-  return retainWaterMeshCandidateAdmissionDraw(
-    {
-      guid: owner.bodyGuid,
-      generation: owner.bodyGeneration,
+): WaterSourceDraw {
+  return Object.freeze({
+    drawKey: JSON.stringify([
       worldIdentity,
-      zoneGeneration: owner.zoneGeneration,
-    },
-    viewIdentity,
-    {
-      drawKey: scopedDrawKey,
-      materialIndex,
-      mesh: draw.mesh,
-      localAabb: waterDrawLocalAabb(draw),
-      instanceCount: draw.instances.length,
-      bytes: draw.instanceBytes,
-      coverageBytes: draw.coverageBytes,
-      layout: draw.layout,
-      transitionTargets: Object.freeze(transitions ?? []),
-    },
-  );
+      owner.bodyGuid,
+      owner.bodyGeneration,
+      owner.zoneGuid,
+      owner.zoneGeneration,
+      viewIdentity,
+      selection.drawKey,
+    ]),
+    materialIndex,
+    mesh: selection.mesh,
+    localAabb: selection.localAabb,
+    instanceCount: selection.instanceCount,
+    ...(selection.gpu === undefined ? {} : { gpu: selection.gpu }),
+    bytes: selection.bytes,
+    coverageBytes: selection.coverageBytes,
+    layout: selection.layout,
+    transitionTargets: selection.transitionTargets,
+  });
 }
 
 function finalizeWaterPendingMaterials(
@@ -1513,7 +1308,10 @@ function finalizeWaterPendingMaterials(
   return undefined;
 }
 
-function extractWaterMeshSources(scope: WorldExtraction, water: WaterSystem | undefined): void {
+function extractWaterMeshSources(
+  scope: WorldExtraction,
+  water: WaterRenderSource | undefined,
+): void {
   const { world, context } = scope;
   const acceptedInput = context.waterMeshSourceState;
   if (water === undefined) {
@@ -1528,26 +1326,18 @@ function extractWaterMeshSources(scope: WorldExtraction, water: WaterSystem | un
     return;
   }
   const ownerRows = new WaterMeshOwnerRows(scope.renderables, acceptedInput?.ownerEntityKeys ?? []);
-  const bodySnapshots = water.snapshots();
-  const views = resolveWaterMeshDisplayViews(scope, water);
-  const waterBodiesPresent = bodySnapshots.some((body) => body.asset.flags.affectsWaterMesh);
-  const zones = waterBodiesPresent && views.length > 0 ? water.zoneSnapshots() : [];
+  const views = resolveWaterMeshDisplayViews(scope);
+  const input = water.meshInput(
+    views.map((view) => view.viewIdentity),
+    context.view === undefined,
+  );
   const materialWorld = worldRenderResources(world);
   const waterMaterialCache = materialSnapshotContext(
     context.materialSnapshotContexts,
     'mesh',
     false,
   );
-  const { inputKey, ownerRostersByView } = computeWaterMeshInputKey(
-    scope,
-    water,
-    bodySnapshots,
-    views,
-    zones,
-    ownerRows,
-    materialWorld,
-    waterBodiesPresent,
-  );
+  const inputKey = waterMeshInputKey(scope, input, views, ownerRows, materialWorld);
   const reuseAcceptedOwners = () => {
     for (const owner of acceptedInput?.ownerSources ?? []) {
       if (
@@ -1576,224 +1366,22 @@ function extractWaterMeshSources(scope: WorldExtraction, water: WaterSystem | un
     ownerSources: Object.freeze([]),
   });
   extractMissingWaterOwnerMeshRows(scope, ownerRows, acceptedInput?.ownerEntityKeys ?? []);
-  if (!waterBodiesPresent || views.length === 0) return;
-  const collectVisibleWaterMeshEntities = () => {
-    const entities = new Set<EntityHandle>();
-    for (const body of bodySnapshots) {
-      if (!body.asset.flags.affectsWaterMesh || body.binding.kind !== 'bound') continue;
-      const entity = parseSceneEntityGuid(body.guid);
-      if (entity !== undefined && isLiveVisibleWaterEntity(scope, entity)) entities.add(entity);
-    }
-    return entities;
-  };
-  const waterMeshEntities = collectVisibleWaterMeshEntities();
+  if (!input.bodiesPresent || views.length === 0) return;
+  const waterMeshEntities = new Set<EntityHandle>();
+  for (const key of input.meshEntities()) {
+    const entity = key as EntityHandle;
+    if (isLiveVisibleWaterEntity(scope, entity)) waterMeshEntities.add(entity);
+  }
   if (waterMeshEntities.size === 0) return;
   extractMissingWaterOwnerMeshRows(scope, ownerRows, waterMeshEntities);
-  type SelectedOwnerDraws = {
-    bodyGuid: string;
-    bodyGeneration: number;
-    zoneGuid: string;
-    zoneGeneration: number;
-    targetFormat: 'rgba16float' | 'rgba32float';
-    draws: WaterOwnerMeshDraw[];
-  };
-  type SelectedOwnerViews = Omit<SelectedOwnerDraws, 'draws'> & {
-    readonly views: Map<string, readonly WaterOwnerMeshDraw[]>;
-  };
-  const selectedOwners = new Map<string, SelectedOwnerViews>();
-  const groupPublication = (
-    publication: import('@forgeax/engine-water').WaterZoneMeshPublication,
-    roster: ReadonlySet<string>,
-  ) => {
-    const groups = new Map<string, SelectedOwnerDraws>();
-    for (const bucket of publication.receipt.buckets)
-      for (const draw of bucket.ownerDraws) {
-        if (publication.sourceGenerations[draw.ownerGuid] !== draw.ownerGeneration) continue;
-        const rosterKey = waterOwnerRosterKey(
-          draw.ownerGuid,
-          draw.ownerGeneration,
-          publication.zoneGuid,
-          publication.zoneGeneration,
-          publication.waterInfoFormat,
-        );
-        if (!roster.has(rosterKey)) continue;
-        const owner = groups.get(rosterKey) ?? {
-          bodyGuid: draw.ownerGuid,
-          bodyGeneration: draw.ownerGeneration,
-          zoneGuid: publication.zoneGuid,
-          zoneGeneration: publication.zoneGeneration,
-          targetFormat: publication.waterInfoFormat,
-          draws: [],
-        };
-        owner.draws.push({ materialKey: bucket.materialKey, draw });
-        groups.set(rosterKey, owner);
-      }
-    return groups;
-  };
-  const selectWaterMeshViewOwners = () => {
-    for (const view of views) {
-      const committedPublications: import('@forgeax/engine-water').WaterZoneMeshPublication[] = [];
-      const candidatePublications: import('@forgeax/engine-water').WaterZoneMeshPublication[] = [];
-      const failedZones: Array<{ readonly guid: string; readonly generation: number }> = [];
-      const roster = ownerRostersByView.get(view.viewIdentity) ?? new Set<string>();
-      for (const zone of zones) {
-        const input: WaterMeshViewInput = {
-          viewId: view.viewIdentity,
-          observerM: [
-            view.camera.position[0] ?? 0,
-            view.camera.position[1] ?? 0,
-            view.camera.position[2] ?? 0,
-          ],
-          ...(view.frustumPlanes === undefined ? {} : { frustumPlanes: view.frustumPlanes }),
-        };
-        const built = buildWaterZoneMeshViewForRenderer(
-          water,
-          zone.guid,
-          zone.generation,
-          zone.asset,
-          input,
-        );
-        const committed = waterZoneMeshViewForRenderer(water, zone.guid, view.viewIdentity);
-        if (committed !== undefined) committedPublications.push(committed);
-        if (built.ok) candidatePublications.push(built.value);
-        else failedZones.push({ guid: zone.guid, generation: zone.generation });
-      }
-      const selectedForView = new Map<string, SelectedOwnerDraws>();
-      const committedOwnerKeys = new Set<string>();
-      const committedBodyGuids = new Set<string>();
-      for (const publication of committedPublications)
-        for (const [ownerKey, owner] of groupPublication(publication, roster)) {
-          if (selectedForView.has(ownerKey)) continue;
-          selectedForView.set(ownerKey, owner);
-          committedOwnerKeys.add(ownerKey);
-          committedBodyGuids.add(owner.bodyGuid);
-        }
-      for (const publication of candidatePublications)
-        for (const [ownerKey, owner] of groupPublication(publication, roster)) {
-          if (committedBodyGuids.has(owner.bodyGuid) && !committedOwnerKeys.has(ownerKey)) continue;
-          selectedForView.set(ownerKey, owner);
-        }
-      const selectViewGpuMeshOwners = () => {
-        for (const zone of zones) {
-          if (!zone.asset.gpuMesh) continue;
-          const targetFormat = waterTargetFormat(zone.asset.waterInfo.format);
-          const admittedBodies = bodySnapshots.filter((body) => {
-            const entity = body.instanceEntity ?? parseSceneEntityGuid(body.guid);
-            return (
-              entity !== undefined &&
-              waterMeshEntities.has(entity as EntityHandle) &&
-              roster.has(
-                waterOwnerRosterKey(
-                  body.guid,
-                  body.sceneGeneration,
-                  zone.guid,
-                  zone.generation,
-                  targetFormat,
-                ),
-              )
-            );
-          });
-          const built = buildWaterGpuMeshZone(world.identity, zone, admittedBodies, {
-            identity: view.viewIdentity,
-            position: view.camera.position,
-            farTiles:
-              (
-                candidatePublications.find((p) => p.zoneGuid === zone.guid) ??
-                committedPublications.find((p) => p.zoneGuid === zone.guid)
-              )?.receipt.instances ?? [],
-          });
-          if (!built.ok) {
-            routeWaterPrepError(scope, 'water-gpu-mesh-source', built.error.expected);
-            continue;
-          }
-          const source = built.value;
-          if (source === undefined) continue;
-          const anchor = source.bodies[0];
-          if (anchor === undefined) {
-            routeWaterPrepError(
-              scope,
-              'water-gpu-mesh-source',
-              'a non-empty Water GPU mesh source body roster',
-              'empty body roster',
-            );
-            continue;
-          }
-          const key = waterOwnerRosterKey(
-            anchor.guid,
-            anchor.generation,
-            zone.guid,
-            zone.generation,
-            targetFormat,
-          );
-          selectedForView.set(key, {
-            bodyGuid: anchor.guid,
-            bodyGeneration: anchor.generation,
-            zoneGuid: zone.guid,
-            zoneGeneration: zone.generation,
-            targetFormat,
-            draws: [
-              ...(selectedForView.get(key)?.draws ?? []),
-              ...source.materials.map((materialKey, materialBucket) => ({
-                materialKey,
-                source,
-                gpu: {
-                  zoneKey: source.key,
-                  materialBucket,
-                  viewIndex: 0,
-                  viewCount: 1,
-                  materialCount: source.materials.length,
-                  tileCapacity: source.tileCapacity,
-                  sourceBodies: source.bodies.map((b) => ({
-                    guid: b.guid,
-                    generation: b.generation,
-                  })),
-                },
-              })),
-            ],
-          });
-        }
-      };
-      selectViewGpuMeshOwners();
-      const reportFailedZones = () => {
-        const selectedOwnerGuids = new Set([...selectedForView.values()].map((o) => o.bodyGuid));
-        for (const zone of failedZones)
-          for (const body of bodySnapshots) {
-            if (
-              body.asset.zoneGuid !== zone.guid ||
-              !body.asset.flags.affectsWaterMesh ||
-              body.binding.kind !== 'bound' ||
-              body.binding.zoneGeneration !== zone.generation ||
-              selectedOwnerGuids.has(body.guid)
-            )
-              continue;
-            routeWaterPrepError(
-              scope,
-              'water-mesh-not-ready',
-              'a current or retained generation-qualified WaterMesh publication and matching WaterInfo/wave closure',
-            );
-          }
-      };
-      reportFailedZones();
-      for (const [ownerKey, owner] of selectedForView) {
-        const selected = selectedOwners.get(ownerKey) ?? {
-          bodyGuid: owner.bodyGuid,
-          bodyGeneration: owner.bodyGeneration,
-          zoneGuid: owner.zoneGuid,
-          zoneGeneration: owner.zoneGeneration,
-          targetFormat: owner.targetFormat,
-          views: new Map<string, readonly WaterOwnerMeshDraw[]>(),
-        };
-        selected.views.set(view.viewIdentity, owner.draws);
-        selectedOwners.set(ownerKey, selected);
-      }
-    }
-  };
-  selectWaterMeshViewOwners();
+  const selection = input.select(world.identity, views, waterMeshEntities);
+  for (const failure of selection.failures)
+    routeWaterPrepError(scope, failure.tag, failure.expected, failure.actual);
   const ownerSources = new Map<number, WaterMeshOwnerSource>();
   let retryMaterials = false;
   const acceptedOwners = acceptedInput?.system === water ? acceptedInput.ownerSources : undefined;
   const handleOwnerMaterialFailure = (
-    owner: SelectedOwnerViews,
+    owner: WaterMeshOwnerSelection,
     entity: EntityHandle,
     previousRenderable: RenderableSnapshot | undefined,
     materialFailure: WaterMaterialFailure,
@@ -1803,18 +1391,14 @@ function extractWaterMeshSources(scope: WorldExtraction, water: WaterSystem | un
       const missing = materialFailure.kind === 'missing';
       routeExtractError(
         scope,
-        new GpuDrivenPreparationError(
-          missing ? 'resource-not-ready' : 'material-resolution-failed',
-          {
-            reason: missing ? 'material-resource-missing' : 'material-resolution-failed',
-            owner: 'material',
-            expected: missing
-              ? 'every WaterMesh draw material resolves as a material asset'
-              : 'the WaterMesh material produces a valid renderer snapshot',
-            actual: materialFailure.key,
-            ...(materialFailure.kind === 'invalid' ? { cause: materialFailure.cause } : {}),
-          },
-        ),
+        new WaterMeshSourceUnavailableError({
+          reason: missing ? 'material-resource-missing' : 'material-resolution-failed',
+          expected: missing
+            ? 'every WaterMesh draw material resolves as a material asset'
+            : 'the WaterMesh material produces a valid renderer snapshot',
+          actual: materialFailure.key,
+          ...(materialFailure.kind === 'invalid' ? { cause: materialFailure.cause } : {}),
+        }),
         'water-mesh-material',
       );
     }
@@ -1830,17 +1414,19 @@ function extractWaterMeshSources(scope: WorldExtraction, water: WaterSystem | un
         ...retained,
         source: {
           ...retained.source,
-          views: retained.source.views.filter((view) => owner.views.has(view.viewIdentity)),
+          views: retained.source.views.filter((view) =>
+            owner.viewIdentities.includes(view.viewIdentity),
+          ),
         },
       };
       ownerSources.set(entity, retainedSource);
       ownerRows.replace(composeWaterMeshOwnerRow(scope, retainedSource, previousRenderable));
     }
   };
-  const publishOwner = (owner: SelectedOwnerViews) => {
+  const publishOwner = (owner: WaterMeshOwnerSelection) => {
     const ownerGuid = owner.bodyGuid;
-    const entity = parseSceneEntityGuid(ownerGuid);
-    if (entity === undefined || !isLiveVisibleWaterEntity(scope, entity)) return;
+    const entity = owner.entity as EntityHandle;
+    if (!isLiveVisibleWaterEntity(scope, entity)) return;
     const worldIdentity = world.identity;
     const previousRenderable = ownerSources.has(entity) ? undefined : ownerRows.read(entity);
     const waterMaterialResources: MaterialResource[] = [];
@@ -1848,18 +1434,15 @@ function extractWaterMeshSources(scope: WorldExtraction, water: WaterSystem | un
     const pendingMaterialSources = new Map<number, number>();
     const sourceViews: NonNullable<RenderableSnapshot['waterMeshSource']>['views'][number][] = [];
     let materialFailure: WaterMaterialFailure | undefined;
-    const orderedOwnerViews = [...owner.views].sort(([left], [right]) =>
-      left < right ? -1 : left > right ? 1 : 0,
-    );
-    for (const [viewIdentity, viewDraws] of orderedOwnerViews) {
+    for (const viewIdentity of owner.viewIdentities) {
       const sourceDraws: WaterSourceDraw[] = [];
-      for (const selection of viewDraws) {
+      for (const selection of owner.draws(viewIdentity)) {
         const resolvedMat = resolveWaterDrawMaterialIndex(
           scope,
           water,
           ownerGuid,
           owner.bodyGeneration,
-          selection.materialKey,
+          selection.materialGuid,
           materialWorld,
           waterMaterialCache,
           ownerSources,
@@ -1872,36 +1455,27 @@ function extractWaterMeshSources(scope: WorldExtraction, water: WaterSystem | un
           materialFailure = resolvedMat.failure;
           break;
         }
-        const draw = 'draw' in selection ? selection.draw : undefined;
-        const transitions = draw === undefined ? undefined : waterDrawTransitions(draw);
         try {
           const candidate = waterMaterialResources[resolvedMat.index]?.snapshot;
           if (candidate === undefined) throw new Error('Water material source is unavailable');
           const transitionBodySources =
-            'gpu' in selection
-              ? selection.gpu.sourceBodies
-              : (transitions ?? []).map((t) => ({
-                  guid: t.bodyGuid,
-                  generation: t.bodyGeneration,
-                }));
+            selection.gpu?.sourceBodies ??
+            selection.transitionTargets.map((t) => ({
+              guid: t.bodyGuid,
+              generation: t.bodyGeneration,
+            }));
           requireWaterBodyBakedSources(
             water,
             [{ guid: ownerGuid, generation: owner.bodyGeneration }, ...transitionBodySources],
             Object.values(candidate.materialProgramInputs ?? {}),
           );
         } catch (cause) {
-          materialFailure = { kind: 'invalid', key: selection.materialKey, cause };
+          materialFailure = { kind: 'invalid', key: selection.materialGuid, cause };
           break;
         }
-        const sourceDraw = buildWaterSourceDraw(
-          selection,
-          worldIdentity,
-          owner,
-          viewIdentity,
-          resolvedMat.index,
-          transitions,
+        sourceDraws.push(
+          waterSourceDraw(selection, worldIdentity, owner, viewIdentity, resolvedMat.index),
         );
-        if (sourceDraw !== undefined) sourceDraws.push(sourceDraw);
       }
       if (materialFailure !== undefined) break;
       sourceViews.push(Object.freeze({ viewIdentity, draws: Object.freeze(sourceDraws) }));
@@ -1934,30 +1508,15 @@ function extractWaterMeshSources(scope: WorldExtraction, water: WaterSystem | un
     ownerSources.set(entity, ownerSource);
     ownerRows.replace(composeWaterMeshOwnerRow(scope, ownerSource, previousRenderable));
   };
-  for (const owner of selectedOwners.values()) publishOwner(owner);
+  for (const owner of selection.owners) publishOwner(owner);
   const restoreUnreplacedWaterMeshOwners = () => {
     for (const entity of waterMeshEntities) {
       if (ownerSources.has(entity)) continue;
-      const bodyGuid = `scene-entity:${entity}`;
-      const body = bodySnapshots.find((s) => s.guid === bodyGuid && s.binding.kind === 'bound');
-      const binding = body?.binding;
-      if (body === undefined || binding?.kind !== 'bound') continue;
-      const zone = zones.find(
-        (s) => s.guid === binding.zoneGuid && s.generation === binding.zoneGeneration,
-      );
-      if (zone === undefined) continue;
+      const owner = input.boundOwner(entity, world.identity);
+      if (owner === undefined) continue;
       const ownerSource: WaterMeshOwnerSource = Object.freeze({
         entityKey: entity,
-        source: Object.freeze({
-          guid: body.guid,
-          generation: body.sceneGeneration,
-          worldIdentity: world.identity,
-          zoneGuid: binding.zoneGuid,
-          zoneGeneration: binding.zoneGeneration,
-          targetFormat: waterTargetFormat(zone.asset.waterInfo.format),
-          materialStartIndex: 0,
-          views: Object.freeze([]),
-        }),
+        source: Object.freeze({ ...owner, materialStartIndex: 0, views: Object.freeze([]) }),
         materials: Object.freeze([]),
       });
       ownerSources.set(entity, ownerSource);
@@ -2015,7 +1574,10 @@ function extractMeshRendererRow(
   read: MeshRendererRowRead,
 ): void {
   if (!read.load(scope, entity)) return;
-  if (!read.authorVisible) scope.explicitlyHidden.add(entity);
+  if (!read.authorVisible) {
+    scope.explicitlyHidden.add(entity);
+    clearExtractSlotDiagnostic(scope, entity);
+  }
   if (!read.authorVisible && !scope.context.retainHidden) return;
   // A scalar shared<T> field uses slot 0 as the schema-level unbound
   // sentinel. An entity carrying an unbound MeshFilter is not a renderable
@@ -2033,10 +1595,37 @@ function extractMeshRendererRow(
   const bindings = resolveEntityMaterialBindings(scope, read, materialsView);
   if (bindings === undefined) return;
   const lane = materialLaneFor(scope, read, bindings.mesh);
-  const primary = resolvePrimaryMaterial(scope, read, lane, bindings, pending);
-  if (primary === undefined) return;
+  const primaryRes = resolvePrimaryMaterial(scope, read, lane, bindings, pending);
+  if (primaryRes === undefined) return;
+  if (primaryRes === 'slot-failed') {
+    if (!read.isRenderable || bindings.handles.length <= 1 || read.preparationMesh !== undefined) {
+      pending.length = 0;
+      return;
+    }
+    const failedSlots = new Set<number>([0]);
+    publishRenderable(
+      scope,
+      read,
+      {
+        view: materialsView,
+        bindings,
+        lane,
+        primary: { snapshot: inertFailedSlotSnapshot(bindings.handles[0] ?? 0) },
+        primarySlotFailed: true,
+        failedSlots,
+      },
+      pending,
+    );
+    return;
+  }
+  clearExtractSlotDiagnostic(scope, entity, 0);
   if (read.isRenderable)
-    publishRenderable(scope, read, { view: materialsView, bindings, lane, primary }, pending);
+    publishRenderable(
+      scope,
+      read,
+      { view: materialsView, bindings, lane, primary: primaryRes },
+      pending,
+    );
 }
 
 function admitChannelMask(
@@ -2176,7 +1765,97 @@ interface EntityMaterials {
   readonly view: Uint32Array | undefined;
   readonly bindings: EntityMaterialBindings;
   readonly lane: MaterialLane;
-  readonly primary: MaterialSelection;
+  primary: MaterialSelection;
+  readonly primarySlotFailed?: boolean;
+  readonly failedSlots?: Set<number>;
+}
+
+const extractSlotDiagnostics = new WeakMap<MaterialSnapshotContexts, Map<string, string>>();
+
+function extractSlotDiagMap(scope: WorldExtraction): Map<string, string> {
+  let map = extractSlotDiagnostics.get(scope.context.materialSnapshotContexts);
+  if (map === undefined) {
+    map = new Map();
+    extractSlotDiagnostics.set(scope.context.materialSnapshotContexts, map);
+  }
+  return map;
+}
+
+function clearExtractSlotDiagnostic(
+  scope: WorldExtraction,
+  entity: EntityHandle,
+  slot?: number,
+): void {
+  const map = extractSlotDiagnostics.get(scope.context.materialSnapshotContexts);
+  if (map === undefined || map.size === 0) return;
+  if (slot !== undefined) {
+    map.delete(`${entity as number}:${slot}`);
+    return;
+  }
+  const prefix = `${entity as number}:`;
+  for (const k of map.keys()) if (k.startsWith(prefix)) map.delete(k);
+}
+
+function recordAndRouteMissingMaterialSlot(
+  scope: WorldExtraction,
+  read: MeshRendererRowRead,
+  lane: MaterialLane,
+  slot: number,
+  handle: number,
+  error: unknown,
+): void {
+  scope.failedMaterialSlots.push({
+    entity: read.entity as number,
+    slot,
+    materialHandle: handle,
+  });
+  if (!read.authorVisible || read.preparePipelines) {
+    clearExtractSlotDiagnostic(scope, read.entity, slot);
+    return;
+  }
+  const assets = scope.assets;
+  const revRes = assets?.revision(handle as AssetHandle<'material'>);
+  const rev = revRes?.ok ? revRes.value : 0;
+  const ctx = lane.materialContext;
+  const sig = `${handle}:${rev}:${ctx?.backend ?? ''}:${ctx?.capability ?? ''}:${lane.geometry}:${lane.vertexColorAvailable ? 1 : 0}`;
+  const map = extractSlotDiagMap(scope);
+  const slotKey = `${read.entity as number}:${slot}`;
+  if (map.get(slotKey) === sig) return;
+  map.set(slotKey, sig);
+  const base = error as Error & {
+    readonly code?: string;
+    readonly expected?: string;
+    readonly hint?: string;
+    readonly detail?: Readonly<Record<string, unknown>>;
+  };
+  const baseDetail = (base.detail ?? {}) as Readonly<Record<string, unknown>>;
+  const guid =
+    (typeof baseDetail.guid === 'string' ? baseDetail.guid : undefined) ??
+    assets?.guidOf?.(handle as AssetHandle<'material'>);
+  const pass = typeof baseDetail.pass === 'string' ? baseDetail.pass : 'forward';
+  const errContext = (baseDetail.context as MaterialCookRasterContext | undefined) ?? ctx;
+  const enriched = Object.assign(new Error(base.message), {
+    code: 'material-specialization-not-cooked' as const,
+    expected: base.expected ?? 'exactly one program for the selected Pass and renderer context',
+    hint: base.hint ?? 'cook the required context before rendering this material',
+    retryable: false,
+    detail: Object.freeze({
+      ...baseDetail,
+      entity: read.entity,
+      slot,
+      materialHandle: handle,
+      ...(guid === undefined ? {} : { materialGuid: guid, guid }),
+      pass,
+      ...(errContext === undefined ? {} : { context: errContext }),
+      ...(ctx === undefined ? {} : { requestedContext: ctx }),
+    }),
+  });
+  if (typeof base.stack === 'string') enriched.stack = base.stack;
+  routeExtractError(scope, enriched, 'material-specialization-not-cooked');
+}
+
+function inertFailedSlotSnapshot(handle: number): MaterialSnapshot {
+  return { ...defaultMaterialSnapshot(handle), passes: [] };
 }
 
 type MaterialSelection = Pick<MaterialSnapshotCacheEntry, 'snapshot' | 'programSelections'>;
@@ -2376,7 +2055,7 @@ function resolvePrimaryMaterial(
   lane: MaterialLane,
   bindings: EntityMaterialBindings,
   pending: DispatchEntry[],
-): MaterialSelection | undefined {
+): MaterialSelection | 'slot-failed' | undefined {
   const handle = bindings.handles[0] ?? 0;
   const cached = handle !== 0 ? lane.cache.get(handle) : undefined;
   if (cached !== undefined) return adoptCachedMaterial(scope, read, cached, handle, pending);
@@ -2429,6 +2108,28 @@ function adoptCachedMaterial(
   return entry;
 }
 
+/** MeshRenderer only consumes surface-domain (or legacy unclassified) materials. */
+function admitMeshRendererMaterialDomain(
+  scope: WorldExtraction,
+  read: MeshRendererRowRead,
+  handle: number,
+  material: MaterialAsset,
+): boolean {
+  if (material.domain === undefined || material.domain === 'surface') return true;
+  routeExtractError(
+    scope,
+    new MaterialDomainMismatchError({
+      entity: read.entity,
+      materialHandle: handle,
+      consumer: 'MeshRenderer',
+      expectedDomains: ['surface'],
+      actualDomain: material.domain,
+    }),
+    'material-domain-mismatch',
+  );
+  return false;
+}
+
 /** Programs and values come from the same accepted runtime material. */
 function resolveFreshMaterial(
   scope: WorldExtraction,
@@ -2438,7 +2139,7 @@ function resolveFreshMaterial(
   assets: AssetRegistry,
   mesh: MeshDrawDescription | undefined,
   pending: DispatchEntry[],
-): MaterialSelection | undefined {
+): MaterialSelection | 'slot-failed' | undefined {
   const resolved = runtimeAssets(scope.world.assets).resolveAsset(
     handle as AssetHandle<'material'>,
   );
@@ -2458,6 +2159,7 @@ function resolveFreshMaterial(
   }
   const material = resolved.value;
   if (material.kind !== 'material') return { snapshot: defaultMaterialSnapshot(handle) };
+  if (!admitMeshRendererMaterialDomain(scope, read, handle, material)) return undefined;
   let programs: MaterialRasterPrograms;
   try {
     programs = captureMaterialRasterPrograms(
@@ -2470,6 +2172,10 @@ function resolveFreshMaterial(
   } catch (error) {
     if (rejectsUncookedSkinProgram(scope, read.entity, material, assets, lane, mesh, error))
       return undefined;
+    if (scope.context.isolateMaterialSlotFailures && isMissingMaterialProgram(error)) {
+      recordAndRouteMissingMaterialSlot(scope, read, lane, 0, handle, error);
+      return 'slot-failed';
+    }
     throw error;
   }
   const world = worldRenderResources(scope.world);
@@ -2611,7 +2317,7 @@ function publishRenderable(
   materials: EntityMaterials,
   pending: DispatchEntry[],
 ): void {
-  if ((materials.bindings.handles[0] ?? 0) === 0)
+  if (!materials.primarySlotFailed && (materials.bindings.handles[0] ?? 0) === 0)
     stageDefaultMaterialDispatch(scope, read, pending);
   const skinBinding = resolveSkinBinding(scope, read);
   if (skinBinding === false) return;
@@ -2635,8 +2341,12 @@ function publishRenderable(
         | undefined)
     : readPresentationWorldMatrix(scope.world, read.entity);
   if (worldView === undefined) return;
+  const submeshMaterials = resolveSubmeshMaterials(scope, read, materials);
+  if (submeshMaterials === undefined) {
+    pending.length = 0;
+    return;
+  }
   const transform = scope.poses.capture(worldView);
-  const submeshMaterials = resolveSubmeshMaterials(scope, materials);
   // Without authored ShadowParticipation, a mesh whose every material blends
   // (transparent, additive) casts no shadow, like Three.js castShadow=false.
   if (
@@ -2790,22 +2500,72 @@ function resolveLaneMaterialSnapshot(
  * feat-20260608 M5 amend / w11-a: per-submesh `materials[]` aligned 1-1 with
  * `MeshAsset.submeshes[]`; slot 0 is the entity-level snapshot.
  */
+function admitSubmeshSlotMaterialDomain(
+  scope: WorldExtraction,
+  read: MeshRendererRowRead,
+  handle: number,
+): boolean {
+  if (handle === 0) return true;
+  const assetRes = runtimeAssets(scope.world.assets).resolveAsset(
+    handle as AssetHandle<'material'>,
+  );
+  if (!assetRes.ok || assetRes.value.kind !== 'material') return true;
+  return admitMeshRendererMaterialDomain(scope, read, handle, assetRes.value);
+}
+
+function resolveSingleSubmeshSlot(
+  scope: WorldExtraction,
+  read: MeshRendererRowRead,
+  materials: EntityMaterials,
+  assets: NonNullable<WorldExtraction['assets']>,
+  index: number,
+  promotePrimary: boolean,
+): { readonly kind: 'ok' | 'failed'; readonly snapshot: MaterialSnapshot } | undefined {
+  const handle = materials.bindings.handles[index] ?? 0;
+  const lane = materials.lane;
+  const cached = lane.cache.get(handle);
+  if (cached !== undefined) {
+    clearExtractSlotDiagnostic(scope, read.entity, index);
+    if (promotePrimary) materials.primary = cached;
+    return { kind: 'ok', snapshot: cached.snapshot };
+  }
+  if (!admitSubmeshSlotMaterialDomain(scope, read, handle)) return undefined;
+  try {
+    const snap = resolveLaneMaterialSnapshot(scope, lane, assets, handle);
+    clearExtractSlotDiagnostic(scope, read.entity, index);
+    if (promotePrimary) materials.primary = lane.cache.get(handle) ?? { snapshot: snap };
+    return { kind: 'ok', snapshot: snap };
+  } catch (error) {
+    if (!scope.context.isolateMaterialSlotFailures || !isMissingMaterialProgram(error)) {
+      throw error;
+    }
+    if (read.preparationMesh !== undefined) return undefined;
+    recordAndRouteMissingMaterialSlot(scope, read, lane, index, handle, error);
+    const failedSlots = materials.failedSlots ?? new Set<number>();
+    failedSlots.add(index);
+    (materials as { failedSlots?: Set<number> }).failedSlots = failedSlots;
+    return { kind: 'failed', snapshot: inertFailedSlotSnapshot(handle) };
+  }
+}
+
 function resolveSubmeshMaterials(
   scope: WorldExtraction,
+  read: MeshRendererRowRead,
   materials: EntityMaterials,
-): MaterialSnapshot[] {
+): MaterialSnapshot[] | undefined {
   const resolved: MaterialSnapshot[] = [materials.primary.snapshot];
   const assets = scope.assets;
-  if (assets == null) return resolved;
+  if (assets == null) return materials.primarySlotFailed ? undefined : resolved;
   const { handles } = materials.bindings;
-  const lane = materials.lane;
+  let validCount = materials.primarySlotFailed ? 0 : 1;
   for (let index = 1; index < handles.length; index += 1) {
-    const handle = handles[index] ?? 0;
-    resolved.push(
-      lane.cache.get(handle)?.snapshot ?? resolveLaneMaterialSnapshot(scope, lane, assets, handle),
-    );
+    const promotePrimary = materials.primarySlotFailed === true && validCount === 0;
+    const slotRes = resolveSingleSubmeshSlot(scope, read, materials, assets, index, promotePrimary);
+    if (slotRes === undefined) return undefined;
+    resolved.push(slotRes.snapshot);
+    if (slotRes.kind === 'ok') validCount += 1;
   }
-  return resolved;
+  return validCount === 0 ? undefined : resolved;
 }
 
 function stageSubmeshDispatch(
@@ -2819,9 +2579,11 @@ function stageSubmeshDispatch(
   const { handles } = materials.bindings;
   const lane = materials.lane;
   const primaryHandle = handles[0] ?? 0;
+  const primaryFailed = materials.primarySlotFailed === true;
   for (let index = 1; index < handles.length; index += 1) {
+    if (materials.failedSlots?.has(index) === true) continue;
     const handle = handles[index] ?? 0;
-    if (handle === primaryHandle) continue;
+    if (!primaryFailed && handle === primaryHandle) continue;
     const entry =
       lane.cache.get(handle) ??
       readPersistentMaterialSnapshot(lane.persistent, handle, worldRenderResources(scope.world));
@@ -2857,15 +2619,15 @@ function resolveRenderableGeometry(
   const morph = cpuMesh === undefined ? undefined : morphSnapshotFor(cpuMesh, read.morphWeights);
   const surface = read.layout?.cloth
     ? scope.world.get(read.entity, Cloth)
-    : read.layout?.softBody
-      ? scope.world.get(read.entity, SoftBody)
+    : read.layout?.flesh
+      ? scope.world.get(read.entity, Flesh)
       : undefined;
   const controlPose =
     surface?.ok &&
     surface.value.poseRevision === runtimeAssets(scope.world.assets).revisionOf(surface.value.asset)
       ? read.layout?.cloth
         ? scope.worldInternal._getArrayView(read.entity, Cloth, 'positions')
-        : scope.worldInternal._getArrayView(read.entity, SoftBody, 'positions')
+        : scope.worldInternal._getArrayView(read.entity, Flesh, 'positions')
       : undefined;
   const localAabb = controlPose?.length
     ? new Float32Array(box3.fromPositions(box3.create(), controlPose))
@@ -3055,14 +2817,6 @@ function composeRenderable(
     ? scope.world.get(read.entity, GpuMeshVertexSource)
     : undefined;
   return {
-    ...(read.layout?.cloth || read.layout?.softBody
-      ? {
-          gpuVertexSource: {
-            feature: read.layout.cloth ? CLOTH_FEATURE : SOFT_BODY_FEATURE,
-            resource: deformationResource(scope.world.identity, read.entity),
-          },
-        }
-      : {}),
     ...(gpuVertex?.ok
       ? {
           gpuVertexSource: { feature: gpuVertex.value.feature, resource: gpuVertex.value.resource },
@@ -3096,7 +2850,7 @@ function composeRenderable(
     materialOverrides: captureEntityMaterialOverrides(scope, materials),
     materialBindingDiagnostics: materials.bindings.diagnostics,
     entityKey: read.entity,
-    ...renderableAttachments(scope, read, materials, submeshMaterials, geometry, skinBinding),
+    ...renderableAttachments(scope, read, materials, geometry, skinBinding),
   };
 }
 
@@ -3110,9 +2864,16 @@ function captureEntityMaterialOverrides(
       if (handle === 0 || assets == null) return undefined;
       const current = runtimeAssets(world.assets).resolveAsset(handle);
       if (!current.ok || current.value.kind !== 'material') return undefined;
-      return MaterialResource.from(
-        resolveLaneMaterialSnapshot(scope, materials.lane, assets, handle),
-      );
+      try {
+        return MaterialResource.from(
+          resolveLaneMaterialSnapshot(scope, materials.lane, assets, handle),
+        );
+      } catch (error) {
+        if (scope.context.isolateMaterialSlotFailures && isMissingMaterialProgram(error)) {
+          return undefined;
+        }
+        throw error;
+      }
     }),
   );
 }
@@ -3121,7 +2882,6 @@ function renderableAttachments(
   scope: WorldExtraction,
   read: MeshRendererRowRead,
   materials: EntityMaterials,
-  submeshMaterials: readonly MaterialSnapshot[],
   geometry: RenderableGeometry,
   skinBinding: SkinBindingInput | undefined,
 ): Pick<
@@ -3133,43 +2893,15 @@ function renderableAttachments(
   | 'instances'
   | 'spriteInstances'
   | 'pointsLines'
-  | 'gpuDrivenDraws'
   | 'waterOwner'
 > {
   const pointsLines = pointsLinesSnapshotOf(read, materials, geometry);
-  const water = scope.world.hasResource(WATER_SYSTEM_RESOURCE)
-    ? scope.world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE)
-    : undefined;
-  const body = read.layout?.water ? water?.snapshot(`scene-entity:${read.entity}`) : undefined;
-  const binding = body?.binding;
-  const zone =
-    binding?.kind === 'bound'
-      ? water
-          ?.zoneSnapshots()
-          .find(
-            (zone) => zone.guid === binding.zoneGuid && zone.generation === binding.zoneGeneration,
-          )
+  const waterOwner =
+    read.layout?.water && scope.world.hasResource(WaterRenderSource)
+      ? scope.world.getResource(WaterRenderSource).materialOwner(read.entity, scope.world.identity)
       : undefined;
   return {
-    ...(body === undefined || body.asset.flags.affectsWaterMesh
-      ? {}
-      : {
-          waterOwner: ownWaterMaterialOwner({
-            guid: body.guid,
-            generation: body.sceneGeneration,
-            worldIdentity: scope.world.identity,
-            zoneGeneration: binding?.kind === 'bound' ? binding.zoneGeneration : 0,
-            ...(zone === undefined
-              ? {}
-              : {
-                  zoneGuid: zone.guid,
-                  targetFormat:
-                    zone.asset.waterInfo.format === 'rgba32f'
-                      ? ('rgba32float' as const)
-                      : ('rgba16float' as const),
-                }),
-          }),
-        }),
+    ...(waterOwner === undefined ? {} : { waterOwner: Object.freeze(waterOwner) }),
     ...(read.authorVisible ? {} : { authorVisible: false }),
     ...(skinBinding === undefined ? {} : { skinBinding }),
     ...(read.layout?.capsuleShadow ? { capsuleShadowRequested: true as const } : {}),
@@ -3179,17 +2911,6 @@ function renderableAttachments(
       ? { spriteInstances: geometry.spriteInstances }
       : {}),
     ...(pointsLines !== undefined ? { pointsLines } : {}),
-    ...gpuDrivenRenderableFields(
-      scope,
-      pointsLines !== undefined ||
-        read.layout?.cloth === true ||
-        read.layout?.softBody === true ||
-        read.layout?.gpuVertex === true,
-      materials,
-      submeshMaterials,
-      geometry,
-      skinBinding,
-    ),
   };
 }
 
@@ -3213,55 +2934,6 @@ function pointsLinesSnapshotOf(
     viewport: { width: 0, height: 0, dpr: 1 },
     projection: identityProjection(),
   };
-}
-
-function gpuDrivenRenderableFields(
-  scope: WorldExtraction,
-  usesDirectGeometry: boolean,
-  materials: EntityMaterials,
-  submeshMaterials: readonly MaterialSnapshot[],
-  geometry: RenderableGeometry,
-  skinBinding: SkinBindingInput | undefined,
-): Pick<RenderableSnapshot, 'gpuDrivenDraws'> | undefined {
-  // Dynamic vertex streams are bound by their direct draw owner.
-  if (usesDirectGeometry) return undefined;
-  const { lods } = geometry;
-  const getMaterialShaderArtifact = scope.context.getMaterialShaderArtifact;
-  const gpuDrivenDraws = buildGpuDrivenDraws({
-    mesh: materials.bindings.mesh,
-    materials: submeshMaterials,
-    fallbackMaterial: materials.primary.snapshot,
-    deformation: skinBinding === undefined ? 'rigid' : 'skin',
-    ...(getMaterialShaderArtifact === undefined
-      ? {}
-      : {
-          getMaterialShaderArtifact: (id, request) =>
-            scope.assets?.shaderRegistry.isSourceBackedMaterialArtifact(id) === true
-              ? materialRasterSourceFacts(scope.assets.shaderRegistry, id, request)
-              : getMaterialShaderArtifact(id, request),
-        }),
-    ...(lods === undefined
-      ? {}
-      : {
-          lodMeshes: lods.map((lod) => {
-            const handle =
-              typeof lod.mesh === 'number'
-                ? lod.mesh
-                : worldRenderResources(scope.world).handleForGuid(AssetGuid.format(lod.mesh));
-            if (handle === undefined) return undefined;
-            const lower = runtimeAssets(scope.world.assets).meshDraw(handle);
-            return lower.ok ? lower.value : undefined;
-          }),
-        }),
-  });
-  for (const draw of gpuDrivenDraws) {
-    if (draw.preparationError === undefined) continue;
-    scope.worldInternal._routeError(draw.preparationError, {
-      severity: Severity.Error,
-      systemName: `RenderSystem.extract (gpu-driven-preparation:${draw.preparationError.code})`,
-    });
-  }
-  return gpuDrivenDraws.length > 0 ? { gpuDrivenDraws } : undefined;
 }
 
 function filterShadowCasterDispatch(pending: DispatchEntry[], keepShadow: boolean): void {

@@ -8,7 +8,6 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine-render';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { createApp } from '../browser';
@@ -19,7 +18,6 @@ it('presents 60 real WebGL2 frames with the portable histogram exposure plan', {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
   document.body.append(canvas);
-  await wgpu.ensureReady();
   let completed = 0;
   let resolveReady!: () => void;
   let rejectReady!: (error: unknown) => void;
@@ -34,7 +32,7 @@ it('presents 60 real WebGL2 frames with the portable histogram exposure plan', {
   canvas.addEventListener('forgeax:frame-completed', observe);
   const created = await createApp(
     canvas,
-    { rhi: wgpu.rhi },
+    { renderBackend: 'webgl2' },
     {
       shaderManifestUrl: '/shaders/manifest.json',
     },
@@ -84,12 +82,12 @@ it('presents 60 real WebGL2 frames with the portable histogram exposure plan', {
       // Numeric exposure stays on the GPU; inspection never invents a CPU estimate.
       actual: null,
       actualState: 'gpu-resident',
-      cost: { histogramBytes: 1024, passCount: 5, physicalPassCount: 5 },
+      cost: { histogramBytes: 1024, passCount: 4, physicalPassCount: 4 },
       receipt: { committed: true },
     });
     expect(output.autoExposure?.recentFailure).toBeUndefined();
     expect(output.graphPassNames.filter((name) => name.startsWith('auto-exposure-'))).toHaveLength(
-      5,
+      4,
     );
     expect(app.lastError).toBeUndefined();
   } finally {
@@ -107,10 +105,9 @@ it('completes hidden WebGL2 preparation through the direct Unlit shadow path', {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
   document.body.append(canvas);
-  await wgpu.ensureReady();
   const created = await createApp(
     canvas,
-    { rhi: wgpu.rhi },
+    { renderBackend: 'webgl2' },
     {
       shaderManifestUrl: '/shaders/manifest.json',
     },

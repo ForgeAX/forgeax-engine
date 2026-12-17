@@ -1,8 +1,13 @@
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { buildNativeInstaller, nativeInstallerSource, planNativePackage } from '../native-package';
+import {
+  buildNativeInstaller,
+  nativeInstallerSource,
+  planNativePackage,
+  stageWindowsPackageIcon,
+} from '../native-package';
 
 const project = {
   root: resolve('fixtures/game'),
@@ -33,7 +38,64 @@ it('keeps the installation identity across upgrades and separates channels', () 
   expect(plan().productCode).toBe(original.productCode);
   expect(preview.upgradeCode).not.toBe(original.upgradeCode);
   expect(preview.shortcutName).not.toBe(original.shortcutName);
-  expect(nativeInstallerSource(original)).toContain('Manufacturer="ForgeaX &amp; Friends"');
+  const wxs = nativeInstallerSource(original);
+  expect(wxs).toContain('Manufacturer="ForgeaX &amp; Friends"');
+  expect(wxs).toContain('<Icon Id="GameIcon.ico" SourceFile="Game.ico" />');
+  expect(wxs).toContain('<Property Id="ARPPRODUCTICON" Value="GameIcon.ico" />');
+  expect(wxs).toContain('Icon="GameIcon.ico"');
+});
+
+it('plans portable Windows native bundles without WiX/runtime flags and validates custom icons', () => {
+  const portable = planNativePackage(project, {
+    format: 'native',
+    platform: 'windows',
+    portable: true,
+  });
+  expect(portable.ok).toBe(true);
+  if (portable.ok) {
+    expect(portable.value.portable).toBe(true);
+    expect(portable.value.publisher).toBe('ForgeaX');
+    expect(portable.value.executableName).toBe('Game & Demo.exe');
+    expect(portable.value.nodeDist).toBeUndefined();
+    expect(portable.value.vcRuntime).toBeUndefined();
+    expect(portable.value.output.endsWith('.msi')).toBe(false);
+  }
+  expect(
+    planNativePackage(project, {
+      format: 'native',
+      platform: 'windows',
+      portable: true,
+      output: 'release/game.msi',
+    }),
+  ).toMatchObject({ ok: false, error: { code: 'native-package-output-invalid' } });
+  expect(
+    planNativePackage(project, {
+      format: 'native',
+      platform: 'windows',
+      portable: true,
+      icon: 'assets/logo.png',
+    }),
+  ).toMatchObject({ ok: false, error: { code: 'native-package-icon-invalid' } });
+});
+
+it('stages the official default ForgeAX multi-size .ico and rejects corrupt custom icons', async () => {
+  const stage = await mkdtemp(resolve(tmpdir(), 'forgeax-win-icon-'));
+  try {
+    const staged = await stageWindowsPackageIcon(stage, undefined);
+    expect(staged.source).toBe('engine-default');
+    const bytes = await readFile(staged.path);
+    expect(bytes.readUInt16LE(0)).toBe(0);
+    expect(bytes.readUInt16LE(2)).toBe(1);
+    expect(bytes.readUInt16LE(4)).toBe(6);
+
+    const corrupt = resolve(stage, 'bad.ico');
+    await writeFile(corrupt, 'not-an-ico');
+    await expect(stageWindowsPackageIcon(stage, corrupt)).rejects.toThrow(
+      /Invalid Windows \.ico icon file/,
+    );
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
 });
 
 it('rejects incompatible targets, empty signing inputs, and in-dist output', () => {

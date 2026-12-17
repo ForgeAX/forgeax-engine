@@ -1,6 +1,6 @@
 import type { Tuple3 } from '../../geom';
 import { type NurbsSurface, nurbs } from '../../nurbs';
-import type { NamedSurface } from '../../surface-quality';
+import type { NamedSurface } from '../../surface-analysis';
 
 const crownX = (x: number) => 0.02 * (1 - ((x - 0.3) / 0.3) * ((x - 0.3) / 0.3));
 const crownY = (y: number) => 0.012 * (1 - ((y - 0.2) / 0.2) * ((y - 0.2) / 0.2));

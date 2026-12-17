@@ -1,12 +1,12 @@
 // Row 4: marched NURBS x quadric and NURBS x plane section chains, with the stitcher's end reasons drawn as colored
 // markers (boundary / junction / gap-over-tol / open). Every branch comes from `intersectFaces` (the SSI marcher) and
 // is joined by `joinBranches` with the marcher's stop reasons, so a branch that leaves its face reads as `boundary`.
-import { loft } from '../../src/brep/loft.ts';
-import { type JoinBranch, joinBranches } from '../../src/brep/query/stitch.ts';
-import { intersectFaces } from '../../src/brep/ssi/intersect-faces.ts';
-import type { SsiBranch, SsiFace } from '../../src/brep/ssi/types.ts';
+import { loft } from '../../src/brep/build.ts';
+import { type JoinBranch, joinBranches } from '../../src/brep/__tests__/helpers/stitch';
+import { intersectFaces } from '../../src/brep/ssi.ts';
+import type { SsiBranch, SsiFace } from '../../src/brep/ssi.ts';
 import { makeFrame, surfacePoint } from '../../src/brep/surfaces.ts';
-import { sweep } from '../../src/brep/sweep.ts';
+import { sweep } from '../../src/brep/build.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
 import type { Shape, Surface } from '../../src/brep/types.ts';
 import { cos, sin } from '../../src/dmath.ts';

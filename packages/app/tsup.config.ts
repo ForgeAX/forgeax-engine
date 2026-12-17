@@ -8,22 +8,24 @@ export default defineConfig({
   // and error classes. Separate entry bundles would duplicate those owners.
   splitting: true,
   entry: {
+    'texture-view': 'src/texture-view.ts',
+    'workspace-entry': 'src/workspace-entry.ts',
     index: 'src/index.ts',
     configuration: 'src/configuration.ts',
     internal: 'src/internal.ts',
     browser: 'src/browser.ts',
     'host-adapter': 'src/host-adapter.ts',
+    'world-cook': 'src/world-cook.ts',
     'engine-worker-runtime': 'src/execution/engine-worker-entry.ts',
     'render-worker-runtime': 'src/execution/render-worker-entry.ts',
     'task-worker-runtime': 'src/execution/task-worker-runtime.ts',
   },
   external: [
+    '@forgeax/engine-assets-runtime',
     // Keep the renderer package boundary intact. The app shell must not inline
-    // runtime -> rhi-wgpu -> engine-wgpu-wasm, because the wasm owner resolves
+    // runtime -> render-kernel -> engine-render-wasm, because the wasm owner resolves
     // its sibling `pkg/` asset relative to its own dist entry.
     '@forgeax/engine-runtime',
-    '@forgeax/engine-rhi-webgpu',
-    '@forgeax/engine-rhi-wgpu',
     // @forgeax/engine-rhi-debug is isolated behind the optional host-adapter
     // entry. Its barrel carries Node.js built-in imports (fs, path, crypto)
     // that are unavailable in browser/neutral platform builds. Marking it as

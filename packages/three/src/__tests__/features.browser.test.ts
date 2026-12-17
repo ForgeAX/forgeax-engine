@@ -137,7 +137,7 @@ it.each([THREE.SRGBColorSpace])('updates paused video frames in %s through sourc
         texture.needsUpdate = true;
       }
       await renderer.renderAsync(scene, camera);
-      await readyFrames(renderer, scene, camera, phase === 'initial' ? 60 : 1);
+      await readyFrames(renderer, scene, camera, phase === 'initial' ? 60 : 4);
       const capture = await renderer.captureFrame(scene, camera),
         reference = await renderReference(scene, camera);
       await saveBrowserEvidence(`video-${colorSpace || 'raw'}-${phase}`, capture, reference);

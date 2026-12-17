@@ -3,7 +3,6 @@ import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import { halfFloat } from '@forgeax/engine-math';
 import { Camera, Materials, MeshFilter, MeshRenderer, RectAreaLight } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   type FrameModel,
@@ -13,13 +12,14 @@ import {
   type V7Tape as Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -77,8 +77,34 @@ function lightTextureId(model: FrameModel, work: WorkEntry): string {
   return matches[0] as string;
 }
 
-/** Scan the lighting work's buffers for the one DirectLightSlot matching the rect light. */
+/** Scan the lighting work's buffers for the one DirectLightSlot (or kernel SceneLightModifier) matching the rect light. */
 async function rectSlotMetadata(replay: ReplaySession, work: WorkEntry): Promise<number> {
+  const kernelMod = work.bindings.find(
+    (binding) => binding.groupIndex === 2 && binding.binding === 12 && binding.resourceId !== null,
+  );
+  if (
+    kernelMod?.resourceId != null &&
+    work.pipeline.shaders.some((shader) => shader.source?.includes('s_light_modifiers'))
+  ) {
+    const bytes = (await replay.readResourceAtWork(kernelMod.resourceId, work.workIndex)).unwrap()
+      .bytes;
+    const floats = new Float32Array(
+      bytes.buffer,
+      bytes.byteOffset,
+      Math.floor(bytes.byteLength / 4),
+    );
+    const words = new Uint32Array(floats.buffer, floats.byteOffset, floats.length);
+    for (let base = 16; base + 16 <= floats.length; base += 16) {
+      if (
+        Math.abs((floats[base + 3] ?? Number.NaN) - HALF_WIDTH) < 1e-4 &&
+        Math.abs((floats[base + 7] ?? Number.NaN) - HALF_HEIGHT) < 1e-4
+      ) {
+        const encodedSlice = words[base + 13] ?? 0;
+        return encodedSlice === 0 ? METADATA_SENTINEL : encodedSlice - 1;
+      }
+    }
+    return METADATA_SENTINEL;
+  }
   const found: number[] = [];
   const buffers = new Set(
     work.bindings.flatMap((binding) =>
@@ -238,8 +264,10 @@ it('captures the RectAreaLight source texture upload, slot metadata and lit pixe
       const lighting = model.works.filter(
         (work) =>
           work.attachments?.colorViewHandleIds.length !== 0 &&
-          work.pipeline.shaders.some((shader) =>
-            shader.source?.includes('rectSourceTextureRadiance'),
+          work.pipeline.shaders.some(
+            (shader) =>
+              shader.source?.includes('rectSourceTextureRadiance') ||
+              shader.source?.includes('t_light_cookie'),
           ),
       );
       expect(lighting.length).toBeGreaterThan(0);

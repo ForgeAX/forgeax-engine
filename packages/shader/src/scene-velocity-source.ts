@@ -1,16 +1,19 @@
 import common from './common.wgsl?raw';
 import motionBlur from './motion-blur.wgsl?raw';
+import motionBlurCompute from './motion-blur-compute.wgsl?raw';
 import temporal from './scene-temporal.wgsl?raw';
 import reconstruction from './scene-velocity-reconstruction.wgsl?raw';
+import { skinDualQuaternionWgsl } from './skin-dual-quaternion';
 
 export const SCENE_VELOCITY_WITH_DEPTH_OVERRIDE = '64009';
 
 import taa from './taa-resolve.wgsl?raw';
 
-const view = common.match(
+const rawView = common.match(
   /struct AtmosphereMedium\s*\{[\s\S]*?\n\};\s*struct View\s*\{[\s\S]*?\n\};/,
 )?.[0];
-if (view === undefined) throw new Error('Missing scene velocity View declarations');
+if (rawView === undefined) throw new Error('Missing scene velocity View declarations');
+const view = rawView.replace(/^#ifdef\s+LIGHT_FUNCTION_ATLAS_BINDINGS[\s\S]*?^#endif\s*\n?/gm, '');
 export const SCENE_VELOCITY_RECONSTRUCTION_WGSL = [
   view,
   temporal.replace(/^#define_import_path.*$/gm, ''),
@@ -54,4 +57,371 @@ export const MOTION_BLUR_SCENE_VELOCITY_WGSL = [
       'textureLoad(sceneTemporal, samplePixel, 0)',
       'sceneTemporalFromVelocity(samplePixel, velocityDepth, sceneTemporal, velocityView)',
     ),
+].join('\n');
+
+/** Authoritative tile-summarized compute Motion Blur WGSL (two entry points: tile_summary, reconstruct). */
+export const MOTION_BLUR_COMPUTE_WGSL = motionBlurCompute;
+
+/** Authoritative compute Motion Blur consuming packed R32Uint scene velocity + depth + View UBO. */
+export const MOTION_BLUR_COMPUTE_SCENE_VELOCITY_WGSL = [
+  SCENE_VELOCITY_RECONSTRUCTION_WGSL,
+  '@group(0) @binding(5) var velocityDepth : texture_depth_2d;',
+  '@group(0) @binding(6) var<uniform> velocityView : View;',
+  motionBlurCompute
+    .replace('flags : u32,', 'flags : u32,\n  @size(16) jitterUv : vec2<f32>,')
+    .replace('var sceneTemporal : texture_2d<f32>;', 'var sceneTemporal : texture_2d<u32>;')
+    .replace(
+      'let dimensions = textureDimensions(sceneTemporal);',
+      'let dimensions = textureDimensions(currentColor);',
+    )
+    .replace(
+      'let samplePixel = clamp(pixel, vec2<i32>(0), dimensions - vec2<i32>(1));',
+      `let size = vec2<i32>(textureDimensions(sceneTemporal));
+      let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(dimensions) + params.jitterUv;
+      let samplePixel = clamp(vec2<i32>(floor(uv * vec2<f32>(size))), vec2<i32>(0), size - vec2<i32>(1));`,
+    )
+    .replace(
+      'textureLoad(sceneTemporal, samplePixel, 0)',
+      'sceneTemporalFromVelocity(samplePixel, velocityDepth, sceneTemporal, velocityView)',
+    ),
+].join('\n');
+
+/** Kernel-ready TAA resolve shader using @group(0) bindings and authoritative taa-resolve.wgsl + scene-velocity-reconstruction.wgsl. */
+export const TAA_SCENE_VELOCITY_KERNEL_WGSL = TAA_SCENE_VELOCITY_WGSL.replaceAll(
+  '@group(1)',
+  '@group(0)',
+);
+
+const SCENE_VELOCITY_TEMPORAL_BODY = temporal.replace(/^#define_import_path.*$/gm, '');
+
+const SCENE_VELOCITY_DRAW_COMMON_WGSL = /* wgsl */ `
+struct SceneVelocityDrawParams {
+  jitteredCurrViewProj : mat4x4<f32>,
+  currViewProj : mat4x4<f32>,
+  prevViewProj : mat4x4<f32>,
+  currModel : mat4x4<f32>,
+  prevModel : mat4x4<f32>,
+  // x: reactive, y: motionValid (1 or 0), z: near, w: far
+  flags : vec4<f32>,
+  // x: isOrtho (0 or 1), y: invViewportW (0 => centered fallback), z: invViewportH, w: alphaCutoff
+  projInfo : vec4<f32>,
+  // UV 2x2 matrix columns matching kernelWgslTransformUv: (m0, m1, m2, m3)
+  uvXform0 : vec4<f32>,
+  // x: uvOffset.x, y: uvOffset.y, z: surfaceMipBias, w: baseColorAlpha
+  uvXform1 : vec4<f32>,
+  // x: flipY (1 or 0), y: hasAlphaTex (1 or 0), z: alphaChannel (0..3), w: reserved
+  maskFlags : vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u_vel : SceneVelocityDrawParams;
+
+struct VelocityVsOut {
+  @builtin(position) @invariant position : vec4<f32>,
+  @location(0) clipDelta : vec4<f32>,
+};
+
+fn sceneVelocityJitterNdc(raster : mat4x4<f32>, unjittered : mat4x4<f32>) -> vec2<f32> {
+  let basisW = vec3<f32>(raster[0].w, raster[1].w, raster[2].w);
+  let wSquared = dot(basisW, basisW);
+  if (wSquared == 0.0) {
+    return raster[3].xy - unjittered[3].xy;
+  }
+  let d0 = raster[0].xy - unjittered[0].xy;
+  let d1 = raster[1].xy - unjittered[1].xy;
+  let d2 = raster[2].xy - unjittered[2].xy;
+  return (d0 * basisW.x + d1 * basisW.y + d2 * basisW.z) / wSquared;
+}
+
+fn sceneVelocityCurrentClip(pos : vec4<f32>) -> vec4<f32> {
+  let invW = select(1e-30, pos.w, abs(pos.w) >= 1e-30);
+  let clipW = 1.0 / invW;
+  let hasViewport = u_vel.projInfo.y > 0.0 && u_vel.projInfo.z > 0.0;
+  let rasterUv = select(vec2<f32>(0.5, 0.5), pos.xy * u_vel.projInfo.yz, hasViewport);
+  let jitteredNdc = vec2<f32>(rasterUv.x * 2.0 - 1.0, 1.0 - rasterUv.y * 2.0);
+  let unjitteredNdc =
+    jitteredNdc - sceneVelocityJitterNdc(u_vel.jitteredCurrViewProj, u_vel.currViewProj);
+  return vec4<f32>(unjitteredNdc * clipW, pos.z * clipW, clipW);
+}
+
+fn sceneVelocityTemporalFromDelta(pos : vec4<f32>, clipDelta : vec4<f32>) -> vec4<f32> {
+  let currClip = sceneVelocityCurrentClip(pos);
+  let prevClip = currClip - clipDelta;
+  return packSceneTemporalV1WithValidity(
+    currClip,
+    prevClip,
+    vec4<f32>(u_vel.flags.z, u_vel.flags.w, u_vel.projInfo.x, 0.0),
+    u_vel.flags.x,
+    u_vel.flags.y > 0.5,
+  );
+}
+`;
+
+const SCENE_VELOCITY_FRAGMENT_ENTRIES_WGSL = /* wgsl */ `
+@fragment
+fn fs_scene_velocity(in : VelocityVsOut) -> @location(0) vec2<u32> {
+  let currClip = sceneVelocityCurrentClip(in.position);
+  let prevClip = currClip - in.clipDelta;
+  let temporal = packSceneTemporalV1WithValidity(
+    currClip,
+    prevClip,
+    vec4<f32>(u_vel.flags.z, u_vel.flags.w, u_vel.projInfo.x, 0.0),
+    u_vel.flags.x,
+    u_vel.flags.y > 0.5,
+  );
+  return encodeSceneVelocityRaster(temporal, prevClip);
+}
+
+@fragment
+fn fs_scene_coverage(in : VelocityVsOut) -> @location(0) vec4<f32> {
+  return sceneVelocityTemporalFromDelta(in.position, in.clipDelta);
+}
+
+@fragment
+fn fs_temporal_depth(in : VelocityVsOut) -> @location(0) vec4<f32> {
+  return sceneVelocityTemporalFromDelta(in.position, in.clipDelta);
+}
+`;
+
+/** Authoritative per-object scene velocity raster writer consuming scene-temporal.wgsl (Reverse-Z, R32Uint, single-varying clipDelta). */
+export const SCENE_VELOCITY_WRITER_WGSL = [
+  SCENE_VELOCITY_TEMPORAL_BODY,
+  SCENE_VELOCITY_DRAW_COMMON_WGSL,
+  /* wgsl */ `
+struct VelocityVsIn {
+  @location(0) position : vec3<f32>,
+};
+
+@vertex
+fn vs_scene_velocity(in : VelocityVsIn) -> VelocityVsOut {
+  let currWorld = u_vel.currModel * vec4<f32>(in.position, 1.0);
+  let prevWorld = u_vel.prevModel * vec4<f32>(in.position, 1.0);
+  let currentClip = u_vel.currViewProj * currWorld;
+  let previousClip = u_vel.prevViewProj * prevWorld;
+  var out : VelocityVsOut;
+  out.position = u_vel.jitteredCurrViewProj * currWorld;
+  // Equal poses produce bit-exact zero before interpolation; avoids stationary barycentric drift.
+  out.clipDelta = currentClip - previousClip;
+  return out;
+}
+`,
+  SCENE_VELOCITY_FRAGMENT_ENTRIES_WGSL,
+].join('\n');
+
+/** Instanced per-object scene velocity writer reading current & previous per-instance mat4s from slot 1 (WebGPU & WebGL2). */
+export const SCENE_VELOCITY_INSTANCED_WGSL = [
+  SCENE_VELOCITY_TEMPORAL_BODY,
+  SCENE_VELOCITY_DRAW_COMMON_WGSL,
+  /* wgsl */ `
+struct VelocityInstancedVsIn {
+  @location(0) position : vec3<f32>,
+  @location(1) currInst0 : vec4<f32>,
+  @location(2) currInst1 : vec4<f32>,
+  @location(3) currInst2 : vec4<f32>,
+  @location(4) currInst3 : vec4<f32>,
+  @location(5) prevInst0 : vec4<f32>,
+  @location(6) prevInst1 : vec4<f32>,
+  @location(7) prevInst2 : vec4<f32>,
+  @location(8) prevInst3 : vec4<f32>,
+};
+
+@vertex
+fn vs_scene_velocity(in : VelocityInstancedVsIn) -> VelocityVsOut {
+  let currInst = mat4x4<f32>(in.currInst0, in.currInst1, in.currInst2, in.currInst3);
+  let prevInst = mat4x4<f32>(in.prevInst0, in.prevInst1, in.prevInst2, in.prevInst3);
+  let localPos = vec4<f32>(in.position, 1.0);
+  let currWorld = u_vel.currModel * (currInst * localPos);
+  let prevWorld = u_vel.prevModel * (prevInst * localPos);
+  let currentClip = u_vel.currViewProj * currWorld;
+  let previousClip = u_vel.prevViewProj * prevWorld;
+  var out : VelocityVsOut;
+  out.position = u_vel.jitteredCurrViewProj * currWorld;
+  out.clipDelta = currentClip - previousClip;
+  return out;
+}
+`,
+  SCENE_VELOCITY_FRAGMENT_ENTRIES_WGSL,
+].join('\n');
+
+function buildSkinnedSceneVelocityWgsl(useUniformPalette: boolean): string {
+  const paletteDecls = useUniformPalette
+    ? /* wgsl */ `
+@group(0) @binding(1) var<uniform> u_curr_joints : array<mat4x4<f32>, 255>;
+@group(0) @binding(2) var<uniform> u_prev_joints : array<mat4x4<f32>, 255>;
+
+fn velocitySkinJointIndex(raw : f32) -> u32 {
+  return min(u32(max(raw, 0.0)), 254u);
+}
+`
+    : /* wgsl */ `
+@group(0) @binding(1) var<storage, read> u_curr_joints : array<mat4x4<f32>>;
+@group(0) @binding(2) var<storage, read> u_prev_joints : array<mat4x4<f32>>;
+
+fn velocitySkinJointIndex(raw : f32) -> u32 {
+  let count = max(min(arrayLength(&u_curr_joints), arrayLength(&u_prev_joints)), 1u);
+  return min(u32(max(raw, 0.0)), count - 1u);
+}
+`;
+
+  return [
+    SCENE_VELOCITY_TEMPORAL_BODY,
+    SCENE_VELOCITY_DRAW_COMMON_WGSL,
+    paletteDecls,
+    /* wgsl */ `
+struct VelocitySkinnedVsIn {
+  @location(0) position : vec3<f32>,
+  @location(4) joints : vec4<f32>,
+  @location(5) weights : vec4<f32>,
+};
+
+@vertex
+fn vs_scene_velocity(in : VelocitySkinnedVsIn) -> VelocityVsOut {
+  let j0 = velocitySkinJointIndex(in.joints.x);
+  let j1 = velocitySkinJointIndex(in.joints.y);
+  let j2 = velocitySkinJointIndex(in.joints.z);
+  let j3 = velocitySkinJointIndex(in.joints.w);
+  let wSum = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
+  let hasWeights = wSum > 1e-6;
+  let w = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), in.weights / max(wSum, 1e-6), hasWeights);
+  let localPos = vec4<f32>(in.position, 1.0);
+  var currSkinned =
+    (u_curr_joints[j0] * localPos) * w.x +
+    (u_curr_joints[j1] * localPos) * w.y +
+    (u_curr_joints[j2] * localPos) * w.z +
+    (u_curr_joints[j3] * localPos) * w.w;
+${skinDualQuaternionWgsl(
+  ['u_curr_joints[j0]', 'u_curr_joints[j1]', 'u_curr_joints[j2]', 'u_curr_joints[j3]'],
+  'w',
+  (matrix) => `currSkinned = ${matrix} * localPos;`,
+)}
+  var prevSkinned =
+    (u_prev_joints[j0] * localPos) * w.x +
+    (u_prev_joints[j1] * localPos) * w.y +
+    (u_prev_joints[j2] * localPos) * w.z +
+    (u_prev_joints[j3] * localPos) * w.w;
+${skinDualQuaternionWgsl(
+  ['u_prev_joints[j0]', 'u_prev_joints[j1]', 'u_prev_joints[j2]', 'u_prev_joints[j3]'],
+  'w',
+  (matrix) => `prevSkinned = ${matrix} * localPos;`,
+)}
+  let currWorld = u_vel.currModel * select(localPos, vec4<f32>(currSkinned.xyz, 1.0), hasWeights);
+  let prevWorld = u_vel.prevModel * select(localPos, vec4<f32>(prevSkinned.xyz, 1.0), hasWeights);
+  let currentClip = u_vel.currViewProj * currWorld;
+  let previousClip = u_vel.prevViewProj * prevWorld;
+  var out : VelocityVsOut;
+  out.position = u_vel.jitteredCurrViewProj * currWorld;
+  out.clipDelta = currentClip - previousClip;
+  return out;
+}
+`,
+    SCENE_VELOCITY_FRAGMENT_ENTRIES_WGSL,
+  ].join('\n');
+}
+
+/** Skinned scene velocity writer using dual storage joint palettes (`currJoints` & `prevJoints`, single-varying `clipDelta`). */
+export const SCENE_VELOCITY_SKINNED_WGSL = buildSkinnedSceneVelocityWgsl(false);
+
+/** WebGL2-compatible skinned scene velocity writer using dual 128-joint uniform palettes (`currJoints` & `prevJoints`, single-varying `clipDelta`). */
+export const SCENE_VELOCITY_SKINNED_UNIFORM_WGSL = buildSkinnedSceneVelocityWgsl(true);
+
+/** Alpha-masked scene velocity writer with forward-opaque parity UV cutout discard and single-varying `clipDelta`. */
+export const SCENE_VELOCITY_MASKED_WGSL = [
+  SCENE_VELOCITY_TEMPORAL_BODY,
+  SCENE_VELOCITY_DRAW_COMMON_WGSL,
+  /* wgsl */ `
+@group(0) @binding(1) var u_albedo_tex : texture_2d<f32>;
+@group(0) @binding(2) var u_alpha_sampler : sampler;
+@group(0) @binding(3) var u_alpha_tex : texture_2d<f32>;
+
+struct VelocityMaskedVsIn {
+  @location(0) position : vec3<f32>,
+  @location(2) uv : vec2<f32>,
+};
+
+struct VelocityMaskedVsOut {
+  @builtin(position) @invariant position : vec4<f32>,
+  @location(0) clipDelta : vec4<f32>,
+  @location(1) uv : vec2<f32>,
+};
+
+fn sceneVelocityTransformUv(uv : vec2<f32>) -> vec2<f32> {
+  return vec2<f32>(
+    u_vel.uvXform0.x * uv.x + u_vel.uvXform0.z * uv.y + u_vel.uvXform1.x,
+    u_vel.uvXform0.y * uv.x + u_vel.uvXform0.w * uv.y + u_vel.uvXform1.y,
+  );
+}
+
+fn sceneVelocityEvalMaskedAlpha(uv : vec2<f32>) -> f32 {
+  let matUv = sceneVelocityTransformUv(uv);
+  let flipY = u_vel.maskFlags.x > 0.5;
+  let sampleUv = select(matUv, vec2<f32>(matUv.x, 1.0 - matUv.y), flipY);
+  let mipBias = clamp(u_vel.uvXform1.z, -16.0, 15.99);
+  let tex = textureSampleBias(u_albedo_tex, u_alpha_sampler, sampleUv, mipBias);
+  let indTex = textureSampleBias(u_alpha_tex, u_alpha_sampler, sampleUv, mipBias);
+  let alphaCh = u32(u_vel.maskFlags.z + 0.5) & 3u;
+  let indAlpha = select(
+    select(indTex.r, indTex.g, alphaCh == 1u),
+    select(indTex.b, indTex.a, alphaCh == 3u),
+    alphaCh >= 2u,
+  );
+  let effTexA = select(tex.a, tex.a * indAlpha, u_vel.maskFlags.y > 0.5);
+  return clamp(effTexA * u_vel.uvXform1.w, 0.0, 1.0);
+}
+
+@vertex
+fn vs_scene_velocity_masked(in : VelocityMaskedVsIn) -> VelocityMaskedVsOut {
+  let currWorld = u_vel.currModel * vec4<f32>(in.position, 1.0);
+  let prevWorld = u_vel.prevModel * vec4<f32>(in.position, 1.0);
+  let currentClip = u_vel.currViewProj * currWorld;
+  let previousClip = u_vel.prevViewProj * prevWorld;
+  var out : VelocityMaskedVsOut;
+  out.position = u_vel.jitteredCurrViewProj * currWorld;
+  out.clipDelta = currentClip - previousClip;
+  out.uv = in.uv;
+  return out;
+}
+
+@fragment
+fn fs_scene_depth_masked(in : VelocityMaskedVsOut) {
+  let alpha = sceneVelocityEvalMaskedAlpha(in.uv);
+  if (u_vel.projInfo.w > 0.0 && alpha <= u_vel.projInfo.w) {
+    discard;
+  }
+}
+
+@fragment
+fn fs_scene_velocity_masked(in : VelocityMaskedVsOut) -> @location(0) vec2<u32> {
+  let alpha = sceneVelocityEvalMaskedAlpha(in.uv);
+  if (u_vel.projInfo.w > 0.0 && alpha <= u_vel.projInfo.w) {
+    discard;
+  }
+  let currClip = sceneVelocityCurrentClip(in.position);
+  let prevClip = currClip - in.clipDelta;
+  let temporal = packSceneTemporalV1WithValidity(
+    currClip,
+    prevClip,
+    vec4<f32>(u_vel.flags.z, u_vel.flags.w, u_vel.projInfo.x, 0.0),
+    u_vel.flags.x,
+    u_vel.flags.y > 0.5,
+  );
+  return encodeSceneVelocityRaster(temporal, prevClip);
+}
+
+@fragment
+fn fs_scene_coverage_masked(in : VelocityMaskedVsOut) -> @location(0) vec4<f32> {
+  let alpha = sceneVelocityEvalMaskedAlpha(in.uv);
+  if (u_vel.projInfo.w > 0.0 && alpha <= u_vel.projInfo.w) {
+    discard;
+  }
+  return sceneVelocityTemporalFromDelta(in.position, in.clipDelta);
+}
+
+@fragment
+fn fs_temporal_depth_masked(in : VelocityMaskedVsOut) -> @location(0) vec4<f32> {
+  let alpha = sceneVelocityEvalMaskedAlpha(in.uv);
+  if (u_vel.projInfo.w > 0.0 && alpha <= u_vel.projInfo.w) {
+    discard;
+  }
+  return sceneVelocityTemporalFromDelta(in.position, in.clipDelta);
+}
+`,
 ].join('\n');

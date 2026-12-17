@@ -1,6 +1,6 @@
 import type { RenderError } from '../errors/render';
 import type { PointsLinesLane } from './record';
-import type { PointsLinesPreparedSnapshot, PointsLinesStyle } from './snapshot';
+import type { PointsLinesStyle } from './snapshot';
 
 export type PointsLinesSourceError = Extract<
   RenderError,
@@ -42,45 +42,4 @@ export interface PointsLinesInspection {
   readonly uploadBytes: number;
   readonly lastKnownGood: boolean;
   readonly refusal?: PointsLinesInspectionRefusal;
-}
-
-export interface PointsLinesInspectionInput
-  extends Omit<
-    PointsLinesInspection,
-    | 'entityKey'
-    | 'component'
-    | 'meshHandle'
-    | 'meshGeneration'
-    | 'materialHandle'
-    | 'materialGeneration'
-    | 'style'
-  > {
-  readonly snapshot: PointsLinesPreparedSnapshot;
-}
-
-export function inspectPointsLines(input: PointsLinesInspectionInput): PointsLinesInspection {
-  const { snapshot } = input;
-  if (snapshot.component === undefined) {
-    throw new Error('Points/Lines inspection requires a retained style component');
-  }
-  return {
-    entityKey: snapshot.entityKey,
-    component: snapshot.component,
-    meshHandle: snapshot.meshHandle,
-    meshGeneration: snapshot.meshGeneration,
-    materialHandle: snapshot.materialHandle,
-    materialGeneration: snapshot.materialGeneration,
-    style: snapshot.style ?? { kind: 'lines', width: 0 },
-    topology: input.topology,
-    lane: input.lane,
-    pointCount: input.pointCount,
-    segmentCount: input.segmentCount,
-    sourceBytes: input.sourceBytes,
-    derivedBytes: input.derivedBytes,
-    cache: { ...input.cache },
-    drawCount: input.drawCount,
-    uploadBytes: input.uploadBytes,
-    lastKnownGood: input.lastKnownGood,
-    ...(input.refusal === undefined ? {} : { refusal: { ...input.refusal } }),
-  };
 }

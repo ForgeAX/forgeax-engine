@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import * as naga from '@forgeax/engine-naga';
 import {
   admitShaderTemplateManifest,
   findVariantByKey,
@@ -10,6 +9,7 @@ import {
   ShaderRegistry,
 } from '@forgeax/engine-shader';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler';
+import * as naga from '@forgeax/engine-shader-compiler/naga';
 import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import { buildEngineShaderManifest, buildEngineShaderTemplateManifest } from '../index.js';

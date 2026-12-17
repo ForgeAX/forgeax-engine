@@ -1,131 +1,116 @@
-import {
-  BLAS_INPUT_BUFFER_USAGE,
-  type Blas,
-  type RhiDevice,
-  type RhiInstance,
-  type Tlas,
-} from '@forgeax/engine-rhi';
-import { createShaderModule, RhiNullAdapter, rhi } from '@forgeax/engine-rhi-null';
-import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { buildFrameModel } from '../frame-model';
 import { openReplay } from '../index';
 import { decodeTape, encodeTape } from '../protocol/codec';
 import type { Tape } from '../protocol/types';
-import { type DebugRhiInstance, wrap, wrapCreateShaderModule } from '../recorder';
+import {
+  BLAS_INPUT_BUFFER_USAGE,
+  type GPUBlas,
+  type GPUTlas,
+  type RecordableGPUCommandEncoder,
+  type RecordableGPUDevice,
+} from '../ray-query';
+import { type DebugGpuRecorder, instrumentGpuDevice } from '../recorder';
 import { assembleTape } from '../recorder/assemble';
+import { createStubGpuDevice } from './helpers/stub-gpu-device';
 
-const RAY_QUERY = {
-  maxBlasGeometryCount: 4,
-  maxBlasPrimitiveCount: 4096,
-  maxTlasInstanceCount: 64,
-  maxAccelerationStructuresPerShaderStage: 1,
-} as const;
 const COPY_DST = 0x08;
 const COMPUTE = 0x04;
 const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
 const SHADER = '@compute @workgroup_size(1) fn main() {}';
 
-function rayQueryInstance(): RhiInstance {
-  return { ...rhi, requestAdapter: async () => ok(new RhiNullAdapter({ rayQuery: RAY_QUERY })) };
-}
-
-async function replayDevice(rayQuery: boolean): Promise<RhiDevice> {
-  return (
-    await (rayQuery
-      ? new RhiNullAdapter({ rayQuery: RAY_QUERY })
-      : (await rhi.requestAdapter()).unwrap()
-    ).requestDevice()
-  ).unwrap();
+function replayDevice(rayQuery: boolean): RecordableGPUDevice {
+  return createStubGpuDevice({ rayQuery });
 }
 
 interface Scene {
-  readonly recorder: DebugRhiInstance;
-  readonly device: RhiDevice;
-  readonly blas: Blas;
-  readonly tlas: Tlas;
+  readonly recorder: DebugGpuRecorder;
+  readonly device: RecordableGPUDevice;
+  readonly blas: GPUBlas;
+  readonly tlas: GPUTlas;
   build(instanceCount: number): void;
   dispatch(): void;
 }
 
-async function scene(): Promise<Scene> {
-  const recorder = wrap(rayQueryInstance(), createShaderModule);
-  const device = (await (await recorder.requestAdapter()).unwrap().requestDevice()).unwrap();
-  const vertices = device
-    .createBuffer({ label: 'blas-vertices', size: 36, usage: BLAS_INPUT_BUFFER_USAGE | COPY_DST })
-    .unwrap();
+function scene(): Scene {
+  const device = createStubGpuDevice({ rayQuery: true });
+  const recorder = instrumentGpuDevice(device);
+  const vertices = device.createBuffer({
+    label: 'blas-vertices',
+    size: 36,
+    usage: BLAS_INPUT_BUFFER_USAGE | COPY_DST,
+  });
   device.queue.writeBuffer(vertices, 0, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]));
-  const indices = device
-    .createBuffer({ label: 'blas-indices', size: 12, usage: BLAS_INPUT_BUFFER_USAGE | COPY_DST })
-    .unwrap();
+  const indices = device.createBuffer({
+    label: 'blas-indices',
+    size: 12,
+    usage: BLAS_INPUT_BUFFER_USAGE | COPY_DST,
+  });
   device.queue.writeBuffer(indices, 0, new Uint32Array([0, 1, 2]));
-  const blas = device
-    .createBlas({
-      label: 'triangle',
-      geometries: [
-        { vertexFormat: 'float32x3', vertexCount: 3, index: { format: 'uint32', count: 3 } },
-      ],
-    })
-    .unwrap();
-  const tlas = device.createTlas({ label: 'scene-tlas', maxInstances: 4 }).unwrap();
-  const layout = device
-    .createBindGroupLayout({
-      entries: [{ binding: 0, visibility: COMPUTE, accelerationStructure: {} }],
-    })
-    .unwrap();
-  const module = (
-    await wrapCreateShaderModule(createShaderModule, recorder)(device, { code: SHADER })
-  ).unwrap();
-  const pipeline = device
-    .createComputePipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
-      compute: { module, entryPoint: 'main' },
-    })
-    .unwrap();
+  if (!device.createBlas || !device.createTlas) {
+    throw new Error('Stub ray-query device missing createBlas/createTlas');
+  }
+  const blas = device.createBlas({
+    label: 'triangle',
+    geometries: [
+      { vertexFormat: 'float32x3', vertexCount: 3, index: { format: 'uint32', count: 3 } },
+    ],
+  });
+  const tlas = device.createTlas({ label: 'scene-tlas', maxInstances: 4 });
+  const layout = device.createBindGroupLayout({
+    entries: [
+      {
+        binding: 0,
+        visibility: COMPUTE,
+        accelerationStructure: {},
+      } as unknown as GPUBindGroupLayoutEntry,
+    ],
+  });
+  const module = device.createShaderModule({ code: SHADER });
+  const pipeline = device.createComputePipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+    compute: { module, entryPoint: 'main' },
+  });
   const build = (instanceCount: number): void => {
-    const encoder = device.createCommandEncoder({}).unwrap();
-    encoder
-      .buildAccelerationStructures(
-        [
-          {
+    const encoder = device.createCommandEncoder({}) as RecordableGPUCommandEncoder;
+    encoder.buildAccelerationStructures?.(
+      [
+        {
+          blas,
+          geometries: [{ vertexBuffer: vertices, vertexStride: 12, index: { buffer: indices } }],
+        },
+      ],
+      [
+        {
+          tlas,
+          instances: Array.from({ length: instanceCount }, (_, customIndex) => ({
             blas,
-            geometries: [{ vertexBuffer: vertices, vertexStride: 12, index: { buffer: indices } }],
-          },
-        ],
-        [
-          {
-            tlas,
-            instances: Array.from({ length: instanceCount }, (_, customIndex) => ({
-              blas,
-              transform: IDENTITY,
-              customIndex,
-              mask: 0xff,
-            })),
-          },
-        ],
-      )
-      .unwrap();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+            transform: IDENTITY,
+            customIndex,
+            mask: 0xff,
+          })),
+        },
+      ],
+    );
+    device.queue.submit([encoder.finish()]);
   };
   const dispatch = (): void => {
-    const bindGroup = device
-      .createBindGroup({
-        layout,
-        entries: [{ binding: 0, resource: { kind: 'accelerationStructure', value: tlas } }],
-      })
-      .unwrap();
-    const encoder = device.createCommandEncoder({}).unwrap();
+    const bindGroup = device.createBindGroup({
+      layout,
+      entries: [{ binding: 0, resource: tlas as unknown as GPUBindingResource }],
+    });
+    const encoder = device.createCommandEncoder({});
     const pass = encoder.beginComputePass({});
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(1, 1, 1);
     pass.end();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
   };
   return { recorder, device, blas, tlas, build, dispatch };
 }
 
-function capture(recorder: DebugRhiInstance, frame: () => void): Tape {
+function capture(recorder: DebugGpuRecorder, frame: () => void): Tape {
   recorder.arm(1).unwrap();
   frame();
   recorder.onFrameEnd();
@@ -134,10 +119,11 @@ function capture(recorder: DebugRhiInstance, frame: () => void): Tape {
 }
 
 async function inspectedAccelerationStructure(tape: Tape) {
-  const device = await replayDevice(true);
+  const device = replayDevice(true);
   const created: string[] = [];
-  const createBlas = device.createBlas.bind(device);
-  const createTlas = device.createTlas.bind(device);
+  const createBlas = device.createBlas?.bind(device);
+  const createTlas = device.createTlas?.bind(device);
+  if (!createBlas || !createTlas) throw new Error('missing ray-query methods');
   device.createBlas = (desc) => {
     created.push(`blas:${desc.label ?? ''}`);
     return createBlas(desc);
@@ -146,7 +132,7 @@ async function inspectedAccelerationStructure(tape: Tape) {
     created.push(`tlas:${desc.label ?? ''}`);
     return createTlas(desc);
   };
-  const replay = (await openReplay(tape, { device, createShaderModule })).unwrap();
+  const replay = (await openReplay(tape, device)).unwrap();
   try {
     const work = (await replay.inspectWork(0, ['bindings'])).unwrap();
     const binding = work.bindings?.find((entry) => entry.resourceKind === 'accelerationStructure');
@@ -158,7 +144,7 @@ async function inspectedAccelerationStructure(tape: Tape) {
 
 describe('acceleration-structure capture and replay', () => {
   it('records an in-frame build and replays it before the dispatch that binds the TLAS', async () => {
-    const s = await scene();
+    const s = scene();
     const tape = capture(s.recorder, () => {
       s.build(2);
       s.dispatch();
@@ -185,7 +171,7 @@ describe('acceleration-structure capture and replay', () => {
   });
 
   it('rebuilds a TLAS built before the capture from its bootstrap build state', async () => {
-    const s = await scene();
+    const s = scene();
     s.build(3);
     const tape = capture(s.recorder, () => s.dispatch());
     expect(tape.events.some((event) => event.kind === 'buildAccelerationStructures')).toBe(false);
@@ -195,13 +181,10 @@ describe('acceleration-structure capture and replay', () => {
   });
 
   it('settles every bootstrap rebuild before the frame traverses the structure', async () => {
-    // Metal (wgpu-hal) places no acceleration-structure barrier and references a
-    // BLAS from TLAS instances indirectly, so an unsettled rebuild can race the
-    // first traversal and return all-miss; the live frame built frames earlier.
-    const s = await scene();
+    const s = scene();
     s.build(2);
     const tape = capture(s.recorder, () => s.dispatch());
-    const device = await replayDevice(true);
+    const device = replayDevice(true);
     const order: string[] = [];
     const createCommandEncoder = device.createCommandEncoder.bind(device);
     device.createCommandEncoder = (desc) => {
@@ -218,7 +201,7 @@ describe('acceleration-structure capture and replay', () => {
       order.push('settled');
       return settle();
     };
-    const replay = (await openReplay(tape, { device, createShaderModule })).unwrap();
+    const replay = (await openReplay(tape, device)).unwrap();
     try {
       (await replay.inspectWork(0, ['bindings'])).unwrap();
     } finally {
@@ -230,7 +213,7 @@ describe('acceleration-structure capture and replay', () => {
   });
 
   it('carries an in-frame build into the bootstrap state of the next capture only', async () => {
-    const s = await scene();
+    const s = scene();
     s.build(1);
     const first = capture(s.recorder, () => {
       s.build(4);
@@ -244,8 +227,8 @@ describe('acceleration-structure capture and replay', () => {
     expect(inspected.accelerationStructure).toMatchObject({ status: 'built', instanceCount: 4 });
   });
 
-  it('reports an unbuilt TLAS in the frame model when no build precedes the binding', async () => {
-    const s = await scene();
+  it('reports an unbuilt TLAS in the frame model when no build precedes the binding', () => {
+    const s = scene();
     const tape = capture(s.recorder, () => {
       s.build(1);
       s.dispatch();
@@ -269,15 +252,12 @@ describe('acceleration-structure capture and replay', () => {
   });
 
   it('refuses a replay device without ray query with a structured capability mismatch', async () => {
-    const s = await scene();
+    const s = scene();
     const tape = capture(s.recorder, () => {
       s.build(1);
       s.dispatch();
     });
-    const opened = await openReplay(tape, {
-      device: await replayDevice(false),
-      createShaderModule,
-    });
+    const opened = await openReplay(tape, replayDevice(false));
     expect(opened.ok).toBe(false);
     if (opened.ok) return;
     expect(opened.error.code).toBe('replay-capability-mismatch');

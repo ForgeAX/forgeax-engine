@@ -81,12 +81,10 @@ export function engineShaderSourceDigest(root: string): string | undefined {
     let manifestPath: string;
     try {
       manifestPath = createRequire(join(root, 'package.json')).resolve(
-        '@forgeax/engine-vfx-render/package.json',
+        '@forgeax/engine-vfx/package.json',
       );
     } catch {
-      manifestPath = createRequire(import.meta.url).resolve(
-        '@forgeax/engine-vfx-render/package.json',
-      );
+      manifestPath = createRequire(import.meta.url).resolve('@forgeax/engine-vfx/package.json');
     }
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
     hash.update(JSON.stringify(manifest.forgeax?.materialPrograms ?? {})).update('\0');

@@ -1,4 +1,4 @@
-import { accumulateTriangleTangents } from '@forgeax/modeling-kernel';
+import { accumulateTriangleTangents } from '@forgeax/modeling-kernel/geometry';
 // @forgeax/engine-runtime - per-vertex tangent (vec4) helper (M4 / w20).
 //
 // Implements the path A formula (LearnOpenGL section 5.4 + glTF 2.0 vec4

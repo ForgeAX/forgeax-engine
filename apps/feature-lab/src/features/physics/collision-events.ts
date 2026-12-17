@@ -2,11 +2,12 @@ import {
   Collider,
   ColliderShapeValue,
   CollidingEntities,
+  type CollisionEventRecord,
   PhysicsWorldResource,
   RigidBody,
   RigidBodyTypeValue,
 } from '@forgeax/engine/physics';
-import physics3d, { RapierPhysicsWorld3D } from '@forgeax/engine/physics-rapier3d';
+import physics3d from '@forgeax/engine/physics-rapier3d';
 import { Transform } from '@forgeax/engine/scene';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { spawnCamera } from '../../lab/stage';
@@ -18,15 +19,24 @@ export default defineFeature({
   kind: 'probe',
   appOptions: { plugins: [physics3d] },
   summary:
-    'The PhysicsCollisionSync phase writes CollidingEntities on entities that carry it, and the Rapier backend keeps started/stopped pair events (drainCollisionEvents / getCollisionEventHistory). Sensors report overlap without blocking.',
+    'The PhysicsCollisionSync phase writes CollidingEntities on entities that carry it, and PhysicsWorld.collisionEvents(after) reports each started/stopped pair change once to a reader that keeps its last sequence. Sensors report overlap without blocking.',
   expect:
-    'All checks pass: a falling ball lists the floor in CollidingEntities, a sensor volume lists the ball passing through it, a started event exists for the pair, and teleporting away clears the set.',
+    'All checks pass: a falling ball lists the floor in CollidingEntities, a sensor volume lists the ball passing through it, a per-frame reader receives one started record per pair and a stopped record after teleporting away, with increasing sequences, and a caught-up reader receives nothing.',
   async setup({ world, frames }) {
     const checks = new CheckList();
     spawnCamera(world);
     const { physics } = await waitForPhysicsWorld(world, frames, PhysicsWorldResource);
     checks.ok('PhysicsWorld resource inserted', physics !== undefined);
-    if (!(physics instanceof RapierPhysicsWorld3D)) return { checks: () => checks.items };
+    if (physics?.collisionEvents === undefined) return { checks: () => checks.items };
+    // One reader: it keeps the last sequence it handled and reads once per frame.
+    const received: CollisionEventRecord[] = [];
+    let cursor = 0;
+    const readEvents = () => {
+      for (const event of physics.collisionEvents?.(cursor) ?? []) {
+        received.push(event);
+        cursor = event.sequence;
+      }
+    };
     const collidingWith = (entity: number): readonly number[] => {
       const read = world.get(entity as never, CollidingEntities);
       return read.ok
@@ -60,49 +70,75 @@ export default defineFeature({
         { component: CollidingEntities, data: {} },
       )
       .unwrap();
-    const sensed = await waitUntil(frames, () => collidingWith(sensor).includes(ball), 300);
+    const sensed = await waitUntil(
+      frames,
+      () => {
+        readEvents();
+        return collidingWith(sensor).includes(ball);
+      },
+      300,
+    );
     checks.ok(
       'sensor CollidingEntities lists the passing ball',
       sensed !== undefined,
       `sensor=${collidingWith(sensor)}`,
     );
-    const touched = await waitUntil(frames, () => collidingWith(ball).includes(floor), 600);
+    const touched = await waitUntil(
+      frames,
+      () => {
+        readEvents();
+        return collidingWith(ball).includes(floor);
+      },
+      600,
+    );
     checks.ok(
       'ball CollidingEntities lists the floor',
       touched !== undefined,
       `ball=${collidingWith(ball)}`,
     );
     checks.ok('ball never blocked by the sensor (it reached the floor)', touched !== undefined);
-    const history = physics.getCollisionEventHistory();
-    const pair = (a: number, b: number) =>
-      history.some(
+    const count = (type: CollisionEventRecord['type'], a: number, b: number) =>
+      received.filter(
         (event) =>
-          event.type === 'started' &&
+          event.type === type &&
           ((event.entityA === a && event.entityB === b) ||
             (event.entityA === b && event.entityB === a)),
-      );
-    checks.ok('history has started(ball, floor)', pair(ball, floor), `events=${history.length}`);
-    checks.ok('history has started(ball, sensor)', pair(ball, sensor));
-    const drained = physics.drainCollisionEvents();
+      ).length;
+    checks.equal('one started(ball, sensor) record', count('started', ball, sensor), 1);
     checks.ok(
-      'drainCollisionEvents returns pending events',
-      drained.length > 0,
-      `drained=${drained.length}`,
+      'started(ball, floor) received',
+      count('started', ball, floor) >= 1,
+      `events=${received.length}`,
     );
-    checks.equal('second drain is empty', physics.drainCollisionEvents().length, 0);
+    checks.ok(
+      'sequences increase',
+      received.every(
+        (event, index) =>
+          index === 0 || event.sequence > (received[index - 1] as CollisionEventRecord).sequence,
+      ),
+    );
+    checks.equal('a caught-up reader receives nothing', physics.collisionEvents(cursor).length, 0);
     physics.teleport(ball, Float32Array.of(20, 5, 0) as never);
-    const cleared = await waitUntil(frames, () => collidingWith(ball).length === 0, 120);
+    const cleared = await waitUntil(
+      frames,
+      () => {
+        readEvents();
+        return collidingWith(ball).length === 0;
+      },
+      120,
+    );
     checks.ok(
       'leaving contact clears CollidingEntities',
       cleared !== undefined,
       `ball=${collidingWith(ball)}`,
     );
-    const stopped = physics
-      .getCollisionEventHistory()
-      .some(
+    readEvents();
+    checks.ok(
+      'stopped record for the ball after leaving',
+      received.some(
         (event) => event.type === 'stopped' && (event.entityA === ball || event.entityB === ball),
-      );
-    checks.ok('history records a stopped event', stopped);
+      ),
+    );
     return { checks: () => checks.items };
   },
 });

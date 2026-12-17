@@ -165,10 +165,10 @@ test('launches the cloud project through its installed Engine CLI and preserves 
 });
 
 test('standard project builds inherit the caller worker policy and produce a full release', () => {
-  const app = {
-    directory: '/tmp/fixture-app',
-    manifest: { scripts: { build: 'forgeax project build' } },
-  };
+  const app = appPackages(repoRoot).find(
+    ({ manifest }) => manifest.name === '@forgeax/app-showcase-tide-gate-09',
+  );
+  assert.ok(app);
   assert.equal(appBuildOutputMode(app, true), 'full');
   for (const baseEnv of [{}, { FORGEAX_EXECUTION_WORKERS: '{"render":true}' }]) {
     const invocation = createAppBuildInvocation({ app, baseEnv });

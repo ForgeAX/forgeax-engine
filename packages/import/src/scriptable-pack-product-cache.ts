@@ -4,7 +4,12 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { deserialize, Serializer } from 'node:v8';
 import { brotliCompress, brotliDecompress, constants } from 'node:zlib';
-import { type DdcEntry, DdcEntryStore, ddcOutputDigest, semanticDdcKey } from '@forgeax/engine-ddc';
+import {
+  type DdcEntry,
+  DdcEntryStore,
+  ddcOutputDigest,
+  semanticDdcKey,
+} from '@forgeax/engine-pack/ddc';
 import {
   type CookedMaterialRecord,
   rebindMaterialPublicationGeneration,
@@ -106,6 +111,8 @@ const decompress = promisify(brotliDecompress);
 interface CookerDependencies {
   readonly kinds: readonly string[];
   readonly nativeFree: boolean;
+  /** Per scoping cooker, the sources this product used; see NativeCooker.cacheScope. */
+  readonly scopes?: Readonly<Record<string, readonly string[]>>;
   readonly outputs?: readonly string[];
   readonly reads?: readonly string[];
   readonly sourceFiles?: readonly string[];
@@ -393,10 +400,37 @@ function identityPath(roots: readonly string[], path: string): string {
 
 const ROOT_TOKEN_PREFIX = '\u0000forgeax-project-root/';
 
+interface RelocationToken {
+  readonly root: string;
+  readonly token: string;
+  readonly separator: '\\' | '/';
+  readonly pattern: RegExp;
+}
+
+function restoreRelocatedString(value: string, tokens: readonly RelocationToken[]): string {
+  if (!value.includes(ROOT_TOKEN_PREFIX)) return value;
+  // Cross-OS cache reuse (e.g. a Linux-built seed cache read on Windows) must
+  // restore path strings with the reader root's native separator so exact path
+  // lookups match the local filesystem spelling.
+  for (const { token, root, separator } of tokens) {
+    if (value === token) return root;
+    if (
+      (value.startsWith(`${token}/`) || value.startsWith(`${token}\\`)) &&
+      !value.includes(ROOT_TOKEN_PREFIX, token.length)
+    ) {
+      return `${root}${value.slice(token.length).replaceAll(/[\\/]/g, separator)}`;
+    }
+  }
+  let restored = value;
+  for (const { token, root } of tokens) restored = restored.split(token).join(root);
+  return restored;
+}
+
 export function createProductRelocation(roots: readonly string[]) {
-  const tokens = roots.map((root, index) => ({
+  const tokens: RelocationToken[] = roots.map((root, index) => ({
     root,
     token: `${ROOT_TOKEN_PREFIX}${index}\u0000`,
+    separator: root.includes('\\') && !root.includes('/') ? '\\' : '/',
     pattern: new RegExp(`${root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[\\\\/]|$)`, 'g'),
   }));
   const longestFirst = [...tokens].sort((a, b) => b.root.length - a.root.length);
@@ -407,12 +441,7 @@ export function createProductRelocation(roots: readonly string[]) {
   const toView = (bytes: Uint8Array) =>
     Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const restore = (value: unknown, seen: Set<object>): unknown => {
-    if (typeof value === 'string') {
-      if (!value.includes(ROOT_TOKEN_PREFIX)) return value;
-      let restored = value;
-      for (const { token, root } of tokens) restored = restored.split(token).join(root);
-      return restored;
-    }
+    if (typeof value === 'string') return restoreRelocatedString(value, tokens);
     if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value) || seen.has(value))
       return value;
     seen.add(value);
@@ -523,6 +552,22 @@ export function bindScriptablePackMaterialGeneration(
   return assets === undefined ? product : { ...product, product: { ...product.product, assets } };
 }
 
+function alignCachedSourceKey(
+  product: ScriptablePackBuildProduct | undefined,
+  sourcePath: string,
+  sourceIdentity: (path: string) => string,
+): ScriptablePackBuildProduct | undefined {
+  if (product === undefined) return undefined;
+  const cachedKey = product.product.sourceKey;
+  if (
+    cachedKey === undefined ||
+    cachedKey === sourcePath ||
+    sourceIdentity(cachedKey) !== sourceIdentity(sourcePath)
+  )
+    return product;
+  return { ...product, product: { ...product.product, sourceKey: sourcePath } };
+}
+
 /** Immutable Pack products are optional DDC evidence, never author authority. */
 export async function createScriptablePackProductCache(options: {
   readonly root: string;
@@ -587,10 +632,58 @@ export async function createScriptablePackProductCache(options: {
       (asset) =>
         !cookerIdentities.has(asset.kind) || cookerIdentities.get(asset.kind) !== undefined,
     );
+  const scopedCookers = new Map(
+    options.cookers.flatMap((cooker) =>
+      cooker.cacheScope === undefined ? [] : [[cooker.key, cooker.cacheScope] as const],
+    ),
+  );
+  // A product keeps the identity of every registered cooker, because one cooker may run
+  // another. A cooker that declares a scope narrows only its own contribution.
+  const productScopes = async (
+    product: ScriptablePackBuildProduct,
+  ): Promise<Record<string, readonly string[]>> => {
+    const scopes: Record<string, readonly string[]> = {};
+    for (const [key, cooker] of [...scopedCookers].sort(([a], [b]) => a.localeCompare(b))) {
+      const scope = await Promise.resolve()
+        .then(() =>
+          cooker.of(
+            product.product.assets.flatMap((asset) =>
+              asset.kind === key ? [{ payload: asset.payload, artifacts: asset.artifacts }] : [],
+            ),
+          ),
+        )
+        .catch(() => undefined);
+      if (scope !== undefined) scopes[key] = [...new Set(scope)].sort();
+    }
+    return scopes;
+  };
+  const scopeIdentities = new Map<string, Promise<string | undefined>>();
+  /** Identities that replace a cooker's complete one for this product's scopes. */
+  const scopedIdentities = async (
+    dependencies: CookerDependencies | undefined,
+  ): Promise<ReadonlyMap<string, string>> => {
+    const resolved = new Map<string, string>();
+    for (const [key, scope] of Object.entries(dependencies?.scopes ?? {})) {
+      const cooker = scopedCookers.get(key);
+      if (cooker === undefined) continue;
+      const memo = `${key}\0${JSON.stringify(scope)}`;
+      let pending = scopeIdentities.get(memo);
+      if (pending === undefined) {
+        pending = Promise.resolve()
+          .then(() => cooker.identity(scope))
+          .catch(() => undefined);
+        scopeIdentities.set(memo, pending);
+      }
+      const value = await pending;
+      if (value !== undefined) resolved.set(key, value);
+    }
+    return resolved;
+  };
   const identity = (
     subject: PackBuildCacheSubject,
     schema: typeof CACHE_SCHEMA | typeof KINDS_SCHEMA,
     dependencies?: CookerDependencies,
+    scoped: ReadonlyMap<string, string> = new Map(),
   ) => {
     const guid = PackageId.format(subject.subjectPackageId ?? subject.definition.packageId);
     return {
@@ -610,9 +703,14 @@ export async function createScriptablePackProductCache(options: {
             ? {}
             : {
                 cookerIdentity:
-                  dependencies?.nativeFree !== true
-                    ? cookerIdentity
-                    : dependencies.kinds.map((kind) => [kind, cookerIdentities.get(kind) ?? null]),
+                  dependencies?.nativeFree === true
+                    ? dependencies.kinds.map((kind) => [
+                        kind,
+                        scoped.get(kind) ?? cookerIdentities.get(kind) ?? null,
+                      ])
+                    : scoped.size === 0
+                      ? cookerIdentity
+                      : cookerIdentity.map(([key, full]) => [key, scoped.get(key) ?? full]),
               }),
         },
         sourceBytes: (
@@ -648,7 +746,12 @@ export async function createScriptablePackProductCache(options: {
     resolve: ScriptablePackDependencyResolver | undefined,
     dependencies: CookerDependencies,
   ) => {
-    const { key, guid } = identity(subject, CACHE_SCHEMA, dependencies);
+    const { key, guid } = identity(
+      subject,
+      CACHE_SCHEMA,
+      dependencies,
+      await scopedIdentities(dependencies),
+    );
     try {
       const entry = await store.read(key);
       if (entry === null) return { reason: 'entry-not-found', key };
@@ -667,6 +770,12 @@ export async function createScriptablePackProductCache(options: {
         nativeFreeProduct(product) !== dependencies.nativeFree
       )
         return { reason: 'product-invalid', key };
+      // The row that selected this key must describe the product it selected.
+      if (
+        dependencies.scopes !== undefined &&
+        JSON.stringify(await productScopes(product)) !== JSON.stringify(dependencies.scopes)
+      )
+        return { reason: 'product-invalid', key };
       const failure = await contentDependencyFailure(product, resolve);
       if (failure !== undefined) return { key, ...failure };
       const rebound = bindScriptablePackMaterialGeneration(
@@ -674,9 +783,13 @@ export async function createScriptablePackProductCache(options: {
         subject.publicationGeneration ?? 1,
         (cooked, at) => rebindMaterialPublicationGeneration(cooked as CookedMaterialRecord, at),
       );
-      return rebound === undefined
+      // Seed caches written with equal canonical/configured roots restore to
+      // roots[0]; align product.sourceKey when the caller passed an aliased
+      // (symlink or Windows short-name) spelling of the same source path.
+      const aligned = alignCachedSourceKey(rebound, subject.sourcePath, sourceIdentity);
+      return aligned === undefined
         ? { reason: 'generation-invalid', key }
-        : { product: rebound, reason: 'hit', key };
+        : { product: aligned, reason: 'hit', key };
     } catch {
       return { reason: 'entry-read-invalid', key };
     }
@@ -691,9 +804,13 @@ export async function createScriptablePackProductCache(options: {
   ) => {
     const entry = await store.read(id.key).catch(() => null);
     if (!matchesHeader(entry, id.guid, KINDS_SCHEMA, subject.sourcePath)) return undefined;
-    const { kinds, nativeFree, outputs, reads, sourceFiles } = entry.payload as Partial<
+    const { kinds, nativeFree, outputs, reads, sourceFiles, scopes } = entry.payload as Partial<
       Record<keyof CookerDependencies, unknown>
     >;
+    const scopeRows =
+      scopes !== null && typeof scopes === 'object' && !Array.isArray(scopes)
+        ? Object.entries(scopes as Record<string, unknown>)
+        : undefined;
     if (
       typeof nativeFree !== 'boolean' ||
       !stringList(kinds) ||
@@ -704,6 +821,9 @@ export async function createScriptablePackProductCache(options: {
       kinds,
       nativeFree,
       ...defined({
+        scopes: scopeRows?.every((row): row is [string, string[]] => stringList(row[1]))
+          ? Object.fromEntries(scopeRows)
+          : undefined,
         outputs: stringList(outputs) ? outputs : undefined,
         reads: stringList(reads) ? reads : undefined,
         sourceFiles: stringList(sourceFiles) ? sourceFiles : undefined,
@@ -754,6 +874,7 @@ export async function createScriptablePackProductCache(options: {
       const dependencies = {
         kinds: productKinds(product),
         nativeFree: nativeFreeProduct(product),
+        scopes: await productScopes(product),
         ...(subject.discoverySourceClosure === undefined
           ? {}
           : {
@@ -768,7 +889,12 @@ export async function createScriptablePackProductCache(options: {
           .filter((row) => row.usage !== 'reference')
           .map((row) => row.guid.toLowerCase()),
       };
-      const id = identity(subject, CACHE_SCHEMA, dependencies);
+      const id = identity(
+        subject,
+        CACHE_SCHEMA,
+        dependencies,
+        await scopedIdentities(dependencies),
+      );
       await writePackCacheEntry(
         local.products,
         id,

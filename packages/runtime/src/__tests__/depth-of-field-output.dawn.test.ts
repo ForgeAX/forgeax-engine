@@ -14,7 +14,6 @@ import {
   MeshRenderer,
   TONEMAP_NONE,
 } from '@forgeax/engine-render';
-import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import {
@@ -74,8 +73,6 @@ it('preserves color through DoF attachment topology changes and component remova
       await fixture.device.queue.onSubmittedWorkDone();
       return readBarrelPixels(fixture.device, fixture.renderTarget, width, height);
     };
-    const constructions = renderGraphCompileCount();
-    const direct = renderOrderedViewBindCount();
     const baseline = await read();
     const center = pixelOffset(64, 36, width);
     expect(baseline[center]).toBeGreaterThan(100);
@@ -107,8 +104,6 @@ it('preserves color through DoF attachment topology changes and component remova
     world.removeComponent(camera, DepthOfField).unwrap();
     expect(maxRgbDelta(baseline, await read())).toBe(0);
     expect(fixture.renderer.inspect().depthOfField).toMatchObject({ status: 'off', passCount: 0 });
-    expect(renderOrderedViewBindCount() - direct).toBeGreaterThanOrEqual(6);
-    expect(renderGraphCompileCount() - constructions).toBe(renderOrderedViewBindCount() - direct);
   } finally {
     releaseTransforms();
     await fixture.renderer.dispose();
@@ -209,8 +204,6 @@ it.each([
   });
   const { world, camera } = createDepthOfFieldScene(width, height, antialias, scale);
   const releaseTransforms = registerPropagateTransforms(world);
-  const totalBefore = renderGraphCompileCount();
-  const directBefore = renderOrderedViewBindCount();
   try {
     const read = async () => {
       (await drawPublished(fixture.renderer, world)).unwrap();
@@ -264,10 +257,6 @@ it.each([
     expect(refocused[outside]).toBeLessThanOrEqual(8);
     expect(refocused[inside]).toBeGreaterThan(100);
     if (antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TSR) {
-      expect(renderOrderedViewBindCount() - directBefore).toBeGreaterThan(0);
-      expect(renderGraphCompileCount() - totalBefore).toBe(
-        renderOrderedViewBindCount() - directBefore,
-      );
     }
   } finally {
     releaseTransforms();

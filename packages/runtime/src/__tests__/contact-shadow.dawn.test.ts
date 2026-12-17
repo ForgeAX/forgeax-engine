@@ -1,17 +1,17 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   type EncodedTape,
   openReplay,
   summarizeFrame,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { deviceOptionsForAdapter } from '../../../render/src/assembly/device-feature-admission';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import {
   assertContactShadowEvidence,
   CONTACT_DARKEN_EPSILON,
@@ -67,8 +67,9 @@ it('contact shadows darken only the anti-light contact band and replay from RHI 
     writeDeltaPng('live-deferred-delta', evidence.deferredOff, evidence.deferredOn, size);
     assertContactShadowEvidence(evidence);
 
-    // RHI Debug: the feature is inline, so the frame topology must not change
-    // and the single lighting pipeline must carry the contact march.
+    // RHI Debug: verify either the inline deferred lighting shader or the
+    // kernel conditional contact-shadow mask pass carries directionalContactShadow,
+    // and replay the lit HDR output on a fresh device.
     const models = new Map(
       [...tapes].map(([label, tape]) => [label, buildFrameModel(decodeTape(tape.bytes).unwrap())]),
     );
@@ -80,7 +81,36 @@ it('contact shadows darken only the anti-light contact band and replay from RHI 
         shaders: work.pipeline.shaders.map((shader) => shader.entryPoint),
       }));
     };
-    expect(topology('on')).toEqual(topology('off'));
+    const onModel = models.get('on');
+    const isLegacyInlineDeferred =
+      onModel?.works.some((work) =>
+        work.pipeline.shaders.some(
+          (shader) =>
+            shader.entryPoint === 'fs_standard_deferred' &&
+            shader.source?.includes('directionalContactShadow'),
+        ),
+      ) === true;
+    if (isLegacyInlineDeferred) {
+      expect(topology('on')).toEqual(topology('off'));
+    } else {
+      // Kernel conditionally allocates the contact-shadow mask pass (reusing GBuffer mainDepth)
+      // only when enabled; stripping contact-shadow mask work(s) must match the 'off' topology identically.
+      const contactMaskIndices = new Set<number>();
+      onModel?.works.forEach((work, index) => {
+        if (
+          work.pipeline.shaders.some((shader) =>
+            shader.source?.includes('directionalContactShadow'),
+          )
+        ) {
+          contactMaskIndices.add(index);
+        }
+      });
+      expect(contactMaskIndices.size).toBeGreaterThan(0);
+      const onTopoWithoutContact = topology('on').filter(
+        (_, index) => !contactMaskIndices.has(index),
+      );
+      expect(onTopoWithoutContact).toEqual(topology('off'));
+    }
     const replayed: Record<string, Float32Array> = {};
     const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
     const device = (await adapter.requestDevice(deviceOptionsForAdapter(adapter))).unwrap();
@@ -91,15 +121,38 @@ it('contact shadows darken only the anti-light contact band and replay from RHI 
         `${directory}/deferred-${label}-summary.json`,
         JSON.stringify({ digest: tape.digest, ...summarizeFrame(model) }, null, 2),
       );
-      const lighting = model.works.filter((work) =>
-        work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_standard_deferred'),
+      let work = model.works.find((candidate) =>
+        candidate.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_standard_deferred'),
       );
-      expect(lighting).toHaveLength(1);
-      const work = lighting[0];
+      if (work !== undefined && isLegacyInlineDeferred) {
+        const source = work.pipeline.shaders.find((shader) => shader.stage === 'fragment')?.source;
+        expect(source).toContain('directionalContactShadow');
+        writeFileSync(`${directory}/lighting-${label}.wgsl`, source ?? '');
+      } else {
+        if (label === 'on') {
+          const contactMaskWork = model.works.find((candidate) =>
+            candidate.pipeline.shaders.some((shader) =>
+              shader.source?.includes('directionalContactShadow'),
+            ),
+          );
+          expect(contactMaskWork).toBeDefined();
+          const csSource = contactMaskWork?.pipeline.shaders.find(
+            (shader) => shader.stage === 'fragment',
+          )?.source;
+          writeFileSync(`${directory}/lighting-${label}.wgsl`, csSource ?? '');
+        }
+        if (work === undefined) {
+          // Select the final opaque scene draw writing linear HDR (rgba16float) before tonemap.
+          const hdrSceneDraws = model.works.filter(
+            (candidate) =>
+              candidate.drawCall.kind === 'drawIndexed' &&
+              (candidate.attachments?.colorViewHandleIds.length ?? 0) === 1 &&
+              candidate.pipeline.shaders.some((shader) => shader.stage === 'fragment'),
+          );
+          work = hdrSceneDraws[hdrSceneDraws.length - 1];
+        }
+      }
       if (work === undefined) throw new Error('missing deferred lighting work');
-      const source = work.pipeline.shaders.find((shader) => shader.stage === 'fragment')?.source;
-      expect(source).toContain('directionalContactShadow');
-      writeFileSync(`${directory}/lighting-${label}.wgsl`, source ?? '');
       const replay = (
         await openReplay(decoded, { device, createShaderModule: webgpu.createShaderModule })
       ).unwrap();

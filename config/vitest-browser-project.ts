@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { audioImporter } from '@forgeax/engine-audio-webaudio/audio-importer';
+import { audioImporter } from '@forgeax/engine-audio/importer';
 import { fbxImporter } from '@forgeax/engine-fbx';
 import { fontImporter } from '@forgeax/engine-font/font-importer';
 import { gltfImporter } from '@forgeax/engine-gltf';
@@ -16,12 +17,11 @@ import { assetRoots as bloomAssetRoots } from '../apps/learn-render/5.advanced-l
 import { gameCapabilityAssetRoots } from '../apps/preview/src/template-asset-roots';
 import { renderWorkerCommands } from '../packages/app/__tests__/render-worker.commands';
 import { materialTemplateWorkerCommands } from '../packages/app/src/__tests__/material-template-worker.commands';
-import { pcmRangeFixture } from '../packages/audio-webaudio/src/__tests__/support/pcm-range-fixture';
-import { websocketListenerCommands } from '../packages/net-websocket/__tests__/support/ws-listener-commands';
-import { diffuseGiCommands } from '../packages/render/src/__tests__/raytracing/diffuse-gi.commands';
-import { rayPathCommands } from '../packages/render/src/__tests__/raytracing/path-tracer.commands';
-import { sdfCardsCommands } from '../packages/render/src/__tests__/raytracing/sdf-cards.commands';
+import { pcmRangeFixture } from '../packages/audio/src/webaudio/__tests__/support/pcm-range-fixture';
+import { websocketListenerCommands } from '../packages/net/src/websocket/__tests__/support/ws-listener-commands';
 import { textureGeneratorCommands } from '../packages/render/src/__tests__/texture-generators.commands';
+import { nativeBindingCommands } from '../packages/render-wasm/scripts/__tests__/native-binding.commands.mjs';
+import { productionCspCommands } from '../packages/render-wasm/scripts/__tests__/production-csp.commands.mjs';
 import { generatedLodCommands } from '../packages/runtime/src/__tests__/generated-lod.server';
 import { materialPublicationCommands } from '../packages/runtime/src/__tests__/material-publication.commands';
 import { vfxMeshLightingCommands } from '../packages/runtime/src/__tests__/vfx-mesh-lighting.commands';
@@ -30,9 +30,7 @@ import {
   createTextureGeneratorPackCooker,
 } from '../packages/shader-compiler/src/index';
 import { originalStartupDocument } from '../packages/ui-blitz/src/__tests__/startup-document.commands';
-import { fixedFieldCommands } from '../packages/vfx-render/src/__tests__/force-fields-fixed-ticks.server';
-import { nativeBindingCommands } from '../packages/wgpu-wasm/scripts/__tests__/native-binding.commands.mjs';
-import { productionCspCommands } from '../packages/wgpu-wasm/scripts/__tests__/production-csp.commands.mjs';
+import { fixedFieldCommands } from '../packages/vfx/src/render/__tests__/force-fields-fixed-ticks.server';
 import { browserGpuLaunchOptions } from '../scripts/ci/browser-executable.mjs';
 import { browserFixtureInputs } from '../scripts/ci/browser-fixture-inputs.mjs';
 import browserLaunch from '../scripts/ci/browser-launch.json' with { type: 'json' };
@@ -64,8 +62,13 @@ const templateAssetRoot = resolve(rootDir, 'apps/game-capability-lab/assets');
 const templatePackRoots = gameCapabilityAssetRoots(templateAssetRoot);
 const waterVisibilityPackRoot = resolve(
   rootDir,
-  'packages/runtime/src/__tests__/fixtures/water-mesh-visibility.pack.ts',
+  'packages/water/src/scene/__tests__/fixtures/water-mesh-visibility.pack.ts',
 );
+// The tiers fixture and the engine impulse-noise texture its fluid recipe names.
+const waterTiersPackRoots = [
+  resolve(rootDir, 'packages/engine/src/__tests__/fixtures/water-tiers.pack.ts'),
+  resolve(rootDir, 'packages/content/assets/water/impulse-noise.pack.ts'),
+];
 const surfaceEvidencePackRoots = [
   resolve(rootDir, 'templates/game-3d/assets/materials.pack.ts'),
   resolve(rootDir, 'apps/preview/assets/surface-standard-evidence.pack.ts'),
@@ -135,7 +138,7 @@ const producerReadiness =
   process.env.FORGEAX_BROWSER_PACK_READINESS === 'before-consume' ? 'before-consume' : 'on-demand';
 
 const previewExternalRoots = [
-  resolve(rootDir, 'packages/preview/assets/canonical-kit/sky.hdr.meta.json'),
+  resolve(rootDir, 'packages/devkit/assets/canonical-kit/sky.hdr.meta.json'),
   resolve(rootDir, 'forgeax-engine-assets/sfx'),
   submoduleJpegMetaPath,
   submoduleBgmMetaPath,
@@ -155,8 +158,14 @@ function browserFixtureSources(include: readonly string[]): string[] {
   return [
     ...include,
     ...(include.some((file) => file.startsWith('apps/preview/')) ? [templateAssetRoot] : []),
+    ...(include.some((file) => file.startsWith('packages/engine/src/__tests__/water-tiers'))
+      ? [resolve(rootDir, 'packages/content/assets/water')]
+      : []),
     ...(include.some((file) => file.startsWith('packages/runtime/src/__tests__/subsurface'))
       ? [resolve(rootDir, 'apps/hello/foliage-transmission/src')]
+      : []),
+    ...(include.some((file) => file.startsWith('packages/runtime/src/__tests__/surface-standard-'))
+      ? [resolve(rootDir, 'apps/preview/assets'), resolve(rootDir, 'templates/game-3d/assets')]
       : []),
   ];
 }
@@ -166,11 +175,7 @@ export function createBrowserProject() {
   // Vitest's Browser server calls globTestFiles without CLI filters when
   // constructing optimizer entries. Derive its include from the same explicit
   // file selection; broad/mixed selectors retain full discovery semantics.
-  const include = explicitBrowserFiles(rootDir) ?? [
-    '**/*.browser.test.ts',
-    // This real-device contract runs on both Browser and native Dawn.
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
-  ];
+  const include = explicitBrowserFiles(rootDir) ?? ['**/*.browser.test.ts'];
   const parityComparison = include.some(
     (file) => file.includes('*') || file.startsWith('apps/parity/color-lighting/'),
   );
@@ -183,12 +188,7 @@ export function createBrowserProject() {
   // These owners either reuse their demo closure or author all assets through
   // the fixture Catalog or direct URLs. Unknown/broad/mixed selectors keep the full Catalog.
   const ownerPackRoots = new Map<string, readonly string[]>([
-    ['packages/render/src/__tests__/gpu-driven-view.browser.test.ts', []],
     ['packages/runtime/src/__tests__/point-light-shadow.browser.test.ts', []],
-    [
-      'packages/runtime/src/__tests__/water-mesh-visibility.browser.test.ts',
-      [waterVisibilityPackRoot],
-    ],
     [
       'apps/learn-render/5.advanced-lighting/6.hdr/src/__tests__/onerror-gate.browser.test.ts',
       hdrAssetRoots,
@@ -204,21 +204,24 @@ export function createBrowserProject() {
     ['packages/three/src/__tests__/opaque-order.browser.test.ts', []],
     ['packages/three/src/__tests__/composer.browser.test.ts', []],
     ['packages/three/src/__tests__/targets-environment.browser.test.ts', []],
-    ['packages/runtime/src/__tests__/vfx-mesh-lighting.browser.test.ts', []],
-    ['packages/runtime/src/__tests__/vfx-mesh-lighting-publication.browser.test.ts', []],
     ['packages/runtime/src/__tests__/optional-pipeline-library.browser.test.ts', []],
-    ['packages/render/src/__tests__/gpu-driven-stable-command-addresses.browser.test.ts', []],
-    ['packages/render/src/__tests__/transient-scene-taa.browser.test.ts', []],
-    ['packages/render/src/record/__tests__/indirect-bundle-retirement.browser.test.ts', []],
+    [
+      'packages/runtime/src/__tests__/surface-standard-lifecycle.browser.test.ts',
+      surfaceEvidencePackRoots,
+    ],
+    [
+      'packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts',
+      surfaceEvidencePackRoots,
+    ],
     ['packages/app/__tests__/engine-worker-asset-loss.browser.test.ts', []],
     ['packages/app/__tests__/level-runtime-split.browser.test.ts', []],
     ['packages/app/src/__tests__/auto-exposure-webgl2.browser.test.ts', []],
+    ['packages/app/src/__tests__/webgl2-material-slot-isolation.browser.test.ts', []],
     ['packages/ui-blitz/src/__tests__/browser-extension.browser.test.ts', []],
     ['packages/ui-blitz/src/__tests__/dom.browser.test.ts', []],
     ['packages/ui-blitz/src/__tests__/game-guide-keyboard.browser.test.ts', []],
     ['packages/ui-blitz/src/__tests__/range.browser.test.ts', []],
     ['packages/ui-blitz/src/__tests__/select.browser.test.ts', []],
-    ['packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts', []],
   ]);
   const selectedPackRoots =
     include.length > 0 && include.every((file) => ownerPackRoots.has(file))
@@ -244,6 +247,7 @@ export function createBrowserProject() {
             ),
             ...templatePackRoots,
             waterVisibilityPackRoot,
+            ...waterTiersPackRoots,
             ...surfaceEvidencePackRoots,
             ...previewExternalRoots,
           ],
@@ -313,8 +317,10 @@ export function createBrowserProject() {
         '@forgeax/engine-render > @noble/hashes/utils.js',
         // Cold Worker/scene imports must not reload a running Audio transport test.
         '@forgeax/engine-pack > acorn',
-        '@forgeax/engine-render > @forgeax/engine-water > clipper2-ts',
+        '@forgeax/engine-app > @forgeax/engine-water > clipper2-ts',
         '@forgeax/engine-geometry > earcut',
+        // The plugin context is first reached by a render test's late material imports.
+        '@forgeax/engine-app > @forgeax/engine-plugin > @deepseek-ai/cordis',
         ...(parityComparison ? ['ajv/dist/2020.js'] : []),
       ],
       entries: [
@@ -333,7 +339,14 @@ export function createBrowserProject() {
       ],
     },
     resolve: {
-      alias: [...createRenderSourceAliases(), ...createRhiDebugSourceAliases()],
+      alias: [
+        ...createRenderSourceAliases(),
+        ...createRhiDebugSourceAliases(),
+        {
+          find: /^@forgeax\/engine-render-kernel$/,
+          replacement: resolve(rootDir, 'packages/render-kernel/src/index.ts'),
+        },
+      ],
     },
     // File-only discovery uses this project's actual include/exclude rules;
     // it must not initialize renderer or asset publications.
@@ -344,7 +357,16 @@ export function createBrowserProject() {
     server: {
       // Loop state is not a browser source; test discovery exclusions do not filter Vite watches.
       watch: { ignored: ['**/.forgeax-harness/**'] },
-      fs: { allow: [rootDir] },
+      fs: {
+        allow: [
+          ...new Set([
+            rootDir,
+            ...(existsSync(resolve(rootDir, 'node_modules'))
+              ? [resolve(realpathSync(resolve(rootDir, 'node_modules')), '..')]
+              : []),
+          ]),
+        ],
+      },
       ...(process.env.FORGEAX_BROWSER_CROSS_ORIGIN_ISOLATED === '1'
         ? {
             headers: {
@@ -375,8 +397,7 @@ export function createBrowserProject() {
       include,
       exclude: [
         // These owners publish native artifacts, never Browser source tests.
-        'packages/wgpu-wasm/target/**',
-        'packages/dawn-node/.native-build/**',
+        'packages/render-wasm/target/**',
         '**/.forgeax-harness/**',
         '**/node_modules/**',
         '**/dist/**',
@@ -414,9 +435,6 @@ export function createBrowserProject() {
           ...vfxMeshLightingCommands,
           ...materialPublicationCommands,
           ...generatedLodCommands,
-          ...rayPathCommands,
-          ...sdfCardsCommands,
-          ...diffuseGiCommands,
         },
         provider: playwrightWithBackgroundPages({
           launchOptions: browserLaunchOptions(),

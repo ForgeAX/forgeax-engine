@@ -5,17 +5,15 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import { Camera, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { createMaterialPackCooker } from '../../../shader-compiler/src/material/pack-cooker';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
-import { shadowTestManifestUrl } from './shadow-test-manifest.fixture';
 
 function shader(name: string, useDepth: boolean) {
   return `#define_import_path filters::${name}
@@ -41,11 +39,7 @@ it('cooks color-only and depth filters, draws them in camera order and removes t
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'forgeax-camera-filters-'));
   const target = offscreenCanvas(32);
-  const host = await constructRuntimeRendererHost(
-    target.canvas,
-    { rhi: webgpu },
-    { shaderManifestUrl: await shadowTestManifestUrl() },
-  );
+  const host = await createKernelCompatRenderer(target.canvas);
   if (!host.ok) throw host.error;
   const { assets, renderer } = host.value;
   try {

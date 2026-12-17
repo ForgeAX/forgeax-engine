@@ -1,0 +1,102 @@
+[package]
+name = "forgeax-native-runtime"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "Unified ForgeAX Layer 1 Rust native aggregation runtime (pure C-ABI + optional Phase 1 Node-API bridge)."
+
+[lib]
+name = "forgeax_native_runtime"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["render", "rhi-debug", "ui", "canvas2d", "codec", "video", "window", "io", "physics", "napi-binding"]
+# Pure C-ABI build (zero napi, zero v8.h) for Layer 2 V8 Host & iOS staticlib:
+c-abi-only = ["render", "ui", "canvas2d", "codec", "video", "window", "io", "physics"]
+render = ["dep:forgeax-render-kernel-core", "dep:forgeax-render-kernel-wgpu", "dep:wgpu"]
+rhi-debug = ["render", "forgeax-render-kernel-wgpu/rhi-debug", "dep:forgeax-rhi-tape-replayer"]
+ui = ["dep:forgeax-ui-blitz"]
+canvas2d = ["dep:forgeax-ui-blitz", "dep:image", "dep:base64"]
+codec = ["dep:forgeax-codec-native", "dep:image"]
+video = ["codec", "forgeax-codec-native/video"]
+window = ["dep:raw-window-handle"]
+io = ["dep:flate2"]
+physics = [
+    "dep:rapier3d",
+    "dep:rapier2d",
+    "dep:parry3d",
+    "dep:parry2d",
+    "dep:glamx",
+    "dep:rayon",
+    "dep:bincode",
+    "dep:palette",
+    "serde/rc",
+]
+physics-simd8 = ["physics", "rapier3d/simd8", "rapier2d/simd8"]
+openxr-vulkan = ["render", "dep:ash", "dep:libloading", "dep:wgpu-hal"]
+napi-binding = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
+
+[dependencies]
+ash = { version = "0.38", optional = true }
+base64 = { version = "0.23", optional = true }
+bincode = { version = "1", optional = true }
+flate2 = { version = "1", optional = true }
+forgeax-codec-native = { path = "../../codec/rust", default-features = false, optional = true }
+forgeax-render-kernel-core = { path = "../../render-kernel/rust/crates/kernel-core", optional = true }
+forgeax-render-kernel-wgpu = { path = "../../render-kernel/rust/crates/kernel-wgpu", features = ["vello-gpu"], optional = true }
+forgeax-rhi-tape-replayer = { path = "../../render-kernel/rust/crates/rhi-tape-replayer", optional = true }
+forgeax-ui-blitz = { path = "../../ui-blitz", default-features = false, features = ["multithreading", "gpu-wgpu", "scrollbars"], optional = true }
+glamx = { version = "0.3.1", default-features = false, features = ["scalar-math", "nalgebra", "serde"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
+libloading = { version = "0.8", optional = true }
+napi = { version = "3", default-features = false, features = ["napi8"], optional = true }
+napi-derive = { version = "3", optional = true }
+palette = { version = "0.7", optional = true }
+parking_lot = "0.12"
+parry2d = { version = "0.31.1", default-features = false, features = ["required-features"], optional = true }
+parry3d = { version = "0.31.1", default-features = false, features = ["required-features"], optional = true }
+rapier2d = { version = "0.36.1", features = ["parallel", "serde-serialize", "debug-render", "profiler", "fem"], optional = true }
+rapier3d = { version = "0.36.1", features = ["parallel", "serde-serialize", "debug-render", "profiler", "fem"], optional = true }
+rayon = { version = "1", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wgpu = { version = "=30.0.1", path = "../../../third_party/wgpu/wgpu", default-features = false, features = ["std", "parking_lot", "wgsl"], optional = true }
+wgpu-hal = { version = "=30.0.1", path = "../../../third_party/wgpu/wgpu-hal", default-features = false, features = ["vulkan"], optional = true }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../third_party/wgpu/wgpu", default-features = false, features = ["metal"], optional = true }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../third_party/wgpu/wgpu", default-features = false, features = ["metal"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../third_party/wgpu/wgpu", default-features = false, features = ["dx12"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../third_party/wgpu/wgpu", default-features = false, features = ["vulkan"], optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+wgpu = { version = "=30.0.1", path = "../../../third_party/wgpu/wgpu", default-features = false, features = ["vulkan", "gles"], optional = true }
+
+[build-dependencies]
+napi-build = { version = "2", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 2
+# Keep linker layout intact on macOS dyld (macOS 27 rejects rustc default debuginfo strip).
+strip = "none"
+
+[patch.crates-io]
+parry2d = { path = "../../physics-rapier3d/.rapier-src/patched/parry/crates/parry2d" }
+parry3d = { path = "../../physics-rapier3d/.rapier-src/patched/parry/crates/parry3d" }
+rapier2d = { path = "../../physics-rapier3d/.rapier-src/patched/rapier/crates/rapier2d" }
+rapier3d = { path = "../../physics-rapier3d/.rapier-src/patched/rapier/crates/rapier3d" }
+vello_common = { path = "../../ui-blitz/vendor/vello_common" }
+wgpu = { path = "../../../third_party/wgpu/wgpu" }

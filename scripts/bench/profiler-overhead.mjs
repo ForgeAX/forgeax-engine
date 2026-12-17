@@ -219,7 +219,6 @@ async function createWorkload() {
     { Camera },
     { World },
     { createApp },
-    { rhi },
     { createRenderer },
     { createProfiler },
     { registerPropagateTransforms, Transform },
@@ -227,7 +226,6 @@ async function createWorkload() {
     import('@forgeax/engine-render'),
     import('@forgeax/engine-ecs'),
     import('@forgeax/engine-app'),
-    import('@forgeax/engine-rhi-null'),
     import('@forgeax/engine-runtime'),
     import('@forgeax/engine-profiler'),
     import('@forgeax/engine-scene'),
@@ -242,7 +240,7 @@ async function createWorkload() {
   const shader = await makeShaderManifest();
   const rendererResult = await createRenderer(
     makeCanvas(),
-    { rhi, profiler },
+    { profiler },
     { shaderManifestUrl: shader.url },
   ).finally(shader.dispose);
   if (!rendererResult.ok)

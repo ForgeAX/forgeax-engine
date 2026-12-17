@@ -288,7 +288,7 @@ and writes require its synchronous `prepare` contract.
 | Terrain | [Terrain](../terrain/README.md#runtime-editing-and-adoption) derives canonical sections and handles height ranges; Render and Physics retain exact accepted versions |
 | Animation / Skeleton / Skin | [Animation](../animation/README.md) adopts at sampling boundaries; binding and playback time remain instance state |
 | Audio / Video | Native playback owners consume admitted source versions; playback intent and cursor remain instance state |
-| VFX | [VFX](../vfx/README.md) validates effect content; [VFX Render](../vfx-render/README.md) owns GPU replacement and ordered tick intents |
+| VFX | [VFX](../vfx/README.md) validates effect content; [VFX Render](../vfx/src/render/README.md) owns GPU replacement and ordered tick intents |
 | Scene / Plugin | Definitions affect later instantiation or activation; changes do not broadcast over running entities or native Fibers |
 | Navigation | [Navigation](../navigation/README.md) admits bounded topology and owns query workspaces; the producer owns bake freshness |
 
@@ -315,9 +315,16 @@ reads and prevents late cache refill. `invalidate`, `invalidateAll` and Catalog
 reconciliation affect source reads; accepted runtime content changes through
 explicit reload. `trimReadCache` drops disposable completed reads.
 
-Rendering scene loads can overlap reads of the scene's direct references under
-the existing read limit. Catalog admission and complete-closure promotion still
-fence the decoded work.
+Every load admits and reads the references of one asset together, for any
+root kind. `maxConcurrentReads` (default 8) bounds the reads in flight and,
+for each load, the on-demand productions that load has in flight. A production
+may itself load through the same registry: that load has its own limit and
+never waits for its caller. A row that two paths reach is admitted once and
+both wait for that admission. A failed closure reports its
+first failed reference in declared order; siblings already started finish their
+own read. Complete-closure promotion still fences the decoded work, so no
+member of a failed closure becomes Ready. Rendering scene loads additionally
+start their known Packs before admission.
 
 Publication reference checks index each shared output table once per check,
 including deferred references. The index is discarded when the check returns;
@@ -396,18 +403,6 @@ handle. It performs neither network I/O nor GPU upload. Missing browser
 capabilities, unsupported formats and decode failures remain structured errors.
 Shipped source textures use the same ordinary Catalog/Pack loading path.
 
-`DynamicTextureStore` handles native video frames and explicit Canvas updates;
-[CanvasTexture](../render/README.md#canvas-textures) remains Render's public
-source API. It preserves a previous accepted view when resize/upload fails and
-retires its own device resources without destroying caller-owned native content.
-Canvas uploads allocate complete mip chains; video retains one level. Dirty
-chains enter a queue on successful upload. After material binding records actual
-consumers, the existing mip generator records only queued chains into a command
-buffer submitted before scene work in the same Renderer submission. An empty
-queue allocates nothing. Submission acknowledges that upload; abort retains pending work,
-and scratch resources retire on either outcome. sRGB mip filtering occurs in
-linear light.
-
 ## AssetEvidence SDK boundary
 
 `inspect(guid)` projects injected source, Catalog, Cook
@@ -426,11 +421,8 @@ completion are distinct facts.
 
 The focused contracts are exercised by
 [owned asset content](src/__tests__/asset-records.unit.test.ts),
-[Catalog wire loading](src/__tests__/catalog-wire.integration.test.ts),
-[source reload](src/__tests__/asset-registry-recook.integration.test.ts), and
-[render publication](../render/src/publication/__tests__/publication.integration.test.ts).
-Performance evidence and remaining acceptance belong to the
-[managed asset measurements](../render/bench/managed-assets/README.md).
+[Catalog wire loading](src/__tests__/catalog-wire.integration.test.ts) and
+[source reload](src/__tests__/asset-registry-recook.integration.test.ts).
 
 ## Runtime content
 
@@ -494,6 +486,13 @@ is an explicit detached dependency read. Custom field updates prepare the comple
 candidate and therefore pay for complete validation and capture; domain range
 operations remain the path for large binary content. Retiring the decoder lease
 prevents new custom writes while accepted content and fixed snapshots stay readable.
+
+The water kinds are built-in kinds whose payload validator belongs to the water package.
+The Registry admits their content through `validate(value): Result<P, AssetError>` of the
+installed water decoder, on `create`, `update`, `replace` and source adoption. Without that
+decoder a water write fails with `asset-invalid-value` naming the kind; accepted content stays
+readable. `waterScenePlugin` and `installWaterRenderWorld` from `@forgeax/engine/water/scene`
+hold the lease.
 
 Material source inheritance is expanded during preparation. Runtime consumers
 read complete material content without revisiting the Catalog parent chain.
@@ -689,6 +688,10 @@ inspection surface; no per-frame export or logging is installed.
 | `verifiedReuse`, `coalescedReads`, `residentHits` | Verified extracted reuse, joined entry/Bundle reads and resident entry reads |
 | `evictions`, `rereads` | Resident Bundle release by trim/budget and a released entry read after an earlier full fetch |
 
+A re-read asks for one entry with `cache: 'no-store'`. A browser passes the requests for one URL
+through its HTTP cache one at a time, so entries of one Bundle would otherwise arrive one round
+trip after another.
+
 The snapshot keeps at most 128 per-Bundle URL/digest rows; aggregate totals
 remain exact and `omittedDetailUpdates` reports missing detail. The snapshot
 copies counters and never retains response bodies or decoded assets. Its
@@ -714,62 +717,14 @@ absence of WebCrypto never disables verification.
 
 ## GPU mip generation
 
-All mipmap entrypoints consume `RhiDevice` and opaque RHI resource handles. The
-injected shader factory accepts that same device and returns `ShaderModule`, so
-backend factories pass directly through initialization and recovery. Async
-generation prewarms the pipeline and uses the synchronous submission path.
-Ordinary preparation failures return `RhiError`; combined preparation and
-unconfirmed scratch retirement retain both causes in an aggregate failure.
+Mip chains requested with `mips: { kind: 'generate' }` are produced by the renderer's
+executor on its own device (the `generateMips` command of `@forgeax/engine-render-kernel`).
+This package holds no device code for it.
 
-The internal `encodeMipmaps` helper records into a caller encoder and returns
-backend-temporary cleanup without finishing or submitting. `prepareMipmaps` delegates to
-it and retains its finish/discard transaction. Its optional capture callback
-transfers cleanup responsibility before encoding, not permission to finish or
-submit. Cancellation during encoding defers scratch release until encoding stops;
-failed cleanup attempts every owned scratch and remains faulted on repeat discard.
-The same receipt survives encoding failure so its caller can retain unconfirmed
-resources. Dynamic Canvas updates share the Renderer's submission rather than
-opening a separate queue path.
-
-`prepareMipmaps` and `blitMipmapsSync` accept `arrayLayerCount` for 2D array and
-cube textures; omission retains the single-layer 2D path. All layers retain the
-same linear-light filter and format, including sRGB decode and encode.
-
-| Backend | Generation and temporary storage |
-|:--|:--|
-| WebGPU / native wgpu | Read one mip/layer view and render directly into the next disjoint mip of the same layer; no scratch, array staging or copies. Targets need `TEXTURE_BINDING` and `RENDER_ATTACHMENT`. |
-| WebGL2 | Keep physical 2D images and copies. Array/cube slices cannot be reinterpreted as physical `sampler2D` textures, and mip views share mutable texture levels. Ordinary 2D source inputs retain their `TEXTURE_BINDING` / `COPY_DST` contract. |
-
-Renderer residency supplies layer count and usage from the existing texture
-layout. Recovery records without submitting; its owner finishes or discards
-that same transaction, retiring any backend temporaries exactly once.
-
-Catalog revision windows use Types’ `checkCatalogRevisionContinuity` for the same
-root membership, monotonicity and single-step rules in Pack production and Runtime
-replica admission. Shape validation and replica row/scope checks remain separate.
-
-Generated color outputs can choose the default `box`, `gaussian` (a separable
-4×4 binomial kernel), or `{ kind: 'sharpen', strength }` (integer 0–10).
-Sharpening adds the difference between the narrow and 8×8 broad filter's
-luminance to the narrow-filtered RGB. Alpha follows the narrow filter.
-Strength zero selects Gaussian. The wider filters clamp edge taps and use
-the same linear-light and sRGB attachment contract as the default.
-GPU-authored custom chains select their own filtering in the generator recipe.
-
-For generated normal outputs, `GeneratedTextureDescriptor.mipFilter` may select
-`normal-roughness` (default: `box`). This mode requires linear `rgba8unorm` and
-`mips: { kind: 'generate' }`. Level zero is an encoded RGB unit normal with zero
-alpha. Generated RGB stores the mean normal; alpha stores a perceptual roughness
-floor. Consumers add its fourth power to authored roughness's fourth power and
-normalize or otherwise decode the filtered normal. This is a normal-variance
-model, not an arbitrary alpha-preserving filter or an exact composite of dynamic
-material layers. A 0.001 mean-length dead zone bounds half-float roundoff.
-
-The normal filter lazily prepares two MRT pipelines (RGBA8 result + half-float
-mean), using a transient mean chain shared across array layers. WebGL2 stages the
-first source/output to avoid physical texture feedback. `mipmapTemporaryByteLength`
-reports setup storage; Renderer includes it in its reservation and releases it
-at queue completion. No pixel readback occurs. Box mip generation is unchanged.
+`GeneratedTextureDescriptor.mipFilter` values other than the default `box` (`gaussian`,
+`sharpen`, `normal-roughness`) are declared in the texture contract but are not admitted
+by the executor: a generated texture that selects one is not baked. GPU-authored custom
+chains select their own filtering in the generator recipe and are unaffected.
 
 ## Runtime GPU texture assets
 
@@ -817,3 +772,82 @@ Multiple roots with the same exact accepted outputs can use one complete proof,
 including separately decoded wire envelopes. Changed rows rerun the full checker,
 and failure or disposal drops the derived caches. Acquisition/copying and cache
 misses remain real measured work; this is not native or streaming-budget proof.
+
+## Video playback
+
+| Symbol | Kind | Notes |
+|:--|:--|:--|
+| `VideoPlayer` | component | `defineComponent('VideoPlayer', ...)`; clip / playing / loop / `currentTime` (field-level `transient: true`, per-frame playback head derived from the `HTMLVideoElement`, excluded from scene collect/serialization) |
+| `VIDEO_SOURCE_PROVIDER_KEY` | const | World Resource key for the host bridge |
+| `VideoSourceProvider` | interface | `getSource(entity, clip)` returns an `HTMLVideoElement` or decoded `VideoFrame`; the provider retains the source lifetime |
+| `videoContribution` | const | Runtime-owned Video decoder contribution; resolves a URL descriptor or an imported clip's streamed artifact URL |
+| `installDomVideoSourceProvider(world, options?)` | function | DOM-realm provider: one muted inline `<video>` per (renderable, clip) from the VideoAsset URL, driven by that entity's `VideoPlayer` (`playing`/`loop`; absent means playing and looped); `release(entity)` / `dispose()`; refuses a Worker or DOM-less realm with `video-dom-unavailable` |
+| `installWorkerVideoSourceProvider(world, endpoint)` | function | Engine Worker provider: announces each (renderable, clip) consumer to the page over `createVideoFrameEndpoint(port)`, follows `VideoPlayer`, keeps the newest transferred `VideoFrame`; `status(entity, clip)` / `resume()` / `release(entity)` / `dispose()`; refuses a realm without `VideoFrame` with `video-frame-unsupported` |
+| `createVideoFrameHost(port, options?)` | function | Page half of the Worker bridge: one muted inline `<video>` per Worker consumer, paced by `requestVideoFrameCallback` (rAF fallback), one frame in flight per consumer, `resume()` on a user gesture; App wires it for you |
+| `videoImporter` (`@forgeax/engine/assets-runtime/video-importer`) | importer | Build-time `.mp4`/`.m4v`/`.webm`/`.ogv` producer registered by DevKit; emits one `video` asset whose container is a `delivery: 'stream'` `source` artifact |
+| `probeVideoHighPerfUpload(device)` | function | Zero-copy probe; reads only `caps.externalTexture` (RHI owns the media-realm and `importExternalTexture` detection) |
+
+`videoContribution` accepts a non-empty browser-resolvable URL descriptor without
+normalizing it: root-relative (`/cutscene.webm`), path-relative
+(`cutscene.webm`), and absolute `http:` / `https:` URLs are preserved exactly.
+The policy rejects whitespace, C0/DEL control characters, protocol-relative
+URLs, non-string values, empty values, and every other URL scheme. Relative
+values are checked with a sentinel `https:` origin only for browser URL
+grammar; that origin is never published or fetched.
+
+An imported clip carries `{ kind: 'video', mediaType }` and one streamed
+`source` artifact. The decoder asks the artifact reader to `locate` that
+artifact and returns `{ kind: 'video', url }` without reading the body, so the
+material and provider see the same shape as a runtime URL descriptor. The
+browser element downloads the body itself with `Range: bytes=N-` requests,
+which the DevKit artifact server answers with `206`.
+
+```ts
+import { installDomVideoSourceProvider, VideoPlayer } from '@forgeax/engine/assets-runtime';
+
+const provider = installDomVideoSourceProvider(world).unwrap();
+const clip = (await assets.load(BILLBOARD_VIDEO_GUID, 'video')).unwrap();
+world.spawn(
+  { component: MeshFilter, data: { mesh: quad } },
+  { component: MeshRenderer, data: { materials: [videoMaterial] } }, // emissive = clip
+  { component: VideoPlayer, data: { clip, playing: true, loop: true } },
+);
+// later: provider.dispose();
+```
+
+The Engine Worker realm has no `HTMLVideoElement`, so App bridges page video
+into it by default. `startEngineWorker` opens a dedicated `MessageChannel`: the
+page end runs `createVideoFrameHost`, the Worker end installs
+`installWorkerVideoSourceProvider` on every World. Game code is the same as in
+a DOM realm minus the install call, which the Worker refuses with
+`video-dom-unavailable`:
+
+```ts
+// Engine Worker: the provider is already installed; read it for status.
+const provider = world.getResource(VIDEO_SOURCE_PROVIDER_KEY) as WorkerVideoSourceProvider;
+const status = provider.status(screen, clip); // Result<{ hasFrame, received, dropped } | undefined>
+if (!status.ok && status.error.code === 'video-autoplay-blocked') provider.resume();
+```
+
+The page plays one muted inline `<video>` per (renderable, clip) and follows
+the Worker's `VideoPlayer.playing` / `loop`. Each presented frame
+(`requestVideoFrameCallback`, rAF where that is missing) is captured as a
+WebCodecs `VideoFrame` (`createImageBitmap` where `VideoFrame` is missing on the
+page) and transferred. Only one frame is in flight per consumer: until the
+Worker acknowledges it, newer presentations just mark the consumer dirty, so a
+slow Worker samples the newest frame and nothing queues. The Worker keeps the
+bound frame and at most one newer frame, closing each exactly once (replaced,
+released, despawned, World disposed or Worker terminated).
+
+Page failures arrive as `status` errors with `code`, `expected` and `hint`:
+`video-autoplay-blocked` (the page retries on the next pointer, key or touch
+gesture, or call `provider.resume()`), `video-load-failed`,
+`video-frame-capture-failed` (usually a cross-origin clip without CORS) and
+`video-frame-unsupported`. Without `MessageChannel` or `document` (tests, SSR)
+App opens no bridge and the Worker keeps no provider.
+
+A `VideoPlayer` frame bound to a material parameter declared `texture_external`
+is imported zero-copy every frame when the probe is true; ordinary 2D slots and
+devices with `caps.externalTexture === false` copy the frame instead. Arbitrary
+caller video or GPU textures use the Renderer's `importTexture` external-source
+entry (`packages/render/README.md` §External textures), not this component.

@@ -9,17 +9,19 @@ export default defineConfig({
   entry: [
     'src/index.ts',
     'src/browser.ts',
+    'src/vite/index.ts',
     'src/protocol/gzip.ts',
     'src/protocol/gzip-node.ts',
   ],
   external: [
     '#tape-gzip',
+    'node:crypto',
+    'node:fs/promises',
+    'node:path',
     'node:zlib',
-    '@forgeax/engine-rhi',
+    'vite',
     '@forgeax/engine-types',
+    '@forgeax/engine-platform',
     '@webgpu/types',
-    // Backend packages remain optional peer implementations and are not bundled.
-    '@forgeax/engine-rhi-webgpu',
-    '@forgeax/engine-rhi-wgpu',
   ],
 });

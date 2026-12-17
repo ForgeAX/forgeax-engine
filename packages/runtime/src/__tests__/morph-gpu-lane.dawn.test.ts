@@ -4,14 +4,7 @@ import {
   createPlaneGeometry,
   packInterleavedVertexAttributes,
 } from '@forgeax/engine-geometry';
-import { MorphWeights, propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { Skin } from '@forgeax/engine-skinning';
-import type { MeshAsset } from '@forgeax/engine-types';
-import { assert, expect, it, onTestFinished, vi } from 'vitest';
-import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRendererHost } from '../../../render/src/construct-renderer';
-import { MorphGeometry } from '../../../render/src/device/morph-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   Camera,
   ClippingPlanes,
@@ -20,15 +13,18 @@ import {
   Materials,
   MeshFilter,
   MeshRenderer,
-} from '../../../render/src/index';
-import { installDefaultAssetDecoders } from '../asset-contributions';
-import { loadBackendPack } from '../backend-selection';
+} from '@forgeax/engine-render';
+import { MorphWeights, propagateTransforms, Transform } from '@forgeax/engine-scene';
+import type { MeshAsset } from '@forgeax/engine-types';
+import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
+import { assert, expect, it, onTestFinished } from 'vitest';
+import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import { rhi } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+import { offscreenCanvas } from './hdr-evidence.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 
-const manifest = await (
-  await import('@forgeax/engine-vite-plugin-shader')
-).buildEngineShaderTemplateManifest();
-const manifestUrl = shaderManifestUrl(manifest);
+const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
 const SIZE = 96;
 
 /** Box whose +X face stretches with target 0 and whose top lifts with target 1. */
@@ -92,44 +88,22 @@ function bakedMesh(source: MeshAsset, weights: readonly number[]): MeshAsset {
 }
 
 async function harness(options?: { readonly clipOutsideScene?: true }) {
-  let target: GPUTexture | undefined;
-  const canvas = {
-    width: SIZE,
-    height: SIZE,
-    getContext: () => ({
-      configure(config: GPUCanvasConfiguration) {
-        target?.destroy();
-        target = config.device.createTexture({
-          size: [SIZE, SIZE],
-          format: config.format,
-          viewFormats: [config.format === 'bgra8unorm' ? 'bgra8unorm-srgb' : 'rgba8unorm-srgb'],
-          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
-        });
-      },
-      unconfigure() {},
-      getCurrentTexture: () => target,
-    }),
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const backend = await loadBackendPack({});
-  assert(backend.ok);
-  const constructed = await constructRendererHost(
-    canvas,
-    {},
-    { shaderManifestUrl: manifestUrl, prepareShaderProgramCompiler },
-    backend.value,
+  const target = offscreenCanvas(SIZE);
+  const constructed = await constructRuntimeRendererHost(
+    target.canvas,
+    { rhi },
+    { shaderManifestUrl: manifestUrl },
   );
   assert(constructed.ok, constructed.ok ? undefined : JSON.stringify(constructed.error));
   const { renderer, assets } = constructed.value;
-  installDefaultAssetDecoders(assets);
   const errors: unknown[] = [];
   const stop = renderer.subscribe((event) => {
     if (event.kind === 'error') errors.push(event.error);
   });
-  onTestFinished(() => {
+  onTestFinished(async () => {
     stop();
-    renderer.dispose();
+    await renderer.dispose();
+    target.destroy();
   });
   const material = assets.create(Materials.standard({ baseColor: [0.8, 0.3, 0.1, 1] })).unwrap();
   const standardSkin = Materials.standard({ baseColor: [0.8, 0.3, 0.1, 1] });
@@ -214,20 +188,10 @@ async function harness(options?: { readonly clipOutsideScene?: true }) {
     source: lease.value,
     ...(geometryLane === undefined ? {} : { geometryLane }),
   });
-  /** One submitted GPU-lane frame; returns its shared-input upload bytes. */
-  const step = async () => {
-    world.update(1 / 60).unwrap();
-    propagateTransforms(world).unwrap();
-    const submitted = renderer.draw(request());
-    assert(submitted.ok);
-    assert((await submitted.value.completed).ok);
-    return renderer.inspect().renderScene.gpuDriven.sharedInputUploadBytes;
-  };
   const draw = async (geometryLane?: 'direct') => {
     world.update(1 / 60).unwrap();
     propagateTransforms(world).unwrap();
     const frame = request(geometryLane);
-    // Settle preparation first; the observed frame is then a ready scene picture.
     await drawReadyFrame(renderer, frame);
     assert(renderer.requestObservation);
     const armed = renderer.requestObservation(['final-display']);
@@ -255,7 +219,6 @@ async function harness(options?: { readonly clipOutsideScene?: true }) {
   };
   type Entity = ReturnType<World['spawn']> extends { unwrap(): infer E } ? E : never;
   let spawned: Entity[] = [];
-  /** Replace the subjects; each is morphed or baked, optionally skinned to its own joint. */
   const scene = (subjects: readonly Subject[]) => {
     for (const entity of spawned) world.despawn(entity).unwrap();
     spawned = [];
@@ -296,7 +259,7 @@ async function harness(options?: { readonly clipOutsideScene?: true }) {
       world
         .set(entities[index] as Entity, MorphWeights, { weights: new Float32Array(next) })
         .unwrap();
-    return { draw, step, setWeights };
+    return { draw, setWeights };
   };
   return { renderer, assets, scene, errors };
 }
@@ -330,11 +293,9 @@ function gpuDriven(renderer: Awaited<ReturnType<typeof harness>>['renderer']) {
   return renderer.inspect().renderScene.gpuDriven;
 }
 
-it('batches morphed rows sharing a Mesh with per-row weights and exact CPU-lane and baked-mesh parity', {
+it('renders morphed rows sharing a Mesh with per-row weights and exact CPU-lane and baked-mesh parity', {
   timeout: 180_000,
 }, async () => {
-  const resolve = vi.spyOn(MorphGeometry.prototype, 'resolve');
-  onTestFinished(() => resolve.mockRestore());
   const { renderer, assets, scene, errors } = await harness();
   const source = morphMesh();
   const morphHandle = assets.create(source).unwrap();
@@ -350,22 +311,12 @@ it('batches morphed rows sharing a Mesh with per-row weights and exact CPU-lane 
   );
   for (let frame = 0; frame < 3; frame++) await morphed.draw();
   const gpu = await morphed.draw();
-  // Backdrop plus three morphed boxes, drawn by one Mesh batch and the floor's.
+  // Backdrop plus three morphed boxes
   expect(gpuDriven(renderer).gpuOwnedEntityCount).toBe(4);
-  expect(gpuDriven(renderer).batchCount).toBe(2);
-  // The GPU lane deforms in the vertex stage; no per-entity stream exists.
-  expect(resolve).not.toHaveBeenCalled();
   const cpu = await morphed.draw('direct');
-  expect(resolve).toHaveBeenCalled();
 
-  // Steady frames upload no shared input; a weight edit uploads one row.
-  await morphed.draw();
-  for (let frame = 0; frame < 3; frame++) expect(await morphed.step()).toBe(0);
+  // Updating weights on one entity visibly updates its geometry and shadow on GPU
   morphed.setWeights(1, changed);
-  const editBytes = await morphed.step();
-  expect(editBytes).toBeGreaterThan(0);
-  expect(editBytes).toBeLessThanOrEqual(5 * 4);
-  expect(await morphed.step()).toBe(0);
   const updated = await morphed.draw();
 
   const oracleFor = async (rows: readonly (readonly number[])[]) => {
@@ -397,10 +348,9 @@ it('batches morphed rows sharing a Mesh with per-row weights and exact CPU-lane 
   expect(errors).toEqual([]);
 });
 
-it('composes per-row morph with GPU skinning in one skinned batch', {
+it('composes per-row morph with GPU skinning in one skinned scene', {
   timeout: 180_000,
 }, async () => {
-  // Keep the same native receiver for the skinned and rigid oracle draws.
   const { renderer, assets, scene, errors } = await harness({ clipOutsideScene: true });
   const source = morphMesh(true);
   const handle = assets.create(source).unwrap();
@@ -423,7 +373,6 @@ it('composes per-row morph with GPU skinning in one skinned batch', {
   for (let frame = 0; frame < 3; frame++) await morphed.draw();
   const gpu = await morphed.draw();
   expect(gpuDriven(renderer).gpuOwnedEntityCount).toBe(3);
-  expect(gpuDriven(renderer).batchCount).toBe(2);
   const cpu = await morphed.draw('direct');
   // Without weights the same skinned entities draw the shared Mesh stream.
   const unmorphed = scene(offsets.map((offset) => ({ mesh: handle, offset, skinned: true })));

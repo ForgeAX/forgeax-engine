@@ -37,7 +37,7 @@ in additional catalog rows.
 | Perspective / orthographic camera | `?f=cameras-visibility/perspective-camera` or `orthographic-camera` | Existing projection toggle includes shared lens offsets; Three example exposes film/view controls. |
 | Voxel collision and editing | `?f=physics/voxel-collision` | Real Rapier raycasts, holes, mass, prepare/cancel/refuse/admit behavior. |
 | Current contact queries | `?f=physics/contact-queries` | Real completed-step contacts, unique neighbors, sensors, filters and stale-evidence refusal. |
-| Texture preview | `packages/three/example/textures.html` is a rendering comparison, not the Preview viewer; open a Texture/Equirect through the workspace Preview host | Owner `packages/preview/src/__tests__/texture-view.test.ts`, `texture-oracle.test.ts` validate options and evidence contracts; the manual names the live workspace viewer journey and its rendering boundary. |
+| Texture preview | `packages/three/example/textures.html` is a rendering comparison, not the Preview viewer; open a Texture/Equirect through the workspace Preview host | Owner `packages/devkit/src/preview/__tests__/texture-view.test.ts`, `texture-oracle.test.ts` validate options and evidence contracts; the manual names the live workspace viewer journey and its rendering boundary. |
 
 The SDK 0.4.19 capability additions use these examples and owner gates:
 
@@ -46,7 +46,6 @@ The SDK 0.4.19 capability additions use these examples and owner gates:
 | Engine Content library | `packages/content/src/__tests__/content.test.ts`, `packages/devkit/src/__tests__/asset-libraries.integration.test.ts` | Real library sources, stable GUIDs, project mount and read-only authoring; registered in `GATE_PROVED_ROWS`. |
 | Load progress and timeline | `?f=app-execution/load-progress-and-timeline` | One headless example covers public work/byte progress and local timestamp marks. Cross-realm collection and page isolation stay with `packages/types/src/__tests__/load-progress.unit.test.ts` and `load-timeline.unit.test.ts`; generated startup and actual Engine producers retain their integration gates. |
 | Scripted gameplay verification | `packages/devkit/src/__tests__/project-play.e2e.test.ts`, `play.unit.test.ts`, `play-layout.e2e.test.ts` | A nested project/browser journey belongs to the DevKit gates, registered in `GATE_PROVED_ROWS`; unit summaries alone do not prove input, rendering or final runtime health. |
-| WebGPU CPU diagnostics | `src/node-features/rhi-backends/webgpu-cpu-diagnostics.ts` | An isolated Node Worker installs the stub before using the ordinary WebGPU RHI, submits commands and reads zero-filled bytes. App realm propagation remains an integration boundary; no Lab GPU is replaced and no pixels or GPU performance are claimed. |
 
 ## Feature kinds
 
@@ -76,9 +75,9 @@ They remain part of the complete `pnpm test:browser` roster.
 |:--|:--|:--|
 | Project startup presentation | `packages/devkit/src/__tests__/startup-ui.unit.test.ts`, `startup-entry.unit.test.ts`, `build/__tests__/wechat-startup-failure.test.ts` | Generated pre-module Host UI, black-screen input gating, custom state/actions and teardown; native device appearance remains a separate acceptance step. |
 | Gamepad feedback | `packages/input/src/__tests__/gamepad-feedback.browser.test.ts` | Actual DOM ownership and Worker POD transport; actuator double, physical compatibility unverified. |
-| Long audio windows | `packages/audio-webaudio/src/__tests__/pcm-stream.browser.test.ts` | Native Web Audio output and real HTTP Range windows; original PCM, clock, cleanup and budget assertions. |
-| Acoustic regions | `packages/audio-webaudio/src/__tests__/acoustic-regions.browser.test.ts` | Real OfflineAudioContext PCM, bus/send ramps and accepted regional routing. |
-| Quantized layered music | `packages/audio-webaudio/src/__tests__/music-transport.browser.test.ts` | Native sample alignment, cancellation, late boundaries and Context lifetime. |
+| Long audio windows | `packages/audio/src/webaudio/__tests__/pcm-stream.browser.test.ts` | Native Web Audio output and real HTTP Range windows; original PCM, clock, cleanup and budget assertions. |
+| Acoustic regions | `packages/audio/src/webaudio/__tests__/acoustic-regions.browser.test.ts` | Real OfflineAudioContext PCM, bus/send ramps and accepted regional routing. |
+| Quantized layered music | `packages/audio/src/webaudio/__tests__/music-transport.browser.test.ts` | Native sample alignment, cancellation, late boundaries and Context lifetime. |
 | Managed scene SDF collision | `packages/render/src/__tests__/scene-sdf.browser.test.ts`, `scene-sdf.dawn.test.ts` | Fresh-device field sharing, swept collision work bounds and captured-contact replay. |
 | Cached asset thumbnails | `packages/devkit/__tests__/workspace-thumbnails.test.ts` | Ordinary Preview leases, real PNG alpha/color, progressive queue and persistent DDC reuse without a browser. |
 | Player Asset Bundles | `packages/devkit/src/__tests__/player-dist.test.ts`, `packages/assets-runtime/src/__tests__/asset-bundle-window.unit.test.ts` | Shared build/Player packaging, retained build diagnostics, idempotent encoded Bundle reuse, shared-entry deduplication, streaming exclusions, compression, offline inspection, verified resident windows and Range rereads; a codec-only page would not prove this delivery feature. |

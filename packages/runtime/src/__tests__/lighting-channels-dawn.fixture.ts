@@ -1,15 +1,11 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { serializeCookedMaterialRecord, validateCookedMaterialRecord } from '@forgeax/engine-pack';
-import {
-  attachRecorder,
-  buildFrameModel,
-  decodeTape,
-  summarizeFrame,
-} from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel, decodeTape, summarizeFrame } from '@forgeax/engine-rhi-debug';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { createMaterialPackCooker } from '../../../shader-compiler/src/material/pack-cooker';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { luminancePng, offscreenCanvas } from './hdr-evidence.fixture';
 import {
   CHANNEL_SIZE,
@@ -38,15 +34,14 @@ export async function runChannelDawnCase(
   const shaderManifest = await engineManifest;
   const target = offscreenCanvas(CHANNEL_SIZE);
   const recorder = attachRecorder(webgpu).unwrap();
-  const loss =
-    mode === 'publication' && receiver === 'rigid' ? channelHostLoss(recorder) : undefined;
+  const loss = mode === 'publication' && receiver === 'rigid' ? channelHostLoss() : undefined;
   const identity = { source: 'lighting-channels', epoch: 1 };
   const host = renderValue(
     await constructRuntimeRendererHost(
       target.canvas,
       {
         rhi: recorder.backend.rhi,
-        ...(loss === undefined ? {} : { rhiInstrumentation: loss.instrumentation }),
+        ...(loss === undefined ? {} : { deviceFaults: loss.deviceFaults }),
         ...(mode === 'publication' ? { publicationSource: identity } : {}),
       },
       { shaderManifestUrl: shaderManifest },

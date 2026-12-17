@@ -10,7 +10,7 @@ import {
 } from '@forgeax/engine/animation';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { AUDIO_ENGINE_RESOURCE_KEY, AudioSource, audioPlugin } from '@forgeax/engine/audio';
-import { webAudioPlugin } from '@forgeax/engine/audio-webaudio';
+import { webAudioPlugin } from '@forgeax/engine/audio/webaudio';
 import { defineSystem, Time, Update } from '@forgeax/engine/ecs';
 import { ChildOf, PropagateTransforms, Transform } from '@forgeax/engine/scene';
 import type { AnimationClip } from '@forgeax/engine/types';

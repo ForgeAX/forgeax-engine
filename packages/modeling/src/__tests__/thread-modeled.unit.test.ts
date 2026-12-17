@@ -5,8 +5,7 @@ import { model } from '../model';
 import { recipes } from '../recipes';
 import { rig } from '../rig';
 import { sel } from '../selectors';
-import { threadRadii, threadReach, threadSweep } from '../thread-sweep';
-import { specOf } from '../threads';
+import { specOf, threadRadii, threadReach, threadSweep } from '../threads';
 
 const m8 = specOf('M8');
 const top = sel.facing('+y');

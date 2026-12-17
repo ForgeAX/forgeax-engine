@@ -142,16 +142,6 @@ describe('Engine Worker thick bootstrap channel', () => {
   });
 
   it('transfers bootstrap data and the realm MessagePort with the canvas', async () => {
-    const pipelineLibrary = {
-      version: 1 as const,
-      backend: 'webgpu' as const,
-      shaders: [],
-      bindGroupLayouts: [],
-      pipelineLayouts: [],
-      renderPipelines: [],
-      computePipelines: [],
-    };
-    const backgroundPipelineLibrary = { ...pipelineLibrary, shaders: [{ code: '// bg' }] };
     const worker = new FakeWorker();
     const offscreen = {} as OffscreenCanvas;
     const transferControlToOffscreen = vi.fn(() => offscreen);
@@ -163,9 +153,6 @@ describe('Engine Worker thick bootstrap channel', () => {
       dynamicGeometryMeshBudgetBytes: 512 * 1024 * 1024,
       assetBudgetBytes: 6 * 1024 * 1024 * 1024,
       textureMipSkip: 1,
-      pipelineLibrary,
-      backgroundPipelineLibrary,
-      backgroundPipelineLibraryConcurrency: 4,
       renderBackend: 'webgl2',
       bootstrapPort: channel.port2,
       assetCatalog: {
@@ -187,9 +174,6 @@ describe('Engine Worker thick bootstrap channel', () => {
       dynamicGeometryMeshBudgetBytes: 512 * 1024 * 1024,
       assetBudgetBytes: 6 * 1024 * 1024 * 1024,
       textureMipSkip: 1,
-      pipelineLibrary,
-      backgroundPipelineLibrary,
-      backgroundPipelineLibraryConcurrency: 4,
       renderBackend: 'webgl2',
       bootstrapPort: channel.port2,
       assetCatalog: {

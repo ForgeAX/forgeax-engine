@@ -1,36 +1,25 @@
-import { deriveVertexLayoutProjection } from '@forgeax/engine-geometry';
+// Restored from 9f09ae2490~1 & adapted to @forgeax/engine-geometry packMeshTangentFrame32 + @location(14) contract
+import {
+  createBoxGeometry,
+  deriveVertexLayoutProjection,
+  meshAttributeWindow,
+  packMeshTangentFrame32,
+} from '@forgeax/engine-geometry';
+import { TANGENT_FRAME32_WGSL } from '@forgeax/engine-shader';
 import { expect, it } from 'vitest';
-import { resolveWebGPUVertexBufferLayouts } from '../assembly/webgpu-vertex-layouts';
 
-it('seals a real 32-byte packed terrain layout with integer input and zero-copy UV aliases', () => {
-  const projection = deriveVertexLayoutProjection({
-    position: new Float32Array(0),
-    uv: new Float32Array(0),
-    uv1: new Float32Array(0),
-    tangentFrame: new Uint32Array(0),
-  });
-  const buffers = resolveWebGPUVertexBufferLayouts({
-    vertexInputContract: 'render-material',
-    vertexLayout: undefined,
-    vertexLayoutProjection: projection,
-    resolvedUvSetCount: 8,
-    layoutKind: 'gpu-driven-pbr',
-    meshAttributes: undefined,
-    particleInputLanes: undefined,
-  });
-  expect(buffers).toHaveLength(1);
-  expect(buffers[0]?.arrayStride).toBe(32);
-  const attributes = Array.from(buffers[0]?.attributes ?? []);
-  expect(attributes.find((attribute) => attribute.shaderLocation === 14)).toEqual({
-    shaderLocation: 14,
-    offset: 28,
-    format: 'uint32',
-  });
-  expect(
-    attributes.some(
-      (attribute) => attribute.shaderLocation === 1 || attribute.shaderLocation === 3,
-    ),
-  ).toBe(false);
-  for (const location of [6, 7, 8, 9, 10, 11, 12])
-    expect(attributes.find((attribute) => attribute.shaderLocation === location)?.offset).toBe(20);
+it('packs 28-byte normal+tangent into a 4-byte uint32 tangentFrame32 (@location(14)) with 24 B/vtx static stride', () => {
+  const box = createBoxGeometry(2, 2, 2).unwrap();
+  const packed = packMeshTangentFrame32(box).unwrap();
+  const posWin = meshAttributeWindow(box, 'position');
+  const tfWin = meshAttributeWindow(packed, 'tangentFrame');
+  expect(tfWin?.data).toBeInstanceOf(Uint32Array);
+  const vtxCount = posWin?.count ?? 0;
+  expect(vtxCount).toBe(24);
+  expect(tfWin?.count).toBe(vtxCount);
+  expect(tfWin?.components).toBe(1);
+  expect((tfWin?.data as Uint32Array).byteLength).toBe(vtxCount * 24);
+  const proj = deriveVertexLayoutProjection(packed.attributes);
+  expect(proj).toBeDefined();
+  expect(TANGENT_FRAME32_WGSL).toContain('decodeTangentFrame32');
 });

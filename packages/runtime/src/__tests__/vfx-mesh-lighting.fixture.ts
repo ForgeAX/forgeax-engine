@@ -23,9 +23,9 @@ import {
   SpotLight,
 } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
+  kernelDeviceRecorder,
   openReplay,
   type RecorderAttachment,
   replayDeviceRequest,
@@ -39,14 +39,17 @@ import {
   type Result,
 } from '@forgeax/engine-types';
 import { ParticleEffectPlayer } from '@forgeax/engine-vfx';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import type { ParticleCodeModuleSet } from '@forgeax/engine-vfx-compiler';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
 import { expect, onTestFailed, onTestFinished } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
-import { loadBackendPack } from '../backend-selection';
-import { constructRuntimeRendererHost, type RendererHostAssembly } from '../renderer-host';
+import {
+  constructRuntimeRendererHost,
+  type RendererHostAssembly,
+} from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';
 
 export type CookMeshLightingFixture = (
@@ -89,10 +92,6 @@ interface VfxMeshLightingOptions {
   readonly onIblFailure?: (state: unknown, tape?: Uint8Array) => Promise<void>;
 }
 
-type BackendPack = Extract<Awaited<ReturnType<typeof loadBackendPack>>, { ok: true }>['value'];
-type RecordableBackendPack = BackendPack & {
-  readonly createShaderModule: NonNullable<BackendPack['createShaderModule']>;
-};
 type HostRenderer = RendererHostAssembly['renderer'];
 type WorldLease = Extract<ReturnType<HostRenderer['attach']>, { ok: true }>['value'];
 type RenderPublisher = ReturnType<typeof createRenderPublisher>;
@@ -207,29 +206,35 @@ class VfxMeshLightingPhases {
 class CapturedCanvasSurface {
   device: GPUDevice | undefined;
   target: GPUTexture | undefined;
+  private configured: GPUCanvasConfiguration | undefined;
+  readonly context: GPUCanvasContext;
   readonly canvas: unknown;
 
   constructor(errors: unknown[]) {
+    const context = {
+      configure: (descriptor: GPUCanvasConfiguration) => {
+        const device = descriptor.device;
+        this.device = device;
+        this.configured = descriptor;
+        device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
+        this.target = device.createTexture({
+          size: [64, 64],
+          format: descriptor.format,
+          viewFormats: [descriptor.format === 'rgba8unorm' ? 'rgba8unorm-srgb' : 'bgra8unorm-srgb'],
+          usage: 0x10 | 0x01,
+        });
+      },
+      unconfigure: () => {
+        this.configured = undefined;
+      },
+      getConfiguration: () => this.configured ?? null,
+      getCurrentTexture: () => this.target,
+    };
+    this.context = context as unknown as GPUCanvasContext;
     this.canvas = {
       width: 64,
       height: 64,
-      getContext: () => ({
-        configure: (descriptor: GPUCanvasConfiguration) => {
-          const device = descriptor.device;
-          this.device = device;
-          device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
-          this.target = device.createTexture({
-            size: [64, 64],
-            format: descriptor.format,
-            viewFormats: [
-              descriptor.format === 'rgba8unorm' ? 'rgba8unorm-srgb' : 'bgra8unorm-srgb',
-            ],
-            usage: 0x10 | 0x01,
-          });
-        },
-        unconfigure() {},
-        getCurrentTexture: () => this.target,
-      }),
+      getContext: () => context,
       addEventListener() {},
       removeEventListener() {},
     };
@@ -259,30 +264,38 @@ class CapturedCanvasSurface {
   }
 }
 
-function sampledTextureLimitRhi(
-  recorder: RecorderAttachment,
+async function withSampledTextureLimit<T>(
   sampledTextureLimit: number | undefined,
-): RecorderAttachment['backend']['rhi'] {
-  return {
-    ...recorder.backend.rhi,
-    async requestAdapter(request, surface) {
-      const result = await recorder.backend.rhi.requestAdapter(request, surface);
-      if (!result.ok || sampledTextureLimit === undefined) return result;
-      const limit = sampledTextureLimit;
-      return ok({
-        ...result.value,
-        limits: { ...result.value.limits, maxSampledTexturesPerShaderStage: limit },
-        requestDevice: (descriptor) =>
-          result.value.requestDevice({
-            ...descriptor,
-            requiredLimits: {
-              ...descriptor?.requiredLimits,
-              maxSampledTexturesPerShaderStage: limit,
-            },
-          }),
+  run: () => Promise<T>,
+): Promise<T> {
+  if (sampledTextureLimit === undefined) return run();
+  const gpu = globalThis.navigator?.gpu;
+  if (gpu === undefined) return run();
+  const ownDescriptor = Object.getOwnPropertyDescriptor(gpu, 'requestAdapter');
+  const originalRequestAdapter = gpu.requestAdapter.bind(gpu);
+  gpu.requestAdapter = async (adapterOptions) => {
+    const adapter = await originalRequestAdapter(adapterOptions);
+    if (adapter === null) return adapter;
+    const requestDevice = adapter.requestDevice.bind(adapter);
+    adapter.requestDevice = (descriptor) =>
+      requestDevice({
+        ...descriptor,
+        requiredLimits: {
+          ...descriptor?.requiredLimits,
+          maxSampledTexturesPerShaderStage: sampledTextureLimit,
+        },
       });
-    },
+    return adapter;
   };
+  try {
+    return await run();
+  } finally {
+    if (ownDescriptor !== undefined) {
+      Object.defineProperty(gpu, 'requestAdapter', ownDescriptor);
+    } else {
+      delete (gpu as { requestAdapter?: unknown }).requestAdapter;
+    }
+  }
 }
 
 /** One authored lighting sample: lighting mode, light intensity and optional subjects. */
@@ -645,8 +658,6 @@ export class VfxMeshLightingRig {
     let frame: number[] | undefined;
     switch (mode) {
       case 'present':
-        frame = await this.present();
-        break;
       case 'observe': {
         const draw = await this.drawFrame();
         if (!draw.ok) throw draw.error;
@@ -666,6 +677,7 @@ export class VfxMeshLightingRig {
     if (!after.ok) throw after.error;
     const encoded = await capture;
     if (!encoded.ok) throw encoded.error;
+    if (mode === 'present') frame = await this.pixel();
     return { bytes: encoded.value.bytes, frame };
   }
 
@@ -1617,23 +1629,20 @@ function isNativeDevice(value: unknown): value is { destroy(): void } {
 }
 
 /** A fresh-device replay of the captured depth-latency frame reproduces its center pixel. */
-async function verifyCapturedReplay(
-  pack: RecordableBackendPack,
-  capture: DepthLatencyCapture,
-): Promise<void> {
-  const replayAdapter = await pack.rhi.requestAdapter();
+async function verifyCapturedReplay(capture: DepthLatencyCapture): Promise<void> {
+  const replayAdapter = await webgpu.rhi.requestAdapter();
   if (!replayAdapter.ok) throw replayAdapter.error;
   const replayDevice = await replayAdapter.value.requestDevice(
     replayDeviceRequest(capture.tape, replayAdapter.value.features, replayAdapter.value.limits),
   );
   if (!replayDevice.ok) throw replayDevice.error;
-  // Native lifetime cleanup stays in this Dawn fixture, outside Render/VFX.
-  const replayRaw = pack._internal_getRawDevice?.(replayDevice.value);
+  // Native lifetime cleanup stays in this fixture, outside Render/VFX.
+  const replayRaw = webgpu._internal_getRawDevice(replayDevice.value);
   if (!isNativeDevice(replayRaw)) throw new Error('Missing native replay device');
   try {
     const replay = await openReplay(capture.tape, {
       device: replayDevice.value,
-      createShaderModule: pack.createShaderModule,
+      createShaderModule: webgpu.createShaderModule,
     });
     if (!replay.ok) throw replay.error;
     let disposalError: unknown;
@@ -1659,10 +1668,7 @@ async function verifyCapturedReplay(
 }
 
 /** Every lighting, shadow, environment and depth-latency oracle on one constructed rig. */
-async function verifyLightingScenario(
-  rig: VfxMeshLightingRig,
-  pack: RecordableBackendPack,
-): Promise<void> {
+async function verifyLightingScenario(rig: VfxMeshLightingRig): Promise<void> {
   const baseline = await verifyDirectionalLighting(rig);
   await verifyVertexColorSample(rig, baseline);
   await verifyDirectionalOccluder(rig, baseline);
@@ -1686,7 +1692,7 @@ async function verifyLightingScenario(
   const capture = await verifyDepthLatency(rig);
   rig.world.despawn(receiver).unwrap();
   rig.options.signal.throwIfAborted();
-  await verifyCapturedReplay(pack, capture);
+  await verifyCapturedReplay(capture);
   if (rig.options.sampledTextureLimit !== undefined) {
     expect(rig.surface.device?.limits.maxSampledTexturesPerShaderStage).toBe(
       rig.options.sampledTextureLimit,
@@ -1773,45 +1779,38 @@ async function runVfxMeshLighting(options: VfxMeshLightingOptions): Promise<void
     ? createVfxRuntimeHost({ camera: { read: () => undefined } }).feature
     : vfx.feature;
   let publisher: RenderPublisher | undefined;
-  const pack = await loadBackendPack({});
-  if (!pack.ok) throw pack.error;
-  if (pack.value.createShaderModule === undefined) throw new Error('No shader factory');
-  const backend: RecordableBackendPack = {
-    ...pack.value,
-    createShaderModule: pack.value.createShaderModule,
-  };
-  const recording = attachRecorder(backend);
-  if (!recording.ok) throw recording.error;
-  const recorder = recording.value;
-  if (
-    options.onIblFailure !== undefined &&
-    (options.publication === true || options.sampledTextureLimit === 16)
-  )
-    await armOriginalVfxCapture(recorder, phases, options.signal);
   const surface = new CapturedCanvasSurface(phases.errors);
+  const recording = kernelDeviceRecorder(surface.context);
+  const gpuDeviceObserver = {
+    async deviceCreated(device: GPUDevice): Promise<void> {
+      await recording.observer.deviceCreated(device);
+      if (
+        options.onIblFailure !== undefined &&
+        (options.publication === true || options.sampledTextureLimit === 16)
+      ) {
+        await armOriginalVfxCapture(recording.recorder, phases, options.signal);
+      }
+    },
+  };
   phases.enter('renderer-construction');
-  const constructed = await constructRuntimeRendererHost(
-    surface.canvas,
-    {
-      features: [receiverFeature],
-      ...(options.publication ? { publicationSource: publicationIdentity } : {}),
-      rhi: sampledTextureLimitRhi(recorder, options.sampledTextureLimit),
-      rhiInstrumentation: {
-        resolveSurfaceDevice(device) {
-          const unwrapped = recorder.backend.unwrapDeviceForSurface(device);
-          if (!unwrapped.ok) throw unwrapped.error;
-          return ok(unwrapped.value);
-        },
+  const constructed = await withSampledTextureLimit(options.sampledTextureLimit, () =>
+    constructRuntimeRendererHost(
+      surface.canvas,
+      {
+        features: [receiverFeature],
+        ...(options.publication ? { publicationSource: publicationIdentity } : {}),
+        gpuDeviceObserver,
       },
-    },
-    {
-      shaderManifestUrl: options.shaderManifestUrl,
-    },
+      {
+        shaderManifestUrl: options.shaderManifestUrl,
+      },
+    ),
   );
   if (!constructed.ok) {
-    await recorder.dispose();
+    await recording.dispose();
     throw constructed.error;
   }
+  const recorder = recording.recorder;
   const { renderer, assets } = constructed.value;
   world.bindAssets(assets).unwrap();
   phases.inspectRenderer = () => renderer.inspect();
@@ -1848,7 +1847,7 @@ async function runVfxMeshLighting(options: VfxMeshLightingOptions): Promise<void
       receiverFeature,
       ...scene,
     });
-    await verifyLightingScenario(rig, backend);
+    await verifyLightingScenario(rig);
   } catch (error) {
     await saveOriginalVfxFailure(options, phases, renderer, error);
     throw error;
@@ -1856,9 +1855,9 @@ async function runVfxMeshLighting(options: VfxMeshLightingOptions): Promise<void
     phases.cleanupStarted = true;
     publisher?.dispose();
     if (vfxAttached) await vfx.detachWorld({ world });
-    renderer.dispose();
+    await renderer.dispose();
     surface.target?.destroy();
-    await recorder.dispose();
+    await recording.dispose();
   }
 }
 

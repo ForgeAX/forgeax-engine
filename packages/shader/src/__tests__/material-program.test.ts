@@ -399,20 +399,13 @@ describe('registry-owned material programs', () => {
     expect(programs.createMaterialShaderProgram(source).materialUniformRequired).toBe(required);
   });
 
-  it('derives both binding decisions from the selected source while ignoring comments', () => {
+  it('derives group2 binding decision from the selected source while ignoring comments', () => {
     const program = programs.createMaterialShaderProgram(`
       // @group(2) @binding(9) var<uniform> notCluster: vec4f;
       /* @group(2) @binding(1) var<uniform> notSkin: vec4f; */
       @group(2) @binding(0) var<storage> rows: array<u32>;
-      @group(3) @binding(1) var<storage, read> probes: array<vec4<f32>>;
     `);
     expect(program.group2).toBe('mesh');
-    expect(program.probeBlendRecordRequired).toBe(true);
-    expect(
-      programs.createMaterialShaderProgram(
-        '@group(3) @binding(1) var<storage> visible: array<vec2<u32>>;',
-      ).probeBlendRecordRequired,
-    ).toBe(false);
   });
 
   it('retains literal material bindings once, including reordered attributes and aliases', () => {

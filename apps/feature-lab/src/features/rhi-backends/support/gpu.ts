@@ -1,52 +1,67 @@
-import type { Buffer, RhiDevice, ShaderModule } from '@forgeax/engine/rhi';
-import { createShaderModule, rhi } from '@forgeax/engine/rhi-webgpu';
 import type { CheckList } from '../../../lab/feature';
 
 export interface WebGpuDevice {
-  readonly device: RhiDevice;
+  readonly adapter: GPUAdapter;
+  readonly device: GPUDevice;
   readonly adapterFeatures: ReadonlySet<string>;
 }
 
-/** Strict two-step discovery on the browser WebGPU backend; failures land in `checks`. */
+/** Strict two-step discovery on the browser WebGPU API; failures land in `checks`. */
 export async function webgpuDevice(
   checks: CheckList,
   requiredFeatures: readonly GPUFeatureName[] = [],
 ): Promise<WebGpuDevice | undefined> {
-  const adapter = await rhi.requestAdapter();
-  checks.ok('rhi.requestAdapter() ok', adapter.ok, adapter.ok ? undefined : adapter.error.code);
-  if (!adapter.ok) return undefined;
-  const wanted = requiredFeatures.filter((name) => adapter.value.features.has(name));
-  const device = await adapter.value.requestDevice({ requiredFeatures: wanted });
-  checks.ok('adapter.requestDevice() ok', device.ok, device.ok ? undefined : device.error.code);
-  if (!device.ok) return undefined;
-  return { device: device.value, adapterFeatures: adapter.value.features };
+  if (typeof navigator === 'undefined' || navigator.gpu === undefined) {
+    checks.ok('navigator.gpu available', false, 'navigator.gpu undefined');
+    return undefined;
+  }
+  const adapter = await navigator.gpu.requestAdapter();
+  checks.ok('navigator.gpu.requestAdapter() ok', adapter !== null);
+  if (adapter === null) return undefined;
+  const wanted = requiredFeatures.filter((name) => adapter.features.has(name));
+  try {
+    const device = await adapter.requestDevice({ requiredFeatures: wanted });
+    checks.ok('adapter.requestDevice() ok', true);
+    return { adapter, device, adapterFeatures: adapter.features };
+  } catch (error) {
+    checks.ok(
+      'adapter.requestDevice() ok',
+      false,
+      error instanceof Error ? error.message : String(error),
+    );
+    return undefined;
+  }
 }
 
 export async function shader(
   checks: CheckList,
-  device: RhiDevice,
+  device: GPUDevice,
   code: string,
-): Promise<ShaderModule | undefined> {
-  const module = await createShaderModule(device, { code });
-  checks.ok('createShaderModule ok', module.ok, module.ok ? undefined : module.error.code);
-  return module.ok ? module.value : undefined;
+): Promise<GPUShaderModule | undefined> {
+  const module = device.createShaderModule({ code });
+  const info = await module.getCompilationInfo();
+  const errors = info.messages.filter((msg) => msg.type === 'error');
+  checks.ok(
+    'createShaderModule ok',
+    errors.length === 0,
+    errors.map((msg) => msg.message).join('; ') || undefined,
+  );
+  return errors.length === 0 ? module : undefined;
 }
 
 /** Maps a MAP_READ buffer after queue completion and copies its bytes out. */
 export async function readBack(
-  device: RhiDevice,
-  buffer: Buffer,
+  device: GPUDevice,
+  buffer: GPUBuffer,
   size: number,
 ): Promise<ArrayBuffer | string> {
-  await device.queue.onSubmittedWorkDone();
-  const mapped = await buffer.mapAsync(GPUMapMode.READ);
-  if (!mapped.ok) return `mapAsync failed: ${mapped.error.code}`;
-  const range = mapped.value.getMappedRange(0, size);
-  if (!range.ok) {
-    mapped.value.unmap();
-    return `getMappedRange failed: ${range.error.code}`;
+  try {
+    await device.queue.onSubmittedWorkDone();
+    await buffer.mapAsync(GPUMapMode.READ, 0, size);
+    const copy = buffer.getMappedRange(0, size).slice(0);
+    buffer.unmap();
+    return copy;
+  } catch (error) {
+    return `readBack failed: ${error instanceof Error ? error.message : String(error)}`;
   }
-  const copy = range.value.slice(0);
-  mapped.value.unmap();
-  return copy;
 }

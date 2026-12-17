@@ -7,7 +7,7 @@
 # @forgeax/multiplayer-snake
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white)](../../tsconfig.base.json)
-[![WebSocket](https://img.shields.io/badge/transport-WebSocket-4353ff)](../../packages/net-websocket)
+[![WebSocket](https://img.shields.io/badge/transport-WebSocket-4353ff)](../../packages/net)
 [![WebGPU](https://img.shields.io/badge/rendering-WebGPU-005A9C?logo=webgpu&logoColor=white)](../../packages/runtime)
 [![ECS](https://img.shields.io/badge/state-archetype_ECS-6E56CF)](../../packages/ecs)
 
@@ -132,7 +132,7 @@ m17-late-join-baseline
 
 `@forgeax/engine-net` 是 application session recovery 的唯一 owner。`NetSession` 负责逻辑
 session、endpoint 替换、有界 ACK/retry 记账、epoch/sequence 门控和终态清理。
-`@forgeax/engine-net-websocket` 只提供浏览器/Node endpoint 与 connector 机制。本 app 负责
+`@forgeax/engine-net/websocket` 只提供浏览器/Node endpoint 与 connector 机制。本 app 负责
 Snake 命令和表现层；它不负责重连 socket、保留 ACK ledger，也不会把 socket-open 当作 authority。
 
 | 身份或状态 | 本 demo 中的含义 |
@@ -197,7 +197,7 @@ flowchart TB
         APP["engine-app：帧循环 + 调度"]
         ECS["engine-ecs：World + entity + component"]
         NET["engine-net：authority/replica + baseline/delta"]
-        WS["engine-net-websocket：浏览器/Node 传输"]
+        WS["engine-net/websocket：浏览器/Node 传输"]
         RUNTIME["engine-runtime：相机 + mesh + material + WebGPU"]
         TYPES["engine-types：Result + 共享类型契约"]
     end
@@ -221,7 +221,7 @@ flowchart TB
 | `engine-app` | 创建 app，并驱动 `Update` / `FixedUpdate` 和渲染 | 帧循环、delta 处理、renderer 生命周期和结构化 app 错误 |
 | `engine-ecs` | 在 `World` 中存储 `Snake`、`GridPosition`、`SnakeBody`、`SnakeSession` | schema 定义的 entity、system、resource、调度、spawn/despawn 和类型化 component 访问 |
 | `engine-net` | 服务端挂载 authority，浏览器挂载 replica | `NetSession` 恢复所有权、稳定的 `SessionId`、transport `PeerId` 映射、有界 ACK/retry 记账、protocol-v2 baseline/delta、snapshot 和 entity 引用重映射 |
-| `engine-net-websocket` | 连接浏览器和 Node authority | WebSocket endpoint/connector 机制、二进制帧、浏览器 client endpoint 和 Node listener；不拥有 application recovery policy |
+| `engine-net/websocket` | 连接浏览器和 Node authority | WebSocket endpoint/connector 机制、二进制帧、浏览器 client endpoint 和 Node listener；不拥有 application recovery policy |
 | `engine-runtime` | 渲染 cube、material、camera 和 transform | 相机/渲染提取、mesh/material 资源、render graph 执行和 WebGPU backend 集成 |
 | `engine-types` | 提供共享的 `Result` 风格契约和类型化失败 | 跨 package 的 POD 类型和显式成功/失败处理 |
 
@@ -385,6 +385,7 @@ profile 复制带有 `Networked` 的 entity 以及面向游戏的 component。`p
 - 读取 `replica.snapshot()` 和 `replica.readComponent()`；
 - 从快照派生蛇头、身体、食物和 session HUD 数据；
 - 使用 `Transform`、`MeshFilter`、`MeshRenderer` 创建或更新本地渲染实体；
+- 蛇头和蛇身按 `replica.present(id, GridPosition)` 摆放：每接受一个新格子，在一个移动间隔内平滑滑动过去（`snakeGlide`）；HUD 和游戏状态仍读取复制的格子；
 - 删除快照中已经不存在的本地渲染实体；
 - 在等待阶段只发送一次 `ready`。
 

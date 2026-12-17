@@ -4,8 +4,8 @@
 // executable so a change to the marcher cannot silently lose a class of pairs.
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../../../geom';
+import type { SsiFace } from '../../ssi';
 import { intersectFaces } from '../../ssi';
-import type { SsiFace } from '../../ssi/types';
 import { type SsiPair, ssiCorpus } from './corpus';
 import { arcLength, type Branch, recovery, trace } from './truth';
 import type { Patch } from './wrap';

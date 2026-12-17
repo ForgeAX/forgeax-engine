@@ -1,3 +1,14 @@
+import { type BackendHost, createBackendHost } from '@forgeax/engine-devkit/host/backend';
+import {
+  createHostAssembly,
+  type HostActivationReport,
+  type HostRootDescriptor,
+} from '@forgeax/engine-devkit/host/protocol';
+import {
+  attachHostWebSocketServer,
+  createHostTransport,
+  type HostTransportServer,
+} from '@forgeax/engine-devkit/host/transport';
 import {
   defineResource,
   defineSystem,
@@ -7,17 +18,6 @@ import {
   World,
   worldPlugin,
 } from '@forgeax/engine-ecs';
-import { type BackendHost, createBackendHost } from '@forgeax/engine-host/backend';
-import {
-  createHostAssembly,
-  type HostActivationReport,
-  type HostRootDescriptor,
-} from '@forgeax/engine-host/protocol';
-import {
-  attachHostWebSocketServer,
-  createHostTransport,
-  type HostTransportServer,
-} from '@forgeax/engine-host/transport';
 import {
   createAuthorityCoordinator,
   isTerminalNetSessionState,
@@ -26,7 +26,7 @@ import {
   netPlugin,
   type SessionId,
 } from '@forgeax/engine-net';
-import { listenWebSocketEndpoint } from '@forgeax/engine-net-websocket/node';
+import { listenWebSocketEndpoint } from '@forgeax/engine-net/websocket/node';
 import type { Context, Plugin } from '@forgeax/engine-plugin';
 import { type WebSocket, WebSocketServer } from 'ws';
 import { snakeHostRoot } from './host';

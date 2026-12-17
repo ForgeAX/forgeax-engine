@@ -8,17 +8,15 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRendererHost } from '../../../render/src/construct-renderer';
-import { loadRhiPack } from '../backend-selection';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { compactTape } from './compact-tape.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { readPixel } from './oit.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
@@ -40,21 +38,14 @@ it('batches 260 alternating instance LODs into six WebGL2 page draws without los
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
   document.body.append(canvas);
-  const recorder = attachRecorder(wgpu).unwrap();
+  const recording = recordKernelDevice(canvas, 'wgpu-webgl2');
   const host = renderValue(
-    await constructRendererHost(
-      canvas,
-      undefined,
-      { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
-      loadRhiPack(
-        { ...recorder.backend },
-        {
-          resolveSurfaceDevice: (device) =>
-            ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-        },
-      ),
-    ),
+    await createKernelCompatRenderer(canvas, {
+      ...recording.options,
+      bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
+    }),
   );
+  renderValue(await host.initialization);
   const { renderer, assets } = host;
   const world = new World({ assets });
   const lease = renderValue(renderer.attach(world));
@@ -151,10 +142,10 @@ it('batches 260 alternating instance LODs into six WebGL2 page draws without los
   };
   const sample = async (name: string, expectedLow: (ordinal: number) => boolean, count = COUNT) => {
     for (let frame = 0; frame < 60; frame++) await draw();
-    const pending = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const pending = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     const receipt = await draw(true);
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     const tape = compactTape((await pending).unwrap());
     await save(`${name}.rhitape`, tape.bytes);
     const image = renderValue(
@@ -177,11 +168,22 @@ it('batches 260 alternating instance LODs into six WebGL2 page draws without los
     const model = buildFrameModel(decodeTape(tape.bytes).unwrap());
     const indexed = model.works.filter((work) => work.kind === 'drawIndexed');
     const main = indexed.filter((work) => (work.attachments?.colorViewHandleIds.length ?? 0) > 0);
-    // The Forward depth prepass also draws without colour; shadow casters use fs_shadow.
+    const pipelineLabel = (work: (typeof indexed)[number]) => {
+      if (work.pipeline.status !== 'available') return '';
+      const desc = work.pipeline.descriptor as
+        | { readonly label?: string; readonly desc?: { readonly label?: string } }
+        | undefined;
+      return desc?.desc?.label ?? desc?.label ?? '';
+    };
+    // The Forward depth prepass also draws without colour; shadow casters use fs_shadow or a shadow vs_shadow pipeline.
     const shadow = indexed.filter(
       (work) =>
         work.attachments?.colorViewHandleIds.length === 0 &&
-        work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_shadow'),
+        work.pipeline.shaders.some(
+          (shader) =>
+            shader.entryPoint === 'fs_shadow' ||
+            (shader.entryPoint === 'vs_shadow' && pipelineLabel(work).includes('shadow')),
+        ),
     );
     const calls = (works: typeof indexed) =>
       works.map(
@@ -229,8 +231,8 @@ it('batches 260 alternating instance LODs into six WebGL2 page draws without los
     expect(errors, JSON.stringify(errors)).toEqual([]);
   } finally {
     unsubscribe();
-    renderer.dispose();
-    (await recorder.dispose()).unwrap();
+    await renderer.dispose();
+    await recording.dispose();
     canvas.remove();
   }
 });

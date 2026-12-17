@@ -11,11 +11,10 @@ import {
   TONEMAP_REINHARD,
   type Renderer,
 } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
-import type {
-  BundlerOptions,
-  RendererLegacyHostAdapter,
-} from '@forgeax/engine-render/internal/construct-renderer';
+import {
+  createKernelCompatRenderer,
+  type CreateKernelCompatRendererOptions,
+} from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import type { SceneCase } from '../contracts/types';
 import { readCanvasPixels } from '../capture/canvas-readback';
@@ -120,19 +119,18 @@ export async function captureTransparencyForgeaxBrowser(
   sceneCase: SceneCase,
   rendererKind: 'webgpu' | 'webgl' = 'webgpu',
   fallbackBackendId?: 'webkit-webgl2' | 'chromium-webgl2',
-  bundler: BundlerOptions = {},
+  bundler: CreateKernelCompatRendererOptions['bundler'] = {},
 ): Promise<ForgeaxCaptureOutput> {
   const canvas = document.createElement('canvas');
   canvas.width = sceneCase.scene.width;
   canvas.height = sceneCase.scene.height;
-  const created = await constructRuntimeRendererHost(
-    canvas,
-    { surfaceAlphaMode: 'premultiplied' },
+  const created = await createKernelCompatRenderer(canvas, {
+    surfaceAlphaMode: 'premultiplied',
     bundler,
-  );
+  });
   if (!created.ok) throw created.error;
   const { renderer, debugDrawHost } = created.value;
-  const legacyHost = debugDrawHost as unknown as RendererLegacyHostAdapter;
+  const legacyHost = debugDrawHost;
   // Three's WebGPU renderer does not apply an equivalent final dither in this
   // strict fixture. Disable the engine's pipeline-asset output policy so the
   // parity comparison isolates lighting/blending/colour-space behavior. The

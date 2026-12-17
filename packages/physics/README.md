@@ -231,7 +231,9 @@ own their pose after creation and write it back through the physics step.
 
 Negative scale is treated as its absolute magnitude; it does not mirror a
 Rapier collision shape. A parented Collider consumes the resolved world pose,
-not its local TRS. 2D projects the resolved Z-axis quaternion rotation to its
+not its local TRS. A dynamic body under a parent is simulated in world space and its
+solved pose is written back through the parent's inverse, so a prefab instance placed by
+its root keeps its bodies where physics put them. 2D projects the resolved Z-axis quaternion rotation to its
 Rapier angle; out-of-plane rotation is not represented by Rapier 2D.
 
 Rapier 3D suspends an ordinary static Collider's native shape while any axis of
@@ -253,9 +255,16 @@ calls are unaffected. The application owns this resource and its lifecycle.
 
 Optional `PhysicsWorld` capabilities support ordinary rigs independently of derived
 geometry publications. Consumers test capability presence; Rapier3D implements them.
+Probe SoftBody with `inspectPhysicsCapabilities(world).softBody` before calling
+direct soft-body constructors, and probe `inspectPhysicsCapabilities(world).deformable`
+for ECS `Deformable` simulation (`Transform + Cloth|Flesh + Deformable`).
 
 | Capability | Contract |
 |:--|:--|
+| `Deformable` component | Opt-in ECS physics driver paired with `Transform` and either `Cloth` or `Flesh` (from `@forgeax/engine/scene`). Asset `pinnedNodes`, `anchors` and `physics` (`ClothPhysics`/`FleshPhysics`) provide authoritative defaults. A cloth needs no physics block: the default `cotton` hangs at its authored size, comes to rest and carries rigid bodies at any control-mesh resolution, and `ClothPhysics.preset` (`silk`, `cotton`, `denim`, `leather`, `rubber`) with `arealDensity` (kg/m²) are the ordinary controls; `stretch`, `bend` and `particleMass` are per-node overrides. A raycast, sweep or collision event that touches a deformable reports its entity. Per-instance `enabled`, `useAssetPins`, `gravityScale`, `volumeFactor`, `stiffnessScale`, `dampingScale`, `collisionGroups`, and `solverGroups` configure each instance. Mutually exclusive with `RigidBody` and with simultaneous `Cloth` + `Flesh`. |
+| `*Deformable*` entity methods (`hasDeformable`, `getDeformableParticles`, `pickDeformableParticles`, `setDeformableKinematicTargets`, `clearDeformableKinematicTargets`, `applyDeformableImpulse`, `attachDeformableAnchor`, `detachDeformableAnchor`, `resetDeformableToRest`, `resetDeformablePlasticity`) | Entity-keyed runtime interaction for ECS-managed deformables. Native Rapier handles remain private to the backend. |
+| `createClothSoftBody(desc)` / `createTetrahedraSoftBody(desc)` | Optional Rapier 0.36+ direct SoftBody constructors. Returns a handle Result; soft-contact snapshots are not used for deterministic rigid rollback. |
+| `getSoftBodyParticles(body)` / `removeSoftBody(body)` / `drainSoftBodyTearEvents()` | Optional direct SoftBody particle readout, retirement, and tear-event drain. |
 | `createManagedJoints(inputs)` | Validate an entire array of at most 256 fixed/hinge joint objects and every body endpoint before native allocation; malformed JSON returns a structured failure. Distinct nonnegative body pairs, finite local anchors, normalized frames/axes, ordered [-π,π] hinge limits and an optional boolean contact flag are required. Default connected-body contacts are disabled. |
 | `ManagedJointBinding.dispose()` | Idempotently retire the owned native constraints without exposing handles. Failed native retirement throws a structured managed failure requiring backend rebuild. |
 | `getBodyMotion(entity)` | Return a detached world-space pose, linear/angular velocity and sleeping state through Result. |
@@ -273,6 +282,149 @@ rolls back all newly allocated handles after a partial native failure. Recovery 
 `rebuild-required`. An unavailable capability or missing body is data, not a reason
 to reach into raw native APIs. See [managed skeletal motion](../animation/README.md#managed-spring-and-physical-bone-motion)
 for animation-owned resource and bone conversion policy.
+
+## Joints
+
+Add a `Joint` component to connect two `RigidBody` entities. Put it on the first body and
+name the second in `connectedTo`; a static body there anchors the joint to the world. Author
+only the first body's side: with `autoConnect` (the default) the second body's anchor, axis
+and frame come from the two bodies' poses when the joint is created.
+
+```ts
+// A door on a frame, hinged 0.5 m to its left, opened by a motor.
+world.addComponent(door, {
+  component: Joint,
+  data: {
+    kind: JointKindValue.hinge,
+    connectedTo: frame,
+    anchor: [-0.5, 0, 0],
+    axis: [0, 1, 0],
+    limited: true, limitMin: 0, limitMax: 1.6,
+    drive: JointDriveValue.position, driveTarget: 1.5,
+  },
+});
+world.set(door, Joint, { driveTarget: 0 }); // close it; the joint is not rebuilt
+```
+
+| Kind | Constrains | Limits | Drive |
+|:--|:--|:--|:--|
+| `fixed` | everything; welds at the current relative pose | no | no |
+| `hinge` | all but rotation about `axis` | radians within ±π | radians, N·m |
+| `slider` | all but translation along `axis` | metres | metres, N |
+| `ball` | the anchor position only | no | no |
+| `distance` | anchors at most `length` apart | no | no |
+| `spring` | pulls anchors toward `length` with `stiffness`, `damping` | no | no |
+
+A `position` drive is a spring toward `driveTarget`; a `velocity` drive holds
+`driveTarget` per second using `driveDamping` as its gain; `driveMaxForce` 0 is unlimited.
+A `length` of 0 uses the distance between the anchors at creation. The two bodies do not
+collide with each other unless `contactsEnabled`. A joint may also live on its own entity and
+name both ends with `body` and `connectedTo`.
+
+`PhysicsWorld.getJointStatus(entity)` returns `active`, `pending` or `failed` with a
+`JointError` (`joint-body-missing` with the missing `end`, `joint-same-body`,
+`joint-invalid`, `joint-create-failed`); `getJointErrors()` lists every failure of the
+last sync. A failed joint is retried each sync, so repairing the data or spawning the missing
+body is enough. `createManagedJoints` accepts the same six kinds for code that manages
+joint groups itself.
+
+The 2D backend reads the same component; `PhysicsWorld2D` has the same two status methods.
+Author anchors and a slider `axis` in the XY plane (z = 0). A 2D hinge turns about the screen
+normal whatever its `axis`, an unlimited one spins freely (a wheel), and `ball` is the same
+hinge without limits.
+
+```ts
+// A lift on a vertical rail, raised two metres by a motor.
+world.addComponent(lift, {
+  component: Joint,
+  data: {
+    kind: JointKindValue.slider, connectedTo: rail, axis: [0, 1, 0],
+    drive: JointDriveValue.position, driveTarget: 2, driveStiffness: 400, driveDamping: 60,
+  },
+});
+```
+
+## Scene queries
+
+Probe `inspectPhysicsCapabilities(world).sceneQueries`. Every query takes an optional
+`QueryFilter` (`groups`, `excludeEntities`, `includeSensors`) and returns a `Result`;
+hits carry the owning entity, including deformables.
+
+| Method | Answers |
+|:--|:--|
+| `raycastAll(origin, direction, maxDistance, filter?)` | every collider along a ray, nearest first |
+| `castShape(shape, pose, direction, maxDistance, filter?)` | first thing a moving sphere, box or capsule touches |
+| `overlapShape(shape, pose, filter?)` | entities inside a volume: triggers, explosions, placement checks |
+| `closestPoint(point, maxDistance, filter?)` | nearest surface point and its entity |
+
+`collisionLayers(['world', 'player', 'enemy'])` names up to 16 layers once:
+`layers.groups('player', ['world', 'enemy'])` is the value for `Collider.collisionGroups`,
+and `layers.query(['enemy'])` is the `groups` filter that only sees enemies.
+
+`PhysicsWorld2D` offers `castShape` and `overlapShape` with the same filter and `Result`;
+positions and directions are `[x, y]`, `pose.rotation` is an angle in radians, and a
+`sphere` shape is a circle.
+
+```ts
+// Is there ground within 5 cm under a 0.6 x 0.9 m character?
+const feet = { kind: 'box', halfExtents: [0.3, 0.45] } as const;
+const ground = pw2d.castShape(feet, { position: [x, y] }, [0, -1], 0.05, {
+  excludeEntities: [player],
+});
+const grounded = ground.ok && ground.value !== undefined;
+```
+
+### Level colliders from a tile grid
+
+`mergeGridRectangles(columns, rows, solid)` covers every non-zero cell of a row-major grid
+exactly once with rectangles (in cell units, row 0 first), so a tile level becomes tens of
+static box colliders instead of one per tile, with no seams inside a run of tiles. The result
+is deterministic for a grid; it is small, not guaranteed minimal.
+
+```ts
+for (const r of mergeGridRectangles(columns, rows, solid))
+  world.spawn(
+    { component: Transform, data: { pos: [(r.column + r.columns / 2) * tile, -(r.row + r.rows / 2) * tile, 0] } },
+    { component: RigidBody, data: { type: RigidBodyTypeValue.static } },
+    { component: Collider, data: { halfExtents: [(r.columns * tile) / 2, (r.rows * tile) / 2, 0.5] } },
+  );
+```
+
+## Debug draw
+
+Insert the resource `PhysicsDebugLines` with `{ enabled: true }` to see colliders, joints
+and deformables as lines over the scene; set it to false to remove them. The backend
+publishes the `physics` layer of the World's `DebugLines` (`@forgeax/engine/scene`), which
+the renderer draws. Game code may publish its own layers with
+`debugLines(world).replace(name, vertices)`, seven floats per vertex (position, RGBA), two
+vertices per line.
+
+## Moving a deformable, and wind
+
+A deformable follows its entity. Ordinary `Transform` motion drags it by its pinned nodes, so
+a cape swings behind a walking character. A jump of more than 3 m or a turn of more than 60
+degrees in one step, and any move of a body with nothing pinned, carries every particle
+rigidly instead: no whip, velocities kept. For a shorter jump that is still a teleport, say so:
+
+```ts
+world.set(entity, Transform, { pos: spawnPoint });
+pw.teleportDeformable?.(entity, 'keep');  // same shape and motion at the new place
+pw.teleportDeformable?.(entity, 'reset'); // or: rest shape, no velocity
+```
+
+Insert the `Wind` resource to blow every simulated `Cloth`:
+`world.insertResource(Wind, { velocity: [6, 0, 1.5], turbulence: 0.3 })`. Each triangle
+gets drag and lift from the air moving past it, so cloth also slows in still air
+(`velocity` zero) and a flag edge-on to the wind still starts to stream. Change the
+resource's fields at any time; remove it for no air at all. `Deformable.windScale` scales
+the wind per cloth, and 0 shelters it. No game-side force loop is needed.
+
+## Deformable status
+
+`PhysicsWorld.getDeformableStatus(entity)` reports why an enabled `Deformable` is or is not
+simulated, and `getDeformableErrors()` lists every failure of the last sync. `DeformableError`
+is closed: `deformable-conflict`, `deformable-asset-unavailable`,
+`deformable-transform-invalid`, `deformable-instance-invalid` and `deformable-create-failed`.
 
 ## Enum Constants and Narrowing Helpers
 
@@ -408,7 +560,7 @@ stability and accumulated scale edits.
 
 JSON trajectories and ray hits are native physics evidence. Rendering screenshots
 and frame-rate qualification belong to their separate consumers. The existing
-[performance probe](../physics-rapier3d/bench/mesh-collision.mjs) reports full World
+performance probe reports full World
 tick distributions as well as native admissions; do not infer a 60-FPS budget from
 zero shape rebuilds alone.
 
@@ -417,6 +569,34 @@ zero shape rebuilds alone.
 | Field | Type | Default | Description |
 |:--|:--|:--|:--|
 | `entities` | `array<entity>` | `[]` | Set of entities currently colliding with the holder |
+
+### Contact and trigger changes
+
+`CollidingEntities` answers who touches now. To react once when touching starts or
+stops (a pickup, a trigger volume, a landing sound), read the change records from the
+physics world. Solid contacts and sensors report the same way, in 2D and 3D.
+
+```ts
+let seen = 0; // one cursor per reader
+const pickups = defineSystem({
+  name: 'game/pickups',
+  queries: [],
+  fn(world) {
+    const physics = world.getResource(PhysicsWorldResource);
+    for (const event of physics.collisionEvents?.(seen) ?? []) {
+      seen = event.sequence;
+      if (event.type === 'started') collect(event.entityA, event.entityB);
+    }
+  },
+});
+```
+
+| Fact | Contract |
+|:--|:--|
+| Record | `{ type: 'started' \| 'stopped', entityA, entityB, sequence }`. A pair produces `started` when its first colliders touch and `stopped` when the last separate or one entity leaves physics. Entities may already be despawned when a `stopped` record is read. |
+| Reading | `collisionEvents(after)` returns records with `sequence > after`, oldest first, and changes nothing. Every reader keeps its own last sequence, so several systems in `Update` or `FixedUpdate` each see every record once. Without new records it returns a shared empty array. |
+| Retention | Records stay readable for `FixedTime.maxStepsPerUpdate` fixed steps, which covers a reader that runs every World update. A reader that skips updates can miss records; read `CollidingEntities` for the current state instead. |
+| Authority | Records are pushed where the pair set behind `CollidingEntities` changes, so the two cannot disagree. |
 
 ### CharacterController
 
@@ -443,6 +623,44 @@ component is used by 2D and 3D (every field is dimension-agnostic).
 > On a continuous slope Rapier reports `grounded === false` while sliding; the
 > snap-to-ground effect shows in the resolved position (the character stays on the
 > surface), not in the flag.
+
+### CharacterMotor
+
+Gravity, jump and ground handling for a 3D kinematic character. Spawn it beside
+`CharacterController` and call `stepCharacterMotor` once per fixed tick where a
+direct `moveAndSlide` call would go. The game supplies intent (planar velocity
+and a jump request) and keeps facing, speed rules and animation.
+
+| Field | Type | Default | Description |
+|:--|:--|:--|:--|
+| `gravity` | `f32` | `9.81` | Downward acceleration (m/s^2) |
+| `jumpSpeed` | `f32` | `5` | Upward speed given by a jump (m/s); apex height is `jumpSpeed^2 / (2 * gravity)` |
+| `coyoteSeconds` | `f32` | `0.1` | How long after leaving ground a jump is still accepted (`0` = off) |
+| `verticalVelocity` | `f32` | `0` | **Engine-written** vertical speed. Write `0` after a teleport. |
+| `airSeconds` | `f32` | `0` | **Engine-written** time since ground was lost |
+| `velocityX/Y/Z` | `f32` | `0` | **Engine-written** velocity the last step resolved to: applied displacement / `dt`. Use it for animation and HUD speed; it is zero against a wall while intent is not. |
+
+```ts
+import { CharacterMotor, stepCharacterMotor } from '@forgeax/engine-physics';
+
+// Spawn: ..., { component: CharacterController, data: {} },
+//             { component: CharacterMotor, data: { gravity: 17, jumpSpeed: 6.25 } }
+// Once per FixedUpdate:
+const physics = world.getResource(PhysicsWorldResource);
+stepCharacterMotor(world, physics, character, { velocityX, velocityZ, jump }, fixedDelta);
+```
+
+- `jump` is a request for this step; it is taken on ground or within
+  `coyoteSeconds` of leaving it, once per airtime. Pass an input edge for one
+  jump per press, or the held state to jump again on landing.
+- On ground the motor keeps one step of downward velocity so ground snap and
+  slopes keep contact; landing clears the fall speed; an upward move blocked by
+  geometry clears the upward speed.
+- Before physics has built the body the call does nothing and returns a zero
+  displacement, so no `hasBody` guard is needed.
+- A character that needs different vertical rules (swimming, ladders, custom
+  gravity direction) calls `moveAndSlide` directly instead; the two are not
+  combined on one entity in the same step.
 
 ## Teleport and same-tick movement
 

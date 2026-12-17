@@ -37,7 +37,7 @@ test('format-tier1 browser producer owns one canonical entry and refuses unsuppo
   assert.equal(sidecar.subAssets.find((asset) => asset.kind === 'mesh')?.guid, '11111111-1111-4111-8111-111111111111');
   assert.equal(sidecar.subAssets.find((asset) => asset.kind === 'animation-clip')?.guid, '44444444-4444-4444-8444-444444444444');
   assert.doesNotMatch(source, /createBuiltinMorphFeature/);
-  assert.match(source, /constructRuntimeRendererHost/);
+  assert.match(source, /createKernelCompatRenderer/);
   assert.match(source, /MorphWeights/);
   assert.match(source, /Standard CPU deformation lane/);
   assert.match(source, /renderer\.draw/);

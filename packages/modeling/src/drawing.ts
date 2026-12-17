@@ -4,9 +4,9 @@ import {
   rustDrawingChainSegments,
   rustDrawingEvenOddFill,
   rustDrawingEvenOddHatch,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { maxOf, minOf, replaceAll } from './arrays';
-import { segmentDistance2 } from './compute/mesh-query';
+import { segmentDistance2 } from './compute/boolean-ts';
 import { CONTOUR_POINT_LIMIT, type ContourKind, contourPoints, signedArea } from './contour';
 import { mergeFlags } from './crease';
 import { cos, hypot2, sin } from './dmath';

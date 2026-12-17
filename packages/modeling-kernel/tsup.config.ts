@@ -3,6 +3,14 @@ import { baseTsupConfig } from '../../config/tsup.base';
 
 export default defineConfig({
   ...baseTsupConfig,
-  entry: ['src/index.ts'],
-  dts: true,
+  splitting: true,
+  entry: {
+    index: 'src/index.ts',
+    poly: 'src/poly.ts',
+    geometry: 'src/geometry.ts',
+    wasm: 'src/wasm.ts',
+    'wasm-poly': 'src/wasm-poly.ts',
+  },
+  external: ['@forgeax/modeling-kernel/wasm', '@forgeax/modeling-kernel/wasm/poly'],
+  clean: false,
 });

@@ -12,8 +12,11 @@ import {
   type Camera,
   NoToneMapping,
   type Object3D,
+  type ToneMapping,
 } from 'three/src/Three.Core.js';
+import { Fn, screenUV, vec4 } from 'three/src/Three.TSL.js';
 import {
+  disposeThreePostProcessing,
   getDirectCompatibilityLedger,
   renderThreePostProcessing,
   type ThreePostProcessing,
@@ -39,6 +42,7 @@ interface UnknownNodeLike {
   readonly shaderNode?: { readonly jsFunc?: (...args: unknown[]) => unknown };
   readonly rawInputs?: unknown;
   readonly radius?: { readonly value?: number } | number;
+  readonly thickness?: { readonly value?: number } | number;
   readonly scale?: { readonly value?: number } | number;
   readonly samples?: { readonly value?: number } | number;
   readonly strength?: { readonly value?: number } | number;
@@ -180,7 +184,12 @@ function inspectMultiplyHints(node: UnknownNodeLike, out: DiscoveredGraph): void
   const a = node.aNode as UnknownNodeLike;
   const b = node.bNode as UnknownNodeLike | undefined;
   if (b?.isUniformNode) {
-    const isBloomA = a.isBloomNode || (a.node as UnknownNodeLike | undefined)?.isBloomNode;
+    const aInner = a.node as UnknownNodeLike | undefined;
+    const isBloomA =
+      a.isBloomNode === true ||
+      a.constructor?.type === 'BloomNode' ||
+      aInner?.isBloomNode === true ||
+      aInner?.constructor?.type === 'BloomNode';
     if (isBloomA) {
       out.bloomMultiplierSource = b;
     } else if (a.op === '-') {
@@ -274,7 +283,12 @@ function walkPostGraph(root: unknown): DiscoveredGraph {
     const n = cur as UnknownNodeLike;
     recordPassCandidate(n, out);
     if (n.isGTAONode === true && out.gtao === undefined) out.gtao = n;
-    if (n.isBloomNode === true && out.bloom === undefined) out.bloom = n;
+    if (
+      (n.isBloomNode === true || n.constructor?.type === 'BloomNode') &&
+      out.bloom === undefined
+    ) {
+      out.bloom = n;
+    }
     if (n.isFXAANode === true || n.isSMAANode === true || n.constructor?.type === 'SMAANode') {
       out.hasFxaa = true;
     }
@@ -335,10 +349,12 @@ function buildOutputEffectsOptions(
 function buildNativePostOptions(g: DiscoveredGraph, frameCounter: number): ThreePostProcessing {
   const aoMultiplier = readNumeric(g.aoMultiplierSource) ?? 1.0;
   const bloomMultiplier = readNumeric(g.bloomMultiplierSource) ?? 1.0;
+  const aoThickness = g.gtao !== undefined ? readNumeric(g.gtao.thickness) : undefined;
   const ao =
     g.gtao !== undefined
       ? {
           radius: readNumeric(g.gtao.radius) ?? 0.5,
+          ...(aoThickness === undefined ? {} : { thickness: aoThickness }),
           intensity: (readNumeric(g.gtao.scale) ?? 1.0) * aoMultiplier,
           samples: readNumeric(g.gtao.samples) ?? 8,
           downsample: (g.gtao.resolutionScale ?? 1) < 1,
@@ -367,6 +383,30 @@ function buildNativePostOptions(g: DiscoveredGraph, frameCounter: number): Three
  * Three.js r187 WebGPU `RenderPipeline` (and `PostProcessing` alias) backed by ForgeaX's native
  * RenderGraph post-processing pipeline (`GTAO`, 5-mip `Bloom`, `OutputEffects`, `FXAA`).
  */
+function wrapBarePassForRawOutput(outputNode: unknown): unknown {
+  if (outputNode == null || typeof outputNode !== 'object') return outputNode;
+  const rec = outputNode as UnknownNodeLike & {
+    readonly textureName?: string;
+    readonly getTextureNode?: (name?: string) => unknown;
+    readonly sample?: (uvNode: unknown) => unknown;
+  };
+  let texNode: { readonly sample?: (uvNode: unknown) => unknown } | undefined;
+  if (rec.isPassNode === true && typeof rec.getTextureNode === 'function') {
+    texNode = rec.getTextureNode('output') as
+      | { readonly sample?: (uvNode: unknown) => unknown }
+      | undefined;
+  } else if (
+    rec.isPassTextureNode === true &&
+    (rec.textureName === undefined || rec.textureName === 'output')
+  ) {
+    texNode = rec;
+  }
+  const sampleFn = texNode?.sample;
+  if (texNode === undefined || typeof sampleFn !== 'function') return outputNode;
+  const target = texNode;
+  return Fn(() => vec4(sampleFn.call(target, screenUV) as never))();
+}
+
 export class RenderPipeline {
   readonly renderer: WebGPURenderer;
   outputNode: unknown;
@@ -375,6 +415,7 @@ export class RenderPipeline {
   private frameCounter = 0;
   private cachedOutputNode: unknown = null;
   private cachedOutputColorTransform = true;
+  private cachedToneMapping: ToneMapping | undefined;
   private cachedGraph: DiscoveredGraph | undefined;
   private cachedTslPlan: DirectTslPostGraphPlan | undefined;
 
@@ -386,6 +427,7 @@ export class RenderPipeline {
   private refreshCacheIfNeeded(): void {
     if (this.outputNode == null) {
       this.cachedOutputNode = null;
+      this.cachedToneMapping = undefined;
       this.cachedGraph = undefined;
       this.cachedTslPlan = undefined;
       return;
@@ -393,16 +435,21 @@ export class RenderPipeline {
     if (
       !this.needsUpdate &&
       this.cachedOutputNode === this.outputNode &&
-      this.cachedOutputColorTransform === this.outputColorTransform
+      this.cachedOutputColorTransform === this.outputColorTransform &&
+      this.cachedToneMapping === this.renderer.toneMapping
     ) {
       return;
     }
     this.cachedOutputNode = this.outputNode;
     this.cachedOutputColorTransform = this.outputColorTransform;
+    this.cachedToneMapping = this.renderer.toneMapping;
     this.needsUpdate = false;
     const ledger = this.renderer[getDirectCompatibilityLedger]?.();
+    const compileRoot = this.outputColorTransform
+      ? this.outputNode
+      : wrapBarePassForRawOutput(this.outputNode);
     this.cachedTslPlan = compileDirectTslPostGraph(
-      this.outputNode,
+      compileRoot,
       this.outputColorTransform,
       ledger,
       this.renderer.toneMapping,
@@ -449,10 +496,17 @@ export class RenderPipeline {
   }
 
   dispose(): void {
+    const plan = this.cachedTslPlan;
     this.outputNode = null;
     this.cachedOutputNode = null;
     this.cachedGraph = undefined;
     this.cachedTslPlan = undefined;
+    if (plan !== undefined) {
+      const target = this.renderer as unknown as {
+        readonly [disposeThreePostProcessing]?: (plan: DirectTslPostGraphPlan) => void;
+      };
+      target[disposeThreePostProcessing]?.(plan);
+    }
   }
 }
 

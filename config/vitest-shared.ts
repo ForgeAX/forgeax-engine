@@ -47,7 +47,7 @@ export const sharedVitestConfig = defineConfig({
       // Exclude test fixtures, mocks, and generated build artifacts so the
       // global threshold reflects production source coverage. `__tests__/`
       // hosts vitest test files plus shared fixtures (`_arbs.ts` /
-      // `_fixtures.ts` / `__mocks__/gpu-device.ts`); `wgpu-wasm/pkg/` is the
+      // `_fixtures.ts` / `__mocks__/gpu-device.ts`); `render-wasm/pkg/` is the
       // merged wasm-pack output (generated JS bindings, not hand-authored
       // source — feat-20260511-naga-rhi-wgpu-merge M1 productionised the
       // archived @forgeax/engine-naga-wasm-shim into this single bundle). Keeping
@@ -62,7 +62,7 @@ export const sharedVitestConfig = defineConfig({
         '**/*.test.mjs',
         '**/*.test-d.ts',
         '**/coverage/**',
-        '**/wgpu-wasm/pkg/**',
+        '**/render-wasm/pkg/**',
         '**/scripts/**',
         '**/build.mjs',
         '**/vitest.config.ts',

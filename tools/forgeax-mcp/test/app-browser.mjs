@@ -30,7 +30,7 @@ await cp(sourceProject, project, {
   filter: (path) => !['node_modules', '.forgeax', '.git'].includes(path.split('/').at(-1)),
 });
 if (process.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT === '1') {
-  // Game 3D and the injected runtime vase own the assets this journey loads.
+  // Drops the Engine Content library unless the project's sources import it.
   await reduceTestProject(project, { omitEngineContent: true });
 }
 // The starter template no longer ships the runtime-pack demo; install the engine-owned one.
@@ -218,7 +218,17 @@ try {
       ? { executablePath: process.env.FORGEAX_BROWSER_EXECUTABLE }
       : { channel: process.env.FORGEAX_CHROME_CHANNEL ?? 'chrome' }),
     headless: false,
-    args: ['--enable-unsafe-webgpu', '--ignore-gpu-blocklist'],
+    args: [
+      '--enable-unsafe-webgpu',
+      '--ignore-gpu-blocklist',
+      // Linux software rendering shares the GPU process across View and Play.
+      // Let this test's frame deadlines judge completion on the CI carrier.
+      ...(process.platform === 'linux' &&
+      process.env.CI === 'true' &&
+      process.env.FORGEAX_BROWSER_GPU !== 'native'
+        ? ['--disable-gpu-watchdog']
+        : []),
+    ],
     chromiumSandbox: true,
   });
   const native = await browser.newBrowserCDPSession();

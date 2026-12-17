@@ -1,4 +1,4 @@
-import { engineWorkspaceTargetToolsPlugin } from '@forgeax/engine/app';
+import { engineWorkspaceTargetToolsPlugin } from '@forgeax/engine/app/workspace';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { createPrimitiveMesh } from '@forgeax/engine/geometry';
 import { Outline, readEditorAssistance, setActiveCamera } from '@forgeax/engine/render';

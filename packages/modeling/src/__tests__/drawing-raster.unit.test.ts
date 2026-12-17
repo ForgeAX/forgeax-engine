@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parseSvgForTest, textGeometryForTest } from '../drawing-raster';
 import {
   type Drawing,
   type DrawingItem,
@@ -13,8 +12,15 @@ import {
   type RasterImage,
   resolveDrawing,
   type SheetOptions,
-} from '../index';
-import { fillRings, newCanvas, parseColor, type Ring } from '../raster2d';
+} from '..';
+import {
+  fillRings,
+  newCanvas,
+  parseColor,
+  parseSvgForTest,
+  type Ring,
+  textGeometryForTest,
+} from '../drawing-raster';
 
 const FONT = join(__dirname, 'fixtures', 'NotoSansSC-Bold-subset.ttf');
 

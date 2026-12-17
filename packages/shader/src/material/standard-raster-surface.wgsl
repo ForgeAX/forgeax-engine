@@ -14,7 +14,7 @@
 // Both mesh paths encode the same material, light receiver and compact shading model.
 fn encodeStandardDeferredSurface(
   surface : SurfaceData, uvs : PhysicalMaterialUvs, receiverNormal : vec3<f32>, normalSpread : f32,
-  alphaMode : f32, useDirectDfgLut : bool, reflection : u32, probeRow : u32, receiveShadows : bool,
+  alphaMode : f32, useDirectDfgLut : bool, reflection : u32, receiveShadows : bool,
   channels : u32, objectFlags : u32, directionalLayerBase : u32, compact : bool,
   temporalBits : u32, worldPosition : vec3<f32>, clipDelta : vec4<f32>,
 #ifdef VISIBLE_SURFACE_AVAILABLE
@@ -59,7 +59,7 @@ fn encodeStandardDeferredSurface(
     output.compact = encodeCompactStandardGBuffer(surface.normalWS, roughness, surface.baseColor,
       metallic, specular.x, surface.occlusion, surface.emissive, opacity,
       vec4<u32>(channels, encodeStandardReceiverContext(
-        reflection, probeRow, receiveShadows),
+        reflection, receiveShadows),
         encodeStandardReceiverNormal(receiverNormal) | 0x00800000u | (directionalLayerBase << 24u), 0u), customData, objectFlags, model, diffuseTransmission);
 #ifdef VISIBLE_SURFACE_AVAILABLE
     output.compact.visible_surface = identity;
@@ -68,7 +68,7 @@ fn encodeStandardDeferredSurface(
   }
   output.full = encodeStandardGBuffer(surface.normalWS, receiverNormal, roughness,
       surface.baseColor, metallic, specular,
-      surface.occlusion, surface.emissive, opacity, reflection, probeRow,
+      surface.occlusion, surface.emissive, opacity, reflection,
       receiveShadows, channels, subsurface,
       useDirectDfgLut, diffuseTransmission);
 #ifdef SUBSURFACE_SHADING_MODEL

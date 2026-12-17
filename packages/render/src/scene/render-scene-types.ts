@@ -4,7 +4,6 @@ import type { InstanceBoundsCacheInspection } from '../instances-derived-bounds'
 import type { MaterialResource } from '../material-resource';
 import type { RenderableSnapshot, RenderableTemporalSnapshot } from '../render-system-extract';
 import type { FrameList } from './frame-list';
-import type { MeshFrame, MeshGeometry } from './mesh-frame';
 
 export type { RenderSceneResyncReason } from '../inspection-types';
 
@@ -42,12 +41,6 @@ export interface ReservedSceneRow extends RenderSceneRecord {
   readonly snapshot: RenderableSnapshot;
 }
 
-/** Captured geometry for the exact reserved identity; authored row data stays with Scene. */
-export interface SceneRowGeometry {
-  readonly source: ReservedSceneRow;
-  readonly geometry: MeshGeometry;
-}
-
 export interface RenderSceneSlot extends RenderSceneRecord {
   /** Changes with every write of this row; equal versions read equal facts. */
   readonly version: number;
@@ -55,8 +48,7 @@ export interface RenderSceneSlot extends RenderSceneRecord {
 }
 
 export interface RenderSceneApplyResult {
-  readonly materials?: import('./material-dispatch').MaterialFrame;
-  readonly meshes?: MeshFrame;
+  readonly materials?: unknown;
   /** Shared resource adoption carries no entity operations. */
   readonly materialUpdates?: readonly MaterialResource[];
   readonly created: number;
@@ -81,11 +73,6 @@ export interface RenderSceneApplyResult {
    */
   readonly previous: ReadonlyMap<RenderSceneSlot, RenderSceneSlot>;
   readonly resynced: number;
-  /**
-   * The written rows' change journal; the GPU Scene appends its content
-   * entries to it so shadow caches read one cursor.
-   */
-  readonly journal?: import('./row-change-log').RowChangeLog;
 }
 
 export interface RenderSceneInspection {

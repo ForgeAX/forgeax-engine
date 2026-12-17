@@ -1,4 +1,11 @@
-import { createCatalogSource } from '@forgeax/engine-assets-runtime';
+import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import {
+  createCatalogSource,
+  createVideoFrameEndpoint,
+  installWorkerVideoSourceProvider,
+  VIDEO_SOURCE_PROVIDER_KEY,
+  type VideoFrameEndpoint,
+} from '@forgeax/engine-assets-runtime';
 import { stepRetainedBytes } from '@forgeax/engine-assets-runtime/internal';
 import { type AudioIntent, createAudioIntentBackend } from '@forgeax/engine-audio';
 import {
@@ -7,11 +14,6 @@ import {
   World,
 } from '@forgeax/engine-ecs';
 import type { KernelDispatchResult } from '@forgeax/engine-ecs/shared';
-import {
-  createVideoFrameEndpoint,
-  installWorkerVideoSourceProvider,
-  type VideoFrameEndpoint,
-} from '@forgeax/engine-graphics-extras';
 import {
   type CompositeInputLease,
   createGamepadFeedback,
@@ -44,23 +46,14 @@ import {
   RenderPublicationTargetOwner,
   type RenderWorldLease,
 } from '@forgeax/engine-render';
-import {
-  createWaterInfoSourceFeature,
-  createWaterUnderwaterFeature,
-  fullscreenRenderFeatureDeclaration,
-  WATER_INFO_FEATURE_IDENTITY,
-  WATER_UNDERWATER_FEATURE_IDENTITY,
-} from '@forgeax/engine-render/internal';
-import { ownPipelineLibrary } from '@forgeax/engine-rhi';
+import { fullscreenRenderFeatureDeclaration } from '@forgeax/engine-render/internal';
+import type {
+  BundlerOptions,
+  RendererHostAssembly,
+} from '@forgeax/engine-render/internal/host-contract';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
+import { stagePublicationAssets } from '@forgeax/engine-runtime/internal/asset-publication';
 import { createDevImportTransport } from '@forgeax/engine-runtime/internal/dev-import-transport';
-import {
-  type AssetRegistry,
-  type BundlerOptions,
-  constructRuntimeRendererHost,
-  type RendererHostAssembly,
-  stagePublicationAssets,
-} from '@forgeax/engine-runtime/internal/renderer-host';
 import { stagePublicationShaders } from '@forgeax/engine-runtime/internal/shader-publication';
 import {
   AudioError,
@@ -69,8 +62,9 @@ import {
   beginLoadWork,
   bindLoadProgressScope,
   err,
+  ok,
 } from '@forgeax/engine-types';
-import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from '../assets-runtime-assembly';
+import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from '../asset-runtime-catalog';
 import { syncCameraAspect } from '../canvas-policy';
 import {
   applyRenderConfiguration,
@@ -78,15 +72,11 @@ import {
   configurationApplyResponse,
   staleConfiguration,
 } from '../configuration-apply';
-import { freezeConfiguration } from '../configuration-data';
+import { freezeConfiguration } from '../configuration-core';
 import { makeAppError } from '../errors';
-import {
-  createRhiCapture,
-  createRhiInstrumentation,
-  type RhiCapture,
-} from '../internal/rhi-capture';
-import { workerEngineProfile } from '../internal/worker-engine-profile';
-import { attachWorkerRhiRecorder } from '../internal/worker-rhi-capture';
+import { engineProfile } from '../internal/engine-profile';
+import { createRhiCapture, type RhiCapture } from '../internal/rhi-capture';
+import { attachWorkerRendererRecorder } from '../internal/worker-renderer-recorder';
 import { AppLevelOwner } from '../levels/app-level-owner';
 import { levelServicePlugin } from '../levels/level-service';
 import { createLocalLevelOwner } from '../levels/local-app-levels';
@@ -203,7 +193,6 @@ import {
   withCompletedFrameEvidence,
   withFrameReceiptEvidence,
 } from './protocol';
-import { browserRenderWorkerSource } from './render-worker-browser-channel';
 import type { RenderWorkerPreload } from './render-worker-preload';
 import { readRendererInspection, rendererInspectionFailure } from './renderer-inspection';
 import { applyRendererOrderDiagnostic } from './renderer-order-diagnostic';
@@ -216,12 +205,18 @@ import type {
   ExecutionRendererInspectionOptions,
   ExecutionRendererInspectionResult,
 } from './types';
+import {
+  createWorkerRealmConfigurationControl,
+  readLocalGiDiagnostics,
+  type WorkerRealmConfigurationBridge,
+} from './worker-configuration-bridge';
 import { serializableDetail } from './worker-error';
 import {
   createWorkerFrameResponder,
   type FrameNotice,
   type FrameRequest,
 } from './worker-frame-source';
+import { constructWorkerRendererHost } from './worker-renderer-host';
 
 const scope = globalThis as unknown as {
   postMessage(message: EngineToHostMessage | FrameNotice, transfer?: Transferable[]): void;
@@ -262,6 +257,8 @@ interface WorkerRealm {
   stoppingLevels?: true;
   publicationTargets?: RenderPublicationTargetOwner;
   init: RetainedExecutionInit;
+  configuration?: WorkerRealmConfigurationBridge;
+  disposed?: true;
   assetAssembly: AssetRuntimeAssembly | undefined;
   readonly pendingAudioIntents: AudioIntentQueue;
   audioBackend: ReturnType<typeof createAudioIntentBackend> | undefined;
@@ -276,11 +273,9 @@ interface WorkerRealm {
   releaseProfilerCatalog: (() => void) | undefined;
   rhiCapture: RhiCapture | undefined;
   rhiAttachment: RecorderAttachment | undefined;
+  /** Set when the recorder attaches to the kernel's own WebGPU device and wraps no RHI. */
+  rhiDeviceObserver: Parameters<typeof constructWorkerRendererHost>[0]['gpuDeviceObserver'];
 }
-
-const browserRenderWorkers = browserRenderWorkerSource((message, transfer) =>
-  scope.postMessage(message, transfer ?? []),
-);
 
 let realm: WorkerRealm | undefined;
 const rebuildQueue = new SerializedRebuildQueue();
@@ -645,6 +640,8 @@ function requestRecoveryCanvas(target: WorkerRealm, signal: AbortSignal): Promis
 }
 
 async function disposeRealm(target: WorkerRealm): Promise<void> {
+  target.disposed = true;
+  target.configuration?.dispose();
   target.pendingSurface?.cancel();
   let renderFailure: unknown;
   target.stoppingLevels = true;
@@ -730,6 +727,7 @@ function createRealmCandidate(init: RetainedExecutionInit, world: World): Worker
     releaseProfilerCatalog: profilerCatalog?.ok === true ? profilerCatalog.value : undefined,
     rhiCapture: undefined,
     rhiAttachment: undefined,
+    rhiDeviceObserver: undefined,
   };
 }
 
@@ -763,8 +761,6 @@ function realmBundlerOptions(init: ExecutionInitMessage): BundlerOptions | undef
 function realmRendererOptions(
   candidate: WorkerRealm,
   prepared: PreparedExecutionBootstrap,
-  pipelineLibrary: ExecutionInitMessage['pipelineLibrary'],
-  backgroundPipelineLibrary: ExecutionInitMessage['backgroundPipelineLibrary'],
 ): RendererOptions {
   const { init, profiler } = candidate;
   return {
@@ -780,8 +776,6 @@ function realmRendererOptions(
     ...(prepared.ssrIdentity === undefined ? {} : { ssrIdentity: prepared.ssrIdentity }),
     ...(profiler === undefined ? {} : { profiler }),
     ...rendererStartupFields(init.diagnostics, ['shadowWorkload', 'gpuPassTiming']),
-    ...(pipelineLibrary === undefined ? {} : { pipelineLibrary }),
-    ...(backgroundPipelineLibrary === undefined ? {} : { backgroundPipelineLibrary }),
     ...rendererStartupFields(init, REALM_RENDER_FIELDS),
     ...(init.startup === undefined
       ? {}
@@ -793,19 +787,13 @@ function realmRendererOptions(
 }
 
 // RHI capture in a merged realm records the realm-local Renderer device.
-async function attachRealmRhiRecorder(
-  candidate: WorkerRealm,
-  rendererOptions: RendererOptions,
-): Promise<void> {
+function attachRealmRhiRecorder(candidate: WorkerRealm): void {
   const { init } = candidate;
   if (init.diagnostics?.rhiCapture !== true || init.workers.render.enabled) return;
-  const attachment = await attachWorkerRhiRecorder();
+  const { attachment, observer } = attachWorkerRendererRecorder(init.canvas);
   candidate.rhiAttachment = attachment;
+  candidate.rhiDeviceObserver = observer;
   candidate.rhiCapture = createRhiCapture(attachment);
-  Object.assign(rendererOptions, {
-    rhi: attachment.backend.rhi,
-    rhiInstrumentation: createRhiInstrumentation(attachment),
-  });
 }
 
 function prepareSplitSource(candidate: WorkerRealm, prepared: PreparedExecutionBootstrap): void {
@@ -823,11 +811,19 @@ async function constructRealmRendererHost(
   init: ExecutionInitMessage,
   rendererOptions: RendererOptions,
   bundler: BundlerOptions | undefined,
+  gpuDeviceObserver: WorkerRealm['rhiDeviceObserver'],
+  water: PreparedExecutionBootstrap['water'],
 ): Promise<RendererHostAssembly | undefined> {
   if (init.workers.render.enabled) return undefined;
-  const constructed = await constructRuntimeRendererHost(init.canvas, rendererOptions, bundler);
-  if (!constructed.ok) throw constructed.error;
-  return constructed.value;
+  return constructWorkerRendererHost({
+    ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
+    water,
+    canvas: init.canvas,
+    rendererOptions,
+    bundler,
+    gpuStub: init.gpuStub,
+    rhiCapture: init.diagnostics?.rhiCapture,
+  });
 }
 
 function realmCatalogSource(
@@ -928,9 +924,9 @@ function sourceRenderFeatureHost(
 function realmBootstrapHost(
   candidate: WorkerRealm,
   stagedRenderWorker: SourceRenderWorker | undefined,
-  renderer: Renderer | undefined,
+  localRenderer: Renderer | undefined,
 ): ExecutionBootstrapHost {
-  const renderTargets = candidate.publicationTargets?.authoring ?? renderer;
+  const renderTargets = candidate.publicationTargets?.authoring ?? localRenderer;
   const port = candidate.init.bootstrapPort;
   return {
     ...(stagedRenderWorker === undefined
@@ -938,6 +934,22 @@ function realmBootstrapHost(
       : { dynamicGeometry: stagedRenderWorker.dynamicGeometry }),
     ...(candidate.levels === undefined ? {} : { levelCandidates: candidate.levels }),
     ...(renderTargets === undefined ? {} : { renderTargets }),
+    ...(candidate.configuration === undefined ? {} : { configuration: candidate.configuration }),
+    readGiDiagnostics: () => {
+      if (candidate.disposed === true) return undefined;
+      if (localRenderer !== undefined) return readLocalGiDiagnostics(localRenderer);
+      return (candidate.renderWorker ?? stagedRenderWorker)?.readGiDiagnostics?.();
+    },
+    inspectRenderer: async (options) => {
+      if (candidate.disposed === true || inspectionsClosed)
+        return rendererInspectionFailure('stale-session');
+      if (localRenderer !== undefined)
+        return readRendererInspection(localRenderer, options?.signal, options);
+      const activeRenderWorker = candidate.renderWorker ?? stagedRenderWorker;
+      return activeRenderWorker === undefined
+        ? rendererInspectionFailure('not-ready')
+        : activeRenderWorker.inspectRenderer(options);
+    },
     get canvas() {
       return candidate.canvas;
     },
@@ -978,6 +990,7 @@ function videoFrameBridgePlugin(port: MessagePort): Plugin {
     inject: ['world'],
     apply(ctx) {
       ctx.effect(() => {
+        if (ctx.world.hasResource(VIDEO_SOURCE_PROVIDER_KEY)) return () => {};
         videoEndpoint ??= createVideoFrameEndpoint(port);
         const installed = installWorkerVideoSourceProvider(ctx.world, videoEndpoint);
         if (!installed.ok) {
@@ -1011,13 +1024,27 @@ function realmExtensionPlugins(
   ];
 }
 
+/** With a render Worker, that Worker steps the fluid simulations this World authors. */
+/** When a render Worker owns the Renderer, this realm publishes the water source features to it. */
+function appendWaterSourceFeatures(
+  init: ExecutionInitMessage,
+  sourceFeatures: RenderFeature<unknown>[],
+  water: PreparedExecutionBootstrap['water'],
+): void {
+  if (!init.workers.render.enabled) return;
+  for (const feature of water?.sourceFeatures() ?? [])
+    if (!sourceFeatures.some((source) => source.identity === feature.identity))
+      sourceFeatures.push(feature);
+}
+
+function waterFluidImpulseRoute(candidate: WorkerRealm): 'publish' | undefined {
+  return candidate.init.workers.render.enabled ? 'publish' : undefined;
+}
+
 function bootstrapProgramOptions(
   candidate: WorkerRealm,
   prepared: PreparedExecutionBootstrap,
-): Pick<
-  Parameters<typeof workerEngineProfile>[0],
-  'pluginPrograms' | 'runtimePacks' | 'animation'
-> {
+): Pick<Parameters<typeof engineProfile>[0], 'pluginPrograms' | 'runtimePacks' | 'animation'> {
   const { animation } = candidate.init;
   return {
     ...(prepared.pluginPrograms === undefined ? {} : { pluginPrograms: prepared.pluginPrograms }),
@@ -1055,9 +1082,6 @@ function stageSourceRenderWorker(
     sourceFeatures,
     candidate.publicationTargets,
     realmTaskPool(candidate),
-    candidate.init.diagnostics?.browserRenderPresentation === true
-      ? browserRenderWorkers.open
-      : undefined,
   );
   candidate.levels = new AppLevelOwner({
     world: candidate.world,
@@ -1098,32 +1122,41 @@ function adoptStagedRenderWorker(
 async function startAdoptedRenderWorker(
   candidate: WorkerRealm,
   renderWorker: SourceRenderWorker,
-  pipelineLibrary: ExecutionInitMessage['pipelineLibrary'],
-  backgroundPipelineLibrary: ExecutionInitMessage['backgroundPipelineLibrary'],
 ): Promise<void> {
-  await renderWorker.start(candidate.init.canvas, pipelineLibrary, backgroundPipelineLibrary);
+  await renderWorker.start(candidate.init.canvas);
   if (candidate.init.diagnostics?.rhiCapture === true) candidate.rhiCapture = renderWorker;
 }
 
-function ownRealmPipelineInputs(startup: ExecutionInitMessage): ExecutionInitMessage {
-  return {
-    ...startup,
-    ...(startup.pipelineLibrary === undefined
-      ? {}
-      : { pipelineLibrary: ownPipelineLibrary(startup.pipelineLibrary) }),
-    ...(startup.backgroundPipelineLibrary === undefined
-      ? {}
-      : { backgroundPipelineLibrary: ownPipelineLibrary(startup.backgroundPipelineLibrary) }),
-  };
+function attachRealmConfigurationControl(
+  candidate: WorkerRealm,
+  init: ExecutionInitMessage,
+  worldIdentity: string,
+  candidateRenderer: Renderer | undefined,
+  stagedRenderWorker: SourceRenderWorker | undefined,
+): void {
+  if (init.startup === undefined || init.configuration === undefined) return;
+  candidate.configuration = createWorkerRealmConfigurationControl({
+    worldIdentity,
+    definition: init.configuration,
+    startup: init.startup,
+    isReady: () => realm === candidate,
+    applyBootstrap: (plan) => {
+      if (candidateRenderer !== undefined) {
+        const applied = applyRenderConfiguration(candidateRenderer, plan);
+        if (!applied.ok) return applied;
+      }
+      stagedRenderWorker?.setBootstrapStartup?.(plan);
+      candidate.init = { ...candidate.init, startup: plan };
+      return ok(undefined);
+    },
+    postToHost: (message) => scope.postMessage(message),
+  });
 }
 
 async function createRealm(
-  startup: ExecutionInitMessage,
+  init: ExecutionInitMessage,
   takePreload?: () => RenderWorkerPreload | undefined,
 ): Promise<boolean> {
-  startup = ownRealmPipelineInputs(startup);
-  // Realm-owned facts exclude the library forwarded to the renderer for this start.
-  const { pipelineLibrary, backgroundPipelineLibrary, ...init } = startup;
   const endImport = beginLoadTimeline('boot', 'bootstrap-import');
   const bootstrap = prepareBootstrapEntry(
     init.bootstrapUrl,
@@ -1140,19 +1173,7 @@ async function createRealm(
   }
   const prepared: PreparedExecutionBootstrap = preparedResult.value;
   const sourceFeatures = [...(prepared.features ?? [])];
-  const appendRealmSourceFeatures = () => {
-    if (
-      init.workers.render.enabled &&
-      !sourceFeatures.some((feature) => feature.identity === WATER_INFO_FEATURE_IDENTITY)
-    )
-      sourceFeatures.push(createWaterInfoSourceFeature());
-    if (
-      init.workers.render.enabled &&
-      !sourceFeatures.some((feature) => feature.identity === WATER_UNDERWATER_FEATURE_IDENTITY)
-    )
-      sourceFeatures.push(createWaterUnderwaterFeature());
-  };
-  appendRealmSourceFeatures();
+  appendWaterSourceFeatures(init, sourceFeatures, prepared.water);
   const nextWorld = createRealmWorld(init);
   const candidate = createRealmCandidate(init, nextWorld);
   const realmInput = { ...inputBackend, feedback: candidate.feedback };
@@ -1171,17 +1192,18 @@ async function createRealm(
   try {
     previousSurfaceReleased = releasePreviousSurface(previousRenderer);
     const bundler = realmBundlerOptions(init);
-    const rendererOptions = realmRendererOptions(
-      candidate,
-      prepared,
-      pipelineLibrary,
-      backgroundPipelineLibrary,
-    );
-    await attachRealmRhiRecorder(candidate, rendererOptions);
+    const rendererOptions = realmRendererOptions(candidate, prepared);
+    attachRealmRhiRecorder(candidate);
     const split = init.workers.render.enabled;
     if (split) prepareSplitSource(candidate, prepared);
     const endRenderer = beginLoadTimeline('boot', 'renderer');
-    const host = await constructRealmRendererHost(init, rendererOptions, bundler);
+    const host = await constructRealmRendererHost(
+      init,
+      rendererOptions,
+      bundler,
+      candidate.rhiDeviceObserver,
+      prepared.water,
+    );
     candidateRenderer = host?.renderer;
     if (candidateRenderer !== undefined && init.startup === undefined)
       await prepared.configureRenderer?.(candidateRenderer);
@@ -1208,18 +1230,28 @@ async function createRealm(
       candidateRenderer,
     );
     const stagedRenderFailure = preloadStagedRenderWorker(stagedRenderWorker, takePreload);
+    attachRealmConfigurationControl(
+      candidate,
+      init,
+      nextWorld.identity,
+      candidateRenderer,
+      stagedRenderWorker,
+    );
     if (assetReadiness !== undefined) await assetReadiness;
     const endPlugins = beginLoadTimeline('boot', 'plugin-bootstrap');
     const pluginContext = await createWorldContext(
       nextWorld,
-      workerEngineProfile({
+      engineProfile({
         ...(candidateRenderer === undefined ? {} : { renderer: candidateRenderer }),
+        water: prepared.water,
+        waterFluidImpulses: waterFluidImpulseRoute(candidate),
         rendererFeatureHost:
           host === undefined
             ? sourceRenderFeatureHost(prepared, sourceFeatures)
             : createRenderFeatureHost(host.featureHost),
         assets,
         input: realmInput,
+        pointerSurfaceSize: () => candidate.drawingBufferSize,
         audio: audioBackend,
         assetAssembly: candidate.assetAssembly,
         ...bootstrapProgramOptions(candidate, prepared),
@@ -1271,12 +1303,7 @@ async function createRealm(
       const adopted = adoptStagedRenderWorker(candidate, stagedRenderWorker, stagedRenderFailure);
       stagedRenderWorker = undefined;
       const renderWorkerWork = beginLoadWork('workers');
-      await startAdoptedRenderWorker(
-        candidate,
-        adopted,
-        pipelineLibrary,
-        backgroundPipelineLibrary,
-      );
+      await startAdoptedRenderWorker(candidate, adopted);
       renderWorkerWork();
     }
     sceneWork?.();
@@ -1313,11 +1340,21 @@ async function initialize(
     addLoadWork('workers', { done: 1 });
     installCarriedGpuStub(message);
     if (!(await createRealm(message, takePreload))) return;
+    const initialRevision = message.startup?.revision ?? 0;
+    const activeStartup = realm?.init.startup;
+    const readyGi =
+      renderer !== undefined
+        ? readLocalGiDiagnostics(renderer)
+        : realm?.renderWorker?.readGiDiagnostics?.();
     scope.postMessage({
       kind: 'ready',
       worldIdentity: realm?.world.identity ?? '',
       realm: 'worker',
       workerWebGpu: typeof navigator === 'object' && navigator.gpu !== undefined,
+      ...(activeStartup !== undefined && activeStartup.revision > initialRevision
+        ? { startup: activeStartup }
+        : {}),
+      ...(readyGi === undefined ? {} : { gi: readyGi }),
     });
   } catch (cause) {
     postFault(
@@ -1537,6 +1574,7 @@ function drawFrame(
 }
 
 function isDeviceLostCompletion(failure: RenderError): boolean {
+  if ((failure as { readonly code?: string }).code === 'device-lost') return true;
   return (
     failure.code === 'device-operation-failed' &&
     failure.detail.operation === 'complete-frame' &&
@@ -1811,9 +1849,6 @@ async function rebuild(message: ExecutionRebuildMessage): Promise<void> {
     const init: ExecutionInitMessage = {
       ...activeRealm.init,
       canvas,
-      ...(message.pipelineLibrary === undefined
-        ? {}
-        : { pipelineLibrary: message.pipelineLibrary }),
     };
     if (!(await createRealm(init))) return;
     scope.postMessage({
@@ -1832,14 +1867,32 @@ async function rebuild(message: ExecutionRebuildMessage): Promise<void> {
   }
 }
 
+function handleDisposeWorkerInput(): void {
+  nativeFrames?.dispose();
+  nativeFrames = undefined;
+  inspectionsClosed = true;
+  void withRealmTransition(async () => {
+    const target = realm;
+    realm = undefined;
+    inspectionQueue.length = 0;
+    try {
+      if (target !== undefined) await disposeRealm(target);
+      scope.postMessage({ kind: 'disposed' });
+    } catch (cause) {
+      scope.postMessage({ kind: 'disposed', error: serializableDetail(cause) });
+    } finally {
+      target?.init.bootstrapPort?.close();
+      videoEndpoint?.close();
+      scope.close();
+    }
+  });
+}
+
 function receiveWorkerLifecycle(
   message: HostToEngineMessage | FrameRequest,
   takePreload: (() => RenderWorkerPreload | undefined) | undefined,
 ): boolean {
   switch (message.kind) {
-    case 'browser-render-error':
-      browserRenderWorkers.failed(message.workerId, message.message);
-      return true;
     case 'native-frame-request':
       nativeFrames?.receive(message);
       return true;
@@ -1848,24 +1901,7 @@ function receiveWorkerLifecycle(
       void withRealmTransition(() => initialize(message, takePreload));
       return true;
     case 'dispose':
-      nativeFrames?.dispose();
-      nativeFrames = undefined;
-      inspectionsClosed = true;
-      void withRealmTransition(async () => {
-        const target = realm;
-        realm = undefined;
-        inspectionQueue.length = 0;
-        try {
-          if (target !== undefined) await disposeRealm(target);
-          scope.postMessage({ kind: 'disposed' });
-        } catch (cause) {
-          scope.postMessage({ kind: 'disposed', error: serializableDetail(cause) });
-        } finally {
-          target?.init.bootstrapPort?.close();
-          videoEndpoint?.close();
-          scope.close();
-        }
-      });
+      handleDisposeWorkerInput();
       return true;
     default:
       return receiveTaskWorkerFailure(message);
@@ -1898,16 +1934,51 @@ async function applyRealmConfiguration(message: ConfigurationApplyRequest): Prom
         : currentRenderer === undefined
           ? { ok: false as const, error: staleConfiguration('the Renderer is unavailable') }
           : applyRenderConfiguration(currentRenderer, message.plan);
-  if (result.ok && realm === target && target !== undefined)
+  if (result.ok && realm === target && target !== undefined) {
     target.init = { ...target.init, startup: message.plan };
+    target.configuration?.adoptAppliedPlan(message.plan);
+  }
+  const appliedGi =
+    result.ok && realm === target
+      ? currentRenderer !== undefined
+        ? readLocalGiDiagnostics(currentRenderer)
+        : target?.renderWorker?.readGiDiagnostics?.()
+      : undefined;
   scope.postMessage(
     configurationApplyResponse(
       message,
       realm === target
         ? result
         : { ok: false, error: staleConfiguration('the World was replaced during configuration') },
+      appliedGi,
     ),
   );
+}
+
+async function respondRendererInspect(
+  message: Extract<HostToEngineMessage, { readonly kind: 'renderer-inspect' }>,
+): Promise<void> {
+  const target = realm;
+  const currentRenderer = renderer;
+  const options = message.fields === undefined ? undefined : { fields: message.fields };
+  const result =
+    target === undefined ||
+    realmTransitions > 0 ||
+    inspectionsClosed ||
+    target.world.identity !== message.worldIdentity
+      ? rendererInspectionFailure('stale-session')
+      : target.renderWorker === undefined
+        ? readRendererInspection(currentRenderer, undefined, options)
+        : await target.renderWorker.inspectRenderer(options);
+  scope.postMessage({
+    kind: 'renderer-inspect-result',
+    requestId: message.requestId,
+    worldIdentity: message.worldIdentity,
+    result:
+      realm === target && realmTransitions === 0 && !inspectionsClosed
+        ? result
+        : rendererInspectionFailure('stale-session'),
+  });
 }
 
 export function receiveEngineWorkerInput(
@@ -1929,12 +2000,7 @@ export function receiveEngineWorkerInput(
     }
     case 'render-replace':
       void realm?.renderWorker
-        ?.replace(
-          message.epoch,
-          message.canvas,
-          message.pipelineLibrary,
-          message.backgroundPipelineLibrary,
-        )
+        ?.replace(message.epoch, message.canvas)
         .catch((cause) =>
           postFault(
             'runtime',
@@ -1947,6 +2013,12 @@ export function receiveEngineWorkerInput(
       return;
     case 'configuration-apply':
       void applyRealmConfiguration(message);
+      return;
+    case 'host-configuration-result':
+      realm?.configuration?.receiveHostResult(message);
+      return;
+    case 'renderer-inspect':
+      void respondRendererInspect(message);
       return;
     case 'frame':
       void runFrame(message);
@@ -1982,7 +2054,7 @@ export function receiveEngineWorkerInput(
       receiveMemoryPressure();
       return;
     case 'profile-finish':
-      receiveProfileFinish(message);
+      handleProfileFinishInput(message);
       return;
   }
 }
@@ -1998,7 +2070,7 @@ function receiveMemoryPressure(): void {
   }
 }
 
-function receiveProfileFinish(
+function handleProfileFinishInput(
   message: Extract<HostToEngineMessage, { kind: 'profile-finish' }>,
 ): void {
   try {

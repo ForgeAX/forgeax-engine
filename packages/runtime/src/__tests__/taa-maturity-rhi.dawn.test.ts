@@ -1,14 +1,14 @@
 import { existsSync, readFileSync } from 'node:fs';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   encodeTape,
   openReplay,
   replayDeviceRequest,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { error, json, ROOT, save, scene } from './taa-maturity.fixture';
 
 it.skipIf(process.env.TAA_MATURITY !== 'capture')(

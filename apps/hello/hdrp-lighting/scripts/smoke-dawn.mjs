@@ -57,7 +57,7 @@ console.error = (...args) => {
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   originalConsoleError(`[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
@@ -132,9 +132,8 @@ const mockCanvas = {
 };
 
 const { World } = await import('@forgeax/engine-ecs');
-const { constructRuntimeRendererHost } = await import('@forgeax/engine-runtime/internal/renderer-host');
+const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { DEFAULT_STANDARD_PROFILE } = await import('@forgeax/engine-render');
-const webgpu = await import('@forgeax/engine-rhi-webgpu');
 const {
   Camera,
   MeshFilter,
@@ -153,18 +152,11 @@ const MANIFEST_URL = URL.createObjectURL(
 );
 process.once('exit', () => URL.revokeObjectURL(MANIFEST_URL));
 
-const constructed = await constructRuntimeRendererHost(
-  mockCanvas,
-  {
-    standardProfile: {
+const constructed = await createKernelCompatRenderer(mockCanvas, { standardProfile: {
       ...DEFAULT_STANDARD_PROFILE,
       renderPath: FALSIFY === 'force-forward' ? 'forward' : 'deferred',
       lightCount: 256,
-    },
-  },
-  { shaderManifestUrl: MANIFEST_URL },
-  webgpu,
-).catch((err) => {
+    }, bundler: { shaderManifestUrl: MANIFEST_URL } }).catch((err) => {
   originalConsoleError(`[smoke] FAIL - renderer host threw: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 });

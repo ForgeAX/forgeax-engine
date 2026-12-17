@@ -106,7 +106,7 @@ import {
 import { Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 type EngineRenderer = import('@forgeax/engine-render').Renderer;
 interface RendererHarness {
@@ -354,13 +354,11 @@ function colourDistance(a: SampleColour, b: SampleColour): number {
 }
 
 async function buildRenderer(canvas: HTMLCanvasElement): Promise<RendererHarness> {
-  const host = await constructRuntimeRendererHost(
-    canvas,
-    {},
-    {
+  const host = await createKernelCompatRenderer(canvas, {
+    bundler: {
       shaderManifestUrl: '/shaders/manifest.json',
     },
-  );
+  });
   if (!host.ok) throw host.error;
   if (host.value.renderer.inspect().state !== 'alive') {
     throw new Error('runtime renderer host did not reach ready state');

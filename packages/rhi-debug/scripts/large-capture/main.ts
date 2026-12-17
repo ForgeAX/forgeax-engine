@@ -1,8 +1,7 @@
 // Synthetic large-capture page driven by ../measure-large-capture.mjs.
 // Query: ?mb=<total seeded MiB>&mode=live-dev|upload
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import { attachRecorder } from '../../src/index';
 import { uploadTape } from '../../src/browser';
+import { attachGpuDeviceRecorder } from '../../src/index';
 
 const BUFFER_BYTES = 64 * 1024 * 1024;
 const params = new URLSearchParams(location.search);
@@ -19,16 +18,15 @@ const fail = (stage: string, cause: unknown): never => {
 };
 
 async function run() {
-  const recorder = attachRecorder(webgpu);
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) fail('adapter', 'navigator.gpu.requestAdapter returned null');
+  const device = await adapter.requestDevice();
+  const recorder = await attachGpuDeviceRecorder(device);
   if (!recorder.ok) fail('attach', recorder.error);
   const attachment = recorder.unwrap();
-  const adapter = (await attachment.backend.rhi.requestAdapter()).unwrap();
-  const device = (
-    await adapter.requestDevice()
-  ).unwrap();
   const count = Math.ceil((totalMiB * 1024 * 1024) / BUFFER_BYTES);
   const scratch = new Uint32Array(BUFFER_BYTES / 4);
-  const buffers = [];
+  const buffers: GPUBuffer[] = [];
   for (let i = 0; i < count; i++) {
     let x = (i + 1) * 0x9e3779b1;
     for (let j = 0; j < scratch.length; j++) {
@@ -37,27 +35,33 @@ async function run() {
       x ^= x << 5;
       scratch[j] = x >>> 0;
     }
-    const buffer = device.createBuffer({ size: BUFFER_BYTES, usage: 128 | 4 | 8, label: `seed-${i}` }).unwrap();
-    device.queue.writeBuffer(buffer, 0, scratch).unwrap();
+    const buffer = device.createBuffer({
+      size: BUFFER_BYTES,
+      usage: 128 | 4 | 8,
+      label: `seed-${i}`,
+    });
+    device.queue.writeBuffer(buffer, 0, scratch);
     buffers.push(buffer);
   }
-  const sink = device.createBuffer({ size: 256 * count, usage: 4 | 8, label: 'sink' }).unwrap();
+  const sink = device.createBuffer({ size: 256 * count, usage: 4 | 8, label: 'sink' });
   mark('resources');
 
   const pending = attachment.captureFrame({ snapshotTimeoutMs: 600_000 });
   await attachment.frameBoundary();
   mark('snapshot');
-  const encoder = device.createCommandEncoder().unwrap();
+  const encoder = device.createCommandEncoder();
   buffers.forEach((buffer, i) => encoder.copyBufferToBuffer(buffer, 0, sink, i * 256, 256));
-  device.queue.submit([encoder.finish().unwrap()]);
-  attachment.frameBoundary();
+  device.queue.submit([encoder.finish()]);
+  await attachment.frameBoundary();
   const captured = await pending;
   if (!captured.ok) fail('capture', captured.error);
   const tape = captured.unwrap();
   mark('captured');
-  const tapeBytes = 'byteLength' in tape ? (tape as { byteLength: number }).byteLength : tape.bytes.byteLength;
+  const tapeBytes =
+    'byteLength' in tape ? (tape as { byteLength: number }).byteLength : tape.bytes.byteLength;
   const spent = { fetchMs: 0, digestMs: 0 };
-  const timed = <A extends unknown[], R>(key: keyof typeof spent, fn: (...args: A) => Promise<R>) =>
+  const timed =
+    <A extends unknown[], R>(key: keyof typeof spent, fn: (...args: A) => Promise<R>) =>
     async (...args: A) => {
       const start = performance.now();
       try {
@@ -84,7 +88,6 @@ async function run() {
     artifact = result.unwrap();
   }
   mark('uploaded');
-  // The whole-container digest is computed only for this cross-check.
   const digest = tape.digest;
   mark('digest');
   return { ok: true, count, tapeBytes, digest, artifact, marks, spent };

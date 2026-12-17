@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kernel-core",
+    "crates/kernel-protocol",
+    "crates/kernel-native-ext",
+    "crates/kernel-wasm",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "none"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

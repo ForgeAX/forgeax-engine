@@ -1,6 +1,30 @@
 export { sceneAssetContribution } from './assets/scene-decoder';
+export {
+  validateWorldAsset,
+  type WorldAssetInvalid,
+  worldAssetContribution,
+} from './assets/world-decoder';
+export type {
+  HorizontalMove,
+  OrbitAngles,
+  OrbitClearance,
+  OrbitFollow,
+  OrbitFollowTuning,
+  PointerLookLimits,
+} from './camera-rig';
+export {
+  cameraRelativeMove,
+  createOrbitFollow,
+  facingYaw,
+  followAmount,
+  integratePointerLook,
+  orbitClearDistance,
+  orbitPosition,
+  stepOrbitFollow,
+} from './camera-rig';
 export { collectSubtree } from './collect-subtree';
 export { ChildOf, Children } from './components/children';
+export { Cloth, Flesh } from './components/deformation';
 export {
   Mobility,
   type MobilityKind,
@@ -8,6 +32,17 @@ export {
   mobilityKindFromU32,
 } from './components/mobility';
 export { MorphWeights, Name } from './components/name';
+export {
+  Timer,
+  TimerClock,
+  TimerFinish,
+  TimerMode,
+  Tween,
+  TweenEase,
+  TweenMode,
+  timerFinished,
+  timerFraction,
+} from './components/timer';
 export { GlobalTransform, Transform, TransformTreeChanged } from './components/transform';
 export {
   WaterBodyInstance,
@@ -15,12 +50,15 @@ export {
   WaterDispersiveMotion,
   WaterExclusionMode,
   WaterExclusionVolume,
+  WaterFluidImpulseStream,
   WaterFluidSimulation,
+  WaterInfoOutputGenerations,
   WaterPontoonSet,
   WaterShallowCollider,
   WaterTerrainProvider,
   WaterZoneInstance,
 } from './components/water';
+export { DEBUG_LINE_VERTEX_FLOATS, DebugLineLayers, DebugLines, debugLines } from './debug-lines';
 export {
   ComponentNotDefinedError,
   type MobilityDiagnostic,
@@ -33,12 +71,10 @@ export {
 } from './errors';
 export {
   resolveSceneEntity,
-  type SceneBindingDeclarationError,
   type SceneBindingError,
   type SceneEntityRef,
   sceneEntity,
   sceneEntityAddressKey,
-  validateSceneEntityKeys,
 } from './instances/binding';
 export * from './instances/externalization';
 export * from './instances/field-write';
@@ -58,34 +94,24 @@ export {
   type SceneInstantiateOk,
   type SceneMembersSpawn,
   worldApplyMountOverride,
-  worldBuildSceneEntityComponentDatas,
   worldDespawnDescendants,
   worldDespawnScene,
   worldDetachSceneMember,
   worldGetSceneAssetForInstance,
-  worldGetSceneAssetResolver,
   worldGetSceneInstanceState,
   worldInstantiateScene,
-  worldInstantiateSceneAsset,
-  worldInstantiateSceneAssetFlat,
   worldInstantiateSceneFlat,
-  worldInstantiateSceneRec,
   worldReattachSceneMember,
   worldRemoveSceneOverride,
-  worldResolveMountSource,
   worldResolveSceneAsset,
   worldResolveSceneEntity,
   worldSetSceneAssetResolver,
   worldSetSceneOverride,
-  worldSpawnMountEntity,
-  worldSpawnSceneMembers,
-  worldValidateMountOverrides,
 } from './instances/scene-instances';
 export { setTransformLookAt } from './look-at';
 export * from './mobility-diagnostics';
 export { scenePlugin } from './plugin';
 export {
-  copyPresentationWorldMatrix,
   readPresentationWorldMatrix,
   resetTransformInterpolation,
   TransformInterpolation,
@@ -99,3 +125,4 @@ export {
   TransformFixedSet,
   TransformSet,
 } from './systems/propagate-transforms';
+export { TimerFixedSet, TimerSet } from './systems/timers';

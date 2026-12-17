@@ -44,16 +44,45 @@
     "gauntletScenario": {
       "id": "hello-multi-material-slot-override-repair",
       "script": "smoke:m26:browser",
-      "domains": ["Asset schemas, import, and delivery", "Rendering and shader construction"],
-      "packages": ["@forgeax/engine-assets-runtime", "@forgeax/engine-render", "@forgeax/engine-runtime"],
-      "risks": ["baseline", "default-inheritance", "structured-fault", "gpu-recovery", "cleanup"],
-      "phaseInputs": ["baseline", "overflow", "repair", "cleanup"],
+      "domains": [
+        "Asset schemas, import, and delivery",
+        "Rendering and shader construction"
+      ],
+      "packages": [
+        "@forgeax/engine-assets-runtime",
+        "@forgeax/engine-render",
+        "@forgeax/engine-runtime"
+      ],
+      "risks": [
+        "baseline",
+        "default-inheritance",
+        "structured-fault",
+        "gpu-recovery",
+        "cleanup"
+      ],
+      "phaseInputs": [
+        "baseline",
+        "overflow",
+        "repair",
+        "cleanup"
+      ],
       "evidence": {
-        "frontDoors": ["dawn-node", "browser-app"],
-        "legs": ["semantic", "live", "gpu", "recovery"]
+        "frontDoors": [
+          "dawn-node",
+          "browser-app"
+        ],
+        "legs": [
+          "semantic",
+          "live",
+          "gpu",
+          "recovery"
+        ]
       },
       "oracle": {
-        "stdoutIncludes": ["[m26] PASS", "[m26] Browser PASS"]
+        "stdoutIncludes": [
+          "[m26] PASS",
+          "[m26] Browser PASS"
+        ]
       }
     }
   },
@@ -70,9 +99,9 @@
   "devDependencies": {
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "playwright": "^1.56.1",
-    "pngjs": "^7.0.0"
+    "pngjs": "^7.0.0",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

@@ -1,13 +1,14 @@
 import { World } from '@forgeax/engine-ecs';
 import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
 import type { RendererLegacyHostAdapter } from '@forgeax/engine-render/internal/construct-renderer';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { GTAO_COMPARISON_BUDGET } from '../../../render/src/__tests__/gtao-reference';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import {
   base64Bytes,
   byteChannel,

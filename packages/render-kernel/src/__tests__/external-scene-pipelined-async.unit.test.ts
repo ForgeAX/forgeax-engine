@@ -1,9 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  PIPELINED_CULL_RECORD_BYTES,
+  packPipelinedCullsBinary,
+  serializePipelinedCullsJson,
+} from '../desktop/core.js';
+import {
   createNativeStandardSceneRenderer,
   isNativeRenderKernelAvailable,
 } from '../desktop/index.js';
 import { kernelErr } from '../errors.js';
+import { KernelTransformSlab, SceneDeltaWriter } from '../index.js';
 
 function makeCamera() {
   return {
@@ -164,3 +170,129 @@ describe.skipIf(!isNativeRenderKernelAvailable())(
     });
   },
 );
+
+describe('serializePipelinedCullsJson', () => {
+  it('matches JSON.stringify output for empty, single, multi-cull, and non-finite inputs', () => {
+    expect(serializePipelinedCullsJson(undefined)).toBe('[]');
+    expect(serializePipelinedCullsJson([])).toBe('[]');
+    const culls = [
+      {
+        viewProj: new Float32Array([1, 0, 0, 0, 0, 1.5, 0, 0, 0, 0, -1, -0.2, 10, -20.25, 30, 1]),
+        cameraPos: [1.5, 2.25, -3.75] as const,
+      },
+      {
+        viewProj: new Float32Array([
+          0.5,
+          0,
+          0,
+          0,
+          0,
+          0.5,
+          0,
+          0,
+          0,
+          0,
+          Number.NaN,
+          0,
+          0,
+          0,
+          0,
+          Number.POSITIVE_INFINITY,
+        ]),
+        cameraPos: [0, 0, 0] as const,
+        layerMask: 0x0f0f,
+        flags: 3,
+        lodBias: -1.5,
+      },
+    ];
+    const expected = JSON.stringify(
+      culls.map((c) => ({
+        viewProj: Array.from(c.viewProj),
+        cameraPos: c.cameraPos,
+        layerMask: c.layerMask ?? 0xffff_ffff,
+        flags: c.flags ?? 0,
+        lodBias: c.lodBias ?? 0,
+      })),
+    );
+    expect(serializePipelinedCullsJson(culls)).toBe(expected);
+  });
+});
+
+describe('packPipelinedCullsBinary & KernelTransformSlab (Phase B)', () => {
+  it('packs KernelCullParams into fixed 88-byte little-endian binary records with reusable scratch', () => {
+    expect(packPipelinedCullsBinary(undefined).byteLength).toBe(0);
+    expect(packPipelinedCullsBinary([]).byteLength).toBe(0);
+    const buf = new ArrayBuffer(PIPELINED_CULL_RECORD_BYTES * 2);
+    const scratch = {
+      f32: new Float32Array(buf),
+      u32: new Uint32Array(buf),
+      u8: new Uint8Array(buf),
+    };
+    const culls = [
+      {
+        viewProj: new Float32Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+        cameraPos: [1.5, -2.25, 3.75] as const,
+      },
+      {
+        viewProj: new Float32Array([16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]),
+        cameraPos: [10, 20, 30] as const,
+        layerMask: 0x0f0f_0001,
+        flags: 7,
+        lodBias: -0.5,
+      },
+    ];
+    const packed = packPipelinedCullsBinary(culls, scratch);
+    expect(packed.byteLength).toBe(PIPELINED_CULL_RECORD_BYTES * 2);
+    const dv = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+    // Record 0 defaults
+    expect(dv.getFloat32(0, true)).toBe(1);
+    expect(dv.getFloat32(60, true)).toBe(16);
+    expect(dv.getFloat32(64, true)).toBe(1.5);
+    expect(dv.getFloat32(68, true)).toBe(-2.25);
+    expect(dv.getFloat32(72, true)).toBe(3.75);
+    expect(dv.getUint32(76, true)).toBe(0xffff_ffff);
+    expect(dv.getUint32(80, true)).toBe(0);
+    expect(dv.getFloat32(84, true)).toBe(0);
+    // Record 1 explicit fields
+    const base1 = PIPELINED_CULL_RECORD_BYTES;
+    expect(dv.getFloat32(base1, true)).toBe(16);
+    expect(dv.getFloat32(base1 + 64, true)).toBe(10);
+    expect(dv.getUint32(base1 + 76, true)).toBe(0x0f0f_0001);
+    expect(dv.getUint32(base1 + 80, true)).toBe(7);
+    expect(dv.getFloat32(base1 + 84, true)).toBe(-0.5);
+  });
+
+  it('allocates chunked non-relocating slab views, detaches on free, and emits bulk OP_SET_TRANSFORMS', () => {
+    const slab = new KernelTransformSlab(2);
+    const matA = {
+      elements: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 20, 30, 1] as ArrayLike<number>,
+    };
+    const slotA = slab.allocate(101, matA.elements);
+    matA.elements = slotA.view;
+    const slotB = slab.allocate(102);
+    const slotC = slab.allocate(103); // spills to chunk 1 without relocating chunk 0 views!
+    expect(slab.chunkCount).toBe(2);
+    expect(slab.activeCount).toBe(3);
+    expect(slotA.view[12]).toBe(10);
+    expect(slotC.chunkIndex).toBe(1);
+
+    // Detach on free: matA gets an independent Float32Array(16) copy; mutating it never corrupts reused slot!
+    slab.free(slotA, matA);
+    expect(matA.elements).not.toBe(slotA.view);
+    expect(matA.elements[12]).toBe(10);
+    const slotD = slab.allocate(104);
+    expect(slotD.chunkIndex).toBe(0);
+    expect(slotD.slotIndex).toBe(0);
+    (matA.elements as Float32Array)[12] = 999;
+    expect(slotD.view[12]).toBe(0);
+
+    // Bulk writeToDelta emits OP_SET_TRANSFORMS for both active chunks.
+    const writer = new SceneDeltaWriter();
+    writer.reset(1, 1, 0, 0, 0.016);
+    const emitted = slab.writeToDelta(writer);
+    expect(emitted).toBe(3);
+    const bytes = writer.finish();
+    expect(bytes.byteLength).toBeGreaterThan(64);
+    expect(slotB.freed).toBe(false);
+  });
+});

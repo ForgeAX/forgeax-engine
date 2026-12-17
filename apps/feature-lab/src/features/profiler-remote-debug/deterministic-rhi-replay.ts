@@ -6,8 +6,12 @@ import { firstPixel, freshReplayBackend, recordSolidFrame, TAPE_COLOR } from './
 async function replayPixel(
   tape: Parameters<typeof openReplay>[0],
 ): Promise<string | readonly number[]> {
-  const session = await openReplay(tape, await freshReplayBackend());
-  if (!session.ok) return `openReplay: ${session.error.code}`;
+  const backend = await freshReplayBackend(tape);
+  const session = await openReplay(tape, backend);
+  if (!session.ok) {
+    backend.dispose();
+    return `openReplay: ${session.error.code}`;
+  }
   try {
     const work = session.value.inspectWork(0, ['pixels']);
     const inspected = await work;
@@ -16,6 +20,7 @@ async function replayPixel(
     return firstPixel(inspected.value.attachment.bytes);
   } finally {
     await session.value.dispose();
+    backend.dispose();
   }
 }
 
@@ -43,7 +48,10 @@ export default defineFeature({
       ...recorded.tape,
       header: { ...recorded.tape.header, formatVersion: 6 },
     } as unknown as typeof recorded.tape;
-    const refused = await openReplay(foreign, await freshReplayBackend());
+    const refusedBackend = await freshReplayBackend(recorded.tape);
+    const refused = await openReplay(foreign, refusedBackend);
+    if (refused.ok) await refused.value.dispose();
+    refusedBackend.dispose();
     return {
       checks(): FeatureCheck[] {
         const expected = JSON.stringify([...TAPE_COLOR]);

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { relaxOwned } from '../quad';
 import type { P3 } from '../vec';
+import { relaxOwned } from './helpers/brep-test-wrappers';
 import { quadScaledJacobian } from './support';
 
 // A 3x3 grid of quads with the centre vertex (4) owned; the centre sits off-centre so relaxation moves it.

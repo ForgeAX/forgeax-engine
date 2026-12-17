@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
@@ -9,12 +10,15 @@ import { createServer, loadConfigFromFile } from 'vite';
 import { expect, it } from 'vitest';
 import { surfaceEvidenceGuid } from '../../../../apps/preview/src/surface-standard-evidence-identity';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { createDevImportTransport } from '../dev-import-transport';
-import { constructRuntimeRendererHost } from '../renderer-host';
 import { testAssets } from './helpers/runtime-assets';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 const SIZE = 32;
+// The roster's frame gate runs this owner for its completed-frame budget and reads the count back.
+const FRAMES_FILE = process.env.FORGEAX_SMOKE_FRAMES_FILE;
+const FRAMES = FRAMES_FILE === undefined ? 4 : Number(process.env.SMOKE_MIN_FRAMES ?? 60);
 
 /**
  * A Pack-cooked transmission Standard program declares its dedicated backdrop
@@ -92,14 +96,12 @@ it('renders a cooked transmission material at a 16 sampled-texture limit', {
   let dispose: (() => Promise<unknown>) | undefined;
   try {
     const host = renderValue(
-      await constructRuntimeRendererHost(
-        canvas,
-        {},
-        {
+      await createKernelCompatRenderer(canvas as unknown as HTMLCanvasElement, {
+        bundler: {
           shaderManifestUrl: new URL('shaders/manifest.json', baseUrl).href,
           importTransport: createDevImportTransport(liveBinding),
         },
-      ),
+      }),
     );
     const { renderer } = host;
     dispose = () => renderer.dispose();
@@ -147,10 +149,15 @@ it('renders a cooked transmission material at a 16 sampled-texture limit', {
     const lease = renderValue(renderer.attach(world));
     world.update(1 / 60).unwrap();
     propagateTransforms(world).unwrap();
-    for (let i = 0; i < 4; i++) await drawReadyFrame(renderer, { source: lease });
+    let completed = 0;
+    for (let i = 0; i < FRAMES; i++) {
+      await drawReadyFrame(renderer, { source: lease });
+      completed++;
+    }
     expect(observed?.limits.maxSampledTexturesPerShaderStage).toBe(16);
     expect(errors).toEqual([]);
     expect(nativeErrors).toEqual([]);
+    if (FRAMES_FILE !== undefined) writeFileSync(FRAMES_FILE, String(completed));
   } finally {
     gpu.requestAdapter = originalRequestAdapter;
     if (dispose !== undefined) await dispose();

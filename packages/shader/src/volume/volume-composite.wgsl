@@ -15,12 +15,28 @@ struct VolumeOutput {
 
 @group(0) @binding(0) var resolved_volume : texture_2d<f32>;
 @group(0) @binding(1) var volume_sampler : sampler;
+#ifdef VOLUME_MSAA_DEPTH
+@group(0) @binding(2) var scene_depth : texture_depth_multisampled_2d;
+#else
 @group(0) @binding(2) var scene_depth : texture_depth_2d;
+#endif
 @group(0) @binding(3) var<uniform> volume_view : VolumeDepthView;
 // Low quality uses center + one symmetric axis, stratified per output pixel.
 // Four axial neighbors remain supported; standalone/high retain all eight.
 // The fixed spatial pattern has no temporal reconstruction or output history.
+#ifdef VOLUME_COMPOSITE_NEIGHBORS_2
+const VOLUME_COMPOSITE_NEIGHBORS : u32 = 2u;
+#else
+#ifdef VOLUME_COMPOSITE_NEIGHBORS_4
+const VOLUME_COMPOSITE_NEIGHBORS : u32 = 4u;
+#else
+#ifdef VOLUME_COMPOSITE_NEIGHBORS_8
+const VOLUME_COMPOSITE_NEIGHBORS : u32 = 8u;
+#else
 override VOLUME_COMPOSITE_NEIGHBORS : u32 = 8u;
+#endif
+#endif
+#endif
 
 @vertex
 fn volume_vs(@builtin(vertex_index) index : u32) -> VolumeOutput {

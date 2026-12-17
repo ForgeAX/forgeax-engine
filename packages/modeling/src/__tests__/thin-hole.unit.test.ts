@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { bakeMaps } from '../bake';
 import { model } from '../model';
 import { sel } from '../selectors';
-import { type ThinHoleOptions, type ThinHolePlan, thinHole, thinHoleCheck } from '../thin-hole';
+import { type ThinHoleOptions, type ThinHolePlan, thinHole, thinHoleCheck } from '../threads';
 import { texel } from './bake-gates';
 
 const RES = 128;

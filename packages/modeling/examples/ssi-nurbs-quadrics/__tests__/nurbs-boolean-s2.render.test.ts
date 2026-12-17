@@ -1,13 +1,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { it } from 'vitest';
-import { booleanSolids } from '../../../src/brep/boolean.ts';
+import { booleanSolids } from '../../../src/brep/ops.ts';
 import { box } from '../../../src/brep/build.ts';
-import { curvePoint } from '../../../src/brep/curves.ts';
+import { curvePoint } from '../../../src/brep/surfaces.ts';
 import { intersectSurfaces } from '../../../src/brep/intersect.ts';
 import { measure } from '../../../src/brep/measure.ts';
-import { sweep } from '../../../src/brep/sweep.ts';
+import { sweep } from '../../../src/brep/build.ts';
 import { tessellate } from '../../../src/brep/tessellate.ts';
-import { transformShape } from '../../../src/brep/transform.ts';
+import { transformShape } from '../../../src/brep/build.ts';
 import { renderScene, type Scene, type SceneMarker, toPng } from '../../brep-kit/index.ts';
 import { asPolyMesh, meshSurface } from '../../brep-kit/mesh-scene.ts';
 import { renderShape } from '../../brep-kit/render.ts';

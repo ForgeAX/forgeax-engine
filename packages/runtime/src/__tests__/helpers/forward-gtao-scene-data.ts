@@ -1,11 +1,11 @@
 import type { RenderFeature } from '@forgeax/engine-render';
-import type { Buffer } from '@forgeax/engine-rhi';
 import { ok } from '@forgeax/engine-types';
 import {
   SCENE_DATA_STANDARD_SURFACE_DEPTH_V1_SCHEMA,
   type SceneDataTarget,
   sceneDataTargetOwner,
 } from '../../../../render/src/temporal/scene-data';
+import type { Buffer } from '../test-rhi-types.fixture';
 
 export interface ForwardGtaoSceneDataPlan {
   readonly frameNumber: number;

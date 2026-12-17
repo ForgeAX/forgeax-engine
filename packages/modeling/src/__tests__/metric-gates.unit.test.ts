@@ -1,7 +1,5 @@
 import { bakeMaps } from '@forgeax/engine-modeling';
 import { describe, expect, it } from 'vitest';
-import { flip } from '../tools/flip';
-import { goldenCase, goldenReport } from '../tools/golden';
 import {
   type ColorImage,
   colorImage,
@@ -10,6 +8,8 @@ import {
   shimmer,
   ssim,
 } from '../tools/image-metrics';
+import { flip } from './helpers/flip';
+import { goldenCase, goldenReport } from './helpers/golden';
 
 const solid = (w: number, h: number, v: number): ColorImage =>
   colorImage(w, h, new Uint8Array(w * h * 4).fill(v));

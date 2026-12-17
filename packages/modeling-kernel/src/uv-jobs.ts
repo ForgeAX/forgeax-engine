@@ -1,59 +1,19 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
+import { BinWriter, reviveNumber, textDecoder } from './ffi-codec';
 import type { RustFullOpError } from './ops-ext-jobs';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { invokeModelingRpc, invokeModelingRpcRaw, prependU32, prependU64 } from './protocol';
+import { type KernelResult, ok } from './result';
 
-function align8(n: number): number {
-  return ((n + 7) & ~7) >>> 0;
-}
+const EMPTY_BYTES = new Uint8Array(0);
 
-function requireWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const w = getModelingKernelWasm();
-  if (w === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'wasm',
-        'call initModelingKernelWasm() before using UV/sparse compute jobs',
-      ),
-    );
-  }
-  return ok(w);
-}
-
-function reviveNumber(_key: string, value: unknown): unknown {
-  if (value === 'Infinity') return Number.POSITIVE_INFINITY;
-  if (value === '-Infinity') return Number.NEGATIVE_INFINITY;
-  if (value === 'NaN') return Number.NaN;
-  return value;
-}
-
-const textDecoder = new TextDecoder();
-const textEncoder = new TextEncoder();
-
-function readLastBlobJson<T>(wasm: ModelingKernelWasmExports): T {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  const bytes = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
+function parseJson<T>(bytes: Uint8Array): T {
   return JSON.parse(textDecoder.decode(bytes), reviveNumber) as T;
 }
 
-function readJsonAndPayload<T>(wasm: ModelingKernelWasmExports): {
+function decodeJsonAndPayload<T>(raw: Uint8Array): {
   readonly meta: T;
   readonly payload: Uint8Array;
 } {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  const raw = new Uint8Array(wasm.memory.buffer, ptr, len).slice();
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const jsonLen = dv.getUint32(0, true);
   const meta = JSON.parse(textDecoder.decode(raw.subarray(4, 4 + jsonLen)), reviveNumber) as T;
@@ -61,9 +21,28 @@ function readJsonAndPayload<T>(wasm: ModelingKernelWasmExports): {
   return { meta, payload };
 }
 
-function writeBytes(wasm: ModelingKernelWasmExports, ptr: number, data: Uint8Array): void {
-  if (data.byteLength > 0) {
-    new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
+function writePoints3(w: BinWriter, points: readonly (readonly [number, number, number])[]): void {
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i] as readonly [number, number, number];
+    w.f64(p[0]);
+    w.f64(p[1]);
+    w.f64(p[2]);
+  }
+}
+
+function writeU32List(w: BinWriter, values: readonly number[]): void {
+  for (let i = 0; i < values.length; i++) {
+    w.u32(values[i] as number);
+  }
+}
+
+function writeFixedF64Count(w: BinWriter, src: Float64Array, count: number): void {
+  if (src.length === count) {
+    w.f64Array(src);
+    return;
+  }
+  for (let i = 0; i < count; i++) {
+    w.f64(src[i] ?? 0);
   }
 }
 
@@ -92,46 +71,33 @@ export function rustSolveSparseFull(
   | { readonly ok: true; readonly value: RustSolveSparseResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const init = options.initialBytes ?? new Uint8Array(0);
-  const cLen = align8(Math.max(8, csrBytes.byteLength));
-  const rLen = align8(Math.max(8, rhsBytes.byteLength));
-  const iLen = align8(Math.max(8, init.byteLength));
-  const base = align8(wasm.mk_scratch_ensure(cLen + rLen + iLen + 16));
-  const cPtr = base;
-  const rPtr = cPtr + cLen;
-  const iPtr = rPtr + rLen;
-  writeBytes(wasm, cPtr, csrBytes);
-  writeBytes(wasm, rPtr, rhsBytes);
-  writeBytes(wasm, iPtr, init);
+  const init = options.initialBytes ?? EMPTY_BYTES;
   const mCode = options.method === 'cg' ? 0 : options.method === 'pcg-jacobi' ? 1 : 2;
-  const st = wasm.mk_solve_sparse_full(
-    cPtr,
-    csrBytes.byteLength,
-    rPtr,
-    rhsBytes.byteLength,
-    iPtr,
-    init.byteLength,
-    mCode,
-    options.tolerance !== undefined ? 1 : 0,
-    options.tolerance ?? 1e-10,
-    options.maxIterations !== undefined ? 1 : 0,
-    options.maxIterations ?? 0,
-    options.precondition === 'none' ? 0 : 1,
-    options.budget ?? Number.POSITIVE_INFINITY,
-  );
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  const { meta, payload } = readJsonAndPayload<{
+  const w = new BinWriter(48 + csrBytes.byteLength + rhsBytes.byteLength + init.byteLength);
+  w.u32(mCode);
+  w.u8(options.tolerance !== undefined ? 1 : 0);
+  w.f64(options.tolerance ?? 1e-10);
+  w.u8(options.maxIterations !== undefined ? 1 : 0);
+  w.u32(options.maxIterations ?? 0);
+  w.u8(options.precondition === 'none' ? 0 : 1);
+  w.f64(options.budget ?? Number.POSITIVE_INFINITY);
+  w.bytesWithU32Len(csrBytes);
+  w.bytesWithU32Len(rhsBytes);
+  w.bytesWithU32Len(init);
+
+  const res = invokeModelingRpc('rpc.uv_job.solve_sparse', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  const { meta, payload } = decodeJsonAndPayload<{
     rows: number;
     cols: number;
     nnz: number;
     iterations: number;
     residual: number;
     workSpent: number;
-  }>(wasm);
+  }>(res.value.bytes);
   const solution = new Float64Array(payload.buffer, payload.byteOffset, payload.byteLength >> 3);
   return ok({ ok: true, value: { ...meta, solution } });
 }
@@ -154,32 +120,25 @@ export function rustLeastSquaresCholesky(
     }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const cLen = align8(Math.max(8, csrBytes.byteLength));
-  const rLen = align8(Math.max(8, rhsBytes.byteLength));
-  const base = align8(wasm.mk_scratch_ensure(cLen + rLen + 16));
-  writeBytes(wasm, base, csrBytes);
-  writeBytes(wasm, base + cLen, rhsBytes);
-  const st = wasm.mk_least_squares_cholesky(
-    base,
-    csrBytes.byteLength,
-    base + cLen,
-    rhsBytes.byteLength,
-    budget,
-  );
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  if (st === 2) {
-    const meta = readLastBlobJson<{ workSpent: number }>(wasm);
+  const w = new BinWriter(24 + csrBytes.byteLength + rhsBytes.byteLength);
+  w.f64(budget);
+  w.bytesWithU32Len(csrBytes);
+  w.bytesWithU32Len(rhsBytes);
+
+  const res = invokeModelingRpc('rpc.uv_job.least_squares_cholesky', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  if (res.value.status === 2) {
+    const meta = parseJson<{ workSpent: number }>(res.value.bytes);
     return ok({ ok: true, value: { fallback: true, workSpent: meta.workSpent } });
   }
-  const { meta, payload } = readJsonAndPayload<{
+  const { meta, payload } = decodeJsonAndPayload<{
     iterations: number;
     residual: number;
     workSpent: number;
-  }>(wasm);
+  }>(res.value.bytes);
   const x = new Float64Array(payload.buffer, payload.byteOffset, payload.byteLength >> 3);
   return ok({ ok: true, value: { x, ...meta } });
 }
@@ -209,64 +168,42 @@ export function rustUvSlimFull(
     }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const pBytes = align8(Math.max(8, points.length * 3 * 8));
-  const tBytes = align8(Math.max(8, triangles.length * 4));
+  const hasDisk = options.disk !== undefined;
   const disk = options.disk ?? [];
-  const dBytes = align8(Math.max(8, disk.length * 4));
-  const sBytes = align8(Math.max(8, start.byteLength));
-  const fixed = options.fixed ?? new Uint8Array(0);
-  const fBytes = align8(Math.max(8, fixed.byteLength));
-  const base = align8(wasm.mk_scratch_ensure(pBytes + tBytes + dBytes + sBytes + fBytes + 16));
-  const pPtr = base;
-  const tPtr = pPtr + pBytes;
-  const dPtr = tPtr + tBytes;
-  const sPtr = dPtr + dBytes;
-  const fPtr = sPtr + sBytes;
-  const pView = new Float64Array(wasm.memory.buffer, pPtr, points.length * 3);
-  for (let i = 0; i < points.length; i++) {
-    const p = points[i] as readonly [number, number, number];
-    pView[i * 3] = p[0];
-    pView[i * 3 + 1] = p[1];
-    pView[i * 3 + 2] = p[2];
-  }
-  if (triangles.length > 0) {
-    new Uint32Array(wasm.memory.buffer, tPtr, triangles.length).set(triangles);
-  }
-  if (disk.length > 0) {
-    new Uint32Array(wasm.memory.buffer, dPtr, disk.length).set(disk);
-  }
-  new Float64Array(wasm.memory.buffer, sPtr, start.length).set(start);
-  writeBytes(wasm, fPtr, fixed);
-  const st = wasm.mk_uv_slim_full(
-    pPtr,
-    points.length,
-    tPtr,
-    triangles.length,
-    dPtr,
-    disk.length,
-    options.disk !== undefined ? 1 : 0,
-    sPtr,
-    fPtr,
-    fixed.byteLength,
-    options.iterations !== undefined ? 1 : 0,
-    options.iterations ?? 0,
-    options.budget ?? Number.POSITIVE_INFINITY,
+  const fixed = options.fixed ?? EMPTY_BYTES;
+  const w = new BinWriter(
+    40 + points.length * 40 + triangles.length * 4 + disk.length * 4 + fixed.byteLength,
   );
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  if (st === 2) {
-    const meta = readLastBlobJson<{ workSpent: number }>(wasm);
+  w.u32(points.length);
+  w.u32(triangles.length);
+  w.u8(hasDisk ? 1 : 0);
+  w.u32(disk.length);
+  w.u8(options.iterations !== undefined ? 1 : 0);
+  w.u32(options.iterations ?? 0);
+  w.f64(options.budget ?? Number.POSITIVE_INFINITY);
+  writePoints3(w, points);
+  writeU32List(w, triangles);
+  if (hasDisk) {
+    writeU32List(w, disk);
+  }
+  writeFixedF64Count(w, start, points.length * 2);
+  w.bytesWithU32Len(fixed);
+
+  const res = invokeModelingRpc('rpc.uv_job.slim', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  if (res.value.status === 2) {
+    const meta = parseJson<{ workSpent: number }>(res.value.bytes);
     return ok({ ok: true, value: { unavailable: true, workSpent: meta.workSpent } });
   }
-  const { meta, payload } = readJsonAndPayload<{
+  const { meta, payload } = decodeJsonAndPayload<{
     iterations: number;
     energy: number;
     tutte: boolean;
     workSpent: number;
-  }>(wasm);
+  }>(res.value.bytes);
   const uv = new Float64Array(payload.buffer, payload.byteOffset, payload.byteLength >> 3);
   return ok({ ok: true, value: { uv, ...meta } });
 }
@@ -276,49 +213,33 @@ export function rustUvSlimEnergy(
   triangles: readonly number[],
   uv: Float64Array,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const pBytes = align8(Math.max(8, points.length * 3 * 8));
-  const tBytes = align8(Math.max(8, triangles.length * 4));
-  const uBytes = align8(Math.max(8, uv.byteLength));
-  const base = align8(wasm.mk_scratch_ensure(pBytes + tBytes + uBytes + 16));
-  const pPtr = base;
-  const tPtr = pPtr + pBytes;
-  const uPtr = tPtr + tBytes;
-  const pView = new Float64Array(wasm.memory.buffer, pPtr, points.length * 3);
-  for (let i = 0; i < points.length; i++) {
-    const p = points[i] as readonly [number, number, number];
-    pView[i * 3] = p[0];
-    pView[i * 3 + 1] = p[1];
-    pView[i * 3 + 2] = p[2];
-  }
-  if (triangles.length > 0) {
-    new Uint32Array(wasm.memory.buffer, tPtr, triangles.length).set(triangles);
-  }
-  if (uv.length > 0) {
-    new Float64Array(wasm.memory.buffer, uPtr, uv.length).set(uv);
-  }
-  return ok(wasm.mk_uv_slim_energy(pPtr, points.length, tPtr, triangles.length, uPtr));
+  const w = new BinWriter(16 + points.length * 40 + triangles.length * 4);
+  w.u32(points.length);
+  w.u32(triangles.length);
+  writePoints3(w, points);
+  writeU32List(w, triangles);
+  writeFixedF64Count(w, uv, points.length * 2);
+
+  const res = invokeModelingRpcRaw('rpc.uv_job.slim_energy', w.finish());
+  if (!res.ok) return res;
+  const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+  return ok(dv.getFloat64(0, true));
 }
 
 export function rustUvOverlapPairs(
   triangles: readonly number[],
   uv: Float64Array,
 ): KernelResult<number> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const tBytes = align8(Math.max(8, triangles.length * 4));
-  const uBytes = align8(Math.max(8, uv.byteLength));
-  const base = align8(wasm.mk_scratch_ensure(tBytes + uBytes + 16));
-  if (triangles.length > 0) {
-    new Uint32Array(wasm.memory.buffer, base, triangles.length).set(triangles);
-  }
-  if (uv.length > 0) {
-    new Float64Array(wasm.memory.buffer, base + tBytes, uv.length).set(uv);
-  }
-  return ok(wasm.mk_uv_overlap_pairs(base, triangles.length, base + tBytes, uv.length));
+  const w = new BinWriter(16 + triangles.length * 4 + uv.byteLength);
+  w.u32(triangles.length);
+  w.u32(uv.length);
+  writeU32List(w, triangles);
+  w.f64Array(uv);
+
+  const res = invokeModelingRpcRaw('rpc.uv_job.overlap_pairs', w.finish());
+  if (!res.ok) return res;
+  const dv = new DataView(res.value.buffer, res.value.byteOffset, res.value.byteLength);
+  return ok(dv.getUint32(0, true));
 }
 
 export interface RustUvMeasureResult {
@@ -343,8 +264,8 @@ export interface RustUvMeasureResult {
   readonly zeroArea: number;
 }
 
-function readUvMeasureResult(wasm: ModelingKernelWasmExports): RustUvMeasureResult {
-  const { meta, payload } = readJsonAndPayload<{
+function decodeUvMeasureResult(raw: Uint8Array): RustUvMeasureResult {
+  const { meta, payload } = decodeJsonAndPayload<{
     faceHighWater: number;
     islands: RustUvMeasureResult['islands'];
     stretchL2: number;
@@ -353,7 +274,7 @@ function readUvMeasureResult(wasm: ModelingKernelWasmExports): RustUvMeasureResu
     texelDensityDispersion: number;
     flipped: number;
     zeroArea: number;
-  }>(wasm);
+  }>(raw);
   const fh = meta.faceHighWater;
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const faceIsland = new Int32Array(fh);
@@ -384,15 +305,12 @@ export function rustUvMeasureFull(
   | { readonly ok: true; readonly value: RustUvMeasureResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const base = align8(wasm.mk_scratch_ensure(Math.max(8, fxemBytes.byteLength) + 16));
-  writeBytes(wasm, base, fxemBytes);
-  const st = wasm.mk_uv_measure_full(base, fxemBytes.byteLength, channelId);
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  return ok({ ok: true, value: readUvMeasureResult(wasm) });
+  const res = invokeModelingRpc('rpc.uv_job.measure_full', prependU32(channelId, fxemBytes));
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  return ok({ ok: true, value: decodeUvMeasureResult(res.value.bytes) });
 }
 
 export function rustUvMeasureMesh(
@@ -402,11 +320,15 @@ export function rustUvMeasureMesh(
   | { readonly ok: true; readonly value: RustUvMeasureResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
-  const st = wasm.mk_uv_measure_mesh(mesh.rawHandle, channelId);
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  return ok({ ok: true, value: readUvMeasureResult(wasm) });
+  const w = new BinWriter(16);
+  w.u64(mesh.rawHandle);
+  w.u32(channelId);
+  const res = invokeModelingRpc('rpc.uv_job.measure_mesh', w.finish(), mesh.wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  return ok({ ok: true, value: decodeUvMeasureResult(res.value.bytes) });
 }
 
 export function rustUvSelfOverlapsFull(
@@ -416,15 +338,12 @@ export function rustUvSelfOverlapsFull(
   | { readonly ok: true; readonly value: readonly number[] }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const base = align8(wasm.mk_scratch_ensure(Math.max(8, fxemBytes.byteLength) + 16));
-  writeBytes(wasm, base, fxemBytes);
-  const st = wasm.mk_uv_self_overlaps_full(base, fxemBytes.byteLength, channelId);
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  return ok({ ok: true, value: readLastBlobJson<number[]>(wasm) });
+  const res = invokeModelingRpc('rpc.uv_job.self_overlaps_full', prependU32(channelId, fxemBytes));
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  return ok({ ok: true, value: parseJson<number[]>(res.value.bytes) });
 }
 
 export function rustUvSelfOverlapsMesh(
@@ -434,11 +353,15 @@ export function rustUvSelfOverlapsMesh(
   | { readonly ok: true; readonly value: readonly number[] }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
-  const st = wasm.mk_uv_self_overlaps_mesh(mesh.rawHandle, channelId);
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  return ok({ ok: true, value: readLastBlobJson<number[]>(wasm) });
+  const w = new BinWriter(16);
+  w.u64(mesh.rawHandle);
+  w.u32(channelId);
+  const res = invokeModelingRpc('rpc.uv_job.self_overlaps_mesh', w.finish(), mesh.wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  return ok({ ok: true, value: parseJson<number[]>(res.value.bytes) });
 }
 
 export interface RustUvUnwrapJobResult {
@@ -449,13 +372,13 @@ export interface RustUvUnwrapJobResult {
   readonly workSpent: number;
 }
 
-function readUvUnwrapResult(wasm: ModelingKernelWasmExports): RustUvUnwrapJobResult {
-  const { meta, payload } = readJsonAndPayload<{
+function decodeUvUnwrapResult(raw: Uint8Array): RustUvUnwrapJobResult {
+  const { meta, payload } = decodeJsonAndPayload<{
     faceIsland: number[];
     islands: Record<string, unknown>[];
     metrics: Record<string, number>;
     workSpent: number;
-  }>(wasm);
+  }>(raw);
   return {
     cornerUvs: payload,
     faceIsland: Int32Array.from(meta.faceIsland),
@@ -480,28 +403,25 @@ export function rustUvUnwrapJob(
   | { readonly ok: true; readonly value: RustUvUnwrapJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const base = align8(wasm.mk_scratch_ensure(Math.max(8, fxemBytes.byteLength) + 16));
-  writeBytes(wasm, base, fxemBytes);
   const mCode = params.method === 'expmap' ? 1 : params.method === 'rectify' ? 2 : 0;
   const pCode = params.pins === 'extent' ? 1 : 0;
-  const st = wasm.mk_uv_unwrap_job(
-    base,
-    fxemBytes.byteLength,
-    mCode,
-    pCode,
-    params.tolerance,
-    params.maxIterations !== undefined ? 1 : 0,
-    params.maxIterations ?? 0,
-    params.start === 'expmap' ? 1 : 0,
-    params.refine === 'slim' ? 1 : 0,
-    params.budget ?? Number.POSITIVE_INFINITY,
-  );
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  return ok({ ok: true, value: readUvUnwrapResult(wasm) });
+  const w = new BinWriter(32 + fxemBytes.byteLength);
+  w.u32(mCode);
+  w.u32(pCode);
+  w.f64(params.tolerance);
+  w.u8(params.maxIterations !== undefined ? 1 : 0);
+  w.u32(params.maxIterations ?? 0);
+  w.u8(params.start === 'expmap' ? 1 : 0);
+  w.u8(params.refine === 'slim' ? 1 : 0);
+  w.f64(params.budget ?? Number.POSITIVE_INFINITY);
+  w.bytes(fxemBytes);
+
+  const res = invokeModelingRpc('rpc.uv_job.unwrap_job', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  return ok({ ok: true, value: decodeUvUnwrapResult(res.value.bytes) });
 }
 
 export interface RustUvChartJobResult {
@@ -516,13 +436,13 @@ export interface RustUvChartJobResult {
   readonly workSpent: number;
 }
 
-function readUvChartResult(wasm: ModelingKernelWasmExports): RustUvChartJobResult {
-  const { meta, payload } = readJsonAndPayload<{
+function decodeUvChartResult(raw: Uint8Array): RustUvChartJobResult {
+  const { meta, payload } = decodeJsonAndPayload<{
     faceChart: number[];
     charts: { faces: number; area3d: number; meanDistortion: number }[];
     metrics: Record<string, number>;
     workSpent: number;
-  }>(wasm);
+  }>(raw);
   return {
     cuts: payload,
     faceChart: Int32Array.from(meta.faceChart),
@@ -544,22 +464,19 @@ export function rustUvChartJob(
   | { readonly ok: true; readonly value: RustUvChartJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const base = align8(wasm.mk_scratch_ensure(Math.max(8, fxemBytes.byteLength) + 16));
-  writeBytes(wasm, base, fxemBytes);
-  const st = wasm.mk_uv_chart_job(
-    base,
-    fxemBytes.byteLength,
-    params.maxCharts,
-    params.maxDistortion,
-    params.maxNormalDeviation,
-    params.budget ?? Number.POSITIVE_INFINITY,
-  );
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  return ok({ ok: true, value: readUvChartResult(wasm) });
+  const w = new BinWriter(32 + fxemBytes.byteLength);
+  w.u32(params.maxCharts);
+  w.f64(params.maxDistortion);
+  w.f64(params.maxNormalDeviation);
+  w.f64(params.budget ?? Number.POSITIVE_INFINITY);
+  w.bytes(fxemBytes);
+
+  const res = invokeModelingRpc('rpc.uv_job.chart_job', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  return ok({ ok: true, value: decodeUvChartResult(res.value.bytes) });
 }
 
 export interface RustUvStraightenJobResult {
@@ -579,8 +496,8 @@ export interface RustUvStraightenJobResult {
   readonly workSpent: number;
 }
 
-function readUvStraightenResult(wasm: ModelingKernelWasmExports): RustUvStraightenJobResult {
-  const { meta, payload } = readJsonAndPayload<{
+function decodeUvStraightenResult(raw: Uint8Array): RustUvStraightenJobResult {
+  const { meta, payload } = decodeJsonAndPayload<{
     faceIsland: number[];
     islands: {
       faces: number;
@@ -594,7 +511,7 @@ function readUvStraightenResult(wasm: ModelingKernelWasmExports): RustUvStraight
     }[];
     metrics: Record<string, number>;
     workSpent: number;
-  }>(wasm);
+  }>(raw);
   return {
     cornerUvs: payload,
     faceIsland: Int32Array.from(meta.faceIsland),
@@ -616,52 +533,19 @@ export function rustUvStraightenJob(
   | { readonly ok: true; readonly value: RustUvStraightenJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const base = align8(wasm.mk_scratch_ensure(Math.max(8, fxemBytes.byteLength) + 16));
-  writeBytes(wasm, base, fxemBytes);
-  const st = wasm.mk_uv_straighten_job(
-    base,
-    fxemBytes.byteLength,
-    params.maxAngle,
-    params.maxStretch,
-    params.selected === true ? 1 : 0,
-    params.budget ?? Number.POSITIVE_INFINITY,
-  );
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  return ok({ ok: true, value: readUvStraightenResult(wasm) });
-}
+  const w = new BinWriter(32 + fxemBytes.byteLength);
+  w.f64(params.maxAngle);
+  w.f64(params.maxStretch);
+  w.u8(params.selected === true ? 1 : 0);
+  w.f64(params.budget ?? Number.POSITIVE_INFINITY);
+  w.bytes(fxemBytes);
 
-class BinWriter {
-  private buf: number[] = [];
-  u8(v: number): void {
-    this.buf.push(v & 0xff);
+  const res = invokeModelingRpc('rpc.uv_job.straighten_job', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
   }
-  u32(v: number): void {
-    const tmp = new Uint8Array(4);
-    new DataView(tmp.buffer).setUint32(0, v >>> 0, true);
-    for (const b of tmp) this.buf.push(b);
-  }
-  i32(v: number): void {
-    const tmp = new Uint8Array(4);
-    new DataView(tmp.buffer).setInt32(0, v | 0, true);
-    for (const b of tmp) this.buf.push(b);
-  }
-  f64(v: number): void {
-    const tmp = new Uint8Array(8);
-    new DataView(tmp.buffer).setFloat64(0, v, true);
-    for (const b of tmp) this.buf.push(b);
-  }
-  str(s: string): void {
-    const bytes = textEncoder.encode(s);
-    this.u32(bytes.byteLength);
-    for (const b of bytes) this.buf.push(b);
-  }
-  finish(): Uint8Array {
-    return Uint8Array.from(this.buf);
-  }
+  return ok({ ok: true, value: decodeUvStraightenResult(res.value.bytes) });
 }
 
 export interface RustPackJobParamsInput {
@@ -689,6 +573,9 @@ export interface RustPackJobParamsInput {
     readonly tolerance: number;
     readonly parts?: readonly (readonly [string, number])[];
   };
+  readonly channelId?: number;
+  readonly writeOnlyIndex?: number;
+  readonly faces?: readonly number[];
   readonly budget?: number;
 }
 
@@ -772,6 +659,13 @@ function encodePackParams(params: RustPackJobParamsInput): Uint8Array {
   return w.finish();
 }
 
+export interface RustUvPackMirrorStats {
+  readonly pairs: number;
+  readonly partner: readonly (readonly [number, number])[];
+  readonly unpaired: readonly number[];
+  readonly asymmetric: readonly number[];
+}
+
 export interface RustUvPackJobResult {
   readonly outputs: readonly Uint8Array[];
   readonly faceIsland: Int32Array;
@@ -788,10 +682,11 @@ export interface RustUvPackJobResult {
   }[];
   readonly metrics: Record<string, number>;
   readonly workSpent: number;
+  readonly mirror?: RustUvPackMirrorStats;
 }
 
-function readUvPackResult(wasm: ModelingKernelWasmExports): RustUvPackJobResult {
-  const { meta, payload } = readJsonAndPayload<{
+function decodeUvPackResult(raw: Uint8Array): RustUvPackJobResult {
+  const { meta, payload } = decodeJsonAndPayload<{
     faceIsland: number[];
     placements: {
       x: number;
@@ -807,7 +702,8 @@ function readUvPackResult(wasm: ModelingKernelWasmExports): RustUvPackJobResult 
     metrics: Record<string, number>;
     outputCount: number;
     workSpent: number;
-  }>(wasm);
+    mirror?: RustUvPackMirrorStats;
+  }>(raw);
   const outputs: Uint8Array[] = [];
   const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   let pOff = 0;
@@ -823,6 +719,7 @@ function readUvPackResult(wasm: ModelingKernelWasmExports): RustUvPackJobResult 
     placements: meta.placements,
     metrics: meta.metrics,
     workSpent: meta.workSpent,
+    ...(meta.mirror === undefined ? {} : { mirror: meta.mirror }),
   };
 }
 
@@ -833,42 +730,49 @@ export function rustUvPackJob(
   | { readonly ok: true; readonly value: RustUvPackJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-
   const paramsBytes = encodePackParams(params);
-
-  const totalInputBytes = inputs.reduce((sum, b) => sum + b.byteLength, 0);
-  const cLen = align8(Math.max(8, totalInputBytes));
-  const lLen = align8(Math.max(8, inputs.length * 4));
-  const pLen = align8(Math.max(8, paramsBytes.byteLength));
-  const base = align8(wasm.mk_scratch_ensure(cLen + lLen + pLen + 16));
-  const cPtr = base;
-  const lPtr = cPtr + cLen;
-  const pPtr = lPtr + lLen;
-  let off = 0;
-  const lensView = new Uint32Array(wasm.memory.buffer, lPtr, inputs.length);
+  const totalInputBytes = inputs.reduce((sum, b) => sum + 4 + b.byteLength, 0);
+  const w = new BinWriter(16 + totalInputBytes + paramsBytes.byteLength);
+  w.f64(params.budget ?? Number.POSITIVE_INFINITY);
+  w.u32(inputs.length);
   for (let i = 0; i < inputs.length; i++) {
-    const b = inputs[i] as Uint8Array;
-    writeBytes(wasm, cPtr + off, b);
-    lensView[i] = b.byteLength;
-    off += b.byteLength;
+    w.bytesWithU32Len(inputs[i] as Uint8Array);
   }
-  writeBytes(wasm, pPtr, paramsBytes);
+  w.bytes(paramsBytes);
 
-  const st = wasm.mk_uv_pack_job(
-    cPtr,
-    totalInputBytes,
-    lPtr,
-    inputs.length,
-    pPtr,
-    paramsBytes.byteLength,
-    params.budget ?? Number.POSITIVE_INFINITY,
-  );
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  return ok({ ok: true, value: readUvPackResult(wasm) });
+  const res = invokeModelingRpc('rpc.uv_job.pack_job', w.finish());
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  return ok({ ok: true, value: decodeUvPackResult(res.value.bytes) });
+}
+
+function writeOptFaces(w: BinWriter, faces: readonly number[] | undefined): void {
+  if (faces === undefined) {
+    w.u8(0);
+    return;
+  }
+  w.u8(1);
+  w.u32(faces.length);
+  w.i32Array(faces);
+}
+
+function encodePackMeshParams(params: RustPackJobParamsInput): Uint8Array {
+  const core = encodePackParams(params);
+  if (
+    params.channelId === undefined &&
+    params.writeOnlyIndex === undefined &&
+    params.faces === undefined
+  ) {
+    return core;
+  }
+  const w = new BinWriter(core.byteLength + 16 + (params.faces?.length ?? 0) * 4);
+  w.bytes(core);
+  w.u8((params.channelId ?? 0) & 0xff);
+  w.i32(params.writeOnlyIndex ?? -1);
+  writeOptFaces(w, params.faces);
+  return w.finish();
 }
 
 export function rustUvUnwrapMesh(
@@ -881,13 +785,13 @@ export function rustUvUnwrapMesh(
     readonly start?: 'expmap';
     readonly refine?: 'slim';
     readonly channelId?: number;
+    readonly faces?: readonly number[];
     readonly budget?: number;
   },
 ): KernelResult<
   | { readonly ok: true; readonly value: RustUvUnwrapJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
   const w = new BinWriter();
   w.u8(params.method === 'expmap' ? 1 : params.method === 'rectify' ? 2 : 0);
   w.u8(params.pins === 'extent' ? 1 : 0);
@@ -898,14 +802,20 @@ export function rustUvUnwrapMesh(
   w.f64(params.tolerance);
   w.u32(params.maxIterations ?? 0);
   w.f64(params.budget ?? Number.POSITIVE_INFINITY);
-  const packet = w.finish();
-  const base = align8(wasm.mk_scratch_ensure(Math.max(8, packet.byteLength) + 16));
-  writeBytes(wasm, base, packet);
-  const st = wasm.mk_uv_unwrap_mesh(mesh.rawHandle, base, packet.byteLength);
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (params.faces !== undefined) {
+    writeOptFaces(w, params.faces);
+  }
+  const res = invokeModelingRpc(
+    'rpc.uv_job.unwrap_mesh',
+    prependU64(mesh.rawHandle, w.finish()),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
   mesh.syncAfterExternalWrite();
-  return ok({ ok: true, value: readUvUnwrapResult(wasm) });
+  return ok({ ok: true, value: decodeUvUnwrapResult(res.value.bytes) });
 }
 
 export function rustUvChartMesh(
@@ -915,29 +825,37 @@ export function rustUvChartMesh(
     readonly maxDistortion: number;
     readonly maxNormalDeviation: number;
     readonly applySeams?: boolean;
+    readonly channelId?: number;
+    readonly faces?: readonly number[];
     readonly budget?: number;
   },
 ): KernelResult<
   | { readonly ok: true; readonly value: RustUvChartJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
   const w = new BinWriter();
   w.u32(params.maxCharts);
   w.f64(params.maxDistortion);
   w.f64(params.maxNormalDeviation);
   w.f64(params.budget ?? Number.POSITIVE_INFINITY);
   w.u8(params.applySeams === true ? 1 : 0);
-  const packet = w.finish();
-  const base = align8(wasm.mk_scratch_ensure(Math.max(8, packet.byteLength) + 16));
-  writeBytes(wasm, base, packet);
-  const st = wasm.mk_uv_chart_mesh(mesh.rawHandle, base, packet.byteLength);
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (params.channelId !== undefined || params.faces !== undefined) {
+    w.u8((params.channelId ?? 0) & 0xff);
+    writeOptFaces(w, params.faces);
+  }
+  const res = invokeModelingRpc(
+    'rpc.uv_job.chart_mesh',
+    prependU64(mesh.rawHandle, w.finish()),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
   if (params.applySeams === true) {
     mesh.syncAfterExternalWrite();
   }
-  return ok({ ok: true, value: readUvChartResult(wasm) });
+  return ok({ ok: true, value: decodeUvChartResult(res.value.bytes) });
 }
 
 export function rustUvStraightenMesh(
@@ -946,26 +864,34 @@ export function rustUvStraightenMesh(
     readonly maxAngle: number;
     readonly maxStretch: number;
     readonly selected?: boolean;
+    readonly channelId?: number;
+    readonly faces?: readonly number[];
     readonly budget?: number;
   },
 ): KernelResult<
   | { readonly ok: true; readonly value: RustUvStraightenJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
   const w = new BinWriter();
   w.f64(params.maxAngle);
   w.f64(params.maxStretch);
   w.u8(params.selected === true ? 1 : 0);
   w.f64(params.budget ?? Number.POSITIVE_INFINITY);
-  const packet = w.finish();
-  const base = align8(wasm.mk_scratch_ensure(Math.max(8, packet.byteLength) + 16));
-  writeBytes(wasm, base, packet);
-  const st = wasm.mk_uv_straighten_mesh(mesh.rawHandle, base, packet.byteLength);
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  if (params.channelId !== undefined || params.faces !== undefined) {
+    w.u8((params.channelId ?? 0) & 0xff);
+    writeOptFaces(w, params.faces);
+  }
+  const res = invokeModelingRpc(
+    'rpc.uv_job.straighten_mesh',
+    prependU64(mesh.rawHandle, w.finish()),
+    mesh.wasm,
+  );
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
   mesh.syncAfterExternalWrite();
-  return ok({ ok: true, value: readUvStraightenResult(wasm) });
+  return ok({ ok: true, value: decodeUvStraightenResult(res.value.bytes) });
 }
 
 export function rustUvPackMesh(
@@ -975,18 +901,19 @@ export function rustUvPackMesh(
   | { readonly ok: true; readonly value: RustUvPackJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  const wasm = mesh.wasm;
-  const paramsBytes = encodePackParams(params);
-  const packet = new Uint8Array(8 + paramsBytes.byteLength);
-  new DataView(packet.buffer).setFloat64(0, params.budget ?? Number.POSITIVE_INFINITY, true);
-  packet.set(paramsBytes, 8);
-  const base = align8(wasm.mk_scratch_ensure(Math.max(8, packet.byteLength) + 16));
-  writeBytes(wasm, base, packet);
-  const st = wasm.mk_uv_pack_mesh(mesh.rawHandle, base, packet.byteLength);
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
+  const paramsBytes = encodePackMeshParams(params);
+  const w = new BinWriter(16 + paramsBytes.byteLength);
+  w.u64(mesh.rawHandle);
+  w.f64(params.budget ?? Number.POSITIVE_INFINITY);
+  w.bytes(paramsBytes);
+
+  const res = invokeModelingRpc('rpc.uv_job.pack_mesh', w.finish(), mesh.wasm);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
   mesh.syncAfterExternalWrite();
-  return ok({ ok: true, value: readUvPackResult(wasm) });
+  return ok({ ok: true, value: decodeUvPackResult(res.value.bytes) });
 }
 
 export function rustUvPackMeshes(
@@ -996,34 +923,168 @@ export function rustUvPackMeshes(
   | { readonly ok: true; readonly value: RustUvPackJobResult }
   | { readonly ok: false; readonly error: RustFullOpError }
 > {
-  let wasm: ModelingKernelWasmExports;
-  if (meshes.length > 0) {
-    wasm = (meshes[0] as RustEditMesh).wasm;
-  } else {
-    const wRes = requireWasm();
-    if (!wRes.ok) return wRes;
-    wasm = wRes.value;
-  }
-  const paramsBytes = encodePackParams(params);
-  const hLen = align8(Math.max(8, meshes.length * 8));
-  const pLen = align8(Math.max(8, paramsBytes.byteLength));
-  const base = align8(wasm.mk_scratch_ensure(hLen + pLen + 16));
-  const hPtr = base;
-  const pPtr = hPtr + hLen;
-  const hView = new DataView(wasm.memory.buffer, hPtr, meshes.length * 8);
+  const wasmOverride = meshes.length > 0 ? meshes[0]?.wasm : undefined;
+  const paramsBytes = encodePackMeshParams(params);
+  const w = new BinWriter(16 + meshes.length * 8 + paramsBytes.byteLength);
+  w.f64(params.budget ?? Number.POSITIVE_INFINITY);
+  w.u32(meshes.length);
   for (let i = 0; i < meshes.length; i++) {
-    hView.setBigUint64(i * 8, (meshes[i] as RustEditMesh).rawHandle, true);
+    w.u64((meshes[i] as RustEditMesh).rawHandle);
   }
-  writeBytes(wasm, pPtr, paramsBytes);
-  const st = wasm.mk_uv_pack_meshes(
-    hPtr,
-    meshes.length,
-    pPtr,
-    paramsBytes.byteLength,
-    params.budget ?? Number.POSITIVE_INFINITY,
+  w.bytes(paramsBytes);
+
+  const res = invokeModelingRpc('rpc.uv_job.pack_meshes', w.finish(), wasmOverride);
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  const writeIdx = params.writeOnlyIndex;
+  if (writeIdx !== undefined && writeIdx >= 0) {
+    meshes[writeIdx]?.syncAfterExternalWrite();
+  } else {
+    for (const m of meshes) m.syncAfterExternalWrite();
+  }
+  return ok({ ok: true, value: decodeUvPackResult(res.value.bytes) });
+}
+
+export type RustUvPlanRespectSharp =
+  | boolean
+  | { readonly mode: 'flat' | 'smooth' | 'weighted' | 'surface' | 'transfer' }
+  | { readonly mode: 'autoSmooth'; readonly angle: number };
+
+export interface RustUvPlanParams {
+  readonly faces?: readonly number[];
+  readonly mirror?: 'unique' | 'mirrored';
+  readonly hardAngle?: number;
+  readonly smallGroup?: number;
+  readonly maxStretch?: number;
+  readonly maxRounds?: number;
+  readonly slitRounds?: number;
+  readonly materialBorders?: boolean;
+  readonly tagBorders?: boolean;
+  readonly respectSharp?: RustUvPlanRespectSharp;
+  readonly refine?: 'slim';
+  readonly minWidth?: number;
+  readonly minArea?: number;
+  readonly maxLength?: number;
+  readonly manual?: boolean;
+  readonly mergeMarked?: boolean;
+  readonly force?: readonly number[];
+  readonly forbid?: readonly number[];
+  readonly avoid?: readonly number[];
+  readonly avoidCost?: number;
+  readonly tolerance?: number;
+  readonly budget?: number;
+}
+
+export interface RustUvPlanResult {
+  readonly planned: number;
+  readonly seams: number;
+  readonly semantic: number;
+  readonly merged: number;
+  readonly pruned: number;
+  readonly cuts: number;
+  readonly islands: number;
+  readonly unresolved: number;
+  readonly stuck: boolean;
+  readonly stretchLinf: number;
+  readonly thin: number;
+  readonly sources: {
+    readonly part: number;
+    readonly patch: number;
+    readonly feature: number;
+    readonly curvature: number;
+  };
+  readonly mirror?: {
+    readonly pairs: number;
+    readonly unpaired: readonly number[];
+    readonly asymmetric: readonly number[];
+  };
+}
+
+function encodeRespectSharp(w: BinWriter, rs: RustUvPlanRespectSharp | undefined): void {
+  if (rs === undefined || rs === false) {
+    w.u8(0);
+    w.f64(0);
+    return;
+  }
+  if (rs === true) {
+    w.u8(1);
+    w.f64(0);
+    return;
+  }
+  if (rs.mode === 'flat') {
+    w.u8(2);
+    w.f64(0);
+  } else if (rs.mode === 'autoSmooth') {
+    w.u8(4);
+    w.f64(rs.angle);
+  } else {
+    w.u8(3);
+    w.f64(0);
+  }
+}
+
+function writeEdgeList(w: BinWriter, ids: readonly number[] | undefined): void {
+  if (ids === undefined || ids.length === 0) {
+    w.u32(0);
+    return;
+  }
+  w.u32(ids.length);
+  w.i32Array(ids);
+}
+
+function encodePlanLimits(w: BinWriter, params: RustUvPlanParams): void {
+  w.u8(params.minWidth !== undefined ? 1 : 0);
+  w.f64(params.minWidth ?? 0);
+  w.u8(params.minArea !== undefined ? 1 : 0);
+  w.f64(params.minArea ?? 0);
+  w.u8(params.maxLength !== undefined ? 1 : 0);
+  w.f64(params.maxLength ?? Number.POSITIVE_INFINITY);
+  w.u8(params.manual === true ? 1 : 0);
+  w.u8(params.mergeMarked === true ? 1 : 0);
+  w.f64(params.avoidCost ?? 8);
+  w.f64(params.tolerance ?? 1e-5);
+  w.f64(params.budget ?? Number.POSITIVE_INFINITY);
+}
+
+function encodePlanParams(params: RustUvPlanParams): Uint8Array {
+  const w = new BinWriter();
+  w.u8(params.mirror === 'mirrored' ? 1 : 0);
+  w.f64(params.hardAngle ?? 75);
+  w.f64(params.smallGroup ?? 8);
+  w.f64(params.maxStretch ?? 1.6);
+  w.f64(params.maxRounds ?? 30);
+  w.f64(params.slitRounds ?? 2);
+  w.u8(params.materialBorders === false ? 0 : 1);
+  w.u8(params.tagBorders === false ? 0 : 1);
+  encodeRespectSharp(w, params.respectSharp);
+  w.u8(params.refine === 'slim' ? 1 : 0);
+  encodePlanLimits(w, params);
+  writeOptFaces(w, params.faces);
+  writeEdgeList(w, params.force);
+  writeEdgeList(w, params.forbid);
+  writeEdgeList(w, params.avoid);
+  return w.finish();
+}
+
+export function rustUvPlanMesh(
+  mesh: RustEditMesh,
+  params: RustUvPlanParams = {},
+): KernelResult<
+  | { readonly ok: true; readonly value: RustUvPlanResult }
+  | { readonly ok: false; readonly error: RustFullOpError }
+> {
+  const packet = encodePlanParams(params);
+  const res = invokeModelingRpc(
+    'rpc.uv_job.plan_mesh',
+    prependU64(mesh.rawHandle, packet),
+    mesh.wasm,
   );
-  if (st < 0) return err(readKernelError(wasm));
-  if (st === 1) return ok({ ok: false, error: readLastBlobJson<RustFullOpError>(wasm) });
-  for (const m of meshes) m.syncAfterExternalWrite();
-  return ok({ ok: true, value: readUvPackResult(wasm) });
+  if (!res.ok) return res;
+  if (res.value.status === 1) {
+    return ok({ ok: false, error: parseJson<RustFullOpError>(res.value.bytes) });
+  }
+  mesh.syncAfterExternalWrite();
+  return ok({ ok: true, value: parseJson<RustUvPlanResult>(res.value.bytes) });
 }

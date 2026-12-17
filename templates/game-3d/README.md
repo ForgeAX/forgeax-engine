@@ -27,8 +27,8 @@ details, deletion steps, packs, UI realms, lighting, materials and coordinates a
 | `assets/materials.pack.ts`, `assets/shaders/` | Materials and one import-first Surface shader. |
 | `assets/geometry.pack.ts` | Primitive meshes for the level. |
 | `assets/ui/` | HUD and touch controls (frontend realm). |
-| `assets/shared/` | Ids, port messages and math shared by features. |
-| `scripts/playthrough.mjs`, `scripts/convoy-playthrough.mjs` | `project play` journeys (the second drives transform, driving and reload); PlayContext API in [`api/play.md`](skills/forgeax-engine-authoring/references/api/play.md). |
+| `assets/shared/` | Ids, port messages and tuning shared by features. |
+| `scripts/*.mjs` | Optional `project play` journeys (`playthrough.mjs`, `checkpoint-playthrough.mjs`, `convoy-playthrough.mjs`, `sound-playthrough.mjs`); PlayContext API in [`api/play.md`](skills/forgeax-engine-authoring/references/api/play.md). |
 
 ## Shortest paths
 
@@ -38,7 +38,7 @@ details, deletion steps, packs, UI realms, lighting, materials and coordinates a
   remove its GUID from `assets/world/world.pack.ts`.
 - Edit `assets/scene.pack.ts` to replace the level. Keep collision for walkable and blocking
   surfaces. See [Remove or hide starter content](docs/guide.md#remove-or-hide-starter-content).
-- After deleting a feature, run `project check`, then adapt and run the playthrough against the new scene.
+- After deleting a feature, run `project check` and update any playthrough script you still want to use.
 
 ## Commands
 
@@ -54,15 +54,14 @@ While iterating, `project play` takes `--from <step>` for a top-level step with 
 `--time-scale` runs game time in lockstep (faster), so tune difficulty and pass/fail in
 real time; final acceptance runs without either.
 
-Use **Save checkpoint** after moving. The same game restores position and view on its next launch. Music starts when the Host has an audio output, and a chime follows a committed save.
+Use **Save checkpoint** after moving. The same game restores position and view on its next launch. Music starts when the Host has an audio output; jumping, landing and a committed save play sound cues from the Engine Content starter set (`assets/player/player-sounds.ts`).
 
 ## Optional View
 
-From the game root, run `pnpm exec forgeax project view --json`. Open the returned URL and confirm the selected project. For service controls, read the [View startup guide](skills/forgeax-view-start/SKILL.md).
+From the game root, run `pnpm exec forgeax project view --json`. Open the returned URL and confirm the selected project.
 
 To look at a scene without playing, list its GUID with `pnpm exec forgeax asset list --type scene --json`
 and render it through its authored camera with
 `pnpm exec forgeax asset preview --kind scene --guid <guid> --json`.
 
-Append confirmed Engine issues to [`docs/feedback.md`](docs/feedback.md); it ships in the
-release archive with this README.
+`docs/feedback.md` is optional; if present, it is included in `forgeax project package --format web-zip` alongside this README.

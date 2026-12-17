@@ -1,7 +1,7 @@
 import type { UiAsset, UiInstance } from './asset.js';
+import { isUiBrowserExtensions } from './asset.js';
 import { parseCssAuthoring } from './authoring/css.js';
 import { parseHtmlAuthoring } from './authoring/html.js';
-import { isUiBrowserExtensions } from './browser-extensions.js';
 import type { UiResult } from './errors.js';
 import { uiError } from './errors.js';
 import { createUiResourceResolver, projectUiResources } from './resources.js';

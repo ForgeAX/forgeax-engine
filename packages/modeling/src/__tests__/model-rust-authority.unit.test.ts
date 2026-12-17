@@ -3,12 +3,8 @@ import * as brep from '../brep';
 import { checkInvariants, invariantChecksEnabled } from '../invariants';
 import { EditMesh } from '../mesh';
 import * as rustStoreMod from '../mesh-store-rust';
-import { type Model, model } from '../model';
+import { model } from '../model';
 import { Selector, sel } from '../selectors';
-
-function spyAuthorityDemotion(m: Model) {
-  return vi.spyOn(m as unknown as { ensureTsAuthority(): void }, 'ensureTsAuthority');
-}
 
 function withoutInvariants<T>(fn: () => T): T {
   const prev = invariantChecksEnabled();
@@ -20,17 +16,22 @@ function withoutInvariants<T>(fn: () => T): T {
   }
 }
 
-describe('Model Rust-authority retention (zero pure-TS demotions)', () => {
-  it('dispose() releases Rust handles directly without calling ensureTsAuthority', () => {
+describe('Model single-authority Rust contract (lazy read-only editMesh mirror)', () => {
+  it('dispose() releases Rust handles directly without touching TS mirrors', () => {
     const m = model();
     m.box({ size: [1, 1, 1], tag: 'body' });
     expect(m.store.backend).toBe('rust');
-    const demote = spyAuthorityDemotion(m);
-    m.dispose();
-    expect(demote).not.toHaveBeenCalled();
+    expect('ensureTsAuthority' in m).toBe(false);
+    const syncSpy = vi.spyOn(rustStoreMod, 'syncRustToTs');
+    try {
+      m.dispose();
+      expect(syncSpy).not.toHaveBeenCalled();
+    } finally {
+      syncSpy.mockRestore();
+    }
   });
 
-  it('try() snapshots and restores via RustEditMeshStore without EditMesh.clone or demotion', () => {
+  it('try() always snapshots and restores via RustEditMeshStore even after m.editMesh reads', () => {
     withoutInvariants(() => {
       const cloneSpy = vi.spyOn(EditMesh.prototype, 'clone');
       const takeSpy = vi.spyOn(rustStoreMod.RustEditMeshStore.prototype, 'takeSnapshot');
@@ -40,7 +41,6 @@ describe('Model Rust-authority retention (zero pure-TS demotions)', () => {
       try {
         m.box({ size: [1, 1, 1], tag: 'shell', label: 'base' });
         expect(m.store.backend).toBe('rust');
-        const demote = spyAuthorityDemotion(m);
         const before = m.snapshot();
 
         // Rollback path with newly interned tag/label/material
@@ -51,7 +51,6 @@ describe('Model Rust-authority retention (zero pure-TS demotions)', () => {
           inner.extrude(sel.tag('missing'), { distance: 0.1, region: 'merged' });
         });
         expect(failed.ok).toBe(false);
-        expect(demote).not.toHaveBeenCalled();
         expect(cloneSpy).not.toHaveBeenCalled();
         expect(takeSpy).toHaveBeenCalledTimes(1);
         expect(restoreSpy).toHaveBeenCalledTimes(1);
@@ -66,26 +65,36 @@ describe('Model Rust-authority retention (zero pure-TS demotions)', () => {
           inner.extrude(sel.facing('+y'), { distance: 0.25, region: 'merged', label: 'top' });
         });
         expect(committed.ok).toBe(true);
-        expect(demote).not.toHaveBeenCalled();
         expect(cloneSpy).not.toHaveBeenCalled();
         expect(takeSpy).toHaveBeenCalledTimes(2);
         expect(releaseSpy).toHaveBeenCalledTimes(2);
         expect(m.store.backend).toBe('rust');
         expect(m.inspect().faces).toBe(10);
 
-        // Nested try(): inner rolls back after demoting to TS, outer still restores cleanly
+        // Nested try() reading m.editMesh stays in Rust authority with zero EditMesh.clone()
         const beforeNested = m.snapshot();
         const nested = m.try((outer) => {
           const inner = outer.try((step) => {
-            void step.editMesh;
+            expect(step.editMesh.faceCount).toBe(10);
+            expect(step.store.backend).toBe('rust');
+            expect(step._liveRustStore()).toBeDefined();
             step.extrude(sel.tag('missing'), { distance: 0.1, region: 'merged' });
           });
           expect(inner.ok).toBe(false);
           expect(outer.store.backend).toBe('rust');
+          expect(outer.editMesh.faceCount).toBe(10);
           expect(outer.snapshot()).toEqual(beforeNested);
         });
         expect(nested.ok).toBe(true);
+        expect(cloneSpy).not.toHaveBeenCalled();
         expect(m.store.backend).toBe('rust');
+
+        // Lazy mirror refreshes after subsequent Rust edits
+        expect(m.extrude(sel.facing('-y').one(), { distance: 0.2, region: 'merged' }).status).toBe(
+          'ok',
+        );
+        expect(m.editMesh.faceCount).toBe(14);
+        expect(m._liveRustStore()).toBeDefined();
       } finally {
         m.dispose();
         cloneSpy.mockRestore();
@@ -101,7 +110,7 @@ describe('Model Rust-authority retention (zero pure-TS demotions)', () => {
       const m = model();
       try {
         m.box({ size: [1, 1, 1], label: 'cube', tag: 'body' });
-        const demote = spyAuthorityDemotion(m);
+        const syncSpy = vi.spyOn(rustStoreMod, 'syncRustToTs');
         const resolveSpy = vi.spyOn(rustStoreMod.RustEditMeshStore.prototype, 'resolveSelector');
         try {
           const ext = m.extrude(sel.facing('+y').one(), {
@@ -112,7 +121,7 @@ describe('Model Rust-authority retention (zero pure-TS demotions)', () => {
           expect(ext.status).toBe('ok');
           const moved = m.translate(sel.createdBy('up', 'top'), [0, 0.2, 0]);
           expect(moved.status).toBe('ok');
-          expect(demote).not.toHaveBeenCalled();
+          expect(syncSpy).not.toHaveBeenCalled();
           expect(resolveSpy).toHaveBeenCalledTimes(2);
           expect(m.store.backend).toBe('rust');
           expect(m.journal[1]?.selectors).toEqual([
@@ -142,6 +151,7 @@ describe('Model Rust-authority retention (zero pure-TS demotions)', () => {
             m2.dispose();
           }
         } finally {
+          syncSpy.mockRestore();
           resolveSpy.mockRestore();
         }
       } finally {
@@ -154,91 +164,136 @@ describe('Model Rust-authority retention (zero pure-TS demotions)', () => {
     const m = model();
     try {
       m.box({ size: [1, 1, 1], tag: 'body' });
-      const demote = spyAuthorityDemotion(m);
       expect(m.count(sel.facing('+y'))).toBe(1);
       const custom = new Selector('face', 'first-two', (mesh) => mesh.faces().slice(0, 2));
       expect(m.count(custom)).toBe(2);
-      expect(demote).not.toHaveBeenCalled();
       expect(m.store.backend).toBe('rust');
+      expect(m._liveRustStore()).toBeDefined();
     } finally {
       m.dispose();
     }
   });
 
-  it('metadata-only ops (patchLayout, brep, featureLine, drawing, threeView error) never demote Rust authority', () => {
-    const m = model({ exact: brep });
-    try {
-      m.box({ size: [1, 1, 1], tag: 'body' });
-      expect(m.store.backend).toBe('rust');
-      const demote = spyAuthorityDemotion(m);
+  it('metadata-only ops (patchLayout, brep, featureLine, drawing, threeView error) stay on Rust authority', () => {
+    withoutInvariants(() => {
+      const m = model({ exact: brep });
+      try {
+        m.box({ size: [1, 1, 1], tag: 'body' });
+        expect(m.store.backend).toBe('rust');
+        const syncSpy = vi.spyOn(rustStoreMod, 'syncRustToTs');
+        try {
+          const layoutReport = m.patchLayout({
+            name: 'hood',
+            patches: [
+              {
+                id: 'main',
+                role: 'primary',
+                degree: [3, 3],
+                net: [4, 4],
+                sides: {
+                  u0: { free: true },
+                  u1: { free: true },
+                  v0: { free: true },
+                  v1: { free: true },
+                },
+              },
+            ],
+          });
+          expect(layoutReport.status).toBe('ok');
 
-      const layoutReport = m.patchLayout({
-        name: 'hood',
-        patches: [
-          {
-            id: 'main',
-            role: 'primary',
-            degree: [3, 3],
-            net: [4, 4],
-            sides: {
-              u0: { free: true },
-              u1: { free: true },
-              v0: { free: true },
-              v1: { free: true },
-            },
-          },
-        ],
-      });
-      expect(layoutReport.status).toBe('ok');
+          const brepReport = m.brep.box('exactBox', { size: [1, 1, 1] });
+          expect(brepReport.status).toBe('ok');
 
-      const brepReport = m.brep.box('exactBox', { size: [1, 1, 1] });
-      expect(brepReport.status).toBe('ok');
-
-      const flReport = m.featureLine({
-        name: 'belt',
-        curve: {
-          degree: 1,
-          knots: [0, 0, 1, 1],
-          points: [
-            [0, 0, 0],
-            [1, 0, 0],
-          ],
-        },
-      });
-      expect(flReport.status).toBe('ok');
-
-      const drawSpec = {
-        name: 'side-ref',
-        views: [{ id: 'side', ortho: 'right' as const }],
-        items: [
-          {
-            id: 'profile',
-            view: 'side',
-            role: 'feature' as const,
-            kind: 'curve' as const,
+          const flReport = m.featureLine({
+            name: 'belt',
             curve: {
-              kind: 'polyline' as const,
-              points: [[0, 0] as [number, number], [1, 0] as [number, number]],
+              degree: 1,
+              knots: [0, 0, 1, 1],
+              points: [
+                [0, 0, 0],
+                [1, 0, 0],
+              ],
             },
-            tolerance: 0.01,
-          },
-        ],
-      };
-      const drawReport = m.drawing(drawSpec);
-      expect(drawReport.status).toBe('ok');
+          });
+          expect(flReport.status).toBe('ok');
 
-      // Invalid threeView fails via runMeta without demoting Rust authority
-      const badThree = m.threeView(drawSpec, ['profile']);
-      expect(badThree.status).toBe('failed');
+          const drawSpec = {
+            name: 'side-ref',
+            views: [{ id: 'side', ortho: 'right' as const }],
+            items: [
+              {
+                id: 'profile',
+                view: 'side',
+                role: 'feature' as const,
+                kind: 'curve' as const,
+                curve: {
+                  kind: 'polyline' as const,
+                  points: [[0, 0] as [number, number], [1, 0] as [number, number]],
+                },
+                tolerance: 0.01,
+              },
+            ],
+          };
+          const drawReport = m.drawing(drawSpec);
+          expect(drawReport.status).toBe('ok');
 
-      expect(demote).not.toHaveBeenCalled();
-      expect(m.store.backend).toBe('rust');
-    } finally {
-      m.dispose();
-    }
+          // Invalid threeView fails via runMeta without syncing to TS
+          const badThree = m.threeView(drawSpec, ['profile']);
+          expect(badThree.status).toBe('failed');
+
+          expect(syncSpy).not.toHaveBeenCalled();
+          expect(m.store.backend).toBe('rust');
+        } finally {
+          syncSpy.mockRestore();
+        }
+      } finally {
+        m.dispose();
+      }
+    });
   });
 
-  it('validate() on a poisoned Rust-authority session reads counts directly without demotion', () => {
+  it('extrudeContour() runs directly on RustEditMeshStore with zero TS EditMesh projection', () => {
+    withoutInvariants(() => {
+      const m = model();
+      const syncSpy = vi.spyOn(rustStoreMod, 'syncRustToTs');
+      try {
+        const drawing = {
+          name: 'contour-ref',
+          views: [{ id: 'side', ortho: 'right' as const }],
+          items: [
+            {
+              id: 'rect',
+              view: 'side',
+              role: 'silhouette' as const,
+              kind: 'curve' as const,
+              closed: true,
+              curve: {
+                kind: 'polyline' as const,
+                points: [
+                  [0, 0] as [number, number],
+                  [2, 0] as [number, number],
+                  [2, 1] as [number, number],
+                  [0, 1] as [number, number],
+                ],
+              },
+              tolerance: 0.01,
+            },
+          ],
+        };
+        const report = m.extrudeContour(drawing, 'rect', { depth: [-0.5, 0.5], label: 'prism' });
+        expect(report.status).toBe('ok');
+        expect(syncSpy).not.toHaveBeenCalled();
+        expect(m.store.backend).toBe('rust');
+        expect(m._liveRustStore()).toBeDefined();
+        expect(m.inspect().faces).toBe(6);
+      } finally {
+        syncSpy.mockRestore();
+        m.dispose();
+      }
+    });
+  });
+
+  it('validate() on a poisoned Rust-authority session reads counts directly without TS sync', () => {
     const m = model();
     try {
       m.box({ size: [2, 3, 4], tag: 'body' });
@@ -246,41 +301,48 @@ describe('Model Rust-authority retention (zero pure-TS demotions)', () => {
       expect(fail.status).toBe('failed');
       expect(m.store.backend).toBe('rust');
 
-      const demote = spyAuthorityDemotion(m);
-      const report = m.validate();
-      expect(demote).not.toHaveBeenCalled();
-      expect(m.store.backend).toBe('rust');
-      expect(report.pass).toBe(false);
-      expect(report.faces).toBe(6);
-      expect(report.edges).toBe(12);
-      expect(report.vertices).toBe(8);
-      expect(report.boundaryEdges).toBe(0);
-      expect(report.closed).toBe(true);
-      expect(report.volume).toBeCloseTo(24, 12);
-      expect(report.issues[0]?.code).toBe('session-poisoned');
+      const syncSpy = vi.spyOn(rustStoreMod, 'syncRustToTs');
+      try {
+        const report = m.validate();
+        expect(syncSpy).not.toHaveBeenCalled();
+        expect(m.store.backend).toBe('rust');
+        expect(report.pass).toBe(false);
+        expect(report.faces).toBe(6);
+        expect(report.edges).toBe(12);
+        expect(report.vertices).toBe(8);
+        expect(report.boundaryEdges).toBe(0);
+        expect(report.closed).toBe(true);
+        expect(report.volume).toBeCloseTo(24, 12);
+        expect(report.issues[0]?.code).toBe('session-poisoned');
+      } finally {
+        syncSpy.mockRestore();
+      }
     } finally {
       m.dispose();
     }
   });
 
-  it('subdivide() runs directly on RustEditMeshStore with zero ensureTsAuthority calls', () => {
+  it('subdivide() runs directly on RustEditMeshStore with zero TS sync', () => {
     withoutInvariants(() => {
       const m = model();
       try {
         m.box({ size: [1, 1, 1], tag: 'shell' });
         expect(m.store.backend).toBe('rust');
-        const demote = spyAuthorityDemotion(m);
+        const syncSpy = vi.spyOn(rustStoreMod, 'syncRustToTs');
+        try {
+          const r1 = m.subdivide(undefined, { levels: 2 });
+          expect(r1.status).toBe('ok');
+          expect(r1.roles).toEqual({ subdivided: 96 });
+          expect(m.store.backend).toBe('rust');
+          expect(syncSpy).not.toHaveBeenCalled();
 
-        const r1 = m.subdivide(undefined, { levels: 2 });
-        expect(r1.status).toBe('ok');
-        expect(r1.roles).toEqual({ subdivided: 96 });
-        expect(m.store.backend).toBe('rust');
-        expect(demote).not.toHaveBeenCalled();
-
-        const r2 = m.subdivide(sel.facing('+y', 45), { levels: 1 });
-        expect(r2.status).toBe('ok');
-        expect(m.store.backend).toBe('rust');
-        expect(demote).not.toHaveBeenCalled();
+          const r2 = m.subdivide(sel.facing('+y', 45), { levels: 1 });
+          expect(r2.status).toBe('ok');
+          expect(m.store.backend).toBe('rust');
+          expect(syncSpy).not.toHaveBeenCalled();
+        } finally {
+          syncSpy.mockRestore();
+        }
       } finally {
         m.dispose();
       }
@@ -301,40 +363,47 @@ describe('Model Rust-authority retention (zero pure-TS demotions)', () => {
         expect(m.uv.project({ mode: 'box', scale: 1 }).status).toBe('ok');
         expect(m.store.backend).toBe('rust');
 
-        const demote = spyAuthorityDemotion(m);
+        const syncSpy = vi.spyOn(rustStoreMod, 'syncRustToTs');
+        try {
+          expect(m.subdivide(undefined, { levels: 1 }).status).toBe('ok');
+          expect(m.store.backend).toBe('rust');
 
-        expect(m.subdivide(undefined, { levels: 1 }).status).toBe('ok');
-        expect(m.store.backend).toBe('rust');
+          const quality = m.meshQuality();
+          expect(quality.ok).toBe(true);
+          expect(m.store.backend).toBe('rust');
 
-        const quality = m.meshQuality();
-        expect(quality.ok).toBe(true);
-        expect(m.store.backend).toBe('rust');
+          const vis = m.auditVisibility({ views: 24 });
+          expect(vis.ok).toBe(true);
+          expect(m.store.backend).toBe('rust');
 
-        const vis = m.auditVisibility({ views: 24 });
-        expect(vis.ok).toBe(true);
-        expect(m.store.backend).toBe('rust');
+          const seam = m.seamVisibility({ views: 24 });
+          expect(seam.ok).toBe(true);
+          expect(m.store.backend).toBe('rust');
 
-        const seam = m.seamVisibility({ views: 24 });
-        expect(seam.ok).toBe(true);
-        expect(m.store.backend).toBe('rust');
+          const report = m.validate({
+            shells: { expected: 1 },
+            minThickness: 0.01,
+            uniqueUv: false,
+          });
+          expect(report.pass).toBe(true);
+          expect(m.store.backend).toBe('rust');
 
-        const report = m.validate({ shells: { expected: 1 }, minThickness: 0.01, uniqueUv: false });
-        expect(report.pass).toBe(true);
-        expect(m.store.backend).toBe('rust');
+          const exported = m.toMesh({ normals: { mode: 'smooth' }, checkTopology: true });
+          expect(exported.ok).toBe(true);
+          if (exported.ok) {
+            expect(exported.value.report.triangles).toBeGreaterThan(0);
+            expect(exported.value.report.topology?.freeEdges).toBe(0);
+          }
+          expect(m.store.backend).toBe('rust');
 
-        const exported = m.toMesh({ normals: { mode: 'smooth' }, checkTopology: true });
-        expect(exported.ok).toBe(true);
-        if (exported.ok) {
-          expect(exported.value.report.triangles).toBeGreaterThan(0);
-          expect(exported.value.report.topology?.freeEdges).toBe(0);
+          const finished = m.finish({ key: 'rust-box' });
+          expect(finished.ok).toBe(true);
+          expect(m.store.backend).toBe('rust');
+
+          expect(syncSpy).not.toHaveBeenCalled();
+        } finally {
+          syncSpy.mockRestore();
         }
-        expect(m.store.backend).toBe('rust');
-
-        const finished = m.finish({ key: 'rust-box' });
-        expect(finished.ok).toBe(true);
-        expect(m.store.backend).toBe('rust');
-
-        expect(demote).not.toHaveBeenCalled();
       } finally {
         m.dispose();
       }

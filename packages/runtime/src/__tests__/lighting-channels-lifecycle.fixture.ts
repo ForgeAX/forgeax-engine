@@ -11,32 +11,29 @@ import {
   type RenderWorldLease,
   Skylight,
 } from '@forgeax/engine-render';
-import type { RhiDevice } from '@forgeax/engine-rhi';
 import { decodeTape, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
-import type { RhiBackendInstrumentation } from '../../../render/src/assembly/backend-contract';
 import { compactTape } from './compact-tape.fixture';
 import { luminanceRgba16f } from './contact-shadow.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { CHANNEL_EPSILON, CHANNEL_SIZE } from './lighting-channels.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
-export function channelHostLoss(recorder: RecorderAttachment) {
+export function channelHostLoss() {
   const signals: (() => void)[] = [];
-  const instrumentation: RhiBackendInstrumentation = {
-    onDeviceLost: () => recorder.deviceLost(),
+  const deviceFaults = {
     deviceLost: () =>
-      new Promise<Awaited<RhiDevice['lost']>>((resolve) => {
+      new Promise<{ reason: 'unknown'; message: string }>((resolve) => {
         signals.push(() =>
           resolve({ reason: 'unknown', message: 'lighting-channels host loss injection' }),
         );
       }),
   };
   return {
-    instrumentation,
+    deviceFaults,
     async recover(renderer: Renderer) {
       const trigger = signals.at(-1);
       if (trigger === undefined) throw new Error('missing host loss signal');
@@ -52,7 +49,8 @@ export function channelHostLoss(recorder: RecorderAttachment) {
 /** Different receiver masks in one batch, replacement assets, retirement and recovery. */
 export async function verifyChannelLifecycle(
   renderer: Renderer,
-  recorder: RecorderAttachment,
+  /** The recorder of the renderer's current device; a recovery replaces it. */
+  currentRecorder: () => RecorderAttachment,
   loss: ReturnType<typeof channelHostLoss>,
   save: (name: string, bytes: Uint8Array) => void | Promise<void>,
   warmupFrames = testQuality.staticFrames,
@@ -120,6 +118,7 @@ export async function verifyChannelLifecycle(
   const draw = async (name?: string) => {
     scene.world.update(1 / 60).unwrap();
     propagateTransforms(scene.world).unwrap();
+    const recorder = currentRecorder();
     const pending = name === undefined ? undefined : recorder.captureFrame();
     if (pending) (await recorder.frameBoundary()).unwrap();
     const receipt = await drawReadyFrame(renderer, { source: lease }, ['linear-hdr']);

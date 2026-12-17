@@ -66,40 +66,6 @@ import type { PrimitiveTopology } from './primitive-topology.js';
 
 export type { TextureAsset } from './texture/asset.js';
 
-// === Asset system v1 SSOT (feat-20260511-asset-system-v1) ======================
-//
-// Decision anchors:
-// - requirements §G7 + §2 row 8 + AC-09 / AC-15 / AC-21 (4-variant Asset
-//   discriminated union, 14-key VertexAttributeMap closed set,
-//   AssetErrorCode 4-member closed union elevated to TS alias)
-// - plan-strategy §2 D-P1 (@forgeax/engine-types single-file SSOT for
-//   Asset union + AssetErrorCode; 4-member AssetErrorCode independent from
-//   RhiErrorCode, AI users discover through one-line import)
-// - plan-strategy §7.2 (lowercase key alignment with Three.js r184
-//   BufferGeometry mental migration; D-P5 preserves segments 6 params)
-// - plan-strategy §7.3 (AssetError .hint strings per error code, verbatim)
-// - charter proposition 1 (single-entry IDE autocomplete via
-//   `@forgeax/engine-types`) + proposition 3 (machine-readable union >
-//   prose) + proposition 4 (explicit failure - exhaustive switch needs no
-//   default fallback) + proposition 5 (consistent abstraction - structurally
-//   parallel to RhiError / InspectorError / MetricError 4-field surface)
-// - architecture-principles #1 SSOT (4 literals + shape live here once;
-//   @forgeax/engine-runtime AssetRegistry / tests / AGENTS.md Error model
-//   table all reference this module)
-
-/**
- * Mesh asset POD shape aligned with Three.js r184 BufferGeometry mental
- * model (plan-strategy §7.2 naming convention). `vertices` is the interleaved
- * or primary position buffer; `indices` narrows to `Uint16Array | Uint32Array`
- * per WebGPU spec index format; `attributes` is the VertexAttributeMap
- * lowercase-key closed set.
- *
- * Canonical lowercase keys include position, normal, uv, tangent, skinIndex,
- * skinWeight, uv1..uv7 and optional linear RGBA color.
- *
- * Designed for M3 GLTF loader single-layer mapping
- * (`POSITION -> position` / `TEXCOORD_0 -> uv` etc.) without runtime rename.
- */
 /** Static, welded collision geometry produced from the mesh's triangle sections. */
 export interface MeshCollision {
   readonly positions: Float32Array;
@@ -132,54 +98,13 @@ export interface MeshAsset {
   readonly collision?: MeshCollision;
   /** Packed vertex bytes. Use attributeStorage to interpret their physical order. */
   readonly vertices: Float32Array;
-  /** Runtime storage keeps one binary payload. Attribute values then declare
-   * layout with empty canonical typed arrays; use geometry's attribute windows
-   * for zero-copy CPU access or copyMeshAttribute for an explicit owned channel.
-   * Omitted on authoring inputs that carry complete matching channels. */
+  /** Runtime storage keeps one binary payload. */
   readonly attributeStorage?: 'interleaved' | 'static-streams' | undefined;
-  /**
-   * Index buffer. Optional: vertex-only meshes (point-list / line-list with no
-   * shared vertices) omit it, and the engine takes a non-indexed draw path
-   * (`pass.draw(vertexCount)` instead of `pass.drawIndexed`). When present the
-   * indexed path is byte-for-byte unchanged.
-   */
+  /** Index buffer. */
   readonly indices?: Uint16Array | Uint32Array;
   readonly attributes: VertexAttributeMap;
-  /**
-   * Axis-aligned bounding box in local space: 6 floats [minX, minY, minZ, maxX, maxY, maxZ].
-   *
-   * Producer obligation: every MeshAsset MUST carry a computed `aabb` from its
-   * position attribute. Built-in producers (glTF, FBX, geometry factories)
-   * fill it automatically via `box3.fromPositions` -- the single
-   * authoritative implementation in @forgeax/engine-math.
-   *
-   * When `aabb` is `undefined`, the pick() broad-phase and frustum culling
-   * silently skip the mesh -- pick() returns `undefined` for every ray query
-   * against it with no diagnostic signal. AI users hand-writing MeshAsset
-   * must self-check that `aabb` is populated.
-   *
-   * Empty / degenerate position input (0 vertices) produces an
-   * inverted-infinity empty box (min = +Infinity, max = -Infinity).
-   * Consumers reject this for picking (min.x > max.x) and may skip it
-   * for culling.
-   *
-   * The bare Float32Array keeps engine-types math-free (no Box3 branded
-   * type dependency). Consumers narrow to the math-layer Box3 via
-   * `as Box3Like`.
-   */
+  /** Axis-aligned bounding box in local space: 6 floats [minX, minY, minZ, maxX, maxY, maxZ]. */
   readonly aabb?: Float32Array;
-  /**
-   * Submeshes partition the index/vertex range into independent draw calls,
-   * each with its own topology (one of the 5 WebGPU primitives:
-   * 'point-list' | 'line-list' | 'line-strip' | 'triangle-list' | 'triangle-strip').
-   *
-   * Every mesh must declare at least one submesh. The engine draws one
-   * `drawIndexed` (or `draw` for vertex-only) per submesh entry, and pairs
-   * them with `MeshRenderer.materials[]` by index position.
-   *
-   * Must be non-empty: an empty array triggers a `mesh-asset-submeshes-empty`
-   * AssetError at register-time (fail-fast, charter P3 explicit failure).
-   */
   readonly submeshes: readonly Submesh[];
   /** Offline local-space representation of the entire static mesh. */
   readonly cardLayout?: MeshCardLayout;
@@ -253,14 +178,7 @@ export type MeshMaterialSlotReconcileResult =
     }
   | { readonly ok: false; readonly error: MeshMaterialSlotTopologyChange };
 
-/**
- * Preserve positional renderer overrides across source reimport.
- *
- * Stable sourceKey wins, then a unique slotName. A single remaining pair is
- * the only unambiguous source-order fallback. Removed slots remain as
- * defaultless tombstones; new slots append, so an old index never silently
- * starts naming a different source material.
- */
+/** Preserve positional renderer overrides across source reimport. */
 export function reconcileMeshMaterialSlotTopology(
   current: readonly MeshMaterialSlotTopologyEntry[],
   previous: readonly MeshMaterialSlotTopologyEntry[] = [],
@@ -380,23 +298,7 @@ export interface MeshCardLayout {
   };
 }
 
-/**
- * Submesh partitions a mesh's index/vertex range into an independent draw
- * call with its own primitive topology.
- *
- * Draw-range and topology fields are required; the caller must state the
- * intended primitive type explicitly. Derived card data is optional.
- *
- * Naming aligns with Unity `SubMeshDescriptor` (without firstVertex /
- * baseVertex / bounds which are out of scope per OOS-3/OOS-4).
- *
- * | field | description |
- * |:--|:--|
- * | `indexOffset` | Start offset into the parent mesh's index buffer (in elements, not bytes). For vertex-only (non-indexed) submeshes, set to 0. |
- * | `indexCount`  | Number of indices consumed from the index buffer starting at `indexOffset`. For vertex-only submeshes, set to 0. |
- * | `vertexCount` | Number of vertices spanned by this submesh range (used for the non-indexed draw path and for index-range OOB validation). |
- * | `topology`    | GPU primitive topology for this submesh (one of the 5 WebGPU primitives: 'point-list' \| 'line-list' \| 'line-strip' \| 'triangle-list' \| 'triangle-strip'). |
- */
+/** Submesh partitions a mesh's index/vertex range into an independent draw call with its own primitive topology. */
 export interface Submesh {
   readonly indexOffset: number;
   readonly indexCount: number;
@@ -406,50 +308,7 @@ export interface Submesh {
   readonly materialSlot: number;
 }
 
-/**
- * Texture asset POD shape aligned with `@webgpu/types ^0.1.69`
- * `GPUTextureDescriptor` subset (plan-strategy D-P1; RHI form rule
- * "spec-aligned"). Carries the decoded pixel bytes ready for
- * `GPUQueue.writeTexture` / `copyExternalImageToTexture` upload.
- *
- * `format` is the `GPUTextureFormat` string-literal union; `data` holds the
- * CPU-side decoded pixels (tight-packed, srgb-premultiplied-alpha-false per
- * D-P9). Optional `mipLevelCount` / `sampleCount` default to 1 at upload
- * time; v1 registers only 2D textures (depth / 3D / cube array are future
- * spinoffs).
- *
- * feat-20260515-learn-render-getting-started M3 / T-M3-03 minor-add (Asset
- * closed-union member count unchanged at 5; plan-strategy section 2.5 D Open
- * Q-4 selection (c)):
- *   - `colorSpace: 'srgb' | 'linear'` -- AI-user-semantic SSOT (charter P4
- *     consistent abstraction); `format='*-srgb'` family <-> `colorSpace='srgb'`
- *     enforced by `AssetRegistry.uploadTexture` consistency assertion.
- *   - `mipmap: boolean` -- `true` enables runtime mipmap-generator blit chain
- *     (research F-1 SSOT three-source convergence; plan-strategy section 2.6
- *     D Open Q-5 (a) independent file). `false` ships the single mip level
- *     authored in `data`.
- *
- * Both fields are required (no default value) so consumers always make the
- * decision explicit at register-time (charter P3 explicit failure: silent
- * default would mask sRGB encode mistakes).
- */
-/**
- * Equirectangular environment-map asset POD shape -- a single 2D HDR image in
- * latitude-longitude projection (feat-20260630-equirect-kind-internalized-ibl-
- * declarative-skyligh M1, replacing the prior `CubeTextureAsset`).
- *
- * `kind:'equirect'` is the build-time-imported `.hdr` artefact: a single
- * `rgba16float` 2D image whose pixels live in `data` (tight-packed, build .bin).
- * Unlike the retired cube-texture, an equirect HAS a single 2D representation,
- * so it folds to a build-time `.bin` like `TextureAsset` (the cube-to-cube IBL
- * projection is a GPU-side pass driven internally by the render-system record
- * arm; AI users declare `Skylight{equirect}` rather than calling an upload).
- *
- * Fields mirror the `TextureAsset` 2D-image surface (charter P4 consistent
- * abstraction): `width` / `height` / `format` / `data` / `colorSpace`. No
- * `mipmap` chain field -- the IBL prefilter mip chain is a GPU-side pass, not a
- * CPU-authored level set.
- */
+/** Equirectangular environment-map asset POD shape -- a single 2D HDR image in latitude-longitude projection. */
 export interface EquirectAsset {
   readonly kind: 'equirect';
   readonly width: number;
@@ -459,11 +318,6 @@ export interface EquirectAsset {
   readonly colorSpace: 'srgb' | 'linear';
 }
 
-/**
- * Sampler asset POD shape aligned with `@webgpu/types ^0.1.69`
- * `GPUSamplerDescriptor` subset. AI users supply filter + address modes;
- * the RHI layer materialises the GPU-side sampler on upload.
- */
 export interface SamplerAsset {
   readonly kind: 'sampler';
   readonly magFilter?: GPUFilterMode;

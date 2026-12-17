@@ -1,4 +1,5 @@
-import type { CommandBuffer, RhiCommandEncoder, RhiRenderPassEncoder } from '@forgeax/engine-rhi';
+/// <reference types="@webgpu/types" />
+
 import { ok, type Result } from '@forgeax/engine-types';
 import type { RhiDebugError } from '../errors';
 import type { TapeIndex, TapeWorkEntry } from '../protocol/tape-index';
@@ -89,13 +90,16 @@ async function finalizeWorkPass(
     encoder.resource.value,
   );
   if (!groupsClosed.ok) return groupsClosed;
-  const finished = encoder.resource.value.finish();
   const finishEvent = context.tape.events[finishEventIndex ?? work.eventIndex] ?? begin;
-  if (!finished.ok)
-    return eventFailure(finishEventIndex ?? work.eventIndex, finishEvent, 'finish', finished.error);
+  let finished: GPUCommandBuffer;
+  try {
+    finished = encoder.resource.value.finish();
+  } catch (cause) {
+    return eventFailure(finishEventIndex ?? work.eventIndex, finishEvent, 'finish', cause);
+  }
   context.table.set(begin.cmdHandleId, {
     kind: 'command-buffer',
-    value: finished.value,
+    value: finished,
   });
   const submitEventIndex = findNextEvent(
     context.tape.events,
@@ -116,31 +120,22 @@ async function finalizeWorkPass(
     submitEventIndex,
   );
   if (!preceding.ok) return preceding;
-  const submitted = context.queue.submit([...preceding.value, finished.value]);
   const submitEvent = context.tape.events[submitEventIndex ?? work.eventIndex] ?? begin;
-  if (!submitted.ok)
-    return eventFailure(
-      submitEventIndex ?? work.eventIndex,
-      submitEvent,
-      'submit',
-      submitted.error,
-    );
+  try {
+    context.queue.submit([...preceding.value, finished]);
+  } catch (cause) {
+    return eventFailure(submitEventIndex ?? work.eventIndex, submitEvent, 'submit', cause);
+  }
   await context.queue.onSubmittedWorkDone();
   return ok(undefined);
 }
 
-/**
- * Command buffers listed before the selected encoder in its submit execute
- * first on the GPU, even when they were recorded later (for example a mip
- * generation encoder). Record their remaining commands and return them in
- * submission order so the selected prefix observes the same GPU state.
- */
 async function finishPrecedingSubmission(
   context: ReplayExecutionContext,
   cmdHandleId: string,
   selectedEventIndex: number,
   submitEventIndex: number | undefined,
-): Promise<Result<CommandBuffer[], RhiDebugError>> {
+): Promise<Result<GPUCommandBuffer[], RhiDebugError>> {
   const submit = submitEventIndex === undefined ? undefined : context.tape.events[submitEventIndex];
   if (submit?.kind !== 'submit') return ok([]);
   const position = submit.cmdHandleIds.indexOf(cmdHandleId);
@@ -152,13 +147,13 @@ async function finishPrecedingSubmission(
     if (
       (event?.kind === 'beginRenderPass' || event?.kind === 'beginComputePass') &&
       encoders.has(event.cmdHandleId)
-    )
+    ) {
       passes.add(event.passHandleId);
+    }
   }
   for (let index = selectedEventIndex + 1; index < (submitEventIndex as number); index++) {
     const event = context.tape.events[index];
     if (event === undefined) continue;
-    // Objects those commands reference may be created after the selected work.
     const handleId = (event as { readonly handleId?: unknown }).handleId;
     const creates =
       (event.kind.startsWith('create') || event.kind === 'getBindGroupLayout') &&
@@ -173,7 +168,7 @@ async function finishPrecedingSubmission(
     const result = await executeEvent(context, event, index);
     if (!result.ok) return result;
   }
-  const buffers: CommandBuffer[] = [];
+  const buffers: GPUCommandBuffer[] = [];
   for (const id of submit.cmdHandleIds.slice(0, position)) {
     const buffer = context.table.require(
       id,
@@ -194,8 +189,9 @@ export function closeReplayPass(
   pass: TapeIndex['passes'][number],
   selectedEventIndex: number,
 ): Result<void, RhiDebugError> {
-  if (entry.resource.kind !== 'render-pass' && entry.resource.kind !== 'compute-pass')
+  if (entry.resource.kind !== 'render-pass' && entry.resource.kind !== 'compute-pass') {
     return eventFailure(selectedEventIndex, begin, 'lookup', 'resource is not an open pass');
+  }
   const activeQuery = activeOcclusionQuery(
     context.tape.events,
     begin.kind === 'beginRenderPass' ? begin.passHandleId : undefined,
@@ -213,15 +209,7 @@ export function closeReplayPass(
           'an active occlusion query belongs to a non-render pass',
         );
       }
-      const endedQuery = entry.resource.value.endOcclusionQuery();
-      if (!endedQuery.ok) {
-        return eventFailure(
-          activeQuery.value.eventIndex,
-          activeQuery.value.event,
-          'encode',
-          endedQuery.error,
-        );
-      }
+      entry.resource.value.endOcclusionQuery();
     }
     if (entry.resource.kind === 'render-pass') {
       const groupsClosed = closeReplayDebugGroups(
@@ -240,13 +228,11 @@ export function closeReplayPass(
   return ok(undefined);
 }
 
-// Inspection stops at the selected work, before the recorded scope exits.
-// Derive only the still-open scopes from that prefix; never execute later work.
 export function closeReplayDebugGroups(
   context: ReplayExecutionContext,
   handleId: string,
   throughEventIndex: number,
-  encoder: RhiCommandEncoder | RhiRenderPassEncoder,
+  encoder: GPUCommandEncoder | GPURenderPassEncoder,
 ): Result<void, RhiDebugError> {
   const open = openDebugGroups(context, handleId, throughEventIndex);
   for (let index = open.length - 1; index >= 0; index--) {
@@ -266,7 +252,6 @@ interface OpenDebugGroup {
   readonly eventIndex: number;
 }
 
-/** Debug scopes of one encoder or pass still open after `throughEventIndex`, outermost first. */
 export function openDebugGroups(
   context: ReplayExecutionContext,
   handleId: string,
@@ -322,8 +307,9 @@ export function activeOcclusionQuery(
   let active: { readonly eventIndex: number; readonly event: ActiveOcclusionQuery } | undefined;
   for (let eventIndex = beginEventIndex + 1; eventIndex <= selectedEventIndex; eventIndex++) {
     const event = events[eventIndex];
-    if (event === undefined || !('passHandleId' in event) || event.passHandleId !== passHandleId)
+    if (event === undefined || !('passHandleId' in event) || event.passHandleId !== passHandleId) {
       continue;
+    }
     if (event.kind === 'beginOcclusionQuery') {
       if (active !== undefined) {
         return eventFailure(
@@ -349,27 +335,20 @@ export function activeOcclusionQuery(
   return ok(active);
 }
 
-const COMMAND_CLOSURE_KINDS = new Set<RhiCallEvent['kind']>([
+const commandClosureKinds = [
   'resolveQuerySet',
   'copyBufferToBuffer',
   'copyBufferToTexture',
   'copyTextureToBuffer',
   'copyTextureToTexture',
   'clearBuffer',
-]);
+] as const satisfies readonly RhiCallEvent['kind'][];
 
-export function isCommandClosureEvent(event: RhiCallEvent): event is Extract<
-  RhiCallEvent,
-  {
-    kind:
-      | 'resolveQuerySet'
-      | 'copyBufferToBuffer'
-      | 'copyBufferToTexture'
-      | 'copyTextureToBuffer'
-      | 'copyTextureToTexture'
-      | 'clearBuffer';
-  }
-> {
+const COMMAND_CLOSURE_KINDS: ReadonlySet<RhiCallEvent['kind']> = new Set(commandClosureKinds);
+
+export function isCommandClosureEvent(
+  event: RhiCallEvent,
+): event is Extract<RhiCallEvent, { kind: (typeof commandClosureKinds)[number] }> {
   return COMMAND_CLOSURE_KINDS.has(event.kind);
 }
 
@@ -379,7 +358,6 @@ export async function replayPendingUploads(
   end: number,
   executed?: Set<number>,
 ): Promise<Result<void, RhiDebugError>> {
-  // Queue uploads are ordered against submission, not command recording.
   for (let index = start; index < end; index++) {
     const event = context.tape.events[index];
     if (event?.kind !== 'writeBuffer' && event?.kind !== 'writeTexture') continue;
@@ -402,10 +380,12 @@ export function findNextEvent(
 ): number | undefined {
   for (let index = start + 1; index < events.length; index++) {
     const event = events[index];
-    if (event?.kind === 'finish' && kind === 'finish' && event.cmdHandleId === commandId)
+    if (event?.kind === 'finish' && kind === 'finish' && event.cmdHandleId === commandId) {
       return index;
-    if (event?.kind === 'submit' && kind === 'submit' && event.cmdHandleIds.includes(commandId))
+    }
+    if (event?.kind === 'submit' && kind === 'submit' && event.cmdHandleIds.includes(commandId)) {
       return index;
+    }
   }
   return undefined;
 }

@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import type { ReflectionProbeSelectionInspection } from '../inspection-types';
-import { ReflectionProbeProjection } from '../reflection/projection';
 import { createRenderTargetOwner } from '../targets/owner';
 
 describe('bounded render-target inspection', () => {
@@ -32,14 +31,6 @@ describe('bounded render-target inspection', () => {
     ]);
     expect(inspection.value).not.toHaveProperty('history');
     expect(inspection.value).not.toHaveProperty('device');
-  });
-
-  it('keeps selection inspection bounded to current primitives', () => {
-    const projection = new ReflectionProbeProjection();
-    const snapshot = projection.update({ facts: [], revision: 0 }, undefined, () => undefined);
-    expect(snapshot.scannedPrimitives).toBe(0);
-    expect(snapshot.selected.size).toBe(0);
-    expect(projection.selection(2)).toEqual({ kind: 'skylight' });
   });
 
   it('uses a closed identity for selected probes and Skylight fallback', () => {

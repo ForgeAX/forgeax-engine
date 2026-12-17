@@ -16,7 +16,7 @@ import {
   Instances,
   Layer,
   LensEffects,
-  LightProbe,
+  LightFunction,
   Lines,
   MeshFilter,
   MeshRenderer,
@@ -43,6 +43,7 @@ import {
   Visibility,
 } from './components';
 import { ClippingPlanes } from './components/clipping-planes';
+import { GlyphText } from './components/glyph-text';
 import { GpuMeshVertexSource } from './components/gpu-mesh-vertex-source';
 import { LensFlare } from './components/lens-flare';
 import { LightShafts } from './components/light-shafts';
@@ -52,7 +53,7 @@ import { RenderFeatureEnvironment } from './components/render-feature-environmen
 import { RenderTargetEnvironment } from './components/render-target-environment';
 import { VolumetricCloudLayer } from './components/volumetric-cloud-layer';
 import { ProjectedDecal } from './decals/component';
-import { Cloth, SoftBody } from './deformation/component';
+import { Cloth, Flesh } from './deformation/component';
 import { VolumetricFog } from './volume/component';
 
 const RENDER_COMPONENTS: readonly Component[] = [
@@ -77,11 +78,12 @@ const RENDER_COMPONENTS: readonly Component[] = [
   DepthOfField,
   Fog,
   Cloth,
-  SoftBody,
+  Flesh,
+  GlyphText,
   GpuMeshVertexSource,
   Instances,
   Layer,
-  LightProbe,
+  LightFunction,
   MeshDrawParameters,
   MeshFilter,
   Terrain,

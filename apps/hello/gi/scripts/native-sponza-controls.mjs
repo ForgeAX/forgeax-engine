@@ -174,6 +174,9 @@ export function commandForKey(code, modifiers = undefined) {
     return 'toggle-fullscreen';
   if (code === 'Enter' && modifiers?.altKey && !modifiers?.ctrlKey && !modifiers?.metaKey)
     return 'toggle-fullscreen';
+  if (code === 'KeyV') return modifiers?.shiftKey ? 'cycle-debug-view-prev' : 'cycle-debug-view';
+  if (code === 'Digit0') return 'reset-debug-view';
+  if (code === 'F12') return 'capture-rhi-frame';
   return ({ Digit1: 'off', Digit2: 'irradiance-field', Digit3: 'screen-probe',
     KeyF: 'toggle-exposure', BracketLeft: 'exposure-down', BracketRight: 'exposure-up',
     KeyR: 'reset-camera', KeyH: 'toggle-hardware', KeyL: 'toggle-reflections' })[code];

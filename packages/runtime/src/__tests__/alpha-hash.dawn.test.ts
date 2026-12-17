@@ -1,7 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { halfFloat } from '@forgeax/engine-math';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
@@ -9,11 +8,12 @@ import {
   summarizeFrame,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { deviceOptionsForAdapter } from '../../../render/src/assembly/device-feature-admission';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { ALPHA_HASH_SIZE, verifyAlphaHash } from './alpha-hash.fixture';
 import { observeNativeDeviceRequests } from './native-device-work.fixture';
 import { observeReplaySubmissions } from './native-replay-work.fixture';
@@ -28,22 +28,43 @@ const SHADOW_MAP_SIZE = 128;
 interface DepthWork {
   readonly pipeline: {
     readonly descriptor: unknown;
-    readonly shaders: readonly { readonly stage: string; readonly entryPoint: string }[];
+    readonly shaders: readonly {
+      readonly stage: string;
+      readonly entryPoint: string;
+      readonly source?: string | undefined;
+    }[];
   };
+}
+
+function findMaskedDepthPrepassWork(works: readonly DepthWork[]): DepthWork | undefined {
+  return works.find((work) =>
+    work.pipeline.shaders.some(
+      (shader) =>
+        shader.stage === 'fragment' &&
+        (shader.entryPoint === 'fs_ao_input' || shader.entryPoint === 'fs_depth_masked'),
+    ),
+  );
 }
 
 // A masked draw over the Forward prepass tests `equal` against the seeded
 // depth, so the depth convention comes from the prepass that wrote it.
 function seededDepthIsReverse(works: readonly DepthWork[], color: DepthWork): boolean {
-  const writer =
-    works.find((work) =>
-      work.pipeline.shaders.some(
-        (shader) =>
-          shader.stage === 'fragment' &&
-          (shader.entryPoint === 'fs_ao_input' || shader.entryPoint === 'fs_depth_masked'),
-      ),
-    ) ?? color;
+  const writer = findMaskedDepthPrepassWork(works) ?? color;
   return JSON.stringify(writer.pipeline.descriptor).includes('greater');
+}
+
+// Under EZPMM, the seeded masked prepass evaluates `alphaHash` discard while
+// the equal-depth color pass switches to non-discard `fs_opaque`.
+function hasAlphaHashCoverageWork(works: readonly DepthWork[], color: DepthWork): boolean {
+  const depthPrepass = findMaskedDepthPrepassWork(works);
+  const colorUsesEzpmm =
+    depthPrepass !== undefined &&
+    color.pipeline.shaders.some(
+      (shader) => shader.stage === 'fragment' && shader.entryPoint === 'fs_opaque',
+    ) &&
+    JSON.stringify(color.pipeline.descriptor).includes('"depthCompare":"equal"');
+  const coverageWork = colorUsesEzpmm ? depthPrepass : color;
+  return coverageWork.pipeline.shaders.some((shader) => shader.source?.includes('alphaHash'));
 }
 
 function alphaShadowEvidence(shadowAttachment: ReplayReadbackResult, reverse: boolean) {
@@ -164,17 +185,87 @@ it.each(
           mapSize: SHADOW_MAP_SIZE,
           cascadeCount: 1,
         });
-        if (
+        const hasLegacyTaa = model.works.some((work) =>
+          work.pipeline.shaders.some((shader) => shader.source?.includes('fn blendTaaHistory')),
+        );
+        const hasKernelTaa =
+          !hasLegacyTaa &&
           model.works.some((work) =>
-            work.pipeline.shaders.some((shader) => shader.source?.includes('fn blendTaaHistory')),
-          )
-        ) {
+            work.pipeline.shaders.some(
+              (shader) =>
+                shader.source?.includes('t_hist') ||
+                shader.source?.includes('t_history') ||
+                shader.source?.includes('u_taa'),
+            ),
+          );
+        if (hasLegacyTaa || hasKernelTaa) {
           writeFileSync(`${directory}/temporal-frame.rhitape`, encoded.bytes);
           const producer = model.works.find((work) =>
-            work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_gbuffer'),
+            work.pipeline.shaders.some(
+              (shader) =>
+                shader.entryPoint === 'fs_gbuffer' ||
+                (shader.entryPoint === 'fs_main' && shader.source?.includes('struct GBufferOut')),
+            ),
           );
           expect(producer).toBeDefined();
           if (!producer?.attachments) throw new Error('Missing Deferred temporal producer');
+          const isKernelPackedGbuffer = producer.pipeline.shaders.some((shader) =>
+            shader.source?.includes('struct DeferredGBufferOut'),
+          );
+          if (
+            (hasKernelTaa && producer.attachments.colorViewHandleIds.length === 4) ||
+            (isKernelPackedGbuffer && producer.attachments.colorViewHandleIds.length === 6)
+          ) {
+            // RenderKernel Deferred G-buffer has 4 targets (forward surface prepass: normal at 0)
+            // or 6 targets (packed deferred GBuffer: hdr_emissive at 0, rg32uint normal_packed at 1).
+            const isPacked6 = producer.attachments.colorViewHandleIds.length === 6;
+            const normalId = producer.attachments.colorViewHandleIds[isPacked6 ? 1 : 0];
+            if (!normalId) throw new Error('Missing Deferred normal attachment');
+            const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
+            const device = (await adapter.requestDevice(deviceOptionsForAdapter(adapter))).unwrap();
+            const replay = (
+              await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
+            ).unwrap();
+            try {
+              const normalBuf = (
+                await replay.readResourceAtWork(normalId, producer.workIndex)
+              ).unwrap();
+              let covered = 0;
+              if (normalBuf.format === 'rg32uint') {
+                const values = new DataView(
+                  normalBuf.bytes.buffer,
+                  normalBuf.bytes.byteOffset,
+                  normalBuf.bytes.byteLength,
+                );
+                for (let offset = 0; offset < normalBuf.bytes.byteLength; offset += 8) {
+                  if (
+                    values.getUint32(offset, true) !== 0 ||
+                    values.getUint32(offset + 4, true) !== 0
+                  ) {
+                    covered++;
+                  }
+                }
+              } else if (normalBuf.format === 'rgba8unorm') {
+                for (let offset = 0; offset < normalBuf.bytes.byteLength; offset += 4) {
+                  if ((normalBuf.bytes[offset + 3] ?? 0) > 0) covered++;
+                }
+              } else {
+                const values = new DataView(
+                  normalBuf.bytes.buffer,
+                  normalBuf.bytes.byteOffset,
+                  normalBuf.bytes.byteLength,
+                );
+                for (let offset = 0; offset < normalBuf.bytes.byteLength; offset += 8) {
+                  if (halfFloat.f16ToF32(values.getUint16(offset + 6, true)) > 0.5) covered++;
+                }
+              }
+              expect(covered).toBeGreaterThan(1000);
+            } finally {
+              (await replay.dispose()).unwrap();
+              device.nativeDevice().unwrap().destroy();
+            }
+            return;
+          }
           expect(producer.attachments.colorViewHandleIds).toHaveLength(7);
           const temporalId = producer.attachments.colorViewHandleIds[6];
           if (!temporalId) throw new Error('Missing merged temporal attachment');
@@ -246,11 +337,12 @@ it.each(
         const color = geometry.find((work) => work.attachments?.colorViewHandleIds.length !== 0);
         if (color === undefined) throw new Error('Missing recorded color draw');
         expect(JSON.stringify(color.pipeline.descriptor)).toContain('depthWriteEnabled');
-        expect(color.pipeline.shaders.some((shader) => shader.source?.includes('alphaHash'))).toBe(
-          true,
-        );
+        expect(hasAlphaHashCoverageWork(model.works, color)).toBe(true);
         const shadow = model.works.find((work) =>
-          work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_shadow'),
+          work.pipeline.shaders.some(
+            (shader) =>
+              shader.entryPoint === 'fs_shadow' || shader.entryPoint === 'fs_shadow_masked',
+          ),
         );
         expect(shadow, 'real shadow work must be recorded').toBeDefined();
         expect(

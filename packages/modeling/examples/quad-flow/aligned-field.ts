@@ -1,7 +1,7 @@
 // Deterministic flat-chart position fields for isolated integer-flow tests and examples.
 
-import type { PositionField } from '../../src/quad/field.ts';
-import type { TriMesh } from '../../src/quad/trimesh.ts';
+import type { PositionField } from '../../src/quad/remesh.ts';
+import type { TriMesh } from '../../src/quad/__tests__/helpers/trimesh';
 
 export function alignedPositionField(mesh: TriMesh, scale = 0.1, perturb = 0): PositionField {
   const vertexCount = mesh.positions.length / 3;

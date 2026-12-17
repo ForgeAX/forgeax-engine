@@ -1,17 +1,36 @@
-import type { RenderPipeline, RhiDevice, ShaderModule } from '@forgeax/engine-rhi';
 import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
 import { createViewportHitCapture } from '../assembly/viewport-hit-proxy';
-import { createViewportHitRequests } from '../assembly/viewport-hit-requests';
+import {
+  createViewportHitRequests,
+  type ViewportHitFrameState,
+} from '../assembly/viewport-hit-requests';
 import { createBarrelDistortionMapping } from '../barrel-distortion';
-import { makeZeroCameraFallbackSnapshot, type RenderFrameState } from '../record/frame-snapshot';
+import type { CameraSnapshot } from '../render-contract';
+
+function makeZeroCameraFallbackSnapshot(): CameraSnapshot {
+  return {
+    position: [0, 0, 0],
+    forward: [0, 0, -1],
+    right: [1, 0, 0],
+    up: [0, 1, 0],
+    projection: 'perspective',
+    fov: 1,
+    aspect: 1,
+    near: 0.1,
+    far: 100,
+    viewMatrix: new Float32Array(16),
+    projectionMatrix: new Float32Array(16),
+    viewProjectionMatrix: new Float32Array(16),
+  } as unknown as CameraSnapshot;
+}
 
 it('compares and returns display frame IDs even when physical submission IDs lag', async () => {
-  const device = { caps: { backendKind: 'webgpu' } } as RhiDevice;
+  const device = { caps: { backendKind: 'webgpu' } } as unknown as GPUDevice;
   const requests = createViewportHitRequests({
     device: () => device,
     generation: () => 2,
-    shader: async () => ({}) as ShaderModule,
+    shader: async () => ({}) as unknown as GPUShaderModule,
     trackMeshes() {},
   });
   const frame = {
@@ -20,7 +39,7 @@ it('compares and returns display frame IDs even when physical submission IDs lag
     presentation: 'ready' as const,
     completed: Promise.resolve(ok(undefined)),
   };
-  const state = {} as RenderFrameState;
+  const state: ViewportHitFrameState = {};
   const camera = {
     projection: 'perspective' as const,
     far: 100,
@@ -68,8 +87,8 @@ it.each([
   const device = {
     caps: { backendKind: 'webgpu' },
     createRenderPipelineAsync: vi.fn(),
-  } as unknown as RhiDevice;
-  const shader = vi.fn(async () => ({}) as ShaderModule);
+  } as unknown as unknown as GPUDevice;
+  const shader = vi.fn(async () => ({}) as unknown as GPUShaderModule);
   const requests = createViewportHitRequests({
     warmup,
     device: () => device,
@@ -77,7 +96,7 @@ it.each([
     shader,
     trackMeshes() {},
   });
-  const state = {} as RenderFrameState;
+  const state: ViewportHitFrameState = {};
   const completion = Promise.withResolvers<ReturnType<typeof ok<undefined>>>();
   const receipt = {
     frameId: 9,
@@ -88,7 +107,7 @@ it.each([
   expect(requests.collecting).toBe(warmup);
   expect(requests.collectingDraws).toBe(false);
   const capture = createViewportHitCapture(makeZeroCameraFallbackSnapshot(), true);
-  const pipeline = {} as RenderPipeline;
+  const pipeline = {} as unknown as GPURenderPipeline;
   capture.recordPipeline({ pipeline, state: undefined });
   capture.recordPipeline({ pipeline, state: {} });
   expect(capture.recipes).toHaveLength(1);

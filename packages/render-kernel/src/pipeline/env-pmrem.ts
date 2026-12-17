@@ -1,14 +1,36 @@
-// Physically based GGX specular PMREM + cosine-weighted Lambertian diffuse irradiance
-// cubemap prefilter for KernelStandardSceneRenderer.
+// Offline / initial equirect CPU fallback for GGX specular PMREM + cosine-weighted Lambertian
+// diffuse irradiance cubemap prefiltering on `KernelStandardSceneRenderer`.
+//
+// Live CubeCamera and ReflectionProbe captures use 100% GPU raster progressive PMREM in
+// `@forgeax/engine-render` (`ibl/pmrem.ts` + `reflection/pmrem-array.ts`) with zero CPU readback.
+// This CPU prefilter is retained strictly for offline/initial equirect fallback when
+// `!rgba16floatRenderable` or no GPU kernel is available.
 //
 // Produces a packed multi-mip RGBA16F cubemap (mip-outer, 6 WebGPU faces inner:
-// +X, -X, +Y, -Y, +Z, -Z) ready for `RhiPhysicalExecutor.createTexture`:
+// +X, -X, +Y, -Y, +Z, -Z) ready for `KernelAssetApi.createTexture`:
 //   - mips 0 .. specMaxMip: filtered-importance-sampled GGX specular radiance
 //     (roughness = mip / specMaxMip, using exact Hammersley + GGX math matching
 //     `@forgeax/engine-shader` `ibl-shared.wgsl`).
 //   - mip (specMaxMip + 1) = irrMip: solid-angle-weighted cosine diffuse irradiance
 //     E(N) / pi integrated over a band-limited cubemap mip (16x16 per face) so HDR
 //     sun discs never alias into speckles.
+
+/** Minimum logical width unit for CubeUV PMREM atlases (`width = 3 * max(cubeSize, 112)`). */
+export const PMREM_CUBE_UV_MIN_WIDTH_UNIT = 112;
+/** Default progressive GPU PMREM convolution cadence (2 cubemap faces per frame step). */
+export const PMREM_DEFAULT_FACES_PER_STEP = 2;
+
+/** Returns the canonical CubeUV PMREM atlas dimensions matching `ibl-pmrem.wgsl`. */
+export function pmremCubeUvExtent(cubeSize: number): {
+  readonly width: number;
+  readonly height: number;
+} {
+  const safeSize = Math.max(16, Math.floor(cubeSize));
+  return {
+    width: 3 * Math.max(safeSize, PMREM_CUBE_UV_MIN_WIDTH_UNIT),
+    height: 4 * safeSize,
+  };
+}
 
 const PI = Math.PI;
 const TWO_PI = Math.PI * 2;
@@ -48,15 +70,20 @@ export function float32ToHalf(val: number): number {
   f32Scratch[0] = clamped;
   const bits = u32Scratch[0] as number;
   const sign = (bits >>> 16) & 0x8000;
-  const exp = ((bits >>> 23) & 0xff) - 127 + 15;
+  let exp = ((bits >>> 23) & 0xff) - 127 + 15;
   let mant = bits & 0x007fffff;
   if (exp <= 0) {
     if (exp < -10) return sign;
     mant = (mant | 0x00800000) >>> (1 - exp);
     return sign | ((mant + 0x00001000) >>> 13);
   }
+  mant += 0x00001000;
+  if ((mant & 0x00800000) !== 0) {
+    mant = 0;
+    exp += 1;
+  }
   if (exp >= 31) return sign | 0x7bff;
-  return sign | (exp << 10) | ((mant + 0x00001000) >>> 13);
+  return sign | (exp << 10) | (mant >>> 13);
 }
 
 function sanitizeChannel(v: number): number {
@@ -90,16 +117,6 @@ function writeCubemapFaceDir(face: number, u: number, v: number, out: Float64Arr
     out[1] = -v;
     out[2] = -1;
   }
-}
-
-function radicalInverseVdC(bits: number): number {
-  let b = bits >>> 0;
-  b = ((b << 16) | (b >>> 16)) >>> 0;
-  b = (((b & 0x55555555) << 1) | ((b & 0xaaaaaaaa) >>> 1)) >>> 0;
-  b = (((b & 0x33333333) << 2) | ((b & 0xcccccccc) >>> 2)) >>> 0;
-  b = (((b & 0x0f0f0f0f) << 4) | ((b & 0xf0f0f0f0) >>> 4)) >>> 0;
-  b = (((b & 0x00ff00ff) << 8) | ((b & 0xff00ff00) >>> 8)) >>> 0;
-  return b * 2.3283064365386963e-10;
 }
 
 interface CubeMipLevel {
@@ -303,53 +320,68 @@ function accumulateLevelBilinear(
     (rgb[i11 + 2] as number) * w11;
 }
 
-function buildGgxSampleTable(
+function buildGgxPolarTable(
   roughness: number,
-  sampleCount: number,
+  nRings: number,
+  nPhi: number,
   baseSize: number,
   maxLod: number,
 ): GgxSampleTable {
+  // Cauchy-angle polar GGX quadrature (tan(theta_h) = a * tan(psi), psi in (0, atan(1/a))):
+  // spans the full [0, 90 deg] upper hemisphere without Hammersley heavy-tail truncation
+  // while placing 50% of radial rings inside the core lobe (theta_h <= atan(a)).
+  // Analytical GGX Jacobian: D(H) * (N.L) * sin(theta_L) dtheta_L = (2/pi) * sin(2*psi) * (N.L) dpsi.
   const saTexel = (4 * PI) / (6 * baseSize * baseSize);
-  const a = roughness * roughness;
-  const a2 = a * a;
-  const lxLocal = new Float32Array(sampleCount);
-  const lyLocal = new Float32Array(sampleCount);
-  const lzLocal = new Float32Array(sampleCount);
-  const l0Arr = new Int32Array(sampleCount);
-  const l1Arr = new Int32Array(sampleCount);
-  const w0Arr = new Float32Array(sampleCount);
-  const w1Arr = new Float32Array(sampleCount);
+  const a = Math.max(roughness * roughness, 1e-4);
+  const psiMax = Math.atan(1 / a);
+  const dPsi = psiMax / nRings;
+  const dPhi = TWO_PI / nPhi;
+  const totalSamples = nRings * nPhi;
+  const lxLocal = new Float32Array(totalSamples);
+  const lyLocal = new Float32Array(totalSamples);
+  const lzLocal = new Float32Array(totalSamples);
+  const l0Arr = new Int32Array(totalSamples);
+  const l1Arr = new Int32Array(totalSamples);
+  const w0Arr = new Float32Array(totalSamples);
+  const w1Arr = new Float32Array(totalSamples);
   let count = 0;
   let wSum = 0;
-  for (let i = 0; i < sampleCount; i++) {
-    const xi0 = i / sampleCount;
-    const xi1 = radicalInverseVdC(i);
-    const phi = TWO_PI * xi0;
-    const denom = Math.max(1 + (a2 - 1) * xi1, 1e-5);
-    const cosTheta = Math.sqrt(Math.max((1 - xi1) / denom, 0));
-    const nDotL = 2 * cosTheta * cosTheta - 1;
-    if (nDotL <= 0) continue;
-    const sinTheta = Math.sqrt(Math.max(1 - cosTheta * cosTheta, 0));
-    const twoCosSin = 2 * cosTheta * sinTheta;
-    lxLocal[count] = Math.cos(phi) * twoCosSin;
-    lyLocal[count] = Math.sin(phi) * twoCosSin;
-    lzLocal[count] = nDotL;
-    const f = (cosTheta * a2 - cosTheta) * cosTheta + 1;
-    const dGgx = a2 / Math.max(PI * f * f, 1e-7);
-    const pdf = dGgx * 0.25 + 1e-6;
-    const saSample = 1 / (sampleCount * pdf);
+  for (let r = 0; r < nRings; r++) {
+    const psi = (r + 0.5) * dPsi;
+    const tanPsi = Math.tan(psi);
+    const sec2Psi = 1 + tanPsi * tanPsi;
+    const tanH = a * tanPsi;
+    const t2 = tanH * tanH;
+    const inv = 1 / (1 + t2);
+    const nDotL = (1 - t2) * inv;
+    if (nDotL <= 1e-6) continue;
+    const sinL = 2 * tanH * inv;
+    const ringWeight = Math.sin(2 * psi) * nDotL;
+    const saSample = Math.max(dPhi * dPsi * (4 * a * a * tanPsi * sec2Psi) * inv * inv, 1e-9);
     const lod = Math.max(0, 0.5 * Math.log2(saSample / saTexel));
     const cLod = lod <= 0 ? 0 : lod >= maxLod ? maxLod : lod;
     const l0 = cLod | 0;
     const l1 = l0 < maxLod ? l0 + 1 : maxLod;
     const frac = cLod - l0;
-    const blend = l1 !== l0 && frac > 1e-4;
-    l0Arr[count] = l0;
-    l1Arr[count] = blend ? l1 : -1;
-    w0Arr[count] = blend ? nDotL * (1 - frac) : nDotL;
-    w1Arr[count] = blend ? nDotL * frac : 0;
-    wSum += nDotL;
-    count++;
+    const blend = l1 !== l0 && frac > 0.05 && frac < 0.95;
+    const pickL = !blend && frac >= 0.95 ? l1 : l0;
+    const rl0 = blend ? l0 : pickL;
+    const rl1 = blend ? l1 : -1;
+    const rw0 = blend ? ringWeight * (1 - frac) : ringWeight;
+    const rw1 = blend ? ringWeight * frac : 0;
+    const phiOff = (r & 1) !== 0 ? 0.5 * dPhi : 0;
+    for (let p = 0; p < nPhi; p++) {
+      const phi = p * dPhi + phiOff;
+      lxLocal[count] = Math.cos(phi) * sinL;
+      lyLocal[count] = Math.sin(phi) * sinL;
+      lzLocal[count] = nDotL;
+      l0Arr[count] = rl0;
+      l1Arr[count] = rl1;
+      w0Arr[count] = rw0;
+      w1Arr[count] = rw1;
+      wSum += ringWeight;
+      count++;
+    }
   }
   return {
     count,
@@ -372,23 +404,16 @@ function accumulateGgxTexel(
   nz: number,
   scratch: Float64Array,
 ): void {
-  let tx: number;
-  let ty: number;
-  let tz: number;
-  if (nz > -0.999 && nz < 0.999) {
-    const tInv = 1 / Math.sqrt(ny * ny + nx * nx);
-    tx = -ny * tInv;
-    ty = nx * tInv;
-    tz = 0;
-  } else {
-    const tInv = 1 / Math.sqrt(nz * nz + ny * ny);
-    tx = 0;
-    ty = -nz * tInv;
-    tz = ny * tInv;
-  }
-  const bx = ny * tz - nz * ty;
-  const by = nz * tx - nx * tz;
-  const bz = nx * ty - ny * tx;
+  // Duff et al. (2017) branchless orthonormal basis: smooth across +Z without pole flip.
+  const sign = nz >= 0 ? 1 : -1;
+  const k = -1 / (sign + nz);
+  const b = nx * ny * k;
+  const tx = 1 + sign * nx * nx * k;
+  const ty = sign * b;
+  const tz = -sign * nx;
+  const bx = b;
+  const by = sign + ny * ny * k;
+  const bz = -ny;
 
   scratch[3] = 0;
   scratch[4] = 0;
@@ -431,12 +456,13 @@ function convolveGgxMip(
   pyramid: readonly CubeMipLevel[],
   dstSize: number,
   roughness: number,
-  sampleCount: number,
+  nRings: number,
+  nPhi: number,
   dstHalf: Uint16Array,
   dstHalfOffset: number,
 ): void {
   const baseSize = (pyramid[0] as CubeMipLevel).size;
-  const table = buildGgxSampleTable(roughness, sampleCount, baseSize, pyramid.length - 1);
+  const table = buildGgxPolarTable(roughness, nRings, nPhi, baseSize, pyramid.length - 1);
   const invSize = 2 / dstSize;
   const faceHalfStride = dstSize * dstSize * 4;
   const scratch = new Float64Array(6);
@@ -466,58 +492,98 @@ function convolveGgxMip(
   }
 }
 
-function convolveDiffuseIrradianceMip(
-  sourceMip: CubeMipLevel,
-  dstSize: number,
-  dstHalf: Uint16Array,
-  dstHalfOffset: number,
-): void {
+interface PairedCubeSource {
+  readonly pairCount: number;
+  readonly dx: Float32Array;
+  readonly dy: Float32Array;
+  readonly dz: Float32Array;
+  readonly dw: Float32Array;
+  readonly posR: Float32Array;
+  readonly posG: Float32Array;
+  readonly posB: Float32Array;
+  readonly negR: Float32Array;
+  readonly negG: Float32Array;
+  readonly negB: Float32Array;
+}
+
+function buildPairedCubeSource(sourceMip: CubeMipLevel): PairedCubeSource {
   const srcSize = sourceMip.size;
   const srcRgb = sourceMip.rgb;
-  const srcTexels = 6 * srcSize * srcSize;
-  const srcDirsX = new Float32Array(srcTexels);
-  const srcDirsY = new Float32Array(srcTexels);
-  const srcDirsZ = new Float32Array(srcTexels);
-  const srcWeightedR = new Float32Array(srcTexels);
-  const srcWeightedG = new Float32Array(srcTexels);
-  const srcWeightedB = new Float32Array(srcTexels);
-  const srcSolidAngle = new Float32Array(srcTexels);
+  const faceStride = srcSize * srcSize * 3;
+  const pairCount = 3 * srcSize * srcSize;
+  const dx = new Float32Array(pairCount);
+  const dy = new Float32Array(pairCount);
+  const dz = new Float32Array(pairCount);
+  const dw = new Float32Array(pairCount);
+  const posR = new Float32Array(pairCount);
+  const posG = new Float32Array(pairCount);
+  const posB = new Float32Array(pairCount);
+  const negR = new Float32Array(pairCount);
+  const negG = new Float32Array(pairCount);
+  const negB = new Float32Array(pairCount);
   const dirScratch = new Float64Array(3);
-
   const invSrcSize = 2 / srcSize;
   let k = 0;
-  for (let face = 0; face < 6; face++) {
-    const fBase = face * srcSize * srcSize * 3;
+  // Pair (+X/-X), (+Y/-Y), (+Z/-Z) antipodal texels so only the positive-hemisphere entry runs.
+  for (let p = 0; p < 3; p++) {
+    const posFace = p * 2;
+    const negFace = posFace + 1;
+    const posBase = posFace * faceStride;
+    const negBase = negFace * faceStride;
     for (let y = 0; y < srcSize; y++) {
       const v = (y + 0.5) * invSrcSize - 1;
+      const negY = p === 1 ? y : srcSize - 1 - y;
       for (let x = 0; x < srcSize; x++) {
         const u = (x + 0.5) * invSrcSize - 1;
-        writeCubemapFaceDir(face, u, v, dirScratch);
-        const dx = dirScratch[0] as number;
-        const dy = dirScratch[1] as number;
-        const dz = dirScratch[2] as number;
-        const r2 = dx * dx + dy * dy + dz * dz;
+        const negX = p === 1 ? srcSize - 1 - x : x;
+        writeCubemapFaceDir(posFace, u, v, dirScratch);
+        const rx = dirScratch[0] as number;
+        const ry = dirScratch[1] as number;
+        const rz = dirScratch[2] as number;
+        const r2 = rx * rx + ry * ry + rz * rz;
         const invLen = 1 / Math.sqrt(r2);
-        const dw = invLen / r2;
-        const si = fBase + (y * srcSize + x) * 3;
-        srcDirsX[k] = dx * invLen;
-        srcDirsY[k] = dy * invLen;
-        srcDirsZ[k] = dz * invLen;
-        srcSolidAngle[k] = dw;
-        srcWeightedR[k] = (srcRgb[si] as number) * dw;
-        srcWeightedG[k] = (srcRgb[si + 1] as number) * dw;
-        srcWeightedB[k] = (srcRgb[si + 2] as number) * dw;
+        const solidAngle = invLen / r2;
+        const pi = posBase + (y * srcSize + x) * 3;
+        const ni = negBase + (negY * srcSize + negX) * 3;
+        dx[k] = rx * invLen;
+        dy[k] = ry * invLen;
+        dz[k] = rz * invLen;
+        dw[k] = solidAngle;
+        posR[k] = (srcRgb[pi] as number) * solidAngle;
+        posG[k] = (srcRgb[pi + 1] as number) * solidAngle;
+        posB[k] = (srcRgb[pi + 2] as number) * solidAngle;
+        negR[k] = (srcRgb[ni] as number) * solidAngle;
+        negG[k] = (srcRgb[ni + 1] as number) * solidAngle;
+        negB[k] = (srcRgb[ni + 2] as number) * solidAngle;
         k++;
       }
     }
   }
+  return { pairCount, dx, dy, dz, dw, posR, posG, posB, negR, negG, negB };
+}
 
+function convolveGgxSolidAngleMip(
+  source: PairedCubeSource,
+  dstSize: number,
+  roughness: number,
+  dstHalf: Uint16Array,
+  dstHalfOffset: number,
+): void {
+  const { pairCount, dx, dy, dz, dw, posR, posG, posB, negR, negG, negB } = source;
+  const a = roughness * roughness;
+  const a2 = a * a;
+  const isCosineOnly = a2 >= 0.999;
+  const k0 = a2 + 1;
+  const k1 = a2 - 1;
   const invDstSize = 2 / dstSize;
   const faceHalfStride = dstSize * dstSize * 4;
+  const dirScratch = new Float64Array(3);
+
   for (let face = 0; face < 6; face++) {
     const faceBase = dstHalfOffset + face * faceHalfStride;
     for (let y = 0; y < dstSize; y++) {
       const v = (y + 0.5) * invDstSize - 1;
+      const rowBase = faceBase + y * dstSize * 4;
       for (let x = 0; x < dstSize; x++) {
         const u = (x + 0.5) * invDstSize - 1;
         writeCubemapFaceDir(face, u, v, dirScratch);
@@ -533,19 +599,45 @@ function convolveDiffuseIrradianceMip(
         let sumG = 0;
         let sumB = 0;
         let normW = 0;
-        for (let i = 0; i < srcTexels; i++) {
-          const cosTheta =
-            nx * (srcDirsX[i] as number) +
-            ny * (srcDirsY[i] as number) +
-            nz * (srcDirsZ[i] as number);
-          if (cosTheta <= 0) continue;
-          sumR += (srcWeightedR[i] as number) * cosTheta;
-          sumG += (srcWeightedG[i] as number) * cosTheta;
-          sumB += (srcWeightedB[i] as number) * cosTheta;
-          normW += (srcSolidAngle[i] as number) * cosTheta;
+        if (isCosineOnly) {
+          for (let i = 0; i < pairCount; i++) {
+            const dot = nx * (dx[i] as number) + ny * (dy[i] as number) + nz * (dz[i] as number);
+            if (dot >= 0) {
+              sumR += (posR[i] as number) * dot;
+              sumG += (posG[i] as number) * dot;
+              sumB += (posB[i] as number) * dot;
+              normW += (dw[i] as number) * dot;
+            } else {
+              const nd = -dot;
+              sumR += (negR[i] as number) * nd;
+              sumG += (negG[i] as number) * nd;
+              sumB += (negB[i] as number) * nd;
+              normW += (dw[i] as number) * nd;
+            }
+          }
+        } else {
+          for (let i = 0; i < pairCount; i++) {
+            const dot = nx * (dx[i] as number) + ny * (dy[i] as number) + nz * (dz[i] as number);
+            if (dot >= 0) {
+              const d = k0 + k1 * dot;
+              const w = dot / (d * d);
+              sumR += (posR[i] as number) * w;
+              sumG += (posG[i] as number) * w;
+              sumB += (posB[i] as number) * w;
+              normW += (dw[i] as number) * w;
+            } else {
+              const nd = -dot;
+              const d = k0 + k1 * nd;
+              const w = nd / (d * d);
+              sumR += (negR[i] as number) * w;
+              sumG += (negG[i] as number) * w;
+              sumB += (negB[i] as number) * w;
+              normW += (dw[i] as number) * w;
+            }
+          }
         }
         const invNorm = normW > 1e-6 ? 1 / normW : 0;
-        const di = faceBase + (y * dstSize + x) * 4;
+        const di = rowBase + x * 4;
         dstHalf[di] = float32ToHalf(sumR * invNorm);
         dstHalf[di + 1] = float32ToHalf(sumG * invNorm);
         dstHalf[di + 2] = float32ToHalf(sumB * invNorm);
@@ -561,6 +653,17 @@ export interface PrefilteredEnvCubemapResult {
   readonly data: Uint8Array;
 }
 
+/** Computes the exact power-of-two base face size and PMREM mip count (`>= 4`). */
+export function computeEnvPmremMipCount(faceSize: number): {
+  readonly faceSize: number;
+  readonly mipCount: number;
+} {
+  const dim = Math.max(4, 1 << Math.floor(Math.log2(Math.max(4, Math.floor(faceSize)))));
+  const maxFullMips = Math.floor(Math.log2(dim)) + 1;
+  const mipCount = dim >= 16 ? Math.max(3, maxFullMips - 2) : Math.max(2, maxFullMips);
+  return { faceSize: dim, mipCount };
+}
+
 function prefilterSanitizedCubemapRgb(
   baseRgb: Float32Array,
   dim: number,
@@ -568,7 +671,8 @@ function prefilterSanitizedCubemapRgb(
   const pyramid = buildBoxPyramid(baseRgb, dim);
 
   // Stop at 4x4 for the coarsest mip (diffuse irradiance) when dim >= 16,
-  // or allow 2x2 for tiny test cubemaps.
+  // or allow 2x2 for tiny test cubemaps. Keeping irrMip >= 4x4 prevents
+  // hemisphere over-smoothing on diffuse surfaces.
   const maxFullMips = Math.floor(Math.log2(dim)) + 1;
   const mipCount = dim >= 16 ? Math.max(3, maxFullMips - 2) : Math.max(2, maxFullMips);
   const specMaxMip = mipCount - 2;
@@ -597,26 +701,45 @@ function prefilterSanitizedCubemapRgb(
     outU16[di + 3] = 0x3c00;
   }
 
-  // Specular GGX mips 1 .. specMaxMip.
-  for (let m = 1; m <= specMaxMip; m++) {
-    const mSize = mipSizes[m] as number;
-    const roughness = specMaxMip > 0 ? m / specMaxMip : 1;
-    const samples = m === 1 && mSize >= 64 ? 16 : m === 1 ? 32 : 64;
-    convolveGgxMip(pyramid, mSize, roughness, samples, outU16, mipOffsets[m] as number);
-  }
-
-  // Diffuse irradiance mip (irrMip): integrate from band-limited ~16x16 box mip.
-  let irrSrc = pyramid[pyramid.length - 1] as CubeMipLevel;
+  // Band-limited ~16x16 paired source shared by rough specular mips (r >= 0.45) and diffuse irradiance.
+  let pairedSrcMip = pyramid[pyramid.length - 1] as CubeMipLevel;
   for (let i = 0; i < pyramid.length; i++) {
     const lvl = pyramid[i] as CubeMipLevel;
     if (lvl.size <= 16) {
-      irrSrc = lvl;
+      pairedSrcMip = lvl;
       break;
     }
   }
-  convolveDiffuseIrradianceMip(
-    irrSrc,
+  const pairedSource = buildPairedCubeSource(pairedSrcMip);
+
+  // Specular GGX mips 1 .. specMaxMip:
+  // Exact inverse of UE 5.8.1 ComputeReflectionCaptureMipFromRoughness quadratic curve
+  // t = r * (1.7 - 0.7 * r) used in shaders.ts:
+  //   r(t) = (1.7 - sqrt(2.89 - 2.8 * t)) / 1.4
+  // - Sharp mips (r < 0.30): Cauchy-angle polar GGX quadrature covering full [0, 90 deg] tail.
+  // - Mid/rough mips (r >= 0.30): deterministic paired solid-angle GGX integration over 16x16 source.
+  for (let m = 1; m <= specMaxMip; m++) {
+    const mSize = mipSizes[m] as number;
+    const t = specMaxMip > 0 ? m / specMaxMip : 1;
+    // Exact inverse of UE 5.8.1 ComputeReflectionCaptureMipFromRoughness t = r * (1.7 - 0.7 * r):
+    //   r(t) = (1.7 - sqrt(2.89 - 2.8 * t)) / 1.4
+    // At dim=128 (specMaxMip=4): r_mip = [0.000, 0.157, 0.343, 0.579, 1.000].
+    // At dim=256 (specMaxMip=5): r_mip = [0.000, 0.124, 0.264, 0.427, 0.635, 1.000].
+    const roughness = t >= 1 ? 1 : (1.7 - Math.sqrt(Math.max(2.89 - 2.8 * t, 0))) / 1.4;
+    if (roughness >= 0.3) {
+      convolveGgxSolidAngleMip(pairedSource, mSize, roughness, outU16, mipOffsets[m] as number);
+    } else {
+      const nRings = roughness < 0.15 ? 10 : 12;
+      const nPhi = 12;
+      convolveGgxMip(pyramid, mSize, roughness, nRings, nPhi, outU16, mipOffsets[m] as number);
+    }
+  }
+
+  // Diffuse irradiance mip (irrMip): cosine-weighted hemisphere integral (roughness = 1.0).
+  convolveGgxSolidAngleMip(
+    pairedSource,
     mipSizes[irrMip] as number,
+    1.0,
     outU16,
     mipOffsets[irrMip] as number,
   );
@@ -646,7 +769,7 @@ export function prefilterEnvironmentCubemapRgb32f(
  *   - mip (mipCount - 1): cosine-weighted Lambertian diffuse irradiance E(N) / pi
  *
  * Output bytes are ordered mip-outer, 6 WebGPU faces inner (`+X, -X, +Y, -Y, +Z, -Z`),
- * matching `RhiPhysicalExecutor.createTexture(..., initialBytes)` with `generateMips: false`.
+ * matching `KernelAssetApi.createTexture(..., initialBytes)` with `generateMips: false`.
  */
 export function prefilterEnvironmentCubemapRgba16f(
   baseRgba16fBytes: Uint8Array | Uint16Array,

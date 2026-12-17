@@ -20,8 +20,8 @@ struct GBufferOutput {
 #endif
 };
 
-fn encodeStandardReceiverContext(reflection : u32, probeRow : u32, receiveShadows : bool) -> u32 {
-  return (reflection << 24u) | select(STANDARD_GBUFFER_NO_RECEIVE_BIT, 0u, receiveShadows) | probeRow;
+fn encodeStandardReceiverContext(reflection : u32, receiveShadows : bool) -> u32 {
+  return (reflection << 24u) | select(STANDARD_GBUFFER_NO_RECEIVE_BIT, 0u, receiveShadows);
 }
 
 fn encodeStandardSubsurfaceRadius(subsurface : vec4<f32>) -> u32 {
@@ -47,7 +47,7 @@ fn compactSubsurfaceCustomData(subsurface : vec4<f32>, profiles : array<vec4<u32
 
 fn encodeStandardGBuffer(normal : vec3<f32>, receiverNormal : vec3<f32>, roughness : f32, albedo : vec3<f32>,
   metallic : f32, dielectricSpecular : vec4<f32>, occlusion : f32, emissive : vec3<f32>,
-  opacity : f32, reflection : u32, probeRow : u32, receiveShadows : bool, receiverChannels : u32, subsurface : vec4<f32>, useDirectDfgLut : bool, diffuseTransmission : vec4<f32>) -> GBufferOutput {
+  opacity : f32, reflection : u32, receiveShadows : bool, receiverChannels : u32, subsurface : vec4<f32>, useDirectDfgLut : bool, diffuseTransmission : vec4<f32>) -> GBufferOutput {
   var output : GBufferOutput;
   output.scene_color = vec4<f32>(emissive, opacity);
   output.receiver_geometry = vec2<u32>(encodeStandardReceiverNormal(receiverNormal), receiverChannels);
@@ -66,7 +66,7 @@ fn encodeStandardGBuffer(normal : vec3<f32>, receiverNormal : vec3<f32>, roughne
     select(0u, STANDARD_GBUFFER_SCREEN_TRACE_BACKFACE_DIFFUSE_BIT, hasDiffuseTransmission || subsurfaceActive) |
     select(0u, transmissionFactor << STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_SHIFT, transmits);
   let customData = select(subsurfaceProfile, encodeStandardDiffuseTransmission(diffuseTransmission, false), transmits);
-  output.lighting_context = vec2<u32>(encodeStandardReceiverContext(reflection, probeRow, receiveShadows), customData);
+  output.lighting_context = vec2<u32>(encodeStandardReceiverContext(reflection, receiveShadows), customData);
   output.scene_temporal = vec4<f32>(0.0, 0.0, -1.0, 1.0);
   return output;
 }

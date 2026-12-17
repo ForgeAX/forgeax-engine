@@ -9,7 +9,7 @@ const createServer = vi.hoisted(() => vi.fn());
 vi.mock('../host.js', () => ({ createViteConfig }));
 vi.mock('vite', () => ({ createServer }));
 
-import { runBrowserPreviewHost } from '../tools/browser-host.js';
+import { runBrowserResourcePreviewHost } from '../tools/browser-host.js';
 
 const temporaryRoots: string[] = [];
 
@@ -41,7 +41,7 @@ describe('Browser Host cancellation', () => {
       return {};
     });
     const controller = new AbortController();
-    const pending = runBrowserPreviewHost(
+    const pending = runBrowserResourcePreviewHost(
       root,
       {
         backend: 'webgpu',
@@ -54,6 +54,7 @@ describe('Browser Host cancellation', () => {
       { revision: 0, digest: 'sha256:abort' },
       'abort:run',
       controller.signal,
+      { kind: 'mesh', guid: 'mesh-abort', size: 64 },
     );
     await configurationReady;
     controller.abort(new Error('test cancellation'));

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { type BakeOptions, bakeMaps } from '../bake';
 import { MATERIAL_ID_PALETTE } from '../compute/bake-ts';
 import { model } from '../model';
-import { bakeTrimSheet, trimSheet } from '../trim';
+import { bakeTrimSheet, trimSheet } from './helpers/trim';
 
 const COLORS = [
   [1, 0, 0],

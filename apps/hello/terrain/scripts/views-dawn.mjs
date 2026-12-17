@@ -2,7 +2,6 @@ import { encodePng } from '@forgeax/engine-image/png';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { RhiError } from '@forgeax/engine-rhi';
 import { quat } from '@forgeax/engine-math';
 import {
   Camera,
@@ -12,8 +11,7 @@ import {
   perspective,
   querySubmittedTerrainHeight,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
 
@@ -27,23 +25,19 @@ const renderValue = (result) => {
 let reject = false;
 const renderPath = process.env.TERRAIN_VIEWS_RENDER_PATH ?? 'forward';
 assert(['forward', 'deferred'].includes(renderPath));
-const recorder = attachRecorder(webgpu).unwrap();
+const recording = kernelDeviceRecorder();
 const h = await terrainHarness({
   width: 960,
   height: 540,
   backendArgs: ['backend=metal'],
   appOptions: {
-    rhi: recorder.backend.rhi,
+    gpuDeviceObserver: recording.observer,
     standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath },
-    rhiInstrumentation: {
+    deviceFaults: {
       beforeSubmit() {
         if (reject) {
           reject = false;
-          return new RhiError({
-            code: 'webgpu-runtime-error',
-            expected: 'terrain views one-shot submit rejection',
-            hint: 'retry the same real view submission',
-          });
+          return { code: 'webgpu-runtime-error', hint: 'retry the same real view submission' };
         }
       },
     },
@@ -106,10 +100,10 @@ try {
     rightHeight,
     inspection: h.app.renderer.inspect(),
   });
-  const pending = recorder.captureFrame();
-  (await recorder.frameBoundary()).unwrap();
+  const pending = recording.recorder.captureFrame();
+  (await recording.recorder.frameBoundary()).unwrap();
   await h.frame();
-  (await recorder.frameBoundary()).unwrap();
+  (await recording.recorder.frameBoundary()).unwrap();
   const tape = (await pending).unwrap();
   writeFileSync(resolve(dir, 'two-view.rhitape'), tape.bytes);
   const model = buildFrameModel(decodeTape(tape.bytes).unwrap());
@@ -305,10 +299,10 @@ try {
     h.app.world.set(h.subjects.terrain, Terrain, { forcedLod: 2 }).unwrap();
     await h.frame();
     h.app.world.set(h.subjects.terrain, Terrain, { forcedLod: 0 }).unwrap();
-    const pending = recorder.captureFrame();
-    (await recorder.frameBoundary()).unwrap();
+    const pending = recording.recorder.captureFrame();
+    (await recording.recorder.frameBoundary()).unwrap();
     await h.frame();
-    (await recorder.frameBoundary()).unwrap();
+    (await recording.recorder.frameBoundary()).unwrap();
     const artifact = (await pending).unwrap();
     writeFileSync(resolve(dir, `${name}.rhitape`), artifact.bytes);
     const frame = buildFrameModel(decodeTape(artifact.bytes).unwrap());
@@ -416,6 +410,6 @@ try {
   throw error;
 } finally {
   await h.dispose();
-  (await recorder.dispose()).unwrap();
+  await recording.dispose();
 }
 process.exit(0);

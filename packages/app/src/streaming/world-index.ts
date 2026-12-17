@@ -1,255 +1,123 @@
-import { AssetGuid } from '@forgeax/engine-pack/guid';
-
-export interface StreamingBounds {
-  readonly minX: number;
-  readonly minZ: number;
-  readonly maxX: number;
-  readonly maxZ: number;
+/** Axis-aligned world-space bounds in meters. */
+export interface WorldBounds {
+  readonly min: readonly [number, number, number];
+  readonly max: readonly [number, number, number];
 }
 
-export interface StreamingCell {
-  readonly key: string;
-  readonly scene: string;
-  readonly bounds: StreamingBounds;
-  readonly role: 'visual' | 'collision' | 'combined';
-  readonly layer?: string;
-  readonly replacement?: {
-    readonly group: string;
-    readonly role: 'proxy' | 'detail';
-  };
+const KEY_BIAS = 65536;
+const KEY_SPAN = KEY_BIAS * 2;
+
+interface IndexLevel {
+  readonly size: number;
+  readonly buckets: Map<number, number[]>;
 }
 
-export interface StreamingGrid {
-  readonly cellSize: number;
-  readonly pageSize: number;
-  readonly originX?: number;
-  readonly originZ?: number;
-}
+/**
+ * Multiscale spatial index over cell bounds.
+ *
+ * Each item lives in one bucket of the level whose bucket size is the first power-of-two multiple
+ * of `baseSize` that covers the item's longest edge, keyed by the item's center. A query therefore
+ * widens its range by half a bucket per level and never visits an item twice. A level whose bucket
+ * range is larger than its occupied bucket count is scanned by occupancy instead, so a query costs
+ * at most the smaller of the two per level.
+ */
+export class WorldIndex {
+  private readonly levels: IndexLevel[] = [];
+  /** Items whose bucket coordinates do not fit a key, and items with unbounded extent. */
+  private readonly unkeyed: number[] = [];
+  private readonly baseSize: number;
 
-export type WorldStreamingErrorCode = 'invalid-index' | 'invalid-source' | 'level-failed';
-
-export class WorldStreamingError extends Error {
-  constructor(
-    readonly code: WorldStreamingErrorCode,
-    readonly detail: { readonly subject: string; readonly reason: string },
-    cause?: unknown,
-  ) {
-    super(`World streaming: ${detail.subject}: ${detail.reason}`, { cause });
-    this.name = 'WorldStreamingError';
-  }
-}
-
-interface GridRect {
-  readonly left: number;
-  readonly right: number;
-  readonly top: number;
-  readonly bottom: number;
-}
-
-interface ReplacementGroup {
-  readonly proxy: StreamingCell[];
-  readonly detail: StreamingCell[];
-  readonly layer: string | undefined;
-}
-
-type IndexPage = Map<string, StreamingCell[]>;
-
-const gridKey = (x: number, z: number) => `${x}/${z}`;
-
-export const squaredDistance = (x: number, z: number, bounds: StreamingBounds): number => {
-  const dx = Math.max(bounds.minX - x, x - bounds.maxX, 0);
-  const dz = Math.max(bounds.minZ - z, z - bounds.maxZ, 0);
-  return dx * dx + dz * dz;
-};
-
-function validation(subject: string, reason: string): WorldStreamingError {
-  return new WorldStreamingError('invalid-index', { subject, reason });
-}
-
-function validBounds(bounds: StreamingBounds): boolean {
-  return (
-    [bounds.minX, bounds.minZ, bounds.maxX, bounds.maxZ].every(Number.isFinite) &&
-    bounds.minX <= bounds.maxX &&
-    bounds.minZ <= bounds.maxZ
-  );
-}
-
-/** Scene metadata alone is enough to build the directory. The index owns no asset grants. */
-export class RuntimeStreamingIndex {
-  readonly groups = new Map<string, ReplacementGroup>();
-  private readonly pages = new Map<string, IndexPage>();
-  private readonly pendingPages = new Map<string, IndexPage>();
-  private readonly build: Generator<void>;
-  private directoryComplete = false;
-  private indexedCells = 0;
-  private extent: GridRect | undefined;
-
-  constructor(
-    cells: Iterable<StreamingCell | undefined>,
-    private readonly grid: StreamingGrid,
-  ) {
-    if (
-      !Number.isFinite(grid.cellSize) ||
-      grid.cellSize <= 0 ||
-      !Number.isSafeInteger(grid.pageSize) ||
-      grid.pageSize <= 0 ||
-      !Number.isFinite(grid.originX ?? 0) ||
-      !Number.isFinite(grid.originZ ?? 0)
-    )
-      throw validation('grid', 'positive cell and page sizes and finite origin required');
-    this.build = this.collect(cells);
-  }
-
-  advance(units: number): void {
-    for (let remaining = units; remaining > 0; remaining--) {
-      if (this.build.next().done) return;
+  constructor(bounds: readonly WorldBounds[], baseSize?: number) {
+    let smallest = Number.POSITIVE_INFINITY;
+    for (const b of bounds) {
+      const edge = longestEdge(b);
+      if (edge > 0 && edge < smallest) smallest = edge;
     }
+    this.baseSize =
+      baseSize !== undefined && baseSize > 0 ? baseSize : Number.isFinite(smallest) ? smallest : 1;
+    for (let item = 0; item < bounds.length; item++) this.insert(item, bounds[item] as WorldBounds);
   }
 
-  inspect() {
-    return {
-      cells: this.indexedCells,
-      pages: this.pages.size,
-      pendingPages: this.pendingPages.size,
-      directoryComplete: this.directoryComplete,
-    };
+  private insert(item: number, b: WorldBounds): void {
+    const edge = longestEdge(b);
+    if (!Number.isFinite(edge)) {
+      this.unkeyed.push(item);
+      return;
+    }
+    const level = Math.max(0, Math.ceil(Math.log2(Math.max(edge, this.baseSize) / this.baseSize)));
+    while (this.levels.length <= level) {
+      this.levels.push({ size: this.baseSize * 2 ** this.levels.length, buckets: new Map() });
+    }
+    const { size, buckets } = this.levels[level] as IndexLevel;
+    const key = bucketKey(
+      Math.floor((b.min[0] + b.max[0]) / 2 / size),
+      Math.floor((b.min[1] + b.max[1]) / 2 / size),
+      Math.floor((b.min[2] + b.max[2]) / 2 / size),
+    );
+    if (key === undefined) {
+      this.unkeyed.push(item);
+      return;
+    }
+    const bucket = buckets.get(key);
+    if (bucket === undefined) buckets.set(key, [item]);
+    else bucket.push(item);
   }
 
-  private rectangle(bounds: StreamingBounds): GridRect {
-    const { cellSize, originX = 0, originZ = 0 } = this.grid;
-    return {
-      left: Math.floor((bounds.minX - originX) / cellSize),
-      right: Math.floor((bounds.maxX - originX) / cellSize),
-      top: Math.floor((bounds.minZ - originZ) / cellSize),
-      bottom: Math.floor((bounds.maxZ - originZ) / cellSize),
-    };
-  }
-
-  private pageKey(x: number, z: number): string {
-    return gridKey(Math.floor(x / this.grid.pageSize), Math.floor(z / this.grid.pageSize));
-  }
-
-  private *collect(cells: Iterable<StreamingCell | undefined>): Generator<void> {
-    const keys = new Set<string>();
-    for (const value of cells) {
-      if (value === undefined) {
-        yield;
+  /**
+   * Visits every item whose bounds may lie within `radius` of `point`. Items farther away can be
+   * visited too; the caller measures the exact distance.
+   */
+  query(
+    point: readonly [number, number, number],
+    radius: number,
+    visit: (item: number) => void,
+  ): void {
+    for (const item of this.unkeyed) visit(item);
+    for (const { size, buckets } of this.levels) {
+      if (buckets.size === 0) continue;
+      const reach = radius + size / 2;
+      const x0 = Math.floor((point[0] - reach) / size);
+      const x1 = Math.floor((point[0] + reach) / size);
+      const y0 = Math.floor((point[1] - reach) / size);
+      const y1 = Math.floor((point[1] + reach) / size);
+      const z0 = Math.floor((point[2] - reach) / size);
+      const z1 = Math.floor((point[2] + reach) / size);
+      const range = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1);
+      if (!(range <= buckets.size)) {
+        for (const bucket of buckets.values()) for (const item of bucket) visit(item);
         continue;
       }
-      const cell = this.addCell(value, keys);
-      const rect = this.rectangle(cell.bounds);
-      this.extend(rect, cell.key);
-      for (let z = rect.top; z <= rect.bottom; z++) {
-        for (let x = rect.left; x <= rect.right; x++) {
-          this.addToBucket(x, z, cell);
-          yield;
+      for (let x = x0; x <= x1; x++) {
+        for (let y = y0; y <= y1; y++) {
+          for (let z = z0; z <= z1; z++) {
+            const key = bucketKey(x, y, z);
+            const bucket = key === undefined ? undefined : buckets.get(key);
+            if (bucket !== undefined) for (const item of bucket) visit(item);
+          }
         }
       }
     }
-    for (const [key, { proxy, detail }] of this.groups) {
-      if (proxy.length !== 1 || detail.length === 0)
-        throw validation(key, 'replacement group requires one proxy and at least one detail Cell');
-      yield;
-    }
-    this.directoryComplete = true;
-    for (const [key, page] of this.pendingPages) {
-      this.pages.set(key, page);
-      this.pendingPages.delete(key);
-      yield;
-    }
   }
+}
 
-  private addCell(value: StreamingCell, keys: Set<string>): StreamingCell {
-    if (value.key.length === 0 || keys.has(value.key))
-      throw validation(value.key, 'duplicate or empty Cell key');
-    if (!validBounds(value.bounds)) throw validation(value.key, 'invalid bounds');
-    if (!AssetGuid.parse(value.scene).ok) throw validation(value.key, 'invalid Scene GUID');
-    const cell = { ...value, bounds: { ...value.bounds } };
-    if (value.replacement !== undefined) {
-      const { group, role } = value.replacement;
-      if (cell.role !== 'visual' || group.length === 0)
-        throw validation(cell.key, 'replacement groups contain visual Cells');
-      let record = this.groups.get(group);
-      if (record === undefined) {
-        record = { proxy: [], detail: [], layer: cell.layer };
-        this.groups.set(group, record);
-      }
-      if (record.layer !== cell.layer)
-        throw validation(group, 'replacement members require the same semantic layer');
-      record[role].push(cell);
-    }
-    keys.add(cell.key);
-    this.indexedCells++;
-    return cell;
-  }
+function longestEdge(b: WorldBounds): number {
+  return Math.max(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]);
+}
 
-  private extend(rect: GridRect, key: string): void {
-    const { left, right, top, bottom } = rect;
-    if (![left, right, top, bottom].every(Number.isSafeInteger))
-      throw validation(key, 'bounds exceed grid coordinates');
-    if ((right - left + 1) * (bottom - top + 1) > 4096)
-      throw validation(key, 'Cell spans over 4096 buckets, use a coarser grid');
-    const previous = this.extent;
-    this.extent =
-      previous === undefined
-        ? rect
-        : {
-            left: Math.min(previous.left, left),
-            right: Math.max(previous.right, right),
-            top: Math.min(previous.top, top),
-            bottom: Math.max(previous.bottom, bottom),
-          };
+function bucketKey(x: number, y: number, z: number): number | undefined {
+  const bx = x + KEY_BIAS;
+  const by = y + KEY_BIAS;
+  const bz = z + KEY_BIAS;
+  if (!(bx >= 0 && bx < KEY_SPAN && by >= 0 && by < KEY_SPAN && bz >= 0 && bz < KEY_SPAN)) {
+    return undefined;
   }
+  return (bx * KEY_SPAN + by) * KEY_SPAN + bz;
+}
 
-  private addToBucket(x: number, z: number, cell: StreamingCell): void {
-    const pageKey = this.pageKey(x, z);
-    let page = this.pendingPages.get(pageKey);
-    if (page === undefined) {
-      page = new Map();
-      this.pendingPages.set(pageKey, page);
-    }
-    const key = gridKey(x, z);
-    const bucket = page.get(key);
-    if (bucket === undefined) page.set(key, [cell]);
-    else bucket.push(cell);
-  }
-
-  /** undefined means at least one required page is still unproven. */
-  *query(
-    x: number,
-    z: number,
-    radius: number,
-  ): Generator<void, Map<string, StreamingCell> | undefined> {
-    if (!this.directoryComplete) return undefined;
-    const selected = new Map<string, StreamingCell>();
-    const extent = this.extent;
-    if (extent === undefined) return selected;
-    const rect = this.rectangle({
-      minX: x - radius,
-      minZ: z - radius,
-      maxX: x + radius,
-      maxZ: z + radius,
-    });
-    for (
-      let iz = Math.max(rect.top, extent.top);
-      iz <= Math.min(rect.bottom, extent.bottom);
-      iz++
-    ) {
-      for (
-        let ix = Math.max(rect.left, extent.left);
-        ix <= Math.min(rect.right, extent.right);
-        ix++
-      ) {
-        const pageKey = this.pageKey(ix, iz);
-        if (this.pendingPages.has(pageKey)) return undefined;
-        const bucket = this.pages.get(pageKey)?.get(gridKey(ix, iz));
-        for (const cell of bucket ?? []) {
-          if (squaredDistance(x, z, cell.bounds) <= radius * radius) selected.set(cell.key, cell);
-          yield;
-        }
-        yield;
-      }
-    }
-    return selected;
-  }
+/** Distance from a point to the nearest point of the bounds; zero inside. */
+export function distanceToBounds(point: readonly [number, number, number], b: WorldBounds): number {
+  const dx = Math.max(b.min[0] - point[0], 0, point[0] - b.max[0]);
+  const dy = Math.max(b.min[1] - point[1], 0, point[1] - b.max[1]);
+  const dz = Math.max(b.min[2] - point[2], 0, point[2] - b.max[2]);
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }

@@ -257,7 +257,7 @@ async function recordDemo(demo) {
   // 1. dawn-node GPU setup
   let create, globals;
   try {
-    ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+    ({ create, globals } = await import('upstream-webgpu'));
   } catch (err) {
     console.error(`  SKIP - dawn.node import failed: ${err.message}`);
     return null;

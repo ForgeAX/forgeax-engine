@@ -1,26 +1,34 @@
-import type { GameHost, GameSave } from '@forgeax/engine/app';
-import { AUDIO_ENGINE_RESOURCE_KEY } from '@forgeax/engine/audio';
+import { defineGameSaveFormat, type GameChannelPublisher, type GameHost } from '@forgeax/engine/app';
+import { AUDIO_ENGINE_RESOURCE_KEY, type SoundCuePlayer } from '@forgeax/engine/audio';
 import { FixedTime, type EntityHandle, type World } from '@forgeax/engine/ecs';
 import { Transform } from '@forgeax/engine/scene';
-import { CHECKPOINT_CHANNEL, type Game3dPlayerService } from '../shared/player-protocol.ts';
+import type { Game3dPlayerService, PlayerHudCommand, PlayerHudState } from '../shared/player-protocol.ts';
 
 const slot = 'checkpoint';
 
-type Checkpoint = {
-  position: readonly [number, number, number];
-  view: { yaw: number; pitch: number };
-};
-
-function readCheckpoint(save: GameSave): Checkpoint | undefined {
-  const data = save.data;
-  if (save.version !== 1 || data === null || typeof data !== 'object' || Array.isArray(data))
-    return undefined;
-  const { x, y, z, yaw, pitch } = data;
-  if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number' ||
-      typeof yaw !== 'number' || typeof pitch !== 'number') return undefined;
-  if (![x, y, z, yaw, pitch].every(Number.isFinite)) return undefined;
-  return { position: [x, y, z], view: { yaw, pitch } };
+interface Checkpoint {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly yaw: number;
+  readonly pitch: number;
 }
+
+/**
+ * The checkpoint's stored shape. To change it, raise `version`, describe the new
+ * shape and add `migrations: { 1: (old) => ... }` so existing saves still load.
+ */
+const CheckpointSave = defineGameSaveFormat<Checkpoint>({
+  version: 1,
+  schema: {
+    type: 'object',
+    required: ['x', 'y', 'z', 'yaw', 'pitch'],
+    properties: {
+      x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' },
+      yaw: { type: 'number' }, pitch: { type: 'number' },
+    },
+  },
+});
 
 /** The game owns checkpoint semantics, including when a live physics body can be moved. */
 export async function* installCheckpoint(
@@ -28,39 +36,30 @@ export async function* installCheckpoint(
   host: GameHost,
   player: Game3dPlayerService,
   musicGuid: string,
-  chimeGuid: string,
+  confirm: SoundCuePlayer | undefined,
+  hud: GameChannelPublisher<PlayerHudState, PlayerHudCommand> | undefined,
+  report: (status: string) => void,
 ): AsyncGenerator<() => void, () => void, void> {
-  const { port, assets, saves } = host;
+  const { assets, saves } = host;
   const audio = world.hasResource(AUDIO_ENGINE_RESOURCE_KEY) ? world.getResource(AUDIO_ENGINE_RESOURCE_KEY) : undefined;
-  let chime: (() => void) | undefined;
   if (audio !== undefined) {
-    const [music, feedback] = (await assets.loadMany([musicGuid, chimeGuid], 'audio')).unwrap();
-    yield () => {
-      const feedbackRelease = assets.release(feedback);
-      const musicRelease = assets.release(music);
-      feedbackRelease.unwrap();
-      musicRelease.unwrap();
-    };
+    const [music] = (await assets.loadMany([musicGuid], 'audio')).unwrap();
+    yield () => assets.release(music).unwrap();
     let musicVoice: EntityHandle | undefined;
     yield () => {
       if (musicVoice !== undefined) {
         audio.stop(musicVoice);
         world.despawn(musicVoice).unwrap();
       }
-      audio.stop(player.entity);
     };
     musicVoice = world.spawn().unwrap();
     audio.play(musicVoice, assets, music, { loop: true, volume: 0.16, spatialBlend: 0, bus: 'music' });
-    chime = () => audio.play(player.entity, assets, feedback, {
-      loop: false, volume: 0.55, spatialBlend: 0, bus: 'sfx',
-    });
   }
-  const report = (message: string) => port?.postMessage({ channel: CHECKPOINT_CHANNEL, status: message });
-  const saved = await saves?.read(slot);
-  let checkpoint = saved?.ok && saved.value !== null ? readCheckpoint(saved.value) : undefined;
-  const initialStatus = saves === undefined ? 'Saving unavailable' :
-    saved?.ok === false ? 'Could not read checkpoint' :
-    saved?.ok && saved.value && !checkpoint ? 'Unsupported checkpoint' : 'No checkpoint';
+  const saved = saves === undefined ? undefined : await CheckpointSave.read(saves, slot);
+  let checkpoint = saved?.ok ? saved.value ?? undefined : undefined;
+  const initialStatus = saved === undefined ? 'Saving unavailable' :
+    saved.ok ? 'No checkpoint' :
+    saved.error.code === 'storage-unavailable' ? 'Could not read checkpoint' : 'Unsupported checkpoint';
   if (checkpoint === undefined) report(initialStatus);
   let active = true;
   let saving = false;
@@ -69,26 +68,23 @@ export async function* installCheckpoint(
     saving = true;
     const [x, y, z] = world.get(player.entity, Transform).unwrap().pos;
     const { yaw, pitch } = player.readLook();
-    const result = await saves.write(slot, { version: 1, data: { x: x!, y: y!, z: z!, yaw, pitch } });
+    const result = await CheckpointSave.write(saves, slot, { x: x!, y: y!, z: z!, yaw, pitch });
     saving = false;
     if (!active) return;
     report(result.ok ? 'Checkpoint saved' : 'Could not save checkpoint');
-    if (result.ok) chime?.();
+    if (result.ok) confirm?.play();
   };
-  const receive = (event: MessageEvent) => {
-    if (event.data?.channel === CHECKPOINT_CHANNEL && event.data.command === 'save') void save();
-  };
-  port?.addEventListener('message', receive);
+  const releaseCommand = hud?.onCommand(() => void save());
   yield () => {
     active = false;
-    port?.removeEventListener('message', receive);
+    releaseCommand?.();
   };
   return () => {
     if (checkpoint === undefined || world.getResource(FixedTime).tick === 0) return;
     const resume = checkpoint;
     checkpoint = undefined;
-    player.teleport(resume.position);
-    player.setLook(resume.view);
+    player.teleport([resume.x, resume.y, resume.z]);
+    player.setLook({ yaw: resume.yaw, pitch: resume.pitch });
     report('Checkpoint restored');
   };
 }

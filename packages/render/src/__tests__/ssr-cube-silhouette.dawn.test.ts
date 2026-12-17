@@ -13,8 +13,10 @@ import {
   GPU_BUFFER_USAGE_MAP_READ,
   GPU_BUFFER_USAGE_UNIFORM,
 } from '../gpu-usage';
-import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import { gbufferSource } from './standard-gbuffer.fixture';
+
+/** Matches `struct View` byte size in `packages/shader/src/common.wgsl`. */
+const VIEW_UNIFORM_BYTES = 1408;
 
 // Independent analytic raster inputs and mirror-box oracle reproduce the ordinary
 // plane + cube example. No captured GPU handles, pixels or shader outputs are fixtures.

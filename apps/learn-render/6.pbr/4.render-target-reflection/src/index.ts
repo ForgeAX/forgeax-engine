@@ -9,7 +9,6 @@ import {
 import { createApp } from '@forgeax/engine-app/browser';
 
 import { World, type EntityHandle } from '@forgeax/engine-ecs';
-import type { RhiDevice, RhiError } from '@forgeax/engine-rhi';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import {
   Camera,
@@ -63,7 +62,7 @@ const CUBE_FACE_COLORS = CUBE_CAMERA_FACE_ORDER.map((face) => {
 });
 
 type LearnRenderError = { readonly code: string; readonly hint?: string; readonly detail?: unknown };
-type DeviceLostInfo = Awaited<RhiDevice['lost']>;
+type DeviceLostInfo = { readonly reason: string; readonly message: string };
 type CubeFaceEvidence = {
   readonly face: (typeof CUBE_CAMERA_FACE_ORDER)[number];
   readonly faceIndex: number;
@@ -630,7 +629,7 @@ async function bootstrap(canvas: HTMLCanvasElement): Promise<void> {
   let resolveInjectedDeviceLoss: ((info: DeviceLostInfo) => void) | undefined;
   const faultInstrumentation = reflectionEvidence
     ? {
-        beforeSubmit: (): RhiError | undefined => {
+        beforeSubmit: () => {
           if (!submitFailureArmed) return undefined;
           submitFailureArmed = false;
           const host = globalThis as typeof globalThis & {
@@ -639,20 +638,15 @@ async function bootstrap(canvas: HTMLCanvasElement): Promise<void> {
           host.__learnRenderExpectedErrorCodes ??= {};
           host.__learnRenderExpectedErrorCodes['queue-submit-failed'] =
             (host.__learnRenderExpectedErrorCodes['queue-submit-failed'] ?? 0) + 1;
-          const failure = new Error('fixture-injected reflection fallback submit failure');
-          Object.assign(failure, {
+          return {
             code: 'queue-submit-failed',
-            expected: 'the reflection fallback fixture submit fault to be handled as a failed transaction',
             hint: 'fixture-injected reflection fallback submit failure',
-          });
-          return failure as unknown as RhiError;
+          };
         },
-        deviceLost: (device: RhiDevice): RhiDevice['lost'] => {
-          const injected = new Promise<DeviceLostInfo>((resolve) => {
+        deviceLost: () =>
+          new Promise<DeviceLostInfo>((resolve) => {
             resolveInjectedDeviceLoss = resolve;
-          });
-          return Promise.race([device.lost, injected]);
-        },
+          }),
       }
     : undefined;
   const created = await createApp(
@@ -663,7 +657,7 @@ async function bootstrap(canvas: HTMLCanvasElement): Promise<void> {
       ...(reflectionEvidence
         ? { standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: 'deferred' as const } }
         : {}),
-      ...(faultInstrumentation === undefined ? {} : { rhiInstrumentation: faultInstrumentation }),
+      ...(faultInstrumentation === undefined ? {} : { deviceFaults: faultInstrumentation }),
     },
     forgeaxBundlerAdapter(),
   );

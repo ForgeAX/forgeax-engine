@@ -15,11 +15,16 @@ import { definedProps, tryResult } from '../gpu-resource';
 import { worldRenderResources } from '../publication/resource-scope';
 import { cloudIdentity } from './authoring/identity';
 import { resolveCloudMaterial, verifyCloudTexture } from './authoring/material';
-import { encodeCloudRendererParameters } from './authoring/renderer-program';
+import {
+  adaptCloudProgramModule,
+  cloudRendererParameterNames,
+  encodeCloudRendererParameters,
+} from './authoring/renderer-program';
 import {
   CLOUD_REFERENCE_TEXTURE_ROLES,
   type CloudMaterialAsset,
   type CloudMaterialInstanceAsset,
+  type CloudParameter,
   type CloudParameterValue,
   type CloudVector,
   type MediumSample,
@@ -95,6 +100,12 @@ export interface ExtractedSampledCloudLayer extends ExtractedCookedCloudGeometry
   readonly diagnostic: readonly [number, number, number];
 }
 
+export interface CloudProgramTextureFact {
+  readonly name: string;
+  readonly dimension: '2d' | '3d';
+  readonly handle: AssetHandle<'texture'>;
+}
+
 export interface ExtractedProgramCloudLayer extends ExtractedCookedCloudGeometry {
   readonly diagnostic: readonly [number, number, number];
   readonly status: 'program';
@@ -103,6 +114,8 @@ export interface ExtractedProgramCloudLayer extends ExtractedCookedCloudGeometry
   readonly cookIdentity: string;
   readonly programIdentity: string;
   readonly rendererSource: string;
+  readonly programTextures?: readonly CloudProgramTextureFact[];
+  readonly programSamplerName?: string;
   readonly extinctionOverridePerMeter?: number;
   readonly materialParameters: Float32Array;
   readonly windOffsetMeters: readonly [number, number, number];
@@ -214,18 +227,18 @@ function validShadowProjection(mapSettings: CloudShadowSettings): boolean {
   );
 }
 
+function readCloudSun(world: World): EntityHandle | undefined {
+  const query = cloudDirectionalLightQuery(world);
+  if (query.ok) for (const row of query.value) return row.entity;
+  return undefined;
+}
+
 function extractCloudShadow(
   world: World,
   field: ReadCloudField,
 ): Result<CloudShadowSettings, CloudLayerError> {
   const read = world[worldRead];
-  const sunQuery = cloudDirectionalLightQuery(world);
-  let sun: EntityHandle | undefined;
-  if (sunQuery.ok)
-    for (const row of sunQuery.value) {
-      sun = row.entity;
-      break;
-    }
+  const sun = readCloudSun(world);
   if (sun === undefined)
     return invalidCloudInput('sun', sun, 'an authored primary DirectionalLight for cloud lighting');
   const directionToLight = [0, 1, 2].map(
@@ -314,6 +327,64 @@ interface CloudExtractBase {
   readonly requestRevision: number;
   readonly field: ReadCloudField;
   readonly extinction: number;
+  readonly recordTexture?: ((dependency: CloudTextureDependency) => void) | undefined;
+}
+
+function resolveProgramCloudTextures(
+  world: World,
+  scope: ReturnType<typeof worldRenderResources>,
+  cooked: CloudMaterialAsset,
+  instance: CloudMaterialInstanceAsset | undefined,
+  record?: (dependency: CloudTextureDependency) => void,
+): Result<
+  {
+    readonly programTextures: readonly CloudProgramTextureFact[];
+    readonly textureAssets: ReadonlyMap<string, TextureAsset>;
+    readonly allHaveFullMeta: boolean;
+  },
+  CloudLayerError
+> {
+  const programTextures: CloudProgramTextureFact[] = [];
+  const textureAssets = new Map<string, TextureAsset>();
+  let allHaveFullMeta = true;
+  for (const [name, parameter] of Object.entries(cooked.parameters)) {
+    if (parameter.kind !== 'texture') continue;
+    const raw =
+      instance?.overrides !== undefined && Object.hasOwn(instance.overrides, name)
+        ? instance.overrides[name]
+        : parameter.default;
+    let texHandle: AssetHandle<'texture'> | undefined;
+    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) {
+      texHandle = raw as unknown as AssetHandle<'texture'>;
+    } else if (typeof raw === 'string') {
+      texHandle = scope.handleForGuid(raw) as AssetHandle<'texture'> | undefined;
+    }
+    if (texHandle === undefined) {
+      return invalidCloudInput(name, raw, 'a live texture for the program cloud material');
+    }
+    const read = world.assets?.read(texHandle);
+    const texture = read?.ok ? (read.value as TextureAsset) : undefined;
+    if (
+      texture === undefined ||
+      texture.kind !== 'texture' ||
+      texture.shape.viewDimension !== parameter.dimension
+    ) {
+      return invalidCloudInput(name, raw, `a loaded ${parameter.dimension} texture asset`);
+    }
+    const hasMeta = parameter.colorSpace !== undefined && parameter.mipLevels !== undefined;
+    if (hasMeta) {
+      if (!verifyCloudTexture(parameter, texture)) {
+        return invalidCloudInput(name, raw, `the exact cooked ${parameter.dimension} texture`);
+      }
+    } else {
+      allHaveFullMeta = false;
+    }
+    const guid = typeof raw === 'string' ? raw : undefined;
+    record?.({ guid, handle: texHandle, revision: scope.assetRevision(texHandle) });
+    programTextures.push({ name, dimension: parameter.dimension, handle: texHandle });
+    textureAssets.set(String(raw), texture);
+  }
+  return ok({ programTextures, textureAssets, allHaveFullMeta });
 }
 
 function extractProgramCloud(
@@ -323,9 +394,10 @@ function extractProgramCloud(
   const { world, owner, material, cooked, geometry, field, extinction } = base;
   return tryResult((u) => {
     const scope = worldRenderResources(world);
-    const materialGuid = scope.sourceForAsset(material)?.guid;
+    const publishedGuid = scope.sourceForAsset(material)?.guid;
     const { handle: instanceHandle, value: instance } = u(readCloudMaterialInstance(world, field));
-    if (materialGuid === undefined)
+    const hasInstance = instanceHandle !== undefined && Number(instanceHandle) > 0;
+    if (hasInstance && publishedGuid === undefined)
       u(
         invalidCloudInput(
           'materialInstance',
@@ -333,18 +405,34 @@ function extractProgramCloud(
           'a loaded instance of the selected material',
         ),
       );
+    const materialGuid = publishedGuid ?? `cloud-material:${Number(material)}`;
+    const { programTextures, textureAssets, allHaveFullMeta } = u(
+      resolveProgramCloudTextures(world, scope, cooked, instance, base.recordTexture),
+    );
+    const materialForResolve =
+      programTextures.length > 0 && !allHaveFullMeta && instance === undefined
+        ? {
+            ...cooked,
+            parameters: Object.fromEntries(
+              Object.entries(cooked.parameters).filter(([, p]) => p.kind !== 'texture'),
+            ) as Readonly<Record<string, CloudParameter>>,
+          }
+        : cooked;
     const resolved = resolveCloudMaterial(
-      cooked,
+      materialForResolve,
       instance,
-      { guid: materialGuid as string, source: 'render extraction' },
-      new Map(),
+      { guid: materialGuid, source: 'render extraction' },
+      textureAssets,
     );
     if (!resolved.ok || !resolved.value.variant)
       u(invalidCloudInput('material', materialGuid, 'a complete resolved renderer variant'));
     const { values, variant } = (resolved as Extract<typeof resolved, { ok: true }>).value;
     const activeVariant = variant as NonNullable<typeof variant>;
-    const rendererSource = rendererPrograms[activeVariant.programIdentity];
-    if (rendererSource === undefined || activeVariant.renderer === undefined)
+    const rawRendererSource = rendererPrograms[activeVariant.programIdentity];
+    if (
+      rawRendererSource === undefined ||
+      (publishedGuid !== undefined && activeVariant.renderer === undefined)
+    )
       u(
         invalidCloudInput(
           'renderer',
@@ -352,17 +440,34 @@ function extractProgramCloud(
           'the verified cooked renderer artifact',
         ),
       );
-    const trace = u(extractProgramTrace(world, owner, field, materialGuid as string));
+    let adapted: { readonly wgsl: string; readonly samplerName: string | undefined };
+    try {
+      adapted = adaptCloudProgramModule(
+        rawRendererSource as string,
+        cooked.parameters,
+        activeVariant.staticValues,
+        programTextures.map((texture) => texture.name),
+      );
+    } catch {
+      adapted = u(
+        invalidCloudInput(
+          'renderer',
+          activeVariant.programIdentity,
+          'a valid cloud program medium module',
+        ),
+      );
+    }
+    const trace = u(extractProgramTrace(world, owner, field, materialGuid));
     const instanceGuid = instanceHandle ? scope.sourceForAsset(instanceHandle)?.guid : undefined;
     if (instanceHandle && instanceGuid === undefined)
       u(invalidCloudInput('materialInstance', instanceHandle, 'a captured publication GUID'));
+    const parameterNames =
+      activeVariant.renderer?.parameterNames ?? cloudRendererParameterNames(cooked.parameters);
     const extraAdoption = definedProps({
       uniformExtinctionPerMeter: cooked.sample?.extinctionPerMeter,
       programValues: {
         ...Object.fromEntries(
-          (
-            activeVariant.renderer as NonNullable<typeof activeVariant.renderer>
-          ).parameterNames.flatMap((name) =>
+          parameterNames.flatMap((name) =>
             values[name] === undefined ? [] : [[name, values[name]] as const],
           ),
         ),
@@ -378,11 +483,13 @@ function extractProgramCloud(
       ] as readonly [number, number, number],
       extinctionOverridePerMeter: extinction,
       ...geometry,
-      materialGuid: materialGuid as string,
+      materialGuid,
       instanceGuid,
       cookIdentity: cooked.cookIdentity,
       programIdentity: activeVariant.programIdentity,
-      rendererSource: rendererSource as string,
+      rendererSource: adapted.wgsl,
+      ...(programTextures.length > 0 ? { programTextures } : {}),
+      ...(adapted.samplerName === undefined ? {} : { programSamplerName: adapted.samplerName }),
       ...cloudAdoptionField(base, materialGuid, instanceGuid, extraAdoption),
       materialParameters: encodeCloudRendererParameters(cooked.parameters, values),
       ...trace,
@@ -430,6 +537,7 @@ function resolveSampledCloudTextures(
   material: CloudMaterialAsset,
   materialGuid: string,
   overrides: Readonly<Record<string, CloudParameterValue>>,
+  record?: (dependency: CloudTextureDependency) => void,
 ) {
   const textureValues = new Map<string, TextureAsset>();
   const textureFacts = new Map<string, CloudTextureFact>();
@@ -454,6 +562,7 @@ function resolveSampledCloudTextures(
         guid,
         `the exact cooked ${parameter.dimension} texture version`,
       );
+    record?.({ guid, handle: textureHandle, revision });
     textureValues.set(guid, resolved.value);
     const role = CLOUD_REFERENCE_TEXTURE_ROLES.find(([role]) => role === name);
     if (role !== undefined) {
@@ -584,8 +693,90 @@ function extractUniformCloud(
   });
 }
 
+interface CloudTextureDependency {
+  readonly guid: string | undefined;
+  readonly handle: AssetHandle<'texture'>;
+  readonly revision: number | undefined;
+}
+
+interface CloudExtractionEntry {
+  readonly world: World;
+  readonly entity: EntityHandle;
+  readonly fields: ReadonlyMap<string, number | undefined>;
+  readonly material: number;
+  readonly materialRevision: number | undefined;
+  readonly instance: number;
+  readonly instanceRevision: number | undefined;
+  readonly textures: readonly CloudTextureDependency[];
+  layer: ExtractedCookedCloudLayer;
+}
+
+/** One accepted layer per consumer. Recheck exactly the reads that validated it before reuse. */
+export interface CloudLayerExtractionCache {
+  entry?: CloudExtractionEntry | undefined;
+}
+
+function cachedCloudTexturesValid(
+  resources: ReturnType<typeof worldRenderResources>,
+  textures: readonly CloudTextureDependency[],
+): boolean {
+  for (const texture of textures) {
+    if (
+      (texture.guid !== undefined && resources.handleForGuid(texture.guid) !== texture.handle) ||
+      texture.revision === undefined ||
+      resources.assetRevision(texture.handle) !== texture.revision
+    )
+      return false;
+  }
+  return true;
+}
+
+function cachedCloudSunMatches(
+  world: World,
+  direction: readonly [number, number, number] | undefined,
+): boolean {
+  const sun = readCloudSun(world);
+  if (sun === undefined || direction === undefined) return false;
+  const read = world[worldRead];
+  for (let axis = 0; axis < 3; axis++)
+    if (
+      -(read.getArrayElement(sun, DirectionalLight, 'direction', axis) as number) !==
+      direction[axis]
+    )
+      return false;
+  return true;
+}
+
+function reuseCookedCloud(
+  world: World,
+  owner: EntityHandle,
+  entry: CloudExtractionEntry | undefined,
+): ExtractedCookedCloudLayer | undefined {
+  if (entry === undefined || entry.world !== world || entry.entity !== owner) return undefined;
+  const read = world[worldRead];
+  for (const [name, value] of entry.fields)
+    if (read.getFieldValue(owner, VolumetricCloudLayer, name) !== value) return undefined;
+  const resources = worldRenderResources(world);
+  if (
+    resources.assetRevision(entry.material) !== entry.materialRevision ||
+    resources.assetRevision(entry.instance) !== entry.instanceRevision ||
+    !cachedCloudTexturesValid(resources, entry.textures) ||
+    !cachedCloudSunMatches(world, entry.layer.shadowSettings?.directionToLight)
+  )
+    return undefined;
+  const layer = entry.layer;
+  if (layer.status === 'sampled' || layer.status === 'program') {
+    const wind = readCloudWind(world, owner);
+    if (!wind.every(Number.isFinite)) return undefined;
+    if (wind.some((value, axis) => value !== layer.windOffsetMeters[axis]))
+      entry.layer = { ...layer, windOffsetMeters: wind };
+  }
+  return entry.layer;
+}
+
 function extractCookedCloud(
   world: World,
+  cache?: CloudLayerExtractionCache,
 ): Result<ExtractedCookedCloudLayer | null | undefined, CloudLayerError> {
   const query = extractVolumetricCloudLayerQuery(world);
   if (!query.ok) return ok(undefined);
@@ -595,15 +786,26 @@ function extractCookedCloud(
     owner ??= row.entity;
     count += 1;
   }
-  if (owner === undefined) return ok(undefined);
-  if (count > 1) return err(new CloudLayerOwnerConflictError(count));
+  if (owner === undefined || count > 1) {
+    if (cache !== undefined) cache.entry = undefined;
+    return count > 1 ? err(new CloudLayerOwnerConflictError(count)) : ok(undefined);
+  }
+  const prior = reuseCookedCloud(world, owner, cache?.entry);
+  if (prior !== undefined) return ok(prior);
+  if (cache !== undefined) cache.entry = undefined;
   const read = world[worldRead];
-  const field = (name: string) => read.getFieldValue(owner, VolumetricCloudLayer, name);
+  const reads = cache === undefined ? undefined : new Map<string, number | undefined>();
+  const textures: CloudTextureDependency[] | undefined = cache === undefined ? undefined : [];
+  const field = (name: string) => {
+    const value = read.getFieldValue(owner, VolumetricCloudLayer, name);
+    reads?.set(name, value);
+    return value;
+  };
   if (field('enabled') === 0) return ok(null);
   const material = field('material') as AssetHandle<'cloud-material', CloudMaterialAsset>;
   const cooked = world.assets?.read(material);
   if (!cooked?.ok) return invalidCloudInput('material', material, 'a loaded cooked cloud material');
-  return tryResult((u) => {
+  const result = tryResult<ExtractedCookedCloudLayer, CloudLayerError>((u) => {
     const bounds = u(extractCloudBounds(field));
     const extinction = field('extinctionOverridePerMeter') as number;
     if (!Number.isFinite(extinction) || (extinction < 0 && extinction !== -1))
@@ -629,6 +831,7 @@ function extractCookedCloud(
       requestRevision: field('requestRevision') ?? 0,
       field,
       extinction,
+      recordTexture: textures === undefined ? undefined : (dependency) => textures.push(dependency),
     };
     if (cooked.value.model === 'uniform' && cooked.value.rendererPrograms === undefined)
       return u(extractUniformCloud(base));
@@ -636,6 +839,22 @@ function extractCookedCloud(
       return u(extractProgramCloud(base, cooked.value.rendererPrograms));
     return u(extractSampledCloud(base));
   });
+  if (result.ok && cache !== undefined && reads !== undefined && textures !== undefined) {
+    const scope = worldRenderResources(world);
+    const instance = field('materialInstance') ?? 0;
+    cache.entry = {
+      world,
+      entity: owner,
+      fields: reads,
+      material,
+      materialRevision: scope.assetRevision(material),
+      instance,
+      instanceRevision: scope.assetRevision(instance),
+      textures,
+      layer: result.value,
+    };
+  }
+  return result;
 }
 
 function cloudAdoptionField(
@@ -681,7 +900,7 @@ function extractSampledCloud(
       resolveSampledCloudInstance(world, material, materialGuid, field),
     );
     const { textures, textureValues } = u(
-      resolveSampledCloudTextures(scope, material, materialGuid, overrides),
+      resolveSampledCloudTextures(scope, material, materialGuid, overrides, base.recordTexture),
     );
     // Component static selection participates before the resolver selects a variant.
     const resolved = resolveCloudMaterial(
@@ -721,8 +940,9 @@ function extractSampledCloud(
 
 export function extractStandardCloudLayer(
   world: World,
+  cache?: CloudLayerExtractionCache,
 ): Result<ExtractedCloudLayer | undefined, CloudLayerError> {
-  const cooked = extractCookedCloud(world);
+  const cooked = extractCookedCloud(world, cache);
   if (!cooked.ok) return cooked;
   return ok(cooked.value ?? undefined);
 }

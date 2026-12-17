@@ -16,7 +16,6 @@ import {
   registerPhysicsSystems,
 } from '@forgeax/engine-physics-rapier3d';
 import { scenePlugin, Transform } from '@forgeax/engine-scene';
-import { statePlugin } from '@forgeax/engine/state';
 import { expect, test } from 'vitest';
 import {
   Projectile,
@@ -46,7 +45,7 @@ test('public Rapier3D contact reaches the shared projectile owner', async ({ onT
 
   const world = new World();
   const physics = createRapier3DPhysicsWorld(rapier);
-  const context = await createWorldContext(world, [scenePlugin(), statePlugin()]);
+  const context = await createWorldContext(world, [scenePlugin()]);
   world.insertResource(PhysicsWorldResource, physics);
   const releasePhysics = registerPhysicsSystems(world);
   const ownedEntities: EntityHandle[] = [];

@@ -12,7 +12,8 @@ it('ordinary rigid SSS preserves emission and restores zero on Browser WebGPU', 
   const modules = vi.spyOn(GPUDevice.prototype, 'createShaderModule');
   const diffusionModules = () =>
     modules.mock.calls.filter(
-      ([descriptor]) => descriptor.label === 'forgeax::engine-subsurface-diffusion',
+      // The kernel replaces the characters a DXC source name cannot hold.
+      ([descriptor]) => descriptor.label === 'forgeax__engine-subsurface-diffusion',
     );
   try {
     const renderer = renderValue(await createRenderer(canvas));

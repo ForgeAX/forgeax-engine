@@ -39,7 +39,7 @@ Three node kinds:
 |:--|:--|:--|
 | `clip(handle, w?)` | samples one `AnimationClip`; leaf of the graph | — |
 | `blend([...children], w?)` | weighted **lerp** of children | yes (weights renormalized to sum 1) |
-| `add(base, [...additive], w?)` | `base` plus each additive layer **stacked** | **no** (total may exceed 1) |
+| `add(base, [...additive], w?)` | `base` plus each additive clip's **delta from its time-0 pose**, scaled by its effective weight | **no** (total may exceed 1) |
 
 Each node carries a **static weight** (declared at build time) and a **runtime
 weight** (`AnimationPlayer.nodeWeights[i]`, tweaked per frame). The effective
@@ -52,8 +52,9 @@ effectiveWeight(i) = nodeWeights[i] * staticWeight(i)   (nodeWeights[i] defaults
 `evaluateAnimationGraph` walks the graph in **construction order** (post-order:
 a node is computed after every node it references) and folds these into the flat
 `weights[]` that the clip sampler consumes. Because `add` does not renormalize,
-turning the overlay on pushes the total above 1 — this is intentional (an
-additive layer stacks on top of the base pose).
+turning the overlay on pushes the total above 1 — this is intentional. The
+additive clip does not average into the base: its pose change since time 0 is
+added on top at 0.3 strength (see the animation README's additive rule).
 
 ### Introspection
 

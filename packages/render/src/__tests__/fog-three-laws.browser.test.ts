@@ -1,16 +1,17 @@
-import { vec3 } from '@forgeax/engine-math';
-import type { Buffer, RhiQueue } from '@forgeax/engine-rhi';
+import { mat4, vec3 } from '@forgeax/engine-math';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
 import common from '../../../shader/src/common.wgsl?raw';
 import fogModule from '../../../shader/src/fog.wgsl?raw';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
+import { computeViewProjectionMatrix } from '../camera-projection-matrix';
 import type { FogFrame } from '../extract/environment';
-import { writeViewUbo } from '../record/view-ubo';
 import type { CameraSnapshot } from '../render-contract';
 
 // Host fog lanes -> the shipped fog.wgsl law -> GPU readback, compared with the
 // Three.js formulas (fog_fragment.glsl: smoothstep(near, far, depth) and
 // 1 - exp(-(density * depth)^2) over view depth) and the unchanged exp law.
+
+const VIEW_UNIFORM_BYTES = 1408;
 
 const STORAGE = 0x80;
 const UNIFORM = 0x40;
@@ -60,23 +61,35 @@ function camera(projection: 'perspective' | 'orthographic'): CameraSnapshot {
 }
 
 function viewPayload(projection: 'perspective' | 'orthographic', fog: FogFrame): Float32Array {
-  let payload = new Float32Array();
-  const queue = {
-    writeBuffer: (_buffer: Buffer, offset: number, data: Float32Array) => {
-      if (offset === 0 && payload.length === 0) payload = data.slice();
-      return { ok: true, value: undefined } as const;
-    },
-  } as unknown as RhiQueue;
-  const light = {
-    kind: 'directional',
-    direction: vec3.create(0, -1, 0),
-    color: vec3.create(0, 0, 0),
-    intensity: 0,
-    contactShadowLength: 0,
-  } as never;
-  const lights = { point: [], spot: [] } as never;
   const target = camera(projection);
-  writeViewUbo(queue, {} as Buffer, target, light, lights, [], 0, undefined, undefined, fog);
+  const payload = new Float32Array(VIEW_UNIFORM_BYTES / Float32Array.BYTES_PER_ELEMENT);
+  const vp = computeViewProjectionMatrix(target, mat4.create());
+  const invVp = mat4.invert(mat4.create(), vp);
+  payload.set(vp, 0);
+  payload.set([target.position[0], target.position[1], target.position[2]], 24);
+  payload.set(invVp, 44);
+  payload[228] = target.near;
+  payload[229] = target.far;
+  payload[230] = projection === 'orthographic' ? 1 : 0;
+  // Matches fog.wgsl lanes:
+  //   linear: fogHeightOpacity.y = -maxOpacity, near = .x, far = fogColorDensity.w
+  //   exp2:   fogColorDensity.w = -density
+  payload[284] = fog.color[0];
+  payload[285] = fog.color[1];
+  payload[286] = fog.color[2];
+  if (fog.mode === 'linear') {
+    payload[287] = fog.far;
+    payload[288] = fog.near;
+    payload[289] = -fog.maxOpacity;
+  } else if (fog.mode === 'exp2') {
+    payload[287] = -fog.density;
+    payload[288] = 0;
+    payload[289] = fog.maxOpacity;
+  } else {
+    payload[287] = fog.density;
+    payload[288] = fog.heightFalloff;
+    payload[289] = fog.maxOpacity;
+  }
   return payload;
 }
 

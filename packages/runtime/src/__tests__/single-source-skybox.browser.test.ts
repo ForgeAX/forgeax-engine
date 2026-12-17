@@ -21,7 +21,7 @@ import { Transform } from '@forgeax/engine-scene';
 import type { EquirectAsset, MeshAsset } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it } from 'vitest';
 import { page } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
 type EngineRenderer = import('@forgeax/engine-render').Renderer;
 
@@ -299,13 +299,11 @@ describe.skipIf(!browserReady)('single-source skybox and user mesh', () => {
 
     console.warn('[single-source-skybox] phase=construct-renderer');
     const rendererStartedAt = performance.now();
-    const host = await constructRuntimeRendererHost(
-      canvas,
-      {},
-      {
+    const host = await createKernelCompatRenderer(canvas, {
+      bundler: {
         shaderManifestUrl: '/shaders/manifest.json',
       },
-    );
+    });
     expect(host.ok).toBe(true);
     if (!host.ok) throw host.error;
     renderer = host.value.renderer;

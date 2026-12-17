@@ -2,11 +2,7 @@
 // tool. Keep this module dependency-free: Node scripts import it through type
 // stripping and the Pack source derives cooked materials from the same table.
 
-import type {
-  DiffuseGiTierScene,
-  StandardDiffuseGi,
-  StandardIrradianceField,
-} from '@forgeax/engine-render';
+import type { StandardGiLumenMode, StandardGiProfile } from '@forgeax/engine-render';
 
 export type Vec3 = readonly [number, number, number];
 
@@ -15,21 +11,9 @@ export const GI_SCENE_IDS: readonly GiSceneId[] = ['cornell', 'leak', 'courtyard
 export type ProceduralSceneId = Exclude<GiSceneId, 'sponza'>;
 export const PROCEDURAL_SCENE_IDS: readonly ProceduralSceneId[] = ['cornell', 'leak', 'courtyard'];
 
-/** The gather selector: every mode except `off` is one `diffuseGi.gather` lane. */
-export type GiMode = 'off' | StandardDiffuseGi['gather'];
-/**
- * Interactive modes. `baked` needs a cooked volume in the served Catalog, which
- * the Node tools produce (scripts/gi-bake.mjs); the browser build ships none.
- */
-export const GI_MODES: readonly GiMode[] = ['off', 'exact', 'irradiance-field', 'screen-probe'];
-
-/** Stable author GUID of each scene's baked irradiance volume; a rebake keeps it. */
-export const BAKED_VOLUMES: Readonly<Record<GiSceneId, string>> = {
-  cornell: '5b0e7c2a-9d14-4f3b-8a61-2c7e0d9f4b18',
-  leak: 'c3a91f5e-2b07-4d6c-9e18-7f4a0b2d6c59',
-  courtyard: '7e4d2b90-6c1a-4f85-b3e7-0a9c5d1f8e26',
-  sponza: '2f8b6d14-a3c9-4e70-8d52-9b1e7c0a4f63',
-};
+/** Unified GI selector: `off` or Lumen HWRT gather mode (`screen-probe` | `irradiance-field`). */
+export type GiMode = 'off' | StandardGiLumenMode;
+export const GI_MODES: readonly GiMode[] = ['off', 'screen-probe', 'irradiance-field'];
 
 export interface GiMaterialSpec {
   readonly baseColor: Vec3;
@@ -253,145 +237,34 @@ export function proceduralBounds(boxes: readonly GiBox[]): GiBounds {
   return { lo: [lo[0] ?? 0, lo[1] ?? 0, lo[2] ?? 0], hi: [hi[0] ?? 0, hi[1] ?? 0, hi[2] ?? 0] };
 }
 
-/**
- * Global SDF samples along the longest axis, and probe cells along the
- * geometric-mean extent of the scene AABB.
- */
-const FIELD_SAMPLES = 64;
-const PROBE_CELLS = 12;
-/** Card texels per side: 16-texel Cards bleed light across thin walls. */
-const CARD_RESOLUTION = 32;
-
-export interface GiFieldOptions {
-  /** Probes traced per frame, round-robin; the planner clamps it to the lattice. */
-  readonly probeBudget?: number;
-}
-
-/**
- * Irradiance Field config framed by the scene AABB: a Global SDF grid with
- * one-sample margins around it and a coarser probe lattice inside. Every
- * per-frame budget is bounded so steady-state cost does not grow with the scene.
- */
-export function fieldFor(bounds: GiBounds, options: GiFieldOptions = {}): StandardIrradianceField {
-  const [sx, sy, sz] = [0, 1, 2].map((a) => (bounds.hi[a] ?? 0) - (bounds.lo[a] ?? 0)) as [
-    number,
-    number,
-    number,
-  ];
-  const size = [sx, sy, sz];
-  const spacing = Math.max(...size) / (FIELD_SAMPLES - 4);
-  const margin = 2 * spacing;
-  const dimensions = size.map((v) =>
-    Math.min(128, Math.max(4, Math.ceil((v + 2 * margin) / spacing) + 1)),
-  ) as unknown as [number, number, number];
-  return {
-    region: {
-      grid: {
-        origin: [0, 1, 2].map((a) => (bounds.lo[a] ?? 0) - margin) as unknown as [
-          number,
-          number,
-          number,
-        ],
-        dimensions,
-        spacing,
-        maxDistance: 8 * spacing,
-        coverageDistance: spacing,
-      },
-      maxInstances: 1024,
-      maxFieldBytes: 64 * 1024 * 1024,
-    },
-    // Uniform density independent of aspect: sizing by the longest axis left flat
-    // rooms and tall atria a few probe layers thick, which leaked light through
-    // dividers and underestimated Sponza's bounce light.
-    probeSpacing: Math.max(spacing, Math.cbrt(sx * sy * sz) / PROBE_CELLS),
-    raysPerProbe: 64,
-    probeBudget: options.probeBudget ?? 128,
-    hysteresis: 0.7,
-    // A cap, not an allocation: Sponza's card scene buffers exceed 32 MiB, and the
-    // plan admits at most 256 MiB.
-    cards: { resolution: CARD_RESOLUTION, maxCaptureBytes: 256 * 1024 * 1024, budget: 256 },
-    resolution: 'half',
-    radiosity: true,
-  };
-}
-
-/** Fixed comparison settings for the explicit reference tools and procedural scenes. */
-export const GI_SCREEN_PROBES = {
-  downsample: 16,
-  adaptiveFraction: 0.5,
-  importance: 'brdf',
-  screenTrace: { maxSteps: 50, thickness: 0.02 },
-  filterPasses: 3,
-  shortRangeAo: 0,
-  maxFrames: 10,
-} as const;
-
-/** Lite reflection settings used when a lane enables reflections (UE defaults). */
-export const GI_REFLECTIONS: NonNullable<
-  Exclude<StandardDiffuseGi, { gather: 'baked' }>['reflections']
-> = {
-  maxRoughnessToTrace: 0.4,
-  roughnessFadeLength: 0.1,
-};
-
-/** The single mode-to-profile mapping. `off` removes the key entirely. */
-export function diffuseGiFor(
+/** Maps a scene and `GiMode` to the single authoritative `StandardProfile.gi` config. */
+export function giProfileFor(
   mode: GiMode,
   scene: {
     readonly maxDistance: number;
     readonly environment: Vec3;
-  } & ({ readonly boxes: readonly GiBox[] } | { readonly bounds: GiBounds }),
+  },
   options: {
-    readonly maxBounces?: number;
-    readonly seed?: number;
     readonly sky?: boolean;
-    readonly field?: GiFieldOptions;
     readonly reflections?: boolean;
-    /** Volume GUID for the `baked` mode (see `BAKED_VOLUMES`). */
-    readonly volume?: string;
+    readonly raysPerProbe?: 1 | 2 | 3 | 4;
+    readonly skyColor?: Vec3;
   } = {},
-): StandardDiffuseGi | undefined {
-  if (mode === 'off') return undefined;
-  if (mode === 'baked') {
-    if (options.volume === undefined) throw new Error("diffuseGiFor('baked') needs a volume GUID");
-    return { gather: 'baked', volume: options.volume, resolution: 'half' };
-  }
-  const common = {
-    maxDistance: scene.maxDistance,
-    environment: options.sky === false ? ([0, 0, 0] as const) : scene.environment,
-    ...(options.reflections === true ? { reflections: GI_REFLECTIONS } : {}),
-  };
-  if (mode === 'exact')
-    return { gather: 'exact', ...common, maxBounces: options.maxBounces ?? 1, seed: options.seed ?? 47 };
-  const field = fieldFor(
-    'bounds' in scene ? scene.bounds : proceduralBounds(scene.boxes),
-    options.field,
-  );
-  return mode === 'irradiance-field'
-    ? { gather: 'irradiance-field', ...common, field }
-    : { gather: 'screen-probe', ...common, field, probes: GI_SCREEN_PROBES };
-}
-
-/** Scene framing for `resolveDiffuseGiTier`: the same region and probe spacing as `fieldFor`. */
-export function tierSceneFor(
-  scene: {
-    readonly maxDistance: number;
-    readonly environment: Vec3;
-  } & ({ readonly boxes: readonly GiBox[] } | { readonly bounds: GiBounds }),
-): DiffuseGiTierScene {
-  const field = fieldFor('bounds' in scene ? scene.bounds : proceduralBounds(scene.boxes));
+): StandardGiProfile {
+  if (mode === 'off') return { mode: 'off' };
+  const skyColor = options.sky === false ? ([0, 0, 0] as const) : (options.skyColor ?? scene.environment);
   return {
+    mode: 'lumen-hwrt',
+    gather: mode,
     maxDistance: scene.maxDistance,
-    environment: scene.environment,
-    region: field.region,
-    probeSpacing: field.probeSpacing,
-    maxCaptureBytes: field.cards.maxCaptureBytes,
-    ...('bounds' in scene ? { cardResolution: field.cards.resolution } : {}),
+    skyColor,
+    ...(options.reflections === undefined ? {} : { reflectionsEnabled: options.reflections }),
+    ...(options.raysPerProbe === undefined ? {} : { raysPerProbe: options.raysPerProbe }),
   };
 }
 
 export function parseGiMode(value: string | null): GiMode {
-  return GI_MODES.find((mode) => mode === value) ?? 'exact';
+  return GI_MODES.find((mode) => mode === value) ?? 'screen-probe';
 }
 
 export function parseGiScene(value: string | null): GiSceneId {

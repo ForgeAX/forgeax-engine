@@ -2480,7 +2480,7 @@ dependencies = [
 [[package]]
 name = "taffy"
 version = "0.14.0"
-source = "git+https://github.com/ForgeaXGame/taffy?rev=04bf97605e250b6dce0146efe1e07e1f494dde9c#04bf97605e250b6dce0146efe1e07e1f494dde9c"
+source = "git+https://github.com/ForgeaXGame/taffy?rev=b72770a7d9509f461e6ed9d863bf554cbfbbbcbb#b72770a7d9509f461e6ed9d863bf554cbfbbbcbb"
 dependencies = [
  "serde",
  "slotmap",

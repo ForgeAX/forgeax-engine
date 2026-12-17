@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
+import type { FillBoundary, FillResidual } from '../nurbs';
 import { type NurbsSurface, nurbs, surfacePoint } from '../nurbs';
-import { type FillBoundary, type FillResidual, fillQuads } from '../surface-fill';
-import { measureEdge } from '../surface-quality';
+import { measureEdge } from '../surface-analysis';
+import { fillQuads } from './helpers/test-only-kernel-wrappers';
 
 const unwrap = <T>(r: { ok: true; value: T } | { ok: false; error: Error }): T => {
   if (!r.ok) throw r.error;

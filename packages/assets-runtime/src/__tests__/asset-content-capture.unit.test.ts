@@ -43,6 +43,33 @@ describe('incremental exact-closure content capture', () => {
     records.release(handle).unwrap();
   });
 
+  it('reports the closure size on every lease, including one that shares a sealed copy', () => {
+    const records = new AssetRecords();
+    const mesh = createBoxGeometry(1, 2, 3).unwrap();
+    const meshHandle = records.create('mesh', mesh).unwrap();
+    const pixels = records.create('texture', { data: new Uint8Array(4096) }).unwrap();
+    const root = records
+      .create('scene', { mesh: meshHandle, pixels }, [meshHandle, pixels])
+      .unwrap();
+    const first = records.beginContentCapture(root).unwrap();
+    const reserved = first.inspect().reservedBytes;
+    let lease = first.step(8).unwrap();
+    while (lease === undefined) lease = first.step(8).unwrap();
+    // Vertex and index data of the box plus the pixels, and nothing unaccounted.
+    const meshBytes = mesh.indices.byteLength + 24 * 3 * 4;
+    expect(lease.bytes).toBe(reserved);
+    expect(lease.bytes).toBeGreaterThanOrEqual(4096 + meshBytes);
+    expect(lease.bytes).toBe(records.inspect().snapshotBytes);
+    // A second holder adopts the sealed copy: no new bytes are reserved, the size is the same.
+    const second = records.beginContentCapture(root).unwrap();
+    const shared = second.step(8).unwrap();
+    expect(second.inspect().reservedBytes).toBe(0);
+    expect(shared?.bytes).toBe(lease.bytes);
+    expect(records.inspect().snapshotBytes).toBe(lease.bytes);
+    drain(second);
+    drain(first);
+  });
+
   it('reserves without copying, limits each step, and publishes only the complete fixed lease', () => {
     const { records, leaf, root } = fixture();
     const capture = records.beginContentCapture(root).unwrap();

@@ -4,8 +4,8 @@ import type { EditMesh } from '../mesh';
 import { model } from '../model';
 import { type NurbsSurface, nurbs } from '../nurbs';
 import type { Point2 } from '../primitives';
-import { loopWidth } from '../repair';
 import { sel } from '../selectors';
+import { loopWidth } from './helpers/loop-width';
 
 const samples = (n: number) => Array.from({ length: n + 1 }, (_, i) => i / n);
 

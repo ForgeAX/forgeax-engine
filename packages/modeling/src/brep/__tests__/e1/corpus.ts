@@ -1,7 +1,7 @@
 import { makeFrame } from '../../surfaces';
-import { defaultTolerance } from '../../tolerance';
 import type { Frame, Surface } from '../../types';
 import { add3, cross3, madd3, type P3, scale3, TWO_PI, unit3 } from '../../vec';
+import { defaultTolerance } from '../helpers/tolerance';
 import { type Prng, prng } from './prng';
 
 /**

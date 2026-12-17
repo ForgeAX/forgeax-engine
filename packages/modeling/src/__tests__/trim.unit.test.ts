@@ -9,7 +9,7 @@ import {
   type TrimSheet,
   type TrimSheetOptions,
   trimSheet,
-} from '../trim';
+} from './helpers/trim';
 
 type V3 = [number, number, number];
 

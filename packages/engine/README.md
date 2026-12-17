@@ -34,15 +34,12 @@ Use `forgeax backend stop` from the game root to stop the local service.
 
 ## Game authoring workflow
 
-For every new or resumed game task, read the game project's `AGENTS.md` before editing.
-Its **Run, test, build, and release** section selects the requested delivery scope
-and stop condition, defaulting to a local playable handoff.
-Continue through project-local `skills/forgeax-engine-authoring/SKILL.md` for capability
-selection and `skills/forgeax-engine-cli/SKILL.md` for commands. These installed
-documents remain the entrypoints after bootstrap.
+Each generated project includes a root `AGENTS.md` with key engine contracts and common commands, plus project-local skills under `skills/` (start with `skills/forgeax-engine-authoring/SKILL.md` or `skills/forgeax-engine-cli/SKILL.md` on demand).
 
 Follow the installation below for a new project. `project new` installs the game
 guide and local skills and reports their paths in `value.onboarding.read`.
+
+Compiled TypeScript examples for consumer skills live under `examples/` (shipped inside `@forgeax/engine`). `pnpm skills:check` typechecks every example strictly against the public `@forgeax/engine/<package-directory>` facades and verifies that consumer `SKILL.md` files contain no unverified or drifted TypeScript/JavaScript code blocks.
 
 ## Import model
 
@@ -61,10 +58,20 @@ guide and local skills and reports their paths in `value.onboarding.read`.
 | Tier | Meaning |
 |:--|:--|
 | `game` | Core game API: the API index, templates and training examples use it |
-| `addon` | Optional game features installed as plugins |
+| `addon` | Optional game features installed as plugins. A `game` package depends on one only through an edge recorded under `addonDependencies` |
 | `compat` | The Three.js facade: supported, but not used in training examples |
 | `tools` | CLI, editor, importer and build steps |
 | `internal` | Engine implementation reached by generated host code, not by games |
+
+`addonDependencies` lists every `game` package that has an `addon` package in its
+`dependencies` or `peerDependencies`. The facade build and `pnpm check:public-api` fail on an
+unrecorded edge (`engine-api-tier-addon-dependency`) and on a recorded edge the manifest no
+longer has (`engine-api-tier-addon-dependency-stale`), so adding one is a reviewed edit of
+`api-tiers.json` and removing one cannot regress.
+An edge can be load-bearing without an import: DevKit scans third-party dependencies for
+the dependency closure of the App manifest, so `assets-runtime -> ui` and
+`app -> physics-rapier2d` keep those packages in that scan. Run the DevKit browser suites
+before removing a recorded edge.
 
 `pnpm check:public-api` records the exports of every `game`, `addon` and
 `compat` facade entry in `config/public-api-baseline.json`. A new export needs
@@ -76,6 +83,10 @@ through standard `bundledDependencies`, with unpatched, single-version third-par
 platform leaves pinned as optional registry dependencies. Installation never needs separately
 published focused-package versions. Generated ESM facades retain focused imports;
 shipping one tarball does not eagerly import every capability into a game.
+The cross-platform npm archive bundles portable JS and WASM payloads rather than
+OS-specific Node-API `.node` addons; Node desktop RenderKernel probes
+(`@forgeax/engine/render-kernel/native`) resolve `forgeax-native.<platform>-<arch>.node`
+from an Engine workspace build, an explicit `addonPath`, or `FORGEAX_NATIVE_ADDON_PATH`.
 
 Install the stable channel with `pnpm add --save-exact @forgeax/engine`.
 Test builds require `pnpm add --save-exact @forgeax/engine@rc`; development builds

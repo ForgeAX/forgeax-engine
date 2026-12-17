@@ -1,49 +1,8 @@
 // Audio error contracts.
 
-// === AudioErrorCode / AudioError / AudioErrorDetail -- audio error SSOT (feat-20260527-audio-system M1 / w4) ===
-//
-// Decision anchors:
-// - requirements S-8 (5-member independent closed union: context-creation-failed /
-//   decode-failed / context-suspended / invalid-clip-handle / bus-not-found)
-// - requirements AC-13 (AudioErrorCode closed union switch exhaustiveness)
-// - plan-strategy D-7 (AudioErrorCode SSOT in engine-types, parallel to
-//   ImageErrorCode / GltfErrorCode / AssetErrorCode)
-// - plan-strategy section 8 AI User Affordance (structured 4-field surface:
-//   .code / .expected / .hint / .detail)
-// - charter P3 (explicit failure: switch (err.code) exhaustive without default;
-//   .hint provides concrete recovery action)
-// - charter P4 (consistent abstraction: structurally parallel to AssetError,
-//   ImageError, GltfError same 4-field shape)
-// - architecture-principles #1 SSOT (the closed literals + class shape + hints table
-//   live here once; engine-audio package references this module)
-
 import { DomainError } from './domain-error.js';
-/**
- * Closed `AudioErrorCode` union (plan-strategy D-7;
- * requirements S-8). Exhaustive `switch (err.code)` needs no default
- * fallback -- TypeScript guards union completeness at compile time
- * (charter P3 explicit failure).
- *
- * Domain-separated from Asset and Import errors at the audio engine surface (`@forgeax/engine-audio`
- * AudioError + `@forgeax/engine-audio-webaudio` backend).
- *
- * | code | trigger |
- * |:--|:--|
- * | `'context-creation-failed'` | `new AudioContext()` threw or returned null (privacy browser / no audio device) |
- * | `'decode-failed'` | `decodeAudioData(arrayBuffer)` rejected (corrupt file / unsupported codec) |
- * | `'context-suspended'` | `play()` called while AudioContext.state is `'suspended'` and gesture listener failed to resume |
- * | `'invalid-clip-handle'` | AudioSource.clip handle is dangling or refers to an unregistered asset |
- * | `'control-failed'` | Host filter/FFT control is invalid or its source is not retained |
- * | `'bus-not-found'` | AudioSource.bus names an ID absent from the accepted graph |
- */
+/** Closed `AudioErrorCode` union. */
 export type AudioErrorCode = AudioErrorDetail['code'];
-
-/**
- * Per-code `AudioError` detail shapes -- discriminated payloads narrowed
- * by `AudioError.code` so AI users writing `switch (err.code)` get
- * control-flow-tightened access to the relevant detail fields
- * (charter P3 explicit failure).
- */
 
 /** `context-creation-failed` payload: carries the original error reason. */
 export interface AudioCtxCreationFailedDetail {
@@ -74,11 +33,6 @@ export interface AudioBusNotFoundDetail {
   readonly attemptedBus: string;
 }
 
-/**
- * Discriminated detail union for `AudioError`, narrowed per `AudioError.code`.
- * AI users obtain the concrete detail shape via `switch (err.code)` without
- * needing a fallback `as` cast (charter P3).
- */
 export type AudioErrorDetail =
   | {
       readonly code: 'stream-failed';
@@ -98,38 +52,6 @@ export type AudioErrorDetail =
   | AudioBusNotFoundDetail
   | { readonly code: 'control-failed'; readonly reason: string };
 
-/**
- * Structured audio error -- four-field surface (`.code` / `.expected` /
- * `.hint` / `.detail`) structurally parallel to `@forgeax/engine-types`
- * `AssetError` + `ImageError` + `GltfError` same-shape errors
- * (charter P4 consistent abstraction; AGENTS.md "Errors are structured.
- * Return Result, never throw for expected failures.").
- *
- * AI users consume the structured triple via property access:
- * `switch (err.code) { case 'decode-failed': ... err.hint ... }`
- * -- never by parsing `.message` (charter P3 explicit failure red line).
- *
- * The `.message` field is auto-composed for human stack traces and carries
- * the same content as `.code` + `.expected` + `.hint`; AI users prefer
- * field access on the structured triple.
- *
- * @example AI-user exhaustive switch on the closed union (no default fallback)
- * ```ts
- * import { AudioError, type AudioErrorCode } from '@forgeax/engine-types';
- *
- * function recover(code: AudioErrorCode): string {
- *   switch (code) {
- *     case 'context-creation-failed': return 'check browser supports AudioContext';
- *     case 'decode-failed':          return 'ensure audio file is a valid wav/mp3/ogg/flac';
- *     case 'context-suspended':      return 'call play after user gesture to trigger resume';
- *     case 'invalid-clip-handle':    return 'verify clip was registered via AssetRegistry';
- *     case 'control-failed':        return 'inspect detail.reason and correct the Host control';
- *     case 'bus-not-found':          return 'configure the requested bus ID';
- *     case 'stream-failed':          return 'inspect the closed reason and repair source/Range/budget';
- *   }
- * }
- * ```
- */
 export class AudioError extends DomainError<AudioErrorCode, AudioErrorDetail> {
   static fromDetail(expected: string, detail: AudioErrorDetail, hint?: string): AudioError {
     return new AudioError({ code: detail.code, expected, detail, hint });
@@ -146,17 +68,6 @@ export class AudioError extends DomainError<AudioErrorCode, AudioErrorDetail> {
   }
 }
 
-/**
- * Per-code `.hint` string literals SSOT (plan-strategy D-7 lock-in).
- * Exported so engine-audio error helpers and tests consume the same SSOT
- * -- any drift here updates both producer call sites and the AGENTS.md
- * Error model table.
- *
- * The shape is a `Record<AudioErrorCode, string>` so future additions to
- * the closed union are a compile-time error here as well (reinforces
- * charter P3 explicit failure). Each hint embeds an executable recovery
- * action so AI users self-repair (charter P3).
- */
 export const AUDIO_ERROR_HINTS: Readonly<Record<AudioErrorCode, string>> = {
   'stream-failed':
     'inspect the stream source/Range host/byte budget and retry explicitly after repair',

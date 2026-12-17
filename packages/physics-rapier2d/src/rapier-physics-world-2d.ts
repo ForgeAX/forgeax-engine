@@ -1,17 +1,21 @@
 import type { Component, EntityHandle, System, World } from '@forgeax/engine-ecs';
-import { defineSystem } from '@forgeax/engine-ecs';
+import { Disabled, defineSystem, FixedTime } from '@forgeax/engine-ecs';
+import { type DerivedRangeWriter, getDerivedWriter } from '@forgeax/engine-ecs/internal';
+import { readRenderArrayView } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { mat4, quat, type Vec2, type Vec3Like, vec2, vec3 } from '@forgeax/engine-math';
 import {
-  addCollisionPair,
   CharacterController,
   Collider,
   type ColliderData,
   type ColliderSnapshot,
   CollidingEntities,
+  type CollisionEventRecord,
   colliderShapeFromF32,
+  JointManager,
   PhysicsError,
   type PhysicsOptions,
+  type PhysicsQueryResult,
   PhysicsSet,
   PhysicsSimulation,
   PhysicsSync,
@@ -19,21 +23,31 @@ import {
   PhysicsWorld2DResource,
   PhysicsWritebackPhase,
   physicsSimulationRunning,
+  type QueryFilter,
+  type QueryHit2D,
+  type QueryPose2D,
+  type QueryShape2D,
   type RaycastHit2D,
   RigidBody,
   readCharacterController,
   registerPhysicsComponents,
-  removeCollisionPair,
   rigidBodyTypeFromF32,
-  snapshotCollisionPairs,
   validateAdditionalSolverIterations,
   validateSolverIterations,
-  writebackCollisionPairs,
 } from '@forgeax/engine-physics';
 import {
+  configureRapierRigidBodyDesc,
+  definePhysicsCollisionSyncSystem,
   definePhysicsStepSystem,
+  type Fxp1FfiCallCounters,
+  type Fxp1StepCounters,
+  isFxp1World,
+  type NativePhysicsCapabilities,
+  type PhysicsBatchMode,
   type PhysicsRigidBodyConfig,
+  pruneMissingEntityRecords,
   RapierCharacterControllers,
+  RapierCollisionLedger,
   registerRapierSystems,
   requireCharacterBody,
   STATIC_RIGID_BODY_DEFAULTS,
@@ -44,6 +58,8 @@ import {
   PropagateTransformsFixed,
   type Transform,
 } from '@forgeax/engine-scene';
+import { createJointHost2D } from './joints-2d.js';
+import { castShape2D, overlapShape2D } from './scene-queries-2d.js';
 import type { Rapier2DModule } from './wasm-loader';
 
 interface Rapier2DKinematicControllerState {
@@ -63,11 +79,7 @@ interface PhysicsTransform2D {
   readonly scale: { readonly x: number; readonly y: number };
 }
 
-export interface Rapier2DCollisionEvent {
-  readonly type: 'started' | 'stopped';
-  readonly entityA: number;
-  readonly entityB: number;
-}
+export type Rapier2DCollisionEvent = CollisionEventRecord;
 
 // biome-ignore lint/suspicious/noExplicitAny: Rapier types from dynamically loaded module
 type RapierWorld2D = any;
@@ -152,9 +164,26 @@ function colliderDescription2D(
     .setRestitution(collider.restitution)
     .setDensity(collider.density)
     .setCollisionGroups(collider.collisionGroups)
-    .setSolverGroups(collider.solverGroups);
+    .setSolverGroups(collider.solverGroups)
+    // Without these Rapier reports no pair changes, so CollidingEntities and
+    // collisionEvents stay empty. Kinematic bodies are characters, pickups and
+    // triggers here; static against static is level geometry nobody reacts to.
+    .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS)
+    .setActiveCollisionTypes(
+      RAPIER.ActiveCollisionTypes.DEFAULT |
+        RAPIER.ActiveCollisionTypes.KINEMATIC_FIXED |
+        RAPIER.ActiveCollisionTypes.KINEMATIC_KINEMATIC,
+    );
   if (collider.isSensor) colliderDesc.setSensor(true);
   return colliderDesc;
+}
+
+/**
+ * Rigid dynamics only. SoftFrame proxies report `isDynamic() === true` in Rapier
+ * 0.36 islands but are not ECS pose-writeback targets.
+ */
+function isRigidDynamic(body: { isDynamic(): boolean; isSoftFrame?: () => boolean }): boolean {
+  return body.isDynamic() && body.isSoftFrame?.() !== true;
 }
 
 export class RapierPhysicsWorld2D implements PhysicsWorld2D {
@@ -173,17 +202,16 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
    */
   private poseWritebackEntities = new Set<number>();
   private activeWritebackEntities = new Set<number>();
+  private readonly packedScratch = new PackedPoseScratch2D();
   private poseEdits:
     | { readonly world: World; readonly query: Iterable<{ entity: EntityHandle }> }
     | undefined;
 
   private eventQueue: RapierEventQueue;
 
-  private readonly collisionPairs = new Map<number, Set<number>>();
-
-  private readonly pendingCollisionEvents: Rapier2DCollisionEvent[] = [];
-
-  private readonly collisionEventHistory: Rapier2DCollisionEvent[] = [];
+  private readonly collisions = new RapierCollisionLedger<
+    Omit<Rapier2DCollisionEvent, 'sequence'>
+  >();
 
   private currentGravity: { x: number; y: number };
 
@@ -200,15 +228,95 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
    */
   private moveContext: { world: World; transform: Component } | undefined;
 
+  private readonly joints: JointManager;
+
+  private currentBatchMode: PhysicsBatchMode = 'fxp1';
+
   constructor(rapier: Rapier2DModule, options: PhysicsOptions = {}) {
     const solverIterations = validateSolverIterations(options.solverIterations);
     this.rapierModule = rapier;
     // biome-ignore lint/suspicious/noExplicitAny: Rapier World constructor is a class exported from a namespace module
     this.raw = new (rapier as any).World({ x: 0, y: -9.81 }) as RapierWorld2D;
     this.raw.integrationParameters.numSolverIterations = solverIterations;
+    this.currentBatchMode = options.batchMode === 'fine-grained' ? 'fine-grained' : 'fxp1';
+    if (isFxp1World(this.raw)) {
+      this.raw.configureNativeOptions({
+        batchMode: this.currentBatchMode,
+        deterministic: options.deterministic,
+        simdMode: options.simdMode,
+        softSimdQuads: options.softSimdQuads,
+        parallelThreads: options.parallelThreads,
+        parallelBodyThreshold: options.parallelBodyThreshold,
+        solverIterations,
+      });
+    }
     // biome-ignore lint/suspicious/noExplicitAny: Rapier EventQueue constructor comes from a namespace module
     this.eventQueue = new (rapier as any).EventQueue(true) as RapierEventQueue;
     this.currentGravity = { x: 0, y: -9.81 };
+    this.joints = new JointManager(
+      createJointHost2D(rapier, this.raw, (entity) => this.bodyForEntity(entity)),
+    );
+  }
+
+  get batchMode(): PhysicsBatchMode {
+    return isFxp1World(this.raw) ? this.raw.batchMode : this.currentBatchMode;
+  }
+
+  set batchMode(mode: PhysicsBatchMode) {
+    this.currentBatchMode = mode;
+    if (isFxp1World(this.raw)) this.raw.batchMode = mode;
+  }
+
+  get ffiCallCount(): number {
+    return isFxp1World(this.raw) ? this.raw.ffiCallCount : 0;
+  }
+
+  get ffiCallCounters(): Fxp1FfiCallCounters | undefined {
+    return isFxp1World(this.raw) ? this.raw.ffiCallCounters : undefined;
+  }
+
+  resetFfiCallCount(): void {
+    if (isFxp1World(this.raw)) this.raw.resetFfiCallCount();
+  }
+
+  get lastStepCounters(): Fxp1StepCounters | undefined {
+    return isFxp1World(this.raw) ? this.raw.lastStepCounters : undefined;
+  }
+
+  getNativeCapabilities(): NativePhysicsCapabilities {
+    if (isFxp1World(this.raw)) return this.raw.getNativeCapabilities();
+    return {
+      backend: 'wasm-rapier',
+      dim: 2,
+      simdEnabled: false,
+      simdWidth: 1,
+      softSimdQuads: false,
+      parallelCompiled: false,
+      parallelEnabled: false,
+      poolThreads: 1,
+      parallelThreshold: 0,
+      deterministic: true,
+      lastStepUsedParallel: false,
+      fxp1Version: 1,
+      totalFfiExecCalls: 0,
+      totalFfiQueryCalls: 0,
+    };
+  }
+
+  takeNativeSnapshot(): Uint8Array {
+    return this.raw.takeSnapshot();
+  }
+
+  restoreNativeSnapshot(bytes: Uint8Array): boolean {
+    if (isFxp1World(this.raw)) {
+      return this.raw.restoreFromSnapshotBytes(bytes);
+    }
+    const replacement = this.rapierModule.World.restoreSnapshot(bytes);
+    if (!replacement) return false;
+    const oldWorld = this.raw;
+    this.raw = replacement;
+    oldWorld.free();
+    return true;
   }
 
   // ─── PhysicsWorld2D interface ──────────────────────────────────────────
@@ -249,6 +357,37 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       normal: vec2.create(hit.normal.x, hit.normal.y),
       timeOfImpact: hit.timeOfImpact,
     };
+  }
+
+  castShape(
+    shape: QueryShape2D,
+    pose: QueryPose2D,
+    direction: Vec2 | readonly [number, number],
+    maxDistance: number,
+    filter?: QueryFilter,
+  ): PhysicsQueryResult<QueryHit2D | undefined> {
+    return castShape2D(this.rapierModule, this.raw, shape, pose, direction, maxDistance, filter);
+  }
+
+  overlapShape(
+    shape: QueryShape2D,
+    pose: QueryPose2D,
+    filter?: QueryFilter,
+  ): PhysicsQueryResult<readonly number[]> {
+    return overlapShape2D(this.rapierModule, this.raw, shape, pose, filter);
+  }
+
+  getJointStatus(entity: number) {
+    return this.joints.status(entity);
+  }
+
+  getJointErrors() {
+    return this.joints.errors();
+  }
+
+  /** Create, retarget and remove native joints to match the World's `Joint` rows. */
+  syncJoints(world: World): void {
+    this.joints.sync(world);
   }
 
   private bodyForEntity(entity: number): RapierRigidBody2D | undefined {
@@ -313,11 +452,12 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       ctx.world
         .set(entity as EntityHandle, ctx.transform, { pos: localPose.pos, quat: localPose.quat })
         .unwrap();
-    if (body.isDynamic()) this.poseWritebackEntities.add(entity);
+    if (isRigidDynamic(body)) this.poseWritebackEntities.add(entity);
   }
 
   step(deltaTime: number): void {
     void deltaTime;
+    this.collisions.beginStep();
     // biome-ignore lint/suspicious/noExplicitAny: Rapier World.step
     (this.raw as any).step(this.eventQueue);
     this.drainRapierCollisionEvents();
@@ -329,10 +469,10 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
       const entityB = this.colliderHandleToEntity(handle2);
       if (entityA === undefined || entityB === undefined) return;
       const changed = started
-        ? addCollisionPair(this.collisionPairs, entityA, entityB)
-        : removeCollisionPair(this.collisionPairs, entityA, entityB, true);
+        ? this.collisions.addPair(entityA, entityB)
+        : this.collisions.removePair(entityA, entityB, true);
       if (!changed) return;
-      this.pushCollisionEvent({
+      this.collisions.push({
         type: started ? 'started' : 'stopped',
         entityA,
         entityB,
@@ -348,21 +488,16 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     return collider?.parent()?.userData;
   }
 
-  private pushCollisionEvent(event: Rapier2DCollisionEvent): void {
-    this.pendingCollisionEvents.push(event);
-    this.collisionEventHistory.push(event);
-  }
-
   drainCollisionEvents(): Rapier2DCollisionEvent[] {
-    return this.pendingCollisionEvents.splice(0);
+    return this.collisions.drain();
   }
 
   getCollisionPairs(): Map<number, Set<number>> {
-    return snapshotCollisionPairs(this.collisionPairs);
+    return this.collisions.getPairs();
   }
 
-  getCollisionEventHistory(): readonly Rapier2DCollisionEvent[] {
-    return [...this.collisionEventHistory];
+  collisionEvents(after = 0): readonly Rapier2DCollisionEvent[] {
+    return this.collisions.eventsAfter(after);
   }
 
   getKinematicControllerStates(): readonly Rapier2DKinematicControllerState[] {
@@ -370,13 +505,14 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
   }
 
   dispose(): void {
+    this.joints.dispose();
     if (typeof this.raw.free === 'function') this.raw.free();
     if (typeof this.eventQueue.free === 'function') this.eventQueue.free();
     this.kccCache.clear();
   }
 
   writebackCollidingEntities(world: World, component: Component = CollidingEntities): void {
-    writebackCollisionPairs(this.collisionPairs, world, component);
+    this.collisions.writeback(world, component);
   }
 
   getBodyCount(): number {
@@ -394,6 +530,7 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
    */
   setMoveContext(world: World, transform: Component): void {
     this.moveContext = { world, transform };
+    this.collisions.retainSteps = world.getResource(FixedTime).maxStepsPerUpdate;
   }
 
   moveAndSlide(entity: number, desiredDelta: Vec2): Vec2 {
@@ -508,25 +645,10 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     }
     if (collider.shape > 2) rejectUnsupported2DShape(collider.shape);
     const RAPIER = this.rapierModule;
-    const rbType = rigidBodyTypeFromF32(rigidBody.type);
-    const bodyDesc = (
-      rbType === 'static'
-        ? RAPIER.RigidBodyDesc.fixed()
-        : rbType === 'dynamic'
-          ? RAPIER.RigidBodyDesc.dynamic()
-          : RAPIER.RigidBodyDesc.kinematicPositionBased()
-    )
+    const { desc: bodyDesc } = configureRapierRigidBodyDesc(RAPIER.RigidBodyDesc, rigidBody);
+    bodyDesc
       .setTranslation(transform.position.x, transform.position.y)
-      .setRotation(transform.rotation)
-      .setCanSleep(rigidBody.canSleep ?? true);
-    if (rbType === 'dynamic') {
-      bodyDesc
-        .setLinearDamping(rigidBody.linearDamping)
-        .setAngularDamping(rigidBody.angularDamping)
-        .setGravityScale(rigidBody.gravityScale);
-      if (rigidBody.mass > 0) bodyDesc.setAdditionalMass(rigidBody.mass);
-    }
-    if (rbType !== 'static' && rigidBody.ccdEnabled) bodyDesc.setCcdEnabled(true);
+      .setRotation(transform.rotation);
     const body = this.raw.createRigidBody(bodyDesc);
     body.setAdditionalSolverIterations(solverIterations);
     body.userData = entity;
@@ -651,24 +773,61 @@ export class RapierPhysicsWorld2D implements PhysicsWorld2D {
     return results;
   }
 
+  /** Zero-allocation packed [u32 entityKey, f32 px..qw] view for direct ECS SoA writeback. */
+  writebackPackedPoses(): PackedPoseBuffer2D {
+    const pending = this.poseWritebackEntities;
+    const active = this.activeWritebackEntities;
+    const scratch = this.packedScratch;
+    scratch.reset();
+    if (typeof this.raw.writebackPackedPoses === 'function') {
+      const packed = this.raw.writebackPackedPoses(
+        pending,
+        active,
+        scratch,
+        this.entityMap,
+        this.rapierModule.RigidBodyType,
+      ) as PackedPoseBuffer2D;
+      pending.clear();
+      this.poseWritebackEntities = active;
+      this.activeWritebackEntities = pending;
+      return packed;
+    }
+    this.raw.forEachActiveRigidBody((body: { userData: unknown; handle: number }) => {
+      const entity = body.userData as number;
+      if (this.entityMap.get(entity)?.bodyHandle !== body.handle) return;
+      active.add(entity);
+      pending.add(entity);
+    });
+    const dynamicType = this.rapierModule.RigidBodyType.Dynamic;
+    for (const entity of pending) {
+      const body = this.bodyForEntity(entity);
+      if (!body || body.bodyType() !== dynamicType) continue;
+      const translation = body.translation();
+      const half = body.rotation() * 0.5;
+      scratch.push(entity, translation.x, translation.y, 0, 0, 0, Math.sin(half), Math.cos(half));
+    }
+    pending.clear();
+    this.poseWritebackEntities = active;
+    this.activeWritebackEntities = pending;
+    return scratch.view();
+  }
+
   /** Remove backend rows whose Collider disappeared from the World query. */
   pruneMissingEntities(active: ReadonlySet<number>): void {
-    for (const entity of this.entityMap.keys()) {
-      if (!active.has(entity)) this.removeEntity(entity);
-    }
+    pruneMissingEntityRecords(this.entityMap, active, (entity) => this.removeEntity(entity));
   }
 
   removeEntity(entity: number): void {
     const record = this.entityMap.get(entity);
     if (!record) return;
-    for (const other of [...(this.collisionPairs.get(entity) ?? [])]) {
-      if (removeCollisionPair(this.collisionPairs, entity, other, true))
-        this.pushCollisionEvent({ type: 'stopped', entityA: entity, entityB: other });
+    for (const other of [...(this.collisions.pairs.get(entity) ?? [])]) {
+      if (this.collisions.removePair(entity, other, true))
+        this.collisions.push({ type: 'stopped', entityA: entity, entityB: other });
     }
     this.removeKccController(entity); // D-3: clear cached KCC before body removal
     this.raw.removeRigidBody({ handle: record.bodyHandle } as RapierRigidBody2D);
     this.entityMap.delete(entity);
-    this.collisionPairs.delete(entity);
+    this.collisions.removeEntity(entity);
   }
 }
 
@@ -718,7 +877,7 @@ function getRapierPhysicsWorld2D(world: World): RapierPhysicsWorld2D | undefined
  * static level geometry is authored. The 2D suffix keeps the name distinct from
  * the 3D system in the shared schedule (D-5).
  */
-export const PhysicsSyncBackend2D: System<readonly []> = defineSystem({
+const PhysicsSyncBackend2D: System<readonly []> = defineSystem({
   sets: [PhysicsSync],
   name: PHYSICS_SYNC_BACKEND_2D,
   queries: [],
@@ -841,6 +1000,7 @@ export const PhysicsSyncBackend2D: System<readonly []> = defineSystem({
       }
     }
     pw.pruneMissingEntities(activeEntities);
+    pw.syncJoints(world);
     pw.collectTransformEdits(world, transformComponent);
   },
 });
@@ -850,7 +1010,7 @@ export const PhysicsSyncBackend2D: System<readonly []> = defineSystem({
  *
  * After physicsSyncBackend2D — read FixedTime.delta and call pw.step() with dt-gating.
  */
-export const PhysicsStepSimulation2D: System<readonly []> = definePhysicsStepSystem(
+const PhysicsStepSimulation2D: System<readonly []> = definePhysicsStepSystem(
   PHYSICS_STEP_SIMULATION_2D,
   PhysicsSyncBackend2D,
   PhysicsSimulation,
@@ -858,13 +1018,326 @@ export const PhysicsStepSimulation2D: System<readonly []> = definePhysicsStepSys
   getRapierPhysicsWorld2D,
 );
 
+export interface PackedPoseBuffer2D {
+  readonly count: number;
+  readonly u32: Uint32Array;
+  readonly f32: Float32Array;
+  readonly baseWord: number;
+}
+
+class PackedPoseScratch2D {
+  private buf: ArrayBuffer;
+  u32: Uint32Array;
+  f32: Float32Array;
+  count = 0;
+  private readonly outView: {
+    count: number;
+    u32: Uint32Array;
+    f32: Float32Array;
+    baseWord: number;
+  };
+
+  constructor(initialCapacityPoses = 64) {
+    const cap = Math.max(initialCapacityPoses, 8);
+    this.buf = new ArrayBuffer(cap * 32);
+    this.u32 = new Uint32Array(this.buf);
+    this.f32 = new Float32Array(this.buf);
+    this.outView = { count: 0, u32: this.u32, f32: this.f32, baseWord: 0 };
+  }
+
+  reset(): void {
+    this.count = 0;
+  }
+
+  private ensureCapacity(minPoses: number): void {
+    const currentCap = this.buf.byteLength >>> 5;
+    if (minPoses <= currentCap) return;
+    let nextCap = currentCap * 2;
+    while (nextCap < minPoses) nextCap *= 2;
+    const nextBuf = new ArrayBuffer(nextCap * 32);
+    const nextU32 = new Uint32Array(nextBuf);
+    if (this.count > 0) nextU32.set(this.u32.subarray(0, this.count * 8));
+    this.buf = nextBuf;
+    this.u32 = nextU32;
+    this.f32 = new Float32Array(nextBuf);
+    this.outView.u32 = this.u32;
+    this.outView.f32 = this.f32;
+  }
+
+  push(
+    entity: number,
+    px: number,
+    py: number,
+    pz: number,
+    qx: number,
+    qy: number,
+    qz: number,
+    qw: number,
+  ): void {
+    const idx = this.count;
+    this.ensureCapacity(idx + 1);
+    const base = idx * 8;
+    this.u32[base] = entity >>> 0;
+    this.f32[base + 1] = px;
+    this.f32[base + 2] = py;
+    this.f32[base + 3] = pz;
+    this.f32[base + 4] = qx;
+    this.f32[base + 5] = qy;
+    this.f32[base + 6] = qz;
+    this.f32[base + 7] = qw;
+    this.count = idx + 1;
+  }
+
+  view(): PackedPoseBuffer2D {
+    this.outView.count = this.count;
+    return this.outView;
+  }
+}
+
+interface PoseWriter2D {
+  readonly writer: DerivedRangeWriter<never, typeof Transform>;
+  readonly cursor: { bindingIndex: number; row: number };
+  readonly touched: number[];
+}
+interface PoseWriters2D {
+  readonly component: Component;
+  readonly active: PoseWriter2D;
+  disabled?: PoseWriter2D;
+  readonly unmatchedIndices: number[];
+}
+const poseWriters2D = new WeakMap<World, PoseWriters2D>();
+
+function createPoseWriter2D(world: World, component: Component, disabled: boolean): PoseWriter2D {
+  const transform = component as typeof Transform;
+  const query = world
+    .query({ write: [transform], ...(disabled ? { with: [Disabled] } : {}) })
+    .unwrap();
+  return {
+    writer: getDerivedWriter(query, transform).unwrap(),
+    cursor: { bindingIndex: 0, row: 0 },
+    touched: [],
+  };
+}
+
+function ensurePoseWriters2D(world: World, transformComponent: Component): PoseWriters2D {
+  let state = poseWriters2D.get(world);
+  if (state === undefined || state.component !== transformComponent) {
+    state = {
+      component: transformComponent,
+      active: createPoseWriter2D(world, transformComponent, false),
+      unmatchedIndices: [],
+    };
+    poseWriters2D.set(world, state);
+  }
+  return state;
+}
+
+const wbScratchParentMat2D = new Float32Array(16);
+const wbScratchInvParent2D = mat4.create();
+const wbScratchParentPos2D = vec3.create();
+const wbScratchParentQuat2D = quat.create();
+const wbScratchParentScale2D = vec3.create();
+const wbScratchCurrentWorld2D = vec3.create();
+const wbScratchLocalPos2D = vec3.create();
+const wbScratchLocalQuat2D = quat.create();
+const wbScratchProjected2D = new Float32Array(7);
+
+function projectParentedPose2D(
+  world: World,
+  globalTransformComponent: Component,
+  entity: EntityHandle,
+  curLocalX: number,
+  curLocalY: number,
+  curLocalZ: number,
+  wx: number,
+  wy: number,
+  wqz: number,
+  wqw: number,
+): boolean {
+  const parent = world[worldRead].getFieldValue(entity, ChildOf, 'parent') as
+    | EntityHandle
+    | undefined;
+  if (parent === undefined) return false;
+  const parentWorld = readRenderArrayView(world, parent, globalTransformComponent, 'world');
+  if (parentWorld === undefined || parentWorld.length < 16) return false;
+  wbScratchParentMat2D.set(parentWorld);
+  if (mat4.invert(wbScratchInvParent2D, wbScratchParentMat2D) === null) return false;
+  wbScratchCurrentWorld2D[0] = curLocalX;
+  wbScratchCurrentWorld2D[1] = curLocalY;
+  wbScratchCurrentWorld2D[2] = curLocalZ;
+  mat4.transformPoint(wbScratchCurrentWorld2D, wbScratchParentMat2D, wbScratchCurrentWorld2D);
+  wbScratchLocalPos2D[0] = wx;
+  wbScratchLocalPos2D[1] = wy;
+  wbScratchLocalPos2D[2] = wbScratchCurrentWorld2D[2] as number;
+  mat4.transformPoint(wbScratchLocalPos2D, wbScratchInvParent2D, wbScratchLocalPos2D);
+  mat4.decompose(
+    wbScratchParentPos2D,
+    wbScratchParentQuat2D,
+    wbScratchParentScale2D,
+    wbScratchParentMat2D,
+  );
+  quat.invert(wbScratchParentQuat2D, wbScratchParentQuat2D);
+  wbScratchLocalQuat2D[0] = 0;
+  wbScratchLocalQuat2D[1] = 0;
+  wbScratchLocalQuat2D[2] = wqz;
+  wbScratchLocalQuat2D[3] = wqw;
+  quat.multiply(wbScratchLocalQuat2D, wbScratchParentQuat2D, wbScratchLocalQuat2D);
+  wbScratchProjected2D[0] = wbScratchLocalPos2D[0] as number;
+  wbScratchProjected2D[1] = wbScratchLocalPos2D[1] as number;
+  wbScratchProjected2D[2] = wbScratchLocalPos2D[2] as number;
+  wbScratchProjected2D[3] = wbScratchLocalQuat2D[0] as number;
+  wbScratchProjected2D[4] = wbScratchLocalQuat2D[1] as number;
+  wbScratchProjected2D[5] = wbScratchLocalQuat2D[2] as number;
+  wbScratchProjected2D[6] = wbScratchLocalQuat2D[3] as number;
+  return true;
+}
+
+function writePackedPoseRow2D(
+  world: World,
+  globalTransformComponent: Component | undefined,
+  checkParent: boolean,
+  state: PoseWriter2D,
+  u32: Uint32Array,
+  f32: Float32Array,
+  base: number,
+  poseIndex: number,
+  unmatchedIndices?: number[],
+): void {
+  const { writer, cursor, touched } = state;
+  const entity = u32[base] as EntityHandle;
+  if (!writer.locateEntity(entity, cursor)) {
+    unmatchedIndices?.push(poseIndex);
+    return;
+  }
+  const columns = writer.bindings[cursor.bindingIndex]?.write;
+  if (columns === undefined) return;
+  const pos = columns.pos;
+  const rotation = columns.quat;
+  const p = cursor.row * 3;
+  const q = cursor.row * 4;
+  let wx = f32[base + 1] as number;
+  let wy = f32[base + 2] as number;
+  let wz = pos[p + 2] as number;
+  let wqx = 0;
+  let wqy = 0;
+  let wqz = f32[base + 6] as number;
+  let wqw = f32[base + 7] as number;
+  if (
+    checkParent &&
+    globalTransformComponent !== undefined &&
+    world.hasComponent(entity, ChildOf) &&
+    projectParentedPose2D(
+      world,
+      globalTransformComponent,
+      entity,
+      pos[p] as number,
+      pos[p + 1] as number,
+      wz,
+      wx,
+      wy,
+      wqz,
+      wqw,
+    )
+  ) {
+    wx = wbScratchProjected2D[0] as number;
+    wy = wbScratchProjected2D[1] as number;
+    wz = wbScratchProjected2D[2] as number;
+    wqx = wbScratchProjected2D[3] as number;
+    wqy = wbScratchProjected2D[4] as number;
+    wqz = wbScratchProjected2D[5] as number;
+    wqw = wbScratchProjected2D[6] as number;
+  }
+  const x = Math.fround(wx);
+  const y = Math.fround(wy);
+  const z = Math.fround(wz);
+  const rx = Math.fround(wqx);
+  const ry = Math.fround(wqy);
+  const rz = Math.fround(wqz);
+  const rw = Math.fround(wqw);
+  if (
+    pos[p] === x &&
+    pos[p + 1] === y &&
+    pos[p + 2] === z &&
+    rotation[q] === rx &&
+    rotation[q + 1] === ry &&
+    rotation[q + 2] === rz &&
+    rotation[q + 3] === rw
+  )
+    return;
+  pos[p] = x;
+  pos[p + 1] = y;
+  pos[p + 2] = z;
+  rotation[q] = rx;
+  rotation[q + 1] = ry;
+  rotation[q + 2] = rz;
+  rotation[q + 3] = rw;
+  touched.push(cursor.bindingIndex, cursor.row);
+}
+
 /**
- * `physicsWriteback2D` system token (M2 — full resource-ification, D-4).
- *
- * After physicsStepSimulation2D — call pw.writebackDynamicBodies() and write
- * positions + rotation back to ECS Transform (resolved from the ECS
- * component vocabulary, D-3; 2D scalar angle -> quat via quat.fromAxisAngle z-axis).
+ * Commit packed 2D [u32 entityKey, f32 px..qw] poses directly into ECS Transform SoA columns
+ * with zero per-body temporary JS object allocations.
  */
+export function publishPackedPoses(
+  world: World,
+  state: PoseWriter2D,
+  packed: PackedPoseBuffer2D,
+  subsetIndices?: readonly number[],
+  unmatchedIndices?: number[],
+): void {
+  const { writer, touched } = state;
+  const { u32, f32, baseWord, count } = packed;
+  const checkParent = world.components.resolve('ChildOf') !== undefined;
+  const globalTransformComponent = checkParent
+    ? world.components.resolve('GlobalTransform')
+    : undefined;
+  touched.length = 0;
+  try {
+    writer
+      .writeRows(touched, () => {
+        if (subsetIndices !== undefined) {
+          for (let k = 0; k < subsetIndices.length; k++) {
+            const i = subsetIndices[k] as number;
+            writePackedPoseRow2D(
+              world,
+              globalTransformComponent,
+              checkParent,
+              state,
+              u32,
+              f32,
+              baseWord + i * 8,
+              i,
+            );
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            writePackedPoseRow2D(
+              world,
+              globalTransformComponent,
+              checkParent,
+              state,
+              u32,
+              f32,
+              baseWord + i * 8,
+              i,
+              unmatchedIndices,
+            );
+          }
+        }
+      })
+      .unwrap();
+  } finally {
+    touched.length = 0;
+  }
+}
+
+function useFineGrainedObjectWriteback2D(pw: RapierPhysicsWorld2D): boolean {
+  return (
+    Object.hasOwn(pw, 'writebackDynamicBodies') ||
+    (pw as { readonly batchMode?: string }).batchMode === 'fine-grained'
+  );
+}
+
 export const PhysicsWriteback2D: System<readonly []> = defineSystem({
   sets: [PhysicsWritebackPhase],
   name: PHYSICS_WRITEBACK_2D,
@@ -874,57 +1347,67 @@ export const PhysicsWriteback2D: System<readonly []> = defineSystem({
     const transformComponent = resolveTransform(world);
     const pw = getRapierPhysicsWorld2D(world);
     if (transformComponent === undefined || !pw) return;
-    for (const r of pw.writebackDynamicBodies()) {
-      const entity = r.entity as EntityHandle;
-      const half = r.rotation * 0.5;
-      const qz = Math.fround(Math.sin(half));
-      const qw = Math.fround(Math.cos(half));
-      const current = world.get(entity, transformComponent);
-      const stored = current.ok
-        ? (current.value as unknown as { pos?: ArrayLike<number>; quat?: ArrayLike<number> })
-        : undefined;
-      if (
-        stored?.pos?.[0] === Math.fround(r.pos.x) &&
-        stored.pos[1] === Math.fround(r.pos.y) &&
-        stored.quat !== undefined &&
-        stored.quat[0] === 0 &&
-        stored.quat[1] === 0 &&
-        stored.quat[2] === qz &&
-        stored.quat[3] === qw
-      )
-        continue;
-      world.set(entity, transformComponent, {
-        pos: [r.pos.x, r.pos.y, stored?.pos?.[2] ?? 0],
-        quat: [0, 0, qz, qw],
-      });
+    if (useFineGrainedObjectWriteback2D(pw)) {
+      for (const r of pw.writebackDynamicBodies()) {
+        const entity = r.entity as EntityHandle;
+        if (world.hasComponent(entity, ChildOf)) {
+          // A body under a parent stores its pose relative to that parent, as on the packed path.
+          const local = localPoseForWorld2D(world, entity, transformComponent, r.pos, r.rotation);
+          world.set(entity, transformComponent, {
+            pos: local.pos,
+            ...(local.quat === undefined ? {} : { quat: local.quat }),
+          });
+          continue;
+        }
+        const half = r.rotation * 0.5;
+        const qz = Math.fround(Math.sin(half));
+        const qw = Math.fround(Math.cos(half));
+        const current = world.get(entity, transformComponent);
+        const stored = current.ok
+          ? (current.value as unknown as { pos?: ArrayLike<number>; quat?: ArrayLike<number> })
+          : undefined;
+        if (
+          stored?.pos?.[0] === Math.fround(r.pos.x) &&
+          stored.pos[1] === Math.fround(r.pos.y) &&
+          stored.quat !== undefined &&
+          stored.quat[0] === 0 &&
+          stored.quat[1] === 0 &&
+          stored.quat[2] === qz &&
+          stored.quat[3] === qw
+        )
+          continue;
+        world.set(entity, transformComponent, {
+          pos: [r.pos.x, r.pos.y, stored?.pos?.[2] ?? 0],
+          quat: [0, 0, qz, qw],
+        });
+      }
+      return;
+    }
+    const packed = pw.writebackPackedPoses();
+    if (packed.count === 0) return;
+    const state = ensurePoseWriters2D(world, transformComponent);
+    const unmatchedIndices = state.unmatchedIndices;
+    unmatchedIndices.length = 0;
+    try {
+      publishPackedPoses(world, state.active, packed, undefined, unmatchedIndices);
+      if (unmatchedIndices.length > 0) {
+        state.disabled ??= createPoseWriter2D(world, transformComponent, true);
+        publishPackedPoses(world, state.disabled, packed, unmatchedIndices);
+      }
+    } finally {
+      unmatchedIndices.length = 0;
     }
   },
 });
 
-export const PhysicsCollisionSync2D: System<readonly []> = defineSystem({
-  name: PHYSICS_COLLISION_SYNC_2D,
-  queries: [],
-  after: [PhysicsWriteback2D],
-  fn: (world) => {
-    getRapierPhysicsWorld2D(world)?.writebackCollidingEntities(world);
-  },
-});
+const PhysicsCollisionSync2D: System<readonly []> = definePhysicsCollisionSyncSystem(
+  PHYSICS_COLLISION_SYNC_2D,
+  PhysicsWriteback2D,
+  undefined,
+  CollidingEntities as unknown as Component,
+  getRapierPhysicsWorld2D,
+);
 
-/**
- * Register three-phase physics tick systems into an ECS World (2D variant).
- *
- * Mirrors registerPhysicsSystems from physics-rapier3d with 2D adaptations
- * (plan-strategy C-3 symmetry). The three systems
- * ({@link PhysicsSyncBackend2D} / {@link PhysicsStepSimulation2D} /
- * {@link PhysicsWriteback2D}) are module-level `defineSystem` tokens; this
- * helper wires the moveAndSlide context + despawn cleanup hook, then adds the
- * three tokens to the schedule.
- *
- * Transform is resolved from the World-local ECS component catalog,
- * D-3) — the previous `transformComponent` second parameter is gone.
- *
- * @param world ECS World instance.
- */
 export function registerPhysicsSystems2D(world: World): () => void {
   return registerRapierSystems(
     world,
@@ -932,11 +1415,6 @@ export function registerPhysicsSystems2D(world: World): () => void {
     registerPhysicsComponents,
     [PhysicsSyncBackend2D, PhysicsStepSimulation2D, PhysicsWriteback2D, PhysicsCollisionSync2D],
     getRapierPhysicsWorld2D,
+    (w) => poseWriters2D.delete(w),
   );
-}
-
-export function requireRapierPhysicsWorld2D(world: World): RapierPhysicsWorld2D {
-  const physics = getRapierPhysicsWorld2D(world);
-  if (physics === undefined) throw new TypeError('The World uses a different physics backend');
-  return physics;
 }

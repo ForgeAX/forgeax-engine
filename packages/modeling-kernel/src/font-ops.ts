@@ -1,9 +1,6 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { textDecoder, textEncoder } from './ffi-codec';
+import { invokeModelingRpc } from './protocol';
+import { type KernelResult, ok } from './result';
 
 export type RustFontErrorReason =
   | 'not-sfnt'
@@ -71,65 +68,24 @@ const FLAG_HAS_TRACKING = 1 << 1;
 const FLAG_HAS_LINE_SPACING = 1 << 2;
 const FLAG_HAS_TOLERANCE = 1 << 3;
 
-const textDecoder = new TextDecoder();
-const textEncoder = new TextEncoder();
-
-function align8(n: number): number {
-  return ((n + 7) & ~7) >>> 0;
+function parseJsonBytes<T>(bytes: Uint8Array): T {
+  return JSON.parse(textDecoder.decode(bytes)) as T;
 }
 
-function requireWasm(): KernelResult<ModelingKernelWasmExports> {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return err(new KernelError('kernel-capability-unavailable', 'backend', String(cause)));
-  }
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) {
-    return err(
-      new KernelError(
-        'kernel-capability-unavailable',
-        'wasm',
-        'call initModelingKernelWasm() before using font ops',
-      ),
-    );
-  }
-  return ok(wasm);
+function decodeJsonAndPayload<T>(bytes: Uint8Array): {
+  readonly meta: T;
+  readonly payload: Uint8Array;
+} {
+  const jsonLen = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
+  const meta = JSON.parse(textDecoder.decode(bytes.subarray(4, 4 + jsonLen))) as T;
+  return { meta, payload: bytes.subarray(4 + jsonLen) };
 }
 
-function readLastBlobCopy(wasm: ModelingKernelWasmExports): Uint8Array {
-  const len = wasm.mk_last_blob_len();
-  const ptr = wasm.mk_last_blob_ptr();
-  return len > 0 ? new Uint8Array(wasm.memory.buffer, ptr, len).slice() : new Uint8Array(0);
-}
-
-function readLastBlobJson<T>(wasm: ModelingKernelWasmExports): T {
-  return JSON.parse(textDecoder.decode(readLastBlobCopy(wasm))) as T;
-}
-
-function stageBytes(wasm: ModelingKernelWasmExports, bytes: Uint8Array): number {
-  const src = bytes.buffer === wasm.memory.buffer ? bytes.slice() : bytes;
-  const base = align8(wasm.mk_scratch_ensure(align8(Math.max(8, src.byteLength)) + 16));
-  if (src.byteLength > 0) {
-    new Uint8Array(wasm.memory.buffer, base, src.byteLength).set(src);
-  }
-  return base;
-}
-
-function stageTwoBuffers(
-  wasm: ModelingKernelWasmExports,
-  a: Uint8Array,
-  b: Uint8Array,
-): readonly [number, number] {
-  const srcA = a.buffer === wasm.memory.buffer ? a.slice() : a;
-  const srcB = b.buffer === wasm.memory.buffer ? b.slice() : b;
-  const aPadded = align8(Math.max(8, srcA.byteLength));
-  const bPadded = align8(Math.max(8, srcB.byteLength));
-  const base = align8(wasm.mk_scratch_ensure(aPadded + bPadded + 16));
-  const mem = new Uint8Array(wasm.memory.buffer);
-  if (srcA.byteLength > 0) mem.set(srcA, base);
-  if (srcB.byteLength > 0) mem.set(srcB, base + aPadded);
-  return [base, base + aPadded];
+function prependHeader(header: Uint8Array, body: Uint8Array): Uint8Array {
+  const out = new Uint8Array(header.byteLength + body.byteLength);
+  out.set(header, 0);
+  out.set(body, header.byteLength);
+  return out;
 }
 
 function encodeRegionOptions(text: string, options: RustFontRegionOptions): Uint8Array {
@@ -189,14 +145,11 @@ function normalizeCodePointArg(codePoint: number): number {
 
 /** Validate and parse TrueType SFNT bytes, returning font header metadata. */
 export function rustFontParse(bytes: Uint8Array): KernelResult<RustFontOutcome<RustFontMetadata>> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = stageBytes(wasm, bytes);
-  const rc = wasm.mk_font_parse(ptr, bytes.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFontError>(wasm) });
-  return ok({ ok: true, value: readLastBlobJson<RustFontMetadata>(wasm) });
+  const res = invokeModelingRpc('rpc.font.parse', bytes);
+  if (!res.ok) return res;
+  if (res.value.status === 1)
+    return ok({ ok: false, error: parseJsonBytes<RustFontError>(res.value.bytes) });
+  return ok({ ok: true, value: parseJsonBytes<RustFontMetadata>(res.value.bytes) });
 }
 
 /** Look up a Unicode code point in the font's `cmap` table (0 when unmapped). */
@@ -204,14 +157,13 @@ export function rustFontGlyphId(
   bytes: Uint8Array,
   codePoint: number,
 ): KernelResult<RustFontOutcome<number>> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = stageBytes(wasm, bytes);
-  const rc = wasm.mk_font_glyph_id(ptr, bytes.byteLength, normalizeCodePointArg(codePoint));
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFontError>(wasm) });
-  const parsed = readLastBlobJson<{ readonly glyphId: number }>(wasm);
+  const hdr = new Uint8Array(4);
+  new DataView(hdr.buffer).setUint32(0, normalizeCodePointArg(codePoint) >>> 0, true);
+  const res = invokeModelingRpc('rpc.font.glyph_id', prependHeader(hdr, bytes));
+  if (!res.ok) return res;
+  if (res.value.status === 1)
+    return ok({ ok: false, error: parseJsonBytes<RustFontError>(res.value.bytes) });
+  const parsed = parseJsonBytes<{ readonly glyphId: number }>(res.value.bytes);
   return ok({ ok: true, value: parsed.glyphId });
 }
 
@@ -220,19 +172,18 @@ export function rustFontGlyphInfo(
   bytes: Uint8Array,
   glyphId: number,
 ): KernelResult<RustFontOutcome<RustFontGlyphInfo>> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = stageBytes(wasm, bytes);
-  const rc = wasm.mk_font_glyph_info(ptr, bytes.byteLength, normalizeGlyphIdArg(glyphId));
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFontError>(wasm) });
-  const raw = readLastBlobJson<{
+  const hdr = new Uint8Array(4);
+  new DataView(hdr.buffer).setInt32(0, normalizeGlyphIdArg(glyphId), true);
+  const res = invokeModelingRpc('rpc.font.glyph_info', prependHeader(hdr, bytes));
+  if (!res.ok) return res;
+  if (res.value.status === 1)
+    return ok({ ok: false, error: parseJsonBytes<RustFontError>(res.value.bytes) });
+  const raw = parseJsonBytes<{
     readonly advance: number;
     readonly verticalAdvance: number;
     readonly verticalOrigin: number;
     readonly bounds: readonly [number, number, number, number] | null;
-  }>(wasm);
+  }>(res.value.bytes);
   const info: RustFontGlyphInfo =
     raw.bounds === null
       ? {
@@ -255,19 +206,15 @@ export function rustFontGlyphRings(
   glyphId: number,
   tolerance: number,
 ): KernelResult<RustFontOutcome<readonly (readonly [number, number][])[]>> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
-  const ptr = stageBytes(wasm, bytes);
-  const rc = wasm.mk_font_glyph_rings(
-    ptr,
-    bytes.byteLength,
-    normalizeGlyphIdArg(glyphId),
-    tolerance,
-  );
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFontError>(wasm) });
-  return ok({ ok: true, value: decodeBinaryRings(readLastBlobCopy(wasm)) });
+  const hdr = new Uint8Array(12);
+  const dv = new DataView(hdr.buffer);
+  dv.setInt32(0, normalizeGlyphIdArg(glyphId), true);
+  dv.setFloat64(4, tolerance, true);
+  const res = invokeModelingRpc('rpc.font.glyph_rings', prependHeader(hdr, bytes));
+  if (!res.ok) return res;
+  if (res.value.status === 1)
+    return ok({ ok: false, error: parseJsonBytes<RustFontError>(res.value.bytes) });
+  return ok({ ok: true, value: decodeBinaryRings(res.value.bytes) });
 }
 
 /** Run full TrueType parsing, curve flattening, in-process `region2d` classification, and layout. */
@@ -276,23 +223,20 @@ export function rustFontRegion(
   text: string,
   options: RustFontRegionOptions = {},
 ): KernelResult<RustFontOutcome<RustFontRegionResult>> {
-  const wRes = requireWasm();
-  if (!wRes.ok) return wRes;
-  const wasm = wRes.value;
   const optsPacket = encodeRegionOptions(text, options);
-  const [fontPtr, optsPtr] = stageTwoBuffers(wasm, bytes, optsPacket);
-  const rc = wasm.mk_font_region(fontPtr, bytes.byteLength, optsPtr, optsPacket.byteLength);
-  if (rc < 0) return err(readKernelError(wasm));
-  if (rc === 1) return ok({ ok: false, error: readLastBlobJson<RustFontError>(wasm) });
-  const raw = readLastBlobCopy(wasm);
-  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-  const jsonLen = dv.getUint32(0, true);
-  const meta = JSON.parse(textDecoder.decode(raw.subarray(4, 4 + jsonLen))) as {
+  const payload = new Uint8Array(4 + bytes.byteLength + optsPacket.byteLength);
+  new DataView(payload.buffer).setUint32(0, bytes.byteLength >>> 0, true);
+  payload.set(bytes, 4);
+  payload.set(optsPacket, 4 + bytes.byteLength);
+  const res = invokeModelingRpc('rpc.font.region', payload);
+  if (!res.ok) return res;
+  if (res.value.status === 1)
+    return ok({ ok: false, error: parseJsonBytes<RustFontError>(res.value.bytes) });
+  const { meta, payload: regionBytes } = decodeJsonAndPayload<{
     readonly missing: readonly string[];
     readonly shapeCount: number;
     readonly bounds: readonly [number, number, number, number] | null;
-  };
-  const regionBytes = raw.slice(4 + jsonLen);
+  }>(res.value.bytes);
   const value: RustFontRegionResult =
     meta.bounds === null
       ? { regionBytes, missing: meta.missing, shapeCount: meta.shapeCount }

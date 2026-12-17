@@ -7,6 +7,7 @@ import {
   standardProjectionMask,
 } from '@forgeax/engine-shader';
 import type {
+  LightFunctionAtlasFormat,
   MaterialParameter,
   MaterialPass,
   MaterialProgramAbi,
@@ -27,6 +28,7 @@ import {
   inferMaterialParameterKind,
   isPostProcessBinding,
   isStandardRootModule,
+  LIGHT_FUNCTION_ATLAS_FORMATS,
   MATERIAL_NUMERIC_LAYOUT,
   MATERIAL_SURFACE_MODEL_PASSES,
   MATERIAL_TEXTURE_LAYOUT,
@@ -35,6 +37,7 @@ import {
   type MaterialTable,
   materialPassLightMode,
   ok,
+  projectMaterialParameterSchema,
   resolveMaterialAsset,
   SINGLE_LAYER_WATER_PASS_OUTPUTS,
   selectMaterialStaticContract,
@@ -54,6 +57,7 @@ import {
 import { ShaderError } from '../errors.js';
 import { compareDerivedMaterialInterface, validateSceneIndexStorage } from '../reflection.js';
 import {
+  composeLightFunctionSource,
   composeSurfaceSource,
   digestMaterialSourceClosure,
   hasAuthoredMaterialInterface,
@@ -66,6 +70,12 @@ import {
   engineMaterialForwardFog,
   engineMaterialGBuffer,
 } from './engine-material-contract.js';
+import {
+  LIGHT_FUNCTION_BAKE_FORMAT_DEFINES,
+  LIGHT_FUNCTION_FRAGMENT_ENTRY,
+  LIGHT_FUNCTION_VERTEX_ENTRY,
+  reflectLightFunctionDynamic,
+} from './light-function-contract.js';
 import { materialLightingResources, materialLightingSources } from './lighting-inputs.js';
 import {
   lowerStandardContract,
@@ -84,6 +94,7 @@ import {
   lowerMaterialProgramVariantContext,
   type MaterialVariantContext,
 } from './variant-context.js';
+import { findWgslStructBody, findWgslVertexEntryOpenParen } from './wgsl-tokens.js';
 
 // Compiler-owned template contracts. Runtime never infers this fact from names
 // or vertex inputs. Unknown entry points and project vertex templates get no proof.
@@ -524,10 +535,6 @@ const CANONICAL_VERTEX_SEMANTICS: Readonly<Record<number, string>> = Object.free
   13: 'color',
 });
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[[\]\\]/g, '\\$&');
-}
-
 function firstVertexParameter(parameters: string): string | undefined {
   let depth = 0;
   let start = 0;
@@ -546,10 +553,8 @@ function firstVertexParameter(parameters: string): string | undefined {
 }
 
 function selectedVertexInputBody(source: string, entry: string): string | undefined {
-  const entryPattern = new RegExp(`@vertex\\s+fn\\s+${escapeRegExp(entry)}\\s*\\(`);
-  const entryMatch = entryPattern.exec(source);
-  if (entryMatch === null) return undefined;
-  const open = entryMatch.index + entryMatch[0].lastIndexOf('(');
+  const open = findWgslVertexEntryOpenParen(source, entry);
+  if (open < 0) return undefined;
   let depth = 0;
   let close = -1;
   for (let index = open; index < source.length; index += 1) {
@@ -572,10 +577,7 @@ function selectedVertexInputBody(source: string, entry: string): string | undefi
   // entry with individual location parameters, keep the whole parameter
   // list so every geometry attribute contributes to the published ABI.
   if (type === undefined) return parameters;
-  return (
-    new RegExp(`\\bstruct\\s+${escapeRegExp(type)}\\s*\\{([\\s\\S]*?)\\}`).exec(source)?.[1] ??
-    parameters
-  );
+  return findWgslStructBody(source, type) ?? parameters;
 }
 
 function canonicalVertexSemantic(location: number, authoredSemantic: string): string {
@@ -828,11 +830,28 @@ function applyModuleSlots(
   )) {
     const selected = sources.resolveSlot(sourceModuleId, slotName, moduleId);
     if (!selected.ok) return err(selected.error);
-    const marker = new RegExp(
-      `(\\#import\\s+forgeax_material::slot::${escapeRegExp(slotName)}::\\{[^\\n]+\\})`,
-      'g',
-    );
-    if (!marker.test(selectedSource)) {
+    const slotPrefix = `forgeax_material::slot::${slotName}`;
+    const slotToken = `${slotPrefix}::{`;
+    let replacedAny = false;
+    const lines = selectedSource.split('\n');
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+      const line = lines[lineIndex];
+      if (line === undefined) continue;
+      const importPos = line.indexOf('#import');
+      if (importPos < 0) continue;
+      const afterImport = line.slice(importPos + '#import'.length);
+      const trimmedAfterImport = afterImport.trimStart();
+      if (
+        trimmedAfterImport.length === afterImport.length ||
+        !trimmedAfterImport.startsWith(slotToken) ||
+        !trimmedAfterImport.includes('}')
+      ) {
+        continue;
+      }
+      replacedAny = true;
+      lines[lineIndex] = line.replace(slotPrefix, selected.value.moduleId);
+    }
+    if (!replacedAny) {
       return err(
         createMaterialError('shader-module-not-found', {
           code: 'shader-module-not-found',
@@ -841,9 +860,7 @@ function applyModuleSlots(
         }),
       );
     }
-    selectedSource = selectedSource.replace(marker, (line) =>
-      line.replace(`forgeax_material::slot::${slotName}`, selected.value.moduleId),
-    );
+    selectedSource = lines.join('\n');
   }
   return ok(selectedSource);
 }
@@ -1020,6 +1037,299 @@ export async function cookMaterialAsset(
   let next = work.next();
   while (!next.done) next = work.next(await compile(...next.value));
   return next.value;
+}
+
+interface PreparedMaterialCookItem {
+  readonly resolved: ResolvedMaterial;
+  readonly layerPlan: StandardLayerPlan;
+  readonly passes: readonly PreparedMaterialPass[];
+}
+
+interface MaterialBatchCompileJob {
+  readonly itemIndex: number;
+  readonly passIndex: number;
+  readonly address: 'direct' | 'scene';
+  readonly chunkKey: string;
+  readonly sortKey: string;
+  readonly source: string;
+  readonly options: CompileOptions;
+}
+
+interface MaterialBatchChunk {
+  readonly key: string;
+  readonly jobs: MaterialBatchCompileJob[];
+  next: number;
+  tail: number;
+  claimed: boolean;
+}
+
+type BatchOutcome = PromiseSettledResult<Result<CompileResult, ShaderError>>;
+
+function prepareMaterialCookItem(
+  request: MaterialCookRequest,
+  selectedPasses: readonly string[] | undefined,
+  preparedSurfaces: MaterialSurfacePreparation | undefined,
+): Result<PreparedMaterialCookItem, MaterialCookError> {
+  const prepared = prepareMaterialCookUnit(request, preparedSurfaces);
+  if (!prepared.ok) return prepared;
+  const { unit, resolved, layerPlan } = prepared.value;
+  const selected = selectedPasses === undefined ? undefined : new Set(selectedPasses);
+  if (
+    selected !== undefined &&
+    [...selected].some((name) => !unit.passes.some((pass) => pass.name === name))
+  )
+    return cookCompileError(
+      'selected material passes declared by the resolved material',
+      'material derivative selection contains an undeclared pass',
+      'select derivative passes from the material producer roster',
+    );
+  const preparedPasses: PreparedMaterialPass[] = [];
+  for (const pass of unit.passes) {
+    if (selected !== undefined && !selected.has(pass.name)) continue;
+    const preparedPass = prepareMaterialPass(unit, pass, true);
+    if (!preparedPass.ok) return preparedPass;
+    preparedPasses.push(preparedPass.value);
+  }
+  return ok({ resolved, layerPlan, passes: preparedPasses });
+}
+
+function batchJobSortKey(pass: PreparedMaterialPass): string {
+  const { backend, visibleSurface, inlineReflection, viewClipping, lodCoverage } =
+    pass.cook.context;
+  const vertexColor = pass.cook.unit.request.vertexColorAvailable === true ? '1' : '0';
+  return `${visibleSurface === true ? '1' : '0'}\0${inlineReflection === true ? '1' : '0'}\0${viewClipping === true ? '1' : '0'}\0${lodCoverage === true ? '1' : '0'}\0${vertexColor}\0${backend}`;
+}
+
+function buildBatchCompilePlan(
+  prepared: readonly Result<PreparedMaterialCookItem, MaterialCookError>[],
+) {
+  const chunkMap = new Map<string, MaterialBatchCompileJob[]>();
+  const directOutcomes = new Map<number, BatchOutcome[]>();
+  const sceneOutcomes = new Map<number, BatchOutcome[]>();
+  const pendingCounts = new Int32Array(prepared.length);
+  let totalJobs = 0;
+  const pushJob = (job: MaterialBatchCompileJob): void => {
+    let list = chunkMap.get(job.chunkKey);
+    if (list === undefined) {
+      list = [];
+      chunkMap.set(job.chunkKey, list);
+    }
+    list.push(job);
+    pendingCounts[job.itemIndex] = (pendingCounts[job.itemIndex] ?? 0) + 1;
+    totalJobs++;
+  };
+  for (const [itemIndex, entry] of prepared.entries()) {
+    if (!entry.ok) continue;
+    directOutcomes.set(itemIndex, new Array(entry.value.passes.length));
+    sceneOutcomes.set(itemIndex, new Array(entry.value.passes.length));
+    for (const [passIndex, pass] of entry.value.passes.entries()) {
+      const { capability, geometry } = pass.cook.context;
+      const family = pass.cook.shadowTemplate ? '1' : '0';
+      const sortKey = batchJobSortKey(pass);
+      pushJob({
+        itemIndex,
+        passIndex,
+        address: 'direct',
+        chunkKey: `${family}\0direct\0${capability}\0${geometry}`,
+        sortKey,
+        source: pass.direct.source,
+        options: pass.direct.options,
+      });
+      if (pass.scene !== undefined) {
+        pushJob({
+          itemIndex,
+          passIndex,
+          address: 'scene',
+          chunkKey: `${family}\0scene\0${capability}\0${geometry}`,
+          sortKey,
+          source: pass.scene.program.source,
+          options: pass.scene.program.options,
+        });
+      }
+    }
+  }
+  const chunks: MaterialBatchChunk[] = [];
+  for (const [key, jobs] of chunkMap) {
+    jobs.sort((left, right) => left.sortKey.localeCompare(right.sortKey));
+    chunks.push({ key, jobs, next: 0, tail: jobs.length, claimed: false });
+  }
+  chunks.sort(
+    (left, right) => right.jobs.length - left.jobs.length || left.key.localeCompare(right.key),
+  );
+  return { chunks, directOutcomes, sceneOutcomes, pendingCounts, totalJobs };
+}
+
+function claimBatchChunk(chunks: readonly MaterialBatchChunk[]): MaterialBatchChunk | undefined {
+  for (const chunk of chunks) {
+    if (!chunk.claimed && chunk.next < chunk.tail) {
+      chunk.claimed = true;
+      return chunk;
+    }
+  }
+  return undefined;
+}
+
+// Steal from the tail only when enough jobs remain to amortize a cold composer switch.
+function stealBatchJob(chunks: readonly MaterialBatchChunk[]): MaterialBatchCompileJob | undefined {
+  let best: MaterialBatchChunk | undefined;
+  let bestRemaining = 2;
+  for (const chunk of chunks) {
+    const remaining = chunk.tail - chunk.next;
+    if (remaining > bestRemaining) {
+      bestRemaining = remaining;
+      best = chunk;
+    }
+  }
+  if (best === undefined) return undefined;
+  return best.jobs[--best.tail];
+}
+
+async function runAffinityBatchChunks(
+  chunks: readonly MaterialBatchChunk[],
+  totalJobs: number,
+  concurrency: number,
+  compile: typeof compileShader,
+  onResult: (job: MaterialBatchCompileJob, outcome: BatchOutcome) => void,
+): Promise<void> {
+  if (totalJobs === 0) return;
+  const width = Math.max(1, Math.min(totalJobs, concurrency));
+  await Promise.all(
+    Array.from({ length: width }, async () => {
+      let owned: MaterialBatchChunk | undefined;
+      for (;;) {
+        let job: MaterialBatchCompileJob | undefined;
+        if (owned !== undefined && owned.next < owned.tail) {
+          job = owned.jobs[owned.next++];
+        } else {
+          owned = claimBatchChunk(chunks);
+          job = owned !== undefined ? owned.jobs[owned.next++] : stealBatchJob(chunks);
+        }
+        if (job === undefined) break;
+        let outcome: BatchOutcome;
+        try {
+          outcome = { status: 'fulfilled', value: await compile(job.source, job.options) };
+        } catch (reason) {
+          outcome = { status: 'rejected', reason };
+        }
+        onResult(job, outcome);
+      }
+    }),
+  );
+}
+
+function hasBatchItemRejection(
+  passCount: number,
+  directs: readonly (BatchOutcome | undefined)[],
+  scenes: readonly (BatchOutcome | undefined)[],
+): boolean {
+  for (let passIndex = 0; passIndex < passCount; passIndex++) {
+    if (directs[passIndex]?.status === 'rejected' || scenes[passIndex]?.status === 'rejected')
+      return true;
+  }
+  return false;
+}
+
+function unwrapBatchCompileOutcome(
+  outcome: BatchOutcome | undefined,
+  missingMessage: string,
+  authoredSource: string,
+  diagnosticSource: string,
+): Result<CompileResult, ShaderError> {
+  if (outcome === undefined) throw new Error(missingMessage);
+  if (outcome.status === 'rejected') throw outcome.reason;
+  const compiled = outcome.value;
+  return compiled.ok
+    ? compiled
+    : err(mapCookErrorToAuthoredSource(compiled.error, authoredSource, diagnosticSource));
+}
+
+function finalizeBatchItem(
+  item: PreparedMaterialCookItem,
+  directs: readonly (BatchOutcome | undefined)[],
+  scenes: readonly (BatchOutcome | undefined)[],
+): Result<MaterialCookedAsset, MaterialCookError> {
+  const cooked: MaterialCookedPass[] = [];
+  for (const [passIndex, pass] of item.passes.entries()) {
+    const direct = unwrapBatchCompileOutcome(
+      directs[passIndex],
+      'material batch omitted direct compilation',
+      pass.cook.sourceRecord.source,
+      pass.direct.source,
+    );
+    if (!direct.ok) return direct;
+    let sceneCompiled: CompileResult | undefined;
+    if (pass.scene !== undefined) {
+      const scene = unwrapBatchCompileOutcome(
+        scenes[passIndex],
+        'material batch omitted scene-index compilation',
+        pass.cook.sourceRecord.source,
+        pass.scene.diagnosticSource,
+      );
+      if (!scene.ok) return scene;
+      sceneCompiled = scene.value;
+    }
+    const published = publishCompiledMaterialPass(pass, direct.value, sceneCompiled, 'direct');
+    if (!published.ok) return published;
+    cooked.push(published.value);
+  }
+  return ok({ resolved: item.resolved, passes: cooked, layerPlan: item.layerPlan });
+}
+
+/**
+ * Cook a wave of material variant requests while partitioning compilations into
+ * homogeneous template/address/capability chunks so each compiler Worker retains
+ * its warm Naga Oil import prefix across variants instead of thrashing.
+ */
+export async function cookMaterialAssetBatch(
+  requests: readonly {
+    readonly request: MaterialCookRequest;
+    readonly selectedPasses?: readonly string[];
+  }[],
+  compile: typeof compileShader,
+  concurrency: number,
+  preparedSurfaces?: MaterialSurfacePreparation,
+  onItemComplete?: (index: number, result: Result<MaterialCookedAsset, MaterialCookError>) => void,
+): Promise<Result<MaterialCookedAsset, MaterialCookError>[]> {
+  if (requests.length === 0) return [];
+  const prepared = requests.map((entry) =>
+    prepareMaterialCookItem(entry.request, entry.selectedPasses, preparedSurfaces),
+  );
+  const { chunks, directOutcomes, sceneOutcomes, pendingCounts, totalJobs } =
+    buildBatchCompilePlan(prepared);
+  const results = new Array<Result<MaterialCookedAsset, MaterialCookError> | undefined>(
+    prepared.length,
+  );
+  await runAffinityBatchChunks(chunks, totalJobs, concurrency, compile, (job, outcome) => {
+    const target = job.address === 'direct' ? directOutcomes : sceneOutcomes;
+    const row = target.get(job.itemIndex);
+    if (row !== undefined) row[job.passIndex] = outcome;
+    const remaining = (pendingCounts[job.itemIndex] ?? 1) - 1;
+    pendingCounts[job.itemIndex] = remaining;
+    if (remaining !== 0) return;
+    const entry = prepared[job.itemIndex];
+    if (entry === undefined || !entry.ok) return;
+    const directs = directOutcomes.get(job.itemIndex) ?? [];
+    const scenes = sceneOutcomes.get(job.itemIndex) ?? [];
+    if (hasBatchItemRejection(entry.value.passes.length, directs, scenes)) return;
+    const finalized = finalizeBatchItem(entry.value, directs, scenes);
+    results[job.itemIndex] = finalized;
+    onItemComplete?.(job.itemIndex, finalized);
+  });
+  for (const [itemIndex, entry] of prepared.entries()) {
+    if (results[itemIndex] !== undefined) continue;
+    if (!entry.ok) {
+      results[itemIndex] = entry;
+      continue;
+    }
+    const finalized = finalizeBatchItem(
+      entry.value,
+      directOutcomes.get(itemIndex) ?? [],
+      sceneOutcomes.get(itemIndex) ?? [],
+    );
+    results[itemIndex] = finalized;
+    onItemComplete?.(itemIndex, finalized);
+  }
+  return results as Result<MaterialCookedAsset, MaterialCookError>[];
 }
 
 /** Compile only the requested passes under an initialized, portable compiler. */
@@ -1800,11 +2110,14 @@ const MEDIUM_BINDING_NAMES = [
 ];
 
 function lowerMediumPhysicalBindings(source: string, start: number): string {
+  // @group(1) @binding(0) is reserved for the material UBO even when paramSchema is empty
+  // (matching single-layer-medium.wgsl, which places mediumSkySh at @binding(1)).
+  const base = Math.max(1, start);
   return source.replace(
     /(@group\(1\)\s*@binding\()\d+(\)\s+var(?:<[^>]+>)?\s+([A-Za-z_]\w*)\b)/g,
     (declaration, prefix: string, suffix: string, name: string) => {
       const index = MEDIUM_BINDING_NAMES.indexOf(name);
-      return index < 0 ? declaration : `${prefix}${start + index}${suffix}`;
+      return index < 0 ? declaration : `${prefix}${base + index}${suffix}`;
     },
   );
 }
@@ -2409,4 +2722,195 @@ function passSourceClosureDigest(
     [cook.sourceRecord.moduleId]: cook.sourceRecord.source,
     ...(directImports ? entry.effectiveClosureImports : entry.compileImports),
   });
+}
+
+export interface LightFunctionCookRequest {
+  readonly material: string;
+  readonly table: MaterialTable;
+  readonly sources: MaterialSourceCatalog;
+  readonly templateModule?: string;
+}
+
+export interface LightFunctionBakeVariant {
+  readonly format: LightFunctionAtlasFormat;
+  readonly vertexEntry: typeof LIGHT_FUNCTION_VERTEX_ENTRY;
+  readonly fragmentEntry: typeof LIGHT_FUNCTION_FRAGMENT_ENTRY;
+  readonly compile: CompileResult;
+  readonly sourceClosure: readonly string[];
+  readonly sourceClosureDigest: string;
+}
+
+export interface CookedLightFunctionMaterial {
+  readonly resolved: ResolvedMaterial;
+  readonly lightFunctionModule: string;
+  readonly parameters: readonly MaterialParameter[];
+  readonly paramSchema: readonly ParamSchemaEntry[];
+  readonly generatedModule: string;
+  readonly layoutIdentity: string;
+  readonly sourceClosure: readonly string[];
+  readonly sourceClosureDigest: string;
+  readonly isDynamic: boolean;
+  readonly readsFrameTime: boolean;
+  readonly usesExternalTexture: boolean;
+  readonly variants: Readonly<Record<LightFunctionAtlasFormat, LightFunctionBakeVariant>>;
+}
+
+function lightFunctionBakeFormatDefines(
+  format: LightFunctionAtlasFormat,
+): Readonly<Record<string, boolean>> {
+  switch (format) {
+    case 'r8unorm':
+      return LIGHT_FUNCTION_BAKE_FORMAT_DEFINES.r8unorm;
+    case 'rgba8unorm':
+      return LIGHT_FUNCTION_BAKE_FORMAT_DEFINES.rgba8unorm;
+    case 'rgba16float':
+      return LIGHT_FUNCTION_BAKE_FORMAT_DEFINES.rgba16float;
+  }
+}
+
+function* lightFunctionCompilation(
+  request: LightFunctionCookRequest,
+): MaterialCompilation<CookedLightFunctionMaterial> {
+  const resolved = resolveMaterialAsset(request.material, request.table);
+  if (!resolved.ok) return err(resolved.error);
+  const asset = selectMaterialStaticContract(resolved.value.asset);
+  if (asset.domain !== 'light-function') {
+    return err(
+      createMaterialError('material-light-function-contract-invalid', {
+        code: 'material-light-function-contract-invalid',
+        material: request.material,
+        reason: 'unsupported-domain',
+        action: 'repair-light-function-contract',
+      }),
+    );
+  }
+  if (asset.lightFunction === undefined) {
+    return err(
+      createMaterialError('material-light-function-contract-invalid', {
+        code: 'material-light-function-contract-invalid',
+        material: request.material,
+        reason: 'invalid-declaration',
+        action: 'repair-light-function-contract',
+      }),
+    );
+  }
+  const parameters = asset.parameters ?? [];
+  const projected = projectMaterialParameterSchema(
+    parameters,
+    request.material,
+    'cook',
+    asset.staticSwitches,
+  );
+  if (!projected.ok) return projected;
+  const schema = projected.value;
+  const derived = derive(schema);
+  const generatedModule = generateParameterModule(schema);
+  const composed = composeLightFunctionSource({
+    material: request.material,
+    ...(request.templateModule === undefined ? {} : { templateModule: request.templateModule }),
+    lightFunctionModule: asset.lightFunction.module,
+    sources: request.sources,
+    generatedParameters: generatedModule,
+  });
+  if (!composed.ok) return composed;
+
+  const authorRecord = request.sources.get(asset.lightFunction.module);
+  const authorSource = authorRecord.ok ? authorRecord.value.source : composed.value.source;
+  const variantEntries = new Map<LightFunctionAtlasFormat, LightFunctionBakeVariant>();
+  let readsFrameTime = false;
+  let usesExternalTexture = false;
+
+  for (const format of LIGHT_FUNCTION_ATLAS_FORMATS) {
+    const compiled = yield [
+      composed.value.source,
+      {
+        id: `${composed.value.templateModule}::${composed.value.lightFunctionModule}::${format}`,
+        imports: { ...composed.value.imports },
+        defines: { ...lightFunctionBakeFormatDefines(format) },
+        valueMemberReads: 'shader-value-member-reads/1',
+        renderEntries: {
+          vertex: LIGHT_FUNCTION_VERTEX_ENTRY,
+          fragment: LIGHT_FUNCTION_FRAGMENT_ENTRY,
+          colorFormats: [format],
+        },
+      },
+    ];
+    if (!compiled.ok) {
+      return err(mapCookErrorToAuthoredSource(compiled.error, authorSource, composed.value.source));
+    }
+    const bindingCheck = compareMaterialBindings(
+      schema,
+      compiled.value.bindings,
+      composed.value.lightFunctionModule,
+    );
+    if (!bindingCheck.ok) return bindingCheck;
+    const interfaceCheck = compareDerivedMaterialInterface(derived, compiled.value.reflection);
+    if (!interfaceCheck.ok) {
+      return err({
+        ...interfaceCheck.error,
+        detail: {
+          ...interfaceCheck.error.detail,
+          material: request.material,
+          pass: `LightFunctionBake:${format}`,
+          module: composed.value.lightFunctionModule,
+          ...(authorRecord.ok ? { source: authorRecord.value.path } : {}),
+        },
+      });
+    }
+    const dynamic = reflectLightFunctionDynamic(compiled.value.reflection, {
+      fragmentEntry: LIGHT_FUNCTION_FRAGMENT_ENTRY,
+      sourceReadsFrameTime: composed.value.readsFrameTime,
+    });
+    readsFrameTime ||= dynamic.readsFrameTime;
+    usesExternalTexture ||= dynamic.usesExternalTexture;
+    variantEntries.set(format, {
+      format,
+      vertexEntry: LIGHT_FUNCTION_VERTEX_ENTRY,
+      fragmentEntry: LIGHT_FUNCTION_FRAGMENT_ENTRY,
+      compile: compiled.value,
+      sourceClosure: composed.value.sourceClosure,
+      sourceClosureDigest: composed.value.sourceClosureDigest,
+    });
+  }
+  const variants = Object.fromEntries(variantEntries) as Record<
+    LightFunctionAtlasFormat,
+    LightFunctionBakeVariant
+  >;
+
+  return ok({
+    resolved: { ...resolved.value, asset },
+    lightFunctionModule: composed.value.lightFunctionModule,
+    parameters,
+    paramSchema: schema,
+    generatedModule,
+    layoutIdentity: derived.layoutIdentity,
+    sourceClosure: composed.value.sourceClosure,
+    sourceClosureDigest: composed.value.sourceClosureDigest,
+    isDynamic: readsFrameTime || usesExternalTexture,
+    readsFrameTime,
+    usesExternalTexture,
+    variants,
+  });
+}
+
+/** Cook a Light Function material into all 3 Atlas bake variants (rgba8unorm, r8unorm, rgba16float). */
+export async function cookLightFunctionMaterial(
+  request: LightFunctionCookRequest,
+  compile: typeof compileShader = compileShader,
+): Promise<Result<CookedLightFunctionMaterial, MaterialCookError>> {
+  const work = lightFunctionCompilation(request);
+  let next = work.next();
+  while (!next.done) next = work.next(await compile(...next.value));
+  return next.value;
+}
+
+/** Synchronously compile a Light Function material using a prepared portable compiler. */
+export function compileLightFunctionMaterial(
+  request: LightFunctionCookRequest,
+  compiler: PreparedShaderCompiler,
+): Result<CookedLightFunctionMaterial, MaterialCookError> {
+  const work = lightFunctionCompilation(request);
+  let next = work.next();
+  while (!next.done) next = work.next(compiler.compile(...next.value));
+  return next.value;
 }

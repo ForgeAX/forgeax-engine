@@ -1,13 +1,30 @@
-import { beforeEach, expect, it, vi } from 'vitest';
+import {
+  getPhysicsBackendPreference,
+  setPhysicsBackendPreference,
+} from '@forgeax/engine-physics/rapier';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import {
+  ensureNativePhysicsAddonLoaded,
+  shouldRunNativePhysicsTests,
+} from './support/dual-backend.js';
 
 const { init, module } = vi.hoisted(() => {
   const init = vi.fn();
   return { init, module: { init } };
 });
 vi.mock('../../pkg/rapier.mjs', () => ({ default: module }));
+
+let savedPref = getPhysicsBackendPreference();
+
 beforeEach(() => {
+  savedPref = getPhysicsBackendPreference();
+  setPhysicsBackendPreference('wasm');
   vi.resetModules();
   init.mockReset();
+});
+
+afterEach(() => {
+  setPhysicsBackendPreference(savedPref);
 });
 
 it('shares pending and settled initialization across concurrent consumers', async () => {
@@ -42,3 +59,19 @@ it('returns one structured failure to waiting consumers and retries initializati
   expect(await loadRapier2D()).toBe(module);
   expect(init).toHaveBeenCalledTimes(2);
 });
+
+it.runIf(shouldRunNativePhysicsTests())(
+  'auto-selects the Native FXP1 2D backend without loading pkg/rapier.wasm when native runtime bindings are registered',
+  async () => {
+    ensureNativePhysicsAddonLoaded();
+    setPhysicsBackendPreference('auto');
+    const { loadRapier2D } = await import('../wasm-browser');
+    const first = loadRapier2D();
+    const second = loadRapier2D();
+    expect(second).toBe(first);
+    const resolved = await first;
+    expect(resolved.isFxp1Module).toBe(true);
+    expect(resolved.dim).toBe(2);
+    expect(init).not.toHaveBeenCalled();
+  },
+);

@@ -1,5 +1,4 @@
 import { withMeshAabb } from '@forgeax/engine-geometry';
-import { isBrowserResolvableVideoUrl } from '@forgeax/engine-graphics-extras';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { copyPackData, packArrayStorage } from '@forgeax/engine-pack/runtime';
 import { validateTerrain } from '@forgeax/engine-terrain';
@@ -9,6 +8,7 @@ import {
   type AssetErrorCode,
   type AssetErrorDetail,
   type AssetRef,
+  collectWaterAssetReferences,
   err,
   type MaterialAsset,
   materialChildForbiddenFields,
@@ -16,9 +16,7 @@ import {
   ok,
   type Result,
   subsurfaceProfileShape,
-  waterBodyReferenceLayout,
 } from '@forgeax/engine-types';
-import { validateWaterRuntimeAsset } from '@forgeax/engine-water';
 import { prepareRuntimeIesProfile } from './loaders/contributions';
 import {
   inferAtlasExtent,
@@ -26,6 +24,7 @@ import {
   validateTilesetPayload,
 } from './payload-validate.js';
 import { validateMaterialPasses, validateSpriteSlices } from './registry/validate-material.js';
+import { isBrowserResolvableVideoUrl } from './video-source-provider';
 
 const assetErr = (
   code: AssetErrorCode,
@@ -36,70 +35,6 @@ const assetErr = (
 
 const parseErr = (expected: string, hint: string, detail?: AssetErrorDetail) =>
   assetErr('asset-parse-failed', expected, hint, detail);
-
-type RefCheck = (
-  target: string,
-  expectedKind: string | readonly string[],
-  field: string,
-) => AssetError | undefined;
-
-function validateWaterBodyReferences(
-  asset: Extract<Asset, { kind: 'water-body' }>,
-  requireRef: RefCheck,
-): AssetError | undefined {
-  for (const [field, kind] of waterBodyReferenceLayout().authored) {
-    const target = field === 'collision.meshGuid' ? asset.collision.meshGuid : asset[field];
-    if (!target && field !== 'surfaceMaterialGuid') continue;
-    const error = requireRef(
-      field === 'surfaceMaterialGuid' ? asset[field] : (target as string),
-      kind,
-      kind === 'material' && field !== 'surfaceMaterialGuid' ? 'bodyMaterialSlot' : field,
-    );
-    if (error) return error;
-  }
-  return undefined;
-}
-
-function validateWaterSimulationReferences(
-  asset: Extract<Asset, { kind: 'water-simulation-recipe' }>,
-  requireRef: RefCheck,
-): AssetError | undefined {
-  const checks: (readonly [string, string | readonly string[], string])[] = [
-    ...asset.materialGuids.map((t) => [t, 'material', 'materialGuids'] as const),
-    ...asset.textureGuids.map((t) => [t, 'texture', 'textureGuids'] as const),
-    ...('impulseNoiseGuid' in asset
-      ? [[asset.impulseNoiseGuid, ['texture', 'gpu-texture'], 'impulseNoiseGuid'] as const]
-      : []),
-    ...('shallowStageConfig' in asset && asset.shallowStageConfig
-      ? asset.shallowStageConfig.materialGuids.map(
-          (t) => [t, 'material', 'shallowStageConfig.materialGuids'] as const,
-        )
-      : []),
-    ...('riverBakeConfig' in asset && asset.riverBakeConfig
-      ? [
-          [
-            asset.riverBakeConfig.sourceBodyGuid,
-            'water-body',
-            'riverBakeConfig.sourceBodyGuid',
-          ] as const,
-        ]
-      : []),
-    ...('oceanPatchConfig' in asset && asset.oceanPatchConfig?.algorithm === 'ocean-spectrum-fft/2'
-      ? [
-          [
-            asset.oceanPatchConfig.noiseTextureGuid,
-            'texture',
-            'oceanPatchConfig.noiseTextureGuid',
-          ] as const,
-        ]
-      : []),
-  ];
-  for (const [target, expectedKind, field] of checks) {
-    const error = requireRef(target, expectedKind, field);
-    if (error) return error;
-  }
-  return undefined;
-}
 
 function prepareMaterialParentPayload(asset: Asset): Result<Asset, AssetError> {
   if (asset.kind !== 'material' || !('parentGuid' in asset) || typeof asset.parentGuid !== 'string')
@@ -163,13 +98,16 @@ export function copyPreparedAsset(asset: Asset): Asset {
   return structuredClone(asset);
 }
 
-/** Domain preparation has no Catalog, World or GPU side effects. */
+/** Built-in kinds whose payload validator belongs to the package of their decoder. */
+export function ownerValidatesPayload(kind: string): boolean {
+  return kind.startsWith('water-');
+}
+
+/**
+ * Domain preparation has no Catalog, World or GPU side effects. A payload of a kind in
+ * `ownerValidatesPayload` arrives here already validated by its decoder.
+ */
 export function prepareAssetPayload(asset: Asset): Result<Asset, AssetError> {
-  if (asset.kind.startsWith('water-')) {
-    const valid = validateWaterRuntimeAsset(asset);
-    if (!valid.ok) return err(parseErr(valid.error.expected, valid.error.hint));
-    asset = valid.value;
-  }
   if (asset.kind === 'subsurface-profile' && !subsurfaceProfileShape(asset))
     return err(
       assetErr(
@@ -223,7 +161,11 @@ export function validateAssetReferences(
         `loading parent material ${parent} for child ${guid}: repair the material reference`,
       );
   }
-  const requireRef: RefCheck = (target, expectedKind, field) => {
+  const requireRef = (
+    target: string,
+    expectedKind: string | readonly string[],
+    field: string,
+  ): AssetError | undefined => {
     const normalized = target.toLowerCase();
     const actualKind = direct.has(normalized)
       ? (kind(normalized) ?? 'missing')
@@ -242,25 +184,32 @@ export function validateAssetReferences(
       { guid, dependencyGuid: normalized, expectedKind: expectedLabel, actualKind },
     );
   };
-  if (asset.kind === 'water-body') return validateWaterBodyReferences(asset, requireRef);
-  if (asset.kind === 'water-brush-recipe') {
-    for (const [target, expectedKind, field] of [
-      [asset.baseTerrainGuid, 'terrain', 'baseTerrainGuid'],
-      ...asset.sourceBodyGuids.map((t) => [t, 'water-body', 'sourceBodyGuids'] as const),
-      ...asset.curves.map((t) => [t, 'texture', 'curves'] as const),
-      ...asset.textures.map((t) => [t, 'texture', 'textures'] as const),
-    ] as const) {
-      const error = requireRef(target, expectedKind, field);
+  if (
+    asset.kind === 'water-body' ||
+    asset.kind === 'water-simulation-recipe' ||
+    asset.kind === 'water-zone'
+  ) {
+    for (const [target, expectedKind, field] of collectWaterAssetReferences(asset, {
+      scope: 'authored',
+      runtimeOnly: true,
+    })) {
+      if (
+        !target &&
+        ((asset.kind === 'water-body' && field !== 'surfaceMaterialGuid') ||
+          asset.kind === 'water-zone')
+      )
+        continue;
+      const label =
+        asset.kind === 'water-body' &&
+        expectedKind === 'material' &&
+        field !== 'surfaceMaterialGuid'
+          ? 'bodyMaterialSlot'
+          : field;
+      const error = requireRef(target, expectedKind, label);
       if (error) return error;
     }
     return undefined;
   }
-  if (asset.kind === 'water-simulation-recipe')
-    return validateWaterSimulationReferences(asset, requireRef);
-  if (asset.kind === 'water-zone')
-    return asset.farMaterialGuid
-      ? requireRef(asset.farMaterialGuid, 'material', 'farMaterialGuid')
-      : undefined;
   return asset.kind === 'mesh' ? validateMeshReferences(asset, guid, direct, kind) : undefined;
 }
 

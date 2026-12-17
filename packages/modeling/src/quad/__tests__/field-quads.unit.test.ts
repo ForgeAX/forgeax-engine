@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { holedPlate, wavyPatch } from '../../../examples/trimmed-faces/models';
-import { fieldQuads } from '../field-quads';
+import { fieldQuads } from '../remesh';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!r.ok) throw new Error(JSON.stringify(r.error));

@@ -15,7 +15,11 @@
       "types": "./dist/internal.d.ts",
       "import": "./dist/internal.mjs"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./video-importer": {
+      "types": "./dist/video-importer.d.ts",
+      "import": "./dist/video-importer.mjs"
+    }
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
@@ -35,24 +39,20 @@
     "@forgeax/engine-codec": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
-    "@forgeax/engine-graphics-extras": "workspace:*",
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-ui": "workspace:*",
-    "@forgeax/engine-water": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "@forgeax/engine-math": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
-    "@noble/hashes": "^2.2.0"
+    "@noble/hashes": "^2.2.0",
+    "@forgeax/engine-font": "workspace:*"
   },
   "devDependencies": {
-    "@forgeax/engine-skinning": "workspace:*",
     "@webgpu/types": "^0.1.74"
   },
   "forgeax": {

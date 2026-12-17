@@ -11,8 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { emitSmokeReceipt } from '../../../shared/scripts/smoke-receipt.mjs';
 import { combineSmokeErrors, createSmokeCleanup } from './smoke-resource-cleanup.mjs';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 
@@ -73,7 +72,7 @@ const smokeCleanup = createSmokeCleanup();
 let primaryFailure;
 let cleanupErrors = [];
 try {
-  const { create, globals } = await import('@forgeax/engine-dawn-node');
+  const { create, globals } = await import('upstream-webgpu');
   const originalGlobalDescriptors = new Map(
     Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
   );
@@ -112,8 +111,8 @@ try {
   const originalGetPreferredCanvasFormat = gpu.getPreferredCanvasFormat;
   gpu.getPreferredCanvasFormat = () => 'rgba8unorm';
 
-  const rhiRecorder = attachRecorder(webgpu).unwrap();
-  smokeCleanup.own(async () => (await rhiRecorder.dispose()).unwrap());
+  const rhiRecorder = kernelDeviceRecorder();
+  smokeCleanup.own(async () => await rhiRecorder.dispose());
 
   // Keep final destroy responsibility for the exact device intercepted below.
   let sharedDevice;
@@ -172,9 +171,7 @@ try {
   };
 
   const { createWorldContext, World } = await import('@forgeax/engine-ecs');
-  const { constructRuntimeRendererHost } = await import(
-    '@forgeax/engine-runtime/internal/renderer-host'
-  );
+  const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
   const {
     Camera,
     DirectionalLight,
@@ -190,7 +187,7 @@ try {
   } = await import('@forgeax/engine-render');
 
   const { ChildOf, scenePlugin, Transform } = await import('@forgeax/engine-scene');
-  const { Skin, skinningPlugin } = await import('@forgeax/engine-skinning');
+  const { Skin, skinningPlugin } = await import('@forgeax/engine-geometry/skinning');
   const { animationPlugin } = await import('@forgeax/engine-animation');
   const { gltfDocToSceneAsset, meshIrToMeshAsset, parseGlb, toMaterialAsset } = await import(
     '@forgeax/engine-gltf'
@@ -202,11 +199,7 @@ try {
   );
   smokeCleanup.own(() => URL.revokeObjectURL(manifestUrl));
 
-  const constructed = await constructRuntimeRendererHost(
-    mockCanvas,
-    { rhi: rhiRecorder.backend.rhi },
-    { shaderManifestUrl: manifestUrl },
-  );
+  const constructed = await createKernelCompatRenderer(mockCanvas, { gpuDeviceObserver: rhiRecorder.observer, bundler: { shaderManifestUrl: manifestUrl } });
   if (!constructed.ok)
     throw new Error(`volumetric-fog renderer bootstrap failed: ${constructed.error.code}`);
   const { assets, renderer } = constructed.value;
@@ -526,10 +519,10 @@ const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).u
   }
   if (latestReceipt === undefined)
     throw new Error('volumetric-fog has no completed warmup receipt');
-  const baselineCaptureRequest = rhiRecorder.captureFrame();
-  (await rhiRecorder.frameBoundary()).unwrap();
+  const baselineCaptureRequest = rhiRecorder.recorder.captureFrame();
+  (await rhiRecorder.recorder.frameBoundary()).unwrap();
   const baselineReceipt = await drawCompletedFrame('fog pass baseline');
-  (await rhiRecorder.frameBoundary()).unwrap();
+  (await rhiRecorder.recorder.frameBoundary()).unwrap();
   const baselineTape = (await baselineCaptureRequest).unwrap();
   const baselineInspection = await renderer.observe(baselineReceipt, {
     include: ['draws', 'bindings'],
@@ -543,8 +536,11 @@ const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).u
     throw new Error('volumetric-fog graph inspection does not belong to the completed baseline');
   const baselinePassNames = baselineTape.tape.events
     .filter((event) => event.kind === 'beginComputePass' || event.kind === 'beginRenderPass')
-    .map((event) => event.desc?.label)
-    .filter((name) => typeof name === 'string');
+    .flatMap((event) =>
+      typeof event.desc?.label === 'string'
+        ? event.desc.label.split(' + ').map((part) => part.trim()).filter(Boolean)
+        : [],
+    );
   const missingVolumePasses = [
     'volume-inject',
     'volume-integrate',
@@ -566,7 +562,7 @@ const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).u
       'volumetric-fog transparent subject did not enter the sorted transparent draw lane',
     );
   }
-  if (!baselinePassNames.includes('transparent')) {
+  if (!baselinePassNames.includes('standard-forward-transparent')) {
     throw new Error('volumetric-fog committed graph omitted its transparent composition pass');
   }
   artifact.fixture.transparentSubject = {
@@ -642,7 +638,7 @@ const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).u
     densityPixelPass &&
     nonBlackPixels > 0 &&
     (baselineTransparency?.sortedDrawCount ?? 0) > 0 &&
-    baselinePassNames.includes('transparent') &&
+    baselinePassNames.includes('standard-forward-transparent') &&
     errors.length === 0 &&
     framesObserved >= SMOKE_MIN_FRAMES;
   artifact.timingMs = Date.now() - startedAt;

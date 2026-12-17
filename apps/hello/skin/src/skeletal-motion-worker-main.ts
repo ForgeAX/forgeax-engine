@@ -54,8 +54,7 @@ const bootstrapUrl = new URL(
   const app = (
     await createApp(
       target,
-      {
-        animation: { cadence: 'fixed' },
+      { animation: { cadence: 'fixed' },
         time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 4 },
         ...(runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding }),
         execution: {

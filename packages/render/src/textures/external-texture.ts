@@ -1,7 +1,3 @@
-import type {
-  RhiBindingResource,
-  ExternalTexture as RhiExternalTexture,
-} from '@forgeax/engine-rhi';
 import type { RenderTextureSourceToken } from '@forgeax/engine-types';
 import type { RenderError } from '../errors/render';
 import type { RenderResult } from '../render-contract';
@@ -32,21 +28,6 @@ export interface ExternalTexture {
   replace(input: ExternalTextureInput): Promise<RenderResult<void, RenderError>>;
   /** Drops renderer state. The caller's GPUTexture, video element, or VideoFrame is never destroyed. */
   release(): RenderResult<void, RenderError>;
-}
-
-/** Record-stage seam: resolves a source for one material slot of the active frame. */
-export interface ExternalTextureBinder {
-  /**
-   * `slotExternal` is true for `texture_external` slots. Undefined keeps the
-   * slot default; the structured cause is already on the error channel.
-   */
-  resolve(source: ExternalTextureSource, slotExternal: boolean): RhiBindingResource | undefined;
-  /** Zero-copy frame import, memoized per frame; undefined when the capability is absent. */
-  importVideoFrame(source: HTMLVideoElement | VideoFrame): RhiExternalTexture | undefined;
-}
-
-export function createExternalTextureSource(owner: string, id: number): ExternalTextureSource {
-  return Object.freeze({ kind: 'render-texture-source', source: 'external', owner, id });
 }
 
 export function isExternalTextureSource(source: unknown): source is ExternalTextureSource {

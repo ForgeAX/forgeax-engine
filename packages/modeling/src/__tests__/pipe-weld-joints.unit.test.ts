@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
-import { STRIP_TUNING } from '../weld-strip';
+import { STRIP_TUNING } from '../model-rust-ops';
 import { JOINTS } from './weld-joints';
 import { sectionDeviations, spine, spineDeviations } from './weld-measure';
 

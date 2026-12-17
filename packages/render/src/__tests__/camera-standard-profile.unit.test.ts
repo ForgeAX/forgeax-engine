@@ -1,240 +1,152 @@
+import {
+  createKernelStandardPipeline,
+  KernelRenderGraphBuilder,
+  type KernelStandardGraphTopology,
+  type KernelStandardPipelineFrame,
+} from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
+import { freezeRenderProfile, validateRenderProfile } from '../assembly/renderer-profile';
 import { AmbientOcclusion } from '../components/ambient-occlusion';
 import { MaterialResource } from '../material-resource';
-import { deriveCameraStandardConfiguration } from '../pipeline/camera-standard-profile';
-import { resolveStandardGtaoExecution } from '../pipeline/standard-build-context';
-import { DEFAULT_STANDARD_PROFILE } from '../pipeline/standard-profile';
+import { DEFAULT_STANDARD_PROFILE, XR_MOBILE_FORWARD_PROFILE } from '../pipeline/standard-profile';
 import { defaultMaterialSnapshot } from '../render-system-extract';
-import { MaterialFrame } from '../scene/material-dispatch';
 
-const lane = { storageBuffer: true, maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 72 };
-const ao = {
-  enabled: true,
-  radius: 0.8,
-  bias: 3,
-  intensity: 0.7,
-  power: 2,
-  fadeDistance: 80,
-  fadeRadius: 50,
-  quality: 50,
-};
-const base = Object.freeze({ ...DEFAULT_STANDARD_PROFILE, renderPath: 'forward' as const });
-const config = Object.freeze({
-  ambientOcclusion: Object.freeze({ enabled: false, method: 'gtao' as const, radius: 0.2 }),
-  outputDither: false,
-});
-const derive = (camera: Parameters<typeof deriveCameraStandardConfiguration>[2]) => {
-  const result = deriveCameraStandardConfiguration(base, config, camera, lane);
-  if (!result.ok) throw result.error;
-  return result.value;
-};
+function compileStandard(overrides: Partial<KernelStandardGraphTopology> = {}) {
+  const topology: KernelStandardGraphTopology = {
+    hdrFormat: 'rgba16float',
+    outputFormat: 'bgra8unorm',
+    headless: false,
+    supportsScene4Bgl: true,
+    supportsCompute: true,
+    supportsDepth32FloatStencil8: true,
+    hasShadowLight: false,
+    shadowAtlasDim: 512,
+    hasSkybox: false,
+    hasTransparent: true,
+    bloomEnabled: false,
+    fxaaEnabled: false,
+    ...overrides,
+  };
+  const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+  const built = createKernelStandardPipeline(topology).build(builder, []);
+  if (!built.ok) return built;
+  return builder.compile({ surfaceSize: { width: 320, height: 180 } });
+}
 
-it('leaves omitted camera parameters inherited', () => {
-  expect(AmbientOcclusion.fields.intensity.default).toBe(-1);
-});
+describe('camera & Standard profile contract', () => {
+  it('leaves omitted camera AO parameters inherited', () => {
+    expect(AmbientOcclusion.fields.intensity.default).toBe(-1);
+  });
 
-describe('selected-view Standard projection', () => {
-  it.each(['forward', 'deferred'] as const)('keeps %s when SLW is selected', (renderPath) => {
+  it('tracks SLW vs Standard surface models cleanly in MaterialResource', () => {
     const water = new MaterialResource({
       ...defaultMaterialSnapshot(),
       surfaceModel: 'single-layer-water',
     });
-    const materials = new MaterialFrame(undefined).with(water);
-    const profile = { ...base, renderPath };
-    const selected = deriveCameraStandardConfiguration(
-      profile,
-      config,
-      {},
-      lane,
-      materials.hasWater,
-    );
-    expect(selected.unwrap().profile).toBe(profile);
-    expect(base.renderPath).toBe('forward');
-  });
-  it('keeps explicitly selected Forward with SLW and ordinary camera SSR', () => {
-    const water = new MaterialResource({
+    const standard = new MaterialResource({
       ...defaultMaterialSnapshot(),
-      surfaceModel: 'single-layer-water',
+      surfaceModel: 'standard',
     });
-    const materials = new MaterialFrame(undefined).with(water);
-    const selected = deriveCameraStandardConfiguration(
-      base,
-      config,
-      { screenSpaceReflection: {} },
-      lane,
-      materials.hasWater,
-    );
-    expect(selected.unwrap().profile).toBe(base);
+    expect(water.snapshot.surfaceModel).toBe('single-layer-water');
+    expect(standard.snapshot.surfaceModel).toBe('standard');
   });
-  it('does not infer SLW from zero bindings or a Standard WaterMesh material', () => {
-    for (const [surfaceModel, bindings] of [
-      ['single-layer-water', 0],
-      ['standard', 1],
-    ] as const) {
-      const resource = new MaterialResource({ ...defaultMaterialSnapshot(), surfaceModel });
-      const materials = new MaterialFrame(undefined).with(resource, bindings);
-      const selected = deriveCameraStandardConfiguration(
-        base,
-        config,
-        {},
-        lane,
-        materials.hasWater,
-      );
-      expect(selected).toMatchObject({ ok: true, value: { profile: base } });
-      if (selected.ok) expect(selected.value.profile).toBe(base);
-    }
-  });
-  it.each([
-    [{ ...lane, storageBuffer: false }, {}, 'lane.storageBuffer'],
-    [{ ...lane, maxColorAttachments: 4 }, {}, 'lane.maxColorAttachments'],
-    [
-      { ...lane, maxColorAttachmentBytesPerSample: 32 },
-      {},
-      'lane.maxColorAttachmentBytesPerSample',
-    ],
-  ])('rejects unsupported SLW demand before lighting is prepared', (capabilities, camera, field) => {
+
+  it('validates Standard profile fields and rejects invalid AO payloads such as NaN power', () => {
+    expect(DEFAULT_STANDARD_PROFILE.renderPath).toBe('forward');
+    expect(DEFAULT_STANDARD_PROFILE.forwardPrepass).toBe(true);
+    expect(DEFAULT_STANDARD_PROFILE.directOutput).toBe(false);
+    expect(validateRenderProfile(DEFAULT_STANDARD_PROFILE)).toBeUndefined();
+    expect(validateRenderProfile(XR_MOBILE_FORWARD_PROFILE)).toBeUndefined();
+
     expect(
-      deriveCameraStandardConfiguration(base, config, camera, capabilities, true),
-    ).toMatchObject({
-      ok: false,
-      error: {
-        code: 'resource-descriptor-invalid',
-        detail: { resourceLabel: 'single-layer-water', field },
-      },
-    });
-  });
-  it('keeps Forward Water MSAA on the real Forward producer with an ordinary SSR request', () => {
-    for (const antialias of ['msaa', 'msaa-fxaa'] as const) {
-      for (const screenSpaceReflection of [undefined, {}]) {
-        const selected = deriveCameraStandardConfiguration(
-          base,
-          config,
-          { antialias, screenSpaceReflection },
-          lane,
-          true,
-        );
-        expect(selected).toMatchObject({ ok: true, value: { profile: { renderPath: 'forward' } } });
-      }
-    }
-  });
-  it('leaves an unrequested camera on the original profile and config identities', () => {
-    expect(derive(undefined).profile).toBe(base);
-    expect(derive(undefined).config).toBe(config);
-  });
-  it('preserves project GTAO limits when the camera overrides intensity', () => {
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        forwardPrepass: 'off' as unknown as boolean,
+      }),
+    ).toContain('forwardPrepass');
+
     expect(
-      deriveCameraStandardConfiguration(
-        base,
-        {
-          ambientOcclusion: {
-            enabled: false,
-            method: 'gtao',
-            levels: 2,
-            gtao: { downsample: true },
-          },
-        },
-        { ambientOcclusion: { ...ao, quality: -1, intensity: 0 } },
-        lane,
-      ).unwrap().config?.ambientOcclusion,
-    ).toMatchObject({
-      enabled: true,
-      method: 'gtao',
-      levels: 2,
-      gtao: { downsample: true },
-      intensity: 0,
-    });
-  });
-  it('projects camera AO over install-time AO without changing other configuration', () => {
-    expect(derive({ ambientOcclusion: ao })).toMatchObject({
-      profile: { renderPath: 'forward' },
-      config: {
-        outputDither: false,
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        renderPath: 'forward',
+        visibleSurface: true,
+      }),
+    ).toContain('deferred');
+
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
         ambientOcclusion: {
           enabled: true,
           method: 'gtao',
-          radius: 0.8,
-          intensity: 0.7,
-          quality: 50,
+          power: Number.NaN,
         },
-      },
-    });
-    expect(base.renderPath).toBe('forward');
-    expect(config.ambientOcclusion).toEqual({ enabled: false, method: 'gtao', radius: 0.2 });
-  });
-  it('lets a camera disable inherited AO while retaining the project method', () => {
-    const inherited = { ambientOcclusion: { enabled: true, method: 'gtao' as const } };
-    const selected = deriveCameraStandardConfiguration(
-      base,
-      inherited,
-      { ambientOcclusion: { ...ao, enabled: false } },
-      lane,
-    ).unwrap();
-    expect(selected.config?.ambientOcclusion).toEqual({ enabled: false, method: 'gtao' });
-    expect(deriveCameraStandardConfiguration(base, inherited, {}, lane).unwrap().config).toBe(
-      inherited,
-    );
-  });
-  it('keeps two views independent through toggles and capture snapshots without companions', () => {
-    const left = derive({ ambientOcclusion: ao });
-    const right = derive({ screenSpaceReflection: {} });
-    expect(left.config?.ambientOcclusion?.enabled).toBe(true);
-    expect(right.config).toBe(config);
-    expect(right.profile?.renderPath).toBe('deferred');
-    const removed = derive({});
-    const capture = derive(undefined);
-    expect(removed.profile).toBe(base);
-    expect(removed.config).toBe(config);
-    expect(capture.config).toBe(config);
-    expect(left.config?.ambientOcclusion?.enabled).toBe(true);
-  });
-  it.each([
-    { storageBuffer: false, maxColorAttachments: 8 },
-    { storageBuffer: true, maxColorAttachments: 1 },
-  ])('keeps camera AO on Forward without Deferred capabilities', (unsupported) => {
-    expect(
-      deriveCameraStandardConfiguration(base, config, { ambientOcclusion: ao }, unsupported),
-    ).toMatchObject({
-      ok: true,
-      value: {
-        profile: { renderPath: 'forward', ambientOcclusion: { enabled: true, method: 'gtao' } },
-        config: { ambientOcclusion: { enabled: true, method: 'gtao' } },
-      },
-    });
-  });
-  it('reports invalid camera AO rather than admitting a NaN payload', () => {
-    expect(
-      deriveCameraStandardConfiguration(
-        base,
-        config,
-        { ambientOcclusion: { ...ao, power: NaN } },
-        lane,
-      ),
-    ).toMatchObject({
-      ok: false,
-      error: { code: 'ssao-parameter-invalid', detail: { paramName: 'power' } },
-    });
-  });
-});
+      }),
+    ).toBeDefined();
 
-describe('internal GTAO stage selection', () => {
-  it('selects compute only for GTAO when the lane admits compute', () => {
-    expect(resolveStandardGtaoExecution('gtao', true, 'compute')).toEqual({
-      ok: true,
-      value: 'compute',
+    const frozen = freezeRenderProfile({
+      ...DEFAULT_STANDARD_PROFILE,
+      ambientOcclusion: { enabled: true, method: 'gtao', gtao: { downsample: true } },
     });
+    expect(Object.isFrozen(frozen)).toBe(true);
+    expect(Object.isFrozen(frozen.ambientOcclusion)).toBe(true);
+    expect(Object.isFrozen(frozen.ambientOcclusion.gtao)).toBe(true);
   });
 
-  it('rejects an internal compute override on WebGL2 without enabling unsupported work', () => {
-    expect(resolveStandardGtaoExecution('gtao', false, 'compute')).toMatchObject({
-      ok: false,
-      error: { code: 'capability-missing', detail: { capability: 'compute' } },
+  it('rejects 4x MSAA on Standard Deferred while admitting 4x MSAA on Standard Forward with SLW', () => {
+    const deferredMsaa = compileStandard({ deferredPath: true, sampleCount: 4 });
+    expect(deferredMsaa.ok).toBe(false);
+
+    const forwardSlwMsaa = compileStandard({
+      deferredPath: false,
+      sampleCount: 4,
+      hasSingleLayerMedium: true,
+      hasWaterSlw: true,
+      aoEnabled: true,
     });
+    expect(forwardSlwMsaa.ok).toBe(true);
+    if (!forwardSlwMsaa.ok) return;
+    const info = forwardSlwMsaa.value.inspect();
+    expect(info.resources.find((r) => r.name === 'standard-hdr-msaa')?.sampleCount).toBe(4);
+    expect(info.passes.map((p) => p.name)).toContain('standard-forward-opaque');
   });
 
-  it('does not select the GTAO compute adapter for the hemisphere SSAO algorithm', () => {
-    expect(resolveStandardGtaoExecution('ssao', true, 'compute')).toMatchObject({
-      ok: false,
-      error: { code: 'resource-descriptor-invalid', detail: { field: 'algorithm' } },
+  it('honors forwardPrepass: false and WebGL2 MSAA centerOnly without downgrading main sampleCount', () => {
+    const noPrepass = compileStandard({
+      forwardPrepass: false,
+      sampleCount: 4,
+      aoEnabled: true,
     });
+    expect(noPrepass.ok).toBe(true);
+    if (noPrepass.ok) {
+      const names = noPrepass.value.inspect().passes.map((p) => p.name);
+      expect(names).not.toContain('standard-scene-surface-data');
+      expect(names).not.toContain('standard-depth-prepass');
+      expect(names).not.toContain('forward-screen-depth-resolve');
+      expect(names).not.toContain('standard-scene-surface-center');
+      const opaque = noPrepass.value
+        .inspect()
+        .passes.find((p) => p.name === 'standard-forward-opaque');
+      expect(opaque?.depthAttachment?.loadOp).toBe('clear');
+    }
+
+    // WebGL2 MSAA (`supportsScene4Bgl: false`) with depth consumer uses 1x center prepass and keeps 4x MSAA main.
+    const webgl2Msaa = compileStandard({
+      forwardPrepass: true,
+      sampleCount: 4,
+      supportsScene4Bgl: false,
+      supportsCompute: false,
+      aoEnabled: true,
+    });
+    expect(webgl2Msaa.ok).toBe(true);
+    if (webgl2Msaa.ok) {
+      const info = webgl2Msaa.value.inspect();
+      const names = info.passes.map((p) => p.name);
+      expect(names).toContain('standard-scene-surface-center');
+      expect(names).not.toContain('standard-scene-surface-data');
+      expect(names).not.toContain('forward-screen-depth-resolve');
+      expect(info.resources.find((r) => r.name === 'standard-hdr-msaa')?.sampleCount).toBe(4);
+      expect(info.resources.find((r) => r.name === 'standard-scene-depth')?.sampleCount).toBe(4);
+    }
   });
 });

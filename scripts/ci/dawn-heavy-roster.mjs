@@ -6,7 +6,6 @@ export const DAWN_HEAVY_TEST_PARTITIONS = Object.freeze(
   [
     'packages/runtime/src/__tests__/dawn/material-alpha.dawn.test.ts',
     'apps/parity/color-lighting/cases/tone/__tests__/tone-ramp.dawn.test.ts',
-    'packages/runtime/src/__tests__/fullscreen-post-process-pass.dawn.test.ts',
     'packages/runtime/src/__tests__/shadow-csm-runtime-vary.dawn.test.ts',
   ].map((file) => Object.freeze([file])),
 );

@@ -1,5 +1,5 @@
 import type { Context } from '@forgeax/engine-plugin';
-import type { EngineWorkspacePresentation, EngineWorkspaceTarget } from '@forgeax/engine/app';
+import type { EngineWorkspacePresentation, EngineWorkspaceTarget } from '@forgeax/engine/app/workspace';
 import type { FrontendConfig, PanelHost, ViewFrontendRole } from '@forgeax/view-workspace-core/frontend-contract';
 import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
 import type { WorkspaceInputOptions } from './workspace-shell.ts';

@@ -1,6 +1,6 @@
 use anyrender::{Filter, PaintScene};
 use kurbo::{Affine, Shape};
-use peniko::{Fill, Mix};
+use peniko::{BlendMode, Fill};
 use std::{cell::Cell, sync::Arc};
 
 const LAYER_LIMIT: u32 = 1024;
@@ -29,9 +29,38 @@ impl LayerManager {
         backdrop_filter: Option<Arc<Filter>>,
         paint_layer: F,
     ) {
-        let layer_used = self.maybe_push_layer(
+        self.maybe_with_blended_layer(
             scene,
             condition,
+            BlendMode::default(),
+            opacity,
+            fill,
+            transform,
+            shape,
+            filter,
+            backdrop_filter,
+            paint_layer,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn maybe_with_blended_layer<S: PaintScene, F: FnOnce(&mut S)>(
+        &self,
+        scene: &mut S,
+        condition: bool,
+        blend: BlendMode,
+        opacity: f32,
+        fill: Fill,
+        transform: Affine,
+        shape: &impl Shape,
+        filter: Option<Arc<Filter>>,
+        backdrop_filter: Option<Arc<Filter>>,
+        paint_layer: F,
+    ) {
+        let layer_used = self.maybe_push_blended_layer(
+            scene,
+            condition,
+            blend,
             opacity,
             fill,
             transform,
@@ -55,6 +84,32 @@ impl LayerManager {
         filter: Option<Arc<Filter>>,
         backdrop_filter: Option<Arc<Filter>>,
     ) -> bool {
+        self.maybe_push_blended_layer(
+            scene,
+            condition,
+            BlendMode::default(),
+            opacity,
+            fill,
+            transform,
+            shape,
+            filter,
+            backdrop_filter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn maybe_push_blended_layer(
+        &self,
+        scene: &mut impl PaintScene,
+        condition: bool,
+        blend: BlendMode,
+        opacity: f32,
+        fill: Fill,
+        transform: Affine,
+        shape: &impl Shape,
+        filter: Option<Arc<Filter>>,
+        backdrop_filter: Option<Arc<Filter>>,
+    ) -> bool {
         if !condition {
             return false;
         }
@@ -67,12 +122,16 @@ impl LayerManager {
         }
 
         // Actually push the layer
-        if opacity == 1.0 && filter.is_none() && backdrop_filter.is_none() {
+        if opacity == 1.0
+            && blend == BlendMode::default()
+            && filter.is_none()
+            && backdrop_filter.is_none()
+        {
             scene.push_clip_layer(fill, transform, shape);
         } else {
             scene.push_layer(
                 fill,
-                Mix::Normal,
+                blend,
                 opacity,
                 transform,
                 shape,

@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { createZip, GAME_PACKAGE_DOCUMENT_PATHS, readGamePackageDocuments } from '../archive.js';
 
 describe('game package documents', () => {
-  it('reads the required project documents as ZIP entries', async () => {
+  it('reads README.md and optional docs/feedback.md as ZIP entries when present', async () => {
     const root = await mkdtemp(resolve(tmpdir(), 'forgeax-devkit-package-documents-'));
     try {
       await mkdir(resolve(root, 'docs'));
@@ -33,16 +33,28 @@ describe('game package documents', () => {
     }
   });
 
-  it('returns a structured error when a required document is absent', async () => {
+  it('succeeds when optional docs/feedback.md is absent', async () => {
     const root = await mkdtemp(resolve(tmpdir(), 'forgeax-devkit-package-documents-'));
     try {
       await writeFile(resolve(root, 'README.md'), '# Test game\n');
 
       await expect(readGamePackageDocuments(root)).resolves.toEqual({
+        ok: true,
+        value: [{ path: 'README.md', bytes: Buffer.from('# Test game\n') }],
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('returns a structured error when required README.md is absent', async () => {
+    const root = await mkdtemp(resolve(tmpdir(), 'forgeax-devkit-package-documents-'));
+    try {
+      await expect(readGamePackageDocuments(root)).resolves.toEqual({
         ok: false,
         error: expect.objectContaining({
           code: 'game-package-document-missing',
-          detail: expect.objectContaining({ path: 'docs/feedback.md' }),
+          detail: expect.objectContaining({ path: 'README.md' }),
         }),
       });
     } finally {

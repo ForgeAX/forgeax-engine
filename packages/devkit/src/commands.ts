@@ -1,13 +1,10 @@
 import { readFile, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack';
-import { startVitest } from 'vitest/node';
-import {
-  createZip,
-  GAME_PACKAGE_DOCUMENT_PATHS,
-  publishChecksummedFile,
-  readGamePackageDocuments,
-} from './archive.js';
+import type { startVitest as StartVitestFn } from 'vitest/node';
+import { createZip, publishChecksummedFile, readGamePackageDocuments } from './archive.js';
 import type { PluginSourceInventory } from './build/plugin-assets.js';
 import { prepareDist, retainPlayerDist } from './delivery-dist.js';
 import { readDeliverySource, verifyDeliverySource } from './delivery-identity.js';
@@ -23,16 +20,8 @@ import {
   writeSingleHtml,
 } from './single-html.js';
 import { installedProjectSkillDirectories } from './skill-install.js';
-import { completeCommand, failCommand } from './types.js';
+import { completeCommand, failCommand, hasForbiddenPackageOption, shellArgument } from './types.js';
 
-export {
-  assetAddCommand,
-  assetInspectCommand,
-  assetListCommand,
-  assetResolveCommand,
-  assetVerifyCommand,
-} from './assets.js';
-export type { DoctorReport } from './bootstrap-commands.js';
 export { doctorCommand, initCommand, newCommand } from './bootstrap-commands.js';
 export { browserCaptureCommand } from './browser-capture.js';
 export {
@@ -41,10 +30,6 @@ export {
   engineUnlinkCommand,
   engineUseLocalCommand,
 } from './engine-binding.js';
-export * from './plugin-authoring.js';
-export { projectLintCommand } from './project/lint.js';
-export { createCliRhiDebugOperationContext } from './rhi-debug/cli-context.js';
-export { sdkInstallCommand } from './sdk-install.js';
 export { shaderCheckCommand } from './shader-check.js';
 export { skillInstallCommand, skillVerifyCommand } from './skill-install.js';
 
@@ -71,10 +56,6 @@ function releaseSlug(name: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
   return slug.length > 0 ? slug : 'forgeax-game';
-}
-
-function shellArgument(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function packageOutput(
@@ -106,21 +87,7 @@ function packageOutput(
 }
 
 function invalidPackageOptions(options: PackageOptions): CommandResult<never> | undefined {
-  const nativeOptions = [
-    options.arch,
-    options.publisher,
-    options.version,
-    options.channel,
-    options.nodeDist,
-    options.vcRuntime,
-    options.signThumbprint,
-    options.signStore,
-    options.timestampUrl,
-    options.bundleId,
-    options.signIdentity,
-    options.notaryKeychainProfile,
-  ];
-  if (options.format !== 'native' && nativeOptions.some((value) => value !== undefined))
+  if (options.format !== 'native' && hasForbiddenPackageOption('non-native', options))
     return failCommand(
       'package-options-invalid',
       'native installer options only with the native format',
@@ -225,7 +192,7 @@ export async function packageCommand(
       archive,
       files: player.manifest.artifacts.length,
       bundles: player.bundles,
-      documents: [...GAME_PACKAGE_DOCUMENT_PATHS],
+      documents: packageDocuments.value.map((entry) => entry.path),
       checksumPath,
       distManifestSha256,
       source,
@@ -251,13 +218,25 @@ export async function packageCommand(
   }
 }
 
-export async function devCommand(
-  options: ProjectCommandOptions = {},
-): Promise<CommandResult<unknown>> {
-  return startDevProjectWithHost(options);
-}
+export { startDevProjectWithHost as devCommand, startPreviewProjectWithHost as previewCommand };
 
-export { startPreviewProjectWithHost as previewCommand };
+async function loadStartVitest(projectRoot: string): Promise<typeof StartVitestFn | undefined> {
+  try {
+    const resolved = createRequire(resolve(projectRoot, 'package.json')).resolve('vitest/node');
+    const mod = (await import(pathToFileURL(resolved).href)) as {
+      startVitest?: typeof StartVitestFn;
+    };
+    if (typeof mod.startVitest === 'function') return mod.startVitest;
+  } catch {
+    // Fall back to the workspace/ambient installation when running inside a monorepo.
+  }
+  try {
+    const mod = (await import('vitest/node')) as { startVitest?: typeof StartVitestFn };
+    return typeof mod.startVitest === 'function' ? mod.startVitest : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export async function testCommand(
   options: ProjectCommandOptions = {},
@@ -265,6 +244,14 @@ export async function testCommand(
   const facts = await readProjectFacts(options.root);
   if (!facts.ok) return facts;
   try {
+    const startVitest = await loadStartVitest(facts.value.root);
+    if (startVitest === undefined)
+      return failCommand(
+        'test-runner-unavailable',
+        'Vitest to be installed in the project',
+        'Install vitest in the project (pnpm add -D vitest) and retry.',
+        { root: facts.value.root },
+      );
     const context = await startVitest(
       'test',
       [],

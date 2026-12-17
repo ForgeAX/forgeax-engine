@@ -1,4 +1,4 @@
-import { type BuildDdcInput, semanticBuildKey } from '@forgeax/engine-ddc';
+import { type BuildDdcInput, semanticBuildKey } from '@forgeax/engine-pack/ddc';
 import { describe, expect, it } from 'vitest';
 
 const base = {

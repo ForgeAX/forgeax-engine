@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import type { NurbsCurve, NurbsSurface } from '../nurbs';
-import { checkSurface, curvePoint, domain, surfacePoint } from '../nurbs';
-import { birailSurface, sweepSurface } from '../nurbs-sweep';
+import {
+  birailSurface,
+  checkSurface,
+  curvePoint,
+  domain,
+  surfacePoint,
+  sweepSurface,
+} from '../nurbs';
 
 const H = Math.SQRT1_2;
 const samples = (count: number) => Array.from({ length: count + 1 }, (_, i) => i / count);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ensure-wasm.mjs — postinstall best-effort hydration of the fbx pkg/ WASM.
-// Thin config over scripts/lib/ensure-wasm-lib.mjs (shared with -codec, -wgpu-wasm).
+// Thin config over scripts/lib/ensure-wasm-lib.mjs (shared with -codec, -render-wasm).
 
 import { existsSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';

@@ -1,11 +1,8 @@
 // biome-ignore-all lint/style/noNonNullAssertion: fixed fixtures indexed under noUncheckedIndexedAccess
 import { describe, expect, it } from 'vitest';
 import { box, cylinder, revolve } from '../build';
-import { chamferEdgeGeometry } from '../chamfer';
-import { curvePoint } from '../curves';
-import { filletEdgeGeometry } from '../fillet';
-import { offsetSurface } from '../offset';
-import { surfaceInverse, surfaceNormal, surfacePoint } from '../surfaces';
+import { chamferEdgeGeometry, filletEdgeGeometry, offsetSurface } from '../ops';
+import { curvePoint, surfaceInverse, surfaceNormal, surfacePoint } from '../surfaces';
 import type { Curve, Shape, Surface } from '../types';
 import { dist3, dot3, madd3, type P3 } from '../vec';
 

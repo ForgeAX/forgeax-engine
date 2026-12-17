@@ -1,6 +1,6 @@
 import { createWorldContext } from '@forgeax/engine-ecs';
 import type { Renderer } from '@forgeax/engine-render';
-import { constructRuntimeRendererHost } from '@forgeax/engine-runtime/internal/renderer-host';
+import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { scenePlugin } from '@forgeax/engine-scene';
 import { afterEach, describe, expect, it } from 'vitest';
 import { page } from 'vitest/browser';
@@ -166,7 +166,7 @@ describe('entity visibility browser visual red test', () => {
         canvas.style.height = `${CANVAS_HEIGHT}px`;
         document.body.append(canvas);
 
-        const created = await constructRuntimeRendererHost(canvas, {}, { shaderManifestUrl: '/shaders/manifest.json' });
+        const created = await createKernelCompatRenderer(canvas);
         if (!created.ok) {
           throw new Error(`createRenderer failed: ${describeStructuredError(created.error)}`);
         }

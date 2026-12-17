@@ -1,7 +1,7 @@
-import { createHostAudioConsumer } from '@forgeax/engine-audio-webaudio';
+import { createHostAudioConsumer } from '@forgeax/engine-audio/webaudio';
 import { attachBrowserInputBackend } from '@forgeax/engine-input';
 import { platformError as nativePlatformError } from '@forgeax/engine-platform';
-import { createBrowserPlatform } from '@forgeax/engine-platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine-platform/browser';
 import { err, ok } from '@forgeax/engine-types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveEngineStartup } from '../configuration';
@@ -31,7 +31,7 @@ const probes = vi.hoisted(() => {
   };
 });
 
-vi.mock('@forgeax/engine-platform-browser', async () => {
+vi.mock('@forgeax/engine-platform/browser', async () => {
   const { ok } = await import('@forgeax/engine-types');
   return {
     createBrowserPlatform: vi.fn(() =>
@@ -95,7 +95,7 @@ vi.mock('@forgeax/engine-input', async (importOriginal) => ({
   }),
 }));
 
-vi.mock('@forgeax/engine-audio-webaudio', () => ({
+vi.mock('@forgeax/engine-audio/webaudio', () => ({
   createHostAudioConsumer: vi.fn(() => ({
     consume: vi.fn(),
     dispose: probes.audioDispose,
@@ -249,21 +249,10 @@ describe('Worker ExecutionApp terminal stop', () => {
       cloneNode: vi.fn(() => replacement),
       replaceWith: vi.fn(),
     } as unknown as HTMLCanvasElement;
-    // The Host resupplies its startup-only pipeline library with every rebuild.
-    const pipelineLibrary = {
-      version: 1 as const,
-      backend: 'webgpu' as const,
-      shaders: [],
-      bindGroupLayouts: [],
-      pipelineLayouts: [],
-      renderPipelines: [],
-      computePipelines: [],
-    };
     const result = await createWorkerExecutionApp({
       canvas,
       appOptions: {
         execution: { bootstrap: 'https://example.test/game.js' },
-        ...(render ? { pipelineLibrary } : {}),
       },
       capabilities,
       selection: workerSelection({ render, kernels: false }),
@@ -300,7 +289,6 @@ describe('Worker ExecutionApp terminal stop', () => {
           kind: 'rebuild',
           worldIdentity: 'worker-world',
           canvas: offscreen,
-          ...(render ? { pipelineLibrary } : {}),
         },
         [offscreen],
       );
@@ -381,22 +369,10 @@ describe('Worker ExecutionApp terminal stop', () => {
       cloneNode: vi.fn(() => replacement),
       replaceWith: vi.fn(),
     } as unknown as HTMLCanvasElement;
-    const pipelineLibrary = {
-      version: 1 as const,
-      backend: 'webgpu' as const,
-      shaders: [],
-      bindGroupLayouts: [],
-      pipelineLayouts: [],
-      renderPipelines: [],
-      computePipelines: [],
-    };
-    const backgroundPipelineLibrary = { ...pipelineLibrary, shaders: [{ code: '// background' }] };
     const result = await createWorkerExecutionApp({
       canvas,
       appOptions: {
         execution: { bootstrap: 'https://example.test/game.js' },
-        pipelineLibrary,
-        backgroundPipelineLibrary,
       },
       capabilities,
       selection: workerSelection({ render: true, kernels: false }),
@@ -414,8 +390,6 @@ describe('Worker ExecutionApp terminal stop', () => {
           kind: 'render-replace',
           epoch: 2,
           canvas: offscreen,
-          pipelineLibrary,
-          backgroundPipelineLibrary,
         },
         [offscreen],
       );

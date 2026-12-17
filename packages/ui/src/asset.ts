@@ -1,7 +1,18 @@
-import type { UiBrowserExtension } from './browser-extensions.js';
 import type { UiResult } from './errors.js';
 import type { UiLocalization } from './localization/resources.js';
 import type { UiResource } from './resources.js';
+
+/** Explicit browser requirements; these never widen the portable native profile. */
+export const UI_BROWSER_EXTENSIONS = ['css', 'backdrop-filter'] as const;
+export type UiBrowserExtension = (typeof UI_BROWSER_EXTENSIONS)[number];
+
+export function isUiBrowserExtensions(value: unknown): value is readonly UiBrowserExtension[] {
+  return (
+    Array.isArray(value) &&
+    value.every((entry) => UI_BROWSER_EXTENSIONS.includes(entry)) &&
+    new Set(value).size === value.length
+  );
+}
 
 export interface UiAsset {
   readonly guid: string;

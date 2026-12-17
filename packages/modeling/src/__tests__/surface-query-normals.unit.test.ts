@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import * as dmath from '../dmath';
 import { model } from '../model';
 import { sel } from '../selectors';
-import { SurfaceQuery } from '../shrinkwrap';
+import { SurfaceQuery } from '../shell';
 
 it('derives captured surface normals once for point queries, never for occlusion', () => {
   const source = model();

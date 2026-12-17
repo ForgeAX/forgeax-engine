@@ -3,8 +3,7 @@ import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { printMessagePlugin } from './plugin.js';
 
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
-  const appResult = await createApp(target, {
-    plugins: [printMessagePlugin(1, 'This is an example plugin')],
+  const appResult = await createApp(target, { plugins: [printMessagePlugin(1, 'This is an example plugin')],
   }, forgeaxBundlerAdapter());
   if (!appResult.ok) {
     console.error('[plugin] createApp failed:', appResult.error);

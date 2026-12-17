@@ -17,24 +17,19 @@ import {
   Skylight,
   TONEMAP_LINEAR,
 } from '@forgeax/engine-render';
-import { renderGraphCompileCount, renderOrderedViewBindCount } from '@forgeax/engine-render-graph';
 import {
-  attachRecorder,
-  buildFrameModel,
-  decodeTape,
-  type V7Tape,
-} from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
+  renderGraphCompileCount,
+  renderOrderedViewBindCount,
+} from '@forgeax/engine-render/internal';
+import { buildFrameModel, decodeTape, type V7Tape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRendererHost } from '../../../render/src/construct-renderer';
-import { loadRhiPack } from '../backend-selection';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { compactTape } from './compact-tape.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 const WIDTH = 97;
@@ -145,7 +140,7 @@ function expectPrepassState(tape: V7Tape, inspected: RenderInspection, forwardPr
 function spawnTestGeometry(
   world: World,
   assets: Extract<
-    Awaited<ReturnType<typeof constructRendererHost>>,
+    Awaited<ReturnType<typeof createKernelCompatRenderer>>,
     { ok: true }
   >['value']['assets'],
   effectCase: string,
@@ -252,7 +247,6 @@ it.each([
     canvas.width = WIDTH;
     canvas.height = HEIGHT;
     document.body.append(canvas);
-    const previousGpu = Object.getOwnPropertyDescriptor(navigator, 'gpu');
     const gl = effectCase !== 'opaque-webgpu';
     const opaque = [
       'opaque-webgpu',
@@ -262,37 +256,30 @@ it.each([
       'combined',
       'ssr-msaa',
     ].includes(effectCase);
-    if (gl) Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-    const recorder = attachRecorder(gl ? wgpu : webgpu).unwrap();
-    let host: Awaited<ReturnType<typeof constructRendererHost>> | undefined;
+    const recording = recordKernelDevice(canvas, gl ? 'wgpu-webgl2' : 'webgpu');
+    let host: Awaited<ReturnType<typeof createKernelCompatRenderer>> | undefined;
     try {
-      host = await constructRendererHost(
-        canvas,
-        {
-          surfaceAlphaMode: opaque ? 'opaque' : 'premultiplied',
-          standardProfile: {
-            ...DEFAULT_STANDARD_PROFILE,
-            ambientOcclusion: { enabled: false, method: 'gtao' },
-          },
-          // Fixture-local identity runs the real format/fallback admission.
-          // Reports separately retain the tested checkout/build provenance.
-          ssrIdentity: {
-            sourceHead: 'fixture:standard-effects-webgl2',
-            sourceTree: 'fixture:standard-effects-webgl2',
-            lockSha256: 'fixture:standard-effects-webgl2',
-            buildSha256: 'fixture:standard-effects-webgl2',
-          },
+      host = await createKernelCompatRenderer(canvas, {
+        ...recording.options,
+        surfaceAlphaMode: opaque ? 'opaque' : 'premultiplied',
+        standardProfile: {
+          ...DEFAULT_STANDARD_PROFILE,
+          ambientOcclusion: { enabled: false, method: 'gtao' },
         },
-        { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
-        loadRhiPack(
-          { ...recorder.backend },
-          {
-            resolveSurfaceDevice: (device) =>
-              ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-          },
-        ),
-      );
+        // Fixture-local identity runs the real format/fallback admission.
+        // Reports separately retain the tested checkout/build provenance.
+        ssrIdentity: {
+          sourceHead: 'fixture:standard-effects-webgl2',
+          sourceTree: 'fixture:standard-effects-webgl2',
+          lockSha256: 'fixture:standard-effects-webgl2',
+          buildSha256: 'fixture:standard-effects-webgl2',
+        },
+        bundler: { shaderManifestUrl: '/shaders/manifest.json', prepareShaderProgramCompiler },
+      });
       if (!host.ok) throw new Error(JSON.stringify(host.error));
+      const initialized = await host.value.initialization;
+      if (!initialized.ok) throw initialized.error;
+      const recorder = recording.recorder;
       const { renderer, assets } = host.value;
       expect(renderer.inspect().capabilities.compute).toBe(!gl);
       const world = new World({ assets });
@@ -420,7 +407,11 @@ it.each([
             return textures.find((event) => event.handleId === parent)?.desc;
           };
           const passes = decoded.events.filter((event) => event.kind === 'beginRenderPass');
-          const main = passes.find((event) => event.desc.label?.split(' + ').includes('main'));
+          const main = passes.find((event) =>
+            event.desc.label
+              ?.split(' + ')
+              .some((name) => name === 'main' || name === 'standard-forward-opaque'),
+          );
           expect(colorAttachment(main?.colorAttachmentViewHandleIds[0])).toMatchObject({
             format: sceneFormat,
             sampleCount: antialias === ANTIALIAS_MSAA ? 4 : 1,
@@ -468,10 +459,17 @@ it.each([
                 expect(passes.some((p) => p.desc.label === 'ssr-scene-color-downsample')).toBe(
                   false,
                 );
+                const hzbSeedPass = passes.find((pass) => pass.desc.label === 'hzb-seed');
+                const hzbTextureId = views.find(
+                  (event) => event.resultHandleId === hzbSeedPass?.colorAttachmentViewHandleIds[0],
+                )?.sourceHandleId;
+                expect(hzbTextureId).toBeDefined();
                 const copiedHzbMips = decoded.events.flatMap((event) =>
                   event.kind === 'copyTextureToTexture' &&
-                  textures.find((texture) => texture.handleId === event.destination.textureHandleId)
-                    ?.desc.label === 'hzb'
+                  (event.destination.textureHandleId === hzbTextureId ||
+                    textures.find(
+                      (texture) => texture.handleId === event.destination.textureHandleId,
+                    )?.desc.label === 'hzb')
                     ? [event.destination.mipLevel]
                     : [],
                 );
@@ -632,9 +630,7 @@ it.each([
       }
     } finally {
       if (host?.ok) await host.value.renderer.dispose();
-      (await recorder.dispose()).unwrap();
-      if (previousGpu === undefined) Reflect.deleteProperty(navigator, 'gpu');
-      else Object.defineProperty(navigator, 'gpu', previousGpu);
+      await recording.dispose();
       canvas.remove();
     }
   },

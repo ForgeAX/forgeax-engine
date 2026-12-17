@@ -13,7 +13,7 @@ import type { AnimationClip, AnimationGraph, AssetHandle } from '@forgeax/engine
 import { err, ok, toShared } from '@forgeax/engine-types';
 import { resolveAnimationMask } from '../animation-mask';
 import { AnimationPlayer } from '../animation-player';
-import { AnimationBlendError } from '../blend-errors';
+import { AnimationBlendError } from '../errors';
 import {
   clearPlaybackIntervals,
   type PlaybackInterval,
@@ -103,24 +103,9 @@ function evaluateOneEntity(world: World, entityRaw: number, dt: number): void {
 
   const effByNode = world.frameArena.alloc(Float64Array, nodes.length).unwrap();
   effByNode.fill(0);
-  const runtimeWeight = (n: number): number => readAt(ap.nodeWeights, n, 1);
-  const evalNode = (nodeIndex: number, incoming: number): void => {
-    const node = nodes[nodeIndex];
-    if (node === undefined) return;
-    const eff = incoming * runtimeWeight(nodeIndex) * node.weight;
-    if (node.type === 'clip') {
-      effByNode[nodeIndex] = (effByNode[nodeIndex] ?? 0) + eff;
-    } else if (node.type === 'blend') {
-      let total = 0;
-      for (const child of node.children)
-        total += runtimeWeight(child) * (nodes[child]?.weight ?? 0);
-      if (total > 0) for (const child of node.children) evalNode(child, eff / total);
-    } else {
-      evalNode(node.base, eff);
-      for (const layer of node.additive) evalNode(layer, eff);
-    }
-  };
-  evalNode(graph.root, 1);
+  const reach = world.frameArena.alloc(Uint8Array, nodes.length).unwrap();
+  reach.fill(0);
+  foldGraphWeights(nodes, ap.nodeWeights, graph.root, effByNode, reach);
 
   const newNodeTimes = world.frameArena.alloc(Float64Array, nodes.length).unwrap();
   for (let i = 0; i < nodes.length; i++) newNodeTimes[i] = readAt(ap.nodeTimes, i, 0);
@@ -136,7 +121,7 @@ function evaluateOneEntity(world: World, entityRaw: number, dt: number): void {
       ap.paused ? 0 : readAt(ap.nodeSpeeds, nodeIndex, 0) * dt,
       ap.looping,
     );
-    intervals.push(interval);
+    intervals.push(markAdditive(interval, reach[nodeIndex] === 1));
     newNodeTimes[nodeIndex] = sampleTime(interval.to, clip.duration, ap.looping);
   }
 
@@ -168,6 +153,43 @@ function evaluateOneEntity(world: World, entityRaw: number, dt: number): void {
     masks,
     nodeTimes: newNodeTimes,
   });
+}
+
+function markAdditive(interval: PlaybackInterval, additive: boolean): PlaybackInterval {
+  return additive ? { ...interval, additive } : interval;
+}
+
+/**
+ * Fold effective clip weights from the root. `reach` marks 1 for clips reached only
+ * through additive branches and 2 for clips reached by a base path.
+ */
+function foldGraphWeights(
+  nodes: AnimationGraph['nodes'],
+  nodeWeights: ArrayLike<number>,
+  root: number,
+  effByNode: Float64Array,
+  reach: Uint8Array,
+): void {
+  const runtimeWeight = (n: number): number => readAt(nodeWeights, n, 1);
+  const evalNode = (nodeIndex: number, incoming: number, additive: boolean): void => {
+    const node = nodes[nodeIndex];
+    if (node === undefined) return;
+    const eff = incoming * runtimeWeight(nodeIndex) * node.weight;
+    if (node.type === 'clip') {
+      effByNode[nodeIndex] = (effByNode[nodeIndex] ?? 0) + eff;
+      reach[nodeIndex] = additive ? Math.max(reach[nodeIndex] ?? 0, 1) : 2;
+    } else if (node.type === 'blend') {
+      let total = 0;
+      for (const child of node.children)
+        total += runtimeWeight(child) * (nodes[child]?.weight ?? 0);
+      if (total > 0) for (const child of node.children) evalNode(child, eff / total, additive);
+    } else {
+      // An additive branch contributes its delta from time 0 on top of the base.
+      evalNode(node.base, eff, additive);
+      for (const layer of node.additive) evalNode(layer, eff, true);
+    }
+  };
+  evalNode(root, 1, false);
 }
 
 export const EvaluateAnimationGraph: System<readonly []> = defineSystem({

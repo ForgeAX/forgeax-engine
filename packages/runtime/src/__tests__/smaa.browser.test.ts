@@ -1,26 +1,24 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { verifySmaa } from './smaa.fixture';
 
 it.each([
-  { name: 'webgpu', backend: webgpu },
-  { name: 'wgpu-webgl2', backend: wgpu },
+  { name: 'webgpu' },
+  { name: 'wgpu-webgl2' },
 ] as const)('verifies SMAA blending and stencil on $name', {
   timeout: 180_000,
-}, async ({ name, backend }) => {
+}, async ({ name }) => {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 128;
   document.body.append(canvas);
-  const descriptor = Object.getOwnPropertyDescriptor(navigator, 'gpu');
   const portable = name === 'wgpu-webgl2';
-  if (portable) Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined });
-  const recorder = attachRecorder(backend).unwrap();
+  const recording = recordKernelDevice(canvas, name);
   try {
-    const host = await constructRuntimeRendererHost(canvas, { rhi: recorder.backend.rhi });
+    const host = await createKernelCompatRenderer(canvas, {
+      ...recording.options,
+    });
     if (!host.ok) throw host.error;
     const result = host.value;
     try {
@@ -29,7 +27,7 @@ it.each([
       expect(result.renderer.inspect().capabilities.backendKind).toBe(name);
       await verifySmaa(
         result.renderer,
-        recorder,
+        recording.recorder,
         canvas,
         async (filename, bytes) => {
           let binary = '';
@@ -49,10 +47,6 @@ it.each([
     }
   } finally {
     canvas.remove();
-    (await recorder.dispose()).unwrap();
-    if (portable) {
-      if (descriptor !== undefined) Object.defineProperty(navigator, 'gpu', descriptor);
-      else Reflect.deleteProperty(navigator, 'gpu');
-    }
+    await recording.dispose();
   }
 });

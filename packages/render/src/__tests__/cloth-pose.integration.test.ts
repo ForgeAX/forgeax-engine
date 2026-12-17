@@ -1,8 +1,8 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
-import type { ClothAsset, SoftBodyAsset } from '@forgeax/engine-types';
+import type { ClothAsset, FleshAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
-import { Cloth, clothPoseWriter, SoftBody, softBodyPoseWriter } from '../deformation/component';
+import { Cloth, clothPoseWriter, Flesh, fleshPoseWriter } from '../deformation/component';
 
 it('keeps shared rest data immutable and rejects stale instance and asset publications', () => {
   const assets = new AssetRegistry();
@@ -44,23 +44,23 @@ it('isolates volume poses on instances sharing a rest tetrahedron', () => {
   const rest = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1];
   const handle = assets
     .create({
-      kind: 'soft-body',
+      kind: 'flesh',
       version: 1,
       meshGuid: '019fb265-1819-7000-8000-00000000c107',
       meshSignature: '0'.repeat(64),
       rest,
       tetrahedra: [0, 1, 2, 3],
       bindings: [0, 0, 0, 0, 1, 0, 0, 0, 1, 0],
-    } satisfies SoftBodyAsset)
+    } satisfies FleshAsset)
     .unwrap();
-  const first = world.spawn({ component: SoftBody, data: { asset: handle } }).unwrap();
-  const second = world.spawn({ component: SoftBody, data: { asset: handle } }).unwrap();
-  const writer = softBodyPoseWriter(world, first).unwrap();
+  const first = world.spawn({ component: Flesh, data: { asset: handle } }).unwrap();
+  const second = world.spawn({ component: Flesh, data: { asset: handle } }).unwrap();
+  const writer = fleshPoseWriter(world, first).unwrap();
   const pose = Float32Array.from(rest);
   pose[11] = 0.5;
   writer(1, pose).unwrap();
-  expect(world.get(first, SoftBody).unwrap().positions[11]).toBe(0.5);
-  expect(world.get(second, SoftBody).unwrap().positions.length).toBe(0);
+  expect(world.get(first, Flesh).unwrap().positions[11]).toBe(0.5);
+  expect(world.get(second, Flesh).unwrap().positions.length).toBe(0);
   expect(assets.read(handle).unwrap().rest).toEqual(rest);
   expect(writer(1, pose).ok).toBe(false);
 });

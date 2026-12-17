@@ -50,7 +50,6 @@ import {
 import { waterDependencyMeshView } from './dependency-mesh.js';
 import { WaterFluidSimulationSystem } from './fluid-simulation.js';
 import {
-  inverseTransformPoint,
   pointBoundsXZ,
   transformPoint,
   waterMeshBodyTransformSupported,
@@ -76,13 +75,13 @@ import {
   hasText,
   isRecord,
   positive,
+  positiveVec2,
   safeInt,
   vec,
 } from './validation-schema.js';
 import {
   selectPreparedWaterView,
   WATER_DEFAULT_UNDERWATER_TRACE_FILTER_MASK,
-  type WaterViewAudioTransition,
   type WaterViewError,
   type WaterViewInput,
   type WaterViewState,
@@ -95,13 +94,8 @@ import {
   type WaterMeshViewReceipt,
 } from './water-mesh.js';
 import {
-  buildPreparedWaterWaveUploadBody,
-  buildWaterWaveUploadPlan as packWaterWaveUploadPlan,
   prepareWaterBodyWaves,
   type WaterBodyWavePreparation,
-  type WaterWaveUploadBody,
-  type WaterWaveUploadPlan,
-  type WaterWaveUploadSnapshotContext,
   waterBodyWaveOriginXZ,
 } from './waves.js';
 import { createWaterZoneViewWindow, type WaterZoneViewWindow } from './zone-view-window.js';
@@ -116,13 +110,11 @@ function initialDirty(asset: WaterBodyAsset): Set<WaterDirtyKind> {
 function invalidateBodySurfaces(asset: WaterBodyAsset, dirty: Set<WaterDirtyKind>): void {
   if (asset.flags.affectsWaterInfo) dirty.add('waterInfo');
   if (asset.flags.affectsWaterMesh) dirty.add('waterMesh');
-  if (asset.flags.affectsLandscape) dirty.add('terrainBrush');
 }
 const OUTPUT_KINDS: readonly WaterDirtyKind[] = [
   'geometry',
   'waterInfo',
   'waterMesh',
-  'terrainBrush',
   'collision',
   'query',
   'material',
@@ -168,9 +160,6 @@ function bodyOutputStatus(
       if (!(kind === 'waterInfo' ? asset.flags.affectsWaterInfo : asset.flags.affectsWaterMesh))
         return 'not-requested';
       if (!zoneBound) return 'zone-unbound';
-      break;
-    case 'terrainBrush':
-      if (!asset.flags.affectsLandscape) return 'not-requested';
       break;
     case 'collision':
       if (!asset.collision.enabled) return 'not-requested';
@@ -353,10 +342,6 @@ function reloadChanges(
     (flags.affectsWaterMesh && meshRenderChanged(before, asset, render, meshMaterial))
   )
     changed.add('waterMesh');
-  if (
-    surfaceOutputChanged(prior.affectsLandscape, flags.affectsLandscape, geometryOutput || height)
-  )
-    changed.add('terrainBrush');
   if (collisionSourceChanged(before, asset)) changed.add('collision');
   if (
     meshMaterial ||
@@ -530,32 +515,6 @@ function viewWindowInnerBounds(
 }
 
 const IDENTITY_MATRIX = Object.freeze([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-function copyFrozenSnapshot<T>(value: T, seen = new WeakMap<object, unknown>()): T {
-  if (value === null || typeof value !== 'object') return value;
-  const object = value as object;
-  const previous = seen.get(object);
-  if (previous !== undefined) return previous as T;
-  if (ArrayBuffer.isView(object)) {
-    const view = object as ArrayBufferView & {
-      slice?: () => unknown;
-    };
-    if (typeof view.slice === 'function') return view.slice() as T;
-    const copy = new DataView(
-      view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength),
-    );
-    seen.set(object, copy);
-    return copy as T;
-  }
-  if (object instanceof ArrayBuffer) return object.slice(0) as T;
-  const copy: object = Array.isArray(object) ? [] : Object.create(Object.getPrototypeOf(object));
-  seen.set(object, copy);
-  for (const key of Reflect.ownKeys(object))
-    (copy as Record<PropertyKey, unknown>)[key] = copyFrozenSnapshot(
-      (object as Record<PropertyKey, unknown>)[key],
-      seen,
-    );
-  return Object.freeze(copy) as T;
-}
 const waterErr = (
   code: WaterError['code'],
   expected: string,
@@ -565,7 +524,6 @@ const waterErr = (
   err({ code, expected, hint, ...(detail === undefined ? {} : { detail }) });
 
 const nonnegInt = safeInt();
-const posVec2 = vec(2, positive);
 const posVec3 = vec(3, positive);
 const validConsumerReceipt = (
   receipt: { readonly generation: number; readonly digest: string } | undefined,
@@ -583,7 +541,7 @@ function isValidBakedGridPublication(publication: WaterBakedQueryPublication): b
     safeInt(3)(grid.height) &&
     finite(grid.originY) &&
     finiteVec(grid.originXZ, 2) &&
-    posVec2(grid.spacingXZ) &&
+    positiveVec2(grid.spacingXZ) &&
     grid.samples instanceof Float32Array &&
     grid.samples.length === grid.width * grid.height * 4 &&
     grid.samples.every(Number.isFinite)
@@ -747,14 +705,7 @@ export class WaterSystem {
   readonly #advanced = new Map<string, WaterAdvancedSimulation>();
   #oceanPatch: WaterOceanPatch | undefined;
   readonly #bodies = new Map<string, Admitted>();
-  readonly #leases = new WeakMap<
-    object,
-    {
-      readonly generationKey: string;
-      released: boolean;
-    }
-  >();
-  readonly #leaseCounts = new Map<string, number>();
+  readonly #leases = new WeakSet<object>();
   #sceneGeneration = 0;
   #zoneSlots = new Map<string, ZoneSlot>();
   readonly #zoneGround = new Map<string, WaterZoneGroundSnapshot>();
@@ -786,8 +737,6 @@ export class WaterSystem {
   #waterMeshPublicationGeneration = 0;
   #meshEdgeOverlayEnabled = false;
   readonly #viewStates = new Map<string, Result<WaterViewState, WaterViewError>>();
-  readonly #audioStates = new Map<string, boolean>();
-  readonly #audioListeners = new Set<(transition: WaterViewAudioTransition) => void>();
   #underwaterTraceFilterMask = WATER_DEFAULT_UNDERWATER_TRACE_FILTER_MASK;
   constructor(
     private readonly resolveZone: WaterZoneResolver,
@@ -811,18 +760,6 @@ export class WaterSystem {
   }
   meshEdgeOverlayEnabled(): boolean {
     return this.#meshEdgeOverlayEnabled;
-  }
-  /** Build CPU tile candidates for every accepted Zone and one render view. */
-  buildLiveZoneMeshViews(
-    view: WaterMeshViewInput,
-    observe?: WaterOperationObserver,
-  ): readonly WaterZoneMeshPublication[] {
-    const publications: WaterZoneMeshPublication[] = [];
-    for (const zone of this.enumerateZones()) {
-      const result = this.buildZoneMeshView(zone.guid, zone.generation, zone.asset, view, observe);
-      if (result.ok) publications.push(result.value);
-    }
-    return Object.freeze(publications);
   }
   /** Immutable accepted Zone payloads for renderer features and WaterInfo extraction. */
   zoneSnapshots(): readonly WaterZoneSnapshot[] {
@@ -1190,7 +1127,7 @@ export class WaterSystem {
     const candidateBody: Admitted = {
       ...body,
       worldMatrixM: Object.freeze([...worldMatrixM]),
-      exclusionVolumes: copyFrozenSnapshot(exclusionVolumes),
+      exclusionVolumes: copyFrozenWaterPayload(exclusionVolumes),
       ...(dependencies === undefined ? {} : { dependencies: freezeDependencies(dependencies) }),
       generation,
       outputGenerations: outputGenerations(generation, body.outputGenerations, invalidated),
@@ -1283,7 +1220,7 @@ export class WaterSystem {
       wavePreparation: prepareWaterBodyWaves({ asset, dependencies: frozenDependencies }),
       splinePreparation: prepareWaterQuerySpline(asset.spline),
       worldMatrixM: Object.freeze([...worldMatrixM]),
-      exclusionVolumes: copyFrozenSnapshot(exclusionVolumes),
+      exclusionVolumes: copyFrozenWaterPayload(exclusionVolumes),
       generation,
       outputGenerations: outputGenerations(generation, active.outputGenerations, invalidated),
       dirty: new Set([...active.dirty, ...invalidated]),
@@ -1655,16 +1592,6 @@ export class WaterSystem {
     this.#commitBodyUpdate(guid, body, changed, { exclusionVolumes: candidate });
     return ok(true);
   }
-  /** Full 3D body containment, independent of Physics publication. */
-  isPointExcluded(guid: string, worldPositionM: readonly number[]): boolean {
-    const body = this.#bodies.get(guid);
-    return (
-      !!body &&
-      worldPositionM.length === 3 &&
-      worldPositionM.every(Number.isFinite) &&
-      body.exclusionVolumes.some((volume) => exclusionContainsPoint(volume, worldPositionM))
-    );
-  }
   /** Record one consumer's accepted output only for the current source and Scene generation. */
   acceptOutput(
     guid: string,
@@ -1699,7 +1626,6 @@ export class WaterSystem {
       kind === 'query' ||
       (kind === 'waterInfo' && body.asset.flags.affectsWaterInfo) ||
       (kind === 'waterMesh' && body.asset.flags.affectsWaterMesh) ||
-      (kind === 'terrainBrush' && body.asset.flags.affectsLandscape) ||
       (kind === 'collision' && body.asset.collision.enabled) ||
       (kind === 'material' && hasWaterMaterialSlots(body.asset));
     if (!requested())
@@ -1949,7 +1875,7 @@ export class WaterSystem {
     if (!result.ok) return result;
     const copyScope = beginWaterOperation(observe, 'water/mesh/publication-copy');
     try {
-      return ok(copyFrozenSnapshot(result.value));
+      return ok(copyFrozenWaterPayload(result.value));
     } finally {
       endWaterOperation(copyScope);
     }
@@ -2277,7 +2203,7 @@ export class WaterSystem {
     if (publication === undefined) return undefined;
     const copyScope = beginWaterOperation(observe, 'water/mesh/publication-copy');
     try {
-      return copyFrozenSnapshot(publication);
+      return copyFrozenWaterPayload(publication);
     } finally {
       endWaterOperation(copyScope);
     }
@@ -2303,7 +2229,7 @@ export class WaterSystem {
     if (publications.length === 0) return Object.freeze([]);
     const copyScope = beginWaterOperation(observe, 'water/mesh/publication-copy');
     try {
-      return Object.freeze(publications.map((publication) => copyFrozenSnapshot(publication)));
+      return Object.freeze(publications.map((publication) => copyFrozenWaterPayload(publication)));
     } finally {
       endWaterOperation(copyScope);
     }
@@ -2613,7 +2539,6 @@ export class WaterSystem {
         geometry: bodyOutputStatus(source, 'geometry', binding.kind === 'bound'),
         waterInfo: bodyOutputStatus(source, 'waterInfo', binding.kind === 'bound'),
         waterMesh: bodyOutputStatus(source, 'waterMesh', binding.kind === 'bound'),
-        terrainBrush: bodyOutputStatus(source, 'terrainBrush', binding.kind === 'bound'),
         collision: bodyOutputStatus(source, 'collision', binding.kind === 'bound'),
         query: bodyOutputStatus(source, 'query', binding.kind === 'bound'),
         material: bodyOutputStatus(source, 'material', binding.kind === 'bound'),
@@ -2798,23 +2723,6 @@ export class WaterSystem {
         'an explicit live-capture or durable-pack River Bake publication lane',
         'decode durable Pack texture bytes through decodeWaterRiverBake before publication',
         { guid, bodyGeneration },
-      );
-    if (
-      lineage?.version === 'water-river-bake/1' &&
-      (lineage.sourceBodyGeneration !== bodyGeneration ||
-        lineage.sourceBodyGuid.toLowerCase() !== body.sourceAssetGuid.toLowerCase())
-    )
-      return waterErr(
-        'query-data-unavailable',
-        'same-generation live /1 River Bake capture with the current Body GUID',
-        'capture a new live Bake after replacing or reloading the WaterBody',
-        {
-          guid,
-          bodyGeneration,
-          publication: 'live-capture',
-          lineageVersion: lineage.version,
-          sourceBodyGeneration: lineage.sourceBodyGeneration,
-        },
       );
     if (lineage?.version === 'water-river-bake/2') {
       const geometryHash = waterRiverBakeGeometryProjectionHash(body.asset);
@@ -3306,24 +3214,6 @@ export class WaterSystem {
       this.invalidateNow(guid, candidate.deferredInvalidations);
     return true;
   }
-  /** Creates one view upload only from current snapshots; the callback fixes time, Zone indices and height sources. */
-  buildWaveUploadPlan(
-    resolveViewInput: (snapshot: WaterBodySnapshot) => WaterWaveUploadSnapshotContext | undefined,
-  ): Result<WaterWaveUploadPlan, WaterError> {
-    const bodies: WaterWaveUploadBody[] = [];
-    for (const snapshot of this.snapshots()) {
-      const context = resolveViewInput(snapshot);
-      if (!context) continue;
-      const body = buildPreparedWaterWaveUploadBody(
-        snapshot,
-        context,
-        this.#bodies.get(snapshot.guid)?.wavePreparation,
-      );
-      if (!body.ok) return body;
-      bodies.push(body.value);
-    }
-    return packWaterWaveUploadPlan(bodies);
-  }
   /** Capture a fixed, validated CPU payload closure independent of Registry handle mutation. */
   admitSnapshot(guid: string): Result<WaterSnapshotLease, WaterError> {
     const snapshot = this.snapshot(guid);
@@ -3333,42 +3223,18 @@ export class WaterSystem {
         'a mounted Body snapshot',
         'mount the Scene WaterBody before admitting its snapshot',
       );
-    return ok(this.createSnapshotLease(snapshot));
-  }
-  /** Give another CPU consumer its own release token for the same fixed generation. */
-  retainSnapshot(lease: WaterSnapshotLease): Result<WaterSnapshotLease, WaterError> {
-    const state = this.#leases.get(lease);
-    if (!state || state.released)
-      return waterErr(
-        'stale-generation',
-        'a live Water snapshot lease owned by this WaterSystem',
-        'retain the current snapshot before releasing its lease',
-      );
-    return ok(this.createSnapshotLease(lease.snapshot));
+    const lease = Object.freeze({ snapshot });
+    this.#leases.add(lease);
+    return ok(lease);
   }
   releaseSnapshot(lease: WaterSnapshotLease): Result<void, WaterError> {
-    const state = this.#leases.get(lease);
-    if (!state || state.released)
+    if (!this.#leases.delete(lease))
       return waterErr(
         'stale-generation',
         'a live Water snapshot lease owned by this WaterSystem',
         'release each retained snapshot lease exactly once',
       );
-    state.released = true;
-    const remaining = (this.#leaseCounts.get(state.generationKey) ?? 1) - 1;
-    if (remaining <= 0) this.#leaseCounts.delete(state.generationKey);
-    else this.#leaseCounts.set(state.generationKey, remaining);
     return ok(undefined);
-  }
-  snapshotLeaseCount(guid: string, sceneGeneration: number, zoneGeneration?: number): number {
-    const prefix = `${guid}\u0000${sceneGeneration}\u0000`;
-    let count = 0;
-    for (const [key, value] of this.#leaseCounts) {
-      if (!key.startsWith(prefix)) continue;
-      if (zoneGeneration !== undefined && !key.endsWith(`\u0000${zoneGeneration}`)) continue;
-      count += value;
-    }
-    return count;
   }
   clearDirty(guid: string, kinds: readonly WaterDirtyKind[]): void {
     const admitted = this.#bodies.get(guid);
@@ -3659,49 +3525,15 @@ export class WaterSystem {
     this.#viewStates.set(view.viewId, result);
     return result;
   }
-  /** Simulation consumes the latest selected-view depths on the following Update tick. */
-  updateAudioState(): void {
-    for (const result of this.#viewStates.values()) {
-      if (!result.ok) continue;
-      const state = result.value;
-      if (
-        state.selectedBody !== undefined &&
-        this.#bodies.get(state.selectedBody)?.generation !== state.selectedBodyGeneration
-      )
-        continue;
-      const previous = this.#audioStates.get(state.viewId) ?? false;
-      this.#audioStates.set(state.viewId, state.audioUnderwater);
-      if (previous !== state.audioUnderwater) {
-        const transition = Object.freeze({
-          viewId: state.viewId,
-          traceGeneration: state.traceGeneration,
-          underwater: state.audioUnderwater,
-          immersionDepthM: state.immersionDepthM,
-        });
-        for (const listener of this.#audioListeners) listener(transition);
-      }
-    }
-  }
   viewState(viewId: string): Result<WaterViewState, WaterViewError> | undefined {
     return this.#viewStates.get(viewId);
   }
   releaseViewState(viewId: string): void {
     this.#viewStates.delete(viewId);
-    this.#audioStates.delete(viewId);
   }
   /** Retire a World/renderer view roster without emitting gameplay enter/exit edges. */
   clearViewStates(): void {
     this.#viewStates.clear();
-    this.#audioStates.clear();
-  }
-  /** Games choose their own audio policy from positive-immersion enter/exit edges. */
-  onAudioUnderwaterStateChanged(
-    listener: (transition: WaterViewAudioTransition) => void,
-  ): () => void {
-    this.#audioListeners.add(listener);
-    return () => {
-      this.#audioListeners.delete(listener);
-    };
   }
   materialStatuses(
     guid: string,
@@ -3782,32 +3614,9 @@ export class WaterSystem {
   get sceneGeneration(): number {
     return this.#sceneGeneration;
   }
-  private createSnapshotLease(snapshot: WaterBodySnapshot): WaterSnapshotLease {
-    const bindingIdentity =
-      snapshot.binding.kind === 'bound'
-        ? `bound:${snapshot.binding.zoneGuid}\u0000${snapshot.binding.zoneGeneration}`
-        : `unbound:${snapshot.binding.requestedGuid ?? '-'}`;
-    const generationKey = `${snapshot.guid}\u0000${snapshot.sceneGeneration}\u0000${bindingIdentity}`;
-    const lease = Object.freeze({ snapshot });
-    this.#leases.set(lease, { generationKey, released: false });
-    this.#leaseCounts.set(generationKey, (this.#leaseCounts.get(generationKey) ?? 0) + 1);
-    return lease;
-  }
 }
 function validMatrix(value: readonly number[]): boolean {
-  return Array.isArray(value) && value.length === 16 && isFiniteNumberSequence(value);
-}
-function exclusionContainsPoint(
-  volume: WaterExclusionVolumeSnapshot,
-  worldPositionM: readonly number[],
-): boolean {
-  const local = inverseTransformPoint(volume.worldMatrixM, worldPositionM);
-  if (local === undefined) return false;
-  return local.every(
-    (value, axis) =>
-      Math.abs(value - requireWaterValue(volume.centerM[axis])) <=
-      requireWaterValue(volume.halfExtentsM[axis]) + 1e-8,
-  );
+  return finiteVec(value, 16);
 }
 function freezeDependencies(
   dependencies: readonly WaterDependencySnapshot[],
@@ -3877,7 +3686,9 @@ function copyZoneTerrainProvider(
 ): WaterZoneTerrainProviderInput {
   return Object.freeze({
     ...provider,
-    ...(provider.terrainAsset ? { terrainAsset: copyFrozenSnapshot(provider.terrainAsset) } : {}),
+    ...(provider.terrainAsset
+      ? { terrainAsset: copyFrozenWaterPayload(provider.terrainAsset) }
+      : {}),
     worldMatrixM: Object.freeze([...provider.worldMatrixM]),
     boundsXZ: Object.freeze({
       minM: Object.freeze([...provider.boundsXZ.minM]) as readonly [number, number],

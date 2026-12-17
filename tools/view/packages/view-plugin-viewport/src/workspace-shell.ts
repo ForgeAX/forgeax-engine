@@ -1,4 +1,4 @@
-import type { EngineWorkspaceCameraResult, EngineWorkspacePresentation, EngineWorkspaceTarget } from '@forgeax/engine/app';
+import type { EngineWorkspaceCameraResult, EngineWorkspacePresentation, EngineWorkspaceTarget } from '@forgeax/engine/app/workspace';
 import type { ViewWorkspaceClient } from '@forgeax/view-workspace-core/client';
 import type { WorkspaceTarget, WorkspaceState, WorkspaceAsset, WorkspaceInspection } from '@forgeax/view-workspace-core/contract';
 import type { Dispose } from '@forgeax/view-workspace-core/frontend-contract';

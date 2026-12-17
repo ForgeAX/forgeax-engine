@@ -9,6 +9,7 @@ export default defineConfig({
     index: 'src/index.ts',
     internal: 'src/internal.ts',
     'projection/index': 'src/projection/index.ts',
+    'replica/index': 'src/replica/index.ts',
     shared: 'src/shared.ts',
     'world-read': 'src/world-read.ts',
   },

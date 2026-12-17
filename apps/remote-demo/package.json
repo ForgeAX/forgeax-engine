@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Remote eval demo \u2014 createApp auto-wires app.remote, zero manual assembly. ECS-driven 3-entity spawn mirror of hello-cube with eval channel for handle discovery / read / write.",
+  "description": "Remote eval demo — createApp auto-wires app.remote, zero manual assembly. ECS-driven 3-entity spawn mirror of hello-cube with eval channel for handle discovery / read / write.",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
@@ -53,7 +53,12 @@
           "profiler-cli",
           "remote-contracts"
         ],
-        "legs": ["semantic", "live", "behavioral", "recovery"]
+        "legs": [
+          "semantic",
+          "live",
+          "behavioral",
+          "recovery"
+        ]
       },
       "oracle": {
         "stdoutIncludes": [
@@ -106,7 +111,6 @@
   },
   "devDependencies": {
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "vite": "8.3.5",
     "@webgpu/types": "^0.1.74",

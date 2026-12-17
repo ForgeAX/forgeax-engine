@@ -1,42 +1,34 @@
 // @forgeax/engine-rhi-debug/src/recorder/encoder -- command encoder proxy owner.
 
+/// <reference types="@webgpu/types" />
+
 import type {
-  BlasBuildEntry,
-  Buffer,
-  ComputePassDescriptor,
-  RenderPassDescriptor,
-  RhiCommandEncoder,
-  TlasBuildEntry,
-} from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
+  GPUBlasBuildEntry,
+  GPUTlasBuildEntry,
+  RecordableGPUCommandEncoder,
+} from '../ray-query';
 import type { HandleId, RecordedBlasBuild, RecordedTlasBuild } from '../types';
 import type { RecorderInternal } from './core';
-import {
-  allocHandleId,
-  getHandleId,
-  invalidateIndexBufferShadow,
-  invalidateTinyTextureShadow,
-  pushEvent,
-} from './core';
+import { allocHandleId, getHandleId, invalidateTinyTextureShadow, pushEvent } from './core';
 import { createComputePassProxy, createRenderPassProxy } from './pass';
 
 function recordedBuilds(
   s: RecorderInternal,
-  blas: readonly BlasBuildEntry[],
-  tlas: readonly TlasBuildEntry[],
+  blas: readonly GPUBlasBuildEntry[],
+  tlas: readonly GPUTlasBuildEntry[],
 ): { readonly blas: RecordedBlasBuild[]; readonly tlas: RecordedTlasBuild[] } {
   return {
     blas: blas.map((entry) => ({
-      blasHandleId: getHandleId(s, entry.blas as object, 'blas'),
+      blasHandleId: getHandleId(s, entry.blas, 'blas'),
       geometries: entry.geometries.map((geometry) => ({
-        vertexBufferHandleId: getHandleId(s, geometry.vertexBuffer as object, 'buffer'),
+        vertexBufferHandleId: getHandleId(s, geometry.vertexBuffer, 'buffer'),
         vertexStride: geometry.vertexStride,
         ...(geometry.firstVertex === undefined ? {} : { firstVertex: geometry.firstVertex }),
         ...(geometry.index === undefined
           ? {}
           : {
               index: {
-                bufferHandleId: getHandleId(s, geometry.index.buffer as object, 'buffer'),
+                bufferHandleId: getHandleId(s, geometry.index.buffer, 'buffer'),
                 ...(geometry.index.firstIndex === undefined
                   ? {}
                   : { firstIndex: geometry.index.firstIndex }),
@@ -45,9 +37,9 @@ function recordedBuilds(
       })),
     })),
     tlas: tlas.map((entry) => ({
-      tlasHandleId: getHandleId(s, entry.tlas as object, 'tlas'),
+      tlasHandleId: getHandleId(s, entry.tlas, 'tlas'),
       instances: entry.instances.map((instance) => ({
-        blasHandleId: getHandleId(s, instance.blas as object, 'blas'),
+        blasHandleId: getHandleId(s, instance.blas, 'blas'),
         transform: Array.from(instance.transform),
         customIndex: instance.customIndex,
         mask: instance.mask,
@@ -58,52 +50,24 @@ function recordedBuilds(
 
 /**
  * An encoder created between captures stays unrecorded. Observe only writes
- * that change retained replay state: BLAS/TLAS builds and WebGL2 INDEX data.
+ * that change retained replay state: BLAS/TLAS builds.
  */
 export function observeIdleResourceMutations(
   s: RecorderInternal,
-  realEnc: RhiCommandEncoder,
-): RhiCommandEncoder {
-  return new Proxy(realEnc, {
-    get(target, key) {
-      if (key === 'copyBufferToBuffer') {
-        return (...args: unknown[]) => {
-          invalidateIndexBufferShadow(s, args[typeof args[1] === 'number' ? 2 : 1] as object);
-          return (target.copyBufferToBuffer as (...values: unknown[]) => void)(...args);
-        };
-      }
-      if (key === 'copyTextureToBuffer') {
-        return (...args: Parameters<RhiCommandEncoder['copyTextureToBuffer']>) => {
-          invalidateIndexBufferShadow(s, args[1].buffer as object);
-          return target.copyTextureToBuffer(...args);
-        };
-      }
-      if (key === 'clearBuffer') {
-        return (...args: Parameters<RhiCommandEncoder['clearBuffer']>) => {
-          invalidateIndexBufferShadow(s, args[0] as object);
-          return target.clearBuffer(...args);
-        };
-      }
-      if (key === 'resolveQuerySet') {
-        return (...args: Parameters<RhiCommandEncoder['resolveQuerySet']>) => {
-          invalidateIndexBufferShadow(s, args[3] as object);
-          return target.resolveQuerySet(...args);
-        };
-      }
-      if (key === 'buildAccelerationStructures') {
-        return (blas: readonly BlasBuildEntry[], tlas: readonly TlasBuildEntry[]) => {
-          const result = target.buildAccelerationStructures(blas, tlas);
-          if (result.ok) {
-            flushDeferredAccelerationStructureBuilds(s);
-            recordBootstrapBuilds(s, recordedBuilds(s, blas, tlas));
-          }
-          return result;
-        };
-      }
-      const value = Reflect.get(target, key, target);
-      return typeof value === 'function' ? value.bind(target) : value;
+  realEnc: RecordableGPUCommandEncoder,
+): RecordableGPUCommandEncoder {
+  if (typeof realEnc.buildAccelerationStructures !== 'function') return realEnc;
+  const originalBuild = realEnc.buildAccelerationStructures.bind(realEnc);
+  Object.defineProperty(realEnc, 'buildAccelerationStructures', {
+    configurable: true,
+    writable: true,
+    value(blas: readonly GPUBlasBuildEntry[], tlas: readonly GPUTlasBuildEntry[]) {
+      originalBuild(blas, tlas);
+      flushDeferredAccelerationStructureBuilds(s);
+      recordBootstrapBuilds(s, recordedBuilds(s, blas, tlas));
     },
   });
+  return realEnc;
 }
 
 export function flushDeferredAccelerationStructureBuilds(s: RecorderInternal): void {
@@ -117,38 +81,47 @@ function recordBootstrapBuilds(
 ): void {
   for (const { blasHandleId, geometries } of builds.blas) {
     const create = s.bootstrapCreates.get(blasHandleId);
-    if (create?.kind === 'createBlas')
+    if (create?.kind === 'createBlas') {
       s.bootstrapCreates.set(blasHandleId, { ...create, build: { geometries } });
+    }
   }
   for (const { tlasHandleId, instances } of builds.tlas) {
     const create = s.bootstrapCreates.get(tlasHandleId);
-    if (create?.kind === 'createTlas')
+    if (create?.kind === 'createTlas') {
       s.bootstrapCreates.set(tlasHandleId, { ...create, build: { instances } });
+    }
   }
 }
 
 export function createCommandEncoderProxy(
   s: RecorderInternal,
-  realEnc: RhiCommandEncoder,
+  realEnc: RecordableGPUCommandEncoder,
   cmdHId: HandleId,
-): RhiCommandEncoder {
-  return {
-    buildAccelerationStructures(blas, tlas) {
-      const result = realEnc.buildAccelerationStructures(blas, tlas);
-      if (result.ok) {
-        const builds = recordedBuilds(s, blas, tlas);
-        s.deferredAccelerationStructureBuilds.push(builds);
-        pushEvent(s, { kind: 'buildAccelerationStructures', cmdHandleId: cmdHId, ...builds });
-      }
-      return result;
+): RecordableGPUCommandEncoder {
+  const proxy: Record<string, unknown> = {
+    __brand: 'GPUCommandEncoder' as const,
+    get label() {
+      return realEnc.label ?? '';
     },
-    beginRenderPass(desc: RenderPassDescriptor) {
+    set label(value: string) {
+      realEnc.label = value;
+    },
+    ...(typeof realEnc.buildAccelerationStructures === 'function'
+      ? {
+          buildAccelerationStructures(
+            blas: readonly GPUBlasBuildEntry[],
+            tlas: readonly GPUTlasBuildEntry[],
+          ) {
+            realEnc.buildAccelerationStructures?.(blas, tlas);
+            const builds = recordedBuilds(s, blas, tlas);
+            s.deferredAccelerationStructureBuilds.push(builds);
+            pushEvent(s, { kind: 'buildAccelerationStructures', cmdHandleId: cmdHId, ...builds });
+          },
+        }
+      : {}),
+    beginRenderPass(desc: GPURenderPassDescriptor) {
+      const realPass = realEnc.beginRenderPass(desc);
       const passHId = allocHandleId('renderPass');
-      // I-2 fix-up (round 1, dawn smoke): walk colorAttachments +
-      // depthStencilAttachment to extract the textureView handleIds
-      // recorded under createTextureView. Without this the replayer
-      // would dereference the original GPUTextureView brand directly,
-      // which fails on a fresh device (cross-device GPU object reuse).
       const colorAttachmentViewHandleIds: (HandleId | undefined)[] = [];
       const colorAttachmentResolveTargetHandleIds: (HandleId | undefined)[] = [];
       for (const att of desc.colorAttachments) {
@@ -157,34 +130,28 @@ export function createCommandEncoderProxy(
           colorAttachmentResolveTargetHandleIds.push(undefined);
         } else {
           const view = att.view;
-          const id =
-            view !== undefined && view !== null
-              ? s.handleMap.get(view as object)?.handleId
-              : undefined;
-          colorAttachmentViewHandleIds.push(id);
+          colorAttachmentViewHandleIds.push(
+            view !== undefined && view !== null ? s.handleMap.get(view)?.handleId : undefined,
+          );
           const resolveTarget = att.resolveTarget;
-          const resolveTargetId =
+          colorAttachmentResolveTargetHandleIds.push(
             resolveTarget !== undefined && resolveTarget !== null
-              ? s.handleMap.get(resolveTarget as object)?.handleId
-              : undefined;
-          colorAttachmentResolveTargetHandleIds.push(resolveTargetId);
+              ? s.handleMap.get(resolveTarget)?.handleId
+              : undefined,
+          );
         }
       }
-      let depthStencilViewHandleId: HandleId | undefined;
-      if (desc.depthStencilAttachment !== undefined) {
-        const dsView = desc.depthStencilAttachment.view;
-        if (dsView !== undefined && dsView !== null) {
-          depthStencilViewHandleId = s.handleMap.get(dsView as object)?.handleId;
-        }
-      }
+      const dsView = desc.depthStencilAttachment?.view;
+      const depthStencilViewHandleId =
+        dsView !== undefined && dsView !== null ? s.handleMap.get(dsView)?.handleId : undefined;
       pushEvent(s, {
         kind: 'beginRenderPass',
         cmdHandleId: cmdHId,
         passHandleId: passHId,
         timestampQuerySetHandleId:
-          desc?.timestampWrites === undefined
+          desc.timestampWrites === undefined
             ? undefined
-            : getHandleId(s, desc.timestampWrites.querySet as object, 'querySet'),
+            : getHandleId(s, desc.timestampWrites.querySet, 'querySet'),
         desc: {
           ...(desc.label === undefined ? {} : { label: desc.label }),
           colorAttachments: Array.from(desc.colorAttachments).map((attachment) => {
@@ -205,44 +172,30 @@ export function createCommandEncoderProxy(
         depthStencilViewHandleId,
         ...(desc.occlusionQuerySet === undefined
           ? {}
-          : {
-              occlusionQuerySetHandleId: getHandleId(
-                s,
-                desc.occlusionQuerySet as object,
-                'querySet',
-              ),
-            }),
+          : { occlusionQuerySetHandleId: getHandleId(s, desc.occlusionQuerySet, 'querySet') }),
       });
-      const realPass = realEnc.beginRenderPass(desc);
       return createRenderPassProxy(s, realPass, passHId);
     },
-    beginComputePass(desc?: ComputePassDescriptor | undefined) {
+    beginComputePass(desc?: GPUComputePassDescriptor) {
+      const realPass = realEnc.beginComputePass(desc);
       const passHId = emitBeginComputePass(s, cmdHId, desc);
-      return createComputePassProxy(s, realEnc.beginComputePass(desc), passHId);
-    },
-    encodeEmptyComputePass(desc: ComputePassDescriptor) {
-      const passHId = emitBeginComputePass(s, cmdHId, desc);
-      realEnc.encodeEmptyComputePass(desc);
-      pushEvent(s, { kind: 'endComputePass', passHandleId: passHId });
+      return createComputePassProxy(s, realPass, passHId);
     },
     copyBufferToBuffer(...args: unknown[]) {
       const fiveArg = typeof args[1] === 'number';
-      const source = args[0] as Buffer;
-      const destination = (fiveArg ? args[2] : args[1]) as Buffer;
-      const sourceId = getHandleId(s, source as object, 'buffer');
-      const destinationId = getHandleId(s, destination as object, 'buffer');
-      invalidateIndexBufferShadow(s, destination as object);
+      const source = args[0] as GPUBuffer;
+      const destination = (fiveArg ? args[2] : args[1]) as GPUBuffer;
+      const sourceId = getHandleId(s, source, 'buffer');
+      const destinationId = getHandleId(s, destination, 'buffer');
       const sourceOffset = fiveArg ? (args[1] as number) : 0;
       const destinationOffset = fiveArg ? (args[3] as number) : 0;
-      const declaredSize = s.descriptorTable.get(sourceId)?.size;
-      const size = fiveArg
-        ? (args[4] as number)
-        : ((args[2] as number | undefined) ??
-          (typeof declaredSize === 'number' ? declaredSize : undefined));
+      const declaredSize = s.descriptorTable.get(sourceId)?.size ?? source.size;
+      const rawSize = (fiveArg ? args[4] : args[2]) as number | undefined;
+      const size =
+        rawSize ?? (typeof declaredSize === 'number' ? declaredSize - sourceOffset : undefined);
       if (size === undefined) {
-        throw RhiError.invalidDescriptor(
-          'a recorded source buffer size for an omitted copy size',
-          'create the buffer through the recording device or provide an explicit size',
+        throw new TypeError(
+          'copyBufferToBuffer requires a recorded source buffer size when size is omitted',
         );
       }
       pushEvent(s, {
@@ -254,10 +207,21 @@ export function createCommandEncoderProxy(
         destinationOffset,
         size,
       });
-      if (fiveArg) (realEnc.copyBufferToBuffer as (...values: unknown[]) => void)(...args);
-      else realEnc.copyBufferToBuffer(source, destination, size);
+      if (fiveArg) {
+        realEnc.copyBufferToBuffer(source, sourceOffset, destination, destinationOffset, size);
+      } else {
+        (realEnc.copyBufferToBuffer as (src: GPUBuffer, dst: GPUBuffer, sz?: number) => void)(
+          source,
+          destination,
+          size,
+        );
+      }
     },
-    copyBufferToTexture(source, destination, copySize) {
+    copyBufferToTexture(
+      source: GPUTexelCopyBufferInfo,
+      destination: GPUTexelCopyTextureInfo,
+      copySize: GPUExtent3DStrict,
+    ) {
       pushEvent(s, {
         kind: 'copyBufferToTexture',
         cmdHandleId: cmdHId,
@@ -266,10 +230,13 @@ export function createCommandEncoderProxy(
         copySize,
       });
       realEnc.copyBufferToTexture(source, destination, copySize);
-      invalidateTinyTextureShadow(s, destination.texture as object);
+      invalidateTinyTextureShadow(s, destination.texture);
     },
-    copyTextureToBuffer(source, destination, copySize) {
-      invalidateIndexBufferShadow(s, destination.buffer as object);
+    copyTextureToBuffer(
+      source: GPUTexelCopyTextureInfo,
+      destination: GPUTexelCopyBufferInfo,
+      copySize: GPUExtent3DStrict,
+    ) {
       pushEvent(s, {
         kind: 'copyTextureToBuffer',
         cmdHandleId: cmdHId,
@@ -279,7 +246,11 @@ export function createCommandEncoderProxy(
       });
       realEnc.copyTextureToBuffer(source, destination, copySize);
     },
-    copyTextureToTexture(source, destination, copySize) {
+    copyTextureToTexture(
+      source: GPUTexelCopyTextureInfo,
+      destination: GPUTexelCopyTextureInfo,
+      copySize: GPUExtent3DStrict,
+    ) {
       pushEvent(s, {
         kind: 'copyTextureToTexture',
         cmdHandleId: cmdHId,
@@ -288,11 +259,10 @@ export function createCommandEncoderProxy(
         copySize,
       });
       realEnc.copyTextureToTexture(source, destination, copySize);
-      invalidateTinyTextureShadow(s, destination.texture as object);
+      invalidateTinyTextureShadow(s, destination.texture);
     },
-    clearBuffer(buffer, offset, size) {
-      invalidateIndexBufferShadow(s, buffer as object);
-      const bufId = getHandleId(s, buffer as object, 'buffer');
+    clearBuffer(buffer: GPUBuffer, offset?: GPUSize64, size?: GPUSize64) {
+      const bufId = getHandleId(s, buffer, 'buffer');
       pushEvent(s, {
         kind: 'clearBuffer',
         cmdHandleId: cmdHId,
@@ -302,29 +272,25 @@ export function createCommandEncoderProxy(
       });
       realEnc.clearBuffer(buffer, offset, size);
     },
-    resolveQuerySet(querySet, firstQuery, queryCount, destination, destinationOffset) {
-      invalidateIndexBufferShadow(s, destination as object);
-      const result = realEnc.resolveQuerySet(
-        querySet,
+    resolveQuerySet(
+      querySet: GPUQuerySet,
+      firstQuery: GPUSize32,
+      queryCount: GPUSize32,
+      destination: GPUBuffer,
+      destinationOffset: GPUSize64,
+    ) {
+      realEnc.resolveQuerySet(querySet, firstQuery, queryCount, destination, destinationOffset);
+      pushEvent(s, {
+        kind: 'resolveQuerySet',
+        cmdHandleId: cmdHId,
+        querySetHandleId: getHandleId(s, querySet, 'querySet'),
         firstQuery,
         queryCount,
-        destination,
+        destinationHandleId: getHandleId(s, destination, 'buffer'),
         destinationOffset,
-      );
-      if (result.ok) {
-        pushEvent(s, {
-          kind: 'resolveQuerySet',
-          cmdHandleId: cmdHId,
-          querySetHandleId: getHandleId(s, querySet as object, 'querySet'),
-          firstQuery,
-          queryCount,
-          destinationHandleId: getHandleId(s, destination as object, 'buffer'),
-          destinationOffset,
-        });
-      }
-      return result;
+      });
     },
-    pushDebugGroup(groupLabel) {
+    pushDebugGroup(groupLabel: string) {
       pushEvent(s, { kind: 'pushDebugGroup', cmdHandleId: cmdHId, groupLabel });
       realEnc.pushDebugGroup(groupLabel);
     },
@@ -332,32 +298,24 @@ export function createCommandEncoderProxy(
       pushEvent(s, { kind: 'popDebugGroup', cmdHandleId: cmdHId });
       realEnc.popDebugGroup();
     },
-    insertDebugMarker(markerLabel) {
+    insertDebugMarker(markerLabel: string) {
       pushEvent(s, { kind: 'insertDebugMarker', cmdHandleId: cmdHId, markerLabel });
       realEnc.insertDebugMarker(markerLabel);
     },
-    finish() {
+    finish(descriptor?: GPUCommandBufferDescriptor) {
+      const cmdBuffer = realEnc.finish(descriptor);
       pushEvent(s, { kind: 'finish', cmdHandleId: cmdHId });
-      const res = realEnc.finish();
-      // I-2 fix-up (round 1, dawn smoke handle-graph integrity):
-      // alias the resulting CommandBuffer object to the encoder's
-      // cmdHandleId so subsequent queue.submit() handle lookups resolve
-      // to the SAME id that the createCommandEncoder/finish event pair
-      // declared. Without this, submit would register a fresh handleId
-      // for the CommandBuffer object and the tape's handle graph
-      // integrity check would reject the tape on deserialize.
-      if (res.ok) {
-        s.handleMap.set(res.value as object, { handleId: cmdHId });
-      }
-      return res;
+      s.handleMap.set(cmdBuffer, { handleId: cmdHId, kind: 'commandBuffer' });
+      return cmdBuffer;
     },
   };
+  return proxy as unknown as RecordableGPUCommandEncoder;
 }
 
 function emitBeginComputePass(
   s: RecorderInternal,
   cmdHId: HandleId,
-  desc?: ComputePassDescriptor | undefined,
+  desc?: GPUComputePassDescriptor,
 ): HandleId {
   const passHId = allocHandleId('computePass');
   pushEvent(s, {
@@ -367,7 +325,7 @@ function emitBeginComputePass(
     timestampQuerySetHandleId:
       desc?.timestampWrites === undefined
         ? undefined
-        : getHandleId(s, desc.timestampWrites.querySet as object, 'querySet'),
+        : getHandleId(s, desc.timestampWrites.querySet, 'querySet'),
     desc:
       desc === undefined
         ? undefined
@@ -381,30 +339,17 @@ function emitBeginComputePass(
 
 function recordTexelTexture(
   s: RecorderInternal,
-  info: {
-    readonly texture: unknown;
-    readonly mipLevel?: number | undefined;
-    readonly origin?: GPUOrigin3D | undefined;
-    readonly aspect?: GPUTextureAspect | undefined;
-  },
+  info: GPUTexelCopyTextureInfo,
 ): Omit<GPUTexelCopyTextureInfo, 'texture'> & { readonly textureHandleId: HandleId } {
   return {
-    textureHandleId: getHandleId(s, info.texture as object, 'texture'),
+    textureHandleId: getHandleId(s, info.texture, 'texture'),
     ...(info.mipLevel === undefined ? {} : { mipLevel: info.mipLevel }),
     ...(info.origin === undefined ? {} : { origin: info.origin }),
     ...(info.aspect === undefined ? {} : { aspect: info.aspect }),
   };
 }
 
-function recordTexelBuffer(
-  s: RecorderInternal,
-  info: {
-    readonly buffer: object;
-    readonly offset?: number | undefined;
-    readonly bytesPerRow?: number | undefined;
-    readonly rowsPerImage?: number | undefined;
-  },
-) {
+function recordTexelBuffer(s: RecorderInternal, info: GPUTexelCopyBufferInfo) {
   return {
     bufferHandleId: getHandleId(s, info.buffer, 'buffer'),
     ...(info.offset === undefined ? {} : { offset: info.offset }),
@@ -413,14 +358,14 @@ function recordTexelBuffer(
   };
 }
 
-function recordDepthAttachment(
-  attachment: NonNullable<RenderPassDescriptor['depthStencilAttachment']>,
-) {
+function recordDepthAttachment(attachment: GPURenderPassDepthStencilAttachment) {
   const { view: _view, ...recorded } = attachment;
   return recorded;
 }
 
-function recordTimestampWrites(writes: RenderPassDescriptor['timestampWrites']) {
+function recordTimestampWrites(
+  writes: GPURenderPassTimestampWrites | GPUComputePassTimestampWrites | undefined,
+) {
   return writes === undefined
     ? undefined
     : {

@@ -1,4 +1,4 @@
-import { createEngineWorkspaceRuntime, createEngineWorkspaceTools, createEngineWorkspaceAppPreview } from '@forgeax/engine/app';
+import { createEngineWorkspaceRuntime, createEngineWorkspaceTools, createEngineWorkspaceAppPreview } from '@forgeax/engine/app/workspace';
 import { createToolApi } from '@forgeax/engine-tool-runtime';
 import { World } from '@forgeax/engine/ecs';
 import { ViewWorkspaceBroker } from '@forgeax/view-workspace-core/broker';

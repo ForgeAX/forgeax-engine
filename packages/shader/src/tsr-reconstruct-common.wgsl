@@ -47,18 +47,22 @@ fn tsrCatmull5Coords(uv: vec2<f32>, size: vec2<f32>) -> TsrCatmull5 {
 // fallback on negative overshoot, offset from center tap so uniform histories stay bit-exact.
 fn tsrHistory(history: texture_2d<f32>, k: TsrCatmull5) -> vec3<f32> {
   let c2 = textureSampleLevel(history, linearSampler, k.uv2, 0.0).rgb;
+  let safeC2 = min(
+    select(vec3<f32>(0.0), max(c2, vec3<f32>(0.0)), c2 == c2),
+    vec3<f32>(TSR_MAX_10_BIT_FLOAT),
+  );
   if (abs(k.w0) + abs(k.w1) + abs(k.w3) + abs(k.w4) < 1e-4) {
-    return max(c2, vec3<f32>(0.0));
+    return safeC2;
   }
   let c0 = textureSampleLevel(history, linearSampler, k.uv0, 0.0).rgb;
   let c1 = textureSampleLevel(history, linearSampler, k.uv1, 0.0).rgb;
   let c3 = textureSampleLevel(history, linearSampler, k.uv3, 0.0).rgb;
   let c4 = textureSampleLevel(history, linearSampler, k.uv4, 0.0).rgb;
   var result = c2 + (c0 - c2) * k.w0 + (c1 - c2) * k.w1 + (c3 - c2) * k.w3 + (c4 - c2) * k.w4;
-  if (any(result < vec3<f32>(0.0))) {
-    result = max(c2, vec3<f32>(0.0));
+  if (any(result < vec3<f32>(0.0)) || any(result != result)) {
+    result = safeC2;
   }
-  return result;
+  return min(result, vec3<f32>(TSR_MAX_10_BIT_FLOAT));
 }
 
 // Hardware bilinear history validity: eliminates 4 of 5 4K texture fetches on motion
@@ -286,7 +290,8 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
     if (total > 0.0) { result = history + (current - history)*(blendCurrent/total); }
   }
   let validity = ceil(255.0*(currentWeight + prevWeight))/255.0;
+  let safeResult = select(vec3<f32>(0.0), result, result == result);
   return TsrReconstructionResult(
-    vec4<f32>(clamp(result,vec3<f32>(0.0),vec3<f32>(TSR_MAX_10_BIT_FLOAT)),nearest.a), packed,
+    vec4<f32>(clamp(safeResult,vec3<f32>(0.0),vec3<f32>(TSR_MAX_10_BIT_FLOAT)),nearest.a), packed,
     vec4<f32>(validity,lfr,reactive,1.0));
 }

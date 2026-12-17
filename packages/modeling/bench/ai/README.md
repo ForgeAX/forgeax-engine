@@ -33,7 +33,7 @@ in its sources or Bash transcript); a tools run that never calls `model()` is al
 flowchart LR
   R["run.mjs: scratch project + capped claude -p"] --> C["collect.mjs: measure, protocol, lift, validate, render"]
   C --> J["judge.mjs: shuffled anonymous sheets, RUBRIC, 2 passes"]
-  J --> P["report.mjs: reports/ai-benchmark.{json,md}, summary, evidence"]
+  J --> P["report.mjs: baselines/ai-benchmark.{json,md}, summary, evidence"]
 ```
 
 1. `run.mjs` creates `<root>/<brief>--<condition>--r<n>/`: `node_modules/@forgeax/engine`
@@ -56,8 +56,8 @@ flowchart LR
    separate `claude -p` (Read only, structured output) to score all eight RUBRIC items plus a
    supplementary brief fidelity. Two passes with different seeds measure judge
    self-consistency. A run without a render scores 1 on every item.
-4. `report.mjs` writes `reports/ai-benchmark.json` (`forgeax.ai-benchmark.report/1`),
-   `reports/ai-benchmark.md`, a summary JSON and optional side-by-side evidence sheets.
+4. `report.mjs` writes `baselines/ai-benchmark.json` (`forgeax.ai-benchmark.report/1`),
+   `baselines/ai-benchmark.md`, a summary JSON and optional side-by-side evidence sheets.
 
 > [!WARNING]
 > The judge is an LLM, a **proxy** for the human blind review §15 calls for, and it may

@@ -10,14 +10,14 @@ import {
 
 function createStubHost() {
   const dispose = vi.fn();
-  const bindDebugDrawSource = vi.fn(() => ok(undefined));
+  const bindOverlayLineSource = vi.fn(() => ok(undefined));
   const renderWorld = vi.fn(() => ok({ frameId: 1, submittedPasses: 1 }));
   const host = {
     dispose,
-    bindDebugDrawSource,
+    bindOverlayLineSource,
     renderWorld,
   } as unknown as KernelRenderHost;
-  return { host, dispose, bindDebugDrawSource, renderWorld };
+  return { host, dispose, bindOverlayLineSource, renderWorld };
 }
 
 describe('kernelRenderHostPlugin & createKernelApp', () => {
@@ -48,7 +48,7 @@ describe('kernelRenderHostPlugin & createKernelApp', () => {
   });
 
   it('assembles a unified KernelApp with Cordis host, auto-bound DebugDrawSource, and deterministic step/dispose', async () => {
-    const { host, dispose, bindDebugDrawSource, renderWorld } = createStubHost();
+    const { host, dispose, bindOverlayLineSource, renderWorld } = createStubHost();
     const app = (
       await createKernelApp({
         host,
@@ -59,8 +59,8 @@ describe('kernelRenderHostPlugin & createKernelApp', () => {
 
     expect(app.context.kernelRenderHost).toBe(host);
     expect(app.debugDraw).toBeDefined();
-    expect(bindDebugDrawSource).toHaveBeenCalledTimes(1);
-    expect(bindDebugDrawSource).toHaveBeenCalledWith(app.debugDraw);
+    expect(bindOverlayLineSource).toHaveBeenCalledTimes(1);
+    expect(bindOverlayLineSource).toHaveBeenCalledWith(app.debugDraw);
 
     const seenDt: number[] = [];
     const r1 = app.step(0.016, { onUpdate: (dt) => seenDt.push(dt) });

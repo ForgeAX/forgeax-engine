@@ -1,5 +1,6 @@
 import type { CodecResult } from './errors.js';
 import { codecError } from './errors.js';
+import { getNativeCodecHost } from './native-host.js';
 
 type ZstdDecompress = (dat: Uint8Array) => Uint8Array;
 
@@ -66,6 +67,19 @@ function tryDecompress(decompress: ZstdDecompress, bytes: Uint8Array): CodecResu
 }
 
 export async function decompressZstd(bytes: Uint8Array): Promise<CodecResult<Uint8Array>> {
+  const nativeHost = getNativeCodecHost();
+  if (nativeHost?.decompressZstdAsync) {
+    try {
+      return { ok: true, value: await nativeHost.decompressZstdAsync(bytes) };
+    } catch {
+      return codecError('decompression-failed', {
+        reason: 'zstd decompression failed: corrupt or invalid compressed data',
+      });
+    }
+  }
+  if (nativeHost?.decompressZstdSync) {
+    return tryDecompress(nativeHost.decompressZstdSync, bytes);
+  }
   const loaded = await loadDecompressor();
   return loaded.ok ? tryDecompress(loaded.value, bytes) : loaded;
 }

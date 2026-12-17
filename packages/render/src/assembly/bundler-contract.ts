@@ -1,6 +1,6 @@
-import type { RhiDevice } from '@forgeax/engine-rhi';
 import type { ShaderRegistry, ShaderRegistryOptions } from '@forgeax/engine-shader';
 import type { ImportTransport } from '@forgeax/engine-types';
+import type { RhiCaps, RhiLimits } from '@forgeax/engine-types/internal/rhi';
 
 /** Host publication inputs and program services forwarded into renderer assembly. */
 export interface BundlerOptions {
@@ -16,5 +16,8 @@ export interface BundlerOptions {
 export interface RendererHostBundlerOptions extends BundlerOptions {
   readonly admittedShaderCatalog?: ShaderRegistry;
   /** Observe the selected device before its renderer builds GPU resources. */
-  readonly onDeviceAdmitted?: (device: Pick<RhiDevice, 'caps' | 'limits'>) => void;
+  readonly onDeviceAdmitted?: (device: {
+    readonly caps: RhiCaps;
+    readonly limits: RhiLimits;
+  }) => void;
 }

@@ -1,7 +1,7 @@
 import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { createBackendHost } from '@forgeax/engine-host/backend';
+import { createBackendHost } from '@forgeax/engine-devkit/host/backend';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';

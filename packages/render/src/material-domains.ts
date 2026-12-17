@@ -1,8 +1,9 @@
-import type {
-  MaterialDomain,
-  MaterialParameter,
-  MaterialRootAsset,
-  MaterialValue,
+import {
+  assertMaterialAsset,
+  type MaterialDomain,
+  type MaterialParameter,
+  type MaterialRootAsset,
+  type MaterialValue,
 } from '@forgeax/engine-types';
 import type { CloudMaterialSource } from './cloud/contracts';
 
@@ -18,6 +19,26 @@ export function cloud({ model, parameters = {} }: CloudOptions) {
     execution: 'cooked',
     source: { version: 1, model, parameters },
   } as const;
+}
+
+export interface LightFunctionMaterialOptions {
+  readonly module: string;
+  readonly parameters?: readonly MaterialParameter[];
+  readonly values?: Readonly<Record<string, MaterialValue>>;
+  readonly colorSpace?: MaterialRootAsset['colorSpace'];
+}
+
+export function lightFunction(options: LightFunctionMaterialOptions): MaterialRootAsset {
+  const material: MaterialRootAsset = {
+    kind: 'material',
+    domain: 'light-function',
+    lightFunction: { module: options.module.trim() },
+    ...(options.parameters === undefined ? {} : { parameters: options.parameters }),
+    ...(options.values === undefined ? {} : { values: options.values }),
+    ...(options.colorSpace === undefined ? {} : { colorSpace: options.colorSpace }),
+  };
+  assertMaterialAsset(material, 'Materials.lightFunction');
+  return material;
 }
 
 export interface PostProcessMaterialOptions {

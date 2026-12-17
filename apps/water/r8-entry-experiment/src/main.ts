@@ -26,18 +26,21 @@ import {
 } from '@forgeax/engine/render';
 import {
   WATER_SYSTEM_RESOURCE,
+  type WaterSystem,
+  waterOceanPatchOutputNames,
+} from '@forgeax/engine/water';
+import {
   WaterBuoyancy,
   WaterBuoyancyCompletion,
   WaterSceneReconcile,
-} from '@forgeax/engine/runtime';
+} from '@forgeax/engine/water/scene';
 import { Transform, WaterBodyInstance, WaterZoneInstance } from '@forgeax/engine/scene';
 import type {
   WaterAdvancedSimulationSource,
   WaterSimulationRecipeAsset,
 } from '@forgeax/engine/types';
 import { ParticleEffectPlayer } from '@forgeax/engine/vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine/vfx-render';
-import { type WaterSystem, waterOceanPatchOutputNames } from '@forgeax/engine/water';
+import { createVfxRuntimeHost } from '@forgeax/engine/vfx/render';
 import { createWaterCameraControls } from '../../camera-controls';
 import { dressWaterStage, stageRuntimePanel } from '../../presentation';
 import { presentationGuid } from '../../presentation-identity';
@@ -62,6 +65,7 @@ import { runtimeForm, runtimeObjectFields } from '../../runtime-form';
 import { arrangeWaterSettings, waterQualityControl } from '../../settings-panel';
 import { waterStageNavigation } from '../../stage-catalog';
 import { entryZone } from './entry-zone';
+import { appWater } from '@forgeax/engine/water/app';
 import '../../observatory.css';
 import '../../settings-panel.css';
 
@@ -97,6 +101,7 @@ async function main() {
     await createApp(
       canvas,
       {
+        water: appWater,
         plugins: [physics3d],
         features: [vfx.feature],
         uiRoot: panel,

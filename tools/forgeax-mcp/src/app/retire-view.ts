@@ -1,5 +1,5 @@
 import type { AppBridge } from '@modelcontextprotocol/ext-apps/app-bridge';
-import type { HostTransportClient } from '@forgeax/engine-host/transport';
+import type { HostTransportClient } from '@forgeax/engine-devkit/host/transport';
 
 /** Children acknowledge teardown before their bridges and remaining Host leases retire. */
 export async function retireViewResources(

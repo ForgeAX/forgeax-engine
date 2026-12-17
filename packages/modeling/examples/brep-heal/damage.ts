@@ -1,6 +1,6 @@
-import { curvePoint } from '../../src/brep/curves.ts';
+import { curvePoint } from '../../src/brep/surfaces.ts';
 import { splitEdge, splitFace } from '../../src/brep/edit.ts';
-import { compact, draftOf, draftUses } from '../../src/brep/rebuild.ts';
+import { compact, draftOf, draftUses } from '../../src/brep/__tests__/helpers/rebuild';
 import type { Coedge, Curve, Edge, Shape } from '../../src/brep/types.ts';
 import { dist3, type P3 } from '../../src/brep/vec.ts';
 

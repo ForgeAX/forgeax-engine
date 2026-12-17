@@ -1,9 +1,13 @@
-import type { RhiDevice, Texture } from '@forgeax/engine-rhi';
 import { expect } from 'vitest';
-import type { RenderPipelineFrame } from '../render-pipeline';
-import { TSR_ANALYSIS_FORMATS, TSR_PARAMS_BYTES } from '../tsr/layout';
-import { createTsrProgram, createTsrRasterProgram } from '../tsr/program';
+import type { RhiDevice, Texture } from './test-rhi-types.fixture';
 import { half, unhalf } from './tsr-feedback';
+import {
+  createTsrProgram,
+  createTsrRasterProgram,
+  type RenderPipelineFrame,
+  TSR_ANALYSIS_FORMATS,
+  TSR_PARAMS_BYTES,
+} from './tsr-program.fixture';
 
 type Tuple = readonly [number, number, number, number];
 type Coordinate = readonly [number, number];

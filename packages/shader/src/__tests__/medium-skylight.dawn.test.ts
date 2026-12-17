@@ -20,7 +20,7 @@ const imports = Object.fromEntries(
     'lighting-attenuation',
     'lighting-directional',
     'lighting-ies-profile',
-    'lighting-probe',
+    'lighting-light-function',
     'lighting-punctual',
     'lighting-rect-area',
     'lighting-spot-modifiers',
@@ -85,7 +85,7 @@ it.each([
     if (water && (blockStart < 0 || blockEnd <= blockStart))
       throw new Error('Missing Water Skylight diffuse block');
     const body = water
-      ? `fn sampleMediumDiffuse(normal: vec3<f32>, pixel: vec4<f32>, probe: vec2<u32>) -> vec3<f32> {
+      ? `fn sampleMediumDiffuse(normal: vec3<f32>, pixel: vec4<f32>) -> vec3<f32> {
 ${source.slice(blockStart, blockEnd)}
   return skyDiffuse;
 }`
@@ -95,10 +95,9 @@ ${source.slice(blockStart, blockEnd)}
     const directionStart = source.lastIndexOf('  let direction =', captureStart);
     const capture = water
       ? `struct Input { positionWS: vec3<f32> }
-struct Behind { depthM: f32 }
 fn capture(normal: vec3<f32>, toCamera: vec3<f32>, roughness: f32, worldPosition: vec3<f32>) -> vec3<f32> {
   let input = Input(worldPosition);
-  let behind = Behind(8.0);
+  let behindDepthM = 8.0;
   let surfaceDepthM = 2.0;
   let envBrdf = 0.0;
 ${skyColorStart < 0 ? '' : source.slice(skyColorStart, diffuseStart)}
@@ -134,7 +133,7 @@ ${capture}
   let normals = array<vec3<f32>, 3>(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0));
   let center = vec3<f32>(mediumSkylight.colorR, mediumSkylight.colorG, mediumSkylight.colorB);
   let offset = select(select(0.0, 3.0, id.x == 1u), 1.9, id.x == 2u);
-  result[id.x * 2u] = vec4<f32>(sampleMediumDiffuse(normals[id.x], vec4<f32>(0.0), vec2<u32>(0u)), 1.0);
+  result[id.x * 2u] = vec4<f32>(sampleMediumDiffuse(normals[id.x], vec4<f32>(0.0)), 1.0);
   result[id.x * 2u + 1u] = vec4<f32>(capture(normals[id.x], normals[id.x], 0.1, center + vec3<f32>(offset, 0.0, 0.0)), 1.0);
 }`,
     {
@@ -143,7 +142,6 @@ ${capture}
       defines: {
         STORAGE_BUFFER_AVAILABLE: true,
         CLUSTER_FORWARD_AVAILABLE: false,
-        PROBE_BLEND_AVAILABLE: false,
         WATER_USE_REFLECTIONS: true,
         WATER_USE_SSR: false,
       },
@@ -167,7 +165,7 @@ ${capture}
     size: 96,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
   });
-  const view = device.createBuffer({ size: 1408, usage: GPUBufferUsage.UNIFORM });
+  const view = device.createBuffer({ size: 1424, usage: GPUBufferUsage.UNIFORM });
   const skySh = device.createBuffer({
     size: 112,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,

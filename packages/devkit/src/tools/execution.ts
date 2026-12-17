@@ -1,39 +1,5 @@
-import { Context, createToolApiPlugin, registerTools } from '@forgeax/engine-plugin';
-import type {
-  ToolApi,
-  ToolApiProviderInput,
-  ToolApiRunOptions,
-  ToolContribution,
-  ToolRunOptions,
-  ToolTerminal,
-} from '@forgeax/engine-tool-runtime';
-
-export async function runLibraryTool<TArgs, TResult>(
-  contribution: ToolContribution<TArgs, TResult>,
-  args: TArgs,
-  options?: ToolRunOptions,
-): Promise<ToolTerminal<TResult>> {
-  const providerId = `devkit-library:${contribution.descriptor.id}:${crypto.randomUUID()}`;
-  const { api, mount } = await startLibraryToolProvider([
-    {
-      name: `forgeax:library-tool/${contribution.descriptor.id}`,
-      sourceId: 'devkit-library',
-      providerId,
-      realm: contribution.descriptor.realm,
-      tools: [contribution as ToolContribution],
-    },
-  ]);
-  try {
-    const { owner: _owner, ...runOptions } = options ?? {};
-    return (await api.run<TResult>(contribution.descriptor.id, args, {
-      ...runOptions,
-      providerId,
-      sourceId: 'devkit-library',
-    }).terminal) as ToolTerminal<TResult>;
-  } finally {
-    await mount.dispose();
-  }
-}
+import { type Context, registerTools } from '@forgeax/engine-plugin';
+import type { ToolApiProviderInput, ToolApiRunOptions } from '@forgeax/engine-tool-runtime';
 
 type ToolProviderRoute = Pick<ToolApiProviderInput, 'providerId' | 'sourceId'>;
 type ToolProviderMountInput = ToolProviderRoute &
@@ -55,20 +21,6 @@ function installationFailure(cause: unknown, cleanupFailures: readonly unknown[]
   if (cleanupFailures.length > 0)
     throw new AggregateError([cause, ...cleanupFailures], 'Tool provider installation failed');
   throw cause;
-}
-
-async function startLibraryToolProvider(providers: readonly ToolProviderMountInput[]) {
-  const context = new Context();
-  let api: ToolApi;
-  try {
-    await context.plugin(createToolApiPlugin());
-    const installed = context.get('toolApi', false) as ToolApi | undefined;
-    if (installed === undefined) throw new Error('library tool owner did not install ToolApi');
-    api = installed;
-  } catch (cause) {
-    installationFailure(cause, await disposeToolFibers([context.fiber]));
-  }
-  return { api, mount: await mountToolProviders(context, providers, true) };
 }
 
 export async function mountToolProviders(

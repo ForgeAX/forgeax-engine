@@ -10,7 +10,7 @@
 // entry. Entries must therefore call the imported function to keep it in the
 // writeback output.
 
-import { composeShader, parse } from '@forgeax/engine-naga';
+import { composeShader, parse } from '@forgeax/engine-shader-compiler/naga';
 import { describe, expect, it } from 'vitest';
 
 const dawnReady = typeof navigator !== 'undefined' && navigator.gpu !== undefined;

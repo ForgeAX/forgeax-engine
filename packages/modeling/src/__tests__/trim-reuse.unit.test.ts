@@ -10,7 +10,7 @@ import {
   trimBakeKey,
   trimReport,
   trimSheet,
-} from '../trim';
+} from './helpers/trim';
 
 function sheetOf(options: TrimSheetOptions): TrimSheet {
   const r = trimSheet(options);

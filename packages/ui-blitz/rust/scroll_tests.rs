@@ -344,3 +344,114 @@ fn focus_reveal_centers_hidden_axes_and_retains_visible_axes() {
         );
     }
 }
+
+#[test]
+fn iframe_subdocument_loads_paints_clips_and_scrolls_with_chaining() {
+    fn sample(buf: &[u8], width: usize, x: usize, y: usize) -> &[u8] {
+        &buf[(y * width + x) * 4..(y * width + x) * 4 + 4]
+    }
+    let html = "<style>html,body{margin:0;width:200px;height:160px;overflow:hidden}#outer{width:200px;height:160px;overflow:auto;touch-action:none;background:rgb(240,240,240)}#frame{display:block;width:160px;height:80px;border:0;touch-action:auto}#spacer{height:220px;background:rgb(240,240,240)}</style><div id=outer><iframe id=frame src='https://docs.test/policy.html'></iframe><div id=spacer></div></div>";
+    for ratio in [1u32, 2, 3] {
+        let width = (200 * ratio) as usize;
+        let mut doc = UiDocument::with_resources(
+            html,
+            200 * ratio,
+            160 * ratio,
+            ratio as f32,
+            Vec::new(),
+            None,
+            Some("https://app.local/".into()),
+        )
+        .unwrap();
+        let outer = doc.query(doc.root(), "#outer").unwrap()[0];
+        let frame = doc.query(doc.root(), "#frame").unwrap()[0];
+
+        let reqs = doc.resource_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(doc.resource_url(reqs[0]).unwrap(), "https://docs.test/policy.html");
+        let sub_html = b"<style>html,body{margin:0}#top{height:80px;background:rgb(255,0,0)}#bot{height:160px;background:rgb(0,0,255)}</style><div id=top></div><div id=bot></div>";
+        doc.resource_response(reqs[0], sub_html.to_vec()).unwrap();
+
+        // Initial paint: inside iframe (y=20) is red; below iframe (y=100) stays clipped to #outer gray.
+        let px0 = doc.paint().unwrap();
+        assert_eq!(
+            sample(&px0, width, (40 * ratio) as usize, (20 * ratio) as usize),
+            &[255, 0, 0, 255],
+            "initial top band DPR={ratio}"
+        );
+        assert_eq!(
+            sample(&px0, width, (40 * ratio) as usize, (100 * ratio) as usize),
+            &[240, 240, 240, 255],
+            "initial below-iframe clip DPR={ratio}"
+        );
+
+        // Scrollable iframe stops ancestor `touch-action: none` on the scrollable Y axis.
+        let pan_axes = doc.touch_pan_axes(frame).unwrap();
+        assert_eq!(pan_axes & 2, 2, "vertical touch pan allowed on scrollable iframe DPR={ratio}");
+
+        // Hovering an iframe whose sub-document has no internal hover node must keep a
+        // visible default cursor (never return `None`, which maps to `cursor: none`).
+        doc.set_hover(frame).unwrap();
+        assert_eq!(
+            doc.resolved_cursor(),
+            Some(cursor_icon::CursorIcon::Default),
+            "hovering iframe must keep visible default cursor DPR={ratio}"
+        );
+
+        // Scrolling the iframe moves the sub-document viewport without leaking sub-doc NodeIds
+        // into parent `changed` targets, and invalidates paint so the blue lower band appears.
+        let changed = doc.scroll_by_user(frame, 0.0, 100.0).unwrap();
+        assert!(changed.is_empty(), "sub-document NodeIds must not leak into parent scroll targets");
+        assert_eq!(doc.scroll_metrics(outer).unwrap()[1], 0.0);
+        let px1 = doc.paint().unwrap();
+        assert!(!px1.is_empty(), "scrolling iframe sub-document must mark parent dirty for repaint");
+        assert_eq!(
+            sample(&px1, width, (40 * ratio) as usize, (20 * ratio) as usize),
+            &[0, 0, 255, 255],
+            "scrolled blue band DPR={ratio}"
+        );
+        assert_eq!(
+            sample(&px1, width, (40 * ratio) as usize, (100 * ratio) as usize),
+            &[240, 240, 240, 255],
+            "scrolled below-iframe clip DPR={ratio}"
+        );
+
+        // Scroll to bottom of iframe (total height 240, viewport 80 => max_y = 160), then chain to #outer.
+        doc.scroll_by_user(frame, 0.0, 60.0).unwrap();
+        assert_eq!(doc.scroll_metrics(outer).unwrap()[1], 0.0);
+        let chained = doc.scroll_by_user(frame, 0.0, 40.0).unwrap();
+        assert!(chained.contains(&outer), "unconsumed scroll at iframe boundary must chain to #outer");
+        assert_eq!(doc.scroll_metrics(outer).unwrap()[1], 40.0);
+    }
+}
+
+#[test]
+fn iframe_subdocument_drains_nested_stylesheet_resources() {
+    let html = "<style>html,body{margin:0}#frame{display:block;width:120px;height:60px;border:0}</style><iframe id=frame src='https://docs.test/doc.html'></iframe>";
+    let mut doc = UiDocument::with_resources(
+        html,
+        120,
+        60,
+        1.0,
+        Vec::new(),
+        None,
+        Some("https://app.local/".into()),
+    )
+    .unwrap();
+
+    let reqs1 = doc.resource_requests();
+    assert_eq!(reqs1.len(), 1);
+    assert_eq!(doc.resource_url(reqs1[0]).unwrap(), "https://docs.test/doc.html");
+    let sub_html = b"<link rel='stylesheet' href='https://docs.test/theme.css'><div id=box></div>";
+    doc.resource_response(reqs1[0], sub_html.to_vec()).unwrap();
+
+    let reqs2 = doc.resource_requests();
+    assert_eq!(reqs2.len(), 1);
+    assert_eq!(doc.resource_url(reqs2[0]).unwrap(), "https://docs.test/theme.css");
+    let sub_css = b"html,body{margin:0}#box{width:120px;height:60px;background:rgb(0,200,0)}";
+    doc.resource_response(reqs2[0], sub_css.to_vec()).unwrap();
+
+    let px = doc.paint().unwrap();
+    let sample = &px[(20 * 120 + 20) * 4..(20 * 120 + 20) * 4 + 4];
+    assert_eq!(sample, &[0, 200, 0, 255]);
+}

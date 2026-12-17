@@ -74,7 +74,6 @@ const ENGINE_SHADER_DEFAULT_DEFINES: Record<string, boolean> = {
   STORAGE_BUFFER_AVAILABLE: true,
   CLUSTER_FORWARD_AVAILABLE: false,
   VERTEX_COLOR_AVAILABLE: false,
-  PROBE_BLEND_AVAILABLE: false,
   EXTENDED_LIGHTING_AVAILABLE: false,
   TRANSMISSION_AVAILABLE: false,
   DIRECTIONAL_PCSS_AVAILABLE: false,
@@ -87,15 +86,15 @@ const ENGINE_SHADER_DEFAULT_DEFINES: Record<string, boolean> = {
 };
 
 const STANDARD_NON_CLUSTER_VARIANT_KEY =
-  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=false+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=true+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=true+LEAN_LIGHTING=false+LOD_DITHER=false+PROBE_BLEND_AVAILABLE=false+PROJECTOR_AVAILABLE=true+REFLECTION_FALLBACK_AVAILABLE=true+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=true+VISIBLE_SURFACE_AVAILABLE=false+WATER_INFO_RGBA16=false+WATER_WAVES_AVAILABLE=false';
+  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=false+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=true+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=true+LEAN_LIGHTING=false+LOD_DITHER=false+PROJECTOR_AVAILABLE=true+REFLECTION_FALLBACK_AVAILABLE=true+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=true+VISIBLE_SURFACE_AVAILABLE=false+WATER_INFO_RGBA16=false+WATER_WAVES_AVAILABLE=false';
 const STANDARD_EXTENDED_LIGHTING_OFF_VARIANT_KEY =
-  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=false+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=false+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=false+LEAN_LIGHTING=false+LOD_DITHER=false+PROBE_BLEND_AVAILABLE=false+PROJECTOR_AVAILABLE=false+REFLECTION_FALLBACK_AVAILABLE=false+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=false+VISIBLE_SURFACE_AVAILABLE=false+WATER_INFO_RGBA16=false+WATER_WAVES_AVAILABLE=false';
+  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=false+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=false+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=false+LEAN_LIGHTING=false+LOD_DITHER=false+PROJECTOR_AVAILABLE=false+REFLECTION_FALLBACK_AVAILABLE=false+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=false+VISIBLE_SURFACE_AVAILABLE=false+WATER_INFO_RGBA16=false+WATER_WAVES_AVAILABLE=false';
 const STANDARD_SHARED_TRANSMISSION_VARIANT_KEY = STANDARD_EXTENDED_LIGHTING_OFF_VARIANT_KEY.replace(
   'TRANSMISSION_AVAILABLE=false',
   'TRANSMISSION_AVAILABLE=true',
 );
 const STANDARD_CLUSTER_POINT_SHADOW_VARIANT_KEY =
-  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=true+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=true+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=true+LEAN_LIGHTING=false+LOD_DITHER=false+PROBE_BLEND_AVAILABLE=true+PROJECTOR_AVAILABLE=true+REFLECTION_FALLBACK_AVAILABLE=true+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=true+VISIBLE_SURFACE_AVAILABLE=false+WATER_INFO_RGBA16=false+WATER_WAVES_AVAILABLE=false';
+  'ALPHA_MASK=false+ATMOSPHERE_AVAILABLE=false+CLIPPING_PLANES=false+CLUSTER_FORWARD_AVAILABLE=true+COVERAGE_ONLY=false+DIRECTIONAL_SHADOW_SIMPLE=false+EXTENDED_LIGHTING_AVAILABLE=true+FORWARD_INLINE_SSR=false+GPU_DRIVEN_SCENE_INDEX_AVAILABLE=true+LEAN_LIGHTING=false+LOD_DITHER=false+PROJECTOR_AVAILABLE=true+REFLECTION_FALLBACK_AVAILABLE=true+STANDARD_LEAN_INPUTS=false+STORAGE_BUFFER_AVAILABLE=true+TRANSMISSION_AVAILABLE=false+VERTEX_COLOR_AVAILABLE=true+VISIBLE_SURFACE_AVAILABLE=false+WATER_INFO_RGBA16=false+WATER_WAVES_AVAILABLE=false';
 
 {
   describe('shared-engine-inputs.test.ts', () => {
@@ -2849,7 +2848,7 @@ ${MINIMAL_WGSL.trim()}
       }) as unknown as PluginWithVirtualHooks;
       const resolved = plugin.resolveId?.call(undefined, VIRTUAL_ID) as string;
       const source = plugin.load?.call(undefined, resolved) as string;
-      expect(source).toContain('attachRhiRecorder');
+      expect(source).toContain('attachGpuDeviceRecorder');
       expect(source).toContain("import.meta.env.FORGEAX_ENGINE_RHI_DEBUG === '1'");
       expect(source).toContain("import.meta.env.VITE_FORGEAX_ENGINE_BRIDGE === '1'");
       expect(source).toContain('import.meta.hot.dispose(dispose)');
@@ -2872,7 +2871,7 @@ ${MINIMAL_WGSL.trim()}
       const disposers: Array<() => void> = [];
       const adapter = evaluate({}, { dispose: (dispose: () => void) => disposers.push(dispose) });
       expect(adapter.remoteServe).toBe(true);
-      expect(typeof adapter.attachRhiRecorder).toBe('function');
+      expect(typeof adapter.attachGpuDeviceRecorder).toBe('function');
       expect(adapter.browserRemoteBridge.port).toBe('6123');
       expect(typeof adapter.browserRemoteBridge.installLocalBridge).toBe('function');
       expect(typeof adapter.browserRemoteBridge.installExecutionBridge).toBe('function');
@@ -2897,7 +2896,7 @@ ${MINIMAL_WGSL.trim()}
         );
         const adapter = evaluate({});
         expect(adapter.remoteServe).toBe(false);
-        expect(adapter.attachRhiRecorder).toBeUndefined();
+        expect(adapter.attachGpuDeviceRecorder).toBeUndefined();
         expect(adapter.browserRemoteBridge).toBeUndefined();
       } finally {
         if (previous === undefined) delete process.env.FORGEAX_ENGINE_REMOTE_SERVE;
@@ -2929,7 +2928,7 @@ ${MINIMAL_WGSL.trim()}
       writeFileSync(
         hostAdapter,
         `export const hostAdapterMarker = 'optional-host-adapter-payload';
-export async function attachBrowserRhiRecorder() { return {}; }
+export async function attachBrowserGpuDeviceRecorder() { return {}; }
 export async function installBrowserRemoteBridge() { return () => {}; }
 export async function installBrowserExecutionBridge() { return () => {}; }
 `,
@@ -2967,14 +2966,14 @@ export async function installBrowserExecutionBridge() { return () => {}; }
       try {
         const production = await bundle(false, '0', '0');
         expect(production).not.toContain('optional-host-adapter-payload');
-        expect(production).not.toContain('attachBrowserRhiRecorder');
+        expect(production).not.toContain('attachBrowserGpuDeviceRecorder');
         expect(production).not.toContain('installBrowserRemoteBridge');
         expect(production).not.toContain('browserRemoteBridge');
         expect(production).not.toContain('import.meta.hot');
 
         const enabled = await bundle(true, '1', '1');
         expect(enabled).toContain('optional-host-adapter-payload');
-        expect(enabled).toContain('attachBrowserRhiRecorder');
+        expect(enabled).toContain('attachBrowserGpuDeviceRecorder');
         expect(enabled).toContain('installBrowserRemoteBridge');
         expect(enabled).toContain('browserRemoteBridge');
       } finally {

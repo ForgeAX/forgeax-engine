@@ -68,19 +68,18 @@ export function reportDawnEnvironment(root, phase, identity = false) {
   if (identity) {
     record.cpuModel = os.cpus()[0]?.model ?? null;
     record.ambientEnvironment = Object.fromEntries(
-      ['LP_NUM_THREADS', 'FORGEAX_DAWN_LIGHTWEIGHT', 'FORGEAX_WEBGPU_NODE'].map((key) => [
+      ['LP_NUM_THREADS', 'FORGEAX_DAWN_LIGHTWEIGHT', 'FORGEAX_RHI_REPLAY_PROVIDER'].map((key) => [
         key,
         process.env[key] ?? null,
       ]),
     );
     record.dawn = observed(() => {
-      // Match packages/dawn-node/src/index.mjs provider resolution without importing/creating it.
-      const entry = join(root, 'packages/dawn-node/src/index.mjs');
+      const entry = join(root, 'package.json');
       const require = createRequire(entry);
       const provider = require.resolve('upstream-webgpu');
       const manifest = require.resolve('upstream-webgpu/package.json');
       return {
-        route: 'packages/dawn-node/src/index.mjs -> upstream-webgpu',
+        route: 'upstream-webgpu',
         entry: fileIdentity(entry),
         provider: fileIdentity(provider),
         package: {

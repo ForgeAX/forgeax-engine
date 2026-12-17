@@ -12,8 +12,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { prepareBrowserGlueAsset } from '../../packages/wgpu-wasm/scripts/prepare-browser-glue.mjs';
-import { verifyProvenance } from '../../packages/wgpu-wasm/scripts/provenance.mjs';
+import { prepareBrowserGlueAsset } from '../../packages/render-wasm/scripts/prepare-browser-glue.mjs';
+import { verifyProvenance } from '../../packages/render-wasm/scripts/provenance.mjs';
 import { appPackages } from '../build-task-cache.mjs';
 import { runBrowserCommand } from './run-browser-gate-with-retry.mjs';
 
@@ -22,12 +22,12 @@ const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 // Producer profiles bind exact compiler bytes, not merely a common Rust source key.
 export async function restoreShaderCompiler(root, compiler) {
   await verifyProvenance({ pkgDirectory: compiler });
-  const destination = join(root, 'packages/wgpu-wasm/pkg');
+  const destination = join(root, 'packages/render-wasm/pkg');
   rmSync(destination, { recursive: true, force: true });
   cpSync(compiler, destination, { recursive: true });
   await prepareBrowserGlueAsset(
-    join(destination, 'wgpu_wasm.js'),
-    join(root, 'packages/wgpu-wasm/dist/wgpu_wasm_glue.bytes'),
+    join(destination, 'render_wasm.js'),
+    join(root, 'packages/render-wasm/dist/render_wasm_glue.bytes'),
   );
 }
 
@@ -158,7 +158,7 @@ export async function main(
         if (
           entry.name === 'dist' ||
           entry.name === 'pkg' ||
-          path === join(stage, 'packages/preview/assets/canonical-kit')
+          path === join(stage, 'packages/devkit/assets/canonical-kit')
         ) {
           const destination = join(root, path.slice(stage.length + 1));
           rmSync(destination, { recursive: true, force: true });
@@ -388,7 +388,7 @@ export async function main(
         } else {
           if (carriesCore) await verifyCore(root);
           if (!coreRetained && !carriesCore) {
-            for (const owner of ['wgpu-wasm', 'fbx', 'codec', 'ui-blitz'])
+            for (const owner of ['render-wasm', 'fbx', 'codec', 'ui-blitz'])
               await invoke([`packages/${owner}/scripts/ensure-wasm.mjs`]);
             await invoke(['scripts/build.mjs', '--packages-only']);
           }

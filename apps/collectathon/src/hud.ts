@@ -11,8 +11,8 @@
 // stay in the game-logic systems (core-collect / guardian-hit / the timer tick).
 //
 // Visibility (charter F2 text-over-image): index.html ships #hud at
-// display:none; main.ts shows it on OnEnter('Play') and hides it on
-// OnExit('Play') by toggling container.style.display. The HUD element is
+// display:none; main.ts shows it on Play entry and hides it on
+// Play exit by toggling container.style.display. The HUD element is
 // pointer-events:none so it never steals canvas input.
 
 /** The three live HUD value spans + their container, resolved once at boot. */
@@ -58,7 +58,7 @@ export function formatElapsed(seconds: number): string {
   return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
 }
 
-/** Show the HUD overlay (OnEnter Play). */
+/** Show the HUD overlay (on entering Play). */
 export function showHUD(hud: HudHandles): void {
   hud.container.style.display = 'block';
 }

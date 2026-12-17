@@ -8,7 +8,6 @@ export type {
 } from '@forgeax/engine-types';
 export * from './authoring-descriptor.js';
 export type {
-  ParticleBoundsSource,
   ParticleChannelOverflowPolicy,
   ParticleChannelSource,
   ParticleCodeSourceError,
@@ -46,14 +45,11 @@ export {
   isParticleTopologyRenderer,
   PARTICLE_RENDERER_SEMANTICS,
   parseParticleEffectSourceV3,
-  VFX_PARAMETER_MAX,
-  VFX_PARAMETER_NAME,
 } from './code-source-v3.js';
 export type {
   VfxDataInterfaceBindingType,
   VfxDataInterfaceCaptureContext,
   VfxDataInterfaceError,
-  VfxDataInterfaceErrorDetail,
   VfxDataInterfaceKind,
   VfxDataInterfaceLifetime,
   VfxDataInterfaceProvider,

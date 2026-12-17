@@ -230,3 +230,195 @@ it('only projects configured asset directories across catalog, Pack and HTML sou
   ]);
   assert(catalog.folders.some(folder => folder.path === 'empty'), 'configured empty roots remain navigable');
 });
+
+it('projects mounted external assetLibraries as read-only roots while gating @forgeax/engine/content behind showEngineContent', async () => {
+  const bundled = await build({
+    stdin: {
+      contents: `
+        export { projectCatalog, visibleCatalogFolders } from './workspace-catalog.ts';
+        export { deriveViewItems, findLibrarySearchMatches } from './derived-view.ts';
+        export { LIBRARIES_ROOT_PATH, fileSupportsDualPreview } from './format.ts';
+      `,
+      resolveDir: resolve(import.meta.dirname, '../packages/view-plugin-content-browser/src/ui'),
+    },
+    bundle: true, platform: 'node', format: 'esm', write: false,
+  });
+  const {
+    projectCatalog,
+    visibleCatalogFolders,
+    deriveViewItems,
+    findLibrarySearchMatches,
+    LIBRARIES_ROOT_PATH,
+    fileSupportsDualPreview,
+  } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString('base64')}`);
+  const assetLibraries = [
+    '@forgeax/engine/content',
+    '@forgeax-assets/light-function',
+    '@forgeax-assets/light-function-materials',
+  ];
+  const assets = [
+    { guid: 'scene-1', kind: 'scene', sourcePath: 'assets/courtyard.pack.ts', sourceKey: 'scene/courtyard' },
+    { guid: 'lf-mat-1', kind: 'material', sourcePath: '@forgeax-assets/light-function-materials/lf-materials.pack.ts', sourceKey: 'material/lf-radial-fan' },
+    { guid: 'lf-mat-2', kind: 'material', sourcePath: '@forgeax-assets/light-function-materials/lf-materials.pack.ts', sourceKey: 'material/lf-window-grid' },
+    { guid: 'lf-logo', kind: 'texture', sourcePath: '@forgeax-assets/light-function/media/sanhu-logo.png', name: 'sanhu-logo' },
+    { guid: 'engine-checker', kind: 'texture', sourcePath: '@forgeax/engine/content/checker.pack.ts', sourceKey: 'texture/checker' },
+  ];
+
+  const defaultCatalog = projectCatalog({ root: '/project', assetRoots: ['assets'], assetLibraries, assets });
+  const libraryFolders = defaultCatalog.folders.filter(folder => folder.librarySpecifier);
+  assert.deepEqual(
+    visibleCatalogFolders(libraryFolders, new Set()).map(folder => folder.path),
+    [
+      '@forgeax-assets/light-function',
+      '@forgeax-assets/light-function/media',
+      '@forgeax-assets/light-function-materials',
+    ],
+  );
+  assert.deepEqual(
+    visibleCatalogFolders(libraryFolders, new Set(['@forgeax-assets/light-function'])).map(folder => folder.path),
+    ['@forgeax-assets/light-function', '@forgeax-assets/light-function-materials'],
+  );
+  assert.equal(defaultCatalog.files.some(file => file.librarySpecifier === '@forgeax/engine/content'), false);
+
+  const lfPack = defaultCatalog.files.find(file => file.path === '@forgeax-assets/light-function-materials/lf-materials.pack.ts');
+  assert(lfPack);
+  assert.equal(lfPack.readOnly, true);
+  assert.equal(fileSupportsDualPreview(lfPack), false, 'read-only library files do not request project-root source preview');
+  assert.equal(lfPack.assets.every(asset => asset.readOnly === true), true);
+
+  const engineVisible = projectCatalog({
+    root: '/project', assetRoots: ['assets'], assetLibraries, showEngineContent: true, assets,
+  });
+  assert(engineVisible.folders.some(folder => folder.path === '@forgeax/engine/content' && folder.readOnly === true));
+  assert(engineVisible.files.some(file => file.path === '@forgeax/engine/content/checker.pack.ts'));
+
+  // Project-scoped search inside assets returns 0 local hits but detects library match jump target.
+  const localSearch = deriveViewItems({
+    folders: defaultCatalog.folders,
+    files: defaultCatalog.files,
+    currentPath: 'assets',
+    searchQuery: 'lf-radial-fan',
+    activeFamilies: new Set(),
+    activeKinds: new Set(),
+    sortState: { key: 'name', dir: 'asc' },
+    expandedPacks: new Set(),
+    withKindLabel: value => value,
+  });
+  assert.deepEqual(localSearch.viewItems, []);
+  const summary = findLibrarySearchMatches({
+    files: defaultCatalog.files,
+    searchQuery: 'lf-radial-fan',
+    activeFamilies: new Set(),
+    activeKinds: new Set(),
+  });
+  assert.equal(summary.matchCount, 1);
+  assert.deepEqual(summary.libraries, ['@forgeax-assets/light-function-materials']);
+  assert.equal(summary.targetPath, '@forgeax-assets/light-function-materials');
+
+  // Navigating to the jumped library folder with search active narrows to the matching material.
+  const librarySearch = deriveViewItems({
+    folders: defaultCatalog.folders,
+    files: defaultCatalog.files,
+    currentPath: summary.targetPath,
+    searchQuery: 'lf-radial-fan',
+    activeFamilies: new Set(),
+    activeKinds: new Set(),
+    sortState: { key: 'name', dir: 'asc' },
+    expandedPacks: new Set(),
+    withKindLabel: value => value,
+  });
+  assert.deepEqual(
+    librarySearch.viewItems.map(item => item.type === 'asset' ? item.name : item.path),
+    ['@forgeax-assets/light-function-materials/lf-materials.pack.ts', 'material/lf-radial-fan'],
+  );
+
+  // Libraries root shows top-level mounted libraries when idle and surfaces nested matches when searching.
+  const libsRootIdle = deriveViewItems({
+    folders: defaultCatalog.folders,
+    files: defaultCatalog.files,
+    currentPath: LIBRARIES_ROOT_PATH,
+    searchQuery: '',
+    activeFamilies: new Set(),
+    activeKinds: new Set(),
+    sortState: { key: 'name', dir: 'asc' },
+    expandedPacks: new Set(),
+    withKindLabel: value => value,
+  });
+  assert.deepEqual(
+    libsRootIdle.viewItems.map(item => item.type === 'folder' ? item.path : item.name),
+    ['@forgeax-assets/light-function', '@forgeax-assets/light-function-materials'],
+  );
+
+  const libsRootSearch = deriveViewItems({
+    folders: defaultCatalog.folders,
+    files: defaultCatalog.files,
+    currentPath: LIBRARIES_ROOT_PATH,
+    searchQuery: 'sanhu-logo',
+    activeFamilies: new Set(),
+    activeKinds: new Set(),
+    sortState: { key: 'name', dir: 'asc' },
+    expandedPacks: new Set(),
+    withKindLabel: value => value,
+  });
+  assert.deepEqual(
+    libsRootSearch.viewItems.map(item => item.type === 'folder' ? item.path : item.name),
+    ['@forgeax-assets/light-function', 'sanhu-logo'],
+  );
+});
+
+it('classifies gpu-texture and texture-generator under texture filters with localized labels and image icons', async () => {
+  const bundled = await build({
+    stdin: {
+      contents: `
+        export { deriveViewItems, assetKindLabel } from './derived-view.ts';
+        export { kindIcon } from './icons.ts';
+        export { default as en } from '../i18n/locales/en.json';
+        export { default as zh } from '../i18n/locales/zh.json';
+      `,
+      resolveDir: resolve(import.meta.dirname, '../packages/view-plugin-content-browser/src/ui'),
+    },
+    bundle: true, platform: 'node', format: 'esm', write: false,
+  });
+  const { deriveViewItems, assetKindLabel, kindIcon, en, zh } = await import(
+    `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString('base64')}`
+  );
+  const packPath = 'assets/textures/textures.pack.ts';
+  const file = {
+    type: 'file', path: packPath, diskPath: packPath, name: 'textures.pack.ts',
+    family: 'pack', isAssetPackage: true, kindLabel: '',
+    assets: [
+      { type: 'asset', guid: 'tex-1', kind: 'texture', name: 'texture/albedo', packPath },
+      { type: 'asset', guid: 'gpu-1', kind: 'gpu-texture', name: 'gpu-texture/granite/albedo', packPath },
+      { type: 'asset', guid: 'gen-1', kind: 'texture-generator', name: 'generator/granite-stone', packPath },
+      { type: 'asset', guid: 'smp-1', kind: 'sampler', name: 'sampler/linear', packPath },
+      { type: 'asset', guid: 'mat-1', kind: 'material', name: 'material/stone', packPath },
+    ],
+  };
+  const byTextureKind = deriveViewItems({
+    folders: [], files: [file], currentPath: 'assets/textures', searchQuery: '',
+    activeFamilies: new Set(), activeKinds: new Set(['texture']),
+    sortState: { key: 'name', dir: 'asc' }, expandedPacks: new Set(),
+    withKindLabel: value => value,
+  });
+  assert.deepEqual(
+    byTextureKind.viewItems.map(item => item.guid).sort(),
+    ['gen-1', 'gpu-1', 'tex-1'],
+  );
+  const byImageFamily = deriveViewItems({
+    folders: [], files: [file], currentPath: 'assets/textures', searchQuery: '',
+    activeFamilies: new Set(['image']), activeKinds: new Set(),
+    sortState: { key: 'name', dir: 'asc' }, expandedPacks: new Set(),
+    withKindLabel: value => value,
+  });
+  assert.deepEqual(
+    byImageFamily.viewItems.map(item => item.guid).sort(),
+    ['gen-1', 'gpu-1', 'tex-1'],
+  );
+  const lookup = (locale) => (key) => key.split('.').reduce((acc, part) => acc?.[part], locale) ?? key;
+  for (const kind of ['gpu-texture', 'texture-generator', 'ies-profile']) {
+    assert.notEqual(assetKindLabel(kind, lookup(en)), en.contentBrowser.assetKinds.default, `en label for ${kind}`);
+    assert.notEqual(assetKindLabel(kind, lookup(zh)), zh.contentBrowser.assetKinds.default, `zh label for ${kind}`);
+  }
+  assert.equal(kindIcon('gpu-texture'), kindIcon('texture'));
+  assert.equal(kindIcon('texture-generator'), kindIcon('texture'));
+});

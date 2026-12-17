@@ -5,11 +5,10 @@ import {
   type RustFfErrorPayload,
   rustFfBlendSurfaces,
   rustFfResolveBlends,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
 import { kernelErrorToModelingError } from './mesh-store-rust';
-import type { NurbsSurface } from './nurbs';
-import type { PatchSide } from './nurbs-surface';
+import type { NurbsSurface, PatchSide } from './nurbs';
 import type { OpDiagnostic } from './ops';
 import type { Point2 } from './primitives';
 import type { SurfacePatch } from './surface';

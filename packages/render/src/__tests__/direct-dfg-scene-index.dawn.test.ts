@@ -7,12 +7,128 @@ import { buildMaterialSourceCatalog } from '../../../shader-compiler/src/materia
 import { DEFAULT_MATERIAL_VARIANT_CONTEXT } from '../../../shader-compiler/src/material/variant-context';
 import {
   type AssetGuid,
+  derive,
   type MaterialAsset,
+  type ParamSchemaEntry,
   standardSurfaceParameters,
+  WGSL_NUMERIC_LAYOUT,
 } from '../../../types/src/index';
-import { GPU_SCENE_LAYOUTS, gpuSceneFieldOffset } from '../gpu-scene-schema';
-import { packMaterialProgramRow } from '../material-row';
 import type { MaterialSnapshot } from '../render-system-extract';
+
+type GpuSceneFieldType =
+  | 'u32'
+  | 'i32'
+  | 'f32'
+  | 'vec2<f32>'
+  | 'vec3<f32>'
+  | 'vec4<f32>'
+  | 'mat4x4<f32>';
+
+interface GpuSceneFieldLayout {
+  readonly name: string;
+  readonly type: GpuSceneFieldType;
+  readonly offset: number;
+  readonly size: number;
+  readonly alignment: number;
+}
+
+interface GpuSceneTableLayout {
+  readonly name: string;
+  readonly stride: number;
+  readonly fields: readonly GpuSceneFieldLayout[];
+}
+
+const GPU_SCENE_TYPE_LAYOUT: Readonly<
+  Record<GpuSceneFieldType, { readonly size: number; readonly alignment: number }>
+> = {
+  ...WGSL_NUMERIC_LAYOUT,
+  'mat4x4<f32>': { size: 64, alignment: 16 },
+};
+
+function deriveGpuSceneTableLayout(
+  name: string,
+  entries: readonly (readonly [string, GpuSceneFieldType] | string)[],
+): GpuSceneTableLayout {
+  let cursor = 0;
+  let tableAlignment = 4;
+  const fields = entries.map((entry) => {
+    const fieldName = typeof entry === 'string' ? entry : entry[0];
+    const type: GpuSceneFieldType = typeof entry === 'string' ? 'u32' : entry[1];
+    const typeLayout = GPU_SCENE_TYPE_LAYOUT[type];
+    cursor = Math.ceil(cursor / typeLayout.alignment) * typeLayout.alignment;
+    tableAlignment = Math.max(tableAlignment, typeLayout.alignment);
+    const layout: GpuSceneFieldLayout = { name: fieldName, type, offset: cursor, ...typeLayout };
+    cursor += typeLayout.size;
+    return layout;
+  });
+  return { name, stride: Math.ceil(cursor / tableAlignment) * tableAlignment, fields };
+}
+
+function gpuSceneFieldOffset(layout: GpuSceneTableLayout, name: string): number {
+  const field = layout.fields.find((candidate) => candidate.name === name);
+  if (field === undefined) throw new RangeError(`${layout.name} has no field named ${name}`);
+  return field.offset;
+}
+
+// Mirrors GpuScenePrimitive / GpuSceneInstance / GpuSceneTransform in packages/shader/src/common.wgsl.
+const GPU_SCENE_LAYOUTS = Object.freeze({
+  primitive: deriveGpuSceneTableLayout('GpuScenePrimitive', [
+    'generation',
+    'flags',
+    'transformIndex',
+    'materialIndex',
+    'instanceStart',
+    'instanceCount',
+    'sourceIndex',
+    ['localBoundsMin', 'vec3<f32>'],
+    'lightingChannels',
+    ['localBoundsMax', 'vec4<f32>'],
+  ]),
+  instance: deriveGpuSceneTableLayout('GpuSceneInstance', [
+    'primitiveIndex',
+    'transformIndex',
+    'customDataStart',
+    'flags',
+  ]),
+  transform: deriveGpuSceneTableLayout('GpuSceneTransform', [
+    ['currentWorld', 'mat4x4<f32>'],
+    'previousIndex',
+    'stamp',
+  ]),
+});
+
+function packMaterialProgramRow(
+  schema: readonly ParamSchemaEntry[],
+  material: MaterialSnapshot,
+  rowStride: number,
+): Uint8Array | undefined {
+  const derived = derive(schema);
+  if (derived.totalBytes > rowStride || rowStride < 16 || rowStride % 16 !== 0) return undefined;
+  const payload = new Uint8Array(rowStride);
+  const view = new DataView(payload.buffer);
+  const defaults = new Map(
+    schema.map((entry) => [entry.name, 'default' in entry ? entry.default : undefined]),
+  );
+  for (const member of derived.numericMembers) {
+    const raw = material.paramSnapshot?.[member.name] ?? defaults.get(member.name);
+    if (member.type === 'f32') {
+      view.setFloat32(member.offset, typeof raw === 'number' ? raw : 0, true);
+    } else if (member.type === 'i32') {
+      view.setInt32(member.offset, typeof raw === 'number' ? raw : 0, true);
+    } else if (member.type === 'u32') {
+      view.setUint32(member.offset, typeof raw === 'number' ? raw : 0, true);
+    } else {
+      const count = member.type === 'vec2' ? 2 : member.type === 'vec3' ? 3 : 4;
+      const values = Array.isArray(raw) ? raw : undefined;
+      const fallback = defaults.get(member.name);
+      const fallbackValues = Array.isArray(fallback) ? fallback : undefined;
+      for (let i = 0; i < count; i++) {
+        view.setFloat32(member.offset + i * 4, values?.[i] ?? fallbackValues?.[i] ?? 0, true);
+      }
+    }
+  }
+  return payload;
+}
 
 const engine = fileURLToPath(new URL('../../../shader/src/', import.meta.url));
 const width = 32;

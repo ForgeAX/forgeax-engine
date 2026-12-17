@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createHostTransport } from '@forgeax/engine-host';
+import { createHostTransport } from '@forgeax/engine-devkit/host';
 import { ViewInspectorBroker, ViewInspectorClient, createInspectorRequest } from '../packages/view-plugin-plugins/src/runtime.ts';
 
 function fixture() {

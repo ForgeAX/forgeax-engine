@@ -1,0 +1,27 @@
+[package]
+name = "forgeax-modeling-kernel"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "Apache-2.0"
+publish = false
+description = "Engine-agnostic Rust procedural geometry, modeling, baking, and surface kernel."
+
+[features]
+default = ["geometry", "modeling", "surface", "bake"]
+geometry = []
+mesh-core = ["geometry"]
+surface = ["mesh-core"]
+nurbs = ["mesh-core"]
+freeform = ["nurbs"]
+brep = ["nurbs", "quad"]
+quad = ["nurbs", "brep"]
+drawing = ["mesh-core"]
+font = ["mesh-core"]
+bake = ["mesh-core", "surface", "nurbs"]
+runtime-poly = ["geometry", "mesh-core", "surface"]
+runtime-cad = ["runtime-poly", "nurbs", "freeform", "brep", "quad", "bake"]
+modeling = ["mesh-core", "nurbs", "freeform", "brep", "quad", "drawing", "font"]
+
+[lib]
+crate-type = ["rlib"]

@@ -304,7 +304,7 @@ impl Preparation {
             RootTarget::UserSurface,
         )?;
         self.gradient_cache.maintain();
-        self.resources.glyph_prep_cache.maintain();
+        self.resources.with_inner_mut(|inner| inner.glyph_prep_cache.maintain());
         self.images
             .retain(|_, image| self.live_images.contains(&image.id));
         self.pixmaps

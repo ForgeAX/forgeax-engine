@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // spike-clamp-alias.mjs — M0 spike probe for feat-20260629-multi-uv-set-support.
 // Verifies that "same offset, different shaderLocation" alias attributes work
-// in the dawn-node backend (wgpu-wasm / WebGL2-via-ANGLE proxy).
+// in the dawn-node backend (render-wasm / WebGL2-via-ANGLE proxy).
 //
 // Scenario: shader declares m=4 UV sets, mesh has n=2 UV sets.
 // Vertex attribute layout aliases shaderLocation 7,8 to same buffer offset as
@@ -11,7 +11,7 @@
 // This script uses raw dawn-node GPU calls; it does NOT modify engine
 // production code (vertex-attribute-layout.ts is read-only as reference).
 
-import { create, globals } from '@forgeax/engine-dawn-node';
+import { create, globals } from 'upstream-webgpu';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 

@@ -40,7 +40,7 @@ export function runtimePacksModule(
 ): string {
   return `${declarations}
 import type { RuntimePackOptions } from '@forgeax/engine/app';
-${projectId === undefined ? '' : "import { createBrowserRuntimePackCache } from '@forgeax/engine/platform-browser';"}
+${projectId === undefined ? '' : "import { createBrowserRuntimePackCache } from '@forgeax/engine/platform/browser';"}
 import { createBrowserPackProgramHost, prepareBrowserPackProgramScope } from '@forgeax/engine/pack/runtime-browser';
 import type { PackProgramHostFactory } from '@forgeax/engine/pack/runtime';
 import imports, { loadImport } from 'virtual:forgeax/pack-program-imports';

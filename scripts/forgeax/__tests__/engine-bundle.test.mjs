@@ -8,7 +8,7 @@ import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { bundleEngineArchive } from '../engine-bundle.mjs';
-import { writePackageArchive } from '../sdk-lib.mjs';
+import { writePackageArchive } from '../engine-package-lib.mjs';
 
 const execute = promisify(execFile);
 async function fixture(root, name, version, source, dependencies = {}) {

@@ -90,13 +90,13 @@ describe('packaged engine shader profile provenance', () => {
   });
 
   it('invalidates package profiles after a VFX program declaration or source edit', () => {
-    const owner = join(root, 'node_modules/@forgeax/engine-vfx-render');
+    const owner = join(root, 'node_modules/@forgeax/engine-vfx');
     mkdirSync(join(owner, 'src/shaders'), { recursive: true });
     const manifest = (bindings: string) =>
       writeFileSync(
         join(owner, 'package.json'),
         JSON.stringify({
-          name: '@forgeax/engine-vfx-render',
+          name: '@forgeax/engine-vfx',
           forgeax: { materialPrograms: { 'billboard.wgsl': { bindings } } },
         }),
       );

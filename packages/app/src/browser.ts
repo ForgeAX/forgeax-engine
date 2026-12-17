@@ -5,14 +5,16 @@ import {
   assertTextureMipSkip,
   installRenderAblationDevtools,
 } from '@forgeax/engine-render/internal/host-data';
-import { ownPipelineLibrary } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { applyRenderConfiguration, type ConfiguredExecutionControl } from './configuration-apply';
 import { createEngineConfigurationControl } from './configuration-control';
-import { EngineConfigurationError } from './configuration-error';
-import { type ConfiguredAppOptions, prepareConfiguredApp } from './configuration-host';
-import { createEngineConfigurationStore } from './configuration-store';
-import type { HostDeviceFacts } from './configuration-types';
+import type { HostDeviceFacts } from './configuration-core';
+import {
+  type ConfiguredAppOptions,
+  createEngineConfigurationStore,
+  EngineConfigurationError,
+  prepareConfiguredApp,
+} from './configuration-core';
 import { hostAudioBindingError } from './host-audio';
 
 export type { BrowserFrameProgress } from './browser-frame-signal';
@@ -99,17 +101,20 @@ export async function createApp(
   if (startup === undefined || opts?.configuration === undefined)
     return createConfiguredBrowserApp(canvas, prepared.value, bundler);
   let app: App | ExecutionApp | undefined;
+  let localRenderer: import('@forgeax/engine-render').Renderer | undefined;
   const control = createEngineConfigurationControl(opts.configuration, startup, {
     ...(host.store === undefined ? {} : { store: host.store }),
     apply: async (plan) => {
       const current = app;
-      if (current === undefined)
+      if (current === undefined) {
+        if (localRenderer !== undefined) return applyRenderConfiguration(localRenderer, plan);
         return err(
           new EngineConfigurationError('configuration-stale', {
             path: 'configuration',
             reason: 'App construction is incomplete',
           }),
         );
+      }
       const execution = current.execution as Partial<ConfiguredExecutionControl>;
       if (execution.applyConfiguration !== undefined)
         return execution.applyConfiguration(plan, control.inspect().applied.revision);
@@ -118,7 +123,14 @@ export async function createApp(
   });
   const result = await createConfiguredBrowserApp(
     canvas,
-    { ...prepared.value, configurationObserver: control.observe },
+    {
+      ...prepared.value,
+      configurationControl: control,
+      bindLocalConfigurationRenderer: (renderer) => {
+        localRenderer = renderer;
+      },
+      configurationObserver: control.observe,
+    },
     bundler,
   );
   if (!result.ok) {
@@ -140,7 +152,7 @@ export async function createApp(
 /** An explicit stable project identity prevents saved choices leaking between generated projects. */
 export function createBrowserConfigurationHost(
   projectId: string,
-): import('./configuration-host').EngineConfigurationHost {
+): import('./configuration-core').EngineConfigurationHost {
   const key = `forgeax:quality:${projectId}`;
   return {
     readDeviceFacts: browserDeviceFacts,
@@ -185,8 +197,6 @@ async function createConfiguredBrowserApp(
         detail: {},
       }),
     );
-
-  opts = ownAppPipelineInputs(opts);
 
   // The DOM canvas starts with a 300x150 drawing buffer even when CSS lays it
   // out at a different size. Set the physical buffer before the renderer
@@ -240,8 +250,8 @@ function realmBoundExecutionOptionError(
     ['plugins', opts.plugins],
     ['pluginPrograms', opts.pluginPrograms],
     ['runtimePacks', opts.runtimePacks],
-    ['rhi', opts.rhi],
-    ['rhiInstrumentation', opts.rhiInstrumentation],
+    ['gpuDeviceObserver', opts.gpuDeviceObserver],
+    ['deviceFaults', opts.deviceFaults],
     ['gpuPassTiming', opts.gpuPassTiming],
     ['renderAblation', opts.renderAblation],
     ['shadowWorkload', opts.shadowWorkload],
@@ -395,19 +405,6 @@ async function selectBrowserExecution(
   return ok({ bootstrapUrl, context: { capabilities, selection: selected.value } });
 }
 
-function ownAppPipelineInputs(opts: CreateAppOptions | undefined): CreateAppOptions | undefined {
-  if (opts === undefined) return undefined;
-  return {
-    ...opts,
-    ...(opts.pipelineLibrary === undefined
-      ? {}
-      : { pipelineLibrary: ownPipelineLibrary(opts.pipelineLibrary) }),
-    ...(opts.backgroundPipelineLibrary === undefined
-      ? {}
-      : { backgroundPipelineLibrary: ownPipelineLibrary(opts.backgroundPipelineLibrary) }),
-  };
-}
-
 // Browser host capabilities share the browser entry without loading local rendering.
 export { assembleAssetRuntime } from './asset-runtime-catalog';
 export { EngineConfigurationError, withEngineSettings } from './configuration';
@@ -415,4 +412,17 @@ export { createRendererInspectionError } from './errors';
 export { activateExecutionRoot } from './execution/project-root';
 export { gameHostPlugin } from './game-context';
 export { createBrowserGameSaves, createRecordGameSaves } from './game-saves';
+export type { CreateKernelBrowserAppOptions, KernelBrowserApp } from './kernel-browser-app';
 export { assembleRuntimePacks } from './runtime-packs';
+
+/**
+ * Creates a browser-mounted unified RenderKernel app (`KernelRenderHost` + `AssetRegistry` +
+ * ECS `World` + Cordis + `requestAnimationFrame` loop) without loading legacy RenderGraph paths.
+ */
+export async function createKernelBrowserApp(
+  canvas: HTMLCanvasElement,
+  options?: import('./kernel-browser-app').CreateKernelBrowserAppOptions,
+): Promise<Result<import('./kernel-browser-app').KernelBrowserApp, Error>> {
+  const mod = await import('./kernel-browser-app');
+  return mod.createKernelBrowserAppLocal(canvas, options);
+}

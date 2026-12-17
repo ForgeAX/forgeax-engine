@@ -5,15 +5,14 @@ import { resolve } from 'node:path';
 import { mat4 } from '@forgeax/engine-math';
 import UPNG from 'upng-js';
 import { create, globals } from 'webgpu';
-import { arcOracle } from '../../../../packages/path/src/__tests__/arc-oracle.mjs';
+import { arcOracle } from '../../../../packages/navigation/src/path/__tests__/arc-oracle.mjs';
 import {
   bindingReadRequest,
   buildFrameModel,
   decodeTape,
   openReplay,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '../../../../packages/rhi-debug/dist/index.mjs';
-import * as webgpu from '../../../../packages/rhi-webgpu/dist/index.mjs';
 
 
 const directory = resolve(process.env.FORGEAX_PATH_EVIDENCE ?? 'artifacts/path-follow');
@@ -32,20 +31,11 @@ try {
     if (digest !== source.digest) throw new Error('Tape digest mismatch');
     const tape = decodeTape(bytes).unwrap(),
       model = buildFrameModel(tape);
-    const adapter = (await webgpu.rhi.requestAdapter()).unwrap(),
-      limits = {};
-    for (const key in adapter.limits)
-      if (typeof adapter.limits[key] === 'number') limits[key] = adapter.limits[key];
-    const device = (
-      await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, limits))
-    ).unwrap();
-    const raw = device.nativeDevice().unwrap(),
+    const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+    const raw = device.gpuDevice,
       errors = [];
     raw.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
-    const opened = await openReplay(tape, {
-      device,
-      createShaderModule: webgpu.createShaderModule,
-    });
+    const opened = await openReplay(tape, device);
     if (!opened.ok) {
       raw.destroy();
       throw new Error(JSON.stringify(opened.error));

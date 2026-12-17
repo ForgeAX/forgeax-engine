@@ -1,11 +1,13 @@
 /// <reference types="@webgpu/types" />
 import { writeFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { VIEW_UNIFORM_BYTES } from '../record/view-ubo';
 import {
   nativeAtmosphereKernel,
   nativeAtmosphereSource as source,
 } from './atmosphere-shader.fixture';
+
+/** Matches `struct View` byte size in `packages/shader/src/common.wgsl`. */
+const VIEW_UNIFORM_BYTES = 1408;
 
 it('measures RGB versus scalar extinction using the physical GPU transport and fixed output transform', async () => {
   const kernel = nativeAtmosphereKernel();

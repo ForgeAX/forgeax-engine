@@ -1,10 +1,10 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import type { Renderer, RendererOptions } from '@forgeax/engine-render';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { luminancePng, offscreenCanvas } from './hdr-evidence.fixture';
 import { rewriteShaderTemplateSources, shaderManifestUrl } from './shader-manifest-url.fixture';
 import {
@@ -125,18 +125,20 @@ it('replays the packed G-buffer roughness with and without specular AA on fresh 
   timeout: 180_000,
 }, async () => {
   mkdirSync(directory, { recursive: true });
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = kernelDeviceRecorder();
   const target = offscreenCanvas(LOW);
   const host = unwrap(
     await constructRuntimeRendererHost(
       target.canvas,
-      { rhi: recorder.backend.rhi },
+      { gpuDeviceObserver: recording.observer },
       { shaderManifestUrl: withAaUrl },
     ),
   );
   try {
-    const evidence = await verifySpecularAaGBuffer(host.renderer, recorder, (name, bytes) =>
-      writeFileSync(`${directory}/${name}`, bytes),
+    const evidence = await verifySpecularAaGBuffer(
+      host.renderer,
+      recording.recorder,
+      (name, bytes) => writeFileSync(`${directory}/${name}`, bytes),
     );
     const histogram = (values: number[]) =>
       Object.fromEntries(
@@ -182,6 +184,6 @@ it('replays the packed G-buffer roughness with and without specular AA on fresh 
   } finally {
     unwrap(await host.renderer.dispose());
     target.destroy();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
   }
 });

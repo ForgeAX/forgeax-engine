@@ -6,7 +6,7 @@ import {
   mapDisplayUvToSceneUv,
 } from '@forgeax/engine-render';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 
 export const BARREL_GPU_WIDTH = 128;

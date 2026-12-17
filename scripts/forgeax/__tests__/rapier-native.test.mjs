@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import ts from 'typescript';
 import { assertPortableRustArtifact } from '../../lib/rust-build-paths.mjs';
-import { SDK_SOURCE_WASM } from '../sdk-lib.mjs';
+import { ENGINE_SOURCE_WASM } from '../engine-package-lib.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const execute = promisify(execFile);
@@ -111,7 +111,7 @@ for (const dimension of ['2d', '3d']) {
       'rapier.mjs',
       'rapier.wasm',
     ]);
-    const publication = SDK_SOURCE_WASM.find(
+    const publication = ENGINE_SOURCE_WASM.find(
       (entry) => entry.package === `@forgeax/engine-physics-rapier${dimension}`,
     );
     assert.deepEqual(

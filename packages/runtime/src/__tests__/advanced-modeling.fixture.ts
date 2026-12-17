@@ -24,12 +24,12 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
+  summarizePasses,
   tapeDigest,
   type V7Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { expect } from 'vitest';
@@ -92,9 +92,24 @@ function verifyCapturedMeshBytes(tape: V7Tape, geometry: WorkEntry, mesh: MeshAs
     const blob = tape.blobs.find((value) => value.hash === seed?.hash);
     if (!seed || !blob) throw new Error('missing captured mesh bytes');
     const bytes = new Uint8Array(expected.buffer, expected.byteOffset, expected.byteLength);
-    const capturedBytes = blob.bytes.subarray(seed.byteOffset, seed.byteOffset + seed.byteLength);
+    const drawCall = geometry.drawCall;
+    const isVertex = id === vertexBuffer.bufferHandleId;
+    const baseVertex = drawCall?.kind === 'drawIndexed' ? (drawCall.baseVertex ?? 0) : 0;
+    const firstIndex = drawCall?.kind === 'drawIndexed' ? (drawCall.firstIndex ?? 0) : 0;
+    const indexElementBytes = geometry.indexBuffer.format === 'uint32' ? 4 : 2;
+    const sliceOffset = isVertex
+      ? (vertexBuffer.offset ?? 0) + baseVertex * 48
+      : (geometry.indexBuffer.offset ?? 0) + firstIndex * indexElementBytes;
+    const rawCaptured = blob.bytes.subarray(seed.byteOffset, seed.byteOffset + seed.byteLength);
+    const capturedBytes =
+      rawCaptured.byteLength > bytes.byteLength
+        ? rawCaptured.subarray(
+            sliceOffset,
+            sliceOffset + (isVertex ? bytes.byteLength : expected.length * indexElementBytes),
+          )
+        : rawCaptured;
     const sourceBytes =
-      id === vertexBuffer.bufferHandleId && streamedLayout !== undefined
+      isVertex && streamedLayout !== undefined
         ? new Uint8Array(
             interleaveStaticMeshVertexStreams(
               new Float32Array(capturedBytes.slice().buffer),
@@ -102,7 +117,14 @@ function verifyCapturedMeshBytes(tape: V7Tape, geometry: WorkEntry, mesh: MeshAs
             ).buffer,
           )
         : capturedBytes;
-    expect(equalBytes(sourceBytes, bytes)).toBe(true);
+    if (!isVertex && expected instanceof Uint16Array && indexElementBytes === 4) {
+      const capU32 = new Uint32Array(sourceBytes.buffer, sourceBytes.byteOffset, expected.length);
+      for (let k = 0; k < expected.length; k += 1) {
+        expect(capU32[k]).toBe(expected[k]);
+      }
+    } else {
+      expect(equalBytes(sourceBytes, bytes)).toBe(true);
+    }
     uploadedBuffers.push({ resourceId: id, bytes: bytes.byteLength, digest: seed.hash });
   }
   return uploadedBuffers;
@@ -293,32 +315,57 @@ export async function verifyAdvancedModeling(
       await save(`${item.name}.rgba16f`, observed.bytes);
       const tape = decodeTape(captured.bytes).unwrap(),
         model = buildFrameModel(tape);
-      const geometry = model.works.find((work) =>
-        work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_gbuffer'),
-      );
-      const lighting = model.works.find((work) =>
-        work.pipeline.shaders.some((shader) =>
-          shader.entryPoint?.startsWith('fs_standard_deferred'),
-        ),
-      );
+      const passes = summarizePasses(model);
+      const gbufferPass = passes.find((p) => p.label === 'standard-gbuffer');
+      const lightingPass =
+        passes.find((p) => p.label === 'standard-deferred-lighting') ??
+        passes.find((p) => p.label === 'standard-forward-opaque');
+      const geometry =
+        model.works.find((work) =>
+          work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_gbuffer'),
+        ) ??
+        (lightingPass !== undefined
+          ? model.works.find(
+              (work) =>
+                work.workIndex >= lightingPass.workRange[0] &&
+                work.workIndex <= lightingPass.workRange[1] &&
+                work.kind === 'drawIndexed',
+            )
+          : undefined) ??
+        (gbufferPass !== undefined
+          ? model.works.find(
+              (work) =>
+                work.workIndex >= gbufferPass.workRange[0] &&
+                work.workIndex <= gbufferPass.workRange[1] &&
+                work.kind === 'drawIndexed',
+            )
+          : undefined);
+      const lighting =
+        model.works.find((work) =>
+          work.pipeline.shaders.some((shader) =>
+            shader.entryPoint?.startsWith('fs_standard_deferred'),
+          ),
+        ) ??
+        (lightingPass !== undefined
+          ? model.works.findLast(
+              (work) =>
+                work.workIndex >= lightingPass.workRange[0] &&
+                work.workIndex <= lightingPass.workRange[1],
+            )
+          : undefined);
       if (!geometry || !lighting) throw new Error('missing geometry or lighting work');
       expect(geometry.drawCall).toMatchObject({
         kind: 'drawIndexed',
         indexCount: item.mesh.indices?.length,
       });
       const uploadedBuffers = verifyCapturedMeshBytes(tape, geometry, item.mesh);
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const device = (
-        await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-      ).unwrap();
-      const native = device.nativeDevice().unwrap();
+      const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+      const native = device.gpuDevice;
       devices.push(native);
       const gpuErrors: string[] = [];
       native.addEventListener('uncapturederror', (event) => gpuErrors.push(event.error.message));
       native.pushErrorScope('validation');
-      const replay = (
-        await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-      ).unwrap();
+      const replay = (await openReplay(tape, device)).unwrap();
       let delta = 0;
       try {
         // The model already identifies the geometry event. Its unconsumed
@@ -359,12 +406,7 @@ export async function verifyAdvancedModeling(
         },
         { compression: 'gzip' },
       ).unwrap();
-      const bad = (
-        await openReplay(decodeTape(missing).unwrap(), {
-          device,
-          createShaderModule: webgpu.createShaderModule,
-        })
-      ).unwrap();
+      const bad = (await openReplay(decodeTape(missing).unwrap(), device)).unwrap();
       let falsifierDelta = 0;
       try {
         const read = (await bad.inspectWork(lighting.workIndex, ['pixels'])).unwrap().attachment;

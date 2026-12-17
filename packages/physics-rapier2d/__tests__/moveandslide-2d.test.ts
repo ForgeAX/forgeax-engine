@@ -35,7 +35,9 @@ import {
   registerPhysicsSystems2D,
 } from '../src/rapier-physics-world-2d';
 import { loadRapier2D } from '../src/wasm-loader';
+import { describeDualBackend } from '../src/__tests__/support/dual-backend.js';
 
+describeDualBackend('moveandslide-2d.test.ts', () => {
 type Vec2Tuple = [number, number];
 
 function prepareWorld(): World {
@@ -644,4 +646,6 @@ describe('moveAndSlide 2D (AC-12)', () => {
       expect(pw.hasBody(char)).toBe(true);
     });
   });
+});
+
 });

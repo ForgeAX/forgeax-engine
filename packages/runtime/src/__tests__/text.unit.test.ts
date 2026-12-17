@@ -1,9 +1,9 @@
+import { buildGlyphMeshAsset, layoutGlyphText } from '@forgeax/engine-font';
 import {
   DEFAULT_VERTEX_ATTRIBUTE_MAP,
   deriveVertexLayoutProjection,
   unpackInterleavedVertexAttributes,
 } from '@forgeax/engine-geometry';
-import { buildGlyphMeshAsset, layoutGlyphText } from '@forgeax/engine-graphics-extras';
 import type { FontAsset, GlyphMetric } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 

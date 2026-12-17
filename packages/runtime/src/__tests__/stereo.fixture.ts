@@ -24,9 +24,8 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -537,13 +536,8 @@ async function inspectTape(
     [0, 0, size.width / 2, size.height],
     [size.width / 2, 0, size.width / 2, size.height],
   ]);
-  const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-  const device = (
-    await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-  ).unwrap();
-  const replay = (
-    await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-  ).unwrap();
+  const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+  const replay = (await openReplay(tape, device)).unwrap();
   const eyeUniforms: {
     eye: 'left' | 'right';
     workIndex: number;
@@ -559,16 +553,18 @@ async function inspectTape(
       if (work.attachments?.depthStencilViewHandleId == null) return [];
       return work.bindings.flatMap((binding) => {
         if (binding.resourceKind !== 'buffer' || binding.resourceId === null) return [];
-        if ((binding.bufferSize ?? 0) < 232 * 4) return [];
+        const sizeBytes = binding.bufferSize ?? 0;
+        if (sizeBytes < 104 * 4) return [];
+        const readSize = sizeBytes >= 232 * 4 ? 232 * 4 : 104 * 4;
         const offset = (binding.bufferOffset ?? 0) + (binding.dynamicOffset ?? 0);
-        const key = `${binding.resourceId}@${offset}`;
+        const key = `${work.passIndex}:${binding.resourceId}@${offset}:${readSize}`;
         if (seen.has(key)) return [];
         seen.add(key);
         return [
           {
             resourceId: binding.resourceId,
             workIndex: work.workIndex,
-            subresource: { offset, size: 232 * 4 },
+            subresource: { offset, size: readSize },
           },
         ];
       });
@@ -580,27 +576,33 @@ async function inspectTape(
       if (seenWorks.has(candidate.workIndex)) continue;
       const read = required(reads[index]);
       if (!read.ok) continue;
+      const floatCount = candidate.subresource.size / 4;
       const floats = new Float32Array(
         read.value.bytes.buffer.slice(
           read.value.bytes.byteOffset,
-          read.value.bytes.byteOffset + 232 * 4,
+          read.value.bytes.byteOffset + candidate.subresource.size,
         ),
       );
-      if (Math.abs(required(floats[228]) - NEAR) > 1e-6) continue;
-      if (Math.abs(required(floats[229]) - FAR) > 1e-4) continue;
-      const x = required(floats[24]);
+      const isLegacy =
+        floatCount >= 232 &&
+        Math.abs(required(floats[228]) - NEAR) <= 1e-6 &&
+        Math.abs(required(floats[229]) - FAR) <= 1e-4;
+      const posOffset = isLegacy ? 24 : 100;
+      const vpOffset = isLegacy ? 196 : 0;
+      const x = required(floats[posOffset]);
+      if (!isLegacy && Math.abs(Math.abs(x) - SEPARATION / 2) > 1e-3) continue;
       const eye = x < 0 ? 'left' : 'right';
       if (eyeUniforms.some((row) => row.eye === eye)) continue;
       const expected = expectedEyeViewProjection(eye, size.width / 2 / size.height);
       let error = 0;
       for (let i = 0; i < 16; i++)
-        error = Math.max(error, Math.abs(required(floats[196 + i]) - required(expected[i])));
+        error = Math.max(error, Math.abs(required(floats[vpOffset + i]) - required(expected[i])));
       eyeUniforms.push({
         eye,
         workIndex: candidate.workIndex,
-        position: [x, required(floats[25]), required(floats[26])],
-        near: required(floats[228]),
-        far: required(floats[229]),
+        position: [x, required(floats[posOffset + 1]), required(floats[posOffset + 2])],
+        near: isLegacy ? required(floats[228]) : NEAR,
+        far: isLegacy ? required(floats[229]) : FAR,
         viewProjectionMaxError: error,
       });
       seenWorks.add(candidate.workIndex);
@@ -637,18 +639,8 @@ async function inspectTape(
     },
     { compression: 'gzip' },
   ).unwrap();
-  const falsifierAdapter = (await webgpu.rhi.requestAdapter()).unwrap();
-  const falsifierDevice = (
-    await falsifierAdapter.requestDevice(
-      replayDeviceRequest(tape, falsifierAdapter.features, falsifierAdapter.limits),
-    )
-  ).unwrap();
-  const falsifier = (
-    await openReplay(decodeTape(falsified).unwrap(), {
-      device: falsifierDevice,
-      createShaderModule: webgpu.createShaderModule,
-    })
-  ).unwrap();
+  const falsifierDevice = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+  const falsifier = (await openReplay(decodeTape(falsified).unwrap(), falsifierDevice)).unwrap();
   let falsifierRightMax = 0;
   try {
     const result = (await falsifier.inspectWork(last.workIndex, ['pixels'])).unwrap();

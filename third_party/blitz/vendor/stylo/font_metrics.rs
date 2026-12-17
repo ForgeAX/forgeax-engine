@@ -22,6 +22,9 @@ pub struct FontMetrics {
     pub ic_width: Option<Length>,
     /// The ascent of the font (a value is always available for this).
     pub ascent: Length,
+    /// The font's normal line height (`ascent - descent + leading`), used to
+    /// resolve `lh` / `rlh` units when `line-height` is `normal`.
+    pub line_height: Option<Length>,
     /// Script scale down factor for math-depth 1.
     /// https://w3c.github.io/mathml-core/#dfn-scriptpercentscaledown
     pub script_percent_scale_down: Option<f32>,
@@ -38,6 +41,7 @@ impl Default for FontMetrics {
             cap_height: None,
             ic_width: None,
             ascent: Length::new(0.0),
+            line_height: None,
             script_percent_scale_down: None,
             script_script_percent_scale_down: None,
         }
@@ -107,6 +111,13 @@ impl FontMetrics {
         // Same caveat about computed vs. used as for other
         // metric-dependent units.
         self.ic_width.unwrap_or(reference_font_size)
+    }
+
+    /// Returns the font's normal line height (`ascent - descent + leading`),
+    /// falling back to `1.2em` when unavailable (CSS Values 4 §6.1.1 / CSS Inline 3 §2.2).
+    pub fn line_height_or_default(&self, reference_font_size: Length) -> Length {
+        self.line_height
+            .unwrap_or_else(|| reference_font_size * 1.2)
     }
 }
 

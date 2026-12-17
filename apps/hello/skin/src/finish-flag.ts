@@ -2,11 +2,17 @@ import { createApp } from '@forgeax/engine-app/browser';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { defineSystem, Time, Update } from '@forgeax/engine/ecs';
 import {
-  Cloth,
+  Deformable,
+  inspectPhysicsCapabilities,
+  PhysicsSimulationControl,
+  PhysicsWorldResource,
+  Wind,
+} from '@forgeax/engine-physics';
+import rapier3dPlugin from '@forgeax/engine-physics-rapier3d';
+import {
   MeshFilter,
   MeshRenderer,
   clothPoseWriter,
-  createClothFeature,
 } from '@forgeax/engine/render';
 import {
   configureRuntimeAssetCatalog,
@@ -14,7 +20,8 @@ import {
   runtimeBinding,
 } from '@forgeax/apps-shared/asset-runtime-config';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
-import { Transform } from '@forgeax/engine/scene';
+import { Cloth, Transform } from '@forgeax/engine/scene';
+import { mountDeformableDrag } from './deformable-drag';
 import { flagGuid } from './flag-identity';
 
 const status = document.querySelector<HTMLOutputElement>('#status')!;
@@ -22,27 +29,11 @@ async function start() {
   const canvas = document.querySelector<HTMLCanvasElement>('#flag')!,
     pause = document.querySelector<HTMLButtonElement>('#pause')!;
   const inspect = new URLSearchParams(location.search).has('inspect');
-  let requested = false;
-  let observation: readonly number[] = [];
-  const feature = createClothFeature(
-    inspect
-      ? {
-          observeVertex: {
-            requested: () => requested,
-            index: 17 * 65 + 33,
-            accept: (_name, p) => {
-              requested = false;
-              observation = Array.from(p);
-            },
-          },
-        }
-      : undefined,
-  );
   const app = (
     await createApp(
       canvas,
-      {
-        features: [feature],
+      { plugins: [rapier3dPlugin],
+        pointerLockAllowed: () => false,
         ...(runtimeBinding ? { assetRuntimeBinding: runtimeBinding } : {}),
       },
       {
@@ -75,6 +66,7 @@ async function start() {
         v = positions[i + 1]!;
       positions[i + 2] = amp * 0.28 * u * u * Math.sin(2 * Math.PI * (u - t / 2) + 0.6 * (v - 0.5));
     }
+    sequence = Math.max(sequence, world.get(entity, Cloth).unwrap().sequence);
     publish(++sequence, positions).unwrap();
   }
   const freeze = () => {
@@ -93,14 +85,67 @@ async function start() {
     pose(0, 0);
     status.value = 'Rest pose';
   }
+  const sim: PhysicsSimulationControl = { paused: true };
+  world.insertResource(PhysicsSimulationControl, sim);
+  const pw = world.getResource(PhysicsWorldResource);
+  const physicsButton = document.querySelector<HTMLButtonElement>('#physics')!;
+  let mode: 'script' | 'physics' = 'script';
+  // Wind is engine-owned: this resource alone flies the flag while it is simulated.
+  const wind: Wind = { velocity: [6, 0, 1.5], turbulence: 0.35 };
+  world.insertResource(Wind, wind);
+  const drag = mountDeformableDrag({
+    world,
+    pw,
+    canvas,
+    entity,
+    camera: { eye: [2.9, 2.3, 3.6], target: [0, 0.9, 0], fov: 0.46 },
+    profile: { pickRadius: 0.2, pickWindow: 0.14, clusterRadius: 0.3, maxStep: 0.08 },
+  });
+  const leavePhysics = () => {
+    if (mode !== 'physics') return;
+    drag.release();
+    world.set(entity, Deformable, { enabled: false }).unwrap();
+    mode = 'script';
+    sim.paused = true;
+    physicsButton.textContent = 'Physics';
+  };
   pause.onclick = () => {
+    if (mode === 'physics') {
+      sim.paused = !sim.paused;
+      pause.textContent = sim.paused ? 'Play' : 'Pause';
+      status.value = sim.paused ? 'Physics paused' : 'Physics — drag the flag';
+      return;
+    }
     running = !running;
     pause.textContent = running ? 'Pause' : 'Play';
     status.value = running ? 'Playing' : 'Paused';
   };
-  document.querySelector<HTMLButtonElement>('#step')!.onclick = () =>
+  document.querySelector<HTMLButtonElement>('#step')!.onclick = () => {
+    if (mode === 'physics') return;
     phase((Math.max(0, elapsed - 1.5) + 0.25) % 2);
-  document.querySelector<HTMLButtonElement>('#rest')!.onclick = rest;
+  };
+  document.querySelector<HTMLButtonElement>('#rest')!.onclick = () => {
+    leavePhysics();
+    rest();
+  };
+  physicsButton.onclick = () => {
+    if (mode === 'script') {
+      running = false;
+      if (!inspectPhysicsCapabilities(pw).deformable) {
+        status.value = 'Physics solver unavailable';
+        return;
+      }
+      world.set(entity, Deformable, { enabled: true }).unwrap();
+      mode = 'physics';
+      sim.paused = false;
+      pause.textContent = 'Pause';
+      physicsButton.textContent = 'Script';
+      status.value = 'Physics — drag the flag';
+      return;
+    }
+    leavePhysics();
+    rest();
+  };
   world
     .addSystem(
       Update,
@@ -122,8 +167,29 @@ async function start() {
       flagInspection: {
         phase,
         rest,
-        position: () => observation,
+        deformation: () => app.renderer.inspect().deformation,
+        /** Leave physics mode and return to the scripted rest pose. */
+        script: () => {
+          leavePhysics();
+          rest();
+        },
+        /** Enter physics mode with the given wind; returns whether the cloth is simulated. */
+        simulate: (velocity: [number, number, number], turbulence = 0) => {
+          wind.velocity = velocity;
+          wind.turbulence = turbulence;
+          if (mode === 'script') physicsButton.click();
+          return pw.getDeformableStatus?.(entity);
+        },
         completed: () => app.execution.report().frame.completed,
+        /** Step simulation deterministically by `ticks` fixed 1/60s updates without intermediate GPU renders. */
+        advance: (ticks: number) => {
+          app.pause().unwrap();
+          try {
+            for (let i = 0; i < ticks; i++) app.stepFrame(1 / 60, { render: false }).unwrap();
+          } finally {
+            app.resume().unwrap();
+          }
+        },
         pair: () => {
           rest();
           const scale: [number, number, number] = [0.55, 0.55, 0.55];
@@ -138,13 +204,6 @@ async function start() {
             .unwrap();
           return twin;
         },
-        witness: () => {
-          rest();
-          observation = [];
-          requested = true;
-          positions[(4 * 17 + 8) * 3 + 2] = 0.125;
-          publish(++sequence, positions).unwrap();
-        },
       },
     });
   app.renderer.subscribe((e) => {
@@ -158,6 +217,7 @@ async function start() {
   addEventListener(
     'pagehide',
     () => {
+      drag.dispose();
       app.pause();
       world.despawn(root);
       app.dispose();

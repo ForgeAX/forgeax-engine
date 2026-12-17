@@ -1,10 +1,9 @@
 import type { RustEditMesh } from './edit-mesh';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { textDecoder, textEncoder } from './ffi-codec';
+import { invokeModelingRpc, WireEncoder } from './protocol';
+import { err, KernelError, type KernelResult, ok } from './result';
 
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
-
-/** Stable op IDs shared between `packages/modeling-kernel-wasm/src/mesh_ops.rs` and TS callers. */
+/** Stable op IDs shared between `packages/modeling-kernel/rust/crates/kernel-wasm/src/mesh_ops.rs` and TS callers. */
 export const RUST_MESH_OP_IDS = {
   PING: 0,
   WELD_EDGES: 1,
@@ -202,18 +201,15 @@ export function rustExecMeshOpPacket(
   opId: RustMeshOpId | number,
   payload: Uint8Array,
 ): KernelResult<RustMeshOpPacketResponse> {
-  const wasm = mesh.wasm;
-  let ptr = 0;
-  if (payload.byteLength > 0) {
-    ptr = wasm.mk_scratch_ensure(payload.byteLength);
-    new Uint8Array(wasm.memory.buffer, ptr, payload.byteLength).set(payload);
-  }
-  const status = wasm.mk_mesh_op_exec(mesh.rawHandle, opId >>> 0, ptr, payload.byteLength);
+  const req = new WireEncoder(12 + payload.byteLength)
+    .u64(mesh.rawHandle)
+    .u32(opId >>> 0)
+    .bytes(payload)
+    .finish();
+  const res = invokeModelingRpc('rpc.mesh_ops.exec', req, mesh.wasm);
   mesh.syncAfterExternalWrite();
-  if (status < 0) return err(readKernelError(wasm));
-  const blobPtr = wasm.mk_last_blob_ptr();
-  const blobLen = wasm.mk_last_blob_len();
-  const json = textDecoder.decode(new Uint8Array(wasm.memory.buffer, blobPtr, blobLen));
+  if (!res.ok) return res;
+  const json = textDecoder.decode(res.value.bytes);
   try {
     return ok(JSON.parse(json) as RustMeshOpPacketResponse);
   } catch (cause) {

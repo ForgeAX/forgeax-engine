@@ -38,10 +38,6 @@ prepareWaterRiverBake 从 completed current GPU capture 派生普通 Pack recipe
 
 获准把复制 author source 适配到不同 SDK 时，保留不可变原件，在 active asset root 外工作。更新真实 dependency/API，用包管理器重建 lock，对目标 SDK compile/cook，再导出导入验证过的 source closure/identity/provenance。locked-version 拒绝不证明无法适配，只改版本标签或 clone GUID 不算迁移。
 
-## 收集的 pipeline recipe
-
-version1 recipe 经 build root pipelineLibrary/backgroundPipelineLibrary 输入。DevKit cook 时拥有 compute entry projection、精确 content dedup（含已投影输入），保留首次顺序、重排 dependency index、原 source alias。startup overlap 仅从 background 移除，同时移除剩余 recipe/alias 不用的 startup-owned deps 并重写 index，无关 unused row 保留。不能加 game-side identity/cache owner，不能按 label 丢不同 state variant。这是机器无关准备，最终 native compilation 仍归 target device。见[收集契约](../../packages/devkit/README.md#collect-and-prepare-gameplay-pipelines)。
-
 ## View Pack 参数
 
 View 参数请求编辑所选 Pack parameters array。从 Inspector → Expose 开始，取得 project、exact target、source、reflected type、current value、resolved apply path。无选字段时 Pack panel 的 Add parameter with Agent 提供 source context。forgeax project engine status --root <project> --json 解析选定 Engine，用该安装；另一 CLI schema 可能不同。支持情况以当前实现/命令结果为准，设计提案或可见控件不证明支持。
@@ -90,7 +86,7 @@ VolumetricCloudLayer 使用加载的 cloud-material、可选 cloud-material-inst
 
 ## 光照资产路线
 
-1. 通过已有 render ECS schema 创作 RectAreaLight/LightProbe。
+1. 通过已有 render ECS schema 创作 RectAreaLight。
 2. SpotLight.iesProfile 绑 build-time cooked IesProfileAsset；SpotLight.cookie/RectAreaLight.sourceTexture 绑普通 TextureAsset。每 handle 一个共享 light-texture slice；未压缩 source CPU 投影，BC/ETC2/ASTC KTX2 在启用匹配压缩 feature 时从 level0 GPU 重采样；rollDeg 仅方向。
 3. inspect 读 subject/execution/lifecycle/lastKnownGood/sourceKey，再 owner rebuild/cold-cook。
 
@@ -164,6 +160,7 @@ readiness 属于 Host。before-consume 在 load 前注册全部 importer/cooker�
 | 序列化/cook output kind | 已注册 AssetOutputProducerRegistry producer |
 | 重建 | Vite/CLI producer lifecycle |
 | runtime load | 已有 Catalog+assets.load，content 用 assets.read(handle) |
+已加载的 SceneAsset 即预制体：`assets.instantiate(scene, world)` 生成一个实例并返回其根，`world.set(root, Transform, ...)` 放置它，`worldDespawnScene(world, root)` 回收它（[Scene README](../../packages/scene/README.md#spawning-authored-prefabs-during-play)）。
 | 启动后 admit/generate | App runtimePacks/Import RuntimePackProducer，见 [runtime contract](../../packages/import/README.md#runtime-pack-production-and-durable-content) |
 | 准备 JS/TS | preparePackProgram 解析封存 JS，不执行/转换；devkit/plugin-build prepareRuntimePackProgram 转 TS 保留 source |
 | 保留继承 | resolvePackParameterInheritance 后 prepareRuntimePackAnchor，effective values 转 default，instance 同 anchor+稀疏值 |

@@ -1,4 +1,5 @@
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
+import { halfFloat } from '@forgeax/engine-math';
 import {
   Camera,
   LineCapValue,
@@ -10,15 +11,6 @@ import {
   Points,
 } from '@forgeax/engine-render';
 import {
-  addTypedOutputTransformPass,
-  addTypedScenePass,
-  createRenderPipelineTarget,
-  importRenderPipelineSurface,
-  type RenderPipeline,
-} from '@forgeax/engine-render/authoring';
-import type { Buffer, RhiDevice } from '@forgeax/engine-rhi';
-import {
-  attachRecorder,
   buildFrameModel,
   decodeBufferRecords,
   decodeTape,
@@ -27,13 +19,14 @@ import {
   replayDeviceRequest,
   tapeDigest,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { type MaterialAsset, type MeshAsset, ok } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { constructRuntimeRendererHost } from '../renderer-host';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { compactTape } from './compact-tape.fixture';
 import threePixels from './continuous-lines-three.json';
 import { testAssets } from './helpers/runtime-assets';
@@ -71,56 +64,10 @@ export async function verifyContinuousLines(options: {
     }),
   };
   const recorder = attachRecorder(webgpu).unwrap();
-  const copies: Array<{ buffer: Buffer; device: RhiDevice }> = [];
-  let observe = false;
-  const stride = Math.ceil((width * 4) / 256) * 256;
-  const pipeline: RenderPipeline = {
-    build({ graph }, topology) {
-      const color = createRenderPipelineTarget(graph, 'continuous-lines-color', {
-        format: 'rgba8unorm',
-        size: 'surface',
-        usage: 0x15,
-      }).unwrap();
-      const depth = createRenderPipelineTarget(graph, 'continuous-lines-depth', {
-        format: 'depth32float-stencil8',
-        size: 'surface',
-      }).unwrap();
-      const scene = addTypedScenePass(graph, {
-        name: 'continuous-lines',
-        color,
-        depth,
-        selector: { LightMode: ['Forward'] },
-        colorClearValues: [[0, 0, 0, 1]],
-      });
-      if (!scene.ok) return scene;
-      const copied = graph.addCopyPass('continuous-lines-readback', {
-        accesses: [{ resource: color.view, usage: 'copy-src' }],
-        encode({ encoder, frame, resources }) {
-          if (!observe) return;
-          const buffer = frame.runtime.device
-            .createBuffer({ size: stride * height, usage: 9 })
-            .unwrap();
-          encoder.copyTextureToBuffer(
-            { texture: resources.texture(color.texture).unwrap() },
-            { buffer, bytesPerRow: stride, rowsPerImage: height },
-            { width, height, depthOrArrayLayers: 1 },
-          );
-          copies.push({ buffer, device: frame.runtime.device });
-        },
-      });
-      if (!copied.ok) return copied;
-      const display = importRenderPipelineSurface(graph, topology).unwrap();
-      return addTypedOutputTransformPass(graph, color, display.storage, {
-        outputOnly: true,
-        dither: false,
-      });
-    },
-  };
   const host = renderValue(
     await constructRuntimeRendererHost(
       canvas,
       {
-        pipeline,
         rhi: recorder.backend.rhi,
         rhiInstrumentation: {
           resolveSurfaceDevice: (device) =>
@@ -155,6 +102,7 @@ export async function verifyContinuousLines(options: {
             antialias: 0,
             bloom: 0,
             tonemap: 0,
+            clearColor: [0, 0, 0, 1],
           },
         },
       )
@@ -236,26 +184,29 @@ export async function verifyContinuousLines(options: {
     spawn([280, 80, 4, 280, 110, 0, 300, 110, 0], 'line-strip', [1, 1, 1, 1]);
     const lease = renderValue(renderer.attach(world));
     let frames = 0;
-    const draw = async () => {
+    const draw = async (observeDomains?: readonly ('linear-hdr' | 'final-display')[]) => {
       world.update(1 / 60).unwrap();
       propagateTransforms(world).unwrap();
-      const receipt = await drawReadyFrame(renderer, { source: lease, geometryLane: 'direct' });
+      const receipt = await drawReadyFrame(
+        renderer,
+        { source: lease, geometryLane: 'direct' },
+        observeDomains,
+      );
       renderValue(await receipt.completed);
       frames++;
       await new Promise((resolve) => setTimeout(resolve, 0));
+      return receipt;
     };
     for (let i = 0; i < 60; i++) {
       await draw();
     }
     type Pixel = (x: number, y: number) => number[];
     const capture = async (name: string, draws: number, check: (pixel: Pixel) => void) => {
-      observe = true;
       const pending = recorder.captureFrame();
       (await recorder.frameBoundary()).unwrap();
-      await draw();
+      const receipt = await draw(['linear-hdr']);
       (await recorder.frameBoundary()).unwrap();
       const encoded = (await pending).unwrap();
-      observe = false;
       await options.save(`${name}.rhitape`, compactTape(encoded).bytes);
       const tape = decodeTape(encoded.bytes).unwrap();
       const model = buildFrameModel(tape);
@@ -265,19 +216,27 @@ export async function verifyContinuousLines(options: {
       if (!work?.attachments) throw new Error('line draw attachments absent');
       const colorId = work.attachments.colorViewHandleIds[0];
       if (colorId === undefined) throw new Error('line color absent');
-      const copy = copies.shift();
-      if (!copy) throw new Error('live readback absent');
-      const mapped = (await copy.buffer.mapAsync(1)).unwrap();
-      const bytes = new Uint8Array(mapped.getMappedRange().unwrap());
-      const live = new Uint8Array(width * height * 4);
+      const obs = renderValue(
+        await renderer.observe(receipt, { include: ['linear-hdr'] }),
+      ).observations?.find((o) => o.domain === 'linear-hdr');
+      if (!obs) throw new Error('live readback absent');
+      const obsStride = obs.metadata.bytesPerRow;
+      const rowBytes = width * 8;
+      const live = new Uint8Array(width * height * 8);
       for (let row = 0; row < height; row++)
-        live.set(bytes.subarray(row * stride, row * stride + width * 4), row * width * 4);
-      mapped.unmap();
-      copy.device.destroyBuffer(copy.buffer).unwrap();
+        live.set(obs.bytes.subarray(row * obsStride, row * obsStride + rowBytes), row * rowBytes);
+      const liveU16 = new Uint16Array(live.buffer, live.byteOffset, live.byteLength / 2);
       await options.save(`${name}.rgba`, live);
-      const pixel: Pixel = (x, y) => [
-        ...live.slice(((height - 1 - y) * width + x) * 4, ((height - 1 - y) * width + x) * 4 + 3),
-      ];
+      const toByte = (h: number) =>
+        Math.round(Math.min(1, Math.max(0, halfFloat.f16ToF32(h))) * 255);
+      const pixel: Pixel = (x, y) => {
+        const base = ((height - 1 - y) * width + x) * 4;
+        return [
+          toByte(liveU16[base] ?? 0),
+          toByte(liveU16[base + 1] ?? 0),
+          toByte(liveU16[base + 2] ?? 0),
+        ];
+      };
       check(pixel);
       // The replayed per-draw view UBO is the shader's actual style input.
       const styles: Array<{
@@ -662,7 +621,6 @@ export async function verifyContinuousLines(options: {
     throw error;
   } finally {
     try {
-      for (const copy of copies) copy.device.destroyBuffer(copy.buffer).unwrap();
       renderValue(await renderer.dispose());
     } finally {
       surface?.destroy();

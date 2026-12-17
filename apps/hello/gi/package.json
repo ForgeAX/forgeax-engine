@@ -10,9 +10,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "test:materials": "node --test scripts/__tests__/gi-materials.test.mjs",
-    "smoke": "node scripts/smoke-dawn.mjs",
-    "reference": "node scripts/reference.mjs",
-    "coverage": "node scripts/coverage.mjs"
+    "smoke": "node scripts/smoke-dawn.mjs"
   },
   "forgeax": {
     "smokeInvocation": "pnpm --filter @forgeax/hello-gi smoke",
@@ -59,17 +57,14 @@
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
-    "@forgeax/engine-rhi-wgpu-native": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@types/node": "^25.8.0",
     "@webgpu/types": "^0.1.74",
     "pngjs": "^7.0.0",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*"
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

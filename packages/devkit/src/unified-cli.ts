@@ -319,8 +319,8 @@ export async function runUnifiedCli(
       effectiveSchema?.properties?.root === undefined
         ? positional
         : { ...positional, root: positional.root ?? resolve(parsed.root) };
-    const rawArgs: unknown = parsed.input ?? namedArgs;
-    const args = parsed.input === undefined ? coerceNamedArgs(namedArgs, effectiveSchema) : rawArgs;
+    const args =
+      parsed.input === undefined ? coerceNamedArgs(namedArgs, effectiveSchema) : parsed.input;
     // Global output policy reaches only owners that declare it, including --input calls.
     if (
       effectiveSchema?.properties?.json !== undefined &&

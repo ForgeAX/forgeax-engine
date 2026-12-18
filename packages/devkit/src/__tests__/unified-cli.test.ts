@@ -48,6 +48,17 @@ async function fixtureRoot(): Promise<string> {
 }
 
 describe('unified CLI', () => {
+  it('validates explicit JSON null instead of treating it as omitted input', async () => {
+    const root = await fixtureRoot();
+    const argv = ['asset', 'list', '--root', root, '--json'];
+    expect(await runUnifiedCli([...argv, '--input', 'null'])).toMatchObject({
+      ok: false,
+      error: { code: 'cli-parse-error' },
+    });
+    expect((await runUnifiedCli([...argv, '--input', '{}'])).ok).toBe(true);
+    expect((await runUnifiedCli(argv)).ok).toBe(true);
+  });
+
   it('keeps View startup out of the built-in Engine command surface', async () => {
     const root = await fixtureRoot();
     const help = await runUnifiedCli(['help', '--tree', '--root', root, '--json']);

@@ -8,9 +8,9 @@ import {
   AnimationTargetId,
   AnimationTargets,
   bindAnimationTargets,
-  defineAnimationGraph,
   deriveAnimationTargetId,
   isAnimationTargetId,
+  sampleChannel,
 } from '../index';
 
 expectTypeOf(deriveAnimationTargetId).parameter(0).toEqualTypeOf<readonly string[]>();
@@ -19,7 +19,7 @@ expectTypeOf(AnimationTargetId).toBeObject();
 expectTypeOf(AnimatedBy).toBeObject();
 expectTypeOf(AnimationTargets).toBeObject();
 expectTypeOf(AnimationPlayer).toBeObject();
-expectTypeOf(defineAnimationGraph).toBeFunction();
+expectTypeOf(sampleChannel).toBeFunction();
 expectTypeOf<BindAnimationTargetsErrorCode>().toEqualTypeOf<
   | 'animation-target-player-invalid'
   | 'animation-target-invalid'

@@ -1,5 +1,5 @@
-// Exact binary payload encoders for FXP1 commands and FXPQ queries,
-// aligned 1:1 byte-for-byte with packages/native-runtime/rust/src/physics/{wire,shapes3d,soft3d,world3d,queries3d,world2d}.rs.
+// Exact binary payload encoders for 3D FXP1 commands and FXPQ queries,
+// aligned 1:1 byte-for-byte with packages/native-runtime/rust/src/physics/{wire,shapes3d,soft3d,world3d,queries3d}.rs.
 
 import { FXP1_OP, FXPQ_OP, type Fxp1StreamEncoder } from '../fxp1-binary.js';
 import type { NativePhysicsWorldConfig } from '../fxp1-host.js';
@@ -105,54 +105,37 @@ function putShapeHeader(enc: Fxp1StreamEncoder, tag: number, flags = 0): void {
   enc.putU16(0);
 }
 
-function encodeMeshVerticesAsVec3(enc: Fxp1StreamEncoder, verts: Float32Array, dim: 2 | 3): number {
-  if (dim === 2 && verts.length % 2 === 0 && verts.length % 3 !== 0) {
-    const count = verts.length / 2;
-    for (let i = 0; i < count; i++) {
-      enc.putF32x3(verts[i * 2] as number, verts[i * 2 + 1] as number, 0);
-    }
-    return count;
-  }
+function encodeMeshVerticesAsVec3(enc: Fxp1StreamEncoder, verts: Float32Array): number {
   const count = Math.floor(verts.length / 3);
   enc.putRawF32Elements(verts, count * 3);
   return count;
 }
 
-function meshVertexCountForDim(vertices: Float32Array, dim: 2 | 3): number {
-  if (dim === 2 && vertices.length % 2 === 0 && vertices.length % 3 !== 0) {
-    return vertices.length / 2;
-  }
+function meshVertexCountForDim(vertices: Float32Array): number {
   return Math.floor(vertices.length / 3);
 }
 
 function encodeGridOrCompoundShapePayload(
   enc: Fxp1StreamEncoder,
   shape: Fxp1AnyShape,
-  dim: 2 | 3,
+  dim: 3,
 ): void {
   if (shape.type === 'shared') return;
   switch (shape.type) {
     case Fxp1ShapeType.HeightField: {
       const s = shape as Fxp1Heightfield;
       putShapeHeader(enc, WIRE_SHAPE.HEIGHTFIELD, 0);
-      if (dim === 2 || s.is2D) {
-        enc.putU32(s.heights.length >>> 0);
-        enc.putU32(1);
-        enc.putF32x3(s.scale.x, s.scale.y, 1);
-        enc.putRawF32Elements(s.heights, s.heights.length);
-      } else {
-        const matRows = (s.nrows + 1) >>> 0;
-        const matCols = (s.ncols + 1) >>> 0;
-        enc.putU32(matRows);
-        enc.putU32(matCols);
-        enc.putF32x3(s.scale.x, s.scale.y, s.scale.z);
-        enc.putRawF32Elements(s.heights, matRows * matCols);
-      }
+      const matRows = (s.nrows + 1) >>> 0;
+      const matCols = (s.ncols + 1) >>> 0;
+      enc.putU32(matRows);
+      enc.putU32(matCols);
+      enc.putF32x3(s.scale.x, s.scale.y, s.scale.z);
+      enc.putRawF32Elements(s.heights, matRows * matCols);
       return;
     }
     case Fxp1ShapeType.Voxels: {
       const s = shape as Fxp1Voxels;
-      const vz = dim === 2 ? 1 : s.voxelSize.z || 1;
+      const vz = s.voxelSize.z || 1;
       if (s.regions && s.regions.length >= 6) {
         const rcount = Math.floor(s.regions.length / 6);
         putShapeHeader(enc, WIRE_SHAPE.VOXELS_REGIONS, 0);
@@ -188,35 +171,31 @@ function encodeGridOrCompoundShapePayload(
   }
 }
 
-function encodeMeshOrPolyShapePayload(
-  enc: Fxp1StreamEncoder,
-  shape: Fxp1AnyShape,
-  dim: 2 | 3,
-): void {
+function encodeMeshOrPolyShapePayload(enc: Fxp1StreamEncoder, shape: Fxp1AnyShape, dim: 3): void {
   if (shape.type === 'shared') return;
   switch (shape.type) {
     case Fxp1ShapeType.ConvexPolyhedron: {
       const s = shape as Fxp1ConvexPolyhedron;
       putShapeHeader(enc, WIRE_SHAPE.CONVEX_HULL, 0);
-      enc.putU32(meshVertexCountForDim(s.vertices, dim) >>> 0);
-      encodeMeshVerticesAsVec3(enc, s.vertices, dim);
+      enc.putU32(meshVertexCountForDim(s.vertices) >>> 0);
+      encodeMeshVerticesAsVec3(enc, s.vertices);
       return;
     }
     case Fxp1ShapeType.RoundConvexPolyhedron: {
       const s = shape as Fxp1RoundConvexPolyhedron;
       putShapeHeader(enc, WIRE_SHAPE.CONVEX_HULL, 1);
-      enc.putU32(meshVertexCountForDim(s.vertices, dim) >>> 0);
+      enc.putU32(meshVertexCountForDim(s.vertices) >>> 0);
       enc.putF32(s.borderRadius);
-      encodeMeshVerticesAsVec3(enc, s.vertices, dim);
+      encodeMeshVerticesAsVec3(enc, s.vertices);
       return;
     }
     case Fxp1ShapeType.TriMesh: {
       const s = shape as Fxp1TriMesh;
       const tcount = Math.floor(s.indices.length / 3);
       putShapeHeader(enc, WIRE_SHAPE.TRIMESH, s.flags & 0x7f);
-      enc.putU32(meshVertexCountForDim(s.vertices, dim) >>> 0);
+      enc.putU32(meshVertexCountForDim(s.vertices) >>> 0);
       enc.putU32(tcount >>> 0);
-      encodeMeshVerticesAsVec3(enc, s.vertices, dim);
+      encodeMeshVerticesAsVec3(enc, s.vertices);
       enc.putRawU32Elements(s.indices, tcount * 3);
       return;
     }
@@ -266,11 +245,7 @@ function encodeMeshOrPolyShapePayload(
   }
 }
 
-export function encodeShapePayload(
-  enc: Fxp1StreamEncoder,
-  shape: Fxp1AnyShape,
-  dim: 2 | 3 = 3,
-): void {
+export function encodeShapePayload(enc: Fxp1StreamEncoder, shape: Fxp1AnyShape, dim: 3 = 3): void {
   if (shape.type === 'shared') {
     putShapeHeader(enc, WIRE_SHAPE.BALL, 0);
     enc.putF32(0.5);
@@ -280,7 +255,7 @@ export function encodeShapePayload(
     case Fxp1ShapeType.Cuboid: {
       const s = shape as Fxp1Cuboid;
       putShapeHeader(enc, WIRE_SHAPE.CUBOID, 0);
-      enc.putF32x3(s.halfExtents.x, s.halfExtents.y, dim === 2 ? 0.5 : s.halfExtents.z);
+      enc.putF32x3(s.halfExtents.x, s.halfExtents.y, s.halfExtents.z);
       return;
     }
     case Fxp1ShapeType.Ball: {
@@ -313,7 +288,7 @@ export function encodeShapePayload(
     case Fxp1ShapeType.RoundCuboid: {
       const s = shape as Fxp1RoundCuboid;
       putShapeHeader(enc, WIRE_SHAPE.ROUND_CUBOID, 0);
-      enc.putF32x3(s.halfExtents.x, s.halfExtents.y, dim === 2 ? 0.5 : s.halfExtents.z);
+      enc.putF32x3(s.halfExtents.x, s.halfExtents.y, s.halfExtents.z);
       enc.putF32(s.borderRadius);
       return;
     }
@@ -506,7 +481,7 @@ export function encodeUpsertSharedGeometry(
   enc: Fxp1StreamEncoder,
   geometryHandle: number,
   shape: Fxp1AnyShape,
-  dim: 2 | 3 = 3,
+  dim: 3 = 3,
 ): void {
   const hdr = enc.beginRecord(FXP1_OP.UPSERT_SHARED_GEOMETRY);
   enc.putU32(geometryHandle >>> 0);
@@ -563,7 +538,7 @@ export function encodeUpsertCollider(
   colliderHandle: number,
   parentBodyHandle: number | undefined,
   desc: Fxp1ColliderDesc,
-  dim: 2 | 3 = 3,
+  dim: 3 = 3,
 ): void {
   const hdr = enc.beginRecord(FXP1_OP.UPSERT_COLLIDER);
   enc.putU32(colliderHandle >>> 0);
@@ -590,7 +565,7 @@ export function encodeUpsertCollider(
   enc.putF32x4(q.x, q.y, q.z, q.w);
   if (useShared) {
     const sh = desc.shape as Fxp1SharedShape;
-    enc.putF32x3(sh.scale.x, sh.scale.y, dim === 2 ? 1 : sh.scale.z);
+    enc.putF32x3(sh.scale.x, sh.scale.y, sh.scale.z);
   } else {
     enc.putF32x3(1, 1, 1);
   }
@@ -1299,7 +1274,7 @@ export function encodeQueryCastShape(
   shape: Fxp1AnyShape,
   maxDist: number,
   stopAtPenetration: boolean,
-  dim: 2 | 3,
+  dim: 3,
   rapierFilterFlags?: number,
   filterGroups?: number,
   excludeBodyHandles?: readonly number[],
@@ -1321,7 +1296,7 @@ export function encodeQueryOverlapShape(
   pos: Fxp1Vec3,
   rot: Fxp1Quat,
   shape: Fxp1AnyShape,
-  dim: 2 | 3,
+  dim: 3,
   rapierFilterFlags?: number,
   filterGroups?: number,
   excludeBodyHandles?: readonly number[],

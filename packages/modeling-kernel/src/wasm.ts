@@ -93,9 +93,8 @@ export function loadModelingKernel(): Promise<ModelingKernelWasmExports> {
 
 /** Resolve the bundled `modeling_kernel.wasm` (full tier) URL relative to this module. */
 export function modelingKernelWasmUrl(): URL {
-  const rel =
-    import.meta.url.endsWith('/src/wasm.ts') || import.meta.url.endsWith('/src/index.ts')
-      ? '../dist/modeling_kernel.wasm'
-      : './modeling_kernel.wasm';
-  return new URL(rel, import.meta.url);
+  if (import.meta.url.endsWith('/src/wasm.ts') || import.meta.url.endsWith('/src/index.ts')) {
+    return new URL('../dist/modeling_kernel.wasm', import.meta.url);
+  }
+  return new URL('./modeling_kernel.wasm', import.meta.url);
 }

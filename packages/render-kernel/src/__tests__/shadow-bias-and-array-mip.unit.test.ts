@@ -1,3 +1,4 @@
+import { resolveTextureUploadConfig } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import type { KernelOwnedAssetApi } from '../contract.js';
 import { TEXTURE_FORMAT_RGBA8_UNORM, TEXTURE_FORMAT_RGBA8_UNORM_SRGB } from '../dynamic-texture.js';
@@ -6,7 +7,6 @@ import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import type { TextureId } from '../handles.js';
 import { WGSL_KERNEL_4BGL_PBR, WGSL_KERNEL_UI_OVERLAY } from '../pipeline/shaders.js';
 import { KERNEL_WGSL_PBR_BRDF, kernelPbrLighting } from '../pipeline/shared-shaders.js';
-import { resolveTextureUploadConfig } from '../pipeline/standard-renderer-helpers.js';
 import { LIGHT_RECORD_WORDS, SCENE_DELTA_HEADER_BYTES, SceneDeltaWriter } from '../scene-delta.js';
 
 function decodePackedShadowExtra(

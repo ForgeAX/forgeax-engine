@@ -1,7 +1,7 @@
 // Evidence entry exports the same bundled identities consumed by the ordinary scene.
 
 export { createPrograms } from 'virtual:forgeax/plugin-programs/engine';
-export { AnimationPlayer, animationPlugin, AnimationPlayback, AnimationGraphEvaluation, SkeletalMotionRestore, SkeletalMotionCapture, SkeletalMotionPrepare, SkeletalMotionCompose } from '@forgeax/engine/animation';
+export { AnimationPlayer, animationPlugin, AnimationPlayback, SkeletalMotionRestore, SkeletalMotionCapture, SkeletalMotionPrepare, SkeletalMotionCompose } from '@forgeax/engine/animation';
 export { skeletalMotionPlugin } from '@forgeax/engine/animation/skeletal-motion';
 export { createApp } from '@forgeax/engine/app';
 export { FixedUpdate, Update, World, defineSystem } from '@forgeax/engine/ecs';

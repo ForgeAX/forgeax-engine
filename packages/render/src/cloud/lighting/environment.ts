@@ -1,8 +1,9 @@
-import { groundSolarTransmittance } from '../../environment/ground-solar';
-import { CloudLayerInvalidParameterError } from '../../errors/cloud';
-import type { AtmosphereParameters } from '../../extract/environment';
-import type { SkylightSnapshot } from '../../render-system-extract';
+import { CloudLayerInvalidParameterError } from '@forgeax/engine-render-kernel';
 import type { CloudRgb } from '../contracts';
+import {
+  type AtmosphereOptics as AtmosphereParameters,
+  groundSolarTransmittance,
+} from './ground-solar';
 
 export const CLOUD_ATMOSPHERE_TARGETS = {
   transmittance: 'cloud-atmosphere-transmittance',
@@ -16,15 +17,18 @@ export interface CloudLightingEnvironment {
   readonly skySource: 'none' | 'atmosphere' | 'skylight' | 'unavailable-image';
 }
 
+interface SkylightLuminanceInput {
+  readonly equirectHandle?: number | undefined;
+  readonly color: ArrayLike<number>;
+  readonly groundColor?: readonly number[] | undefined;
+  readonly ambientIrradiance?: readonly number[] | undefined;
+  readonly intensity: number;
+}
+
 /** Project the already selected environment, never choose a second atmosphere. */
 export function selectCloudLightingEnvironment(
   atmosphereAvailable: boolean,
-  sky:
-    | Pick<
-        SkylightSnapshot,
-        'equirectHandle' | 'color' | 'groundColor' | 'ambientIrradiance' | 'intensity'
-      >
-    | undefined,
+  sky: SkylightLuminanceInput | undefined,
   solar?: {
     readonly atmosphere: AtmosphereParameters;
     readonly directionToLight: ArrayLike<number>;
@@ -47,7 +51,7 @@ export function selectCloudLightingEnvironment(
   if (!sky) return { atmosphereAvailable: false, skyLuminance: [0, 0, 0], skySource: 'none' };
   if ((sky.equirectHandle ?? 0) > 0)
     return { atmosphereAvailable: false, skyLuminance: [0, 0, 0], skySource: 'unavailable-image' };
-  const hemisphere = sky.groundColor?.some((value) => value !== 0) ?? false;
+  const hemisphere = sky.groundColor?.some((value: number) => value !== 0) ?? false;
   const luminance = [0, 1, 2].map((index) => {
     const color = sky.color[index] ?? 0;
     const ground = sky.groundColor?.[index] ?? 0;

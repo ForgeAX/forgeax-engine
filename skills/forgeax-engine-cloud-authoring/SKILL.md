@@ -9,11 +9,9 @@ description: Author and verify ForgeAX volumetric cloud texture sets. Use when m
 
 ## Choose the route
 
-This guide changes cloud shape and coverage through a four-texture set. To mount an
-existing cloud layer, adjust lighting, wind or shadows, or use the starter material, see
-[Render Pipeline: Volumetric clouds](../forgeax-engine-render-pipeline/SKILL.md#volumetric-clouds).
-If an unmodified set shows the same rendering defect under identical controls, inspect a
-real frame with [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md).
+For ready-to-use volumetric clouds without authoring textures or custom WGSL, use the built-in `EngineContent.clouds` material (`M_SimpleVolumetricCloud` equivalent) and presets (`cumulus`, `stratocumulus`, `overcast`, `wispy`) documented in [Render Pipeline: Volumetric clouds](../forgeax-engine-render-pipeline/SKILL.md#volumetric-clouds).
+
+Use this guide when matching a sky reference through a custom four-texture sampled cloud set. If an unmodified set shows the same rendering defect under identical controls, inspect a real frame with [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md).
 
 A sampled cloud program consumes four texture slots: layout pattern, regional mask,
 height profile, and 3D body noise. For slot wiring details, see

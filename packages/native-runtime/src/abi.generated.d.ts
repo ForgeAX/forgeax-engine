@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x4d4a8effa05d276a
+// ABI_HASH: 0x9d76287b6b2fa7f7
 
 export interface ForgeaxNativeCAbiHost {
   readonly abiVersion: number;
@@ -139,6 +139,8 @@ export interface ForgeaxNativeCAbiHost {
     offset: number,
     size: number,
   ) => Uint8Array;
+  readonly kernelBeginReadBuffer?: (kernel: bigint, bufId: number, size: number) => number;
+  readonly kernelPollReadBuffer?: (kernel: bigint, ticketId: number) => Uint8Array;
   readonly kernelReadbackTicket?: (kernel: bigint, ticketId: number) => Uint8Array;
   readonly kernelFlush?: (kernel: bigint) => void;
   readonly kernelTrimPoolTextures?: (kernel: bigint) => bigint;
@@ -284,4 +286,5 @@ export interface ForgeaxNativeCAbiHost {
   readonly physicsSnapshot: (world: bigint) => Uint8Array;
   readonly physicsRestore: (world: bigint, bytes: Uint8Array) => boolean;
   readonly physicsCapabilitiesJson: (world: bigint) => string;
+  readonly nagaCallJson: (requestJson: string) => string;
 }

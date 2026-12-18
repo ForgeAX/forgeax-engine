@@ -1,4 +1,5 @@
-import { type Angles, type JointSpec, type Model, recipes, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Angles, type JointSpec, type Model, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { localGear, localHydraulicCylinder, localRack } from '../local-hardware.ts';
 import { carFormFrames, rotation } from './pose.ts';
 import { MECH } from './proportions.ts';
 
@@ -156,9 +157,8 @@ const FIXED = new Map<number, number>();
 function fixedLength(bore: number): number {
   let k = FIXED.get(bore);
   if (k === undefined) {
-    const r = recipes.hydraulicCylinder({ bore, rod: bore * 0.55, stroke: bore * 2, extension: 0, name: 'probe' });
-    if (!r.ok) throw r.error;
-    k = (r.value.dimensions.pinToPin as number) - bore * 2;
+    const r = localHydraulicCylinder({ bore, rod: bore * 0.55, stroke: bore * 2, extension: 0, name: 'probe' });
+    k = (r.dimensions.pinToPin as number) - bore * 2;
     FIXED.set(bore, k);
   }
   return k;
@@ -202,10 +202,9 @@ export function cylinder(m: Model, name: string, carrier: string, driven: string
   if (size === undefined) throw new Error(`${name}: no cylinder fits pins ${span.dMin.toFixed(3)}..${span.dMax.toFixed(3)} m apart`);
   const d0 = norm(sub(eye, base));
   const closed = fixedLength(size.bore) + size.stroke;
-  const c = recipes.hydraulicCylinder({ bore: size.bore, rod: size.bore * 0.55, stroke: size.stroke, extension: (d0 - closed) / size.stroke, segments: 16, name });
-  if (!c.ok) throw c.error;
-  m.append(c.value.model, { tag: name });
-  m.translate(sel.tag(name), scale(c.value.anchors.baseEye as V3, -1) as [number, number, number]);
+  const c = localHydraulicCylinder({ bore: size.bore, rod: size.bore * 0.55, stroke: size.stroke, extension: (d0 - closed) / size.stroke, segments: 16, name });
+  m.append(c.model, { tag: name });
+  m.translate(sel.tag(name), scale(c.anchors.baseEye as V3, -1) as [number, number, number]);
   const y = unit(sub(eye, base));
   orient(m, sel.tag(name), y, across(pinAxis, y), base);
   m.tag(sel.tag(name).and(sel.createdBy(`${name}-barrel`).or(sel.createdBy(`${name}-eye`))), `s7:${name}-barrel`);
@@ -248,11 +247,8 @@ const GEAR = { module: 0.0025, wheel: 30, pinion: 12, width: 0.02, backlash: 0.0
 export function gearPair(m: Model, name: string, carrier: string, driven: string, axis: V3, center: V3, toward: V3, travel: number): { link: GearLink; joints: JointSpec[] } {
   const a = unit(axis);
   const dir = across(toward, a);
-  const part = (teeth: number, label: string) => {
-    const g = recipes.gear({ module: GEAR.module, teeth, width: GEAR.width, bore: 0.012, chamfer: 0, flankSegments: 2, name: label });
-    if (!g.ok) throw g.error;
-    return g.value;
-  };
+  const part = (teeth: number, label: string) =>
+    localGear({ module: GEAR.module, teeth, width: GEAR.width, bore: 0.012, name: label });
   const wheel = part(GEAR.wheel, `gear-${name}`);
   const pinion = part(GEAR.pinion, `pinion-${name}`);
   const distance = (wheel.dimensions.pitchRadius as number) + (pinion.dimensions.pitchRadius as number) + GEAR.backlash;
@@ -316,20 +312,18 @@ export function rackPinion(m: Model, name: string, carrier: string, driven: stri
   const x = unit(axis);
   const y = across(up, x);
   const z = cross(x, y);
-  const pinion = recipes.gear({ module: RACK.module, teeth: RACK.pinion, width: RACK.width, bore: 0.008, chamfer: 0, flankSegments: 2, name: `pinion-${name}` });
-  if (!pinion.ok) throw pinion.error;
-  const r = pinion.value.dimensions.pitchRadius as number;
+  const pinion = localGear({ module: RACK.module, teeth: RACK.pinion, width: RACK.width, bore: 0.008, name: `pinion-${name}` });
+  const r = pinion.dimensions.pitchRadius as number;
   const pitch = Math.PI * RACK.module;
   const teeth = Math.ceil((Math.abs(travel) + 4 * pitch) / pitch) + 2;
-  const rack = recipes.rack({ module: RACK.module, teeth, width: RACK.width, chamfer: 0, name: `rack-${name}` });
-  if (!rack.ok) throw rack.error;
+  const rack = localRack({ module: RACK.module, teeth, width: RACK.width, name: `rack-${name}` });
   // Rack frame: +X along the slide, +Y toward the pinion; the pinion starts over the gap after tooth 1.
   const gap = 1.5 * pitch;
   const center = add(start, scale(y, r));
-  m.append(rack.value.model, { tag: `s7:rack-${name}` });
+  m.append(rack.model, { tag: `s7:rack-${name}` });
   m.translate(sel.tag(`s7:rack-${name}`), [-gap, 0, 0]);
   orient(m, sel.tag(`s7:rack-${name}`), y, z, start);
-  m.append(pinion.value.model, { tag: `s7:pinion-${name}` });
+  m.append(pinion.model, { tag: `s7:pinion-${name}` });
   m.rotate(sel.tag(`s7:pinion-${name}`), 'z', -90);
   orient(m, sel.tag(`s7:pinion-${name}`), y, z, center);
   const turn = (Math.abs(travel) / r) * (180 / Math.PI) + 1;

@@ -1,3 +1,15 @@
+import type {
+  KernelStandardMaterialInput,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  addForwardScreenShadowOpaquePass,
+  addOpaqueScenePass,
+  addTransparentScenePass,
+  addUnifiedDepthPrepass,
+  WGSL_FORWARD_DEPTH_PREPASS_MASKED,
+  WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   DRAW_FLAG_DYNAMIC_ONLY,
@@ -14,30 +26,16 @@ import { ok } from '../errors.js';
 import type { KernelGraphRasterPassDesc, KernelGraphTextureHandle } from '../graph/types.js';
 import type { ShaderProgramId } from '../handles.js';
 import {
-  WGSL_FORWARD_DEPTH_PREPASS_MASKED,
-  WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED,
-} from '../pipeline/forward-screen-shadow.js';
-import {
   WGSL_KERNEL_4BGL_PBR,
   WGSL_KERNEL_4BGL_PBR_OPAQUE,
   WGSL_KERNEL_4BGL_PBR_OPAQUE_SKINNED,
   WGSL_KERNEL_4BGL_PBR_SKINNED,
 } from '../pipeline/shaders.js';
 import {
-  addForwardScreenShadowOpaquePass,
-  addOpaqueScenePass,
-  addTransparentScenePass,
-  addUnifiedDepthPrepass,
-} from '../pipeline/standard-graph-passes.js';
-import {
   computeMaterialRenderStateBits,
   type MaterialPrograms,
   resolveMaterialShaderProgram,
 } from '../pipeline/standard-renderer-resources.js';
-import type {
-  KernelStandardMaterialInput,
-  KernelStandardPipelineFrame,
-} from '../pipeline/types.js';
 import {
   LAYOUT_FAMILY_SCENE_4BGL,
   PASS_TAG_DEPTH_PREPASS,

@@ -110,6 +110,8 @@ export interface ExecutionFrameInspection {
  */
 export interface ExecutionAssetCatalog {
   readonly url: string;
+  /** Optional pre-enumerated immutable catalog snapshot shared from the Host to avoid duplicate pack-index fetches. */
+  readonly entries?: readonly import('@forgeax/engine-types').CatalogEntry[];
   readonly expectedScope?: Pick<RuntimeAssetBinding, 'scopeId' | 'generation'>;
   /** Optional dev binding used by the Worker to lazy-import a missing pack. */
   readonly runtimeBinding?: RuntimeAssetBinding;
@@ -123,6 +125,16 @@ export type ExecutionRenderCapabilities = Pick<
 export type ExecutionRenderLimits = Readonly<{
   maxStorageBuffersPerShaderStage: number;
 }>;
+export type ExecutionRenderQualityLoss = 'compute' | 'storage-buffer' | 'rgba16float-renderable';
+/** Backend selection and fallback facts from the actually created Renderer host. */
+export interface ExecutionRenderBackendSelection {
+  readonly requested: 'auto' | 'webgpu' | 'webgl2';
+  readonly attempted: readonly ('webgpu' | 'webgl2')[];
+  readonly selected: RhiCaps['backendKind'];
+  readonly reason: string;
+  readonly fallbackReason?: string;
+  readonly qualityLoss?: readonly ExecutionRenderQualityLoss[];
+}
 
 export interface ExecutionReport {
   readonly schemaVersion: 4;
@@ -161,6 +173,8 @@ export interface ExecutionReport {
     /** Capabilities from the actual Render Worker device, not Host feature detection. */
     readonly capabilities?: ExecutionRenderCapabilities;
     readonly limits?: ExecutionRenderLimits;
+    /** Requested, attempted, selected backend and fallback/quality-loss facts from the created host. */
+    readonly backend?: ExecutionRenderBackendSelection;
     /** The most recent recoverable Renderer loss: the epoch it started and its serialized cause. */
     readonly lastLoss?: { readonly epoch: number; readonly cause: string };
   };
@@ -271,7 +285,7 @@ export type ExecutionGeometryObservationResult =
 /**
  * Detached pre-exposure scene color of one submitted frame. `bytes` are the
  * padded `rgba16float` rows of the `linear-hdr` observation domain (scene
- * color before exposure, tonemap and anti-aliasing). `barrelDistortion` is the
+ * color before exposure, tonemap and anti-aliasing). `displayMapping` is the
  * frame's display mapping; absent means the frame had no accepted camera.
  */
 export interface ExecutionHdrFrameObservation {
@@ -281,7 +295,7 @@ export interface ExecutionHdrFrameObservation {
   readonly bytesPerRow: number;
   readonly format: import('@forgeax/engine-types').TextureFormat;
   readonly bytes: Uint8Array;
-  readonly barrelDistortion?: import('@forgeax/engine-render').BarrelDistortionMapping;
+  readonly displayMapping?: import('@forgeax/engine-runtime/picking').SubmittedDisplayMapping;
 }
 
 export type ExecutionHdrObservationResult =

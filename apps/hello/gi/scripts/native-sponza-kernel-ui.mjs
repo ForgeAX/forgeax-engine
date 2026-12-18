@@ -5,8 +5,11 @@
 import { access, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import process from 'node:process';
-import { renderStartupCover, STARTUP_COVER_STYLES } from '@forgeax/engine-app';
 import { createBlitzUi } from '@forgeax/engine-ui-blitz';
+import {
+  renderSponzaStartupCover,
+  SPONZA_STARTUP_COVER_STYLES,
+} from './native-sponza-startup.mjs';
 
 const wasmUrl = new URL(
   './pkg/ui_blitz_bg.wasm',
@@ -55,7 +58,7 @@ async function loadSystemUiFont() {
 
 function buildSponzaHudHtml(startup) {
   const startupCss = startup
-    ? `${STARTUP_COVER_STYLES}
+    ? `${SPONZA_STARTUP_COVER_STYLES}
 #forgeax-loading{font-family:Preview}
 #forgeax-loading-fill{height:3px;transition:none}
 #forgeax-loading[data-entered]{display:none}
@@ -66,7 +69,7 @@ function buildSponzaHudHtml(startup) {
 @media(max-width:600px){#sponza-startup-stages{grid-template-columns:1fr}}`
     : '';
   const startupCover = startup
-    ? renderStartupCover('Sponza', undefined, 'Preparing graphics').replace(
+    ? renderSponzaStartupCover('Sponza', 'Preparing graphics').replace(
         '<div id="forgeax-loading-row">',
         '<div id="sponza-startup-stages"></div><div id="forgeax-loading-row">',
       )
@@ -272,7 +275,14 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
       fpsEl.textContent = `Render FPS ${state.fps.toFixed(1)} ${Math.round(state.maxGapMs)} ms max gap`;
     }
     if (statusEl) {
-      const giTag = state.mode === 'off' ? 'GI OFF' : hwrtActive ? 'HWRT + CSM' : 'SSGI + CSM';
+      const giTag =
+        state.mode === 'off'
+          ? hwrtActive
+            ? 'GI OFF + RT Shadow'
+            : 'GI OFF + CSM'
+          : hwrtActive
+            ? 'HWRT + RT Shadow'
+            : 'SSGI + CSM';
       const viewTag = state.debugView && state.debugView !== 'lit' ? ` · View ${state.debugView}` : '';
       const rhiTag = state.rhiCaptureStatus ? ` · ${state.rhiCaptureStatus}` : '';
       statusEl.textContent = `ForgeAX Sponza · ${giTag}${viewTag} · ${state.fps.toFixed(1)} FPS (${Math.round(state.maxGapMs)} ms max gap) · ${state.width}×${state.height} (TSR ${state.tsrPercent}%)${rhiTag} · V View · F12 RHI · F9 Case`;

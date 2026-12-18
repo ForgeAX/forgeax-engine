@@ -299,6 +299,7 @@ impl ElementCx<'_, '_> {
             let bounds = table
                 .cells
                 .iter()
+                .filter(|cell| !cell.is_caption)
                 .filter_map(|cell| cell_rect(cell.node_id))
                 .reduce(|a, b| a.union(b));
             (Size::new(gap.width, gap.height), bounds)
@@ -309,6 +310,9 @@ impl ElementCx<'_, '_> {
         let after = gutter - before;
 
         for cell in &table.cells {
+            if cell.is_caption {
+                continue;
+            }
             let no_colors = [None, None];
             let column = column_colors
                 .get(cell.column as usize)

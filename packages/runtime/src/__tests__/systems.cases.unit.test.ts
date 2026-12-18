@@ -35,7 +35,7 @@ afterEach(() => vi.restoreAllMocks());
 
   describe('AC-03 transparent-sort 4-mode constants reachable through barrel', () => {
     it('4 mode constants resolve to 0/1/2/3 through @forgeax/engine-runtime', async () => {
-      const runtime = await import('../../../render/src/systems/transparent-sort-config');
+      const runtime = await import('../../../render/src/systems/active-camera');
       expect(runtime.TRANSPARENT_SORT_MODE_LAYER_Z).toBe(0);
       expect(runtime.TRANSPARENT_SORT_MODE_LAYER_Y).toBe(1);
       expect(runtime.TRANSPARENT_SORT_MODE_LAYER_YZ).toBe(2);
@@ -43,7 +43,7 @@ afterEach(() => vi.restoreAllMocks());
     });
 
     it('setTransparentSortConfig accepts all 4 modes (VALID_MODES proxy: size 4)', async () => {
-      const runtime = await import('../../../render/src/systems/transparent-sort-config');
+      const runtime = await import('../../../render/src/systems/active-camera');
       for (const mode of [
         runtime.TRANSPARENT_SORT_MODE_LAYER_Z,
         runtime.TRANSPARENT_SORT_MODE_LAYER_Y,

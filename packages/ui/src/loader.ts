@@ -17,7 +17,7 @@ import {
   uiResourceFailure,
   uiResourceMimeType,
   uiResourcePath,
-} from './resources.js';
+} from './resource-helpers.js';
 
 export interface UiLoaderInput {
   readonly guid: string;
@@ -197,5 +197,5 @@ export function createUiLoader(): UiLoader {
 export const uiAssetContribution: AssetDecoderContribution<UiAsset, 'ui'> = {
   kind: { kind: 'ui' } as AssetKind<UiAsset, 'ui'>,
   consumer: 'UI',
-  decoder: createUiLoader(),
+  decoder: /* @__PURE__ */ createUiLoader(),
 };

@@ -109,7 +109,7 @@ type SurfaceEvidenceFixture = {
   SURFACE_CLOSURE: string;
   SURFACE_SOURCE_CLOSURE: readonly string[];
 };
-const surfaceFixtureModule = import.meta.glob('../../../../packages/render/src/__tests__/surface-standard-pipeline.fixture.ts', {
+const surfaceFixtureModule = import.meta.glob('../../../../packages/runtime/src/__tests__/surface-standard-pipeline.runtime-fixture.ts', {
   eager: true,
   import: '*',
 }) as Record<string, SurfaceEvidenceFixture>;

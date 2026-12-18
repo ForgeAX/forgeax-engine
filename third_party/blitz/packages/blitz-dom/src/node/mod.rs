@@ -4,6 +4,7 @@ mod attributes;
 #[cfg(feature = "custom-widget")]
 mod custom_widget;
 mod element;
+pub(crate) mod form_state;
 mod node;
 mod range;
 pub(crate) mod scrollbar;
@@ -26,6 +27,7 @@ pub use element::{
     ListItemLayout, ListItemLayoutPosition, Marker, RasterImageData, SpecialElementData,
     SpecialElementType, Status, StyleMutationResult,
 };
+pub use form_state::{MeterRegion, MeterState, ProgressState};
 pub use node::*;
 pub use range::{RANGE_THUMB_SIZE, NumericConstraints, RangeInput};
 pub use scrollbar::{ScrollbarColor, ScrollbarRef, ScrollbarWidth};

@@ -1,3 +1,4 @@
+import { packMaterialParams } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   buildKernel4BglCustomShadowWgsl,
@@ -15,7 +16,6 @@ import {
   KERNEL_WGSL_PBR_BRDF,
   KERNEL_WGSL_PERTURB_NORMAL_ARB,
 } from '../pipeline/shared-shaders.js';
-import { packMaterialParams } from '../pipeline/standard-renderer-helpers.js';
 
 const PI = Math.PI;
 const F16_SAFE_MAX = 65000.0;

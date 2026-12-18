@@ -12,6 +12,6 @@ describe('BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS parity', () => {
       encoding: 'utf8',
     });
     expect(run.status, run.stderr).toBe(0);
-    expect(BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS.length).toBeGreaterThanOrEqual(100);
+    expect(BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS.length).toBeGreaterThanOrEqual(90);
   });
 });

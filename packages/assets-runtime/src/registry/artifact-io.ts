@@ -92,6 +92,92 @@ async function sha256(bytes: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await subtle.digest('SHA-256', input));
 }
 
+const MAX_DECODED_ZSTD_CACHE_BYTES = 32 * 1024 * 1024;
+const DECODED_ZSTD_RETIRE_TTL_MS = 15_000;
+
+interface CachedDecodedZstdEntry {
+  readonly bytes: Uint8Array;
+  lastUsedMs: number;
+}
+
+const inflightZstdDecodes = new Map<string, Promise<Awaited<ReturnType<typeof decompressZstd>>>>();
+const residentZstdDecodes = new Map<string, CachedDecodedZstdEntry>();
+let residentZstdDecodeBytes = 0;
+let residentZstdRetireTimer: ReturnType<typeof setTimeout> | undefined;
+
+function scheduleDecodedZstdRetirement(): void {
+  if (residentZstdRetireTimer !== undefined || residentZstdDecodes.size === 0) return;
+  residentZstdRetireTimer = setTimeout(() => {
+    residentZstdRetireTimer = undefined;
+    const cutoff = Date.now() - DECODED_ZSTD_RETIRE_TTL_MS;
+    for (const [key, entry] of residentZstdDecodes) {
+      if (entry.lastUsedMs <= cutoff) {
+        residentZstdDecodes.delete(key);
+        residentZstdDecodeBytes = Math.max(0, residentZstdDecodeBytes - entry.bytes.byteLength);
+      }
+    }
+    if (residentZstdDecodes.size > 0) scheduleDecodedZstdRetirement();
+  }, DECODED_ZSTD_RETIRE_TTL_MS);
+  const handle = residentZstdRetireTimer as unknown as { unref?: () => void };
+  handle.unref?.();
+}
+
+function storeResidentDecodedZstd(key: string, bytes: Uint8Array): void {
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_DECODED_ZSTD_CACHE_BYTES) return;
+  const existing = residentZstdDecodes.get(key);
+  if (existing !== undefined) {
+    residentZstdDecodes.delete(key);
+    residentZstdDecodeBytes = Math.max(0, residentZstdDecodeBytes - existing.bytes.byteLength);
+  }
+  while (
+    residentZstdDecodes.size > 0 &&
+    residentZstdDecodeBytes + bytes.byteLength > MAX_DECODED_ZSTD_CACHE_BYTES
+  ) {
+    const oldestKey = residentZstdDecodes.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = residentZstdDecodes.get(oldestKey);
+    residentZstdDecodes.delete(oldestKey);
+    if (oldest !== undefined) {
+      residentZstdDecodeBytes = Math.max(0, residentZstdDecodeBytes - oldest.bytes.byteLength);
+    }
+  }
+  residentZstdDecodes.set(key, { bytes, lastUsedMs: Date.now() });
+  residentZstdDecodeBytes += bytes.byteLength;
+  scheduleDecodedZstdRetirement();
+}
+
+export function clearDecodedArtifactCache(): void {
+  if (residentZstdRetireTimer !== undefined) {
+    clearTimeout(residentZstdRetireTimer);
+    residentZstdRetireTimer = undefined;
+  }
+  residentZstdDecodes.clear();
+  inflightZstdDecodes.clear();
+  residentZstdDecodeBytes = 0;
+}
+
+export function inspectDecodedArtifactCache(): {
+  readonly entries: number;
+  readonly inflight: number;
+  readonly bytes: number;
+  readonly maxBytes: number;
+} {
+  return {
+    entries: residentZstdDecodes.size,
+    inflight: inflightZstdDecodes.size,
+    bytes: residentZstdDecodeBytes,
+    maxBytes: MAX_DECODED_ZSTD_CACHE_BYTES,
+  };
+}
+
+function resolveZstdDecodeCacheKey(request: ArtifactReadRequest): string | undefined {
+  if (request.descriptor.mediaType === 'text/wgsl') return undefined;
+  const range = request.descriptor.byteRange;
+  if (range === undefined) return undefined;
+  const url = artifactUrl(request.packageUrl, request.descriptor.path);
+  return `bundle\0${url}\0${range.bundleDigest}\0${range.offset}:${range.length}`;
+}
+
 export async function decodeArtifactTransport(
   bytes: Uint8Array,
   request: ArtifactReadRequest,
@@ -99,6 +185,41 @@ export async function decodeArtifactTransport(
   const encoding = request.descriptor.contentEncoding ?? 'identity';
   if (encoding === 'identity') return ok(bytes);
   if (encoding !== 'zstd') return unsupportedEncoding(request, encoding);
+  const borrowGroup = request.descriptor.decodedRange !== undefined;
+  const cacheKey = resolveZstdDecodeCacheKey(request);
+  if (cacheKey !== undefined) {
+    const cached = residentZstdDecodes.get(cacheKey);
+    if (cached !== undefined) {
+      cached.lastUsedMs = Date.now();
+      residentZstdDecodes.delete(cacheKey);
+      residentZstdDecodes.set(cacheKey, cached);
+      return ok(borrowGroup ? cached.bytes : cached.bytes.slice());
+    }
+    let pending = inflightZstdDecodes.get(cacheKey);
+    if (pending === undefined) {
+      const encoded = bytes;
+      const run = decompressZstd(encoded)
+        .then((decoded) => {
+          if (decoded.ok) storeResidentDecodedZstd(cacheKey, decoded.value);
+          return decoded;
+        })
+        .finally(() => {
+          if (inflightZstdDecodes.get(cacheKey) === run) inflightZstdDecodes.delete(cacheKey);
+        });
+      inflightZstdDecodes.set(cacheKey, run);
+      pending = run;
+    }
+    const shared = await pending;
+    return shared.ok
+      ? ok(borrowGroup ? shared.value : shared.value.slice())
+      : fail(
+          'asset-artifact-decode-failed',
+          request,
+          'valid bytes for the declared outer content encoding',
+          're-cook the artifact and verify the stored bytes before loading again',
+          JSON.stringify(shared.error.detail),
+        );
+  }
   const decoded = await (request.descriptor.mediaType === 'text/wgsl'
     ? decompressRetainedZstd(bytes)
     : decompressZstd(bytes));

@@ -52,8 +52,6 @@ const STANDARD_AXES = [
   'TRANSMISSION_AVAILABLE',
   'VERTEX_COLOR_AVAILABLE',
   'VISIBLE_SURFACE_AVAILABLE',
-  'WATER_INFO_RGBA16',
-  'WATER_WAVES_AVAILABLE',
 ] as const;
 
 // Cluster membership also travels through an integer texture. The remaining
@@ -97,11 +95,9 @@ function expectedStandardCombinations(): Map<string, Record<string, boolean>> {
 
 function expectedCoverageKeys(): Set<string> {
   const lanes = [
-    { storage: false, scene: false, water: false },
-    { storage: true, scene: false, water: false },
-    { storage: true, scene: true, water: false },
-    { storage: true, scene: false, water: true },
-    { storage: true, scene: true, water: true },
+    { storage: false, scene: false },
+    { storage: true, scene: false },
+    { storage: true, scene: true },
   ];
   const keys = new Set<string>();
   for (const lane of lanes) {
@@ -111,7 +107,6 @@ function expectedCoverageKeys(): Set<string> {
           const enabled = new Set<string>(['COVERAGE_ONLY']);
           if (lane.storage) enabled.add('STORAGE_BUFFER_AVAILABLE');
           if (lane.scene) enabled.add('GPU_DRIVEN_SCENE_INDEX_AVAILABLE');
-          if (lane.water) enabled.add('WATER_WAVES_AVAILABLE');
           if (clipping) enabled.add('CLIPPING_PLANES');
           if (lod) enabled.add('LOD_DITHER');
           if (vertexColor) enabled.add('VERTEX_COLOR_AVAILABLE');
@@ -142,17 +137,11 @@ describe('default Standard PBR transmission manifest contract', () => {
     );
     const expected = expectedStandardCombinations();
     const expectedCoverage = expectedCoverageKeys();
-    expect(expectedCoverage).toHaveLength(40);
+    expect(expectedCoverage).toHaveLength(24);
     // Coverage has its own geometry matrix, independent of color capabilities.
     // The Cartesian/key comparison below still checks the entire publication.
     const ordinary = new Map(
-      [...expected].filter(
-        ([, defines]) =>
-          !defines.COVERAGE_ONLY &&
-          !defines.FORWARD_INLINE_SSR &&
-          !defines.WATER_WAVES_AVAILABLE &&
-          !defines.WATER_INFO_RGBA16,
-      ),
+      [...expected].filter(([, defines]) => !defines.COVERAGE_ONLY && !defines.FORWARD_INLINE_SSR),
     );
     // Modifier-free lighting now supports the full directional receiver too.
     // Retain the complete older oracle independently of these additional rows.
@@ -255,38 +244,18 @@ describe('default Standard PBR transmission manifest contract', () => {
     expect(standard.variants.every((variant) => 'TRANSMISSION_AVAILABLE' in variant.defines)).toBe(
       true,
     );
-    // Non-lean no-Water rows omit the unused format. Storage ordinary rows
-    // add both Water formats; lean inputs retain all four waves/format lanes.
-    const storageOrdinary = [...ordinary.values()].filter(
-      (row) => row.STORAGE_BUFFER_AVAILABLE && !row.STANDARD_LEAN_INPUTS,
-    );
-    const leanOrdinary = [...ordinary.values()].filter((row) => row.STANDARD_LEAN_INPUTS);
     const inlineSsrRows = [...expected.values()].filter((row) => row.FORWARD_INLINE_SSR);
-    expect(inlineSsrRows).toHaveLength(1008);
-    expect(expected.size).toBe(
-      ordinary.size +
-        2 * storageOrdinary.length +
-        3 * leanOrdinary.length +
-        expectedCoverage.size +
-        inlineSsrRows.length,
+    expect(inlineSsrRows).toHaveLength(360);
+    expect(expected.size).toBe(ordinary.size + expectedCoverage.size + inlineSsrRows.length);
+    const leanLane = [...expected.values()].filter(
+      (row) => row.STANDARD_LEAN_INPUTS && !row.FORWARD_INLINE_SSR,
     );
-    for (const waves of [true, false]) {
-      for (const rgba16 of [true, false]) {
-        const leanLane = [...expected.values()].filter(
-          (row) =>
-            row.STANDARD_LEAN_INPUTS &&
-            !row.FORWARD_INLINE_SSR &&
-            row.WATER_WAVES_AVAILABLE === waves &&
-            row.WATER_INFO_RGBA16 === rgba16,
-        );
-        const addedLeanLane = leanLane.filter(
-          (row) => row.LEAN_LIGHTING && !row.DIRECTIONAL_SHADOW_SIMPLE,
-        );
-        expect(addedLeanLane).toHaveLength(32);
-        expect(leanLane.filter((row) => !addedLeanLane.includes(row))).toHaveLength(leanInputRows);
-        expect(leanLane).toHaveLength(leanInputRows + 32);
-      }
-    }
+    const addedLeanLane = leanLane.filter(
+      (row) => row.LEAN_LIGHTING && !row.DIRECTIONAL_SHADOW_SIMPLE,
+    );
+    expect(addedLeanLane).toHaveLength(32);
+    expect(leanLane.filter((row) => !addedLeanLane.includes(row))).toHaveLength(leanInputRows);
+    expect(leanLane).toHaveLength(leanInputRows + 32);
   });
 
   it('generates reflection response work only for an admitted reflection output', {

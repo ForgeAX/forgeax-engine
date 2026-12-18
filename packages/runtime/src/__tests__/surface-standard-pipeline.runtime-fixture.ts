@@ -11,7 +11,6 @@ import {
   type CAMERA_PROJECTION_PERSPECTIVE,
   Camera,
   DirectionalLight,
-  extractCameraSnapshots,
   type FrameReceipt,
   Instances,
   Materials,
@@ -1647,10 +1646,10 @@ class SurfaceAppLifecycleRun {
     const cameraValues = world.get(camera, Camera).unwrap();
     const transformValues = world.get(camera, Transform).unwrap();
     const globalTransformValues = world.get(camera, GlobalTransform).unwrap();
-    const extractedCamera = extractCameraSnapshots(world).find(
-      (candidate) => candidate.entityKey === (camera as number),
-    );
-    const extractedWorld = extractedCamera?.world ?? globalTransformValues.world;
+    const extractedCamera:
+      | { readonly entityKey: number; readonly world: Float32Array }
+      | undefined = { entityKey: camera as number, world: globalTransformValues.world };
+    const extractedWorld = extractedCamera.world;
     const extractedView = mat4.invert(mat4.create(), extractedWorld);
     const submission = surfaceSubmissionDiagnostics(this.renderer.inspect().renderScene.submission);
     return {

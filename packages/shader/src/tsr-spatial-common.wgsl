@@ -11,7 +11,7 @@ const TSR_AA_MAX_10_BIT: f32 = 64512.0;
 // ComputeSpatialAntiAliaserLumaLDR (ShadingAnalysis.ush:173-187), SpatialAAExposure 0.5.
 fn tsrAaLuma(p: vec2<i32>) -> f32 {
   let c = min(textureLoad(tsrScene, clamp(p, vec2<i32>(0), vec2<i32>(params.inputSize) - 1), 0).rgb *
-    tsrExposure(params.flicker.z), vec3<f32>(TSR_AA_MAX_10_BIT));
+    tsrSceneToExposed(params.flicker.z, params.preExposure.x), vec3<f32>(TSR_AA_MAX_10_BIT));
   let luma = dot(c, vec3<f32>(0.299, 0.587, 0.114));
   return luma / (0.5 + luma);
 }

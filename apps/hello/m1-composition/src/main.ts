@@ -2,7 +2,7 @@ import { defineResource } from '@forgeax/engine-ecs';
 import { defineSystem } from "@forgeax/engine-ecs";
 import { createApp } from '@forgeax/engine-app/browser';
 import { FixedUpdate, Update, defineComponent } from '@forgeax/engine-ecs';
-import { INPUT_MAP_KEY, INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-input';
+import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-input';
 
 import { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
@@ -103,9 +103,6 @@ world.insertResource(M1LiveFixedTicksResource, liveFixedTicks);
 world.insertResource(M1LiveErrorsResource, liveErrors);
 world.insertResource(M1LivePositionResource, livePosition);
 world.insertResource(M19LiveInputResource, m19LiveInput);
-world.insertResource(INPUT_MAP_KEY, [
-  { action: 'jump', bindings: [{ type: 'key', key: 'Space' }] },
-]);
 world.insertResource(M1LiveInputResource, { jump: false, justPressed: false });
 
 const material = app.assets.create(Materials.unlit([0.1, 0.7, 0.95, 1])).unwrap();
@@ -132,10 +129,9 @@ const systemToken1 = defineSystem({
       liveState.value = 'play';
     }
     const snapshot = world.getResource(INPUT_SNAPSHOT_RESOURCE_KEY);
-    const jump = snapshot.action('jump');
     const liveInput = world.getResource(M1LiveInputResource);
-    liveInput.jump = jump.isPressed();
-    liveInput.justPressed = jump.justPressed();
+    liveInput.jump = snapshot.keyboard.downCode('Space');
+    liveInput.justPressed = snapshot.keyboard.justPressedCode('Space');
     const m19 = world.getResource(M19LiveInputResource);
     const keyboardDown = snapshot.keyboard.downCode('KeyW');
     const keyboardJustPressed = snapshot.keyboard.justPressedCode('KeyW');
@@ -149,8 +145,6 @@ const systemToken1 = defineSystem({
       else m19PointerIds.delete(event.pointerId);
       appendM19Log(m19.pointerPhaseLog, `${event.pointerId}:${event.phase}`);
     }
-    const gestureEvents = snapshot.gestureEvents.map((event) => event.kind);
-    for (const event of gestureEvents) appendM19Log(m19.gestureLog, event);
     const gamepad = snapshot.gamepad(0);
     m19.keyboardDown = keyboardDown;
     m19.keyboardJustPressed = keyboardJustPressed;
@@ -161,8 +155,8 @@ const systemToken1 = defineSystem({
     m19.pointerLocked = snapshot.mouse.pointerLocked;
     m19.pointerActiveCount = m19PointerIds.size;
     m19.pointerEvents = pointerEvents;
-    m19.gesture = { ...snapshot.gesture };
-    m19.gestureEvents = gestureEvents;
+    m19.gesture = { pinchScale: 1, rotationAngle: 0 };
+    m19.gestureEvents = [];
     m19.gamepad = {
       connected: gamepad.connected,
       held: gamepad.button(0),

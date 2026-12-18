@@ -12,7 +12,7 @@ export const READBACK_MATRIX_CASES = [
 
 export function makeReadbackMatrixTape(resources: readonly BootstrapResource[]): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
     bootstrap: resources,
     events: [],
     blobs: [],

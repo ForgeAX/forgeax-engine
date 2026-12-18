@@ -83,6 +83,7 @@ export function validateMaterialTemplatePublication(
   if (
     !isRecord(refs) ||
     !isStringArray(refs.parent) ||
+    refs.parent.length > 0 ||
     !isStringArray(refs.textures) ||
     !isStringArray(refs.samplers) ||
     !isStringArray(refs.modules)
@@ -90,7 +91,7 @@ export function validateMaterialTemplatePublication(
     return err('invalid material template references');
   try {
     assertMaterialAsset(input.resolved, input.guid);
-    if (input.resolved.parent !== undefined || input.resolved.passes?.length === undefined)
+    if (input.resolved.passes?.length === undefined)
       return err('material template requires the resolved root with its passes');
   } catch (cause) {
     return err(cause instanceof Error ? cause.message : String(cause));

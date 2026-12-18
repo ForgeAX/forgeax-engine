@@ -168,3 +168,34 @@ describe('look waits for first reflection probe captures', () => {
     expect(await run([1, 1, 1], 0)).toEqual(['pending:1', 'capture']);
   });
 });
+
+describe('look awaits temporalSettleFrames before capturing a view', () => {
+  it('waits 2 + temporalSettleFrames fresh frames after camera cut', async () => {
+    const settleReached = new Error('settle reached');
+    let frames = 0;
+    const outputDir = await mkdtemp(join(tmpdir(), 'look-settle-'));
+    const driver = {
+      execution: {
+        kind: 'page',
+        realm: { waitForFunction: () => Promise.resolve() },
+        ownerPage: { viewportSize: () => ({ width: 320, height: 200 }) },
+      },
+      outputDir,
+      nextFrame: () => {
+        frames += 1;
+        if (frames === 18) return Promise.reject(settleReached);
+        return Promise.resolve();
+      },
+      cameraControl: () => Promise.resolve('game'),
+      setCamera: () => Promise.resolve(),
+      releaseCamera: () => Promise.resolve(),
+      temporalSettleFrames: () => Promise.resolve(16),
+    } as unknown as LookDriver;
+    const outcome = await lookAtLive(driver, { hideUi: true }, 60_000, 90_000).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(outcome).toBe(settleReached);
+    expect(frames).toBe(18);
+  });
+});

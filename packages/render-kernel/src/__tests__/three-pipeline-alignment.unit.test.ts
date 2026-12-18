@@ -1,3 +1,7 @@
+import {
+  addForwardDepthPrepass,
+  buildStandardTopologyKey,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   type BufferId,
@@ -14,8 +18,6 @@ import {
   type ShaderProgramId,
   type TextureId,
 } from '../index.js';
-import { addForwardDepthPrepass } from '../pipeline/standard-graph-passes.js';
-import { buildStandardTopologyKey } from '../pipeline/standard-renderer-helpers.js';
 
 function baseTopology(
   overrides: Partial<KernelStandardGraphTopology> = {},
@@ -555,68 +557,57 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     }
   });
 
-  it('provides pre-tonemap HDR edge source to SMAA, runs post/after-tonemap hooks on all branches, and places non-distance outline and debug lines post-tonemap', () => {
-    let smaaEdgeSrcId: number | undefined;
-    let smaaBlendSrcId: number | undefined;
-    const smaaStub: KernelRenderFeature<KernelStandardPipelineFrame> = {
+  it('rejects retired kernel.smaa explicitly, runs custom post/after-tonemap hooks, and places debug lines before barrel distortion', () => {
+    const retiredSmaa: KernelRenderFeature<KernelStandardPipelineFrame> = {
       name: 'kernel.smaa',
       stage: 'after-tonemap',
-      install(builder, targets) {
-        const src = targets.currentColor ?? targets.sceneColor;
-        const edgeSrc = targets.extras?.['smaa-edge-source'] ?? src;
-        smaaEdgeSrcId = edgeSrc.id;
-        smaaBlendSrcId = src.id;
-        const dst = targets.extras?.['smaa-direct-output'];
-        const out = dst ?? targets.outputTarget;
-        const p = builder.addRasterPass('kernel.smaa.blend-pass', {
-          reads: [edgeSrc, src],
-          colorAttachments: [
-            { target: out, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-          ],
-          encode() {},
-        });
-        if (!p.ok) return p;
-        targets.setCurrentColor?.(out);
+      install() {
         return ok(undefined);
       },
     };
-    const editorStub = makeColorReplaceFeature(
-      'kernel.editor-assistance',
-      'after-tonemap',
-      'editor-assistance',
-    );
-    const linearOutlineStub = makeColorReplaceFeature(
-      'kernel.outline',
-      'post',
-      'outline-composite',
-    );
-
-    // Branch 1: directSmaa + editor-assistance + debug lines
-    const directSmaaCompiled = compileKernelRenderPipeline(
+    const rejectedSmaa = compileKernelRenderPipeline(
       createKernelStandardPipeline(baseTopology({ hasDebugLines: true })),
-      [smaaStub, editorStub],
+      [retiredSmaa],
       { surfaceSize: { width: 128, height: 128 } },
     );
-    expect(directSmaaCompiled.ok).toBe(true);
-    if (!directSmaaCompiled.ok) return;
-    const smaaPasses = directSmaaCompiled.value.inspect().passes.map((p) => p.name);
-    expect(smaaEdgeSrcId).not.toBe(smaaBlendSrcId);
-    expect(smaaPasses).toContain('standard-grade');
-    expect(smaaPasses).toContain('editor-assistance');
-    expect(smaaPasses.indexOf('standard-grade')).toBeGreaterThanOrEqual(0);
-    expect(smaaPasses.indexOf('kernel.smaa.blend-pass')).toBeLessThan(
-      smaaPasses.indexOf('editor-assistance'),
+    expect(rejectedSmaa.ok).toBe(false);
+    if (!rejectedSmaa.ok) {
+      expect(rejectedSmaa.error.code).toBe('kernel-capability-unsupported');
+    }
+
+    const customOverlayStub = makeColorReplaceFeature(
+      'project.custom-overlay',
+      'after-tonemap',
+      'custom-overlay',
     );
-    expect(smaaPasses.indexOf('standard-grade')).toBeLessThan(
-      smaaPasses.indexOf('standard-debug-lines'),
+    const customPostStub = makeColorReplaceFeature(
+      'project.custom-post',
+      'post',
+      'custom-post-composite',
     );
 
-    // Branch 2: standard-output-v2 linear-LDR seam (outline + editor-assistance + debug lines + barrel distortion -> standard-encode)
+    // Branch 1: direct grade + custom post/after-tonemap overlays + debug lines
+    const directCompiled = compileKernelRenderPipeline(
+      createKernelStandardPipeline(baseTopology({ hasDebugLines: true })),
+      [customPostStub, customOverlayStub],
+      { surfaceSize: { width: 128, height: 128 } },
+    );
+    expect(directCompiled.ok).toBe(true);
+    if (!directCompiled.ok) return;
+    const directPasses = directCompiled.value.inspect().passes.map((p) => p.name);
+    expect(directPasses).toContain('standard-grade');
+    expect(directPasses).toContain('custom-post-composite');
+    expect(directPasses).toContain('custom-overlay');
+    expect(directPasses.indexOf('standard-grade')).toBeLessThan(
+      directPasses.indexOf('standard-debug-lines'),
+    );
+
+    // Branch 2: standard-output-v2 linear-LDR seam (debug lines before barrel distortion -> standard-encode -> custom overlays)
     const lensCompiled = compileKernelRenderPipeline(
       createKernelStandardPipeline(
         baseTopology({ hasBarrelDistortion: true, hasDebugLines: true }),
       ),
-      [linearOutlineStub, smaaStub, editorStub],
+      [customPostStub, customOverlayStub],
       { surfaceSize: { width: 128, height: 128 } },
     );
     expect(lensCompiled.ok).toBe(true);
@@ -624,21 +615,15 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     const lensPasses = lensCompiled.value.inspect().passes.map((p) => p.name);
     expect(lensPasses.indexOf('standard-grade')).toBeGreaterThanOrEqual(0);
     expect(lensPasses.indexOf('standard-grade')).toBeLessThan(
-      lensPasses.indexOf('outline-composite'),
-    );
-    expect(lensPasses.indexOf('outline-composite')).toBeLessThan(
       lensPasses.indexOf('standard-debug-lines'),
     );
     expect(lensPasses.indexOf('standard-debug-lines')).toBeLessThan(
       lensPasses.indexOf('barrel-distortion'),
     );
-    expect(lensPasses).toContain('editor-assistance');
-    expect(lensPasses.indexOf('standard-grade')).toBeLessThan(
-      lensPasses.indexOf('editor-assistance'),
-    );
-    expect(lensPasses.indexOf('editor-assistance')).toBeLessThan(
+    expect(lensPasses.indexOf('barrel-distortion')).toBeLessThan(
       lensPasses.indexOf('standard-encode'),
     );
+    expect(lensPasses).toContain('custom-overlay');
   });
 
   it('runs unified forward prepass when stencil is active on depth32float-stencil8, skips only when forwardPrepass is false, and routes skinned custom-shadow queues without stride mismatch', () => {

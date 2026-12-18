@@ -91,13 +91,22 @@ export function createXrPlugin(transport: XrTransport): XrWorldPlugin {
       scratch.historyInvalidatedThisFrame = false;
       const polled = transport.pollFrame(scratch.packetBytes);
       if (!polled.ok) {
-        if (polled.error.code === 'xr-session-not-running') {
-          scratch.frame.shouldRender = false;
+        scratch.frame.shouldRender = false;
+        scratch.frame.viewsValid = false;
+        scratch.frame.viewCount = 0;
+        if (polled.error.code === 'xr-session-lost') {
+          scratch.state = 'loss-pending';
+          scratch.historyInvalidatedThisFrame = true;
         }
         return;
       }
       const decoded = decodeFxr1Frame(scratch.packetBytes.subarray(0, polled.value), scratch.frame);
-      if (!decoded.ok) return;
+      if (!decoded.ok) {
+        scratch.frame.shouldRender = false;
+        scratch.frame.viewsValid = false;
+        scratch.frame.viewCount = 0;
+        return;
+      }
       if (scratch.state !== scratch.frame.sessionState) {
         scratch.historyInvalidatedThisFrame = true;
       }

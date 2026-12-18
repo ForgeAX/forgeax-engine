@@ -93,9 +93,6 @@
       "path": "./packages/tool-runtime"
     },
     {
-      "path": "./packages/content"
-    },
-    {
       "path": "./packages/plugin"
     },
     {
@@ -117,13 +114,7 @@
       "path": "./packages/physics-rapier3d"
     },
     {
-      "path": "./packages/physics-rapier2d"
-    },
-    {
       "path": "./packages/rhi-debug"
-    },
-    {
-      "path": "./packages/net"
     },
     {
       "path": "./packages/vfx"
@@ -142,9 +133,6 @@
     },
     {
       "path": "./packages/modeling"
-    },
-    {
-      "path": "./packages/navigation"
     },
     {
       "path": "./packages/ui-blitz"

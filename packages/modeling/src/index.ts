@@ -80,13 +80,6 @@ export {
   MAX_STEP_BYTES,
   type SourceSite,
 } from './capture';
-export type {
-  Beat,
-  Choreography,
-  ChoreographyOptions,
-  ChoreographyPhase,
-  ReadPoint,
-} from './choreograph';
 export {
   BAKE_MAP_KINDS,
   BAKE_TILE,
@@ -303,21 +296,6 @@ export {
   maskIoU,
   silhouetteIoU,
 } from './drawing-check';
-export * from './drawing-export';
-export {
-  drawingPng,
-  drawingRaster,
-  type FontErrorReason,
-  type FontRegionOptions,
-  type FontRegionResult,
-  fontRegion,
-  type GlyphInfo,
-  parseTrueTypeFont,
-  RASTER_PIXEL_LIMIT,
-  type RasterImage,
-  type RasterOptions,
-  type TrueTypeFont,
-} from './drawing-raster';
 export {
   checkEdgeFlow,
   type Distribution,
@@ -345,6 +323,15 @@ export {
   exportMesh,
   type NormalMode,
 } from './finish';
+export {
+  type FontErrorReason,
+  type FontRegionOptions,
+  type FontRegionResult,
+  fontRegion,
+  type GlyphInfo,
+  parseTrueTypeFont,
+  type TrueTypeFont,
+} from './font';
 export {
   decodeSnapshot,
   encodeSnapshot,
@@ -629,7 +616,6 @@ export type {
   SphereOptions,
   TorusOptions,
 } from './primitives';
-export * from './recipes';
 export * from './regen';
 export * from './region2d';
 export type {
@@ -740,11 +726,6 @@ export {
   sel,
   type VertSelector,
 } from './selectors';
-export {
-  type SheetBend,
-  type SheetMetalSpec,
-  sheet,
-} from './sheet';
 export type {
   PanelLineOptions,
   PanelProfile,

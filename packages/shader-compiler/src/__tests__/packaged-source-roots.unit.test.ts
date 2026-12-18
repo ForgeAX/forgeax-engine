@@ -17,21 +17,12 @@ it('cooks from the resolved package when the SDK cwd also contains shader source
   );
   const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
   try {
-    const base = createBuiltinMaterialAsset('sprite');
+    const base = createBuiltinMaterialAsset('unlit');
     const output = await createMaterialPackCooker().cook({
       guid: 'c17b6c15-aa36-44ec-9c66-6da678c79281',
       source: {
         ...base,
-        passes: [{ name: 'forward', program: { module: 'forgeax::sprite' } }],
-        parameters: [
-          ...(base.parameters ?? []),
-          { name: 'region', type: 'vec4' },
-          { name: 'pivotAndSize', type: 'vec4' },
-          { name: 'slicesAndMode', type: 'vec4' },
-          { name: 'flipX', type: 'f32' },
-          { name: 'flipY', type: 'f32' },
-          { name: 'baseColorTexture', type: 'texture' },
-        ],
+        passes: [{ name: 'forward', program: { module: 'forgeax::default-unlit' } }],
       },
     });
     const cooked = validateCookedMaterialRecord(

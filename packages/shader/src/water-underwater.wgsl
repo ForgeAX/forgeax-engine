@@ -97,6 +97,7 @@ fn waterlineBandCoverage(deltaM: f32, radiusM: f32, hardness: f32, footprintM: f
 #ifdef WATER_UNDERWATER_KERNEL_PASS
 const WATER_UNDERWATER_MAX_BODIES: u32 = 8u;
 const WATER_UNDERWATER_MAX_WAVES: i32 = 4;
+const WATER_UNDERWATER_MAX_EXCLUSION_OBBS: u32 = 4u;
 
 struct WaterUnderwaterKernelBody {
   // xy: boundsMinXZ, zw: boundsMaxXZ
@@ -107,6 +108,14 @@ struct WaterUnderwaterKernelBody {
   flow: vec4<f32>,
   // Two rows per wave: (direction x, z, amplitude m, wavenumber 1/m), (angular speed 1/s, 0, 0, 0)
   waves: array<vec4<f32>, 8>,
+};
+
+struct WaterUnderwaterExclusionObb {
+  row0: vec4<f32>,
+  row1: vec4<f32>,
+  row2: vec4<f32>,
+  // x: bitcast<f32>(bodyMaskU32) where bit b (0..7) == 1 excludes u_water.bodies[b]
+  mask_meta: vec4<f32>,
 };
 
 struct WaterUnderwaterKernelUniforms {
@@ -127,8 +136,10 @@ struct WaterUnderwaterKernelUniforms {
   wet_optics: vec4<f32>,
   // xyz: toward-sun dir, w: 0 = disabled, 1 = full, 2 = underwater/meniscus only (SLW handles above-water)
   sun_enabled: vec4<f32>,
-  // Bodies in overlap order; a point belongs to the first body whose bounds contain it.
+  // Bodies in overlap order; a point belongs to the first non-excluded body whose bounds contain it.
   bodies: array<WaterUnderwaterKernelBody, 8>,
+  // Top-4 active 3D OBB exclusion volumes (drydocks, tunnels, hulls) matching UE 5.8 WaterSubsystem.cpp:952.
+  exclusions: array<WaterUnderwaterExclusionObb, 4>,
 };
 
 struct WaterUnderwaterVsOut {
@@ -182,11 +193,38 @@ fn eval_wave_focus(body: i32, xz: vec2<f32>, t: f32, depth: f32) -> f32 {
   return 1.0 / max(abs(area), 0.25);
 }
 
-fn water_body_at(xz: vec2<f32>) -> i32 {
+fn point_in_exclusion_obb(world_pos: vec3<f32>, obb: WaterUnderwaterExclusionObb) -> bool {
+  if (dot(obb.row0.xyz, obb.row0.xyz) <= 1e-12) {
+    return false;
+  }
+  let hp = vec4<f32>(world_pos, 1.0);
+  let q = abs(vec3<f32>(dot(obb.row0, hp), dot(obb.row1, hp), dot(obb.row2, hp)));
+  return max(q.x, max(q.y, q.z)) <= 1.0;
+}
+
+fn is_excluded_from_body(world_pos: vec3<f32>, body_index: u32) -> bool {
+  let body_bit = 1u << body_index;
+  for (var i = 0u; i < WATER_UNDERWATER_MAX_EXCLUSION_OBBS; i += 1u) {
+    let obb = u_water.exclusions[i];
+    let mask = bitcast<u32>(obb.mask_meta.x);
+    if ((mask & body_bit) != 0u && point_in_exclusion_obb(world_pos, obb)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn water_body_at_3d(world_pos: vec3<f32>) -> i32 {
   let count = min(i32(u_water.cam_water.w), i32(WATER_UNDERWATER_MAX_BODIES));
   for (var i = 0; i < count; i += 1) {
     let bounds = u_water.bodies[i].bounds_xz;
-    if (xz.x >= bounds.x && xz.x <= bounds.z && xz.y >= bounds.y && xz.y <= bounds.w) {
+    if (
+      world_pos.x >= bounds.x &&
+      world_pos.x <= bounds.z &&
+      world_pos.z >= bounds.y &&
+      world_pos.z <= bounds.w &&
+      !is_excluded_from_body(world_pos, u32(i))
+    ) {
       return i;
     }
   }
@@ -214,6 +252,17 @@ fn reconstruct_world_safe(uv: vec2<f32>, raw_depth: f32) -> vec4<f32> {
   return vec4<f32>(select(u_water.cam_water.xyz, wp_raw, valid), select(0.0, 1.0, valid));
 }
 
+fn reconstruct_near_sample(uv: vec2<f32>, cam_pos: vec3<f32>, near_plane_m: f32) -> vec3<f32> {
+  let mid_ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0);
+  let mid_h = u_water.inv_view_proj * mid_ndc;
+  let valid = abs(mid_h.w) > 1e-7;
+  let mid_pos = select(cam_pos + vec3<f32>(0.0, 0.0, -1.0), mid_h.xyz / select(1.0, mid_h.w, valid), valid);
+  let delta = mid_pos - cam_pos;
+  let dist = length(delta);
+  let dir = select(vec3<f32>(0.0, 0.0, -1.0), delta / max(dist, 1e-6), dist > 1e-5);
+  return cam_pos + dir * max(near_plane_m, 0.02);
+}
+
 @fragment
 fn fs_main(in: WaterUnderwaterVsOut) -> @location(0) vec4<f32> {
   let c_dims = vec2<i32>(textureDimensions(t_color, 0));
@@ -234,29 +283,36 @@ fn fs_main(in: WaterUnderwaterVsOut) -> @location(0) vec4<f32> {
   let rec = reconstruct_world_safe(in.uv, raw_d);
   let is_sky = rec.w < 0.5;
   let wp = rec.xyz;
+  let wp_n_raw = cross(dpdx(wp), dpdy(wp));
 
   let t = u_water.abs_time.w;
   let cam_pos = u_water.cam_water.xyz;
-  let cam_body = water_body_at(cam_pos.xz);
+  // UE 5.8 WaterSubsystem.cpp:951-965: camera inside an active WaterExclusionVolume excluding the body
+  // suppresses underwater submersion, fog, and meniscus for that body.
+  let cam_body = water_body_at_3d(cam_pos);
   let cam_in_bounds = cam_body >= 0;
-  let cam_surface = u_water.bodies[max(cam_body, 0)].surface;
-  let cam_surface_y = cam_surface.x + eval_wave_height(max(cam_body, 0), cam_pos.xz, t);
-  let point_body = water_body_at(wp.xz);
-  let inside_bounds = point_body >= 0;
-  let medium_body = max(select(point_body, cam_body, point_body < 0), 0);
+  let safe_cam_body = max(cam_body, 0);
+  let cam_surface = u_water.bodies[safe_cam_body].surface;
+  let cam_surface_y = cam_surface.x + eval_wave_height(safe_cam_body, cam_pos.xz, t);
+  let point_body = water_body_at_3d(wp);
+  let point_excluded = cam_in_bounds && is_excluded_from_body(wp, u32(safe_cam_body));
+  let medium_body = max(select(point_body, cam_body, point_body < 0 && !point_excluded), 0);
   let surface = u_water.bodies[medium_body].surface;
-  let wave_amp = surface.y;
   let local_surface_y = surface.x + eval_wave_height(medium_body, wp.xz, t);
 
   let blend_weight = clamp(u_water.band_color_weight.w, 0.0, 1.0);
   var col = base_col.rgb;
   let cam_underwater = cam_in_bounds && (cam_pos.y < cam_surface_y);
 
+  // Partially submerged frustum crossing an exclusion boundary: suppress waterline meniscus on pixels
+  // whose near-plane sample enters an exclusion volume for the enclosing body.
+  let near_sample = reconstruct_near_sample(in.uv, cam_pos, u_water.wet_optics.z);
+  let near_excluded = cam_in_bounds && is_excluded_from_body(near_sample, u32(safe_cam_body));
   let meniscus_half = max(u_water.wave_foam.w, 0.001);
   let meniscus_dist = abs(cam_pos.y - cam_surface_y);
   let meniscus_uv_y = clamp(0.5 + (cam_pos.y - cam_surface_y) / max(meniscus_half * 2.0, 0.02), 0.0, 1.0);
-  if (cam_in_bounds && meniscus_dist < meniscus_half) {
-    let footprint = max(fwidth(in.uv.y), 1.0 / max(f32(c_dims.y), 1.0));
+  let footprint = max(fwidth(in.uv.y), 1.0 / max(f32(c_dims.y), 1.0));
+  if (cam_in_bounds && !near_excluded && meniscus_dist < meniscus_half) {
     let wet_radius = max(u_water.wet_optics.x, 0.001);
     let wet_hardness = clamp(u_water.wet_optics.y, 0.0, 1.0);
     let band_cov = waterlineBandCoverage(in.uv.y - meniscus_uv_y, wet_radius, wet_hardness, footprint);
@@ -267,7 +323,18 @@ fn fs_main(in: WaterUnderwaterVsOut) -> @location(0) vec4<f32> {
 
   if (cam_underwater) {
     let max_dist = max(u_water.wave_foam.z, 1.0);
-    let ray_dist = select(min(length(wp - cam_pos), max_dist), min(45.0, max_dist), is_sky);
+    let raw_ray_vec = wp - cam_pos;
+    let raw_ray_len = length(raw_ray_vec);
+    let ray_dir = select(raw_ray_vec / max(raw_ray_len, 1e-4), normalize(near_sample - cam_pos), is_sky || raw_ray_len < 1e-4);
+    // UE 5.8 SingleLayerWaterShading.ush:160: an upward ray from an underwater camera cannot travel
+    // through water further than the camera->surface exit distance, regardless of whether depth hits
+    // the water underside, an above-water landmark, or the sky.
+    let base_ray_dist = select(min(raw_ray_len, max_dist), min(45.0, max_dist), is_sky);
+    let ray_dist = select(
+      base_ray_dist,
+      min(base_ray_dist, max(cam_surface_y - cam_pos.y, 0.0) / max(ray_dir.y, 0.01)),
+      ray_dir.y > 0.01,
+    );
     let absorption = max(u_water.abs_time.xyz, vec3<f32>(0.01));
     let trans = exp(-absorption * ray_dist);
     let to_cam = select(normalize(cam_pos - wp), vec3<f32>(0.0, 1.0, 0.0), is_sky || ray_dist < 1e-4);
@@ -275,11 +342,17 @@ fn fs_main(in: WaterUnderwaterVsOut) -> @location(0) vec4<f32> {
     let phase_den = 1.0 + g * dot(u_water.sun_enabled.xyz, to_cam);
     let phase = (1.0 - g * g) / (12.5663706144 * max(phase_den * phase_den, 1e-6));
     let scatter_rad = phase * u_water.scatter_caustics.rgb + u_water.ambient_fog.rgb;
-    if (!is_sky && wp.y < local_surface_y && u_water.scatter_caustics.w > 0.001) {
+    if (!is_sky && !point_excluded && wp.y < local_surface_y - 0.12 && u_water.scatter_caustics.w > 0.001) {
       let depth_below = max(local_surface_y - wp.y, 0.0);
-      let caustics = eval_caustics(medium_body, wp, depth_below, u_water.sun_enabled.xyz, t);
-      let c_atten = exp(-depth_below * 0.14) * u_water.scatter_caustics.w;
-      col = col + vec3<f32>(0.65, 0.92, 1.0) * caustics * c_atten;
+      let surf_n = select(
+        vec3<f32>(0.0, 1.0, 0.0),
+        normalize(wp_n_raw) * select(1.0, -1.0, dot(wp_n_raw, to_cam) < 0.0),
+        dot(wp_n_raw, wp_n_raw) > 1e-10,
+      );
+      let sun_facing = max(dot(surf_n, u_water.sun_enabled.xyz), 0.0) * smoothstep(0.05, 0.35, surf_n.y);
+      let caustics = min(eval_caustics(medium_body, wp, depth_below, u_water.sun_enabled.xyz, t), 1.4);
+      let c_atten = smoothstep(0.12, 0.65, depth_below) * exp(-depth_below * 0.14) * sun_facing * u_water.scatter_caustics.w;
+      col = col + max(col, vec3<f32>(0.06)) * vec3<f32>(0.65, 0.92, 1.0) * caustics * c_atten;
     }
     let fog_per_m = max(u_water.ambient_fog.w, 0.0);
     let core = select(
@@ -289,25 +362,6 @@ fn fs_main(in: WaterUnderwaterVsOut) -> @location(0) vec4<f32> {
     );
     col = mix(base_col.rgb, core, blend_weight);
     return vec4<f32>(max(col, vec3<f32>(0.0)), base_col.a);
-  }
-
-  if (!is_sky && inside_bounds && u_water.sun_enabled.w < 1.5) {
-    let sub_depth = local_surface_y - wp.y;
-    if (sub_depth > 0.0 && sub_depth < 18.0) {
-      let trans = exp(-max(u_water.abs_time.xyz, vec3<f32>(0.01)) * sub_depth * 0.65);
-      if (u_water.scatter_caustics.w > 0.001) {
-        let caustics = eval_caustics(medium_body, wp, sub_depth, u_water.sun_enabled.xyz, t);
-        let c_atten = exp(-sub_depth * 0.25) * u_water.scatter_caustics.w * 0.55;
-        col = col + vec3<f32>(0.6, 0.9, 1.0) * caustics * c_atten;
-      }
-      col = mix(u_water.ambient_fog.rgb, col, trans);
-    }
-    if (u_water.wave_foam.x > 0.001) {
-      let shore = 1.0 - smoothstep(0.0, 0.35 + wave_amp * 0.8, abs(sub_depth));
-      let foam_noise = 0.5 + 0.5 * sin(wp.x * 6.5 + t * 2.2) * cos(wp.z * 6.1 - t * 1.8);
-      let foam_w = clamp(shore * (0.45 + 0.55 * foam_noise) * u_water.wave_foam.x, 0.0, 0.85);
-      col = mix(col, vec3<f32>(0.92, 0.96, 0.98), foam_w);
-    }
   }
 
   return vec4<f32>(max(col, vec3<f32>(0.0)), base_col.a);

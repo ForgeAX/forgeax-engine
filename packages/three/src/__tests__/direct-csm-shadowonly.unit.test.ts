@@ -6,7 +6,7 @@ import {
   type DirectShadowLightLike,
   evaluateDirectShadowUpdates,
   extractDirectLighting,
-} from '../direct/direct-camera-env';
+} from '../scene/thin-scene-sync';
 
 function projectPoint(vp: Float32Array, p: Vector3): Vector3 {
   const m = (i: number): number => vp[i] ?? 0;

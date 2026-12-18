@@ -35,7 +35,7 @@ import type {
   EquirectAsset,
   LightFunctionAtlasFormat,
   LightFunctionUvMode,
-  MaterialChildAsset,
+  MaterialAsset,
   MaterialValue,
   VideoAsset,
 } from '@forgeax/engine/types';
@@ -375,22 +375,26 @@ export async function installLightFunctionController(
     clampSamplerHandle !== undefined &&
     matC2Parent !== undefined
   ) {
-    const childRes = assets.create({
-      kind: 'material',
-      parent: LF_MATERIAL_REFS.rt2dRipple,
-      values: {
-        gain: DEFAULT_COURTYARD_LIGHTS_STATE.C2.gain,
-        rippleTex: {
-          source: renderFeatureTextureSource(RT2D_RIPPLE_TARGET_NAME),
-          sampler: clampSamplerHandle,
+    const baseRead = assets.read(matC2Parent);
+    if (baseRead.ok) {
+      const base = baseRead.value as MaterialAsset;
+      const liveRes = assets.create({
+        ...base,
+        values: {
+          ...base.values,
+          gain: DEFAULT_COURTYARD_LIGHTS_STATE.C2.gain,
+          rippleTex: {
+            source: renderFeatureTextureSource(RT2D_RIPPLE_TARGET_NAME),
+            sampler: clampSamplerHandle,
+          },
         },
-      },
-    } satisfies MaterialChildAsset);
-    if (childRes.ok) {
-      loadedHandles.push(childRes.value);
-      matC2Live = childRes.value;
-      handleMeta.set(childRes.value, { label: 'C2 RT2D', groupId: 'C2' });
-      world.set(lightLC2, LightFunction, { material: childRes.value }).unwrap();
+      } satisfies MaterialAsset);
+      if (liveRes.ok) {
+        loadedHandles.push(liveRes.value);
+        matC2Live = liveRes.value;
+        handleMeta.set(liveRes.value, { label: 'C2 RT2D', groupId: 'C2' });
+        world.set(lightLC2, LightFunction, { material: liveRes.value }).unwrap();
+      }
     }
   }
 

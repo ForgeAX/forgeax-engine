@@ -763,19 +763,15 @@ impl WasmWgpuRenderKernel {
 
     /// Limits of the device this kernel owns, in the order `KERNEL_DEVICE_LIMIT_NAMES` lists.
     pub fn device_limits(&self) -> Vec<u32> {
-        let limits = self.executor.device.limits();
-        vec![
-            limits.max_texture_dimension_2d,
-            limits.max_texture_array_layers,
-            limits.max_sampled_textures_per_shader_stage,
-            limits.max_samplers_per_shader_stage,
-            limits.max_uniform_buffers_per_shader_stage,
-            limits.max_storage_buffers_per_shader_stage,
-            limits.max_bind_groups,
-            limits.max_vertex_attributes,
-            limits.max_color_attachments,
-            limits.max_color_attachment_bytes_per_sample,
-        ]
+        self.executor.device_limits_vec()
+    }
+
+    pub fn supports_primitive_index(&self) -> bool {
+        self.executor.supports_primitive_index()
+    }
+
+    pub fn peak_mesh_retiring_bytes(&self) -> f64 {
+        self.executor.peak_mesh_retiring_bytes() as f64
     }
 
     /// Nanoseconds per timestamp tick, or `undefined` without timestamp queries.

@@ -65,8 +65,8 @@ export const TSR_ANALYSIS_FORMATS = Object.freeze({
   spatial: 'rgba8unorm',
 } as const);
 
-/** TsrParams uniform byte size (320 B). */
-export const TSR_PARAMS_BYTES = 320;
+/** TsrParams uniform byte size (336 B). */
+export const TSR_PARAMS_BYTES = 336;
 
 const TAA_FLICKER_PERIOD = 2;
 const TAA_FLICKER_FRAME_RATE_CAP = 60;

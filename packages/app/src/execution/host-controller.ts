@@ -197,6 +197,19 @@ function releaseAfterFailure(cause: unknown, release: () => void): void {
   }
 }
 
+function resolveExecutionAssetCatalog(
+  executionOptions: NonNullable<CreateWorkerExecutionAppOptions['appOptions']['execution']>,
+  binding: CreateWorkerExecutionAppOptions['appOptions']['assetRuntimeBinding'],
+) {
+  if (executionOptions.assetCatalog !== undefined) return executionOptions.assetCatalog;
+  if (binding === undefined) return undefined;
+  return {
+    url: binding.catalogUrl,
+    expectedScope: { scopeId: binding.scopeId, generation: binding.generation },
+    runtimeBinding: binding,
+  };
+}
+
 export async function createWorkerExecutionApp(
   options: CreateWorkerExecutionAppOptions,
 ): Promise<Result<ExecutionApp, AppErrorType>> {
@@ -205,16 +218,10 @@ export async function createWorkerExecutionApp(
   const normalizedBootstrap = normalizeExecutionBootstrapUrl(executionOptions.bootstrap);
   if (!normalizedBootstrap.ok) return normalizedBootstrap;
   const bootstrapUrl = normalizedBootstrap.value;
-  const binding = options.appOptions.assetRuntimeBinding;
-  const assetCatalog =
-    executionOptions.assetCatalog ??
-    (binding === undefined
-      ? undefined
-      : {
-          url: binding.catalogUrl,
-          expectedScope: { scopeId: binding.scopeId, generation: binding.generation },
-          runtimeBinding: binding,
-        });
+  const assetCatalog = resolveExecutionAssetCatalog(
+    executionOptions,
+    options.appOptions.assetRuntimeBinding,
+  );
   const startupTimeoutMs =
     executionOptions.startupTimeoutMs === undefined ? 10_000 : executionOptions.startupTimeoutMs;
   const frameTimeoutMs =
@@ -653,8 +660,9 @@ export async function createWorkerExecutionApp(
   // Only issued pictures own Render Worker capacity. Simulation-only ticks
   // never enter this bounded roster, even if the GPU stops returning credit.
   const pendingRenderFrames: number[] = [];
-  const renderPipelineCapacity = renderPipelineCapacityOf(
+  let renderPipelineCapacity = renderPipelineCapacityOf(
     options.appOptions.startup?.settings.execution?.renderPipelineCapacity ??
+      options.appOptions.startup?.rendering.profile.quality?.renderPipelineCapacity ??
       executionOptions.diagnostics?.renderPipelineCapacity,
   );
   type AdmissionMessage =
@@ -1059,6 +1067,7 @@ export async function createWorkerExecutionApp(
           state: 'alive',
           ...(message.capabilities === undefined ? {} : { capabilities: message.capabilities }),
           ...(message.limits === undefined ? {} : { limits: message.limits }),
+          ...(message.backend === undefined ? {} : { backend: message.backend }),
         },
       };
     if (message.maxTextureDimension2D !== undefined)
@@ -1621,9 +1630,17 @@ export async function createWorkerExecutionApp(
       const result = await configurationRequests.request(plan, previousRevision, world, (message) =>
         session.post(message),
       );
-      return report.world.identity === world
-        ? result
-        : err(staleConfiguration('the World was replaced during configuration'));
+      if (report.world.identity !== world) {
+        return err(staleConfiguration('the World was replaced during configuration'));
+      }
+      if (result.ok) {
+        renderPipelineCapacity = renderPipelineCapacityOf(
+          plan.settings.execution?.renderPipelineCapacity ??
+            plan.rendering.profile.quality?.renderPipelineCapacity ??
+            executionOptions.diagnostics?.renderPipelineCapacity,
+        );
+      }
+      return result;
     },
     setFrameRateLimit: (framesPerSecond) => pacer.setLimit(framesPerSecond),
     report: () =>

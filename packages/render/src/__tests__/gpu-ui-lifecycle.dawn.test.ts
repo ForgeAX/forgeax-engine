@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createRenderUiCompositor } from '@forgeax/engine-render-kernel';
 import { expect, it } from 'vitest';
 import { required } from '../../../ui-blitz/src/__tests__/fixture.js';
 import { compareUiRaster } from '../../../ui-blitz/src/__tests__/gpu-parity-fixture.js';
 import { createBlitzUi, gpuShaders, type UiWasmHost } from '../../../ui-blitz/src/index.js';
-import { createUiCompositor } from '../assembly/ui-compositor.js';
 
 const html = `<style>html,body{margin:0;background:transparent}
 main{position:absolute;inset:8px;background:linear-gradient(red,blue);
@@ -144,7 +144,7 @@ it('retires actual GPU UI buffers and textures after completion across ten mount
         onError: (error) => errors.push(error),
       });
       let transfers = 0;
-      const compositor = await createUiCompositor({
+      const compositor = await createRenderUiCompositor({
         device,
         format: 'rgba8unorm',
         source: {

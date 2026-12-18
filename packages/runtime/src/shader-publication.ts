@@ -6,10 +6,21 @@ export const prepareProgramCompiler: NonNullable<
 > = async () =>
   (await import('@forgeax/engine-shader-compiler/program')).prepareShaderProgramCompiler();
 
+const prepareSourceOnlyProgramCompiler: NonNullable<
+  ShaderRegistryOptions['prepareProgramCompiler']
+> = async () =>
+  (
+    await import('@forgeax/engine-shader-compiler/program')
+  ).prepareSourceOnlyShaderProgramCompiler();
+
 /** Begin CPU admission independently of a device or World. */
-export function stagePublicationShaders(bundler?: BundlerOptions) {
+export function stagePublicationShaders(
+  bundler?: BundlerOptions & { readonly sourceOnly?: boolean },
+) {
+  const defaultPrepare =
+    bundler?.sourceOnly === true ? prepareSourceOnlyProgramCompiler : prepareProgramCompiler;
   const catalog = new ShaderRegistry({
-    prepareProgramCompiler: bundler?.prepareShaderProgramCompiler ?? prepareProgramCompiler,
+    prepareProgramCompiler: bundler?.prepareShaderProgramCompiler ?? defaultPrepare,
     ...(bundler?.readShaderManifest === undefined ? {} : { readText: bundler.readShaderManifest }),
     manifestUrl:
       bundler !== undefined && 'shaderManifestUrl' in bundler

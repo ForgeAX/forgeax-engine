@@ -1,3 +1,7 @@
+import type {
+  KernelStandardGraphTopology,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   CMD_BEGIN_RENDER_PASS,
@@ -28,8 +32,6 @@ import {
   TSR_OPAQUE_GUIDE_EXTRA_KEY,
 } from '../pipeline/features/tsr-feature.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
-import type { KernelStandardGraphTopology } from '../pipeline/standard-graph-passes.js';
-import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 function createMockAssets() {
   let nextId = 1;

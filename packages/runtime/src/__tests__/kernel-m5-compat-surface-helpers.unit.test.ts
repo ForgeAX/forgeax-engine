@@ -2,7 +2,6 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import {
-  BarrelDistortion,
   Camera,
   DEFAULT_STANDARD_PROFILE,
   MeshFilter,
@@ -25,7 +24,7 @@ import {
 import { buildTimingObservationFromData } from '../kernel-compat-inspection';
 import {
   createKernelDynamicGeometryController,
-  extractSubmittedBarrelMapping,
+  extractSubmittedDisplayMapping,
   inspectCanvasExtentForDraw,
   normalizeLinearHdrReadback,
   startNonBlockingShaderManifest,
@@ -33,7 +32,7 @@ import {
 } from '../kernel-compat-surface-helpers';
 
 describe('kernel compat surface helpers', () => {
-  it('extracts BarrelDistortion ECS strength and rejects zero-size canvas surfaces', () => {
+  it('extracts submitted display camera mapping and rejects zero-size canvas surfaces', () => {
     expect(inspectCanvasExtentForDraw({ width: 0, height: 64 } as never, 96, 64)).toEqual({
       ok: false,
       error: {
@@ -54,17 +53,16 @@ describe('kernel compat surface helpers', () => {
       .spawn(
         { component: Transform, data: { pos: [0, 0, 4] } },
         { component: Camera, data: perspective({ fov: Math.PI / 3, aspect: 96 / 64 }) },
-        { component: BarrelDistortion, data: { strength: 0.2, centerX: 0.5, centerY: 0.5 } },
       )
       .unwrap();
     world.update(1 / 60).unwrap();
 
-    const mapping = extractSubmittedBarrelMapping(world, 96, 64, Number(camEntity));
+    const mapping = extractSubmittedDisplayMapping(world, 96, 64, Number(camEntity));
     expect(mapping.width).toBe(96);
     expect(mapping.height).toBe(64);
-    expect(mapping.strength).toBeCloseTo(0.2, 6);
-    expect(mapping.centerX).toBeCloseTo(0.5, 6);
-    expect(mapping.centerY).toBeCloseTo(0.5, 6);
+    expect(mapping.camera?.projection).toBe('perspective');
+    expect(mapping.camera?.viewMatrix).toHaveLength(16);
+    expect(mapping.camera?.projectionMatrix).toHaveLength(16);
   });
 
   it('tracks dynamic geometry prepare, accept, and frame receipt publication', () => {

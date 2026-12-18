@@ -290,7 +290,7 @@ and writes require its synchronous `prepare` contract.
 | Audio / Video | Native playback owners consume admitted source versions; playback intent and cursor remain instance state |
 | VFX | [VFX](../vfx/README.md) validates effect content; [VFX Render](../vfx/src/render/README.md) owns GPU replacement and ordered tick intents |
 | Scene / Plugin | Definitions affect later instantiation or activation; changes do not broadcast over running entities or native Fibers |
-| Navigation | [Navigation](../navigation/README.md) admits bounded topology and owns query workspaces; the producer owns bake freshness |
+| Navigation | [Geometry NavMesh](../geometry/README.md) admits bounded static navigation-mesh assets; the producer owns bake freshness |
 
 ## Scene references and failure atomicity
 

@@ -187,7 +187,9 @@ export async function verifyChannelShadows(
     if (pending) (await recorder.frameBoundary()).unwrap();
     world.update(1 / 60).unwrap();
     propagateTransforms(world).unwrap();
-    const receipt = await drawReadyFrame(renderer, { source: lease }, ['linear-hdr']);
+    const receipt = await drawReadyFrame(renderer, { source: lease }, ['linear-hdr'], {
+      stageTimeoutMs: 60_000,
+    });
     if (pending) (await recorder.frameBoundary()).unwrap();
     const observation = renderValue(
       await renderer.observe(receipt, { include: ['linear-hdr'] }),

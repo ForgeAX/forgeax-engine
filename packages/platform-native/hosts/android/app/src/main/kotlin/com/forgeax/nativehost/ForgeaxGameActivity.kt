@@ -2,14 +2,18 @@ package com.forgeax.nativehost
 
 import android.app.Activity
 import android.content.res.AssetManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Process
+import android.util.Log
 import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
 import org.json.JSONObject
 
 /**
@@ -23,8 +27,13 @@ import org.json.JSONObject
 open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCallback {
     private lateinit var surfaceView: SurfaceView
     private var runtimeStarted = false
+    private var hasSurface = false
+    private var isResumed = false
+    private var vsyncPosted = false
 
     companion object {
+        const val DEFAULT_ENTRY_ASSET_PATH: String = "game.mjs"
+
         init {
             System.loadLibrary("c++_shared")
             System.loadLibrary("forgeax_v8_host")
@@ -33,6 +42,12 @@ open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreograph
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val launchArgsRaw = intent?.getStringExtra("forgeax_args")
+        if (launchArgsRaw?.contains("--mobile-lab") == true) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ForgeaxNativeBridge.attachActivity(this)
         ForgeaxNativeBridge.register(AndroidHttpBridgePlugin())
         ForgeaxNativeBridge.register(AndroidImeBridgePlugin())
@@ -43,6 +58,10 @@ open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreograph
         surfaceView.setOnTouchListener { _: View, ev: MotionEvent ->
             dispatchTouchEventToNative(ev)
             true
+        }
+        surfaceView.setOnApplyWindowInsetsListener { _: View, insets: WindowInsets ->
+            syncSafeAreaFromInsets(insets)
+            insets
         }
         setContentView(surfaceView)
 
@@ -64,53 +83,124 @@ open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreograph
     /** Override in game subclass to register commercial SDK plugins (Login, IAP, Ads, Analytics). */
     protected open fun onRegisterPlugins() {}
 
+    private fun maybeStartRuntime(width: Int, height: Int) {
+        if (runtimeStarted || !hasSurface || width <= 0 || height <= 0) return
+        runtimeStarted = true
+        val entryPath = intent?.getStringExtra("forgeax_entry")?.takeIf { it.isNotBlank() }
+            ?: DEFAULT_ENTRY_ASSET_PATH
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            nativeStartGameLoop(entryPath)
+        }, "ForgeaxJSGameThread").start()
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
+        val w = surfaceView.width
+        val h = surfaceView.height
+        hasSurface = w > 0 && h > 0
         val density = resources.displayMetrics.density.toDouble()
-        nativeOnSurfaceChanged(holder.surface, surfaceView.width, surfaceView.height, density)
-        if (!runtimeStarted) {
-            runtimeStarted = true
-            val entryPath = intent?.getStringExtra("forgeax_entry")?.takeIf { it.isNotBlank() }
-                ?: "bundle/real-native.mjs"
-            Thread({
-                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
-                nativeStartGameLoop(entryPath)
-            }, "ForgeaxJSGameThread").start()
+        surfaceView.rootWindowInsets?.let { syncSafeAreaFromInsets(it) }
+        if (hasSurface) {
+            nativeOnSurfaceChanged(holder.surface, w, h, density)
+            maybeStartRuntime(w, h)
         }
-        Choreographer.getInstance().postFrameCallback(this)
+        scheduleVsyncIfActive()
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        hasSurface = width > 0 && height > 0
         val density = resources.displayMetrics.density.toDouble()
-        nativeOnSurfaceChanged(holder.surface, width, height, density)
+        surfaceView.rootWindowInsets?.let { syncSafeAreaFromInsets(it) }
+        val loc = IntArray(2)
+        surfaceView.getLocationOnScreen(loc)
+        Log.i("ForgeaxNative", "[forgeax.surface-origin] {\"screenX\":${loc[0]},\"screenY\":${loc[1]},\"width\":$width,\"height\":$height}")
+        if (hasSurface) {
+            nativeOnSurfaceChanged(holder.surface, width, height, density)
+            maybeStartRuntime(width, height)
+        }
+        scheduleVsyncIfActive()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        Choreographer.getInstance().removeFrameCallback(this)
+        hasSurface = false
+        cancelVsync()
         nativeOnSurfaceDestroyed()
     }
 
     override fun doFrame(frameTimeNanos: Long) {
+        vsyncPosted = false
+        if (!runtimeStarted || !hasSurface || !isResumed) return
         nativeOnVsync(frameTimeNanos)
-        if (runtimeStarted) {
-            Choreographer.getInstance().postFrameCallback(this)
-        }
+        scheduleVsyncIfActive()
     }
 
     override fun onResume() {
         super.onResume()
+        isResumed = true
         nativeOnVisibilityChanged(true)
+        scheduleVsyncIfActive()
     }
 
     override fun onPause() {
+        isResumed = false
+        cancelVsync()
         nativeOnVisibilityChanged(false)
         super.onPause()
     }
 
     override fun onDestroy() {
-        Choreographer.getInstance().removeFrameCallback(this)
+        hasSurface = false
+        isResumed = false
+        cancelVsync()
         ForgeaxNativeBridge.detachActivity(this)
         nativeShutdown()
         super.onDestroy()
+    }
+
+    private fun scheduleVsyncIfActive() {
+        if (runtimeStarted && hasSurface && isResumed && !vsyncPosted) {
+            vsyncPosted = true
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    private fun cancelVsync() {
+        if (vsyncPosted) {
+            Choreographer.getInstance().removeFrameCallback(this)
+            vsyncPosted = false
+        }
+    }
+
+    private fun syncSafeAreaFromInsets(insets: WindowInsets) {
+        val density = resources.displayMetrics.density.toDouble().let { if (it > 0.0) it else 1.0 }
+        val topPx: Int
+        val rightPx: Int
+        val bottomPx: Int
+        val leftPx: Int
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val mask = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+            val rect = insets.getInsets(mask)
+            topPx = rect.top
+            rightPx = rect.right
+            bottomPx = rect.bottom
+            leftPx = rect.left
+        } else {
+            val cutout = insets.displayCutout
+            @Suppress("DEPRECATION")
+            topPx = maxOf(insets.systemWindowInsetTop, cutout?.safeInsetTop ?: 0)
+            @Suppress("DEPRECATION")
+            rightPx = maxOf(insets.systemWindowInsetRight, cutout?.safeInsetRight ?: 0)
+            @Suppress("DEPRECATION")
+            bottomPx = maxOf(insets.systemWindowInsetBottom, cutout?.safeInsetBottom ?: 0)
+            @Suppress("DEPRECATION")
+            leftPx = maxOf(insets.systemWindowInsetLeft, cutout?.safeInsetLeft ?: 0)
+        }
+        nativeSetSafeArea(
+            topPx / density,
+            rightPx / density,
+            bottomPx / density,
+            leftPx / density,
+        )
     }
 
     private fun emitTouchPointer(action: String, pointerId: Int, px: Double, py: Double, density: Double) {
@@ -168,6 +258,7 @@ open class ForgeaxGameActivity : Activity(), SurfaceHolder.Callback, Choreograph
     private external fun nativeSetDirectories(dataDir: String, cacheDir: String)
     private external fun nativeSetAssetRoot(assetDir: String)
     private external fun nativeSetLaunchArgs(args: Array<String>)
+    private external fun nativeSetSafeArea(top: Double, right: Double, bottom: Double, left: Double)
     private external fun nativeOnSurfaceChanged(surface: Surface, width: Int, height: Int, density: Double)
     private external fun nativeOnSurfaceDestroyed()
     private external fun nativeOnVsync(frameTimeNanos: Long)

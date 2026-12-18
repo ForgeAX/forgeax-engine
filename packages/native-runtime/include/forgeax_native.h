@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x4d4a8effa05d276a
+// ABI_HASH: 0x9d76287b6b2fa7f7
 
 #ifndef FORGEAX_NATIVE_H
 #define FORGEAX_NATIVE_H
@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define FORGEAX_NATIVE_ABI_VERSION 2u
-#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x4d4a8effa05d276a)
+#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x9d76287b6b2fa7f7)
 
 typedef struct ForgeaxByteSlice {
   const uint8_t* ptr;
@@ -77,6 +77,8 @@ int32_t forgeax_kernel_submit_frame_sync_json(uint64_t kernel, ForgeaxByteSlice 
 int32_t forgeax_kernel_submit_pipelined_frame_async(uint64_t kernel, uint64_t frame_id, uint32_t width, uint32_t height, ForgeaxByteSlice delta_bytes, ForgeaxByteSlice culls_bytes, ForgeaxByteSlice cmd_bytes, ForgeaxByteSlice uniform_bytes, uint64_t* out_value);
 int32_t forgeax_kernel_readback_pool_texture(uint64_t kernel, uint32_t slot_id, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_kernel_readback_buffer(uint64_t kernel, uint32_t buf_id, uint32_t offset, uint32_t size, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_kernel_begin_read_buffer(uint64_t kernel, uint32_t buf_id, uint32_t size, uint32_t* out_value);
+int32_t forgeax_kernel_poll_read_buffer(uint64_t kernel, uint32_t ticket_id, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_kernel_readback_ticket(uint64_t kernel, uint32_t ticket_id, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_kernel_flush(uint64_t kernel);
 int32_t forgeax_kernel_trim_pool_textures(uint64_t kernel, uint64_t* out_value);
@@ -167,6 +169,7 @@ int32_t forgeax_physics_query_fxp1(uint64_t world, ForgeaxByteSlice query_bytes,
 int32_t forgeax_physics_snapshot(uint64_t world, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_physics_restore(uint64_t world, ForgeaxByteSlice bytes, uint8_t* out_value);
 int32_t forgeax_physics_capabilities_json(uint64_t world, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_naga_call_json(ForgeaxByteSlice request_json, ForgeaxOwnedBytes* out_value);
 
 #ifdef __cplusplus
 }

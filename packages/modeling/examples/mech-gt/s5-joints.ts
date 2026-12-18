@@ -1,5 +1,6 @@
-import { type Model, model, type RecipePart, recipes, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling';
 import type { SessionFactory } from '../case/record.ts';
+import { localBallBearing, localHexBolt, localHexNut, localHydraulicCylinder } from '../local-hardware.ts';
 import { align, axisOf, support } from './mechanics.ts';
 import { carFormFrames, carTable, type Frame, type JointHardware, TRANSFORM } from './pose.ts';
 import { bone, MECH } from './proportions.ts';
@@ -23,11 +24,6 @@ const CLEVIS = { size: [0.16, 0.14, 0.14] as [number, number, number], slot: [0.
 const ROOT_MARKER = 0.05;
 /** An actuator spans the middle of its parent bone and stands this far off its axis. */
 const ACTUATOR = { bore: 0.04, rod: 0.022, offset: 0.12, span: 0.5, minBone: 0.5 };
-
-function part(r: ReturnType<typeof recipes.gear>): RecipePart {
-  if (!r.ok) throw r.error;
-  return r.value;
-}
 
 function extent(hardware: JointHardware | undefined, ring: Axis): Tuple3 {
   if (hardware === undefined) return [ROOT_MARKER, ROOT_MARKER, ROOT_MARKER];
@@ -62,7 +58,7 @@ function pointAlong(m: Model, tag: string, d: Tuple3): void {
 function jointBlock(session: SessionFactory, name: string, hardware: JointHardware, ring: Axis, at: Tuple3): Model {
   const p = session(`joint-${name}`);
   if (hardware.kind === 'spherical') {
-    const b = part(recipes.ballBearing({ ...BEARING, name: `${name}-bearing` }));
+    const b = localBallBearing({ ...BEARING, name: `${name}-bearing` });
     p.append(b.model, { tag: `${name}-mechanism` });
     align(p, sel.all(), ring);
   } else if (hardware.kind === 'universal') {
@@ -73,7 +69,7 @@ function jointBlock(session: SessionFactory, name: string, hardware: JointHardwa
     p.union(sel.createdBy(`${name}-pin-z`), { label: `${name}-cross`, material: 'steel' });
     for (const [axis, sign] of [['x', 1], ['x', -1]] as const) {
       const tag = `${name}-cup-${axis}${sign > 0 ? '+' : '-'}`;
-      const b = part(recipes.ballBearing({ ...CROSS.bearing, name: tag }));
+      const b = localBallBearing({ ...CROSS.bearing, name: tag });
       p.append(b.model, { tag: `${name}-mechanism` });
       align(p, sel.tag(tag), axis);
       p.translate(sel.tag(tag), axis === 'x' ? [sign * CROSS.at, 0, 0] : [0, 0, sign * CROSS.at]);
@@ -90,11 +86,11 @@ function jointBlock(session: SessionFactory, name: string, hardware: JointHardwa
     p.difference(sel.createdBy(`${name}-bore`), { label: `${name}-bored`, material: 'steel' });
     // Pin: an M16 bolt through the bore, head and nut standing 2 mm off the cheeks.
     const half = CLEVIS.size[0] / 2;
-    const bolt = part(recipes.hexBolt({ size: 'M16', length: CLEVIS.size[0] + 0.03, name: `${name}-pin` }));
+    const bolt = localHexBolt({ size: 'M16', length: CLEVIS.size[0] + 0.03, name: `${name}-pin` });
     p.append(bolt.model, { tag: `${name}-mechanism` });
     p.rotate(sel.tag(`${name}-pin`), 'z', -90);
     p.translate(sel.tag(`${name}-pin`), [half + 0.002, CLEVIS.boreY, 0]);
-    const nut = part(recipes.hexNut({ size: 'M16', name: `${name}-nut` }));
+    const nut = localHexNut({ size: 'M16', name: `${name}-nut` });
     p.append(nut.model, { tag: `${name}-mechanism` });
     p.rotate(sel.tag(`${name}-nut`), 'z', 90);
     p.translate(sel.tag(`${name}-nut`), [-half - 0.002, CLEVIS.boreY, 0]);
@@ -109,11 +105,11 @@ function actuator(session: SessionFactory, name: string, from: Tuple3, to: Tuple
   const length = Math.hypot(...d);
   if (length < ACTUATOR.minBone) return undefined;
   const u = d.map((c) => c / length) as unknown as Tuple3;
-  const probe = part(recipes.hydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke: ACTUATOR.bore, extension: 0.5, name: 'probe' }));
-  const longer = part(recipes.hydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke: ACTUATOR.bore * 2, extension: 0.5, name: 'probe' }));
+  const probe = localHydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke: ACTUATOR.bore, extension: 0.5, name: 'probe' });
+  const longer = localHydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke: ACTUATOR.bore * 2, extension: 0.5, name: 'probe' });
   const perStroke = ((longer.dimensions.pinToPin as number) - (probe.dimensions.pinToPin as number)) / ACTUATOR.bore;
   const stroke = Math.max(ACTUATOR.bore, ACTUATOR.bore + (ACTUATOR.span * length - (probe.dimensions.pinToPin as number)) / perStroke);
-  const c = part(recipes.hydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke, extension: 0.5, name: `${name}-actuator` }));
+  const c = localHydraulicCylinder({ bore: ACTUATOR.bore, rod: ACTUATOR.rod, stroke, extension: 0.5, name: `${name}-actuator` });
   // Mirror-symmetric: a bone and its mirror image get mirrored sides.
   const side = Math.abs(u[0]) < 0.8 ? [0, u[2], -u[1]] : [-u[1] * Math.sign(u[0]), Math.abs(u[0]), 0];
   const sl = Math.hypot(...side);

@@ -201,7 +201,7 @@ export function handleAccess(event: RhiCallEvent): HandleAccess {
     case 'getBindGroupLayout':
       return reads(event.pipelineHandleId);
     case 'createBindGroup':
-      return reads(event.layoutHandleId, ...event.resourceHandleIds);
+      return bindGroupAccess(event);
     case 'createPipelineLayout':
       return reads(...event.bglHandleIds);
     case 'createRenderPipeline':
@@ -276,6 +276,11 @@ export function handleAccess(event: RhiCallEvent): HandleAccess {
     case 'endComputePass':
       return reads(event.passHandleId);
   }
+}
+
+function bindGroupAccess(event: Extract<RhiCallEvent, { kind: 'createBindGroup' }>): HandleAccess {
+  const arrayViews = event.entries.flatMap((entry) => entry.viewHandleIds ?? []);
+  return reads(event.layoutHandleId, ...event.resourceHandleIds, ...arrayViews);
 }
 
 function accelerationStructureBuildAccess(

@@ -119,7 +119,7 @@ async function createHarness(label: string) {
   });
   assets.configurePackIndex('/__external-texture-material/pack-index.json');
   const materialGuid = assets.parseGuid(MATERIAL_GUID);
-  (await assets.load(materialGuid, 'material')).unwrap();
+  const rootMaterial = (await assets.load(materialGuid, 'material')).unwrap();
   const world = new World({ assets });
   const owner = await createWorldContext(world, [scenePlugin()]);
   world
@@ -163,13 +163,15 @@ async function createHarness(label: string) {
   };
   const bind = (texture: ExternalTexture, ordinary = false) => {
     const source = { source: texture.source };
-    const material = testAssets(world)
-      .create(
-        ordinary
-          ? Materials.unlit([1, 1, 1, 1], { baseColorTexture: source })
-          : { kind: 'material', parent: materialGuid, values: { videoTexture: source } },
-      )
-      .unwrap();
+    const material = ordinary
+      ? testAssets(world)
+          .create(Materials.unlit([1, 1, 1, 1], { baseColorTexture: source }))
+          .unwrap()
+      : (() => {
+          const copy = assets.copy(rootMaterial).unwrap();
+          assets.update(copy, { values: { videoTexture: source } }).unwrap();
+          return copy;
+        })();
     return world
       .spawn(
         { component: Transform, data: { pos: [0, 0, 0], scale: [3, 3, 1] } },

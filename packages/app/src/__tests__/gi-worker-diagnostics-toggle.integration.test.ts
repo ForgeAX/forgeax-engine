@@ -1,6 +1,7 @@
 import type { GiDiagnostics, RenderProfile } from '@forgeax/engine-render';
 import { ok } from '@forgeax/engine-types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { EngineStartupPlan } from '../configuration';
 import {
   type ConfiguredExecutionControl,
   configurationApplyResponse,
@@ -15,7 +16,6 @@ import type {
 import { createWorkerRealmConfigurationControl } from '../execution/worker-configuration-bridge';
 import {
   type EngineConfigurationDefinition,
-  type EngineStartupPlan,
   resolveEngineStartup,
   selectExecutionWorkers,
 } from '../index';

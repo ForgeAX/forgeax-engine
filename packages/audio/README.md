@@ -2,7 +2,7 @@
 
 ## Host observation across realms
 
-An intent backend reports `contextState: 'unavailable'` and `activeSourceCount: null` until Host feedback arrives. These values mean no observation, not suspended playback or zero voices. App sends one serialized Host snapshot on each admitted Worker frame, including preparation, music, cache, streaming and error facts. Worker queries observe that snapshot; it can lag native playback by a frame. Transport failures remain local errors. Use the Host execution report for the current playback owner.
+An intent backend reports `contextState: 'unavailable'` and `activeSourceCount: null` until Host feedback arrives. These values mean no observation, not suspended playback or zero voices. App sends one serialized Host snapshot on each admitted Worker frame, including preparation, cache, streaming and error facts. Worker queries observe that snapshot; it can lag native playback by a frame. Transport failures remain local errors. Use the Host execution report for the current playback owner.
 
 > **Realm-neutral declarative audio subsystem.** Owns `AudioSource`, `AudioListener`, the ECS tick/plugin, the `AudioBackend` protocol, POD clip publications, and the closed intent vocabulary. Browser playback lives in `@forgeax/engine-audio/webaudio` and always remains Host-owned.
 
@@ -51,9 +51,9 @@ app.world.spawn(
 
 `AudioClipAsset` carries encoded `bytes` or a validated PCM16 `stream` manifest. The asset owner supplies identity and revision automatically. `AudioBackend.play(entity, assets, clipHandle, options)` and `prepareClips(requestId, assets, handles)` use the same managed content as ECS sources. A new publication copies its bytes or bounded stream index once; repeated plays reuse that version without comparing bytes. `sourceKey` describes provenance and never merges independently edited assets.
 
-Each play and music preparation fixes the content it starts with. Later asset edits affect later plays; they do not cancel existing voices or pending decoding. Stop, entity replacement and Host disposal fence late completion. A rejected Host publication is returned to the producer: local adapters return it from `emit`, while App transports sparse rejections back to the Engine Worker. Custom transports deliver them to `backend.rejectPublication`; explicit replay then sends the required bytes again. No consumer fanout is required. ECS source control consumes the World mutation projection and retains only accepted playing controls plus failed source indices for retry; unchanged or idle clip consumers are never scanned. Acoustic mixing maintains its playing selection from the same World evidence and samples only those active voices. Neither path keeps a second clip catalogue.
+Each play fixes the content it starts with. Later asset edits affect later plays; they do not cancel existing voices or pending decoding. Stop, entity replacement and Host disposal fence late completion. A rejected Host publication is returned to the producer: local adapters return it from `emit`, while App transports sparse rejections back to the Engine Worker. Custom transports deliver them to `backend.rejectPublication`; explicit replay then sends the required bytes again. No consumer fanout is required. ECS source control consumes the World mutation projection and retains only accepted playing controls plus failed source indices for retry; unchanged or idle clip consumers are never scanned, and no second clip catalogue is kept.
 
-Publication metadata is bounded by `maxPublishedSources` and `maxPublishedBytes` (the latest per-asset publication sizes). The App Engine Worker separately bounds its actual outgoing frame queue to 4096 commands / 64 MiB, including every retained fixed version and serialized metadata. Host accounting includes encoded data, outstanding native decode jobs and prepared music buffers. These budgets exclude native decoder working memory and live platform node memory.
+Publication metadata is bounded by `maxPublishedSources` and `maxPublishedBytes` (the latest per-asset publication sizes). The App Engine Worker separately bounds its actual outgoing frame queue to 4096 commands / 64 MiB, including every retained fixed version and serialized metadata. Host accounting includes encoded data and outstanding native decode jobs. These budgets exclude native decoder working memory and live platform node memory.
 
 Transport admission failures throw `AudioError` and remain observable in backend state. ECS records each control only after successful delivery to its transport; rejected play, stop, seek and control edges retry on later audio ticks, including stops for removed entities. Direct backend callers handle the failure before retrying. Preparations expose rejection through their receipt. Destruction replaces queued work with the destroy command so exhausted frame capacity cannot prevent Host cleanup.
 
@@ -119,7 +119,7 @@ footstep.play([x, y, z]);   // 3D at a world position
 - Variation comes from a generator seeded per player (last argument, default `1`),
   so a replayed session sounds the same.
 - The same call works on the Host backend and in an Engine Worker.
-- Looping ambience and music are not cues: use `AudioSource` or the music transport.
+- Looping ambience and music are not cues: use `AudioSource` or direct `AudioBackend.play` with `startAt` and bus controls.
 
 `@forgeax/engine/content` ships a starter set (`EngineContent.sounds`): `jump`,
 `land`, `step-1..3`, `pickup`, `confirm`, `cancel`, `hit`, `error`.
@@ -152,83 +152,11 @@ audio.setBus(entityId, 'voice');
 
 Read [the Host routing and streaming contract](./src/webaudio/README.md#configurable-buses-and-shared-effects) for effect ownership, publication limits and actual playback status. Configuration/control intents express requests; `getState().lastError` reports Host refusal. `prepareAudioBuses()` returns a validated immutable declaration snapshot. Worker publication and the Host graph consume those same named bus/send values, including prototype accessors. Worker publication retention defaults to 64 MiB and 256 source keys; identical content sends no repeat bytes/index, while replacement republishes it.
 
-## Acoustic regions
-
-`audioPlugin()` installs regional selection after Scene propagation. Import the
-component through the public SDK:
-
-```ts
-import { AcousticRegion, AcousticShapeValue } from '@forgeax/engine/audio';
-import { Transform } from '@forgeax/engine/scene';
-
-world.spawn(
-  { component: Transform, data: { pos: [0, 0, 0], scale: [2, 1, 1] } },
-  { component: AcousticRegion, data: {
-    shape: AcousticShapeValue.box, halfExtents: new Float32Array([3, 2, 3]),
-    priority: 10, blendDistance: 0.5, sourceBus: 'room',
-    listenerWetBus: 'echo', wet: 1,
-    listenerSendBus: 'room', listenerSendTarget: 'echo', sendGain: 0.3,
-  } },
-).unwrap();
-```
-
-The same fields belong in an ordinary keyed `SceneAsset`. A `.pack.ts` producer
-declares `sceneComponents: [Transform, AcousticRegion, AudioSource, AudioListener]`;
-Import/Cook externalizes clip GUIDs and Catalog loading/Scene instantiation restores
-them. Bus/send IDs name the existing configured graph. Configure that graph and its
-Host effect factory before regional activation; regions never create buses or
-native effects. See the [Host contract](src/webaudio/README.md#acoustic-route-consumption).
-
-| Field | Semantics |
-|:--|:--|
-| `enabled` | Defaults true; false removes this region's contribution |
-| `shape` | `AcousticShapeValue.box` (default) or `.sphere` |
-| `halfExtents`, `radius` | Positive local dimensions; box defaults `[1,1,1]`, sphere radius defaults `1` |
-| `priority` | Signed integer, default `0`; only the highest priority with positive point weight contributes |
-| `blendDistance` | Nonnegative local interior transition distance, default `0.25`; zero gives a hard boundary |
-| `sourceBus` | Empty (default) leaves source selection unaffected; otherwise routes sources at their propagated position |
-| `listenerWetBus`, `wet` | Empty bus disables wet control; existing effect bus blends toward wet `0..1`, default `1` |
-| `listenerSendBus`, `listenerSendTarget`, `sendGain` | Both IDs empty disables send control; otherwise blends an existing edge toward a nonnegative gain, default `1` |
-
-Inverse world transforms preserve rotation, parent transforms, reflection, scale
-and shear. Blend distance uses local shape units. Finite affine transforms with
-absolute linear determinant above `1e-8` are required. Box weight is the minimum
-local distance to an interior face divided by blend distance; sphere weight uses
-radial interior distance. Outside weights are zero. Same-priority regions sort
-by entity ID and share normalized weights: divide by `max(1, sum)`. Residual
-source weight goes to the latest explicit `AudioSource.bus`; source volume and
-musical stem gain remain independent.
-
-Source routing and listener environment select independently. The first
-propagated `AudioListener`, matching existing pose sync, controls shared wet/send
-parameters. Missing listener restores the latest explicit wet/send settings.
-Removing/disabled regions restores fallback; stop/despawn releases source taps.
-`AudioBackend.setBusWet()` and `setBusSendGain()` update explicit values beneath
-the automatic layer. Changing them while inside a region takes effect as its
-weight recedes. Host uses its existing context clock and 10 ms native ramps.
-
-> [!IMPORTANT]
-> Limits are 128 enabled regions and 256 playing sources while regions exist.
-> Compiled inverse transforms and native bus/send gains must remain finite f32 values.
-> Region validation/capacity failures publish no spatial batch and retain the
-> previous Host controls; ordinary playback remains independent. Missing graph
-> references fail through `getState().lastError`, without a Master substitution.
-> Repair the author reference and publish a changed region/control explicitly;
-> requests are not Host acknowledgments and no automatic retry is promised.
-
-`createAcousticRegionSystem().update(world, backend)` is the same projection for
-hosts that schedule Audio directly. The plugin owns one projection per World;
-rebuild creates a fresh one. Unchanged weights/environment publish no regional
-intents. Queries scan at most the declared capacities with cached inverses; no
-physics trigger, BVH, reverb preset asset, occlusion solver, multiple-listener
-mixing or geometry-derived impulse response is added.
-
-The frozen acceptance contract
-records geometry/PCM oracles, negative controls and performance/resource budgets.
+Levels that need cave, indoor or combat mix changes call `setBus`, `setBusVolume`, `setBusWet`, `setBusSendGain` and `setBusLowPass` directly on the backend. To select only the audio asset decoder without ECS or mixer setup, import `audioContribution` from `@forgeax/engine-audio/decoder`.
 
 ## Error model (charter P3 explicit failure)
 
-Immediate audio failures use `Result<T, AudioError>` or the existing audio state. Musical admission and execution report bounded `MusicFailure` receipts; GUID resolution preserves the asset owner failure. Consume each closed code union with an exhaustive switch; its source owns the member list.
+Immediate audio failures use `Result<T, AudioError>` or the existing audio state. Consume each closed code union with an exhaustive switch; its source owns the member list.
 
 | code | trigger | hint |
 |:--|:--|:--|
@@ -299,80 +227,12 @@ Routing, loop, bus and cone settings are sampled on the playing edge; stop and
 restart to change them. Live pose, volume, rate, pause and seek controls remain live.
 The native inverse-distance model uses reference distance 1 and rolloff 1.
 Directional cones affect gain, not obstruction, diffraction, Doppler or room
-acoustics. Native measurements and reproduction.
+acoustics.
 
-## Quantized layered music
+## Audio-clock scheduling and bus updates
 
-`MusicScore` is saved author data referencing ordinary buffered audio GUIDs. Use the
-same Import/Cook/Pack/Catalog route as `AudioSource`; `loadMusicScore` resolves those
-GUIDs through the caller's existing asset service. The returned preparation holds those loaded handles; the caller releases its load grants after its last preparation request. It creates no music catalogue.
-Game section policy is a complete stem weight vector, rather than another FSM.
-
-`validMusicScore` owns the timing, stem-count and offset rules for saved scores
-and Host preparation. `validMusicBpm` also admits tempo commands. `MUSIC_LIMITS`
-supplies production capacities and result-report bounds; Web Audio still owns
-native sample admission, decoding and epoch retirement.
-
-```ts
-import { loadMusicScore, type AudioBackend, type AudioClipAsset } from '@forgeax/engine/audio';
-
-const prepared = await loadMusicScore(savedScore, assets);
-if (!prepared.ok) throw prepared.error;
-// This preparation runs on the Host, before Worker game controls are admitted.
-const audio = hostAudioBackend;
-audio.music({ kind: 'prepare', requestId: 1, score: prepared.value });
-
-// In ordinary Update work, wait for Host decode admission and consume its epoch.
-const music = audio.getState().music;
-if (music?.phase === 'ready') {
-  audio.music({ kind: 'mix', requestId: 2, epoch: music.epoch,
-    boundary: 'bar', late: 'next-boundary', gains: [1, 0, 0.5, 0], fadeBeats: 1 });
-}
-// Inspect the receipt before advancing game policy; request IDs increase once.
-const receipt = audio.getState().music?.receipts.find(row => row.requestId === 2);
-```
-
-For an execution-bootstrap project, load clips with the existing Host asset service
-and call `consumer.prepareMusic(1, prepared.value)` in `execution.createHostAudio`.
-Return that same consumer. Engine Worker game code reads its epoch and sends only
-`mix`, `cancel`, `pause`, `resume` and `tempo`; the music wire union excludes
-preparation. A prepare request through `createAudioIntentBackend` returns a structured
-`invalid-command` receipt before publication. Encoded music bytes never enter
-bootstrap data or Worker music intents; native buffers and nodes stay on the Host.
-
-The Host rounds absolute targets to its existing Context sample grid and schedules
-all stems and envelopes natively. Frame delivery changes admission latency, never
-individual stem onset. Worker game code receives bounded music state in the next
-accepted frame; Host consumers observe the same state through the existing audio
-report. An `applied` receipt means the Context crossed the admitted target, rather
-than an assertion about physical speaker latency.
-The `ready` receipt records `targetBeat: 0` and its native epoch origin in
-`targetTime`; sources remain silent until a mix is admitted. A tempo/resume receipt
-records the preserved beat at its new native anchor.
-
-| Command / bound | Contract |
-|:--|:--|
-| `prepare` | BPM 20..400, quarter-note beats/bar 1..16, loop beats 1..1024, 1..16 buffered stems. Offsets round to native samples; every resampled buffer must enclose its declared loop. Adoption waits for all decodes and fences content replacement |
-| `mix` | Complete 0..1 gain vector; beat/bar boundary. Omitted `atBeat` selects the next boundary; explicit beat rounds upward to the chosen boundary. Zero vector audibly stops layers; muted stems retain phase |
-| `late` | A target requires 20 ms native margin. `reject` reports `missed-boundary`; `next-boundary` records the deferred target. No silent immediate fallback |
-| `fadeBeats` | 0..16 beat linear native gain ramp. Overlapping envelopes or equal targets reject; cancel the previous request before replacing it |
-| `cancel` | Removes an unstarted envelope using its original request ID and the same margin. Already started work refuses cancellation |
-| `pause` / `resume` | Pause freezes beat and releases sources; resume preserves beat/weights, creates common-time sources, and retires the previous epoch |
-| `tempo` | Preserves beat/weights, retires queued old-epoch work, and restarts after the native margin. Sample advance and pitch change together; rounded loop duration is compensated so the musical period does not accumulate rounding drift |
-| Lifetime | Preparation replacement, pause/resume/tempo and disposal retire epochs. Duplicate IDs cause no second execution and preserve the original receipt. IDs monotonically increase for one consumer lifetime |
-| Retention | 128 pending envelopes, 256 latest receipts, 16 sources plus 16 stem gains. Shared publication/decode budgets also cover ordinary SFX. Capacity refuses native changes |
-
-Music is routed through the existing `music` bus, multiplying its manual and automatic
-controls. Context suspend freezes this same clock; gesture resume continues native
-schedules without a second timer. Context close and World rebuild retire the Host
-owner and its nodes. Streaming stems return `unsupported-stream`; MIDI and independent
-time stretching are outside this capability. The closed failure vocabulary and
-recovery fields live in [`src/music.ts`](src/music.ts).
-
-Source choices and frozen measurement contract
-
-AudioIntent declares each acoustic and bus operation once; Host consumers and Worker queues use that same closed union.
+Pass optional `startAt` (AudioContext seconds) in `AudioPlayOptions` to schedule a voice on the native device clock; call `stop(entityId)` before `startAt` to cancel it. `setVolume`, `setBusVolume`, `setBusMute`, `setBus`, `setBusWet`, `setBusSendGain` and `setBusLowPass` update live voices and buses without restarting playback. `AudioIntent` declares each playback and bus operation once; Host consumers and Worker queues use that same closed union.
 
 ## Owned global playback speed
 
-`acquireAudioPlaybackRate(backend, scale)` returns an owned lease with `active`, `scale`, `set(scale)` and idempotent `release()`. Finite positive scales are accepted. The minimum active contribution wins; releasing the last contribution restores 1. This composes independent slowdown owners without overwriting per-source pitch. Use an unscaled game clock for recovery. The realm-neutral intent reaches the Host, which applies the multiplier to active and future buffered/streaming voices and synchronized music. Music beat and pending fade timing follow the same speed. Release leases before destroying the audio backend.
+`acquireAudioPlaybackRate(backend, scale)` returns an owned lease with `active`, `scale`, `set(scale)` and idempotent `release()`. Finite positive scales are accepted. The minimum active contribution wins; releasing the last contribution restores 1. This composes independent slowdown owners without overwriting per-source pitch. Use an unscaled game clock for recovery. The realm-neutral intent reaches the Host, which applies the multiplier to active and future buffered/streaming voices. Release leases before destroying the audio backend.

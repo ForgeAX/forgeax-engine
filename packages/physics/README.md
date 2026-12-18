@@ -640,15 +640,7 @@ and a jump request) and keeps facing, speed rules and animation.
 | `airSeconds` | `f32` | `0` | **Engine-written** time since ground was lost |
 | `velocityX/Y/Z` | `f32` | `0` | **Engine-written** velocity the last step resolved to: applied displacement / `dt`. Use it for animation and HUD speed; it is zero against a wall while intent is not. |
 
-```ts
-import { CharacterMotor, stepCharacterMotor } from '@forgeax/engine-physics';
-
-// Spawn: ..., { component: CharacterController, data: {} },
-//             { component: CharacterMotor, data: { gravity: 17, jumpSpeed: 6.25 } }
-// Once per FixedUpdate:
-const physics = world.getResource(PhysicsWorldResource);
-stepCharacterMotor(world, physics, character, { velocityX, velocityZ, jump }, fixedDelta);
-```
+Drive character movement directly in a `FixedUpdate` system via `PhysicsWorld.moveAndSlide(entity, desiredDelta)` so gravity, jump rules, coyote time, and movement feel remain game-owned.
 
 - `jump` is a request for this step; it is taken on ground or within
   `coyoteSeconds` of leaving it, once per airtime. Pass an input edge for one
@@ -790,9 +782,20 @@ before `physicsStepSimulation`. Presentation reads Scene's sampled poses, never
 feeds those poses back into Physics. The moving-support integration regression
 covers reversals, mixed host deltas, relative presentation and support retirement.
 
-Character entities are routed exclusively through `moveAndSlide`: the
-`physicsSyncBackend` kinematic mirror skips any archetype carrying
-`CharacterController` so it does not double-write the body the primitive owns.
+Live and frozen 3D movement also accept `up` (`Vec3 | readonly [number, number, number]`)
+for characters with custom or changing gravity directions (walls, curved surfaces, radial
+gravity). The backend normalizes any nonzero finite vector and uses it for ground/ceiling
+classification, slope climb/slide angles, auto-step, ground-snap and moving-support checks
+for that call. Omitting `up` uses or restores default Y-up `[0, 1, 0]`, including on a
+reused cached controller. Zero-length, near-zero, non-finite or malformed `up` vectors
+throw `invalid-body-config` (`detail.field === 'up'`) before controller creation or body
+mutation. Game code owns gravity integration and collider orientation (`Transform.quat`);
+`physicsSyncBackend` synchronizes authored rotation and collider scale for
+`CharacterController` bodies without overwriting translation owned by `moveAndSlide`.
+
+Character entities route translation exclusively through `moveAndSlide`: the
+`physicsSyncBackend` kinematic translation mirror skips any entity carrying
+`CharacterController` so it does not double-write the position the primitive owns.
 
 **Readiness contract**: the Rapier body is built asynchronously by the first
 `physicsSyncBackend` tick after `app.start()` (the first fixed synchronization after plugin readiness). Before
@@ -1185,9 +1188,8 @@ always has the real Transform/CharacterController writeback context in a fresh
 World. World-space KCC displacement is converted through the current parent's
 GlobalTransform inverse before writing local Transform.
 
-[NavigationCharacter](../navigation/README.md#static-navigation-assets-and-physical-characters)
-owns path and local avoidance intent. It runs after physicsSyncBackend and before
-physicsStepSimulation; PhysicsWorld remains the sole collision and position owner.
+Static navigation-mesh queries ([Geometry](../geometry/README.md)) supply
+path intent while `PhysicsWorld` remains the sole collision and position owner.
 
 KCC translation refreshes only the moved body's attached collider world positions;
 parent-local offsets remain unchanged. Repeated KCC calls retain collision queries

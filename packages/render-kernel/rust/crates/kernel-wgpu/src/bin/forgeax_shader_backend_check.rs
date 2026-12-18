@@ -127,6 +127,23 @@ fn validate_shader_all_backends(item: &ShaderCase) -> Result<(usize, usize, usiz
         .write(module.as_ref(), info.as_ref(), None)
         .map_err(|e| format!("[{}] HLSL (DX12 SM 6.5) lowering failed: {e}", item.name))?;
 
+    // Guard DXC-only failure that Naga does not reject: `atomicLoad` on a read-only storage buffer
+    // lowers to `ByteAddressBuffer::InterlockedOr(...)`, which DXC rejects (only RWByteAddressBuffer
+    // supports Interlocked* methods).
+    for line in hlsl_src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("ByteAddressBuffer ") {
+            if let Some(var_name) = rest.split(|c: char| !c.is_alphanumeric() && c != '_').next() {
+                if !var_name.is_empty() && hlsl_src.contains(&format!("{var_name}.Interlocked")) {
+                    return Err(format!(
+                        "[{}] HLSL DXC error: read-only ByteAddressBuffer `{var_name}` uses Interlocked* (do not call atomicLoad on var<storage, read>)",
+                        item.name
+                    ));
+                }
+            }
+        }
+    }
+
     Ok((spv_words.len() * 4, msl_src.len(), hlsl_src.len()))
 }
 

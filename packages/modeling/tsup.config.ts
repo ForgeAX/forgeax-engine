@@ -7,7 +7,6 @@ export default defineConfig({
   entry: {
     index: 'src/index.ts',
     'poly/index': 'src/poly/index.ts',
-    'brep/index': 'src/brep/index.ts',
     'quad/index': 'src/quad/index.ts',
     'tools/index': 'src/tools/index.ts',
     'tools/capture-worker': 'src/tools/capture-worker.ts',

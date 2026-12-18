@@ -15,7 +15,7 @@ use forgeax_render_kernel_core::handles::HandlePool;
 use forgeax_render_kernel_core::scene::{MaterialMeta, MeshMeta, SubmeshRange};
 use forgeax_render_kernel_core::RenderKernelCore;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -177,6 +177,12 @@ enum ThreadCmd {
     SupportsScene4Bgl {
         reply: mpsc::Sender<Result<bool, NativeKernelError>>,
     },
+    SupportsPrimitiveIndex {
+        reply: mpsc::Sender<Result<bool, NativeKernelError>>,
+    },
+    DeviceLimits {
+        reply: mpsc::Sender<Result<Vec<u32>, NativeKernelError>>,
+    },
     CommitSceneDelta {
         bytes: Vec<u8>,
         reply: mpsc::Sender<Result<u32, NativeKernelError>>,
@@ -216,6 +222,15 @@ enum ThreadCmd {
         offset: u64,
         size: u64,
         reply: mpsc::Sender<Result<Vec<u8>, NativeKernelError>>,
+    },
+    BeginReadBufferAsync {
+        ticket_id: u32,
+        buf_id: u32,
+        size: u32,
+    },
+    PollReadBuffer {
+        ticket_id: u32,
+        reply: mpsc::Sender<Result<Option<Vec<u8>>, NativeKernelError>>,
     },
     ReadbackTicket {
         ticket_id: u32,
@@ -436,6 +451,7 @@ struct SharedTelemetry {
     surface_presents: AtomicU64,
     gpu_memory_bytes: AtomicU64,
     pool_memory_bytes: AtomicU64,
+    peak_mesh_retiring_bytes: AtomicU64,
     pending_dynamic_upload_bytes: AtomicU64,
     pending_resource_upload_bytes: AtomicU64,
     device_generation: AtomicU64,
@@ -444,6 +460,8 @@ struct SharedTelemetry {
     last_async_error: Mutex<Option<String>>,
     adapter_name: String,
     backend_name: String,
+    adapter_driver: String,
+    adapter_driver_info: String,
     texture_compression_bc: bool,
     texture_compression_etc2: bool,
     texture_compression_astc: bool,
@@ -455,6 +473,8 @@ struct SharedTelemetry {
     rt_compacted_blas_count: AtomicU64,
     rt_tlas_instance_count: AtomicU64,
     rt_triangle_count: AtomicU64,
+    next_async_readback_ticket: AtomicU32,
+    completed_buffer_readbacks: Mutex<HashMap<u32, Result<Vec<u8>, String>>>,
 }
 
 impl SharedTelemetry {
@@ -465,6 +485,8 @@ impl SharedTelemetry {
         surface_format: Option<String>,
         adapter_name: String,
         backend_name: String,
+        adapter_driver: String,
+        adapter_driver_info: String,
         compression_caps: (bool, bool, bool),
         timestamp_period_ns: Option<f32>,
         max_texture_array_layers: u32,
@@ -511,6 +533,7 @@ impl SharedTelemetry {
             surface_presents: AtomicU64::new(0),
             gpu_memory_bytes: AtomicU64::new(0),
             pool_memory_bytes: AtomicU64::new(0),
+            peak_mesh_retiring_bytes: AtomicU64::new(0),
             pending_dynamic_upload_bytes: AtomicU64::new(0),
             pending_resource_upload_bytes: AtomicU64::new(0),
             device_generation: AtomicU64::new(device_generation),
@@ -519,6 +542,8 @@ impl SharedTelemetry {
             last_async_error: Mutex::new(None),
             adapter_name: adapter_name,
             backend_name: backend_name,
+            adapter_driver,
+            adapter_driver_info,
             texture_compression_bc: compression_caps.0,
             texture_compression_etc2: compression_caps.1,
             texture_compression_astc: compression_caps.2,
@@ -530,7 +555,24 @@ impl SharedTelemetry {
             rt_compacted_blas_count: AtomicU64::new(0),
             rt_tlas_instance_count: AtomicU64::new(0),
             rt_triangle_count: AtomicU64::new(0),
+            next_async_readback_ticket: AtomicU32::new(0x8000_0001),
+            completed_buffer_readbacks: Mutex::new(HashMap::new()),
         })
+    }
+}
+
+fn harvest_buffer_readbacks(executor: &mut WgpuKernelExecutor, tel: &SharedTelemetry) {
+    let completed = executor.harvest_completed_buffer_readbacks();
+    if completed.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = tel.completed_buffer_readbacks.lock() {
+        if map.len().saturating_add(completed.len()) > 64 {
+            map.clear();
+        }
+        for (ticket_id, res) in completed {
+            map.insert(ticket_id, res);
+        }
     }
 }
 
@@ -579,6 +621,8 @@ impl DedicatedNativeRenderThread {
             executor.surface_format_name(),
             executor.adapter_name.clone(),
             executor.backend_name.clone(),
+            executor.adapter_driver.clone(),
+            executor.adapter_driver_info.clone(),
             executor.compression_caps(),
             executor.timestamp_period_ns(),
             executor.max_texture_array_layers(),
@@ -617,10 +661,15 @@ impl DedicatedNativeRenderThread {
                                     .store(executor.gpu_memory_bytes(), Ordering::Relaxed);
                                 tel.pool_memory_bytes
                                     .store(executor.pool_memory_bytes(), Ordering::Relaxed);
+                                tel.peak_mesh_retiring_bytes
+                                    .store(executor.peak_mesh_retiring_bytes(), Ordering::Relaxed);
                                 tel.rt_blas_count.store(0, Ordering::Relaxed);
                                 tel.rt_compacted_blas_count.store(0, Ordering::Relaxed);
                                 tel.rt_tlas_instance_count.store(0, Ordering::Relaxed);
                                 tel.rt_triangle_count.store(0, Ordering::Relaxed);
+                                if let Ok(mut map) = tel.completed_buffer_readbacks.lock() {
+                                    map.clear();
+                                }
                                 for target in offscreen.values_mut() {
                                     target.core = RenderKernelCore::new();
                                     target.handles.reset();
@@ -633,6 +682,11 @@ impl DedicatedNativeRenderThread {
                                     target.telemetry.rt_compacted_blas_count.store(0, Ordering::Relaxed);
                                     target.telemetry.rt_tlas_instance_count.store(0, Ordering::Relaxed);
                                     target.telemetry.rt_triangle_count.store(0, Ordering::Relaxed);
+                                    if let Ok(mut map) =
+                                        target.telemetry.completed_buffer_readbacks.lock()
+                                    {
+                                        map.clear();
+                                    }
                                 }
                                 gen
                             });
@@ -1162,6 +1216,12 @@ impl DedicatedNativeRenderThread {
                         ThreadCmd::SupportsScene4Bgl { reply } => {
                             let _ = reply.send(Ok(executor.supports_scene_4bgl()));
                         }
+                        ThreadCmd::SupportsPrimitiveIndex { reply } => {
+                            let _ = reply.send(Ok(executor.supports_primitive_index()));
+                        }
+                        ThreadCmd::DeviceLimits { reply } => {
+                            let _ = reply.send(Ok(executor.device_limits_vec()));
+                        }
                         ThreadCmd::CommitSceneDelta { bytes, reply } => {
                             let res = core
                                 .commit_scene_delta(&bytes)
@@ -1355,6 +1415,7 @@ impl DedicatedNativeRenderThread {
                                                 accel_stats.triangle_count as u64,
                                                 Ordering::Relaxed,
                                             );
+                                            harvest_buffer_readbacks(executor, tel);
                                             Ok(NativeFrameReceipt {
                                                 frame_id,
                                                 scene_revision: core.scene.revision,
@@ -1578,6 +1639,7 @@ impl DedicatedNativeRenderThread {
                                                 accel_stats.triangle_count as u64,
                                                 Ordering::Relaxed,
                                             );
+                                            harvest_buffer_readbacks(executor, tel);
                                         }
                                     }
                                 }
@@ -1599,6 +1661,37 @@ impl DedicatedNativeRenderThread {
                         } => {
                             let _ = reply.send(executor.readback_buffer(buf_id, offset, size));
                         }
+                        ThreadCmd::BeginReadBufferAsync {
+                            ticket_id,
+                            buf_id,
+                            size,
+                        } => {
+                            harvest_buffer_readbacks(executor, tel);
+                            if let Err(err) =
+                                executor.begin_read_buffer_with_ticket(ticket_id, buf_id, u64::from(size))
+                            {
+                                if let Ok(mut map) = tel.completed_buffer_readbacks.lock() {
+                                    if map.len() >= 64 {
+                                        map.clear();
+                                    }
+                                    map.insert(ticket_id, Err(err.to_string()));
+                                }
+                            }
+                        }
+                        ThreadCmd::PollReadBuffer { ticket_id, reply } => {
+                            harvest_buffer_readbacks(executor, tel);
+                            let cached = tel
+                                .completed_buffer_readbacks
+                                .lock()
+                                .ok()
+                                .and_then(|mut map| map.remove(&ticket_id));
+                            let res = match cached {
+                                Some(Ok(bytes)) => Ok(Some(bytes)),
+                                Some(Err(msg)) => Err(NativeKernelError::ReadbackFailed(msg)),
+                                None => executor.poll_read_buffer(ticket_id),
+                            };
+                            let _ = reply.send(res);
+                        }
                         ThreadCmd::ReadbackTicket { ticket_id, reply } => {
                             let _ = reply.send(executor.readback_ticket(ticket_id));
                         }
@@ -1606,6 +1699,7 @@ impl DedicatedNativeRenderThread {
                             let _ = executor
                                 .prewarm_uncompiled_scene_psos(&core.scene, &mut core.pso_table);
                             let _ = executor.device.poll(wgpu::PollType::wait_indefinitely());
+                            harvest_buffer_readbacks(executor, tel);
                             tel.gpu_memory_bytes
                                 .store(executor.gpu_memory_bytes(), Ordering::Relaxed);
                             tel.pool_memory_bytes
@@ -1724,6 +1818,8 @@ impl DedicatedNativeRenderThread {
             None,
             self.telemetry.adapter_name.clone(),
             self.telemetry.backend_name.clone(),
+            self.telemetry.adapter_driver.clone(),
+            self.telemetry.adapter_driver_info.clone(),
             (self.telemetry.texture_compression_bc, self.telemetry.texture_compression_etc2, self.telemetry.texture_compression_astc),
             self.telemetry.timestamp_query.then_some(self.telemetry.timestamp_period_ns),
             self.telemetry.max_texture_array_layers,
@@ -2230,6 +2326,14 @@ impl DedicatedNativeRenderThread {
         self.call(|reply| ThreadCmd::SupportsScene4Bgl { reply })
     }
 
+    pub fn supports_primitive_index(&self) -> Result<bool, NativeKernelError> {
+        self.call(|reply| ThreadCmd::SupportsPrimitiveIndex { reply })
+    }
+
+    pub fn device_limits(&self) -> Result<Vec<u32>, NativeKernelError> {
+        self.call(|reply| ThreadCmd::DeviceLimits { reply })
+    }
+
     pub fn commit_scene_delta(&self, bytes: Vec<u8>) -> Result<u32, NativeKernelError> {
         self.call(|reply| ThreadCmd::CommitSceneDelta { bytes, reply })
     }
@@ -2331,6 +2435,58 @@ impl DedicatedNativeRenderThread {
             size,
             reply,
         })
+    }
+
+    pub fn begin_read_buffer(
+        &self,
+        buf_id: u32,
+        size: u32,
+    ) -> Result<u32, NativeKernelError> {
+        let mut ticket_id = self
+            .telemetry
+            .next_async_readback_ticket
+            .fetch_add(1, Ordering::Relaxed);
+        if ticket_id < 0x8000_0001 {
+            self.telemetry
+                .next_async_readback_ticket
+                .store(0x8000_0002, Ordering::Relaxed);
+            ticket_id = 0x8000_0001;
+        }
+        self.send(ThreadCmd::BeginReadBufferAsync {
+            ticket_id,
+            buf_id,
+            size,
+        })
+        .map_err(|_| NativeKernelError::ChannelClosed)?;
+        Ok(ticket_id)
+    }
+
+    pub fn poll_read_buffer(
+        &self,
+        ticket_id: u32,
+    ) -> Result<Option<Vec<u8>>, NativeKernelError> {
+        if let Some(res) = self
+            .telemetry
+            .completed_buffer_readbacks
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&ticket_id))
+        {
+            return match res {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(msg) => Err(NativeKernelError::ReadbackFailed(msg)),
+            };
+        }
+        let in_flight = self
+            .in_flight_gate
+            .0
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(0);
+        if in_flight > 0 {
+            return Ok(None);
+        }
+        self.call(|reply| ThreadCmd::PollReadBuffer { ticket_id, reply })
     }
 
     pub fn readback_ticket(
@@ -2487,11 +2643,17 @@ impl DedicatedNativeRenderThread {
             surface_presents: self.telemetry.surface_presents.load(Ordering::Relaxed),
             gpu_memory_bytes: self.telemetry.gpu_memory_bytes.load(Ordering::Relaxed),
             pool_memory_bytes: self.telemetry.pool_memory_bytes.load(Ordering::Relaxed),
+            peak_mesh_retiring_bytes: self
+                .telemetry
+                .peak_mesh_retiring_bytes
+                .load(Ordering::Relaxed),
             device_generation: self.telemetry.device_generation.load(Ordering::Relaxed),
             recovery_count: self.telemetry.recovery_count.load(Ordering::Relaxed),
             surface_format: self.telemetry.surface_format.clone(),
             adapter_name: self.telemetry.adapter_name.clone(),
             backend_name: self.telemetry.backend_name.clone(),
+            adapter_driver: self.telemetry.adapter_driver.clone(),
+            adapter_driver_info: self.telemetry.adapter_driver_info.clone(),
             texture_compression_bc: self.telemetry.texture_compression_bc,
             texture_compression_etc2: self.telemetry.texture_compression_etc2,
             texture_compression_astc: self.telemetry.texture_compression_astc,

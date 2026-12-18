@@ -125,14 +125,6 @@
       "trail-inputs.wgsl": {
         "bindings": "view-only",
         "forwardFog": "height-vertex/1"
-      },
-      "beam.wgsl": {
-        "bindings": "view-only",
-        "forwardFog": "height-vertex/1"
-      },
-      "beam-inputs.wgsl": {
-        "bindings": "view-only",
-        "forwardFog": "height-vertex/1"
       }
     }
   },

@@ -2,15 +2,14 @@ import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import {
   Camera,
-  createRenderPublisher,
   DirectionalLight,
   type FrameReceipt,
   Materials,
   MeshFilter,
   MeshRenderer,
   perspective,
-  renderPublicationTransfers,
 } from '@forgeax/engine-render';
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { page } from 'vitest/browser';

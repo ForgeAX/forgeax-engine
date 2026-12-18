@@ -12,9 +12,11 @@ use log::warn;
 
 pub use crate::flatten_simd::FlattenCtx;
 
-// The current tolerance is set to 0.25. Since `sqrt` doesn't work in const contexts, we instead
-// hardcode the squared tolerance and derive the others from that.
-pub(crate) const SQRT_TOL: f64 = 0.5;
+// Tolerance is set to 0.0625px (1/16 px), matching 16-level analytic anti-aliasing precision
+// (comparable to Skia's analytic edge flattener) so convex rounded corners and curves do not
+// visibly bow inward against analytical arc coverage. Since `sqrt` is unavailable in const
+// contexts, we define `SQRT_TOL` and derive `TOL` and `TOL_2` from it.
+pub(crate) const SQRT_TOL: f64 = 0.25;
 pub(crate) const TOL: f64 = SQRT_TOL * SQRT_TOL;
 pub(crate) const TOL_2: f64 = TOL * TOL;
 

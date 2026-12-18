@@ -6,7 +6,7 @@ import {
 } from './surface-model.js';
 
 export const WATER_DEFORMATION_VERSION = 'water-deformation/1' as const;
-export const WATER_DEFORMATION_INPUTS = Object.freeze([
+export const WATER_DEFORMATION_INPUTS = /* @__PURE__ */ Object.freeze([
   { name: 'positionM', type: 'vec3<f32>' },
   { name: 'previousPositionM', type: 'vec3<f32>' },
   { name: 'normalYUp', type: 'vec3<f32>' },

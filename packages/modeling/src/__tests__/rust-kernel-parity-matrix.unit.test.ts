@@ -2525,28 +2525,6 @@ const ASSETS: readonly Case[] = [
 ];
 
 const PHASE1_RUST_OPS: readonly Case[] = [
-  c('sheet: L-bracket fold', 'rust', (m) => {
-    m.sheet({
-      thickness: 0.002,
-      outline: [
-        [0, 0],
-        [0.1, 0],
-        [0.1, 0.05],
-        [0, 0.05],
-      ],
-      bends: [
-        {
-          line: [
-            [0.05, 0],
-            [0.05, 0.05],
-          ],
-          angle: 90,
-          radius: 0.003,
-        },
-      ],
-      label: 'bracket',
-    });
-  }),
   c('knife: projected cut across box top', 'rust', (m) => {
     m.box({ size: [1, 1, 1], segments: [4, 4, 4] });
     m.knife({
@@ -2618,7 +2596,7 @@ const GROUPS: readonly (readonly [string, readonly Case[]])[] = [
   ['uv', UV],
   ['booleans', BOOLEAN],
   ['asset fixtures', ASSETS],
-  ['phase1 rust ops (sheet, knife, pipeNetwork)', PHASE1_RUST_OPS],
+  ['phase1 rust ops (knife, pipeNetwork)', PHASE1_RUST_OPS],
 ];
 
 let invariantsBefore = false;
@@ -2655,7 +2633,6 @@ const PARITY_HELD_ELSEWHERE: ReadonlySet<string> = new Set([
   'duplicate',
   'extrudeContour',
   'extrudePolygon',
-  'fromShape',
   'hole',
   'lattice',
   'lift',

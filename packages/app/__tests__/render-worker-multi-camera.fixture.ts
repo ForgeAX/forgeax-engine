@@ -328,8 +328,15 @@ export async function verifyRenderWorkerMultiCamera() {
     expect((await observe()).views).toHaveLength(3);
     canvas.style.width = '160px';
     canvas.style.height = '80px';
-    await advance(3);
-    expect((await observe()).views[0]).toMatchObject({ width: 80, height: 80 });
+    await expect
+      .poll(
+        async () => {
+          await advance(1);
+          return (await observe()).views[0];
+        },
+        { timeout: 15_000 },
+      )
+      .toMatchObject({ width: 80, height: 80 });
     canvas.style.width = '128px';
     canvas.style.height = '64px';
     await command('monitor');

@@ -129,6 +129,7 @@ const reconstructFragment = tsrFragmentStage(
 }
 fn tsrLoadInputDecision(p: vec2<i32>) -> vec4<f32> { return textureLoad(decision, p, 0); }
 fn tsrLoadInputDilated(p: vec2<i32>) -> vec4<f32> { return textureLoad(dilated, p, 0); }
+fn tsrLoadInputDilatedEdge(p: vec2<i32>) -> vec4<f32> { return textureLoad(dilatedEdge, p, 0); }
 fn tsrLoadInputDilatedEdgeB(p: vec2<i32>) -> f32 { return textureLoad(dilatedEdge, p, 0).b; }
 fn tsrLoadInputSpatial(p: vec2<i32>) -> vec4<f32> { return textureLoad(spatial, p, 0); }
 fn tsrCoverageGeometry(center: vec2<i32>, radius: i32, origin: vec2<i32>, column: u32) -> TsrGeometry {
@@ -156,7 +157,7 @@ const measureFragment = tsrFragmentStage(
   ['tsrInput', 'tsrClampedInput', 'tsrClampedHistory', 'tsrMoireError'],
   'tsr_measure_fragment',
   'TsrMeasureResult',
-  '  let p = vec2<i32>(position.xy);\n  return tsrMeasure(tsrInput, tsrClampedInput, tsrClampedHistory, tsrLoadIn(tsrMoireError, p).r, p);',
+  '  let p = vec2<i32>(position.xy);\n  return tsrMeasure(tsrInput, tsrClampedInput, tsrClampedHistory, tsrLoadIn(tsrMoireError, p).rg, p);',
 );
 const rejectFragment = tsrFragmentStage(
   [
@@ -185,7 +186,7 @@ const resurrectMeasureFragment = tsrFragmentStage(
   ['tsrInput', 'tsrClampedInput', 'tsrClampedHistory', 'tsrClampEnergy'],
   'tsr_resurrect_measure_fragment',
   'TsrMeasureResult',
-  '  let p = vec2<i32>(position.xy);\n  return tsrMeasure(tsrInput, tsrClampedInput, tsrClampedHistory, 0.0, p);',
+  '  let p = vec2<i32>(position.xy);\n  return tsrMeasure(tsrInput, tsrClampedInput, tsrClampedHistory, vec2<f32>(0.0), p);',
 );
 const resurrectGuideFragment = tsrFragmentStage(
   ['dilated', 'resurrectionGuide'],
@@ -393,3 +394,74 @@ export const TSR_OPAQUE_FRAGMENT_WGSL = `${sceneData}\n${common}\n${fullscreen}\
 export const TSR_RECONSTRUCT_VELOCITY_WGSL = TSR_RECONSTRUCT_WGSL;
 export const TSR_RECONSTRUCT_HALF_VELOCITY_WGSL = TSR_RECONSTRUCT_HALF_WGSL;
 export const TSR_RECONSTRUCT_FRAGMENT_VELOCITY_WGSL = TSR_RECONSTRUCT_FRAGMENT_WGSL;
+
+const diagnosticCaptureStage = /* wgsl */ `
+@group(0) @binding(0) var scene: texture_2d<f32>;
+@group(0) @binding(1) var dilated: texture_2d<f32>;
+@group(0) @binding(2) var previousColor: texture_2d<f32>;
+@group(0) @binding(3) var previousTemporal: texture_2d<f32>;
+@group(0) @binding(4) var previousMetadata: texture_2d<f32>;
+@group(0) @binding(5) var decision: texture_2d<f32>;
+@group(0) @binding(6) var secondary: texture_2d<f32>;
+@group(0) @binding(7) var coverage: texture_2d<f32>;
+@group(0) @binding(8) var spatial: texture_2d<f32>;
+@group(0) @binding(9) var resurrectedColor: texture_2d<f32>;
+@group(0) @binding(10) var resurrectedMetadata: texture_2d<f32>;
+@group(0) @binding(11) var dilatedEdge: texture_2d<f32>;
+@group(0) @binding(12) var linearSampler: sampler;
+@group(0) @binding(13) var<uniform> params: TsrParams;
+@group(0) @binding(14) var finalColorTex: texture_2d<f32>;
+@group(0) @binding(15) var<uniform> diagParams: vec4<u32>;
+@group(0) @binding(16) var diagOutput: texture_storage_2d<rgba16float, write>;
+
+fn tsrCachedScene(p: vec2<i32>, origin: vec2<i32>) -> vec4<f32> { return textureLoad(scene, p, 0); }
+fn tsrLoadInputDecision(p: vec2<i32>) -> vec4<f32> { return textureLoad(decision, p, 0); }
+fn tsrLoadInputDilated(p: vec2<i32>) -> vec4<f32> { return textureLoad(dilated, p, 0); }
+fn tsrLoadInputDilatedEdge(p: vec2<i32>) -> vec4<f32> { return textureLoad(dilatedEdge, p, 0); }
+fn tsrLoadInputDilatedEdgeB(p: vec2<i32>) -> f32 { return textureLoad(dilatedEdge, p, 0).b; }
+fn tsrLoadInputSpatial(p: vec2<i32>) -> vec4<f32> { return textureLoad(spatial, p, 0); }
+fn tsrCoverageGeometry(center: vec2<i32>, radius: i32, origin: vec2<i32>, column: u32) -> TsrGeometry {
+  return tsrClosestTemporalAt(coverage, center, radius);
+}
+fn tsrSecondaryReactive(center: vec2<i32>, origin: vec2<i32>, cached: bool) -> f32 {
+  let extent = vec2<i32>(textureDimensions(secondary));
+  var reactive = 0.0;
+  for (var y = -3; y <= 3; y++) {
+    for (var x = -3; x <= 3; x++) {
+      let p = clamp(center + vec2<i32>(x, y), vec2<i32>(0), extent - 1);
+      reactive = max(reactive, textureLoad(secondary, p, 0).r);
+    }
+  }
+  return reactive;
+}
+
+@compute @workgroup_size(8, 8)
+fn tsr_diagnostic_capture(@builtin(global_invocation_id) id: vec3<u32>) {
+  let regionW = diagParams.z;
+  let regionH = diagParams.w;
+  if (id.x >= regionW || id.y >= regionH) { return; }
+  let outSize = textureDimensions(finalColorTex);
+  let outSizeF = vec2<f32>(outSize);
+  let pixel = min(vec2<u32>(diagParams.x + id.x, diagParams.y + id.y), outSize - vec2<u32>(1u));
+  let input = tsrReconstructionInput(pixel, outSize);
+  let trace = tsrReconstructTrace(input, outSize, vec2<i32>(0), vec2<i32>(0), vec2<i32>(0), false);
+  let measuredFinal = textureLoad(finalColorTex, vec2<i32>(pixel), 0);
+  let flags =
+    select(0u, 1u, trace.historySampleValid) |
+    select(0u, 2u, trace.disoccluded) |
+    select(0u, 4u, trace.resurrected) |
+    select(0u, 8u, params.historyValid != 0u);
+  let motionPx = trace.reprojectionMotionUv * outSizeF;
+  let prevOffsetPx = trace.previousUv * outSizeF - (vec2<f32>(pixel) + vec2<f32>(0.5));
+  let baseX = i32(id.x * 6u);
+  let rowY = i32(id.y);
+  textureStore(diagOutput, vec2<i32>(baseX + 0, rowY), vec4<f32>(trace.filteredColor, trace.normCurrentWeight));
+  textureStore(diagOutput, vec2<i32>(baseX + 1, rowY), vec4<f32>(trace.rawHistory, trace.normHistoryWeight));
+  textureStore(diagOutput, vec2<i32>(baseX + 2, rowY), vec4<f32>(trace.clampedHistory, trace.disableClamp));
+  textureStore(diagOutput, vec2<i32>(baseX + 3, rowY), vec4<f32>(measuredFinal.rgb, trace.output.metadata.r));
+  textureStore(diagOutput, vec2<i32>(baseX + 4, rowY), vec4<f32>(motionPx, prevOffsetPx));
+  textureStore(diagOutput, vec2<i32>(baseX + 5, rowY), vec4<f32>(trace.prevValidity, trace.lfr, trace.reactive, f32(flags)));
+}
+`;
+
+export const TSR_DIAGNOSTIC_CAPTURE_WGSL = reconstructSource(diagnosticCaptureStage);

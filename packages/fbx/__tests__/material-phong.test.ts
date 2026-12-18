@@ -1,94 +1,115 @@
-// material-phong.test.ts -- M4 t42: Phong->PBR formula mapping unit test.
-//
-// R1 fixup: tests now import the real parseMaterial from src/parse-material.ts
-// (instead of an inline stub), closing the AC-02 coverage gap.
+// material-phong.test.ts -- D20: truthful FBX Phong source facts without PBR appearance fitting.
 
 import { describe, expect, it } from 'vitest';
-import type { MaterialPod } from '@forgeax/engine-types';
-import { parseMaterial } from '../src/parse-material.js';
-import type { FbxRawMaterial } from '../src/parse-material.js';
+import {
+  extractFbxMaterialFacts,
+  FBX_NEUTRAL_BASE_COLOR,
+  FBX_NEUTRAL_METALLIC,
+  FBX_NEUTRAL_ROUGHNESS,
+  type FbxRawMaterial,
+  parseMaterial,
+} from '../src/parse-material.js';
 
-describe('parseMaterial phong mapping', () => {
-  it('maps Phong shininess=25 to roughness=0.5', () => {
+describe('parseMaterial phong source facts (D20)', () => {
+  it('preserves Phong diffuse color without silently turning white', () => {
     const raw: FbxRawMaterial = {
       name: 'Phong_25',
       kind: 'phong',
       diffuse: [0.8, 0.6, 0.4],
       shininess: 25,
+      specular: [0.9, 0.9, 0.9],
     };
-    const pod: MaterialPod = parseMaterial(raw);
-    // roughness = 1 - sqrt(25/100) = 1 - 0.5 = 0.5
-    expect(pod.roughnessFactor).toBeCloseTo(0.5, 5);
+    const parsed = parseMaterial(raw, { slotIndex: 2 });
+    expect(parsed.baseColorFactor).toEqual([0.8, 0.6, 0.4, 1]);
+    expect(parsed.facts.slotIndex).toBe(2);
+    expect(parsed.facts.sourceKind).toBe('phong');
+    expect(parsed.facts.shadingModel).toBe('phong');
+    expect(parsed.facts.properties.diffuse).toEqual([0.8, 0.6, 0.4]);
+    expect(parsed.facts.properties.shininess).toBe(25);
+    expect(parsed.facts.properties.specular).toEqual([0.9, 0.9, 0.9]);
+    expect(parsed.facts.replaced).toBe(false);
   });
 
-  it('maps Phong diffuse to baseColor', () => {
-    const raw: FbxRawMaterial = {
-      name: 'Phong_25',
-      kind: 'phong',
-      diffuse: [0.8, 0.6, 0.4],
-      shininess: 25,
-    };
-    const pod = parseMaterial(raw);
-    expect(pod.baseColorFactor[0]).toBeCloseTo(0.8);
-    expect(pod.baseColorFactor[1]).toBeCloseTo(0.6);
-    expect(pod.baseColorFactor[2]).toBeCloseTo(0.4);
-    expect(pod.baseColorFactor[3]).toBeCloseTo(1);
+  it('does NOT heuristically fit Phong shininess into PBR roughness', () => {
+    for (const shininess of [0, 25, 100, 200]) {
+      const parsed = parseMaterial({
+        name: `Phong_${shininess}`,
+        kind: 'phong',
+        diffuse: [0.5, 0.5, 0.5],
+        shininess,
+      });
+      // Neutral matte placeholder (1), never 1 - sqrt(shininess / 100).
+      expect(parsed.roughnessFactor).toBe(FBX_NEUTRAL_ROUGHNESS);
+      expect(parsed.metallicFactor).toBe(FBX_NEUTRAL_METALLIC);
+      expect(parsed.facts.properties.shininess).toBe(shininess);
+      expect(parsed.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'fbx-material-shading-model-unmapped',
+          property: 'shadingModel',
+        }),
+      );
+      expect(parsed.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'fbx-material-property-unmapped',
+          property: 'shininess',
+        }),
+      );
+      expect(parsed.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'fbx-material-pbr-channel-missing',
+          property: 'roughness',
+        }),
+      );
+      expect(parsed.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: 'fbx-material-pbr-channel-missing',
+          property: 'metallic',
+        }),
+      );
+    }
   });
 
-  it('sets metallic=0 for Phong materials', () => {
-    const raw: FbxRawMaterial = {
-      name: 'Phong_25',
-      kind: 'phong',
-      diffuse: [0.8, 0.6, 0.4],
-      shininess: 25,
-    };
-    const pod = parseMaterial(raw);
-    expect(pod.metallicFactor).toBeCloseTo(0);
-  });
-
-  it('clamps shininess at 100 (max_gloss) to roughness=0', () => {
-    const raw: FbxRawMaterial = {
-      name: 'MaxGloss',
-      kind: 'phong',
-      diffuse: [0.5, 0.5, 0.5],
-      shininess: 100,
-    };
-    const pod = parseMaterial(raw);
-    expect(pod.roughnessFactor).toBeCloseTo(0, 5);
-  });
-
-  it('clamps shininess beyond 100 to roughness=0', () => {
-    const raw: FbxRawMaterial = {
-      name: 'OverMaxGloss',
-      kind: 'phong',
-      diffuse: [0.5, 0.5, 0.5],
-      shininess: 200,
-    };
-    const pod = parseMaterial(raw);
-    expect(pod.roughnessFactor).toBeCloseTo(0, 5);
-  });
-
-  it('clamps shininess=0 to roughness=1', () => {
-    const raw: FbxRawMaterial = {
-      name: 'Dull',
-      kind: 'phong',
-      diffuse: [0.5, 0.5, 0.5],
-      shininess: 0,
-    };
-    const pod = parseMaterial(raw);
-    expect(pod.roughnessFactor).toBeCloseTo(1, 5);
-  });
-
-  it('uses defaults when diffuse is absent', () => {
+  it('reports explicit diagnostic when diffuse is absent rather than silently substituting', () => {
     const raw: FbxRawMaterial = {
       name: 'NoDiffuse',
       kind: 'phong',
       shininess: 50,
     };
-    const pod = parseMaterial(raw);
-    expect(pod.roughnessFactor).toBeCloseTo(1 - Math.sqrt(0.5), 5);
-    expect(pod.baseColorFactor[0]).toBeCloseTo(0.5);
-    expect(pod.baseColorFactor[1]).toBeCloseTo(0.5);
-    expect(pod.baseColorFactor[2]).toBeCloseTo(0.5);
+    const parsed = parseMaterial(raw);
+    expect(parsed.baseColorFactor).toEqual(FBX_NEUTRAL_BASE_COLOR);
+    expect(parsed.diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: 'fbx-material-pbr-channel-missing',
+        property: 'baseColor',
+      }),
+    );
+    expect(extractFbxMaterialFacts(raw).properties.shininess).toBe(50);
+  });
+
+  it('applies explicit caller replacement without losing truthful source facts', () => {
+    const raw: FbxRawMaterial = {
+      name: 'CarPaint',
+      kind: 'phong',
+      diffuse: [0.8, 0.1, 0.1],
+      shininess: 64,
+    };
+    const parsed = parseMaterial(raw, {
+      slotIndex: 0,
+      materialReplacements: (facts) =>
+        facts.name === 'CarPaint'
+          ? {
+              baseColorFactor: [0.75, 0.05, 0.05, 1],
+              metallicFactor: 0.85,
+              roughnessFactor: 0.18,
+            }
+          : undefined,
+    });
+    expect(parsed.baseColorFactor).toEqual([0.75, 0.05, 0.05, 1]);
+    expect(parsed.metallicFactor).toBe(0.85);
+    expect(parsed.roughnessFactor).toBe(0.18);
+    expect(parsed.facts.replaced).toBe(true);
+    expect(parsed.diagnostics).toEqual([]);
+    expect(parsed.facts.properties.shininess).toBe(64);
+    expect(parsed.facts.properties.diffuse).toEqual([0.8, 0.1, 0.1]);
   });
 });

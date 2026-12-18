@@ -81,23 +81,45 @@ const CAMERA_LENS_FIELDS = [
 ] as const;
 const POSITIVE_LENS_FIELDS = ['aspect', 'near', 'far'] as const;
 
+function parseCameraLensProjection(projectionValue: unknown): number | undefined {
+  if (projectionValue === undefined) return undefined;
+  if (projectionValue === 'perspective' || projectionValue === CAMERA_PROJECTION_PERSPECTIVE) {
+    return CAMERA_PROJECTION_PERSPECTIVE;
+  }
+  if (projectionValue === 'orthographic' || projectionValue === CAMERA_PROJECTION_ORTHOGRAPHIC) {
+    return CAMERA_PROJECTION_ORTHOGRAPHIC;
+  }
+  throw new TypeError("camera.set lens.projection expects 'perspective' or 'orthographic'");
+}
+
+function validateCameraLensNumericPatch(patch: Record<string, unknown>): void {
+  if (patch.fov !== undefined && ((patch.fov as number) <= 0 || (patch.fov as number) >= Math.PI))
+    throw new TypeError(
+      'camera.set lens.fov expects vertical FOV in radians within (0, Math.PI); convert degrees with deg * Math.PI / 180',
+    );
+  for (const field of POSITIVE_LENS_FIELDS) {
+    if (patch[field] !== undefined && (patch[field] as number) <= 0)
+      throw new TypeError(`camera.set lens.${field} expects a positive number`);
+  }
+  if (
+    patch.near !== undefined &&
+    patch.far !== undefined &&
+    (patch.far as number) <= (patch.near as number)
+  )
+    throw new TypeError('camera.set lens.far must be greater than lens.near');
+}
+
 function parseCameraLensPatch(
   lensInput: unknown,
   exposure: unknown,
 ): { projection: number | undefined; patch: Record<string, unknown> } {
-  const lens =
-    lensInput !== null && typeof lensInput === 'object'
-      ? (lensInput as Record<string, unknown>)
-      : undefined;
-  const projectionValue = lens?.projection;
-  const projection =
-    projectionValue === 'perspective' || projectionValue === CAMERA_PROJECTION_PERSPECTIVE
-      ? CAMERA_PROJECTION_PERSPECTIVE
-      : projectionValue === 'orthographic' || projectionValue === CAMERA_PROJECTION_ORTHOGRAPHIC
-        ? CAMERA_PROJECTION_ORTHOGRAPHIC
-        : undefined;
-  if (projectionValue !== undefined && projection === undefined)
-    throw new TypeError("camera.set lens.projection expects 'perspective' or 'orthographic'");
+  if (
+    lensInput !== undefined &&
+    (lensInput === null || typeof lensInput !== 'object' || Array.isArray(lensInput))
+  )
+    throw new TypeError('camera.set lens expects an object');
+  const lens = lensInput as Record<string, unknown> | undefined;
+  const projection = parseCameraLensProjection(lens?.projection);
   const patch: Record<string, unknown> = {};
   for (const field of CAMERA_LENS_FIELDS) {
     const entry = lens?.[field];
@@ -106,10 +128,7 @@ function parseCameraLensPatch(
       throw new TypeError(`camera.set lens.${field} expects a finite number`);
     patch[field] = entry;
   }
-  for (const field of POSITIVE_LENS_FIELDS) {
-    if (patch[field] !== undefined && (patch[field] as number) <= 0)
-      throw new TypeError(`camera.set lens.${field} expects a positive number`);
-  }
+  validateCameraLensNumericPatch(patch);
   if (exposure !== undefined)
     Object.assign(patch, cameraExposureColumns(exposure as CameraExposure));
   return { projection, patch };
@@ -195,6 +214,23 @@ function fittedFocusDistance(
   return orthographic
     ? radius * 2 + Math.max(0.01, camera.near)
     : Math.max(0.01, (radius * 1.1) / Math.sin(halfFov), radius + camera.near);
+}
+
+function resolveObservationHistoryVersion(
+  candidateCamera: unknown,
+  prevVersion: number | undefined,
+): number {
+  if (
+    candidateCamera !== null &&
+    typeof candidateCamera === 'object' &&
+    !Array.isArray(candidateCamera)
+  ) {
+    const raw = (candidateCamera as Record<string, unknown>).historyVersion;
+    if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) {
+      return raw >>> 0;
+    }
+  }
+  return ((prevVersion ?? 0) + 1) >>> 0;
 }
 
 export function createAppObservation(
@@ -401,13 +437,24 @@ export function createAppObservation(
         : undefined;
     const { projection, patch } = parseCameraLensPatch(candidate.lens, candidate.exposure);
     const observed = acquire(entity);
-    if (projection !== undefined || Object.keys(patch).length > 0)
-      world
-        .set(observed, Camera, {
-          ...(projection === undefined ? {} : { projection }),
-          ...patch,
-        } as never)
-        .unwrap();
+    // UE 5.9 FSceneView::bCameraCut parity: every observation camera teleport/cut bumps
+    // Camera.historyVersion so temporal features (TSR/TAA/SSR/GTAO) flush pre-cut history
+    // and resurrection snapshots instead of reprojecting the prior camera onto the new view.
+    // When restoring a full saved snapshot (e.g. abortCameraInteraction), preserve its
+    // explicit camera.historyVersion so rollback restores the exact saved state (still
+    // changing the version token whenever prior draft edits incremented it).
+    const prevCamera = world.get(observed, Camera).unwrap();
+    const nextHistoryVersion = resolveObservationHistoryVersion(
+      candidate.camera,
+      prevCamera.historyVersion,
+    );
+    world
+      .set(observed, Camera, {
+        ...(projection === undefined ? {} : { projection }),
+        ...patch,
+        historyVersion: nextHistoryVersion,
+      } as never)
+      .unwrap();
     const position =
       finiteVector(candidate.position, 3) ??
       finiteVector(transform?.pos, 3) ??

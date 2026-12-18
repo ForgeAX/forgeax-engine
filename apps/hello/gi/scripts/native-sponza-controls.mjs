@@ -168,6 +168,30 @@ export function consumeNativePointerEvents(state, events, input, scaleFactor) {
   return look;
 }
 
+/** Bounded EMA frame-delta smoother for continuous auto-orbit motion so single-frame VSync FIFO
+ * sawtooth (e.g. 33ms -> 4ms -> 33ms) does not cause sudden angular velocity drops / snap-back.
+ */
+export function createOrbitDeltaSmoother({
+  initialDt = 1 / 60,
+  minDt = 1 / 240,
+  maxDt = 0.05,
+  alpha = 0.12,
+} = {}) {
+  let smoothed = initialDt;
+  return {
+    next(rawDeltaSeconds) {
+      const clamped = Number.isFinite(rawDeltaSeconds)
+        ? Math.min(maxDt, Math.max(minDt, rawDeltaSeconds))
+        : smoothed;
+      smoothed += alpha * (clamped - smoothed);
+      return smoothed;
+    },
+    reset(dt = initialDt) {
+      smoothed = dt;
+    },
+  };
+}
+
 /** Buttons and non-repeating key edges feed the same command owner. */
 export function commandForKey(code, modifiers = undefined) {
   if (code === 'F11' && !modifiers?.ctrlKey && !modifiers?.altKey && !modifiers?.metaKey && !modifiers?.shiftKey)
@@ -197,10 +221,9 @@ export function exposureForControls(automatic, ev, ue = false) {
     kind: 'auto',
     ...(ue ? { adaptation: 'ue-eye-adaptation' } : {}),
     fallback: 1,
-    compensationEv: ue ? 1 + compensationEv : compensationEv,
-    // UE5 extended EV100 [-10, 20] maps to inverse gain EV [-20, 10]
-    // with the default lens attenuation. The project applies +1 EV separately.
-    rangeEv: ue ? [-20, 10] : [-4, 8],
+    compensationEv,
+    // Cover sunlit courtyard through dim 1st-floor indoor corridors without clipping highlights.
+    rangeEv: ue ? [-20, 11] : [-4, 8],
     rates: ue ? [3, 1] : [2, 1],
   };
 }

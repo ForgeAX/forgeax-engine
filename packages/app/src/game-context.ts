@@ -146,12 +146,6 @@ export interface GameHost {
    */
   readonly setPointerLockAllowed?: (allowed: boolean) => void;
   /**
-   * On-screen control writer of this presentation realm. UI code holds sticks and
-   * buttons here; the game reads them as input actions in whichever realm runs it.
-   * Absent in source-only realms and on hosts without a virtual-control input layer.
-   */
-  readonly virtualControls?: import('@forgeax/engine-input').VirtualControls;
-  /**
    * Optional presentation fullscreen control (present on native desktop hosts).
    * Toggles borderless fullscreen on the active monitor and reports the current state.
    */

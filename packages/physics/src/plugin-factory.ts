@@ -4,8 +4,8 @@ import { scenePlugin } from '@forgeax/engine-scene';
 import { PhysicsError } from '@forgeax/engine-types';
 import { registerPhysicsComponents } from './components.js';
 import { registerMobilityPhysicsConflict } from './mobility-conflict.js';
-import type { PhysicsWorld, PhysicsWorld2D } from './physics-world.js';
-import type { PhysicsOptions } from './solver-options.js';
+import type { PhysicsWorld } from './physics-world.js';
+import { assertNoLegacy2DPhysicsConfig, type PhysicsOptions } from './solver-options.js';
 
 export const PHYSICS_STARTUP_OPTIONS =
   defineResource<Readonly<PhysicsOptions>>('PhysicsStartupOptions');
@@ -27,7 +27,7 @@ export function physicsComponentsPlugin(): Plugin {
 }
 
 /** Backend-owned operations; this contract imports no backend implementation. */
-export interface PhysicsPluginBackend<T extends PhysicsWorld | PhysicsWorld2D> {
+export interface PhysicsPluginBackend<T extends PhysicsWorld> {
   readonly resource: import('@forgeax/engine-ecs').Resource<T>;
   readonly name: string;
   load(): Promise<unknown>;
@@ -37,12 +37,12 @@ export interface PhysicsPluginBackend<T extends PhysicsWorld | PhysicsWorld2D> {
 
 declare module '@forgeax/engine-plugin' {
   interface EngineContextServices {
-    physics?: PhysicsWorld | PhysicsWorld2D;
+    physics?: PhysicsWorld;
   }
 }
 
 /** Share native lifetime and failure handling after the caller statically selects a backend. */
-export function definePhysicsPlugin<T extends PhysicsWorld | PhysicsWorld2D>(
+export function definePhysicsPlugin<T extends PhysicsWorld>(
   backend: PhysicsPluginBackend<T>,
 ): Plugin.Object<PhysicsOptions | undefined> {
   return {
@@ -52,9 +52,12 @@ export function definePhysicsPlugin<T extends PhysicsWorld | PhysicsWorld2D>(
     async apply(ctx, options) {
       await ctx.plugin(scenePlugin());
       const world = ctx.world;
+      ctx.effect(() => registerPhysicsComponents(world), 'physics/components');
       const startup = world.hasResource(PHYSICS_STARTUP_OPTIONS)
         ? world.getResource(PHYSICS_STARTUP_OPTIONS)
         : undefined;
+      assertNoLegacy2DPhysicsConfig(startup);
+      assertNoLegacy2DPhysicsConfig(options);
       if (
         startup &&
         options &&
@@ -84,7 +87,6 @@ export function definePhysicsPlugin<T extends PhysicsWorld | PhysicsWorld2D>(
         });
       }
       const physics = backend.create(native, { ...options, ...startup });
-      ctx.effect(() => registerPhysicsComponents(world), 'physics/components');
       ctx.effect(() => {
         world.insertResource(backend.resource, physics);
         return () => {

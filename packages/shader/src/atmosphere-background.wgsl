@@ -52,5 +52,6 @@ fn atmosphere_background_fs(input: FullscreenOutput) -> @location(0) vec4<f32> {
       radiance+=min(discLuminance*atmosphere_solar_transmittance(view.atmosphere,origin,ray.direction,transmittance,filtering)*edge,vec3<f32>(SUN_DISC_HDR_MAX));
     }
   }
-  return vec4<f32>(clampLinearHdr(radiance),1.0);
+  let preExposure=select(1.0,view.ssrQuality.w,view.ssrQuality.w>0.0);
+  return vec4<f32>(clampLinearHdr(radiance*preExposure),1.0);
 }

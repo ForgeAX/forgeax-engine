@@ -35,6 +35,33 @@ impl ElementData {
             _ => None,
         }
     }
+    /// WHATWG HTML §4.10.7: display size of a `<select>` element.
+    /// Returns the parsed positive `size` attribute if valid (> 0),
+    /// otherwise `4` if `multiple` is present, otherwise `1`.
+    pub fn select_display_size(&self) -> u32 {
+        if let Some(size) = self
+            .attr(local_name!("size"))
+            .and_then(|v| style::servo::attr::parse_unsigned_integer(v.chars()).ok())
+            .filter(|&v| v > 0)
+        {
+            return size;
+        }
+        if self.has_attr(local_name!("multiple")) {
+            4
+        } else {
+            1
+        }
+    }
+    /// Whether this `<select>` element has the `multiple` attribute.
+    pub fn select_is_multiple(&self) -> bool {
+        self.select_data().is_some() && self.has_attr(local_name!("multiple"))
+    }
+    /// WHATWG HTML §15.5.10: whether this `<select>` renders as an inline list box
+    /// (`multiple` attribute present or display size > 1) rather than a collapsed drop-down.
+    pub fn select_is_listbox(&self) -> bool {
+        self.select_data().is_some()
+            && (self.has_attr(local_name!("multiple")) || self.select_display_size() > 1)
+    }
     pub(crate) fn sync_option_attribute(&mut self) {
         if self.name.local != local_name!("option") {
             return;
@@ -99,8 +126,7 @@ impl BaseDocument {
     /// Label used by both the painted control and host popup menus.
     pub fn option_display_label(&self, option: NodeId) -> String {
         let node = &self.nodes[option];
-        node
-            .attr(local_name!("label"))
+        node.attr(local_name!("label"))
             .filter(|text| !text.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
@@ -108,7 +134,7 @@ impl BaseDocument {
                     .split_ascii_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ")
-        })
+            })
     }
     pub fn option_value(&self, id: NodeId) -> Option<String> {
         let node = self.get_node(id)?;
@@ -128,21 +154,27 @@ impl BaseDocument {
     }
     pub fn select_index(&self, id: NodeId) -> Option<i32> {
         let options = self.select_options(id)?;
-        let selected = options.iter().rposition(|option| {
+        let select_el = self.nodes[id].element_data().unwrap();
+        let is_multiple = select_el.select_is_multiple();
+        let is_listbox = select_el.select_is_listbox();
+        let is_checked = |option: &NodeId| {
             self.nodes[*option]
                 .element_data()
                 .unwrap()
                 .element_state
                 .contains(ElementState::CHECKED)
-        });
+        };
+        let selected = if is_multiple {
+            // WHATWG HTML §4.10.7: `selectedIndex` returns the first selected option.
+            options.iter().position(is_checked)
+        } else {
+            // Single-select: last marked option wins when multiple have `selected`.
+            options.iter().rposition(is_checked)
+        };
         let selected = selected.or_else(|| {
-            if self.nodes[id]
-                .element_data()
-                .unwrap()
-                .select_data()
-                .unwrap()
-                .allow_empty
-            {
+            // WHATWG HTML §4.10.7: only non-multiple, display-size == 1 selects
+            // auto-select their first non-disabled option when none is selected.
+            if is_listbox || select_el.select_data().unwrap().allow_empty {
                 None
             } else {
                 options
@@ -155,6 +187,17 @@ impl BaseDocument {
     pub fn option_selected(&self, id: NodeId) -> Option<bool> {
         self.option_value(id)?;
         if let Some(owner) = self.option_owner(id) {
+            if self.nodes[owner]
+                .element_data()
+                .is_some_and(|e| e.select_is_multiple())
+            {
+                return Some(
+                    self.nodes[id]
+                        .element_data()?
+                        .element_state
+                        .contains(ElementState::CHECKED),
+                );
+            }
             let options = self.select_options(owner)?;
             return Some(
                 self.select_index(owner)
@@ -194,6 +237,12 @@ impl BaseDocument {
         let Some(owner) = owner else {
             return;
         };
+        if self.nodes[owner]
+            .element_data()
+            .is_some_and(|e| e.select_is_multiple())
+        {
+            return;
+        }
         let Some(options) = self.select_options(owner) else {
             return;
         };
@@ -215,6 +264,12 @@ impl BaseDocument {
         let Some(owner) = self.option_owner(id) else {
             return;
         };
+        if self.nodes[owner]
+            .element_data()
+            .is_some_and(|e| e.select_is_multiple())
+        {
+            return;
+        }
         if self.nodes[id]
             .element_data()
             .unwrap()
@@ -251,19 +306,24 @@ impl BaseDocument {
             return false;
         }
         if let Some(owner) = self.option_owner(id) {
-            if selected {
+            let is_multiple = self.nodes[owner]
+                .element_data()
+                .is_some_and(|e| e.select_is_multiple());
+            if selected && !is_multiple {
                 for option in self.select_options(owner).unwrap() {
                     if option != id {
                         self.write_option(option, false, false);
                     }
                 }
             }
-            self.nodes[owner]
-                .element_data_mut()
-                .unwrap()
-                .select_data_mut()
-                .unwrap()
-                .allow_empty = false;
+            if !is_multiple {
+                self.nodes[owner]
+                    .element_data_mut()
+                    .unwrap()
+                    .select_data_mut()
+                    .unwrap()
+                    .allow_empty = false;
+            }
         }
         self.write_option(id, selected, true);
         self.reconcile_select(id);
@@ -345,7 +405,11 @@ impl BaseDocument {
     /// Popup is a viewport layer, so the same rectangle drives painting and input.
     pub fn select_popup_rect(&self, id: NodeId) -> Option<[f64; 4]> {
         let node = self.get_node(id)?;
-        let data = node.element_data()?.select_data()?;
+        let elem = node.element_data()?;
+        if elem.select_is_listbox() {
+            return None;
+        }
+        let data = elem.select_data()?;
         if !data.open
             || !node.flags.is_in_document()
             || !node.has_boxes()
@@ -387,6 +451,42 @@ impl BaseDocument {
     }
     pub fn select_pointer(&mut self, id: NodeId, x: f64, y: f64, commit: bool) -> bool {
         if self.nodes[id].attr(local_name!("disabled")).is_some() {
+            return false;
+        }
+        if self.nodes[id]
+            .element_data()
+            .is_some_and(|e| e.select_is_listbox())
+        {
+            if !commit {
+                return false;
+            }
+            let Some(options) = self.select_options(id) else {
+                return false;
+            };
+            let is_multiple = self.nodes[id]
+                .element_data()
+                .is_some_and(|e| e.select_is_multiple());
+            for (index, option) in options.iter().copied().enumerate() {
+                if let Some(rect) = self.get_client_bounding_rect(option) {
+                    if x >= rect.x
+                        && x < rect.x + rect.width
+                        && y >= rect.y
+                        && y < rect.y + rect.height
+                    {
+                        if self.option_disabled(option) {
+                            return false;
+                        }
+                        if is_multiple {
+                            let was_selected = self.option_selected(option).unwrap_or(false);
+                            self.set_option_selected(option, !was_selected);
+                            return true;
+                        }
+                        let before = self.select_index(id);
+                        self.set_select_index(id, index as i32);
+                        return before != self.select_index(id);
+                    }
+                }
+            }
             return false;
         }
         let before = self.select_index(id);
@@ -436,17 +536,24 @@ impl BaseDocument {
         if self.nodes[id].attr(local_name!("disabled")).is_some() {
             return false;
         }
-        let before = self.select_index(id).unwrap();
-        let open = self.nodes[id]
+        let is_listbox = self.nodes[id]
             .element_data()
-            .unwrap()
-            .select_data()
-            .unwrap()
-            .open;
+            .is_some_and(|e| e.select_is_listbox());
+        let before = self.select_index(id).unwrap();
+        let open = !is_listbox
+            && self.nodes[id]
+                .element_data()
+                .unwrap()
+                .select_data()
+                .unwrap()
+                .open;
         if key == "Escape" && !open {
             return false;
         }
         if key == " " || key == "Enter" || key == "Escape" {
+            if is_listbox {
+                return false;
+            }
             if open {
                 let highlighted = self.nodes[id]
                     .element_data()
@@ -512,5 +619,179 @@ impl BaseDocument {
             index += direction;
         }
         before != self.select_index(id).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Attribute, BaseDocument, DocumentConfig, qual_name};
+    use blitz_traits::shell::{ColorScheme, Viewport};
+
+    fn attr(name: &str, value: &str) -> Attribute {
+        Attribute {
+            name: markup5ever::QualName::new(
+                None,
+                markup5ever::ns!(),
+                markup5ever::LocalName::from(name),
+            ),
+            value: value.to_string(),
+        }
+    }
+
+    fn make_doc() -> BaseDocument {
+        BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(480, 320, 1.0, ColorScheme::Light)),
+            font_ctx: Some(crate::build_single_font_ctx(include_bytes!(
+                "../../tests/fonts/dejavu-sans-ascii.ttf"
+            ))),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn listbox_display_size_multiple_and_no_auto_select() {
+        let mut doc = make_doc();
+        let root = doc.root_node().id;
+        let (collapsed, listbox, multi, m_opt1, m_opt2, m_opt3) = {
+            let mut m = doc.mutate();
+            let html = m.create_element(qual_name!("html", html), vec![]);
+            let body = m.create_element(qual_name!("body", html), vec![]);
+
+            let collapsed = m.create_element(qual_name!("select", html), vec![]);
+            let c1 = m.create_element(qual_name!("option", html), vec![]);
+            let ct1 = m.create_text_node("A");
+            m.append_children(c1, &[ct1]);
+            m.append_children(collapsed, &[c1]);
+
+            let listbox = m.create_element(qual_name!("select", html), vec![attr("size", "4")]);
+            let l1 = m.create_element(qual_name!("option", html), vec![]);
+            let lt1 = m.create_text_node("Row 1");
+            m.append_children(l1, &[lt1]);
+            m.append_children(listbox, &[l1]);
+
+            let multi = m.create_element(qual_name!("select", html), vec![attr("multiple", "")]);
+            let m_opt1 = m.create_element(
+                qual_name!("option", html),
+                vec![attr("value", "a"), attr("selected", "")],
+            );
+            let mt1 = m.create_text_node("Alpha");
+            m.append_children(m_opt1, &[mt1]);
+            let m_opt2 = m.create_element(qual_name!("option", html), vec![attr("value", "b")]);
+            let mt2 = m.create_text_node("Beta");
+            m.append_children(m_opt2, &[mt2]);
+            let m_opt3 = m.create_element(
+                qual_name!("option", html),
+                vec![attr("value", "c"), attr("selected", "")],
+            );
+            let mt3 = m.create_text_node("Gamma");
+            m.append_children(m_opt3, &[mt3]);
+            m.append_children(multi, &[m_opt1, m_opt2, m_opt3]);
+
+            m.append_children(body, &[collapsed, listbox, multi]);
+            m.append_children(html, &[body]);
+            m.append_children(root, &[html]);
+            (collapsed, listbox, multi, m_opt1, m_opt2, m_opt3)
+        };
+
+        doc.resolve(0.0);
+
+        let c_el = doc.get_node(collapsed).unwrap().element_data().unwrap();
+        assert_eq!(c_el.select_display_size(), 1);
+        assert!(!c_el.select_is_listbox());
+        assert_eq!(doc.select_index(collapsed), Some(0));
+
+        let l_el = doc.get_node(listbox).unwrap().element_data().unwrap();
+        assert_eq!(l_el.select_display_size(), 4);
+        assert!(l_el.select_is_listbox());
+        assert_eq!(
+            doc.select_index(listbox),
+            Some(-1),
+            "size > 1 listbox must not auto-select option 0"
+        );
+
+        let m_el = doc.get_node(multi).unwrap().element_data().unwrap();
+        assert_eq!(m_el.select_display_size(), 4);
+        assert!(m_el.select_is_multiple());
+        assert!(m_el.select_is_listbox());
+        assert_eq!(doc.select_index(multi), Some(0));
+        assert_eq!(doc.option_selected(m_opt1), Some(true));
+        assert_eq!(doc.option_selected(m_opt2), Some(false));
+        assert_eq!(doc.option_selected(m_opt3), Some(true));
+    }
+
+    #[test]
+    fn listbox_layout_renders_optgroup_headers_option_label_and_auto_height() {
+        let mut doc = make_doc();
+        let root = doc.root_node().id;
+        let (select, optgroup, opt1, opt2) = {
+            let mut m = doc.mutate();
+            let html = m.create_element(qual_name!("html", html), vec![]);
+            let body = m.create_element(qual_name!("body", html), vec![attr("style", "margin:0")]);
+            let select = m.create_element(
+                qual_name!("select", html),
+                vec![
+                    attr("size", "4"),
+                    attr(
+                        "style",
+                        "width:220px;padding:4px;border:1px solid #333;font:12px 'DejaVu Sans';",
+                    ),
+                ],
+            );
+            let optgroup = m.create_element(
+                qual_name!("optgroup", html),
+                vec![attr("label", "Group Header")],
+            );
+            let opt1 = m.create_element(
+                qual_name!("option", html),
+                vec![attr("label", "Short Override"), attr("selected", "")],
+            );
+            let t1 = m.create_text_node("Long inner fallback text");
+            m.append_children(opt1, &[t1]);
+            let opt2 = m.create_element(qual_name!("option", html), vec![]);
+            let t2 = m.create_text_node("Second Option");
+            m.append_children(opt2, &[t2]);
+            m.append_children(optgroup, &[opt1, opt2]);
+            m.append_children(select, &[optgroup]);
+            m.append_children(body, &[select]);
+            m.append_children(html, &[body]);
+            m.append_children(root, &[html]);
+            (select, optgroup, opt1, opt2)
+        };
+
+        doc.resolve(0.0);
+
+        let sel_rect = doc.get_client_bounding_rect(select).unwrap();
+        let grp_rect = doc.get_client_bounding_rect(optgroup).unwrap();
+        let o1_rect = doc.get_client_bounding_rect(opt1).unwrap();
+        let o2_rect = doc.get_client_bounding_rect(opt2).unwrap();
+
+        assert!(o1_rect.height > 10.0, "option row must have positive height");
+        assert!(
+            o1_rect.y > grp_rect.y + 8.0,
+            "first option y ({}) must sit below optgroup header (group y={})",
+            o1_rect.y,
+            grp_rect.y
+        );
+        assert!(
+            o2_rect.y >= o1_rect.y + o1_rect.height - 0.5,
+            "options must stack vertically inside optgroup"
+        );
+        let expected_h = 4.0 * o1_rect.height + 10.0; // 4 rows + 8px padding + 2px border
+        assert!(
+            (sel_rect.height - expected_h).abs() < 2.5,
+            "listbox height {} should match ~4 rows + padding/border ({expected_h})",
+            sel_rect.height
+        );
+
+        let opt1_text = &doc
+            .get_node(opt1)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap()
+            .text;
+        assert_eq!(opt1_text, "Short Override");
     }
 }

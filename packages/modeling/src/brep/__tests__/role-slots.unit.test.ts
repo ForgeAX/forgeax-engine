@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { exportMesh } from '../../finish';
 import type { EditMesh } from '../../mesh';
-import { model } from '../../model';
-import * as exact from '..';
 import { box, cylinder } from '../build';
 import { booleanSolids } from '../ops';
 import { quadrangulate } from '../quad';
@@ -163,22 +162,9 @@ describe('B-brep role to material slot (X9)', () => {
   });
 
   it('export: submeshes split by role and carry the role names as material slot names', () => {
-    const m = model({ exact });
-    m.brep.box('body', { size: [1, 1, 1], label: 'body', role: 'body' });
-    m.brep.cylinder('post', {
-      radius: 0.2,
-      height: 1,
-      frame: { o: [2, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] },
-      label: 'post',
-      role: 'post',
-    });
-    m.brep.box('loose', {
-      size: [0.5, 0.5, 0.5],
-      frame: { o: [-2, 0, 0], x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] },
-      label: 'loose',
-    });
-    for (const name of ['body', 'post', 'loose']) m.fromShape(name);
-    const out = m.toMesh();
+    const body = mustOk(box({ size: [1, 1, 1], label: 'body' }));
+    const multi = withRoles(body, ['body', 'body', 'post', 'post', '', '']);
+    const out = exportMesh(mustOk(tessellateSampled(multi)).mesh);
     expect(out.ok).toBe(true);
     if (!out.ok) return;
     const { mesh, sidecar } = out.value;

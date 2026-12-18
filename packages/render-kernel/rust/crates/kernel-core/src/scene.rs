@@ -23,6 +23,10 @@ pub const OP_SET_LIGHTS: u16 = 0x08;
 pub const OP_SET_ENVIRONMENT: u16 = 0x09;
 pub const OP_SET_INSTANCES: u16 = 0x0A;
 pub const OP_SET_CLUSTER_DATA: u16 = 0x0B;
+pub const OP_SLAB_UPSERT_NODES: u16 = 0x0C;
+pub const OP_SLAB_FREE_SLOTS: u16 = 0x0D;
+pub const OP_SLAB_SET_LOCAL_TRS: u16 = 0x0E;
+pub const OP_SLAB_COMPUTE_SKIN_JOINTS: u16 = 0x0F;
 
 /// Flags encoded in the upper 16 bits of `OP_SET_INSTANCES` `word0`.
 pub const INSTANCE_FLAG_HAS_COLORS: u16 = 1 << 0;
@@ -566,6 +570,15 @@ impl RetainedRenderScene {
 
     /// Applies a binary FXK1 `SceneDelta` buffer in-place with zero intermediate object allocation.
     pub fn apply_scene_delta(&mut self, bytes: &[u8]) -> Result<u32, DeltaError> {
+        let mut scratch_slabs = crate::slab::SceneSlabs::new();
+        self.apply_scene_delta_with_slabs(&mut scratch_slabs, bytes)
+    }
+
+    pub fn apply_scene_delta_with_slabs(
+        &mut self,
+        slabs: &mut crate::slab::SceneSlabs,
+        bytes: &[u8],
+    ) -> Result<u32, DeltaError> {
         if bytes.len() < SCENE_DELTA_HEADER_BYTES || (bytes.len() & 3) != 0 {
             return Err(DeltaError::MalformedHeader);
         }
@@ -598,6 +611,7 @@ impl RetainedRenderScene {
             self.lights_dirty = true;
             self.cluster_data.clear();
             self.cluster_data_dirty = true;
+            slabs.clear();
         }
 
         self.epoch = epoch;
@@ -609,6 +623,8 @@ impl RetainedRenderScene {
 
         let mut cursor = SCENE_DELTA_HEADER_BYTES;
         let end = SCENE_DELTA_HEADER_BYTES + payload_bytes;
+        let mut slab_dirty = false;
+        let mut slab_skin_bindings: Vec<crate::slab::SkinBoneBinding> = Vec::new();
 
         for _ in 0..op_count {
             if cursor + 8 > end {
@@ -1017,10 +1033,115 @@ impl RetainedRenderScene {
                     self.cluster_data_dirty = true;
                     cursor += needed;
                 }
+                OP_SLAB_UPSERT_NODES => {
+                    let needed = count_or_len.saturating_mul(12);
+                    if cursor + needed > end {
+                        return Err(DeltaError::MalformedPayload);
+                    }
+                    for i in 0..count_or_len {
+                        let base = cursor + i * 12;
+                        let slot = read_u32(bytes, base);
+                        let parent_slot = read_u32(bytes, base + 4);
+                        let object_id = read_u32(bytes, base + 8);
+                        slabs.upsert_node(slot, parent_slot, object_id);
+                    }
+                    if count_or_len > 0 {
+                        slab_dirty = true;
+                    }
+                    cursor += needed;
+                }
+                OP_SLAB_FREE_SLOTS => {
+                    let needed = count_or_len.saturating_mul(4);
+                    if cursor + needed > end {
+                        return Err(DeltaError::MalformedPayload);
+                    }
+                    for i in 0..count_or_len {
+                        let slot = read_u32(bytes, cursor + i * 4);
+                        slabs.free_transform_slot(slot);
+                    }
+                    if count_or_len > 0 {
+                        slab_dirty = true;
+                    }
+                    cursor += needed;
+                }
+                OP_SLAB_SET_LOCAL_TRS => {
+                    let needed = count_or_len.saturating_mul(52);
+                    if cursor + needed > end {
+                        return Err(DeltaError::MalformedPayload);
+                    }
+                    for i in 0..count_or_len {
+                        let base = cursor + i * 52;
+                        let slot = read_u32(bytes, base);
+                        let row = crate::slab::LocalTransformRow {
+                            position: [
+                                read_f32(bytes, base + 4),
+                                read_f32(bytes, base + 8),
+                                read_f32(bytes, base + 12),
+                            ],
+                            _pad0: read_f32(bytes, base + 16),
+                            rotation: [
+                                read_f32(bytes, base + 20),
+                                read_f32(bytes, base + 24),
+                                read_f32(bytes, base + 28),
+                                read_f32(bytes, base + 32),
+                            ],
+                            scale: [
+                                read_f32(bytes, base + 36),
+                                read_f32(bytes, base + 40),
+                                read_f32(bytes, base + 44),
+                            ],
+                            flags: read_u32(bytes, base + 48),
+                        };
+                        slabs.set_local_transform(slot, row);
+                    }
+                    if count_or_len > 0 {
+                        slab_dirty = true;
+                    }
+                    cursor += needed;
+                }
+                OP_SLAB_COMPUTE_SKIN_JOINTS => {
+                    let needed = count_or_len.saturating_mul(80);
+                    if cursor + needed > end {
+                        return Err(DeltaError::MalformedPayload);
+                    }
+                    slab_skin_bindings.reserve(count_or_len);
+                    for i in 0..count_or_len {
+                        let base = cursor + i * 80;
+                        let bone_transform_slot = read_u32(bytes, base);
+                        let root_inv_slot = read_u32(bytes, base + 4);
+                        let dst_joint_index = read_u32(bytes, base + 8);
+                        let _pad = read_u32(bytes, base + 12);
+                        let mut inv_bind_matrix = [0.0f32; 16];
+                        for k in 0..16 {
+                            inv_bind_matrix[k] = read_f32(bytes, base + 16 + k * 4);
+                        }
+                        slab_skin_bindings.push(crate::slab::SkinBoneBinding {
+                            bone_transform_slot,
+                            root_inv_slot,
+                            dst_joint_index,
+                            _pad,
+                            inv_bind_matrix,
+                        });
+                    }
+                    cursor += needed;
+                }
                 _ => return Err(DeltaError::MalformedPayload),
             }
         }
 
+        let mut propagated = 0u32;
+        if slab_dirty {
+            propagated = slabs.propagate_hierarchy_transforms(self);
+        }
+        if !slab_skin_bindings.is_empty() {
+            slabs.upsert_skin_bindings(&slab_skin_bindings);
+            if propagated == 0 {
+                slabs.compute_skinned_joints(&slab_skin_bindings, self);
+            }
+        }
+        if propagated > 0 {
+            slabs.recompute_retained_skinned_joints(self);
+        }
         self.ensure_batch_layout();
         Ok(self.revision)
     }

@@ -4,11 +4,14 @@ import {
   STANDARD_OUTPUT_V2_PARAMS_LAYOUT,
   TONEMAP_SHADER_MODE,
 } from '@forgeax/engine-shader';
-import { describe, expect, it } from 'vitest';
-import { KernelRenderGraphBuilder } from '../graph/builder.js';
-import type { MutableKernelPipelineTargets } from '../graph/types.js';
-import type { TextureOrTempId } from '../handles.js';
+import type {
+  KernelStandardCameraInput,
+  KernelStandardGraphTopology,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
 import {
+  addPostSceneColorHalfPass,
+  addStandardBloomV2Passes,
   BLOOM_PREFILTER_UBO_FLOATS,
   BLOOM_QUALITY_HIGH,
   BLOOM_QUALITY_LOW,
@@ -19,18 +22,17 @@ import {
   computeBloomStageWeights,
   createBloomBlurUboBank,
   deriveBloomLevelDimensions,
+  POST_SCENE_COLOR_HALF_WGSL,
   packBloomPrefilterUniform,
   resolveBloomPrefilterInput,
   resolveBloomQualityLevel,
   updateBloomBlurParams,
   WGSL_KERNEL_BLOOM_PREFILTER,
-} from '../pipeline/bloom-kernels.js';
-import {
-  addChromaticAberrationPass,
-  addLensEffectsPass,
-  addPostSceneColorHalfPass,
-  POST_SCENE_COLOR_HALF_WGSL,
-} from '../pipeline/lens-post.js';
+} from '@forgeax/engine-shader/kernel-srp';
+import { describe, expect, it } from 'vitest';
+import { KernelRenderGraphBuilder } from '../graph/builder.js';
+import type { MutableKernelPipelineTargets } from '../graph/types.js';
+import type { TextureOrTempId } from '../handles.js';
 import {
   createStandardOutputV2ParamsBuffer,
   DIRECT_OUTPUT_FLAG_DISPLAY_P3,
@@ -40,8 +42,6 @@ import {
   directOutputTonemapMode,
   directOutputViewControl,
   encodeDirectOutputColor,
-  FRINGE_SCALE_GREEN,
-  FRINGE_SCALE_RED,
   needsStandardOutputLinearLdrSeam,
   packDirectOutputFlags,
   packDirectOutputUniform,
@@ -51,9 +51,6 @@ import {
   STANDARD_OUTPUT_V2_UBO_FLOATS,
   unpackDirectOutputFlags,
 } from '../pipeline/output-effects.js';
-import type { KernelStandardGraphTopology } from '../pipeline/standard-graph-passes.js';
-import { addStandardBloomV2Passes } from '../pipeline/standard-output-v2-passes.js';
-import type { KernelStandardCameraInput, KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 function makeCamera(overrides: Partial<KernelStandardCameraInput> = {}): KernelStandardCameraInput {
   return {
@@ -92,7 +89,6 @@ describe('standard-output-v2 routing layout (Cases A / B / C)', () => {
     const compact = planStandardOutputV2Route({
       fxaa: true,
       surfaceFormat: 'rgba8unorm',
-      hasLensEffects: false,
       outputDither: true,
     });
     expect(compact.caseKind).toBe('grade-final-fxaa');
@@ -105,8 +101,7 @@ describe('standard-output-v2 routing layout (Cases A / B / C)', () => {
 
     const floatIntermediate = planStandardOutputV2Route({
       fxaa: true,
-      surfaceFormat: 'rgba8unorm',
-      hasLensEffects: true,
+      surfaceFormat: 'rgba16float',
       rgba16floatRenderable: true,
       outputDither: true,
     });
@@ -115,32 +110,25 @@ describe('standard-output-v2 routing layout (Cases A / B / C)', () => {
     expect(floatIntermediate.ditherPolicy).toBe(STANDARD_OUTPUT_V2_DITHER_POLICY.atFinish);
   });
 
-  it('opens Case C linear-LDR seam exclusively for seam consumers and selects smaa-blend vs standard-encode', () => {
+  it('opens Case C linear-LDR seam exclusively for retained seam consumers and emits standard-encode', () => {
     expect(needsStandardOutputLinearLdrSeam({})).toBe(false);
-    for (const key of [
-      'hasLdrReadback',
-      'editorAssistance',
-      'editorOutline',
-      'selectionOutline',
-      'barrelDistortion',
-      'smaa',
-    ] as const) {
+    for (const key of ['hasLdrReadback', 'barrelDistortion'] as const) {
       expect(needsStandardOutputLinearLdrSeam({ [key]: true }), key).toBe(true);
     }
 
-    const smaaPlan = planStandardOutputV2Route({
-      smaa: true,
+    const readbackPlan = planStandardOutputV2Route({
+      hasLdrReadback: true,
       rgba16floatRenderable: true,
       surfaceFormat: 'bgra8unorm',
       outputDither: true,
     });
-    expect(smaaPlan.caseKind).toBe('linear-ldr-seam');
-    expect(smaaPlan.linearGrade).toBe(true);
-    expect(smaaPlan.finishInGrade).toBe(true);
-    expect(smaaPlan.linearSeamFormat).toBe('rgba16float');
-    expect(smaaPlan.encodePassName).toBe('smaa-blend');
-    expect(smaaPlan.encodeEntryPoint).toBe('fs_smaa_encode');
-    expect(smaaPlan.passNames).toEqual(['standard-grade', 'smaa-blend']);
+    expect(readbackPlan.caseKind).toBe('linear-ldr-seam');
+    expect(readbackPlan.linearGrade).toBe(true);
+    expect(readbackPlan.finishInGrade).toBe(true);
+    expect(readbackPlan.linearSeamFormat).toBe('rgba16float');
+    expect(readbackPlan.encodePassName).toBe('standard-encode');
+    expect(readbackPlan.encodeEntryPoint).toBe('fs_encode');
+    expect(readbackPlan.passNames).toEqual(['standard-grade', 'standard-encode']);
 
     const barrelFxaaFallback = planStandardOutputV2Route({
       barrelDistortion: true,
@@ -161,7 +149,7 @@ describe('standard-output-v2 routing layout (Cases A / B / C)', () => {
 });
 
 describe('160-byte StandardOutputV2Params packing & DirectOutput parity', () => {
-  it('packs every STANDARD_OUTPUT_V2_PARAMS_LAYOUT field at its exact byte offset', () => {
+  it('packs every STANDARD_OUTPUT_V2_PARAMS_LAYOUT field at its exact byte offset with neutral retired slots', () => {
     expect(STANDARD_OUTPUT_V2_UBO_FLOATS * 4).toBe(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.byteSize);
     expect(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.byteSize).toBe(160);
 
@@ -175,16 +163,6 @@ describe('160-byte StandardOutputV2Params packing & DirectOutput parity', () => 
         temperature: 4500,
         tint: 0.1,
         colorLutStrength: 0.8,
-      },
-      lensEffects: {
-        chromaticAberration: 2.0,
-        chromaticAberrationStartOffset: 0.2,
-        vignetteIntensity: 0.4,
-        vignetteRadius: 0.6,
-        vignetteSoftness: 0.3,
-        vignetteColor: [0.1, 0.2, 0.3],
-        grainIntensity: 0.08,
-        grainSize: 1.5,
       },
     });
 
@@ -211,11 +189,10 @@ describe('160-byte StandardOutputV2Params packing & DirectOutput parity', () => 
     expect(scratch.f32[11]).toBe(0);
     expect(scratch.f32[15]).toBe(0);
 
-    // fringeLut [64..79] — exact UE wavelengths
-    const expectedOffset = (2.0 * 0.01) / (1 - 0.2);
-    expect(scratch.f32[16]).toBeCloseTo(expectedOffset * FRINGE_SCALE_RED, 6);
-    expect(scratch.f32[17]).toBeCloseTo(expectedOffset * FRINGE_SCALE_GREEN, 6);
-    expect(scratch.f32[18]).toBeCloseTo(0.2, 6);
+    // fringeLut [64..79] — retired chromatic aberration stays neutral (0), LUT strength preserved
+    expect(scratch.f32[16]).toBe(0);
+    expect(scratch.f32[17]).toBe(0);
+    expect(scratch.f32[18]).toBe(0);
     expect(scratch.f32[19]).toBeCloseTo(0.8, 6);
 
     // bloom [80..95]
@@ -224,17 +201,15 @@ describe('160-byte StandardOutputV2Params packing & DirectOutput parity', () => 
     expect(scratch.f32[22]).toBe(0);
     expect(scratch.f32[23]).toBe(1.0);
 
-    // vignette & vignetteColor [96..127]
-    expect(scratch.f32[24]).toBeCloseTo(0.4, 6);
-    expect(scratch.f32[25]).toBeCloseTo(0.6, 6);
-    expect(scratch.f32[26]).toBeCloseTo(0.3, 6);
-    expect(scratch.f32[28]).toBeCloseTo(0.1, 6);
-    expect(scratch.f32[29]).toBeCloseTo(0.2, 6);
-    expect(scratch.f32[30]).toBeCloseTo(0.3, 6);
+    // retired vignette & vignetteColor [96..127] remain neutral
+    expect(scratch.f32[24]).toBe(0);
+    expect(scratch.f32[28]).toBe(0);
+    expect(scratch.f32[29]).toBe(0);
+    expect(scratch.f32[30]).toBe(0);
 
-    // finish [128..143]
-    expect(scratch.f32[32]).toBeCloseTo(0.08, 6);
-    expect(scratch.f32[33]).toBeCloseTo(1.5, 6);
+    // finish [128..143] — retired grain stays 0, sharpen & time preserved
+    expect(scratch.f32[32]).toBe(0);
+    expect(scratch.f32[33]).toBe(1.0);
     expect(scratch.f32[34]).toBeCloseTo(0.25, 6);
     expect(scratch.f32[35]).toBeCloseTo(12.5, 6);
 
@@ -392,7 +367,7 @@ describe('§2.2 post-scene-color-half priority chain & retired lens-post passes'
     expect(oddFallback.halfHeight).toBe(360);
   });
 
-  it('emits single shared post-scene-color-half pass and keeps retired CA/LensEffects zero-pass', () => {
+  it('emits single shared post-scene-color-half pass without retired lens-effects passes', () => {
     expect(POST_SCENE_COLOR_HALF_WGSL).toContain('textureLoad(scene');
     const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
     const hdr = builder
@@ -420,12 +395,6 @@ describe('§2.2 post-scene-color-half priority chain & retired lens-post passes'
     );
     expect(half.ok).toBe(true);
     expect(extras['post-scene-color-half']).toBe(half.ok ? half.value : undefined);
-
-    // Retired CA & LensEffects stubs add zero passes.
-    expect(addChromaticAberrationPass(builder, targets, 'rgba16float').ok).toBe(true);
-    const lensOut = addLensEffectsPass(builder, hdr, 'rgba16float');
-    expect(lensOut.ok).toBe(true);
-    if (lensOut.ok) expect(lensOut.value).toBe(hdr);
 
     const compiled = builder.compile({ surfaceSize: { width: 129, height: 65 } });
     expect(compiled.ok).toBe(true);

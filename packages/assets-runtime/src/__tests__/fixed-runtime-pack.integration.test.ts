@@ -38,7 +38,7 @@ async function material(
 ) {
   const original = materialRecordFixture({ guid });
   const refs = typeof parent === 'string' ? [parent] : (parent ?? []);
-  const record = { ...original, refs: { ...original.refs, parent: refs } };
+  const record = { ...original, refs: { ...original.refs, textures: refs } };
   const publication = createRuntimePackPublication({
     scopeId: 'restored',
     sourcePath: guid,

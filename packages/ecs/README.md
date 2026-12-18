@@ -389,9 +389,6 @@ for components declared by the canonical ECS entry.
 
 ## Queries and projections
 
-The physical-row batch contract
-includes the implemented read-only slice, examples and admission evidence.
-
 Queries are the only public data-plane API. A row is the flexible path; a span
 is the packed numeric path and includes entity handles for owner-side identity.
 Engine owners select spans for numeric batches and identity-only scans, resolving
@@ -475,9 +472,6 @@ bindings keep their identity across unrelated structure changes and refresh only
 the accessed table's grown columns; row counts come directly from that table.
 Structural mutation still invalidates active iterators; `changed` and `added` observations
 remain independent between Query instances.
-
-The storage matching allocation comparison
-records a source-qualified environment extraction fixture and its raw profiles.
 
 The row iterator reuses its borrowed row facade. Read each entity/value during
 iteration; for an entity snapshot use `Array.from(query, row => row.entity)`.
@@ -880,9 +874,6 @@ specific change belong to its closed-loop verification report.
 - [x] Expected failures are structured; unknown partial writes poison the World.
 - [x] Advanced projection/shared/externalization APIs are named subpaths.
 
-For the full migration rationale and acceptance matrix, see the canonical
-ECS World ownership simplification design.
-
 ### Large managed arrays
 
 Variable component arrays use 16/64/256-byte slab cells and power-of-two
@@ -898,8 +889,6 @@ use typed columns. Owned grants instead keep their own extent and cached typed
 view; released grants cannot resize or regain ownership of reused backing.
 
 Array element admission shares the scalar/reference vocabulary, including the same tag validation for `shared<Tag>` and `asset<Kind>`. Write types derive from the read value contract; only numeric-array inputs widen to plain number arrays.
-
-Package history is maintained in the Harness changelog.
 
 ## Identity in schedules and resources
 

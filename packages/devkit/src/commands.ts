@@ -94,14 +94,11 @@ function invalidPackageOptions(options: PackageOptions): CommandResult<never> | 
       'Use --format native with --platform windows, macos, android, or ios.',
       {},
     );
-  if (
-    (options.format !== 'tauri' && options.prepareOnly !== undefined) ||
-    (options.format !== 'tauri' && options.format !== 'native' && options.platform !== undefined)
-  )
+  if (options.format !== 'native' && options.platform !== undefined)
     return failCommand(
       'package-options-invalid',
-      'platform and prepareOnly only with the tauri format',
-      'Use --format tauri --platform windows|macos|linux|android|ios.',
+      'platform only with the native format',
+      'Use --format native --platform windows|macos|android|ios.',
       {},
     );
   return undefined;
@@ -117,10 +114,6 @@ export async function packageCommand(
   if (options.format === 'native') {
     const { packageNativeProject } = await import('./native-package.js');
     return packageNativeProject(facts.value, options);
-  }
-  if (options.format === 'tauri') {
-    const { packageTauriProject } = await import('./tauri-package.js');
-    return packageTauriProject(facts.value, options);
   }
   const planned = packageOutput(facts.value, options);
   if (!planned.ok) return planned;

@@ -22,8 +22,8 @@ export const KERNEL_ENTRIES: readonly string[] = [
 
 export const DIGEST_FILE = join(SRC, 'compute/kernel-digest.ts');
 
-/** The exact stage's own closure root; its digest is a second, independent cache identity (plan 1.5). */
-export const BREP_ENTRIES: readonly string[] = [join(SRC, 'brep/index.ts')];
+/** The private B-rep quad kernel closure root; isolated from the TS kernel digest. */
+export const BREP_ENTRIES: readonly string[] = [join(SRC, 'brep/quad.ts')];
 
 export const BREP_DIGEST_FILE = join(SRC, 'brep/kernel-digest.ts');
 

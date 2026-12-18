@@ -46,12 +46,9 @@ worktree, which holds the root `biome.json`.
 ## Remaining
 
 1. Re-run the full modeling vitest suite on the final code (only the spread fix changed since the failing run).
-2. Commit design docs and STATUS in a separate commit in the chosen location (see the repository note below).
+2. Commit design docs and STATUS in a separate commit in their tracked location inside `packages/modeling/knowledge/notes/`.
 3. Commit kernel code in its own commit on `feat/mesh-l3-quad-remesh`.
 4. Push, open the PR against `integration/v2` with `gh api`, do not merge.
-
-note and STATUS cannot be committed from it. They must go to a tracked location in the kernel repo, which is the
-path the coordinator must confirm.
 
 Environment note: the shared merge-runner `node_modules` links only a subset of `@forgeax/*` packages. The lane
 worktree and the scaffold therefore use private `node_modules` directories that link every scaffold package. The

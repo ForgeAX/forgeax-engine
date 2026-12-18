@@ -7,10 +7,6 @@ Build tools use the Node-only [derived data cache](src/ddc/README.md) through `@
 
 ## Authoring diagnostics and discovery
 
-The Node atlas CLI matches files through `glob`, supports extglobs and follows
-directory symlinks. Directories are excluded from image decoding; no matching
-files returns the structured `atlas-empty-input` failure.
-
 ScriptablePack runtime imports resolve with Node's ESM conditions from the original
 author module, including `@forgeax/engine/geometry` and separate Engine domain packages.
 The relocated Worker imports the resulting canonical file URL. It never borrows
@@ -26,8 +22,7 @@ structured detail and the ordinary error message.
 Live generation admits the pure `ReflectionProbe` schema and
 `REFLECTION_PROBE_UPDATE_ON_CHANGE` through both Render import paths. Renderer
 execution factories remain outside the live generation import surface.
-From Scene it admits the hierarchy, water, `Timer` and `Tween` schemas and `orbitPosition`, the pure
-function that places an authored camera; the per-frame camera rig functions stay
+From Scene it admits the hierarchy and water schemas; per-frame camera rig functions stay
 runtime imports.
 
 Malformed Meta diagnostics retain AJV instance paths, schema paths, keywords and params, including `missingProperty`. Repair the reported field rather than assuming every schema failure is a GUID problem. Gateway scan failures retain their original structured code and detail under `detail.cause`.
@@ -349,9 +344,8 @@ uniform-fallback contexts do not publish an unused LOD family. The existing pair
 submission ABI remains intact. Material-local planes and authored alpha coverage
 retain their own contracts.
 
-`MaterialCookRasterContext.geometry` distinguishes `sprite-instances` from
-ordinary `mesh`/`sprite` layouts. This is a derived program selection within
-the same material GUID; it does not add a second authoring asset.
+`MaterialCookRasterContext.geometry` distinguishes `mesh`, `skinned`, and `terrain` layouts.
+This is a derived program selection within the same material GUID; it does not add a second authoring asset.
 
 `MaterialCookProgramContext` is the closed union of raster and Surface-derivative
 contexts. Derivatives use `pipeline: ray` and mesh/storage inputs:
@@ -397,8 +391,8 @@ returned asset handle. Use `assets.read(handle)` when a detached payload snapsho
 is needed.
 The durable consumer matrix is the exported `SCRIPTABLE_PACK_ASSET_KINDS`:
 `plugin`, `mesh`, `material`, `scene`, `texture`, `texture-generator`,
-`gpu-texture`, `equirect`, `sampler`, `font`, `render-pipeline`, `tileset`,
-`video`, `skeleton`, `skin`, `animation-clip`, `animation-graph`, `audio`,
+`gpu-texture`, `equirect`, `sampler`, `font`, `render-pipeline`,
+`video`, `skeleton`, `skin`, `animation-clip`, `audio`,
 `cloth`, `flesh`, `particle-effect`, `ies-profile`, `subsurface-profile`, `terrain`, `navigation-mesh`, `water-body`,
 `water-zone`, `water-wave-set`, `water-brush-recipe`, and `water-simulation-recipe`.
 Water declarations retain the closed payload contracts in
@@ -438,7 +432,7 @@ Pack or external source plus Meta owns author facts. DDC and Catalog are derived
 ## Engine Content library
 
 Engine-native assets are ordinary `*.pack.ts` sources in
-[`@forgeax/engine-content`](../content/README.md), mounted explicitly through
+[`@forgeax/engine/content`](../engine/README.md), mounted explicitly through
 forge.json `assetLibraries`. Their GUIDs derive from the library Pack namespaces
 like any project Pack; there is no separate builtin namespace, token payload or
 generated descriptor file.
@@ -1227,8 +1221,9 @@ published level before sampling the output. Select `mips: { kind: 'generate' }`
 and a [built-in filter](../assets-runtime/README.md#gpu-mip-generation) for
 ordinary reductions.
 
-A `compute-volume` pass writes one published 3D `r8unorm` output with a single
-mip. Its module defines `fn volumeValue(position: vec3<u32>, extent: vec3<u32>) -> f32`.
+A `compute-volume` pass writes one published 3D `r8unorm` or `rgba8unorm` output with a single
+mip. Its module defines `fn volumeValue(position: vec3<u32>, extent: vec3<u32>) -> f32` for
+`r8unorm` or `-> vec4<f32>` for `rgba8unorm`.
 The pass has empty `reads` and declares the output name in `writes`. The compiler
 wraps the function in a fixed compute entry. Renderer writes four adjacent
 voxels per invocation into a row-aligned storage buffer, then copies the whole

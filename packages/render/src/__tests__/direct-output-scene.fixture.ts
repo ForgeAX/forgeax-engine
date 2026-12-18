@@ -1,10 +1,6 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { World } from '@forgeax/engine-ecs';
-import {
-  createBoxGeometry,
-  createPrimitiveMesh,
-  createSphereGeometry,
-} from '@forgeax/engine-geometry';
+import { createBoxGeometry, createSphereGeometry } from '@forgeax/engine-geometry';
 import {
   Camera,
   DirectionalLight,
@@ -15,17 +11,8 @@ import {
   SkyboxBackground,
   Skylight,
 } from '@forgeax/engine-render';
-import { SPRITE_PREMULTIPLIED_ALPHA_BLEND } from '@forgeax/engine-render/authoring';
 import { Transform } from '@forgeax/engine-scene';
 import type { EquirectAsset } from '@forgeax/engine-types';
-
-const SPRITE_PARAMETERS = [
-  { name: 'colorTint', type: 'vec4' },
-  { name: 'region', type: 'vec4' },
-  { name: 'pivotAndSize', type: 'vec4' },
-  { name: 'slicesAndMode', type: 'vec4' },
-  { name: 'baseColorTexture', type: 'texture' },
-] as const;
 
 /** 64x32 procedural HDR sky: deep blue zenith, bright gold-white horizon, warm terracotta ground. */
 function buildProceduralHdrSky(): EquirectAsset {
@@ -73,29 +60,6 @@ function buildProceduralHdrSky(): EquirectAsset {
   };
 }
 
-function buildCheckerboardRgba(side: number): Uint8Array {
-  const bytes = new Uint8Array(side * side * 4);
-  const palette: readonly (readonly [number, number, number, number])[] = [
-    [235, 115, 45, 255],
-    [70, 215, 105, 255],
-    [55, 175, 235, 255],
-    [225, 110, 210, 255],
-  ];
-  for (let y = 0; y < side; y++) {
-    for (let x = 0; x < side; x++) {
-      const q = (y < side / 2 ? 0 : 2) + (x < side / 2 ? 0 : 1);
-      const cell = ((Math.floor(x / 2) + Math.floor(y / 2)) & 1) === 0 ? 1 : 0.72;
-      const c = palette[q] ?? [255, 255, 255, 255];
-      const i = (y * side + x) * 4;
-      bytes[i] = Math.round(c[0] * cell);
-      bytes[i + 1] = Math.round(c[1] * cell);
-      bytes[i + 2] = Math.round(c[2] * cell);
-      bytes[i + 3] = 255;
-    }
-  }
-  return bytes;
-}
-
 export interface DirectOutputShowcaseOptions {
   readonly width: number;
   readonly height: number;
@@ -113,7 +77,6 @@ export interface DirectOutputShowcaseOptions {
  * - PBR matte floor (shadow receiver), metallic chrome sphere, rough dielectric sphere,
  *   high-HDR slanted emissive pillar (MSAA diagonal silhouette + highlight rolloff)
  * - Unlit emerald box
- * - Premultiplied-alpha unlit sprite (`forgeax::sprite`) and lit sprite (`forgeax::sprite-lit`)
  * - Straight-alpha translucent glass pane
  */
 export function buildDirectOutputShowcaseScene(
@@ -176,70 +139,8 @@ export function buildDirectOutputShowcaseScene(
     )
     .unwrap();
 
-  const checkerTex = assets
-    .create({
-      kind: 'texture',
-      shape: { viewDimension: '2d', extent: { width: 16, height: 16 } },
-      format: 'rgba8unorm-srgb',
-      data: buildCheckerboardRgba(16),
-      colorSpace: 'srgb',
-      mips: { kind: 'none' },
-    })
-    .unwrap();
-  const unlitSpriteMat = assets
-    .create({
-      kind: 'material',
-      passes: [
-        {
-          name: 'Forward',
-          program: { module: 'forgeax::sprite' },
-          renderState: {
-            blend: SPRITE_PREMULTIPLIED_ALPHA_BLEND,
-            depthWriteEnabled: false,
-            tags: { LightMode: 'Forward' },
-            queue: 3000,
-          },
-        },
-      ],
-      parameters: SPRITE_PARAMETERS,
-      values: {
-        colorTint: [1.0, 0.9, 0.55, 0.9],
-        baseColorTexture: checkerTex,
-        region: [0, 0, 1, 1],
-        pivotAndSize: [0.5, 0.5, 1, 1],
-        slicesAndMode: [0, 0, 0, 0],
-      },
-    })
-    .unwrap();
-  const litSpriteMat = assets
-    .create({
-      kind: 'material',
-      passes: [
-        {
-          name: 'Forward',
-          program: { module: 'forgeax::sprite-lit' },
-          renderState: {
-            blend: SPRITE_PREMULTIPLIED_ALPHA_BLEND,
-            depthWriteEnabled: false,
-            tags: { LightMode: 'Forward' },
-            queue: 3000,
-          },
-        },
-      ],
-      parameters: SPRITE_PARAMETERS,
-      values: {
-        colorTint: [0.95, 0.95, 1.0, 0.92],
-        baseColorTexture: checkerTex,
-        region: [0, 0, 1, 1],
-        pivotAndSize: [0.5, 0.5, 1, 1],
-        slicesAndMode: [0, 0, 0, 0],
-      },
-    })
-    .unwrap();
-
   const sphereHi = assets.create(createSphereGeometry(0.72, 28, 20).unwrap()).unwrap();
   const sphereMid = assets.create(createSphereGeometry(0.65, 28, 20).unwrap()).unwrap();
-  const quadMesh = assets.create(createPrimitiveMesh('quad').unwrap()).unwrap();
 
   const spawn = (
     mesh: typeof sphereHi,
@@ -277,9 +178,6 @@ export function buildDirectOutputShowcaseScene(
     unlitMat,
     [1.95, -0.45, -0.9],
   );
-  // Unlit sprite (top-left) and Lit sprite (top-right)
-  spawn(quadMesh, unlitSpriteMat, [-1.55, 1.05, 0.4], [0, 0, 0, 1], [0.85, 0.85, 1]);
-  spawn(quadMesh, litSpriteMat, [1.35, 1.05, 0.4], [0, 0, 0, 1], [0.85, 0.85, 1]);
   // Translucent glass pane (foreground center-right)
   spawn(
     assets.create(createBoxGeometry(1.15, 1.05, 0.06).unwrap()).unwrap(),

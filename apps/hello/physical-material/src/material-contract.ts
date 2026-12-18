@@ -34,18 +34,20 @@ export const physicalMaterialRoots =
   );
 const contracts = new Map(physicalMaterialRoots.map((root) => [root.module, root]));
 
-/** Runtime values inherit the accepted Catalog root and its cooked program identity. */
+/** Runtime values build directly on the accepted Catalog root and its cooked program identity. */
 export function physicalMaterialChild(material: MaterialAsset, module: string): MaterialAsset {
   const root = contracts.get(module);
   if (root === undefined) throw new Error(`Unknown physical material contract: ${module}`);
   return {
-    kind: 'material',
-    parent: root.guid,
-    values: Object.fromEntries(
-      Object.entries(material.values ?? {}).filter(([name]) =>
-        root.activeParameters?.some((parameter) => parameter.name === name),
+    ...root.material,
+    values: {
+      ...root.material.values,
+      ...Object.fromEntries(
+        Object.entries(material.values ?? {}).filter(([name]) =>
+          root.activeParameters?.some((parameter) => parameter.name === name),
+        ),
       ),
-    ),
+    },
   };
 }
 

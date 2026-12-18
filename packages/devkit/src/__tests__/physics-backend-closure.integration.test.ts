@@ -5,7 +5,6 @@ import { expect, it } from 'vitest';
 
 it.each([
   '3d',
-  '2d',
   'components',
   'none',
 ])('keeps the %s production entry within its physics boundary', async (selection) => {
@@ -37,11 +36,8 @@ it.each([
       ],
       build: { target: 'esnext', minify: false, write: false, rollupOptions: { input: entry } },
     });
-    for (const dimension of ['3d', '2d']) {
-      expect([...modules].some((id) => id.includes(`/physics-rapier${dimension}/`))).toBe(
-        selection === dimension,
-      );
-    }
+    expect([...modules].some((id) => id.includes('/physics-rapier3d/'))).toBe(selection === '3d');
+    expect([...modules].some((id) => id.includes('/physics-rapier2d/'))).toBe(false);
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }

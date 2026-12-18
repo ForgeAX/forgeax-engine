@@ -1,5 +1,6 @@
-// Zero-allocation FXP1 World driving the Rust C-ABI / V8 Host Native Physics engine.
+// Zero-allocation 3D FXP1 World driving the Rust C-ABI / V8 Host Native Physics engine.
 
+import { PhysicsError } from '@forgeax/engine-types';
 import {
   align4,
   decodeUtf8,
@@ -172,7 +173,7 @@ export interface PhysicsHooksLike {
 
 export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   readonly isFxp1World = true as const;
-  readonly dim: 2 | 3;
+  readonly dim: 3 = 3;
   private readonly host: NativePhysicsCAbiHost;
   private nativeHandle: bigint;
   private disposed = false;
@@ -260,6 +261,12 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   private dirtySlotsBuf = new Uint32Array(64);
   private dirtyCount = 0;
   private velDirtyCol = new Uint8Array(64);
+  private velDirtySlotsBuf = new Uint32Array(64);
+  private velDirtyCount = 0;
+  private queuedKinematicSlotsBuf = new Uint32Array(64);
+  private queuedKinematicMarkCol = new Uint8Array(64);
+  private queuedKinematicCount = 0;
+  colliderPoseEpoch = 0;
 
   // Queued force/impulse flat ring
   private forceBodyBuf = new Uint32Array(64);
@@ -272,20 +279,34 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   private packedArena = new ArrayBuffer(256 * 32);
   private packedU32 = new Uint32Array(this.packedArena);
   private packedF32 = new Float32Array(this.packedArena);
+  private packedHandlesBuf = new Uint32Array(256);
+  private readonly packedOutView = {
+    count: 0,
+    u32: this.packedU32,
+    f32: this.packedF32,
+    baseWord: 0,
+  };
   private packedCount = 0;
 
   constructor(
-    dim: 2 | 3,
+    dim: 3,
     gravity: { x: number; y: number; z?: number },
     options?: Fxp1WorldInitOptions,
   ) {
-    this.dim = dim;
+    if ((dim as number) !== 3) {
+      throw PhysicsError.fromDetail(
+        '3D physics dimension (dim === 3)',
+        { code: 'invalid-body-config', field: 'dim', value: dim },
+        '2D physics (World2D / rapier2d) was retired in Engine v5; use 3D physics instead.',
+      );
+    }
+    this.dim = 3;
     const resolved = getNativePhysicsHost();
     if (!resolved) {
       throw new Error('Native Physics C-ABI host is not available on globalThis');
     }
     this.host = resolved;
-    this.gravityVec = { x: gravity.x, y: gravity.y, z: dim === 2 ? 0 : (gravity.z ?? 0) };
+    this.gravityVec = { x: gravity.x, y: gravity.y, z: gravity.z ?? 0 };
     if (options?.batchMode) this.batchMode = options.batchMode;
     if (options?.deterministic !== undefined) this.deterministic = options.deterministic;
     if (options?.simdMode !== undefined) this.simdMode = options.simdMode;
@@ -412,7 +433,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     >;
     return {
       backend: raw.backend === 'wasm-rapier' ? 'wasm-rapier' : 'native-rust',
-      dim: this.pickCapNum(raw, 'dim', 'dim', this.dim) as 2 | 3,
+      dim: 3,
       ...this.pickCapOptionalStrings(raw),
       simdEnabled: this.pickCapBool(raw, 'simdEnabled', 'simd_enabled', true),
       simdWidth: this.pickCapNum(raw, 'simdWidth', 'simd_width', 4),
@@ -451,7 +472,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
 
   private buildWorldConfig(): NativePhysicsWorldConfig {
     return {
-      gravity: [this.gravityVec.x, this.gravityVec.y, this.dim === 2 ? 0 : this.gravityVec.z],
+      gravity: [this.gravityVec.x, this.gravityVec.y, this.gravityVec.z],
       dt: this.integrationParameters.dt,
       solverIterations: this.integrationParameters.numSolverIterations,
       deterministic: this.deterministic,
@@ -466,7 +487,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     return { ...this.gravityVec };
   }
   set gravity(g: { x: number; y: number; z?: number }) {
-    const gz = this.dim === 2 ? 0 : (g.z ?? 0);
+    const gz = g.z ?? 0;
     if (this.gravityVec.x !== g.x || this.gravityVec.y !== g.y || this.gravityVec.z !== gz) {
       this.gravityVec = { x: g.x, y: g.y, z: gz };
       this.configDirty = true;
@@ -547,7 +568,18 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     this.dirtyMaskCol = growU32(this.dirtyMaskCol);
     this.dirtySlotsBuf = growU32(this.dirtySlotsBuf);
     this.velDirtyCol = growU8(this.velDirtyCol);
+    this.velDirtySlotsBuf = growU32(this.velDirtySlotsBuf);
+    this.queuedKinematicSlotsBuf = growU32(this.queuedKinematicSlotsBuf);
+    this.queuedKinematicMarkCol = growU8(this.queuedKinematicMarkCol);
     this.slotCapacity = nextCap;
+  }
+
+  private markKinematicQueued(slot: number): void {
+    if (this.queuedKinematicMarkCol[slot] === 0) {
+      this.queuedKinematicMarkCol[slot] = 1;
+      this.queuedKinematicSlotsBuf[this.queuedKinematicCount] = slot;
+      this.queuedKinematicCount += 1;
+    }
   }
 
   private markBodyPoseVelDirty(slot: number, bits: number): void {
@@ -1027,9 +1059,18 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     };
   }
 
+  private materializeAttachedColliderPoses(handle: number): void {
+    const body = this.bodies.map.get(handle);
+    if (!body || body.colliderHandles.length === 0) return;
+    for (let i = 0; i < body.colliderHandles.length; i++) {
+      const col = this.colliders.map.get(body.colliderHandles[i] as number);
+      col?.ensureWorldPose();
+    }
+  }
+
   setBodyTranslation(
     slot: number,
-    _handle: number,
+    handle: number,
     x: number,
     y: number,
     z: number,
@@ -1037,7 +1078,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     isKinematicNext: boolean,
   ): void {
     const p3 = slot * 3;
-    const zVal = this.dim === 2 ? 0 : z;
+    const zVal = z;
     if (isKinematicNext) {
       if (((this.dirtyMaskCol[slot] as number) & POSE_VEL_MASK.SET_POSITION) !== 0) {
         this.flushPoseVelBatchInto(this.cmdEncoder);
@@ -1046,10 +1087,12 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
       this.bodyNextPosCol[p3 + 1] = y;
       this.bodyNextPosCol[p3 + 2] = zVal;
       this.bodyHasNextPosCol[slot] = 1;
+      this.markKinematicQueued(slot);
     } else {
       if (((this.dirtyMaskCol[slot] as number) & POSE_VEL_MASK.SET_NEXT_KINEMATIC_POSITION) !== 0) {
         this.flushPoseVelBatchInto(this.cmdEncoder);
       }
+      this.materializeAttachedColliderPoses(handle);
       this.bodyPosCol[p3] = x;
       this.bodyPosCol[p3 + 1] = y;
       this.bodyPosCol[p3 + 2] = zVal;
@@ -1083,22 +1126,9 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     };
   }
 
-  getBodyRotation2D(slot: number): number {
-    const q4 = slot * 4;
-    return 2 * Math.atan2(this.bodyQuatCol[q4 + 2] as number, this.bodyQuatCol[q4 + 3] as number);
-  }
-
-  getBodyNextRotation2D(slot: number): number {
-    if (this.bodyHasNextQuatCol[slot] === 0) return this.getBodyRotation2D(slot);
-    const q4 = slot * 4;
-    return (
-      2 * Math.atan2(this.bodyNextQuatCol[q4 + 2] as number, this.bodyNextQuatCol[q4 + 3] as number)
-    );
-  }
-
   setBodyRotation(
     slot: number,
-    _handle: number,
+    handle: number,
     x: number,
     y: number,
     z: number,
@@ -1116,10 +1146,12 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
       this.bodyNextQuatCol[q4 + 2] = z;
       this.bodyNextQuatCol[q4 + 3] = w;
       this.bodyHasNextQuatCol[slot] = 1;
+      this.markKinematicQueued(slot);
     } else {
       if (((this.dirtyMaskCol[slot] as number) & POSE_VEL_MASK.SET_NEXT_KINEMATIC_POSITION) !== 0) {
         this.flushPoseVelBatchInto(this.cmdEncoder);
       }
+      this.materializeAttachedColliderPoses(handle);
       this.bodyQuatCol[q4] = x;
       this.bodyQuatCol[q4 + 1] = y;
       this.bodyQuatCol[q4 + 2] = z;
@@ -1191,7 +1223,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     const p3 = slot * 3;
     this.bodyLinvelCol[p3] = x;
     this.bodyLinvelCol[p3 + 1] = y;
-    this.bodyLinvelCol[p3 + 2] = this.dim === 2 ? 0 : z;
+    this.bodyLinvelCol[p3 + 2] = z;
     this.velDirtyCol[slot] = 0;
     if (wakeUp) this.bodyFlagsCol[slot] = (this.bodyFlagsCol[slot] as number) & ~BODY_FLAG_SLEEPING;
     this.markBodyPoseVelDirty(slot, POSE_VEL_MASK.SET_LINVEL | (wakeUp ? POSE_VEL_MASK.WAKE : 0));
@@ -1216,8 +1248,8 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     wakeUp: boolean,
   ): void {
     const p3 = slot * 3;
-    this.bodyAngvelCol[p3] = this.dim === 2 ? 0 : x;
-    this.bodyAngvelCol[p3 + 1] = this.dim === 2 ? 0 : y;
+    this.bodyAngvelCol[p3] = x;
+    this.bodyAngvelCol[p3 + 1] = y;
     this.bodyAngvelCol[p3 + 2] = z;
     this.velDirtyCol[slot] = 0;
     if (wakeUp) this.bodyFlagsCol[slot] = (this.bodyFlagsCol[slot] as number) & ~BODY_FLAG_SLEEPING;
@@ -1421,7 +1453,11 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
         this.bodyFlagsCol[slot] = (this.bodyFlagsCol[slot] as number) & ~BODY_FLAG_SLEEPING;
       }
       if (kind === 2 || kind === 3 || kind === 5) {
-        this.velDirtyCol[slot] = 1;
+        if (this.velDirtyCol[slot] === 0) {
+          this.velDirtyCol[slot] = 1;
+          this.velDirtySlotsBuf[this.velDirtyCount] = slot;
+          this.velDirtyCount += 1;
+        }
       }
     }
   }
@@ -1831,9 +1867,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
   }
 
   propagateModifiedBodyPositionsToColliders(): void {
-    for (const col of this.colliders.map.values()) {
-      col.refreshWorldPoseFromParent();
-    }
+    this.colliderPoseEpoch += 1;
     this.flushPendingMutations(true);
   }
 
@@ -1937,7 +1971,9 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     return out;
   }
   private commitQueuedKinematicPoses(): void {
-    for (let slot = 0; slot < this.slotCount; slot++) {
+    for (let i = 0; i < this.queuedKinematicCount; i++) {
+      const slot = this.queuedKinematicSlotsBuf[i] as number;
+      this.queuedKinematicMarkCol[slot] = 0;
       if (this.bodyHasNextPosCol[slot] !== 0) {
         const p3 = slot * 3;
         this.bodyPosCol[p3] = this.bodyNextPosCol[p3] as number;
@@ -1954,6 +1990,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
         this.bodyHasNextQuatCol[slot] = 0;
       }
     }
+    this.queuedKinematicCount = 0;
   }
 
   private execStepInternal(
@@ -1994,7 +2031,10 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     }
 
     this.commitQueuedKinematicPoses();
-    this.velDirtyCol.fill(0, 0, this.slotCount);
+    for (let i = 0; i < this.velDirtyCount; i++) {
+      this.velDirtyCol[this.velDirtySlotsBuf[i] as number] = 0;
+    }
+    this.velDirtyCount = 0;
     this.sceneQueriesDirty = false;
     this.stepEpoch += 1;
     this.narrowPhase.invalidateCache(this.stepEpoch);
@@ -2092,6 +2132,9 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
       this.packedArena = new ArrayBuffer(nextCap * 32);
       this.packedU32 = new Uint32Array(this.packedArena);
       this.packedF32 = new Float32Array(this.packedArena);
+      this.packedHandlesBuf = new Uint32Array(nextCap);
+      this.packedOutView.u32 = this.packedU32;
+      this.packedOutView.f32 = this.packedF32;
     }
 
     let packedOut = 0;
@@ -2099,7 +2142,8 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     const velBase = r.velocitiesWordOffset;
     for (let i = 0; i < poseCount; i++) {
       const pw = poseBase + i * 8;
-      const slot = this.handleToSlot.get(u32[pw] as number);
+      const bodyHandle = u32[pw] as number;
+      const slot = this.handleToSlot.get(bodyHandle);
       if (slot === undefined) continue;
       const px = f32[pw + 1] as number;
       const py = f32[pw + 2] as number;
@@ -2138,6 +2182,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
         this.packedF32[dst + 5] = qy;
         this.packedF32[dst + 6] = qz;
         this.packedF32[dst + 7] = qw;
+        this.packedHandlesBuf[packedOut] = bodyHandle;
         packedOut += 1;
       }
     }
@@ -2193,10 +2238,8 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
         const posWordStart = cur >>> 2;
         if (hasSoftVel) {
           const velWordStart = posWordStart + nFloats;
-          for (let k = 0; k < nFloats; k++) {
-            soft.positions[k] = r.f32[posWordStart + k] as number;
-            soft.velocities[k] = r.f32[velWordStart + k] as number;
-          }
+          soft.positions.set(r.f32.subarray(posWordStart, posWordStart + nFloats));
+          soft.velocities.set(r.f32.subarray(velWordStart, velWordStart + nFloats));
         } else {
           for (let k = 0; k < nFloats; k++) {
             const nextVal = r.f32[posWordStart + k] as number;
@@ -2259,9 +2302,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     const r = this.fxprReader;
     this.applyFxprActivePoses(r);
     this.applyFxprSleepTransitions(r);
-    for (const col of this.colliders.map.values()) {
-      if (col.parentBody) col.refreshWorldPoseFromParent();
-    }
+    this.colliderPoseEpoch += 1;
     this.applyFxprSoftVertices(r);
     this.applyFxprEvents(r, eventQueue);
     r.readCountersInto(this.lastStepCounters);
@@ -2286,24 +2327,39 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     entities: ReadonlyMap<number, { bodyHandle: number }>,
     types: { Dynamic: number },
   ): B {
-    for (let i = 0; i < this.packedCount; i++) {
-      const base = i * 8;
-      const entity = this.packedU32[base] as number;
+    const count = this.packedCount;
+    const u32 = this.packedU32;
+    const f32 = this.packedF32;
+    const handles = this.packedHandlesBuf;
+    let allMatched = true;
+    for (let i = 0; i < count; i++) {
+      const entity = u32[i * 8] as number;
       const rec = entities.get(entity);
-      if (rec === undefined) continue;
-      const slot = this.handleToSlot.get(rec.bodyHandle);
-      if (slot === undefined || this.bodyEntityCol[slot] !== entity) continue;
+      if (rec === undefined || rec.bodyHandle !== handles[i]) {
+        allMatched = false;
+        continue;
+      }
       active.add(entity);
       pending.delete(entity);
+    }
+    if (allMatched && pending.size === 0) {
+      this.packedOutView.count = count;
+      return this.packedOutView as unknown as B;
+    }
+    for (let i = 0; i < count; i++) {
+      const base = i * 8;
+      const entity = u32[base] as number;
+      const rec = entities.get(entity);
+      if (rec === undefined || rec.bodyHandle !== handles[i]) continue;
       scratch.push(
         entity,
-        this.packedF32[base + 1] as number,
-        this.packedF32[base + 2] as number,
-        this.packedF32[base + 3] as number,
-        this.packedF32[base + 4] as number,
-        this.packedF32[base + 5] as number,
-        this.packedF32[base + 6] as number,
-        this.packedF32[base + 7] as number,
+        f32[base + 1] as number,
+        f32[base + 2] as number,
+        f32[base + 3] as number,
+        f32[base + 4] as number,
+        f32[base + 5] as number,
+        f32[base + 6] as number,
+        f32[base + 7] as number,
       );
     }
     for (const entity of pending) {
@@ -2657,7 +2713,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     excludeRigidBody?: Fxp1RigidBody | null,
     filterPredicate?: (collider: Fxp1Collider) => boolean,
   ): void {
-    const tiny = new Fxp1Cuboid(1e-4, 1e-4, this.dim === 2 ? 0.5 : 1e-4);
+    const tiny = new Fxp1Cuboid(1e-4, 1e-4, 1e-4);
     this.intersectionsWithShape(
       point,
       { x: 0, y: 0, z: 0, w: 1 },
@@ -2679,7 +2735,7 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     const box = new Fxp1Cuboid(
       Math.max(1e-5, halfExtents.x),
       Math.max(1e-5, halfExtents.y),
-      this.dim === 2 ? 0.5 : Math.max(1e-5, halfExtents.z ?? 0.5),
+      Math.max(1e-5, halfExtents.z ?? 0.5),
     );
     this.intersectionsWithShape(center, { x: 0, y: 0, z: 0, w: 1 }, box, callback);
   }
@@ -2795,21 +2851,6 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     this.flushPendingMutations(true);
     const parent = collider1.parent();
     if (!parent) return;
-    if (this.dim === 2) {
-      const manifolds = this.narrowPhase.queryBodyContacts(parent.handle);
-      const visited = new Set<number>();
-      for (const m of manifolds) {
-        const otherBody = this.bodies.map.get(m.otherBodyHandle);
-        if (!otherBody) continue;
-        for (const ch of otherBody.colliderHandles) {
-          if (visited.has(ch)) continue;
-          visited.add(ch);
-          const col = this.colliders.map.get(ch);
-          if (col) callback(col);
-        }
-      }
-      return;
-    }
     const raw = this.narrowPhase.bodyContactPairs(this.bodies, this.colliders, parent.handle);
     let idx = 0;
     while (idx + 1 < raw.length) {
@@ -2996,16 +3037,11 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     const metaLen = view.getUint32(8, true);
     const paddedRustLen = align4(rustLen);
     if (12 + paddedRustLen + metaLen > data.byteLength) return false;
-    const rustSlice = data.subarray(12, 12 + rustLen);
-    this.cmdEncoder.reset(0);
-    this.dirtyCount = 0;
-    this.forceCount = 0;
-    this.ffiCallCounters.restoreCalls += 1;
-    if (!this.host.physicsRestore(this.nativeHandle, rustSlice)) return false;
 
     const meta = JSON.parse(
       decodeUtf8(data.subarray(12 + paddedRustLen, 12 + paddedRustLen + metaLen)),
     ) as {
+      dim?: number;
       nextHandleId: number;
       gravity: [number, number, number];
       dt: number;
@@ -3034,6 +3070,20 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
         sg: number;
       }>;
     };
+    if (meta.dim !== undefined && meta.dim !== 3) {
+      throw PhysicsError.fromDetail(
+        'a 3D physics snapshot (dim === 3)',
+        { code: 'invalid-body-config', field: 'snapshot.dim', value: meta.dim },
+        'Legacy 2D physics snapshots are not supported in 3D-only Engine v5 and cannot be restored as 3D.',
+      );
+    }
+
+    const rustSlice = data.subarray(12, 12 + rustLen);
+    this.cmdEncoder.reset(0);
+    this.dirtyCount = 0;
+    this.forceCount = 0;
+    this.ffiCallCounters.restoreCalls += 1;
+    if (!this.host.physicsRestore(this.nativeHandle, rustSlice)) return false;
 
     this.nextHandleId = meta.nextHandleId;
     this.gravityVec = { x: meta.gravity[0], y: meta.gravity[1], z: meta.gravity[2] };
@@ -3084,8 +3134,14 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
     return true;
   }
 
-  static restoreSnapshot(data: Uint8Array, fallbackDim: 2 | 3 = 3): Fxp1World {
-    let dim: 2 | 3 = fallbackDim;
+  static restoreSnapshot(data: Uint8Array, fallbackDim: 3 = 3): Fxp1World {
+    if ((fallbackDim as number) !== 3) {
+      throw PhysicsError.fromDetail(
+        '3D physics snapshot restoration (dim === 3)',
+        { code: 'invalid-body-config', field: 'snapshot.dim', value: fallbackDim },
+        'Legacy 2D physics snapshots are not supported in 3D-only Engine v5 and cannot be restored as 3D.',
+      );
+    }
     if (data.byteLength >= 12) {
       const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
       if (view.getUint32(0, true) === FXTS_MAGIC) {
@@ -3095,12 +3151,18 @@ export class Fxp1World implements Fxp1WorldHost, QueryWorldContext {
         if (12 + paddedRustLen + metaLen <= data.byteLength) {
           const parsed = JSON.parse(
             decodeUtf8(data.subarray(12 + paddedRustLen, 12 + paddedRustLen + metaLen)),
-          ) as { dim?: 2 | 3 };
-          if (parsed.dim === 2 || parsed.dim === 3) dim = parsed.dim;
+          ) as { dim?: number };
+          if (parsed.dim !== undefined && parsed.dim !== 3) {
+            throw PhysicsError.fromDetail(
+              'a 3D physics snapshot (dim === 3)',
+              { code: 'invalid-body-config', field: 'snapshot.dim', value: parsed.dim },
+              'Legacy 2D physics snapshots are not supported in 3D-only Engine v5 and cannot be restored as 3D.',
+            );
+          }
         }
       }
     }
-    const world = new Fxp1World(dim, { x: 0, y: -9.81, z: 0 });
+    const world = new Fxp1World(3, { x: 0, y: -9.81, z: 0 });
     if (!world.restoreFromSnapshotBytes(data)) {
       world.free();
       throw new Error('Failed to restore FXP1 native physics snapshot');

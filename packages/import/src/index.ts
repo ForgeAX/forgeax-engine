@@ -33,6 +33,7 @@ export {
   catalogImporterPolicyFor,
   DEFAULT_CATALOG_IMPORTER_KEYS,
 } from './catalog-importer-policy.js';
+export * from './cluster-lod/index.js';
 export * from './distance-field-cooker.js';
 export * from './ies/ies-importer.js';
 export * from './ies/parse-lm63.js';

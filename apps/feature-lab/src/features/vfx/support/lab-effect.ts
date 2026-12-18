@@ -12,7 +12,6 @@ export const LAB_MATERIALS = {
   mesh: 'f1ab0000-0000-7000-8000-00000000e002',
   ribbon: 'f1ab0000-0000-7000-8000-00000000e003',
   trail: 'f1ab0000-0000-7000-8000-00000000e004',
-  beam: 'f1ab0000-0000-7000-8000-00000000e005',
 } as const;
 
 export type LabEmitterKind = keyof typeof LAB_MATERIALS;
@@ -22,16 +21,14 @@ export const LAB_EMITTER_IDS: Readonly<Record<LabEmitterKind, string>> = {
   mesh: 'lab.mesh',
   ribbon: 'lab.ribbon',
   trail: 'lab.trail',
-  beam: 'lab.beam',
 };
 
-/** Column x position per emitter; the camera frames all five columns. */
+/** Column x position per emitter; the camera frames all four columns. */
 export const LAB_COLUMNS: Readonly<Record<LabEmitterKind, number>> = {
   billboard: -3,
   mesh: -1.5,
   ribbon: 0,
   trail: 1.5,
-  beam: 3,
 };
 
 function bounds(kind: LabEmitterKind) {
@@ -105,26 +102,6 @@ export const LAB_EFFECT_SOURCE: ParticleEffectSourceV3 = {
           capacity: 16,
           overflow: 'drop-oldest',
           width: 0.12,
-        },
-      ],
-      simulationWhenCulled: 'continue',
-    },
-    {
-      id: LAB_EMITTER_IDS.beam,
-      capacity: 16,
-      backend: GPU,
-      space: 'world',
-      bounds: bounds('beam'),
-      schedule: { rate: 0, bursts: [{ time: 0, count: 9 }], loopDuration: 1 },
-      program: { module: 'lab-beam.vfx.wgsl' },
-      renderers: [
-        {
-          kind: 'beam',
-          material: LAB_MATERIALS.beam,
-          endpointField: 'velocity',
-          capacity: 16,
-          overflow: 'drop-newest',
-          width: 0.1,
         },
       ],
       simulationWhenCulled: 'continue',
@@ -207,24 +184,6 @@ fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
   let offset = (*particle).position - vec3<f32>(1.5, 1.0, 0.0);
   (*particle).velocity = vec3<f32>(-offset.y, offset.x, 0.0) * 4.0;
   vfx_integrate(ctx, particle);
-}
-`,
-  'lab-beam.vfx.wgsl': `${PRELUDE}
-fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {
-  let index = f32(ctx.particleId % 9u);
-  let angle = 0.35 + index * 0.3;
-  let start = vec3<f32>(3.0, 0.1, 0.0);
-  let end = start + vec3<f32>(cos(angle), sin(angle), 0.0) * 1.9;
-  (*particle).lifetime = 0.98;
-  (*particle).position = start;
-  (*particle).velocity = (end - start) / (*particle).lifetime;
-  (*particle).color = vec4<f32>(3.4, 0.9, 0.2, 1.0);
-  (*particle).sprite_size = vec2<f32>(0.1);
-  (*particle).mesh_orientation = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-  (*particle).mesh_scale = vec3<f32>(1.0);
-}
-fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
-  (*particle).position = vec3<f32>(3.0, 0.1, 0.0);
 }
 `,
 };

@@ -55,19 +55,20 @@ fn transport_packed(input:FullscreenOutput)->AtmosphereTransport {
   if surface.depth>0.0 {air=atmosphere_aerial_sample_packed_tables(v,surface.world,transmittance,multiple,packed,filtering);}
   return atmosphere_combine(surface.world,surface.depth,air);
 }
+fn atmosphere_pre_exposure()->f32{return select(1.0,v.ssrQuality.w,v.ssrQuality.w>0.0);}
 // Two draws in one attachment pass implement RGB destination attenuation without
 // a scene-color copy or optional dual-source blending. Coverage is preserved.
 @fragment fn atmosphere_extinction_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(transport(input).transmittance,1.0);}
-@fragment fn atmosphere_inscatter_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(clampLinearHdr(transport(input).luminance),0.0);}
+@fragment fn atmosphere_inscatter_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(clampLinearHdr(transport(input).luminance*atmosphere_pre_exposure()),0.0);}
 @fragment fn atmosphere_packed_extinction_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(transport_packed(input).transmittance,1.0);}
-@fragment fn atmosphere_packed_inscatter_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(clampLinearHdr(transport_packed(input).luminance),0.0);}
+@fragment fn atmosphere_packed_inscatter_fs(input:FullscreenOutput)->@location(0) vec4<f32>{return vec4<f32>(clampLinearHdr(transport_packed(input).luminance*atmosphere_pre_exposure()),0.0);}
 
 fn atmosphere_fast_composite(surface:AtmosphereSurface,air:AtmosphereTransport)->vec4<f32> {
   var result=air;
   if v.fogHeightOpacity.y!=0.0 {
     result=atmosphere_combine_source(surface.world,surface.depth,air,atmosphere_fog_source());
   }
-  return vec4<f32>(clampLinearHdr(result.luminance),result.transmittance.r);
+  return vec4<f32>(clampLinearHdr(result.luminance*atmosphere_pre_exposure()),result.transmittance.r);
 }
 @fragment fn atmosphere_fast_fs(input:FullscreenOutput)->@location(0) vec4<f32>{
   let surface=atmosphere_surface(input);

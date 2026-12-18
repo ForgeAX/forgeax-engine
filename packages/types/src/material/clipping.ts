@@ -56,10 +56,11 @@ export function normalizeClippingPlanes(
   });
 }
 
-/** Declare public clipping once on a root; children can override these ordinary values. */
+/** Declare public clipping parameters and values on a supported material. */
 export function withClipping(material: MaterialAsset, options: ClippingOptions): MaterialAsset {
-  if (material.parent !== undefined)
-    throw new ClippingContractError({ field: 'material.parent', actual: material.parent });
+  const legacyParent = (material as { readonly parent?: unknown }).parent;
+  if (legacyParent !== undefined)
+    throw new ClippingContractError({ field: 'material.parent', actual: legacyParent });
   const supported = new Set([
     'forgeax_material::standard',
     'forgeax::default-standard-pbr',

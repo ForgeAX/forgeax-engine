@@ -40,7 +40,6 @@ import { defineSystem, Update, World } from '@forgeax/engine-ecs';
 import {
   attachBrowserInputBackend,
   INPUT_BACKEND_KEY,
-  INPUT_MAP_KEY,
   InputFrameStartScan,
   type InputSnapshot,
 } from '@forgeax/engine-input';
@@ -55,16 +54,6 @@ const detach = attachBrowserInputBackend(canvas);
 //    finds the resource on the first tick.
 const world = new World();
 world.insertResource(INPUT_BACKEND_KEY, detach.backend);
-
-// 2b. (optional) declare an InputMap to enable action readpoints.
-//     Duplicate action names → last-wins. Per-action deadzone default: 0.2.
-world.insertResource(INPUT_MAP_KEY, [
-  { action: 'jump', bindings: [{ type: 'key', key: ' ' }, { type: 'gamepadButton', button: 0 }] },
-  { action: 'moveLeft',  bindings: [{ type: 'key', key: 'a' }, { type: 'gamepadAxis', axis: 0, sign: -1 }] },
-  { action: 'moveRight', bindings: [{ type: 'key', key: 'd' }, { type: 'gamepadAxis', axis: 0, sign: 1 }] },
-  { action: 'moveUp',    bindings: [{ type: 'key', key: 'w' }, { type: 'gamepadAxis', axis: 1, sign: -1 }] },
-  { action: 'moveDown',  bindings: [{ type: 'key', key: 's' }, { type: 'gamepadAxis', axis: 1, sign: 1 }] },
-]);
 
 world.addSystem(Update, InputFrameStartScan);
 

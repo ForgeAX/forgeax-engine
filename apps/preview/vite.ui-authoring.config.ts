@@ -50,7 +50,6 @@ export default defineConfig(async () => {
   const manifests = [
     ['game-capability-lab', 'apps/game-capability-lab/forge.json'],
     ['depth-of-field', 'apps/game-capability-lab/depth-of-field.forge.json'],
-    ['brotato-3d', 'apps/showcase/brotato-3d/forge.json'],
     ['empty', 'templates/empty/forge.json'],
     ['game-3d', 'templates/game-3d/forge.json'],
   ] as const;

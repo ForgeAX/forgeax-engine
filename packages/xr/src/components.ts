@@ -61,9 +61,9 @@ export const XR_SESSION_RESOURCE_KEY = defineResource<XrSessionResource>('XrSess
 export const XR_FRAME_RESOURCE_KEY = defineResource<Fxr1FrameState>('XrFrame');
 
 /**
- * Tracking-space root entity in the World. Moving or rotating `XrOrigin` implements
- * teleportation and snap-turning cleanly while child `XrHead`/`XrController` entities
- * remain driven by raw tracking-space poses.
+ * Tracking-space root entity in the World. Moving or rotating `XrOrigin` relocates
+ * the tracking space cleanly while child `XrHead`/`XrController` entities remain
+ * driven by raw tracking-space poses.
  */
 export const XrOrigin = defineComponent('XrOrigin', {
   trackingScale: { type: 'f32', default: 1.0 },

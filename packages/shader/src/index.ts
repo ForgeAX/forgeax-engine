@@ -36,23 +36,7 @@ export {
 } from './manifest-publication.js';
 export * from './outline-source.js';
 export { SDF_INSTANCE_WORD_GUARDS_WGSL } from './sdf-instance-word-guards-wgsl.js';
-export { SDF_MESH_DF_APPROX_WGSL } from './sdf-mesh-df-approx-wgsl.js';
-export { SDF_MESH_MARCH_STATE, SDF_MESH_MARCH_WGSL } from './sdf-mesh-march-wgsl.js';
-export { SDF_SCENE_TEXTURE_LAYOUT, SDF_SCENE_TEXTURE_READ_WGSL } from './sdf-scene-texture-wgsl.js';
-export * from './sdf-surface-candidates-wgsl.js';
-export * from './sdf-surface-intersection-wgsl.js';
-export { SDF_SURFACE_MARCH_FOUNDATION_WGSL } from './sdf-surface-march-wgsl.js';
-export { SDF_SURFACE_POOL_LAYOUT, SDF_SURFACE_POOL_WGSL } from './sdf-surface-pool-wgsl.js';
-export {
-  SDF_SURFACE_ROOT_PREPARATION_WGSL,
-  SDF_SURFACE_ROOT_PREPARE_WGSL,
-  SDF_SURFACE_ROOT_REQUEST_BYTES,
-  SDF_SURFACE_ROOT_REQUEST_WGSL,
-} from './sdf-surface-root-request-wgsl.js';
-export {
-  SDF_SURFACE_TRACE_HINTED_RECEIVER_WGSL,
-  SDF_SURFACE_TRACE_RECEIVER_WGSL,
-} from './sdf-surface-trace-wgsl.js';
+export { SDF_SURFACE_POOL_LAYOUT } from './sdf-surface-pool-wgsl.js';
 
 import type { MaterialAsset, MaterialParameter, MaterialValue } from '@forgeax/engine-types';
 import { standardSurfaceParameters, unlitMaterialParameters } from '@forgeax/engine-types';
@@ -97,7 +81,6 @@ export {
 } from './material/artifact-types.js';
 export {
   DEFAULT_MSDF_TEXT_PARAM_SCHEMA,
-  DEFAULT_SPRITE_PARAM_SCHEMA,
   DEFAULT_STANDARD_PBR_PARAM_SCHEMA,
   DEFAULT_UNLIT_PARAM_SCHEMA,
   PARTICLE_MESH_SURFACE_PARAM_SCHEMA,
@@ -182,7 +165,6 @@ export {
 export const BUILTIN_MATERIAL_MODULES = {
   standard: 'forgeax_material::standard',
   unlit: 'forgeax_material::unlit',
-  sprite: 'forgeax_material::sprite',
 } as const;
 
 /**
@@ -223,13 +205,9 @@ export const ENGINE_MATERIAL_MODULES = [
   'forgeax::default-standard-pbr-skin',
   'forgeax::default-unlit',
   'forgeax::default-shadow-caster',
-  'forgeax::sprite',
-  'forgeax::sprite-lit',
   'forgeax::msdf-text',
   BUILTIN_MATERIAL_MODULES.standard,
   BUILTIN_MATERIAL_MODULES.unlit,
-  BUILTIN_MATERIAL_MODULES.sprite,
-  'forgeax_material::sprite-lit',
 ] as const;
 
 export function isEngineMaterialModule(module: string): boolean {
@@ -271,7 +249,6 @@ const BUILTIN_PARAMETERS: Readonly<Record<BuiltinMaterialKind, readonly Material
     { name: 'alphaCutoff', type: 'f32', optional: true },
   ],
   unlit: unlitMaterialParameters('srgb'),
-  sprite: [{ name: 'colorTint', type: 'vec4', colorSpace: 'srgb' }],
 };
 
 const BUILTIN_VALUES: Readonly<
@@ -284,7 +261,6 @@ const BUILTIN_VALUES: Readonly<
     alphaCutoff: STANDARD_PBR_ALPHA_CUTOFF_DEFAULT,
   },
   unlit: { baseColor: [1, 1, 1, 1] },
-  sprite: { colorTint: [1, 1, 1, 1] },
 };
 
 export function createBuiltinMaterialAsset(kind: BuiltinMaterialKind): MaterialAsset {
@@ -347,7 +323,7 @@ export {
   TEXTURE_COORDINATES_WGSL,
   THIN_TRANSLUCENT_WGSL,
 } from './embedded-wgsl.js';
-export { PIPELINE_WGSL_ASSETS } from './kernel/pipeline-wgsl-assets.js';
+export * from './kernel/index.js';
 export { manifestShaderSource } from './manifest-publication';
 export { materialShaderSource } from './manifest-publication.js';
 export {
@@ -400,12 +376,6 @@ export {
 } from './program-template-manifest.js';
 export { RENDER_WGSL_ASSETS } from './render-wgsl-assets.js';
 export * from './scene-velocity-source';
-export {
-  SDF_SURFACE_BOUNDS_WGSL,
-  SDF_SURFACE_TRACE_ROOT_WGSL,
-  SDF_SURFACE_TRACE_WGSL,
-  SDF_SURFACE_TRACE_WITH_BOUNDS_WGSL,
-} from './sdf-surface-trace-wgsl';
 export * from './skin-dual-quaternion';
 export { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from './standard-output.js';
 export {
@@ -424,3 +394,22 @@ export { TONEMAP_PARAMS_LAYOUT, TONEMAP_SHADER_MODE } from './tonemap.js';
 /** Renderer-owned TSR analysis and reconstruction programs. */
 export * from './tsr-source';
 export { materialShaderAxes, materialShaderHasVariants } from './types.js';
+
+export {
+  buildComposedVariantFeatureKey,
+  type CachedComposedVariantPayload,
+  type ComposedVariantCacheInspection,
+  type ComposedVariantCacheKey,
+  computeMaterialTemplateContentHash,
+  deriveEngineShaderCacheVersion,
+  formatComposedVariantStorageKey,
+  type IdbDatabaseLike,
+  type IdbFactoryLike,
+  type IdbObjectStoreLike,
+  type IdbOpenRequestLike,
+  type IdbRequestLike,
+  type IdbTransactionLike,
+  RuntimeComposedVariantCache,
+  type RuntimeComposedVariantCacheOptions,
+  type StoredComposedVariantRecord,
+} from './variant-cache.js';

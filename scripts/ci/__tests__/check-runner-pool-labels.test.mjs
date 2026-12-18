@@ -188,7 +188,6 @@ test('all main-push and workflow-run post-merge jobs are self-hosted', () => {
   });
   assert.deepEqual(result.errors, []);
   assert.ok(result.postMergeWorkflows.includes('ci.yml'));
-  assert.ok(result.postMergeWorkflows.includes('native-ray-query.yml'));
   assert.ok(result.postMergeWorkflows.includes('post-merge-monitor.yml'));
   assert.equal(result.postMergeHostedSelectors.length, 0);
 });

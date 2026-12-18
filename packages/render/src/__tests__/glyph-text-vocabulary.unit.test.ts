@@ -1,6 +1,6 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
-import { scenePlugin, Timer, Transform, Tween } from '@forgeax/engine-scene';
+import { sceneFieldWritable, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { samplerContribution } from '../assets/asset-decoders';
 import { GlyphText } from '../components/glyph-text';
@@ -15,8 +15,8 @@ describe('GlyphText in the render vocabulary', () => {
     expect(world.components.resolve('GlyphText')).toBeUndefined();
   });
 
-  // A label that fades is the reason the name must resolve: Tween names its component.
-  it('lets a Tween fade a label by naming GlyphText.color', async () => {
+  // Name-based consumers (such as scene field overrides and property writers) resolve GlyphText by name.
+  it('lets name-based field writes update GlyphText.color without disturbing text', async () => {
     const assets = new AssetRegistry();
     assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
     const world = new World({ assets, time: { maxDeltaSeconds: 10 } });
@@ -51,21 +51,15 @@ describe('GlyphText in the render vocabulary', () => {
       .spawn(
         { component: Transform, data: {} },
         { component: GlyphText, data: { fontHandle: font, text: '+50', color: [1, 0.5, 0, 1] } },
-        { component: Timer, data: { seconds: 1 } },
-        {
-          component: Tween,
-          data: {
-            component: 'GlyphText',
-            field: 'color',
-            from: [1, 0.5, 0, 1],
-            to: [1, 0.5, 0, 0],
-          },
-        },
       )
       .unwrap();
-    world.update(0.25).unwrap();
+    const resolved = world.components.resolve('GlyphText');
+    expect(resolved).toBe(GlyphText);
+    if (resolved === undefined) throw new Error('expected GlyphText to resolve by name');
+    expect(sceneFieldWritable(resolved, 'color')).toBe(true);
+    world.set(label, resolved, { color: [1, 0.5, 0, 0.75] } as never).unwrap();
     expect([...world.get(label, GlyphText).unwrap().color]).toEqual([1, 0.5, 0, 0.75]);
-    world.update(1).unwrap();
+    world.set(label, resolved, { color: [1, 0.5, 0, 0] } as never).unwrap();
     expect(world.get(label, GlyphText).unwrap().color[3]).toBe(0);
     expect(world.get(label, GlyphText).unwrap().text).toBe('+50');
   });

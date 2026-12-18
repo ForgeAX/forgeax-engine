@@ -1521,8 +1521,17 @@ impl Node {
             y = (p.y / scale) as f32;
         }
 
-        let size = self.final_layout().size;
-        let matches_self = !(x < 0.0 || x > size.width || y < 0.0 || y > size.height);
+        let matches_border_box = self.border_box_contains_point(x, y);
+        let matches_outside_marker = !matches_border_box
+            && self
+                .outside_list_marker_rect()
+                .is_some_and(|rect| rect.contains(kurbo::Point::new(f64::from(x), f64::from(y))));
+
+        // CSS Masking Level 1 §7.1: pointer events must not be dispatched on
+        // clipped (non-visible) regions of a clip-path shape, including descendants.
+        if self.clip_path_excludes_point(x, y) {
+            return None;
+        }
 
         // The scrollport stays in the transformed border box; content scrolls
         // inside it. Reject clipped descendants before adding the local scroll
@@ -1530,7 +1539,7 @@ impl Node {
         // Root overflow belongs to the viewport, not to the root's own box.
         let clipped = self.containing_block().is_some() && self.overflow_excludes_point(x, y);
         if clipped {
-            return (matches_self && !pointer_events_none).then_some(HitResult {
+            return (matches_border_box && !pointer_events_none).then_some(HitResult {
                 node_id: self.id,
                 x,
                 y,
@@ -1548,7 +1557,7 @@ impl Node {
 
         // Descendants overwrite, so the innermost scrollbar wins.
         // Scrollbar coordinates are border-box relative (unscrolled).
-        if matches_self
+        if matches_border_box
             && !pointer_events_none
             && let Some(sb) = self.scrollbar_at_local(
                 (x - self.scroll_offset().x as f32) as f64,
@@ -1556,15 +1565,6 @@ impl Node {
             )
         {
             *scrollbar = Some(sb);
-        }
-
-        let content_box_offset = taffy::Point {
-            x: self.final_layout().padding.left + self.final_layout().border.left,
-            y: self.final_layout().padding.top + self.final_layout().border.top,
-        };
-        if self.flags.is_inline_root() {
-            x -= content_box_offset.x;
-            y -= content_box_offset.y;
         }
 
         // Positive z_index hoisted children
@@ -1583,19 +1583,15 @@ impl Node {
             }
         }
 
-        // Call `.hit()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id).
+        // Call `.hit()` on each child in turn. All children (including in-flow
+        // inline boxes inside an inline root) store `layout.location` relative
+        // to this node's border box.
         for child_id in self.paint_children.borrow().iter().flatten().rev() {
             let child = self.with(*child_id);
             let child_position = child.taffy_position();
             let mut child_x = x;
             let mut child_y = y;
             if child_position.is_out_of_flow() {
-                // Out-of-flow children's layout location is relative to this node's
-                // border box, so undo the inline-root content-box offset applied above
-                if self.flags.is_inline_root() {
-                    child_x += content_box_offset.x;
-                    child_y += content_box_offset.y;
-                }
                 if child.skipped_overflow_clips(self.id).any(|(clip, origin)| {
                     clip.overflow_excludes_point(child_x - origin.x, child_y - origin.y)
                 }) {
@@ -1626,31 +1622,14 @@ impl Node {
             }
         }
 
-        // Inline children
+        // Inline glyph runs live in the inline root's content-box coordinates.
         if self.flags.is_inline_root() {
-            let element_data = &self.element_data().unwrap();
-            if let Some(ild) = element_data.inline_layout_data.as_ref() {
-                let layout = &ild.layout;
-                let scale = layout.scale();
-                let y = y - ild.block_offset;
-
-                if let Some((cluster, _side)) =
-                    Cluster::from_point_exact(layout, x * scale, y * scale)
-                {
-                    let node_id = cluster.style().brush.id;
-                    let text_pointer_events_none = self
-                        .with(node_id)
-                        .primary_styles()
-                        .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
-                    if !text_pointer_events_none {
-                        return Some(HitResult {
-                            node_id,
-                            x,
-                            y,
-                            is_text: true,
-                        });
-                    }
-                }
+            let content_x = x - (self.final_layout().padding.left + self.final_layout().border.left);
+            let content_y = y - (self.final_layout().padding.top + self.final_layout().border.top);
+            if let Some(hit) =
+                self.hit_test_inline_glyph_runs(content_x, content_y, pointer_events_none)
+            {
+                return Some(hit);
             }
         }
 
@@ -1676,8 +1655,8 @@ impl Node {
             }
         }
 
-        // Self (this node)
-        if matches_self && !pointer_events_none {
+        // Self (this node, including an unclipped outside ::marker box)
+        if (matches_border_box || matches_outside_marker) && !pointer_events_none {
             return Some(HitResult {
                 node_id: self.id,
                 x,
@@ -1687,6 +1666,131 @@ impl Node {
         }
 
         None
+    }
+
+    /// Hit-test inline glyph runs inside an inline formatting context root.
+    ///
+    /// Unlike `parley::Cluster::from_point_exact`, which delegates vertical lookup to
+    /// `Layout::line_for_offset` and therefore clamps out-of-bounds `y` to the first or
+    /// last line, this enforces exact horizontal and vertical bounds per glyph run:
+    /// - Horizontal bounds: `[run.offset(), run.offset() + run.advance()]`
+    /// - Vertical bounds (CSS 2.1 §10.6.1): `[baseline - ascent, baseline + descent]`,
+    ///   expanded for non-root inline elements by their vertical padding and border.
+    ///
+    /// When multiple glyph runs overlap (e.g. tight `line-height` or inline padding),
+    /// the last run in paint order wins.
+    fn hit_test_inline_glyph_runs(
+        &self,
+        x: f32,
+        y: f32,
+        root_pointer_events_none: bool,
+    ) -> Option<HitResult> {
+        use parley::PositionedLayoutItem;
+        use style::computed_values::pointer_events::T as PointerEvents;
+        use style::computed_values::visibility::T as Visibility;
+
+        let ild = self.element_data()?.inline_layout_data.as_ref()?;
+        let layout = &ild.layout;
+        let scale = layout.scale();
+        let inline_y = y - ild.block_offset;
+        let x_scaled = x * scale;
+        let y_scaled = inline_y * scale;
+        let cb_width = CSSPixelLength::new(self.final_layout().content_box_width());
+
+        let mut matched: Option<NodeId> = None;
+
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+                let run_x0 = glyph_run.offset();
+                let run_x1 = run_x0 + glyph_run.advance();
+                let metrics = glyph_run.run().font_metrics();
+                let baseline = glyph_run.baseline();
+                let font_top = baseline - metrics.ascent;
+                let font_bottom = baseline + metrics.descent;
+
+                let run_node_id = glyph_run.style().brush.id;
+                if run_node_id == self.id {
+                    if !root_pointer_events_none
+                        && x_scaled >= run_x0
+                        && x_scaled <= run_x1
+                        && y_scaled >= font_top
+                        && y_scaled <= font_bottom
+                    {
+                        matched = Some(self.id);
+                    }
+                    continue;
+                }
+
+                let mut current = Some(run_node_id);
+                while let Some(node_id) = current {
+                    if node_id == self.id {
+                        break;
+                    }
+
+                    let node = self.with(node_id);
+                    if let Some(styles) = node.primary_styles() {
+                        if matches!(
+                            styles.clone_visibility(),
+                            Visibility::Hidden | Visibility::Collapse
+                        ) {
+                            break;
+                        }
+                        if styles.clone_pointer_events() != PointerEvents::None {
+                            let border = styles.get_border();
+                            let padding = styles.get_padding();
+                            let border_top = if border.border_top_style.none_or_hidden() {
+                                0.0
+                            } else {
+                                border.border_top_width.0.to_f32_px()
+                            };
+                            let border_bottom = if border.border_bottom_style.none_or_hidden() {
+                                0.0
+                            } else {
+                                border.border_bottom_width.0.to_f32_px()
+                            };
+                            let border_left = if border.border_left_style.none_or_hidden() {
+                                0.0
+                            } else {
+                                border.border_left_width.0.to_f32_px()
+                            };
+                            let border_right = if border.border_right_style.none_or_hidden() {
+                                0.0
+                            } else {
+                                border.border_right_width.0.to_f32_px()
+                            };
+                            let pad_top = padding.padding_top.0.resolve(cb_width).px();
+                            let pad_bottom = padding.padding_bottom.0.resolve(cb_width).px();
+                            let pad_left = padding.padding_left.0.resolve(cb_width).px();
+                            let pad_right = padding.padding_right.0.resolve(cb_width).px();
+                            let x0 = run_x0 - (pad_left + border_left) * scale;
+                            let x1 = run_x1 + (pad_right + border_right) * scale;
+                            let y0 = font_top - (pad_top + border_top) * scale;
+                            let y1 = font_bottom + (pad_bottom + border_bottom) * scale;
+                            if x_scaled >= x0
+                                && x_scaled <= x1
+                                && y_scaled >= y0
+                                && y_scaled <= y1
+                            {
+                                matched = Some(node_id);
+                                break;
+                            }
+                        }
+                    }
+
+                    current = node.parent;
+                }
+            }
+        }
+
+        matched.map(|node_id| HitResult {
+            node_id,
+            x,
+            y: inline_y,
+            is_text: true,
+        })
     }
 
     /// Find the inline root ancestor of this node (or self if this is an inline root).
@@ -1804,16 +1908,207 @@ impl Node {
         })
     }
 
+    fn clip_path_excludes_point(&self, x: f32, y: f32) -> bool {
+        use style::values::computed::basic_shape::ClipPath;
+        let Some(style) = self.primary_styles() else {
+            return false;
+        };
+        if matches!(style.clone_clip_path(), ClipPath::None) {
+            return false;
+        }
+        let boxes = crate::ClipPathReferenceBoxes::from_layout(self.final_layout());
+        let Some((path, fill_rule)) = crate::resolve_clip_path(&style, boxes) else {
+            return false;
+        };
+        !crate::clip_path_contains_point(&path, fill_rule, kurbo::Point::new(x as f64, y as f64))
+    }
+
+    /// Resolves CSS `border-radius` corner radii `(rx, ry)` in CSS pixels for
+    /// `[top_left, top_right, bottom_right, bottom_left]`, applying the CSS
+    /// Backgrounds & Borders Level 3 §5.5 proportional overlap scaling factor.
+    fn resolve_border_radii(style: &ComputedValues, width: f32, height: f32) -> [(f32, f32); 4] {
+        if width <= 0.0 || height <= 0.0 {
+            return [(0.0, 0.0); 4];
+        }
+        let resolve_w = CSSPixelLength::new(width);
+        let resolve_h = CSSPixelLength::new(height);
+        let s_border = style.get_border();
+        let resolve_corner = |r: &style::values::computed::BorderCornerRadius| -> (f32, f32) {
+            (
+                r.0.width.0.resolve(resolve_w).px().max(0.0),
+                r.0.height.0.resolve(resolve_h).px().max(0.0),
+            )
+        };
+        let mut radii = [
+            resolve_corner(&s_border.border_top_left_radius),
+            resolve_corner(&s_border.border_top_right_radius),
+            resolve_corner(&s_border.border_bottom_right_radius),
+            resolve_corner(&s_border.border_bottom_left_radius),
+        ];
+        if radii.iter().all(|&(rx, ry)| rx == 0.0 && ry == 0.0) {
+            return radii;
+        }
+        let mut f = 1.0_f32;
+        for (sum, limit) in [
+            (radii[0].0 + radii[1].0, width),
+            (radii[3].0 + radii[2].0, width),
+            (radii[0].1 + radii[3].1, height),
+            (radii[1].1 + radii[2].1, height),
+        ] {
+            if sum > 0.0 {
+                f = f.min(limit / sum);
+            }
+        }
+        if f < 1.0 {
+            for (rx, ry) in &mut radii {
+                *rx *= f;
+                *ry *= f;
+            }
+        }
+        radii
+    }
+
+    /// Tests whether `(x, y)` lies inside the rounded rectangle `[0, w] × [0, h]`
+    /// with elliptical corner radii `[top_left, top_right, bottom_right, bottom_left]`.
+    #[inline]
+    fn rounded_rect_contains_point(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [(f32, f32); 4],
+    ) -> bool {
+        if x < 0.0 || x > w || y < 0.0 || y > h {
+            return false;
+        }
+        let [(tl_x, tl_y), (tr_x, tr_y), (br_x, br_y), (bl_x, bl_y)] = radii;
+        if tl_x > 0.0 && tl_y > 0.0 && x < tl_x && y < tl_y {
+            let dx = (x - tl_x) / tl_x;
+            let dy = (y - tl_y) / tl_y;
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        if tr_x > 0.0 && tr_y > 0.0 && x > w - tr_x && y < tr_y {
+            let dx = (x - (w - tr_x)) / tr_x;
+            let dy = (y - tr_y) / tr_y;
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        if br_x > 0.0 && br_y > 0.0 && x > w - br_x && y > h - br_y {
+            let dx = (x - (w - br_x)) / br_x;
+            let dy = (y - (h - br_y)) / br_y;
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        if bl_x > 0.0 && bl_y > 0.0 && x < bl_x && y > h - bl_y {
+            let dx = (x - bl_x) / bl_x;
+            let dy = (y - (h - bl_y)) / bl_y;
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Bounding box of an outside `::marker` in this node's border-box CSS
+    /// coordinates (CSS Lists Level 3 §3.2), shared by paint, culling
+    /// (`paint_bounds`), and hit testing (`hit_inner`).
+    pub fn outside_list_marker_rect(&self) -> Option<KurboRect> {
+        let element = self.element_data()?;
+        let crate::node::ListItemLayout {
+            marker,
+            position: crate::node::ListItemLayoutPosition::Outside(layout),
+        } = element.list_item_data.as_deref()?
+        else {
+            return None;
+        };
+
+        let scale = layout.scale().max(1e-6);
+        let x_padding = match marker {
+            crate::node::Marker::Char(_) => 8.0,
+            crate::node::Marker::String(_) => 0.0,
+        };
+        let marker_width = layout.full_width() / scale;
+        let marker_height = layout.height() / scale;
+        let item_layout = self.final_layout();
+        let x0 = -(marker_width + x_padding);
+
+        let y_offset = if let (Some((text_layout, first_text_line)), Some(first_marker_line)) = (
+            element
+                .inline_layout_data
+                .as_ref()
+                .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?))),
+            layout.lines().next(),
+        ) {
+            first_text_line.metrics().baseline / text_layout.layout.scale().max(1e-6)
+                - first_marker_line.metrics().baseline / scale
+                + text_layout.block_offset
+        } else {
+            0.0
+        };
+        let y0 = item_layout.padding.top + item_layout.border.top + y_offset;
+
+        Some(KurboRect::new(
+            f64::from(x0),
+            f64::from(y0),
+            f64::from(x0 + marker_width),
+            f64::from(y0 + marker_height),
+        ))
+    }
+
+    /// CSS Backgrounds & Borders Level 3 §5.3: the area outside the curve of
+    /// the border edge does not accept pointer events on behalf of the element.
+    fn border_box_contains_point(&self, x: f32, y: f32) -> bool {
+        let size = self.final_layout().size;
+        if x < 0.0 || x > size.width || y < 0.0 || y > size.height {
+            return false;
+        }
+        let Some(style) = self.primary_styles() else {
+            return true;
+        };
+        let radii = Self::resolve_border_radii(&style, size.width, size.height);
+        Self::rounded_rect_contains_point(x, y, size.width, size.height, radii)
+    }
+
     fn overflow_excludes_point(&self, x: f32, y: f32) -> bool {
         use style::values::computed::Overflow;
         self.primary_styles().is_some_and(|style| {
             let layout = self.final_layout();
             let border = layout.border;
             let size = layout.size;
-            (!matches!(style.get_box().overflow_x, Overflow::Visible)
-                && (x < border.left || x > size.width - border.right))
-                || (!matches!(style.get_box().overflow_y, Overflow::Visible)
-                    && (y < border.top || y > size.height - border.bottom))
+            let clips_x = !matches!(style.get_box().overflow_x, Overflow::Visible);
+            let clips_y = !matches!(style.get_box().overflow_y, Overflow::Visible);
+            if (clips_x && (x < border.left || x > size.width - border.right))
+                || (clips_y && (y < border.top || y > size.height - border.bottom))
+            {
+                return true;
+            }
+            if clips_x && clips_y {
+                let radii = Self::resolve_border_radii(&style, size.width, size.height);
+                if radii.iter().any(|&(rx, ry)| rx > 0.0 && ry > 0.0) {
+                    let inner = [
+                        ((radii[0].0 - border.left).max(0.0), (radii[0].1 - border.top).max(0.0)),
+                        ((radii[1].0 - border.right).max(0.0), (radii[1].1 - border.top).max(0.0)),
+                        ((radii[2].0 - border.right).max(0.0), (radii[2].1 - border.bottom).max(0.0)),
+                        ((radii[3].0 - border.left).max(0.0), (radii[3].1 - border.bottom).max(0.0)),
+                    ];
+                    let pw = (size.width - border.left - border.right).max(0.0);
+                    let ph = (size.height - border.top - border.bottom).max(0.0);
+                    if !Self::rounded_rect_contains_point(
+                        x - border.left,
+                        y - border.top,
+                        pw,
+                        ph,
+                        inner,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            false
         })
     }
 
@@ -1935,7 +2230,8 @@ impl Node {
                 if id == inline_root_id {
                     return false;
                 }
-                match self.with(id).parent {
+                let node = self.with(id);
+                match node.layout_parent.get().or(node.parent) {
                     Some(parent) => id = parent,
                     None => return false,
                 }
@@ -1964,52 +2260,108 @@ impl Node {
             });
         }
 
-        // One rect per line box: the union of all of the target's fragments on that line
-        Some(layout.lines().filter_map(move |line| {
-            let line_metrics = line.metrics();
-            let mut line_rect: Option<taffy::Rect<f32>> = None;
+        let (pad_left, pad_right, pad_top, pad_bottom, bdr_left, bdr_right, bdr_top, bdr_bottom) =
+            if let Some(styles) = self.primary_styles() {
+                let cb_width = style::values::computed::CSSPixelLength::new(
+                    inline_root.final_layout().content_box_width(),
+                );
+                let padding = styles.get_padding();
+                let border = styles.get_border();
+                let bdr_l = if border.border_left_style.none_or_hidden() {
+                    0.0
+                } else {
+                    border.border_left_width.0.to_f32_px()
+                };
+                let bdr_r = if border.border_right_style.none_or_hidden() {
+                    0.0
+                } else {
+                    border.border_right_width.0.to_f32_px()
+                };
+                let bdr_t = if border.border_top_style.none_or_hidden() {
+                    0.0
+                } else {
+                    border.border_top_width.0.to_f32_px()
+                };
+                let bdr_b = if border.border_bottom_style.none_or_hidden() {
+                    0.0
+                } else {
+                    border.border_bottom_width.0.to_f32_px()
+                };
+                (
+                    padding.padding_left.0.resolve(cb_width).px(),
+                    padding.padding_right.0.resolve(cb_width).px(),
+                    padding.padding_top.0.resolve(cb_width).px(),
+                    padding.padding_bottom.0.resolve(cb_width).px(),
+                    bdr_l,
+                    bdr_r,
+                    bdr_t,
+                    bdr_b,
+                )
+            } else {
+                (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            };
 
-            for item in line.items() {
-                match item {
-                    PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        if !is_in_target(glyph_run.style().brush.id) {
-                            continue;
+        // One border-box rect per line box: the union of all of the target's
+        // fragments on that line, expanded by the inline element's own padding
+        // and border (CSSOM View / CSS 2.1 §10.6.1).
+        let mut rects: Vec<taffy::Rect<f32>> = layout
+            .lines()
+            .filter_map(|line| {
+                let mut line_rect: Option<taffy::Rect<f32>> = None;
+
+                for item in line.items() {
+                    match item {
+                        PositionedLayoutItem::GlyphRun(glyph_run) => {
+                            if !is_in_target(glyph_run.style().brush.id) {
+                                continue;
+                            }
+                            let x0 = glyph_run.offset();
+                            let x1 = x0 + glyph_run.advance();
+                            let metrics = glyph_run.run().font_metrics();
+                            let baseline = glyph_run.baseline();
+                            let y0 = baseline - metrics.ascent;
+                            let y1 = baseline + metrics.descent;
+                            union(&mut line_rect, x0, y0, x1, y1);
                         }
-                        let x0 = glyph_run.offset();
-                        let x1 = x0 + glyph_run.advance();
-                        // Use the line box's block extent rather than the
-                        // run's font ascent/descent: fonts with small
-                        // typographic metrics would otherwise produce rects
-                        // that clip the rendered glyphs. This matches the
-                        // geometry used for text selection highlights.
-                        let y0 = line_metrics.block_min_coord;
-                        let y1 = line_metrics.block_max_coord;
-                        union(&mut line_rect, x0, y0, x1, y1);
-                    }
-                    PositionedLayoutItem::InlineBox(inline_box) => {
-                        if !is_in_target(NodeId::from_u64(inline_box.id)) {
-                            continue;
+                        PositionedLayoutItem::InlineBox(inline_box) => {
+                            let crate::layout::inline::InlineBoxItem::Node(box_node_id) =
+                                crate::layout::inline::InlineBoxItem::from_u64(inline_box.id)
+                            else {
+                                continue;
+                            };
+                            if !is_in_target(box_node_id) {
+                                continue;
+                            }
+                            let x0 = inline_box.x;
+                            let y0 = inline_box.y;
+                            union(
+                                &mut line_rect,
+                                x0,
+                                y0,
+                                x0 + inline_box.width,
+                                y0 + inline_box.height,
+                            );
                         }
-                        let x0 = inline_box.x;
-                        let y0 = inline_box.y;
-                        union(
-                            &mut line_rect,
-                            x0,
-                            y0,
-                            x0 + inline_box.width,
-                            y0 + inline_box.height,
-                        );
                     }
                 }
-            }
 
-            line_rect.map(|rect| taffy::Rect {
-                left: origin_x + rect.left / scale,
-                top: origin_y + rect.top / scale,
-                right: origin_x + rect.right / scale,
-                bottom: origin_y + rect.bottom / scale,
+                line_rect.map(|rect| taffy::Rect {
+                    left: origin_x + rect.left / scale,
+                    top: origin_y + rect.top / scale - pad_top - bdr_top,
+                    right: origin_x + rect.right / scale,
+                    bottom: origin_y + rect.bottom / scale + pad_bottom + bdr_bottom,
+                })
             })
-        }))
+            .collect();
+
+        if let Some(first) = rects.first_mut() {
+            first.left -= pad_left + bdr_left;
+        }
+        if let Some(last) = rects.last_mut() {
+            last.right += pad_right + bdr_right;
+        }
+
+        Some(rects.into_iter())
     }
 
     /// CSSOM View's `offsetLeft`/`offsetTop`: the offset of this node's border box from the

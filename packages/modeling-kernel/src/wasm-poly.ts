@@ -93,8 +93,8 @@ export function loadModelingKernelPoly(): Promise<ModelingKernelPolyWasmExports>
 
 /** Resolve the bundled `modeling_kernel_poly.wasm` URL relative to this module. */
 export function modelingKernelPolyWasmUrl(): URL {
-  const rel = import.meta.url.endsWith('/src/wasm-poly.ts')
-    ? '../dist/modeling_kernel_poly.wasm'
-    : './modeling_kernel_poly.wasm';
-  return new URL(rel, import.meta.url);
+  if (import.meta.url.endsWith('/src/wasm-poly.ts')) {
+    return new URL('../dist/modeling_kernel_poly.wasm', import.meta.url);
+  }
+  return new URL('./modeling_kernel_poly.wasm', import.meta.url);
 }

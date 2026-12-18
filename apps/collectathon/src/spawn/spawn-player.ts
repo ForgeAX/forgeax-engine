@@ -31,7 +31,6 @@ import { ENTITY_NULL_RAW, type EntityHandle, type World } from '@forgeax/engine-
 import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   CharacterController,
-  CharacterMotor,
   Collider,
   ColliderShapeValue,
   CollidingEntities,
@@ -42,7 +41,6 @@ import { MeshRenderer, SceneInstance } from '@forgeax/engine-render';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
 
 import { PLAYER_GROUPS } from '../collision-groups';
-import { GRAVITY, JUMP_SPEED } from '../systems/player-move';
 
 // Capsule character dims (matches apps/hello/character KCC tuning):
 // radius 0.3 + halfHeight 0.5 -> half-total 0.8. The capsule rests with its
@@ -128,7 +126,6 @@ export function spawnPlayer(
       },
     },
     { component: CharacterController, data: {} },
-    { component: CharacterMotor, data: { gravity: GRAVITY, jumpSpeed: JUMP_SPEED } },
     // CollidingEntities is REQUIRED for the player to receive overlap writeback:
     // writebackCollidingEntities skips entities that do not already carry the
     // component, so core-collect / guardian-hit / portal-activate / win-lose all

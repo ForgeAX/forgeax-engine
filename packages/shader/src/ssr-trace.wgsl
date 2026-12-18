@@ -369,7 +369,8 @@ fn evaluateSsrTrace(globalId : vec3<u32>, context : texture_2d<u32>, compact : b
     if (glossy && view.temporalPreviousCameraPos.w > 0.5 && view.ssrParams.w > 3.5) {
       let previousUv = ssrPreviousHitUv(hit, sourcePixel);
       weight = min(weight, ssrVignette(previousUv));
-      color = sampleSsrSceneColor(sceneColorHistory, previousUv);
+      let preExpCorr = select(1.0, view.temporalProjection.w, view.temporalProjection.w > 0.0);
+      color = min(sampleSsrSceneColor(sceneColorHistory, previousUv) * preExpCorr, vec3<f32>(65504.0));
     } else {
       color = sampleSsrSceneColor(sceneColor, hit.uv);
     }

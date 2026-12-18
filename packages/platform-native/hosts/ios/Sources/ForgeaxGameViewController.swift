@@ -75,6 +75,7 @@ public final class ForgeaxLockFreeVsyncSignal {
 /// `ForgeaxRuntime.xcframework` or a standalone test harness.
 public struct ForgeaxIosRuntimeHooks {
     public let setDirectories: (_ assetRoot: String, _ dataDir: String, _ cacheDir: String) -> Void
+    public let setSafeAreaInsets: (_ top: Double, _ right: Double, _ bottom: Double, _ left: Double) -> Void
     public let onSurfaceChanged: (
         _ metalLayer: UnsafeMutableRawPointer,
         _ drawingWidth: UInt32,
@@ -90,6 +91,7 @@ public struct ForgeaxIosRuntimeHooks {
 
     public init(
         setDirectories: @escaping (_ assetRoot: String, _ dataDir: String, _ cacheDir: String) -> Void,
+        setSafeAreaInsets: @escaping (_ top: Double, _ right: Double, _ bottom: Double, _ left: Double) -> Void = { _, _, _, _ in },
         onSurfaceChanged: @escaping (
             _ metalLayer: UnsafeMutableRawPointer,
             _ drawingWidth: UInt32,
@@ -104,6 +106,7 @@ public struct ForgeaxIosRuntimeHooks {
         shutdown: @escaping () -> Void
     ) {
         self.setDirectories = setDirectories
+        self.setSafeAreaInsets = setSafeAreaInsets
         self.onSurfaceChanged = onSurfaceChanged
         self.onSurfaceDestroyed = onSurfaceDestroyed
         self.onVsync = onVsync
@@ -114,18 +117,11 @@ public struct ForgeaxIosRuntimeHooks {
     }
 }
 
-/// UIView backed directly by a `CAMetalLayer` for zero-copy wgpu Metal swapchain presentation.
+/// UIView owning a dedicated standalone `CAMetalLayer` sublayer (`delegate == nil`) so Layer 1
+/// `wgpu` Metal surface configuration on the JS/Render threads never mutates a UIKit `UIView`-backed
+/// root layer off the main thread.
 public final class ForgeaxMetalHostView: UIView {
-    public override class var layerClass: AnyClass {
-        CAMetalLayer.self
-    }
-
-    public var metalLayer: CAMetalLayer {
-        guard let metal = layer as? CAMetalLayer else {
-            fatalError("ForgeaxMetalHostView layer must be CAMetalLayer")
-        }
-        return metal
-    }
+    public let metalLayer = CAMetalLayer()
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -143,19 +139,33 @@ public final class ForgeaxMetalHostView: UIView {
         backgroundColor = .black
         let scale = UIScreen.main.nativeScale
         contentScaleFactor = scale
+        metalLayer.frame = bounds
         metalLayer.contentsScale = scale
         metalLayer.pixelFormat = .bgra8Unorm
-        metalLayer.framebufferOnly = true
+        metalLayer.framebufferOnly = false
         metalLayer.isOpaque = true
+        layer.addSublayer(metalLayer)
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.frame = bounds
+        CATransaction.commit()
     }
 
     public func updateDrawableSize() -> (drawingWidth: UInt32, drawingHeight: UInt32, scale: Double) {
         let scale = Double(window?.screen.nativeScale ?? UIScreen.main.nativeScale)
         contentScaleFactor = CGFloat(scale)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.frame = bounds
         metalLayer.contentsScale = CGFloat(scale)
         let widthPx = max(1, UInt32((Double(bounds.width) * scale).rounded()))
         let heightPx = max(1, UInt32((Double(bounds.height) * scale).rounded()))
         metalLayer.drawableSize = CGSize(width: CGFloat(widthPx), height: CGFloat(heightPx))
+        CATransaction.commit()
         return (widthPx, heightPx, scale)
     }
 }
@@ -238,7 +248,8 @@ public final class ForgeaxImeBridgePlugin: NSObject, ForgeaxBridgePlugin, UIText
 open class ForgeaxGameViewController: UIViewController {
     public private(set) var metalHostView: ForgeaxMetalHostView!
     public var runtimeHooks: ForgeaxIosRuntimeHooks?
-    public var entryAssetPath: String = "bundle/real-native.mjs"
+    public static let defaultEntryAssetPath: String = "game.mjs"
+    public var entryAssetPath: String = ForgeaxGameViewController.defaultEntryAssetPath
 
     private let vsyncSignal = ForgeaxLockFreeVsyncSignal()
     private var displayLink: CADisplayLink?
@@ -264,6 +275,18 @@ open class ForgeaxGameViewController: UIViewController {
 
     open override func viewDidLoad() {
         super.viewDidLoad()
+        UIApplication.shared.isIdleTimerDisabled = true
+        if let envEntry = ProcessInfo.processInfo.environment["FORGEAX_ENTRY"], !envEntry.isEmpty {
+            entryAssetPath = envEntry
+        }
+        for arg in ProcessInfo.processInfo.arguments.dropFirst() {
+            if arg.hasPrefix("--entry=") {
+                let candidate = String(arg.dropFirst("--entry=".count))
+                if !candidate.isEmpty {
+                    entryAssetPath = candidate
+                }
+            }
+        }
 
         ForgeaxNativeBridge.shared.attach(viewController: self)
         ForgeaxNativeBridge.shared.register(URLSessionNetworkPlugin())
@@ -415,6 +438,12 @@ open class ForgeaxGameViewController: UIViewController {
         lastSyncedBounds = bounds
         lastSyncedSafeArea = safeInsets
 
+        runtimeHooks?.setSafeAreaInsets(
+            Double(safeInsets.top),
+            Double(safeInsets.right),
+            Double(safeInsets.bottom),
+            Double(safeInsets.left)
+        )
         let (drawingWidth, drawingHeight, scale) = metalHostView.updateDrawableSize()
         let layerPtr = Unmanaged.passUnretained(metalHostView.metalLayer).toOpaque()
         runtimeHooks?.onSurfaceChanged(layerPtr, drawingWidth, drawingHeight, scale)
@@ -477,21 +506,60 @@ open class ForgeaxGameViewController: UIViewController {
             name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
+        nc.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIScene.willDeactivateNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidEnterBackground),
+            name: UIScene.didEnterBackgroundNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleWillEnterForeground),
+            name: UIScene.willEnterForegroundNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleDidBecomeActive),
+            name: UIScene.didActivateNotification,
+            object: nil
+        )
     }
 
     @objc private func handleWillResignActive() {
-        transitionVisibility(visible: false)
+        pauseDisplayLink()
     }
 
     @objc private func handleDidEnterBackground() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "ForgeaxMetalSurfaceDrain") {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+        }
         transitionVisibility(visible: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+        }
     }
 
     @objc private func handleWillEnterForeground() {
-        syncSurfaceAndSafeArea(force: true)
+        UIApplication.shared.isIdleTimerDisabled = true
     }
 
     @objc private func handleDidBecomeActive() {
+        UIApplication.shared.isIdleTimerDisabled = true
         transitionVisibility(visible: true)
     }
 
@@ -503,9 +571,11 @@ open class ForgeaxGameViewController: UIViewController {
             runtimeHooks?.onVisibilityChanged(true)
             resumeDisplayLink()
         } else {
-            // Pause CADisplayLink and notify native runtime BEFORE entering background
-            // so Metal command submission stops cleanly (avoids iOS background GPU termination).
+            // Pause CADisplayLink and detach Metal surface BEFORE background suspension so Layer 1
+            // drains in-flight command buffers and ceases Metal submission while backgrounded.
             pauseDisplayLink()
+            lastSyncedBounds = .zero
+            runtimeHooks?.onSurfaceDestroyed()
             runtimeHooks?.onVisibilityChanged(false)
         }
         ForgeaxNativeBridge.shared.emitToJs(
@@ -580,6 +650,10 @@ private final class ForgeaxRuntimeBridgeAdapter: NSObject, ForgeaxIosBridgeDeleg
 
     init(assetRoot: String, dataRoot: String) {
         self.bridge = ForgeaxIosHostBridge(assetRoot: assetRoot, dataRoot: dataRoot)
+        let cliArgs = ProcessInfo.processInfo.arguments.dropFirst().filter { $0.hasPrefix("--") && $0 != "--" }
+        if !cliArgs.isEmpty {
+            self.bridge.setLaunchArgs(Array(cliArgs))
+        }
         super.init()
         self.bridge.bridgeDelegate = self
         ForgeaxNativeBridge.shared.bindNativeHooks(
@@ -623,6 +697,9 @@ private final class ForgeaxRuntimeBridgeAdapter: NSObject, ForgeaxIosBridgeDeleg
     func makeHooks() -> ForgeaxIosRuntimeHooks {
         ForgeaxIosRuntimeHooks(
             setDirectories: { _, _, _ in },
+            setSafeAreaInsets: { [weak bridge] top, right, bottom, left in
+                bridge?.setSafeAreaInsetsTop(top, right: right, bottom: bottom, left: left)
+            },
             onSurfaceChanged: { [weak bridge] metalLayerPtr, width, height, scale in
                 let layer = Unmanaged<CAMetalLayer>.fromOpaque(metalLayerPtr).takeUnretainedValue()
                 bridge?.attach(layer, width: width, height: height, scale: scale)

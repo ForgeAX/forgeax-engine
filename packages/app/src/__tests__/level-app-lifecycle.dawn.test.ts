@@ -68,7 +68,7 @@ async function prepareBesideDormantLevel(
   first: AppLevelCandidate,
   createSecond: () => AppLevelCandidate,
 ): Promise<AppLevelCandidate> {
-  const beginResidency = vi.spyOn(physics, '_beginStaticResidency');
+  const beginResidency = vi.spyOn(physics, 'beginStaticResidency');
   try {
     await prepare([first]);
     const result = beginResidency.mock.results[0];

@@ -640,6 +640,9 @@ pub fn translate_create_bind_group_layout(
                 e.insert("externalTexture".to_owned(), json!({}));
             }
         }
+        if let Some(cnt) = entry.count {
+            e.insert("count".to_owned(), json!(cnt.get()));
+        }
         entries.push(Value::Object(e));
     }
 

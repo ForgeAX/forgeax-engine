@@ -30,13 +30,12 @@ vec3.add(value, value, value);
 | 可重复的程序化内容 | [rng](README.md#rng-seeded-procedural-streams)：固定种子在各 JavaScript 引擎中产生相同序列 |
 | 视锥剔除 | [frustum](README.md#frustum-feat-20260528-frustum-culling) |
 | 屏幕射线与相交 | [ray](README.md#ray-screenrayaabbtriangle-intersection-primitives) |
-| 二维包围体与形状投射 | [box2、circle2、ray2](README.md#2d-bounding-volumes-box2--circle2--ray2) |
 | 曲线和距离采样 | [curve3](README.md#curves-and-distance-sampling) |
 | 缓动与噪声 | `easing`、`noise`；见[完整索引](README.md#quick-reference-20-namespaces-and-217-functions) |
 
 `mat4.view(storage, index)` 返回调用方缓冲区中的 16 浮点矩阵窗口，索引以矩阵计数。窗口写入共享原缓冲区；无效窗口按数值退化契约返回脱离原存储的零矩阵。
 
-`ray.create` 和 `ray2.create` 分别初始化调用方提供的六浮点和五浮点存储。不要把这些写入函数当作隐式分配工厂。
+`ray.create` 初始化调用方提供的六浮点存储。不要把这些写入函数当作隐式分配工厂。
 
 ## 投影与失败边界
 
@@ -46,4 +45,4 @@ Math 的退化输入按文档静默返回约定值，不抛异常、不返回 `R
 
 `decomposeAffine` 遇到奇异、非仿射或 Float32 无法表达的输入时返回 `false`，不改变输出。普通 `decompose` 保留既有尽力分解 TRS 的语义，两者不能互换。
 
-范围与对比见[非目标](README.md#non-goals)、[库对比](README.md#comparison-with-gl-matrix--wgpu-matrix--glam-rs)、[参考资料](README.md#knowledge-references)和[许可证](README.md#license)。
+范围与对比见[非目标](README.md#non-goals)、[库对比](README.md#comparison-with-gl-matrix--wgpu-matrix--glam-rs)和[许可证](README.md#license)。

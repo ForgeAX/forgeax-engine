@@ -753,6 +753,7 @@ source bodies only to discover literal documentation dependencies; unrelated
 prose remains metadata-only. The interval adapts to scan cost (at least one
 second), while explicit operations check immediately. Checks include path, inode, size, mtime, ctime and mode, and
 follow author symlinks. Installed dependencies, `.git`, `.forgeax`,
+`.worktrees`, `dist`, `artifacts`, and `coverage` are excluded.
 Use explicit reload after changing installed dependencies or Engine builds.
 The contract assumes ordinary local filesystem metadata; it does not guarantee
 network-filesystem consistency or atomic multi-file writes. The owner PID and
@@ -1071,8 +1072,7 @@ APK installation follows the device's installer and verification policy instead.
 iOS development testing needs an Apple team/provisioning and phone Developer Mode;
 App Store/TestFlight users do not need those developer settings. A free Personal
 Team supports personal-device tests, with seven-day provisioning, rather than
-store distribution. Read the platform setup and delivery guide
-for the engine/toolchain/human boundary and acceptance steps.
+store distribution.
 
 Windows and Android reserve an OS-assigned IPv4 loopback port for Tauri's embedded
 assets so nested Workers reach a real HTTP listener. Windows uses that listener
@@ -1669,8 +1669,8 @@ selection and sandboxing disabled. The retry uses the browser's own temporary
 profile and a reduced environment. If it succeeds, the command continues through
 its usual frame and input checks. For Linux root with no display, an unspecified
 live browser mode defaults to headless. An existing borrowed page needs no
-browser launch. See the Linux unattended setup
-for browser and display prerequisites. A page screenshot
+browser launch. See the [CLI skill](../../skills/forgeax-engine-cli/SKILL.md)
+for unattended browser and display usage. A page screenshot
 composites the WebGPU canvas with normal DOM and open ShadowRoot UI;
 `canvas.toDataURL()` cannot provide that proof. `--wait-ms` is an additional settle interval after the
 first non-flat canvas frame, not a guess for CPU startup time.
@@ -2593,10 +2593,6 @@ and resolution checks remain the publication authority.
 An absent asset root is empty; an unreadable member of an existing asset root
 fails live input reconciliation and must be repaired before observations resume.
 
-The input-boundary measurement report
-includes fixed-workload before/after samples, correctness gates and remaining
-browser and memory qualification limits.
-
 Browser delivery groups project modules only when their static entry reachability is identical. Portable plugin entries retain strict export signatures; internal page/bootstrap entries allow additional exports. Grouping preserves native identity and lazy boundaries.
 
 The provider's `programHost` reuses the delivered native URLs only when the
@@ -2924,7 +2920,7 @@ serves the source map on demand.
 Runtime state lives under `FORGEAX_RUNS_DIR` or `~/.local/share/ForgeaX/runs`,
 outside the authored project. Snapshot inputs omit Git metadata, `node_modules`
 (rebuilt as a copied dependency graph), `.forgeax` state (local Engine binding is
-resolved into that graph), harness/worktrees, agent tooling mounts (`.agents`,
+resolved into that graph), worktrees, agent tooling mounts (`.agents`,
 `.claude`, `.codex`), TypeScript `.tsbuildinfo` compiler caches (including dependency
 payloads) and generated artifact/coverage folders. These reserved
 folders must not contain authored runtime inputs. File copying and hashing stream

@@ -20,6 +20,7 @@ export type {
 export {
   compileBasisTranscoderWasm,
   compiledBasisHost,
+  DEFAULT_MAX_TRANSCODE_OUTPUT_BYTES,
   getNativeBasisTranscoder,
   hasNativeBasisTranscoder,
   initBasisTranscoder,
@@ -77,9 +78,10 @@ export type {
 } from './transcode.js';
 export { selectTranscodeTarget } from './transcode.js';
 export type { BasisWasmHost } from './wasm/basis-types.js';
-export type { RetainedZstdBytes } from './zstd.js';
+export type { DecompressZstdOptions, RetainedZstdBytes } from './zstd.js';
 export {
   copyRetainedZstdBytes,
+  DEFAULT_MAX_ZSTD_OUTPUT_BYTES,
   decodeDocumentText,
   decompressRetainedZstd,
   decompressZstd,

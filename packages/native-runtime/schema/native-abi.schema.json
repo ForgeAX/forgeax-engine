@@ -1028,6 +1028,40 @@
       "returns": "bytes"
     },
     {
+      "name": "kernel_begin_read_buffer",
+      "workerSafe": false,
+      "params": [
+        {
+          "name": "kernel",
+          "type": "u64"
+        },
+        {
+          "name": "buf_id",
+          "type": "u32"
+        },
+        {
+          "name": "size",
+          "type": "u32"
+        }
+      ],
+      "returns": "u32"
+    },
+    {
+      "name": "kernel_poll_read_buffer",
+      "workerSafe": false,
+      "params": [
+        {
+          "name": "kernel",
+          "type": "u64"
+        },
+        {
+          "name": "ticket_id",
+          "type": "u32"
+        }
+      ],
+      "returns": "bytes"
+    },
+    {
       "name": "kernel_readback_ticket",
       "workerSafe": false,
       "params": [
@@ -2331,6 +2365,17 @@
         {
           "name": "world",
           "type": "u64"
+        }
+      ],
+      "returns": "str"
+    },
+    {
+      "name": "naga_call_json",
+      "workerSafe": true,
+      "params": [
+        {
+          "name": "request_json",
+          "type": "str"
         }
       ],
       "returns": "str"

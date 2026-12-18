@@ -265,8 +265,7 @@ tooling; a different K-factor moves the cut lengths while the folded shape stays
 state the K-factor next to the thickness. Reliefs at bend ends and corners belong to the outline.
 A pattern whose bends do not span the material, or that has a closed bend loop, cannot fold and
 fails as `not-sheet`; curved or conical bends, hems and unfolding an existing body are outside
-the operation. See [operations](../reference/operations.md#sheet-metal) and
-[sheet-bracket](../examples/sheet-bracket/).
+the operation. See [operations](../reference/operations.md#sheet-metal).
 
 ## Limits
 

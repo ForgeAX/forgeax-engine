@@ -5,12 +5,10 @@ import { loadEngineShaderEntries } from '../engine-inputs/load-engine-shader-ent
 
 it.each([
   'billboard',
-  'beam',
   'ribbon',
   'trail',
   'mesh',
   'billboard-inputs',
-  'beam-inputs',
   'ribbon-inputs',
   'trail-inputs',
   'mesh-inputs',

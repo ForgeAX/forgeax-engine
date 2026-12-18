@@ -151,4 +151,11 @@ describe('single-layer medium sun, sky and fog', () => {
       'let result = (shaded - carried) * fog.transmittance + carried + waterOpacity * fog.inscatter;',
     );
   });
+
+  it('routes single-layer-water aerial transport through combined view_fog (height fog + atmosphere)', () => {
+    const slw = source('single-layer-water.wgsl');
+    expect(slw).toContain('#import forgeax_view::fog::{view_fog}');
+    expect(slw).toContain('let fog = view_fog(view, input.positionWS);');
+    expect(slw).toContain('let air = AtmosphereTransport(fog.inscatter, fog.transmittance);');
+  });
 });

@@ -35,10 +35,10 @@ preserve every sample in the gated pair, workload size, threshold and case bound
 The visibility gate keeps 101 paired 10k-entity samples; its flat diagnostic stays
 in full-profile execution. Compare equivalent profiles and retain failed runs.
 
-This Engine entrypoint owns the reusable action rules below. Detailed methods,
-counterexamples and dated measurements stay in the linked Harness references;
-raw captures stay outside source. Integrate later experience into the applicable
-rule here as well as its evidence reference.
+This Engine entrypoint owns the reusable action rules below, alongside the
+package contracts and local analysis scripts under `scripts/`. Keep raw
+captures and dated experiment measurements outside source. Integrate later
+experience into the applicable rule here.
 
 ## Deliver performance evidence
 
@@ -114,9 +114,8 @@ from frame execution scopes. Retain the original capture identity on re-render.
 
 For CPU timelines, use [cpu.mjs](scripts/cpu.mjs): its public `project play`
 adapter captures and reports; `report` reopens saved captures; `calibrate` measures
-the selected browser's actual sampler cadence. Read the CPU workflow and tool
-coverage
-when selecting capture detail, recovering source names or importing existing data.
+the selected browser's actual sampler cadence; run `node scripts/cpu.mjs --help`
+for options when selecting capture detail, recovering source names or importing existing data.
 
 - Qualify detail on the real program. Preserve full call trees, native/unknown
   frames, source coverage and actual interval median/p95/rate. Count short-call
@@ -143,9 +142,9 @@ Use [memory.mjs](scripts/memory.mjs) for generic sampled allocation profiles and
 V8 object snapshots: `report` writes normalized AI data, offline folder/treemap
 HTML and both SVGs; `inspect` returns bounded path/children/records/reference pages;
 `rank` returns paged global hotspots (`--by self|total`, `--query NAME`);
-`capture` samples an explicitly owned Node workload module. Read the memory
-workflow
-when capturing or interpreting its hierarchy.
+`capture` samples an explicitly owned Node workload module; run
+`node scripts/memory.mjs --help` for subcommand options when capturing or
+interpreting its hierarchy.
 
 | Population | Hierarchy and metric | Boundary |
 | --- | --- | --- |
@@ -955,7 +954,7 @@ World/system lifetime, with reentry and replacement handled by that owner.
 
 | Work | Prefer | Preserve |
 | --- | --- | --- |
-| Read-only, non-temporal numeric selection, including sparse/optional data | Prepared `query.batches()` and columns resolved once per batch | Real ranges use physical `start, end)`; indexed selections use `rows[0..count)`; test optional absence at the batch boundary |
+| Read-only, non-temporal numeric selection, including sparse/optional data | Prepared `query.batches()` and columns resolved once per batch | Real ranges use physical `[start, end)`; indexed selections use `rows[0..count)`; test optional absence at the batch boundary |
 | Dense required-component numeric writes | Existing spans/shared numeric kernels | Declared writes, version publication, structural fences and shared-kernel eligibility |
 | Tiny selection or known entity | Existing numeric `worldRead` probes | Optional membership, numeric representation and bounds; fragmented one-row tables may favor probes over batches |
 | Incremental derived output | Existing changed Query/StateProjection | Reconcile complete dependencies, membership, removals and recovery; changed rows alone cannot replace a full aggregate |
@@ -1150,7 +1149,7 @@ builds varied 5.4-9.3 ms per frame, so read per-function self time, not totals.
 | Work | Move/remove at this boundary | Verify |
 | --- | --- | --- |
 | Material-constant math such as UV coefficients | Existing cook/upload-derived ABI | f32 rounding, schema offsets and direct/Scene/rigid/skinned shader agreement; fragment-dependent math stays in the shader |
-| Overlapping shader neighborhoods | Share actual lane integer coordinates before deriving conservative cache footprints and lossless row summaries | Cover f32 phase boundaries and non-power-of-two extents with a direct-texture GPU oracle; preserve center/row-major ties, invalid vetoes, background/farthest witnesses and uniform barriers. Measure rejected regions and matched live Renderer windows after separate-device replay; see the [TSR iteration |
+| Overlapping shader neighborhoods | Share actual lane integer coordinates before deriving conservative cache footprints and lossless row summaries | Cover f32 phase boundaries and non-power-of-two extents with a direct-texture GPU oracle; preserve center/row-major ties, invalid vetoes, background/farthest witnesses and uniform barriers. Measure rejected regions and matched live Renderer windows after separate-device replay; see [Temporal super resolution](../../packages/render/README.md#temporal-super-resolution) |
 | Static feature choice and unused resources | Compiler active graph/static switches | Program, macros, parameter layout, bindings and startup sources agree; animated values remain data updates |
 | Counter-only telemetry copies full member/indirect capacity | Size the persistent producer's storage, graph imports and copies from its declared demand | Keep default detailed readback, original-frame fences, pending-map skips and replacement cleanup |
 | Loading-only program/source ownership | Existing successful preparation/admission transition | Fresh source invalidates correctly; cold first-use cost, failure and recovery remain observable |
@@ -1209,7 +1208,7 @@ filters and quality changes start a different comparison profile.
 
 Order the cheap checks before an exclusive perf slot:
 
-1. **Check how UE does it first** (where the Harness knowledge base is installed,
+1. **Check established Unreal Engine patterns first**:
    permutation filtering, `DITHERED_LOD_TRANSITION`, mobile `EnvBRDFApprox`
    and PSO precaching each answered a design question that override-based
    attempts had failed; the 64002 override recovered 0% of the receiver gain.
@@ -1384,19 +1383,15 @@ the generated PNGs after inspecting the images and real interactions.
 
 | Need | Reference |
 | --- | --- |
-| Baseline admission, clocks, cold input identity and batch comparison | Measurement |
-| Completed gaps, native task joins and publication backpressure | Slow frames |
-| Keys, fanout, rollback, VFX and producer/publication boundaries | CPU preparation |
-| Heap attribution, scratch, ECS, outputs and ownership counterexamples | GC |
-| Static contracts, uniform-derived math and cold resource ownership | Materials and shaders |
-| Coverage, filtering and retained shadow correctness | Shadows |
-| Native phases, contact complexity and replay | Physics |
-| Support/publication queues and stopped-input tails | Destruction |
-| Few stable logical values and finite immutable producer definitions | Working-set case |
-| Direct Fog production, resource-owned shadow initialization and measurement limits | Fog/shadow case |
-| Allocation ownership and lifecycle controls | game-3d allocation case |
-| Cache regressions, cold ownership and Native completion attribution | Regression repair case |
-| Capture adapters and analytical tools | Toolbox |
+| Baseline admission, clocks, cold input identity and batch comparison | [Qualify allocation and performance evidence](#qualify-allocation-and-performance-evidence) and [Profiler contract](../../packages/profiler/README.md) |
+| Completed gaps, native task joins and publication backpressure | [Preserve scheduling, physics and delayed work](#preserve-scheduling-physics-and-delayed-work) and [App worker execution](../../packages/app/README.md#worker-execution) |
+| Keys, fanout, rollback, VFX and producer/publication boundaries | [Remove CPU preparation and collection work](#remove-cpu-preparation-and-collection-work) |
+| Heap attribution, scratch, ECS, outputs and ownership counterexamples | [Numeric allocation ownership](#numeric-allocation-ownership) and [ECS memory contract](../../packages/ecs/README.md#numeric-memory-services) |
+| Static contracts, uniform-derived math and cold resource ownership | [Specialize shader code at compile time](#specialize-shader-code-at-compile-time) and [Audit shader and pipeline work](#audit-shader-and-pipeline-work) |
+| Coverage, filtering and retained shadow correctness | [Audit shader and pipeline work](#audit-shader-and-pipeline-work) and [Render contract](../../packages/render/README.md) |
+| Native phases, contact complexity and replay | [Physics skill](../forgeax-engine-physics/SKILL.md) and [Preserve scheduling, physics and delayed work](#preserve-scheduling-physics-and-delayed-work) |
+| GPU capture, pass timing and replay attribution | [Optimize GPU frames from a capture](#optimize-gpu-frames-from-a-capture) and [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) |
+| Capture adapters and analytical tools | Local scripts table below (`node <skill>/scripts/<tool> --help`) |
 
 Analysis and rendering entrypoints read local artifacts using Node built-ins;
 original function-name recovery accepts the caller's pinned TypeScript parser.
@@ -1475,8 +1470,8 @@ function starts and ancestor attribution are not exact allocation expressions.
 Tracking changes execution and excludes external/GPU backing, so its event/byte
 totals cannot establish ordinary allocation rates or the moving budget.
 
-Run an entrypoint with `--help`; Toolbox owns arguments,
-exit meanings and capture adapters. Use private output paths and retain raw
+Run any entrypoint under `scripts/` with `--help` for its exact arguments,
+exit meanings and capture adapter flags. Use private output paths and retain raw
 inputs. These summaries establish their stated analytical boundary only.
 
 For CPU work, run `node <skill>/scripts/cpu.mjs --help`.
@@ -1522,9 +1517,8 @@ Use `cpu.mjs` as the public `project play` adapter. Freeze runtime/build bytes,
 retain real WASD and completion admission, drain both Engine publication and
 physical Render completion before source archiving, and verify resumed progress.
 Release runs use the supported `forgeax-cpu-profile` inspection opt-in with an idle
-Engine recorder. The game-3d CPU case
-records observed limits and counterexamples; do not turn one browser's numbers
-into guaranteed defaults. GPU, GC, heap and scheduler methods below remain separate.
+Engine recorder. Treat one browser's observed sampler cadence and limits as scoped
+observations rather than guaranteed defaults. GPU, GC, heap and scheduler methods remain separate.
 
 For numeric samples, run `node <skill>/scripts/render_metric_report.mjs INPUT.json
 --rows-pointer /samples --unit ms --chart line --out-dir NEW_PRIVATE_DIRECTORY`.
@@ -1535,11 +1529,10 @@ For a comparison summary select its root and explicit same-unit pointers such as
 `/baseline/p95` and `/candidate/p95`; inspect producer comparability first.
 These are display projections, not new acceptance or clock authorities.
 
-Keep reusable decisions in this Engine entrypoint; add detailed method and
-counterexample evidence to the existing topic, and dated results to one scoped
-case using Contributing. Remove superseded guidance. Preserve raw failures privately and retain useful
-counterexamples; keep one run's numbers, host paths, quality settings
-and any unimplemented prototype in the scoped case, and write only the reusable decision as a rule.
+Keep reusable decisions in this Engine entrypoint and remove superseded
+guidance. Preserve raw failures and dated per-run numbers, host paths, quality
+settings and unimplemented prototypes outside source, and write only the
+reusable decision as a rule here.
 
 When animation times are externally sampled, zero playback speed still requires
 pose evaluation. Retain events, normalization and target updates while

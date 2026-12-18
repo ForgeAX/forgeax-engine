@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { DEFAULT_WORK_BUDGET, WorkMeter } from '../../compute/job';
+import { solveSparse, TripletList } from '../../compute/sparse';
+import { type CrossFieldOptions, crossField } from './helpers/cross-field';
 import {
   bracket,
   brepSphere,
@@ -6,10 +9,7 @@ import {
   chamferBox,
   flangedTee,
   lumpy,
-} from '../../../examples/quad-field/models';
-import { DEFAULT_WORK_BUDGET, WorkMeter } from '../../compute/job';
-import { solveSparse, TripletList } from '../../compute/sparse';
-import { type CrossFieldOptions, crossField } from './helpers/cross-field';
+} from './helpers/quad-field-models';
 import type { TriMesh } from './helpers/trimesh';
 
 function solve(mesh: TriMesh, options: CrossFieldOptions = {}) {

@@ -1,4 +1,4 @@
-import { animationClipContribution, animationGraphContribution } from '@forgeax/engine-animation';
+import { animationClipContribution } from '@forgeax/engine-animation';
 import {
   type AssetRegistry,
   gpuTextureContribution,
@@ -8,17 +8,16 @@ import {
   textureGeneratorContribution,
   videoContribution,
 } from '@forgeax/engine-assets-runtime';
-import { audioContribution } from '@forgeax/engine-audio';
+import { audioContribution } from '@forgeax/engine-audio/decoder';
 import { fontContribution } from '@forgeax/engine-font';
 import {
   clothAssetContribution,
   fleshAssetContribution,
   meshAssetContribution,
-  tilesetContribution,
 } from '@forgeax/engine-geometry';
+import { navigationMeshContribution } from '@forgeax/engine-geometry/navmesh';
 import { skeletonContribution, skinContribution } from '@forgeax/engine-geometry/skinning';
 import { equirectContribution, textureContribution } from '@forgeax/engine-image';
-import { navigationMeshContribution } from '@forgeax/engine-navigation';
 import {
   materialContribution,
   renderPipelineContribution,
@@ -29,8 +28,9 @@ import {
   cloudMaterialInstanceDecoder,
 } from '@forgeax/engine-render/authoring';
 import { sceneAssetContribution, worldAssetContribution } from '@forgeax/engine-scene';
-import type { AssetDecoderContributionRef, AssetKind } from '@forgeax/engine-types';
+import type { AssetDecoderContributionRef } from '@forgeax/engine-types';
 import { particleEffectContribution } from '@forgeax/engine-vfx';
+import { installAssetDecoderContributions } from './install-asset-decoders';
 
 /**
  * The built-in decoder set assembled by the host/runtime boundary.
@@ -54,12 +54,10 @@ const typedDefaultAssetDecoderContributions = [
   samplerContribution,
   fontContribution,
   renderPipelineContribution,
-  tilesetContribution,
   videoContribution,
   skeletonContribution,
   skinContribution,
   animationClipContribution,
-  animationGraphContribution,
   audioContribution,
   particleEffectContribution,
   terrainContribution,
@@ -76,8 +74,9 @@ export const defaultAssetDecoderContributions = Object.freeze(
   typedDefaultAssetDecoderContributions as unknown as readonly AssetDecoderContributionRef[],
 );
 
+export { installAssetDecoderContributions };
+
 /** Runtime owns the default domain roster; Registry owns its decoder lifetime. */
 export function installDefaultAssetDecoders(assets: AssetRegistry): void {
-  for (const contribution of defaultAssetDecoderContributions)
-    assets.installDecoder(contribution.kind as AssetKind<unknown>, contribution.decoder);
+  installAssetDecoderContributions(assets, defaultAssetDecoderContributions);
 }

@@ -1,12 +1,12 @@
+import type { KernelStandardMaterialInput } from '@forgeax/engine-shader/kernel-srp';
+import { packMaterialParams } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import type { ShaderProgramId } from '../contract';
-import { packMaterialParams } from '../pipeline/standard-renderer-helpers';
 import {
   type MaterialPrograms,
   resolveMaterialShaderProgram,
   resolveNewMaterialSetup,
 } from '../pipeline/standard-renderer-resources';
-import type { KernelStandardMaterialInput } from '../pipeline/types';
 
 function makeFakePrograms(): MaterialPrograms {
   return {

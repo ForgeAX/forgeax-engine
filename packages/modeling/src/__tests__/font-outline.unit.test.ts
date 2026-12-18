@@ -2,13 +2,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import type { Result } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import {
-  type FontRegionResult,
-  fontRegion,
-  parseTrueTypeFont,
-  type TrueTypeFont,
-} from '../drawing-raster';
 import type { ModelingError } from '../errors';
+import { type FontRegionResult, fontRegion, parseTrueTypeFont, type TrueTypeFont } from '../font';
 import type { Point2 } from '../primitives';
 import { region2d } from '../region2d';
 

@@ -70,7 +70,7 @@ to a reused input array. Removing the component clears its previous GPU words.
 ## Quality budgets
 
 App selects presets/device recommendations; Render owns their budget projection
-in [quality.ts](src/quality.ts). Render requirements retain topology, lighting,
+in [quality.ts](../render-kernel/src/host-bridge/contracts/quality.ts). Render requirements retain topology, lighting,
 GI method and resource identity. Quality never enables a disabled effect or
 writes back to scene components.
 
@@ -613,18 +613,15 @@ same-owner flat-far boundary masks and each accepted Body's WaveSet readiness,
 and rejects older versions. The mask derives from the selected far receipt's
 actual geometry at the same mean height; sliding near bounds alone do not prove
 adjacency. Tile schema v8 stores the four side bits at byte 92 of the existing
-96-byte record. Its upper 28 bits optionally address a v1 `WCN1` numeric
-continuity block in the existing coverage payload. Draw admission validates its
-range, grid count and finite [0,1] weights before packing. Actual frame upload
+96-byte record. Actual frame upload
 retains the source/target generations and shared depth authority; old uploaded
-frames remain detached. CPU terminal continuity is optional and GPU traversal
-rejects that opt-in until it owns equivalent support. An explicitly
+frames remain detached. An explicitly
 pending dependency preserves GPU intent and holds the complete frame at source
 planning without native work or source feedback. Ready sources require their
 exact same-frame WaveParam rows; missing, failed and incompatible inputs fail.
-See the [Water entry](../water/README.md#optional-gpu-watermesh)
-for authoring and [R5 app](../../apps/water/r5-gpu-mesh-async-pontoons/README.md)
-for the public runtime entry.
+See the [Water contract](../water/README.md)
+and [Water demonstration suite](../../apps/water/README.md)
+for authoring and public runtime entries.
 
 ## Advanced Water Producer Entry
 
@@ -1661,7 +1658,7 @@ and recovery candidates; the shared field owner retains no inactive primary
 scene callback. Display views do not choose its range or collider roster.
 Every author-visible static Mesh in that World must carry a checked geometric
 field; unsupported deformation or material coverage rejects the request.
-The closed diagnostic owner is [`SceneSdfUnavailableError`](src/errors/scene-sdf.ts).
+The closed diagnostic owner is [`SceneSdfUnavailableError`](../render-kernel/src/host-bridge/contracts/error-scene-sdf.ts).
 
 ```mermaid
 flowchart LR
@@ -1821,8 +1818,7 @@ Shadow plan comparisons skip identical batch references and use the canonical
 submission membership index for affected primitives and reordered membership,
 without a second primitive-to-draw registry. Inspection reports successful view
 hit/rebuild decisions, first rebuild reasons and actual retained-content comparison
-work; those counters do not describe every preparation scan. Measured maintenance
-and negative outcomes are preserved in the controlled game report.
+work; those counters do not describe every preparation scan.
 Shadow selection uses the native view's ordered candidate ranges and its existing
 slot/generation index. Material adoption changes shared execution rows; it does
 not rebuild entity claims, shader maps or a consumer index. The actual submesh
@@ -3115,8 +3111,7 @@ specular reflections. Its BRDF response uses the checked Three r184 16x16 GGX
 DFG data with the existing IBL sampling axes; roughness and view angle remain
 physical inputs even without an image. Panorama BRDF integration reuses
 Standard's correlated Smith visibility function. No Skylight means zero
-environment contribution. See the uniform-environment comparison
-for the measured scope and remaining LUT differences.
+environment contribution.
 
 `Materials.standard` uses the mobile-friendly DFG numerical fit by default.
 `directMultiscattering: 'lut'` explicitly enables the engine's precomputed
@@ -3831,7 +3826,9 @@ RGB epsilon.
 The public consumer sequence is `draw` -> `observe` -> `inspect`:
 
 ```ts
-import type { SurfaceGpuIndirectParameters } from '@forgeax/engine/render';
+import type { Renderer } from '@forgeax/engine/render';
+
+declare const renderer: Renderer;
 
 const receipt = renderer.draw(frameInput);
 if (!receipt.ok) throw receipt.error;
@@ -4253,7 +4250,7 @@ A Terrain root is a finite opaque height surface without holes or boundary walls
 
 The typed graph derives families from World plus entity identity, including different entities reusing one asset, before view culling. For C cascades and R roots it admits C(1+R) layers against the device and eight-bit carrier limits. Changing roots, cascades or map resolution prevents a failed candidate from falling back to an incompatible accepted graph. Root families copy the complete current GPU-only static layer and then add the role-specific dynamic, CPU and feature casters; their scheduling follows that static producer on abort/retry. They never copy the composed ordinary depth or retain only partial dirty rectangles.
 
-The detailed proof, finite-edge semantics, cost estimate and required falsifiers are in the repair contract. The Standard WGSL helper `evalDirectionalShadowFactor(normal, worldPos, viewZ, layerBase)` requires the physical base; ordinary custom receivers pass `0u`. Root-family routing remains renderer-owned rather than an author-controlled material option.
+The Standard WGSL helper `evalDirectionalShadowFactor(normal, worldPos, viewZ, layerBase)` requires the physical base; ordinary custom receivers pass `0u`. Root-family routing remains renderer-owned rather than an author-controlled material option.
 
 #### Screen-space contact shadows
 
@@ -4385,7 +4382,7 @@ raster work across directional, point, and spot views. `passCount` counts the
 views that re-rastered and `drawCount` sums their draw commands. Each
 `views[]` row carries its `identity`, `cache: 'hit' | 'miss'`, and `drawCount`;
 a miss also carries the closed `ShadowViewInvalidationReason` (source in
-[`inspection-types.ts`](src/inspection-types.ts)). A steady static scene reports
+[`inspection-types.ts`](../render-kernel/src/host-bridge/contracts/inspection-types.ts)). A steady static scene reports
 `passCount: 0`; a persistent miss names the input that keeps changing.
 Each row also exposes `statistics`: committed decision, hit, rebuild and draw
 counts plus counts by invalidation reason. These totals begin when the view
@@ -4497,8 +4494,8 @@ loads inside a portable comparison. RhiNull reports `rhi-null-structural` only a
 provides no PCSS pixel evidence.
 Missing or `not-run` Browser/Dawn/PNG/timing evidence remains missing or
 `not-run`, never a pass. The authoritative labels and validation remain in
-[`directional-light.ts`](src/components/directional-light.ts) and
-[`light-helpers.ts`](src/components/light-helpers.ts); this section is an AI
+[`directional-light.ts`](src/components/index.ts) and
+[`light-helpers.ts`](src/components/index.ts); this section is an AI
 index path, not a second schema.
 
 ```ts
@@ -4509,7 +4506,7 @@ import {
   CAMERA_EXPOSURE_MODE_MANUAL,
   Camera,
   Fog,
-  type FramePlan,
+  type RenderInspection,
   type Renderer,
 } from '@forgeax/engine-render';
 
@@ -4518,7 +4515,7 @@ void Atmosphere;
 void Camera;
 void Fog;
 declare const renderer: Renderer;
-declare const plan: FramePlan;
+declare const plan: RenderInspection;
 void renderer.inspect();
 void plan;
 ```
@@ -4924,8 +4921,8 @@ switch (timings.status) {
 }
 ```
 
-The [bounded fact contract](src/record/gpu-pass-timing/contract.ts),
-and [recovery errors](src/record/gpu-pass-timing/errors.ts) are the source-linked
+The [bounded fact contract](../render-kernel/src/gpu-pass-timing.ts),
+and [recovery errors](../render-kernel/src/gpu-pass-timing.ts) are the source-linked
 references for the four status branches.
 A timing error exposes the closed `code` union plus `expected`, `hint`, and
 `detail`; follow the producer-owned recovery action in the error before
@@ -5010,7 +5007,6 @@ import {
   VolumetricFog,
   extractVolumetricFog,
   perspective,
-  resolveSelectedVolumetricLight,
   validateVolumetricFog,
   type VolumetricFogAuthoring,
   type Renderer,
@@ -5069,10 +5065,6 @@ const checked = validateVolumetricFog(authored);
 if (!checked.ok) throw checked.error;
 const extracted = extractVolumetricFog([checked.value]);
 if (!extracted.ok) throw extracted.error;
-const selected = resolveSelectedVolumetricLight(world, sun);
-if (selected.status === 'unresolved') {
-  throw new Error(`${selected.reason}: ${selected.hint}`);
-}
 world.spawn({
   component: VolumetricFog,
   data: {
@@ -5761,9 +5753,7 @@ radius, bias, intensity and sample settings in authored configurations.
 Check `renderer.inspect().standardLighting.ambientOcclusion` after submission
 for requested and effective methods, physical passes, levels and accepted
 history. Use linear HDR paired pixels and a direct-only and emissive-only
-control to verify composition. The
-UE alignment design
-records sampling parameters and desktop renderer comparisons.
+control to verify composition.
 
 ## Target and probe lifecycle index
 
@@ -6557,8 +6547,6 @@ resolved HDR image to downstream post passes. Reprojection samples its RGB
 and this frame's output carries scene alpha. Two four-byte RGB histories plus
 one eight-byte resolved RGBA image would still use 16 bytes per pixel and add
 a full-resolution write with separate storage-texture support.
-See the TSR guide
-for the API, selected formats, memory formula, support boundaries and validation.
 
 ## TAA accumulation and private stability
 
@@ -8261,10 +8249,8 @@ actual visibility candidates and build a compact view output, but that work is
 separate from persistent storage or change discovery. It compares/reuses
 queried output during culling rather than expanding the source roster first.
 
-These mechanisms do not establish a net performance or GC improvement. The
-change-driven audit
-records the rejected source-only comparison and remaining rendering,
-fragmentation, retirement and matched performance gates.
+These mechanisms alone do not establish a net performance or GC improvement;
+verify rendering, fragmentation, retirement, and matched performance gates directly.
 
 Camera, light, and environment facts refresh independently of geometry.
 Initial attachment admits a complete baseline; later updates resolve only recorded changed identities through current entity storage. GPU dirty row addresses use fixed-width radix ordering before
@@ -8592,9 +8578,8 @@ bytes, resource reads, storage bindings and entry selection remain part of the
 declaration identity. Source edits, including same-length replacements, rebuild
 the digest. The weak cache retires with the declaration.
 
-For real CPU submission and completed-frame measurements, use the
-repeated Dawn comparison. It covers
-both Standard render paths without treating software GPU FPS as hardware FPS.
+Measure real CPU submission and completed-frame intervals across both Standard
+render paths without treating software GPU FPS as hardware FPS.
 
 ```ts
 import { Materials } from '@forgeax/engine/render';
@@ -8715,7 +8700,7 @@ resource classes `1`, `16`, and `256`, then builds `100,000` candidates for each
 class. It is structural admission evidence, not a physical-GPU benchmark:
 
 ```sh
-FORGEAX_SKIP_HARNESS_SYNC=1 pnpm exec vitest run --project=@forgeax/engine-render \
+pnpm exec vitest run --project=@forgeax/engine-render \
   packages/render/src/__tests__/gpu-driven-batch-topology-pbr.unit.test.ts \
   --no-file-parallelism --reporter=dot
 ```
@@ -8867,7 +8852,7 @@ void pointFaces; // point views additionally expose the cube `face`.
 The per-view cache is keyed by light identity and view parameters. A cache hit
 does not dispatch or record a duplicate shadow view. The inspection labels and
 identity helpers are anchored in
-[`spot-light.ts`](src/components/spot-light.ts); repair the producer named by a structured
+[`spot-light.ts`](src/components/index.ts); repair the producer named by a structured
 `failure.detail` before retrying the unchanged frame.
 
 For offline recovery, read `renderer.inspect().renderScene.gpuDriven.channels`.
@@ -9690,17 +9675,17 @@ gone, `renderer.restoreSurface()` re-enables lazy surface configuration on the
 next draw. Both calls are idempotent; `dispose()` remains the terminal path.
 
 For the complete declaration shape, read
-[`features/types.ts`](src/features/types.ts) and
+[`features/types.ts`](../render-kernel/src/host-bridge/contracts/feature-plan-types.ts) and
 [`features/plan.ts`](src/features/plan.ts). For Standard profile and lane
 selection, read the internal pipeline implementation through the host seam;
 there is no public full-pipeline registration API. The producer
 asset contract is [`@forgeax/engine-vfx`](../vfx/README.md).
 
 > [!WARNING]
-> Wave 2 delivered this generic prepared public seam. A downstream Wave 3 VFX
-> integration owns visible particle draws; render must not gain a
-> particle-kind switch or VFX production dependency. See the
-> VFX Wave 3 handoff.
+> This package provides only the generic prepared public seam. Downstream VFX
+> rendering owns visible particle draws; render must not gain a
+> particle-kind switch or VFX production dependency. See
+> [`@forgeax/engine-vfx`](../vfx/src/render/README.md).
 
 Dynamic consumers use the same boundary explicitly:
 
@@ -10104,12 +10089,12 @@ import type { MeshAsset } from '@forgeax/engine-types';
 import { FixedTime, type World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import type { FrameCamera, Renderer } from '@forgeax/engine-render';
+import type { RenderFrameInput, Renderer } from '@forgeax/engine-render';
 
 declare const renderer: Renderer;
 declare const world: World;
 declare const mesh: MeshAsset;
-declare const camera: FrameCamera;
+declare const camera: RenderFrameInput['camera'];
 
 // Attach first: the Renderer owns the lease/generation boundary, while the
 // asset owner retains Mesh content and World owns scene bindings.
@@ -10574,51 +10559,6 @@ or submitting a zero-sized swapchain texture. The public result is a structured
 accepted `FrameReceipt` remains the LKG and a later positive-size draw resumes
 the same camera mapping without a GPU validation cascade.
 
-```ts
-import { BarrelDistortion } from '@forgeax/engine-render';
-
-world.addComponent(camera, {
-  component: BarrelDistortion,
-  data: { strength: 0.2, centerX: 0.5, centerY: 0.5 },
-});
-```
-
-Invalid authoring is a closed error-code path. Narrow on `error.code` and read
-the structured fields; do not parse `error.message`:
-
-```ts
-import { createBarrelDistortionMapping } from '@forgeax/engine-render';
-
-const mapping = createBarrelDistortionMapping(1920, 1080, { strength: 0.4 });
-if (!mapping.ok && mapping.error.code === 'barrel-distortion-invalid-parameter') {
-  const error = mapping.error;
-  const field = error.detail.field;
-  const value = error.detail.value;
-  const detailExpected = error.detail.expected;
-  const expected = error.expected;
-  const hint = error.hint;
-  console.error({ field, value, detailExpected, expected, hint });
-}
-```
-
-In the design language, `actual` and `bound` map to the public Barrel members
-`error.detail.value` and `error.detail.expected`. Barrel errors do not expose
-`error.detail.actual` or `error.detail.bound`; those member names remain owned by
-`shadow-invalid-config` only.
-
-`createBarrelDistortionMapping(outputWidth, outputHeight, data)` derives the
-immutable effective mapping. Reuse the mapping attached to the submitted
-`FrameReceipt` or the serialized worker frame signal. Queue submission can keep
-its previous owned mapping when every viewport, warp and unjittered camera
-value matches; a changed camera, extent or effective warp publishes a detached
-replacement. Receipt frame identity remains independent of mapping identity. `mapDisplayToScene` and
-`mapSceneToDisplay` write continuous output-viewport physical pixels through
-out-parameters; inverse points cropped outside the display rectangle return
-`false`. The public `@forgeax/engine-runtime/picking` display entrypoints use this
-mapping once, while legacy picking continues to accept unwarped viewport
-coordinates. DOM/ShadowRoot HUD layout remains unchanged; world labels and
-vertex radius sorting must use the inverse mapping in display pixels.
-
 ## Render publication
 
 `Renderer.bounds(source, entity)` reads detached culling bounds from the last
@@ -10970,21 +10910,6 @@ collapse to one member. It renders the union silhouette (no internal seam betwee
 selected objects). Selection is frame data and never changes the scene's visibility
 or materials. The ordinary geometry coverage variants retain skinning, instancing
 and alpha-cutout behavior.
-
-```ts
-import { Outline, OutlineOcclusionValue } from '@forgeax/engine/render';
-
-world.addComponent(camera, {
-  component: Outline,
-  data: {
-    entities: [target, pickup],
-    visibleColor: [1, 0.5, 0],
-    hiddenColor: [0.15, 0.05, 0.02],
-    width: 2,
-    occlusion: OutlineOcclusionValue.all,
-  },
-}).unwrap();
-```
 
 | Field | Contract |
 |:--|:--|
@@ -11525,9 +11450,6 @@ Render target, external texture and canvas source owners use UUIDv7 identities.
 Their copyable string tokens retain producer isolation in native realms without
 Web Crypto; native resource lifetime stays with the original producer.
 
-Interactive example: [Canvas in the world](../../apps/showcase/canvas-texture/README.md)
-compares an editable 2D canvas with a real model, including live signs and telemetry.
-
 `CanvasTexture` binds a caller-owned `HTMLCanvasElement` or `OffscreenCanvas` to
 an ordinary 2D material texture slot. It uses the video upload store, with a
 version per explicit update and a separate GPU texture per Renderer.
@@ -11837,13 +11759,6 @@ history and GPU bindings; both eyes share residency, the encoder and the single 
 | `layout` | `StereoLayoutValue`: `'side-by-side'`, `'top-bottom'` or `'anaglyph'` | side-by-side |
 | `swapEyes` | Exchange eye placement (cross-eyed viewing; cyan-left anaglyph) | `false` |
 
-```ts
-import { Camera, StereoCamera, StereoLayoutValue } from '@forgeax/engine/render';
-
-world.addComponent(camera, { component: StereoCamera, data: {
-  eyeSeparation: 0.064, convergence: 5, layout: StereoLayoutValue['side-by-side'] } }).unwrap();
-```
-
 Each eye sits at `-/+ eyeSeparation / 2` along the camera's local X axis and uses the
 Three.js r184 `StereoCamera` off-axis frustum: projection element `[8]` is
 `+/- (eyeSeparation / 2) / (convergence * tan(fov / 2) * aspect)`, with `aspect` the
@@ -11932,8 +11847,6 @@ and do not gate startup material residency or presented-submesh coverage. Changi
 the count back to a positive value restores the ordinary presentation checks.
 
 ### Opaque ray reference foundation (experimental internal surface)
-
-The ray tracing continuation report preserves the implementation, failed acceptance evidence and reproduction commands for PR #3561. Its design index routes the research documents. The takeover checkpoint retains the final-head native captures; the [delivery relay](https://github.com/ForgeAX/forgeax-engine/pull/3561#issuecomment-5959950959) records the subsequent merge and remaining evidence requests.
 
 `@forgeax/engine-render/internal` exports `buildRayReferenceScene`,
 `createRayReferenceQuery`, `packReferenceRays`, and `traceReferenceRay`. This opt-in
@@ -12321,7 +12234,7 @@ alignment, output alias and device limits; `record` may return an RHI error. The
 owns initialization, ordering, submission and retirement; the recorder owns no buffers.
 
 > [!IMPORTANT]
-> The GPU producer must obey the [ray/grid/settings byte contract](src/raytracing/global-sdf.ts)
+> The GPU producer must obey the `GlobalSdfRayQuery` ray/grid/settings byte contract (`packages/render/src/features/global-sdf-ray-query.ts`)
 > and run before query. Validating CPU placeholder rays cannot validate later GPU writes.
 > This seam does not yet connect ordinary Renderer placement, field validity or GI lighting.
 
@@ -12512,8 +12425,6 @@ with two Cameras, delayed lower-detail admission, visibility and out-of-order re
 [Browser](../../apps/hello/lod-occlusion/scripts/smoke-browser.mjs) and
 [Dawn](../../apps/hello/lod-occlusion/scripts/smoke-dawn.mjs) verify per-view selection
 from the same submission and completed frames at every stage. Actual passing evidence belongs to reports for the corresponding source revision.
-Incremental inputs describes ordinary
-Pack producer / Catalog preparation.
 
 ## Material Draw Observation for Completed Frames
 
@@ -12614,36 +12525,13 @@ else is needed to face the camera, live for a while, fade or rise.
 
 ```ts
 import { GlyphText } from '@forgeax/engine/render/authoring';
-import { ChildOf, Timer, TimerFinish, Transform, Tween, TweenEase } from '@forgeax/engine/scene';
+import { ChildOf, Transform } from '@forgeax/engine/scene';
 
 // Name tag: a child of the character. It follows the parent and faces the camera.
 world.spawn(
   { component: Transform, data: { pos: [0, 2.1, 0] } },
   { component: ChildOf, data: { parent: character } },
   { component: GlyphText, data: { fontHandle: font, text: 'Guard', fontSize: 0.02 } },
-);
-
-// Damage number: lives 0.8 s and fades; a second entity's Tween lifts it.
-const [x, y, z] = hitPoint;
-const life = { seconds: 0.8, onFinish: TimerFinish.despawn };
-const red = [1, 0.3, 0.2];
-const label = world
-  .spawn(
-    { component: Transform, data: { pos: [x, y, z] } },
-    { component: GlyphText, data: { fontHandle: font, text: '-12', fontSize: 0.03, color: [...red, 1] } },
-    { component: Timer, data: life },
-    {
-      component: Tween,
-      data: { component: 'GlyphText', field: 'color', from: [...red, 1], to: [...red, 0], ease: TweenEase.cubicIn },
-    },
-  )
-  .unwrap();
-world.spawn(
-  { component: Timer, data: life },
-  {
-    component: Tween,
-    data: { target: label, component: 'Transform', field: 'pos', from: [x, y, z, 0], to: [x, y + 0.6, z, 0], ease: TweenEase.cubicOut },
-  },
 );
 ```
 

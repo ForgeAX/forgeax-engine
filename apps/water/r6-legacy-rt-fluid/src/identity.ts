@@ -1,4 +1,4 @@
-import { EngineContent } from '@forgeax/engine/content';
+import { WaterContent } from '@forgeax/engine/water/content';
 import { PackageId } from '@forgeax/engine/pack/guid';
 import type { WaterFluidSimulationSource } from '@forgeax/engine/types';
 
@@ -50,7 +50,7 @@ export function fluidRecipe(
     gridExtentM: [24, 24],
     waveFoam,
     maxImpulses: 256,
-    impulseNoiseGuid: EngineContent.water.textures['impulse-noise'],
+    impulseNoiseGuid: WaterContent.textures['impulse-noise'],
     targets: {
       height:
         mode === 'ripple'

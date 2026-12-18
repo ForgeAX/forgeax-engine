@@ -1,10 +1,10 @@
-import type { V7Tape } from '@forgeax/engine-rhi-debug';
+import type { Tape } from '@forgeax/engine-rhi-debug';
 import { describe, expect, it } from 'vitest';
 import { buildViewerModel } from '../viewer-model';
 
-function makeTape(): V7Tape {
+function makeTape(): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 3, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 3, blobCount: 0 },
     bootstrap: [
       {
         handleId: 'texture:1',

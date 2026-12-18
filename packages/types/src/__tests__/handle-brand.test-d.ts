@@ -221,7 +221,6 @@ describe('TagOf<T extends Asset> distributive conditional — 11+1 (never tail)'
       | 'AnimationGraph'
       | 'FontAsset'
       | 'RenderPipelineAsset'
-      | 'TilesetAsset'
       | 'VideoAsset'
       | 'ParticleEffectAsset'
     >();

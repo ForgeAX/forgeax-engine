@@ -1,8 +1,10 @@
 import { type Component, Disabled, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import {
+  createArchetypeReader,
   createStateProjection,
   readRenderArrayView,
   type StateProjection,
+  type StateProjectionBatch,
 } from '@forgeax/engine-ecs/projection';
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import {
@@ -19,6 +21,8 @@ import {
   snapshotCollider,
 } from '@forgeax/engine-physics';
 import {
+  type CharacterUpVector,
+  DEFAULT_CHARACTER_UP,
   PHYSICS_DT_MAX,
   type PhysicsRigidBodyConfig,
   STATIC_RIGID_BODY_DEFAULTS,
@@ -53,12 +57,22 @@ export interface PhysicsSyncQuery extends Iterable<PhysicsSyncQueryRow> {
   at(entity: EntityHandle): PhysicsSyncQueryRow | undefined;
 }
 
+export interface PhysicsSyncArchetypeFlags {
+  readonly hasRigidBody: boolean;
+  readonly hasCollider: boolean;
+  readonly hasCharacterController: boolean;
+  readonly hasDisabled: boolean;
+  readonly hasChildOf: boolean;
+  readonly hasTransform: boolean;
+}
+
 export interface PhysicsSyncState {
   readonly world: World;
   readonly transformComponent: Component;
   readonly globalTransformComponent: Component;
   readonly queries: readonly PhysicsSyncQuery[];
   readonly projection: StateProjection;
+  readonly readArchetype: (entity: EntityHandle) => PhysicsSyncArchetypeFlags | undefined;
   readonly accepted: Map<number, PhysicsSyncDescriptor>;
 }
 
@@ -296,8 +310,66 @@ export function createPhysicsSyncState(
       ],
       [Collider, RigidBody],
     ),
+    readArchetype: createArchetypeReader(world, (has) => ({
+      hasRigidBody: has(RigidBody),
+      hasCollider: has(Collider),
+      hasCharacterController: has(CharacterController),
+      hasDisabled: has(Disabled),
+      hasChildOf: has(ChildOf),
+      hasTransform: has(transformComponent),
+    })),
     accepted: new Map(),
   };
+}
+
+/** True when any non-Transform component changed or membership mutated in this batch. */
+export function hasNonTransformProjectionChange(
+  batch: StateProjectionBatch,
+  transformComponent: Component,
+  globalTransformComponent: Component,
+): boolean {
+  if (batch.membershipChanged) return true;
+  const changed = batch.changedComponents;
+  for (let i = 0; i < changed.length; i++) {
+    const component = changed[i];
+    if (component !== transformComponent && component !== globalTransformComponent) return true;
+  }
+  return false;
+}
+
+function anyConfigComponentChanged(projection: StateProjection, entity: EntityHandle): boolean {
+  return (
+    projection.changed(entity, RigidBody) ||
+    projection.changed(entity, Collider) ||
+    projection.changed(entity, CharacterController) ||
+    projection.changed(entity, ChildOf) ||
+    projection.changed(entity, Disabled)
+  );
+}
+
+/**
+ * True when a root, non-disabled dynamic body kept its archetype, physics
+ * config, and authored scale so Transform-only writes need no full reconcile.
+ */
+export function matchesUnchangedRootDynamic(
+  state: PhysicsSyncState,
+  entity: EntityHandle,
+  previous: PhysicsSyncDescriptor,
+  configChanged: boolean,
+): boolean {
+  if (configChanged && anyConfigComponentChanged(state.projection, entity)) return false;
+  const layout = state.readArchetype(entity);
+  if (layout === undefined || !layout.hasRigidBody || !layout.hasTransform) return false;
+  if (layout.hasDisabled || layout.hasChildOf) return false;
+  if ((previous.collider !== undefined) !== layout.hasCollider) return false;
+  if (previous.hasCharacterController !== layout.hasCharacterController) return false;
+  const scale = readRenderArrayView(state.world, entity, state.transformComponent, 'scale');
+  if (scale === undefined) return false;
+  return (
+    scale[0] === previous.transform.scale.x &&
+    scale[1] === previous.transform.scale.y &&
+    scale[2] === previous.transform.scale.z
+  );
 }
 
 /** Exact authored pose key used to reject stale asynchronous solver output. */
@@ -454,4 +526,67 @@ export function characterMovementDeltaTime(
       'Supply producer deltaTime in seconds for live movement; omit it for frozen movement.',
     );
   return mode === 'frozen' ? 0 : deltaTime;
+}
+
+/** Validate and normalize optional per-call local up direction before any mutation. */
+export function characterMovementUp(options: MoveAndSlideOptions | undefined): CharacterUpVector {
+  const up = options?.up;
+  if (up === undefined) return DEFAULT_CHARACTER_UP;
+  if (
+    (!Array.isArray(up) && !(ArrayBuffer.isView(up) && !(up instanceof DataView))) ||
+    up.length !== 3
+  )
+    invalidOption(
+      'up',
+      up,
+      'a nonzero finite 3D up direction vector',
+      'Supply a nonzero finite 3D vector for options.up, or omit it for Y-up [0, 1, 0].',
+    );
+  const x = up[0];
+  const y = up[1];
+  const z = up[2];
+  if (
+    typeof x !== 'number' ||
+    typeof y !== 'number' ||
+    typeof z !== 'number' ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(z)
+  )
+    invalidOption(
+      'up',
+      [x, y, z],
+      'a nonzero finite 3D up direction vector',
+      'Supply a nonzero finite 3D vector for options.up, or omit it for Y-up [0, 1, 0].',
+    );
+  const length = Math.hypot(x, y, z);
+  if (!Number.isFinite(length) || length <= 1e-6)
+    invalidOption(
+      'up',
+      [x, y, z],
+      'a nonzero finite 3D up direction vector',
+      'Supply a nonzero finite 3D vector for options.up, or omit it for Y-up [0, 1, 0].',
+    );
+  const nx = x / length;
+  const ny = y / length;
+  const nz = z / length;
+  if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nz))
+    invalidOption(
+      'up',
+      [x, y, z],
+      'a nonzero finite 3D up direction vector',
+      'Supply a nonzero finite 3D vector for options.up, or omit it for Y-up [0, 1, 0].',
+    );
+  return { x: nx, y: ny, z: nz };
+}
+
+/** Validate all per-call 3D character movement options before native preparation or mutation. */
+export function characterMovementOptions(options: MoveAndSlideOptions | undefined): {
+  readonly deltaTime: number | undefined;
+  readonly up: CharacterUpVector;
+} {
+  return {
+    deltaTime: characterMovementDeltaTime(options),
+    up: characterMovementUp(options),
+  };
 }

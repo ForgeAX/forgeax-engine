@@ -2,7 +2,6 @@ import type { World } from '@forgeax/engine/ecs';
 import {
   ANTIALIAS_FXAA,
   BLOOM_ENABLED,
-  BarrelDistortion,
   Camera,
   DepthOfField,
   DirectionalLight,
@@ -32,7 +31,6 @@ export function spawnCameraAndLights(world: World) {
         },
       },
       { component: DepthOfField, data: { focusDistance: 8, fStop: 2.8 } },
-      { component: BarrelDistortion, data: { strength: 0.08 } },
     )
     .unwrap();
 

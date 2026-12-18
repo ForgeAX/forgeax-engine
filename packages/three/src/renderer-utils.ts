@@ -1,5 +1,3 @@
-// Reuse r187's implementation with a structural state protocol for the native renderer.
-
 import type {
   SceneState,
   RendererState as UpstreamRendererState,
@@ -15,7 +13,6 @@ export interface RendererState extends UpstreamRendererState {
   mrt: null;
 }
 export interface RendererAndSceneState extends RendererState, SceneState {}
-
 type StateRenderer = Pick<
   WebGPURenderer,
   | 'toneMapping'
@@ -43,9 +40,6 @@ type StateRenderer = Pick<
   | 'getScissorTest'
   | 'setScissorTest'
 >;
-
-// Keep the original function identities. The narrower state describes values this
-// renderer actually saves; it does not admit arbitrary MRTs or draw callbacks.
 export const saveRendererState = upstream.saveRendererState as typeof upstream.saveRendererState &
   ((renderer: StateRenderer, state?: Partial<RendererState>) => RendererState);
 export const resetRendererState =

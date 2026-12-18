@@ -62,7 +62,7 @@ describe('toAssetPack name plumbing (AC-10)', () => {
     });
   });
 
-  it('projects the Meta canonical Standard root into the imported material parent edge', () => {
+  it('emits a flat self-contained Standard material without parent inheritance', () => {
     const scene: ScenePod = {
       entities: [
         {
@@ -97,23 +97,23 @@ describe('toAssetPack name plumbing (AC-10)', () => {
     const material = assets.find((asset) => asset.kind === 'material');
     expect(material?.payload).toMatchObject({
       kind: 'material',
-      parent: STANDARD_ROOT_GUID,
-    });
-    expect(material?.payload).toEqual({
-      kind: 'material',
-      parent: STANDARD_ROOT_GUID,
+      colorSpace: 'linear',
+      passes: [
+        {
+          name: 'Forward',
+          program: { module: 'forgeax::default-standard-pbr' },
+          renderState: { tags: { LightMode: 'Forward' }, queue: 2000 },
+        },
+      ],
       values: {
         baseColor: [0.5, 0.25, 0.75, 1],
         metallic: 0,
         roughness: 0.5,
       },
     });
-    expect(material?.payload).not.toHaveProperty('passes');
-    expect(material?.payload).not.toHaveProperty('parameters');
-    expect(material?.payload).not.toHaveProperty('moduleSlots');
-    expect(material?.refs).toEqual([
-      { guid: STANDARD_ROOT_GUID, sourceField: { fieldName: 'parent' } },
-    ]);
+    expect(material?.payload).toHaveProperty('parameters');
+    expect(material?.payload).not.toHaveProperty('parent');
+    expect(material?.refs).toEqual([]);
   });
 
   it('multi-asset FBX: mesh name from MeshPod.name', () => {

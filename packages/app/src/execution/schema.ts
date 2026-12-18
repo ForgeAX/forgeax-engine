@@ -1,4 +1,3 @@
-import { isMusicState } from '@forgeax/engine-audio';
 import { AUDIO_ERROR_HINTS } from '@forgeax/engine-types';
 import {
   EXECUTION_CAPABILITY_NAMES,
@@ -153,6 +152,26 @@ const isRenderCapabilities: Rule = (v) =>
     storageBuffer: isBool,
   });
 
+const isRenderQualityLoss: Rule = (v) =>
+  Array.isArray(v) &&
+  v.length > 0 &&
+  v.every(oneOf(['compute', 'storage-buffer', 'rgba16float-renderable']));
+
+const isRenderBackendSelection: Rule = (v) =>
+  exactRecord(
+    v,
+    {
+      requested: oneOf(['auto', 'webgpu', 'webgl2']),
+      attempted: (a) => Array.isArray(a) && a.length <= 2 && a.every(oneOf(['webgpu', 'webgl2'])),
+      selected: oneOf(['webgpu', 'wgpu-native', 'wgpu-webgl2', 'null']),
+      reason: nonEmptyStr,
+    },
+    {
+      fallbackReason: nonEmptyStr,
+      qualityLoss: isRenderQualityLoss,
+    },
+  );
+
 const isRenderLoss: Rule = (v) => exactRecord(v, { epoch: intMin(2, true), cause: isStr });
 
 function isRenderSection(
@@ -173,11 +192,23 @@ function isRenderSection(
         limits: (l) =>
           'capabilities' in render &&
           exactRecord(l, { maxStorageBuffersPerShaderStage: nonNegSafeInt }),
+        backend: isRenderBackendSelection,
         lastLoss: isRenderLoss,
       },
     )
   )
     return false;
+  if (render.backend !== undefined) {
+    if (
+      render.capabilities !== undefined &&
+      render.backend.selected !== render.capabilities.backendKind
+    ) {
+      return false;
+    }
+    if (render.backend.requested === 'webgpu' && render.backend.selected === 'wgpu-webgl2') {
+      return false;
+    }
+  }
   return renderWorker.enabled && render.submittedFrame >= render.completedFrame;
 }
 
@@ -274,7 +305,6 @@ const isAudioSection: Rule = (v) => {
       {
         streaming: (s) => exactCounters(s, STREAMING_COUNTERS),
         preparation: isAudioPreparation,
-        music: isMusicState,
         cache: (c) => exactCounters(c, CACHE_COUNTERS, true),
       },
     )

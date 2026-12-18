@@ -20,58 +20,41 @@ describe('Standard WebGL2 inter-stage varying budget', () => {
 
   // Keep all UV, tangent, object-position and basis inputs in this worst case.
   // front_facing consumes one of WebGPU's 16 inter-stage variables.
-  it.each(
-    shaderFiles,
-  )('%s keeps ordinary and Water variants within WebGPU inter-stage limits', (file) => {
+  it.each(shaderFiles)('%s keeps Standard variants within WebGPU inter-stage limits', (file) => {
     const source = readFileSync(resolve(import.meta.dirname, '..', file), 'utf8');
     const vsOut = /struct VsOut \{([\s\S]*?)\n\};/u.exec(source)?.[1] ?? '';
 
-    for (const water of [false, true]) {
-      for (const sceneIndex of [false, true]) {
-        for (const vertexColor of [false, true]) {
-          for (const lodDither of [false, true]) {
-            const defines = {
-              WATER_WAVES_AVAILABLE: water,
-              GPU_DRIVEN_SCENE_INDEX_AVAILABLE: sceneIndex,
-              VERTEX_COLOR_AVAILABLE: vertexColor,
-              LOD_DITHER: lodDither,
-            };
-            const projected = projectShaderConditionals(vsOut, defines, 'all');
-            const locations = [...projected.matchAll(/@location\((\d+)\)/gu)].map(
-              (match) => match[1],
-            );
-            const label = JSON.stringify(defines);
+    for (const sceneIndex of [false, true]) {
+      for (const vertexColor of [false, true]) {
+        for (const lodDither of [false, true]) {
+          const defines = {
+            GPU_DRIVEN_SCENE_INDEX_AVAILABLE: sceneIndex,
+            VERTEX_COLOR_AVAILABLE: vertexColor,
+            LOD_DITHER: lodDither,
+          };
+          const projected = projectShaderConditionals(vsOut, defines, 'all');
+          const locations = [...projected.matchAll(/@location\((\d+)\)/gu)].map(
+            (match) => match[1],
+          );
+          const label = JSON.stringify(defines);
 
-            expect(locations.length, label).toBeGreaterThan(0);
-            expect(new Set(locations).size, label).toBe(locations.length);
-            expect(locations.length + 1, label).toBeLessThanOrEqual(16);
-          }
+          expect(locations.length, label).toBeGreaterThan(0);
+          expect(new Set(locations).size, label).toBe(locations.length);
+          expect(locations.length + 1, label).toBeLessThanOrEqual(16);
         }
       }
     }
   });
 
-  it('keeps the coverage/grid lane and its consumers exclusive to Water', () => {
+  it('omits parasitic Water coverage/grid varyings and reconstructs NDC from clip position', () => {
     const source = readFileSync(resolve(import.meta.dirname, '..', shaderFiles[0]), 'utf8');
-    const ordinary = projectShaderConditionals(source, { WATER_WAVES_AVAILABLE: false }, 'all');
-    const water = projectShaderConditionals(source, { WATER_WAVES_AVAILABLE: true }, 'all');
+    const ordinary = projectShaderConditionals(source, {}, 'all');
 
     expect(ordinary).not.toContain('waterCoverageAndGridXZ');
     expect(ordinary).not.toMatch(/@location\(\d+\)\s+(ndc|worldPos)\s*:/u);
     expect(ordinary).toContain('standardFragmentNdc(in)');
     expect(ordinary).toContain('view.inverseViewProj * vec4<f32>(standardFragmentNdc(in), 1.0)');
-    expect(water).not.toMatch(/@location\(6\)\s+ndc\s*:/u);
-    expect(water).toContain('view.inverseViewProj * vec4<f32>(standardFragmentNdc(in), 1.0)');
-    expect(water).toContain('vec3<f32>(in.objectBasis1.zw, in.objectBasis2)');
-    expect(water).toContain('@location(1) worldNormal : vec4<f32>');
-    expect(water).toContain('in.worldNormal.w <= 0.0');
-    expect(water).toContain('@location(11) waterCoverageAndGridXZ : vec4<f32>');
-    expect(water).toContain(
-      'out.waterCoverageAndGridXZ = vec4<f32>(waterCoverageXZ, waterMeshVertex.gridXZ)',
-    );
-    expect(water).toContain(
-      'waterMeshCoverageContains(in.surfaceData.w, in.waterCoverageAndGridXZ.xy)',
-    );
-    expect(water).toContain('waterMeshWireColor(in.surfaceData.w, in.waterCoverageAndGridXZ.zw)');
+    expect(ordinary).toContain('vec3<f32>(in.objectBasis1.zw, in.objectBasis2)');
+    expect(ordinary).toContain('@location(1) worldNormal : vec4<f32>');
   });
 });

@@ -1,3 +1,15 @@
+import {
+  buildSsgiApplyWgsl,
+  buildSsgiTemporalWgsl,
+  buildSsgiTraceWgsl,
+} from '@forgeax/engine-shader';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import {
+  kernelMat4Ortho,
+  kernelMat4OrthoReverseZ,
+  kernelMat4Perspective,
+  kernelMat4PerspectiveStandard,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import type { KernelAssetApi } from '../contract.js';
 import { ok } from '../errors.js';
@@ -14,19 +26,7 @@ import {
   SSGI_GI_EXTRA_KEY,
   SSGI_TRACE_UNIFORM_FLOATS,
 } from '../pipeline/features/ssgi-feature.js';
-import {
-  buildSsgiApplyWgsl,
-  buildSsgiTemporalWgsl,
-  buildSsgiTraceWgsl,
-} from '../pipeline/features/ssgi-shaders.js';
-import {
-  kernelMat4Ortho,
-  kernelMat4OrthoReverseZ,
-  kernelMat4Perspective,
-  kernelMat4PerspectiveStandard,
-} from '../pipeline/math.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
-import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 function createStubAssetApi(): KernelAssetApi {
   let nextId = 1;

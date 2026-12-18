@@ -47,13 +47,23 @@ it('encodes unassociated color before premultiplication, including tone mapping 
   };
   // The frame handed to the host for presentation, as opposed to a capture's own readback.
   const presentedCenter = async () => {
-    const frame = THREE.readThreeFrame(renderer);
-    if (frame === undefined) throw new Error('Missing presented frame');
-    const observed = await frame.observe({ include: ['final-display'] });
-    if (!observed.ok) throw observed.error;
-    const display = observed.value.observations?.find((entry) => entry.domain === 'final-display');
-    if (display === undefined) throw new Error('Missing presented frame');
-    const bytes = toRgba8(decodeImage(display.bytes, display.metadata).unwrap()),
+    const directHost = Reflect.get(renderer, 'directHost') as
+      | {
+          readbackLastDisplay(): Promise<
+            { pixels: Uint8Array; width: number; height: number; format: string } | undefined
+          >;
+        }
+      | undefined;
+    const rb = await directHost?.readbackLastDisplay();
+    if (rb === undefined) throw new Error('Missing presented frame');
+    const bytes = toRgba8(
+        decodeImage(rb.pixels, {
+          width: rb.width,
+          height: rb.height,
+          format: rb.format as 'rgba8unorm' | 'bgra8unorm',
+          bytesPerRow: rb.width * 4,
+        }).unwrap(),
+      ),
       offset = (64 * SIZE + 64) * 4;
     return Array.from(bytes.subarray(offset, offset + 4));
   };

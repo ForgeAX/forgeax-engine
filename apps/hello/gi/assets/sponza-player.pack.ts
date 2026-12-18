@@ -108,8 +108,8 @@ function exposureForControls(automatic: boolean, ev: number): CameraExposure {
     kind: 'auto',
     adaptation: 'ue-eye-adaptation',
     fallback: 1,
-    compensationEv: 1 + compensationEv,
-    rangeEv: [-20, 10],
+    compensationEv,
+    rangeEv: [-20, 11],
     rates: [3, 1],
   };
 }

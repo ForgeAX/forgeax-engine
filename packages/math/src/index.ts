@@ -21,30 +21,25 @@ export type * from './types';
 
 // === namespace re-export ===
 //
-// Core 9 namespaces:
+// Core namespaces:
 //   - vector family vec2 / vec3 / vec4
 //   - matrix family mat3 / mat4
 //   - rotation quat / euler
 //   - color (sRGB↔linear + hex/CSS parse/format)
-//   - easing (scalar S-curve time remaps)
-//   - noise (Perlin noise, growable home for further variants)
+//   - 3D bounds & rays (box3 / sphere / frustum / ray / curve3)
+//   - halfFloat (f32↔f16 conversion)
 //   - rng (seeded sfc32 streams for deterministic procedural content)
 
-export * as box2 from './box2';
 export * as box3 from './box3';
-export * as circle2 from './circle2';
 export * as color from './color';
 export * as curve3 from './curve3';
-export * as easing from './easing';
 export * as euler from './euler';
 export * as halfFloat from './f32-to-f16-bytes';
 export * as frustum from './frustum';
 export * as mat3 from './mat3';
 export * as mat4 from './mat4';
-export * as noise from './noise';
 export * as quat from './quat';
 export * as ray from './ray';
-export * as ray2 from './ray2';
 export * as rng from './rng';
 export * as sphere from './sphere';
 export * as vec2 from './vec2';

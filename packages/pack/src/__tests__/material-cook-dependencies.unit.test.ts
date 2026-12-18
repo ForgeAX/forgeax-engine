@@ -6,21 +6,19 @@ import { NativeCookerRegistry } from '../native-cooker-registry.js';
 import { createRuntimePackPublication } from '../runtime-publication.js';
 
 describe('material cook dependency closure', () => {
-  it('keeps binary parent and texture GUIDs in the canonical catalog spelling', () => {
+  it('keeps binary texture and sampler GUIDs in the canonical catalog spelling', () => {
     const guid = '11111111-1111-4111-8111-111111111111';
     const parsed = Guid.parse(guid);
     if (!parsed.ok) throw parsed.error;
     expect(
       collectMaterialCookRefs({
-        parent: parsed.value,
         values: { baseColorTexture: { texture: parsed.value, sampler: parsed.value } },
       }),
-    ).toMatchObject({ parent: [guid], textures: [guid], samplers: [guid] });
+    ).toMatchObject({ parent: [], textures: [guid], samplers: [guid] });
   });
-  it('collects parent, texture, sampler, and module references', () => {
+  it('collects texture, sampler, and module references without parent inheritance', () => {
     expect(
       collectMaterialCookRefs({
-        parent: 'mat-parent' as unknown as AssetGuid,
         passes: [{ name: 'forward', program: { module: 'module/pbr' } }],
         values: {
           baseColor: {
@@ -30,7 +28,7 @@ describe('material cook dependency closure', () => {
         },
       }),
     ).toEqual({
-      parent: ['mat-parent'],
+      parent: [],
       textures: ['texture/albedo'],
       samplers: ['sampler/linear'],
       modules: ['module/pbr'],

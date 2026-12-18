@@ -113,7 +113,7 @@ for (const probe of probes) {
     probe === 'verify-engine-plugin-boundary.mjs'
       ? 'plugin'
       : probe === 'verify-game3d-workspace.mjs'
-        ? 'game3d'
+        ? 'game3d-workspace'
         : probe === 'verify-workspace-experience.mjs'
           ? 'workspace'
           : probe === 'verify-resource-preview-lifecycle.mjs'
@@ -160,6 +160,7 @@ const shards = [
   ['game3d'],
   ['plugin', 'workspace', 'lifecycle', 'diagnostic-pack-save', 'diagnostic-gpu-array'],
   ['diagnostic-pages', 'modeling'],
+  ['game3d-workspace'],
 ];
 if (process.argv.includes('--list-shards')) {
   console.log(JSON.stringify(shards.map((_, index) => index)));
@@ -186,7 +187,8 @@ const selected = steps.filter(([owner]) => {
   return (
     group === undefined ||
     owner === group ||
-    (group === 'workspace' && owner === 'workspace-resources')
+    (group === 'workspace' && owner === 'workspace-resources') ||
+    (group === 'game3d' && owner === 'game3d-workspace')
   );
 });
 if (shard !== undefined) {
@@ -197,7 +199,7 @@ if (process.argv.includes('--dry-run')) {
   console.log(JSON.stringify(selected));
   process.exit(0);
 }
-const cacheOwners = new Set(['game3d', 'plugin', 'workspace']);
+const cacheOwners = new Set(['game3d', 'game3d-workspace', 'plugin', 'workspace']);
 const sharedJobCache =
   candidate && shard === 1 ? process.env.FORGEAX_VIEW_JOB_BUILD_CACHE : undefined;
 const localCache =

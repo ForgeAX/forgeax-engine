@@ -1,10 +1,75 @@
 import { posix } from 'node:path';
-import { toMaterialAsset } from '@forgeax/engine-gltf';
-import { type AssetError, type MaterialAsset, ok, type Result } from '@forgeax/engine-types';
+import {
+  type AssetError,
+  type MaterialAsset,
+  type MaterialPass,
+  ok,
+  type RenderQueue,
+  type Result,
+  STANDARD_SURFACE_PARAM_SCHEMA,
+  standardMaterialParameters,
+} from '@forgeax/engine-types';
 import { Color, SRGBColorSpace } from 'three';
 import { MTLLoader } from 'three/addons/loaders/MTLLoader.js';
 import { formatFailure, type ImportedMesh } from './geometry';
 import { parseObj } from './svg';
+
+const STRAIGHT_ALPHA_BLEND = {
+  color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+} as const;
+
+function buildObjMaterialAsset(input: {
+  readonly baseColorFactor: readonly [number, number, number, number];
+  readonly metallicFactor: number;
+  readonly roughnessFactor: number;
+  readonly emissiveFactor: readonly [number, number, number];
+  readonly blend: boolean;
+  readonly textureSlots: readonly string[];
+}): MaterialAsset {
+  const names = new Set(STANDARD_SURFACE_PARAM_SCHEMA.map((entry) => entry.name));
+  for (const slot of input.textureSlots) names.add(slot);
+  const values: Record<string, unknown> = {
+    baseColor: input.baseColorFactor,
+    metallic: input.metallicFactor,
+    roughness: input.roughnessFactor,
+    emissive: input.emissiveFactor,
+    emissiveIntensity: 1,
+  };
+  for (const slot of input.textureSlots) values[slot] = { texture: 0 };
+
+  const forwardPass: MaterialPass = {
+    name: 'Forward',
+    program: { module: 'forgeax::default-standard-pbr' },
+    renderState: {
+      tags: { LightMode: 'Forward' },
+      queue: (input.blend ? 3000 : 2000) as RenderQueue,
+      ...(input.blend ? { blend: STRAIGHT_ALPHA_BLEND, depthWriteEnabled: false } : {}),
+    },
+  };
+  const passes: [MaterialPass, ...MaterialPass[]] = [forwardPass];
+  if (!input.blend) {
+    passes.push({
+      ...forwardPass,
+      name: 'Deferred',
+      program: { module: 'forgeax::default-standard-pbr', fragmentEntry: 'fs_gbuffer' },
+      renderState: { ...forwardPass.renderState, tags: { LightMode: 'Deferred' } },
+    });
+  }
+  passes.push({
+    name: 'ShadowCaster',
+    program: { module: 'forgeax::default-shadow-caster', fragmentEntry: 'fs_shadow' },
+    renderState: { tags: { LightMode: 'ShadowCaster' } },
+  });
+
+  return {
+    kind: 'material',
+    colorSpace: 'linear',
+    passes,
+    parameters: standardMaterialParameters(names),
+    values: values as NonNullable<MaterialAsset['values']>,
+  };
+}
 
 export interface ObjTextureSource {
   readonly sourceKey: string;
@@ -159,14 +224,13 @@ export async function parseObjPackage(
           });
           slots[slot] = 0;
         }
-        const material = toMaterialAsset({
-          name,
+        const material = buildObjMaterialAsset({
           baseColorFactor: [...diffuse, opacity],
           metallicFactor: metallic,
           roughnessFactor: roughness,
           emissiveFactor: emissive,
-          ...(opacity < 1 ? { alphaMode: 'BLEND' as const } : {}),
-          ...slots,
+          blend: opacity < 1,
+          textureSlots: Object.keys(slots),
         });
         materials.set(name, {
           sourceKey: materialSourceKey(name),

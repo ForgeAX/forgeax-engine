@@ -85,15 +85,6 @@ const retryPatterns = Object.freeze({
     // deadline before any frame work starts; retry only that exact probe and
     // handshake phase so real startup regressions remain red.
     /packages\/app\/__tests__\/worker-resize\.browser\.test\.ts[\s\S]*app-execution-deadline-exceeded:[\s\S]*phase=handshake\b/,
-    // The browser-to-Node WebSocket contract crosses the Vitest command
-    // boundary. Retry only its one observed close-event timeout; a different
-    // WebSocket test, event, or assertion remains a hard failure.
-    /packages\/net\/src\/websocket\/__tests__\/endpoint-contract\.browser\.test\.ts[\s\S]*emits peer-disconnected event on close[\s\S]*Timed out waiting for 1 peer-disconnected event\(s\)/,
-    // The connector replacement contract crosses the same browser command
-    // boundary, and a contended headed runner can delay its listener close
-    // event past the bounded poll window. Retry only this exact replacement
-    // case; a different connector assertion remains a hard failure.
-    /packages\/net\/src\/websocket\/__tests__\/connector-contract\.browser\.test\.ts[\s\S]*delivers ordered bytes and exposes a new PeerId after replacement[\s\S]*Timed out waiting for listener peer-disconnected event/,
   ],
   'vitest-dawn': [
     // A loaded native Dawn runner can terminate one Vitest worker after the

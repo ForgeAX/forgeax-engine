@@ -22,14 +22,7 @@ describe('material derived built-in integration contract', () => {
       expect(source).not.toContain('forgeax_urp');
     }
 
-    const sprite = readFileSync(resolve(import.meta.dirname, '../sprite.wgsl'), 'utf8');
-    expect(sprite).toContain('evaluateStandardClusterLights');
-    expect(sprite).toContain('CLUSTER_FORWARD_AVAILABLE');
-    expect(sprite).toContain('ndc, pixel, viewZ, worldPos');
-    expect(sprite).not.toContain('forgeax_hdrp');
-    expect(sprite).not.toContain('forgeax_urp');
-
-    for (const source of [...sources, sprite]) {
+    for (const source of sources) {
       expect(source).not.toMatch(/in\.clip\.xy\s*\/\s*in\.clip\.w/);
     }
   });

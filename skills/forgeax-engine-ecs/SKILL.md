@@ -49,9 +49,9 @@ access, and Commands directly. Do not query Context inside systems or register p
 
 ## Saved paths and distance following
 
-Install `pathPlugin()` from `@forgeax/engine/navigation/path` in the World realm. Author `Path` and `PathFollower` in an ordinary keyed SceneAsset and deliver it through Pack/GUID. `FixedUpdate` advances signed world-unit distance before Scene propagation. For physics entities choose desired motion, add `DesiredPathPose`, and consume it in the existing motor.
+Install `pathPlugin()` from `@forgeax/engine/scene/path` in the World realm. Author `Path` and `PathFollower` in an ordinary keyed SceneAsset and deliver it through Pack/GUID. `FixedUpdate` advances signed world-unit distance before Scene propagation. For physics entities choose desired motion, add `DesiredPathPose`, and consume it in the existing motor.
 
-Use [`packages/navigation/src/path/README.md`](../../packages/navigation/src/path/README.md) for axes, scale, reimport and closed error recovery.
+Use [Scene contract](../../packages/scene/README.md) for axes, scale, reimport and closed error recovery.
 
 ## Curve-driven joint chains
 

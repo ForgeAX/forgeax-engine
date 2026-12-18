@@ -125,8 +125,7 @@ policy changes. It uses the same group admission, paired callback, rollback,
 fixed-step publication and cancellation owner as geometry replacements. Shape
 revisions, constraints and body entities remain unchanged; copied, foreign or
 replaced receipts are stale. A cancelled or refused policy never retires accepted
-colliders. See the [physics contract](../physics/README.md#derived-shape-candidates-3d)
-and real postshot producer evidence.
+colliders. See the [physics contract](../physics/README.md#derived-shape-candidates-3d).
 
 `getDerivedPublication` returns the existing immutable publication, including its
 frozen shape ID array. Repeated reads retain identity until a new fixed-step
@@ -163,9 +162,6 @@ recomputes tight extrema. Shared spatial pairing uses the changed cells against 
 target's complete old/new support, including two roots edited at different places.
 Collider descriptors choose ordinary Shape or an explicit shared geometry/scale;
 there is no parallel JS Shape cache for managed collision roots.
-
-Regional Terrain measurements include the
-remaining ray/cell lookup overhead and the measured complete native contact step.
 
 A successful geometry commit can replace ordinary ECS colliders. The backend
 consumes those changes through its existing incremental projection before the
@@ -232,8 +228,7 @@ Character push queries retain each collider's manifolds together with its body
 and world pose before querying another collider. Composite/voxel dispatchers may
 replace the scratch manifold vector, so its length is not an append cursor.
 Impulse points and normals include the manifold's subshape frame. Empty manifolds
-apply no impulse. The multiple-collider regression
-retains the published-WASM panic and checks pushing plus local-origin invariance.
+apply no impulse.
 
 Changed physics rows are decoded once per synchronization and that same descriptor
 is reconciled and retained. Pose-only edits keep primitive collision dimensions

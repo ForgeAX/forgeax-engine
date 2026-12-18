@@ -332,25 +332,4 @@ describe('rig.phaseClaims checks every moving part', () => {
     const claims = r.phaseClaims(path, { voxel: VOXEL, phases: [{ id: 'turn', u: [0, 1] }] });
     expect(conflicts(claims)).toEqual([]);
   });
-
-  it('exports staggered windows from choreograph', () => {
-    const r = bars([0, 90]);
-    const c = r.choreograph({
-      phases: [
-        {
-          id: 'lead',
-          from: { hinge0: 0, hinge1: 0 },
-          to: { hinge0: 90, hinge1: 90 },
-          beat: { span: [0.5, 1.5] },
-        },
-      ],
-      duration: 3,
-      stagger: [{ joints: ['hinge1'], offset: 0.5 }],
-    });
-    if (!c.ok) throw c.error;
-    // The staggered joint moves until 2.0 s, past the nominal span.
-    expect(c.value.spans).toEqual([
-      { id: 'lead', u: [0.5 / 3, 2 / 3], joints: ['hinge0', 'hinge1'] },
-    ]);
-  });
 });

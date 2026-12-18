@@ -9,8 +9,10 @@ import {
 } from '@forgeax/engine-assets-runtime/internal';
 import { Disabled, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { observeStateChanges } from '@forgeax/engine-ecs/projection';
-import type { RapierPhysicsWorld3D } from '@forgeax/engine-physics-rapier3d';
-import { meshSourceComponents, type StagedMeshSourceStatus } from '@forgeax/engine-render/internal';
+import {
+  meshSourceComponents,
+  type StagedMeshSourceStatus,
+} from '@forgeax/engine-runtime/internal/publication';
 import { GlobalTransform, worldApplyMountOverride } from '@forgeax/engine-scene';
 import {
   createSceneRetirement,
@@ -142,7 +144,7 @@ export function createLevelCandidate(options: {
   readonly assets: AssetRegistry;
   readonly scene: AssetHandle<'scene'>;
   readonly render?: CandidateRenderHost;
-  readonly physics?: RapierPhysicsWorld3D;
+  readonly physics?: unknown;
   readonly stopped?: () => boolean;
 }): LevelCandidate {
   const { world, assets, scene, render } = options;

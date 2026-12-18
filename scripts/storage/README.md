@@ -8,8 +8,8 @@ source beneath it, even when the demo never loads most of that catalogue.
 | Data | Existing owner / reclamation rule |
 |---|---|
 | Demo `dist/` | Rebuild with `pnpm build:app <app-path>`. CI's `--retain-artifact-only` mode retains the roster's required closure; a distributable build still needs its full authored closure. |
-| Worktrees | Use `bun fx worktree` for shallow/reference asset initialization. Both bootstrap and ordinary `pnpm install` mount the primary Harness. Remove only clean, idle, merged worktrees through their actual Git owner. |
-| Harness evidence | Preserve paths, readable bytes and receipts. Hydrate LFS only for required paths; do not fetch all captures by default. |
+| Worktrees | Use `bun fx worktree` for shallow/reference asset initialization. Remove only clean, idle, merged worktrees through their actual Git owner. |
+| External evidence | Preserve paths, readable bytes and receipts outside the source checkout. Hydrate LFS only for required paths; do not fetch all captures by default. |
 | DDC / build caches | Disposable producer outputs; remove only exact idle targets and rebuild from source. |
 | Git objects | Preserve all published and unpublished refs. Inspect `git count-objects -vH`; an abandoned `tmp_pack_*` is distinct from a live object pack. |
 
@@ -17,16 +17,6 @@ Both repository and CI shared-input producers retain only `shaders/manifest.json
 It contains every source, variant and binding used by their consumers. The
 compiler's standalone WGSL/GLSL/bindings sidecars stay outside this shared
 publication; direct Vite builds can still emit their own diagnostic files.
-
-Harness mounting has one owner in `scripts/lib/shared-harness.mjs`. A linked
-Engine worktree uses its native Git common directory to find the primary clone;
-ordinary installation mounts the shared store and does not fetch or modify an
-existing owner. When the primary clone is absent, it initializes that owner once
-before mounting; linked worktrees never fall back to an independent clone. Native
-gate. A primary checkout without Harness still creates the shallow floating
-clone, and explicit CI sparse-docs mode stays scoped to its requested files.
-Existing independent clones are rejected without touching their data; consolidate
-them through a separate ownership and reachability check before installation.
 
 ## Preserve evidence with filesystem compression
 
@@ -36,8 +26,10 @@ need no decompression step. This does not shrink a Git blob or an uploaded artif
 
 ```sh
 # Read-only scan of an exact evidence directory.
+python3 scripts/storage/compress-evidence.py /path/to/evidence-reports
 
 # Compress verified, idle files older than 24 hours; write a JSONL receipt.
+python3 scripts/storage/compress-evidence.py /path/to/evidence-reports --apply > compression.jsonl
 
 python3 -m unittest discover -s scripts/storage -p 'test_*.py' -v
 ```

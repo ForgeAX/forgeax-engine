@@ -11,6 +11,7 @@ import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 import {
   type BindingSetBuilder,
   type BindingSetId,
+  CLOUD_SHADOW_SPATIAL_PASSES,
   type KernelAssetApi,
   type KernelColorTargetDesc,
   type KernelError,
@@ -27,13 +28,13 @@ import {
   type Result,
   type SamplerId,
   type ShaderProgramId,
+  SkyPass,
   TEXTURE_FORMAT_RGBA16_FLOAT,
   TEXTURE_FORMAT_RGBA32_FLOAT,
   type TemporalHistoryPool,
   type TemporalHistorySlot,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
-import { CLOUD_SHADOW_SPATIAL_PASSES, SkyPass } from '../record/gpu-pass-timing/sky-pass-names';
 import {
   CLOUD_FRAME,
   CLOUD_FRAME_MATERIAL_VEC4S,
@@ -110,18 +111,19 @@ export function buildCloudDepthMinMaxHalfWgsl(msaaDepth: boolean): string {
     : `    let z = textureLoad(opaqueDepth, source_pixel(base, tap, last), 0);
     farZ = min(farZ, z);
     nearZ = max(nearZ, z);`;
-  return RENDER_WGSL_ASSETS['cloud__kernel_feature/001']
+  return RENDER_WGSL_ASSETS['cloud/kernel/source-pixel']
     .replaceAll('__FX_RTPL_0__', String(depthType))
     .replaceAll('__FX_RTPL_1__', String(dimsExpr))
     .replaceAll('__FX_RTPL_2__', String(sampleBody));
 }
 
 /** Quarter-res Reverse-Z scene depth min/max reduction shader (`(farZ = minZ, nearZ = maxZ)`). */
-export const CLOUD_DEPTH_MINMAX_QUARTER_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_feature/002'];
+export const CLOUD_DEPTH_MINMAX_QUARTER_WGSL =
+  RENDER_WGSL_ASSETS['cloud/kernel/depth-minmax-quarter'];
 
-const CLOUD_TRACE_EXTRA_BINDINGS_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_feature/003'];
+const CLOUD_TRACE_EXTRA_BINDINGS_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/trace-extra-bindings'];
 
-const CLOUD_PROBE_ATMO_BINDINGS_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_feature/004'];
+const CLOUD_PROBE_ATMO_BINDINGS_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/probe-atmo-bindings'];
 
 const TRACE_4X4_LOOP_PATTERN =
   /var range = vec2f\(CLOUD_UNTRACED_DEPTH_METERS, 0\.0\);[\s\S]*?range = vec2f\(min\(range\.x, meters\), max\(range\.y, meters\)\);\s*\}\s*\}/;
@@ -143,6 +145,7 @@ function buildCloudTraceEnhancedWgsl(
       't_shadow_map, t_pattern, t_pattern)',
       't_shadow_map, t_atmo_transmittance, t_atmo_distant_sky)',
     )
+    .replace('sample, t_pattern, t_pattern)', 'sample, t_atmo_transmittance, t_atmo_distant_sky)')
     .replace(
       TRACE_4X4_LOOP_PATTERN,
       `let mm_dims = vec2i(textureDimensions(t_depth_minmax, 0));
@@ -167,7 +170,8 @@ function buildCloudProbeEnhancedWgsl(
     .replace(
       't_shadow_map, t_pattern, t_pattern)',
       't_shadow_map, t_atmo_transmittance, t_atmo_distant_sky)',
-    );
+    )
+    .replace('sample, t_pattern, t_pattern)', 'sample, t_atmo_transmittance, t_atmo_distant_sky)');
 }
 
 /** Derives transport-only in-place resolve WGSL (no `t_color` read, premultiplied transmittance blend). */
@@ -187,8 +191,8 @@ export function buildCloudComposeInPlaceWgsl(msaaDepth: boolean): string {
       'return vec4f(vec3f(select(0.0, 1.0, 1.0 - transport.a > 0.05)), 0.0);',
     )
     .replace(
-      'return vec4f(max(cloud_compose_transport(background.rgb, transport), vec3f(0.0)), background.a);',
-      'return vec4f(max(transport.rgb, vec3f(0.0)), clamp(transport.a, 0.0, 1.0));',
+      'return vec4f(max(cloud_compose_transport(background.rgb, vec4f(transport.rgb * cloud_pre_exp, transport.a)), vec3f(0.0)), background.a);',
+      'return vec4f(max(transport.rgb * cloud_pre_exp, vec3f(0.0)), clamp(transport.a, 0.0, 1.0));',
     );
 }
 
@@ -740,6 +744,57 @@ export function createCloudKernelFeature(
     writeVec(CLOUD_FRAME.atmosphereGeometry, atmosphereHeightKm, 0, 0, 0);
   };
 
+  const writeFogUniform = (
+    frame: KernelStandardPipelineFrame,
+    atmoState?: CloudAtmosphereFrameState | undefined,
+  ): void => {
+    const aerialFadeEnabled =
+      atmoState?.hasTransmittance === true && atmoState?.hasDistantSky === true ? 1 : 0;
+    const fog = frame.fog;
+    if (fog === undefined || fog.mode === 'none') {
+      writeVec(CLOUD_FRAME.fogColorDensity, 0, 0, 0, 0);
+      writeVec(CLOUD_FRAME.fogHeightOpacity, 0, 0, aerialFadeEnabled, 0);
+      return;
+    }
+    const maxOp = fog.maxOpacity ?? 1;
+    if (fog.mode === 'linear') {
+      writeVec(
+        CLOUD_FRAME.fogColorDensity,
+        fog.color[0],
+        fog.color[1],
+        fog.color[2],
+        fog.far ?? 100,
+      );
+      writeVec(CLOUD_FRAME.fogHeightOpacity, fog.near ?? 1, -maxOp, aerialFadeEnabled, 1);
+      return;
+    }
+    if (fog.mode === 'exp2') {
+      writeVec(
+        CLOUD_FRAME.fogColorDensity,
+        fog.color[0],
+        fog.color[1],
+        fog.color[2],
+        -(fog.density ?? 0),
+      );
+      writeVec(CLOUD_FRAME.fogHeightOpacity, 0, maxOp, aerialFadeEnabled, 1);
+      return;
+    }
+    const falloff = fog.heightFalloff ?? 0;
+    const pvt = frame.camera.preViewTranslation;
+    const heightShift =
+      pvt !== undefined && falloff !== 0
+        ? Math.exp(Math.max(-60, Math.min(60, falloff * pvt[1])))
+        : 1;
+    writeVec(
+      CLOUD_FRAME.fogColorDensity,
+      fog.color[0],
+      fog.color[1],
+      fog.color[2],
+      (fog.density ?? 0) * heightShift,
+    );
+    writeVec(CLOUD_FRAME.fogHeightOpacity, falloff, maxOp, aerialFadeEnabled, 1);
+  };
+
   /** Fills the frame uniform from the layer and this view. */
   const fillFrame = (
     frame: KernelStandardPipelineFrame,
@@ -813,7 +868,11 @@ export function createCloudKernelFeature(
       current.stopTransmittance,
       current.viewBlueNoise ? 1 : 0,
     );
-    writeVec(CLOUD_FRAME.phase, current.phase[0], current.phase[1], current.phase[2], 0);
+    const cloudPreExp =
+      frame.preExposure !== undefined && Number.isFinite(frame.preExposure) && frame.preExposure > 0
+        ? frame.preExposure
+        : 1.0;
+    writeVec(CLOUD_FRAME.phase, current.phase[0], current.phase[1], current.phase[2], cloudPreExp);
     writeVec(
       CLOUD_FRAME.multipleScattering,
       current.multipleScattering[0],
@@ -839,6 +898,7 @@ export function createCloudKernelFeature(
     const toLight = normalize3(current.directionToLight);
     writeShadowMapUniform(camera.position, toLight);
     writeLightingUniform(current, toLight, atmoState);
+    writeFogUniform(frame, atmoState);
   };
 
   const bindMedium = (

@@ -17,17 +17,17 @@ beforeAll(async () => {
 function worldDirection(face: number, x: number, y: number): Direction {
   switch (face) {
     case 0:
-      return [1, -y, -x];
+      return [1, y, -x];
     case 1:
-      return [-1, -y, x];
+      return [-1, y, x];
     case 2:
-      return [x, -1, -y];
+      return [x, 1, -y];
     case 3:
-      return [x, 1, y];
+      return [x, -1, y];
     case 4:
-      return [x, -y, 1];
+      return [x, y, 1];
     default:
-      return [-x, -y, -1];
+      return [-x, y, -1];
   }
 }
 
@@ -57,11 +57,15 @@ describe('analytic cubemap world-direction convention', () => {
     }
   });
 
-  it('pins the corrected Y faces and applies the same convention to IBL', () => {
+  it('pins the standard WebGPU Y-up faces and applies the same convention to IBL', () => {
     for (const source of [cubeSource, iblSource]) {
-      expect(source).toContain('case 2u: { output.direction = vec3<f32>(x, -1.0, -y); }');
-      expect(source).toContain('case 3u: { output.direction = vec3<f32>(x, 1.0, y); }');
+      expect(source).toContain('case 0u: { output.direction = vec3<f32>(1.0, y, -x); }');
+      expect(source).toContain('case 1u: { output.direction = vec3<f32>(-1.0, y, x); }');
+      expect(source).toContain('case 2u: { output.direction = vec3<f32>(x, 1.0, -y); }');
+      expect(source).toContain('case 3u: { output.direction = vec3<f32>(x, -1.0, y); }');
+      expect(source).toContain('case 4u: { output.direction = vec3<f32>(x, y, 1.0); }');
+      expect(source).toContain('default: { output.direction = vec3<f32>(-x, y, -1.0); }');
     }
-    expect(iblSource).toContain('-sampleDirection.y');
+    expect(iblSource).not.toContain('-sampleDirection.y');
   });
 });

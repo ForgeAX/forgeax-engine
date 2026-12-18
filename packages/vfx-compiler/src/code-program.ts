@@ -949,31 +949,6 @@ ${RIBBON_COMMON_WORDS}
   forgeax_vfx_billboard_instances[base + 11u] = f32(segment) / f32(segmentCount);
 ${materialWrites(12, options?.maxLanes)}
 }
-
-@compute @workgroup_size(256)
-fn forgeax_vfx_beam_main(@builtin(global_invocation_id) invocation: vec3<u32>) {
-  let rank = invocation.x;
-  if (rank == 0u) { forgeax_vfx_write_draw_geometry(6u, 0u); }
-  let count = min(atomicLoad(&forgeax_vfx_counters.aliveCount), forgeax_vfx_runtime.topology.z);
-  if (rank == 0u) {
-    forgeax_vfx_indirect[forgeax_vfx_runtime.topology.x].instanceCount = count;
-  }
-  if (rank >= count) { return; }
-  let particleIndex = forgeax_vfx_alive_indices[rank];
-  let materialLanes = u32(max(0.0, forgeax_vfx_runtime.billboard.w));
-  let base = rank * (12u + materialLanes * 4u);
-  let worldStart = forgeax_vfx_world_position(forgeax_vfx_renderer_position(particleIndex));
-  let worldEndpoint = forgeax_vfx_world_position(
-    forgeax_vfx_renderer_position(particleIndex) +
-      forgeax_vfx_renderer_endpoint(particleIndex) * forgeax_vfx_particles[particleIndex].lifetime,
-  );
-  let start = forgeax_vfx_project(worldStart);
-  let endpoint = forgeax_vfx_project(worldEndpoint);
-${RIBBON_COMMON_WORDS}
-  forgeax_vfx_billboard_instances[base + 10u] = forgeax_vfx_renderer_width(particleIndex);
-  forgeax_vfx_billboard_instances[base + 11u] = 0.0;
-${materialWrites(12, options?.maxLanes)}
-}
 `;
 }
 
@@ -1080,7 +1055,6 @@ type ExecutedParticleRendererSemantic = Extract<
   | 'scale'
   | 'width'
   | 'taper'
-  | 'endpoint'
 >;
 
 const PARTICLE_RENDERER_ACCESSOR_TYPES: Readonly<Record<ExecutedParticleRendererSemantic, string>> =
@@ -1097,7 +1071,6 @@ const PARTICLE_RENDERER_ACCESSOR_TYPES: Readonly<Record<ExecutedParticleRenderer
     visibility: 'bool',
     width: 'f32',
     taper: 'f32',
-    endpoint: 'vec3<f32>',
   };
 
 const RENDERER_ATTRIBUTE_DEFAULTS: Partial<Record<ExecutedParticleRendererSemantic, string>> = {
@@ -1107,7 +1080,6 @@ const RENDERER_ATTRIBUTE_DEFAULTS: Partial<Record<ExecutedParticleRendererSemant
   taper: '1.0',
   position: 'vec3<f32>(0.0)',
   scale: 'vec3<f32>(0.0)',
-  endpoint: 'vec3<f32>(0.0)',
   color: 'vec4<f32>(0.0)',
   orientation: 'vec4<f32>(0.0)',
   size: 'vec2<f32>(0.0)',
@@ -2146,7 +2118,6 @@ async function compileEmitterV3(
           'forgeax_vfx_trail_history_main',
           'forgeax_vfx_trail_offsets_main',
           'forgeax_vfx_trail_main',
-          'forgeax_vfx_beam_main',
           ...(emitter.waterGridEmission === undefined
             ? []
             : [

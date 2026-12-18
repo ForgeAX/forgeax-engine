@@ -55,8 +55,6 @@ const assetErrorHints = {
     'use meshFromInterleaved (packages/runtime/src/geometry/box.ts) or expand vertices buffer to canonical 12F layout (position vec3 + normal vec3 + uv vec2 + tangent vec4)',
   'material-shader-ref-broken':
     'the materialShader identifier (path or GUID) resolves to no registered shader; check ShaderRegistry for path identifiers or AssetRegistry for GUID sub-assets',
-  'material-circular-inheritance':
-    'circular parent chain detected; inspect parent handles — use err.detail.cycle to see the full path (e.g. "A -> B -> A")',
   'loader-not-registered':
     'no loader registered for this asset kind; register it via engine.assets.loaders.register(loader) (the loader carries its own kind); err.detail.registeredKinds lists the kinds currently wired',
   'asset-not-imported':
@@ -75,10 +73,6 @@ const assetErrorHints = {
     'MeshAsset submesh materialSlot must index MeshAsset.materialSlots; re-cook the mesh and inspect the offending submesh/slot topology',
   'mesh-submesh-index-range-out-of-bounds':
     'submesh indexOffset + indexCount exceeds the parent mesh index buffer length; check submesh index range bounds against MeshAsset.indices and MeshAsset.vertices; err.detail carries submeshIndex, indexOffset, indexCount, indexBufferLength, and meshAssetGuid',
-  'tileset-region-index-out-of-range':
-    'a TilesetAsset.regions[] rectangle escapes the atlas extent OR a TilesetAsset.tiles[].regionIndex points past TilesetAsset.regions.length; check regions[i] (x + width <= atlasWidth, y + height <= atlasHeight) and tiles[i].regionIndex in [0, regions.length); err.detail carries tilesetGuid, tileId, regionIndex, regionCount',
-  'tileset-tile-entry-malformed':
-    'a TilesetTileEntry optional field is out of range (widthCells / heightCells in (0, 64], pivotX / pivotY in [0, 1], collider rect/polygon in normalized [0,1]^2 with rect.length === 4 and polygon.points.length >= 3) OR a top-level field is out of range (atlases.length >= 1, region.atlasIndex in [0, atlases.length)); engine fail-fast at register-time. read err.detail.field (closed enum) + err.detail.scope (tile-entry | tileset-asset) + err.detail.tileEntryIndex to locate the offending entry; switch (err.detail.field) covers the 7 variants exhaustively without default',
   'asset-invalidated':
     'The asset was invalidated during load; call load(guid, kind) again to retry with a fresh fetch',
   'mesh-bin-contract-violation':
@@ -130,33 +124,6 @@ export interface AssetMaterialShaderRefBrokenDetail {
   readonly materialAssetGuid: string;
   readonly missingShaderId: string;
   readonly materialShaderPath?: string;
-}
-
-/** Detail for `tileset-region-index-out-of-range`. */
-export interface AssetTilesetRegionIndexOutOfRangeDetail {
-  readonly code: 'tileset-region-index-out-of-range';
-  readonly tilesetGuid: string;
-  readonly tileId: number;
-  readonly regionIndex: number;
-  readonly regionCount: number;
-}
-
-/** Detail for `tileset-tile-entry-malformed`. */
-export interface AssetTilesetTileEntryMalformedDetail {
-  readonly code: 'tileset-tile-entry-malformed';
-  readonly field:
-    | 'widthCells'
-    | 'heightCells'
-    | 'pivotX'
-    | 'pivotY'
-    | 'collider'
-    | 'atlases'
-    | 'atlasIndex';
-  readonly scope?: 'tileset-asset' | 'tile-entry';
-  readonly tileEntryIndex?: number;
-  readonly tilesetGuid: string;
-  readonly expected?: string;
-  readonly hint?: string;
 }
 
 /** Detail for `mesh-bin-contract-violation`. */
@@ -221,8 +188,6 @@ export type AssetErrorDetail =
     }
   | import('./asset.js').AssetCodecFailureDetail
   | AssetMaterialShaderRefBrokenDetail
-  | AssetTilesetRegionIndexOutOfRangeDetail
-  | AssetTilesetTileEntryMalformedDetail
   | AssetMeshBinContractViolationDetail
   | VertexAttributePackDetail
   | { readonly field: string; readonly got: unknown }
@@ -262,7 +227,6 @@ export type AssetErrorDetail =
   | { readonly paramName: string; readonly expectedType: string; readonly got: unknown }
   | { readonly paramName: string; readonly got: unknown }
   | { readonly missingParams: readonly string[] }
-  | { readonly cycle: string }
   | {
       readonly localId: number;
       readonly component: string;

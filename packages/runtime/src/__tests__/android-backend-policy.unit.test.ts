@@ -132,7 +132,13 @@ describe('Android dual-policy backend selection', () => {
     });
 
     // Known-broken Vulkan families fail even under permissive.
-    for (const bad of ['PowerVR Rogue GE8320', 'Mali-T880', 'Adreno (TM) 540', 'SwiftShader']) {
+    for (const bad of [
+      'PowerVR Rogue GE8320',
+      'Mali-T880',
+      'Adreno (TM) 540',
+      'Adreno (TM) 613',
+      'SwiftShader',
+    ]) {
       expect(
         evaluateAndroidWebGpuPolicy(
           'permissive',

@@ -51,6 +51,7 @@ import type {
   KernelGraphReadbackPassDesc,
   KernelGraphResourceInfo,
   KernelGraphResourceOrigin,
+  KernelGraphSurfaceCachePreparePassDesc,
   KernelGraphTextureDesc,
   KernelGraphTextureHandle,
   KernelGraphTextureRef,
@@ -82,6 +83,7 @@ export function createPipelineTargets(init: {
   const extras: Record<string, KernelGraphTextureHandle> = { ...(init.extras ?? {}) };
   const extraBuffers: Record<string, KernelGraphBufferHandle> = {};
   const extraBufferResolvers: Record<string, () => BufferId> = {};
+  const extraMeta: Record<string, unknown> = {};
   const targets: MutableKernelPipelineTargets = {
     sceneColor: init.sceneColor,
     ...(init.hdrFormat === undefined ? {} : { hdrFormat: init.hdrFormat }),
@@ -100,6 +102,7 @@ export function createPipelineTargets(init: {
     extras,
     extraBuffers,
     extraBufferResolvers,
+    extraMeta,
     setCurrentColor(next: KernelGraphTextureHandle) {
       targets.currentColor = next;
     },
@@ -109,6 +112,9 @@ export function createPipelineTargets(init: {
     setExtraBuffer(name: string, handle: KernelGraphBufferHandle, resolveId?: () => BufferId) {
       extraBuffers[name] = handle;
       if (resolveId !== undefined) extraBufferResolvers[name] = resolveId;
+    },
+    setExtraMeta(name: string, value: unknown) {
+      extraMeta[name] = value;
     },
   };
   return targets;
@@ -237,6 +243,11 @@ type DeclaredPass<Frame> =
       readonly kind: 'native-ui';
       readonly name: string;
       readonly desc: KernelGraphNativeUiPassDesc;
+    }
+  | {
+      readonly kind: 'surface-cache-prepare';
+      readonly name: string;
+      readonly desc: KernelGraphSurfaceCachePreparePassDesc<Frame>;
     }
   | {
       readonly kind: 'copy-buffer';
@@ -711,6 +722,16 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     return ok(undefined);
   }
 
+  addSurfaceCachePreparePass(
+    name: string,
+    desc: KernelGraphSurfaceCachePreparePassDesc<Frame>,
+  ): Result<void, KernelError> {
+    const check = this.registerPassName(name);
+    if (!check.ok) return check;
+    this.passes.push({ kind: 'surface-cache-prepare', name, desc });
+    return ok(undefined);
+  }
+
   addCopyBufferPass(
     name: string,
     desc: KernelGraphCopyBufferPassDesc<Frame>,
@@ -872,6 +893,8 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
         return this.analyzeMipGenPass(pass.name, pass.target, index, tracking, passNames, deps);
       case 'readback':
         return this.analyzeReadbackPass(pass.name, pass.desc, index, tracking, passNames, deps);
+      case 'surface-cache-prepare':
+        return ok(undefined);
       case 'native-ui': {
         const { backdrop, output, background } = pass.desc;
         const inputTrack = tracking[backdrop.id] as TextureTracking;
@@ -1473,6 +1496,9 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     }
     if (p.kind === 'native-ui') {
       return { kind: 'native-ui', name: p.name, desc: p.desc };
+    }
+    if (p.kind === 'surface-cache-prepare') {
+      return { kind: 'surface-cache-prepare', name: p.name, desc: p.desc };
     }
     if (p.kind === 'copy-buffer') {
       return { kind: 'copy-buffer', name: p.name, desc: p.desc };

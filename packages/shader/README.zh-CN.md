@@ -36,7 +36,7 @@ Shader 提供运行时着色器发布、模块目录、材质程序契约和共�
 | 阴影 | [投射者投影](README.md#shadow-caster-projection) |
 | 延迟光照 | [Standard 延迟光照](README.md#standard-deferred-lighting-contract) |
 | 时域与运动模糊 | [Temporal-v1](README.md#temporal-v1-accessor)、[可移植运动模糊](README.md#portable-motion-blur) |
-| 水面和单层介质 | [水体终端连续性](README.md#water-terminal-continuity)、[平面反射](README.md#single-layer-medium-planar-reflection) |
+| 水面和单层介质 | [平面反射](README.md#single-layer-medium-planar-reflection) |
 | 大气 | [物理大气表](README.md#physical-atmosphere-tables)、[大气传输](README.md#atmospheric-transport) |
 | 环境辐照 | [恒定环境项](README.md#constant-environment-irradiance) |
 | 光线表面 | [Ray Surface 上下文](README.md#ray-surface-reference-context) |

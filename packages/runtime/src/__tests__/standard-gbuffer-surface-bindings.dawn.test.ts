@@ -11,7 +11,7 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
-import { buildFrameModel, decodeTape, type V7Tape } from '@forgeax/engine-rhi-debug';
+import { buildFrameModel, decodeTape, type Tape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
@@ -275,7 +275,7 @@ it('binds only the stock Surface textures in both Deferred GBuffer formats and d
   }
 }, 120_000);
 
-function expectNoUnusedBuffers(tape: V7Tape): void {
+function expectNoUnusedBuffers(tape: Tape): void {
   const unneeded = new Set([
     'points-lines-view-ubo',
     'surface-dynamic-input-page',

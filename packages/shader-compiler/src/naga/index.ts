@@ -58,6 +58,8 @@ export {
 /** The same verified native execution owner used by parse/validate/compose. */
 export async function getCompilerFingerprint(): Promise<Result<string, ShaderErrorType>> {
   try {
+    const callJson = (globalThis as unknown as NativeNagaHost).__forgeaxNative?.nagaCallJson;
+    if (typeof callJson === 'function') return ok('native-cabi-naga-30.0.1');
     return ok(await verifiedCompilerFingerprint());
   } catch (cause) {
     return err(
@@ -96,7 +98,7 @@ export async function specializeComputeEntries(
   Result<readonly { readonly entryPoint: string; readonly source: string }[], ShaderError>
 > {
   try {
-    const wasm = await ensureReady();
+    const wasm = await ensureNagaReady();
     return ok(JSON.parse(wasm.specialize_compute_entries(source, JSON.stringify(entryPoints))));
   } catch (error) {
     return err(wrapShaderError(error));
@@ -149,6 +151,119 @@ const NATIVE_LOAD_HINT =
 
 type NativeCompiler = Awaited<ReturnType<typeof ensureReady>>;
 
+interface NativeNagaHost {
+  readonly __forgeaxNative?: {
+    readonly nagaCallJson?: (requestJson: string) => string;
+  };
+}
+
+const NATIVE_MODULE_ID = Symbol('forgeax.native.naga.id');
+let cachedNativeNaga: NativeCompiler | undefined;
+
+function readModuleId(handle: unknown, label: string): number {
+  const id = (handle as { readonly [NATIVE_MODULE_ID]?: number })?.[NATIVE_MODULE_ID];
+  if (typeof id !== 'number') throw new Error(`Invalid native ${label} handle`);
+  return id;
+}
+
+function makeNativeHandle(
+  id: number,
+  freeOp: 'free_parsed' | 'free_validated',
+  callJson: (requestJson: string) => string,
+) {
+  let freed = false;
+  return {
+    [NATIVE_MODULE_ID]: id,
+    free() {
+      if (freed) return;
+      freed = true;
+      callJson(JSON.stringify({ op: freeOp, id }));
+    },
+  };
+}
+
+function createNativeCabiNaga(callJson: (requestJson: string) => string): NativeCompiler {
+  return {
+    compose_shader(
+      entry: string,
+      importsJson: string,
+      definesJson: string,
+      normalize?: (source: string) => string,
+    ): string {
+      const written = callJson(
+        JSON.stringify({
+          op: 'compose_shader',
+          entry,
+          imports_json: importsJson,
+          defines_json: definesJson,
+        }),
+      );
+      if (typeof normalize !== 'function') return written;
+      const normalized = normalize(written);
+      return callJson(JSON.stringify({ op: 'verify_normalized', original: written, normalized }));
+    },
+    parse(source: string): unknown {
+      const id = Number(callJson(JSON.stringify({ op: 'parse', source })));
+      return makeNativeHandle(id, 'free_parsed', callJson);
+    },
+    validate(parsed: unknown): unknown {
+      const id = readModuleId(parsed, 'ParsedModule');
+      const vid = Number(callJson(JSON.stringify({ op: 'validate', id })));
+      return makeNativeHandle(vid, 'free_validated', callJson);
+    },
+    validate_render_entries(
+      validated: unknown,
+      vertex: string,
+      fragment?: string,
+      formatsJson?: string,
+    ): void {
+      const id = readModuleId(validated, 'ValidatedModule');
+      callJson(
+        JSON.stringify({
+          op: 'validate_render_entries',
+          id,
+          vertex,
+          fragment: fragment ?? null,
+          formats_json: formatsJson ?? null,
+        }),
+      );
+    },
+    emit_reflection(validated: unknown, optionsJson: string): string {
+      const id = readModuleId(validated, 'ValidatedModule');
+      return callJson(JSON.stringify({ op: 'emit_reflection', id, options_json: optionsJson }));
+    },
+    specialize_compute_entries(source: string, entriesJson: string): string {
+      return callJson(
+        JSON.stringify({ op: 'specialize_compute_entries', source, entries_json: entriesJson }),
+      );
+    },
+    translate_glsl_stage(source: string, optionsJson: string): string {
+      return callJson(
+        JSON.stringify({ op: 'translate_glsl_stage', source, options_json: optionsJson }),
+      );
+    },
+    translate_glsl_program(vertex: string, fragment: string, optionsJson: string): string {
+      return callJson(
+        JSON.stringify({
+          op: 'translate_glsl_program',
+          vertex,
+          fragment,
+          options_json: optionsJson,
+        }),
+      );
+    },
+  } as unknown as NativeCompiler;
+}
+
+function ensureNagaReady(): Promise<NativeCompiler> {
+  const callJson = (globalThis as unknown as NativeNagaHost).__forgeaxNative?.nagaCallJson;
+  if (typeof callJson === 'function') {
+    cachedNativeNaga ??= createNativeCabiNaga(callJson);
+    return Promise.resolve(cachedNativeNaga);
+  }
+  return ensureReady();
+}
+
 function nativeResult<T>(request: () => T): Result<T, ShaderError> {
   try {
     return ok(request());
@@ -160,7 +275,7 @@ function nativeResult<T>(request: () => T): Result<T, ShaderError> {
 /** Initialize once before a program consumer needs synchronous composition/reflection. */
 export async function prepareNagaCompiler(): Promise<Result<PreparedNagaCompiler, ShaderError>> {
   try {
-    const wasm = await ensureReady();
+    const wasm = await ensureNagaReady();
     return ok({
       composeShader: (entry, imports, defines) =>
         wasm.compose_shader(entry, JSON.stringify(imports), JSON.stringify(defines)),
@@ -571,7 +686,7 @@ function readReflection(parsed: unknown): ShaderReflection {
 export async function parse(source: string): Promise<Result<ParsedModule, ShaderError>> {
   let wasm: NativeCompiler | undefined;
   try {
-    wasm = await ensureReady();
+    wasm = await ensureNagaReady();
     const parsed = wasm.parse(source);
     return ok(parsed as ParsedModule);
   } catch (e) {
@@ -672,7 +787,7 @@ export async function translateGlslStage(
 ): Promise<Result<TranslatedGlslStage, ShaderError>> {
   let wasm: NativeCompiler | undefined;
   try {
-    wasm = await ensureReady();
+    wasm = await ensureNagaReady();
     const output = JSON.parse(wasm.translate_glsl_stage(source, JSON.stringify(options))) as {
       readonly wgsl: string;
       readonly interface: TranslatedGlslStage['interface'];
@@ -711,7 +826,7 @@ export async function validate(
 ): Promise<Result<ValidatedModule, ShaderError>> {
   let wasm: NativeCompiler | undefined;
   try {
-    wasm = await ensureReady();
+    wasm = await ensureNagaReady();
     const validated = (wasm.validate as (p: unknown) => unknown)(parsed);
     return ok(validated as ValidatedModule);
   } catch (e) {
@@ -727,7 +842,7 @@ export async function validateRenderEntries(
   colorFormats?: readonly string[],
 ): Promise<Result<void, ShaderError>> {
   try {
-    const wasm = await ensureReady();
+    const wasm = await ensureNagaReady();
     (
       wasm.validate_render_entries as (
         module: unknown,
@@ -791,7 +906,7 @@ export async function composeShader(
   defines: Record<string, boolean>,
   normalize?: (source: string) => string,
 ): Promise<string> {
-  const wasm = await ensureReady();
+  const wasm = await ensureNagaReady();
   return wasm.compose_shader(entry, JSON.stringify(imports), JSON.stringify(defines), normalize);
 }
 
@@ -816,7 +931,7 @@ export async function emit_reflection(
 ): Promise<Result<string, ShaderError>> {
   let wasm: NativeCompiler | undefined;
   try {
-    wasm = await ensureReady();
+    wasm = await ensureNagaReady();
     const reflectionJson = (wasm.emit_reflection as (v: unknown, o: string) => string)(
       validated,
       options_json,
@@ -875,7 +990,7 @@ export async function translateGlslProgram(
 ): Promise<Result<TranslatedGlslProgram, ShaderError>> {
   let wasm: NativeCompiler | undefined;
   try {
-    wasm = await ensureReady();
+    wasm = await ensureNagaReady();
     const output = JSON.parse(
       wasm.translate_glsl_program(vertex, fragment, JSON.stringify(options)),
     ) as Omit<TranslatedGlslProgram, 'reflection'> & { readonly reflection: unknown };

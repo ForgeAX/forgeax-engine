@@ -43,7 +43,6 @@ import {
   type RenderFeature,
   type RenderInspection,
   RenderPublicationError,
-  RenderPublicationTargetOwner,
   type RenderWorldLease,
 } from '@forgeax/engine-render';
 import { fullscreenRenderFeatureDeclaration } from '@forgeax/engine-render/internal';
@@ -52,6 +51,7 @@ import type {
   RendererHostAssembly,
 } from '@forgeax/engine-render/internal/host-contract';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
+import { RenderPublicationTargetOwner } from '@forgeax/engine-runtime';
 import { stagePublicationAssets } from '@forgeax/engine-runtime/internal/asset-publication';
 import { createDevImportTransport } from '@forgeax/engine-runtime/internal/dev-import-transport';
 import { stagePublicationShaders } from '@forgeax/engine-runtime/internal/shader-publication';
@@ -74,7 +74,7 @@ import {
 } from '../configuration-apply';
 import { freezeConfiguration } from '../configuration-core';
 import { makeAppError } from '../errors';
-import { engineProfile } from '../internal/engine-profile';
+import { coreEngineProfile, engineProfile } from '../internal/engine-profile';
 import { createRhiCapture, type RhiCapture } from '../internal/rhi-capture';
 import { attachWorkerRendererRecorder } from '../internal/worker-renderer-recorder';
 import { AppLevelOwner } from '../levels/app-level-owner';
@@ -813,10 +813,12 @@ async function constructRealmRendererHost(
   bundler: BundlerOptions | undefined,
   gpuDeviceObserver: WorkerRealm['rhiDeviceObserver'],
   water: PreparedExecutionBootstrap['water'],
+  assetDecoderContributions?: readonly import('@forgeax/engine-types').AssetDecoderContributionRef[],
 ): Promise<RendererHostAssembly | undefined> {
   if (init.workers.render.enabled) return undefined;
   return constructWorkerRendererHost({
     ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
+    ...(assetDecoderContributions === undefined ? {} : { assetDecoderContributions }),
     water,
     canvas: init.canvas,
     rendererOptions,
@@ -832,6 +834,7 @@ function realmCatalogSource(
   if (init.assetCatalog === undefined) return undefined;
   return createCatalogSource({
     url: init.assetCatalog.url,
+    ...(init.assetCatalog.entries === undefined ? {} : { entries: init.assetCatalog.entries }),
     ...(init.assetCatalog.expectedScope === undefined
       ? {}
       : { expectedScope: init.assetCatalog.expectedScope }),
@@ -843,11 +846,13 @@ function stageRealmAssets(
   host: RendererHostAssembly | undefined,
   bundler: BundlerOptions | undefined,
   shaderPublication: ReturnType<typeof stagePublicationShaders> | undefined,
+  assetDecoderContributions?: readonly import('@forgeax/engine-types').AssetDecoderContributionRef[],
 ) {
   if (host !== undefined) return { assets: host.assets, ready: undefined };
   return stagePublicationAssets(bundler, {
     ...(init.assetBudgetBytes === undefined ? {} : { assetBudgetBytes: init.assetBudgetBytes }),
     ...(shaderPublication === undefined ? {} : { shaderPublication }),
+    ...(assetDecoderContributions === undefined ? {} : { assetDecoderContributions }),
   });
 }
 
@@ -855,23 +860,36 @@ function stageProjectSourceShaders(init: ExecutionInitMessage) {
   if (!init.workers.render.enabled || init.startup === undefined || init.assetCatalog === undefined)
     return undefined;
   const { shaderManifestUrl } = init;
-  return stagePublicationShaders(
-    shaderManifestUrl === undefined ? undefined : { shaderManifestUrl },
-  );
+  return stagePublicationShaders({
+    ...(shaderManifestUrl === undefined ? {} : { shaderManifestUrl }),
+    sourceOnly: true,
+  });
 }
 
 function admitRealmAssetAssembly(
   init: ExecutionInitMessage,
   assets: AssetRegistry,
   catalogSource: ReturnType<typeof createCatalogSource> | undefined,
-  runtimePacks: PreparedExecutionBootstrap['runtimePacks'],
+  prepared: Pick<
+    PreparedExecutionBootstrap,
+    'runtimePacks' | 'assetDecoders' | 'assetDecoderMode' | 'requiredAssetDecoderKinds'
+  >,
 ): AssetRuntimeAssembly {
   const runtimeBinding = init.assetCatalog?.runtimeBinding;
   try {
     const assembly = createAssetRuntimeAssembly(assets, {
       ...(catalogSource === undefined ? {} : { catalogSource }),
       ...(runtimeBinding === undefined ? {} : { runtimeBinding }),
-      ...(runtimePacks === undefined ? {} : { catalogOwner: 'runtime-packs' }),
+      ...(prepared.assetDecoders === undefined
+        ? {}
+        : { decoderContributions: prepared.assetDecoders }),
+      ...(prepared.assetDecoderMode === undefined
+        ? {}
+        : { decoderMode: prepared.assetDecoderMode }),
+      ...(prepared.requiredAssetDecoderKinds === undefined
+        ? {}
+        : { requiredDecoderKinds: prepared.requiredAssetDecoderKinds }),
+      ...(prepared.runtimePacks === undefined ? {} : { catalogOwner: 'runtime-packs' }),
     });
     if (!assembly.ok) throw assembly.error;
     return assembly.value;
@@ -1089,6 +1107,15 @@ function stageSourceRenderWorker(
     render: () => worker.levelRenderHost(),
     now: () => performance.now(),
     physics: () => candidate.pluginContext?.get('physics'),
+    disposeOwnedPhysics: () => {
+      const physics = candidate.pluginContext?.get('physics');
+      if (
+        physics !== undefined &&
+        physics !== null &&
+        typeof (physics as { dispose?: unknown }).dispose === 'function'
+      )
+        (physics as { dispose(): void }).dispose();
+    },
     stopped: () => candidate.stoppingLevels === true,
   });
   return worker;
@@ -1196,6 +1223,8 @@ async function createRealm(
     attachRealmRhiRecorder(candidate);
     const split = init.workers.render.enabled;
     if (split) prepareSplitSource(candidate, prepared);
+    const explicitDecoderSubset =
+      prepared.assetDecoderMode === 'explicit' ? (prepared.assetDecoders ?? []) : undefined;
     const endRenderer = beginLoadTimeline('boot', 'renderer');
     const host = await constructRealmRendererHost(
       init,
@@ -1203,6 +1232,7 @@ async function createRealm(
       bundler,
       candidate.rhiDeviceObserver,
       prepared.water,
+      explicitDecoderSubset,
     );
     candidateRenderer = host?.renderer;
     if (candidateRenderer !== undefined && init.startup === undefined)
@@ -1216,13 +1246,9 @@ async function createRealm(
       host,
       bundler,
       shaderPublication,
+      explicitDecoderSubset,
     );
-    candidate.assetAssembly = admitRealmAssetAssembly(
-      init,
-      assets,
-      catalogSource,
-      prepared.runtimePacks,
-    );
+    candidate.assetAssembly = admitRealmAssetAssembly(init, assets, catalogSource, prepared);
     stagedRenderWorker = stageSourceRenderWorker(
       candidate,
       assets,
@@ -1239,29 +1265,38 @@ async function createRealm(
     );
     if (assetReadiness !== undefined) await assetReadiness;
     const endPlugins = beginLoadTimeline('boot', 'plugin-bootstrap');
+    const programOptions = bootstrapProgramOptions(candidate, prepared);
+    const profileBase = {
+      ...(candidateRenderer === undefined ? {} : { renderer: candidateRenderer }),
+      water: prepared.water,
+      waterFluidImpulses: waterFluidImpulseRoute(candidate),
+      rendererFeatureHost:
+        host === undefined
+          ? sourceRenderFeatureHost(prepared, sourceFeatures)
+          : createRenderFeatureHost(host.featureHost),
+      assets,
+      input: realmInput,
+      pointerSurfaceSize: () => candidate.drawingBufferSize,
+      assetAssembly: candidate.assetAssembly,
+      ...(programOptions.pluginPrograms === undefined
+        ? {}
+        : { pluginPrograms: programOptions.pluginPrograms }),
+      ...(programOptions.runtimePacks === undefined
+        ? {}
+        : { runtimePacks: programOptions.runtimePacks }),
+      extensions: realmExtensionPlugins(candidate, prepared, stagedRenderWorker, candidateRenderer),
+    };
     const pluginContext = await createWorldContext(
       nextWorld,
-      engineProfile({
-        ...(candidateRenderer === undefined ? {} : { renderer: candidateRenderer }),
-        water: prepared.water,
-        waterFluidImpulses: waterFluidImpulseRoute(candidate),
-        rendererFeatureHost:
-          host === undefined
-            ? sourceRenderFeatureHost(prepared, sourceFeatures)
-            : createRenderFeatureHost(host.featureHost),
-        assets,
-        input: realmInput,
-        pointerSurfaceSize: () => candidate.drawingBufferSize,
-        audio: audioBackend,
-        assetAssembly: candidate.assetAssembly,
-        ...bootstrapProgramOptions(candidate, prepared),
-        extensions: realmExtensionPlugins(
-          candidate,
-          prepared,
-          stagedRenderWorker,
-          candidateRenderer,
-        ),
-      }),
+      prepared.profile === 'core'
+        ? coreEngineProfile(profileBase)
+        : engineProfile({
+            ...profileBase,
+            audio: audioBackend,
+            ...(programOptions.animation === undefined
+              ? {}
+              : { animation: programOptions.animation }),
+          }),
     );
     endPlugins();
     candidate.pluginContext = pluginContext;

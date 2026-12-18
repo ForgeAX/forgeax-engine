@@ -28,6 +28,8 @@ import {
   type RenderWorldLease,
   type ViewportHitRequest,
 } from '@forgeax/engine-render';
+import type { PublishedLevelPreparation } from '@forgeax/engine-render/internal';
+import type { RenderPublication } from '@forgeax/engine-runtime';
 import {
   applyReceivedScene,
   bindReceivedCameraTargets,
@@ -40,11 +42,9 @@ import {
   decodeRenderPublication,
   installPublicationPrograms,
   type PublishedLevelMeshInput,
-  type PublishedLevelPreparation,
-  type RenderPublication,
   receivedAssetRank,
   StagedMeshSourceError,
-} from '@forgeax/engine-render/internal';
+} from '@forgeax/engine-runtime/internal/publication';
 import { GlobalTransform } from '@forgeax/engine-scene';
 import {
   type Asset,
@@ -309,6 +309,7 @@ export function createKernelPublishedRendererAdapter(
   const rawBaseDraw = baseRenderer.draw.bind(baseRenderer);
   const rawBaseDispose = baseRenderer.dispose.bind(baseRenderer);
   const hooks = baseRenderer as unknown as PublishedRendererHooks;
+  hooks.syncPublishedVideoFrames?.(replicaWorld, []);
   const sourceAssetAabbs = new Map<number, Float32Array>();
   // Render targets belong to a renderer: the publisher's are created again here, and what named
   // them at the source (a camera's output, a material's texture source) is bound to these.
@@ -524,7 +525,7 @@ export function createKernelPublishedRendererAdapter(
    * added or removed makes the preparation obsolete. A view's rectangle is not part of it:
    * nothing a preparation holds depends on where a view is drawn.
    */
-  const currentViewSignature = (): number => acceptedMetadata?.cameras.length ?? 0;
+  const currentViewSignature = (): number => acceptedMetadata?.cameras?.length ?? 0;
 
   const syncPacketVideoFrames = (packet: RenderPublication): void => {
     if (packet.videoFrames.length === 0) return;

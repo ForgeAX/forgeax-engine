@@ -1,0 +1,186 @@
+// Pass SC-9: DirectLightingHardwareRayTracingCS (UE 5.8.1 LumenSceneDirectLighting).
+// 1D indirect dispatch (`dispatchIndirect` at byte offset 48, workgroup_size 64) over compacted
+// `s_shadow_traces`. Traces inline HWRT shadow rays (RAY_FLAG_TERMINATE_ON_FIRST_HIT + alpha-masked
+// cutouts via `t_rt_textures`) using UE's normal+light bias `b + 2*b*saturate(1 - dot(N, L))`,
+// writes 7-bit shadow factor + complete bit into `s_shadow_mask_tiles`, and broadcasts to the
+// 2x2 quad when `DownSampleLevel == 1`.
+
+enable wgpu_ray_query;
+enable wgpu_binding_array;
+
+__FX_TPL_0__
+
+const SC_RT_TEX_TABLE_SIZE: u32 = 1024u;
+const SC_RT_MAT_ALPHA_MASKED: u32 = 1u << 1u;
+const SC_RT_MAT_FLIP_Y_BASE: u32 = 1u << 4u;
+const SC_RT_MAT_HAS_ALPHA_TEX: u32 = 1u << 6u;
+
+struct ScRtInstance {
+  world: mat4x4<f32>,
+  prev_world: mat4x4<f32>,
+  ids: vec4<u32>,
+  flags: vec4<u32>,
+  albedo_roughness: vec4<f32>,
+  emissive_metallic: vec4<f32>,
+  geom: vec4<u32>,
+  tex_slots: vec4<u32>,
+  uv_xform0: vec4<f32>,
+  uv_xform1: vec4<f32>,
+  subsurface: vec4<f32>,
+};
+
+struct ScRtTriangle {
+  w0: vec4<u32>,
+  w1: vec4<u32>,
+  w2: vec4<u32>,
+};
+
+@group(0) @binding(0) var<storage, read> u_sc_dir: ScDirectUniforms;
+@group(0) @binding(1) var scene_tlas: acceleration_structure;
+@group(0) @binding(2) var<storage, read> rt_instances: array<ScRtInstance>;
+@group(0) @binding(3) var<storage, read> rt_triangles: array<ScRtTriangle>;
+@group(0) @binding(4) var t_rt_textures: binding_array<texture_2d<f32>, 1024>;
+@group(0) @binding(5) var s_lin: sampler;
+@group(0) @binding(6) var<storage, read> s_cards: array<GpuCardData>;
+@group(0) @binding(7) var<storage, read> s_card_pages: array<GpuCardPageData>;
+@group(0) @binding(8) var<storage, read> s_card_tiles: array<ScCardTile>;
+@group(0) @binding(9) var<storage, read> s_lights: array<SceneLightGpu>;
+@group(0) @binding(10) var<storage, read> s_shadow_traces: array<ScShadowTrace>;
+@group(0) @binding(11) var<storage, read> ctx_raw: array<u32>; // ScUpdateContext[22] = shadow_trace_count (plain read avoids DXC ByteAddressBuffer.InterlockedOr)
+@group(0) @binding(12) var t_sc_depth: texture_2d<f32>;
+@group(0) @binding(13) var t_sc_normal: texture_2d<f32>;
+@group(0) @binding(14) var<storage, read_write> s_shadow_mask_tiles: array<u32>;
+
+fn sc_rt_eval_alpha(inst_idx: u32, prim_idx: u32, bary: vec2<f32>, tri_len: u32) -> bool {
+  if (inst_idx >= arrayLength(&rt_instances)) {
+    return true;
+  }
+  let inst = rt_instances[inst_idx];
+  let mf = inst.geom.z;
+  if ((mf & SC_RT_MAT_ALPHA_MASKED) == 0u) {
+    return true;
+  }
+  var uv = vec2<f32>(0.5, 0.5);
+  let tri_off = inst.geom.x;
+  if (prim_idx < inst.geom.y && (tri_off + prim_idx) < tri_len) {
+    let tri = rt_triangles[tri_off + prim_idx];
+    let uv0 = vec2<f32>(bitcast<f32>(tri.w0.x), bitcast<f32>(tri.w0.y));
+    let uv1 = vec2<f32>(bitcast<f32>(tri.w0.z), bitcast<f32>(tri.w0.w));
+    let uv2 = vec2<f32>(bitcast<f32>(tri.w1.x), bitcast<f32>(tri.w1.y));
+    uv = uv0 * (1.0 - bary.x - bary.y) + uv1 * bary.x + uv2 * bary.y;
+  }
+  let m_uv = vec2<f32>(
+    inst.uv_xform0.x * uv.x + inst.uv_xform0.z * uv.y + inst.uv_xform1.x,
+    inst.uv_xform0.y * uv.x + inst.uv_xform0.w * uv.y + inst.uv_xform1.y,
+  );
+  var alpha = 1.0;
+  let base_slot = inst.tex_slots.x & 0xffffu;
+  if (base_slot < SC_RT_TEX_TABLE_SIZE) {
+    let uv_b = select(m_uv, vec2<f32>(m_uv.x, 1.0 - m_uv.y), (mf & SC_RT_MAT_FLIP_Y_BASE) != 0u);
+    alpha *= textureSampleLevel(t_rt_textures[base_slot], s_lin, uv_b, 0.0).a;
+  }
+  if ((mf & SC_RT_MAT_HAS_ALPHA_TEX) != 0u) {
+    let a_slot = inst.tex_slots.z & 0xffffu;
+    if (a_slot < SC_RT_TEX_TABLE_SIZE) {
+      let uv_a = select(m_uv, vec2<f32>(m_uv.x, 1.0 - m_uv.y), ((mf >> 12u) & 1u) != 0u);
+      let raw_a = textureSampleLevel(t_rt_textures[a_slot], s_lin, uv_a, 0.0);
+      let ch = inst.geom.w & 3u;
+      alpha *= select(select(raw_a.r, raw_a.g, ch == 1u), select(raw_a.b, raw_a.a, ch == 3u), ch >= 2u);
+    }
+  }
+  return alpha > inst.uv_xform1.w;
+}
+
+fn sc_trace_shadow(origin: vec3<f32>, dir: vec3<f32>, tmin: f32, tmax: f32) -> f32 {
+  var rq: ray_query;
+  // RAY_FLAG_TERMINATE_ON_FIRST_HIT (0x04u), opaque + masked mask (0x03u), skipping transparent (0x04u).
+  rayQueryInitialize(&rq, scene_tlas, RayDesc(0x04u, 0x03u, tmin, tmax, origin, dir));
+  let tri_len = arrayLength(&rt_triangles);
+  var steps = 0u;
+  while (rayQueryProceed(&rq)) {
+    steps += 1u;
+    if (steps > 12u) {
+      rayQueryConfirmIntersection(&rq);
+      break;
+    }
+    let cand = rayQueryGetCandidateIntersection(&rq);
+    if (cand.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+      if (sc_rt_eval_alpha(cand.instance_custom_data, cand.primitive_index, cand.barycentrics, tri_len)) {
+        rayQueryConfirmIntersection(&rq);
+      }
+    }
+  }
+  let hit = rayQueryGetCommittedIntersection(&rq);
+  return select(0.0, 1.0, hit.kind == RAY_QUERY_INTERSECTION_NONE);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let trace_idx = gid.x;
+  let total_traces = min(ctx_raw[22u], arrayLength(&s_shadow_traces));
+  if (trace_idx >= total_traces) {
+    return;
+  }
+
+  let tr = s_shadow_traces[trace_idx];
+  let tile = s_card_tiles[tr.card_tile_idx];
+  let page = s_card_pages[tile.page_idx];
+  let card = s_cards[page.card_meta.x];
+  let light = s_lights[tr.light_idx];
+
+  let lx = tr.local_and_ds & 7u;
+  let ly = (tr.local_and_ds >> 3u) & 7u;
+  let ds_level = (tr.local_and_ds >> 6u) & 1u;
+
+  let ptx = tile.phys_tile_xy & 0xffffu;
+  let pty = tile.phys_tile_xy >> 16u;
+  let phys_coord = vec2<i32>(i32((ptx << 3u) + lx), i32((pty << 3u) + ly));
+
+  let ltx = tile.page_tile_xy & 0xffffu;
+  let lty = tile.page_tile_xy >> 16u;
+  let texel_in_page = vec2<f32>(f32((ltx << 3u) + lx), f32((lty << 3u) + ly));
+
+  let d = textureLoad(t_sc_depth, phys_coord, 0).r;
+  let raw_n = textureLoad(t_sc_normal, phys_coord, 0).rg;
+  let wn = sc_decode_card_normal_world(card, raw_n);
+  let wp = sc_reconstruct_world_pos(card, page, texel_in_page, d);
+  let ev = sc_eval_light_irradiance(light, wp, wn, u_sc_dir.pre_view_translation.xyz);
+
+  var vis = 0.0;
+  if (ev.ray_dist > 0.01) {
+    let texel_m = max(card.mc_extent_texel.w, 0.01);
+    let base_bias = max(u_sc_dir.tuning.y, texel_m * 0.35);
+    let ndl = clamp(dot(wn, ev.ray_dir), 0.0, 1.0);
+    // UE 5.8.1 slope-scaled normal bias: b + 2*b*saturate(1 - dot(N, L))
+    let n_bias = base_bias + 2.0 * base_bias * (1.0 - ndl);
+    let origin = wp + wn * n_bias + ev.ray_dir * (base_bias * 0.5);
+    let tmax = max(ev.ray_dist - base_bias, 0.01);
+    vis = sc_trace_shadow(origin, ev.ray_dir, 0.005, tmax);
+  }
+
+  let encoded = 0x80u | u32(clamp(round(vis * 127.0), 0.0, 127.0));
+  let base_slot = tr.light_tile_idx * 64u;
+  let mask_len = arrayLength(&s_shadow_mask_tiles);
+
+  if (ds_level == 0u) {
+    let slot = base_slot + ly * 8u + lx;
+    if (slot < mask_len) {
+      s_shadow_mask_tiles[slot] = encoded;
+    }
+  } else {
+    // Broadcast 2x2 quad shadow result to all 4 sub-texels owned exclusively by this trace.
+    let qx = lx & ~1u;
+    let qy = ly & ~1u;
+    for (var dy = 0u; dy < 2u; dy = dy + 1u) {
+      for (var dx = 0u; dx < 2u; dx = dx + 1u) {
+        let slot = base_slot + (qy + dy) * 8u + (qx + dx);
+        if (slot < mask_len) {
+          let prev = s_shadow_mask_tiles[slot];
+          if ((prev & 0x80u) == 0u) {
+            s_shadow_mask_tiles[slot] = encoded;
+          }
+        }
+      }
+    }
+  }
+}

@@ -52,8 +52,7 @@
     "@noble/hashes": "^2.2.0",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
-    "@forgeax/engine-geometry": "workspace:*",
-    "@forgeax/engine-navigation": "workspace:*"
+    "@forgeax/engine-geometry": "workspace:*"
   },
   "forgeax": {
     "metrics": {

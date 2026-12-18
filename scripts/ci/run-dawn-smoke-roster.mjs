@@ -35,10 +35,9 @@ export function parseSmokeFrameBudget(value = SMOKE_MIN_FRAMES) {
   return Number(value);
 }
 
-// Curated 12-app PR Core 60-frame Dawn smoke subset covering every major engine
-// capability (triangle, glTF, skinning, FBX, custom shader, compressed textures,
-// bloom, TAA, physics, audio, CSM shadows, transmission/refraction).
-// Nightly runs the complete 71-app roster via --scope sharded.
+// Curated 10-app PR Core 60-frame Dawn smoke subset covering major engine
+// capabilities (triangle, glTF, skinning, FBX, custom shader, compressed textures,
+// bloom, TAA, physics, audio).
 export const CORE_SMOKE_PACKAGES = new Set([
   '@forgeax/hello-triangle',
   '@forgeax/hello-gltf',
@@ -50,8 +49,6 @@ export const CORE_SMOKE_PACKAGES = new Set([
   '@forgeax/hello-taa',
   '@forgeax/hello-physics',
   '@forgeax/hello-audio',
-  '@forgeax/app-learn-render-5-advanced-lighting-3-3-csm',
-  '@forgeax/app-learn-render-6-pbr-4-transmission-refraction',
 ]);
 
 export function selectSmokeEntries(resolved, scope = 'sharded') {
@@ -190,7 +187,7 @@ export function readRoster(path = defaultRosterPath) {
 
 export function discoverCandidates({
   repoRoot = root,
-  roots = ['apps/hello', 'apps/learn-render'],
+  roots = ['apps/hello'],
   supplementalEntries = [],
 } = {}) {
   const candidates = [];
@@ -305,24 +302,12 @@ export function resolveRunnableEntries({ repoRoot = root, roster, roots = roster
   };
 }
 
-// Complete passing children include package startup. Run 45814612938
-// completed both transmission features in 154.246 and 247.615 seconds.
 const measuredSmokeGateSeconds = new Map([
-  ['app-learn-render-5-advanced-lighting-5-parallax-mapping/smoke', 7],
-  ['app-learn-render-5-advanced-lighting-9-ssao/smoke', 9],
-  ['app-learn-render-6-pbr-2-ibl-irradiance/smoke', 13],
-  ['app-learn-render-6-pbr-3-ibl-specular/smoke', 14],
-  ['app-learn-render-6-pbr-4-transmission-refraction/features-a', 155],
-  ['app-learn-render-6-pbr-4-transmission-refraction/features-b', 248],
-  ['app-learn-render-6-pbr-4-transmission-refraction/frames', 28],
   ['hello-boss-lightning/sdf', 15],
   ['hello-cinder-fall/smoke', 28],
   ['hello-deep-agent-feedback/smoke', 69],
   ['hello-level-switch/smoke', 9],
   ['hello-physics/smoke', 6],
-  ['hello-sprite-lit/smoke', 6],
-  ['hello-sprite/smoke', 5],
-  ['hello-tilemap/smoke', 6],
   ['hello-triangle/smoke', 3],
   ['hello-volumetric-fog/smoke', 18],
 ]);

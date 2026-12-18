@@ -289,10 +289,38 @@ it('shares immutable source definitions and isolates the caller-owned transport 
 
 it('rejects a body that does not match the admitted publication tuple', async () => {
   const f = retainedPluginPack();
-  Object.assign(f.raw, { generation: f.raw.generation + 1 });
+  const expectedGen = f.raw.generation;
+  Object.assign(f.raw, { generation: expectedGen + 1 });
   expect(await f.registry.readPluginDefinition(guid)).toMatchObject({
     ok: false,
-    error: { code: 'asset-package-invalid', detail: { reason: 'publication tuple mismatch' } },
+    error: {
+      code: 'asset-package-invalid',
+      detail: {
+        reason: `publication tuple mismatch (generation: expected ${expectedGen}, actual ${expectedGen + 1})`,
+      },
+    },
+  });
+  Object.assign(f.raw, { generation: expectedGen });
+  expect(validatePackEnvelope({ ...f.raw, scopeId: 'other-scope' }, f.raw)).toMatchObject({
+    ok: false,
+    error: {
+      code: 'asset-package-invalid',
+      detail: { reason: expect.stringContaining('scopeId: expected ') },
+    },
+  });
+  expect(validatePackEnvelope({ ...f.raw, digest: 'sha256:0000' }, f.raw)).toMatchObject({
+    ok: false,
+    error: {
+      code: 'asset-package-invalid',
+      detail: { reason: expect.stringContaining('digest: expected ') },
+    },
+  });
+  expect(validatePackEnvelope({ ...f.raw, outputSetDigest: 'sha256:ffff' }, f.raw)).toMatchObject({
+    ok: false,
+    error: {
+      code: 'asset-package-invalid',
+      detail: { reason: expect.stringContaining('outputSetDigest: expected ') },
+    },
   });
   f.registry.dispose();
 });

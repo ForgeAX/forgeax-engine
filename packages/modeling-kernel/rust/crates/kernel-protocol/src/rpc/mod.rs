@@ -24,8 +24,6 @@ pub mod brep;
 pub mod brep_ops;
 #[cfg(all(feature = "brep", feature = "quad"))]
 pub mod brep_quad;
-#[cfg(feature = "brep")]
-pub mod brep_query;
 #[cfg(feature = "rpc-mesh")]
 pub mod compute_jobs;
 #[cfg(feature = "rpc-mesh")]
@@ -117,8 +115,6 @@ static RPC_ROUTES: &[(&str, RpcHandler)] = &[
     ("rpc.nurbs.", nurbs::dispatch),
     #[cfg(feature = "brep")]
     ("rpc.brep.", brep::dispatch),
-    #[cfg(feature = "brep")]
-    ("rpc.brep_q.", brep_query::dispatch),
     #[cfg(feature = "brep")]
     ("rpc.brep_op.", brep_ops::dispatch),
     #[cfg(all(feature = "brep", feature = "quad"))]

@@ -1,5 +1,5 @@
 import type { AssetRegistry } from '@forgeax/engine/assets-runtime';
-import { EngineContent } from '@forgeax/engine/content';
+import { WaterContent } from '@forgeax/engine/water/content';
 import type { EntityHandle, World } from '@forgeax/engine/ecs';
 import {
   WATER_SCENE_STATUS_RESOURCE,
@@ -75,7 +75,7 @@ export async function createMaterialPanel(input: {
 }) {
   const { assets } = input;
   const materials = await Promise.all(
-    Object.entries(EngineContent.water.materials).map(async ([key, guid]) => ({
+    Object.entries(WaterContent.materials).map(async ([key, guid]) => ({
       label: labels[key as WaterMaterialFamilyKey],
       guid,
       handle: (await assets.load(guid, 'material')).unwrap(),
@@ -111,8 +111,8 @@ export async function createMaterialPanel(input: {
   const textures = await Promise.all(
     (['normal', 'river-normal'] as const).map(async (key) => ({
       key,
-      guid: EngineContent.water.textures[key],
-      handle: (await assets.load(EngineContent.water.textures[key], 'gpu-texture')).unwrap(),
+      guid: WaterContent.textures[key],
+      handle: (await assets.load(WaterContent.textures[key], 'gpu-texture')).unwrap(),
     })),
   );
   const originals = new Map(
@@ -330,7 +330,7 @@ export async function createMaterialPanel(input: {
     controls.setAttribute('aria-busy', String(pending));
     const surfaceGuid = target.bodyAsset.surfaceMaterialGuid;
     const refreshMaterialAdmission = () => {
-      appearance.value = sameGuid(surfaceGuid, EngineContent.water.materials[selected.type])
+      appearance.value = sameGuid(surfaceGuid, WaterContent.materials[selected.type])
         ? 'native'
         : sameGuid(surfaceGuid, input.guid(`material/clear/${selected.type}`))
           ? 'clear'
@@ -421,7 +421,7 @@ export async function createMaterialPanel(input: {
         ];
         const guidFor = (key: WaterMaterialFamilyKey) =>
           preset === 'native'
-            ? EngineContent.water.materials[key]
+            ? WaterContent.materials[key]
             : input.guid(`material/clear/${key}`);
         const loaded = await Promise.all(keys.map((key) => loadChoice(guidFor(key))));
         if (loaded.some((entry) => entry === undefined))

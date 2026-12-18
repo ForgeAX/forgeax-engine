@@ -78,6 +78,21 @@ struct SurfaceData {
 // vertex-computed values to the fragment stage. A Surface with this function
 // gives up the position-only depth paths and the proof that its vertices stay
 // inside the mesh bounds. Start from `surfaceVertex(input)` and change what moves.
+//
+// Motion vectors for deformed vertices:
+// - Pure time-dependent deformation: when `deform_vertex` reads `input.frameTime`
+//   and no `deform_vertex_previous` is declared, passes that write motion vectors
+//   evaluate `deform_vertex` a second time with `input.frameTime` set to the
+//   preceding submitted frame's time. Passes that do not consume motion vectors
+//   (shadow, depth-only, forward-only, coverage-only) skip previous evaluation.
+// - Stateful or custom previous-frame deformation: declare the optional hook
+//
+//     fn deform_vertex_previous(input : SurfaceVertexInput) -> vec3<f32>
+//
+//   which receives the authored object-space vertex with `input.frameTime` set
+//   to the preceding submitted sample's time and returns the preceding
+//   object-space position from the producer's actual prior state. Only motion-
+//   writing passes invoke it; shadow, depth and forward-only passes skip it.
 struct SurfaceVertexInput {
   positionOS : vec3<f32>,
   normalOS : vec3<f32>,

@@ -126,6 +126,41 @@ it('publishes cloud material and instance artifacts through the ordinary Pack pr
   expect(content.source.assets.instance?.payload).toMatchObject({ overrides: { density: 0.0002 } });
 });
 
+it('cooks the built-in EngineContent volumetric clouds pack with both detail variants and all presets', async () => {
+  const sourcePath = resolve(import.meta.dirname, '../../../engine/content/assets/clouds.pack.ts');
+  const definition = (await loadScriptablePack(sourcePath)).unwrap();
+  const built = await definition.build({
+    packageId: definition.packageId,
+    values: {},
+    readByGuid: async () => {
+      throw new Error('EngineContent clouds pack is self-contained');
+    },
+  });
+  if (!built.ok) throw built.error;
+  const content = await workspacePackCookPlugin(createDefaultCloudCookers()).prepareContent({
+    packageId: PackageId.format(definition.packageId),
+    sourcePath,
+    outputs: built.value,
+    dependencies: {},
+    signal: new AbortController().signal,
+  });
+  if (!('assets' in content.source)) throw new Error('Expected direct Pack');
+  const assets = content.source.assets;
+  const materialGuid = AssetGuid.format(AssetGuid.derive(definition.packageId, 'cloud/simple'));
+  expect(assets['cloud/simple']?.payload).toMatchObject({
+    variants: [
+      { staticValues: { detail: false }, renderer: expect.any(Object) },
+      { staticValues: { detail: true }, renderer: expect.any(Object) },
+    ],
+  });
+  for (const preset of ['cumulus', 'stratocumulus', 'overcast', 'wispy']) {
+    expect(assets[`cloud/${preset}`]?.refs).toContain(materialGuid);
+    expect(assets[`cloud/${preset}`]?.payload).toMatchObject({
+      material: materialGuid,
+    });
+  }
+}, 30_000);
+
 it('recooks WGSL-only edits and reads a supplied source snapshot for every shader input', async () => {
   const { root, sourcePath } = await fixture();
   const inputs = new Map<string, string>();

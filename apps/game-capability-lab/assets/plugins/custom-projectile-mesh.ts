@@ -1,18 +1,10 @@
 import type { AssetHandle } from '@forgeax/engine-types';
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { Materials } from '@forgeax/engine-render';
-import { SPRITE_PREMULTIPLIED_ALPHA_BLEND } from '@forgeax/engine-render/authoring';
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 
 const FLOATS_PER_VERTEX = 12;
 const TEXTURE_SIZE = 32;
-const SPRITE_PARAMETERS = [
-  { name: 'colorTint', type: 'vec4' },
-  { name: 'region', type: 'vec4' },
-  { name: 'pivotAndSize', type: 'vec4' },
-  { name: 'slicesAndMode', type: 'vec4' },
-  { name: 'baseColorTexture', type: 'texture' },
-] as const;
 
 const POSITIONS: readonly (readonly [number, number, number])[] = [
   [-0.5, 0.5, -0.5], [0.5, 0.5, -0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5],
@@ -152,42 +144,23 @@ export async function createCustomProjectileMesh(
     emissiveIntensity: 5,
   });
   const materialHandle = assets.create(material).unwrap();
-  const spriteMaterial = assets.create({
-    kind: 'material',
-    passes: [
-      {
-        name: 'Forward',
-        program: { module: 'forgeax::sprite' },
-        renderState: { blend: SPRITE_PREMULTIPLIED_ALPHA_BLEND, tags: { LightMode: 'Forward' }, queue: 3000 },
-      },
-    ],
-    parameters: SPRITE_PARAMETERS,
-    values: {
-      colorTint: [1, 0.7, 0.15, 1],
+  // Ordinary 3D unlit and lit PBR materials replace retired 2D sprite shaders (D46).
+  const spriteMaterial = assets.create(
+    Materials.unlit([1, 0.7, 0.15, 1], {
       baseColorTexture: textureHandle,
-      pivotAndSize: [0.5, 0.5, 1, 1],
-      region: [0, 0, 1, 1],
-      slicesAndMode: [0, 0, 0, 0],
-    },
-  }).unwrap();
-  const spriteLitMaterial = assets.create({
-    kind: 'material',
-    passes: [
-      {
-        name: 'Forward',
-        program: { module: 'forgeax::sprite-lit' },
-        renderState: { blend: SPRITE_PREMULTIPLIED_ALPHA_BLEND, tags: { LightMode: 'Forward' }, queue: 3000 },
-      },
-    ],
-    parameters: SPRITE_PARAMETERS,
-    values: {
-      colorTint: [1, 0.7, 0.15, 1],
+      renderState: { cullMode: 'none' },
+    }),
+  ).unwrap();
+  const spriteLitMaterial = assets.create(
+    Materials.standard({
+      baseColor: [1, 0.7, 0.15, 1],
       baseColorTexture: textureHandle,
-      pivotAndSize: [0.5, 0.5, 1, 1],
-      region: [0, 0, 1, 1],
-      slicesAndMode: [0, 0, 0, 0],
-    },
-  }).unwrap();
+      roughness: 0.45,
+      emissive: [1, 0.7, 0.15],
+      emissiveIntensity: 1.5,
+      renderState: { cullMode: 'none' },
+    }),
+  ).unwrap();
   return {
     assets,
     meshHandle,

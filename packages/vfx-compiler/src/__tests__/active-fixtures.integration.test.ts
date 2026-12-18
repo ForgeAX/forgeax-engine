@@ -18,7 +18,6 @@ const ACTIVE_PACKS = [
   'apps/game-capability-lab/assets/hit-vfx-effect.pack.json',
   'apps/hello/boss-lightning/assets/boss-lightning.pack.json',
   'apps/hello/cinder-fall/assets/cinder-fall.pack.json',
-  'apps/showcase/brotato-3d/assets/brotato-impact-vfx.pack.json',
 ] as const;
 
 function entriesFromPack(packPath: string) {

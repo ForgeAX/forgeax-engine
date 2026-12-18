@@ -11,7 +11,7 @@ import {
 import { Transform } from '@forgeax/engine/scene';
 import type { MeshAsset } from '@forgeax/engine/types';
 import { CheckList, defineFeature } from '../../lab/feature';
-import { spawnOrthoCamera, VIEW_HALF_WIDTH } from './_shared/sprite';
+import { spawnOrthoCamera, VIEW_HALF_WIDTH } from './_shared/ortho-view';
 
 type Topology = 'line-strip' | 'line-list' | 'point-list' | 'triangle-list';
 

@@ -4,13 +4,12 @@
 // PhysicsWorld Resource interface, PhysicsErrorCode union.
 //
 // Dependencies: @forgeax/engine-ecs (Component / event token),
-// @forgeax/engine-math (Vec2 / Vec3 / Quat),
+// @forgeax/engine-math (Vec3 / Quat),
 // @forgeax/engine-types (type utilities).
 
 export type { PhysicsErrorCode, PhysicsErrorDetail } from '@forgeax/engine-types';
 export { PHYSICS_ERROR_HINTS, PhysicsError } from '@forgeax/engine-types';
 export { inspectPhysicsCapabilities, type PhysicsCapabilities } from './capabilities.js';
-export { type CharacterMotorIntent, stepCharacterMotor } from './character-motor.js';
 export type { CollisionEventRecord } from './collision-event.js';
 export * from './collision-pairs.js';
 export type {
@@ -23,7 +22,6 @@ export type {
 } from './components.js';
 export {
   CharacterController,
-  CharacterMotor,
   Collider,
   ColliderShapeValue,
   CollidingEntities,
@@ -49,16 +47,14 @@ export * from './grid-rectangles.js';
 export * from './joint.js';
 export * from './joint-manager.js';
 export * from './managed-joints.js';
-export { PhysicsWorld2DResource, PhysicsWorldResource } from './physics-world';
+export { PhysicsWorldResource } from './physics-world';
 export type {
   CharacterSynchronization,
   MoveAndSlideOptions,
   NativePhysicsStepTiming,
   PhysicsSweepError,
   PhysicsWorld,
-  PhysicsWorld2D,
   RaycastHit,
-  RaycastHit2D,
   RaycastOptions,
   SphereSweepHit,
 } from './physics-world.js';
@@ -74,12 +70,6 @@ export {
   type QueryPose,
   type QueryShape,
 } from './scene-query.js';
-export type {
-  PhysicsSceneQueries2D,
-  QueryHit2D,
-  QueryPose2D,
-  QueryShape2D,
-} from './scene-query-2d.js';
 export * from './simulation-control.js';
 export type {
   SoftBodyAnisotropicWeave,
@@ -114,6 +104,17 @@ export type {
 } from './soft-body.js';
 export * from './solver-options.js';
 export * from './solver-participant.js';
+export {
+  beginStaticPhysicsGroup,
+  type StaticPhysicsGroup,
+  type StaticPhysicsGroupOwner,
+  type StaticPhysicsResidencyInspection,
+  StaticResidencyError,
+  type StaticResidencyErrorCode,
+  type StaticResidencyStatus,
+  type StaticResidentMember,
+  supportsStaticPhysicsGroups,
+} from './static-residency.js';
 export {
   PhysicsSet,
   PhysicsSimulation,

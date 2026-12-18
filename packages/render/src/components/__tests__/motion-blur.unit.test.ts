@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MotionBlur } from '../motion-blur';
+import { MotionBlur } from '../index';
 
 describe('MotionBlur component schema', () => {
   it('is a single-semantic component with bounded authoring fields', () => {

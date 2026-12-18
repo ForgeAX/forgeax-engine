@@ -23,9 +23,9 @@ import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
-import { createBarrelRendererFixture } from './barrel-distortion-gpu-fixture';
 import { compactTape } from './compact-tape.fixture';
 import { testAssets } from './helpers/runtime-assets';
+import { createGpuRendererFixture } from './post-process-gpu-fixture';
 
 const _atmosphereSlots = new Set([18, 19, 20, 21, 23]);
 const _lightingSlots = new Set([3, 5, 8, 11, 12, 13, 14, 16]);
@@ -34,7 +34,7 @@ it('binds the View textures read by native Forward, GBuffer and Deferred Lightin
   timeout: 180_000,
 }, async () => {
   const recorder = attachRecorder(webgpu).unwrap();
-  const { renderer, renderTarget } = await createBarrelRendererFixture({
+  const { renderer, renderTarget } = await createGpuRendererFixture({
     width: 64,
     height: 64,
     rhi: recorder.backend.rhi,

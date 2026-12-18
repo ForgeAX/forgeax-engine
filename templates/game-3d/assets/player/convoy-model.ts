@@ -301,41 +301,90 @@ export function buildConvoy(resolution = CONVOY_DEFAULT_RESOLUTION, layout: Conv
 }
 
 
-export function convoyMotion(assembly = rig(model(), { joints: convoyJointSpecs() }), layout: ConvoyLayout = CONVOY_LAYOUT) {
+function smooth01(value: number): number {
+  const t = Math.max(0, Math.min(1, value));
+  return t * t * (3 - 2 * t);
+}
+
+function lerpPoseValue(
+  from: number | { x?: number; z?: number } | undefined,
+  to: number | { x?: number; z?: number } | undefined,
+  t: number,
+): number | { x?: number; z?: number } {
+  if (typeof to === 'object' && to !== null) {
+    const a = typeof from === 'object' && from !== null ? from : {};
+    return {
+      x: (a.x ?? 0) + ((to.x ?? 0) - (a.x ?? 0)) * t,
+      z: (a.z ?? 0) + ((to.z ?? 0) - (a.z ?? 0)) * t,
+    };
+  }
+  const a = typeof from === 'number' ? from : 0;
+  const b = typeof to === 'number' ? to : a;
+  return a + (b - a) * t;
+}
+
+export function convoyMotion(_assembly = rig(model(), { joints: convoyJointSpecs() }), layout: ConvoyLayout = CONVOY_LAYOUT): { readonly path: PosePath } {
   const rest: Record<string, number | { x?: number; z?: number }> = { hips: 0, headslidebase: 0, abdomenslide: 0 };
   for (const suffix of ['l', 'r']) Object.assign(rest, { [`upperarm-${suffix}`]: { x: 0, z: 0 }, [`shincover-${suffix}`]: 0, [`thigh-${suffix}`]: 0, [`shin-${suffix}`]: 0, [`reartrackbase-${suffix}`]: 0 });
-  const head: Pose = { ...rest, headslidebase: -layout.head.travel, abdomenslide: layout.abdomen.stroke };
+  const head: Record<string, number | { x?: number; z?: number }> = { ...rest, headslidebase: -layout.head.travel, abdomenslide: layout.abdomen.stroke };
   const arms: Record<string, number | { x?: number; z?: number }> = { ...head, 'shincover-l': 110, 'shincover-r': 110 };
   for (const side of [-1, 1]) arms[`upperarm-${side < 0 ? 'l' : 'r'}`] = { x: -90, z: -side * 90 };
-  const extended: Pose = { ...arms, hips: layout.leg.stroke, 'shin-l': -layout.leg.stroke, 'shin-r': -layout.leg.stroke, 'reartrackbase-l': -layout.rear.travel, 'reartrackbase-r': layout.rear.travel };
-  const truck: Pose = { ...extended, hips: layout.vehicle.hipsFold, 'thigh-l': -90, 'thigh-r': -90, 'shincover-l': 210, 'shincover-r': 210 };
-  return assembly.choreograph({ duration: PLAYER_TRANSFORM_SECONDS, keyStep: 1 / 30,
-    phases: [
-      { id: 'upper-body-stow', from: rest, to: head, beat: { span: [0, 0.48] } },
-      { id: 'cab-fold', from: head, to: arms, beat: { span: [0.8, 1.6] } },
-      { id: 'leg-extend', from: arms, to: extended, beat: { span: [1.92, 2.6], within: { reartrack: [0.65, 1] } } },
-      { id: 'chassis-fold', from: extended, to: truck, beat: { span: [2.92, 3.72] } },
-    ], extra(pose) {
-      const result: Record<string, number> = {};
-      const angle = -Number(pose['thigh-l']) * Math.PI / 180;
-      if (angle > 0) {
-        // The folding chassis stays above the authored contact plane. The foot
-        // and counter-rotating bogie retain their world orientation. A 4 mm
-        // lift covers interpolation between the exported pose keys.
-        const thighY = layout.body.thighY, footY = layout.body.ankleY;
-        const wheel = layout.wheels.find(wheel => wheel.name === 'WheelRearA.L')!;
-        const footSupport = footY - thighY - (footY - layout.leg.stroke - thighY) * Math.cos(angle) + 0.06 * Math.sin(angle);
-        const wheelSupport = layout.vehicle.groundY + layout.wheel.radius - thighY - (wheel.position[1] - layout.leg.stroke - thighY) * Math.cos(angle);
-        result.hips = Math.max(Number(pose.hips), footSupport, wheelSupport) + 0.004;
+  const extended: Record<string, number | { x?: number; z?: number }> = { ...arms, hips: layout.leg.stroke, 'shin-l': -layout.leg.stroke, 'shin-r': -layout.leg.stroke, 'reartrackbase-l': -layout.rear.travel, 'reartrackbase-r': layout.rear.travel };
+  const truck: Record<string, number | { x?: number; z?: number }> = { ...extended, hips: layout.vehicle.hipsFold, 'thigh-l': -90, 'thigh-r': -90, 'shincover-l': 210, 'shincover-r': 210 };
+
+  const phases = [
+    { from: rest, to: head, span: [0, 0.48] as const },
+    { from: head, to: arms, span: [0.8, 1.6] as const },
+    { from: arms, to: extended, span: [1.92, 2.6] as const, subSpan: { prefix: 'reartrack', range: [0.65, 1] as const } },
+    { from: extended, to: truck, span: [2.92, 3.72] as const },
+  ];
+  const duration = PLAYER_TRANSFORM_SECONDS;
+  const steps = Math.max(1, Math.round(duration * 30));
+  const keys: { u: number; pose: Pose }[] = [];
+
+  for (let i = 0; i <= steps; i += 1) {
+    const u = i / steps;
+    const time = u * duration;
+    let base: Record<string, number | { x?: number; z?: number }> = { ...rest };
+    for (const phase of phases) {
+      const [start, end] = phase.span;
+      if (time < start) break;
+      if (time >= end) {
+        base = { ...phase.to };
+        continue;
       }
-      for (const suffix of ['l', 'r']) {
-        const arm = pose[`upperarm-${suffix}`] as { x?: number; z?: number } | undefined;
-        result[`frontgimbalx-${suffix}`] = -(arm?.x ?? 0);
-        result[`frontgimbalz-${suffix}`] = -(arm?.z ?? 0);
+      const local = (time - start) / Math.max(1e-6, end - start);
+      const pose: Record<string, number | { x?: number; z?: number }> = {};
+      for (const key of Object.keys(phase.to)) {
+        let frac = local;
+        if (phase.subSpan !== undefined && key.startsWith(phase.subSpan.prefix)) {
+          const [subStart, subEnd] = phase.subSpan.range;
+          frac = (local - subStart) / Math.max(1e-6, subEnd - subStart);
+        }
+        pose[key] = lerpPoseValue(phase.from[key], phase.to[key], smooth01(frac));
       }
-      return result;
-    },
-  }).unwrap();
+      base = pose;
+      break;
+    }
+    const angle = -Number(base['thigh-l']) * Math.PI / 180;
+    if (angle > 0) {
+      // The folding chassis stays above the authored contact plane. The foot
+      // and counter-rotating bogie retain their world orientation. A 4 mm
+      // lift covers interpolation between the exported pose keys.
+      const thighY = layout.body.thighY, footY = layout.body.ankleY;
+      const wheel = layout.wheels.find(wheel => wheel.name === 'WheelRearA.L')!;
+      const footSupport = footY - thighY - (footY - layout.leg.stroke - thighY) * Math.cos(angle) + 0.06 * Math.sin(angle);
+      const wheelSupport = layout.vehicle.groundY + layout.wheel.radius - thighY - (wheel.position[1] - layout.leg.stroke - thighY) * Math.cos(angle);
+      base.hips = Math.max(Number(base.hips), footSupport, wheelSupport) + 0.004;
+    }
+    for (const suffix of ['l', 'r']) {
+      const arm = base[`upperarm-${suffix}`] as { x?: number; z?: number } | undefined;
+      base[`frontgimbalx-${suffix}`] = -(arm?.x ?? 0);
+      base[`frontgimbalz-${suffix}`] = -(arm?.z ?? 0);
+    }
+    keys.push({ u, pose: base as Pose });
+  }
+  return { path: { keys } };
 }
 
 export function convoyPath(assembly?: ReturnType<typeof rig>, layout: ConvoyLayout = CONVOY_LAYOUT): PosePath { return convoyMotion(assembly, layout).path; }

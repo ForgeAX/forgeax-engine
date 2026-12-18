@@ -112,9 +112,13 @@ const materialTemplateResolvers = new WeakMap<
     readonly owns: (pass: string, key: string) => boolean;
   }
 >();
+type CachedTemplateSelectionOutcome =
+  | { readonly ok: true; readonly value: ProgramSelection | null }
+  | { readonly ok: false; readonly error: unknown };
+
 const materialTemplatePrograms = new WeakMap<
   MaterialArtifactRegistry,
-  Map<string, ProgramSelection | null>
+  Map<string, CachedTemplateSelectionOutcome>
 >();
 
 /** The selection a template program was compiled for, carried by its artifact. */
@@ -477,10 +481,6 @@ export function runtimeMaterialShaderId(
       return 'forgeax::default-standard-pbr';
     case 'forgeax_material::unlit':
       return 'forgeax::default-unlit';
-    case 'forgeax_material::sprite':
-      return 'forgeax::sprite';
-    case 'forgeax_material::sprite-lit':
-      return 'forgeax::sprite-lit';
     default:
       return module;
   }
@@ -702,8 +702,12 @@ export function bindMaterialTemplateProjection(
       vertexColorAvailable,
       address,
     ]);
-    let known = accepted.get(selection);
-    if (known === undefined) {
+    const cachedOutcome = accepted.get(selection);
+    if (cachedOutcome !== undefined) {
+      if (!cachedOutcome.ok) throw cachedOutcome.error;
+      return cachedOutcome.value ?? undefined;
+    }
+    try {
       prepared ??= shaderRegistry
         .prepareMaterialTemplateFromInitializedCompiler({
           guid,
@@ -719,7 +723,7 @@ export function bindMaterialTemplateProjection(
         selected?.program ?? (address === 'direct' ? legacy?.direct : legacy?.sceneIndex);
       const rasterCoverage = selected?.rasterCoverage ?? legacy?.rasterCoverage;
       const inlineReflection = (selected?.inlineReflection ?? legacy?.inlineReflection) === true;
-      known =
+      const installed =
         compiled === undefined
           ? null
           : install(pass, context, address, compiled, {
@@ -729,17 +733,20 @@ export function bindMaterialTemplateProjection(
               ...(rasterCoverage === undefined ? {} : { rasterCoverage }),
               ...(inlineReflection ? { inlineReflection: true } : {}),
             });
-      accepted.set(selection, known);
-      if (known !== null)
+      accepted.set(selection, { ok: true, value: installed });
+      if (installed !== null)
         bindTemplateRasterCoverage(
           shaderRegistry,
-          known,
+          installed,
           rasterCoverage,
           inlineReflection,
           (next) => select(passName, next, address, vertexColorAvailable),
         );
+      return installed ?? undefined;
+    } catch (error) {
+      accepted.set(selection, { ok: false, error });
+      throw error;
     }
-    return known ?? undefined;
   };
   // A program selected in another realm has no family here until it is adopted.
   const adopt = (key: string): void => {

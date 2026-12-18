@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-//! `forgeax-rhi-tape-recorder` — Pure Rust zero-overhead idle / full-fidelity armed `.rhitape` v7
+//! `forgeax-rhi-tape-recorder` — Pure Rust zero-overhead idle / full-fidelity armed `.rhitape`
 //! frame capture engine backed by `wgpu::Device::set_trace`.
 //!
 //! State machine:
@@ -8,17 +8,18 @@
 //! - `Armed`: set via `RhiTapeRecorderController::arm(options)`; transitions to `Recording` at the next
 //!   top-level `on_frame_begin(&device, &queue)` after snapshotting live pre-capture GPU buffers & textures
 //!   under an `in_internal_snapshot` re-entrancy guard.
-//! - `Recording`: translates all `wgpu-core` `Action` & `Command` items into `.rhitape` v7 `RhiCallEvent`s,
+//! - `Recording`: translates all `wgpu-core` `Action` & `Command` items into `.rhitape` `RhiCallEvent`s,
 //!   defers and deduplicates `Drop*`/`Destroy*` until after `Submit` so `validateTape` never sees premature
-//!   retirements, and finalizes a self-contained `.rhitape` v7 binary on the target `on_frame_end()`.
+//!   retirements, and finalizes a self-contained `.rhitape` binary on the target `on_frame_end()`.
 
+mod access;
 pub mod canonical_json;
+pub mod codec;
 pub mod resource_table;
 pub mod sha256;
 pub mod snapshot;
 pub mod texel_layout;
 pub mod translate;
-pub mod v7_codec;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -38,20 +39,21 @@ use wgpu::wgc::command::{
 use wgpu::wgc::device::trace::{Action, Data, DataKind, Trace};
 use wgpu::wgt;
 
+use crate::access::{AccessTracker, FirstAccess};
+use crate::codec::{encode_tape, BlobPool, TapeCompressionMode};
 use crate::resource_table::{
-    BufferMeta, EntryId, ResourceNamespace, ResourceTable, SnapshotSeed, StoredAsBuild,
-    StoredRenderBundle, SurfaceConfigInfo, TextureMeta,
+    BindingAccess, BufferMeta, EntryId, ResourceNamespace, ResourceTable, SnapshotSeed,
+    StoredAsBuild, StoredRenderBundle, SurfaceConfigInfo, TextureMeta, TextureViewMeta,
 };
-use crate::snapshot::capture_pre_frame_snapshots;
+use crate::snapshot::{capture_post_frame_snapshots, capture_pre_frame_snapshots};
 use crate::translate::*;
-use crate::v7_codec::{encode_v7_tape, BlobPool, TapeCompressionMode};
 
 const STATE_IDLE: u8 = 0;
 const STATE_ARMED: u8 = 1;
 const STATE_RECORDING: u8 = 2;
 
-pub const DEFAULT_MAX_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
-pub const DEFAULT_BYTE_BUDGET: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_RESOURCE_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_BYTE_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +107,8 @@ struct ActiveCapture {
     events: Vec<RecordedEventItem>,
     /// Pre-capture (`!created_during_capture`) `EntryId`s referenced by non-destroy events.
     referenced_pre_capture: HashSet<EntryId>,
+    /// Per pre-capture buffer/texture read-before-write vs write-before-read & mutation tracking.
+    access: AccessTracker,
     /// `EntryId`s whose `Drop*` or `Destroy*` arrived before `Submit` and await post-submit emission.
     pending_destroys: Vec<EntryId>,
     kept_blob_hashes: HashSet<String>,
@@ -130,6 +134,7 @@ impl ActiveCapture {
             blob_pool: BlobPool::new(),
             events: Vec::new(),
             referenced_pre_capture: HashSet::new(),
+            access: AccessTracker::default(),
             pending_destroys: Vec::new(),
             kept_blob_hashes: HashSet::new(),
         }
@@ -191,7 +196,7 @@ pub struct RhiTapeRecorderController {
 }
 
 impl RhiTapeRecorderController {
-    /// Installs a new `.rhitape` v7 trace sink on `device` in `Idle` mode.
+    /// Installs a new `.rhitape` trace sink on `device` in `Idle` mode.
     pub fn install(device: &wgpu::Device, default_canvas_format: wgt::TextureFormat) -> Self {
         let shared = Arc::new(RecorderShared {
             state_tag: AtomicU8::new(STATE_IDLE),
@@ -344,7 +349,7 @@ impl RhiTapeRecorderController {
     }
 
     /// Top-level frame exit hook. Fast single-atomic check when not `Recording`.
-    pub fn on_frame_end(&self) {
+    pub fn on_frame_end(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if self.shared.state_tag.load(Ordering::Acquire) != STATE_RECORDING {
             return;
         }
@@ -372,6 +377,69 @@ impl RhiTapeRecorderController {
         self.shared.state_tag.store(STATE_IDLE, Ordering::Release);
 
         flush_pending_destroys(&mut guard.table, &mut active);
+
+        // Phase 3: Prune unreferenced & Write-Before-Read Phase-1 snapshots, reclaim their
+        // budget, then read back ONLY referenced, non-WBR, post-frame-safe pre-capture resources.
+        let reachable = guard
+            .table
+            .collect_reachable_pre_capture(&active.referenced_pre_capture);
+
+        active.snapshots.retain(|id, _| reachable.contains(id));
+
+        let mut kept_phase1_bytes: u64 = 0;
+        let mut phase3_needed: HashSet<EntryId> = HashSet::new();
+
+        for &id in &reachable {
+            let Some(entry) = guard.table.entries.get(&id) else {
+                continue;
+            };
+            if !matches!(
+                entry.namespace,
+                ResourceNamespace::Buffer | ResourceNamespace::Texture
+            ) {
+                continue;
+            }
+            if entry.buffer_meta.is_some_and(|m| m.size == 0) {
+                active.snapshots.insert(id, SnapshotSeed::Empty);
+                continue;
+            }
+            let access = active.access.get(id);
+            if entry.texture_meta.is_some_and(|m| m.is_swapchain)
+                || access.first_access == FirstAccess::WriteBeforeRead
+            {
+                active.snapshots.insert(id, SnapshotSeed::Written);
+                continue;
+            }
+            match active.snapshots.get(&id) {
+                Some(SnapshotSeed::Data { byte_length, .. }) => {
+                    kept_phase1_bytes = kept_phase1_bytes.saturating_add(*byte_length as u64);
+                }
+                Some(SnapshotSeed::Empty | SnapshotSeed::Written) => {}
+                Some(SnapshotSeed::Omitted) | None => {
+                    if !access.written_after_read && !access.written_by_gpu {
+                        active.snapshots.remove(&id);
+                        phase3_needed.insert(id);
+                    } else {
+                        active.snapshots.insert(id, SnapshotSeed::Omitted);
+                    }
+                }
+            }
+        }
+
+        if !phase3_needed.is_empty() {
+            let remaining_budget = active.options.byte_budget.saturating_sub(kept_phase1_bytes);
+            let _snap_guard = SnapshotGuard::enter(&self.shared.in_internal_snapshot);
+            capture_post_frame_snapshots(
+                device,
+                queue,
+                &guard.table,
+                &phase3_needed,
+                active.options.max_resource_bytes,
+                remaining_budget,
+                &mut active.blob_pool,
+                &mut active.snapshots,
+            );
+        }
 
         let result = finalize_active_capture(&guard, &mut active);
         guard.table.finish_capture_cleanup();
@@ -481,7 +549,7 @@ fn finalize_active_capture(
     }
 
     let rhi_caps = build_rhi_caps_json(inner.device_features, inner.canvas_format);
-    let bytes = encode_v7_tape(
+    let bytes = encode_tape(
         &rhi_caps,
         &bootstrap,
         &final_events,
@@ -792,6 +860,15 @@ fn handle_trace_action(
             let view_fmt = desc
                 .format
                 .or_else(|| parent_entry.texture_meta.map(|m| m.format));
+            let view_meta = TextureViewMeta {
+                parent_texture_id: parent_id,
+                format: view_fmt,
+                aspect: desc.range.aspect,
+                base_mip_level: desc.range.base_mip_level,
+                mip_level_count: desc.range.mip_level_count,
+                base_array_layer: desc.range.base_array_layer,
+                array_layer_count: desc.range.array_layer_count,
+            };
             let handle_id = inner
                 .table
                 .alloc_prefixed_id(ResourceNamespace::TextureView.handle_prefix());
@@ -805,7 +882,7 @@ fn handle_trace_action(
                 recording,
                 None,
                 None,
-                view_fmt,
+                Some(view_meta),
                 None,
             );
             if let Some(active) = inner.recording.as_mut() {
@@ -854,11 +931,39 @@ fn handle_trace_action(
 
         A::CreateBindGroupLayout(id, desc) => {
             let raw = ptr_raw(id);
+            let mut access_entries = Vec::new();
+            for entry in desc.entries.iter() {
+                let acc = match entry.ty {
+                    wgt::BindingType::Buffer {
+                        ty: wgt::BufferBindingType::Storage { read_only: false },
+                        ..
+                    } => Some(BindingAccess::ReadWrite),
+                    wgt::BindingType::Buffer { .. } => Some(BindingAccess::Read),
+                    wgt::BindingType::StorageTexture {
+                        access: wgt::StorageTextureAccess::WriteOnly,
+                        ..
+                    } => Some(BindingAccess::Write),
+                    wgt::BindingType::StorageTexture {
+                        access: wgt::StorageTextureAccess::ReadWrite,
+                        ..
+                    } => Some(BindingAccess::ReadWrite),
+                    wgt::BindingType::StorageTexture {
+                        access: wgt::StorageTextureAccess::ReadOnly,
+                        ..
+                    }
+                    | wgt::BindingType::Texture { .. }
+                    | wgt::BindingType::AccelerationStructure { .. } => Some(BindingAccess::Read),
+                    _ => None,
+                };
+                if let Some(a) = acc {
+                    access_entries.push((entry.binding, a));
+                }
+            }
             let handle_id = inner
                 .table
                 .alloc_prefixed_id(ResourceNamespace::BindGroupLayout.handle_prefix());
             let ev = translate_create_bind_group_layout(&handle_id, &desc);
-            inner.table.insert_resource(
+            let bgl_id = inner.table.insert_resource(
                 ResourceNamespace::BindGroupLayout,
                 raw,
                 handle_id,
@@ -870,6 +975,9 @@ fn handle_trace_action(
                 None,
                 None,
             );
+            if let Some(ent) = inner.table.entries.get_mut(&bgl_id) {
+                ent.bgl_binding_access = Some(access_entries);
+            }
             if let Some(active) = inner.recording.as_mut() {
                 active.push_event(ev);
             }
@@ -1023,8 +1131,17 @@ fn handle_trace_action(
             };
             let layout_id = layout_entry.entry_id;
             let layout_handle = layout_entry.handle_id.clone();
+            let bgl_access = layout_entry.bgl_binding_access.clone();
+            let lookup_bgl_access = |binding: u32| -> Option<BindingAccess> {
+                bgl_access.as_ref().and_then(|list| {
+                    list.iter()
+                        .find_map(|&(b, acc)| (b == binding).then_some(acc))
+                })
+            };
 
             let mut deps = vec![layout_id];
+            let mut bg_resource_access: Vec<(EntryId, BindingAccess)> =
+                Vec::with_capacity(desc.entries.len());
             let mut entries_json = Vec::with_capacity(desc.entries.len());
             let mut resource_handle_ids = Vec::with_capacity(desc.entries.len());
 
@@ -1038,6 +1155,17 @@ fn handle_trace_action(
                         else {
                             return;
                         };
+                        let acc = lookup_bgl_access(entry.binding).unwrap_or_else(|| {
+                            if buf_entry
+                                .buffer_meta
+                                .is_some_and(|m| m.usage.contains(wgt::BufferUsages::STORAGE))
+                            {
+                                BindingAccess::ReadWrite
+                            } else {
+                                BindingAccess::Read
+                            }
+                        });
+                        bg_resource_access.push((buf_entry.entry_id, acc));
                         deps.push(buf_entry.entry_id);
                         resource_handle_ids.push(Value::String(buf_entry.handle_id.clone()));
                         let mut em = Map::new();
@@ -1075,11 +1203,70 @@ fn handle_trace_action(
                         else {
                             return;
                         };
+                        if let Some(vm) = tv_entry.view_meta {
+                            let acc = lookup_bgl_access(entry.binding).unwrap_or_else(|| {
+                                let is_storage = inner
+                                    .table
+                                    .entries
+                                    .get(&vm.parent_texture_id)
+                                    .and_then(|t| t.texture_meta)
+                                    .is_some_and(|m| {
+                                        m.usage.contains(wgt::TextureUsages::STORAGE_BINDING)
+                                    });
+                                if is_storage {
+                                    BindingAccess::ReadWrite
+                                } else {
+                                    BindingAccess::Read
+                                }
+                            });
+                            bg_resource_access.push((vm.parent_texture_id, acc));
+                        }
                         deps.push(tv_entry.entry_id);
                         resource_handle_ids.push(Value::String(tv_entry.handle_id.clone()));
                         entries_json.push(json!({
                             "binding": entry.binding,
                             "resourceKind": "textureView",
+                        }));
+                    }
+                    BR::TextureViewArray(views) => {
+                        let mut view_ids = Vec::with_capacity(views.len());
+                        for tv_ptr in views.iter() {
+                            let Some(tv_entry) = inner
+                                .table
+                                .lookup_entry(ResourceNamespace::TextureView, ptr_raw(*tv_ptr))
+                            else {
+                                return;
+                            };
+                            if let Some(vm) = tv_entry.view_meta {
+                                let acc = lookup_bgl_access(entry.binding).unwrap_or_else(|| {
+                                    let is_storage = inner
+                                        .table
+                                        .entries
+                                        .get(&vm.parent_texture_id)
+                                        .and_then(|t| t.texture_meta)
+                                        .is_some_and(|m| {
+                                            m.usage.contains(wgt::TextureUsages::STORAGE_BINDING)
+                                        });
+                                    if is_storage {
+                                        BindingAccess::ReadWrite
+                                    } else {
+                                        BindingAccess::Read
+                                    }
+                                });
+                                bg_resource_access.push((vm.parent_texture_id, acc));
+                            }
+                            deps.push(tv_entry.entry_id);
+                            view_ids.push(Value::String(tv_entry.handle_id.clone()));
+                        }
+                        let primary_id = view_ids
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| Value::String(String::new()));
+                        resource_handle_ids.push(primary_id);
+                        entries_json.push(json!({
+                            "binding": entry.binding,
+                            "resourceKind": "textureViewArray",
+                            "viewHandleIds": view_ids,
                         }));
                     }
                     BR::AccelerationStructure(tlas_ptr) => {
@@ -1089,6 +1276,7 @@ fn handle_trace_action(
                         else {
                             return;
                         };
+                        bg_resource_access.push((tlas_entry.entry_id, BindingAccess::Read));
                         deps.push(tlas_entry.entry_id);
                         resource_handle_ids.push(Value::String(tlas_entry.handle_id.clone()));
                         entries_json.push(json!({
@@ -1110,7 +1298,7 @@ fn handle_trace_action(
                 "entries": entries_json,
                 "resourceHandleIds": resource_handle_ids,
             });
-            inner.table.insert_resource(
+            let bg_id = inner.table.insert_resource(
                 ResourceNamespace::BindGroup,
                 raw,
                 handle_id,
@@ -1122,6 +1310,9 @@ fn handle_trace_action(
                 None,
                 None,
             );
+            if let Some(ent) = inner.table.entries.get_mut(&bg_id) {
+                ent.bg_resource_access = bg_resource_access;
+            }
             if let Some(active) = inner.recording.as_mut() {
                 for dep in deps {
                     active.note_use(&inner.table, dep);
@@ -1497,6 +1688,7 @@ fn handle_trace_action(
             };
             let buf_id = buf_entry.entry_id;
             let buf_handle = buf_entry.handle_id.clone();
+            let buf_total_size = buf_entry.buffer_meta.map_or(u64::MAX, |m| m.size);
             let raw_bytes = match data {
                 Data::Binary(_, b) => b,
                 Data::String(_, s) => s.into_bytes(),
@@ -1506,6 +1698,15 @@ fn handle_trace_action(
             let payload = raw_bytes[..slice_len].to_vec();
             if let Some(active) = inner.recording.as_mut() {
                 active.note_use(&inner.table, buf_id);
+                if offset == 0 && (slice_len as u64) >= buf_total_size {
+                    active
+                        .access
+                        .note_full_buffer_write(&inner.table, buf_id, false);
+                } else {
+                    active
+                        .access
+                        .note_partial_write(&inner.table, buf_id, false);
+                }
                 let hash = active.blob_pool.insert(payload);
                 active.kept_blob_hashes.insert(hash.clone());
                 active.push_event(json!({
@@ -1535,6 +1736,7 @@ fn handle_trace_action(
             };
             let tex_id = tex_entry.entry_id;
             let tex_handle = tex_entry.handle_id.clone();
+            let tex_meta = tex_entry.texture_meta;
             let raw_bytes = match data {
                 Data::Binary(_, b) => b,
                 Data::String(_, s) => s.into_bytes(),
@@ -1552,6 +1754,30 @@ fn handle_trace_action(
             }
             if let Some(active) = inner.recording.as_mut() {
                 active.note_use(&inner.table, tex_id);
+                let full_mip_rect = tex_meta.is_some_and(|m| {
+                    let mw = (m.width >> to.mip_level.min(31)).max(1);
+                    let mh = (m.height >> to.mip_level.min(31)).max(1);
+                    to.origin.x == 0
+                        && to.origin.y == 0
+                        && size.width >= mw
+                        && size.height >= mh
+                        && to.aspect == wgt::TextureAspect::All
+                });
+                if full_mip_rect {
+                    active.access.note_texture_subresources_full_write(
+                        &inner.table,
+                        tex_id,
+                        to.origin.z,
+                        size.depth_or_array_layers,
+                        to.mip_level,
+                        1,
+                        false,
+                    );
+                } else {
+                    active
+                        .access
+                        .note_partial_write(&inner.table, tex_id, false);
+                }
                 let hash = active.blob_pool.insert(payload);
                 active.kept_blob_hashes.insert(hash.clone());
                 active.push_event(json!({
@@ -1863,6 +2089,7 @@ fn translate_submitted_command(
             };
             let (sid, sh) = (s_ent.entry_id, s_ent.handle_id.clone());
             let (did, dh) = (d_ent.entry_id, d_ent.handle_id.clone());
+            let dst_total_size = d_ent.buffer_meta.map_or(u64::MAX, |m| m.size);
             let copy_sz = size.unwrap_or_else(|| {
                 s_ent
                     .buffer_meta
@@ -1871,6 +2098,14 @@ fn translate_submitted_command(
             if let Some(active) = inner.recording.as_mut() {
                 active.note_use(&inner.table, sid);
                 active.note_use(&inner.table, did);
+                active.access.note_read(&inner.table, sid);
+                if dst_offset == 0 && copy_sz >= dst_total_size {
+                    active
+                        .access
+                        .note_full_buffer_write(&inner.table, did, true);
+                } else {
+                    active.access.note_partial_write(&inner.table, did, true);
+                }
                 active.push_event(json!({
                     "kind": "copyBufferToBuffer",
                     "cmdHandleId": cmd_handle,
@@ -1892,6 +2127,40 @@ fn translate_submitted_command(
             ) else {
                 return;
             };
+            if let Some(sb) = inner
+                .table
+                .lookup_entry_id(ResourceNamespace::Buffer, ptr_raw(src.buffer))
+            {
+                active.access.note_read(&inner.table, sb);
+            }
+            if let Some(dt) = inner
+                .table
+                .lookup_entry(ResourceNamespace::Texture, ptr_raw(dst.texture))
+            {
+                let dt_id = dt.entry_id;
+                let full_mip_rect = dt.texture_meta.is_some_and(|m| {
+                    let mw = (m.width >> dst.mip_level.min(31)).max(1);
+                    let mh = (m.height >> dst.mip_level.min(31)).max(1);
+                    dst.origin.x == 0
+                        && dst.origin.y == 0
+                        && size.width >= mw
+                        && size.height >= mh
+                        && dst.aspect == wgt::TextureAspect::All
+                });
+                if full_mip_rect {
+                    active.access.note_texture_subresources_full_write(
+                        &inner.table,
+                        dt_id,
+                        dst.origin.z,
+                        size.depth_or_array_layers,
+                        dst.mip_level,
+                        1,
+                        true,
+                    );
+                } else {
+                    active.access.note_partial_write(&inner.table, dt_id, true);
+                }
+            }
             active.push_event(json!({
                 "kind": "copyBufferToTexture",
                 "cmdHandleId": cmd_handle,
@@ -1914,6 +2183,18 @@ fn translate_submitted_command(
             ) else {
                 return;
             };
+            if let Some(st) = inner
+                .table
+                .lookup_entry_id(ResourceNamespace::Texture, ptr_raw(src.texture))
+            {
+                active.access.note_read(&inner.table, st);
+            }
+            if let Some(db) = inner
+                .table
+                .lookup_entry_id(ResourceNamespace::Buffer, ptr_raw(dst.buffer))
+            {
+                active.access.note_partial_write(&inner.table, db, true);
+            }
             active.push_event(json!({
                 "kind": "copyTextureToBuffer",
                 "cmdHandleId": cmd_handle,
@@ -1936,6 +2217,40 @@ fn translate_submitted_command(
             ) else {
                 return;
             };
+            if let Some(st) = inner
+                .table
+                .lookup_entry_id(ResourceNamespace::Texture, ptr_raw(src.texture))
+            {
+                active.access.note_read(&inner.table, st);
+            }
+            if let Some(dt) = inner
+                .table
+                .lookup_entry(ResourceNamespace::Texture, ptr_raw(dst.texture))
+            {
+                let dt_id = dt.entry_id;
+                let full_mip_rect = dt.texture_meta.is_some_and(|m| {
+                    let mw = (m.width >> dst.mip_level.min(31)).max(1);
+                    let mh = (m.height >> dst.mip_level.min(31)).max(1);
+                    dst.origin.x == 0
+                        && dst.origin.y == 0
+                        && size.width >= mw
+                        && size.height >= mh
+                        && dst.aspect == wgt::TextureAspect::All
+                });
+                if full_mip_rect {
+                    active.access.note_texture_subresources_full_write(
+                        &inner.table,
+                        dt_id,
+                        dst.origin.z,
+                        size.depth_or_array_layers,
+                        dst.mip_level,
+                        1,
+                        true,
+                    );
+                } else {
+                    active.access.note_partial_write(&inner.table, dt_id, true);
+                }
+            }
             active.push_event(json!({
                 "kind": "copyTextureToTexture",
                 "cmdHandleId": cmd_handle,
@@ -1956,8 +2271,17 @@ fn translate_submitted_command(
                 return;
             };
             let (did, dh) = (d_ent.entry_id, d_ent.handle_id.clone());
+            let dst_total_size = d_ent.buffer_meta.map_or(u64::MAX, |m| m.size);
             if let Some(active) = inner.recording.as_mut() {
                 active.note_use(&inner.table, did);
+                let full_clear = offset == 0 && size.is_none_or(|sz| sz >= dst_total_size);
+                if full_clear {
+                    active
+                        .access
+                        .note_full_buffer_write(&inner.table, did, true);
+                } else {
+                    active.access.note_partial_write(&inner.table, did, true);
+                }
                 let mut ev = Map::new();
                 ev.insert("kind".to_owned(), Value::String("clearBuffer".to_owned()));
                 ev.insert(
@@ -1996,6 +2320,7 @@ fn translate_submitted_command(
             if let Some(active) = inner.recording.as_mut() {
                 active.note_use(&inner.table, qid);
                 active.note_use(&inner.table, did);
+                active.access.note_partial_write(&inner.table, did, true);
                 active.push_event(json!({
                     "kind": "resolveQuerySet",
                     "cmdHandleId": cmd_handle,
@@ -2041,6 +2366,7 @@ fn translate_submitted_command(
                     active.note_use(&inner.table, *bid);
                     for &d in deps {
                         active.note_use(&inner.table, d);
+                        active.access.note_read(&inner.table, d);
                     }
                     blas_arr.push(json!({
                         "blasHandleId": bhandle,
@@ -2052,6 +2378,7 @@ fn translate_submitted_command(
                     active.note_use(&inner.table, *tid);
                     for &d in deps {
                         active.note_use(&inner.table, d);
+                        active.access.note_as_build_deps_read(&inner.table, d);
                     }
                     tlas_arr.push(json!({
                         "tlasHandleId": thandle,
@@ -2108,9 +2435,17 @@ fn translate_submitted_command(
                 occlusion_query_set,
             );
         }
-        Command::ClearTexture { .. }
-        | Command::WriteTimestamp { .. }
-        | Command::TransitionResources { .. } => {}
+        Command::ClearTexture { dst, .. } => {
+            if let Some(dt) = inner
+                .table
+                .lookup_entry_id(ResourceNamespace::Texture, ptr_raw(dst))
+            {
+                if let Some(active) = inner.recording.as_mut() {
+                    active.access.note_partial_write(&inner.table, dt, true);
+                }
+            }
+        }
+        Command::WriteTimestamp { .. } | Command::TransitionResources { .. } => {}
     }
 }
 
@@ -2218,6 +2553,7 @@ fn translate_compute_pass<E>(
                     let (bid, bh) = (bg_ent.entry_id, bg_ent.handle_id.clone());
                     if let Some(active) = inner.recording.as_mut() {
                         active.note_use(&inner.table, bid);
+                        active.access.note_bind_group_access(&inner.table, bid);
                         let mut ev = Map::new();
                         ev.insert("kind".to_owned(), Value::String("setBindGroup".to_owned()));
                         ev.insert(
@@ -2252,6 +2588,7 @@ fn translate_compute_pass<E>(
                     let (bid, bh) = (b_ent.entry_id, b_ent.handle_id.clone());
                     if let Some(active) = inner.recording.as_mut() {
                         active.note_use(&inner.table, bid);
+                        active.access.note_read(&inner.table, bid);
                         active.push_event(json!({
                             "kind": "dispatchWorkgroupsIndirect",
                             "passHandleId": pass_handle,
@@ -2328,6 +2665,7 @@ fn translate_render_pass<E>(
     occlusion_query_set: Option<wgc::id::PointerId<wgc::id::markers::QuerySet>>,
 ) {
     let pass_handle = inner.table.alloc_prefixed_id("renderPass");
+    let mut resolve_targets_to_mark: Vec<TextureViewMeta> = Vec::new();
     {
         let Some(active) = inner.recording.as_mut() else {
             return;
@@ -2351,6 +2689,7 @@ fn translate_render_pass<E>(
             else {
                 return;
             };
+            let v_meta = v_ent.view_meta;
             active.note_use(&inner.table, v_ent.entry_id);
             color_views.push(Value::String(v_ent.handle_id.clone()));
 
@@ -2360,6 +2699,9 @@ fn translate_render_pass<E>(
                     .lookup_entry(ResourceNamespace::TextureView, ptr_raw(res_ptr))
                 {
                     active.note_use(&inner.table, r_ent.entry_id);
+                    if let Some(rm) = r_ent.view_meta {
+                        resolve_targets_to_mark.push(rm);
+                    }
                     resolve_views.push(Value::String(r_ent.handle_id.clone()));
                     has_any_resolve = true;
                 } else {
@@ -2377,9 +2719,22 @@ fn translate_render_pass<E>(
                         "clearValue".to_owned(),
                         json!({ "r": c.r, "g": c.g, "b": c.b, "a": c.a }),
                     );
+                    if let Some(vm) = v_meta {
+                        active.access.note_render_attachment_clear(
+                            &inner.table,
+                            vm,
+                            ca.depth_slice,
+                        );
+                    }
                 }
                 wgt::LoadOp::Load => {
                     cm.insert("loadOp".to_owned(), Value::String("load".to_owned()));
+                    if let Some(vm) = v_meta {
+                        active.access.note_read(&inner.table, vm.parent_texture_id);
+                        active
+                            .access
+                            .note_partial_write(&inner.table, vm.parent_texture_id, true);
+                    }
                 }
                 wgt::LoadOp::DontCare(_) => {
                     cm.insert("loadOp".to_owned(), Value::String("clear".to_owned()));
@@ -2387,6 +2742,13 @@ fn translate_render_pass<E>(
                         "clearValue".to_owned(),
                         json!({ "r": 0.0, "g": 0.0, "b": 0.0, "a": 0.0 }),
                     );
+                    if let Some(vm) = v_meta {
+                        active.access.note_render_attachment_clear(
+                            &inner.table,
+                            vm,
+                            ca.depth_slice,
+                        );
+                    }
                 }
             }
             let store_str = match ca.store_op {
@@ -2409,21 +2771,29 @@ fn translate_render_pass<E>(
             else {
                 return;
             };
+            let dv_meta = dv_ent.view_meta;
             active.note_use(&inner.table, dv_ent.entry_id);
             ds_view_handle = Some(dv_ent.handle_id.clone());
-            let fmt = dv_ent
-                .view_format
+            let fmt = dv_meta
+                .and_then(|m| m.format)
                 .unwrap_or(wgt::TextureFormat::Depth32Float);
             let mut dm = Map::new();
+            let mut ds_read = false;
+            let mut ds_written = false;
+            let mut depth_cleared = false;
+            let mut stencil_cleared = false;
 
             if fmt.has_depth_aspect() {
                 match dsa.depth {
                     ResolvedPassChannel::ReadOnly => {
+                        ds_read = true;
                         dm.insert("depthReadOnly".to_owned(), Value::Bool(true));
                     }
                     ResolvedPassChannel::Operational(ops) => {
+                        ds_written = true;
                         match ops.load {
                             wgt::LoadOp::Clear(v) => {
+                                depth_cleared = true;
                                 dm.insert(
                                     "depthLoadOp".to_owned(),
                                     Value::String("clear".to_owned()),
@@ -2431,12 +2801,14 @@ fn translate_render_pass<E>(
                                 dm.insert("depthClearValue".to_owned(), json!(v));
                             }
                             wgt::LoadOp::Load => {
+                                ds_read = true;
                                 dm.insert(
                                     "depthLoadOp".to_owned(),
                                     Value::String("load".to_owned()),
                                 );
                             }
                             wgt::LoadOp::DontCare(_) => {
+                                depth_cleared = true;
                                 dm.insert(
                                     "depthLoadOp".to_owned(),
                                     Value::String("clear".to_owned()),
@@ -2456,11 +2828,14 @@ fn translate_render_pass<E>(
             if fmt.has_stencil_aspect() {
                 match dsa.stencil {
                     ResolvedPassChannel::ReadOnly => {
+                        ds_read = true;
                         dm.insert("stencilReadOnly".to_owned(), Value::Bool(true));
                     }
                     ResolvedPassChannel::Operational(ops) => {
+                        ds_written = true;
                         match ops.load {
                             wgt::LoadOp::Clear(v) => {
+                                stencil_cleared = true;
                                 dm.insert(
                                     "stencilLoadOp".to_owned(),
                                     Value::String("clear".to_owned()),
@@ -2468,12 +2843,14 @@ fn translate_render_pass<E>(
                                 dm.insert("stencilClearValue".to_owned(), json!(v));
                             }
                             wgt::LoadOp::Load => {
+                                ds_read = true;
                                 dm.insert(
                                     "stencilLoadOp".to_owned(),
                                     Value::String("load".to_owned()),
                                 );
                             }
                             wgt::LoadOp::DontCare(_) => {
+                                stencil_cleared = true;
                                 dm.insert(
                                     "stencilLoadOp".to_owned(),
                                     Value::String("clear".to_owned()),
@@ -2486,6 +2863,26 @@ fn translate_render_pass<E>(
                             wgt::StoreOp::Discard => "discard",
                         };
                         dm.insert("stencilStoreOp".to_owned(), Value::String(st.to_owned()));
+                    }
+                }
+            }
+
+            if let Some(vm) = dv_meta {
+                if ds_read {
+                    active.access.note_read(&inner.table, vm.parent_texture_id);
+                }
+                if ds_written {
+                    let all_aspects_cleared = !ds_read
+                        && (!fmt.has_depth_aspect() || depth_cleared)
+                        && (!fmt.has_stencil_aspect() || stencil_cleared);
+                    if all_aspects_cleared {
+                        active
+                            .access
+                            .note_render_attachment_clear(&inner.table, vm, None);
+                    } else {
+                        active
+                            .access
+                            .note_partial_write(&inner.table, vm.parent_texture_id, true);
                     }
                 }
             }
@@ -2559,6 +2956,11 @@ fn translate_render_pass<E>(
     );
 
     if let Some(active) = inner.recording.as_mut() {
+        for rm in resolve_targets_to_mark {
+            active
+                .access
+                .note_render_attachment_clear(&inner.table, rm, None);
+        }
         active.push_event(json!({
             "kind": "endRenderPass",
             "passHandleId": pass_handle,
@@ -2612,6 +3014,7 @@ fn emit_render_command_stream(
                     let (bid, bh) = (bg_ent.entry_id, bg_ent.handle_id.clone());
                     if let Some(active) = inner.recording.as_mut() {
                         active.note_use(&inner.table, bid);
+                        active.access.note_bind_group_access(&inner.table, bid);
                         let mut ev = Map::new();
                         ev.insert("kind".to_owned(), Value::String("setBindGroup".to_owned()));
                         ev.insert(
@@ -2640,6 +3043,7 @@ fn emit_render_command_stream(
                     let (bid, bh) = (b_ent.entry_id, b_ent.handle_id.clone());
                     if let Some(active) = inner.recording.as_mut() {
                         active.note_use(&inner.table, bid);
+                        active.access.note_read(&inner.table, bid);
                         let mut ev = Map::new();
                         ev.insert(
                             "kind".to_owned(),
@@ -2680,6 +3084,7 @@ fn emit_render_command_stream(
                     let (bid, bh) = (b_ent.entry_id, b_ent.handle_id.clone());
                     if let Some(active) = inner.recording.as_mut() {
                         active.note_use(&inner.table, bid);
+                        active.access.note_read(&inner.table, bid);
                         let mut ev = Map::new();
                         ev.insert(
                             "kind".to_owned(),
@@ -2804,6 +3209,7 @@ fn emit_render_command_stream(
                     };
                     if let Some(active) = inner.recording.as_mut() {
                         active.note_use(&inner.table, bid);
+                        active.access.note_read(&inner.table, bid);
                         for i in 0..(*count).max(1) {
                             active.push_event(json!({
                                 "kind": kind_str,
@@ -2902,790 +3308,4 @@ fn emit_render_command_stream(
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::Value;
-    use wgpu::util::DeviceExt;
-
-    use super::{RhiCaptureOptions, RhiTapeRecorderController};
-    use crate::v7_codec::{TAPE_FORMAT_VERSION, TAPE_MAGIC};
-
-    fn create_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("rhi-tape-recorder.test-device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        }))
-        .ok()
-    }
-
-    #[test]
-    fn captures_mid_stream_frame_with_preallocated_resources_and_dropped_shader() {
-        let Some((device, queue)) = create_test_device() else {
-            eprintln!("skipping GPU test: no wgpu adapter available");
-            return;
-        };
-
-        let controller =
-            RhiTapeRecorderController::install(&device, wgpu::TextureFormat::Rgba8Unorm);
-
-        // Pre-capture Frame 0 (Idle): allocate shader, pipeline, vertex buffer, uniform texture,
-        // AND drop the ShaderModule + PipelineLayout handles before arming to verify parent recipe retention!
-        let pre_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("pre.vb"),
-            contents: &bytemuck_f32s(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_SRC,
-        });
-        let unused_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("pre.unused"),
-            contents: &[9u8; 64],
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
-
-        let pre_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("pre.albedo"),
-            size: wgpu::Extent3d {
-                width: 2,
-                height: 2,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &pre_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[
-                255, 0, 0, 255, 0, 255, 0, 255, // row 0
-                0, 0, 255, 255, 255, 255, 0, 255, // row 1
-            ],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(8),
-                rows_per_image: Some(2),
-            },
-            wgpu::Extent3d {
-                width: 2,
-                height: 2,
-                depth_or_array_layers: 1,
-            },
-        );
-        let pre_tex_view = pre_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pre.bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pre.bg"),
-            layout: &bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&pre_tex_view),
-            }],
-        });
-
-        let pipeline = {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("pre.shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    r#"
-                    @group(0) @binding(0) var t_albedo: texture_2d<f32>;
-                    @vertex
-                    fn vs(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {
-                        return vec4<f32>(p, 0.0, 1.0);
-                    }
-                    @fragment
-                    fn fs() -> @location(0) vec4<f32> {
-                        return textureLoad(t_albedo, vec2<i32>(0, 0), 0);
-                    }
-                    "#
-                    .into(),
-                ),
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("pre.pl"),
-                bind_group_layouts: &[Some(&bgl)],
-                immediate_size: 0,
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("pre.pipe"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: 8,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &[wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        }],
-                    })],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-            // `shader` and `pl` drop here in Idle!
-        };
-
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("pre.target"),
-            size: wgpu::Extent3d {
-                width: 4,
-                height: 4,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-
-        // Run Frame 0 in Idle (unarmed).
-        controller.on_frame_begin(&device, &queue);
-        {
-            let tv = target.create_view(&wgpu::TextureViewDescriptor::default());
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            {
-                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("idle.pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &tv,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                rp.set_pipeline(&pipeline);
-                rp.set_bind_group(0, &bg, &[]);
-                rp.set_vertex_buffer(0, pre_vb.slice(..));
-                rp.draw(0..3, 0..1);
-            }
-            queue.submit([enc.finish()]);
-        }
-        controller.on_frame_end();
-
-        // Arm capture for Frame 1!
-        let capture_id = controller.arm(RhiCaptureOptions::default()).expect("arm");
-        assert!(controller.take_capture(capture_id).is_none());
-
-        controller.on_frame_begin(&device, &queue);
-        {
-            // Drop `unused_buf` mid-capture to verify orphaned pre-capture destroy pruning!
-            drop(unused_buf);
-
-            // Create `tv` and drop it BEFORE `queue.submit` to verify pre-submit DropTextureView handling!
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            {
-                let tv = target.create_view(&wgpu::TextureViewDescriptor::default());
-                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("captured.pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &tv,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                rp.set_pipeline(&pipeline);
-                rp.set_bind_group(0, &bg, &[]);
-                rp.set_vertex_buffer(0, pre_vb.slice(..));
-                rp.draw(0..3, 0..1);
-            }
-            queue.submit([enc.finish()]);
-        }
-        controller.on_frame_end();
-
-        let bytes = controller
-            .take_capture(capture_id)
-            .expect("capture finished")
-            .expect("capture ok");
-        assert_eq!(&bytes[0..7], TAPE_MAGIC);
-        assert_eq!(
-            u32::from_le_bytes(bytes[7..11].try_into().unwrap()),
-            TAPE_FORMAT_VERSION
-        );
-        let json_len = u32::from_le_bytes(bytes[11..15].try_into().unwrap()) as usize;
-        let payload_len = u32::from_le_bytes(bytes[15..19].try_into().unwrap()) as usize;
-        assert_eq!(19 + json_len + payload_len, bytes.len());
-
-        let index: Value = serde_json::from_slice(&bytes[19..19 + json_len]).expect("json index");
-        let bootstrap = index["bootstrap"].as_array().expect("bootstrap array");
-        let events = index["events"].as_array().expect("events array");
-
-        // Dropped `shader` and `pl` from Idle Frame 0 must still be present in topological bootstrap!
-        assert!(bootstrap.iter().any(|b| b["kind"] == "shader-module"));
-        assert!(bootstrap
-            .iter()
-            .any(|b| b["create"]["kind"] == "createPipelineLayout"));
-        assert!(bootstrap
-            .iter()
-            .any(|b| b["create"]["kind"] == "createRenderPipeline"));
-        // Pre-capture VB and 2x2 albedo texture must carry non-empty `initialData` snapshots!
-        assert!(bootstrap
-            .iter()
-            .any(|b| b["kind"] == "buffer" && !b["initialData"].as_array().unwrap().is_empty()));
-        assert!(bootstrap.iter().any(|b| {
-            b["kind"] == "texture"
-                && b["create"]["desc"]["size"]["width"] == 2
-                && b["initialData"][0]["byteLength"] == 16
-        }));
-        // Unused dropped pre-capture buffer must NOT pollute bootstrap or emit orphaned destroyBuffer!
-        assert!(!events.iter().any(|e| e["kind"] == "destroyBuffer"));
-        assert_eq!(events.last().unwrap()["kind"], "frameMark");
-    }
-
-    #[test]
-    fn snapshots_non_copy_src_depth32float_and_enforces_byte_budget_and_render_bundles() {
-        let Some((device, queue)) = create_test_device() else {
-            return;
-        };
-        let controller =
-            RhiTapeRecorderController::install(&device, wgpu::TextureFormat::Rgba8Unorm);
-
-        // 1. Create a Depth32Float texture WITHOUT COPY_SRC (only RENDER_ATTACHMENT | TEXTURE_BINDING)
-        //    and clear it to 0.375 on Frame 0 so Frame 1 must snapshot it via internal depth-blit!
-        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("pre.depth-no-copysrc"),
-            size: wgpu::Extent3d {
-                width: 4,
-                height: 4,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // 2. Oversized buffer exceeding max_resource_bytes -> must report `seed: "omitted"`, `initialData: []`.
-        let oversized_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("pre.oversized"),
-            contents: &[7u8; 512],
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        });
-
-        // 3. RenderBundle created in Idle Frame 0 and executed on Frame 1.
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("bundle.bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bundle.bg"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: oversized_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("bundle.shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                r#"
-                @group(0) @binding(0) var d_tex: texture_depth_2d;
-                @group(0) @binding(1) var<storage, read> s_buf: array<u32>;
-                @vertex
-                fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-                    let x = f32((vi << 1u) & 2u);
-                    let y = f32(vi & 2u);
-                    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-                }
-                @fragment
-                fn fs() -> @location(0) vec4<f32> {
-                    let d = textureLoad(d_tex, vec2<i32>(0, 0), 0);
-                    return vec4<f32>(d, f32(s_buf[0] & 1u), 0.0, 1.0);
-                }
-                "#
-                .into(),
-            ),
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("bundle.pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("bundle.pipe"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let mut rbe = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-            label: Some("pre.bundle"),
-            color_formats: &[Some(wgpu::TextureFormat::Rgba8Unorm)],
-            depth_stencil: None,
-            sample_count: 1,
-            multiview: None,
-        });
-        rbe.set_pipeline(&pipe);
-        rbe.set_bind_group(0, &bg, &[]);
-        rbe.draw(0..3, 0..1);
-        let bundle = rbe.finish(&wgpu::RenderBundleDescriptor {
-            label: Some("pre.bundle"),
-        });
-
-        let color_out = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("pre.color"),
-            size: wgpu::Extent3d {
-                width: 4,
-                height: 4,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-
-        // Frame 0 (Idle): clear depth to 0.375.
-        controller.on_frame_begin(&device, &queue);
-        {
-            let mut enc = device.create_command_encoder(&Default::default());
-            {
-                let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("clear-depth"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(0.375),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
-            queue.submit([enc.finish()]);
-        }
-        controller.on_frame_end();
-
-        // Arm Frame 1 with max_resource_bytes = 256 so 4x4 Depth32Float (64 B) is seeded via depth-blit,
-        // while 512 B `oversized_buf` gets `seed: "omitted"`.
-        let cid = controller
-            .arm(RhiCaptureOptions {
-                frames: 1,
-                max_resource_bytes: 256,
-                byte_budget: 1024,
-                compression: crate::v7_codec::TapeCompressionMode::None,
-                output_path: None,
-            })
-            .expect("arm");
-
-        controller.on_frame_begin(&device, &queue);
-        {
-            let color_view = color_out.create_view(&Default::default());
-            let mut enc = device.create_command_encoder(&Default::default());
-            {
-                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("bundle-exec"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &color_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                rp.execute_bundles([&bundle]);
-            }
-            queue.submit([enc.finish()]);
-        }
-        controller.on_frame_end();
-
-        let bytes = controller.take_capture(cid).unwrap().unwrap();
-        let json_len = u32::from_le_bytes(bytes[11..15].try_into().unwrap()) as usize;
-        let index: Value = serde_json::from_slice(&bytes[19..19 + json_len]).unwrap();
-        let payload = &bytes[19 + json_len..];
-
-        let bootstrap = index["bootstrap"].as_array().unwrap();
-        let depth_boot = bootstrap
-            .iter()
-            .find(|b| b["create"]["desc"]["format"] == "depth32float")
-            .expect("depth32float bootstrap");
-        assert_eq!(depth_boot["initialData"][0]["byteLength"], 64);
-        // Verify actual blitted f32 depth value == 0.375!
-        let depth_hash = depth_boot["initialData"][0]["hash"].as_str().unwrap();
-        let blob_meta = index["blobs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|b| b["hash"] == depth_hash)
-            .unwrap();
-        let off = blob_meta["offset"].as_u64().unwrap() as usize;
-        let first_f32 = f32::from_le_bytes(payload[off..off + 4].try_into().unwrap());
-        assert!(
-            (first_f32 - 0.375).abs() < 1e-5,
-            "expected 0.375, got {first_f32}"
-        );
-
-        let omitted_boot = bootstrap
-            .iter()
-            .find(|b| b["kind"] == "buffer" && b["create"]["desc"]["size"] == 512)
-            .expect("oversized buffer bootstrap");
-        assert_eq!(omitted_boot["seed"], "omitted");
-        assert!(omitted_boot["initialData"].as_array().unwrap().is_empty());
-
-        let events = index["events"].as_array().unwrap();
-        let reset_count = events
-            .iter()
-            .filter(|e| e["kind"] == "resetRenderState")
-            .count();
-        assert_eq!(
-            reset_count, 2,
-            "ExecuteBundle must emit entry + exit resetRenderState"
-        );
-        assert!(events.iter().any(|e| e["kind"] == "draw"));
-    }
-
-    #[test]
-    fn captures_pre_built_blas_and_tlas_in_topological_order_when_tlas_created_before_blas() {
-        let instance = wgpu::Instance::default();
-        let Ok(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            }))
-        else {
-            return;
-        };
-        if !adapter
-            .features()
-            .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-        {
-            eprintln!("skipping HWRT BLAS/TLAS trace test: adapter lacks EXPERIMENTAL_RAY_QUERY");
-            return;
-        }
-        let Ok((device, queue)) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("rhi-tape-recorder.hwrt-device"),
-                required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
-                required_limits: adapter.limits(),
-                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-            }))
-        else {
-            return;
-        };
-
-        let controller =
-            RhiTapeRecorderController::install(&device, wgpu::TextureFormat::Rgba8Unorm);
-
-        // Intentionally create TLAS *before* BLAS so plain creation-time ordering would be broken!
-        let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("pre.tlas"),
-            max_instances: 2,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-
-        let tri_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("pre.blas.vb"),
-            contents: &bytemuck_f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
-            usage: wgpu::BufferUsages::VERTEX
-                | wgpu::BufferUsages::BLAS_INPUT
-                | wgpu::BufferUsages::COPY_SRC,
-        });
-        let geom_size = wgpu::BlasTriangleGeometrySizeDescriptor {
-            vertex_format: wgpu::VertexFormat::Float32x3,
-            vertex_count: 3,
-            index_format: None,
-            index_count: None,
-            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-        };
-        let blas = device.create_blas(
-            &wgpu::CreateBlasDescriptor {
-                label: Some("pre.blas"),
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            },
-            wgpu::BlasGeometrySizeDescriptors::Triangles {
-                descriptors: vec![geom_size.clone()],
-            },
-        );
-        tlas[0] = Some(wgpu::TlasInstance::new(
-            &blas,
-            [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            7,
-            0xff,
-        ));
-
-        // Build BLAS + TLAS during Idle Frame 0!
-        controller.on_frame_begin(&device, &queue);
-        {
-            let mut enc = device.create_command_encoder(&Default::default());
-            enc.build_acceleration_structures(
-                std::iter::once(&wgpu::BlasBuildEntry {
-                    blas: &blas,
-                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
-                        wgpu::BlasTriangleGeometry {
-                            size: &geom_size,
-                            vertex_buffer: &tri_vb,
-                            first_vertex: 0,
-                            vertex_stride: 12,
-                            index_buffer: None,
-                            first_index: None,
-                            transform_buffer: None,
-                            transform_buffer_offset: None,
-                        },
-                    ]),
-                }),
-                std::iter::once(&tlas),
-            );
-            queue.submit([enc.finish()]);
-        }
-        controller.on_frame_end();
-
-        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pre.rt-out"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rt.bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::AccelerationStructure {
-                        vertex_return: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt.bg"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: tlas.as_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: out_buf.as_entire_binding(),
-                },
-            ],
-        });
-        let cs = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rt.cs"),
-            source: wgpu::ShaderSource::Wgsl(
-                r#"
-                enable wgpu_ray_query;
-                @group(0) @binding(0) var acc: acceleration_structure;
-                @group(0) @binding(1) var<storage, read_write> out_hit: array<u32>;
-                @compute @workgroup_size(1)
-                fn main() {
-                    var rq: ray_query;
-                    rayQueryInitialize(&rq, acc, RayDesc(0u, 0xffu, 0.01, 100.0, vec3<f32>(0.25, 0.25, -1.0), vec3<f32>(0.0, 0.0, 1.0)));
-                    rayQueryProceed(&rq);
-                    let inter = rayQueryGetCommittedIntersection(&rq);
-                    out_hit[0] = inter.kind;
-                }
-                "#
-                .into(),
-            ),
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rt.pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let cpipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rt.pipe"),
-            layout: Some(&pl),
-            module: &cs,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        // Arm Frame 1 (compute ray query ONLY — no AS build on Frame 1!).
-        let cid = controller.arm(RhiCaptureOptions::default()).expect("arm");
-        controller.on_frame_begin(&device, &queue);
-        {
-            let mut enc = device.create_command_encoder(&Default::default());
-            {
-                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rt.dispatch"),
-                    timestamp_writes: None,
-                });
-                cp.set_pipeline(&cpipe);
-                cp.set_bind_group(0, &bg, &[]);
-                cp.dispatch_workgroups(1, 1, 1);
-            }
-            queue.submit([enc.finish()]);
-        }
-        controller.on_frame_end();
-
-        let bytes = controller.take_capture(cid).unwrap().unwrap();
-        let json_len = u32::from_le_bytes(bytes[11..15].try_into().unwrap()) as usize;
-        let index: Value = serde_json::from_slice(&bytes[19..19 + json_len]).unwrap();
-        let bootstrap = index["bootstrap"].as_array().unwrap();
-
-        let vb_pos = bootstrap
-            .iter()
-            .position(|b| b["create"]["desc"]["label"] == "pre.blas.vb")
-            .expect("blas vb in bootstrap");
-        let blas_pos = bootstrap
-            .iter()
-            .position(|b| b["create"]["kind"] == "createBlas")
-            .expect("blas in bootstrap");
-        let tlas_pos = bootstrap
-            .iter()
-            .position(|b| b["create"]["kind"] == "createTlas")
-            .expect("tlas in bootstrap");
-
-        assert!(vb_pos < blas_pos, "geometry VB must precede createBlas");
-        assert!(
-            blas_pos < tlas_pos,
-            "createBlas must precede createTlas even when TLAS was allocated earlier!"
-        );
-        assert_eq!(
-            bootstrap[blas_pos]["create"]["build"]["geometries"][0]["vertexStride"],
-            12
-        );
-        assert_eq!(
-            bootstrap[tlas_pos]["create"]["build"]["instances"][0]["customIndex"],
-            7
-        );
-    }
-
-    fn bytemuck_f32s(vals: &[f32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(vals.len() * 4);
-        for v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out
-    }
-}
+mod tests;

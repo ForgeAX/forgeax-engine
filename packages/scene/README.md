@@ -190,44 +190,7 @@ objects or arrays. `templates/game-3d/assets/camera/camera.pack.ts` is the refer
 
 ### Timers and tweens
 
-`Timer` is a countdown on the World clock and `Tween` an eased write to one float field.
-Both are ordinary components that `scenePlugin` registers and advances; there is no
-callback queue and no tween registry. Cancel with `despawn` or `removeComponent`.
-
-| Need | Author |
-|:--|:--|
-| Cooldown or delay on a gameplay entity | `Timer { seconds }`; read `timerFinished(timer)` or `finishedCount`; restart with `elapsed: 0` |
-| Repeating pulse | `mode: TimerMode.repeat`; `finishedCount` is the completions of the step just run, more than 1 after a long step |
-| Lifetime | `onFinish: TimerFinish.despawn` despawns the timer's entity when a `once` timer completes |
-| Runs while the game is paused | `clock: TimerClock.unscaled` (raw host time); `update` and `fixed` follow `acquireTimeScale` |
-| Deterministic simulation | `clock: TimerClock.fixed` advances once per fixed step |
-| Move, scale, rotate or fade over time | `Tween` beside a `Timer`; `mode: TweenMode.pingPong` with a repeat timer loops there and back |
-
-```ts
-import { Timer, TimerFinish, Transform, Tween, TweenEase, timerFinished } from '@forgeax/engine/scene';
-
-// A popup that rises one metre in half a second and removes itself.
-world.spawn(
-  { component: Transform, data: { pos: [x, y, z] } },
-  { component: Timer, data: { seconds: 0.5, onFinish: TimerFinish.despawn } },
-  {
-    component: Tween,
-    data: {
-      component: Transform.name,
-      field: 'pos',
-      from: [x, y, z, 0],
-      to: [x, y + 1, z, 0],
-      ease: TweenEase.cubicOut,
-    },
-  },
-);
-
-// A cooldown: put the Timer on the actor and read it in the actor's own system.
-if (timerFinished(world.get(turret, Timer).unwrap())) {
-  fire();
-  world.set(turret, Timer, { elapsed: 0 });
-}
-```
+Gameplay cooldowns, lifetimes, and eased animations belong to game systems reading `Time.delta` / `FixedTime.delta` on the World clock rather than a built-in engine timer/tween component.
 
 - An actor that needs several timers spawns one entity per timer. A tween whose
   `target` is another entity ends itself when that entity or component is gone.

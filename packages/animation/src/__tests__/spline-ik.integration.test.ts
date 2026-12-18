@@ -2,7 +2,6 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssetRegistry } from '@forgeax/engine-assets-runtime/internal';
 import { createWorldContext, defineComponent, type EntityHandle, World } from '@forgeax/engine-ecs';
 import { quat, vec3 } from '@forgeax/engine-math';
-import { Path, PathAxis, preparePath } from '@forgeax/engine-navigation/path';
 import { startNativePlugin } from '@forgeax/engine-plugin';
 import {
   ChildOf,
@@ -12,6 +11,7 @@ import {
   Transform,
   worldInstantiateSceneFlat,
 } from '@forgeax/engine-scene';
+import { Path, PathAxis, preparePath } from '@forgeax/engine-scene/path';
 import type { AnimationTargetIdValue, SceneAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { AnimationPlayer } from '../animation-player';

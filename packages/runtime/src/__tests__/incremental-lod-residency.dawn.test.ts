@@ -10,12 +10,12 @@ import {
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { createBarrelRendererFixture, readBarrelPixels } from './barrel-distortion-gpu-fixture';
 import { testAssets } from './helpers/runtime-assets';
+import { createGpuRendererFixture, readGpuPixels } from './post-process-gpu-fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
 it('submits resident LOD1, then admits late LOD2 without using retired mesh buffers', async () => {
-  const fixture = await createBarrelRendererFixture();
+  const fixture = await createGpuRendererFixture();
   const { renderer, assets, device } = fixture;
   const world = new World({ assets });
   const plane = createPlaneGeometry(2, 2, 1, 1).unwrap();
@@ -98,7 +98,7 @@ it('submits resident LOD1, then admits late LOD2 without using retired mesh buff
     expect(await validation, `native validation at frame ${receipt.frameId}`).toBeNull();
   };
   const expectColor = async (channel: number) => {
-    const pixels = await readBarrelPixels(device, fixture.renderTarget);
+    const pixels = await readGpuPixels(device, fixture.renderTarget);
     let selectedPixels = 0;
     for (let offset = 0; offset < pixels.length; offset += 4) {
       const selected = pixels[offset + channel] ?? 0;

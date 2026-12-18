@@ -10,6 +10,10 @@ export interface NativeWindowFacts {
   readonly scaleFactor: number;
   readonly visible: boolean;
   readonly fullscreen?: boolean;
+  readonly safeAreaTop?: number;
+  readonly safeAreaRight?: number;
+  readonly safeAreaBottom?: number;
+  readonly safeAreaLeft?: number;
 }
 
 export interface NativeWindowRouterOptions {
@@ -27,16 +31,31 @@ export interface NativeWindowRouter {
   visible(): boolean;
 }
 
+function clampInset(value: number | undefined, limit: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.min(value, limit);
+}
+
 function displayOf(facts: NativeWindowFacts): DisplayFacts {
-  const width = facts.width / facts.scaleFactor;
-  const height = facts.height / facts.scaleFactor;
+  const scale = facts.scaleFactor > 0 ? facts.scaleFactor : 1;
+  const width = facts.width / scale;
+  const height = facts.height / scale;
+  const left = clampInset(facts.safeAreaLeft, width);
+  const right = clampInset(facts.safeAreaRight, Math.max(0, width - left));
+  const top = clampInset(facts.safeAreaTop, height);
+  const bottom = clampInset(facts.safeAreaBottom, Math.max(0, height - top));
   return {
     width,
     height,
     drawingWidth: facts.width,
     drawingHeight: facts.height,
-    pixelRatio: facts.scaleFactor,
-    safeArea: { x: 0, y: 0, width, height },
+    pixelRatio: scale,
+    safeArea: {
+      x: left,
+      y: top,
+      width: Math.max(0, width - left - right),
+      height: Math.max(0, height - top - bottom),
+    },
   };
 }
 
@@ -53,6 +72,18 @@ function isFullscreenToggle(
   return event.code === 'Enter' && Boolean(event.altKey) && !event.ctrlKey && !event.metaKey;
 }
 
+function sameDisplayFacts(a: NativeWindowFacts, b: NativeWindowFacts): boolean {
+  return (
+    a.width === b.width &&
+    a.height === b.height &&
+    a.scaleFactor === b.scaleFactor &&
+    (a.safeAreaTop ?? 0) === (b.safeAreaTop ?? 0) &&
+    (a.safeAreaRight ?? 0) === (b.safeAreaRight ?? 0) &&
+    (a.safeAreaBottom ?? 0) === (b.safeAreaBottom ?? 0) &&
+    (a.safeAreaLeft ?? 0) === (b.safeAreaLeft ?? 0)
+  );
+}
+
 export function createNativeWindowRouter(options: NativeWindowRouterOptions): NativeWindowRouter {
   const { platform, setFullscreen } = options;
   let facts = options.facts();
@@ -64,11 +95,7 @@ export function createNativeWindowRouter(options: NativeWindowRouterOptions): Na
   const syncFacts = () => {
     const wasVisible = visible();
     facts = options.facts();
-    const changed =
-      drawable() &&
-      (shown.width !== facts.width ||
-        shown.height !== facts.height ||
-        shown.scaleFactor !== facts.scaleFactor);
+    const changed = drawable() && !sameDisplayFacts(shown, facts);
     if (changed) shown = facts;
     if (wasVisible !== visible()) platform.pushEvent({ kind: 'visibility', visible: visible() });
     if (changed) platform.pushEvent({ kind: 'display', display: displayOf(shown) });

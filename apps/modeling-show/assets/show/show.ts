@@ -6,9 +6,8 @@ import type { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { type ComponentData, ENTITY_NULL_RAW, type EntityHandle, Time, Update, type World } from '@forgeax/engine/ecs';
 import { createCylinderGeometry, createSphereGeometry } from '@forgeax/engine/geometry';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine/input';
-import { quat } from '@forgeax/engine/math';
+import { curve3, quat, type Vec3, vec3 } from '@forgeax/engine/math';
 import { studioEnvironment } from '@forgeax/engine-modeling';
-import { createPathSample, PathParameterization, type PreparedPath, preparePath } from '@forgeax/engine/navigation/path';
 import {
   ANTIALIAS_FXAA,
   BLOOM_ENABLED,
@@ -322,7 +321,7 @@ interface Stage {
   readonly min: Triple;
   readonly max: Triple;
   readonly radius: number;
-  readonly rails: Readonly<Record<CameraRail, PreparedPath>>;
+  readonly rails: Readonly<Record<CameraRail, CameraRailPath>>;
   /** Center the rails were laid around. */
   readonly center: Triple;
   /** Floor-relative height range and bounding radius of the form at transformation parameter u. */
@@ -368,30 +367,39 @@ function yaw(angle: number) {
   return quat.fromAxisAngle(quat.create(), [0, 1, 0], angle);
 }
 
+interface CameraRailPath {
+  readonly length: number;
+  sample(out: { readonly position: Vec3 }, distance: number): void;
+}
+
+function createCameraRailPath(points: readonly Triple[], closed: boolean, subdivisions = 512): CameraRailPath {
+  const options: curve3.CatmullRomOptions = { closed, parameterization: 'centripetal' };
+  const lengths = curve3.arcLengths(new Float32Array(subdivisions + 1), (out, t) =>
+    curve3.catmullRom(out, points, t, options),
+  );
+  const length = lengths[subdivisions] ?? 0;
+  return {
+    length,
+    sample(out, distance) {
+      const t = curve3.parameterAtDistance(lengths, distance);
+      curve3.catmullRom(out.position, points, t, options);
+    },
+  };
+}
+
 /** Camera rails around a subject of `radius` standing on the floor, centered at `center`. */
-function rails(center: Triple, radius: number): Record<CameraRail, PreparedPath> {
+function rails(center: Triple, radius: number): Record<CameraRail, CameraRailPath> {
   const r = Math.max(radius, 0.05);
-  const ring = (distance: number, height: number, from: number, n = 8) =>
+  const ring = (distance: number, height: number, from: number, n = 8): Triple[] =>
     Array.from({ length: n }, (_, i) => {
       const a = from + (2 * Math.PI * i) / n;
       return [center[0] + distance * Math.sin(a), center[1] + height, center[2] + distance * Math.cos(a)];
-    }).flat();
-  const make = (points: number[], closed: boolean) => {
-    const prepared = preparePath({
-      points: new Float32Array(points),
-      closed,
-      parameterization: PathParameterization.centripetal,
-      subdivisions: 512,
-      up: new Float32Array([0, 1, 0]),
     });
-    if (!prepared.ok) throw prepared.error;
-    return prepared.value;
-  };
   return {
-    orbit: make(ring(3.1 * r, 1.25 * r, Math.PI / 4), true),
-    low: make(ring(2.7 * r, 0.35 * r, Math.PI / 3), true),
+    orbit: createCameraRailPath(ring(3.1 * r, 1.25 * r, Math.PI / 4), true),
+    low: createCameraRailPath(ring(2.7 * r, 0.35 * r, Math.PI / 3), true),
     // Front three-quarter, low across the side, high over the top, round to the other side.
-    cinematic: make(
+    cinematic: createCameraRailPath(
       [
         [2.6, 0.9, 2.2],
         [3.2, 0.35, 0.4],
@@ -399,7 +407,7 @@ function rails(center: Triple, radius: number): Record<CameraRail, PreparedPath>
         [-0.6, 2.4, -2.4],
         [-2.6, 1.2, -0.8],
         [-2.4, 0.6, 1.9],
-      ].flatMap(([x, y, z]) => [center[0] + (x as number) * r, center[1] + (y as number) * r, center[2] + (z as number) * r]),
+      ].map(([x, y, z]): Triple => [center[0] + (x as number) * r, center[1] + (y as number) * r, center[2] + (z as number) * r]),
       false,
     ),
   };
@@ -724,7 +732,7 @@ export function createShow(world: World, assets: AssetRegistry, options: ShowOpt
   let shown: Stage | undefined;
   let cue: ShowCue = cueAt(segments, 0);
   let step: ShowState['step'];
-  const sample = createPathSample();
+  const sample = { position: vec3.create() };
   /** The user's view; undefined while the choreography holds the camera. */
   let held: ShowView | undefined;
   let view: ShowView = { yaw: 0, pitch: 0, distance: 1, pan: [0, 0, 0] };

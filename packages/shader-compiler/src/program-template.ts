@@ -243,3 +243,38 @@ export async function prepareShaderProgramCompiler(): Promise<
     }),
   );
 }
+
+/**
+ * Source-only catalog validator for split Engine Workers whose child Render Worker
+ * owns actual backend/feature WGSL variant composition. Does not load render-wasm.
+ */
+export async function prepareSourceOnlyShaderProgramCompiler(): Promise<
+  Result<ShaderProgramCompiler, ShaderError>
+> {
+  const profile = Object.freeze({ ...MATERIAL_WGSL_PROFILE });
+  const deferredError = () =>
+    materialCompileFailure({
+      message: 'Source-only shader program compiler defers WGSL composition to the GPU consumer',
+      hint: 'use prepareShaderProgramCompiler on the renderer realm that owns GPU backend selection',
+    });
+  return ok(
+    Object.freeze({
+      profile,
+      sourceOnly: true,
+      prepareMaterial(template: MaterialShaderTemplate) {
+        const records = (modules: Readonly<Record<string, string>>) =>
+          Object.entries(modules).map(([path, source]) => ({ path, source }));
+        const catalog = buildMaterialSourceCatalog({
+          engine: records(template.sources.engine),
+          project: records(template.sources.project),
+        });
+        if (!catalog.ok) return materialCompileFailure(catalog.error);
+        return ok<PreparedMaterialShaderTemplate>({
+          selectAddress: () => deferredError(),
+          select: () => deferredError(),
+        });
+      },
+      compile: () => deferredError(),
+    }),
+  );
+}

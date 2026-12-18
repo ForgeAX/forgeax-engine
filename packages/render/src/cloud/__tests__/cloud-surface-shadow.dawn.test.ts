@@ -6,17 +6,15 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
+import { Materials } from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
+import { createOwnedHeadlessKernel } from '../../__tests__/owned-kernel.fixture';
+import { KernelRenderHost } from '../../bridge/kernel-render-host';
 import { Camera, perspective } from '../../components/camera';
-import { DirectionalLight } from '../../components/directional-light';
-import { MeshFilter } from '../../components/mesh-filter';
-import { MeshRenderer } from '../../components/mesh-renderer';
+import { DirectionalLight, MeshFilter, MeshRenderer } from '../../components/index';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
-import { createOwnedHeadlessKernel } from '../../kernel/__tests__/owned-kernel.fixture';
-import { KernelRenderHost } from '../../kernel/kernel-render-host';
-import { Materials } from '../../materials';
 
 const SIZE = 64;
 

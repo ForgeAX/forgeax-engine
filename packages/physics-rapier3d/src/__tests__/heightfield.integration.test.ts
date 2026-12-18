@@ -4,6 +4,7 @@ import { vec3 } from '@forgeax/engine-math';
 import { RigidBody, RigidBodyTypeValue, registerPhysicsComponents } from '@forgeax/engine-physics';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { Terrain, terrainHeight, terrainHeightfield } from '@forgeax/engine-terrain';
+import { buildTerrainAssets } from '@forgeax/engine-terrain/cook';
 import { describe, expect, it } from 'vitest';
 import { samplerContribution } from '../../../render/src/assets/asset-decoders';
 import { createRapier3DPhysicsWorld } from '../rapier-physics-world-3d.js';
@@ -118,7 +119,7 @@ describeDualBackend('heightfield', () => {
     });
   });
   it('withdraws Terrain colliders through the fixed-step owner while preserving the ordinary body', async () => {
-    const assets = new AssetRegistry();
+    const assets = new AssetRegistry({ terrainBuilder: buildTerrainAssets });
     assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
     const world = new World({ assets });
     const material = assets
@@ -216,7 +217,7 @@ describeDualBackend('heightfield', () => {
     'tiny-scale',
     'world-overflow',
   ] as const)('rejects %s through real Physics Terrain admission', async (mode) => {
-    const assets = new AssetRegistry();
+    const assets = new AssetRegistry({ terrainBuilder: buildTerrainAssets });
     assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
     const world = new World({ assets });
     const material = assets

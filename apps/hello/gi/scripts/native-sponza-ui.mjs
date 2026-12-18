@@ -1,7 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { renderStartupCover, STARTUP_COVER_STYLES } from '@forgeax/engine-app';
 import { createBlitzUi, gpuShaders } from '@forgeax/engine-ui-blitz';
+import {
+  renderSponzaStartupCover,
+  SPONZA_STARTUP_COVER_STYLES,
+} from './native-sponza-startup.mjs';
 
 const wasmUrl = new URL(
   './pkg/ui_blitz_bg.wasm',
@@ -16,7 +19,7 @@ const wasm = {
 };
 
 const html = (startup) => `<!doctype html><html><head><style>
-${startup ? STARTUP_COVER_STYLES : ''}
+${startup ? SPONZA_STARTUP_COVER_STYLES : ''}
 #forgeax-loading{font-family:Preview}
 #forgeax-loading[data-entered]{display:none}
 #panel[data-loading]{display:none}
@@ -37,7 +40,7 @@ button{background:#24384f;color:#edf3ff;border:1px solid #57718f;border-radius:6
 button[aria-pressed="true"]{background:#23665c;border-color:#85e0cb;color:#ffffff}
 #status{font-size:12px;color:#9edbcf}#exposure{color:#ffffff}
 </style></head><body>
-${startup ? renderStartupCover('Sponza', undefined, 'Preparing graphics').replace(
+${startup ? renderSponzaStartupCover('Sponza', 'Preparing graphics').replace(
   '<div id="forgeax-loading-row">',
   '<div id="sponza-startup-stages"></div><div id="forgeax-loading-row">',
 ) : ''}

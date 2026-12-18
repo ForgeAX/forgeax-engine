@@ -6,8 +6,7 @@ import { path } from './curve';
 import { cos, sin } from './dmath';
 import { invalidArgument, type ModelingError, modelingError } from './errors';
 import { type Model, model } from './model';
-import type { Point2 } from './primitives';
-import { circle } from './recipes/common';
+import { circle, type Point2 } from './primitives';
 import { sel } from './selectors';
 import type { SweepOptions } from './sweep';
 

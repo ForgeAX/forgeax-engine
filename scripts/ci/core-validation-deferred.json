@@ -1,40 +1,5 @@
 [
   {
-    "file": "apps/learn-render/1.getting-started/4.textures/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/1.getting-started/7.camera/src/__tests__/camera-input.dawn.test.ts",
-    "reason": "Tutorial startup/scene wrapper duplicates maintained core engine and smoke owners; full Nightly retains it.",
-    "retained": "apps/learn-render/1.getting-started/7.camera/src/__tests__/camera-fov-zoom.test.ts"
-  },
-  {
-    "file": "apps/learn-render/4.advanced-opengl/6.cubemaps/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/1.advanced-lighting/src/__tests__/lit-pixels.browser.test.ts",
-    "reason": "Tutorial startup/scene wrapper duplicates maintained core engine and smoke owners; full Nightly retains it.",
-    "retained": "apps/learn-render/5.advanced-lighting/1.advanced-lighting/src/__tests__/no-transport-boundary.unit.test.ts"
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/6.hdr/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/7.bloom/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/9.ssao/src/__tests__/onerror-gate.browser.test.ts",
-    "reason": "Tutorial startup duplicates the maintained core Dawn smoke and Browser renderer owners."
-  },
-  {
-    "file": "apps/learn-render/5.advanced-lighting/9.ssao/src/__tests__/room.browser.test.ts",
-    "reason": "Tutorial startup/scene wrapper duplicates maintained core engine and smoke owners; full Nightly retains it.",
-    "retained": "apps/learn-render/5.advanced-lighting/9.ssao/src/__tests__/representative-app-smoke.contract.test.ts"
-  },
-  {
     "file": "apps/parity/color-lighting/cases/direct-light/__tests__/direct-light.browser.test.ts",
     "reason": "Daily Dawn retains the exact real-GPU rendering twin; full Nightly validation adds Chromium WebGPU.",
     "retained": "apps/parity/color-lighting/cases/direct-light/__tests__/direct-light.dawn.test.ts"
@@ -146,11 +111,6 @@
   {
     "file": "packages/shader/src/__tests__/sdf-surface-pool.dawn.test.ts",
     "reason": "Extended GI native correctness and adversarial evidence remains in the full Dawn profile. Retain the existing PR renderer smoke and focused unit checks."
-  },
-  {
-    "file": "packages/three/src/__tests__/addon-passes.browser.test.ts",
-    "reason": "Daily Dawn retains the exact real-GPU rendering twin; full Nightly validation adds Chromium WebGPU.",
-    "retained": "packages/three/src/__tests__/addon-passes.dawn.test.ts"
   },
   {
     "file": "packages/three/src/__tests__/anisotropy.browser.test.ts",

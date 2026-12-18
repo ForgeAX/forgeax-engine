@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createNativeVideoMediaHost } from '../web-host/video-media.js';
+import { createNativeVideoMediaHost } from '../video-media.js';
 
 describe('createNativeVideoMediaHost', () => {
   it('resolves VFS video URLs, uploads decoded frames to DynamicTexture, and emits standard media events', async () => {

@@ -155,13 +155,22 @@ async function main() {
       includeHiddenFiles: process.env.FORGEAX_ARTIFACT_INCLUDE_HIDDEN,
     });
   } else {
+    const deleted = new Set(
+      execFileSync('git', ['ls-files', '-z', '-d'], {
+        cwd: root,
+        encoding: 'utf8',
+        maxBuffer: 32 * 1024 * 1024,
+      })
+        .split('\0')
+        .filter(Boolean),
+    );
     const paths = execFileSync('git', ['ls-files', '-z'], {
       cwd: root,
       encoding: 'utf8',
       maxBuffer: 32 * 1024 * 1024,
     })
       .split('\0')
-      .filter(Boolean);
+      .filter((path) => path.length > 0 && !deleted.has(path));
     violations = trackedReportViolations(paths);
     for (const file of paths.filter((path) =>
       /^\.github\/(?:workflows\/.*|actions\/.*\/action)\.ya?ml$/u.test(path),

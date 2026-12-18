@@ -1,4 +1,5 @@
-import { type Model, type Point2, recipes, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { localCoilSpring } from '../local-hardware.ts';
 import { cables, chamferRect, check, greebles, has, hose, hub, type Level, plate, ram, session, strut } from './kit.ts';
 
 /**
@@ -150,9 +151,8 @@ function shin(l: Level): Model {
   for (const dx of [-0.13, 0.13]) hose(m, { points: [[KNEE[0] + dx, KNEE[1] + 0.05, -0.12], [KNEE[0] + dx * 1.2, KNEE[1] - 0.3, -0.25], [ANKLE[0] + dx, ANKLE[1] + 0.12, -0.16]], radius: 0.02, rings: 2 }, l);
   const top: Tuple3 = [ANKLE[0], ANKLE[1] + 0.3, -0.16];
   if (has(l, 'hydraulics')) {
-    const s = recipes.coilSpring({ radius: 0.034, wire: 0.008, pitch: 0.024, turns: 9, segments: 24, wireSegments: 10, name: 'damper' });
-    if (!s.ok) throw new Error(`spring ${s.error.code}`);
-    const sm = s.value.model;
+    const s = localCoilSpring({ radius: 0.034, wire: 0.008, pitch: 0.024, turns: 9, segments: 24, wireSegments: 10, name: 'damper' });
+    const sm = s.model;
     check(sm, sm.translate(sel.all(), [top[0], ANKLE[1] + 0.05, top[2]]));
     check(m, m.append(sm, { tag: 'spring' }));
     check(m, m.cylinder({ radiusTop: 0.013, radiusBottom: 0.013, height: 0.3, radialSegments: 24, center: [top[0], ANKLE[1] + 0.16, top[2]], material: 'steel', tag: 'rod' }));

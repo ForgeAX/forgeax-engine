@@ -132,6 +132,7 @@ export function countWorldShadowLaneSplit(
   }
   let total = 0;
   let residual = 0;
+  const directShadowByHandle = new Map<AssetHandle, boolean>();
   qRes.value.forEach((row) => {
     if (world.hasComponent(row.entity, Visibility)) {
       const vis = world.get(row.entity, Visibility);
@@ -141,8 +142,12 @@ export function countWorldShadowLaneSplit(
     const mr = row.get(MeshRenderer);
     const matHandle = mr.materials[0];
     if (matHandle === undefined) return;
-    const mat = readMaterialFromWorld(world, fallbackAssets, matHandle);
-    if (isDirectShadowMaterial(mat)) {
+    let isDirect = directShadowByHandle.get(matHandle);
+    if (isDirect === undefined) {
+      isDirect = isDirectShadowMaterial(readMaterialFromWorld(world, fallbackAssets, matHandle));
+      directShadowByHandle.set(matHandle, isDirect);
+    }
+    if (isDirect) {
       residual += 1;
     }
   });

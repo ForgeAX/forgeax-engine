@@ -1,11 +1,5 @@
 /// <reference types="@webgpu/types" />
 import { decodeImage } from '@forgeax/engine-rhi-debug';
-import { describe, expect, it } from 'vitest';
-import {
-  buildGtaoHorizonWgsl,
-  GTAO_HORIZON_UNIFORM_FLOATS,
-  packGtaoHorizonUniforms,
-} from '../pipeline/features/gtao-feature.js';
 import {
   kernelMat4LookAt,
   kernelMat4Multiply,
@@ -13,7 +7,13 @@ import {
   kernelMat4OrthoReverseZ,
   kernelMat4Perspective,
   kernelMat4PerspectiveStandard,
-} from '../pipeline/math.js';
+} from '@forgeax/engine-shader/kernel-srp';
+import { describe, expect, it } from 'vitest';
+import {
+  buildGtaoHorizonWgsl,
+  GTAO_HORIZON_UNIFORM_FLOATS,
+  packGtaoHorizonUniforms,
+} from '../pipeline/features/gtao-feature.js';
 
 const SKIP_DAWN = process.env.FORGEAX_SKIP_DAWN === '1';
 

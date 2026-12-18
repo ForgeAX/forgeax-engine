@@ -1,7 +1,7 @@
 import type { Component, EntityHandle, System, World } from '@forgeax/engine-ecs';
 import { Disabled, defineSystem } from '@forgeax/engine-ecs';
 import { type DerivedRangeWriter, getDerivedWriter } from '@forgeax/engine-ecs/internal';
-import { readRenderArrayView } from '@forgeax/engine-ecs/projection';
+import { createComponentPresenceReader, readRenderArrayView } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import {
@@ -64,6 +64,7 @@ function ensurePoseWriters(world: World, transformComponent: Component): PoseWri
       active: createPoseWriter(world, transformComponent, false),
       unmatched: [],
       unmatchedIndices: [],
+      hasChildOf: createComponentPresenceReader(world, ChildOf),
     };
     poseWriters.set(world, state);
   }
@@ -109,10 +110,18 @@ export const PhysicsWriteback: System<readonly []> = defineSystem({
         const unmatchedIndices = state.unmatchedIndices;
         unmatchedIndices.length = 0;
         try {
-          publishPackedPoses(world, state.active, packed, undefined, unmatchedIndices);
+          const hasChildOf = state.hasChildOf();
+          publishPackedPoses(world, state.active, packed, undefined, unmatchedIndices, hasChildOf);
           if (unmatchedIndices.length > 0) {
             state.disabled ??= createPoseWriter(world, transformComponent, true);
-            publishPackedPoses(world, state.disabled, packed, unmatchedIndices);
+            publishPackedPoses(
+              world,
+              state.disabled,
+              packed,
+              unmatchedIndices,
+              undefined,
+              hasChildOf,
+            );
           }
         } finally {
           unmatchedIndices.length = 0;
@@ -135,6 +144,7 @@ interface PoseWriters {
   disabled?: PoseWriter;
   readonly unmatched: BodyPose[];
   readonly unmatchedIndices: number[];
+  readonly hasChildOf: () => boolean;
 }
 const poseWriters = new WeakMap<World, PoseWriters>();
 
@@ -223,38 +233,31 @@ function writePackedPoseRow(
   }
   const columns = writer.bindings[cursor.bindingIndex]?.write;
   if (columns === undefined) return;
-  let wx = f32[base + 1] as number;
-  let wy = f32[base + 2] as number;
-  let wz = f32[base + 3] as number;
-  let wqx = f32[base + 4] as number;
-  let wqy = f32[base + 5] as number;
-  let wqz = f32[base + 6] as number;
-  let wqw = f32[base + 7] as number;
+  let x = f32[base + 1] as number;
+  let y = f32[base + 2] as number;
+  let z = f32[base + 3] as number;
+  let rx = f32[base + 4] as number;
+  let ry = f32[base + 5] as number;
+  let rz = f32[base + 6] as number;
+  let rw = f32[base + 7] as number;
   if (
     checkParent &&
     globalTransformComponent !== undefined &&
     world.hasComponent(entity, ChildOf) &&
-    projectParentedPose3D(world, globalTransformComponent, entity, wx, wy, wz, wqx, wqy, wqz, wqw)
+    projectParentedPose3D(world, globalTransformComponent, entity, x, y, z, rx, ry, rz, rw)
   ) {
-    wx = scratchProjected3D[0] as number;
-    wy = scratchProjected3D[1] as number;
-    wz = scratchProjected3D[2] as number;
-    wqx = scratchProjected3D[3] as number;
-    wqy = scratchProjected3D[4] as number;
-    wqz = scratchProjected3D[5] as number;
-    wqw = scratchProjected3D[6] as number;
+    x = Math.fround(scratchProjected3D[0] as number);
+    y = Math.fround(scratchProjected3D[1] as number);
+    z = Math.fround(scratchProjected3D[2] as number);
+    rx = Math.fround(scratchProjected3D[3] as number);
+    ry = Math.fround(scratchProjected3D[4] as number);
+    rz = Math.fround(scratchProjected3D[5] as number);
+    rw = Math.fround(scratchProjected3D[6] as number);
   }
   const pos = columns.pos;
   const rotation = columns.quat;
   const p = cursor.row * 3;
   const q = cursor.row * 4;
-  const x = Math.fround(wx);
-  const y = Math.fround(wy);
-  const z = Math.fround(wz);
-  const rx = Math.fround(wqx);
-  const ry = Math.fround(wqy);
-  const rz = Math.fround(wqz);
-  const rw = Math.fround(wqw);
   if (
     pos[p] === x &&
     pos[p + 1] === y &&
@@ -285,10 +288,12 @@ export function publishPackedPoses(
   packed: PackedPoseBuffer,
   subsetIndices?: readonly number[],
   unmatchedIndices?: number[],
+  hasChildOf?: boolean,
 ): void {
   const { writer, touched } = state;
   const { u32, f32, baseWord, count } = packed;
-  const checkParent = world.components.resolve('ChildOf') !== undefined;
+  const checkParent =
+    hasChildOf !== undefined ? hasChildOf : world.components.resolve('ChildOf') !== undefined;
   const globalTransformComponent = checkParent
     ? world.components.resolve('GlobalTransform')
     : undefined;

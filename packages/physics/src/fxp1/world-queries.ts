@@ -42,7 +42,7 @@ export interface DecodedContactManifold {
 }
 
 export interface QueryWorldContext {
-  readonly dim: 2 | 3;
+  readonly dim: 3;
   readonly queryEncoder: Fxp1StreamEncoder;
   readonly queryReader: FxqrResponseReader;
   execQueryStream(bytes: Uint8Array): FxqrResponseReader;
@@ -859,8 +859,7 @@ export function runDebugRenderQuery(
   if (lineCount === 0) {
     return { vertices: new Float32Array(0), colors: new Float32Array(0) };
   }
-  const vertStride = ctx.dim === 2 ? 4 : 6;
-  const vertices = new Float32Array(lineCount * vertStride);
+  const vertices = new Float32Array(lineCount * 6);
   for (let i = 0; i < lineCount; i++) {
     const ax = v.getFloat32(p, true);
     const ay = v.getFloat32(p + 4, true);
@@ -869,21 +868,13 @@ export function runDebugRenderQuery(
     const by = v.getFloat32(p + 16, true);
     const bz = v.getFloat32(p + 20, true);
     p += 24;
-    if (ctx.dim === 2) {
-      const o = i * 4;
-      vertices[o] = ax;
-      vertices[o + 1] = ay;
-      vertices[o + 2] = bx;
-      vertices[o + 3] = by;
-    } else {
-      const o = i * 6;
-      vertices[o] = ax;
-      vertices[o + 1] = ay;
-      vertices[o + 2] = az;
-      vertices[o + 3] = bx;
-      vertices[o + 4] = by;
-      vertices[o + 5] = bz;
-    }
+    const o = i * 6;
+    vertices[o] = ax;
+    vertices[o + 1] = ay;
+    vertices[o + 2] = az;
+    vertices[o + 3] = bx;
+    vertices[o + 4] = by;
+    vertices[o + 5] = bz;
   }
   const colors = new Float32Array(lineCount * 8);
   for (let i = 0; i < lineCount; i++) {

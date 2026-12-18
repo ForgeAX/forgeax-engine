@@ -9,7 +9,7 @@ ForgeaX `.pack.ts` 构建中的可编辑网格建模：选择器、带标签操�
 
 `@forgeax/engine/modeling` 是纯 TypeScript 的确定性、可编辑 n-gon 网格内核。`.pack.ts` 构建以普通函数调用它，将 `{ 'mesh/<key>': MeshAsset }` 返回给已有 Pack、Catalog 和 Renderer 所属模块；rig 还会返回场景和 clip。
 
-它不是编辑器，没有可点击视口，只通过 `forgeax model render` 查看成果；不是 CAD B-rep 内核，曲线和曲面会细分为网格；也不是运行时编译器，玩家加载的是导出网格。
+它不是编辑器，没有可点击视口，只通过 `forgeax model render` 查看成果；不是 CAD B-rep 内核，曲线和曲面会细分为网格；也不是运行时编译器，玩家加载的是导出网格。若需在浏览器运行时按参数交互重建，导入 `@forgeax/engine/modeling/poly`，初始化 `await loadModelingKernelPoly()` 后通过 `assets.replace()` 更新网格。
 
 契约唯一权威为 [`packages/modeling/README.md`](../../packages/modeling/README.md)，包含数据模型、选择、会话契约和参考映射。下述每项考虑都链接一个 `reference/*.md`；按任务需要打开。示例按由小到大排列，并说明各自教学目标：[`examples/README.md`](../../packages/modeling/examples/README.md)。
 

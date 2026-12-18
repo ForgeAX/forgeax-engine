@@ -25,6 +25,11 @@ const ARTIFACT_SPECS = {
   },
 };
 
+export const MODELING_KERNEL_WASM_FILES = Object.freeze([
+  ...Object.values(ARTIFACT_SPECS).flatMap(({ wasmFile, gzipFile }) => [wasmFile, gzipFile]),
+  'provenance.json',
+]);
+
 function sha256Hex(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
 }

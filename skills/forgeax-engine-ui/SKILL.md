@@ -72,6 +72,7 @@ Always import from `@forgeax/engine/ui` and its subpaths (never import physical 
 - `UiAsset`: `{ guid, html, css, browserExtensions?, sourcePath?, resources?, localization?, actions? }`
 - `MountOptions`: `{ root: HTMLElement, layer: number, onAction?: (name: string, event: Event) => void }`
 - `UiInstance`: `{ host: HTMLElement, signal: AbortSignal, resourceUrl(ref): UiResult<string>, dispose(): void }`
+- **DI & Result conventions in frontend plugins (`roots.frontend`)**: inject the host with token `'gameHost'` (`inject: ['assets', 'gameHost']`); register the decoder with 2 arguments `const lease = assets.installDecoder(uiAssetContribution.kind, uiAssetContribution.decoder)` (returns a plain lease — do **not** call `.unwrap()`); read loaded handles via `assets.read(handle).unwrap()`; check `mountUi(...)` via `{ ok, value | error }` (`UiResult` is a plain discriminated union with no `.unwrap()`).
 
 See [`packages/ui/README.md`](../../packages/ui/README.md) and the compiled plugin example in [`ui-mount.ts`](../../packages/engine/examples/ui-mount.ts).
 

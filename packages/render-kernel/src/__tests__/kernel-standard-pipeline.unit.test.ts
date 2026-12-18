@@ -1,3 +1,4 @@
+import type { KernelStandardMaterialInput } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createNativeRenderKernel,
@@ -25,7 +26,6 @@ import {
   computeShadowAtlasLayout,
   resolveEffectiveShadowTileDim,
 } from '../pipeline/standard-renderer-resources.js';
-import type { KernelStandardMaterialInput } from '../pipeline/types.js';
 import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
@@ -568,9 +568,18 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
           'user-warm-grade',
           'user-lift',
         ]);
-        expect(info?.passes.some((p) => p.name === 'standard-shadow-depth')).toBe(true);
-        expect(info?.passes.some((p) => p.name === 'standard-bloom-composite')).toBe(true);
-        expect(info?.passes.some((p) => p.name === 'standard-fxaa')).toBe(true);
+        expect(
+          info?.passes.some(
+            (p) => p.name === 'standard-shadow-depth' || p.name.startsWith('standard-shadow-csm-'),
+          ),
+        ).toBe(true);
+        expect(
+          info?.passes.some((p) => p.name === 'bloom-prefilter' || p.name === 'bloom-down-0'),
+        ).toBe(true);
+        expect(info?.passes.some((p) => p.name === 'standard-grade')).toBe(true);
+        expect(
+          info?.passes.some((p) => p.name === 'standard-final' || p.name === 'standard-fxaa'),
+        ).toBe(true);
 
         // Steady-state frame reuses compiled graph (0 recompilations) & AgX changes output visibly
         nativeRenderer.renderFrame(buildSceneFrame('agx', 102, 0.04)).unwrap();

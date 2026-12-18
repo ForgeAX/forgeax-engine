@@ -3,8 +3,6 @@ import { it } from 'vitest';
 import { offscreenCanvas } from '../../../runtime/src/__tests__/hdr-evidence.fixture';
 import { shaderManifestUrl } from '../../../runtime/src/__tests__/shader-manifest-url.fixture';
 import {
-  verifyWebGLAmbientOcclusion,
-  verifyWebGLComposerModes,
   verifyWebGLEnvironmentBake,
   verifyWebGLEnvironmentFromScene,
   verifyWebGLMeshKinds,
@@ -49,15 +47,6 @@ it('verifyWebGLEnvironmentBake on dawn', { timeout: 120000 }, async () => {
   }
 });
 
-it('verifyWebGLAmbientOcclusion on dawn', { timeout: 120000 }, async () => {
-  const s = await surface();
-  try {
-    await verifyWebGLAmbientOcclusion(s.shared);
-  } finally {
-    s.destroy();
-  }
-});
-
 it('verifyWebGLUnwrittenTarget on dawn', { timeout: 120000 }, async () => {
   const s = await surface();
   try {
@@ -80,15 +69,6 @@ it('verifyWebGLEnvironmentFromScene on dawn', { timeout: 120000 }, async () => {
   const s = await surface();
   try {
     await verifyWebGLEnvironmentFromScene(s.shared);
-  } finally {
-    s.destroy();
-  }
-});
-
-it('verifyWebGLComposerModes on dawn', { timeout: 120000 }, async () => {
-  const s = await surface();
-  try {
-    await verifyWebGLComposerModes(s.shared);
   } finally {
     s.destroy();
   }

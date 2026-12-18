@@ -2,7 +2,6 @@ import {
   AnimationPlayer,
   AnimationTargetId,
   bindAnimationTargets,
-  defineAnimationGraph,
   deriveAnimationTargetId,
 } from '@forgeax/engine/animation';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
@@ -58,7 +57,7 @@ export default defineFeature({
   catalog: 'AnimationClip playback',
   kind: 'visual',
   summary:
-    'A catalogued AnimationClip drives translation/rotation/scale of a bound target through an AnimationPlayer graph; Transform propagation resolves the rendered pose.',
+    'A catalogued AnimationClip drives translation/rotation/scale of a bound target directly through AnimationPlayer clips/times/weights; Transform propagation resolves the rendered pose.',
   expect:
     'ON: the player is paused at t=2 - the orange cube sits large and turned 45 degrees on the right. OFF: paused at t=0 - a small unrotated cube on the left.',
   setup({ world, hud }) {
@@ -74,11 +73,6 @@ export default defineFeature({
 
     spawnStage(world, { eye: [0, 1.8, 6.5], target: [0, 0.6, 0] });
     const clipHandle = sceneAssets.create(clip()).unwrap();
-    const graph = defineAnimationGraph((b) => b.clip(clipHandle));
-    if (!graph.ok) {
-      hud.status(`graph failed: ${graph.error.code}`);
-      return {};
-    }
     const mover: EntityHandle = spawnMesh(
       world,
       stageCube,
@@ -89,10 +83,10 @@ export default defineFeature({
       {
         component: AnimationPlayer,
         data: {
-          graph: sceneAssets.create(graph.value).unwrap(),
-          nodeTimes: [2],
-          nodeWeights: [1],
-          nodeSpeeds: [1],
+          clips: [clipHandle],
+          times: [2],
+          weights: [1],
+          speeds: [1],
           paused: true,
           looping: false,
         },
@@ -102,7 +96,7 @@ export default defineFeature({
     if (!bound.ok) hud.status(`bind failed: ${bound.error.code}`);
     return {
       toggle(on) {
-        world.set(mover, AnimationPlayer, { nodeTimes: [on ? 2 : 0] } as never);
+        world.set(mover, AnimationPlayer, { times: [on ? 2 : 0] } as never);
       },
     };
   },

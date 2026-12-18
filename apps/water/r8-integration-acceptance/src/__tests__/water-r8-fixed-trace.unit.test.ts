@@ -151,7 +151,13 @@ describe('R8 completed physics trace', () => {
       steps: [{ entity: dynamics.entity, result: { ok: true, value: step } }],
     };
 
-    expect(() => structuredClone(trace)).toThrow(DOMException);
+    const directTrace = structuredClone(trace);
+    const directAccepted = directTrace.steps[0]?.result.value.pontoons[0]?.candidateRoster[0];
+    expect(directAccepted?.result.ok).toBe(true);
+    if (!directAccepted || !directAccepted.result.ok)
+      throw new Error('Pure-data WaterQueryResult must structuredClone directly');
+    expect(directAccepted.result.value.valid).toBeInstanceOf(Set);
+    expect(directAccepted.result.value.valid.has('immersion')).toBe(true);
 
     const safeTrace = structuredClone({
       step: trace.step,

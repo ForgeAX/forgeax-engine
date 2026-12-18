@@ -34,7 +34,7 @@ const events: Tape['events'] = [
   { kind: 'submit', cmdHandleIds: ['cmd:1'] },
 ];
 const tape: Tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: events.length, blobCount: 0 },
+  header: { rhiCaps: {}, eventCount: events.length, blobCount: 0 },
   bootstrap: [],
   events,
   blobs: [],
@@ -103,7 +103,7 @@ describe('planReplaySkip', () => {
       { kind: 'submit', cmdHandleIds: ['cmd:1'] },
     ];
     const nativeTape: Tape = {
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: nativeEvents.length, blobCount: 0 },
+      header: { rhiCaps: {}, eventCount: nativeEvents.length, blobCount: 0 },
       bootstrap: [
         {
           handleId: 'cp:1',

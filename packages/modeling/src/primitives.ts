@@ -1,10 +1,21 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { cos, sin } from './dmath';
 import { type ModelingError, modelingError } from './errors';
 import { orient2d, type SegmentsOrTolerance, type Tuple3 } from './geom';
 import { requireFinite } from './ops';
 
 /** A 2D point: `[x, y]` for outlines, `[radius, y]` for revolve profiles. */
 export type Point2 = readonly [number, number];
+
+/** Point at polar coordinates `(r, angle)` around `center`. */
+export function polar(r: number, angle: number, center: Point2 = [0, 0]): Point2 {
+  return [center[0] + r * cos(angle), center[1] + r * sin(angle)];
+}
+
+/** `n` points of a circle, counter-clockwise from angle `phase` (radians). */
+export function circle(radius: number, n: number, center: Point2 = [0, 0], phase = 0): Point2[] {
+  return Array.from({ length: n }, (_, i) => polar(radius, phase + (2 * Math.PI * i) / n, center));
+}
 
 /**
  * Metric UV of a parametric producer, the convention of `sweep`: `'metric'` writes uv0 in meters of the

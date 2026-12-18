@@ -33,9 +33,9 @@ import {
   readbackImage,
   summarizeFrame,
   summarizeResources,
+  type Tape,
   tapeDigest,
   toRgba8,
-  type V7Tape,
   type WorkInspection,
   type WorkOutput,
   workOutputs,
@@ -252,10 +252,10 @@ export interface RhiDebugOperationContext extends RhiTimingHostHooks {
   readonly tapeFromKernelJournal?: (journal: Uint8Array) => Promise<CommandResult<Uint8Array>>;
   readonly openReplaySession?: (
     tapeBytes: Uint8Array,
-    tape: V7Tape,
+    tape: Tape,
     operation: RhiDebugOperationName,
   ) => Promise<CommandResult<OpenedReplayLease> | undefined>;
-  readonly createReplayBackend?: (tape: V7Tape) => Promise<CommandResult<ReplayBackendLease>>;
+  readonly createReplayBackend?: (tape: Tape) => Promise<CommandResult<ReplayBackendLease>>;
   /** Writes `rhi.read` PNG previews; hosts without a filesystem omit it. */
   readonly writeFile?: (path: string, bytes: Uint8Array) => Promise<CommandResult<string>>;
 }
@@ -404,7 +404,7 @@ export const RHI_READ_INPUT_SCHEMA = artifactSchema(
   ['reads'],
 );
 
-const tapeRecovery = ['tape-invalid', 'tape-version-unsupported'] as const;
+const tapeRecovery = ['tape-invalid'] as const;
 const replayRecovery = [
   ...tapeRecovery,
   'replay-capability-mismatch',
@@ -514,7 +514,6 @@ export function discoverRhiDebugOperations(): readonly RhiDebugOperationDescript
 }
 
 const RHI_ERROR_RECOVERY: Record<string, (d: Record<string, unknown> | undefined) => string> = {
-  'tape-version-unsupported': (d) => `found ${d?.foundVersion}, expected ${d?.expectedVersion}`,
   'replay-event-failed': (d) => `event ${d?.eventIndex} ${d?.kind} at ${d?.stage}`,
   'replay-position-invalid': (d) => `requested ${d?.requested}, available ${d?.available}`,
   'readback-unsupported': (d) => String(d?.reason ?? 'readback is unsupported'),
@@ -655,7 +654,7 @@ async function readTape(
   reference: ArtifactRef,
   context: RhiDebugOperationContext,
 ): Promise<
-  CommandResult<{ artifact: ArtifactRef; tape: V7Tape; bytes: Uint8Array; byteLength: number }>
+  CommandResult<{ artifact: ArtifactRef; tape: Tape; bytes: Uint8Array; byteLength: number }>
 > {
   const admitted = validateArtifactRef(reference);
   if (!admitted.ok) return admitted;
@@ -825,7 +824,7 @@ async function openTapeReplay(
   context: RhiDebugOperationContext,
   operation: RhiDebugOperationName,
 ): Promise<
-  CommandResult<OpenedReplayLease & { readonly artifact: ArtifactRef; readonly tape: V7Tape }>
+  CommandResult<OpenedReplayLease & { readonly artifact: ArtifactRef; readonly tape: Tape }>
 > {
   const read = await readTape(artifact, context);
   if (!read.ok) return read;

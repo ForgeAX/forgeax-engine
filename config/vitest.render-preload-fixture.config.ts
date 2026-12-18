@@ -23,6 +23,7 @@ export default defineConfig({
         optimizeDeps: {
           include: [
             '@forgeax/engine-app > @forgeax/engine-plugin > @deepseek-ai/cordis',
+            '@forgeax/engine-pack > @noble/hashes/blake3.js',
             '@forgeax/engine-pack > @noble/hashes/legacy.js',
             '@forgeax/engine-pack > @noble/hashes/sha2.js',
             '@forgeax/engine-pack > @noble/hashes/utils.js',

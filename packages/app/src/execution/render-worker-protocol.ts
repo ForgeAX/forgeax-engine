@@ -10,10 +10,10 @@ import type {
   RenderInspection,
   RenderPublicationError,
   RenderPublicationIdentity,
-  RenderPublicationMessage,
   RenderSceneBounds,
 } from '@forgeax/engine-render';
 import type { CaptureFrameOptions, RhiDebugError } from '@forgeax/engine-rhi-debug';
+import type { RenderPublicationMessage } from '@forgeax/engine-runtime';
 import type { RhiRemoteCaptureCompletion } from '../internal/rhi-capture';
 import type {
   ClosedLevelFrameChanges,
@@ -28,7 +28,11 @@ import type {
   RenderWorkerDiagnostics,
   SerializedRenderError,
 } from './protocol';
-import type { ExecutionDiagnosticsOptions, ExecutionRendererInspectionResult } from './types';
+import type {
+  ExecutionDiagnosticsOptions,
+  ExecutionRenderBackendSelection,
+  ExecutionRendererInspectionResult,
+} from './types';
 
 export const MESH_RESIDENCY_REQUEST_LIMIT = 32;
 export const MESH_CONSUMPTION_LANES = Object.freeze(['cpu', 'gpu', 'mixed'] as const);
@@ -269,6 +273,7 @@ export type RenderWorkerOutput =
       readonly deviceGeneration: number;
       readonly capabilities: import('@forgeax/engine-types/internal/rhi').RhiCaps;
       readonly limits?: Readonly<Record<string, number>>;
+      readonly backend?: ExecutionRenderBackendSelection;
       readonly gi?: import('@forgeax/engine-render').GiDiagnostics;
     }
   | {

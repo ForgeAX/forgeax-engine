@@ -1,4 +1,5 @@
 import type {
+  AutoExposureErrorCode,
   RenderError,
   RenderErrorCode,
   RenderFeatureBatchIncompleteError,
@@ -11,9 +12,8 @@ import type {
   RenderFeatureRegistrationConflictError,
   RenderFeatureStageFailedError,
   VertexColorVariantConflictError,
-} from '../errors/render';
-import type { RenderFeatureErrorCode } from '../features/types';
-import type { AutoExposureErrorCode } from '../pipeline/standard-output/auto-exposure/inspection';
+} from '@forgeax/engine-render-kernel';
+import type { RenderFeatureErrorCode } from '../features/plan';
 
 function autoExposureCodeLabel(code: AutoExposureErrorCode): string {
   switch (code) {

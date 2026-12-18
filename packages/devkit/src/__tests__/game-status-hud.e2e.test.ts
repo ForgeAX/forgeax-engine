@@ -30,7 +30,7 @@ it('shows English version and completed-frame diagnostics without intercepting g
     await page.addScriptTag({
       content: `
       const startup = ${hostStartupScript()};
-      startup.bindSession('game');
+      startup.bindSession('game', 'webgpu');
       startup.prepare();
       const canvas = document.querySelector('#app');
       const detail = { frameId: 1, deviceGeneration: 1, presentation: 'ready', worldIdentity: 'game' };
@@ -43,7 +43,7 @@ it('shows English version and completed-frame diagnostics without intercepting g
       const hud = page.locator('#forgeax-status');
       await hud.waitFor({ state: 'visible' });
       expect(await hud.textContent()).toMatch(
-        /^Game 123456abcdef \| Engine abcdef123456 \| Render FPS /,
+        /^Game 123456abcdef \| Engine abcdef123456 \| WebGPU \| Render FPS /,
       );
       const layout = await hud.evaluate((node) => {
         const bounds = node.getBoundingClientRect();
@@ -63,9 +63,9 @@ it('shows English version and completed-frame diagnostics without intercepting g
         left: 10,
         bottom: 8,
         border: '0px',
-        background: 'rgba(0, 0, 0, 0)',
+        background: 'rgba(10, 14, 20, 0.55)',
         font: '10px',
-        opacity: '0.5',
+        opacity: '0.88',
         input: 'app',
       });
       expect(layout.right).toBeLessThanOrEqual(width - 10);

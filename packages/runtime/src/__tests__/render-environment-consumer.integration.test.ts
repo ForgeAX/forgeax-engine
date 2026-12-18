@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const environmentSource = readFileSync(
-  fileURLToPath(new URL('../../../render/src/extract/environment.ts', import.meta.url)),
+  fileURLToPath(new URL('../../../render/src/bridge/ecs-scene-bridge.ts', import.meta.url)),
   'utf8',
 );
 const vfxSource = readFileSync(

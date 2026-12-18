@@ -7,7 +7,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PNG } from 'pngjs';
-import { model, recipes, sel } from '@forgeax/engine-modeling';
+import { model, sel } from '@forgeax/engine-modeling';
+import { localHexBolt, localWasher } from '../local-hardware.ts';
 import { bakeModule, type Dump, fromModel, History, merge, meshBytes, type Module, replicate, save, type Scene, translate, tris, verts, writeMaps, writeMesh } from './lib.mts';
 
 const [outRoot, sppArg] = process.argv.slice(2);
@@ -44,12 +45,11 @@ hist.step({ op: 'kernel: rivet seam strip', summary: 'plane + lap box (open face
 // ---- bolt strip: the flange bar TOP (40 mm wide); 4 x M10 hex bolts + washers at 80 mm pitch
 t0 = performance.now();
 const bt = model();
-const bolt = recipes.hexBolt({ size: 'M10', length: 0.016, name: 'bolt' });
-const wsh = recipes.washer({ size: 'M10', name: 'washer' });
-if (!bolt.ok || !wsh.ok) throw new Error('recipes');
-const wt = wsh.value.dimensions.thickness!;
-ok(bt.append(wsh.value.model, { translate: [0, 0, 0], tag: 'b0' }), 'washer', bt);
-ok(bt.append(bolt.value.model, { translate: [0, wt, 0], tag: 'b0' }), 'bolt', bt);
+const bolt = localHexBolt({ size: 'M10', length: 0.016, name: 'bolt' });
+const wsh = localWasher({ size: 'M10', name: 'washer' });
+const wt = wsh.dimensions.thickness!;
+ok(bt.append(wsh.model, { translate: [0, 0, 0], tag: 'b0' }), 'washer', bt);
+ok(bt.append(bolt.model, { translate: [0, wt, 0], tag: 'b0' }), 'bolt', bt);
 bt.rotate(sel.tag('b0'), 'x', 90, [0, 0, 0]);
 bt.planeCut({ point: [0, 0, 0.0002], normal: [0, 0, 1], keep: 'positive' }); // drop the hidden shank below the bar top
 bt.translate(sel.tag('b0'), [0.04, 0.02, 0]);
@@ -62,10 +62,9 @@ hist.step({ op: 'kernel: bolt strip', summary: 'recipes.hexBolt M10 (chamfered h
 t0 = performance.now();
 const fl = model();
 const ring = (r: number, n: number) => Array.from({ length: n }, (_, i) => [r * Math.cos((2 * Math.PI * i) / n), r * Math.sin((2 * Math.PI * i) / n)] as [number, number]);
-const b8 = recipes.hexBolt({ size: 'M8', length: 0.012, name: 'fbolt' }), w8 = recipes.washer({ size: 'M8', name: 'fwasher' });
-if (!b8.ok || !w8.ok) throw new Error('recipes');
-const wt8 = w8.value.dimensions.thickness!;
-ok(fl.append(w8.value.model, { tag: 'fb' }), 'w8', fl); ok(fl.append(b8.value.model, { translate: [0, wt8, 0], tag: 'fb' }), 'b8', fl);
+const b8 = localHexBolt({ size: 'M8', length: 0.012, name: 'fbolt' }), w8 = localWasher({ size: 'M8', name: 'fwasher' });
+const wt8 = w8.dimensions.thickness!;
+ok(fl.append(w8.model, { tag: 'fb' }), 'w8', fl); ok(fl.append(b8.model, { translate: [0, wt8, 0], tag: 'fb' }), 'b8', fl);
 fl.rotate(sel.tag('fb'), 'x', 90, [0, 0, 0]);
 fl.planeCut({ point: [0, 0, 0.0002], normal: [0, 0, 1], keep: 'positive' });
 fl.translate(sel.tag('fb'), [0.06, 0, 0]);

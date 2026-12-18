@@ -190,7 +190,10 @@ export function isKnownBrokenAndroidGpu(profile: AndroidGpuProfile): boolean {
     return true;
   }
   const adreno = extractFirstNumberAfter(text, 'adreno');
-  if (adreno !== undefined && adreno >= 500 && adreno < 600) {
+  if (
+    adreno !== undefined &&
+    ((adreno >= 500 && adreno < 600) || (adreno >= 610 && adreno <= 615))
+  ) {
     return true;
   }
   return false;

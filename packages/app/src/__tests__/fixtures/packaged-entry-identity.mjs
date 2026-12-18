@@ -98,12 +98,12 @@ if (process.argv[2] === 'errors') {
     app.stepFrame(1 / 60).unwrap();
     assert.equal(submittedFrameId, 1);
     const pick = () => app.pluginContext.engineWorkspaceTargetTools.pick({ x: 32, y: 32 });
-    assert.deepEqual(pick(), {
-      targetId: 'target',
-      frameId: 1,
-      entityId: null,
-      granularity: 'bounds',
-    });
+    const firstPick = pick();
+    assert.equal(firstPick.targetId, 'target');
+    assert.equal(firstPick.frameId, 1);
+    assert.equal(firstPick.entityId, null);
+    assert.equal(firstPick.granularity, 'bounds');
+    assert.equal(firstPick.camera?.projection, 'perspective');
     resetBrowserFrameProgress(canvas);
     assert.throws(
       pick,

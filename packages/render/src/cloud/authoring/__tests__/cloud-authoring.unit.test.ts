@@ -1,7 +1,7 @@
 import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
-import { ok, type TextureAsset } from '@forgeax/engine-types';
+import { Materials } from '@forgeax/engine-render-kernel';
+import { type GpuTextureAsset, ok, type TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import { Materials } from '../../../materials';
 import type { CloudMaterialAsset, CloudMaterialSource } from '../../contracts';
 import { createCloudCookers } from '../assets';
 import { cloudIdentity } from '../identity';
@@ -214,19 +214,67 @@ describe('cloud material authoring', () => {
     expect(JSON.stringify(result.error)).toContain('model.source');
   });
 
-  it('rejects a mismatched texture dimension, mip count or color encoding', () => {
+  it('rejects a mismatched texture dimension, mip count or color encoding for both TextureAsset and GpuTextureAsset', () => {
     const spec = source.parameters.noise;
+    const gpuVolume: GpuTextureAsset = {
+      kind: 'gpu-texture',
+      shape: { viewDimension: '3d', extent: { width: 2, height: 2, depth: 2 } },
+      format: 'rgba8unorm',
+      colorSpace: 'linear',
+      mips: { kind: 'none' },
+      source: {
+        kind: 'generated',
+        generator: '019a50a5-0000-7000-8000-000000000099',
+        output: 'noise',
+      },
+    };
     expect(verifyCloudTexture(spec, volume)).toBe(true);
+    expect(verifyCloudTexture(spec, gpuVolume)).toBe(true);
     expect(
       verifyCloudTexture(spec, { ...volume, format: 'rgba8unorm-srgb', colorSpace: 'srgb' }),
     ).toBe(false);
+    expect(
+      verifyCloudTexture(spec, { ...gpuVolume, format: 'rgba8unorm-srgb', colorSpace: 'srgb' }),
+    ).toBe(false);
     expect(verifyCloudTexture(spec, { ...volume, mips: { kind: 'generate' } })).toBe(false);
+    expect(verifyCloudTexture(spec, { ...gpuVolume, mips: { kind: 'generate' } })).toBe(false);
     expect(
       verifyCloudTexture(spec, {
         ...volume,
         shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
       }),
     ).toBe(false);
+    expect(
+      verifyCloudTexture(spec, {
+        ...gpuVolume,
+        shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+      }),
+    ).toBe(false);
+  });
+
+  it('resolves cloud materials backed by GpuTextureAsset bindings', async () => {
+    const { registry } = testCookers();
+    const request = { guid: location.guid, sourcePath: location.source, source };
+    const draft = (await registry.runDraft<CloudMaterialAsset>('cloud-material', request)).unwrap();
+    const gpuVolume: GpuTextureAsset = {
+      kind: 'gpu-texture',
+      shape: { viewDimension: '3d', extent: { width: 4, height: 4, depth: 4 } },
+      format: 'rgba8unorm',
+      colorSpace: 'linear',
+      mips: { kind: 'none' },
+      source: {
+        kind: 'generated',
+        generator: '019a50a5-0000-7000-8000-000000000099',
+        output: 'noise',
+      },
+    };
+    const resolved = resolveCloudMaterial(
+      draft.payload,
+      undefined,
+      location,
+      new Map([[textureGuid, gpuVolume]]),
+    ).unwrap();
+    expect(resolved.values.noise).toBe(textureGuid);
   });
 });
 

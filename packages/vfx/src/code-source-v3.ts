@@ -97,8 +97,7 @@ export type ParticleRendererSemantic =
   | 'scale'
   | 'visibility'
   | 'width'
-  | 'taper'
-  | 'endpoint';
+  | 'taper';
 
 export type ParticleRendererSemanticMap = Readonly<
   Partial<Record<ParticleRendererSemantic, ParticleAttributeRef>>
@@ -148,15 +147,9 @@ export type ParticleRendererSourceV3 =
       readonly historyLength: number;
       readonly capacity: number;
       readonly taper?: number;
-    })
-  | (ParticleRendererSourceV3Base & {
-      readonly kind: 'beam';
-      readonly endpointField: 'velocity';
-      readonly capacity: number;
-      readonly taper?: number;
     });
 
-/** Strip renderers (ribbon/trail/beam) own a topology buffer sized by their required capacity. */
+/** Strip renderers (ribbon/trail) own a topology buffer sized by their required capacity. */
 export type ParticleTopologyRendererSourceV3 = Extract<
   ParticleRendererSourceV3,
   { readonly capacity: number }
@@ -165,7 +158,7 @@ export type ParticleTopologyRendererSourceV3 = Extract<
 export function isParticleTopologyRenderer(
   renderer: ParticleRendererSourceV3,
 ): renderer is ParticleTopologyRendererSourceV3 {
-  return renderer.kind === 'ribbon' || renderer.kind === 'trail' || renderer.kind === 'beam';
+  return renderer.kind === 'ribbon' || renderer.kind === 'trail';
 }
 
 /** The structural emitter with its renderers refined to the v3 renderer vocabulary. */
@@ -284,7 +277,6 @@ export const PARTICLE_RENDERER_SEMANTICS: Readonly<
   mesh: Object.freeze(['position', 'color', 'orientation', 'scale', 'sort', 'visibility'] as const),
   ribbon: Object.freeze(['position', 'color', 'width'] as const),
   trail: Object.freeze(['position', 'color', 'width', 'taper'] as const),
-  beam: Object.freeze(['position', 'endpoint', 'color', 'width'] as const),
 });
 
 const coreAttr = (name: VfxParticleCoreAttribute): ParticleAttributeRef => ({
@@ -312,11 +304,6 @@ const DEFAULT_RENDERER_ATTRIBUTES: Readonly<
   },
   ribbon: { position: coreAttr('position'), color: coreAttr('color') },
   trail: { position: coreAttr('position'), color: coreAttr('color') },
-  beam: {
-    position: coreAttr('position'),
-    endpoint: coreAttr('velocity'),
-    color: coreAttr('color'),
-  },
 };
 
 /** Default mapping for fields with implicit runtime behavior; overrides merge in the compiler. */
@@ -362,7 +349,6 @@ const RENDERER_ALLOWED_FIELDS: Readonly<Record<string, readonly string[]>> = {
   ],
   ribbon: [...COMMON_RENDERER_FIELDS, 'stripKey', 'twist', 'facing'],
   trail: [...COMMON_RENDERER_FIELDS, 'historyLength', 'taper'],
-  beam: [...COMMON_RENDERER_FIELDS, 'endpointField', 'taper'],
 };
 
 const WATER_EMISSION_FIELDS = [
@@ -586,7 +572,7 @@ function billboardRendererFailure(
   return undefined;
 }
 
-/** Ribbon, trail and beam topologies each require their strip declaration. */
+/** Ribbon and trail topologies each require their strip declaration. */
 function stripRendererFailure(
   value: Record<string, unknown>,
   path: string,
@@ -602,12 +588,7 @@ function stripRendererFailure(
       return rendererInvalid(path, 'a bounded trail historyLength and positive capacity', id);
     return undefined;
   }
-  if (value.kind === 'beam') {
-    if (value.endpointField !== 'velocity' || !isPosInt(value.capacity))
-      return rendererInvalid(path, "endpointField 'velocity' and positive capacity", id);
-    return undefined;
-  }
-  return rendererInvalid(path, 'billboard, mesh, ribbon, trail, or beam', id);
+  return rendererInvalid(path, 'billboard, mesh, ribbon, or trail', id);
 }
 
 /** Topology-specific declaration of a renderer whose common fields already validated. */
@@ -661,6 +642,8 @@ function validateRenderer(
       !(runtimeReferences && typeof value.material === 'number'))
   )
     return fail(path, 'a Program v3 renderer object');
+  if (!Object.hasOwn(RENDERER_ALLOWED_FIELDS, value.kind))
+    return rendererInvalid(path, 'billboard, mesh, ribbon, or trail', id);
   const unknown = unknownField(value, RENDERER_ALLOWED_FIELDS[value.kind] ?? ['kind']);
   if (unknown !== undefined)
     return fail(`${path}.${unknown}`, 'a supported Program v3 renderer field');

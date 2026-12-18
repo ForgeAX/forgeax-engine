@@ -528,7 +528,15 @@ impl ElementCx<'_, '_> {
         let outer_border_style = self.style.get_border();
 
         let cols = PhysicalTracks::from_tracks(&grid_info.columns);
-        let rows = PhysicalTracks::from_tracks(&grid_info.rows);
+        let all_rows = PhysicalTracks::from_tracks(&grid_info.rows);
+        let data_rows: SmallVec<[_; 16]> = all_rows
+            .iter()
+            .skip(table.top_caption_count as usize)
+            .take(table.rows.len())
+            .collect();
+        if data_rows.is_empty() {
+            return;
+        }
 
         // TODO: support different colors for different borders
         let current_color = self.style.clone_color();
@@ -553,8 +561,8 @@ impl ElementCx<'_, '_> {
         let border_width = table.style.gap.map(|gap| gap.into_raw().value() as f64);
         let left = cols.origin() as f64 - border_width.width;
         let right = (cols.origin() + cols.span()) as f64 + border_width.width;
-        let top = rows.origin() as f64 - border_width.height;
-        let bottom = (rows.origin() + rows.span()) as f64 + border_width.height;
+        let top = data_rows.first().unwrap().start as f64 - border_width.height;
+        let bottom = data_rows.last().unwrap().end as f64 + border_width.height;
 
         let mut fill = |x0: f64, y0: f64, x1: f64, y1: f64| {
             let shape = Rect::new(x0, y0, x1, y1).scale_from_origin(self.scale);
@@ -569,12 +577,12 @@ impl ElementCx<'_, '_> {
         if outer_border_style.border_bottom_style != BorderStyle::Hidden {
             fill(left, bottom - border_width.height, right, bottom);
         }
-        for (prev, next) in rows.iter().zip(rows.iter().skip(1)) {
+        for (prev, next) in data_rows.iter().zip(data_rows.iter().skip(1)) {
             fill(left, prev.end as f64, right, next.start as f64);
         }
 
         // Vertical borders, one segment per row
-        for row in rows.iter() {
+        for row in data_rows.iter() {
             let (y0, y1) = (row.start as f64, row.end as f64);
             if outer_border_style.border_left_style != BorderStyle::Hidden {
                 fill(left, y0, left + border_width.width, y1);

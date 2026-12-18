@@ -2,7 +2,6 @@ import { createWorldContext, type EntityHandle, FixedTime, World } from '@forgea
 import {
   ANTIALIAS_TAA,
   Atmosphere,
-  BarrelDistortion,
   CAMERA_EXPOSURE_MODE_AUTO,
   Camera,
   type DynamicGeometryCandidate,
@@ -622,33 +621,14 @@ it('recovers the same Renderer, World, and lease through two host loss cycles', 
         colorLutStrength: 0.5,
       })
       .unwrap();
-    world
-      .addComponent(recipe.entities.camera, {
-        component: BarrelDistortion,
-        data: { strength: 0.2, centerX: 0.5, centerY: 0.5 },
-      })
-      .unwrap();
     world.update(1 / 60).unwrap();
     const baseline = await submitFrame(world, renderer, lease, canvas, 'baseline');
     expect(baseline.receipt.deviceGeneration).toBe(0);
     expect(baseline.receipt.graphGeneration).toBeTypeOf('number');
-    expect(baseline.receipt.barrelDistortion).toMatchObject({
+    expect(baseline.receipt.displayMapping).toMatchObject({
       width: recoveryViewportSize,
       height: recoveryViewportSize,
-      centerX: 0.5,
-      centerY: 0.5,
     });
-    expect(baseline.receipt.barrelDistortion?.strength).toBeCloseTo(0.2, 6);
-    expect(baseline.inspection.barrelDistortion.effectiveMapping).toEqual(
-      baseline.receipt.barrelDistortion,
-    );
-    expect(baseline.inspection.barrelDistortion.frameId).toBe(baseline.receipt.frameId);
-    expect(baseline.inspection.barrelDistortion.deviceGeneration).toBe(
-      baseline.receipt.deviceGeneration,
-    );
-    expect(baseline.inspection.barrelDistortion.graphGeneration).toBe(
-      baseline.receipt.graphGeneration,
-    );
     expect(baseline.inspection.state).toBe('alive');
     expect(baseline.inspection.temporal.mode).toBe('taa');
     expect(baseline.inspection.output.autoExposure?.receipt.committed).toBe(true);
@@ -709,7 +689,10 @@ it('recovers the same Renderer, World, and lease through two host loss cycles', 
       expect(lateDraw.ok).toBe(true);
       if (!lateDraw.ok) throw lateDraw.error;
       const lateReceipt = lateDraw.value;
-      expect(lateReceipt.barrelDistortion?.strength).toBeCloseTo(0.2, 6);
+      expect(lateReceipt.displayMapping).toMatchObject({
+        width: recoveryViewportSize,
+        height: recoveryViewportSize,
+      });
       expect(lateReceipt.graphGeneration).toBeTypeOf('number');
 
       // Bind the recipe's ordinary successor mesh after the previous
@@ -736,9 +719,6 @@ it('recovers the same Renderer, World, and lease through two host loss cycles', 
       const lateCompletion = await lateReceipt.completed;
       expect(lateCompletion.ok).toBe(false);
       if (!lateCompletion.ok) expect(lateCompletion.error.code).toBe('device-operation-failed');
-      // Device loss retires the physical picture and clears the detached
-      // mapping before recovery can expose a replacement graph.
-      expect(renderer.inspect().barrelDistortion.effectiveMapping).toBeUndefined();
 
       const recovered = await renderer.recover();
       expect(
@@ -761,7 +741,6 @@ it('recovers the same Renderer, World, and lease through two host loss cycles', 
         () => hostLoss.signals.length,
         (count) => count >= cycle + 1,
       );
-      expect(renderer.inspect().barrelDistortion.effectiveMapping).toBeUndefined();
       const staleLateObservation = await renderer.observe(lateReceipt, { include: [] });
       expect(staleLateObservation.ok).toBe(false);
       if (!staleLateObservation.ok)
@@ -805,25 +784,10 @@ it('recovers the same Renderer, World, and lease through two host loss cycles', 
       expect(recoveredFrame.receipt.frameId).toBeGreaterThan(lateReceipt.frameId);
       expect(recoveredFrame.receipt.graphGeneration).toBeTypeOf('number');
       expect(recoveredFrame.receipt.graphGeneration).not.toBe(lateReceipt.graphGeneration);
-      expect(recoveredFrame.receipt.barrelDistortion).toMatchObject({
+      expect(recoveredFrame.receipt.displayMapping).toMatchObject({
         width: recoveryViewportSize,
         height: recoveryViewportSize,
-        centerX: 0.5,
-        centerY: 0.5,
       });
-      expect(recoveredFrame.receipt.barrelDistortion?.strength).toBeCloseTo(0.2, 6);
-      expect(recoveredFrame.inspection.barrelDistortion.effectiveMapping).toEqual(
-        recoveredFrame.receipt.barrelDistortion,
-      );
-      expect(recoveredFrame.inspection.barrelDistortion.frameId).toBe(
-        recoveredFrame.receipt.frameId,
-      );
-      expect(recoveredFrame.inspection.barrelDistortion.deviceGeneration).toBe(
-        recoveredFrame.receipt.deviceGeneration,
-      );
-      expect(recoveredFrame.inspection.barrelDistortion.graphGeneration).toBe(
-        recoveredFrame.receipt.graphGeneration,
-      );
       expect(recoveredFrame.inspection.state).toBe('alive');
       expect(recoveredFrame.inspection.output.autoExposure?.receipt.committed).toBe(true);
       expect(recoveredFrame.inspection.output.standardLut?.deviceEpoch).toBe(cycle);

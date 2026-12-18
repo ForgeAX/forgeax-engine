@@ -56,7 +56,8 @@ fn volume_vs(@builtin(vertex_index) index : u32) -> VolumeOutput {
 
 fn composite_resolved_volume(sample : vec4<f32>) -> vec4<f32> {
   let transmittance = clamp(sample.a, 0.0, 1.0);
-  return vec4<f32>(sample.rgb, 1.0 - transmittance);
+  let pre_exposure = select(1.0, volume_view._prefix[4].w, volume_view._prefix[4].w > 0.0);
+  return vec4<f32>(sample.rgb * pre_exposure, 1.0 - transmittance);
 }
 
 fn linear_scene_depth(uv : vec2<f32>) -> f32 {

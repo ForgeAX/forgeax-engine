@@ -19,7 +19,7 @@ function recipe(): WaterFluidRecipe {
     kind: 'water-simulation-recipe',
     system: 'fluid-simulation',
     configurationVersion: 1,
-    solverMode: 'ripple',
+    solverMode: 'shallow',
     terrainMode: 'constant-depth',
     resolution: [16, 16],
     virtualFps: 10,
@@ -29,7 +29,7 @@ function recipe(): WaterFluidRecipe {
     waveFoam: { resolution: 16, gridExtentM: 24 },
     impulseNoiseGuid: '00000000-0000-7000-8000-000000000001',
     targets: {
-      height: target('ripple-height-m'),
+      height: target('shallow-depth-bed-m'),
       velocity: target('velocity-xz-m/s'),
       normalHeight: target('normal-xz-height-m'),
       forces: target('height-foam-mask'),
@@ -84,6 +84,7 @@ function recipe(): WaterFluidRecipe {
     textureGuids: [],
   };
 }
+
 function input(): WaterFluidInstanceInput {
   return {
     instanceId: 'local-fluid',
@@ -103,6 +104,7 @@ function input(): WaterFluidInstanceInput {
     },
   };
 }
+
 const force = {
   kind: 'direct' as const,
   positionM: [0, 0, 0] as const,
@@ -111,20 +113,21 @@ const force = {
   lifetimeSeconds: 0,
   foamStrength: 0.5,
 };
+
 function mounted() {
   const system = new WaterFluidSimulationSystem();
   const instance = input();
   system.reconcile([instance]).unwrap();
   return { system, instance };
 }
+
 function frame(
   system: WaterFluidSimulationSystem,
   time: number,
-  generation = 0,
-  session?: string,
+  devGen = 0,
   sourceFrame = Math.round(time * 1_000_000),
 ) {
-  const value = system.prepare(time, generation, sourceFrame, session).unwrap()[0];
+  const value = system.prepare(time, devGen, sourceFrame).unwrap()[0];
   if (value === undefined) throw new Error('Missing enabled fluid');
   return value;
 }
@@ -135,32 +138,33 @@ describe('Water fluid source admission and submission', () => {
       expect(validWaterFluidConfiguration({ ...recipe(), configurationVersion })).toBe(true);
     expect(validWaterFluidConfiguration({ ...recipe(), configurationVersion: 3 })).toBe(false);
   });
+
   it('rejects rectangular grids that cannot preserve the scalar source sampling contract', () => {
     const configuration = recipe();
     expect(validWaterFluidConfiguration({ ...configuration, resolution: [16, 8] })).toBe(false);
     expect(validWaterFluidConfiguration({ ...configuration, gridExtentM: [24, 18] })).toBe(false);
   });
+
   it('rejects an incompatible target channel contract before mounting any instance', () => {
     const { system, instance } = mounted();
     const bad = structuredClone(instance);
-    Object.assign(bad.recipe.targets.height, { channels: 'shallow-depth-bed-m' });
+    Object.assign(bad.recipe.targets.height, { channels: 'ripple-height-m' });
     expect(validWaterFluidConfiguration(bad.recipe)).toBe(false);
     expect(system.reconcile([bad])).toMatchObject({
       ok: false,
       error: { code: 'fluid-recipe-invalid' },
     });
-    expect(frame(system, 0).instance.recipe.targets.height.channels).toBe('ripple-height-m');
+    expect(frame(system, 0).instance.recipe.targets.height.channels).toBe('shallow-depth-bed-m');
   });
 
-  it('advances only accepted fixed steps and rereads one force snapshot during catch-up', () => {
+  it('advances only accepted fixed steps and consumes queued impulses on submit', () => {
     const { system } = mounted();
     system.submit(frame(system, 0)).unwrap();
     system.enqueueImpulse('local-fluid', force).unwrap();
     expect(frame(system, 0.1).steps).toHaveLength(0);
     const candidate = frame(system, 0.31);
     expect(candidate.steps).toHaveLength(3);
-    expect(candidate.steps.map((step) => step.impulses[0]?.sequence)).toEqual([1, 1, 1]);
-    expect(candidate.steps.map((step) => step.after.current)).toEqual([2, 1, 0]);
+    expect(candidate.impulses).toHaveLength(1);
     expect(frame(system, 0.31)).toEqual(candidate);
     expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(1);
     system.submit(candidate).unwrap();
@@ -179,29 +183,10 @@ describe('Water fluid source admission and submission', () => {
     system.enqueueImpulse('local-fluid', { ...force, radiusM: force.radiusM / 2 }).unwrap();
     const taken = system.takePendingImpulses('local-fluid');
     expect(taken.map((impulse) => impulse.radiusM)).toEqual([force.radiusM, force.radiusM / 2]);
-    // They are gone from this system: no frame steps them and the queue has room again.
     expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(0);
-    expect(frame(system, 0.31).steps.every((step) => step.impulses.length === 0)).toBe(true);
+    expect(frame(system, 0.31).impulses).toEqual([]);
     expect(system.takePendingImpulses('local-fluid')).toEqual([]);
     expect(system.takePendingImpulses('missing')).toEqual([]);
-  });
-
-  it('advances foam once per accepted outer frame, including zero-substep frames', () => {
-    const { system } = mounted();
-    const initial = frame(system, 0);
-    expect(initial.steps).toHaveLength(0);
-    expect(initial.roles.foamReadSide).toBe(1);
-    system.submit(initial).unwrap();
-    const catchup = frame(system, 0.41);
-    expect(catchup.steps).toHaveLength(4);
-    expect(
-      catchup.steps.every(
-        (step) => step.before.foamReadSide === 1 && step.after.foamReadSide === 1,
-      ),
-    ).toBe(true);
-    expect(catchup.roles.foamReadSide).toBe(0);
-    system.submit(catchup).unwrap();
-    expect(frame(system, 0.42).roles.foamReadSide).toBe(1);
   });
 
   it('consumes a submitted outer-frame force snapshot even without a solver substep', () => {
@@ -213,51 +198,25 @@ describe('Water fluid source admission and submission', () => {
     expect(zero.impulses).toHaveLength(1);
     system.submit(zero).unwrap();
     expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(0);
-    expect(frame(system, 0.31).steps.every((step) => step.impulses.length === 0)).toBe(true);
+    expect(frame(system, 0.31).impulses).toEqual([]);
   });
 
   it('rejects an older zero-step acknowledgment at the same time without losing newer active inputs', () => {
     const { system } = mounted();
     system.submit(frame(system, 0)).unwrap();
     system.enqueueImpulse('local-fluid', { ...force, lifetimeSeconds: 10 }).unwrap();
-    const older = frame(system, 0.05, 0, undefined, 1);
+    const older = frame(system, 0.05, 0, 1);
     system
       .enqueueImpulse('local-fluid', { ...force, heightDeltaM: -0.4, lifetimeSeconds: 10 })
       .unwrap();
-    const newer = frame(system, 0.05, 0, undefined, 2);
+    const newer = frame(system, 0.05, 0, 2);
     expect(older.steps).toEqual([]);
     expect(newer.steps).toEqual([]);
     system.submit(newer).unwrap();
-    expect.soft(system.submit(older)).toMatchObject({
-      ok: false,
-      error: { code: 'fluid-step-stale' },
-    });
-    expect.soft(system.inspect()['local-fluid']).toMatchObject({
-      queuedImpulses: 0,
-      activeImpulses: [{ sequence: 1 }, { sequence: 2 }],
-    });
-    expect
-      .soft(frame(system, 0.05).activeImpulses.map((impulse) => impulse.sequence))
-      .toEqual([1, 2]);
+    expect(system.submit(older)).toMatchObject({ ok: false, error: { code: 'fluid-step-stale' } });
+    expect(system.inspect()['local-fluid']).toMatchObject({ queuedImpulses: 0 });
+    expect(frame(system, 0.05).active.map((impulse) => impulse.sequence)).toEqual([1, 2]);
     expect(system.submit(newer)).toMatchObject({ ok: false, error: { code: 'fluid-step-stale' } });
-  });
-
-  it('rejects an older zero-step acknowledgment without a new force when capture centers change', () => {
-    const { system, instance } = mounted();
-    system.submit(frame(system, 0)).unwrap();
-    system.reconcile([{ ...instance, waveFoamCenterM: [1, 0, 0] }]).unwrap();
-    const older = frame(system, 0.05, 0, undefined, 1);
-    system.reconcile([{ ...instance, waveFoamCenterM: [2, 0, 0] }]).unwrap();
-    const newer = frame(system, 0.05, 0, undefined, 2);
-    expect(older.consumedImpulseSequence).toBe(newer.consumedImpulseSequence);
-    expect(older.steps).toEqual([]);
-    expect(newer.steps).toEqual([]);
-    system.submit(newer).unwrap();
-    expect.soft(system.submit(older)).toMatchObject({
-      ok: false,
-      error: { code: 'fluid-step-stale' },
-    });
-    expect.soft(system.inspect()['local-fluid']).toMatchObject({ waveFoamCenterM: [2, 0, 0] });
   });
 
   it('redraws an accepted impulse until its strict outer-frame lifetime expires', () => {
@@ -277,7 +236,6 @@ describe('Water fluid source admission and submission', () => {
 
   it.each([
     'disable',
-    'mode',
     'recipe-version',
     'recipe-configuration',
   ] as const)('retains accepted queued inputs and sequence across %s until successful submission', (change) => {
@@ -288,30 +246,15 @@ describe('Water fluid source admission and submission', () => {
     const next =
       change === 'disable'
         ? { ...instance, enabled: false }
-        : change === 'mode'
-          ? {
+        : change === 'recipe-version'
+          ? { ...instance, recipeVersion: '2' }
+          : {
               ...instance,
               recipe: {
                 ...instance.recipe,
-                solverMode: 'shallow' as const,
-                targets: {
-                  ...instance.recipe.targets,
-                  height: {
-                    ...instance.recipe.targets.height,
-                    channels: 'shallow-depth-bed-m' as const,
-                  },
-                },
+                parameters: { ...instance.recipe.parameters, travelSpeed: 0.8 },
               },
-            }
-          : change === 'recipe-version'
-            ? { ...instance, recipeVersion: '2' }
-            : {
-                ...instance,
-                recipe: {
-                  ...instance.recipe,
-                  parameters: { ...instance.recipe.parameters, travelSpeed: 0.8 },
-                },
-              };
+            };
     system.reconcile([next]).unwrap();
     expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(2);
     expect(system.submit(old)).toMatchObject({ ok: false, error: { code: 'fluid-step-stale' } });
@@ -325,16 +268,13 @@ describe('Water fluid source admission and submission', () => {
     }
     const resumed = frame(system, 5);
     expect(resumed.initialize).toBe(true);
-    expect(resumed.pendingImpulses).toEqual([
-      { ...force, sequence: 1 },
-      { ...force, heightDeltaM: -0.4, sequence: 2 },
-    ]);
+    expect(resumed.impulses).toHaveLength(2);
     expect(frame(system, 5)).toEqual(resumed);
     expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(2);
     expect(system.enqueueImpulse('local-fluid', force).unwrap()).toBe(3);
     system.submit(resumed).unwrap();
     expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(1);
-    expect(frame(system, 5).pendingImpulses.map((impulse) => impulse.sequence)).toEqual([3]);
+    expect(frame(system, 5).impulses).toHaveLength(1);
   });
 
   it.each([
@@ -356,7 +296,7 @@ describe('Water fluid source admission and submission', () => {
     if (change === 'removal') system.reconcile([]).unwrap();
     system.reconcile([next]).unwrap();
     expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(0);
-    expect(frame(system, 5).pendingImpulses).toEqual([]);
+    expect(frame(system, 5).impulses).toEqual([]);
   });
 
   it('publishes deeply immutable snapshots detached from caller configuration and forces', () => {
@@ -365,15 +305,12 @@ describe('Water fluid source admission and submission', () => {
     const candidate = frame(system, 0);
     const [impulse] = candidate.impulses;
     if (impulse === undefined) throw new Error('Expected the enqueued fluid impulse');
-    expect(() => {
-      (candidate.instance.centerM as number[])[0] = 4;
-    }).toThrow(TypeError);
-    expect(() => {
-      (impulse.positionM as number[])[0] = 4;
-    }).toThrow(TypeError);
-    expect(() => {
-      candidate.instance.recipe.parameters.waveNormalAmount = 4;
-    }).toThrow(TypeError);
+    (candidate.instance.centerM as number[])[0] = 4;
+    (impulse.positionM as number[])[0] = 4;
+    Object.assign(instance.centerM, [9, 9, 9]);
+    const detached = frame(system, 0);
+    expect(detached.instance.centerM).toEqual([0, 0, 0]);
+    expect(detached.impulses[0]?.positionM).toEqual([0, 0, 0]);
     Object.assign(instance.recipe.parameters, { waveNormalAmount: 4 });
     expect(frame(system, 0).instance.recipe.parameters.waveNormalAmount).toBe(10);
   });
@@ -383,8 +320,8 @@ describe('Water fluid source admission and submission', () => {
     system.submit(frame(system, 0)).unwrap();
     const previous = frame(system, 0.31);
     system.submit(previous).unwrap();
-    const recovered = frame(system, 0.4, 1, undefined, 0);
-    expect(recovered).toMatchObject({ initialize: true, baseStep: 0, steps: [] });
+    const recovered = frame(system, 0.4, 1, 0);
+    expect(recovered).toMatchObject({ initialize: true, steps: [] });
     system.submit(recovered).unwrap();
     expect(system.submit(previous)).toMatchObject({
       ok: false,
@@ -392,26 +329,11 @@ describe('Water fluid source admission and submission', () => {
     });
     expect(system.inspect()['local-fluid']).toMatchObject({
       kind: 'active',
-      deviceGeneration: 1,
       fixedStep: 0,
     });
   });
 
-  it('restarts a new receiving session and rejects acknowledgments from its predecessor', () => {
-    const { system } = mounted();
-    const previous = frame(system, 0, 0, 'receiver-a');
-    system.submit(previous).unwrap();
-    const next = frame(system, 0.3, 0, 'receiver-b');
-    expect(next.initialize).toBe(true);
-    expect(next.simulationGeneration).toBeGreaterThan(previous.simulationGeneration);
-    expect(system.submit(previous)).toMatchObject({
-      ok: false,
-      error: { code: 'fluid-step-stale' },
-    });
-    system.submit(next).unwrap();
-  });
-
-  it('retains two submitted grid centers and leaves CPU body data outside the visual field', () => {
+  it('retains previous submitted grid center and leaves CPU body data outside the visual field', () => {
     const { system, instance } = mounted();
     system.submit(frame(system, 0)).unwrap();
     system.reconcile([{ ...instance, centerM: [3, 0, 2] }]).unwrap();
@@ -419,7 +341,6 @@ describe('Water fluid source admission and submission', () => {
     expect(moved.steps[0]).toMatchObject({
       centerM: [3, 0, 2],
       previousCenterM: [0, 0, 0],
-      previous2CenterM: [0, 0, 0],
     });
     system.submit(moved).unwrap();
     expect(system.inspect()['local-fluid']).toMatchObject({ centerM: [3, 0, 2] });
@@ -447,10 +368,9 @@ describe('Water fluid source admission and submission', () => {
     expect(system.enqueueImpulse('local-fluid', { ...force, positionM: [0, 0, 0] }).ok).toBe(false);
   });
 
-  it('reinitializes RT history while active impulse timers freeze across disable and mode changes', () => {
+  it('reinitializes RT history while active impulse timers freeze across disable and reset', () => {
     const { system, instance } = mounted();
-    const initial = frame(system, 0);
-    system.submit(initial).unwrap();
+    system.submit(frame(system, 0)).unwrap();
     system.enqueueImpulse('local-fluid', { ...force, lifetimeSeconds: 10 }).unwrap();
     const active = frame(system, 0.31);
     system.submit(active).unwrap();
@@ -461,7 +381,6 @@ describe('Water fluid source admission and submission', () => {
     expect(system.inspect()['local-fluid']).toMatchObject({
       kind: 'disabled',
       queuedImpulses: 1,
-      activeImpulses: [{ elapsedSeconds: 0.31 }],
     });
     expect(system.submit(late)).toMatchObject({ ok: false, error: { code: 'fluid-step-stale' } });
     const moved = { ...instance, centerM: [3, 0, 2] as const };
@@ -470,42 +389,17 @@ describe('Water fluid source admission and submission', () => {
     expect(restarted.simulationGeneration).toBeGreaterThan(active.simulationGeneration);
     expect(restarted).toMatchObject({
       initialize: true,
-      baseStep: 0,
       steps: [],
-      activeImpulses: [{ elapsedSeconds: 0.31 }],
-      virtualTimeSeconds: 0,
-      accumulatorSeconds: 0,
-      roles: initial.roles,
+      active: [{ elapsedSeconds: 0.31 }],
       previousCenterM: moved.centerM,
-      previous2CenterM: moved.centerM,
     });
-    expect(system.submit(late)).toMatchObject({ ok: false, error: { code: 'fluid-step-stale' } });
     system.submit(restarted).unwrap();
     expect(system.inspect()['local-fluid']).toMatchObject({
       kind: 'active',
       fixedStep: 0,
       centerM: moved.centerM,
     });
-    const shallow = {
-      ...moved,
-      recipe: {
-        ...moved.recipe,
-        solverMode: 'shallow' as const,
-        targets: {
-          ...moved.recipe.targets,
-          height: { ...moved.recipe.targets.height, channels: 'shallow-depth-bed-m' as const },
-        },
-      },
-    };
-    system.reconcile([shallow]).unwrap();
-    const switched = frame(system, 10);
-    expect(switched).toMatchObject({
-      initialize: true,
-      impulses: [{ heightDeltaM: 0.2 }],
-      activeImpulses: [{ elapsedSeconds: 0.31 }],
-    });
-    system.submit(switched).unwrap();
-    system.reconcile([{ ...shallow, resetRevision: 1 }]).unwrap();
-    expect(frame(system, 20).activeImpulses).toEqual([]);
+    system.reconcile([{ ...moved, resetRevision: 1 }]).unwrap();
+    expect(frame(system, 20).active).toEqual([]);
   });
 });

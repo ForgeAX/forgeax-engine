@@ -1,8 +1,9 @@
 # @forgeax/feature-lab
 
-One page per row of the SDK feature catalog
-executable half of the feature checklist; the prose half is the tester manual in
-`<area>/<slug>` path as the feature id).
+One page per row of the engine capability catalog
+([`schemas/engine-capabilities.json`](../../schemas/engine-capabilities.json),
+loaded via `src/lab/catalog.ts`). Each feature entry serves as the executable
+verification page keyed by `<area>/<slug>`.
 
 ```sh
 pnpm --filter @forgeax/feature-lab dev          # http://127.0.0.1:5173/ (index) or ?f=<area>/<slug>
@@ -49,7 +50,7 @@ The SDK 0.4.19 capability additions use these examples and owner gates:
 
 ## Feature kinds
 
-The experimental Water R7 rows (`Advanced shallow water simulation`, `River
+The experimental Water R7 rows (`River
 water bake`, `World Ocean FFT patch`) route to
 [`apps/water/r7-advanced-shallow-bake-fft`](../water/r7-advanced-shallow-bake-fft/README.md)
 and `packages/water/src/__tests__/advanced-simulation.unit.test.ts`. Their

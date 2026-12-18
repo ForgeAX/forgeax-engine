@@ -2,9 +2,8 @@ import type { World } from '@forgeax/engine-ecs';
 import { type KernelSceneSource, ok } from '@forgeax/engine-render-kernel';
 import type { AssetHandle, MaterialAsset } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
-import { renderMaterialContext } from '../../extract/material-context';
+import { EcsAssetBridge, renderMaterialContext } from '../../bridge/asset-bridge';
 import { Materials } from '../../index';
-import { EcsAssetSync } from '../ecs-asset-sync';
 
 const MATERIAL = 30;
 
@@ -47,12 +46,7 @@ function prewarmed(
     }),
   };
   const world = { assets, getResource: () => undefined } as unknown as World;
-  const sync = new EcsAssetSync(
-    source,
-    undefined,
-    undefined,
-    renderMaterialContext(device).materialContext,
-  );
+  const sync = new EcsAssetBridge(source, renderMaterialContext(device).materialContext);
   sync.ensureMaterial(world, MATERIAL as AssetHandle);
   return registerCustomShader.mock.calls.map((call) => (call as unknown[])[0] as string);
 }

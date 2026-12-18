@@ -187,14 +187,6 @@ export const CINDER_FALL_SOURCE: ParticleEffectSourceV3 = {
           facing: 'velocity',
           width: 0.008,
         },
-        {
-          kind: 'beam',
-          enabled: false,
-          material: CINDER_ADDITIVE_MATERIAL,
-          endpointField: 'velocity',
-          capacity: 16,
-          width: 0.01,
-        },
       ],
     },
     {

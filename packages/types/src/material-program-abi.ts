@@ -40,44 +40,46 @@ export type MaterialProgramBindingContract = (typeof BINDING_CONTRACTS)[number];
 export type MaterialSceneDepth = 'read-only' | 'before-pass';
 
 /** Group 1 retains the ordinary material schema; group 0 belongs to this pass. */
-export const MATERIAL_POST_PROCESS_SCENE_INPUTS = Object.freeze({
+export const MATERIAL_POST_PROCESS_SCENE_INPUTS = /* @__PURE__ */ Object.freeze({
   view: 0,
   color: 1,
   depth: 2,
   passInputs: 3,
 });
-export const MATERIAL_POST_PROCESS_SCENE_LAYOUT = Object.freeze({
-  entries: Object.freeze([
-    {
-      binding: MATERIAL_POST_PROCESS_SCENE_INPUTS.view,
-      visibility: 3,
-      buffer: { type: 'uniform' as const },
-    },
-    {
-      binding: MATERIAL_POST_PROCESS_SCENE_INPUTS.color,
-      visibility: 2,
-      texture: { sampleType: 'float' as const, viewDimension: '2d' as const },
-    },
-    {
-      binding: MATERIAL_POST_PROCESS_SCENE_INPUTS.depth,
-      visibility: 2,
-      texture: { sampleType: 'depth' as const, viewDimension: '2d' as const },
-    },
-    {
-      binding: MATERIAL_POST_PROCESS_SCENE_INPUTS.passInputs,
-      visibility: 2,
-      buffer: { type: 'uniform' as const, minBindingSize: 16 },
-    },
-  ]),
-}) satisfies BindGroupLayoutDescriptor;
+export const MATERIAL_POST_PROCESS_SCENE_LAYOUT: BindGroupLayoutDescriptor = /* @__PURE__ */ (() =>
+  Object.freeze({
+    entries: Object.freeze([
+      {
+        binding: MATERIAL_POST_PROCESS_SCENE_INPUTS.view,
+        visibility: 3,
+        buffer: { type: 'uniform' as const },
+      },
+      {
+        binding: MATERIAL_POST_PROCESS_SCENE_INPUTS.color,
+        visibility: 2,
+        texture: { sampleType: 'float' as const, viewDimension: '2d' as const },
+      },
+      {
+        binding: MATERIAL_POST_PROCESS_SCENE_INPUTS.depth,
+        visibility: 2,
+        texture: { sampleType: 'depth' as const, viewDimension: '2d' as const },
+      },
+      {
+        binding: MATERIAL_POST_PROCESS_SCENE_INPUTS.passInputs,
+        visibility: 2,
+        buffer: { type: 'uniform' as const, minBindingSize: 16 },
+      },
+    ]),
+  }))();
 
-export const MATERIAL_POST_PROCESS_COLOR_LAYOUT = Object.freeze({
-  entries: Object.freeze(
-    MATERIAL_POST_PROCESS_SCENE_LAYOUT.entries.filter(
-      (entry) => entry.binding !== MATERIAL_POST_PROCESS_SCENE_INPUTS.depth,
+export const MATERIAL_POST_PROCESS_COLOR_LAYOUT: BindGroupLayoutDescriptor = /* @__PURE__ */ (() =>
+  Object.freeze({
+    entries: Object.freeze(
+      MATERIAL_POST_PROCESS_SCENE_LAYOUT.entries.filter(
+        (entry) => entry.binding !== MATERIAL_POST_PROCESS_SCENE_INPUTS.depth,
+      ),
     ),
-  ),
-}) satisfies BindGroupLayoutDescriptor;
+  }))();
 
 export function isPostProcessBinding(
   value: unknown,
@@ -143,13 +145,13 @@ export type MaterialSurfacePassKind =
   | 'shadow'
   | 'velocity';
 
-const WATER_DIRECT_SCENE_BLEND: GPUBlendState = Object.freeze({
-  color: Object.freeze({
+const WATER_DIRECT_SCENE_BLEND: GPUBlendState = /* @__PURE__ */ Object.freeze({
+  color: /* @__PURE__ */ Object.freeze({
     operation: 'add' as const,
     srcFactor: 'src-alpha' as const,
     dstFactor: 'one-minus-src-alpha' as const,
   }),
-  alpha: Object.freeze({
+  alpha: /* @__PURE__ */ Object.freeze({
     operation: 'add' as const,
     srcFactor: 'zero' as const,
     dstFactor: 'one' as const,
@@ -159,71 +161,73 @@ const WATER_DIRECT_SCENE_BLEND: GPUBlendState = Object.freeze({
 /** The versioned Water template owns these outputs in WGSL location order. */
 export const SINGLE_LAYER_WATER_PASS_OUTPUTS: Readonly<
   Record<Exclude<MaterialSurfacePassKind, 'nearest-layer'>, readonly MaterialColorOutput[]>
-> = Object.freeze({
-  depth: Object.freeze([
+> = /* @__PURE__ */ Object.freeze({
+  depth: /* @__PURE__ */ Object.freeze([
     { name: 'normalRoughness', format: 'r32uint' as const },
     { name: 'coverage', format: 'rgba16float' as const },
     { name: 'temporal', format: 'rgba16float' as const },
   ]),
-  visibility: Object.freeze([
+  visibility: /* @__PURE__ */ Object.freeze([
     { name: 'coverage', format: 'rgba16float' as const },
     { name: 'temporal', format: 'rgba16float' as const },
   ]),
-  coverage: Object.freeze([{ name: 'coverage', format: 'rgba16float' as const }]),
-  'depth-velocity': Object.freeze([
+  coverage: /* @__PURE__ */ Object.freeze([{ name: 'coverage', format: 'rgba16float' as const }]),
+  'depth-velocity': /* @__PURE__ */ Object.freeze([
     { name: 'coverage', format: 'rgba16float' as const },
     { name: 'velocity', format: 'r32uint' as const },
   ]),
-  'forward-color': Object.freeze([{ name: 'color', format: 'rgba16float' as const }]),
-  'forward-color-temporal': Object.freeze([
+  'forward-color': /* @__PURE__ */ Object.freeze([
+    { name: 'color', format: 'rgba16float' as const },
+  ]),
+  'forward-color-temporal': /* @__PURE__ */ Object.freeze([
     { name: 'color', format: 'rgba16float' as const },
     { name: 'temporal', format: 'rgba16float' as const },
   ]),
-  'forward-color-velocity': Object.freeze([
+  'forward-color-velocity': /* @__PURE__ */ Object.freeze([
     { name: 'color', format: 'rgba16float' as const },
     { name: 'velocity', format: 'r32uint' as const },
   ]),
-  'deferred-compact': Object.freeze([
+  'deferred-compact': /* @__PURE__ */ Object.freeze([
     { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
     { name: 'gbufferA', format: 'r32uint' as const },
     { name: 'gbufferB', format: 'r32uint' as const },
   ]),
-  'deferred-compact-velocity': Object.freeze([
+  'deferred-compact-velocity': /* @__PURE__ */ Object.freeze([
     { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
     { name: 'gbufferA', format: 'r32uint' as const },
     { name: 'gbufferB', format: 'r32uint' as const },
     { name: 'velocity', format: 'r32uint' as const },
   ]),
-  'deferred-compact-temporal': Object.freeze([
+  'deferred-compact-temporal': /* @__PURE__ */ Object.freeze([
     { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
     { name: 'gbufferA', format: 'r32uint' as const },
     { name: 'gbufferB', format: 'r32uint' as const },
     { name: 'temporal', format: 'rgba16float' as const },
   ]),
-  'deferred-full': Object.freeze([
+  'deferred-full': /* @__PURE__ */ Object.freeze([
     { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
     { name: 'gbufferA', format: 'rg32uint' as const },
     { name: 'gbufferB', format: 'r32uint' as const },
   ]),
-  'deferred-full-velocity': Object.freeze([
+  'deferred-full-velocity': /* @__PURE__ */ Object.freeze([
     { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
     { name: 'gbufferA', format: 'rg32uint' as const },
     { name: 'gbufferB', format: 'r32uint' as const },
     { name: 'velocity', format: 'r32uint' as const },
   ]),
-  'deferred-full-temporal': Object.freeze([
+  'deferred-full-temporal': /* @__PURE__ */ Object.freeze([
     { name: 'color', format: 'rgba16float' as const, blend: WATER_DIRECT_SCENE_BLEND },
     { name: 'gbufferA', format: 'rg32uint' as const },
     { name: 'gbufferB', format: 'r32uint' as const },
     { name: 'temporal', format: 'rgba16float' as const },
   ]),
-  color: Object.freeze([
+  color: /* @__PURE__ */ Object.freeze([
     { name: 'color', format: 'rgba16float' as const },
     { name: 'captureSky', format: 'rgba16float' as const },
     { name: 'reflectionWeight', format: 'rgba16float' as const },
   ]),
-  shadow: Object.freeze([]),
-  velocity: Object.freeze([{ name: 'temporal', format: 'rgba16float' as const }]),
+  shadow: /* @__PURE__ */ Object.freeze([]),
+  velocity: /* @__PURE__ */ Object.freeze([{ name: 'temporal', format: 'rgba16float' as const }]),
 });
 
 /** Compiler-certified engine resources, independent of Surface deformation. */
@@ -242,10 +246,10 @@ export function isMaterialProgramSystemInputs(
 /** Ordered Surface passes each model's program publishes. */
 export const MATERIAL_SURFACE_MODEL_PASSES: Readonly<
   Record<MaterialSurfaceModel, readonly MaterialSurfacePassKind[]>
-> = Object.freeze({
-  standard: Object.freeze(['color'] as const),
-  'single-layer-medium': Object.freeze(['nearest-layer', 'color'] as const),
-  'single-layer-water': Object.freeze([
+> = /* @__PURE__ */ Object.freeze({
+  standard: /* @__PURE__ */ Object.freeze(['color'] as const),
+  'single-layer-medium': /* @__PURE__ */ Object.freeze(['nearest-layer', 'color'] as const),
+  'single-layer-water': /* @__PURE__ */ Object.freeze([
     'depth',
     'visibility',
     'color',

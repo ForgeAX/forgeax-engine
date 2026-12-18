@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { Blas, Buffer, RhiRayQueryCaps, Tlas, TlasInstance } from '../index.js';
 import {
@@ -205,5 +208,69 @@ describe('build validation', () => {
         'rhi-descriptor-invalid',
       );
     }
+  });
+});
+
+describe('native wgpu-ray-query owner & source pin invariants (migrated from D15)', () => {
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const repoRoot = resolve(testDir, '../../../..');
+  const nativeRoot = resolve(repoRoot, 'packages/render-kernel/rust/crates/wgpu-ray-query');
+
+  it('pins wgpu-ray-query Cargo.toml, WGPU_VERSION, and conformance schema to third_party/wgpu', () => {
+    const workspaceCargoPath = resolve(repoRoot, 'third_party/wgpu/Cargo.toml');
+    const nativeCargo = readFileSync(resolve(nativeRoot, 'Cargo.toml'), 'utf8');
+    const reportedVersion = readFileSync(resolve(nativeRoot, 'src/lib.rs'), 'utf8').match(
+      /WGPU_VERSION: &str = "([^"]+)"/,
+    )?.[1];
+    expect(reportedVersion).toBeTruthy();
+
+    const dependencyVersions = [
+      ...nativeCargo.matchAll(/^(?:wgpu|naga) = \{ version = "=([^"]+)"/gm),
+    ];
+    expect(dependencyVersions).toHaveLength(5);
+    for (const entry of dependencyVersions) {
+      expect(entry[1]).toBe(reportedVersion);
+    }
+
+    const conformanceSchema = JSON.parse(
+      readFileSync(resolve(nativeRoot, 'conformance-report.schema.json'), 'utf8'),
+    ) as { properties: { environment: { properties: { wgpuVersion: { const: string } } } } };
+    expect(conformanceSchema.properties.environment.properties.wgpuVersion.const).toBe(
+      reportedVersion,
+    );
+
+    if (existsSync(workspaceCargoPath)) {
+      const workspaceCargo = readFileSync(workspaceCargoPath, 'utf8');
+      const pinnedVersion = workspaceCargo
+        .split('[workspace.package]')[1]
+        ?.split('\n[')[0]
+        ?.match(/^version = "([^"]+)"/m)?.[1];
+      if (pinnedVersion) expect(reportedVersion).toBe(pinnedVersion);
+    }
+
+    const requiredSnippets: readonly (readonly [string, string])[] = [
+      ['Cargo.toml', 'path = "../../../../../third_party/wgpu/wgpu"'],
+      ['Cargo.toml', 'target_os = "macos"'],
+      ['Cargo.toml', 'features = ["metal"]'],
+      ['Cargo.toml', 'target_os = "windows"'],
+      ['Cargo.toml', 'features = ["dx12", "static-dxc"]'],
+      ['Cargo.toml', 'target_os = "linux"'],
+      ['Cargo.toml', 'features = ["vulkan"]'],
+      ['src/device.rs', 'wgpu::Backends::METAL'],
+      ['src/device.rs', 'wgpu::Backends::DX12'],
+      ['src/device.rs', 'wgpu::Backends::VULKAN'],
+      ['src/device.rs', 'EXPERIMENTAL_RAY_QUERY'],
+      ['src/device.rs', 'wgpu::ExperimentalFeatures::enabled()'],
+    ];
+    for (const [relativePath, needle] of requiredSnippets) {
+      const target = resolve(nativeRoot, relativePath);
+      expect(existsSync(target), relativePath).toBe(true);
+      expect(readFileSync(target, 'utf8'), `${relativePath} -> ${needle}`).toContain(needle);
+    }
+
+    // Spike-only triangle renderer and Tauri app are retired under D15.
+    expect(existsSync(resolve(nativeRoot, 'src/ray_query.rs'))).toBe(false);
+    expect(existsSync(resolve(nativeRoot, 'src/shaders/ray_query_triangle.wgsl'))).toBe(false);
+    expect(existsSync(resolve(repoRoot, 'apps/native-ray-query-triangle-tauri'))).toBe(false);
   });
 });

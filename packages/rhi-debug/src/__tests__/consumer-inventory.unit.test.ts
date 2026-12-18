@@ -13,7 +13,6 @@ const oosInventoryScript = join(repoRoot, 'apps/shared/scripts/rhi-debug-oos-inv
 const deletedFieldConsumers = [
   'apps/shared/scripts/rhi-debug-browser-admission.mjs',
   'apps/shared/scripts/rhi-debug-verify.mjs',
-  'apps/learn-render/4.advanced-opengl/5.framebuffers/scripts/smoke-browser-live.mjs',
   'apps/rhi-debug-viewer/src/viewer-model.ts',
   'apps/rhi-debug-viewer/scripts/smoke-browser.mjs',
   'apps/rhi-debug-viewer/scripts/smoke-browser-no-webgpu.mjs',

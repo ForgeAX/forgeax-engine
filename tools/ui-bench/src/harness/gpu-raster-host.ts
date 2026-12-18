@@ -1,6 +1,6 @@
 import type { UiGpuFrame } from '@forgeax/engine-types';
 import { gpuShaders } from '@forgeax/engine-ui-blitz';
-import { createGpuUiRaster } from '../../../../packages/render/src/assembly/gpu-ui-raster.ts';
+import { createRenderGpuUiRaster as createGpuUiRaster } from '@forgeax/engine-render-kernel';
 
 export type EngineRenderMode = 'webgpu' | 'cpu';
 

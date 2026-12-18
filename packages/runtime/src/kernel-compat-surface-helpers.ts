@@ -1,5 +1,6 @@
+import { createDynamicGeometryLifecycle } from './publication/dynamic-geometry';
 // Modular compatibility helpers for KernelCompatRenderer covering:
-// - Display surface zero-size guard and BarrelDistortion ECS mapping extraction
+// - Display surface zero-size guard and submitted display-mapping extraction
 // - Caller-owned external GPUTexture / VideoFrame import validation & lifecycle
 // - Dynamic geometry candidate preparation, acceptance, and receipt publication
 // - Non-blocking shader manifest initialization and premultiplied RGBA8 UI paint checks
@@ -14,17 +15,10 @@ import {
   meshAttributeWindow,
   projectStaticMeshVertexStreams,
 } from '@forgeax/engine-geometry';
-import { PhysicsWorldResource } from '@forgeax/engine-physics';
 import {
   AmbientOcclusion,
-  attachBarrelDistortionCameraFrame,
-  BarrelDistortion,
-  type BarrelDistortionData,
-  type BarrelDistortionMapping,
   CAMERA_PROJECTION_ORTHOGRAPHIC,
   Camera,
-  createBarrelDistortionMapping,
-  createDynamicGeometryLifecycle,
   DirectionalLight,
   type DynamicGeometryCandidate,
   type DynamicGeometryError,
@@ -39,7 +33,6 @@ import {
   type ExternalTextureSource,
   ExternalTextureStateInvalidError,
   type ExternalTextureStateInvalidReason,
-  freezeBarrelDistortionMapping,
   getActiveCamera,
   isExternalTextureSource,
   MeshFilter,
@@ -63,6 +56,10 @@ import {
 } from '@forgeax/engine-scene';
 import { type AssetHandle, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
 import type { RhiCanvasTarget } from '@forgeax/engine-types/internal/rhi';
+import {
+  freezeSubmittedDisplayMapping,
+  type SubmittedDisplayMapping,
+} from './picking/display-picking';
 
 const GPU_TEXTURE_BINDING_USAGE = 0x04;
 
@@ -123,13 +120,12 @@ export function inspectCanvasExtentForDraw(
   return { ok: true, width: Math.max(1, fallbackW | 0), height: Math.max(1, fallbackH | 0) };
 }
 
-function findCameraBarrelData(
+function findCameraDisplayData(
   world: World,
   cameraEntityKey?: number | undefined,
 ): {
   readonly projection: 'perspective' | 'orthographic';
   readonly far: number;
-  readonly barrel: Partial<BarrelDistortionData> | undefined;
 } {
   let projection: 'perspective' | 'orthographic' = 'perspective';
   let far = 1000;
@@ -150,39 +146,26 @@ function findCameraBarrelData(
       far = Number.isFinite(cam.far) && cam.far > 0 ? cam.far : 1000;
     });
   }
-  let barrel: Partial<BarrelDistortionData> | undefined;
-  if (selectedEntity !== undefined) {
-    const bd = world.get(selectedEntity, BarrelDistortion);
-    if (bd.ok) barrel = bd.value;
-  }
-  return { projection, far, barrel };
+  return { projection, far };
 }
 
-export function extractSubmittedBarrelMapping(
+export function extractSubmittedDisplayMapping(
   world: World,
   width: number,
   height: number,
   cameraEntityKey?: number | undefined,
-): BarrelDistortionMapping {
+): SubmittedDisplayMapping {
   const view = extractWorldViewToKernel(world, { width, height });
-  const meta = findCameraBarrelData(world, cameraEntityKey);
-  const baseRes = createBarrelDistortionMapping(width, height, meta.barrel);
-  const base: BarrelDistortionMapping = baseRes.ok
-    ? baseRes.value
-    : freezeBarrelDistortionMapping({
-        width,
-        height,
-        aspect: height > 0 ? width / height : 1,
-        strength: 0,
-        centerX: 0.5,
-        centerY: 0.5,
-        radiusSquared: 0.5,
-      });
-  return attachBarrelDistortionCameraFrame(base, {
-    projection: meta.projection,
-    far: meta.far,
-    viewMatrix: view.camera.view ?? view.camera.viewProj,
-    projectionMatrix: view.camera.proj ?? view.camera.viewProj,
+  const meta = findCameraDisplayData(world, cameraEntityKey);
+  return freezeSubmittedDisplayMapping({
+    width,
+    height,
+    camera: {
+      projection: meta.projection,
+      far: meta.far,
+      viewMatrix: view.camera.view ?? view.camera.viewProj,
+      projectionMatrix: view.camera.proj ?? view.camera.viewProj,
+    },
   });
 }
 
@@ -319,6 +302,7 @@ type KernelExternalTextureResolved =
 
 export interface KernelExternalTextureController {
   nativeDevice(): RenderResult<GPUDevice, RenderError>;
+  peekNativeDevice(): GPUDevice | undefined;
   importTexture(input: ExternalTextureInput): Promise<RenderResult<ExternalTexture, RenderError>>;
   resolveImported(source: ExternalTextureSource): KernelExternalTextureEntry | undefined;
   reportReleasedReference(source: ExternalTextureSource): boolean;
@@ -495,6 +479,9 @@ export function createKernelExternalTextureController(options: {
   };
 
   return {
+    peekNativeDevice(): GPUDevice | undefined {
+      return options.getOwningKernelAssets()?.nativeGpuDevice?.();
+    },
     nativeDevice(): RenderResult<GPUDevice, RenderError> {
       const owned = options.getOwningKernelAssets()?.nativeGpuDevice?.();
       if (owned !== undefined) return ok(owned);
@@ -788,6 +775,9 @@ export function createKernelDynamicGeometryController(options: {
   readonly getNativeDevice?: () => GPUDevice | undefined;
   readonly getRenderPath?: () => 'forward' | 'deferred' | undefined;
   readonly maxMeshBytes?: number | undefined;
+  readonly validateWorldPhysics?:
+    | ((world: World, pending: readonly DynamicGeometryCandidate[] | undefined) => boolean)
+    | undefined;
 }): KernelDynamicGeometryController {
   let lifecycle = createDynamicGeometryLifecycle(undefined, options.maxMeshBytes);
   const candidateMeshes = new Map<
@@ -939,17 +929,15 @@ export function createKernelDynamicGeometryController(options: {
   return {
     validateWorldForDraw(world) {
       if (world.execution.health !== 'healthy') return false;
-      if (world.hasResource(PhysicsWorldResource)) {
-        const physics = world.getResource(PhysicsWorldResource);
-        if (physics.getDerivedRecoveryState?.() === 'rebuild-required') return false;
+      if (options.validateWorldPhysics !== undefined) {
         const pending = pendingByWorld.get(world);
-        if (pending !== undefined) {
-          for (const entry of pending) {
-            const pe = entry.candidate.physicsEntity;
-            if (pe !== undefined && physics.getDerivedAdmission?.(pe) !== undefined) {
-              return false;
-            }
-          }
+        if (
+          !options.validateWorldPhysics(
+            world,
+            pending === undefined ? undefined : pending.map((entry) => entry.candidate),
+          )
+        ) {
+          return false;
         }
       }
       return true;
@@ -2106,11 +2094,15 @@ export function validateDeferredSubsurfaceScene(
   const q = world.query({ read: [MeshRenderer] });
   if (!q.ok) return ok(undefined);
   const distinctProfiles = new Set<string>();
+  const seenHandles = new Set<number>();
   q.value.forEach((row) => {
     const mats = row.get(MeshRenderer).materials;
     for (let i = 0; i < mats.length; i++) {
       const mh = mats[i];
-      if (mh === undefined || Number(mh) === 0) continue;
+      if (mh === undefined) continue;
+      const handleNum = Number(mh);
+      if (handleNum === 0 || seenHandles.has(handleNum)) continue;
+      seenHandles.add(handleNum);
       const readRes = registry.read(mh as never);
       if (!readRes.ok || readRes.value === null || typeof readRes.value !== 'object') continue;
       const vals = (readRes.value as { readonly values?: Record<string, unknown> }).values;
@@ -2182,12 +2174,16 @@ export function validateCompactGbufferScene(
   const q = world.query({ read: [MeshRenderer] });
   if (!q.ok) return ok(undefined);
   let hasColoredDielectric = false;
+  const seenHandles = new Set<number>();
   q.value.forEach((row) => {
     if (hasColoredDielectric) return;
     const mats = row.get(MeshRenderer).materials;
     for (let i = 0; i < mats.length; i++) {
       const mh = mats[i];
-      if (mh === undefined || Number(mh) === 0) continue;
+      if (mh === undefined) continue;
+      const handleNum = Number(mh);
+      if (handleNum === 0 || seenHandles.has(handleNum)) continue;
+      seenHandles.add(handleNum);
       const readRes = registry.read(mh as never);
       if (!readRes.ok || readRes.value === null || typeof readRes.value !== 'object') continue;
       const vals = (readRes.value as { readonly values?: Record<string, unknown> }).values;

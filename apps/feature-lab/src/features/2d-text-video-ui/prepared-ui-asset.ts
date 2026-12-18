@@ -1,12 +1,10 @@
+import { AssetRegistry } from '@forgeax/engine/assets-runtime';
+import { createPrimitiveMesh } from '@forgeax/engine/geometry';
+import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine/render';
+import { Transform } from '@forgeax/engine/scene';
 import { mountUi, type UiAsset, type UiInstance } from '@forgeax/engine/ui';
 import { CheckList, defineFeature } from '../../lab/feature';
-import {
-  discTexture,
-  spawnOrthoCamera,
-  spawnSprite,
-  spriteMaterial,
-  spriteMaterialAsset,
-} from './_shared/sprite';
+import { spawnOrthoCamera } from './_shared/ortho-view';
 
 const HUD: UiAsset = {
   guid: 'feature-lab/2d/hud',
@@ -25,19 +23,25 @@ export default defineFeature({
   catalog: 'Prepared UiAsset',
   kind: 'visual',
   summary:
-    'mountUi places a prepared HTML/CSS UiAsset over the canvas in an open ShadowRoot at a z-index layer; the UiInstance owns an AbortSignal and an idempotent dispose. The game scene behind it is an ordinary sprite.',
+    'mountUi places a prepared HTML/CSS UiAsset over the canvas in an open ShadowRoot at a z-index layer; the UiInstance owns an AbortSignal and an idempotent dispose. The game scene behind it is an ordinary 3D quad mesh.',
   expect:
-    'ON: a blue HP bar with a green-yellow fill spans the top and a pink Pause button sits bottom-right over the canvas. OFF: the instance is disposed, only the orange sprite remains. Checks cover the ShadowRoot, layer, action dispatch, abort and structured errors.',
+    'ON: a blue HP bar with a green-yellow fill spans the top and a pink Pause button sits bottom-right over the canvas. OFF: the instance is disposed, only the orange quad remains. Checks cover the ShadowRoot, layer, action dispatch, abort and structured errors.',
   setup({ canvas, world }) {
     const root = canvas.parentElement;
     if (root === null) throw new Error('canvas has no parent');
+    const sceneAssets = world.assets;
+    if (!(sceneAssets instanceof AssetRegistry))
+      throw new Error('Scene requires its runtime asset owner');
     spawnOrthoCamera(world, canvas);
-    spawnSprite(
-      world,
-      spriteMaterial(world, spriteMaterialAsset(discTexture(world), [1, 0.5, 0.1, 1])),
-      [0, -0.3, 0],
-      2.2,
-    );
+    const quad = sceneAssets.create(createPrimitiveMesh('quad').unwrap()).unwrap();
+    const mat = sceneAssets.create(Materials.unlit([1, 0.5, 0.1, 1])).unwrap();
+    world
+      .spawn(
+        { component: Transform, data: { pos: [0, -0.3, 0], scale: [2.2, 2.2, 1] } },
+        { component: MeshFilter, data: { assetHandle: quad } as never },
+        { component: MeshRenderer, data: { materials: [mat] } as never },
+      )
+      .unwrap();
     const actions: string[] = [];
     let instance: UiInstance | undefined;
     const mount = (): void => {

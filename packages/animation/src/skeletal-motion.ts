@@ -41,7 +41,6 @@ import {
 import { SkeletonPose, SkeletonTransformReader } from './skeleton-pose';
 import { SpringBoneSimulation } from './spring-bone';
 import {
-  AnimationGraphEvaluation,
   AnimationPlayback,
   SkeletalMotionCapture,
   SkeletalMotionCompose,
@@ -794,7 +793,7 @@ export function skeletalMotionPlugin(options: { readonly physics?: boolean } = {
           name: 'restoreSkeletalMotionBase',
           sets: [SkeletalMotionRestore],
           queries: [],
-          before: [AnimationGraphEvaluation, AnimationPlayback],
+          before: [AnimationPlayback],
           fn: run('restore'),
         });
         const capture = defineSystem({

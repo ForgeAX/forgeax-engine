@@ -1,9 +1,8 @@
-import type { RhiCallEvent as LegacyRhiCallEvent } from '../types';
+import type { RhiCallEvent } from '../types';
 
-export const TAPE_FORMAT_VERSION = 7 as const;
 export const TAPE_MAGIC = 'RHITAPE' as const;
 
-export type RhiCallEvent = LegacyRhiCallEvent;
+export type { RhiCallEvent };
 export type EventKind = RhiCallEvent['kind'];
 export type TapeBlobCompression = 'none' | 'gzip';
 const resourceKinds = [
@@ -38,8 +37,12 @@ export interface BootstrapResource {
   readonly kind: ResourceKind;
   readonly create: Record<string, unknown>;
   readonly initialData: readonly InitialDataSlice[];
-  /** Present only when a capture seed scope left this live resource unseeded. */
-  readonly seed?: 'omitted';
+  /**
+   * Present when a live resource carries no initial bytes:
+   * - `'omitted'`: capture seed scope or budget left this resource unseeded (replay starts at zero).
+   * - `'written'`: frame overwrites the full resource before its first read, so initial bytes are unnecessary.
+   */
+  readonly seed?: 'omitted' | 'written';
 }
 
 export interface TapeBlob {
@@ -50,7 +53,6 @@ export interface TapeBlob {
 
 export interface Tape {
   readonly header: {
-    readonly formatVersion: typeof TAPE_FORMAT_VERSION;
     readonly rhiCaps: RhiCapsRecorded;
     readonly eventCount: number;
     readonly blobCount: number;

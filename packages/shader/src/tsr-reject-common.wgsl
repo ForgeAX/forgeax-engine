@@ -73,7 +73,7 @@ struct TsrMeasureResult {
 // (clamped input, |input - clamped input|, clamped history) are read from the textures on demand:
 // TotalVariation3x3 = 1.125 C - 0.125 sum(3x3 C) and the (0.25, 0.5, 0.25) blur share one 3x3 loop.
 fn tsrMeasure(inputTex: texture_2d<f32>, clampedInputTex: texture_2d<f32>,
-  clampedHistoryTex: texture_2d<f32>, moireError: f32, pixel: vec2<i32>) -> TsrMeasureResult {
+  clampedHistoryTex: texture_2d<f32>, moireSample: vec2<f32>, pixel: vec2<i32>) -> TsrMeasureResult {
   let error = vec3<f32>(TSR_QUANTIZATION_ERROR);
   var filteredHistory = vec3<f32>(0.0);
   var filteredInput = vec3<f32>(0.0);
@@ -117,17 +117,20 @@ fn tsrMeasure(inputTex: texture_2d<f32>, clampedInputTex: texture_2d<f32>,
       inputHigh = max(inputHigh, centerC);
     }
   }
+  let moireError = moireSample.x;
+  let thinWeight = select(0.0, moireSample.y, (params.resurrection.z & 4u) != 0u);
   let inputBoxSize = inputHigh - inputLow;
   var clampError = max(error, variation);
   clampError = max(clampError, inputBoxSize * (TSR_FILTERING_WEIGHT * 0.25));
-  clampError = clampError + error;
+  clampError = clampError + error + inputBoxSize * (0.35 * thinWeight);
   boxLow = boxLow - clampError;
   boxHigh = boxHigh + clampError;
-  // The flicker error widens the box so a stable oscillation is not clamped (usf:570-594); the
-  // resurrected measure passes zero (usf:775).
   let moireSize = vec3<f32>(TSR_MOIRE_LUMA_TO_CHANNEL * moireError);
+  let tightPixelAnim = (params.resurrection.z & 8u) != 0u;
+  let moireLow = select(boxHigh - moireSize, max(inputLow - clampError, boxHigh - moireSize), tightPixelAnim);
+  let moireHigh = select(boxLow + moireSize, min(inputHigh + clampError, boxLow + moireSize), tightPixelAnim);
   let clampedFiltered = tsrFastClamp(filteredHistory,
-    min(boxLow, boxHigh - moireSize), max(boxHigh, boxLow + moireSize));
+    min(boxLow, moireLow), max(boxHigh, moireHigh));
   let clampedEnergy = abs(clampedFiltered - filteredHistory);
   let energySum = clampedEnergy.x + clampedEnergy.y + clampedEnergy.z;
   let energyAmount = select(vec3<f32>(0.0), clampedEnergy / energySum, energySum > 0.0);

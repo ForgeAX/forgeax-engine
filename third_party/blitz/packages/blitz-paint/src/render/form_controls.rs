@@ -81,11 +81,10 @@ impl ElementCx<'_, '_> {
             return false;
         }
         let button = self.node.local_name() == "button"
-            || (self.node.local_name() == "input"
-                && matches!(
-                    self.node.attr(local_name!("type")),
-                    Some("button" | "submit" | "reset")
-                ));
+            || matches!(
+                self.element.normalized_input_type(),
+                Some("button" | "submit" | "reset")
+            );
         if !button
             && self.element.text_input_data().is_none()
             && self.element.select_data().is_none()
@@ -111,8 +110,122 @@ impl ElementCx<'_, '_> {
         true
     }
 
+    fn draw_bar_control(
+        &self,
+        scene: &mut impl PaintScene,
+        fill_start: f64,
+        fill_end: f64,
+        fill_color: Color,
+        dark_track: bool,
+        border_color: Color,
+        border_over_fill: bool,
+    ) {
+        let content = self.frame.content_box;
+        if content.width() <= 0.0 || content.height() <= 0.0 {
+            return;
+        }
+        // Both Blink's `NativeThemeBase::PaintProgressBar` and `::-webkit-meter-bar`
+        // center a pill track at 50% of the element's content height.
+        let track_height = content.height() * 0.5;
+        let center_y = content.center().y;
+        let track = Rect::new(
+            content.x0,
+            center_y - track_height / 2.0,
+            content.x1,
+            center_y + track_height / 2.0,
+        );
+        let has_author_chrome = self
+            .style
+            .flags
+            .intersects(ComputedValueFlags::HAS_AUTHOR_SPECIFIED_BORDER_BACKGROUND);
+        let rounding = (track.height() / 2.0).min(track.width() / 2.0);
+        let track_rr = track.to_rounded_rect(rounding);
+        let border_rr = track.inset(-self.scale / 2.0).to_rounded_rect(rounding);
+
+        if !has_author_chrome {
+            let track_bg = if dark_track {
+                Color::from_rgb8(59, 59, 59)
+            } else {
+                Color::from_rgb8(239, 239, 239)
+            };
+            scene.fill(Fill::NonZero, self.transform, track_bg, None, &track_rr);
+            if !border_over_fill {
+                scene.stroke(
+                    &Stroke::new(self.scale),
+                    self.transform,
+                    border_color,
+                    None,
+                    &border_rr,
+                );
+            }
+        }
+
+        let start = fill_start.clamp(0.0, 1.0);
+        let end = fill_end.clamp(start, 1.0);
+        if end > start {
+            let bar = Rect::new(
+                track.x0 + track.width() * start,
+                track.y0,
+                track.x0 + track.width() * end,
+                track.y1,
+            );
+            scene.push_clip_layer(Fill::NonZero, self.transform, &track_rr);
+            scene.fill(Fill::NonZero, self.transform, fill_color, None, &bar);
+            scene.pop_layer();
+        }
+
+        if !has_author_chrome && border_over_fill {
+            scene.stroke(
+                &Stroke::new(self.scale),
+                self.transform,
+                border_color,
+                None,
+                &border_rr,
+            );
+        }
+    }
+
+    fn draw_progress(
+        &self,
+        scene: &mut impl PaintScene,
+        state: blitz_dom::node::ProgressState,
+    ) {
+        let accent = self.control_accent();
+        let dark_track = self.control_has_dark_scheme() || self.control_uses_dark_contrast();
+        let border = if dark_track {
+            Color::new([198.0 / 255.0, 198.0 / 255.0, 198.0 / 255.0, 0.5])
+        } else {
+            Color::new([118.0 / 255.0, 118.0 / 255.0, 118.0 / 255.0, 0.5])
+        };
+        let fill_end = match state {
+            blitz_dom::node::ProgressState::Determinate(ratio) => ratio,
+            // Static indeterminate indicator segment matching Blink's native footprint.
+            blitz_dom::node::ProgressState::Indeterminate => 0.25,
+        };
+        self.draw_bar_control(scene, 0.0, fill_end, accent, dark_track, border, false);
+    }
+
+    fn draw_meter(&self, scene: &mut impl PaintScene, state: blitz_dom::node::MeterState) {
+        // Blink FormsRefresh (`html.css` / `LayoutThemeDefault`) 3-zone gauge palette.
+        let fill_color = match state.region {
+            blitz_dom::node::MeterRegion::Optimum => Color::from_rgb8(16, 124, 16),
+            blitz_dom::node::MeterRegion::Suboptimal => Color::from_rgb8(255, 185, 0),
+            blitz_dom::node::MeterRegion::EvenLessGood => Color::from_rgb8(216, 59, 1),
+        };
+        let dark_track = self.control_has_dark_scheme();
+        let border = if dark_track {
+            Color::from_rgb8(133, 133, 133)
+        } else {
+            Color::from_rgb8(202, 202, 202)
+        };
+        self.draw_bar_control(scene, 0.0, state.ratio, fill_color, dark_track, border, true);
+    }
+
     pub(super) fn draw_input(&self, scene: &mut impl PaintScene) {
         if let Some(select) = self.element.select_data() {
+            if self.element.select_is_listbox() {
+                return;
+            }
             let frame = self.frame.content_box;
             let index = self.context.dom.select_index(self.node.id).unwrap_or(-1);
             let preview = if select.open {
@@ -134,6 +247,7 @@ impl ElementCx<'_, '_> {
                     self.context.dom,
                     self.transform * position,
                     self.scale,
+                    f64::from(layout.scale()),
                     self.node.id,
                     &mut self.context.draw_text_context.borrow_mut(),
                 );
@@ -152,6 +266,14 @@ impl ElementCx<'_, '_> {
                     &arrow,
                 );
             }
+            return;
+        }
+        if let Some(state) = self.element.progress_state() {
+            self.draw_progress(scene, state);
+            return;
+        }
+        if let Some(state) = self.element.meter_state() {
+            self.draw_meter(scene, state);
             return;
         }
         if self.node.local_name() != "input" {
@@ -329,7 +451,6 @@ impl ElementCx<'_, '_> {
             return;
         }
 
-        let type_attr = self.node.attr(local_name!("type"));
         let disabled = self.node.attr(local_name!("disabled")).is_some();
 
         let accent_color = if disabled {
@@ -347,7 +468,7 @@ impl ElementCx<'_, '_> {
         }
         let center = bounds.center();
         let frame = Rect::from_center_size(center, (side, side));
-        let radio = type_attr == Some("radio");
+        let radio = self.element.normalized_input_type() == Some("radio");
         let radius = if radio { side / 2.0 } else { 2.0 * self.scale };
         let contrast = if self.control_uses_dark_contrast() {
             Color::from_rgb8(59, 59, 59)
@@ -488,7 +609,7 @@ impl super::BlitzDomPainter<'_, '_> {
                 scene.draw_glyphs(
                     run.font(),
                     run.font_size(),
-                    true,
+                    crate::text::should_hint_glyphs(Vec2::ZERO),
                     bytemuck::cast_slice(run.normalized_coords()),
                     Vec2::ZERO,
                     Fill::NonZero,
@@ -518,24 +639,89 @@ impl super::BlitzDomPainter<'_, '_> {
                 self.initial_y + rect[1] * self.scale,
             ));
             let bounds = kurbo::Rect::new(0.0, 0.0, rect[2] * self.scale, rect[3] * self.scale);
-            let dark = node
-                .primary_styles()
-                .is_some_and(|style| self.dom.style_uses_dark_color_scheme(&style));
-            let (face, border, selection) = if dark {
-                (
-                    Color::from_rgb8(45, 45, 45),
-                    Color::from_rgb8(100, 100, 100),
-                    Color::from_rgb8(38, 79, 120),
-                )
-            } else {
-                (
-                    Color::WHITE,
-                    Color::from_rgb8(100, 100, 100),
-                    Color::from_rgb8(180, 213, 255),
-                )
-            };
-            scene.fill(Fill::NonZero, transform, face, None, &bounds);
-            scene.stroke(&Stroke::new(self.scale), transform, border, None, &bounds);
+            let dark_default_face = Color::from_rgb8(30, 41, 59);
+            let (face, border, selection, corner_radius, text_pad_left) =
+                if let Some(style) = node.primary_styles() {
+                    let current_color = style.clone_color();
+                    let text_color = current_color.as_srgb_color();
+                    let authored_bg = style
+                        .get_background()
+                        .background_color
+                        .resolve_to_absolute(&current_color)
+                        .as_srgb_color();
+                    let dark_scheme = self.dom.style_uses_dark_color_scheme(&style);
+                    let face = if authored_bg.components[3] >= 0.5 {
+                        Color::new([
+                            authored_bg.components[0],
+                            authored_bg.components[1],
+                            authored_bg.components[2],
+                            1.0,
+                        ])
+                    } else if dark_scheme
+                        || contrast_ratio(text_color, Color::WHITE)
+                            < contrast_ratio(text_color, dark_default_face)
+                    {
+                        dark_default_face
+                    } else {
+                        Color::WHITE
+                    };
+                    let is_dark_surface = contrast_ratio(face, Color::WHITE)
+                        > contrast_ratio(face, Color::from_rgb8(45, 45, 45));
+                    let bdr = style.get_border();
+                    let authored_border = if !bdr.border_top_style.none_or_hidden()
+                        && bdr.border_top_width.0.to_f32_px() > 0.0
+                    {
+                        let c = bdr
+                            .border_top_color
+                            .resolve_to_absolute(&current_color)
+                            .as_srgb_color();
+                        (c.components[3] > 0.0).then_some(c)
+                    } else {
+                        None
+                    };
+                    let border = authored_border.unwrap_or_else(|| {
+                        if is_dark_surface {
+                            Color::from_rgb8(71, 85, 105)
+                        } else {
+                            Color::from_rgb8(100, 100, 100)
+                        }
+                    });
+                    let selection = if is_dark_surface {
+                        Color::from_rgb8(38, 79, 120)
+                    } else {
+                        Color::from_rgb8(180, 213, 255)
+                    };
+                    let radius_px = f64::from(
+                        bdr.border_top_left_radius
+                            .0
+                            .width
+                            .0
+                            .resolve(style::values::computed::CSSPixelLength::new(rect[2] as f32))
+                            .px(),
+                    )
+                    .clamp(0.0, 8.0);
+                    let pad_l = f64::from(
+                        style
+                            .get_padding()
+                            .padding_left
+                            .0
+                            .resolve(style::values::computed::CSSPixelLength::new(rect[2] as f32))
+                            .px(),
+                    )
+                    .clamp(4.0, 12.0);
+                    (face, border, selection, radius_px * self.scale, pad_l * self.scale)
+                } else {
+                    (
+                        Color::WHITE,
+                        Color::from_rgb8(100, 100, 100),
+                        Color::from_rgb8(180, 213, 255),
+                        0.0,
+                        4.0 * self.scale,
+                    )
+                };
+            let popup_shape = bounds.to_rounded_rect(corner_radius);
+            scene.fill(Fill::NonZero, transform, face, None, &popup_shape);
+            scene.push_clip_layer(Fill::NonZero, transform, &popup_shape);
             for (index, (option, layout)) in select.choices.iter().enumerate() {
                 let top = index as f64 * select.row_height() * self.scale;
                 if top + select.row_height() * self.scale > bounds.height() {
@@ -573,11 +759,12 @@ impl super::BlitzDomPainter<'_, '_> {
                     self.dom,
                     transform
                         * Affine::translate((
-                            4.0 * self.scale,
+                            text_pad_left,
                             top + (select.row_height() * self.scale - f64::from(layout.height()))
                                 / 2.0,
                         )),
                     self.scale,
+                    f64::from(layout.scale()),
                     id,
                     &mut self.draw_text_context.borrow_mut(),
                 );
@@ -585,6 +772,14 @@ impl super::BlitzDomPainter<'_, '_> {
                     scene.pop_layer();
                 }
             }
+            scene.pop_layer();
+            scene.stroke(
+                &Stroke::new(self.scale),
+                transform,
+                border,
+                None,
+                &bounds.inset(-0.5 * self.scale).to_rounded_rect(corner_radius),
+            );
         }
     }
 }

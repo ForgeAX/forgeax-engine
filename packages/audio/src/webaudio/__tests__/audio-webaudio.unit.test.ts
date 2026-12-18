@@ -100,10 +100,7 @@ function makeMockAudioParam(initialValue: number): AudioParam {
       // This test is a COMPILE-TIME assertion. At runtime, it verifies
       // the contract shape. The actual type compatibility is enforced by
       // tsc when w18 wires the audio field into AppAssembleArgs.
-      const dummyBackend = {
-        music: vi.fn(),
-        setAcousticRoutes: vi.fn(),
-        setAcousticEnvironment: vi.fn(),
+      const dummyBackend: AudioBackend = {
         reportError: vi.fn(),
         setBusWet: vi.fn(),
         setBusSendGain: vi.fn(),
@@ -124,7 +121,7 @@ function makeMockAudioParam(initialValue: number): AudioParam {
         getState: vi.fn(),
         getActiveSourceCount: vi.fn(),
         destroy: vi.fn(),
-      } as AudioBackend;
+      };
       const args: { audio?: AudioBackend } = { audio: dummyBackend };
       expect(args.audio).toBe(dummyBackend);
     });

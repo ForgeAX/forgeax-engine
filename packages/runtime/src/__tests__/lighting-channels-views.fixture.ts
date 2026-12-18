@@ -5,7 +5,6 @@ import {
   Camera,
   CameraView,
   CubeCamera,
-  createRenderPublisher,
   DirectionalLight,
   Materials,
   MeshFilter,
@@ -13,9 +12,7 @@ import {
   PlanarReflection,
   PointLight,
   type Renderer,
-  RenderPublicationTargetOwner,
   type RenderTarget,
-  renderPublicationTransfers,
 } from '@forgeax/engine-render';
 import {
   buildFrameModel,
@@ -25,6 +22,11 @@ import {
   type RecorderAttachment,
   requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
+import {
+  createRenderPublisher,
+  RenderPublicationTargetOwner,
+  renderPublicationTransfers,
+} from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -235,7 +237,7 @@ export async function verifyChannelViews(
               .unwrap();
         }
       },
-      { timeoutMs: 60_000 },
+      { timeoutMs: 60_000, stageTimeoutMs: 60_000 },
     );
   };
   const read = async (

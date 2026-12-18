@@ -186,9 +186,12 @@ pub fn is_known_broken_android_vulkan_gpu(profile: &AndroidDeviceProfile) -> boo
     if combined.contains("mali-t") {
         return true;
     }
-    // Legacy Adreno 5xx (505..540) Vulkan 1.0 drivers.
+    // Legacy Adreno 5xx (505..540) Vulkan 1.0 drivers and entry-level Adreno 610..615
+    // (e.g. Snapdragon 4 Gen 2 Adreno 613 `vulkan.adreno.so` 0615.xx, which crashes with
+    // SIGSEGV inside `libllvm-qgl.so` `CreateQGLCShader` / `vkCmdPipelineBarrier` and hangs
+    // KGSL fences on fullscreen & PBR Vulkan pipelines while running 90 FPS on OpenGL ES 3.2).
     if let Some(model) = extract_first_number_after(&combined, "adreno") {
-        if (500..600).contains(&model) {
+        if (500..600).contains(&model) || (610..=615).contains(&model) {
             return true;
         }
     }
@@ -664,7 +667,7 @@ mod tests {
         ));
 
         // Known-broken GPUs -> UseGles even under Permissive.
-        for bad in ["PowerVR Rogue GE8320", "Mali-T880", "Adreno (TM) 540", "SwiftShader Device"] {
+        for bad in ["PowerVR Rogue GE8320", "Mali-T880", "Adreno (TM) 540", "Adreno (TM) 613", "SwiftShader Device"] {
             let p = profile(Some(33), bad, "vendor", false);
             assert_eq!(
                 evaluate_android_vulkan_policy(

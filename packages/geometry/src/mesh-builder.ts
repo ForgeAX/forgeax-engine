@@ -199,6 +199,100 @@ function validateSlots(slots: readonly MeshMaterialSlot[]): Result<void, AssetEr
   return ok(undefined);
 }
 
+const SUBMESH_ALLOWED_KEYS = new Set([
+  'indexOffset',
+  'indexCount',
+  'vertexCount',
+  'topology',
+  'materialSlot',
+]);
+
+function validateSubmeshKeys(
+  candidate: MeshBuilderSubmesh,
+  index: number,
+): Result<void, AssetError> {
+  for (const [key, value] of Object.entries(candidate as Record<string, unknown>)) {
+    if (value === undefined || SUBMESH_ALLOWED_KEYS.has(key)) continue;
+    const hint =
+      key === 'firstIndex'
+        ? 'unknown submesh field "firstIndex"; use "indexOffset" instead'
+        : `unknown submesh field "${key}"; expected one of indexOffset, indexCount, vertexCount, topology, materialSlot`;
+    return failure(`submeshes[${index}].${key}`, value, hint);
+  }
+  return ok(undefined);
+}
+
+function isValidSubmeshBounds(
+  indexOffset: number,
+  submeshIndexCount: number,
+  submeshVertexCount: number,
+  vertexCount: number,
+  materialSlot: number,
+  materialSlotCount: number,
+): boolean {
+  return (
+    Number.isInteger(indexOffset) &&
+    indexOffset >= 0 &&
+    Number.isInteger(submeshIndexCount) &&
+    submeshIndexCount >= 0 &&
+    Number.isInteger(submeshVertexCount) &&
+    submeshVertexCount >= 0 &&
+    submeshVertexCount <= vertexCount &&
+    Number.isInteger(materialSlot) &&
+    materialSlot >= 0 &&
+    materialSlot < materialSlotCount
+  );
+}
+
+function completeSubmeshRange(
+  candidate: MeshBuilderSubmesh | undefined,
+  index: number,
+  vertexCount: number,
+  indexCount: number,
+  materialSlotCount: number,
+): Result<Submesh, AssetError> {
+  const bad = (suffix: string, value: unknown, reason: string) =>
+    failure(`submeshes[${index}]${suffix}`, value, reason);
+  if (candidate === undefined) return bad('', undefined, 'entry is required');
+  const keyCheck = validateSubmeshKeys(candidate, index);
+  if (!keyCheck.ok) return keyCheck;
+  const indexOffset = candidate.indexOffset ?? 0;
+  const submeshIndexCount = candidate.indexCount ?? (indexCount > 0 ? indexCount : 0);
+  const submeshVertexCount = candidate.vertexCount ?? vertexCount;
+  const topology = candidate.topology ?? 'triangle-list';
+  const materialSlot = candidate.materialSlot ?? index;
+  if (!PRIMITIVE_TOPOLOGIES.includes(topology))
+    return bad('.topology', topology, 'must be a WebGPU primitive topology');
+  if (
+    !isValidSubmeshBounds(
+      indexOffset,
+      submeshIndexCount,
+      submeshVertexCount,
+      vertexCount,
+      materialSlot,
+      materialSlotCount,
+    )
+  )
+    return bad('', JSON.stringify(candidate), 'range and material slot are invalid');
+  if (indexCount === 0 && (indexOffset !== 0 || submeshIndexCount !== 0))
+    return bad(
+      '',
+      JSON.stringify(candidate),
+      'non-indexed meshes use indexOffset=0 and indexCount=0',
+    );
+  if (indexCount > 0 && indexOffset + submeshIndexCount > indexCount)
+    return bad('', JSON.stringify(candidate), 'index range exceeds the accumulated index buffer');
+  if (indexCount === 0 && isStripTopology(topology))
+    return bad('.topology', topology, 'strip topology requires an index buffer');
+  return ok({
+    indexOffset,
+    indexCount: submeshIndexCount,
+    vertexCount: submeshVertexCount,
+    topology,
+    materialSlot,
+  });
+}
+
 function completedSubmeshes(
   requested: readonly MeshBuilderSubmesh[],
   vertexCount: number,
@@ -219,47 +313,15 @@ function completedSubmeshes(
       : requested;
   const output: Submesh[] = [];
   for (let index = 0; index < source.length; index += 1) {
-    const candidate = source[index];
-    const bad = (suffix: string, value: unknown, reason: string) =>
-      failure(`submeshes[${index}]${suffix}`, value, reason);
-    if (candidate === undefined) return bad('', undefined, 'entry is required');
-    const indexOffset = candidate.indexOffset ?? 0;
-    const submeshIndexCount = candidate.indexCount ?? (indexCount > 0 ? indexCount : 0);
-    const submeshVertexCount = candidate.vertexCount ?? vertexCount;
-    const topology = candidate.topology ?? 'triangle-list';
-    const materialSlot = candidate.materialSlot ?? index;
-    if (!PRIMITIVE_TOPOLOGIES.includes(topology))
-      return bad('.topology', topology, 'must be a WebGPU primitive topology');
-    if (
-      !Number.isInteger(indexOffset) ||
-      indexOffset < 0 ||
-      !Number.isInteger(submeshIndexCount) ||
-      submeshIndexCount < 0 ||
-      !Number.isInteger(submeshVertexCount) ||
-      submeshVertexCount < 0 ||
-      submeshVertexCount > vertexCount ||
-      !Number.isInteger(materialSlot) ||
-      materialSlot < 0 ||
-      materialSlot >= materialSlotCount
-    )
-      return bad('', JSON.stringify(candidate), 'range and material slot are invalid');
-    if (indexCount === 0 && (indexOffset !== 0 || submeshIndexCount !== 0))
-      return bad(
-        '',
-        JSON.stringify(candidate),
-        'non-indexed meshes use indexOffset=0 and indexCount=0',
-      );
-    if (indexCount > 0 && indexOffset + submeshIndexCount > indexCount)
-      return bad('', JSON.stringify(candidate), 'index range exceeds the accumulated index buffer');
-    if (indexCount === 0 && isStripTopology(topology))
-      return bad('.topology', topology, 'strip topology requires an index buffer');
-    output.push({
-      indexOffset,
-      indexCount: submeshIndexCount,
-      vertexCount: submeshVertexCount,
-      topology,
-      materialSlot,
-    });
+    const entry = completeSubmeshRange(
+      source[index],
+      index,
+      vertexCount,
+      indexCount,
+      materialSlotCount,
+    );
+    if (!entry.ok) return entry;
+    output.push(entry.value);
   }
   return ok(Object.freeze(output));
 }

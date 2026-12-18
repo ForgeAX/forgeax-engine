@@ -1,10 +1,9 @@
-//! Native Rust 3D + 2D Rapier physics runtime (`FXP1` C-ABI & Node-API backend).
+//! Native Rust 3D Rapier physics runtime (`FXP1` C-ABI & Node-API backend).
 
 pub mod queries3d;
 pub mod shapes3d;
 pub mod soft3d;
 pub mod wire;
-pub mod world2d;
 pub mod world3d;
 
 #[cfg(test)]
@@ -18,7 +17,6 @@ use wire::{
     encode_fxpr_error, encode_fxqr_error, ByteReader, PhysicsErrorCode, PhysicsWireError,
     WireResult, FXP1_MAGIC, FXP1_VERSION, FXPQ_MAGIC,
 };
-use world2d::World2D;
 use world3d::World3D;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,11 +231,6 @@ pub fn build_dedicated_pool(num_threads: usize) -> WireResult<Option<Arc<rayon::
     Ok(Some(Arc::new(pool)))
 }
 
-pub enum WorldDim {
-    Dim3(Box<World3D>),
-    Dim2(Box<World2D>),
-}
-
 pub struct PhysicsWorldEntry {
     pub dim: u32,
     pub config: PhysicsWorldConfig,
@@ -248,24 +241,21 @@ pub struct PhysicsWorldEntry {
     pub total_ffi_query_calls: u64,
     pub exec_out_buf: Vec<u8>,
     pub query_out_buf: Vec<u8>,
-    pub inner: WorldDim,
+    pub inner: Box<World3D>,
 }
 
 impl PhysicsWorldEntry {
     pub fn new(dim: u32, config: PhysicsWorldConfig) -> WireResult<Self> {
+        if dim != 3 {
+            return Err(PhysicsWireError::new(
+                PhysicsErrorCode::InvalidDimension,
+                "dim",
+                format!("unsupported physics world dimension {dim}; only 3D physics (dim=3) is supported"),
+            ));
+        }
         let pool_threads = resolve_pool_threads(config.parallel_threads, config.deterministic);
         let pool = build_dedicated_pool(pool_threads)?;
-        let inner = match dim {
-            3 => WorldDim::Dim3(Box::new(World3D::new(&config))),
-            2 => WorldDim::Dim2(Box::new(World2D::new(&config))),
-            _ => {
-                return Err(PhysicsWireError::new(
-                    PhysicsErrorCode::InvalidDimension,
-                    "dim",
-                    format!("unsupported physics world dimension {dim}; expected 2 or 3"),
-                ))
-            }
-        };
+        let inner = Box::new(World3D::new(&config));
         Ok(Self {
             dim,
             config,
@@ -286,10 +276,7 @@ impl PhysicsWorldEntry {
             self.pool = build_dedicated_pool(next_threads)?;
             self.pool_threads = next_threads;
         }
-        match &mut self.inner {
-            WorldDim::Dim3(w) => w.apply_config(&next),
-            WorldDim::Dim2(w) => w.apply_config(&next),
-        }
+        self.inner.apply_config(&next);
         self.config = next;
         Ok(())
     }
@@ -413,36 +400,18 @@ fn run_exec_on_entry(entry: &mut PhysicsWorldEntry, cmd_bytes: &[u8]) -> WireRes
     let threshold = entry.config.parallel_body_threshold;
     let mut used_parallel = entry.last_step_used_parallel;
 
-    match &mut entry.inner {
-        WorldDim::Dim3(w) => {
-            w.exec_stream(
-                &mut r,
-                cmd_count,
-                header_flags,
-                pool_clone.as_ref(),
-                pool_threads,
-                deterministic,
-                threshold,
-                &mut pending_cfg,
-                &mut used_parallel,
-                &mut entry.exec_out_buf,
-            )?;
-        }
-        WorldDim::Dim2(w) => {
-            w.exec_stream(
-                &mut r,
-                cmd_count,
-                header_flags,
-                pool_clone.as_ref(),
-                pool_threads,
-                deterministic,
-                threshold,
-                &mut pending_cfg,
-                &mut used_parallel,
-                &mut entry.exec_out_buf,
-            )?;
-        }
-    }
+    entry.inner.exec_stream(
+        &mut r,
+        cmd_count,
+        header_flags,
+        pool_clone.as_ref(),
+        pool_threads,
+        deterministic,
+        threshold,
+        &mut pending_cfg,
+        &mut used_parallel,
+        &mut entry.exec_out_buf,
+    )?;
     entry.last_step_used_parallel = used_parallel;
     if let Some(cfg) = pending_cfg {
         entry.reconfigure(cfg)?;
@@ -487,21 +456,19 @@ fn run_query_on_entry(entry: &mut PhysicsWorldEntry, query_bytes: &[u8]) -> Wire
     let _flags = r.read_u16()?;
     let query_count = r.read_u32()? as usize;
     let _reserved = r.read_u32()?;
-    match &mut entry.inner {
-        WorldDim::Dim3(w) => w.exec_queries(&mut r, query_count, &mut entry.query_out_buf),
-        WorldDim::Dim2(w) => w.exec_queries(&mut r, query_count, &mut entry.query_out_buf),
-    }
+    entry
+        .inner
+        .exec_queries(&mut r, query_count, &mut entry.query_out_buf)
 }
 
 pub fn snapshot(world: u64) -> Result<Vec<u8>, String> {
     catch_ffi("physics_snapshot", || {
         let arc = registry().physics_worlds.get(world)?;
         let entry = arc.lock();
-        let res = match &entry.inner {
-            WorldDim::Dim3(w) => w.take_snapshot(),
-            WorldDim::Dim2(w) => w.take_snapshot(),
-        };
-        res.map_err(|e| format!("{}: {}", e.code.as_str(), e.message))
+        entry
+            .inner
+            .take_snapshot()
+            .map_err(|e| format!("{}: {}", e.code.as_str(), e.message))
     })
 }
 
@@ -509,10 +476,7 @@ pub fn restore(world: u64, bytes: &[u8]) -> Result<bool, String> {
     catch_ffi("physics_restore", || {
         let arc = registry().physics_worlds.get(world)?;
         let mut entry = arc.lock();
-        let ok = match &mut entry.inner {
-            WorldDim::Dim3(w) => w.restore_snapshot(bytes).unwrap_or(false),
-            WorldDim::Dim2(w) => w.restore_snapshot(bytes).unwrap_or(false),
-        };
+        let ok = entry.inner.restore_snapshot(bytes).unwrap_or(false);
         Ok(ok)
     })
 }

@@ -1,4 +1,3 @@
-import type { World } from '@forgeax/engine-ecs';
 import type { AnimationClip } from '@forgeax/engine-types';
 import { AnimationPlaybackError } from './errors';
 
@@ -10,8 +9,6 @@ export interface PlaybackInterval {
   readonly to: number;
   readonly looping: boolean;
   readonly advance: number;
-  /** Graph clip reached through an `add` node's additive branch. */
-  readonly additive?: boolean;
 }
 
 export function playbackInterval(
@@ -63,29 +60,4 @@ export function sampleTime(time: number, duration: number, looping: boolean): nu
 function snapDurationBoundary(time: number, duration: number): number {
   const boundary = Math.round(time / duration) * duration;
   return Math.abs(time - boundary) <= Number.EPSILON * Math.abs(time) ? boundary : time;
-}
-
-// Graph clocks own these intervals until the pose consumer takes them once.
-// No public clock column or persistent replay ledger is needed.
-const graphIntervals = new WeakMap<World, Map<number, readonly PlaybackInterval[]>>();
-export function stageGraphIntervals(
-  world: World,
-  player: number,
-  intervals: readonly PlaybackInterval[],
-): void {
-  let players = graphIntervals.get(world);
-  if (players === undefined) {
-    players = new Map();
-    graphIntervals.set(world, players);
-  }
-  players.set(player, intervals);
-}
-export function takeGraphIntervals(world: World, player: number): readonly PlaybackInterval[] {
-  const players = graphIntervals.get(world);
-  const intervals = players?.get(player) ?? [];
-  players?.delete(player);
-  return intervals;
-}
-export function clearPlaybackIntervals(world: World): void {
-  graphIntervals.delete(world);
 }

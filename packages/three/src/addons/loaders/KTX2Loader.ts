@@ -9,33 +9,7 @@ import {
   transcodeKtx2Packed,
   unpackKtx2Precompressed,
 } from '@forgeax/engine-codec';
-import {
-  CompressedTexture,
-  DataTexture,
-  FileLoader,
-  HalfFloatType,
-  LinearFilter,
-  LinearMipmapLinearFilter,
-  Loader,
-  type LoadingManager,
-  NoColorSpace,
-  RED_GREEN_RGTC2_Format,
-  RED_RGTC1_Format,
-  RedFormat,
-  RGB_BPTC_UNSIGNED_Format,
-  RGB_ETC2_Format,
-  RGBA_ASTC_4x4_Format,
-  RGBA_ASTC_6x6_Format,
-  RGBA_BPTC_Format,
-  RGBA_ETC2_EAC_Format,
-  RGBA_S3TC_DXT1_Format,
-  RGBA_S3TC_DXT3_Format,
-  RGBA_S3TC_DXT5_Format,
-  RGBAFormat,
-  RGFormat,
-  SRGBColorSpace,
-  UnsignedByteType,
-} from 'three';
+import * as THREE from 'three';
 
 export interface KTX2WorkerConfig {
   astcSupported: boolean;
@@ -46,129 +20,86 @@ export interface KTX2WorkerConfig {
   bptcSupported: boolean;
   pvrtcSupported: boolean;
 }
-
-interface KTX2RendererLike {
-  readonly isWebGPURenderer?: boolean;
-  hasFeature?: (name: string) => boolean;
-  readonly extensions?: { has?: (name: string) => boolean };
+type Mip = { data: Uint8Array; width: number; height: number };
+const U8 = THREE.UnsignedByteType;
+const F16 = THREE.HalfFloatType;
+const FMT = new Map<string, readonly [number, boolean, number]>();
+for (const [k, f, c, t, sr] of [
+  ['bc7-rgba-unorm', THREE.RGBA_BPTC_Format, true, U8, 1],
+  ['bc1-rgba-unorm', THREE.RGBA_S3TC_DXT1_Format, true, U8, 1],
+  ['bc2-rgba-unorm', THREE.RGBA_S3TC_DXT3_Format, true, U8, 1],
+  ['bc3-rgba-unorm', THREE.RGBA_S3TC_DXT5_Format, true, U8, 1],
+  ['bc5-rg-unorm', THREE.RED_GREEN_RGTC2_Format, true, U8, 0],
+  ['bc4-r-unorm', THREE.RED_RGTC1_Format, true, U8, 0],
+  ['bc6h-rgb-ufloat', THREE.RGB_BPTC_UNSIGNED_Format, true, F16, 0],
+  ['astc-4x4-unorm', THREE.RGBA_ASTC_4x4_Format, true, U8, 1],
+  ['astc-6x6-unorm', THREE.RGBA_ASTC_6x6_Format, true, U8, 1],
+  ['etc2-rgb8unorm', THREE.RGB_ETC2_Format, true, U8, 1],
+  ['etc2-rgba8unorm', THREE.RGBA_ETC2_EAC_Format, true, U8, 1],
+  ['rgba16float', THREE.RGBAFormat, false, F16, 0],
+  ['rgba8unorm', THREE.RGBAFormat, false, U8, 1],
+  ['rg8unorm', THREE.RGFormat, false, U8, 0],
+  ['r8unorm', THREE.RedFormat, false, U8, 0],
+] as const) {
+  FMT.set(k, [f, c, t]);
+  if (sr) FMT.set(`${k}-srgb`, [f, c, t]);
 }
-
-interface KTX2WorkerPoolShim {
-  workers: unknown[];
-  workersResolve: unknown[];
-  queue: unknown[];
-  workerStatus: number;
-  setWorkerLimit(limit: number): void;
-  postMessage(msg: unknown, transfer?: Transferable[]): Promise<MessageEvent>;
-  dispose(): void;
-}
-
-interface KTX2Mipmap {
-  data: Uint8Array;
-  width: number;
-  height: number;
-}
-
-type ThreeFormatInfo = readonly [threeFormat: number, compressed: boolean, type: number];
-
-const GPU_FORMAT_MAP: Readonly<Record<string, ThreeFormatInfo>> = {
-  'bc7-rgba-unorm': [RGBA_BPTC_Format, true, UnsignedByteType],
-  'bc7-rgba-unorm-srgb': [RGBA_BPTC_Format, true, UnsignedByteType],
-  'bc1-rgba-unorm': [RGBA_S3TC_DXT1_Format, true, UnsignedByteType],
-  'bc1-rgba-unorm-srgb': [RGBA_S3TC_DXT1_Format, true, UnsignedByteType],
-  'bc2-rgba-unorm': [RGBA_S3TC_DXT3_Format, true, UnsignedByteType],
-  'bc2-rgba-unorm-srgb': [RGBA_S3TC_DXT3_Format, true, UnsignedByteType],
-  'bc3-rgba-unorm': [RGBA_S3TC_DXT5_Format, true, UnsignedByteType],
-  'bc3-rgba-unorm-srgb': [RGBA_S3TC_DXT5_Format, true, UnsignedByteType],
-  'bc5-rg-unorm': [RED_GREEN_RGTC2_Format, true, UnsignedByteType],
-  'bc4-r-unorm': [RED_RGTC1_Format, true, UnsignedByteType],
-  'bc6h-rgb-ufloat': [RGB_BPTC_UNSIGNED_Format, true, HalfFloatType],
-  'astc-4x4-unorm': [RGBA_ASTC_4x4_Format, true, UnsignedByteType],
-  'astc-4x4-unorm-srgb': [RGBA_ASTC_4x4_Format, true, UnsignedByteType],
-  'astc-6x6-unorm': [RGBA_ASTC_6x6_Format, true, UnsignedByteType],
-  'astc-6x6-unorm-srgb': [RGBA_ASTC_6x6_Format, true, UnsignedByteType],
-  'etc2-rgb8unorm': [RGB_ETC2_Format, true, UnsignedByteType],
-  'etc2-rgb8unorm-srgb': [RGB_ETC2_Format, true, UnsignedByteType],
-  'etc2-rgba8unorm': [RGBA_ETC2_EAC_Format, true, UnsignedByteType],
-  'etc2-rgba8unorm-srgb': [RGBA_ETC2_EAC_Format, true, UnsignedByteType],
-  rgba16float: [RGBAFormat, false, HalfFloatType],
-  rgba8unorm: [RGBAFormat, false, UnsignedByteType],
-  'rgba8unorm-srgb': [RGBAFormat, false, UnsignedByteType],
-  rg8unorm: [RGFormat, false, UnsignedByteType],
-  r8unorm: [RedFormat, false, UnsignedByteType],
-};
-
-function probeBool(fn: (() => unknown) | undefined): boolean {
+const probe = (fn?: () => unknown): boolean => {
   try {
     return Boolean(fn?.());
   } catch {
     return false;
   }
-}
-
-export class KTX2Loader extends Loader {
+};
+export class KTX2Loader extends THREE.Loader {
   transcoderPath = '';
   transcoderBinary: ArrayBuffer | null = null;
   transcoderPending: Promise<void> | null = null;
   workerLimit = 4;
   maxMipDimension = 0;
   workerConfig: KTX2WorkerConfig | null = null;
-  readonly workerPool: KTX2WorkerPoolShim;
-
-  constructor(manager?: LoadingManager) {
-    super(manager);
-    this.workerPool = {
-      workers: [],
-      workersResolve: [],
-      queue: [],
-      workerStatus: 0,
-      setWorkerLimit: (limit: number) => {
-        this.workerLimit = Math.max(1, limit | 0);
-      },
-      postMessage: async () => ({ data: null }) as unknown as MessageEvent,
-      dispose: () => {
-        this.workerPool.workers.length = 0;
-        this.workerPool.workersResolve.length = 0;
-        this.workerPool.queue.length = 0;
-        this.workerPool.workerStatus = 0;
-      },
-    };
-  }
-
-  setTranscoderPath(path: string): this {
-    this.transcoderPath = path;
+  readonly workerPool = {
+    workers: [] as unknown[],
+    workersResolve: [] as unknown[],
+    queue: [] as unknown[],
+    workerStatus: 0,
+    setWorkerLimit: (l: number) => {
+      this.workerLimit = Math.max(1, l | 0);
+    },
+    postMessage: async (_m: unknown, _t?: Transferable[]) =>
+      ({ data: null }) as unknown as MessageEvent,
+    dispose: () => {
+      this.workerPool.workers.length =
+        this.workerPool.workersResolve.length =
+        this.workerPool.queue.length =
+          0;
+      this.workerPool.workerStatus = 0;
+    },
+  };
+  setTranscoderPath(p: string): this {
+    this.transcoderPath = p;
     return this;
   }
-
-  setWorkerLimit(workerLimit: number): this {
-    this.workerLimit = Math.max(1, workerLimit | 0);
-    this.workerPool.setWorkerLimit(this.workerLimit);
+  setWorkerLimit(l: number): this {
+    this.workerPool.setWorkerLimit(l);
     return this;
   }
-
-  /** Caps the largest uploaded mip dimension when a multi-mip chain is present (0 = uncapped). */
-  setMaxMipDimension(maxDim: number): this {
-    this.maxMipDimension = Number.isFinite(maxDim) && maxDim > 0 ? Math.floor(maxDim) : 0;
+  setMaxMipDimension(m: number): this {
+    this.maxMipDimension = Number.isFinite(m) && m > 0 ? Math.floor(m) : 0;
     return this;
   }
-
-  private resolveMaxMipDimension(): number {
-    if (this.maxMipDimension > 0) return this.maxMipDimension;
-    const globalCap = (globalThis as { __forgeaxMaxKtx2Dimension?: unknown })
-      .__forgeaxMaxKtx2Dimension;
-    return typeof globalCap === 'number' && Number.isFinite(globalCap) && globalCap > 0
-      ? Math.floor(globalCap)
-      : 0;
+  async detectSupportAsync(r: {
+    hasFeature?: (n: string) => boolean;
+    extensions?: { has?: (n: string) => boolean };
+  }): Promise<this> {
+    return this.detectSupport(r);
   }
-
-  async detectSupportAsync(renderer: KTX2RendererLike): Promise<this> {
-    return this.detectSupport(renderer);
-  }
-
-  detectSupport(renderer: KTX2RendererLike): this {
-    const has = (gpu: string, gl: string) =>
-      probeBool(() => renderer.hasFeature?.(gpu)) ||
-      probeBool(() => renderer.extensions?.has?.(gl));
+  detectSupport(r: {
+    hasFeature?: (n: string) => boolean;
+    extensions?: { has?: (n: string) => boolean };
+  }): this {
+    const has = (g: string, gl: string) =>
+      probe(() => r.hasFeature?.(g)) || probe(() => r.extensions?.has?.(gl));
     this.workerConfig = {
       astcSupported: has('texture-compression-astc', 'WEBGL_compressed_texture_astc'),
       astcHDRSupported: false,
@@ -180,219 +111,183 @@ export class KTX2Loader extends Loader {
     };
     return this;
   }
-
   init(): Promise<this> {
     this.transcoderPending ??= Promise.resolve();
     return this.transcoderPending.then(() => this);
   }
-
   override load(
     url: string,
-    onLoad?: (texture: CompressedTexture) => void,
-    onProgress?: (event: ProgressEvent) => void,
-    onError?: (err: unknown) => void,
-  ): CompressedTexture {
-    const texture = new CompressedTexture([], 0, 0);
-    texture.flipY = false;
-    texture.generateMipmaps = false;
-
-    const loader = new FileLoader(this.manager);
-    loader.setPath(this.path);
-    loader.setResponseType('arraybuffer');
-    loader.setRequestHeader(this.requestHeader);
-    loader.setWithCredentials(this.withCredentials);
-
-    loader.load(
+    onLoad?: (t: THREE.CompressedTexture) => void,
+    onProgress?: (e: ProgressEvent) => void,
+    onError?: (e: unknown) => void,
+  ): THREE.CompressedTexture {
+    const tex = new THREE.CompressedTexture([], 0, 0);
+    tex.flipY = tex.generateMipmaps = false;
+    const fl = new THREE.FileLoader(this.manager);
+    fl.setPath(this.path);
+    fl.setResponseType('arraybuffer');
+    fl.setRequestHeader(this.requestHeader);
+    fl.setWithCredentials(this.withCredentials);
+    fl.load(
       url,
-      (buffer) => {
-        if (!(buffer instanceof ArrayBuffer)) {
-          onError?.(new Error(`KTX2Loader: expected ArrayBuffer for ${url}`));
-          return;
-        }
-        this.transcodeBuffer(buffer).then(
-          (decoded) => {
-            this.copyIntoTexture(texture, decoded);
-            onLoad?.(texture);
+      (buf) => {
+        if (!(buf instanceof ArrayBuffer))
+          return onError?.(new Error(`KTX2Loader: expected ArrayBuffer for ${url}`));
+        this.transcodeBuffer(buf).then(
+          (dec) => {
+            const s = dec as unknown as Record<string, unknown>,
+              d = tex as unknown as Record<string, unknown>;
+            for (const k of [
+              'isCompressedTexture',
+              'image',
+              'mipmaps',
+              'format',
+              'type',
+              'colorSpace',
+              'minFilter',
+              'magFilter',
+              'generateMipmaps',
+              'flipY',
+            ])
+              d[k] = s[k];
+            tex.needsUpdate = true;
+            onLoad?.(tex);
           },
-          (err) => onError?.(err),
+          (e) => onError?.(e),
         );
       },
       onProgress,
       onError,
     );
-    return texture;
+    return tex;
   }
-
-  override async loadAsync(
+  override loadAsync(
     url: string,
-    onProgress?: (event: ProgressEvent) => void,
-  ): Promise<CompressedTexture> {
-    return new Promise<CompressedTexture>((resolve, reject) => {
-      this.load(url, resolve, onProgress, reject);
-    });
+    onProgress?: (e: ProgressEvent) => void,
+  ): Promise<THREE.CompressedTexture> {
+    return new Promise((res, rej) => this.load(url, res, onProgress, rej));
   }
-
   parse(
-    buffer: ArrayBuffer,
-    onLoad: (texture: CompressedTexture) => void,
-    onError?: (err: unknown) => void,
+    buf: ArrayBuffer,
+    onLoad: (t: THREE.CompressedTexture) => void,
+    onError?: (e: unknown) => void,
   ): Promise<void> {
-    return this.transcodeBuffer(buffer).then(onLoad, (err) => {
-      if (onError) onError(err);
-      else throw err;
+    return this.transcodeBuffer(buf).then(onLoad, (e) => {
+      if (onError) onError(e);
+      else throw e;
     });
   }
-
   dispose(): this {
     this.workerPool.dispose();
     return this;
   }
-
   private caps(): TranscodeCaps {
-    const cfg = this.workerConfig;
     return {
-      bc: Boolean(cfg?.bptcSupported),
-      astc: Boolean(cfg?.astcSupported),
-      etc2: Boolean(cfg?.etc2Supported),
+      bc: Boolean(this.workerConfig?.bptcSupported),
+      astc: Boolean(this.workerConfig?.astcSupported),
+      etc2: Boolean(this.workerConfig?.etc2Supported),
     };
   }
-
-  private isPrecompressedFormatSupported(format: GPUTextureFormat): boolean {
-    if (this.workerConfig === null) return true;
-    const caps = this.caps();
-    if (format.startsWith('bc')) {
-      return format.startsWith('bc1-') || format.startsWith('bc2-') || format.startsWith('bc3-')
-        ? caps.bc || Boolean(this.workerConfig?.dxtSupported)
-        : caps.bc;
-    }
-    if (format.startsWith('astc-')) return caps.astc;
-    if (format.startsWith('etc2-') || format.startsWith('eac-')) return caps.etc2;
-    return true;
+  private okPre(f: GPUTextureFormat): boolean {
+    if (!this.workerConfig) return true;
+    const c = this.caps();
+    if (f.startsWith('bc'))
+      return /^bc[123]-/.test(f) ? c.bc || Boolean(this.workerConfig.dxtSupported) : c.bc;
+    return f.startsWith('astc-')
+      ? c.astc
+      : f.startsWith('etc2-') || f.startsWith('eac-')
+        ? c.etc2
+        : true;
   }
-
-  private async transcodeBuffer(buffer: ArrayBuffer): Promise<CompressedTexture> {
-    const parsedRes = parseKtx2(new Uint8Array(buffer));
-    if (!parsedRes.ok) throw new Error(`KTX2Loader: parse failed (${parsedRes.error.code})`);
-    const parsed = parsedRes.value;
-
-    if (ktx2IsNative(parsed)) {
-      const nativeRes = await unpackKtx2Precompressed(parsed);
-      if (!nativeRes.ok) {
-        throw new Error(`KTX2Loader: native KTX2 unpack failed (${nativeRes.error.code})`);
-      }
-      const { format, width, height, mips } = nativeRes.value;
-      if (!this.isPrecompressedFormatSupported(format)) {
-        throw new Error(`KTX2Loader: GPU does not support precompressed format ${format}`);
-      }
-      return this.buildTexture(
-        format,
-        width,
-        height,
-        mips.map(({ data, width: w, height: h }) => ({ data, width: w, height: h })),
+  private async transcodeBuffer(buffer: ArrayBuffer): Promise<THREE.CompressedTexture> {
+    const pr = parseKtx2(new Uint8Array(buffer));
+    if (!pr.ok) throw new Error(`KTX2Loader: parse failed (${pr.error.code})`);
+    const p = pr.value;
+    if (ktx2IsNative(p)) {
+      const nr = await unpackKtx2Precompressed(p);
+      if (!nr.ok) throw new Error(`KTX2Loader: native KTX2 unpack failed (${nr.error.code})`);
+      if (!this.okPre(nr.value.format))
+        throw new Error(`KTX2Loader: GPU does not support precompressed format ${nr.value.format}`);
+      return this.buildTex(
+        nr.value.format,
+        nr.value.width,
+        nr.value.height,
+        nr.value.mips.map(({ data, width, height }) => ({ data, width, height })),
       );
     }
-
-    const colorModel = parsed.dfd?.colorModel;
-    const model: TranscodeModel =
-      colorModel === 163 ? 'etc1s' : colorModel === 167 ? 'uastc-hdr' : 'uastc-ldr';
+    const cm = p.dfd?.colorModel;
+    const model: TranscodeModel = cm === 163 ? 'etc1s' : cm === 167 ? 'uastc-hdr' : 'uastc-ldr';
     const hasAlpha =
-      model === 'etc1s' ? (parsed.dfd?.samples.some((s) => s.channelType === 15) ?? false) : true;
-    const targetFormat = selectTranscodeTarget(
+      model === 'etc1s' ? (p.dfd?.samples.some((s) => s.channelType === 15) ?? false) : true;
+    const tf = selectTranscodeTarget(
       {
         model,
-        srgb: ktx2ColorSpace(parsed) === 'srgb',
-        channels: ktx2ChannelLanes(parsed).channels,
+        srgb: ktx2ColorSpace(p) === 'srgb',
+        channels: ktx2ChannelLanes(p).channels,
         hasAlpha,
       },
       this.caps(),
     );
-    const transcodedRes = await transcodeKtx2Packed(parsed, targetFormat);
-    if (!transcodedRes.ok) {
-      throw new Error(
-        `KTX2Loader: transcode failed (${transcodedRes.error.code} -> ${targetFormat})`,
-      );
-    }
-    const packed = transcodedRes.value;
-    const mips: KTX2Mipmap[] = [];
-    let offset = 0;
-    for (const lvl of packed.levels) {
+    const tr = await transcodeKtx2Packed(p, tf);
+    if (!tr.ok) throw new Error(`KTX2Loader: transcode failed (${tr.error.code} -> ${tf})`);
+    const mips: Mip[] = [];
+    let off = 0;
+    for (const l of tr.value.levels) {
       mips.push({
-        data: packed.data.subarray(offset, offset + lvl.byteLength),
-        width: lvl.width,
-        height: lvl.height,
+        data: tr.value.data.subarray(off, off + l.byteLength),
+        width: l.width,
+        height: l.height,
       });
-      offset += lvl.byteLength;
+      off += l.byteLength;
     }
-    return this.buildTexture(packed.format, packed.width, packed.height, mips);
+    return this.buildTex(tr.value.format, tr.value.width, tr.value.height, mips);
   }
-
-  private buildTexture(
-    gpuFormat: GPUTextureFormat,
-    width: number,
-    height: number,
-    mipmaps: KTX2Mipmap[],
-  ): CompressedTexture {
-    const maxDim = this.resolveMaxMipDimension();
-    if (maxDim > 0 && mipmaps.length > 1) {
-      const eligible = mipmaps.findIndex((mip) => Math.max(mip.width, mip.height) <= maxDim);
-      const start = eligible < 0 ? mipmaps.length - 1 : eligible;
-      const first = mipmaps[start];
-      if (start > 0 && first !== undefined) {
-        const kept = mipmaps.slice(start);
-        const totalBytes = kept.reduce((sum, mip) => sum + mip.data.byteLength, 0);
-        const compact = new Uint8Array(totalBytes);
-        let offset = 0;
-        mipmaps = kept.map((mip) => {
-          compact.set(mip.data, offset);
-          const data = compact.subarray(offset, offset + mip.data.byteLength);
-          offset += mip.data.byteLength;
-          return { ...mip, data };
+  private buildTex(
+    gpuFmt: GPUTextureFormat,
+    w: number,
+    h: number,
+    mips: Mip[],
+  ): THREE.CompressedTexture {
+    const gc = (globalThis as { __forgeaxMaxKtx2Dimension?: unknown }).__forgeaxMaxKtx2Dimension;
+    const maxD =
+      this.maxMipDimension > 0
+        ? this.maxMipDimension
+        : typeof gc === 'number' && gc > 0
+          ? Math.floor(gc)
+          : 0;
+    if (maxD > 0 && mips.length > 1) {
+      const idx = mips.findIndex((m) => Math.max(m.width, m.height) <= maxD);
+      const st = idx < 0 ? mips.length - 1 : idx;
+      if (st > 0 && mips[st]) {
+        const kept = mips.slice(st);
+        const buf = new Uint8Array(kept.reduce((s, m) => s + m.data.byteLength, 0));
+        let off = 0;
+        mips = kept.map((m) => {
+          buf.set(m.data, off);
+          const data = buf.subarray(off, off + m.data.byteLength);
+          off += m.data.byteLength;
+          return { ...m, data };
         });
-        width = first.width;
-        height = first.height;
+        w = mips[0]?.width ?? w;
+        h = mips[0]?.height ?? h;
       }
     }
-    const [threeFormat, compressed, type] = GPU_FORMAT_MAP[gpuFormat] ?? [
-      RGBAFormat,
-      false,
-      UnsignedByteType,
-    ];
-    const tex = compressed
-      ? new CompressedTexture(mipmaps as never, width, height, threeFormat as never, type as never)
-      : new DataTexture(
-          mipmaps[0]?.data ?? new Uint8Array(width * height * 4),
-          width,
-          height,
-          threeFormat as never,
-          type as never,
+    const [tf, comp, tp] = FMT.get(gpuFmt) ?? [THREE.RGBAFormat, false, THREE.UnsignedByteType];
+    const tex = comp
+      ? new THREE.CompressedTexture(mips as never, w, h, tf as never, tp as never)
+      : new THREE.DataTexture(
+          mips[0]?.data ?? new Uint8Array(w * h * 4),
+          w,
+          h,
+          tf as never,
+          tp as never,
         );
-    if (!compressed) tex.mipmaps = mipmaps as never;
-    tex.colorSpace = gpuFormat.endsWith('-srgb') ? SRGBColorSpace : NoColorSpace;
-    tex.minFilter = mipmaps.length > 1 ? LinearMipmapLinearFilter : LinearFilter;
-    tex.magFilter = LinearFilter;
-    tex.generateMipmaps = false;
-    tex.flipY = false;
+    if (!comp) tex.mipmaps = mips as never;
+    tex.colorSpace = gpuFmt.endsWith('-srgb') ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.minFilter = mips.length > 1 ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = tex.flipY = false;
     tex.needsUpdate = true;
-    return tex as unknown as CompressedTexture;
-  }
-
-  private copyIntoTexture(dst: CompressedTexture, src: CompressedTexture): void {
-    const s = src as unknown as Record<string, unknown>;
-    const d = dst as unknown as Record<string, unknown>;
-    for (const key of [
-      'isCompressedTexture',
-      'image',
-      'mipmaps',
-      'format',
-      'type',
-      'colorSpace',
-      'minFilter',
-      'magFilter',
-      'generateMipmaps',
-      'flipY',
-    ]) {
-      d[key] = s[key];
-    }
-    dst.needsUpdate = true;
+    return tex as unknown as THREE.CompressedTexture;
   }
 }

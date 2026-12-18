@@ -13,9 +13,8 @@ export default definePack({
       scatteringPerM: [0.05, 0.2, 0.3],
       maximumOpticalDistanceM: 30,
     });
-    const source: Record<string, WaterBodySource | WaterZoneAsset> = {};
-    for (const mode of ['cpu', 'gpu'] as const) {
-      source[`zone/${mode}`] = {
+    const source: Record<string, WaterBodySource | WaterZoneAsset> = {
+      'zone/cpu': {
         kind: 'water-zone',
         extentM: { spanXM: 16, spanZM: 16 },
         tileSizeM: 2,
@@ -27,24 +26,23 @@ export default definePack({
           blurRadius: 0,
           localTessellation: false,
         },
-        ...(mode === 'gpu'
-          ? { gpuMesh: { supersampling: 1, msaaSamples: 1, occlusion: 'disabled' } as const }
-          : {}),
-      };
-      source[`body/${mode}`] = {
+      },
+      'body/cpu': {
         kind: 'water-body',
         type: 'lake',
-        zoneGuid: waterVisibilityGuid(`zone/${mode}`),
+        zoneGuid: waterVisibilityGuid('zone/cpu'),
         surfaceMaterialGuid: family.guids.root,
-        ...(mode === 'cpu' ? { underwaterPostProcessMaterialGuid: family.guids.underwater } : {}),
+        underwaterPostProcessMaterialGuid: family.guids.underwater,
         baseHeightM: 0,
         overlapPriority: 0,
         maxWaveHeightM: 0,
         flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
-        collision:
-          mode === 'cpu'
-            ? { type: 'polygon', enabled: true, channelDepthM: 4, collisionGroups: 0x0002_ffff }
-            : { type: 'none', enabled: false },
+        collision: {
+          type: 'polygon',
+          enabled: true,
+          channelDepthM: 4,
+          collisionGroups: 0x0002_ffff,
+        },
         queryFootprint: [
           [-6, -6],
           [6, -6],
@@ -57,7 +55,7 @@ export default definePack({
             [-6, -6],
             [6, -6],
             [6, 6],
-            [-6, 6],
+            [-6, -6 + 12],
           ].map(([x = 0, z = 0], inputKey) => ({
             inputKey,
             positionM: [x, 0, z] as const,
@@ -72,8 +70,8 @@ export default definePack({
             audioIntensity: 0,
           })),
         },
-      };
-    }
+      },
+    };
     const cooked = await buildWaterPackOutputs(source, { packageId });
     if (!cooked.ok) return cooked;
     const material = family.outputs['material/water/root'];

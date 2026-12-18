@@ -26,17 +26,17 @@ describe('topology capacity and degeneracy contract', () => {
     }
   });
 
-  it('distinguishes a broken trail and a degenerate beam from overflow', () => {
+  it('distinguishes a broken trail and a degenerate ribbon from overflow', () => {
     const trail = createTopologyResourcePlan({
       kind: 'trail',
       material: 'vfx',
       historyLength: 4,
       capacity: 8,
     });
-    const beam = createTopologyResourcePlan({
-      kind: 'beam',
+    const ribbon = createTopologyResourcePlan({
+      kind: 'ribbon',
       material: 'vfx',
-      endpointField: 'velocity',
+      stripKey: 'alive-index',
       capacity: 8,
     });
 
@@ -49,9 +49,10 @@ describe('topology capacity and degeneracy contract', () => {
       overflow: 0,
     });
     expect(
-      beam.ok && topologyCapacitySnapshot(beam.value, { requested: 1, produced: 0, degenerate: 1 }),
+      ribbon.ok &&
+        topologyCapacitySnapshot(ribbon.value, { requested: 1, produced: 0, degenerate: 1 }),
     ).toMatchObject({
-      topology: 'beam',
+      topology: 'ribbon',
       degenerate: 1,
       overflow: 0,
     });

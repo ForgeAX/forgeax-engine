@@ -48,12 +48,12 @@ it('renders independently edited copies with one source key through native decod
   }
 });
 
-it('charges prepared musical buffers until retirement, before any musical node exists', async () => {
+it('charges prepared clips against the shared cache budget until retirement', async () => {
   const assets = new AssetRegistry();
   assets.installDecoder(audioContribution.kind, audioContribution.decoder);
   const bytes = pcmWav(new Float32Array(48000).fill(0.1));
   const clip = assets
-    .create({ kind: 'audio', sourceKey: 'music-budget', mediaType: 'audio/wav', bytes })
+    .create({ kind: 'audio', sourceKey: 'prep-budget', mediaType: 'audio/wav', bytes })
     .unwrap();
   const decodedBytes = 48000 * 4;
   const context = new OfflineAudioContext(1, 48000, 48000);
@@ -62,23 +62,12 @@ it('charges prepared musical buffers until retirement, before any musical node e
   });
   const backend = createAudioIntentBackend({
     emit: (intent) => consumer.consume(structuredClone(intent)),
+    state: () => consumer.state(),
   });
   try {
-    consumer.prepareMusic(1, { assets, bpm: 120, beatsPerBar: 4, loopBeats: 1, stems: [{ clip }] });
-    await expect.poll(() => consumer.state().music?.phase).toBe('ready');
-    expect(consumer.state().music?.nodes).toBe(0);
-    assets.update(clip, { bytes: pcmWav(new Float32Array(48000).fill(0.4)) }).unwrap();
-    backend.play(1, assets, clip, { loop: false, volume: 1, spatialBlend: 0, bus: 'sfx' });
-    expect(consumer.state().lastError?.detail).toMatchObject({
-      reason: 'audio cache publication budget exceeded',
-    });
-    expect(consumer.state().cache).toMatchObject({
-      sources: 1,
-      encodedBytes: bytes.byteLength,
-      decodedBytes,
-    });
-    consumer.prepareMusic(2, { assets, bpm: 120, beatsPerBar: 4, loopBeats: 1, stems: [{ clip }] });
-    await expect.poll(() => consumer.state().music?.phase).toBe('ready');
+    backend.prepareClips?.('prep-1', assets, [clip]);
+    await expect.poll(() => consumer.state().preparation?.status).toBe('ready');
+    expect(consumer.state().activeSourceCount).toBe(0);
     expect(consumer.state().cache).toMatchObject({
       sources: 1,
       encodedBytes: bytes.byteLength,

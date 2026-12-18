@@ -138,7 +138,7 @@
     "playwright": "^1.50.0",
     "pngjs": "^7.0.0",
     "typescript": "~5.8.3",
-    "vite": "8.3.5",
+    "vite": "8.3.8",
     "@forgeax/engine-rhi-debug": "workspace:*",
     "upstream-webgpu": "npm:webgpu@0.6.2"
   }

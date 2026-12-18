@@ -506,8 +506,13 @@ const WECHAT_VIEW_SETTINGS: EngineSettings = { rendering: { view: { maxRenderSho
 
 const DEFAULT_PROFILES: readonly DeviceProfileDefinition[] = freezeConfiguration([
   { id: 'Default', defaults: { preset: 'high' } },
-  { id: 'IOS', extends: 'Default', match: { platform: 'ios' } },
-  { id: 'Android', extends: 'Default', match: { platform: 'android' } },
+  { id: 'IOS', extends: 'Default', match: { platform: 'ios' }, defaults: { preset: 'medium' } },
+  {
+    id: 'Android',
+    extends: 'Default',
+    match: { platform: 'android' },
+    defaults: { preset: 'medium' },
+  },
   { id: 'Desktop', extends: 'Default' },
   { id: 'Mac', extends: 'Desktop', match: { platform: 'macos' } },
   { id: 'Windows', extends: 'Desktop', match: { platform: 'windows' } },
@@ -807,6 +812,9 @@ export function projectEngineStartup(
 } {
   const settings = plan.settings;
   const rendering = settings.rendering;
+  const effectivePipelineCapacity =
+    settings.execution?.renderPipelineCapacity ??
+    plan.rendering.profile.quality?.renderPipelineCapacity;
   return {
     ...options,
     startup: plan,
@@ -828,12 +836,12 @@ export function projectEngineStartup(
       : {
           execution: {
             ...options.execution,
-            ...(settings.execution?.renderPipelineCapacity === undefined
+            ...(effectivePipelineCapacity === undefined
               ? {}
               : {
                   diagnostics: {
                     ...options.execution.diagnostics,
-                    renderPipelineCapacity: settings.execution.renderPipelineCapacity,
+                    renderPipelineCapacity: effectivePipelineCapacity,
                   },
                 }),
             ...(settings.execution?.workers === undefined

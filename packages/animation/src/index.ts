@@ -1,9 +1,9 @@
 /**
- * Animation graphs, players, and stable Transform targets.
+ * Animation clips, players, rigs, blending, retargeting, root motion, IK, and stable Transform targets.
  *
  * AI consumers should collect explicit entities, call
- * {@link bindAnimationTargets} once, then configure the existing
- * {@link AnimationPlayer} directly or through {@link defineAnimationGraph}.
+ * {@link bindAnimationTargets} once, then drive {@link AnimationPlayer} or
+ * {@link bindRig} directly from game code.
  * Binding failures expose stable `code`, `hint`, and `detail` fields.
  *
  * @see ../README.md
@@ -31,16 +31,6 @@ export {
 } from './animation-lod';
 export { defineAnimationMask } from './animation-mask';
 export { AnimationPlayer } from './animation-player';
-export {
-  type AnimationStateCondition,
-  type AnimationStateDefinition,
-  type AnimationStateInputs,
-  type AnimationStates,
-  type AnimationStatesDefinition,
-  type AnimationStatesError,
-  type AnimationStateTransition,
-  defineAnimationStates,
-} from './animation-states';
 /** Stable target identity, explicit ownership, and atomic batch binding. */
 export {
   AnimatedBy,
@@ -49,7 +39,7 @@ export {
   type BindAnimationTargetsErrorCode,
   bindAnimationTargets,
 } from './animation-target';
-export { animationClipContribution, animationGraphContribution } from './assets/animation-decoder';
+export { animationClipContribution } from './assets/animation-decoder';
 export * from './blend-space';
 export {
   AnimationBindingError,
@@ -62,21 +52,12 @@ export {
   type AnimationPlaybackErrorCode,
   type AnimationPlaybackFailure,
 } from './errors';
-/** Build the existing graph-to-player slot path; this is not an animation FSM. */
-export {
-  type AnimationGraphNodeRef,
-  animationGraphNodeChildren,
-  defineAnimationGraph,
-} from './graph/define-animation-graph';
-export { describeAnimationGraph } from './graph/describe-animation-graph';
-export { serializeAnimationGraph } from './graph/serialize-animation-graph';
 export { physicsGroundQuery } from './ground-query';
 export { createIKSolver, type IKOptions, type IKResult, type IKSolver } from './ik';
 export type { IKJointLimit } from './ik-limits';
 export type { AnimationPlaybackOptions } from './plugin';
 export { animationPlugin } from './plugin';
 export type { Pose } from './pose';
-export { bindComponentProperty, bindObjectProperty } from './property-binding';
 export {
   type AnimationAssetErrorCode,
   type AnimationAssetErrorDetail,
@@ -103,9 +84,9 @@ export type { RigPlayOptions, RigStopOptions } from './rig-control';
 export type { RigGroundQuery } from './rig-feet';
 export type { RigGroupDefinition } from './rig-groups';
 export { AnimationRootMotion } from './root-motion';
+export { sampleChannel, sampleChannelAt } from './sample-channel';
 export * from './system-order';
 export * from './systems/advance-animation-player';
-export { evaluateAnimationGraph } from './systems/evaluate-animation-graph';
 /** Derive or validate the canonical 32-lowercase-hex animation target wire. */
 export { deriveAnimationTargetId, isAnimationTargetId } from './target-id';
 export { type AnimationTimelineEvent, drainAnimationEvents } from './timeline';

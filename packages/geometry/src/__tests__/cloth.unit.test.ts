@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { bakeClothSurface, clothNodeFrame } from '../cloth';
+import { bakeClothSurface, clothAssetContribution, clothNodeFrame } from '../cloth';
 import { createMeshBuilder } from '../mesh-builder';
 
 const guid = '019fb265-1819-7000-8000-00000000c107';
@@ -101,6 +101,75 @@ describe('cloth surface binding', () => {
       }).ok,
     ).toBe(false);
   });
+  it('bakes a non-planar shell when display vertices sit on the control triangles', () => {
+    const shellRest = [0, 0, 0, 1, 0, 0, 0, 1, 0.4, 0, 0, 1];
+    const shellFaces = [0, 1, 2, 0, 2, 3];
+    const shellMesh = createMeshBuilder({
+      attributes: {
+        position: Float32Array.from(shellRest),
+        normal: Float32Array.of(0, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0),
+        tangent: Float32Array.of(1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1),
+        uv: Float32Array.of(0, 0, 1, 0, 0, 1, 1, 1),
+      },
+      indices: Uint16Array.of(0, 1, 2, 0, 2, 3),
+    })
+      .build()
+      .unwrap();
+    expect(bakeClothSurface(guid, shellMesh, shellRest, shellFaces).ok).toBe(false);
+    const asset = bakeClothSurface(guid, shellMesh, shellRest, shellFaces, {
+      shell: true,
+      edges: [0, 1, 1, 2],
+      bendEdges: [0, 2],
+      physics: {
+        oriented: false,
+        surfaceRadius: 0.02,
+        contactSkin: 0.025,
+        additionalIterations: 4,
+      },
+    }).unwrap();
+    expect(asset.edges).toEqual([0, 1, 1, 2]);
+    expect(asset.bendEdges).toEqual([0, 2]);
+    expect(asset.physics?.oriented).toBe(false);
+    expect(asset.bindings.length).toBe(40);
+  });
+
+  it('binds a display vertex to the nearest control triangle and keeps the signed distance', () => {
+    const elevated = createMeshBuilder({
+      attributes: {
+        position: Float32Array.of(0.5, 0.25, 0.04, 2, 0, 0, 0, 1, 0),
+        normal: Float32Array.of(0, 0, 1, 0, 0, 1, 0, 0, 1),
+        tangent: Float32Array.of(1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1),
+        uv: Float32Array.of(0.25, 0.25, 1, 0, 0, 1),
+      },
+      indices: Uint16Array.of(0, 1, 2),
+    })
+      .build()
+      .unwrap();
+    const asset = bakeClothSurface(guid, elevated, rest, faces, { nearest: true }).unwrap();
+    expect(asset.bindings[0]).toBe(0);
+    expect(asset.bindings[1]).toBeCloseTo(0.25);
+    expect(asset.bindings[2]).toBeCloseTo(0.25);
+    expect(asset.bindings[3]).toBeCloseTo(0.04);
+    expect(asset.bindings[6]).toBeCloseTo(1.04);
+    const far = createMeshBuilder({
+      attributes: {
+        position: Float32Array.of(0.5, 0.25, 0.4, 2, 0, 0, 0, 1, 0),
+        normal: Float32Array.of(0, 0, 1, 0, 0, 1, 0, 0, 1),
+        tangent: Float32Array.of(1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1),
+        uv: Float32Array.of(0.25, 0.25, 1, 0, 0, 1),
+      },
+      indices: Uint16Array.of(0, 1, 2),
+    })
+      .build()
+      .unwrap();
+    expect(bakeClothSurface(guid, far, rest, faces, { nearest: true }).ok).toBe(false);
+    expect(
+      bakeClothSurface(guid, far, rest, faces, { nearest: true, nearestMaxDistance: 0.5 }).ok,
+    ).toBe(true);
+    expect(
+      bakeClothSurface(guid, elevated, rest, faces, { nearest: true, nearestMaxDistance: 0 }).ok,
+    ).toBe(false);
+  });
 
   it('binds a fine 32-bit display mesh whose vertices lie on control edges', () => {
     const nu = 65;
@@ -140,5 +209,87 @@ describe('cloth surface binding', () => {
     expect(
       bakeClothSurface(guid, display, fine, triangles, { physics: { arealDensity: 0 } }).ok,
     ).toBe(false);
+  });
+
+  it('bakes and validates UE-style multi-influence bindings (up to 5 nearest triangles)', async () => {
+    const ctrlRest = [0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 1, 0, 1, 1, 0, 2, 1, 0];
+    const ctrlFaces = [0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4];
+    const display = createMeshBuilder({
+      attributes: {
+        position: Float32Array.of(0.95, 0.5, 0.02, 1.05, 0.5, 0.02, 0.5, 0.5, 0.02),
+        normal: Float32Array.of(0, 0, 1, 0, 0, 1, 0, 0, 1),
+        tangent: Float32Array.of(1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1),
+        uv: Float32Array.of(0.45, 0.5, 0.55, 0.5, 0.25, 0.5),
+      },
+      indices: Uint16Array.of(0, 1, 2),
+    })
+      .build()
+      .unwrap();
+    expect(bakeClothSurface(guid, display, ctrlRest, ctrlFaces, { influences: 5 }).ok).toBe(false);
+    expect(
+      bakeClothSurface(guid, display, ctrlRest, ctrlFaces, { nearest: true, influences: 6 }).ok,
+    ).toBe(false);
+    expect(
+      bakeClothSurface(guid, display, ctrlRest, ctrlFaces, {
+        nearest: true,
+        influences: 4,
+        influenceRadius: 0,
+      }).ok,
+    ).toBe(false);
+    const baked = bakeClothSurface(guid, display, ctrlRest, ctrlFaces, {
+      shell: true,
+      nearest: true,
+      influences: 4,
+    }).unwrap();
+    expect(baked.influencesPerVertex).toBe(4);
+    expect(baked.bindings.length).toBe(3 * 4 * 10);
+    expect(baked.bindingWeights?.length).toBe(3 * 4);
+    // Per-vertex weights sum to 1 and remain non-negative.
+    for (let v = 0; v < 3; v++) {
+      let sum = 0;
+      for (let j = 0; j < 4; j++) {
+        const w = baked.bindingWeights?.[v * 4 + j] ?? -1;
+        expect(w).toBeGreaterThanOrEqual(0);
+        sum += w;
+      }
+      expect(sum).toBeCloseTo(1, 6);
+    }
+    // Decoder accepts the baked multi-influence asset and rejects tampered weight tables.
+    const decode = (payload: unknown) =>
+      clothAssetContribution.decoder.decode({
+        envelope: { guid, payload } as never,
+      } as never);
+    expect((await decode(baked)).ok).toBe(true);
+    expect((await decode({ ...baked, bindingWeights: undefined })).ok).toBe(false);
+    expect((await decode({ ...baked, bindingWeights: baked.bindingWeights?.slice(1) })).ok).toBe(
+      false,
+    );
+    expect((await decode({ ...baked, influencesPerVertex: 6 })).ok).toBe(false);
+  });
+
+  it('supports one-switch proxy: true binding with curved shells and optional tuning', () => {
+    const ctrlRest = [0, 0, 0, 1, 0, 0.2, 0, 1, 0, 1, 1, 0.2];
+    const ctrlFaces = [0, 1, 3, 0, 3, 2];
+    const display = createMeshBuilder({
+      attributes: {
+        position: Float32Array.of(0.5, 0.5, 0.14, 0.25, 0.5, 0.08, 0.75, 0.5, 0.18),
+        normal: Float32Array.of(0, 0, 1, 0, 0, 1, 0, 0, 1),
+        tangent: Float32Array.of(1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1),
+        uv: Float32Array.of(0.5, 0.5, 0.25, 0.5, 0.75, 0.5),
+      },
+      indices: Uint16Array.of(0, 1, 2),
+    })
+      .build()
+      .unwrap();
+    const autoProxy = bakeClothSurface(guid, display, ctrlRest, ctrlFaces, {
+      proxy: true,
+    }).unwrap();
+    expect(autoProxy.influencesPerVertex).toBe(5);
+    expect(autoProxy.bindingWeights?.length).toBe(3 * 5);
+    const tuned = bakeClothSurface(guid, display, ctrlRest, ctrlFaces, {
+      proxy: { influences: 2, maxDistance: 0.5 },
+    }).unwrap();
+    expect(tuned.influencesPerVertex).toBe(2);
+    expect(tuned.bindingWeights?.length).toBe(3 * 2);
   });
 });

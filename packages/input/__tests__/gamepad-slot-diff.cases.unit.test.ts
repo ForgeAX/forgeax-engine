@@ -32,37 +32,9 @@ import type {
   Capabilities,
   GamepadSlotSample,
   PointerPhaseEvent,
-  VirtualJoystickConfig,
 } from '../src/input-snapshot';
 import { createInputSnapshot, type InputBackend, InputFrameStartScan, type InputSnapshot, type PointerType, snapshotFromSample } from '../src/index';
 import { diffGamepadFrame, type RawGamepadStub } from '../src/gamepad-frame';
-import {
-  deriveVirtualAxes,
-  handleVirtualJoystickUnbind,
-  type BindState,
-} from '../src/virtual-joystick';
-import {
-  deriveActionStates,
-  getAxis,
-  getVector,
-  type ActionConfig,
-  type ActionState,
-  type GetVectorOptions,
-} from '../src/action-state';
-import {
-  createRecognizerState,
-  DOUBLE_TAP_DISTANCE,
-  DOUBLE_TAP_INTERVAL_MS,
-  type GestureEvent,
-  type GestureState,
-  LONG_PRESS_DURATION_MS,
-  LONG_PRESS_SLOP,
-  processGestureFrame,
-  type RecognizerPointer,
-  type RecognizerState,
-  SWIPE_VELOCITY_THRESHOLD,
-  SWIPE_WINDOW_MS,
-} from '../src/gesture-recognizer';
 
 /**
  * Build a standard-layout GamepadSlotSample for test injection.
@@ -148,8 +120,8 @@ function fixtureBackend(initial: {
   } as InputBackend & { sampleCalls: number };
 }
 
-void [DOUBLE_TAP_DISTANCE, DOUBLE_TAP_INTERVAL_MS, INPUT_BACKEND_KEY, INPUT_SNAPSHOT_RESOURCE_KEY, InputFrameStartScan, LONG_PRESS_DURATION_MS, LONG_PRESS_SLOP, SWIPE_VELOCITY_THRESHOLD, SWIPE_WINDOW_MS, Update, World, attachBrowserInputBackend, buildGamepadSlot, buildGuidFromVidPid, coercePointerType, createInputSnapshot, createRecognizerState, deriveActionStates, deriveVirtualAxes, describe, diffGamepadFrame, expect, extractGuidFromGamepadId, fileURLToPath, fixtureBackend, getAxis, getVector, handleVirtualJoystickUnbind, it, parseControllerDb, platformFromUserAgent, processGestureFrame, readFileSync, selectBestMappingEntry, snapshotFromSample];
-type __MergedKeep = ActionConfig | ActionState | BindState | Capabilities | FakeListenerStore | GamepadSlotSample | GestureEvent | GestureState | GetVectorOptions | InputBackend | InputSnapshot | MappingTokens | PointerPhaseEvent | PointerType | RawGamepadStub | RecognizerPointer | RecognizerState | VirtualJoystickConfig;
+void [INPUT_BACKEND_KEY, INPUT_SNAPSHOT_RESOURCE_KEY, InputFrameStartScan, Update, World, attachBrowserInputBackend, buildGamepadSlot, buildGuidFromVidPid, coercePointerType, createInputSnapshot, describe, diffGamepadFrame, expect, extractGuidFromGamepadId, fileURLToPath, fixtureBackend, it, parseControllerDb, platformFromUserAgent, readFileSync, selectBestMappingEntry, snapshotFromSample];
+type __MergedKeep = Capabilities | FakeListenerStore | GamepadSlotSample | InputBackend | InputSnapshot | MappingTokens | PointerPhaseEvent | PointerType | RawGamepadStub;
 
 // Split source block: M1 gamepad slot diff.
 {

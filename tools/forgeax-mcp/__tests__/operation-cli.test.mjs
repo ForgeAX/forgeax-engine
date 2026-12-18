@@ -54,6 +54,8 @@ try {
     ['engine.asset.inspect', { projectId: 'names', targetId: 'absent', guid: inspect.value.assets[0].guid }],
     ['engine.scene.tree.get', { targetId: 'absent', targetGeneration: 1 }],
     ['engine.entity.inspect', { targetId: 'absent', targetGeneration: 1, entityId: 'absent' }],
+    ['engine.history.evidence.resolve', { operationId: '0000000000000-00000000-0000-0000-0000-000000000000' }],
+    ['engine.history.compare', { before: '0000000000000-00000000-0000-0000-0000-000000000000', after: '0000000000000-00000000-0000-0000-0000-000000000001' }],
   ];
   assert.deepEqual(listed.map(tool => tool.name).sort(), queries.map(([id]) => operationMcpName(id)).sort());
   const results = [];
@@ -76,6 +78,16 @@ try {
     } else if (id === 'view.workspace.pack.reveal') {
       assert.equal(command.value.code, 'view-page-unavailable');
       assert.equal(mcp.error.code, command.value.code);
+    } else if (id === 'engine.history.evidence.resolve') {
+      assert.equal(command.ok, true, JSON.stringify(command));
+      assert.equal(mcp.ok, true, JSON.stringify(mcp));
+      assert.equal(command.value.status, 'unavailable');
+      assert.equal(mcp.value.status, 'unavailable');
+    } else if (id === 'engine.history.compare') {
+      assert.equal(command.ok, true, JSON.stringify(command));
+      assert.equal(mcp.ok, true, JSON.stringify(mcp));
+      assert.equal(command.value.matchedInputs, false);
+      assert.equal(mcp.value.matchedInputs, false);
     } else {
       assert.equal(command.ok, false, JSON.stringify(command));
       assert.match(JSON.stringify(command.error), /engine-workspace-(target|project)-mismatch/);

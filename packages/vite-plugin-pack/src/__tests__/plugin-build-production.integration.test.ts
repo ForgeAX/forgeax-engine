@@ -523,11 +523,17 @@ export default definePack({
         execution: 'cooked',
         refs: [samplerGuid],
       });
-      const packageAsset = emitted.find((asset) =>
-        asset.fileName?.endsWith(`${packageId}.runtime-pack.json`),
+      const packageAsset = emitted.find(
+        (asset) =>
+          asset.fileName !== undefined &&
+          new RegExp(`^assets/${packageId}\\.[0-9a-f]{16}\\.runtime-pack\\.json$`).test(
+            asset.fileName,
+          ),
       );
       expect(packageAsset).toBeDefined();
       if (packageAsset === undefined) throw new Error('expected the direct Pack output');
+      expect(particle?.packageUrl).toBe(`/preview/assets/${packageAsset.fileName}-hash`);
+      expect(particle?.publication?.current?.packageUrl).toBe(particle?.packageUrl);
       const pack = JSON.parse(
         typeof packageAsset.source === 'string'
           ? packageAsset.source
@@ -551,6 +557,92 @@ export default definePack({
           String(asset.fileName ?? asset.name).includes(`${particleGuid}/program.bin`),
         ),
       ).toBe(true);
+    } finally {
+      process.chdir(previousCwd);
+    }
+  });
+
+  it('content-hashes runtime Pack URLs across builds while preserving unchanged Pack URLs', async () => {
+    const project = await scratch.make('forgeax-pack-url-hash-');
+    const assetsDir = resolve(project, 'assets');
+    await mkdir(assetsDir, { recursive: true });
+    const scenePackageId = '01950000-0000-7000-8000-000000000101';
+    const stablePackageId = '01950000-0000-7000-8000-000000000102';
+    const writeScenePack = (magFilter: 'linear' | 'nearest') =>
+      writeFile(
+        resolve(assetsDir, 'scene.pack.json'),
+        JSON.stringify(
+          directPackFixture(scenePackageId, {
+            'sampler/main': {
+              kind: 'sampler',
+              payload: { kind: 'sampler', magFilter },
+              refs: [],
+            },
+          }),
+        ),
+      );
+    await writeScenePack('linear');
+    await writeFile(
+      resolve(assetsDir, 'stable.pack.json'),
+      JSON.stringify(
+        directPackFixture(stablePackageId, {
+          'sampler/stable': {
+            kind: 'sampler',
+            payload: { kind: 'sampler', magFilter: 'linear' },
+            refs: [],
+          },
+        }),
+      ),
+    );
+
+    const buildOnce = async () => {
+      const emitted: Array<{ fileName?: string; name?: string; source: string | Uint8Array }> = [];
+      const plugin = pluginPack({ roots: [assetsDir] });
+      const ctx = {
+        emitFile: (file: { fileName?: string; name?: string; source: string | Uint8Array }) => {
+          emitted.push(file);
+          return file.fileName ?? file.name ?? 'asset';
+        },
+        getFileName: (ref: string) => ref,
+      };
+      await (plugin.buildStart as () => Promise<void>).call(ctx);
+      await (plugin.generateBundle as () => Promise<void>).call(ctx);
+      await (plugin.closeBundle as () => Promise<void>).call(ctx);
+      return { emitted, catalog: bundleCatalog(emitted) };
+    };
+
+    const previousCwd = process.cwd();
+    process.chdir(project);
+    try {
+      const first = await buildOnce();
+      const repeat = await buildOnce();
+      const firstScene = first.catalog.find((entry) => entry.packageId === scenePackageId);
+      const repeatScene = repeat.catalog.find((entry) => entry.packageId === scenePackageId);
+      const firstStable = first.catalog.find((entry) => entry.packageId === stablePackageId);
+      const repeatStable = repeat.catalog.find((entry) => entry.packageId === stablePackageId);
+
+      expect(firstScene?.packageUrl).toMatch(
+        new RegExp(`^/assets/${scenePackageId}\\.[0-9a-f]{16}\\.runtime-pack\\.json$`),
+      );
+      expect(firstScene?.publication?.current?.packageUrl).toBe(firstScene?.packageUrl);
+      expect(repeatScene?.packageUrl).toBe(firstScene?.packageUrl);
+      expect(repeatStable?.packageUrl).toBe(firstStable?.packageUrl);
+
+      await writeScenePack('nearest');
+      const updated = await buildOnce();
+      const updatedScene = updated.catalog.find((entry) => entry.packageId === scenePackageId);
+      const updatedStable = updated.catalog.find((entry) => entry.packageId === stablePackageId);
+
+      expect(updatedScene?.packageUrl).toMatch(
+        new RegExp(`^/assets/${scenePackageId}\\.[0-9a-f]{16}\\.runtime-pack\\.json$`),
+      );
+      expect(updatedScene?.packageUrl).not.toBe(firstScene?.packageUrl);
+      expect(updatedScene?.publication?.current?.packageUrl).toBe(updatedScene?.packageUrl);
+      expect(updatedStable?.packageUrl).toBe(firstStable?.packageUrl);
+      for (const entry of updated.catalog) {
+        const expectedFile = entry.packageUrl.replace(/^\//, '');
+        expect(updated.emitted.some((asset) => asset.fileName === expectedFile)).toBe(true);
+      }
     } finally {
       process.chdir(previousCwd);
     }

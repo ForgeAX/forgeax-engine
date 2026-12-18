@@ -23,8 +23,8 @@ publication.
 | Step | Input | Stable result | Next coordinate |
 |:--|:--|:--|:--|
 | Capture | one bounded frame | `EncodedTape` (`TapeArtifact`: `byteLength`, `chunks(n)`, lazy `digest`/`bytes`) | stream it with `uploadTape`, or keep digest and bytes |
-| Decode | `.rhitape` bytes | `V7Tape` or `tape-*` error | `buildFrameModel(tape)` |
-| Project | `V7Tape` | JSON-safe `FrameModel` arrays | choose `works[n].workIndex` |
+| Decode | `.rhitape` bytes | `Tape` or `tape-invalid` error | `buildFrameModel(tape)` |
+| Project | `Tape` | JSON-safe `FrameModel` arrays | choose `works[n].workIndex` |
 | Inspect | same tape + fresh `ReplaySession` | pipeline, bindings, resources, or error | pass `workIndex` to panels |
 | Readback | `resourceId` + optional subresource | typed pixels or `readback-*` error | display with provenance |
 | Preview | selected raster shader facts | viewer-private `preview` or `preview-*` | never write canonical facts |
@@ -277,21 +277,18 @@ bound when an omitted resource turns out to matter.
 832 MiB frame in local headless Chromium and records renderer/GPU/driver memory
 and per-stage time for the upload path.
 
-## v7 tape rules
+## Tape format rules
 
-The decoder accepts only the current single-file format:
+The decoder accepts only the current single-file binary format (no protocol versioning or backwards-compatibility shims):
 
-- the magic is `RHITAPE` and `formatVersion` is `7`;
-- the JSON envelope is canonical and the digest covers the canonical payload;
-- typed arrays, handle references, blob references, and lifecycle transitions
+- the 15-byte preamble is `"RHITAPE"` (7 B) + `u32 LE` JSON index length + `u32 LE` blob payload length;
+- the JSON envelope is canonical and blob digests cover the stored payload bytes;
+- typed arrays, handle references, blob references, seed tags (`'omitted' | 'written'`), and lifecycle transitions
   are validated at the boundary;
-- all referenced resources must have a valid create/dispose history;
-- versions 2 through 6 are rejected explicitly, even when their payload looks
-  compatible with v7.
+- all referenced resources must have a valid create/dispose history.
 
-Invalid cardinality, non-canonical JSON, digest mismatch, unknown event data,
-or an invalid lifecycle transition returns a closed protocol error before
-replay starts.
+Invalid preamble, cardinality, non-canonical JSON, digest mismatch, unknown event data,
+or an invalid lifecycle transition returns `tape-invalid` before replay starts.
 
 `header.rhiCaps` records the presentation surface as `canvasFormat` plus
 `canvasColorSpace: 'srgb' | 'display-p3'`. Both are taken from the context's
@@ -594,7 +591,6 @@ The public operation boundary uses `RhiDebugError`. Consumers should narrow
 function explain(error: RhiDebugError): string {
   switch (error.code) {
     case 'tape-invalid':
-    case 'tape-version-unsupported':
     case 'replay-capability-mismatch':
     case 'replay-event-failed':
     case 'replay-position-invalid':
@@ -614,7 +610,6 @@ fields; they are not substitutes for the discriminant.
 
 | Code | Detail to inspect | Recovery action |
 |:--|:--|:--|
-| `tape-version-unsupported` | found and expected versions | capture or decode a v7 tape |
 | `tape-invalid` | decode/validate stage and event | obtain complete canonical bytes |
 | `replay-capability-mismatch` | replay cause | use a fresh device with recorded capabilities |
 | `replay-event-failed` | event index, kind, stage, cause | inspect that event; later work is invalid |
@@ -649,7 +644,7 @@ classify failures with `startsWith`, regex, or free-form message parsing.
 
 ### Native Rust `.rhitape` v7 capture (`NativeRenderKernel.captureRhiFrame`)
 
-- **Entrypoint & options** (`packages/render-kernel/src/desktop/core.ts`): `NativeRenderKernel.captureRhiFrame(options)` arms capture on the dedicated Rust `wgpu` render thread and resolves once the target frame(s) complete submission. Omit `outputPath` to receive `{ kind: 'bytes', digest, bytes }`, or pass `{ outputPath }` to stream `{ kind: 'rhi-tape', digest, path, bytes }` atomically from the native worker without copying raw tape bytes into JS. `maxResourceBytes` (default 64 MiB) and `byteBudget` (default 256 MiB) bound pre-capture resource snapshots; oversized live resources are listed in `unseededResources` (`omitted: true`) and start replay at zero.
+- **Entrypoint & options** (`packages/render-kernel/src/desktop/core.ts`): `NativeRenderKernel.captureRhiFrame(options)` arms capture on the dedicated Rust `wgpu` render thread and resolves once the target frame(s) complete submission. Omit `outputPath` to receive `{ kind: 'bytes', digest, bytes }`, or pass `{ outputPath }` to stream `{ kind: 'rhi-tape', digest, path, bytes }` atomically from the native worker without copying raw tape bytes into JS. Snapshots use a two-phase Read-Before-Write (RBW) strategy (Smallest-First pre-frame capture for GPU-writable resources, post-frame pruning of unreferenced and write-before-read targets, and deferred post-frame readback of referenced read-only static assets). `maxResourceBytes` (default 128 MiB) and `byteBudget` (default 2 GiB) bound retained resource snapshots; oversized or over-budget resources are listed in `unseededResources` (`omitted: true`) and start replay at zero.
 - **Two-phase C-ABI**: Shared across Node-API (`@forgeax/engine-render-kernel/native`) and standalone V8 Host (`@forgeax/engine-render-kernel/native-cabi`) via `kernel_arm_rhi_capture` and `kernel_take_rhi_capture` (`forgeax_kernel_arm_rhi_capture` / `forgeax_kernel_take_rhi_capture`), avoiding render-thread/JS deadlocks.
 - **Feature gating & zero WASM/release overhead**: `forgeax-rhi-tape-recorder` is gated with `#![cfg(not(target_arch = "wasm32"))]` (`+0` WASM bytes). `forgeax-render-kernel-wgpu/rhi-debug` (`dep:forgeax-rhi-tape-recorder` + `wgpu/trace`) is enabled in `forgeax-native-runtime`'s `default` dev/desktop feature set and omitted from `c-abi-only` static release builds for zero release overhead.
 - **Compiled verification**: Exercised end-to-end (including HWRT `BLAS`/`TLAS` capture and `forgeax rhi` `rhi.summary` / `rhi.inspect` / `rhi.read` / `rhi.timing` operations) in `packages/render-kernel/src/__tests__/native-rhi-capture.unit.test.ts` and `packages/devkit/src/__tests__/rhi-debug-native-capture.integration.test.ts`.
@@ -659,9 +654,9 @@ The core root and `./browser` entries stay free of Node filesystem APIs, Vite, P
 ## Validation
 
 ```bash
-FORGEAX_SKIP_HARNESS_SYNC=1 pnpm exec tsc -b packages/rhi-debug/tsconfig.json --pretty false
-FORGEAX_SKIP_HARNESS_SYNC=1 pnpm --filter @forgeax/engine-rhi-debug exec vitest run --config vitest.config.ts src/__tests__
-FORGEAX_SKIP_HARNESS_SYNC=1 pnpm --filter @forgeax/engine-rhi-debug build
+pnpm exec tsc -b packages/rhi-debug/tsconfig.json --pretty false
+pnpm --filter @forgeax/engine-rhi-debug exec vitest run --config vitest.config.ts src/__tests__
+pnpm --filter @forgeax/engine-rhi-debug build
 ```
 
 Browser and Dawn gates belong to the host and application packages. They must

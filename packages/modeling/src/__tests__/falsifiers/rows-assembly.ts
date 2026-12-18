@@ -191,19 +191,6 @@ function arm() {
   return r;
 }
 
-const raise = (span: readonly [number, number]) => ({
-  id: 'raise',
-  from: { shoulder: 0 },
-  to: { shoulder: 90 },
-  beat: { span, anticipate: 0.1 },
-});
-const bend = (span: readonly [number, number]) => ({
-  id: 'bend',
-  from: { elbow: 0 },
-  to: { elbow: 60 },
-  beat: { span, overshoot: 0.05 },
-});
-
 /** A hinged arm beside a wall, with a UV projection so it can export a clip. */
 function hinged() {
   const m = model();
@@ -471,21 +458,40 @@ export const ASSEMBLY_ROWS: readonly FalsifierRow[] = [
     check: 'Rig.motionReport',
     pass: () => {
       const r = arm();
-      const c = must(r.choreograph({ phases: [raise([0, 1]), bend([1.5, 2.5])], duration: 3 }));
+      const path = {
+        keys: [
+          { u: 0, pose: { shoulder: 0, elbow: 0 } },
+          { u: 1 / 3, pose: { shoulder: 60, elbow: 0 } },
+          { u: 1.5 / 3, pose: { shoulder: 60, elbow: 0 } },
+          { u: 2.5 / 3, pose: { shoulder: 60, elbow: 45 } },
+          { u: 1, pose: { shoulder: 60, elbow: 45 } },
+        ],
+      };
       const m = must(
-        r.motionReport(c.path, {
+        r.motionReport(path, {
           groups: { arm: ['shoulder'], hand: ['elbow'] },
           duration: 3,
-          readPoints: c.readPoints,
+          readPoints: [
+            { phase: 'raise', at: 1 },
+            { phase: 'bend', at: 2.5 },
+          ],
         }),
       );
       return { pass: m.issues.length === 0, codes: m.issues.map((i) => i.code) };
     },
     fail: () => {
       const r = arm();
-      const c = must(r.choreograph({ phases: [raise([0, 1]), bend([0.5, 2])], duration: 3 }));
+      const path = {
+        keys: [
+          { u: 0, pose: { shoulder: 0, elbow: 0 } },
+          { u: 0.5 / 3, pose: { shoulder: 30, elbow: 0 } },
+          { u: 1 / 3, pose: { shoulder: 60, elbow: 15 } },
+          { u: 2 / 3, pose: { shoulder: 60, elbow: 45 } },
+          { u: 1, pose: { shoulder: 60, elbow: 45 } },
+        ],
+      };
       const m = must(
-        r.motionReport(c.path, { groups: { arm: ['shoulder'], hand: ['elbow'] }, duration: 3 }),
+        r.motionReport(path, { groups: { arm: ['shoulder'], hand: ['elbow'] }, duration: 3 }),
       );
       return { pass: m.issues.length === 0, codes: m.issues.map((i) => i.code) };
     },

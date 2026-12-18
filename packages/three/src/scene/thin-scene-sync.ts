@@ -1,212 +1,391 @@
-/**
- * ThinThreeSceneSync (Stage 3 · Unified Single-Path Scene & Slab Sync).
- *
- * Replaces multi-branch `*Fast / *Steady / *Parity` scene walkers and JS frustum culling:
- * - Binds `Object3D.matrixWorld.elements` directly onto `SceneSlabSet.globalTransforms` (zero copy).
- * - Detaches cleanly on object removal (restores a detached `Float32Array(16)` copy).
- * - Supports explicit static subtree freeze (0 per-frame walk on frozen subtrees).
- * - Delegates 100% of frustum / shadow culling to Rust `cull.rs` (zero JS frustum code).
- */
+import * as RK from '@forgeax/engine-render-kernel';
+import type { RenderItem } from 'three/src/renderers/common/Renderer.js';
+import * as THREE from 'three/src/Three.Core.js';
+import type * as AB from '../assets/thin-asset-bridge.js';
+import { invalid, unsupported } from '../errors.js';
+import { filteredEnvironmentSource } from '../webgl-environment.js';
+import * as SC from './static-contract.js';
 
-import {
-  INVALID_SLAB_SLOT,
-  type SceneSlabSet,
-  type SlabTransformFlushTarget,
+export type {
+  RetainedSceneSyncStats as ThinSceneSyncStats,
+  RetainedSlabObjectLike as ThreeObject3DLike,
 } from '@forgeax/engine-render-kernel';
 
-export interface ThreeMatrix4Like {
-  elements: Float32Array | number[];
-}
+type Obj = THREE.Object3D;
+type Mat = THREE.Material;
+type Geo = THREE.BufferGeometry;
+type DirL = THREE.DirectionalLight;
 
-export interface ThreeObject3DLike {
-  readonly id: number;
-  visible: boolean;
-  readonly children: readonly ThreeObject3DLike[];
-  readonly matrixWorld: ThreeMatrix4Like;
-  readonly isMesh?: boolean;
-  readonly isInstancedMesh?: boolean;
-  readonly isSkinnedMesh?: boolean;
-  readonly isSprite?: boolean;
-  readonly isLine?: boolean;
-  readonly geometry?: unknown;
-  readonly material?: unknown;
-  readonly userData?: Record<string, unknown>;
-}
+type RectLight = Obj & {
+  isRectAreaLight?: boolean;
+  color: THREE.Color;
+  intensity: number;
+  width: number;
+  height: number;
+};
 
-export interface ThinRenderableRecord {
-  readonly objectId: number;
-  readonly slabSlot: number;
-  readonly slabView: Float32Array;
-  readonly kind: 'mesh' | 'instanced' | 'skinned' | 'sprite' | 'line';
-  readonly object: ThreeObject3DLike;
-  visible: boolean;
-}
+export type CollectedThreeLights = {
+  ambient: THREE.AmbientLight[];
+  hemisphere: THREE.HemisphereLight[];
+  directional: DirL[];
+  point: THREE.PointLight[];
+  spot: THREE.SpotLight[];
+  rect: RectLight[];
+};
 
-export interface ThinSceneSyncStats {
-  visitedNodes: number;
-  skippedStaticSubtrees: number;
-  registeredRenderables: number;
-  flushedTransforms: number;
-}
+export const createCollectedThreeLights = (): CollectedThreeLights => ({
+  ambient: [],
+  hemisphere: [],
+  directional: [],
+  point: [],
+  spot: [],
+  rect: [],
+});
 
-function classifyRenderable(obj: ThreeObject3DLike): ThinRenderableRecord['kind'] | null {
-  if (obj.isSkinnedMesh) return 'skinned';
-  if (obj.isInstancedMesh) return 'instanced';
-  if (obj.isMesh) return 'mesh';
-  if (obj.isSprite) return 'sprite';
-  if (obj.isLine) return 'line';
-  return null;
-}
-
-function copyMat16(src: Float32Array | number[], dst: Float32Array): boolean {
-  let changed = false;
-  for (let i = 0; i < 16; i += 1) {
-    const v = src[i] ?? 0;
-    if (dst[i] !== v) {
-      dst[i] = v;
-      changed = true;
-    }
+const DEFAULT_SKELETON_UPDATE = THREE.Skeleton.prototype.update;
+const DEFAULT_OBJECT3D_UPDATE_MATRIX = THREE.Object3D.prototype.updateMatrix;
+const DEFAULT_OBJECT3D_UPDATE_MATRIX_WORLD = THREE.Object3D.prototype.updateMatrixWorld;
+const skelBoneVerCache = new WeakMap<
+  THREE.Skeleton,
+  {
+    vers: Int32Array;
+    snap: Float32Array;
+    valid: Uint8Array;
+    invs: readonly unknown[];
+    mats: Float32Array;
   }
-  return changed;
+>();
+
+function classifyLightNode(obj: Obj, out: CollectedThreeLights): boolean {
+  const rec = obj as unknown as Record<string, boolean | undefined>;
+  if (rec.isLight !== true) return false;
+  if (rec.isDirectionalLight) out.directional.push(obj as DirL);
+  else if (rec.isPointLight) out.point.push(obj as THREE.PointLight);
+  else if (rec.isSpotLight) out.spot.push(obj as THREE.SpotLight);
+  else if (rec.isHemisphereLight) out.hemisphere.push(obj as THREE.HemisphereLight);
+  else if (rec.isAmbientLight) out.ambient.push(obj as THREE.AmbientLight);
+  else if (rec.isRectAreaLight) out.rect.push(obj as RectLight);
+  else return false;
+  return true;
 }
 
-export class ThinThreeSceneSync {
-  private readonly slabs: SceneSlabSet;
-  private readonly records = new Map<number, ThinRenderableRecord>();
-  private readonly frozenRoots = new Set<number>();
-  private readonly seenThisFrame = new Set<number>();
-  private nextObjectId = 1;
-  private readonly threeIdToObjectId = new Map<number, number>();
-
-  constructor(slabs: SceneSlabSet) {
-    this.slabs = slabs;
+function updateThreeSkeletonFast(
+  skeleton: THREE.Skeleton,
+  getBoneWorldVer?: (bone: object) => number,
+): void {
+  if (skeleton.update !== DEFAULT_SKELETON_UPDATE || skeleton.boneMatrices === null) {
+    skeleton.update();
+    return;
   }
-
-  get renderableCount(): number {
-    return this.records.size;
+  const bones = skeleton.bones;
+  const inverses = skeleton.boneInverses;
+  const out = skeleton.boneMatrices;
+  const count = bones.length;
+  if (out.length < count * 16) {
+    skeleton.update();
+    return;
   }
-
-  /** Marks a subtree root as explicitly static so subsequent sync frames skip walking it completely. */
-  setStaticSubtree(root: ThreeObject3DLike, isStatic: boolean): void {
-    if (isStatic) {
-      this.frozenRoots.add(root.id);
+  let cache = skelBoneVerCache.get(skeleton);
+  if (!cache || cache.vers.length !== count || cache.invs !== inverses || cache.mats !== out) {
+    cache = {
+      vers: new Int32Array(count),
+      snap: new Float32Array(count * 12),
+      valid: new Uint8Array(count),
+      invs: inverses,
+      mats: out,
+    };
+    skelBoneVerCache.set(skeleton, cache);
+  }
+  let anyDirty = false;
+  for (let i = 0; i < count; i++) {
+    const inv = inverses[i];
+    if (!inv) continue;
+    const bone = bones[i];
+    const ver = getBoneWorldVer && bone ? getBoneWorldVer(bone) : 0;
+    if (ver !== 0) {
+      if (cache.vers[i] === ver) continue;
+      cache.vers[i] = ver;
+      cache.valid[i] = 0;
     } else {
-      this.frozenRoots.delete(root.id);
+      const boneElems = bone?.matrixWorld.elements ?? RK.IDENTITY_MAT4_F32;
+      if (RK.matchOrCaptureAffineBone12(cache.snap, cache.valid, i, boneElems)) continue;
+      cache.vers[i] = 0;
     }
+    anyDirty = true;
+    const boneElems = bone?.matrixWorld.elements ?? RK.IDENTITY_MAT4_F32;
+    RK.multiplyAffineOrFullMat4(out, i * 16, boneElems, 0, inv.elements, 0);
   }
+  if (anyDirty && skeleton.boneTexture !== null) skeleton.boneTexture.needsUpdate = true;
+}
 
-  /** Synchronizes a Three.js scene root into `SceneSlabSet` and flushes dirty transforms once. */
-  sync(
-    root: ThreeObject3DLike,
-    flushTarget: SlabTransformFlushTarget,
-    onUpsert?: (rec: ThinRenderableRecord) => void,
-    onRemove?: (objectId: number) => void,
-  ): ThinSceneSyncStats {
-    this.seenThisFrame.clear();
-    const stats: ThinSceneSyncStats = {
-      visitedNodes: 0,
-      skippedStaticSubtrees: 0,
-      registeredRenderables: this.records.size,
-      flushedTransforms: 0,
-    };
+export type ExtractCameraOptions = {
+  clearColor: THREE.Color;
+  clearAlpha: number;
+  toneMapping: THREE.ToneMapping;
+  toneMappingExposure: number;
+  isRenderTarget: boolean;
+} & Partial<{
+  clearColorOp: 'clear' | 'load' | undefined;
+  clearDepthOp: 'clear' | 'load' | undefined;
+  viewport: RK.Vec4Tuple | undefined;
+  scissor: RK.Vec4Tuple | undefined;
+  clippingPlane: RK.Vec4Tuple | undefined;
+  honorMaterialToneMapped: boolean | undefined;
+  outputColorSpace: 'srgb' | 'display-p3' | undefined;
+  premultipliedAlpha: boolean | undefined;
+  sampleCount: 1 | 4 | undefined;
+  ao: RK.KernelStandardCameraInput['ao'] | undefined;
+  bloom: RK.KernelStandardCameraInput['bloom'] | undefined;
+  fxaa: boolean | undefined;
+  outputEffects: RK.KernelStandardCameraInput['outputEffects'] | undefined;
+  motionBlur: RK.KernelStandardCameraInput['motionBlur'] | undefined;
+}>;
 
-    const walk = (node: ThreeObject3DLike, ancestorVisible: boolean): void => {
-      const effectiveVisible = ancestorVisible && node.visible;
-      // Fast-path: already-synced frozen static subtree does 0 traversal work.
-      if (this.frozenRoots.has(node.id) && this.hasRegisteredSubtree(node)) {
-        stats.skippedStaticSubtrees += 1;
-        this.markFrozenSubtreeSeen(node);
-        return;
+export function extractDirectCameraInput(
+  cam: THREE.Camera,
+  scene: Obj,
+  vpOut: Float32Array,
+  options: ExtractCameraOptions,
+): RK.KernelStandardCameraInput {
+  const backgroundColor =
+    scene instanceof THREE.Scene && scene.background instanceof THREE.Color
+      ? scene.background
+      : undefined;
+  return RK.buildKernelStandardCameraInput(cam as unknown as RK.GenericCameraExtractLike, vpOut, {
+    ...options,
+    backgroundColor,
+  });
+}
+
+export function extractDirectFogInput(scene: Obj): RK.KernelStandardFogInput | undefined {
+  return scene instanceof THREE.Scene ? RK.extractFogFromSceneRecord(scene.fog) : undefined;
+}
+
+const ENV_MAPPINGS = new Set<number>([
+  THREE.EquirectangularReflectionMapping,
+  THREE.EquirectangularRefractionMapping,
+  THREE.CubeReflectionMapping,
+  THREE.CubeRefractionMapping,
+  306,
+]);
+
+export function extractDirectBackgroundInfo(scene: Obj) {
+  const bg =
+    scene instanceof THREE.Scene && scene.background && !(scene.background instanceof THREE.Color)
+      ? (scene.background as THREE.Texture & { isTexture?: boolean; isCubeTexture?: boolean })
+      : undefined;
+  if (!bg?.isTexture) {
+    return { texture: undefined, isEnvironment: false, intensity: 1, blurriness: 0 };
+  }
+  const s = scene as THREE.Scene & { backgroundRotation?: THREE.Euler };
+  const texture = filteredEnvironmentSource(bg) ?? bg;
+  const isEnvironment = Boolean(
+    bg instanceof THREE.CubeTexture ||
+      bg.isCubeTexture ||
+      filteredEnvironmentSource(bg) ||
+      ENV_MAPPINGS.has(Number(bg.mapping)),
+  );
+  const intensity = Number.isFinite(s.backgroundIntensity) ? Math.max(0, s.backgroundIntensity) : 1;
+  const blurriness = Number.isFinite(s.backgroundBlurriness)
+    ? Math.max(0, Math.min(1, s.backgroundBlurriness))
+    : 0;
+  return {
+    texture,
+    isEnvironment,
+    intensity,
+    blurriness,
+    rotationRows: isEnvironment
+      ? RK.computeEulerEnvironmentRotation(s.backgroundRotation).rotationRows
+      : undefined,
+  };
+}
+
+export function extractDirectEnvironmentTexture(scene: Obj) {
+  if (!(scene instanceof THREE.Scene) || !scene.environment) {
+    return { texture: undefined, intensity: 0 };
+  }
+  const rot = RK.computeEulerEnvironmentRotation(
+    (scene as THREE.Scene & { environmentRotation?: THREE.Euler }).environmentRotation,
+  );
+  return {
+    texture: filteredEnvironmentSource(scene.environment) ?? scene.environment,
+    intensity: Number.isFinite(scene.environmentIntensity)
+      ? Math.max(0, scene.environmentIntensity)
+      : 1,
+    ...rot,
+  };
+}
+
+const envIrradianceCache = new WeakMap<
+  THREE.Texture,
+  { sky: readonly [number, number, number]; ground: readonly [number, number, number] }
+>();
+
+export function registerDirectEnvironmentIrradiance(
+  tex: THREE.Texture,
+  sky: readonly [number, number, number],
+  ground: readonly [number, number, number],
+): void {
+  envIrradianceCache.set(tex, { sky, ground });
+  const src = filteredEnvironmentSource(tex);
+  if (src) envIrradianceCache.set(src, { sky, ground });
+}
+
+export function extractDirectLighting(
+  col: CollectedThreeLights,
+  shadowsEnabled: boolean,
+  scene?: Obj,
+  _cameraWorld?: ArrayLike<number>,
+  skipEnv = false,
+  cameraMask?: number,
+  _lightIdMap?: ReadonlyMap<object, number>,
+  shadowMapType?: THREE.ShadowMapType,
+) {
+  const lights: RK.KernelStandardLightInput[] = [];
+  const state = { id: 1, slot: 0 };
+  const primaryShadowLight = RK.appendDirectionalLightInputs(
+    col.directional as unknown as readonly RK.GenericDirectionalLightLike[],
+    shadowsEnabled,
+    lights,
+    state,
+    cameraMask,
+    shadowMapType,
+  ) as DirL | undefined;
+  RK.appendPunctualAndRectLightInputs(
+    col.point as unknown as readonly RK.GenericPointLightLike[],
+    col.spot as unknown as readonly RK.GenericSpotLightLike[],
+    col.rect as unknown as readonly RK.GenericRectLightLike[],
+    shadowsEnabled,
+    lights,
+    state,
+    cameraMask,
+    (reason) =>
+      reason === 'mag'
+        ? invalid('SpotLight.map requires LinearFilter magnification').unwrap()
+        : unsupported('IESSpotLight.iesMap photometry maps are unsupported').unwrap(),
+  );
+  let envIrr:
+    | {
+        readonly sky: readonly [number, number, number];
+        readonly ground: readonly [number, number, number];
+        readonly intensity: number;
       }
+    | undefined;
+  if (!skipEnv && scene instanceof THREE.Scene && scene.environment) {
+    const srcTex = filteredEnvironmentSource(scene.environment);
+    const cached =
+      envIrradianceCache.get(scene.environment) ??
+      (srcTex ? envIrradianceCache.get(srcTex) : undefined);
+    const ei = Number.isFinite(scene.environmentIntensity)
+      ? Math.max(0, scene.environmentIntensity)
+      : 1;
+    if (cached && ei > 0) envIrr = { sky: cached.sky, ground: cached.ground, intensity: ei };
+  }
+  const skylight = RK.buildStandardSkylightInput(
+    col.ambient,
+    col.hemisphere as unknown as readonly RK.GenericHemisphereLightLike[],
+    envIrr,
+    cameraMask,
+  );
+  return { lights, skylight, primaryShadowLight };
+}
 
-      stats.visitedNodes += 1;
-      const kind = classifyRenderable(node);
-      if (kind !== null) {
-        let oid = this.threeIdToObjectId.get(node.id);
-        let rec = oid !== undefined ? this.records.get(oid) : undefined;
-        if (!rec) {
-          oid = this.nextObjectId++;
-          this.threeIdToObjectId.set(node.id, oid);
-          const slabSlot = this.slabs.allocTransformSlot(oid, INVALID_SLAB_SLOT);
-          const slabView = this.slabs.globalTransforms.view(slabSlot);
-          copyMat16(node.matrixWorld.elements, slabView);
-          // Bind Three.js `matrixWorld.elements` directly to stable slab memory (zero copy).
-          node.matrixWorld.elements = slabView;
-          this.slabs.globalTransforms.markDirty(slabSlot);
-          rec = {
-            objectId: oid,
-            slabSlot,
-            slabView,
-            kind,
-            object: node,
-            visible: effectiveVisible,
-          };
-          this.records.set(oid, rec);
-          onUpsert?.(rec);
-        } else {
-          if (node.matrixWorld.elements !== rec.slabView) {
-            // 1-pointer rebind guard if user replaced `matrixWorld.elements`.
-            if (copyMat16(node.matrixWorld.elements, rec.slabView)) {
-              this.slabs.globalTransforms.markDirty(rec.slabSlot);
-            }
-            node.matrixWorld.elements = rec.slabView;
-          } else {
-            this.slabs.globalTransforms.markDirty(rec.slabSlot);
-          }
-          rec.visible = effectiveVisible;
+export type DirectShadowLightLike = RK.ShadowCasterFlagLightLike;
+
+export function evaluateDirectShadowUpdates(
+  col: CollectedThreeLights,
+  shadowsEnabled: boolean,
+  shadowAutoUpdate: boolean | undefined,
+  pending: DirectShadowLightLike[],
+) {
+  const punctual =
+    col.point.length === 0
+      ? col.spot
+      : col.spot.length === 0
+        ? col.point
+        : [...col.point, ...col.spot];
+  return RK.evaluateShadowCasterUpdateFlags(
+    col.directional as unknown as readonly RK.GenericDirectionalLightLike[],
+    punctual as DirectShadowLightLike[],
+    shadowsEnabled,
+    shadowAutoUpdate,
+    pending,
+  );
+}
+
+export function clearPendingShadowUpdates(pending: readonly DirectShadowLightLike[]): void {
+  for (const light of pending) {
+    if (light.shadow?.needsUpdate) light.shadow.needsUpdate = false;
+  }
+}
+
+export type ThreeRuntimeSyncOptions = RK.RetainedRuntimeSyncOptions<Mat, RenderItem>;
+export type ThreeRuntimeSyncOutput = RK.RetainedRuntimeSyncOutput<DirL>;
+
+export class ThinThreeSceneSync extends RK.KernelRetainedSceneSync<
+  Obj,
+  THREE.Texture,
+  Geo,
+  Mat,
+  DirL,
+  RenderItem,
+  SC.StaticSubtreeAuditFingerprint
+> {
+  private readonly pendingShadows: DirectShadowLightLike[];
+
+  constructor(
+    slabsOrSource: RK.SceneSlabSet | RK.KernelSceneSource,
+    assets?: AB.ThinThreeAssetBridge,
+  ) {
+    const lights = createCollectedThreeLights();
+    const pendingShadows: DirectShadowLightLike[] = [];
+    super(slabsOrSource, assets, {
+      resetFrameLights: () => {
+        for (const key of [
+          'ambient',
+          'hemisphere',
+          'directional',
+          'point',
+          'spot',
+          'rect',
+        ] as const) {
+          lights[key].length = 0;
         }
-        this.seenThisFrame.add(rec.objectId);
-      }
-
-      for (const child of node.children) {
-        walk(child, effectiveVisible);
-      }
-    };
-
-    walk(root, true);
-
-    // Detach and recycle removed objects cleanly (never leave stale pointers into slab memory).
-    for (const [oid, rec] of this.records) {
-      if (this.seenThisFrame.has(oid)) continue;
-      this.detachAndRemove(rec);
-      onRemove?.(oid);
-    }
-
-    stats.registeredRenderables = this.records.size;
-    stats.flushedTransforms = this.slabs.flushDirtyGlobals(flushTarget);
-    return stats;
+      },
+      classifyLight: (obj) => classifyLightNode(obj, lights),
+      updateSkeleton: (skel, getVer) => updateThreeSkeletonFast(skel as THREE.Skeleton, getVer),
+      defaultUpdateMatrix: DEFAULT_OBJECT3D_UPDATE_MATRIX,
+      defaultUpdateMatrixWorld: DEFAULT_OBJECT3D_UPDATE_MATRIX_WORLD,
+      evaluateLightingAndShadows: (scene, opts) => {
+        const lgt = extractDirectLighting(
+          lights,
+          opts.shadowMapEnabled,
+          scene,
+          opts.cameraMatrixWorld,
+          opts.skipEnvIrradianceFallback === true,
+          opts.cameraLayerMask,
+          undefined,
+          opts.shadowMapType as THREE.ShadowMapType | undefined,
+        );
+        const shUp = evaluateDirectShadowUpdates(
+          lights,
+          opts.shadowMapEnabled,
+          opts.shadowMapAutoUpdate,
+          pendingShadows,
+        );
+        return { ...lgt, ...shUp };
+      },
+      getStaticObjectMeta: SC.getStaticObjectMeta,
+      isStaticAuditActive: () => SC.getStaticAuditMode() !== 'off',
+      computeStaticFingerprint: SC.computeStaticSubtreeAuditFingerprint,
+      checkStaticFingerprint: SC.checkStaticSubtreeAuditFingerprint,
+      reportStaticViolation: SC.reportStaticAuditViolation,
+    });
+    this.pendingShadows = pendingShadows;
   }
 
-  private hasRegisteredSubtree(node: ThreeObject3DLike): boolean {
-    if (this.threeIdToObjectId.has(node.id)) return true;
-    for (const child of node.children) {
-      if (this.hasRegisteredSubtree(child)) return true;
-    }
-    return false;
-  }
-
-  private markFrozenSubtreeSeen(node: ThreeObject3DLike): void {
-    const oid = this.threeIdToObjectId.get(node.id);
-    if (oid !== undefined) this.seenThisFrame.add(oid);
-    for (const child of node.children) {
-      this.markFrozenSubtreeSeen(child);
-    }
-  }
-
-  private detachAndRemove(rec: ThinRenderableRecord): void {
-    if (rec.object.matrixWorld.elements === rec.slabView) {
-      // Detach-on-free: hand the Three.js object an independent copy before recycling the slot.
-      rec.object.matrixWorld.elements = new Float32Array(rec.slabView);
-    }
-    this.slabs.freeTransformSlot(rec.slabSlot);
-    this.records.delete(rec.objectId);
-    this.threeIdToObjectId.delete(rec.object.id);
-  }
-
-  dispose(): void {
-    for (const rec of this.records.values()) {
-      this.detachAndRemove(rec);
-    }
-    this.frozenRoots.clear();
+  consumePendingShadowUpdates(): void {
+    clearPendingShadowUpdates(this.pendingShadows);
+    this.pendingShadows.length = 0;
   }
 }

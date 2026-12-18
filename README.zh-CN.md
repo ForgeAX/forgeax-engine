@@ -8,12 +8,12 @@
 <h1 align="center">ForgeAX Engine</h1>
 
 <p align="center">
-  <strong>AI 原生的 TypeScript 游戏引擎 —— 把想法变成可玩的游戏。</strong>
+  <strong>面向 AI Agent 的 TypeScript 3D 游戏引擎。</strong>
 </p>
 
 <p align="center">
-  以 AI agent 为第一用户：数据、生命周期、API 与工具围绕同一目标设计，<br/>
-  让 AI 理解系统、准确操作、检查结果并完成修复。
+  把游戏独有的玩法写在项目里。<br/>
+  按需复用引擎的渲染、模拟、资产管线和工具。
 </p>
 
 <p align="center">
@@ -26,15 +26,17 @@
 
 <p align="center">
   <a href="#made-with-forgeax">游戏展示</a> ·
-  <a href="#features">特性</a> ·
+  <a href="#features">投入方向</a> ·
   <a href="#get-started">开始使用</a> ·
   <a href="#ai-efficiency">AI 能效</a> ·
   <a href="#architecture">引擎架构</a> ·
   <a href="#explore">深入阅读</a>
 </p>
 
+[**ForgeAX 引擎总纲**](PRINCIPLES.zh-CN.md) · 当 AI 能为每款游戏现写一套实现，我们为什么还要做引擎？
+
 > [!IMPORTANT]
-> **能效是目标，设计是方法。** 让 AI 用更少上下文、更少试错和更短反馈时间，完成更多经过验证的游戏开发工作。
+> **只改一处，其他能力还能继续用吗？** 项目自写移动规则时，应能继续查询物理世界。自定义顶点动画时，阴影也应随之变化。评估扩展能力时，要看游戏能复用什么，又必须放弃什么。
 
 <a id="made-with-forgeax"></a>
 ## 用 ForgeAX 制作
@@ -67,19 +69,25 @@
 <p align="center"><a href="https://forgeax.github.io/showcase/">查看完整游戏展示 →</a></p>
 
 <a id="features"></a>
-## 特性
+## 六个投入方向
 
-- **渲染** — 材质、灯光、阴影、后处理、GPU 粒子、trail 与 beam，基于 WebGPU
-- **玩法** — ECS World、2D/3D 物理（Rapier）、动画、输入、音频与网络同步
-- **资产管线** — 导入 glTF / FBX / 图像，或用 TypeScript 生成资产并参数化派生变体
-- **AI 优先调试** — 查询活实体、录制 / 重放渲染帧，逐 draw 逐像素检查
-- **CLI 工作流** — 用 `forgeax` 命令创建、运行、检查与打包游戏
-- **多平台** — 造化工坊、微信小游戏、Steam、Steam Deck、Switch 与 Kubee
+ForgeAX 专注于 3D 游戏。Agent 在项目里编写游戏特有的行为。引擎集中解决能通过共享算法、硬件验证和跨项目可靠运行持续积累价值的问题。
+
+| 方向 | 给游戏带来的价值 |
+|:--|:--|
+| **高表现** | 可编程[材质与着色器](packages/shader/README.md)、光照、阴影和特效。定制外观时，深度、阴影和运动信息应与画面一致。 |
+| **高性能** | 在同等画质下容纳更多运动内容。测量实际完成帧、慢帧和内存，计入发现变化的代价。 |
+| **资产** | 导入模型、用代码生成几何体，也能[在游戏中实时创建内容](packages/assets-runtime/README.md#content-created-during-play)。需要重复构建的内容可用 [Pack](packages/pack/README.md)。 |
+| **物理** | 提供[三维模拟与空间查询](packages/physics/README.md)。项目能独立选择角色控制和移动规则。 |
+| **跨平台交付** | 为浏览器、微信小游戏或原生宿主构建，查看实际启用的能力，在目标设备上验证输出。支持范围随后端和特性而异。 |
+| **View** | 供人查看资产、场景和运行结果的可选工作区。目标是让人能向 Agent 指出具体结果，并比较不同版本。 |
+
+**开放性、可靠性和可观测性**贯穿六个方向。游戏自行选择联机方案和服务器架构。Agent 无需启动 View 即可通过 CLI 检查共享能力的结果。具体支持范围和限制以所用版本的包契约为准。
 
 <a id="get-started"></a>
 ## 开始使用
 
-准备好 Node.js 和 pnpm 后，从开发通道安装 Engine，即可创建项目并打开 View。
+准备好 Node.js 和 pnpm 后，从开发通道安装 Engine，创建项目并启动开发环境。
 
 ```bash
 npm install -g @forgeax/engine@next
@@ -87,6 +95,8 @@ forgeax project new my-game --template game-3d
 cd my-game
 forgeax dev start
 ```
+
+需要可视化工作区时，在项目中执行 `forgeax project view --json` 并打开返回的网址。项目创建时会安装 Agent 指南和技能。
 
 要复现特定版本的环境，请安装发布说明里给出的准确版本。
 
@@ -124,7 +134,7 @@ pnpm test
 |:--|:--|
 | 公开源码检出 | 独立公开源码面，带 `.forgeax-public-distribution` 标记与预构建 WASM；运行上述 install / build，无需私有子模块 |
 | 完整贡献者 checkout | 首次 clone 使用 `--recurse-submodules` 获取有权限访问的私有资产；完整应用构建运行 `pnpm build` |
-| 单个示例迭代 | `pnpm build:app hello/triangle`；更大范围验收遵循 Smoke gate |
+| 单个示例迭代 | 运行 `pnpm build:app hello/triangle`。完整验收见 [CI 指南](scripts/ci/README.md)和 [Dawn 冒烟测试清单](scripts/ci/dawn-smoke-roster.json) |
 
 `pnpm engine:pack --output <目录>` 生成 Engine npm 归档，压缩包上限为 64 MB（64,000,000 字节）。游戏工作参见[创作指南](skills/forgeax-engine-authoring/SKILL.zh-CN.md)。
 
@@ -160,11 +170,11 @@ pnpm test
 <details>
 <summary><strong>设计原则</strong></summary>
 
-**压缩即智能：减少理解局部行为所需的概念数。** 避免重复状态源、额外生命周期和隐式分支。
+**让局部修改保持局部。** 避免重复状态源、额外生命周期和隐式分支。
 
 | 设计原则 | 在 ForgeAX 中的落实 |
 |:--|:--|
-| **AI 是第一用户** | 优先机器可发现、可调用、可验证的契约；与人类使用习惯冲突时，优先服务 AI |
+| **AI 是第一用户** | 向 Agent 提供可调用、可验证的操作。人可以在 View 中检查同一份结果 |
 | **单一事实来源** | World 拥有游戏状态，Renderer 拥有渲染投影，源资产与 Meta 拥有作者事实；其他层读取或推导 |
 | **从声明推导，避免手动同步** | 材质 `paramSchema` 推导布局；RenderGraph 从访问声明推导资源依赖与生命周期；Catalog 从项目声明生成 |
 | **组合能力，保持领域边界** | 物理、渲染、资产、音频各自拥有执行数据；插件负责装配，ECS 负责帧内逻辑 |
@@ -172,14 +182,14 @@ pnpm test
 | **显式状态与失败** | 闭合 union、结构化错误、明确的能力缺失与 fallback 报告，减少隐藏分支 |
 | **构建期准备，运行时消费** | 导入、WGSL 组合与反射、VFX 编译在构建期完成；运行时加载已发布内容 |
 
-完整约束见 AI-first 设计公理 与 模块职责地图。
+参阅[引擎总纲](PRINCIPLES.zh-CN.md)了解这些取舍的理由，参阅[工作规则](AGENTS.zh-CN.md)了解实现和验证要求。
 
 </details>
 
 <a id="architecture"></a>
 ## 架构
 
-**一个权威 World。** Runtime 装配服务，Render 维护渲染投影，构建工具生产资源。
+**下图展示 ECS 游戏的执行路径。** World 持有模拟状态。使用 [Three.js 对象](packages/three/README.md) 的项目也可将场景变化直接提交给 RenderKernel，无需在 ECS 里复制一份场景。
 
 ```mermaid
 flowchart TB
@@ -189,7 +199,7 @@ flowchart TB
     ASSETS["AssetRegistry<br/>GUID → 已发布内容"]
     APP["App + 原生 Cordis<br/>realm 装配 · 输入 · 帧节奏 · 生命周期"]
     WORLD["ECS World<br/>状态 · 时间 · Update / FixedUpdate"]
-    DOMAINS["领域系统<br/>场景 · 动画 · 物理 · 音频意图 · 网络"]
+    DOMAINS["领域系统<br/>场景 · 动画 · 物理 · 音频意图"]
     RUNTIME["Runtime<br/>选择后端与服务 · 装配 Renderer"]
     RENDER["Render<br/>持久投影 · extract / prepare / record"]
     GRAPH["RenderGraph<br/>资源访问 · pass 依赖 · 生命周期"]
@@ -221,7 +231,7 @@ flowchart TB
 |:--|:--|:--|
 | **Render / RenderGraph** | 持久 CPU 投影与能力门控的 GPU Scene；可编程管线与 RenderFeature；图推导依赖、资源使用与生命周期，按声明顺序执行 raster / compute / copy pass | [Render](packages/render/README.md) |
 | **Shader / Material** | 材质 schema 推导参数和绑定布局；WGSL 组合、Naga 验证与反射；运行时查询内容寻址的已编译产物 | [Shader](packages/shader/README.md) · [Compiler](packages/shader-compiler/README.md) |
-| **GPU VFX** | GPU 模拟与间接绘制；代码定义、构建期编译；粒子、ribbon、trail、beam、billboard 与 mesh 效果 | [VFX](packages/vfx/README.md) · [VFX render](packages/vfx/src/render/README.md) |
+| **GPU VFX** | GPU 模拟与间接绘制；代码定义、构建期编译；粒子、ribbon、trail、billboard 与 mesh 效果 | [VFX](packages/vfx/README.md) · [VFX render](packages/vfx/src/render/README.md) |
 | **RHI / 后端** | 跨原生桌面/移动/XR、浏览器 WebGPU 与 WebGL2 兜底统一 Rust `wgpu` 执行，配合 `.rhitape` v7 帧捕获与回放 | [RenderKernel](packages/render-kernel/README.md) · [RHI Debug](packages/rhi-debug/README.md) |
 
 </details>
@@ -291,9 +301,8 @@ flowchart LR
 
 | 子系统 | 关键设计与职责 | 深入阅读 |
 |:--|:--|:--|
-| **网络** | Session 拥有复制、ACK、重试、baseline / delta 与连接恢复；WebSocket 只提供传输 | [Net](packages/net/README.md) · [WebSocket](packages/net/src/websocket/README.md) |
-| **物理** | ECS 物理契约与 Rapier 2D / 3D 后端分离；同步输入、推进模拟、写回状态 | [Physics](packages/physics/README.md) |
-| **动画 / 蒙皮** | 动画图、clip 与播放系统独立于 Renderer；Skin 负责骨骼绑定与关节路径解析 | [Animation](packages/animation/README.md) · [Skinning](packages/geometry/src/skinning/README.md) |
+| **物理** | Rapier 3D 负责碰撞查询、固定步模拟与姿态写回。游戏决定请求的运动。 | [Physics](packages/physics/README.md) |
+| **动画 / 蒙皮** | 提供片段采样、播放、蒙皮绑定与关节路径解析。游戏决定何时切换动作。 | [Animation](packages/animation/README.md) · [Skinning](packages/geometry/src/skinning/README.md) |
 | **输入 / UI / 音频** | 帧起点冻结输入快照；Shadow DOM UI；realm 无关的音频意图交给 Host Web Audio 播放 | [Input](packages/input/README.md) · [UI](packages/ui/README.md) · [Audio](packages/audio/README.md) |
 
 </details>
@@ -304,11 +313,12 @@ flowchart LR
 | 入口 | 用途 |
 |:--|:--|
 | [AGENTS.zh-CN.md](AGENTS.zh-CN.md) | 设计公理、模块职责、错误模型、源码工作与验证约束 |
+| [引擎特性讨论与取舍](FEATURE-REVIEW.zh-CN.md) | 按特性记录讨论结论、判断依据与待验证的问题 |
+| [虚幻引擎路线图研究](UNREAL-ROADMAP.zh-CN.md) | 按版本梳理 UE 5.0 至 5.9，对照 ForgeAX 现状，判断哪些技术值得投入 |
 | [Packages](packages/) | 各包 README 的 API、生命周期与能力契约 |
 | [Schemas](schemas/) / [CI 指南](scripts/ci/README.md) | 机器可读契约与验证流程 |
 | [Engine skills](skills/) | 按任务发现引擎能力与操作路径 |
 | [Apps](apps/) / [Templates](templates/) | 示例、回归场景与游戏起点 |
-| [故宫建筑示例](apps/showcase/palace/README.md) | `pack.ts` 建筑、灯光和持续 CLI 观察示例；视觉效果仍在迭代 |
 
 <a id="contact"></a>
 ## 社区

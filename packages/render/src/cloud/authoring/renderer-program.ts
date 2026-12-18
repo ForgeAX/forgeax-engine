@@ -1,6 +1,5 @@
 import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 import type { CloudParameter, CloudParameterValue } from '../contracts';
-
 export function cloudRendererParameterNames(
   parameters: Readonly<Record<string, CloudParameter>>,
 ): readonly string[] {
@@ -11,8 +10,6 @@ export function cloudRendererParameterNames(
       return kind !== 'static' && kind !== 'texture';
     });
 }
-
-/** Packs the resolved values by `cloudRendererParameterSlots`. */
 export function encodeCloudRendererParameters(
   parameters: Readonly<Record<string, CloudParameter>>,
   values: Readonly<Record<string, CloudParameterValue>>,
@@ -39,11 +36,7 @@ export function encodeCloudRendererParameters(
   }
   return data;
 }
-
-/** `vec4f` slots the kernel cloud frame reserves for one material's parameters. */
 export const CLOUD_PROGRAM_PARAMETER_VEC4S = 8;
-
-/** Float offset and width of each renderer parameter, in `cloudRendererParameterNames` order. */
 export function cloudRendererParameterSlots(
   parameters: Readonly<Record<string, CloudParameter>>,
 ): readonly { readonly name: string; readonly offset: number; readonly width: number }[] {
@@ -57,7 +50,6 @@ export function cloudRendererParameterSlots(
     return { name, offset, width };
   });
 }
-
 function formatCloudModuleWrapper(
   source: string,
   parameters: Readonly<Record<string, CloudParameter>>,
@@ -74,7 +66,7 @@ function formatCloudModuleWrapper(
     const slot = `data[${Math.floor(offset / 4)}]`;
     return width === 4 ? slot : `${slot}.${'xyzw'.slice(offset % 4, (offset % 4) + width)}`;
   });
-  return RENDER_WGSL_ASSETS['cloud__authoring__renderer_program/001']
+  return RENDER_WGSL_ASSETS['cloud/authoring/slot']
     .replaceAll('__FX_RTPL_0__', String(fields.length ? fields.join(' ') : 'unused: f32,'))
     .replaceAll(
       '__FX_RTPL_1__',
@@ -88,7 +80,6 @@ function formatCloudModuleWrapper(
     .replaceAll('__FX_RTPL_3__', String(CLOUD_PROGRAM_PARAMETER_VEC4S))
     .replaceAll('__FX_RTPL_4__', String(values.length ? values.join(', ') : '0.0'));
 }
-
 /**
  * The medium of one cooked program variant as kernel WGSL: the author's
  * `evaluateCloudMedium`, the types it is written against, the variant's switches, and
@@ -104,7 +95,6 @@ export function cloudMediumModule(
     throw new Error('Textureless cloud renderer received texture parameters');
   return formatCloudModuleWrapper(source, parameters, switches);
 }
-
 function isOneArgEvaluateCloudMedium(source: string): boolean {
   const match = /\bfn\s+evaluateCloudMedium\s*\(([^)]*)\)/.exec(source);
   if (match === null) return false;
@@ -122,7 +112,6 @@ function isOneArgEvaluateCloudMedium(source: string): boolean {
   }
   return true;
 }
-
 function stripAuthoredProgramBindings(
   source: string,
   textureNames: readonly string[],
@@ -145,7 +134,6 @@ function stripAuthoredProgramBindings(
   );
   return { code, samplerName };
 }
-
 /**
  * Adapts either an already-wrapped `cloudMediumModule` or raw authored `evaluateCloudMedium` WGSL
  * (including 1-argument `evaluateCloudMedium(ctx)` and texture/sampler bindings) into the kernel
@@ -169,7 +157,7 @@ export function adaptCloudProgramModule(
   }
   let body = stripped;
   if (isOneArgEvaluateCloudMedium(body)) {
-    body = RENDER_WGSL_ASSETS['cloud__authoring__renderer_program/002'].replaceAll(
+    body = RENDER_WGSL_ASSETS['cloud/authoring/evaluate-cloud-medium'].replaceAll(
       '__FX_RTPL_0__',
       String(body.replace(/\bfn\s+evaluateCloudMedium\b/, 'fn _authored_evaluateCloudMedium')),
     );

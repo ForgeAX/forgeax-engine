@@ -56,9 +56,40 @@ async function loadDecompressor(): Promise<CodecResult<ZstdDecompress>> {
   }
 }
 
-function tryDecompress(decompress: ZstdDecompress, bytes: Uint8Array): CodecResult<Uint8Array> {
+/** Default upper bound for one decoded Zstd payload (256 MiB). */
+export const DEFAULT_MAX_ZSTD_OUTPUT_BYTES = 256 * 1024 * 1024;
+
+export interface DecompressZstdOptions {
+  /** Maximum permitted decoded byte length. Defaults to {@link DEFAULT_MAX_ZSTD_OUTPUT_BYTES}. */
+  readonly maxOutputBytes?: number;
+}
+
+function resolveMaxOutputBytes(options?: DecompressZstdOptions): CodecResult<number> {
+  const limit = options?.maxOutputBytes ?? DEFAULT_MAX_ZSTD_OUTPUT_BYTES;
+  if (!Number.isSafeInteger(limit) || limit <= 0) {
+    return codecError('decompression-failed', {
+      reason: `invalid zstd maxOutputBytes limit: ${String(limit)}`,
+    });
+  }
+  return { ok: true, value: limit };
+}
+
+function enforceOutputLimit(bytes: Uint8Array, limit: number): CodecResult<Uint8Array> {
+  if (bytes.byteLength > limit) {
+    return codecError('decompression-failed', {
+      reason: `zstd decoded output ${bytes.byteLength} bytes exceeds limit ${limit} bytes`,
+    });
+  }
+  return { ok: true, value: bytes };
+}
+
+function tryDecompress(
+  decompress: ZstdDecompress,
+  bytes: Uint8Array,
+  maxOutputBytes: number,
+): CodecResult<Uint8Array> {
   try {
-    return { ok: true, value: decompress(bytes) };
+    return enforceOutputLimit(decompress(bytes), maxOutputBytes);
   } catch {
     return codecError('decompression-failed', {
       reason: 'zstd decompression failed: corrupt or invalid compressed data',
@@ -66,11 +97,16 @@ function tryDecompress(decompress: ZstdDecompress, bytes: Uint8Array): CodecResu
   }
 }
 
-export async function decompressZstd(bytes: Uint8Array): Promise<CodecResult<Uint8Array>> {
+export async function decompressZstd(
+  bytes: Uint8Array,
+  options?: DecompressZstdOptions,
+): Promise<CodecResult<Uint8Array>> {
+  const limit = resolveMaxOutputBytes(options);
+  if (!limit.ok) return limit;
   const nativeHost = getNativeCodecHost();
   if (nativeHost?.decompressZstdAsync) {
     try {
-      return { ok: true, value: await nativeHost.decompressZstdAsync(bytes) };
+      return enforceOutputLimit(await nativeHost.decompressZstdAsync(bytes), limit.value);
     } catch {
       return codecError('decompression-failed', {
         reason: 'zstd decompression failed: corrupt or invalid compressed data',
@@ -78,10 +114,10 @@ export async function decompressZstd(bytes: Uint8Array): Promise<CodecResult<Uin
     }
   }
   if (nativeHost?.decompressZstdSync) {
-    return tryDecompress(nativeHost.decompressZstdSync, bytes);
+    return tryDecompress(nativeHost.decompressZstdSync, bytes, limit.value);
   }
   const loaded = await loadDecompressor();
-  return loaded.ok ? tryDecompress(loaded.value, bytes) : loaded;
+  return loaded.ok ? tryDecompress(loaded.value, bytes, limit.value) : loaded;
 }
 
 /** A verified transport can retain compressed storage without pinning decoded output. */
@@ -128,24 +164,35 @@ export function copyRetainedZstdBytes(source: Uint8Array, copy: Uint8Array, offs
  * all consumer integrity checks are unchanged. A cold synchronous read restores
  * these same bytes with the initialized decoder, never compression or network IO.
  */
-export async function decompressRetainedZstd(bytes: Uint8Array): Promise<CodecResult<Uint8Array>> {
-  if (typeof WeakRef !== 'function') return decompressZstd(bytes);
+export async function decompressRetainedZstd(
+  bytes: Uint8Array,
+  options?: DecompressZstdOptions,
+): Promise<CodecResult<Uint8Array>> {
+  if (typeof WeakRef !== 'function') return decompressZstd(bytes, options);
+  const limit = resolveMaxOutputBytes(options);
+  if (!limit.ok) return limit;
   // Capture before awaiting: transport publishers still own their input.
   const encoded = new Uint8Array(bytes);
   const loaded = await loadDecompressor();
-  return loaded.ok ? decodeRetained(encoded, loaded.value) : loaded;
+  return loaded.ok ? decodeRetained(encoded, loaded.value, limit.value) : loaded;
 }
 
 /** Initialize once before a synchronous consumer selects an embedded compressed record. */
-export async function prepareRetainedZstdDecoder(): Promise<
-  (bytes: Uint8Array) => CodecResult<Uint8Array>
-> {
+export async function prepareRetainedZstdDecoder(
+  options?: DecompressZstdOptions,
+): Promise<(bytes: Uint8Array) => CodecResult<Uint8Array>> {
+  const limit = resolveMaxOutputBytes(options);
+  if (!limit.ok) throw new Error(limit.error.expected);
   const decompress = await getDecompressor();
-  return (bytes) => decodeRetained(new Uint8Array(bytes), decompress);
+  return (bytes) => decodeRetained(new Uint8Array(bytes), decompress, limit.value);
 }
 
-function decodeRetained(encoded: Uint8Array, decompress: ZstdDecompress): CodecResult<Uint8Array> {
-  const decodedResult = tryDecompress(decompress, encoded);
+function decodeRetained(
+  encoded: Uint8Array,
+  decompress: ZstdDecompress,
+  maxOutputBytes: number,
+): CodecResult<Uint8Array> {
+  const decodedResult = tryDecompress(decompress, encoded, maxOutputBytes);
   if (!decodedResult.ok) return decodedResult;
   const decoded = decodedResult.value;
   if (typeof WeakRef !== 'function' || encoded.byteLength >= decoded.byteLength)

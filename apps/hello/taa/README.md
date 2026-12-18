@@ -5,8 +5,7 @@ For the bounded 1080p TAA/TAAU/TSR cost experiment, build this carrier and run
 from this directory. It keeps 60 warm-up and 120 measured ready frames per route,
 disables Dawn timestamp quantization, and preserves the frozen budget's failed
 exit status. Temporal pass sums are distinct from whole-frame GPU interval unions;
-use `forgeax rhi timing` on its provenance tapes for replay attribution. See the
-TSR performance evidence.
+use `forgeax rhi timing` on its provenance tapes for replay attribution.
 
 This carrier exercises the smallest temporal path: attach `Camera` with TAA to
 one active camera, then inspect the renderer receipt. TAA is enabled by

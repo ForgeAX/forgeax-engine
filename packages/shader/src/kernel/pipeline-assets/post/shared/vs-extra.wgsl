@@ -1,0 +1,10 @@
+  let vs_cand = u32(max(obj.params1.w, 0.0) + 0.5);
+  let vs_idx = select(0u, vs_cand - 1u, vs_cand > 0u);
+  let vs_row = select(0u, visibleSurfaceRows[vs_idx], vs_cand > 0u);
+  let prev_obj = s_prev_objects[vs_cand];
+  let temporal_flags = select(0u, prev_obj.temporal_meta.x, vs_cand > 0u);
+  out.vs_meta = vec2<u32>(vs_row, temporal_flags);
+  let curr_clip = u_temporal_view.curr_vp * wp;
+  let prev_wp = select(wp, prev_obj.prev_world * vec4<f32>(pos, 1.0), vs_cand > 0u);
+  let prev_clip = u_temporal_view.prev_vp * prev_wp;
+  out.clip_delta = curr_clip - prev_clip;

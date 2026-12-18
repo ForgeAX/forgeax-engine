@@ -248,8 +248,26 @@ impl WgpuKernelExecutor {
                 }
             }
             self.pending_staging_bytes = 0;
-            let submission_index =
-                apple_autoreleasepool(|| self.queue.submit(command_buffers));
+            // On Android OpenGL ES fallback GPUs (e.g. Qualcomm Adreno 610..615), submitting
+            // dozens of cold-compile or burst passes in one `glFlush()` / KGSL IB1 batch can
+            // exceed Qualcomm KGSL's 2000ms per-batch hardware TDR (`errno 35 EDEADLK`).
+            let submission_index = if self.backend_name.eq_ignore_ascii_case("gl")
+                && cfg!(target_os = "android")
+                && command_buffers.len() > 1
+            {
+                let mut last_idx = None;
+                for cb in command_buffers {
+                    let idx = self.queue.submit(std::iter::once(cb));
+                    let _ = self.device.poll(wgpu::PollType::Wait {
+                        submission_index: Some(idx.clone()),
+                        timeout: None,
+                    });
+                    last_idx = Some(idx);
+                }
+                last_idx.expect("non-empty command_buffers")
+            } else {
+                apple_autoreleasepool(|| self.queue.submit(command_buffers))
+            };
             if has_hzb_commit {
                 if let Some(ref mut hzb) = self.hzb_occlusion {
                     hzb.commit_submitted_frame();
@@ -565,8 +583,10 @@ impl WgpuKernelExecutor {
         // frame-0 mipgen passes) and draining the GPU between burst chunks keeps steady-state
         // frames at a single unblocked queue.submit() while preventing Metal IOAccelerator
         // transient memory spikes on unified-memory devices.
-        const MAX_OPS_PER_ENCODER: u32 = 128;
-        const MAX_MIPGEN_PASSES_PER_SUBMIT: u32 = 32;
+        let is_gl_backend = self.backend_name.eq_ignore_ascii_case("gl");
+        let android_gl_chunked = is_gl_backend && cfg!(target_os = "android");
+        let max_ops_per_encoder: u32 = if android_gl_chunked { 1 } else { 128 };
+        let max_mipgen_passes_per_submit: u32 = if android_gl_chunked { 4 } else { 32 };
         let mut batch_overflow_command_buffers: Vec<wgpu::CommandBuffer> = Vec::new();
         let flush_encoder = |device: &wgpu::Device,
                              queue: &wgpu::Queue,
@@ -584,8 +604,15 @@ impl WgpuKernelExecutor {
                 batch_overflow.push(finished.finish());
             } else {
                 apple_autoreleasepool(|| {
-                    queue.submit(std::iter::once(finished.finish()));
-                    Self::poll_device_on(device);
+                    let idx = queue.submit(std::iter::once(finished.finish()));
+                    if android_gl_chunked {
+                        let _ = device.poll(wgpu::PollType::Wait {
+                            submission_index: Some(idx),
+                            timeout: None,
+                        });
+                    } else {
+                        Self::poll_device_on(device);
+                    }
                 });
                 for dt in deferred_tex.drain(..) {
                     dt.destroy();
@@ -595,7 +622,6 @@ impl WgpuKernelExecutor {
         };
         let mut mipgen_passes_in_encoder = 0u32;
         let mut deferred_destroy_textures: Vec<wgpu::Texture> = Vec::new();
-        let is_gl_backend = self.backend_name.eq_ignore_ascii_case("gl");
 
         let mut encoder = self
             .device
@@ -622,10 +648,24 @@ impl WgpuKernelExecutor {
         );
         if self.scene_accel_requested_this_frame || stream_requests_scene_accel(phys_cmds) {
             #[cfg(not(target_arch = "wasm32"))]
-            if self.scene_accel.has_pending_gpu_build() {
-                self.scene_accel
-                    .encode_pending_builds(&mut encoder, &self.meshes);
-                ops_in_encoder = ops_in_encoder.saturating_add(4);
+            {
+                if self.scene_accel.has_pending_skinning() {
+                    if let Some(ref s4) = self.scene_4bgl {
+                        self.scene_accel.encode_pending_skinning(
+                            &self.device,
+                            &mut encoder,
+                            &self.meshes,
+                            s4.skin_joints_buffer(),
+                            s4.skin_joints_buffer_version(),
+                        );
+                        ops_in_encoder = ops_in_encoder.saturating_add(4);
+                    }
+                }
+                if self.scene_accel.has_pending_gpu_build() {
+                    self.scene_accel
+                        .encode_pending_builds(&mut encoder, &self.meshes);
+                    ops_in_encoder = ops_in_encoder.saturating_add(4);
+                }
             }
         }
         #[cfg(feature = "vello-gpu")]
@@ -1447,7 +1487,10 @@ impl WgpuKernelExecutor {
                                         .uses_4bgl_pass_groups()
                                         || (active_pso_layout_kind
                                             == PsoLayoutKind::DeferredLighting
-                                            && slot == BGL_SLOT_MATERIAL);
+                                            && slot == BGL_SLOT_MATERIAL)
+                                        || (active_pso_layout_kind.uses_4bgl_pass_groups()
+                                            && slot == BGL_SLOT_INSTANCES
+                                            && set_id != 0);
                                     if allow_custom_bg {
                                         if let Some(&(pos, bg_slot, bg_idx)) =
                                             self.pass_custom_bgs.get(custom_bg_cursor)
@@ -1648,6 +1691,18 @@ impl WgpuKernelExecutor {
                                                     rpass.set_bind_group(1, bg, &[]);
                                                     bound_material = Some(wanted_mat);
                                                 }
+                                            }
+                                        } else if slot == BGL_SLOT_INSTANCES
+                                            && set_id == 0
+                                            && active_pso_layout_kind.uses_4bgl_pass_groups()
+                                        {
+                                            if let Some(ref s4) = self.scene_4bgl {
+                                                let g3 = s4.group3_bind_group(
+                                                    active_pso_layout_kind
+                                                        == PsoLayoutKind::DeferredVisibleSurface,
+                                                    active_rows_source,
+                                                );
+                                                rpass.set_bind_group(3, g3, &[]);
                                             }
                                         }
                                     }
@@ -1995,7 +2050,7 @@ impl WgpuKernelExecutor {
                         .hzb_occlusion
                         .as_ref()
                         .is_some_and(|h| h.is_active_in_frame());
-                    if ops_in_encoder >= MAX_OPS_PER_ENCODER && !hzb_active {
+                    if ops_in_encoder >= max_ops_per_encoder && !hzb_active {
                         flush_encoder(
                             &self.device,
                             &self.queue,
@@ -2149,7 +2204,7 @@ impl WgpuKernelExecutor {
                         }
                     }
                     ops_in_encoder += 1;
-                    if ops_in_encoder >= MAX_OPS_PER_ENCODER {
+                    if ops_in_encoder >= max_ops_per_encoder {
                         flush_encoder(
                             &self.device,
                             &self.queue,
@@ -2245,7 +2300,7 @@ impl WgpuKernelExecutor {
                                 },
                             );
                             ops_in_encoder += 1;
-                            if ops_in_encoder >= MAX_OPS_PER_ENCODER {
+                            if ops_in_encoder >= max_ops_per_encoder {
                                 flush_encoder(
                                     &self.device,
                                     &self.queue,
@@ -2308,7 +2363,7 @@ impl WgpuKernelExecutor {
                                 },
                             );
                             ops_in_encoder += 1;
-                            if ops_in_encoder >= MAX_OPS_PER_ENCODER {
+                            if ops_in_encoder >= max_ops_per_encoder {
                                 flush_encoder(
                                     &self.device,
                                     &self.queue,
@@ -2330,7 +2385,7 @@ impl WgpuKernelExecutor {
                     if let (Some(src), Some(dst)) = (self.buffers.get(&src_h), self.buffers.get(&dst_h)) {
                         encoder.copy_buffer_to_buffer(src, src_off, dst, dst_off, size);
                         ops_in_encoder += 1;
-                        if ops_in_encoder >= MAX_OPS_PER_ENCODER {
+                        if ops_in_encoder >= max_ops_per_encoder {
                             flush_encoder(
                                 &self.device,
                                 &self.queue,
@@ -2454,8 +2509,8 @@ impl WgpuKernelExecutor {
                                             ops_in_encoder += 1;
                                             mipgen_passes_in_encoder += 1;
                                             if mipgen_passes_in_encoder
-                                                >= MAX_MIPGEN_PASSES_PER_SUBMIT
-                                                || ops_in_encoder >= MAX_OPS_PER_ENCODER
+                                                >= max_mipgen_passes_per_submit
+                                                || ops_in_encoder >= max_ops_per_encoder
                                             {
                                                 flush_encoder(
                                                     &self.device,
@@ -2470,6 +2525,30 @@ impl WgpuKernelExecutor {
                                         }
                                     }
                                 } else if is_cube {
+                                    // WebGL2 / GLES rejects sampling mip M-1 while attaching mip M
+                                    // of the same cubemap (texture feedback loop, leaving mips 1..N
+                                    // cleared to black on strict drivers); render each face into a
+                                    // disjoint 2D scratch texture and copy back, deferring scratch
+                                    // destruction until after submit.
+                                    let scratch_tex = if is_gl_backend {
+                                        Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                                            label: Some("kernel.mipgen.cube.webgl2-scratch"),
+                                            size: wgpu::Extent3d {
+                                                width: (tex_w >> 1).max(1),
+                                                height: (tex_h_px >> 1).max(1),
+                                                depth_or_array_layers: 1,
+                                            },
+                                            mip_level_count: mip_count - 1,
+                                            sample_count: 1,
+                                            dimension: wgpu::TextureDimension::D2,
+                                            format: fmt,
+                                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                                                | wgpu::TextureUsages::COPY_SRC,
+                                            view_formats: &[],
+                                        }))
+                                    } else {
+                                        None
+                                    };
                                     for mip in 1..mip_count {
                                         let src_view = tex.texture.create_view(
                                             &wgpu::TextureViewDescriptor {
@@ -2506,19 +2585,35 @@ impl WgpuKernelExecutor {
                                             },
                                         );
                                         for face in 0..6u32 {
-                                            let dst_view = tex.texture.create_view(
-                                                &wgpu::TextureViewDescriptor {
-                                                    label: Some("kernel.mipgen.cube.dst"),
+                                            let dst_view = if let Some(ref st) = scratch_tex {
+                                                st.create_view(&wgpu::TextureViewDescriptor {
+                                                    label: Some("kernel.mipgen.cube.scratch.dst"),
                                                     format: None,
                                                     dimension: Some(wgpu::TextureViewDimension::D2),
                                                     usage: None,
                                                     aspect: wgpu::TextureAspect::All,
-                                                    base_mip_level: mip,
+                                                    base_mip_level: mip - 1,
                                                     mip_level_count: Some(1),
-                                                    base_array_layer: face,
+                                                    base_array_layer: 0,
                                                     array_layer_count: Some(1),
-                                                },
-                                            );
+                                                })
+                                            } else {
+                                                tex.texture.create_view(
+                                                    &wgpu::TextureViewDescriptor {
+                                                        label: Some("kernel.mipgen.cube.dst"),
+                                                        format: None,
+                                                        dimension: Some(
+                                                            wgpu::TextureViewDimension::D2,
+                                                        ),
+                                                        usage: None,
+                                                        aspect: wgpu::TextureAspect::All,
+                                                        base_mip_level: mip,
+                                                        mip_level_count: Some(1),
+                                                        base_array_layer: face,
+                                                        array_layer_count: Some(1),
+                                                    },
+                                                )
+                                            };
                                             {
                                                 let mut pass = encoder.begin_render_pass(
                                                     &wgpu::RenderPassDescriptor {
@@ -2546,12 +2641,37 @@ impl WgpuKernelExecutor {
                                                 pass.set_bind_group(0, &bg, &[]);
                                                 pass.draw(0..3, face..face + 1);
                                             }
+                                            if let Some(ref st) = scratch_tex {
+                                                encoder.copy_texture_to_texture(
+                                                    wgpu::TexelCopyTextureInfo {
+                                                        texture: st,
+                                                        mip_level: mip - 1,
+                                                        origin: wgpu::Origin3d::ZERO,
+                                                        aspect: wgpu::TextureAspect::All,
+                                                    },
+                                                    wgpu::TexelCopyTextureInfo {
+                                                        texture: &tex.texture,
+                                                        mip_level: mip,
+                                                        origin: wgpu::Origin3d {
+                                                            x: 0,
+                                                            y: 0,
+                                                            z: face,
+                                                        },
+                                                        aspect: wgpu::TextureAspect::All,
+                                                    },
+                                                    wgpu::Extent3d {
+                                                        width: (tex_w >> mip).max(1),
+                                                        height: (tex_h_px >> mip).max(1),
+                                                        depth_or_array_layers: 1,
+                                                    },
+                                                );
+                                            }
                                             executed_passes += 1;
                                             ops_in_encoder += 1;
                                             mipgen_passes_in_encoder += 1;
                                             if mipgen_passes_in_encoder
-                                                >= MAX_MIPGEN_PASSES_PER_SUBMIT
-                                                || ops_in_encoder >= MAX_OPS_PER_ENCODER
+                                                >= max_mipgen_passes_per_submit
+                                                || ops_in_encoder >= max_ops_per_encoder
                                             {
                                                 flush_encoder(
                                                     &self.device,
@@ -2564,6 +2684,9 @@ impl WgpuKernelExecutor {
                                                 mipgen_passes_in_encoder = 0;
                                             }
                                         }
+                                    }
+                                    if let Some(st) = scratch_tex {
+                                        deferred_destroy_textures.push(st);
                                     }
                                 } else {
                                     // WebGL2 rejects sampling mip M-1 while attaching mip M of the
@@ -2708,8 +2831,8 @@ impl WgpuKernelExecutor {
                                             ops_in_encoder += 1;
                                             mipgen_passes_in_encoder += 1;
                                             if mipgen_passes_in_encoder
-                                                >= MAX_MIPGEN_PASSES_PER_SUBMIT
-                                                || ops_in_encoder >= MAX_OPS_PER_ENCODER
+                                                >= max_mipgen_passes_per_submit
+                                                || ops_in_encoder >= max_ops_per_encoder
                                             {
                                                 flush_encoder(
                                                     &self.device,
@@ -2789,7 +2912,7 @@ impl WgpuKernelExecutor {
                             },
                         );
                         ops_in_encoder += 1;
-                        if ops_in_encoder >= MAX_OPS_PER_ENCODER {
+                        if ops_in_encoder >= max_ops_per_encoder {
                             flush_encoder(
                                 &self.device,
                                 &self.queue,
@@ -2799,6 +2922,13 @@ impl WgpuKernelExecutor {
                                 &mut batch_overflow_command_buffers,
                             );
                         }
+                    }
+                }
+                PHYS_PREPARE_SURFACE_CACHE => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.encode_surface_cache_captures(&mut encoder);
+                        ops_in_encoder = ops_in_encoder.saturating_add(4);
                     }
                 }
                 _ => {}

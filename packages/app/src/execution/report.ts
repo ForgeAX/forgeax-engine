@@ -24,7 +24,6 @@ export function executionAudioReport(state?: AudioState): ExecutionReport['audio
     owner: 'host',
     ...(state?.cache ? { cache: state.cache } : {}),
     ...(state?.preparation ? { preparation: state.preparation } : {}),
-    ...(state?.music ? { music: state.music } : {}),
     ...(state?.streaming ? { streaming: state.streaming } : {}),
     contextState: state?.contextState ?? 'unavailable',
     activeSourceCount: state?.activeSourceCount ?? null,

@@ -30,8 +30,7 @@ export default defineFeature({
   kind: 'probe',
   summary:
     'openReplay rebuilds a captured tape on a brand-new device and replays through a work item; the result depends only on the tape.',
-  expect:
-    'Two independent fresh-device replays read back the captured tint; a tape with a foreign formatVersion is refused with tape-version-unsupported.',
+  expect: 'Two independent fresh-device replays read back the captured tint identically.',
   async setup({ world }) {
     spawnStage(world);
     const recorded = await recordSolidFrame().catch((error: unknown) =>
@@ -44,14 +43,6 @@ export default defineFeature({
     }
     const first = await replayPixel(recorded.tape);
     const second = await replayPixel(recorded.tape);
-    const foreign = {
-      ...recorded.tape,
-      header: { ...recorded.tape.header, formatVersion: 6 },
-    } as unknown as typeof recorded.tape;
-    const refusedBackend = await freshReplayBackend(recorded.tape);
-    const refused = await openReplay(foreign, refusedBackend);
-    if (refused.ok) await refused.value.dispose();
-    refusedBackend.dispose();
     return {
       checks(): FeatureCheck[] {
         const expected = JSON.stringify([...TAPE_COLOR]);
@@ -65,11 +56,6 @@ export default defineFeature({
             name: 'second replay is identical',
             ok: JSON.stringify(second) === JSON.stringify(first),
             detail: JSON.stringify(second),
-          },
-          {
-            name: 'formatVersion 6 is refused',
-            ok: !refused.ok && refused.error.code === 'tape-version-unsupported',
-            detail: refused.ok ? 'opened' : refused.error.code,
           },
         ];
       },

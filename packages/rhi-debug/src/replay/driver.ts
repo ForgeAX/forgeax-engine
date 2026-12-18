@@ -220,12 +220,6 @@ export function openDriverReplay(
   tape: Tape,
   driver: ReplayDriver,
 ): Result<ReplaySession, RhiDebugError> {
-  if (tape.header.formatVersion !== 7) {
-    return debugFailure('tape-version-unsupported', {
-      foundVersion: tape.header.formatVersion,
-      expectedVersion: 7,
-    });
-  }
   const index = buildTapeIndex(tape);
   const model = buildFrameModel(tape);
   const retained = retainedReplayHandles(tape);

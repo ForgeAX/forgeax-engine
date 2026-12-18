@@ -74,7 +74,9 @@ export async function* installCheckpoint(
     report(result.ok ? 'Checkpoint saved' : 'Could not save checkpoint');
     if (result.ok) confirm?.play();
   };
-  const releaseCommand = hud?.onCommand(() => void save());
+  const releaseCommand = hud?.onCommand((command) => {
+    if (command.kind === 'save-checkpoint') void save();
+  });
   yield () => {
     active = false;
     releaseCommand?.();

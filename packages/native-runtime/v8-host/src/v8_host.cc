@@ -23,10 +23,13 @@
 #include <malloc/malloc.h>
 #include <pthread/qos.h>
 #include <stdlib.h>
+#include <sys/sysctl.h>
 #elif defined(__ANDROID__)
+#include <android/api-level.h>
 #include <android/log.h>
 #include <malloc.h>
 #include <stdlib.h>
+#include <sys/system_properties.h>
 #elif defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -40,6 +43,7 @@
 #include <malloc.h>
 #endif
 #include <sys/random.h>
+#include <sys/utsname.h>
 #include <fstream>
 #endif
 
@@ -821,6 +825,82 @@ const char* HostArchName() {
   return "arm64";
 #else
   return "x64";
+#endif
+}
+
+#if defined(__APPLE__)
+std::string ReadSysctlString(const char* name) {
+  size_t len = 0;
+  if (sysctlbyname(name, nullptr, &len, nullptr, 0) != 0 || len <= 1) return {};
+  std::string out(len - 1, '\0');
+  if (sysctlbyname(name, out.data(), &len, nullptr, 0) != 0) return {};
+  while (!out.empty() && out.back() == '\0') out.pop_back();
+  return out;
+}
+#elif defined(__ANDROID__)
+std::string ReadAndroidProp(const char* key) {
+  char buf[PROP_VALUE_MAX] = {};
+  int n = __system_property_get(key, buf);
+  return n > 0 ? std::string(buf, static_cast<size_t>(n)) : std::string();
+}
+#endif
+
+std::string HostOsVersion() {
+#if defined(__ANDROID__)
+  std::string rel = ReadAndroidProp("ro.build.version.release");
+  int api = android_get_device_api_level();
+  if (!rel.empty() && api > 0) return "Android " + rel + " (API " + std::to_string(api) + ")";
+  if (!rel.empty()) return "Android " + rel;
+  if (api > 0) return "Android (API " + std::to_string(api) + ")";
+  return "Android";
+#elif defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+  std::string ver = ReadSysctlString("kern.osproductversion");
+  return ver.empty() ? "iOS" : "iOS " + ver;
+#elif defined(__APPLE__)
+  std::string ver = ReadSysctlString("kern.osproductversion");
+  return ver.empty() ? "macOS" : "macOS " + ver;
+#elif defined(_WIN32)
+  using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+  auto rtl_get_version =
+      ntdll ? reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion")) : nullptr;
+  if (rtl_get_version) {
+    OSVERSIONINFOW info = {};
+    info.dwOSVersionInfoSize = sizeof(info);
+    if (rtl_get_version(&info) == 0) {
+      std::string name =
+          (info.dwMajorVersion == 10 && info.dwBuildNumber >= 22000) ? "Windows 11"
+          : (info.dwMajorVersion == 10)                             ? "Windows 10"
+                                                                    : "Windows";
+      return name + " (build " + std::to_string(info.dwBuildNumber) + ")";
+    }
+  }
+  return "Windows";
+#else
+  struct utsname u = {};
+  if (uname(&u) == 0) return std::string(u.sysname) + " " + std::string(u.release);
+  return "Linux";
+#endif
+}
+
+std::string HostDeviceModel() {
+#if defined(__ANDROID__)
+  std::string mfg = ReadAndroidProp("ro.product.manufacturer");
+  std::string model = ReadAndroidProp("ro.product.model");
+  if (model.empty()) return mfg;
+  if (mfg.empty()) return model;
+  std::string lower_mfg = mfg;
+  std::string lower_model = model;
+  std::transform(lower_mfg.begin(), lower_mfg.end(), lower_mfg.begin(), ::tolower);
+  std::transform(lower_model.begin(), lower_model.end(), lower_model.begin(), ::tolower);
+  if (lower_model.rfind(lower_mfg, 0) == 0) return model;
+  return mfg + " " + model;
+#elif defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+  return ReadSysctlString("hw.machine");
+#elif defined(__APPLE__)
+  return ReadSysctlString("hw.model");
+#else
+  return {};
 #endif
 }
 
@@ -2898,6 +2978,20 @@ bool V8Host::InstallHostObject(v8::Local<v8::Context> ctx) {
             v8::String::NewFromUtf8Literal(isolate_, "v8Version"),
             v8::String::NewFromUtf8(isolate_, v8::V8::GetVersion()).ToLocalChecked())
       .Check();
+  std::string os_version = HostOsVersion();
+  host_obj
+      ->Set(ctx,
+            v8::String::NewFromUtf8Literal(isolate_, "osVersion"),
+            v8::String::NewFromUtf8(isolate_, os_version.c_str()).ToLocalChecked())
+      .Check();
+  std::string device_model = HostDeviceModel();
+  if (!device_model.empty()) {
+    host_obj
+        ->Set(ctx,
+              v8::String::NewFromUtf8Literal(isolate_, "deviceModel"),
+              v8::String::NewFromUtf8(isolate_, device_model.c_str()).ToLocalChecked())
+        .Check();
+  }
   host_obj
       ->Set(ctx,
             v8::String::NewFromUtf8Literal(isolate_, "assetRoot"),

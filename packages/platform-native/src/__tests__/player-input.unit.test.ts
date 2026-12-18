@@ -111,3 +111,33 @@ test('foreground cursor grab uses relative motion and clears its lease with focu
   stop();
   expect(grab.mock.calls).toEqual([[true], [false], [true], [false]]);
 });
+
+test('routes multi-touch contacts with distinct pointerIds and switches controlMode to touch', () => {
+  const pointer = vi.fn(() => true);
+  const cancel = vi.fn();
+  const input = createNativeInput({ pointer, cancel }, undefined, { touchCapable: true });
+  expect(input.controlMode.read()).toBe('touch');
+  const observe = vi.fn();
+  const stop = input.controlMode.subscribe(observe);
+
+  input.accept({ kind: 'touch', phase: 'down', pointerId: 1, x: 180, y: 900 }, 3);
+  input.accept({ kind: 'touch', phase: 'down', pointerId: 2, x: 2100, y: 750 }, 3);
+  input.accept({ kind: 'touch', phase: 'move', pointerId: 1, x: 180, y: 780 }, 3);
+  input.accept({ kind: 'touch', phase: 'up', pointerId: 2, x: 2100, y: 750 }, 3);
+
+  expect(pointer.mock.calls).toEqual([
+    [{ phase: 'down', pointerId: 1, x: 60, y: 300, pointerType: 'touch' }],
+    [{ phase: 'down', pointerId: 2, x: 700, y: 250, pointerType: 'touch' }],
+    [{ phase: 'move', pointerId: 1, x: 60, y: 260, pointerType: 'touch' }],
+    [{ phase: 'up', pointerId: 2, x: 700, y: 250, pointerType: 'touch' }],
+  ]);
+
+  // Desktop mouse input switches controlMode to pointer, and subsequent touch switches back to touch.
+  input.accept({ kind: 'pointer-move', x: 30, y: 60 }, 3);
+  expect(input.controlMode.read()).toBe('pointer');
+  input.accept({ kind: 'touch', phase: 'cancel', pointerId: 1, x: 180, y: 780 }, 3);
+  expect(input.controlMode.read()).toBe('touch');
+  expect(observe).toHaveBeenCalledTimes(2);
+  stop();
+  input.detach();
+});

@@ -98,7 +98,9 @@ fn tsr_moire_clamp(
   let inputC2 = min(max(own.x, lo.x), hi.x);
   let historyC2 = min(max(own.y, lo.y), hi.y);
   let pixel = vec2<i32>(id.xy);
-  let sceneGcs = tsrLinearToGcs(tsrLoadIn(moireOpaqueTex, pixel).rgb * tsrExposure(params.flicker.z));
+  let sceneGcs = tsrLinearToGcs(
+    tsrLoadIn(moireOpaqueTex, pixel).rgb * tsrSceneToExposed(params.flicker.z, params.preExposure.x),
+  );
   let sceneLuma = dot(sceneGcs * sceneGcs, vec3<f32>(1.0 / 3.0));
   let modification = max(abs(own.x - sceneLuma) - TSR_MOIRE_LUMA_ENCODING_ERROR, 0.0);
   textureStore(moireFieldOutput, pixel, vec4<f32>(inputC2, historyC2, modification, own.x));

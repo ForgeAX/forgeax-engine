@@ -50,7 +50,6 @@ const gameCapabilityRoot = templateRoot('game-capability-lab', resolve(appsDir, 
 const templateAssetRoot = resolve(gameCapabilityRoot, 'assets');
 const isPublicDistribution = existsSync(resolve(monorepoRoot, '.forgeax-public-distribution'));
 const publicTemplateResourceRoot = resolve(templateAssetRoot, 'sdk-resources');
-const brotatoAssetRoot = resolve(templateRoot('brotato-3d', resolve(appsDir, 'showcase', 'brotato-3d')), 'assets');
 const previewUiAuthoringMetaPath = resolve(
   here,
   'assets',
@@ -188,17 +187,7 @@ const templatePackRoots = selectTemplateAssetRoots(
       // so the Engine Content packs the template loads are listed with it.
       roots: [
         ...collectAssetDeclarationRoots(resolve(game3dRoot, 'assets')),
-        resolve(monorepoRoot, 'packages', 'content', 'assets', 'sounds.pack.ts'),
-      ],
-    },
-    {
-      slug: 'brotato-3d',
-      roots: [
-        skyMetaPath,
-        resolve(brotatoAssetRoot, 'brotato-3d.pack.ts'),
-        resolve(brotatoAssetRoot, 'game.pack.json'),
-        resolve(brotatoAssetRoot, 'brotato-impact-vfx.pack.json'),
-        resolve(brotatoAssetRoot, 'ui/hud.pack.json'),
+        resolve(monorepoRoot, 'packages', 'engine', 'content', 'assets', 'sounds.pack.ts'),
       ],
     },
   ],
@@ -221,7 +210,6 @@ const packRoots = studioOnly ? studioPacks : surfaceOnly
 const particleSourceRoots = surfaceOnly ? [resolve(here, 'assets')] : selectTemplateAssetRoots(
   [
     { slug: 'game-capability-lab', roots: [templateAssetRoot] },
-    { slug: 'brotato-3d', roots: [brotatoAssetRoot] },
   ],
   selectedTemplateSlugs,
 );
@@ -291,7 +279,6 @@ export default defineConfig(async ({ command }) => {
   const manifests = [
     ['game-capability-lab', resolve(gameCapabilityRoot, 'forge.json')],
     ['depth-of-field', resolve(gameCapabilityRoot, 'depth-of-field.forge.json')],
-    ['brotato-3d', 'apps/showcase/brotato-3d/forge.json'],
     ['empty', 'templates/empty/forge.json'],
     ['game-3d', resolve(game3dRoot, 'forge.json')],
   ] as const;

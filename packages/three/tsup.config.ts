@@ -71,13 +71,4 @@ export default defineConfig([
       },
     ],
   },
-  {
-    ...baseTsupConfig,
-    clean: false,
-    splitting: false,
-    entry: {
-      'host/index': 'src/host/index.ts',
-      'host/three': 'src/host/three.ts',
-    },
-  },
 ]);

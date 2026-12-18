@@ -1,14 +1,33 @@
-import { MeshoptDecoder } from 'meshoptimizer';
 import { createGltfImporter } from './gltf-importer.js';
 import type { GltfBufferViewDecodeCapability } from './meshopt-decode.js';
 
-await MeshoptDecoder.ready;
+type MeshoptModule = typeof import('meshoptimizer');
 
-/** Browser/build consumer capability for EXT_meshopt_compression. */
+let meshoptReady: Promise<MeshoptModule['MeshoptDecoder']> | undefined;
+
+function loadMeshoptDecoder(): Promise<MeshoptModule['MeshoptDecoder']> {
+  meshoptReady ??= import('meshoptimizer')
+    .then(async ({ MeshoptDecoder }) => {
+      await MeshoptDecoder.ready;
+      return MeshoptDecoder;
+    })
+    .catch((cause: unknown) => {
+      meshoptReady = undefined;
+      throw cause;
+    });
+  return meshoptReady;
+}
+
+/**
+ * Lazy browser/build consumer capability for EXT_meshopt_compression.
+ * Meshopt WASM initializes only when an asset actually uses the extension,
+ * and failed startup clears the cached promise for clean retry.
+ */
 export const meshoptDecoder: GltfBufferViewDecodeCapability = {
-  decode: ({ source, count, stride, mode, filter }) => {
+  async decode({ source, count, stride, mode, filter }) {
+    const decoder = await loadMeshoptDecoder();
     const target = new Uint8Array(count * stride);
-    MeshoptDecoder.decodeGltfBuffer(target, count, stride, source, mode, filter);
+    decoder.decodeGltfBuffer(target, count, stride, source, mode, filter);
     return target;
   },
 };

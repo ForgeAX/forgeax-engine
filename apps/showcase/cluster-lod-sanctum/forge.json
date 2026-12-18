@@ -1,0 +1,16 @@
+{
+  "id": "cluster-lod-sanctum",
+  "name": "Ancient Canyon Sanctum",
+  "schemaVersion": "3.0.0",
+  "assetRoots": [
+    "assets"
+  ],
+  "assetLibraries": [
+    "@forgeax/engine/content"
+  ],
+  "roots": {
+    "build": "dcbe96a8-9530-511d-a6a1-05b592a43347",
+    "engine": "73695799-e684-594e-88c7-a6d674e9e70e",
+    "frontend": "88117a8d-f927-5cc8-bf5e-2b616df0b211"
+  }
+}

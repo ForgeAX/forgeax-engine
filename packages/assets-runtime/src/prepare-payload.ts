@@ -9,21 +9,17 @@ import {
   type AssetErrorDetail,
   type AssetRef,
   collectWaterAssetReferences,
+  createMaterialError,
   err,
-  type MaterialAsset,
-  materialChildForbiddenFields,
+  type MaterialError,
   materialGuidText,
   ok,
   type Result,
   subsurfaceProfileShape,
 } from '@forgeax/engine-types';
 import { prepareRuntimeIesProfile } from './loaders/contributions';
-import {
-  inferAtlasExtent,
-  validateMeshPayload,
-  validateTilesetPayload,
-} from './payload-validate.js';
-import { validateMaterialPasses, validateSpriteSlices } from './registry/validate-material.js';
+import { validateMeshPayload } from './payload-validate.js';
+import { validateMaterialPasses } from './registry/validate-material.js';
 import { isBrowserResolvableVideoUrl } from './video-source-provider';
 
 const assetErr = (
@@ -36,35 +32,22 @@ const assetErr = (
 const parseErr = (expected: string, hint: string, detail?: AssetErrorDetail) =>
   assetErr('asset-parse-failed', expected, hint, detail);
 
-function prepareMaterialParentPayload(asset: Asset): Result<Asset, AssetError> {
-  if (asset.kind !== 'material' || !('parentGuid' in asset) || typeof asset.parentGuid !== 'string')
-    return ok(asset);
-  const parentGuid = String(asset.parentGuid);
-  const parent = AssetGuid.parse(parentGuid);
-  if (!parent.ok)
-    return err(
-      parseErr(
-        'a valid material parent GUID',
-        `parent GUID '${parentGuid}' is not a valid UUID format`,
-      ),
-    );
-  const forbidden = materialChildForbiddenFields({
-    ...asset,
-    parent: parent.value,
-  } as unknown as MaterialAsset);
-  if (forbidden.length)
-    return err(
-      parseErr(
-        'parent-bearing material to contain only parent and values',
-        'remove root-owned colorSpace, passes, and parameters from the child payload',
-        { field: 'material-child-contract', got: forbidden },
-      ),
-    );
-  return ok({
-    kind: 'material',
-    parent: parent.value,
-    ...(asset.values === undefined ? {} : { values: asset.values }),
-  });
+function rejectLegacyMaterialParent(asset: Asset): Result<Asset, MaterialError> {
+  if (asset.kind !== 'material') return ok(asset);
+  const raw = asset as { readonly parent?: unknown; readonly parentGuid?: unknown };
+  const legacyParent = raw.parent !== undefined ? raw.parent : raw.parentGuid;
+  if (legacyParent === undefined) return ok(asset);
+  return err(
+    createMaterialError('material-parent-unsupported', {
+      code: 'material-parent-unsupported',
+      material: '<material>',
+      parent:
+        typeof legacyParent === 'string' || legacyParent instanceof Uint8Array
+          ? materialGuidText(legacyParent)
+          : String(legacyParent),
+      action: 'inline-material',
+    }),
+  );
 }
 
 export function assertPrivateMeshStorage(value: unknown, seen = new Set<object>()): void {
@@ -107,7 +90,7 @@ export function ownerValidatesPayload(kind: string): boolean {
  * Domain preparation has no Catalog, World or GPU side effects. A payload of a kind in
  * `ownerValidatesPayload` arrives here already validated by its decoder.
  */
-export function prepareAssetPayload(asset: Asset): Result<Asset, AssetError> {
+export function prepareAssetPayload(asset: Asset): Result<Asset, AssetError | MaterialError> {
   if (asset.kind === 'subsurface-profile' && !subsurfaceProfileShape(asset))
     return err(
       assetErr(
@@ -129,17 +112,13 @@ export function prepareAssetPayload(asset: Asset): Result<Asset, AssetError> {
     const valid = validateTerrain(asset);
     if (!valid.ok) return err(parseErr(valid.error.expected, valid.error.hint));
   }
-  const parent = prepareMaterialParentPayload(asset);
-  if (!parent.ok) return parent;
-  const prepared = parent.value;
+  const flat = rejectLegacyMaterialParent(asset);
+  if (!flat.ok) return flat;
+  const prepared = flat.value;
   const meshError = validateMeshPayload(prepared);
   if (meshError) return err(meshError);
-  if (prepared.kind === 'tileset') {
-    const error = validateTilesetPayload(prepared, inferAtlasExtent(prepared));
-    if (error) return err(error);
-  }
   if (prepared.kind === 'material') {
-    const error = validateMaterialPasses(prepared) ?? validateSpriteSlices(prepared);
+    const error = validateMaterialPasses(prepared);
     if (error) return err(error);
   }
   return ok(prepared.kind === 'mesh' ? withMeshAabb(prepared) : prepared);
@@ -153,14 +132,6 @@ export function validateAssetReferences(
   kind: (guid: string) => string | undefined,
 ): AssetError | undefined {
   const direct = new Set(refs.map((ref) => ref.guid.toLowerCase()));
-  if (asset.kind === 'material' && asset.parent !== undefined) {
-    const parent = materialGuidText(asset.parent).toLowerCase();
-    if (!direct.has(parent) || kind(parent) !== 'material')
-      return parseErr(
-        `parent GUID ${parent} to reference a MaterialAsset`,
-        `loading parent material ${parent} for child ${guid}: repair the material reference`,
-      );
-  }
   const requireRef = (
     target: string,
     expectedKind: string | readonly string[],

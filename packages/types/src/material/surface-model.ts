@@ -97,14 +97,14 @@ function isMaterialDynamicFieldType(value: unknown): value is MaterialDynamicFie
 
 const IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-const FIELD_FACTS = {
+const FIELD_FACTS = /* @__PURE__ */ (() => ({
   f32: WGSL_NUMERIC_LAYOUT.f32,
   u32: WGSL_NUMERIC_LAYOUT.u32,
   'vec2<f32>': WGSL_NUMERIC_LAYOUT['vec2<f32>'],
   // WGSL vec3 values occupy a 16-byte aligned slot in a storage struct.
   'vec3<f32>': WGSL_NUMERIC_LAYOUT['vec3<f32>'],
   'vec4<f32>': WGSL_NUMERIC_LAYOUT['vec4<f32>'],
-};
+}))();
 
 function layoutError(
   code: MaterialDynamicInputLayoutErrorCode,

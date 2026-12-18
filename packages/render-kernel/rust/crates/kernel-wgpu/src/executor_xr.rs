@@ -15,16 +15,24 @@ impl WgpuKernelExecutor {
         queue: wgpu::Queue,
         xr_presentation: Option<crate::xr_presentation::OpenXrPresentationState>,
     ) -> Result<Self, NativeKernelError> {
-        let (adapter_name, backend_name) = match adapter.as_ref() {
-            Some(a) => {
-                let info = a.get_info();
-                (info.name, format!("{:?}", info.backend))
-            }
-            None => (
-                "external-openxr-device".to_owned(),
-                "ExternalVulkan".to_owned(),
-            ),
-        };
+        let (adapter_name, backend_name, adapter_driver, adapter_driver_info) =
+            match adapter.as_ref() {
+                Some(a) => {
+                    let info = a.get_info();
+                    (
+                        info.name,
+                        format!("{:?}", info.backend),
+                        info.driver,
+                        info.driver_info,
+                    )
+                }
+                None => (
+                    "external-openxr-device".to_owned(),
+                    "ExternalVulkan".to_owned(),
+                    String::new(),
+                    String::new(),
+                ),
+            };
         #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
         let rhi_tape_recorder = Some(
             forgeax_rhi_tape_recorder::RhiTapeRecorderController::install(
@@ -39,8 +47,11 @@ impl WgpuKernelExecutor {
         let spirv_cache = adapter
             .as_ref()
             .and_then(|a| crate::spirv_cache::PersistentSpirvCache::new_for_adapter(a, &device));
-        let shader_compiler =
-            std::sync::Arc::new(SharedShaderCompiler::new(device.clone(), spirv_cache));
+        let shader_compiler = std::sync::Arc::new(SharedShaderCompiler::new(
+            device.clone(),
+            adapter.as_ref().map(|a| a.get_info().backend),
+            spirv_cache,
+        ));
         let xr_color_format = xr_presentation.as_ref().map(|x| x.color_format);
         Ok(Self {
             adapter,
@@ -48,6 +59,8 @@ impl WgpuKernelExecutor {
             queue,
             adapter_name,
             backend_name,
+            adapter_driver,
+            adapter_driver_info,
             pass_timing: None,
             pass_labels: std::sync::Arc::default(),
             scene_4bgl,
@@ -56,6 +69,8 @@ impl WgpuKernelExecutor {
             scene_accel: SceneAccelerationState::new(),
             scene_accel_requested_this_frame: false,
             scene_accel_ever_used: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            surface_cache: crate::surface_cache::SurfaceCacheState::new(),
             executed_frame_count: 0,
             surface: None,
             xr_presentation,
@@ -100,6 +115,7 @@ impl WgpuKernelExecutor {
             pending_staging_bytes: 0,
             pending_destroy_bytes: 0,
             pending_purge_bytes: 0,
+            peak_mesh_retiring_bytes: 0,
             in_flight_submissions: VecDeque::new(),
             pipeline_cache,
             shader_compiler,

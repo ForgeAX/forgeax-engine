@@ -8,12 +8,12 @@
 <h1 align="center">ForgeAX Engine</h1>
 
 <p align="center">
-  <strong>AI-native TypeScript game engine — turn ideas into playable games.</strong>
+  <strong>A TypeScript engine for AI agents building 3D games.</strong>
 </p>
 
 <p align="center">
-  AI agents are its primary users. Data, lifecycles, APIs, and tools serve one goal:<br/>
-  help AI understand the system, act precisely, inspect results, and repair failures.
+  Build the parts that make your game unique.<br/>
+  Reuse the renderer, simulation, asset pipeline and tools where they help.
 </p>
 
 <p align="center">
@@ -26,15 +26,17 @@
 
 <p align="center">
   <a href="#made-with-forgeax">Showcase</a> ·
-  <a href="#features">Features</a> ·
+  <a href="#features">Priorities</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="#ai-efficiency">AI efficiency</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#explore">Explore</a>
 </p>
 
+[**ForgeAX Engine principles**](PRINCIPLES.md) · When an AI can write a custom implementation for every game, why build an engine?
+
 > [!IMPORTANT]
-> **Efficiency is the goal; design is the method.** Complete more verified game-development work with less context, fewer failed attempts, and shorter feedback cycles.
+> **Can a game change one thing and keep the rest?** A project should be able to write its own movement rules and still query the physics world, or animate vertices and keep the same shadows. We judge an extension by what the game can reuse and what it must give up.
 
 <a id="made-with-forgeax"></a>
 ## Made with ForgeAX
@@ -67,20 +69,25 @@ Games built on the engine, authored through the `forgeax` CLI and an AI-first wo
 <p align="center"><a href="https://forgeax.github.io/showcase/">Browse the full showcase →</a></p>
 
 <a id="features"></a>
-## Features
+## What we invest in
 
-- **Rendering** — Materials, lights, shadows, post-processing, GPU particles, trails, and beams on WebGPU
-- **Gameplay** — ECS world, 2D/3D physics (Rapier), animation, input, audio, and network sync
-- **Asset pipeline** — Import glTF / FBX / images, or generate assets in TypeScript with parameterized variants
-- **AI-first debugging** — Query live entities, record / replay render frames, and inspect draws down to pixels
-- **CLI workflow** — Create, run, inspect, and package games with `forgeax` commands
-- **Multi-platform** — Web, WeChat Mini Game, Steam, Steam Deck, Switch, and Kubee
+ForgeAX focuses on 3D games. Agents write game-specific behavior in the project. The engine concentrates on work that benefits from shared algorithms, hardware testing and reliable operation across games.
+
+| Priority | What it gives a game |
+|:--|:--|
+| **Visual quality** | Programmable [materials and shaders](packages/shader/README.md), lighting, shadows and effects. A custom look should carry through depth, shadows and motion. |
+| **Performance** | More moving content at the same quality. Measure completed frames, slow frames and memory, including the cost of finding changes. |
+| **Assets** | Import models, generate geometry in code and [create content during play](packages/assets-runtime/README.md#content-created-during-play). Use [Pack](packages/pack/README.md) for content that needs repeatable builds. |
+| **Physics** | [3D simulation and spatial queries](packages/physics/README.md) that games can use independently of character controls and movement rules. |
+| **Cross-platform delivery** | Build for a browser, WeChat Mini Game or native host. Inspect the active capabilities and verify output on the target device. Support varies by backend and feature. |
+| **View** | An optional visual workspace for people to inspect assets, scenes and runs. The goal is to point an agent at an exact result and compare revisions. |
+
+**Openness, reliability and observability** apply across all six. Games choose their own networking and server architecture. The engine keeps shared work inspectable through the CLI without requiring View. Check package contracts for the exact capabilities and limits of your version.
 
 <a id="get-started"></a>
 ## Get started
 
-With Node.js and pnpm available, install Engine from the development channel
-to create a project and open View.
+With Node.js and pnpm available, install Engine from the development channel, create a project and start development.
 
 ```bash
 npm install -g @forgeax/engine@next
@@ -88,6 +95,8 @@ forgeax project new my-game --template game-3d
 cd my-game
 forgeax dev start
 ```
+
+For a visual workspace, run `forgeax project view --json` in the project and open the returned URL. Project creation installs the Agent guide and skills.
 
 To reproduce a specific setup, install the exact version from its release notes.
 See the [Engine package guide](packages/engine/README.md#create-a-project) for
@@ -127,7 +136,7 @@ pnpm test
 |:--|:--|
 | Public source checkout | Independent public source with `.forgeax-public-distribution` and prebuilt WASM; run the install / build commands above without private submodules |
 | Full contributor checkout | Clone with `--recurse-submodules` for authorized private asset access; run `pnpm build` for the complete application fleet |
-| Single demo iteration | `pnpm build:app hello/triangle`; broader acceptance follows the Smoke gate |
+| Single demo iteration | Run `pnpm build:app hello/triangle`. For acceptance see [CI operations](scripts/ci/README.md) and the [Dawn smoke roster](scripts/ci/dawn-smoke-roster.json) |
 
 `pnpm engine:pack --output <directory>` builds the Engine npm archive under
 the 64 MB compressed size limit (64,000,000 bytes). The
@@ -167,11 +176,11 @@ Efficiency means **verified useful work**, accounting for diagnosis and rework, 
 <details>
 <summary><strong>Design principles</strong></summary>
 
-**Compression is intelligence: reduce the concepts needed to understand local behavior.** Avoid duplicate state, extra lifecycles, and implicit branches.
+**Keep local changes local.** Avoid duplicate state, extra lifecycles and implicit branches.
 
 | Design principle | How ForgeAX applies it |
 |:--|:--|
-| **AI is the primary user** | Prioritize discoverable, callable, verifiable machine contracts; AI usability takes precedence over human convention |
+| **AI is the primary user** | Give agents callable operations with verifiable results. Let people inspect the same results in View |
 | **One source of truth** | World owns game state, Renderer owns render projections, and source assets plus Meta own author facts; other layers consume or derive |
 | **Derive from declarations** | Material `paramSchema` derives layouts; RenderGraph derives dependencies and lifetimes from accesses; project declarations generate the Catalog |
 | **Compose within domain boundaries** | Physics, rendering, assets, and audio own their execution data; plugins assemble capabilities and ECS schedules frame work |
@@ -179,14 +188,14 @@ Efficiency means **verified useful work**, accounting for diagnosis and rework, 
 | **Explicit states and failures** | Closed unions, structured errors, and reported capability absence and fallback reduce hidden branches |
 | **Prepare at build time, consume at runtime** | Import, WGSL composition and reflection, and VFX compilation produce published content for runtime loading |
 
-See the AI-first design axiom and module ownership map for the full constraints.
+Read the [Engine principles](PRINCIPLES.md) for the reasoning behind these choices and the [working rules](AGENTS.md) for implementation and verification.
 
 </details>
 
 <a id="architecture"></a>
 ## Architecture
 
-**One authoritative World.** Runtime assembles services, Render maintains render projections, and build tools produce resources.
+**The diagram follows an ECS game.** Its World owns simulation state. Projects using [Three.js objects](packages/three/README.md) can also submit scene changes directly to RenderKernel without duplicating their scene in ECS.
 
 ```mermaid
 flowchart TB
@@ -196,7 +205,7 @@ flowchart TB
     ASSETS["AssetRegistry<br/>GUID → published content"]
     APP["App + native Cordis<br/>realm assembly · input · frame pacing · lifecycle"]
     WORLD["ECS World<br/>state · time · Update / FixedUpdate"]
-    DOMAINS["Domain systems<br/>scene · animation · physics · audio intents · net"]
+    DOMAINS["Domain systems<br/>scene · animation · physics · audio intents"]
     RUNTIME["Runtime<br/>select backends and services · assemble Renderer"]
     RENDER["Render<br/>persistent projection · extract / prepare / record"]
     GRAPH["RenderGraph<br/>resource accesses · pass dependencies · lifetimes"]
@@ -228,7 +237,7 @@ flowchart TB
 |:--|:--|:--|
 | **Render / RenderGraph** | Persistent CPU projection and capability-gated GPU Scene; programmable pipelines and RenderFeatures; derived dependencies, usages, and lifetimes with raster / compute / copy passes executed in declaration order | [Render](packages/render/README.md) |
 | **Shader / Material** | Schema-derived parameter and binding layouts; WGSL composition, Naga validation and reflection; runtime lookup of content-addressed compiled artifacts | [Shader](packages/shader/README.md) · [Compiler](packages/shader-compiler/README.md) |
-| **GPU VFX** | GPU simulation and indirect rendering; code authoring and build-time compilation; particles, ribbons, trails, beams, billboards, and meshes | [VFX](packages/vfx/README.md) · [VFX render](packages/vfx/src/render/README.md) |
+| **GPU VFX** | GPU simulation and indirect rendering; code authoring and build-time compilation; particles, ribbons, trails, billboards, and meshes | [VFX](packages/vfx/README.md) · [VFX render](packages/vfx/src/render/README.md) |
 | **RHI / Backends** | Unified Rust `wgpu` execution across native desktop/mobile/XR, browser WebGPU, and WebGL2 fallback with `.rhitape` v7 frame capture and replay | [RenderKernel](packages/render-kernel/README.md) · [RHI Debug](packages/rhi-debug/README.md) |
 
 </details>
@@ -298,9 +307,8 @@ Effects unwind when their Fiber exits. ECS schedules frame work; plugin assembly
 
 | Subsystem | Key design and responsibility | Read more |
 |:--|:--|:--|
-| **Networking** | Sessions own replication, ACKs, retries, baselines/deltas, and connection recovery; WebSocket supplies transport | [Net](packages/net/README.md) · [WebSocket](packages/net/src/websocket/README.md) |
-| **Physics** | ECS physics contracts separated from Rapier 2D / 3D backends; input synchronization, simulation stepping, and state writeback | [Physics](packages/physics/README.md) |
-| **Animation / Skinning** | Renderer-independent animation graphs, clips, and playback; Skin binding and joint-path resolution | [Animation](packages/animation/README.md) · [Skinning](packages/geometry/src/skinning/README.md) |
+| **Physics** | Rapier 3D integrates collision queries, fixed simulation steps and pose writeback. Games choose which movement to request. | [Physics](packages/physics/README.md) |
+| **Animation / Skinning** | Clip sampling, playback, skin binding and joint paths. Games decide when to change motion. | [Animation](packages/animation/README.md) · [Skinning](packages/geometry/src/skinning/README.md) |
 | **Input / UI / Audio** | Frozen frame-start input snapshots; Shadow DOM UI; realm-neutral audio intents played by Host Web Audio | [Input](packages/input/README.md) · [UI](packages/ui/README.md) · [Audio](packages/audio/README.md) |
 
 </details>
@@ -311,11 +319,12 @@ Effects unwind when their Fiber exits. ECS schedules frame work; plugin assembly
 | Entry | Purpose |
 |:--|:--|
 | [AGENTS.md](AGENTS.md) | Design axioms, module ownership, errors, source-work rules, and verification constraints |
+| [Engine feature discussions (Chinese)](FEATURE-REVIEW.zh-CN.md) | Current judgments, open questions and evidence for each feature under consideration |
+| [Unreal Engine roadmap study (Chinese)](UNREAL-ROADMAP.zh-CN.md) | A comparison of UE 5.0–5.9 with ForgeAX and proposed investment priorities |
 | [Packages](packages/) | Package READMEs defining APIs, lifecycles, and capability contracts |
 | [Schemas](schemas/) / [CI guide](scripts/ci/README.md) | Machine-readable contracts and verification workflows |
 | [Engine skills](skills/) | Task-oriented capability discovery and operating paths |
 | [Apps](apps/) / [Templates](templates/) | Examples, regression scenarios, and game starting points |
-| [Forbidden City showcase](apps/showcase/palace/README.md) | `pack.ts` architecture, lighting, and continuous CLI inspection; visual quality remains a work in progress |
 
 <a id="contact"></a>
 ## Community

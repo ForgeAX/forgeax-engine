@@ -5,17 +5,5 @@ export * from './inspection.js';
 export { createUiLoader, uiAssetContribution } from './loader.js';
 export type { MountOptions } from './mount.js';
 export { mountUi } from './mount.js';
-export {
-  createUiPreviewSession,
-  type UiPreviewAssetChanged,
-  type UiPreviewAssetChangeSubscription,
-  type UiPreviewRect,
-  type UiPreviewScenario,
-  type UiPreviewScenarioContext,
-  type UiPreviewScenarioReady,
-  type UiPreviewSession,
-  type UiPreviewSessionOptions,
-  type UiPreviewState,
-} from './preview/index.js';
 
 export type { UiResource } from './resources.js';

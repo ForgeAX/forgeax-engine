@@ -49,7 +49,7 @@ import { createBrowserTaskPool } from './execution/browser-task-worker';
 import type { LocalExecutionControl } from './execution/control';
 import { RENDER_HOST_FIELDS, rendererStartupFields } from './execution/protocol';
 import { createAppHostAudio } from './host-audio';
-import { engineProfile } from './internal/engine-profile';
+import { coreEngineProfile, engineProfile } from './internal/engine-profile';
 import { attachInputAuto, type InputAttachHandle } from './internal/input-attach';
 import { createKernelDeviceRecorder } from './internal/kernel-device-recorder';
 import { remoteServerPlugin } from './internal/remote-server-plugin';
@@ -185,7 +185,8 @@ export async function createLocalBrowserApp(
   };
   const pluginPrograms = preparedExecutionBootstrap?.pluginPrograms ?? opts?.pluginPrograms;
   const water = appWaterFor(opts, preparedExecutionBootstrap);
-  const profile = engineProfile({
+  const selectedProfile = preparedExecutionBootstrap?.profile ?? opts?.profile ?? 'full';
+  const profileBase = {
     renderer,
     ...(water === undefined ? {} : { water }),
     assetAssembly,
@@ -194,12 +195,10 @@ export async function createLocalBrowserApp(
     rendererDebugDrawHost: rendering.value.debugDrawHost,
     rendererFeatureHost: rendering.value.featureHost,
     assets,
-    animation: opts?.animation,
     input: inputBackend,
     inputDispose: inputHandle?.cleanup,
-    inputMap: opts?.inputMap,
     pointerSurfaceSize: () => canvas,
-    onDebugDrawReady: (value) => {
+    onDebugDrawReady: (value: DebugDrawSource) => {
       debugDraw = value;
     },
     extensions: [
@@ -213,7 +212,14 @@ export async function createLocalBrowserApp(
         return canvas;
       }),
     ],
-  });
+  };
+  const profile =
+    selectedProfile === 'core'
+      ? coreEngineProfile(profileBase)
+      : engineProfile({
+          ...profileBase,
+          animation: opts?.animation,
+        });
   try {
     pluginContext = await activateAppPluginContext(world, profile, opts?.context, ownedAppFibers);
   } catch (cause) {
@@ -503,6 +509,7 @@ async function constructKernelBrowserHostWithBootstrap(
   canvasPixelRatio: number | undefined,
   water: AppWater | undefined,
   gpuDeviceObserver?: Parameters<typeof constructKernelBrowserRendererHost>[4],
+  assetDecoderContributions?: Parameters<typeof constructKernelBrowserRendererHost>[6],
 ): Promise<Result<BrowserRendererHost, EngineEnvironmentError>> {
   markRendererBootstrapStage('renderer-host-start');
   const host = await constructKernelBrowserRendererHost(
@@ -512,6 +519,7 @@ async function constructKernelBrowserHostWithBootstrap(
     assets,
     gpuDeviceObserver,
     water?.kernel,
+    assetDecoderContributions,
   );
   if (!host.ok) {
     markRendererBootstrapStage('renderer-host-failed', {
@@ -601,6 +609,9 @@ async function constructBrowserRendering(
           bundler.attachGpuDeviceRecorder,
         )
       : undefined;
+  const decoderMode = preparedExecutionBootstrap?.assetDecoderMode ?? opts?.assetDecoderMode;
+  const assetDecoders = preparedExecutionBootstrap?.assetDecoders ?? opts?.assetDecoders;
+  const explicitDecoderSubset = decoderMode === 'explicit' ? (assetDecoders ?? []) : undefined;
   const host = await constructKernelBrowserHostWithBootstrap(
     canvas,
     rendererOpts,
@@ -610,13 +621,14 @@ async function constructBrowserRendering(
     opts?.canvasPixelRatio,
     appWaterFor(opts, preparedExecutionBootstrap),
     observeBoth(deviceRecorder?.observer, rendererOpts.gpuDeviceObserver),
+    explicitDecoderSubset,
   );
   if (deviceRecorder?.attached() === true) rhiDebug = rhiDebugHostFor(deviceRecorder.attachment);
   if (!host.ok) {
     releaseRhiDebugHost(rhiDebug);
     return err(host.error);
   }
-  const assembled = assembleBrowserAssets(host.value.assets, opts);
+  const assembled = assembleBrowserAssets(host.value.assets, opts, preparedExecutionBootstrap);
   if (!assembled.ok) {
     releaseRhiDebugHost(rhiDebug);
     await host.value.renderer.dispose();
@@ -635,6 +647,7 @@ async function constructBrowserRendering(
 function assembleBrowserAssets(
   rendererAssets: AssetRegistry | undefined,
   opts: CreateAppOptions | undefined,
+  preparedExecutionBootstrap?: PreparedExecutionBootstrap,
 ): ReturnType<typeof createAssetRuntimeAssembly> | Result<undefined, never> {
   const executionCatalog = opts?.execution?.assetCatalog;
   const catalogSource =
@@ -648,11 +661,17 @@ function assembleBrowserAssets(
             : { expectedScope: executionCatalog.expectedScope }),
         }));
   const runtimeBinding = opts?.assetRuntimeBinding ?? executionCatalog?.runtimeBinding;
+  const assetDecoders = preparedExecutionBootstrap?.assetDecoders ?? opts?.assetDecoders;
+  const assetDecoderMode = preparedExecutionBootstrap?.assetDecoderMode ?? opts?.assetDecoderMode;
+  const requiredDecoderKinds =
+    preparedExecutionBootstrap?.requiredAssetDecoderKinds ?? opts?.requiredAssetDecoderKinds;
   const assetAssemblyRequested =
     rendererAssets !== undefined ||
     opts?.assets !== undefined ||
     catalogSource !== undefined ||
-    opts?.assetDecoders !== undefined ||
+    assetDecoders !== undefined ||
+    assetDecoderMode !== undefined ||
+    requiredDecoderKinds !== undefined ||
     opts?.pluginPrograms !== undefined ||
     opts?.runtimePacks !== undefined ||
     runtimeBinding !== undefined;
@@ -660,7 +679,9 @@ function assembleBrowserAssets(
   return createAssetRuntimeAssembly(rendererAssets, {
     ...(opts?.assets === undefined ? {} : { registry: opts.assets }),
     ...(catalogSource === undefined ? {} : { catalogSource }),
-    ...(opts?.assetDecoders === undefined ? {} : { decoderContributions: opts.assetDecoders }),
+    ...(assetDecoders === undefined ? {} : { decoderContributions: assetDecoders }),
+    ...(assetDecoderMode === undefined ? {} : { decoderMode: assetDecoderMode }),
+    ...(requiredDecoderKinds === undefined ? {} : { requiredDecoderKinds }),
     ...(runtimeBinding === undefined ? {} : { runtimeBinding }),
   });
 }

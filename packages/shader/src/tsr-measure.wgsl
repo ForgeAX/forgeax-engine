@@ -210,19 +210,26 @@ fn tsr_measure(
   let variation = cornerT * 0.0625 + edgeT * 0.125 + rmUnpack3(rmTileB[j]) * 0.25;
 
   let pixel = vec2<i32>(id.xy);
+  let moireTexel = tsrLoadIn(tsrMoireError, pixel);
+  let moireError = moireTexel.r;
+  let thinWeight = select(0.0, moireTexel.g, (params.resurrection.z & 4u) != 0u);
   let inputBoxSize = core.boxSize;
   var clampError = max(error, variation);
   clampError = max(clampError, inputBoxSize * (TSR_FILTERING_WEIGHT * 0.25));
-  clampError = clampError + error;
+  clampError = clampError + error + inputBoxSize * (0.35 * thinWeight);
   boxLow = boxLow - clampError;
   boxHigh = boxHigh + clampError;
-  let moireError = tsrLoadIn(tsrMoireError, pixel).r;
   let moireSize = vec3<f32>(TSR_MOIRE_LUMA_TO_CHANNEL * moireError);
   let filteredHistory = core.filtHist;
+  let tightPixelAnim = (params.resurrection.z & 8u) != 0u;
+  let rangeLow = filteredInput - inputBoxSize - clampError;
+  let rangeHigh = filteredInput + inputBoxSize + clampError;
+  let moireLow = select(boxHigh - moireSize, max(rangeLow, boxHigh - moireSize), tightPixelAnim);
+  let moireHigh = select(boxLow + moireSize, min(rangeHigh, boxLow + moireSize), tightPixelAnim);
   let clampedFiltered = tsrFastClamp(
     filteredHistory,
-    min(boxLow, boxHigh - moireSize),
-    max(boxHigh, boxLow + moireSize),
+    min(boxLow, moireLow),
+    max(boxHigh, moireHigh),
   );
   let clampedEnergy = abs(clampedFiltered - filteredHistory);
   let energySum = clampedEnergy.x + clampedEnergy.y + clampedEnergy.z;

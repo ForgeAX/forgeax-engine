@@ -1,6 +1,18 @@
-// Core of the native platform adapter: Engine contracts over the Player host. No
-// browser emulation and no Node imports. Browser emulation is in `./web-compat`.
+// Core native platform adapter: Engine contracts over the Player host.
+// Zero browser/DOM emulation and zero `node:*` imports.
 export type { NativeExtensionRegistry } from '@forgeax/engine-native-runtime/cabi';
+export {
+  createNativeImageBitmapFactory,
+  type DecodedRgbaImage,
+  decodeBase64ToBytes,
+  NativeImageBitmap,
+  type NormalizeBundledFileUrlOptions,
+  normalizeBundledFileUrl,
+  type RgbaImageDecoder,
+  readVfsAssetWithFallback,
+  resizeRgbaBitmap,
+  resolveVfsAssetPath,
+} from './media.js';
 export { NativeBridge, type NativePluginMockHandler } from './native-bridge.js';
 export {
   createNativePlatform,
@@ -53,6 +65,12 @@ export type {
   NativeWorkerSpawnOptions,
 } from './spi.js';
 export { createV8HostSpi, type V8HostGlobals } from './v8-host-spi.js';
+export {
+  createNativeVideoMediaHost,
+  type NativeVideoKernelLike,
+  type NativeVideoMediaHost,
+  type NativeVideoMediaHostOptions,
+} from './video-media.js';
 export {
   type BoundedWorkerPoolOptions,
   DEFAULT_MAX_NATIVE_WORKERS,

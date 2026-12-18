@@ -16,7 +16,7 @@ function blobTape(sizes: readonly number[]): Uint8Array {
     };
   });
   const encoded = encodeTape({
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: blobs.length },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: blobs.length },
     bootstrap: [],
     events: [],
     blobs,

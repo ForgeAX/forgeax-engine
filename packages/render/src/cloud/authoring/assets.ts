@@ -16,7 +16,7 @@ import {
   err,
   ok,
   type Result,
-  type TextureAsset,
+  type SampledTextureAsset,
 } from '@forgeax/engine-types';
 import {
   CLOUD_REFERENCE_TEXTURE_ROLES,
@@ -190,7 +190,7 @@ function validCloudBindings(
 
 /** Fixed Standard reference programs only use this owner-provided ABI adapter. */
 const REFERENCE_PROBE_MARKER = '// ForgeaX canonical reference density probe.';
-const REFERENCE_PROBE_WGSL = RENDER_WGSL_ASSETS['cloud__authoring__assets/001'];
+const REFERENCE_PROBE_WGSL = RENDER_WGSL_ASSETS['cloud/authoring/reference-probe'];
 
 function referenceProbeParameters(parameters: Readonly<Record<string, CloudParameter>>): boolean {
   const scalars = [
@@ -314,7 +314,9 @@ async function cookProductionRenderer(
       'cloud-program-invalid',
       program.location,
       'renderer',
-      JSON.stringify(production.error),
+      production.error instanceof Error
+        ? production.error.message
+        : JSON.stringify(production.error),
     );
   const artifact = `renderer-${out.index}.wgsl`;
   const bytes = textEncoder.encode(production.value.wgsl);
@@ -533,13 +535,14 @@ function prepareCloudClosure(
     );
   const values = resolveCloudParameters(material.parameters, instance?.overrides ?? {}, location);
   if (!values.ok) return invalid(values.error);
-  const textures = new Map<string, TextureAsset>();
+  const textures = new Map<string, SampledTextureAsset>();
   for (const [name, parameter] of Object.entries(material.parameters)) {
     if (parameter.kind !== 'texture') continue;
     const guid = String(values.value[name]);
-    const handle = context.reference(guid, 'texture');
+    const textureRef = context.reference(guid, 'texture');
+    const handle = textureRef.ok ? textureRef : context.reference(guid, 'gpu-texture');
     if (!handle.ok) return handle;
-    const loaded = context.read<'texture', TextureAsset>(handle.value);
+    const loaded = context.read<'texture' | 'gpu-texture', SampledTextureAsset>(handle.value);
     if (!loaded.ok) return loaded;
     textures.set(guid, loaded.value);
   }

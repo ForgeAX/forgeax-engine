@@ -1,5 +1,6 @@
-// Rapier-compatible module factory backed by the Zero-WASM FXP1 Native Physics C-ABI.
+// Rapier-compatible 3D module factory backed by the Zero-WASM FXP1 Native Physics C-ABI.
 
+import { PhysicsError } from '@forgeax/engine-types';
 import {
   Fxp1CharacterController,
   Fxp1Collider,
@@ -62,14 +63,21 @@ export interface Fxp1WorldConstructor {
   restoreSnapshot(data: Uint8Array): Fxp1World;
 }
 
-export function createFxp1RapierModule(dim: 2 | 3) {
+export function createFxp1RapierModule(dim: 3 = 3) {
+  if ((dim as number) !== 3) {
+    throw PhysicsError.fromDetail(
+      '3D physics dimension (dim === 3)',
+      { code: 'invalid-body-config', field: 'dim', value: dim },
+      '2D physics (World2D / rapier2d) was retired in Engine v5; use 3D physics instead.',
+    );
+  }
   class BoundFxp1World extends Fxp1World {
     constructor(gravity: { x: number; y: number; z?: number }, options?: Fxp1WorldInitOptions) {
-      super(dim, gravity, options);
+      super(3, gravity, options);
     }
 
     static override restoreSnapshot(data: Uint8Array): Fxp1World {
-      return Fxp1World.restoreSnapshot(data, dim);
+      return Fxp1World.restoreSnapshot(data);
     }
   }
 
@@ -107,9 +115,7 @@ export function createFxp1RapierModule(dim: 2 | 3) {
     Polyline: Fxp1Polyline,
     HalfSpace: Fxp1HalfSpace,
     ConvexPolyhedron: Fxp1ConvexPolyhedron,
-    ConvexPolygon: Fxp1ConvexPolyhedron,
     RoundConvexPolyhedron: Fxp1RoundConvexPolyhedron,
-    RoundConvexPolygon: Fxp1RoundConvexPolyhedron,
     TriMesh: Fxp1TriMesh,
     Heightfield: Fxp1Heightfield,
     Voxels: Fxp1Voxels,
@@ -135,16 +141,10 @@ export function createFxp1RapierModule(dim: 2 | 3) {
 export type Fxp1RapierModule = ReturnType<typeof createFxp1RapierModule>;
 
 let cached3D: Fxp1RapierModule | undefined;
-let cached2D: Fxp1RapierModule | undefined;
 
 export function getFxp1Rapier3DModule(): Fxp1RapierModule {
   cached3D ??= createFxp1RapierModule(3);
   return cached3D;
-}
-
-export function getFxp1Rapier2DModule(): Fxp1RapierModule {
-  cached2D ??= createFxp1RapierModule(2);
-  return cached2D;
 }
 
 export { Fxp1World, type Fxp1WorldInitOptions, isFxp1World, type PhysicsHooksLike };

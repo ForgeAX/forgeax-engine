@@ -1,3 +1,9 @@
+import type { KernelStandardFrameInput } from '@forgeax/engine-shader/kernel-srp';
+import {
+  BACKGROUND_CUBE_UBO_FLOATS,
+  encodeStandardViewRenderFlags,
+  packBackgroundCubeUniform,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   cameraPropagatesSceneAlpha,
@@ -14,12 +20,6 @@ import {
   WGSL_KERNEL_TONEMAP_LINEAR_LDR,
   WGSL_KERNEL_TONEMAP_OUTPUT,
 } from '../pipeline/shaders.js';
-import {
-  BACKGROUND_CUBE_UBO_FLOATS,
-  encodeStandardViewRenderFlags,
-  packBackgroundCubeUniform,
-} from '../pipeline/standard-renderer-helpers.js';
-import type { KernelStandardFrameInput } from '../pipeline/types.js';
 
 function makeMinimalFrameInput(
   overrides: Partial<Omit<KernelStandardFrameInput, 'objects'>> = {},

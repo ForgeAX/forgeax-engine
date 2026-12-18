@@ -44,7 +44,9 @@ ctx.effect(() => () => { mounted.value.dispose(); decoder.dispose(); }, 'game/hu
 
 App assembly accepts `assetDecoders: [uiAssetContribution]`. A host and its plugins
 can lease this same decoder independently; removing one lease preserves the others.
-Competing decoder implementations for `ui` remain an installation error.
+Competing decoder implementations for `ui` remain an installation error. Callers that
+only decode `UiAsset` payloads without DOM mounting or HTML/CSS parsers can import
+`uiAssetContribution` and `createUiLoader` from `@forgeax/engine-ui/decoder`.
 
 ## Preview and deterministic capture
 
@@ -210,7 +212,7 @@ removing browser styling declarations.
 | Supported scope | Implementation evidence and enforced limits |
 | --- | --- |
 | Block, flex, Grid, dimensions, spacing, logical axes and tables | [Stylo/Taffy conversion](../../third_party/blitz/packages/stylo_taffy/src/convert.rs), [table layout](../../third_party/blitz/packages/blitz-dom/src/layout/table.rs). Subgrid, masonry, `display:contents`, size containment and sticky scrolling are excluded. Taffy [documents sticky offsets as caller work](https://github.com/DioxusLabs/taffy/blob/2d936b7701f64b0fe95e50f1bfdcfc65a9f88f6f/src/style/mod.rs); the binding has no such scroll projection. |
-| Fonts, wrapping, OpenType features and text decoration/shadow | [Parley projection](../../third_party/blitz/packages/blitz-dom/src/stylo_to_parley.rs), [text painter](../../third_party/blitz/packages/blitz-paint/src/text.rs). Balanced/pretty wrapping, `text-overflow`, CSS font synthesis controls and machine-local font lookup are excluded. Publish font bytes through `@font-face src:url(...)`. |
+| Fonts, wrapping, OpenType features and text decoration/shadow | [Parley projection](../../third_party/blitz/packages/blitz-dom/src/stylo_to_parley.rs), [text painter](../../third_party/blitz/packages/blitz-paint/src/text.rs). Balanced/pretty wrapping, `text-overflow` (Stylo parses it, while upstream Blitz and Parley do not implement ellipsis truncation and fall back to `overflow` clipping), CSS font synthesis controls and machine-local font lookup are excluded. Publish font bytes through `@font-face src:url(...)`. |
 | Backgrounds, borders, radius, shadows, opacity and compositing | [Background painter](../../third_party/blitz/packages/blitz-paint/src/render/background.rs), [border/outline painter](../../third_party/blitz/packages/blitz-paint/src/render/border.rs), [paint layers](../../third_party/blitz/packages/blitz-paint/src/render.rs). Outline supports solid/none/hidden; patterned outlines and outline offsets are excluded. |
 | Planar transforms | [Transform conversion](../../third_party/blitz/packages/blitz-dom/src/stylo_to_kurbo.rs). Two-dimensional functions and statically planar 3D forms are admitted; perspective and non-planar coordinates are excluded. |
 | Alpha masks and inline clip shapes | [Mask painter](../../third_party/blitz/packages/blitz-paint/src/render/mask.rs), [clip painter](../../third_party/blitz/packages/blitz-paint/src/render/clip_path.rs). Luminance masks, URL clip references, margin-box clips, evenodd clips and rounded inset clips are excluded. |
@@ -378,8 +380,8 @@ or establish GPU submission/presentation evidence.
 
 Handle `UiError` by its closed `code` union and machine-readable `detail`; do not parse message strings. Do not silently mount to `document.body`, create a second UI manager, inject stable markup from TS, or hide a missing asset behind an empty root.
 
-The independent Gallery/Preview Workbench, scenario matrix, visual baseline workflow, external design
-adapters, and AI iteration workbench remain follow-up design: `2026-07-21-html-css-ui-authoring-workflow-ecosystem-design.md`.
+An independent Gallery/Preview Workbench, scenario matrix, visual baseline workflow, external design
+adapters, and AI iteration workbench remain out of scope for this runtime package.
 
 ## Offline localization with i18next
 

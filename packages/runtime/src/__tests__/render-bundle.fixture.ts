@@ -20,7 +20,7 @@ const code = `
 @fragment fn fs() -> @location(0) vec4f { return color; }
 `;
 
-/** A cache must not turn a native out-of-bounds slice error into an empty binding. */
+/** Explicit caller-recorded render bundles must preserve out-of-bounds slice errors. */
 export async function runInvalidBundleOffsetFixture() {
   const adapter = value(await backend.rhi.requestAdapter());
   const device = value(await adapter.requestDevice());
@@ -51,7 +51,7 @@ export async function runInvalidBundleOffsetFixture() {
   }
 }
 
-/** Shared real Browser/Dawn case: cached commands, live buffer data, fresh replay. */
+/** Shared real Browser/Dawn case: caller-recorded render bundle replay, live buffer data, fresh RHI replay. */
 export async function runRenderBundleFixture(warmupFrames = 60) {
   const recorder = value(attachRecorder(backend));
   const adapter = value(await recorder.backend.rhi.requestAdapter());
@@ -177,7 +177,7 @@ export async function runRenderBundleFixture(warmupFrames = 60) {
     } finally {
       value(await replay.dispose());
     }
-    // Falsifier: all draws become empty; stale cached commands must not survive.
+    // Falsifier: all draws become empty; stale caller-recorded commands must not survive re-record.
     count = 0;
     bundle = recordBundle();
     value(device.queue.writeBuffer(indirect, 0, new Uint32Array(10)));

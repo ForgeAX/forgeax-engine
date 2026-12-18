@@ -8,7 +8,7 @@ it('keeps the browser gzip container and portable codec interoperable for comple
   const bytes = backing.subarray(7, -3);
   expect(equalBytes(ungzip(gzip(bytes)), bytes)).toBe(true);
   const encoded = encodeTape({
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 1 },
+    header: { rhiCaps: {}, eventCount: 0, blobCount: 1 },
     bootstrap: [],
     events: [],
     blobs: [{ hash: 'complete-browser-payload', bytes, compression: 'gzip' }],

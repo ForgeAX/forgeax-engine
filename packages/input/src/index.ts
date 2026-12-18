@@ -23,7 +23,6 @@
 //     type InputBackend,
 //   } from '@forgeax/engine-input';
 
-export * from './action-state';
 export {
   attachBrowserInputBackend,
   type BrowserInputBackendOptions,
@@ -47,20 +46,6 @@ export {
 } from './gamepad-feedback';
 export { diffGamepadFrame } from './gamepad-frame';
 export type {
-  GestureEvent,
-  GestureState,
-  SwipeDirection,
-} from './gesture-recognizer';
-export {
-  DOUBLE_TAP_DISTANCE,
-  DOUBLE_TAP_INTERVAL_MS,
-  IDENTITY_GESTURE,
-  LONG_PRESS_DURATION_MS,
-  LONG_PRESS_SLOP,
-  SWIPE_VELOCITY_THRESHOLD,
-  SWIPE_WINDOW_MS,
-} from './gesture-recognizer';
-export type {
   Capabilities,
   GamepadAxisIndex,
   GamepadButtonIndex,
@@ -72,9 +57,6 @@ export type {
   PointerPhaseEvent,
   PointerSample,
   PointerType,
-  VirtualAxisSample,
-  VirtualControls,
-  VirtualJoystickConfig,
   XrControllerInputSample,
   XrHandInputSample,
   XrInputHand,

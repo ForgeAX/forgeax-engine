@@ -1912,18 +1912,18 @@ it('keeps the original startup noscript fallback absent after the host script ru
     expect(document.querySelector('#forgeax-loading-meta')?.textContent).toBe('46% · 0 s');
     if (document === ui.document) {
       const pixels = required(ui.paint(0));
-      const logo = required(
-        document.querySelector('#forgeax-loading-logo'),
+      const fill = required(
+        document.querySelector('#forgeax-loading-fill'),
       ).getBoundingClientRect();
-      let orange = 0;
-      for (let y = Math.ceil(logo.top); y < Math.floor(logo.bottom); y++) {
-        for (let x = Math.ceil(logo.left); x < Math.floor(logo.right); x++) {
+      let lit = 0;
+      for (let y = Math.ceil(fill.top); y < Math.floor(fill.bottom); y++) {
+        for (let x = Math.ceil(fill.left); x < Math.floor(fill.right); x++) {
           const offset = (y * 500 + x) * 4;
-          if (pixels[offset] === 232 && pixels[offset + 1] === 105 && pixels[offset + 2] === 44)
-            orange++;
+          if (pixels[offset] === 230 && pixels[offset + 1] === 230 && pixels[offset + 2] === 230)
+            lit++;
         }
       }
-      expect(orange).toBeGreaterThan(10);
+      expect(lit).toBeGreaterThan(10);
       const preview = globalThis.document.createElement('canvas');
       preview.width = 500;
       preview.height = 140;
@@ -1933,7 +1933,7 @@ it('keeps the original startup noscript fallback absent after the host script ru
         0,
       );
       await commands.writeFile(
-        `${evidence}/startup-logo.native.png`,
+        `${evidence}/startup-progress.native.png`,
         required(preview.toDataURL().split(',')[1]),
         'base64',
       );

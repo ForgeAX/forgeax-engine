@@ -1,17 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { EditMesh } from '../../mesh';
-import {
-  box,
-  cone,
-  cylinder,
-  extrude,
-  quadrangulate,
-  revolve,
-  sphere,
-  tessellate,
-  torus,
-} from '..';
+import { box, cone, cylinder, extrude, revolve, sphere, torus } from '../build';
 import { booleanSolids } from '../ops';
+import { quadrangulate } from '../quad';
+import { tessellate } from '../tessellate';
 import type { Shape } from '../types';
 
 type Built = { ok: true; value: Shape } | { ok: false; error: unknown };

@@ -10,7 +10,7 @@ import { appWater } from '@forgeax/engine-water/app';
 import { describe, expect, it } from 'vitest';
 import { assembledEngineProfile } from '../app-assembly';
 import type { AssetRuntimeAssembly } from '../asset-runtime-catalog';
-import { engineProfile } from '../internal/engine-profile';
+import { coreEngineProfile, engineProfile } from '../internal/engine-profile';
 import { remoteServerPlugin } from '../internal/remote-server-plugin';
 import { ownedRendererPlugin } from '../renderer-plugin';
 
@@ -145,9 +145,8 @@ describe('Engine built-in plugin profiles', () => {
       'animation',
       'animation-visibility',
       'input',
-      'input-map',
     ];
-    const profile = engineProfile({ renderer, assetAssembly, input, inputMap: [] });
+    const profile = engineProfile({ renderer, assetAssembly, input });
     // Water is an addon: absent unless the App is given `appWater`, then installed after Scene.
     expect(profile.map((plugin) => metadata(plugin).name)).toEqual(roster);
     expectDag(profile, ['world']);
@@ -155,7 +154,6 @@ describe('Engine built-in plugin profiles', () => {
       renderer,
       assetAssembly,
       input,
-      inputMap: [],
       water: appWater,
     });
     expect(withWater.map((plugin) => metadata(plugin).name)).toEqual([
@@ -164,6 +162,19 @@ describe('Engine built-in plugin profiles', () => {
       ...roster.slice(roster.indexOf('scene') + 1),
     ]);
     expectDag(withWater, ['world']);
+
+    // Narrow core profile omits optional animation and audio domains.
+    const core = coreEngineProfile({ renderer, assetAssembly, input });
+    expect(core.map((plugin) => metadata(plugin).name)).toEqual([
+      'renderer',
+      'render-components',
+      'asset-registry',
+      'assets-world',
+      'input-backend',
+      'scene',
+      'input',
+    ]);
+    expectDag(core, ['world']);
   });
 
   it('keeps Worker and assembled selections acyclic without copying App wiring', () => {

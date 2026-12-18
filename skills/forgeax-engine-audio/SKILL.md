@@ -102,7 +102,7 @@ POD controls. They cannot prepare encoded bytes or native buffers.
 Use the returned epoch for subsequent mix/cancel/pause/resume/tempo controls.
 Late requests explicitly reject or move to the next boundary. Tempo changes
 preserve beat phase and change pitch; streaming stems and time stretching are
-unsupported. Read the [Audio music contract](../../packages/audio/README.md#quantized-layered-music)
-and [Host transport contract](../../packages/audio/src/webaudio/README.md#native-musical-transport)
+unsupported. Read the [Audio scheduling contract](../../packages/audio/README.md#audio-clock-scheduling-and-bus-updates)
+and [Host bus contract](../../packages/audio/src/webaudio/README.md#direct-bus-parameters-and-context-lifetime)
 for bounds, target receipts, lifecycle and ordinary public examples. Do not create
 a second Context, clock or per-stem game timer.

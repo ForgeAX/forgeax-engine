@@ -1,11 +1,8 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
-
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { buildGlyphMeshAsset, layoutGlyphText } from '@forgeax/engine-font';
 import { type FontAsset, type MeshAsset, TextError } from '@forgeax/engine-types';
 import { GlyphText } from './components/glyph-text';
-
-/** On-demand CPU query geometry from current Font metrics, shared with draw layout. */
 export function glyphTextGeometry(world: World, entity: EntityHandle): MeshAsset | undefined {
   const glyph = world.get(entity, GlyphText);
   if (!glyph.ok || glyph.value.fontHandle === 0 || glyph.value.text.length === 0) return undefined;

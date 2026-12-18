@@ -11,7 +11,7 @@ import {
   type ReplayReadbackResult,
   type ReplaySession,
   type RhiDebugError,
-  type V7Tape,
+  type Tape,
 } from '@forgeax/engine-rhi-debug';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { loadNativeAddon, type NativeAddonModule } from './core.js';
@@ -36,12 +36,12 @@ export interface NativeRhiReplaySessionInfo {
 
 export interface OpenNativeRhiReplayOptions {
   readonly addonPath?: string;
-  readonly decodedTape?: V7Tape;
+  readonly decodedTape?: Tape;
 }
 
 export interface OpenedNativeRhiReplay {
   readonly session: ReplaySession;
-  readonly tape: V7Tape;
+  readonly tape: Tape;
   readonly info: NativeRhiReplaySessionInfo;
 }
 
@@ -53,7 +53,6 @@ interface WireErrorPayload {
   readonly kind?: string | null;
   readonly requested?: number | null;
   readonly available?: number | null;
-  readonly foundVersion?: number | null;
 }
 
 interface WireSlotMeta {
@@ -100,7 +99,6 @@ function mapCodeToRhiError(
     readonly kind?: string | null;
     readonly requested?: number | null;
     readonly available?: number | null;
-    readonly foundVersion?: number | null;
     readonly resourceId?: string;
   } = {},
 ): RhiDebugError {
@@ -109,11 +107,6 @@ function mapCodeToRhiError(
       return createRhiDebugError('tape-invalid', {
         stage: extra.stage === 'validate' ? 'validate' : 'decode',
         cause,
-      });
-    case 'tape-version-unsupported':
-      return createRhiDebugError('tape-version-unsupported', {
-        foundVersion: extra.foundVersion ?? 0,
-        expectedVersion: 7,
       });
     case 'replay-position-invalid':
       return createRhiDebugError('replay-position-invalid', {

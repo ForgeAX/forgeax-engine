@@ -12,13 +12,10 @@ import { createParticleCodeNativeCookerFromRoots } from '@forgeax/engine-vfx-com
 import { pluginPack } from '@forgeax/engine-vite-plugin-pack';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
 import { targetProfileImporter } from '../apps/game-capability-lab/assets/plugins/target-profile-importer';
-import { assetRoots as hdrAssetRoots } from '../apps/learn-render/5.advanced-lighting/6.hdr/vite.config';
-import { assetRoots as bloomAssetRoots } from '../apps/learn-render/5.advanced-lighting/7.bloom/vite.config';
 import { gameCapabilityAssetRoots } from '../apps/preview/src/template-asset-roots';
 import { renderWorkerCommands } from '../packages/app/__tests__/render-worker.commands';
 import { materialTemplateWorkerCommands } from '../packages/app/src/__tests__/material-template-worker.commands';
 import { pcmRangeFixture } from '../packages/audio/src/webaudio/__tests__/support/pcm-range-fixture';
-import { websocketListenerCommands } from '../packages/net/src/websocket/__tests__/support/ws-listener-commands';
 import { textureGeneratorCommands } from '../packages/render/src/__tests__/texture-generators.commands';
 import { nativeBindingCommands } from '../packages/render-wasm/scripts/__tests__/native-binding.commands.mjs';
 import { productionCspCommands } from '../packages/render-wasm/scripts/__tests__/production-csp.commands.mjs';
@@ -67,7 +64,7 @@ const waterVisibilityPackRoot = resolve(
 // The tiers fixture and the engine impulse-noise texture its fluid recipe names.
 const waterTiersPackRoots = [
   resolve(rootDir, 'packages/engine/src/__tests__/fixtures/water-tiers.pack.ts'),
-  resolve(rootDir, 'packages/content/assets/water/impulse-noise.pack.ts'),
+  resolve(rootDir, 'packages/engine/content/assets/water/impulse-noise.pack.ts'),
 ];
 const surfaceEvidencePackRoots = [
   resolve(rootDir, 'templates/game-3d/assets/materials.pack.ts'),
@@ -159,7 +156,7 @@ function browserFixtureSources(include: readonly string[]): string[] {
     ...include,
     ...(include.some((file) => file.startsWith('apps/preview/')) ? [templateAssetRoot] : []),
     ...(include.some((file) => file.startsWith('packages/engine/src/__tests__/water-tiers'))
-      ? [resolve(rootDir, 'packages/content/assets/water')]
+      ? [resolve(rootDir, 'packages/engine/content/assets/water')]
       : []),
     ...(include.some((file) => file.startsWith('packages/runtime/src/__tests__/subsurface'))
       ? [resolve(rootDir, 'apps/hello/foliage-transmission/src')]
@@ -189,20 +186,14 @@ export function createBrowserProject() {
   // the fixture Catalog or direct URLs. Unknown/broad/mixed selectors keep the full Catalog.
   const ownerPackRoots = new Map<string, readonly string[]>([
     ['packages/runtime/src/__tests__/point-light-shadow.browser.test.ts', []],
-    [
-      'apps/learn-render/5.advanced-lighting/6.hdr/src/__tests__/onerror-gate.browser.test.ts',
-      hdrAssetRoots,
-    ],
-    [
-      'apps/learn-render/5.advanced-lighting/7.bloom/src/__tests__/onerror-gate.browser.test.ts',
-      bloomAssetRoots,
-    ],
+    ['packages/runtime/src/__tests__/cluster-lod.browser.test.ts', []],
+    ['packages/runtime/src/__tests__/csm-cluster-lod-stage1.browser.test.ts', []],
+    ['packages/runtime/src/__tests__/virtual-shadow-map.browser.test.ts', []],
     ['packages/three/src/__tests__/material-output-0.browser.test.ts', []],
     ['packages/three/src/__tests__/material-output-1.browser.test.ts', []],
     ['packages/three/src/__tests__/material-output-2.browser.test.ts', []],
     ['packages/three/src/__tests__/material-output-3.browser.test.ts', []],
     ['packages/three/src/__tests__/opaque-order.browser.test.ts', []],
-    ['packages/three/src/__tests__/composer.browser.test.ts', []],
     ['packages/three/src/__tests__/targets-environment.browser.test.ts', []],
     ['packages/runtime/src/__tests__/optional-pipeline-library.browser.test.ts', []],
     [
@@ -235,11 +226,6 @@ export function createBrowserProject() {
         browserFixtureInputs(
           rootDir,
           [
-            resolve(rootDir, 'apps/learn-render/1.getting-started/4.textures/assets'),
-            resolve(rootDir, 'apps/learn-render/1.getting-started/5.transformations/assets'),
-            resolve(rootDir, 'apps/learn-render/1.getting-started/6.coordinate-systems/assets'),
-            resolve(rootDir, 'apps/learn-render/1.getting-started/7.camera/assets'),
-            resolve(rootDir, 'apps/learn-render/6.pbr/4.transmission-refraction/assets'),
             ...browserVendorMetaRoots,
             resolve(
               rootDir,
@@ -315,6 +301,10 @@ export function createBrowserProject() {
         // The cloud identity code is also reached by later renderer imports.
         '@forgeax/engine-render > @noble/hashes/sha2.js',
         '@forgeax/engine-render > @noble/hashes/utils.js',
+        '@forgeax/engine-pack > @noble/hashes/legacy.js',
+        '@forgeax/engine-pack > uuidv7',
+        '@forgeax/engine-image > @forgeax/engine-codec > fzstd',
+        '@forgeax/engine-image > @forgeax/engine-codec > @hpcc-js/wasm-zstd',
         // Cold Worker/scene imports must not reload a running Audio transport test.
         '@forgeax/engine-pack > acorn',
         '@forgeax/engine-app > @forgeax/engine-water > clipper2-ts',
@@ -431,7 +421,6 @@ export function createBrowserProject() {
           ...productionCspCommands,
           ...fixedFieldCommands,
           ...renderWorkerCommands,
-          ...websocketListenerCommands,
           ...vfxMeshLightingCommands,
           ...materialPublicationCommands,
           ...generatedLodCommands,

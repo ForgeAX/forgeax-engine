@@ -1,6 +1,5 @@
 import type { MaterialProgramAbi, ParamSchemaEntry } from '@forgeax/engine-types';
 import {
-  ParamSchemaProjectionOwner,
   STANDARD_DISPLACEMENT_MODES,
   STANDARD_MATERIAL_PARAM_SCHEMA,
   STANDARD_PHYSICAL_TEXTURE_FIELDS,
@@ -499,21 +498,6 @@ export const DEFAULT_UNLIT_PARAM_SCHEMA: readonly ParamSchemaEntry[] = [
   { name: 'baseColorTexture', type: 'texture2d' },
   { name: 'alphaTexture', type: 'texture2d' },
 ];
-
-export const DEFAULT_SPRITE_PARAM_SCHEMA: readonly ParamSchemaEntry[] =
-  new ParamSchemaProjectionOwner().admit({
-    ownerId: 'forgeax::sprite',
-    revision: 2,
-    schema: [
-      { name: 'colorTint', type: 'vec4', colorSpace: 'srgb', default: [1, 1, 1, 1] },
-      { name: 'region', type: 'vec4', default: [0, 0, 1, 1] },
-      { name: 'pivotAndSize', type: 'vec4', default: [0.5, 0.5, 1, 1] },
-      { name: 'slicesAndMode', type: 'vec4', default: [0, 0, 0, 0] },
-      { name: 'flipX', type: 'f32', default: 0 },
-      { name: 'flipY', type: 'f32', default: 0 },
-      { name: 'baseColorTexture', type: 'texture2d' },
-    ],
-  }).schema;
 
 export const DEFAULT_MSDF_TEXT_PARAM_SCHEMA: readonly ParamSchemaEntry[] = [
   { name: 'tintColor', type: 'color', default: [1, 1, 1, 1] },

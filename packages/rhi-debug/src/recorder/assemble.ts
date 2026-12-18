@@ -8,7 +8,7 @@ import {
   sliceParts,
 } from '../protocol/codec';
 import { createdHandles, handleAccess, resourceKindForEvent } from '../protocol/event-semantics';
-import type { BootstrapResource, Tape as V7Tape } from '../protocol/types';
+import type { BootstrapResource, Tape } from '../protocol/types';
 import type { HandleId, RhiCallEvent } from '../types';
 import type { DebugGpuRecorder, RecordedFrame } from './core';
 
@@ -29,7 +29,7 @@ export interface TapeArtifact {
 
 /** One captured container; decoding is lazy so ordinary uploads retain no raw blob pool. */
 export interface EncodedTape extends TapeArtifact {
-  readonly tape: V7Tape;
+  readonly tape: Tape;
 }
 
 /** Wrap container parts (or one contiguous container) without copying them. */
@@ -71,7 +71,7 @@ export function assembleTape(recorder: DebugGpuRecorder): Result<EncodedTape, Rh
 
 // This scope never closes over the recorder or its uncompressed tape.
 function encodedCapture(artifact: TapeArtifact): EncodedTape {
-  let decoded: V7Tape | undefined;
+  let decoded: Tape | undefined;
   return {
     get tape() {
       decoded ??= decodeTape(artifact.bytes).unwrap();
@@ -88,7 +88,7 @@ function encodedCapture(artifact: TapeArtifact): EncodedTape {
   };
 }
 
-function projectFrame(frame: RecordedFrame): V7Tape {
+function projectFrame(frame: RecordedFrame): Tape {
   const recipes = new Map<HandleId, RhiCallEvent>();
   const reachable = new Set<HandleId>();
   const initial = new Map<HandleId, string[]>();
@@ -127,13 +127,12 @@ function projectFrame(frame: RecordedFrame): V7Tape {
     events.push(event);
   }
   const bootstrap = buildBootstrap();
-  const blobs: V7Tape['blobs'][number][] = [];
+  const blobs: Tape['blobs'][number][] = [];
   for (const [hash, data] of frame.blobPool)
     if (keptHashes.has(hash))
       blobs.push({ hash, bytes: new Uint8Array(data), compression: 'none' });
   return {
     header: {
-      formatVersion: 7,
       rhiCaps: { ...frame.caps },
       eventCount: events.length,
       blobCount: blobs.length,

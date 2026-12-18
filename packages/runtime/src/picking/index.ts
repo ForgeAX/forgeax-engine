@@ -5,10 +5,7 @@ export {
   PickError,
   type PickErrorCode,
   type PickHit,
-  type PickTileError,
-  type PickTileHit,
   pick,
-  pickTile,
   viewportToWorld,
 } from './pick-core';
 export {

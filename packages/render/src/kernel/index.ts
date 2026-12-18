@@ -1,24 +1,25 @@
-export * from './ecs-asset-sync';
-export * from './ecs-env-sync';
+export type { EcsMeshSyncStats } from '@forgeax/engine-render-kernel';
+export { resolveCanonicalVertexLayouts } from '@forgeax/engine-render-kernel';
+export { buildKernelVerticesFromMeshAsset } from '../bridge/asset-bridge';
+export { createEcsSceneSource, EcsSceneBridge as EcsSceneSource } from '../bridge/ecs-scene-bridge';
+export { EcsEnvSync } from '../bridge/feature-syncers';
 export {
-  type ExtractedKernelWorldView,
-  type ExtractWorldToKernelOptions,
   extractWorldToKernelFrame,
   extractWorldViewToKernel,
+  type KernelObjectTint,
+  kernelObjectTint,
   writePoseMatrixAt,
-} from './ecs-extract';
-export * from './ecs-scene-source';
-export * from './feature-bridge';
-export {
-  type HardwareRayQueryCapabilityResult,
-  lumenOptionsFromStandardGi,
-  resolveKernelHwrtCapability,
-  standardGiFromLumenConfig,
-} from './gi-controller';
-export * from './kernel-render-host';
+} from '../bridge/view-extract';
+export { type AdaptedRenderFeatureRuntime, adaptRenderFeatureToKernel } from '../features/plan';
 export type {
   CreateKernelWater,
   KernelWater,
   KernelWaterFrame,
   KernelWaterHost,
-} from './kernel-water';
+} from '../water/kernel-water';
+export {
+  createKernelRenderHost,
+  KernelRenderHost,
+  type KernelRenderHostOptions,
+  type KernelRenderWorldOptions,
+} from './kernel-render-host';

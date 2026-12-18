@@ -69,11 +69,11 @@ import { root as engineRoot } from 'virtual:forgeax/plugin-programs/engine';
 import { createPrograms as frontendPrograms, root as frontendRoot } from 'virtual:forgeax/plugin-programs/frontend';
 import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
 ${target === 'wechat' ? "import { createWechatWasmHost } from '@forgeax/engine/platform-wechat';" : ''}
-import { initBasisTranscoder } from '@forgeax/engine/codec';
+import { hasNativeBasisTranscoder, initBasisTranscoder } from '@forgeax/engine/codec';
 ${physics.map((dimension) => `import { initializeNativeRapier${dimension}D } from '@forgeax/engine/physics-rapier${dimension}d/native';`).join('\n')}
-export async function activate({ app, graphics, ui, canvas, gameProjection, generation, signal, active, wasm, input, virtualControls, saves, files, audio, fullscreen, caseCapture }) {
+export async function activate({ app, graphics, ui, canvas, gameProjection, generation, signal, active, wasm, input, saves, files, audio, fullscreen, caseCapture }) {
   const wasmHost = ${target === 'wechat' ? "name => createWechatWasmHost({ wx, WXWebAssembly }, 'payload/wasm/' + name + '.wasm.br').unwrap()" : 'wasm'};
-  await initBasisTranscoder(wasmHost('basis_transcoder'));
+  if (!hasNativeBasisTranscoder()) await initBasisTranscoder(wasmHost('basis_transcoder'));
   ${physics.map((dimension) => (target === 'wechat' ? `const physics${dimension} = await initializeNativeRapier${dimension}D(wasmHost('rapier${dimension}d')); if (physics${dimension}.code) throw physics${dimension};` : `const physics${dimension} = await initializeNativeRapier${dimension}D(); if (physics${dimension}.code) throw physics${dimension};`)).join('\n')}
   const lifetime = new AbortController(), abort = () => lifetime.abort();
   signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
@@ -87,7 +87,7 @@ export async function activate({ app, graphics, ui, canvas, gameProjection, gene
     if (failures.length) throw new AggregateError(failures, ${JSON.stringify(`${target} game cleanup failed`)});
   };
   try {
-    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}), ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: options => app.execution.inspectRenderer(options) } : {}), setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed), virtualControls })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
+    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}), ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: options => app.execution.inspectRenderer(options) } : {}), setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
     if (engineRoot !== null) fibers.push((await activateExecutionRoot(app.pluginContext, { guid: engineRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} })).fiber);
     if (frontendRoot !== null && active()) {
       const frontend = app.pluginContext.isolate('assets').isolate('gameHost').isolate('pluginPrograms');
@@ -120,39 +120,25 @@ async function releaseNativePlayer(releases, message, failures = []) {
 `;
 
 /** Shared startup wiring emitted inline so native players keep their own lifecycle and imports. */
-export function nativeHostSource(
-  options: DevKitAppOptions,
+function resolveNativeTargetParts(
   platform:
     | { target: 'desktop' | 'player' }
     | { target: 'wechat'; rhiDebug: boolean; cpuProfile: boolean },
 ) {
-  // The Node desktop route and the Player share everything except the renderer input,
-  // the package URL constant, audio and Pack tasks.
   const desktop = platform.target === 'desktop';
   const player = platform.target === 'player';
   const native = desktop || player;
-  const extension = native ? '.ts' : '';
   const packageUrl = desktop
     ? 'desktopPackageUrl'
     : player
       ? 'nativePackageUrl'
       : "'https://forgeax.package/'";
-  // The kernel owns the device on every player. The desktop window's canvas hands out the
-  // textures of its WebGPU context; the WeChat canvas gives its WebGL2 context; the native
-  // Player passes the kernel it created on its own device.
   const device =
     platform.target === 'wechat'
       ? platform.rhiDebug
         ? "renderBackend: 'webgl2', gpuDeviceObserver: recording.observer,"
         : "renderBackend: 'webgl2',"
       : 'kernel, outputFormat,';
-  const readShaderManifest = native
-    ? `async url => {
-      const response = await fetcher(url);
-      if (!response.ok) throw new Error('Cannot read shader resource: ' + url);
-      return value(await decodeDocumentText(new Uint8Array(await response.arrayBuffer())));
-    }`
-    : 'async url => (await fetcher(url)).text()';
   const inputPlugins = 'inputBackendPlugin(gameInput), inputPlugin()';
   const audioPlugins = desktop
     ? 'webAudioPlugin(audio, plan.settings.audio)'
@@ -162,10 +148,46 @@ export function nativeHostSource(
     : player
       ? inputPlugins
       : `${inputPlugins}, ${audioPlugins}, audioPlugin()`;
-  const programIdentity =
-    platform.target === 'wechat'
-      ? "'wechat-' + identity, 'engine', identity"
-      : `'${platform.target}-1', 'engine', 1`;
+  return {
+    desktop,
+    player,
+    native,
+    extension: native ? '.ts' : '',
+    packageUrl,
+    device,
+    enginePlugins,
+    wechatProfiler: platform.target === 'wechat' && platform.cpuProfile ? 'profiler,' : '',
+    programIdentity:
+      platform.target === 'wechat'
+        ? "'wechat-' + identity, 'engine', identity"
+        : `'${platform.target}-1', 'engine', 1`,
+  };
+}
+
+export function nativeHostSource(
+  options: DevKitAppOptions,
+  platform:
+    | { target: 'desktop' | 'player' }
+    | { target: 'wechat'; rhiDebug: boolean; cpuProfile: boolean },
+) {
+  const {
+    desktop,
+    player,
+    native,
+    extension,
+    packageUrl,
+    device,
+    enginePlugins,
+    wechatProfiler,
+    programIdentity,
+  } = resolveNativeTargetParts(platform);
+  const readShaderManifest = native
+    ? `async url => {
+      const response = await fetcher(url);
+      if (!response.ok) throw new Error('Cannot read shader resource: ' + url);
+      return value(await decodeDocumentText(new Uint8Array(await response.arrayBuffer())));
+    }`
+    : 'async url => (await fetcher(url)).text()';
   return {
     imports: `import { createApp${desktop ? '' : ', createRecordGameSaves'}, inputPlugin, canvasAspectPlugin, createEngineConfigurationControl, createEngineConfigurationStore, EngineConfigurationError, prepareEngineStartup, projectEngineStartup } from '@forgeax/engine/app';
 import { World } from '@forgeax/engine/ecs';
@@ -174,7 +196,7 @@ import { animationPlugin } from '@forgeax/engine/animation';
 import { err, ok } from '@forgeax/engine/types';
 import { inputBackendPlugin, makeCompositeBackend } from '@forgeax/engine/input';
 import { createCatalogSource } from '@forgeax/engine/assets-runtime';
-import { createBlitzUi, gpuShaders } from '@forgeax/engine/ui-blitz';
+import { createBlitzUi${player ? '' : ', gpuShaders'} } from '@forgeax/engine/ui-blitz';
 import { createKernelCompatRenderer } from '@forgeax/engine/runtime';
 ${options.water === true ? "import { kernelWater } from '@forgeax/engine/water/render';\n" : ''}import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createPrograms as enginePrograms } from 'virtual:forgeax/plugin-programs/engine';
@@ -196,8 +218,8 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
     featureTextureReadbackBudgetBytes: configured.featureTextureReadbackBudgetBytes,
     features: [gameVfx.feature, ...gameFeatures.features],
     ${options.water === true ? 'water: kernelWater,' : ''}
-    ${platform.target === 'wechat' && platform.cpuProfile ? 'profiler,' : ''}
-    ui: { kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) },
+    ${wechatProfiler}
+    ui: ${player ? "{ kind: 'rgba', paint: time => ui.paint(time) }" : "{ kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) }"},
     bundler: {
       ...forgeaxBundlerAdapter({ shaderManifestUrl: ${packageUrl} + 'shaders/manifest.json' }),
       readShaderManifest: ${readShaderManifest},

@@ -378,6 +378,7 @@ const positionalNames = new Map<string, readonly string[]>([
   ['project new', ['root']],
   ['project play', ['script']],
   ['project engine use-local', ['path']],
+  ['rhi tsr', ['run']],
   ...discoverRhiDebugOperations()
     .filter(({ inputSchema }) => inputSchema.required?.includes('artifact'))
     .map(({ name }) => [name.replace('.', ' '), ['artifact']] as const),

@@ -120,6 +120,7 @@ export type RhiBindResourceKind =
   | 'sampler'
   | 'buffer'
   | 'textureView'
+  | 'textureViewArray'
   | 'externalTexture'
   | 'accelerationStructure';
 
@@ -137,6 +138,7 @@ interface RhiCallEventCreateBindGroup {
     // createBindGroup. undefined = bind whole buffer from offset 0 (spec default).
     readonly bufferOffset?: number;
     readonly bufferSize?: number;
+    readonly viewHandleIds?: readonly HandleId[];
   }[];
   readonly resourceHandleIds: readonly HandleId[];
 }
@@ -186,11 +188,7 @@ export interface RhiCallEventBeginRenderPass {
     readonly maxDrawCount?: number | undefined;
   };
   readonly colorAttachmentViewHandleIds: readonly (HandleId | undefined)[];
-  /**
-   * Fresh-device handle identities for MSAA resolve targets. Optional for
-   * backwards compatibility with tapes recorded before resolve capture was
-   * added; those tapes retain their serialized descriptor behavior.
-   */
+  /** Optional fresh-device handle identities for MSAA resolve targets, parallel to colorAttachments. */
   readonly colorAttachmentResolveTargetHandleIds?: readonly (HandleId | undefined)[];
   readonly depthStencilViewHandleId?: HandleId | undefined;
   readonly occlusionQuerySetHandleId?: HandleId | undefined;

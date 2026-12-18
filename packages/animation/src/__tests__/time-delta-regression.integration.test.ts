@@ -1,27 +1,15 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssetRegistry } from '@forgeax/engine-assets-runtime/internal';
-// Regression test for a bug fixed 2026-07-27 (feedback:
-// advance-animation-player-hardcoded-fixed-dt-ignores-time-delta): the
-// `AdvanceAnimationPlayer` / `EvaluateAnimationGraph` system tokens used to call
-// their pure functions with a literal `1 / 60` instead of the World's real
-// `Time.delta`, so animation played back at the wrong speed whenever
-// `world.update(dt)` was driven at anything other than exactly 60Hz.
-//
-// These tests drive `world.update(dt)` at 30Hz / 60Hz / 120Hz through the real
-// default-plugin schedule (not by calling `advanceAnimationPlayer` /
-// `evaluateAnimationGraph` directly with an explicit `dt` — that would only
-// prove the pure functions are dt-aware, not that the systems wire the real
-// frame time into them) and assert the advanced time columns scale with the
-// driven `dt`, not with a fixed `1 / 60`.
+// Regression test: AdvanceAnimationPlayer must honor the World's real Time.delta
+// at 30Hz / 60Hz / 120Hz rather than a hardcoded 1/60 step.
 
 import type { EntityHandle } from '@forgeax/engine-ecs';
 import { createWorldContext, defineSystem, FixedUpdate, Update, World } from '@forgeax/engine-ecs';
 import type { AnimationClip } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { AnimationPlayer } from '../animation-player';
-import { defineAnimationGraph } from '../graph/define-animation-graph';
 import { animationPlugin } from '../plugin';
-import { EvaluateAnimationGraph } from '../systems/evaluate-animation-graph';
+import { AdvanceAnimationPlayer } from '../systems/advance-animation-player';
 
 function registerClip(world: World, duration: number) {
   const clip: AnimationClip = { kind: 'animation-clip', duration, channels: [] };
@@ -51,44 +39,18 @@ describe('animation systems honor real Time.delta (regression: hardcoded 1/60)',
     const ap = world.get(e, AnimationPlayer).unwrap() as unknown as { times: Float64Array };
     expect(ap.times[0]).toBeCloseTo(dt, 5);
   });
-
-  it.each(
-    FRAME_RATES_HZ,
-  )('evaluateAnimationGraph advances nodeTimes[0] by the real dt at %iHz, not a fixed 1/60', async (hz) => {
-    const dt = 1 / hz;
-    const world = new World({ assets: new AssetRegistry() });
-    const clipPayload: AnimationClip = { kind: 'animation-clip', duration: 10, channels: [] };
-    await createWorldContext(world, [animationPlugin()]);
-
-    const clip = runtimeAssetRegistry(world.assets).create(clipPayload).unwrap();
-    const built = defineAnimationGraph((b) => b.clip(clip));
-    expect(built.ok).toBe(true);
-    if (!built.ok) return;
-    const graphH = runtimeAssetRegistry(world.assets).create(built.value).unwrap();
-
-    // `nodeSpeeds` defaults to 0 per node when unset (unlike `nodeWeights`,
-    // which defaults to 1) — must be explicit or the clip node never advances.
-    const e = world
-      .spawn({ component: AnimationPlayer, data: { graph: graphH, nodeSpeeds: [1] } })
-      .unwrap() as EntityHandle;
-
-    world.update(dt);
-
-    const ap = world.get(e, AnimationPlayer).unwrap() as unknown as { nodeTimes: Float64Array };
-    expect(ap.nodeTimes[0]).toBeCloseTo(dt, 5);
-  });
 });
 
 it.each([
   ['update', Update],
   ['fixed', FixedUpdate],
-] as const)('keeps the exported graph system identity through %s cadence replacement and disposal', async (cadence, schedule) => {
+] as const)('keeps the exported playback system identity through %s cadence replacement and disposal', async (cadence, schedule) => {
   const world = new World({ assets: new AssetRegistry() });
   const trace: string[] = [];
   const probe = defineSystem({
-    name: 'after-graph-probe',
+    name: 'after-playback-probe',
     queries: [],
-    after: [EvaluateAnimationGraph],
+    after: [AdvanceAnimationPlayer],
     fn: () => {
       trace.push('probe');
     },
@@ -96,20 +58,20 @@ it.each([
   world.addSystem(schedule, probe).unwrap();
   const ctx = await createWorldContext(world, [animationPlugin({ cadence })]);
   try {
-    expect(world.hasSystem(schedule, EvaluateAnimationGraph)).toBe(true);
+    expect(world.hasSystem(schedule, AdvanceAnimationPlayer)).toBe(true);
     world
-      .replaceSystem(schedule, EvaluateAnimationGraph, {
-        ...EvaluateAnimationGraph,
+      .replaceSystem(schedule, AdvanceAnimationPlayer, {
+        ...AdvanceAnimationPlayer,
         fn: () => {
-          trace.push('evaluate');
+          trace.push('advance');
         },
       })
       .unwrap();
     world.update(1 / 60).unwrap();
-    expect(trace).toEqual(['evaluate', 'probe']);
+    expect(trace).toEqual(['advance', 'probe']);
   } finally {
     await ctx.fiber.dispose();
     world.removeSystem(schedule, probe).unwrap();
   }
-  expect(world.hasSystem(schedule, EvaluateAnimationGraph)).toBe(false);
+  expect(world.hasSystem(schedule, AdvanceAnimationPlayer)).toBe(false);
 });

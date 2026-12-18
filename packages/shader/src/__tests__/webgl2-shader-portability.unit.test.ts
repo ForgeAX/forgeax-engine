@@ -9,6 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { AUTO_EXPOSURE_FRAGMENT_WGSL, AUTO_EXPOSURE_METER_WGSL } from '../embedded-wgsl.js';
 import {
+  KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
+  KERNEL_STANDARD_MATERIAL_UNIFORM,
+  KERNEL_STANDARD_VIEW_UNIFORM,
+} from '../kernel/index.js';
+import {
   TSR_ANALYZE_FRAGMENT_WGSL,
   TSR_ANALYZE_WGSL,
   TSR_CLAMP_FRAGMENT_WGSL,
@@ -61,14 +66,10 @@ interface Layout {
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..');
 const roundUp = (align: number, value: number) => Math.ceil(value / align) * align;
 
-// Concatenated / __FX_TPL_N__ template sub-fragments externalized from render-kernel & render
-// are validated as composed programs by render-kernel Dawn/Naga suites rather than as standalone modules.
-const CONCATENATED_ASSET_DIRS = new Set(['__tests__', 'kernel', 'render-assets']);
-
 function wgslFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) return CONCATENATED_ASSET_DIRS.has(entry.name) ? [] : wgslFiles(path);
+    if (entry.isDirectory()) return entry.name === '__tests__' ? [] : wgslFiles(path);
     return entry.name.endsWith('.wgsl') ? [path] : [];
   });
 }
@@ -237,6 +238,19 @@ const composedStages: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
+const KERNEL_PIPELINE_UNIFORM_HEADERS = [
+  'planar-reflection.wgsl',
+  'water-waves.wgsl',
+  'kernel/pipeline-assets/core/passes/temporal-group3-structs.wgsl',
+  'kernel/pipeline-assets/core/passes/ext-opaque-fog-expr.wgsl',
+  'kernel/pipeline-assets/lighting/baked-field/baked-view-struct.wgsl',
+  'kernel/pipeline-assets/lumen/common/shared-common.wgsl',
+  'kernel/pipeline-assets/lumen/surface-cache/direct-common.wgsl',
+  'kernel/pipeline-assets/material/decal/deferred-view-struct.wgsl',
+  'kernel/pipeline-assets/shadows/capsule/shadow-fallback-uniform.wgsl',
+  'kernel/pipeline-assets/post/motion-blur/uniform-header.wgsl',
+];
+
 describe('built-in shaders on WebGL2', () => {
   it('sizes duplicate type names in their defining module and follows explicit imports', () => {
     const shared = '#define_import_path fixture::shared\nstruct Params { value: vec4<f32> }';
@@ -272,7 +286,19 @@ describe('built-in shaders on WebGL2', () => {
     const unaligned: string[] = [];
     files.forEach((file, index) => {
       const name = relative(SRC, file);
-      const stages = composedStages[name] ?? [sources[index] ?? ''];
+      const resolveTpl = (wgsl: string) =>
+        wgsl.replace(/,\s*__FX_R?TPL_\d+__\s*>/g, ', 16>').replace(/__FX_R?TPL_\d+__/g, '');
+      const kernelPrelude =
+        name.startsWith('kernel/pipeline-assets/') || name.startsWith('render-assets/')
+          ? resolveTpl(
+              `${KERNEL_STANDARD_VIEW_UNIFORM}\n${KERNEL_STANDARD_MATERIAL_UNIFORM}\n${KERNEL_PLANAR_REFLECTION_STRUCT_WGSL}\n${KERNEL_PIPELINE_UNIFORM_HEADERS.map((rel) => readFileSync(join(SRC, rel), 'utf8')).join('\n')}\n`,
+            )
+          : '';
+      const stages = composedStages[name] ?? [
+        name.startsWith('kernel/pipeline-assets/') || name.startsWith('render-assets/')
+          ? kernelPrelude + resolveTpl(sources[index] ?? '')
+          : (sources[index] ?? ''),
+      ];
       for (const [variant, source] of stages.entries()) {
         const layout = createLayouter(source, modules);
         for (const match of stripNonCode(source).matchAll(/var<uniform>\s+(\w+)\s*:\s*([^;]+);/g)) {

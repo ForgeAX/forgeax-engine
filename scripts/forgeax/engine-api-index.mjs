@@ -72,7 +72,7 @@ const DOMAINS = [
           'sceneEntity',
           'readPresentationWorldMatrix',
           'setTransformLookAt',
-          '+Name worldDespawnScene GlobalTransform ChildOf Children PropagateTransforms PropagateTransformsFixed',
+          '+Name worldDespawnScene GlobalTransform ChildOf Children WaterZoneInstance WaterBodyInstance PropagateTransforms PropagateTransformsFixed',
         ],
       ],
       [
@@ -83,7 +83,7 @@ const DOMAINS = [
           'ray: getOrigin getDirection',
           'rng: create',
           'EulerOrder',
-          '+vec2 vec4 mat3 mat4 euler color box3 easing noise',
+          '+vec2 vec4 mat3 mat4 euler color box3',
         ],
       ],
       ['pack/source', ['definePack', 'definePackageId']],
@@ -157,8 +157,6 @@ const DOMAINS = [
           'createDodecahedronGeometry',
           'createOctahedronGeometry',
           'createTetrahedronGeometry',
-          'create2dGeometry',
-          'create2dRingGeometry',
           'createEdgesGeometry',
           'createRevolutionGeometry',
           'createExtrusionGeometry',
@@ -196,14 +194,8 @@ const DOMAINS = [
     covers:
       'InputSnapshot, viewportToWorld/pick, RigidBody/Collider/PhysicsWorld, AnimationPlayer, AudioSource, mountUi',
     sections: [
-      [
-        'input',
-        ['INPUT_SNAPSHOT_RESOURCE_KEY', 'InputSnapshot: keyboard mouse', '+getAxis getVector'],
-      ],
-      [
-        'runtime/picking',
-        ['viewportToWorld', 'pick', 'PickHit: *', '+pickTriangle pickVertex pickTile'],
-      ],
+      ['input', ['INPUT_SNAPSHOT_RESOURCE_KEY', 'InputSnapshot: keyboard mouse']],
+      ['runtime/picking', ['viewportToWorld', 'pick', 'PickHit: *', '+pickTriangle pickVertex']],
       [
         'physics',
         [
@@ -213,7 +205,7 @@ const DOMAINS = [
           'ColliderShapeValue',
           'CharacterController: snapToGroundDist grounded',
           'PhysicsWorld: raycast moveAndSlide teleport applyBodyImpulse setBodyMotion',
-          '+PhysicsWorldResource PhysicsWorld2DResource PhysicsSync PhysicsSimulation',
+          '+PhysicsWorldResource PhysicsSync PhysicsSimulation',
         ],
       ],
       [
@@ -230,14 +222,8 @@ const DOMAINS = [
       ],
       ['vfx', ['ParticleEffectPlayer: effect playing seed timeScale']],
       ['ui', ['mountUi', 'mountUi(options): root layer onAction', 'UiInstance: host dispose']],
-      [
-        'navigation',
-        [
-          'createNavigationGrid',
-          'NavigationGraph: findPath',
-          '+setNavigationTarget setNavigationPath createNavigationMesh',
-        ],
-      ],
+      ['geometry/navmesh', ['createNavigationMesh']],
+      ['scene/path', ['preparePath', 'advancePathDistance']],
     ],
     gotchas: [
       'Screen to ground: `viewportToWorld` (canvas pixels, top-left origin, after transform propagation) returns a world ray; solve `origin.y + t * dir.y = 0` for the ground. `pick` returns the nearest entity AABB hit.',
@@ -262,11 +248,36 @@ const DOMAINS = [
       ],
     ],
     gotchas: [
-      "A playthrough module default-exports `async (play) => ...`; type it with `/** @param {import('@forgeax/engine/devkit').PlayContext} play */`. Run it with `forgeax project play <script> --json`; `forgeax help project play --json` prints the same helper list. With a `forgeax dev start` owner running, `--session` reloads that owner's page and plays there, skipping the cold browser and dev server start.",
-      'Points are canvas-normalized: `[0, 0]` top-left, `[1, 1]` bottom-right. Under pointer lock the cursor does not move: the game must read mouse `movementDelta`, never `position`; `mouse.look(dx, dy)` sends a `movementDelta` in pixels, and a right-button `mouse.drag` produces one too. A cursor-aimed game calls `gameHost.setPointerLockAllowed(false)`.',
-      '`state(read)` and `waitFor(predicate, { read, timeoutMs })` read a projection the game registers with `gameHost.gameProjection.registerRead({ id, read })`; `read` defaults to the only one. `advance(seconds)` steps game time without waiting real time (timers, cooldowns). `step(name, run, { setup })` labels work: a failure reports the innermost step and `detail.rerun`, a `--from <step>` command that restarts at the failed top-level step, or the whole run plus `detail.setupHint` when that step has no `setup`. `--from` / `--steps a..b` skip the steps before the range without sending their input; the first step of a range runs its `setup(play)` to reach its starting state. `--time-scale <n>` runs the game in lockstep with the script on fixed 1/60 s frames (physics and input on the same frames), at most n game seconds per wall second: game time stands still between helper calls and advances only inside `wait`, `hold`, `waitFor`, `press` and `click`; `waitFor` and predicate holds check the state every 3 frames, and waits, holds and wait timeouts count game time.',
-      '`screenshot(name)` captures canvas and DOM UI; the report `warnings` cover script usage only, never how the frame looks, so open the PNG. `press` and `click` hold until three more Engine frames complete.',
-      '`--release` runs the same script against the built static release (`forgeax project build` first, `--dist <dir>` if elsewhere) in real time; that run is the final acceptance, and a script tuned only under `--time-scale` can fail it. `state`, `waitFor` and hold predicates read the registered read projection on both builds (read-only, so what `registerRead` returns is visible in a shipped build); `advance` needs the development host, so guard it with `play.release`. Requests to other hosts are blocked, listed in `externalRequests` and fail the run.',
+      "Default-export `async (play) => ...` typed with `/** @param {import('@forgeax/engine/devkit').PlayContext} play */`; run `forgeax project play <script> --json` (`forgeax help project play --json` lists helpers). With `forgeax dev start` running, `--session` reuses that owner's page.",
+      'Points are canvas-normalized (`[0, 0]` top-left, `[1, 1]` bottom-right). Under pointer lock read `movementDelta`, never `position`; `mouse.look(dx, dy)` and right-button `mouse.drag` emit pixel `movementDelta`. Cursor-aimed games call `gameHost.setPointerLockAllowed(false)`.',
+      "`state(read)` and `waitFor(predicate, { read, timeoutMs })` query `gameHost.gameProjection.registerRead({ id, read })` (`read` defaults to the sole projection). `advance(seconds)` steps game time without wall wait. `step(name, run, { setup })` reports `detail.rerun` (`--from <step>`) or `detail.setupHint`; `--from` / `--steps a..b` run the first step's `setup(play)`. `--time-scale <n>` locks fixed 1/60 s frames (<= n game s/wall s), advancing only in `wait`, `hold`, `waitFor`, `press` and `click` (predicates poll every 3 frames).",
+      '`screenshot(name)` captures canvas + DOM UI (`warnings` cover script usage only, so inspect the PNG). `press` and `click` hold for 3 Engine frames.',
+      '`--release` runs against `forgeax project build` (`--dist <dir>`) in real time as final acceptance. `state`/`waitFor`/hold predicates work on shipped builds; guard `advance` with `play.release`. External host requests fail in `externalRequests`.',
+    ],
+  },
+  {
+    id: 'water',
+    title: 'Water: zones, bodies, waves, materials',
+    covers: 'buildWaterPackOutputs, buildWaterMaterialFamily, WaterContent, WaterSystem, appWater',
+    sections: [
+      [
+        'water',
+        [
+          'buildWaterPackOutputs',
+          'buildWaterMaterialFamily',
+          'waterMaterialFamilySlots',
+          'stepWaterBuoyancy',
+          'WaterSystem: queryBody',
+          '+SIMPLE_GERSTNER_WAVE_GENERATOR_ID SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION',
+        ],
+      ],
+      ['water/content', ['+WaterContent']],
+      ['water/scene', ['waterScenePlugin', 'inspectWaterScene']],
+      ['water/render', ['inspectWaterRenderCapabilities']],
+      ['water/app', ['appWater: plugin kernel receivedWorld']],
+    ],
+    gotchas: [
+      'Cook water packs via `buildWaterPackOutputs`; `devkitAppOptions: { water: true }` installs `appWater`.',
     ],
   },
 ];
@@ -389,6 +400,35 @@ function renderFunction(name, declarations) {
   return `${name}${renderSignature(nodes[0])}${note}`;
 }
 
+const SCHEMA_HELPER_TYPES = new Map([
+  ['cf32', 'f32'],
+  ['cf64', 'f64'],
+  ['cu32', 'u32'],
+  ['ci32', 'i32'],
+  ['cbool', 'bool'],
+  ['cvec3', 'array<f32, 3>'],
+  ['cvec4', 'array<f32, 4>'],
+]);
+
+function formatComponentField(kind, fallback, codes) {
+  const literal =
+    fallback !== undefined &&
+    (/^[-\w.'"]{1,12}$|^\[[-\d., ]{1,24}\]$/.test(fallback) ||
+      (codes !== undefined && fallback.startsWith(`${codes}.`)));
+  return `${kind}${codes === undefined ? '' : ` ${codes}`}${literal ? ` = ${fallback}` : ''}`;
+}
+
+function resolveSchemaHelperField(initializer) {
+  const helper = initializer.expression.getText();
+  const kind = SCHEMA_HELPER_TYPES.get(helper);
+  if (kind === undefined) return undefined;
+  const fallback =
+    helper === 'cvec3' || helper === 'cvec4'
+      ? `[${initializer.arguments.map((arg) => arg.getText()).join(', ')}]`
+      : initializer.arguments[0]?.getText();
+  return formatComponentField(kind, fallback, undefined);
+}
+
 function defineComponentFields(declaration) {
   const call = declaration.initializer;
   if (call === undefined || !ts.isCallExpression(call)) return undefined;
@@ -397,9 +437,13 @@ function defineComponentFields(declaration) {
   if (schema === undefined || !ts.isObjectLiteralExpression(schema)) return undefined;
   const fields = new Map();
   for (const property of schema.properties) {
-    if (!ts.isPropertyAssignment(property) || !ts.isObjectLiteralExpression(property.initializer)) {
+    if (!ts.isPropertyAssignment(property)) continue;
+    if (ts.isCallExpression(property.initializer)) {
+      const rendered = resolveSchemaHelperField(property.initializer);
+      if (rendered !== undefined) fields.set(property.name.getText(), rendered);
       continue;
     }
+    if (!ts.isObjectLiteralExpression(property.initializer)) continue;
     const attributes = new Map(
       property.initializer.properties
         .filter(ts.isPropertyAssignment)
@@ -413,15 +457,8 @@ function defineComponentFields(declaration) {
     // An enum field names the object of its codes: `mode: enum FogModeValue = FogModeValue.exp`.
     const labels = attributes.get('labels');
     const codes = labels !== undefined && ts.isIdentifier(labels) ? labels.text : undefined;
-    const literal =
-      fallback !== undefined &&
-      (/^[-\w.'"]{1,12}$|^\[[-\d., ]{1,24}\]$/.test(fallback) ||
-        (codes !== undefined && fallback.startsWith(`${codes}.`)));
     const kind = type ? type.getText().replace(/^'|'$/g, '') : 'unknown';
-    fields.set(
-      property.name.getText(),
-      `${kind}${codes === undefined ? '' : ` ${codes}`}${literal ? ` = ${fallback}` : ''}`,
-    );
+    fields.set(property.name.getText(), formatComponentField(kind, fallback, codes));
   }
   return fields;
 }

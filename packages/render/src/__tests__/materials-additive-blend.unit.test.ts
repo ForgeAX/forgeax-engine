@@ -1,6 +1,6 @@
+import { ADDITIVE_BLEND, Materials } from '@forgeax/engine-render-kernel';
 import { RenderQueue } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { ADDITIVE_BLEND, Materials } from '../materials';
 
 describe('Materials.unlit blendMode additive', () => {
   it('uses One + One colour, keeps destination alpha, skips depth writes and sorts as transparent', () => {

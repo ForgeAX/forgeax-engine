@@ -20,7 +20,7 @@ import {
   decodeTape,
   type FrameModel,
   kernelDeviceRecorder,
-  type V7Tape,
+  type Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, scenePlugin } from '@forgeax/engine-scene';
@@ -277,7 +277,7 @@ function workEvidence(model: FrameModel): readonly Record<string, unknown>[] {
     });
 }
 
-function bootstrapPipelineEvidence(tape: V7Tape): readonly Record<string, unknown>[] {
+function bootstrapPipelineEvidence(tape: Tape): readonly Record<string, unknown>[] {
   const shaders = new Map(
     tape.bootstrap
       .filter((resource) => resource.kind === 'shader-module')
@@ -452,7 +452,6 @@ it('captures one shadow layout tape and isolates jagged shadow casters', async (
           path: tapePath,
           digest: encoded.value.digest,
           byteLength: encoded.value.bytes.byteLength,
-          formatVersion: decoded.value.header.formatVersion,
           eventCount: decoded.value.events.length,
           bootstrapCount: decoded.value.bootstrap.length,
         },
@@ -478,7 +477,7 @@ it('captures one shadow layout tape and isolates jagged shadow casters', async (
       byteLength: encoded.value.bytes.byteLength,
       renderWorks: evidence.length,
     });
-    expect(decoded.value.header.formatVersion).toBe(7);
+    expect(decoded.value.events.length).toBeGreaterThan(0);
     expect(evidence.some((work) => work.sourceKind === 'forward')).toBe(true);
 
     const wallAndFloorOnly = recipe.entities.screen;

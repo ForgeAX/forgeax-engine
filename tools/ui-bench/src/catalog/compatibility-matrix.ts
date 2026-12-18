@@ -178,18 +178,20 @@ const CURATED_LIMITATIONS: readonly CompatibilityItem[] = [
   },
   {
     id: 'html-dnd-api',
-    name: 'HTML5 Drag & Drop API (dragstart / DataTransfer)',
+    name: 'HTML5 Drag & Drop (Cross-Window / OS File Drop)',
     category: 'css-interaction',
     status: 'partial',
-    cause: 'engine-unimplemented',
+    cause: 'host-adapter-missing',
+    sourceEvidence:
+      'packages/ui-blitz/src/drag.ts & packages/ui-blitz/src/input.ts (in-DOM draggable="true", dragstart/drag/dragenter/dragleave/dragover/drop/dragend, UiDataTransfer, setDragImage & default ghost feedback implemented)',
     summary:
-      'Pointer/touch dragging in UI DOM works natively (see Atlas drag demo), while browser-native HTML5 DnD events (dragstart/dragover/drop + DataTransfer) are not implemented.',
+      'In-document HTML5 DnD (draggable="true", dragstart/dragover/drop, DataTransfer, setDragImage & translucent drag feedback) is natively supported by @forgeax/engine-ui-blitz; only cross-window / OS desktop file drops are outside the canvas UI DOM.',
     summaryZh:
-      'UI DOM 内的鼠标/触摸指针拖拽（pointerdown/move/up）已原生可用（可点右侧前往图鉴直接拖动体验）；仅浏览器原生 HTML5 DnD 协议（dragstart/drop + DataTransfer 系统拖影）未实现。',
+      '@forgeax/engine-ui-blitz 宿主层已原生支持文档内 HTML5 DnD（draggable="true"、dragstart/dragover/drop 全事件流、DataTransfer、setDragImage 与默认半透明拖影）；仅跨窗口/操作系统桌面文件拖入不在画布 UI DOM 范围内。',
     workaround:
-      'Use pointerdown / pointermove / pointerup to move elements and highlight dropzones (already demonstrated in Atlas).',
+      'Use draggable="true" + dragstart/dragover/drop or Pointer Events for in-UI drag; wire host file-picker/drop hooks for OS files.',
     workaroundZh:
-      '直接使用 Pointer Events（pointerdown / pointermove / pointerup）更新元素位置与投放区高亮即可。',
+      'UI 内拖拽可直接使用 draggable="true" + dragstart/dragover/drop 或 Pointer Events；外部文件拖入由宿主窗口回调接入。',
     atlasPageId: 'css-html-drag-drop',
   },
   {
@@ -543,6 +545,24 @@ const CURATED_LIMITATIONS: readonly CompatibilityItem[] = [
     summaryZh: '常规换行/不换行可用，但 balance、pretty、stable 智能均衡断行关键字未实现。',
     workaround: 'Control heading line length with explicit max-width or ch units.',
     workaroundZh: '通过设置 max-width 控制标题行宽。',
+  },
+  {
+    id: 'css-text-overflow-ellipsis',
+    name: 'text-overflow: ellipsis',
+    category: 'css-visual',
+    status: 'unsupported',
+    cause: 'engine-unimplemented',
+    sourceEvidence:
+      'third_party/blitz/vendor/stylo/properties/longhands.toml:2751 (Stylo parses text-overflow, 0 references in blitz-dom/blitz-paint; upstream DioxusLabs/blitz#893/#1015 unmerged; Parley lacks native ellipsis)',
+    summary:
+      'Upstream Blitz and Parley do not implement text-overflow: ellipsis truncation. Stylo parses the property, but blitz-dom/blitz-paint only apply overflow: hidden hard clipping without rendering "…"; excluded from ForgeaX Portable Profile.',
+    summaryZh:
+      'Blitz 官方上游与底层 Parley 均尚未实现 text-overflow: ellipsis（Stylo 已解析该属性，但 blitz-dom/blitz-paint 零引用），当前仅按 overflow: hidden 执行硬裁切、不绘制省略号，因此 ForgeaX Portable 子集已将其列为不支持项。',
+    workaround:
+      'Truncate single-line labels in TS/layout logic or use overflow: hidden + white-space: nowrap hard clipping.',
+    workaroundZh:
+      '在 TS 业务/文本层做定长截断，或直接使用 overflow: hidden + white-space: nowrap 硬裁切。',
+    atlasPageId: 'css-whitespace-wrap',
   },
 
   // =========================================================================

@@ -21,9 +21,9 @@ import { expect, it } from 'vitest';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
-import { createBarrelRendererFixture } from './barrel-distortion-gpu-fixture';
 import { completedReadyFrame } from './helpers/completed-ready-frame';
 import { testAssets } from './helpers/runtime-assets';
+import { createGpuRendererFixture } from './post-process-gpu-fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 import { error, json, save } from './taa-maturity.fixture';
 
@@ -35,7 +35,7 @@ it.each([
   retry: 0,
 }, async (skin) => {
   const recorder = attachRecorder(webgpu).unwrap();
-  const fixture = await createBarrelRendererFixture({
+  const fixture = await createGpuRendererFixture({
     width: 64,
     height: 64,
     rhi: recorder.backend.rhi,

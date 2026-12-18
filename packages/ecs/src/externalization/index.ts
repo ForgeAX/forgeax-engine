@@ -127,3 +127,5 @@ export function validateProfileComponents(components: readonly Component[]): {
   }
   return { valid: errors.length === 0, errors };
 }
+
+export * from './native-slab';

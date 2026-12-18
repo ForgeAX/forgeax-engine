@@ -3,7 +3,7 @@ import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { Entity, FixedTime, World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { Camera, Materials } from '@forgeax/engine-render';
-import { StagedMeshSourceError } from '@forgeax/engine-render/internal';
+import { StagedMeshSourceError } from '@forgeax/engine-runtime/internal/publication';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { err, ok, type SceneAsset } from '@forgeax/engine-types';
 import { RhiError } from '@forgeax/engine-types/internal/rhi';

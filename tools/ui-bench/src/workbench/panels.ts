@@ -1,7 +1,7 @@
 import type { CaseRunReport, PixelDiffStats } from '../harness/types.ts';
 import { tx } from './i18n.ts';
 
-export type OverlayMode = 'geometry' | 'hit' | 'pixel' | 'parity';
+export type OverlayMode = 'geometry' | 'hit' | 'pixel' | 'noise' | 'parity';
 
 export function paintBlitzCanvas(canvas: HTMLCanvasElement, report: CaseRunReport): void {
   const w = Math.max(1, Math.round(report.width * report.pixelRatio));
@@ -39,7 +39,7 @@ export function paintDiffOverlay(
 ): void {
   const physW = Math.max(1, Math.round(report.width * report.pixelRatio));
   const physH = Math.max(1, Math.round(report.height * report.pixelRatio));
-  const isPixelMode = mode === 'pixel' || mode === 'parity';
+  const isPixelMode = mode === 'pixel' || mode === 'noise' || mode === 'parity';
   canvas.width = isPixelMode ? physW : report.width;
   canvas.height = isPixelMode ? physH : report.height;
   canvas.style.width = `${report.width}px`;
@@ -58,12 +58,20 @@ export function paintDiffOverlay(
     drawHitOverlay(ctx, report);
     return;
   }
+  if (mode === 'noise') {
+    drawNoiseDiffOverlay(ctx, report.pixelDiff, tx('Pixel Noise Diff', '像素差异噪点图'));
+    return;
+  }
   const stats = mode === 'pixel' ? report.pixelDiff : report.blitzParityDiff;
   const label =
     mode === 'pixel'
       ? tx('Browser vs ForgeAX UI', '浏览器 vs ForgeAX UI')
       : tx('Engine UI Self-Parity', '引擎 UI 自洽重绘');
   drawHeatmapOverlay(ctx, stats, label);
+}
+
+function toHex(r: number, g: number, b: number): string {
+  return `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
 }
 
 export function inspectPixelAt(
@@ -91,11 +99,88 @@ export function inspectPixelAt(
   const g = report.blitzPixels[idx + 1] ?? 0;
   const b = report.blitzPixels[idx + 2] ?? 0;
   const a = report.blitzPixels[idx + 3] ?? 0;
-  const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+  const hex = toHex(r, g, b);
+  const br = report.browserPixels;
+  if (br !== null && br !== undefined && idx + 3 < br.length) {
+    const brR = br[idx] ?? 0;
+    const brG = br[idx + 1] ?? 0;
+    const brB = br[idx + 2] ?? 0;
+    const brA = br[idx + 3] ?? 0;
+    const dr = Math.abs(brR - r);
+    const dg = Math.abs(brG - g);
+    const db = Math.abs(brB - b);
+    const da = Math.abs(brA - a);
+    const maxD = Math.max(dr, dg, db, da);
+    const sim = ((1 - (dr + dg + db + da) / (4 * 255)) * 100).toFixed(1);
+    const brHex = toHex(brR, brG, brB);
+    return tx(
+      `Pixel (${px},${py}) Browser ${brHex} vs ForgeAX ${hex} · Δ${maxD} (${sim}% match)`,
+      `单点 (${px},${py}) 浏览器 ${brHex} vs ForgeAX ${hex} · 色差 Δ${maxD} · 单点一致度 ${sim}%`,
+    );
+  }
   return tx(
     `(${px}, ${py}) · ForgeAX UI RGBA(${r}, ${g}, ${b}, ${a}) ${hex}`,
     `像素坐标 (${px}, ${py}) · ForgeAX UI RGBA(${r}, ${g}, ${b}, ${a}) ${hex}`,
   );
+}
+
+function drawNoiseDiffOverlay(
+  ctx: CanvasRenderingContext2D,
+  stats: PixelDiffStats | null,
+  label: string,
+): void {
+  if (stats === null || stats.noiseRgba === undefined) {
+    ctx.fillStyle = '#9aa7b8';
+    ctx.font = '13px sans-serif';
+    ctx.fillText(
+      tx(`${label}: noise map unavailable for this run`, `${label}：本次运行未生成像素噪点图`),
+      16,
+      28,
+    );
+    return;
+  }
+  const rgba = new Uint8ClampedArray(stats.noiseRgba);
+  ctx.putImageData(new ImageData(rgba, stats.width, stats.height), 0, 0);
+
+  const exactPct = stats.exactMatchPercent ?? Math.max(0, 100 - stats.diffPercent);
+  const closePct = stats.closeMatchPercent ?? Math.max(0, 100 - stats.diffPercent);
+  const simPct = stats.similarityPercent ?? Math.max(0, 100 - stats.diffPercent);
+
+  const barH = 38;
+  const barY = Math.max(4, stats.height - barH - 4);
+  ctx.fillStyle = 'rgba(7, 10, 16, 0.90)';
+  ctx.fillRect(6, barY, Math.max(120, stats.width - 12), barH);
+  ctx.fillStyle = '#eef3f9';
+  ctx.font = '11px ui-monospace, Menlo, monospace';
+  ctx.fillText(
+    tx(
+      `Sim: ${simPct}% | Close(Δ≤4): ${closePct}% | Exact(Δ0): ${exactPct}% | Max Δ${stats.maxChannelDelta}`,
+      `综合一致度: ${simPct}% | 近似(Δ≤4): ${closePct}% | 零差(Δ0): ${exactPct}% | 最大色差 Δ${stats.maxChannelDelta}`,
+    ),
+    12,
+    barY + 15,
+  );
+
+  const legend: ReadonlyArray<readonly [string, string]> = [
+    ['#070b12', tx('Δ0 Match', 'Δ0 一致')],
+    ['#22d3ee', tx('1-4 Tiny', '1-4 微差')],
+    ['#facc15', tx('5-24 Mild', '5-24 轻差')],
+    ['#fb923c', tx('25-80 Med', '25-80 中差')],
+    ['#f43f5e', tx('>80 High', '>80 重差')],
+  ];
+  let lx = 12;
+  ctx.font = '10px ui-monospace, Menlo, monospace';
+  for (const [color, text] of legend) {
+    ctx.fillStyle = color;
+    ctx.fillRect(lx, barY + 23, 8, 8);
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 0.75;
+    ctx.strokeRect(lx, barY + 23, 8, 8);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillText(text, lx + 11, barY + 31);
+    lx += ctx.measureText(text).width + 20;
+    if (lx > stats.width - 60) break;
+  }
 }
 
 function drawHeatmapOverlay(

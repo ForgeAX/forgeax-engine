@@ -1,11 +1,9 @@
 // biome-ignore-all lint/style/noNonNullAssertion: fixture indices are in range by construction; a missing value must fail the test.
-import { runtimeAssetRegistry } from '@forgeax/engine-assets-runtime/internal';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { defineAnimationMask } from '../animation-mask';
 import { AnimationPlayer } from '../animation-player';
-import { defineAnimationGraph } from '../graph/define-animation-graph';
 import { bindRig, getRig } from '../rig';
 import {
   angleBetween,
@@ -291,53 +289,4 @@ describe('layers and the additive rule (scope B)', () => {
     if (!undeclared.ok)
       expect(errorCodes(undeclared.error)).toContain('animation-player-slot-invalid');
   });
-});
-
-describe('graph add node uses the one additive rule', () => {
-  for (const bound of [false, true]) {
-    it(`adds the branch delta from time 0 (${bound ? 'rig' : 'unbound'} player)`, async () => {
-      const { world, player, joints } = await spawnChain(2);
-      if (bound) bindRig(world, player).unwrap();
-      const pose = axisAngle([1, 0, 0], 30);
-      const base = createClip(world, [
-        rotationChannel(1, [0, 1], [pose, pose]),
-        translationChannel(
-          1,
-          [0, 1],
-          [
-            [0, 1, 0],
-            [0, 1, 0],
-          ],
-        ),
-      ]);
-      const additive = createClip(world, [
-        rotationChannel(1, [0, 0.5], [axisAngle([0, 0, 1], 10), axisAngle([0, 0, 1], 50)]),
-        translationChannel(
-          1,
-          [0, 0.5],
-          [
-            [0, 1, 0],
-            [0, 1, 2],
-          ],
-        ),
-      ]);
-      const graph = defineAnimationGraph((b) => b.add(b.clip(base), [b.clip(additive, 0.5)]));
-      if (!graph.ok) throw graph.error;
-      const handle = runtimeAssetRegistry(world.assets).create(graph.value).unwrap();
-      world
-        .set(player, AnimationPlayer, {
-          graph: handle,
-          nodeTimes: [0, 0.5, 0],
-          nodeSpeeds: [0, 0, 0],
-          nodeWeights: [1, 1, 1],
-        })
-        .unwrap();
-      world.update(DT);
-      const local = readLocal(world, joints[1]!);
-      // Averaging would give a 1/3 blend toward the additive clip; the additive rule
-      // gives the base pose rotated by half the 40° delta.
-      expectQuat(local.quat, multiply(axisAngle([0, 0, 1], 20), pose), 1e-3);
-      expect(local.pos[2]).toBeCloseTo(1, 5);
-    });
-  }
 });

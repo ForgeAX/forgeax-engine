@@ -8,9 +8,8 @@ import type {
 
 const expectedCodes = [
   'material-output-contract-invalid',
-  'material-parent-not-found',
-  'material-circular-inheritance',
-  'material-child-contract-invalid',
+  'material-not-found',
+  'material-parent-unsupported',
   'material-no-effective-pass',
   'material-value-unknown',
   'material-value-type-mismatch',
@@ -70,12 +69,10 @@ function renderDiagnostic(error: MaterialError): string {
   switch (error.code) {
     case 'material-output-contract-invalid':
       return error.detail.reason;
-    case 'material-parent-not-found':
-      return error.detail.missingParent;
-    case 'material-circular-inheritance':
-      return error.detail.chain.join(' -> ');
-    case 'material-child-contract-invalid':
-      return `${error.detail.material}:${error.detail.parent}`;
+    case 'material-not-found':
+      return error.detail.material;
+    case 'material-parent-unsupported':
+      return `${error.detail.material}:${error.detail.parent}:${error.detail.action}`;
     case 'material-no-effective-pass':
       return error.detail.material;
     case 'material-value-unknown':

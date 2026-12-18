@@ -126,14 +126,13 @@ export const hud: Plugin.Object<Record<string, never>> = {
 
 如需查看引擎能力全名清单，可按需查阅[能力目录](references/feature-catalog.md)。
 
-<a id="visual-check-tips"></a>
+<a id="visual-inspection-commands"></a>
 
-## 画面检查建议
+## 画面检查命令
 
-- 调整光照、材质、雾或相机时，可在已运行的 `dev start --headless true` 上用 `forgeax dev look --hide-ui true --json` 快速截场景图。
-- 不跑游戏逻辑、只看场景时，可用 `forgeax asset preview --kind scene --guid <guid> --json` 通过创作相机渲染 `SceneAsset`。
-- 需要验证真实输入、玩法状态和最终画面时，使用 `forgeax project play <script> --json`。
-- 看图时通常值得留意：曝光与明暗（无爆白或死黑）、色彩饱和度（雾或冷色 `Skylight` 可能让画面发灰）、主体与背景对比、相机构图与遮挡，以及是否替换掉了占位模板资产。
+- `forgeax dev look --hide-ui true --json`：针对已运行的 `dev start --headless true` owner 截取场景 PNG（支持 `--viewports WxH,...`、`--cameras '[{position,target,lens?}]'` 其中 `lens.fov` 为弧度、`--view luminance` 与 `--samples '[[x,y]]'`）。
+- `forgeax asset preview --kind scene --guid <guid> --json`：不运行游戏逻辑，直接通过创作相机渲染 `SceneAsset`。
+- `forgeax project play <script> --json`：在全新运行时执行真实输入游玩脚本并应用 `dev verify` 验收门禁。
 
 ## PluginAsset 创作
 

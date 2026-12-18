@@ -11,7 +11,6 @@ const caps = {
 function makeTape(compression: 'none' | 'gzip'): Tape {
   return {
     header: {
-      formatVersion: 7,
       rhiCaps: caps,
       eventCount: 1,
       blobCount: 1,

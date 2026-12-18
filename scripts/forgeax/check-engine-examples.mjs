@@ -9,6 +9,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SDK_OWNED_FACADES } from '../../packages/engine/scripts/public-facades.mjs';
 import { CONSUMER_EXCLUDED_SKILLS } from './engine-package-lib.mjs';
 
 const defaultRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -19,7 +20,17 @@ const CODE_FENCE_RE = /^```(ts|tsx|js|mjs|typescript|javascript)\s*$/;
 const VERIFIED_ANCHOR_RE =
   /^<!--\s*verified-example:\s*(packages\/engine\/examples\/[A-Za-z0-9._/-]+\.ts)(?:#([A-Za-z0-9_-]+))?\s*-->$/;
 
+const SDK_FACADE_BY_SUBPATH = new Map(
+  SDK_OWNED_FACADES.map((entry) => [entry.subpath, entry.source]),
+);
+
 function resolveFacadeSource(root, directory, subpath) {
+  const fullSubpath = subpath === undefined ? directory : `${directory}/${subpath}`;
+  const sdkSource = SDK_FACADE_BY_SUBPATH.get(fullSubpath);
+  if (sdkSource !== undefined) {
+    const candidate = resolve(root, 'packages/engine', sdkSource);
+    if (existsSync(candidate)) return candidate;
+  }
   const manifestPath = resolve(root, 'packages', directory, 'package.json');
   if (!existsSync(manifestPath)) return undefined;
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));

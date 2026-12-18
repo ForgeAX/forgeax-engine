@@ -8,7 +8,7 @@ import { linearChannelToSrgb } from '@forgeax/engine/types';
 import UPNG from 'upng-js';
 import { triangleDistanceSquared } from '../../../packages/geometry/src/triangle-query.ts';
 import { surfaceCardKey } from '../../../packages/render/src/raytracing/surface-cards.ts';
-import { resolveVisibleSurface } from '../../../packages/render/src/raytracing/visible-surface.ts';
+import { resolveVisibleSurface } from '../../../packages/render-kernel/src/host-bridge/contracts/visible-surface.ts';
 
 if (process.argv.length < 6)
   throw new TypeError(

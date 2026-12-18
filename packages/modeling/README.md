@@ -28,11 +28,10 @@ flowchart LR
 
 | Import | Purpose | Maturity | Reference |
 |:--|:--|:--|:--|
-| `@forgeax/engine/modeling` (`.`) | Editable polygon sessions: `model()`, selectors, operators, `finish` to a `MeshAsset`. Start here for game assets. | Default surface; the operator set is the one in the reference map | [operations](reference/operations.md), [exact](reference/exact.md) for the B-rep layer |
-| `@forgeax/engine/modeling/brep` (`./brep`) | Exact B-rep `Shape` values: primitives, `booleanSolids`, closed-form fillets, `tessellate`, `validate`. Used via `model({ exact })`. | Bounded: plane and cylinder solid families, scope in [exact](reference/exact.md) | [exact](reference/exact.md) |
+| `@forgeax/engine/modeling` (`.`) | Editable polygon sessions: `model()`, selectors, operators, `finish` to a `MeshAsset`. Start here for game assets. | Default surface; the operator set is the one in the reference map | [operations](reference/operations.md) |
 | `@forgeax/engine/modeling/quad` (`./quad`) | Constrained cross fields and quad remeshing of triangle `EditMesh` input. | Opt-in; exported from its own subpath and not wired into the default `.` surface | [knowledge/notes/design-L3-quad-remesh.md](knowledge/notes/design-L3-quad-remesh.md), [knowledge/notes/design-qf7-guide-curves.md](knowledge/notes/design-qf7-guide-curves.md) |
 
-Import B-rep operations from `./brep`; deep paths into `src/brep/` are not a public contract.
+Deep paths into `src/brep/` are private numeric kernels and not a public contract.
 
 ## Smallest useful example
 
@@ -157,12 +156,11 @@ Load only the file a task needs; each holds the full contract of its capability.
 | Voxels, simplification, low poly, remeshing | [voxels-remesh](reference/voxels-remesh.md) | [joint-boot](examples/joint-boot/) |
 | UV projection, unwrap, pack, automatic UVs, trim sheets, baking, bake checks and thin-hole (grille) cutouts | [uv-bake](reference/uv-bake.md) | [wheel-uv](examples/wheel-uv/), [armor-bake](examples/armor-bake/), [thin-vent](examples/thin-vent/) |
 | Procedural materials, textures, text, delivery mips; surface composition from baked maps, masks and layers (`composeSurface`) | [materials](reference/materials.md) | [body-panels](examples/body-panels/) |
-| Rigs, joints, limits, mimic, poses, paths, interference, skin weights | [rig](reference/rig.md) | [limb-choreography](examples/limb-choreography/), [transforming-limb](examples/transforming-limb/) |
-| Design drawings, contours, three-view blockouts, hidden lines, sheets, exploded views | [drawings](reference/drawings.md) | [body-blockout](examples/body-blockout/), [sheet-bracket](examples/sheet-bracket/) |
-| Exact B-rep shapes: `model({ exact })`, `brep.*` ops, `fromShape`, face selectors, `shapeSurfaces`, `validate`/`measure`/`tessellate` | [exact](reference/exact.md) | none yet |
-| Validation, effect assertions, determinism, journal and regeneration checks, surface deviation, sheet-forming and BOM reports, gate evidence | [validation](reference/validation.md) | [feature-bracket](examples/feature-bracket/) |
-| Export normals, `finish`, performance tiers, `MeshJob` cooking, reuse across Packs | [export](reference/export.md) | [joint-boot](examples/joint-boot/), [actuator](examples/actuator/) |
-| Delivery: `deliverAsset` from an exact source to a budgeted quad output (LODs, bake, atlas, byte budget) | [game-asset-pipeline](knowledge/game-asset-pipeline.md); types and refusals in `src/deliver.ts` | [hero-asset](examples/hero-asset/) |
+| Rigs, joints, limits, mimic, poses, paths, interference, skin weights | [rig](reference/rig.md) | [transforming-limb](examples/transforming-limb/) |
+| Design drawings, contours, three-view blockouts, hidden lines, exploded views | [drawings](reference/drawings.md) | [body-blockout](examples/body-blockout/) |
+| Validation, effect assertions, determinism, journal and regeneration checks, surface deviation, gate evidence | [validation](reference/validation.md) | [feature-bracket](examples/feature-bracket/) |
+| Export normals, `finish`, performance tiers, `MeshJob` cooking, reuse across Packs | [export](reference/export.md) | [joint-boot](examples/joint-boot/) |
+| Delivery: `deliverAsset` to a budgeted quad output (LODs, bake, atlas, byte budget) | [game-asset-pipeline](knowledge/game-asset-pipeline.md); types and refusals in `src/deliver.ts` | [crate](examples/crate/) |
 | The whole tool set at a glance: 122 tools with state (done or not), API, a drawing and a real render each | [tool-library](reference/tool-library.md) | [crate](examples/crate/) |
 | `forgeax model *` commands, inspection, overlays, budgets | [tools](reference/tools.md) | [crate](examples/crate/) |
 | Holding a render to a reference image: compare, feature microscope, turntable gate, correction-loop stop rule, level-by-part acceptance table | [tools](reference/tools.md) and [validation](reference/validation.md#visual-feedback-against-a-reference-image) | [crate](examples/crate/) |

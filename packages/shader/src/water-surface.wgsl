@@ -1,13 +1,8 @@
 #define_import_path forgeax_material::water_surface
-#import forgeax_material::water_transition_continuity::{waterMeshContinuityWeight}
 #import forgeax_material::single_layer_water_surface_v1::{SingleLayerWaterSurfaceInput, SingleLayerWaterSurfaceData}
 #import forgeax_material::water_waves::{waterBodyHeightDepth, waterBodyVelocity, waterMaterialDrawData, waterBodyData, waterMeshWaveBodyIndex, waterMeshTileIsFar, waterWaveDepthAt, evaluateWaterWavesForward, evaluateWaterWaveShading, waterWaveDepthAttenuation, waterRoughnessWithSlopeVariance, waterMeshFarBoundaryWeight}
 #import forgeax_pbr::tbn::{decodeTangentSpaceNormalRg}
 #import forgeax_material::water_fluid::{waterFluidSample, waterFluidSampleUvWithSampler, waterFluidFoamUv, waterFluidFoamActive, waterFluidSharedFoamActive}
-#if WATER_SHALLOW_SIMULATION == true
-#import forgeax_material::parameters::{waterShallowMappingTexture}
-#import forgeax_material::water_advanced_sampling::{shallowUv, shallowInside, shallowGrid, shallowSurfaceNormal, shallowFoam, shallowRotate, shallowCompositionWeight, shallowComposeNormal, shallowDepthFlowAvailable, shallowResidualHeight}
-#endif
 #if WATER_OCEAN_PATCH == true
 #import forgeax_material::water_advanced_sampling::{oceanPatchSample, oceanPatchAdvectedSample}
 #endif
@@ -17,11 +12,9 @@
 #endif
 #endif
 #if WATER_SHADOW_PASS == false
-#if WATER_OCEAN_FOAM == true
-#if WATER_USE_FOAM == true
+#if WATER_DYNAMIC_FOAM_AVAILABLE == true
 #import forgeax_view::common::{view}
 #import forgeax_view::atmosphere::{view_distant_sky_light}
-#endif
 #endif
 #endif
 
@@ -79,26 +72,15 @@ fn waterSurfaceWaveSample(
   let clock = waterBodyData[waveBodyIndex].timeAndMask;
   let attenuation = waterWaveDepthAttenuation(select(0.0, depth.x, depth.y > 0.5), clock.z);
   let shading = evaluateWaterWaveShading(waveBodyIndex, input.wavePhaseXZ, attenuation, clock.x, pixelDxXZ, pixelDyXZ);
-  let join = waterMeshContinuityWeight(input.instanceIndex, input.positionOS.xz);
   let boundaryWeight = waterMeshFarBoundaryWeight(input.instanceIndex, bodyIndex, waveBodyIndex, input.originalPositionWS.xz);
-  let weight = mix(waveWeight * boundaryWeight, 1.0, join);
+  let weight = waveWeight * boundaryWeight;
   return WaterSurfaceWaveSample(mix(vec3<f32>(0.0, 1.0, 0.0), shading.wave.normal, weight),
     shading.wave.compression, weight, shading.slopeVariance * weight * weight);
 }
 #endif
 
 #if WATER_SHADOW_PASS == false
-#if WATER_OCEAN_FOAM == true
-#if WATER_USE_FOAM == true
-fn waterHeightLerpNoContrast(height: f32, phase: f32) -> f32 {
-  return clamp(height - 1.0 + 2.0 * phase, 0.0, 1.0);
-}
-
-fn waterPositiveClampedPow(base: f32, exponent: f32) -> f32 {
-  if (base <= 2.980233e-8) { return 0.0; }
-  return pow(base, exponent);
-}
-
+#if WATER_DYNAMIC_FOAM_AVAILABLE == true
 fn waterCrestFoamResponse(compression: f32) -> f32 {
   return clamp((compression - material.surfaceCrestFoamCompressionMinimum)
     / max(material.surfaceCrestFoamCompressionRange, 0.000001), 0.0, 1.0);
@@ -124,47 +106,21 @@ fn waterCrestFoamAtSurface(input: SingleLayerWaterSurfaceInput, wave: WaterSurfa
   return crest * wave.weight * material.surfaceCrestFoamAmount;
 }
 
-fn waterFoamResponse(simulationFoam: f32, position: vec3<f32>, eraseMask: f32) -> vec2<f32> {
+fn waterFoamCoverageResponse(coverage: f32, position: vec3<f32>) -> vec2<f32> {
   let uv = position.xz / material.foamTilingM;
-  let blend = clamp((simulationFoam - material.foamTextureBlendMinimum) / material.foamTextureBlendWidth, 0.0, 1.0);
-  let foamPhase = waterPositiveClampedPow(simulationFoam, material.foamPower) * material.foamBoost * eraseMask;
-  let frontNoise = textureSample(waterVolumeNoiseTexture, waterVolumeNoiseTexture_sampler, position.xzy / material.foamFrontScaleM).r;
-  let frontHeight = frontNoise * frontNoise + material.foamFrontHeightBias;
-  let staticFoam = textureSample(waterFoamTexture, waterFoamTexture_sampler, uv).r;
-  let height = mix(staticFoam + material.foamHeightBias, frontHeight, blend);
-  let alpha = waterHeightLerpNoContrast(height, foamPhase);
-  let opacity = clamp(alpha * (1.0 + 2.0 * material.foamContrast) - material.foamContrast, 0.0, 1.0);
-  if (material.foamScatteringFollowsCoverage > 0.5) { return vec2<f32>(opacity); }
-  let scatteringFoam = textureSampleLevel(waterFoamTexture, waterFoamTexture_sampler, uv, material.foamScatteringMip).r;
-  let scatteringHeight = mix(scatteringFoam + material.foamHeightBias + material.foamScatterBias, frontHeight, blend);
-  return vec2<f32>(opacity, waterHeightLerpNoContrast(scatteringHeight, foamPhase));
-}
-
-fn waterFoamCoverageResponse(coverage: f32, position: vec3<f32>, eraseMask: f32) -> vec2<f32> {
-  let uv = position.xz / material.foamTilingM;
-  let amount = clamp(coverage * eraseMask, 0.0, 1.0);
+  let amount = clamp(coverage, 0.0, 1.0);
   let opacity = textureSample(waterFoamTexture, waterFoamTexture_sampler, uv).r;
   if (material.foamScatteringFollowsCoverage > 0.5) { return vec2<f32>(amount * opacity); }
   let scattering = textureSampleLevel(waterFoamTexture, waterFoamTexture_sampler, uv, material.foamScatteringMip).r;
   return amount * clamp(vec2<f32>(opacity, scattering), vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
-fn waterFoamHeightSample(bodyIndex: u32, uv: vec2<f32>) -> f32 {
-  var value = textureSample(surfaceFoamSimulationTexture, surfaceFoamSimulationSampler, uv).r;
-#if WATER_FLUID_SIMULATION == true
-  if (waterFluidSharedFoamActive(bodyIndex)) { value = 0.0; }
-  if (waterFluidFoamActive(bodyIndex)) { value = waterFluidSampleUvWithSampler(bodyIndex, uv, 3u, false, true).r; }
-#endif
-  return value;
-}
-
 fn waterFoamHeightNormal(bodyIndex: u32, uv: vec2<f32>) -> vec3<f32> {
   let offset = material.foamNormalUvOffset;
-  var base = textureSample(surfaceFoamSimulationTexture, surfaceFoamHeightSampler, uv).r;
-  var x = textureSample(surfaceFoamSimulationTexture, surfaceFoamHeightSampler, uv + vec2<f32>(offset, 0.0)).r;
-  var y = textureSample(surfaceFoamSimulationTexture, surfaceFoamHeightSampler, uv + vec2<f32>(0.0, offset)).r;
+  var base = 0.0;
+  var x = 0.0;
+  var y = 0.0;
 #if WATER_FLUID_SIMULATION == true
-  if (waterFluidSharedFoamActive(bodyIndex)) { base = 0.0; x = 0.0; y = 0.0; }
   if (waterFluidFoamActive(bodyIndex)) {
     base = waterFluidSampleUvWithSampler(bodyIndex, uv, 3u, true, true).r;
     x = waterFluidSampleUvWithSampler(bodyIndex, uv + vec2<f32>(offset, 0.0), 3u, true, true).r;
@@ -174,7 +130,6 @@ fn waterFoamHeightNormal(bodyIndex: u32, uv: vec2<f32>) -> vec3<f32> {
   // NormalFromHeightmap returns this cross product without normalization.
   return vec3<f32>((base - x) * material.foamNormalIntensity, (base - y) * material.foamNormalIntensity, 1.0);
 }
-#endif
 #endif
 #endif
 
@@ -198,19 +153,6 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   let localFluid = waterFluidSample(bodyIndex, input.positionWS.xz, 0u);
   depthM = max(depthM + localFluid.b, 0.0);
 #endif
-#if WATER_SHALLOW_SIMULATION == true
-#if WATER_SHALLOW_ADDITIVE == true
-  let advancedUv = shallowUv(input.positionWS.xz);
-#else
-  let advancedUv = shallowUv(input.originalPositionWS.xz);
-#endif
-  let shallowWeight = shallowCompositionWeight(advancedUv);
-  if (shallowInside(advancedUv) && shallowDepthFlowAvailable()) {
-    let grid=shallowGrid(advancedUv);
-    depthM=mix(depthM,grid.y,shallowWeight);
-    flowMPerSec=mix(flowMPerSec,shallowRotate(grid.zw,textureLoad(waterShallowMappingTexture,vec2<i32>(1,0),0).x),shallowWeight);
-  }
-#endif
   let toCamera = normalize(input.viewDirectionWS);
   let originalNormal = normalize(input.originalNormalWS);
   let tangent = normalize(input.tangentWS.xyz - originalNormal * dot(originalNormal, input.tangentWS.xyz));
@@ -227,38 +169,8 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
 #endif
 #endif
 #endif
-  var geometricNormal = physicalWave.normal;
+  let geometricNormal = physicalWave.normal;
   var slopeVariance = physicalWave.slopeVariance;
-#if WATER_DEFAULT_DEFORMATION_AVAILABLE == true
-  let joinWeight = waterMeshContinuityWeight(input.instanceIndex, input.positionOS.xz);
-#if WATER_SHADOW_PASS == false
-  // Derivatives are evaluated uniformly before selecting the authored blend.
-  let triangleCross = cross(dpdx(input.positionWS), dpdy(input.positionWS));
-  let triangleNormal = triangleCross / max(length(triangleCross), 0.000001);
-  let orientedNormal = select(-triangleNormal, triangleNormal, dot(triangleNormal, input.geometricNormalWS) >= 0.0);
-  let usesTriangleNormal = joinWeight > 0.0 && joinWeight < 1.0 && length(triangleCross) > 0.000001;
-  geometricNormal = select(geometricNormal, orientedNormal, usesTriangleNormal);
-  slopeVariance = select(slopeVariance, 0.0, usesTriangleNormal);
-#endif
-#endif
- #if WATER_SHALLOW_SIMULATION == true
-  if(shallowInside(advancedUv)){
-    var shallowBaseNormal = geometricNormal;
-    #if WATER_ENABLE_WAVES == false
-    #if WATER_TRANSITION_AVAILABLE == false
-    #if WATER_OCEAN_PATCH == false
-    shallowBaseNormal = originalNormal;
-    #endif
-    #endif
-    #endif
-    #if WATER_SHALLOW_ADDITIVE == true
-    let shallowResidual = shallowResidualHeight(shallowGrid(advancedUv).x, 0, waterBodyData[bodyIndex].tileMeta.z);
-    #else
-    let shallowResidual = shallowGrid(advancedUv).x - heightDepth.x;
-    #endif
-    geometricNormal = shallowComposeNormal(advancedUv, 0, shallowResidual, shallowBaseNormal);
-  }
- #endif
   var tangentNormal = transpose(tangentToWorld) * geometricNormal;
 #if WATER_OCEAN_PATCH == true
 #if WATER_RIVER == true
@@ -274,24 +186,27 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
 #endif
 #endif
 #if WATER_USE_NORMAL_TEXTURE == true
-  // The graph's scale step and its continuous normal blend are independent.
-  let farWeight = clamp((input.pixelDepthM - material.normalFarStartM) / material.normalFarRangeM, 0.0, 1.0);
-  let scaleM = mix(material.normalTilingM, material.distantNormalTilingM, ceil(farWeight));
-  let uv = input.positionWS.xz / scaleM;
+  // Smooth dual-scale normal detail (near + distant) without UV derivative discontinuities or slopeVariance erasure.
+  let farWeight = clamp((input.pixelDepthM - material.normalFarStartM) / max(material.normalFarRangeM, 0.0001), 0.0, 1.0);
+  let nearFade = 1.0 - clamp(input.pixelDepthM / max(material.normalFarStartM + material.normalFarRangeM * 0.5, 0.0001), 0.0, 1.0);
   let time = input.frameTime * material.normalSpeed;
-  let first = textureSample(waterNormalTexture, waterNormalTexture_sampler, uv + vec2<f32>(0.1) * time).rgb;
-  let second = textureSample(waterNormalTexture, waterNormalTexture_sampler,
-    (uv + vec2<f32>(0.4181, 0.3548)) / 1.618 + vec2<f32>(-0.1) * time).rgb;
-  let third = textureSample(waterNormalTexture, waterNormalTexture_sampler,
-    (uv + vec2<f32>(0.864861, 0.148384)) / 1.236094 + vec2<f32>(-0.1, 0.1) * time).rgb;
-  let sample = (first + second + third) / 3.0;
-  let nearStrength = material.normalStrength * (1.0 - clamp(input.pixelDepthM / material.normalFarStartM, 0.0, 1.0));
-  let farStrength = mix(material.normalStrength, material.distantNormalStrength,
-    waterFresnel(vec3<f32>(0.0, 1.0, 0.0), toCamera, 9.0));
-  let nearNormal = tangentNormal + vec3<f32>((sample.rg - vec2<f32>(0.5)) * nearStrength, 0.0);
-  let farNormal = normalize(vec3<f32>(sample.rg - vec2<f32>(0.5), 1.0 / farStrength));
-  tangentNormal = mix(nearNormal, farNormal, farWeight);
-  slopeVariance *= (1.0 - farWeight) * (1.0 - farWeight);
+  let nearUv = input.positionWS.xz / max(material.normalTilingM, 0.0001);
+  let nearFirst = textureSample(waterNormalTexture, waterNormalTexture_sampler, nearUv + vec2<f32>(0.1) * time).rg;
+  let nearSecond = textureSample(waterNormalTexture, waterNormalTexture_sampler,
+    (nearUv + vec2<f32>(0.4181, 0.3548)) / 1.618 + vec2<f32>(-0.1) * time).rg;
+  let nearThird = textureSample(waterNormalTexture, waterNormalTexture_sampler,
+    (nearUv + vec2<f32>(0.864861, 0.148384)) / 1.236094 + vec2<f32>(-0.1, 0.1) * time).rg;
+  let nearSample = (nearFirst + nearSecond + nearThird) / 3.0 - vec2<f32>(0.5);
+  let farUv = input.positionWS.xz / max(material.distantNormalTilingM, 0.0001);
+  let farFirst = textureSample(waterNormalTexture, waterNormalTexture_sampler, farUv + vec2<f32>(0.035) * time).rg;
+  let farSecond = textureSample(waterNormalTexture, waterNormalTexture_sampler,
+    (farUv + vec2<f32>(0.4181, 0.3548)) / 1.618 + vec2<f32>(-0.028, 0.021) * time).rg;
+  let farSample = (farFirst + farSecond) * 0.5 - vec2<f32>(0.5);
+  let horizonGrazingMask = smoothstep(0.005, 0.12, max(dot(originalNormal, toCamera), 0.0));
+  let farStrength = mix(material.distantNormalStrength * 0.65, material.distantNormalStrength,
+    waterFresnel(vec3<f32>(0.0, 1.0, 0.0), toCamera, 5.0)) * horizonGrazingMask;
+  let detailOffset = nearSample * (material.normalStrength * nearFade) + farSample * (farStrength * farWeight);
+  tangentNormal = normalize(tangentNormal + vec3<f32>(detailOffset, 0.0));
 #endif
 #if WATER_RIVER == true
 #if WATER_USE_FLOWMAP == true
@@ -331,7 +246,16 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
 #endif
 #endif
   let normal = normalize(tangentToWorld * tangentNormal);
-  let facedNormal = select(-normal, normal, input.frontFacing);
+  let rawFacedNormal = select(-normal, normal, input.frontFacing);
+  let rawReflY = 2.0 * max(dot(toCamera, rawFacedNormal), 0.0) * rawFacedNormal.y - toCamera.y;
+  let minHorizonReflY = 0.002;
+  let needsHorizonLift = input.frontFacing && originalNormal.y > 0.5 && toCamera.y >= 0.0 && rawReflY < minHorizonReflY;
+  let horizonLift = select(
+    0.0,
+    clamp((minHorizonReflY - rawReflY) / max(minHorizonReflY + toCamera.y - rawReflY, 0.0001), 0.0, 1.0),
+    needsHorizonLift,
+  );
+  let facedNormal = normalize(mix(rawFacedNormal, originalNormal, horizonLift));
   var roughness = mix(material.roughness, material.fresnelRoughness, waterFresnel(facedNormal, toCamera, 5.0));
   let facing = select(0.0, 1.0, input.frontFacing);
   let normalDotCamera = dot(facedNormal, toCamera);
@@ -356,22 +280,17 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   var foamScattering = 0.0;
   var foamEmissive = vec3<f32>(0.0);
 #if WATER_SHADOW_PASS == false
-#if WATER_OCEAN_FOAM == true
-#if WATER_USE_FOAM == true
+#if WATER_DYNAMIC_FOAM_AVAILABLE == true
   let attachedPosition = mix(input.positionWS, input.originalPositionWS, material.foamAttachment);
-  let legacyFoamUv = attachedPosition.xz / material.foamTilingM;
-  var simulationUv = (attachedPosition.xz - material.simulationLocationM.xz) / material.waveCaptureSizeM + vec2<f32>(0.5);
+  var fluidFoamUv = (attachedPosition.xz - material.simulationLocationM.xz) / material.waveCaptureSizeM + vec2<f32>(0.5);
+  var localFluidFoam = 0.0;
 #if WATER_FLUID_SIMULATION == true
-  if (waterFluidFoamActive(bodyIndex)) { simulationUv = waterFluidFoamUv(bodyIndex, attachedPosition.xz); }
+  if (waterFluidFoamActive(bodyIndex)) {
+    fluidFoamUv = waterFluidFoamUv(bodyIndex, attachedPosition.xz);
+    localFluidFoam = waterFluidSampleUvWithSampler(bodyIndex, fluidFoamUv, 3u, false, true).r;
+  }
 #endif
-  let simulationFoam = waterFoamHeightSample(bodyIndex, simulationUv);
-  let fluidPosition = input.originalPositionWS.xz / (material.fluidSimulationSizeM * material.foamFluidEraseScale) + vec2<f32>(0.5);
-  let fluidBounds = 1.0 - 2.0 * material.foamEraseNearFluidSize;
-  let fluidDistance = max(abs(fluidPosition - vec2<f32>(0.5)) - vec2<f32>(0.5 * fluidBounds), vec2<f32>(0.0));
-  let fluidBoxMask = 1.0 - clamp(length(fluidDistance) / material.foamEraseNearFluidSize, 0.0, 1.0);
-  let eraseMask = mix(1.0, 1.0 - fluidBoxMask, material.foamMaskNearFluid);
   let foamOffset = vec3<f32>(material.foamVelocityMPerSec.x, 0.0, material.foamVelocityMPerSec.y) * input.frameTime;
-  let legacyResponse = waterFoamResponse(simulationFoam, attachedPosition - foamOffset, eraseMask);
   // This source follows the submitted original-grid waves through their actual WPO.
   let crestFoam = waterCrestFoamAtSurface(input, physicalWave, flowMPerSec);
   // A sky miss is encoded as far. Independent f32 depth reconstruction must not create a self-hit.
@@ -383,38 +302,21 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   let sharedFoamUv = (input.positionWS.xz - material.simulationLocationM.xz) / material.waveCaptureSizeM + vec2<f32>(0.5);
   let sharedFoamInside = sharedFoamActive && all(sharedFoamUv >= vec2<f32>(0.0)) && all(sharedFoamUv <= vec2<f32>(1.0));
   let sharedFoam = select(0.0, textureSample(surfaceFoamSimulationTexture, surfaceFoamSimulationSampler, sharedFoamUv).r * material.contactFoamAmount, sharedFoamInside);
-  var worldSource = max(crestFoam, depthFoam);
-  var worldActive = sharedFoamActive || material.surfaceCrestFoamAmount > 0.0 || material.sceneDepthFoamAmount > 0.0;
-  var residualFoamCoverage = clamp(sharedFoam, 0.0, 1.0);
-#if WATER_SHALLOW_SIMULATION == true
-#if WATER_SHALLOW_ADDITIVE == true
-  let shallowFoamSource=select(0.0,shallowFoam(advancedUv)*shallowCompositionWeight(advancedUv),shallowInside(advancedUv));
-  // Residual producers publish bounded coverage, not the legacy height-response input.
-  if(shallowDepthFlowAvailable()){worldSource=max(worldSource,shallowFoamSource);}
-  else{residualFoamCoverage=max(residualFoamCoverage,clamp(shallowFoamSource,0.0,1.0));}
-  worldActive=worldActive||shallowFoamSource>0.0;
-#endif
-#endif
-  // Leave space for local fluid foam only when that producer is active for this body.
-  let worldEraseMask = select(1.0, eraseMask, waterFluidFoamActive(bodyIndex));
-  let worldHeightResponse = waterFoamResponse(worldSource, input.positionWS - foamOffset, worldEraseMask);
-  let worldCoverageResponse = waterFoamCoverageResponse(residualFoamCoverage, input.positionWS - foamOffset, worldEraseMask);
-  let worldResponse = max(worldHeightResponse,worldCoverageResponse);
-  let response = max(legacyResponse, select(vec2<f32>(0.0), worldResponse, worldActive && input.frontFacing));
-  let worldResponseSelected = worldActive && input.frontFacing && worldResponse.x >= legacyResponse.x;
+  let dynamicFoam = clamp(max(max(crestFoam, depthFoam), max(sharedFoam, localFluidFoam)), 0.0, 1.0);
+  let foamActive = (sharedFoamActive || localFluidFoam > 0.0 || material.surfaceCrestFoamAmount > 0.0 || material.sceneDepthFoamAmount > 0.0) && input.frontFacing;
+  let response = select(vec2<f32>(0.0), waterFoamCoverageResponse(dynamicFoam, input.positionWS - foamOffset), foamActive);
   let depthFade = clamp((input.sceneDepthWithoutWaterM - input.pixelDepthM) / material.foamDepthMinimumM, 0.0, 1.0);
   let foamMask = clamp(response.x * depthFade, 0.0, 1.0);
   foamOpacity = 1.0 - (1.0 - foamOpacity) * (1.0 - clamp(foamMask * material.foamAmount, 0.0, 1.0));
   roughness += material.foamRoughness * foamMask;
-  var simulationNormal = waterFoamHeightNormal(bodyIndex, simulationUv);
-  if (worldResponseSelected) { simulationNormal = vec3<f32>(0.0, 0.0, 1.0); }
-  if (worldResponseSelected && sharedFoamInside && sharedFoam >= residualFoamCoverage && worldCoverageResponse.x >= worldHeightResponse.x) {
+  var simulationNormal = waterFoamHeightNormal(bodyIndex, fluidFoamUv);
+  if (sharedFoamInside && sharedFoam >= localFluidFoam) {
     let base = textureSampleLevel(surfaceFoamSimulationTexture, surfaceFoamHeightSampler, sharedFoamUv, 0.0).r;
     let x = textureSampleLevel(surfaceFoamSimulationTexture, surfaceFoamHeightSampler, sharedFoamUv + vec2<f32>(material.foamNormalUvOffset, 0.0), 0.0).r;
     let y = textureSampleLevel(surfaceFoamSimulationTexture, surfaceFoamHeightSampler, sharedFoamUv + vec2<f32>(0.0, material.foamNormalUvOffset), 0.0).r;
     simulationNormal = vec3<f32>((base - x) * material.foamNormalIntensity, (base - y) * material.foamNormalIntensity, 1.0);
   }
-  let foamUv = select(legacyFoamUv, input.positionWS.xz / material.foamTilingM, worldResponseSelected) - foamOffset.xz / material.foamTilingM;
+  let foamUv = (input.positionWS.xz - foamOffset.xz) / material.foamTilingM;
   let staticNormal = decodeTangentSpaceNormalRg(textureSample(waterFoamNormalTexture, waterFoamNormalTexture_sampler, foamUv).rg)
     * material.foamNormalMultiplier;
   let baseNormal = normalize(vec3<f32>(tangentNormal.xy, material.foamNormalZ) * select(-1.0, 1.0, input.frontFacing));
@@ -424,21 +326,11 @@ fn evaluate_surface(input: SingleLayerWaterSurfaceInput) -> SingleLayerWaterSurf
   foamScattering = max(foamScattering, foamScatter);
 #endif
 #endif
-#endif
- #if WATER_SHALLOW_SIMULATION == true
- #if WATER_SHALLOW_ADDITIVE == false
-  if(shallowInside(advancedUv)){
-    foamOpacity=clamp(shallowFoam(advancedUv),0.0,1.0);
-    foamScattering=foamOpacity;
-    roughness=mix(roughness,material.foamRoughness,foamOpacity);
-  }
- #endif
- #endif
   let absorption = max(material.absorptionPerM, vec3<f32>(0.0)) * facing * mask;
   let scattering = (max(material.scatteringPerM, vec3<f32>(0.0)) + foamScattering * max(material.foamScatteringPerM, vec3<f32>(0.0))) * facing * mask;
   let waterWeight = 1.0 - clamp(foamOpacity, 0.0, 1.0);
   let filteredRoughness = waterRoughnessWithSlopeVariance(clamp(roughness, 0.0, 1.0), slopeVariance * waterWeight * waterWeight);
-  return SingleLayerWaterSurfaceData(normalize(tangentToWorld * tangentNormal), filteredRoughness, 1.0, foamOpacity,
+  return SingleLayerWaterSurfaceData(facedNormal, filteredRoughness, 1.0, foamOpacity,
     absorption, scattering, physicalIor, material.phaseG, max(material.maximumOpticalDistanceM, 0.0),
     refractionPixelNormalStrength, material.refractionDepthBias, material.colorScaleBehindWater,
     material.waterAlbedo / max(material.causticsMaxIntensity, 0.00001), (undersideOpacity + foamOpacity) * mask, foamEmissive);

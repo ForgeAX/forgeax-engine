@@ -9,12 +9,9 @@ import {
   modelingKernelWasmUrl,
   type RustBakeFullParams,
   type RustBakeSurfaceInput,
-  type RustBrepFrame,
-  type RustBrepP2,
   type RustBrepP3,
   type RustBrepPlacement,
   type RustBrepShape,
-  type RustBrepSurface,
   type RustEditMesh,
   type RustFfPatchLayoutSpec,
   type RustNurbsCurve,
@@ -26,7 +23,6 @@ import {
   rustBakePrepareFull,
   rustBakeRasterAnalyticFull,
   rustBakeRowsFull,
-  rustBrepApplyPattern,
   rustBrepBooleanSolids,
   rustBrepBuildBox,
   rustBrepBuildCylinder,
@@ -34,46 +30,19 @@ import {
   rustBrepBuildRevolve,
   rustBrepBuildSphere,
   rustBrepBuildTorus,
-  rustBrepClearanceBetween,
-  rustBrepClosestOnShape,
-  rustBrepColliderFit,
   rustBrepConstrainedFaceField,
-  rustBrepDeleteFaces,
   rustBrepDeriveFeatureConstraints,
-  rustBrepDeserializeJson,
-  rustBrepDraftedPrism,
   rustBrepExportFxbr,
   rustBrepFieldQuads,
-  rustBrepFilletBox,
-  rustBrepFindDefects,
   rustBrepGetCachedHandle,
-  rustBrepHeal,
-  rustBrepHousing,
   rustBrepImportFxbr,
-  rustBrepInspectConstraints,
-  rustBrepIntersectSurfaces,
-  rustBrepLinearPattern,
   rustBrepLiveCount,
-  rustBrepLoft,
-  rustBrepMeasure,
-  rustBrepMeasureContinuity,
-  rustBrepMergeFaces,
   rustBrepMinCostPerfectMatching,
   rustBrepOpsSnapshot,
   rustBrepQuadrangulate,
   rustBrepRelaxOwned,
   rustBrepReleaseShape,
-  rustBrepRevolveProfile,
-  rustBrepSectionByPlane,
   rustBrepSelectFaces,
-  rustBrepSerializeJson,
-  rustBrepShapeDistance,
-  rustBrepShapeSurfaces,
-  rustBrepSignedDistance,
-  rustBrepSilhouette,
-  rustBrepSplitFace,
-  rustBrepSsiFaces,
-  rustBrepSweep,
   rustBrepTessellateFxem,
   rustBrepTransformShape,
   rustBrepValidate,
@@ -161,10 +130,6 @@ function decodeFxemToMesh(bytes: Uint8Array): RustEditMesh {
     throw new Error(`FXEM decode failed: ${res.error.message}`);
   }
   return mesh;
-}
-
-function makeIdentityFrame(o: RustBrepP3 = [0, 0, 0]): RustBrepFrame {
-  return { o, x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
 }
 
 function makeQuarterCircleCurve(radius = 1): RustNurbsCurve {
@@ -293,6 +258,66 @@ function sampleSurfaceMesh(
     }
   }
   return { positions, domainUv, indices: Uint32Array.from(indices) };
+}
+
+function requireIndex<T>(items: readonly T[], index: number, label: string): T {
+  const item = items[index];
+  if (item === undefined) throw new Error(`Missing ${label} at index ${index}`);
+  return item;
+}
+
+function isolateBrepFace(shape: RustBrepShape, faceIndex: number): RustBrepShape {
+  const face = requireIndex(shape.faces, faceIndex, 'face');
+  const usedLoops = new Map<number, number>();
+  const usedCoedges = new Map<number, number>();
+  const usedEdges = new Map<number, number>();
+  const usedVertices = new Map<number, number>();
+  const loops: RustBrepShape['loops'][number][] = [];
+  const coedges: RustBrepShape['coedges'][number][] = [];
+  const edges: RustBrepShape['edges'][number][] = [];
+  const vertices: RustBrepShape['vertices'][number][] = [];
+  const remapVertex = (v: number): number => {
+    const existing = usedVertices.get(v);
+    if (existing !== undefined) return existing;
+    const id = vertices.length;
+    usedVertices.set(v, id);
+    vertices.push(requireIndex(shape.vertices, v, 'vertex'));
+    return id;
+  };
+  const remapEdge = (e: number): number => {
+    const existing = usedEdges.get(e);
+    if (existing !== undefined) return existing;
+    const id = edges.length;
+    usedEdges.set(e, id);
+    const src = requireIndex(shape.edges, e, 'edge');
+    edges.push({ ...src, v0: remapVertex(src.v0), v1: remapVertex(src.v1) });
+    return id;
+  };
+  const remapCoedge = (c: number): number => {
+    const existing = usedCoedges.get(c);
+    if (existing !== undefined) return existing;
+    const id = coedges.length;
+    usedCoedges.set(c, id);
+    const src = requireIndex(shape.coedges, c, 'coedge');
+    coedges.push({ ...src, edge: remapEdge(src.edge) });
+    return id;
+  };
+  const faceLoops = face.loops.map((l) => {
+    const id = loops.length;
+    usedLoops.set(l, id);
+    const src = requireIndex(shape.loops, l, 'loop');
+    loops.push({ ...src, coedges: src.coedges.map(remapCoedge) });
+    return id;
+  });
+  return {
+    ...shape,
+    vertices,
+    edges,
+    coedges,
+    loops,
+    faces: [{ ...face, loops: faceLoops }],
+    shells: [{ faces: [0], closed: false }],
+  };
 }
 
 function makeHoledPlateBrep(): RustBrepShape {
@@ -745,8 +770,8 @@ describe('Phase 3 NURBS C-ABI wrappers', () => {
 // 2. B-Rep Phase 3A (`brep.ts`)
 // =============================================================================
 
-describe('Phase 3A B-Rep Core, Wire, Validation, Edits & Healing', () => {
-  it('builds exact analytic primitives (box, cylinder, sphere, torus, extrude, revolve) with exact volumes', () => {
+describe('Phase 3A B-Rep Core, Wire, Validation, Booleans & Tessellation', () => {
+  it('builds analytic primitives (box, cylinder, sphere, torus, extrude, revolve) with exact volumes', () => {
     const box = expectDomainOk(rustBrepBuildBox({ size: [2, 3, 4], label: 'box' }).unwrap());
     const cyl = expectDomainOk(rustBrepBuildCylinder({ radius: 1, height: 3 }).unwrap());
     const sph = expectDomainOk(rustBrepBuildSphere({ radius: 1.5 }).unwrap());
@@ -773,24 +798,24 @@ describe('Phase 3A B-Rep Core, Wire, Validation, Edits & Healing', () => {
       }).unwrap(),
     );
     try {
-      expect(expectDomainOk(rustBrepMeasure(box).unwrap()).volume).toBeCloseTo(24, 9);
-      expect(expectDomainOk(rustBrepMeasure(cyl).unwrap()).volume).toBeCloseTo(3 * Math.PI, 8);
-      expect(expectDomainOk(rustBrepMeasure(sph).unwrap()).volume).toBeCloseTo(
+      expect(rustBrepValidate(box).unwrap().solid?.volume).toBeCloseTo(24, 9);
+      expect(rustBrepValidate(cyl).unwrap().solid?.volume).toBeCloseTo(3 * Math.PI, 8);
+      expect(rustBrepValidate(sph).unwrap().solid?.volume).toBeCloseTo(
         (4 / 3) * Math.PI * 1.5 ** 3,
         8,
       );
-      expect(expectDomainOk(rustBrepMeasure(tor).unwrap()).volume).toBeCloseTo(
+      expect(rustBrepValidate(tor).unwrap().solid?.volume).toBeCloseTo(
         2 * Math.PI * Math.PI * 2 * 0.5 * 0.5,
         7,
       );
-      expect(expectDomainOk(rustBrepMeasure(ext).unwrap()).volume).toBeCloseTo(6, 9);
-      expect(expectDomainOk(rustBrepMeasure(rev).unwrap()).volume).toBeCloseTo(2 * Math.PI, 8);
+      expect(rustBrepValidate(ext).unwrap().solid?.volume).toBeCloseTo(6, 9);
+      expect(rustBrepValidate(rev).unwrap().solid?.volume).toBeCloseTo(2 * Math.PI, 8);
     } finally {
       for (const s of [box, cyl, sph, tor, ext, rev]) rustBrepReleaseShape(s);
     }
   });
 
-  it('roundtrips FXBR v1 binary & canonical JSON and tracks WeakMap handle caching lifecycle', () => {
+  it('roundtrips FXBR v1 binary and tracks WeakMap handle caching lifecycle', () => {
     const before = rustBrepLiveCount().unwrap();
     const box = expectDomainOk(rustBrepBuildBox({ size: [2, 2, 2], label: 'wire' }).unwrap());
     expect(rustBrepGetCachedHandle(box)).toBeDefined();
@@ -802,14 +827,9 @@ describe('Phase 3A B-Rep Core, Wire, Validation, Edits & Healing', () => {
     expect(decodedLocal.faces.length).toBe(6);
 
     const imported = expectDomainOk(rustBrepImportFxbr(fxbrRust).unwrap());
-    const json = expectDomainOk(rustBrepSerializeJson(box).unwrap());
-    const fromJson = expectDomainOk(rustBrepDeserializeJson(json).unwrap());
-
     try {
-      expect(expectDomainOk(rustBrepMeasure(imported.shape).unwrap()).volume).toBeCloseTo(8, 9);
-      expect(expectDomainOk(rustBrepMeasure(fromJson).unwrap()).volume).toBeCloseTo(8, 9);
+      expect(rustBrepValidate(imported.shape).unwrap().solid?.volume).toBeCloseTo(8, 9);
     } finally {
-      expect(rustBrepReleaseShape(fromJson)).toBe(true);
       expect(rustBrepReleaseShape(imported.shape)).toBe(true);
       expect(rustBrepReleaseShape(box)).toBe(true);
       expect(rustBrepReleaseShape(box)).toBe(false);
@@ -817,7 +837,7 @@ describe('Phase 3A B-Rep Core, Wire, Validation, Edits & Healing', () => {
     expect(rustBrepLiveCount().unwrap()).toBe(before);
   });
 
-  it('validates, selects, transforms, inspects continuity/constraints/NURBS patches, edits, heals, and snapshots counters', () => {
+  it('validates, selects, transforms, derives feature constraints, booleans, and tessellates', () => {
     rustBrepOpsSnapshot(true).unwrap();
     const box = expectDomainOk(
       rustBrepBuildBox({ size: [2, 2, 2], label: 'cube', role: 'body' }).unwrap(),
@@ -842,52 +862,30 @@ describe('Phase 3A B-Rep Core, Wire, Validation, Edits & Healing', () => {
         t: [5, -2, 3],
       };
       const moved = expectDomainOk(rustBrepTransformShape(box, placement).unwrap());
-      const movedMeas = expectDomainOk(rustBrepMeasure(moved).unwrap());
-      expect(movedMeas.volume).toBeCloseTo(8, 9);
-      expect(movedMeas.centroid?.[0]).toBeCloseTo(5, 9);
-      expect(movedMeas.centroid?.[1]).toBeCloseTo(-2, 9);
-      expect(movedMeas.centroid?.[2]).toBeCloseTo(3, 9);
+      expect(rustBrepValidate(moved).unwrap().solid?.volume).toBeCloseTo(8, 9);
       rustBrepReleaseShape(moved);
 
-      const cont = expectDomainOk(rustBrepMeasureContinuity(box).unwrap());
-      expect(cont.counts.G0).toBe(12);
       const fc = expectDomainOk(rustBrepDeriveFeatureConstraints(box).unwrap());
       expect(fc.constraints.length).toBeGreaterThan(0);
-      const insp = expectDomainOk(rustBrepInspectConstraints(box).unwrap());
-      expect(insp.byOrigin['sharp-edge']).toBeGreaterThan(0);
 
-      const patches = expectDomainOk(rustBrepShapeSurfaces(box).unwrap());
-      expect(patches.surfaces.length).toBe(6);
-      expect(patches.skipped.length).toBe(0);
-
-      // Direct edit: split top face then merge the two coplanar halves back.
-      const topFaceId = topFaces[0] as number;
-      const splitRes = expectDomainOk(
-        rustBrepSplitFace(box, topFaceId, { axis: 'u', at: 0 }).unwrap(),
-      );
-      expect(splitRes.shape.faces.length).toBe(7);
-      const splitChildren = splitRes.provenance.faces
-        .map((parents, idx) => (parents.includes(topFaceId) ? idx : -1))
-        .filter((idx) => idx >= 0);
-      expect(splitChildren.length).toBe(2);
-      const mergedRes = expectDomainOk(
-        rustBrepMergeFaces(
-          splitRes.shape,
-          splitChildren[0] as number,
-          splitChildren[1] as number,
-        ).unwrap(),
-      );
-      expect(mergedRes.shape.faces.length).toBe(6);
-      expect(expectDomainOk(rustBrepMeasure(mergedRes.shape).unwrap()).volume).toBeCloseTo(8, 9);
-      rustBrepReleaseShape(splitRes.shape);
-      rustBrepReleaseShape(mergedRes.shape);
-
-      // Defect check + heal on clean box.
-      const defects = expectDomainOk(rustBrepFindDefects(box).unwrap());
-      expect(defects.length).toBe(0);
-      const healed = expectDomainOk(rustBrepHeal(box).unwrap());
-      expect(healed.report.valid).toBe(true);
-      rustBrepReleaseShape(healed.shape);
+      const cyl = expectDomainOk(rustBrepBuildCylinder({ radius: 0.5, height: 4 }).unwrap());
+      const diff = expectDomainOk(rustBrepBooleanSolids(box, cyl, 'difference').unwrap());
+      try {
+        expect(rustBrepValidate(diff).unwrap().solid?.volume).toBeCloseTo(8 - Math.PI * 0.5, 5);
+        const fxem = expectDomainOk(rustBrepTessellateFxem(diff, { angle: 0.25 }).unwrap());
+        expect(fxem.byteLength).toBeGreaterThan(32);
+        const mesh = decodeFxemToMesh(fxem);
+        try {
+          expect(mesh.counts().faceCount).toBeGreaterThan(20);
+          const wt = expectDomainOk(rustMeshWatertight(mesh).unwrap());
+          expect(wt.report.chains.length).toBe(0);
+        } finally {
+          mesh.dispose();
+        }
+      } finally {
+        rustBrepReleaseShape(diff);
+        rustBrepReleaseShape(cyl);
+      }
 
       const counts = rustBrepOpsSnapshot(false).unwrap();
       expect(counts.surfaceEvals + counts.curveEvals).toBeGreaterThan(0);
@@ -895,229 +893,6 @@ describe('Phase 3A B-Rep Core, Wire, Validation, Edits & Healing', () => {
       rustBrepReleaseShape(box);
     }
   });
-});
-
-// =============================================================================
-// 3. B-Rep Phase 3B (`brep-query.ts` & `brep-ops.ts`)
-// =============================================================================
-
-describe('Phase 3B B-Rep Queries, SSI, Booleans, Features & Tessellation', () => {
-  it('computes closest point, signed distance, shape distance, clearance, plane section, and silhouette', () => {
-    const boxA = expectDomainOk(rustBrepBuildBox({ size: [2, 2, 2] }).unwrap());
-    const boxB = expectDomainOk(
-      rustBrepBuildBox({ size: [2, 2, 2], frame: makeIdentityFrame([3.5, 0, 0]) }).unwrap(),
-    );
-    const sphere = expectDomainOk(rustBrepBuildSphere({ radius: 1 }).unwrap());
-    try {
-      const closest = expectDomainOk(rustBrepClosestOnShape(boxA, [3, 0, 0]).unwrap());
-      expect(closest.distance).toBeCloseTo(2, 7);
-      expect(closest.point[0]).toBeCloseTo(1, 7);
-
-      expect(expectDomainOk(rustBrepSignedDistance(boxA, [0, 0, 0]).unwrap()).value).toBeCloseTo(
-        -1,
-        7,
-      );
-      expect(expectDomainOk(rustBrepSignedDistance(boxA, [1, 0, 0]).unwrap()).value).toBeCloseTo(
-        0,
-        7,
-      );
-      expect(expectDomainOk(rustBrepSignedDistance(boxA, [2.5, 0, 0]).unwrap()).value).toBeCloseTo(
-        1.5,
-        7,
-      );
-
-      const sdist = expectDomainOk(rustBrepShapeDistance(boxA, boxB).unwrap());
-      expect(sdist.distance).toBeCloseTo(1.5, 6);
-      expect(sdist.contact.kind).toBe('separate');
-
-      const clr = expectDomainOk(rustBrepClearanceBetween(boxA, boxB).unwrap());
-      expect(clr.kind).toBe('clear');
-      expect(clr.gap).toBeCloseTo(1.5, 6);
-
-      const section = expectDomainOk(
-        rustBrepSectionByPlane(boxA, { origin: [0, 0, 0], normal: [0, 0, 1] }).unwrap(),
-      );
-      expect(section.curves.length).toBe(1);
-      expect(section.curves[0]?.closed).toBe(true);
-
-      const sil = expectDomainOk(
-        rustBrepSilhouette(sphere, { kind: 'orthographic', direction: [0, 0, 1] }).unwrap(),
-      );
-      expect(sil.contours.length).toBeGreaterThanOrEqual(1);
-      expect(sil.contours[0]?.closed).toBe(true);
-    } finally {
-      rustBrepReleaseShape(boxA);
-      rustBrepReleaseShape(boxB);
-      rustBrepReleaseShape(sphere);
-    }
-  });
-
-  it('intersects analytic and NURBS surfaces via rustBrepIntersectSurfaces and rustBrepSsiFaces', () => {
-    const cylSurf: RustBrepSurface = { kind: 'cylinder', frame: makeIdentityFrame(), radius: 1 };
-    const plnSurf: RustBrepSurface = { kind: 'plane', frame: makeIdentityFrame([0, 0, 0.5]) };
-    const analytic = expectDomainOk(rustBrepIntersectSurfaces(cylSurf, plnSurf, 1e-6).unwrap());
-    expect(analytic.branches.length).toBe(1);
-    expect(analytic.branches[0]?.closed).toBe(true);
-    expect(analytic.branches[0]?.receipt).toBe('closed-form');
-
-    const dome = makeSurfaceFromFn(-1, 1, -1, 1, 5, 5, (x, y) => 0.5 - 0.25 * (x * x + y * y));
-    const nurbsSurf: RustBrepSurface = { kind: 'nurbs', surface: dome };
-    const cutPlane: RustBrepSurface = { kind: 'plane', frame: makeIdentityFrame([0, 0, 0.3]) };
-    const ssi = expectDomainOk(
-      rustBrepSsiFaces(
-        { surface: nurbsSurf },
-        {
-          surface: cutPlane,
-          bounds: [
-            [-2, 2],
-            [-2, 2],
-          ],
-        },
-        { tol: 1e-4 },
-      ).unwrap(),
-    );
-    expect(ssi.status).toBe('ok');
-    expect(ssi.branches.length).toBeGreaterThanOrEqual(1);
-  });
-
-  it('executes solid boolean difference (box minus cylinder), housing, and linear pattern with exact volumes', () => {
-    const box = expectDomainOk(rustBrepBuildBox({ size: [4, 4, 2] }).unwrap());
-    const cyl = expectDomainOk(rustBrepBuildCylinder({ radius: 0.5, height: 4 }).unwrap());
-    const diff = expectDomainOk(rustBrepBooleanSolids(box, cyl, 'difference').unwrap());
-
-    const housing = expectDomainOk(
-      rustBrepHousing({
-        size: [4, 2, 1],
-        bossX: 1.0,
-        bossRadius: 0.3,
-        bossHeight: 3.0,
-        boreRadius: 0.2,
-        label: 'housing',
-      }).unwrap(),
-    );
-
-    const plate = expectDomainOk(rustBrepBuildBox({ size: [6, 2, 1] }).unwrap());
-    const seedHole = expectDomainOk(
-      rustBrepBuildCylinder({
-        radius: 0.3,
-        height: 2,
-        frame: makeIdentityFrame([-1.5, 0, 0]),
-      }).unwrap(),
-    );
-    const patternTools = expectDomainOk(
-      rustBrepLinearPattern(seedHole, { direction: [1, 0, 0], spacing: 1.5, count: 3 }).unwrap(),
-    );
-    const drilled = expectDomainOk(
-      rustBrepApplyPattern(plate, patternTools, 'difference').unwrap(),
-    );
-
-    try {
-      const diffVol = expectDomainOk(rustBrepMeasure(diff).unwrap()).volume;
-      expect(diffVol).toBeCloseTo(32 - Math.PI * 0.25 * 2, 6);
-
-      const expectedHousing =
-        4 * 2 * 1 + Math.PI * 0.3 * 0.3 * (3.0 - 1.0) - Math.PI * 0.2 * 0.2 * 3.0;
-      expect(expectDomainOk(rustBrepMeasure(housing).unwrap()).volume).toBeCloseTo(
-        expectedHousing,
-        6,
-      );
-
-      expect(patternTools.length).toBe(3);
-      const expectedDrilled = 6 * 2 * 1 - 3 * Math.PI * 0.3 * 0.3 * 1;
-      expect(expectDomainOk(rustBrepMeasure(drilled).unwrap()).volume).toBeCloseTo(
-        expectedDrilled,
-        6,
-      );
-    } finally {
-      for (const s of [box, cyl, diff, housing, plate, seedHole, drilled, ...patternTools]) {
-        rustBrepReleaseShape(s);
-      }
-    }
-  });
-
-  it('builds filletBox, draftedPrism, loft, sweep, revolveProfile, tessellates to FXEM, and fits colliders', () => {
-    const fbox = expectDomainOk(rustBrepFilletBox({ size: [2, 2, 2], radius: 0.2 }).unwrap());
-    const square: readonly RustBrepP2[] = [
-      [-1, -1],
-      [1, -1],
-      [1, 1],
-      [-1, 1],
-    ];
-    const drafted = expectDomainOk(
-      rustBrepDraftedPrism({ profile: square, height: 2, angle: 0.15 }).unwrap(),
-    );
-    const lofted = expectDomainOk(
-      rustBrepLoft({
-        sections: [
-          { profile: square, frame: makeIdentityFrame([0, 0, 0]) },
-          {
-            profile: [
-              [-0.5, -0.5],
-              [0.5, -0.5],
-              [0.5, 0.5],
-              [-0.5, 0.5],
-            ],
-            frame: makeIdentityFrame([0, 0, 2]),
-          },
-        ],
-        mode: 'ruled',
-      }).unwrap(),
-    );
-    const swept = expectDomainOk(
-      rustBrepSweep({
-        profile: [
-          [-0.25, -0.25],
-          [0.25, -0.25],
-          [0.25, 0.25],
-          [-0.25, 0.25],
-        ],
-        path: { kind: 'line', o: [0, 0, 0], d: [0, 0, 1] },
-        range: [0, 3],
-      }).unwrap(),
-    );
-    const revProf = expectDomainOk(
-      rustBrepRevolveProfile({
-        start: [1, 0],
-        segments: [
-          { kind: 'line', to: [2, 0] },
-          { kind: 'line', to: [2, 1] },
-          { kind: 'line', to: [1, 1] },
-          { kind: 'line', to: [1, 0] },
-        ],
-      }).unwrap(),
-    );
-
-    try {
-      expect(rustBrepValidate(fbox).unwrap().ok).toBe(true);
-      const fboxVol = expectDomainOk(rustBrepMeasure(fbox).unwrap()).volume;
-      expect(fboxVol).toBeGreaterThan(7.0);
-      expect(fboxVol).toBeLessThan(8.0);
-
-      expect(rustBrepValidate(drafted).unwrap().ok).toBe(true);
-      // Frustum of 2x2 base to 1x1 top of height 2 -> V = (2/3)*(4 + 2 + 1) = 14/3.
-      expect(expectDomainOk(rustBrepMeasure(lofted).unwrap()).volume).toBeCloseTo(14 / 3, 6);
-      expect(expectDomainOk(rustBrepMeasure(swept).unwrap()).volume).toBeCloseTo(0.25 * 3, 6);
-      expect(expectDomainOk(rustBrepMeasure(revProf).unwrap()).volume).toBeCloseTo(3 * Math.PI, 6);
-
-      const fxem = expectDomainOk(rustBrepTessellateFxem(fbox, { angle: 0.25 }).unwrap());
-      const decoded = decodeFxemToMesh(fxem);
-      try {
-        expect(decoded.counts().faceCount).toBeGreaterThan(20);
-        const wt = expectDomainOk(rustMeshWatertight(decoded).unwrap());
-        expect(wt.report.chains.length).toBe(0);
-        expect(wt.issues.length).toBe(0);
-      } finally {
-        decoded.dispose();
-      }
-
-      const fit = expectDomainOk(rustBrepColliderFit(fbox).unwrap());
-      expect(fit.shapeVolume).toBeCloseTo(fboxVol, 5);
-      expect(fit.candidates.some((c) => c.kind === 'box')).toBe(true);
-      expect(fit.candidates.some((c) => c.kind === 'sphere')).toBe(true);
-    } finally {
-      for (const s of [fbox, drafted, lofted, swept, revProf]) rustBrepReleaseShape(s);
-    }
-  }, 15_000);
 });
 
 // =============================================================================
@@ -1187,11 +962,10 @@ describe('Phase 3C B-Rep Quadrangulation, Blossom Matching & Field Quads', () =>
       expect(cf.report.alignedEdges).toBeGreaterThan(0);
       expect(cf.faceOf.length).toBeGreaterThan(0);
 
-      const otherFaces = holed.faces.map((_, idx) => idx).filter((idx) => idx !== topFace);
-      const isolated = expectDomainOk(rustBrepDeleteFaces(holed, otherFaces).unwrap());
+      const isolated = isolateBrepFace(holed, topFace);
       try {
         const fq = expectDomainOk(
-          rustBrepFieldQuads(isolated.shape, 0, {
+          rustBrepFieldQuads(isolated, 0, {
             spacing: 0.4,
             fallback: 'triangles',
           }).unwrap(),
@@ -1200,7 +974,7 @@ describe('Phase 3C B-Rep Quadrangulation, Blossom Matching & Field Quads', () =>
         expect(fq.report.minSj).toBeGreaterThan(0);
         expect(fq.fxem.byteLength).toBeGreaterThan(0);
       } finally {
-        rustBrepReleaseShape(isolated.shape);
+        rustBrepReleaseShape(isolated);
       }
     } finally {
       rustBrepReleaseShape(holed);

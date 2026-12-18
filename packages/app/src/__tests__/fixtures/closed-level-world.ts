@@ -10,7 +10,10 @@ import {
   MeshRenderer,
   perspective,
 } from '@forgeax/engine-render';
-import { prepareExtractContext, prepareMeshSourceSteps } from '@forgeax/engine-render/internal';
+import {
+  prepareExtractContext,
+  prepareMeshSourceSteps,
+} from '@forgeax/engine-runtime/internal/publication';
 import { Transform } from '@forgeax/engine-scene';
 import { prepareSceneTransformsSteps } from '@forgeax/engine-scene/internal';
 import { ShaderRegistry } from '@forgeax/engine-shader';

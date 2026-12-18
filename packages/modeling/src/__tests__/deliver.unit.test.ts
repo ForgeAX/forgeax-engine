@@ -1,16 +1,12 @@
-import { err } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { ASSET_OUTPUT_PROFILES, textureBytes } from '../asset-budget.ts';
-import * as exact from '../brep/index.ts';
+import { box, cylinder } from '../brep/build.ts';
 import { type DeliverySource, deliverAsset } from '../deliver.ts';
-import { ModelingError } from '../errors.ts';
-import type { ExactStage } from '../model.ts';
 import { surfaceOf } from './bake-gates.ts';
-import { buildBlaster } from './fixtures/hero-blaster.ts';
 
 function twoPrimitives(): DeliverySource {
-  const body = exact.box({ size: [0.6, 0.3, 0.4] });
-  const barrel = exact.cylinder({ radius: 0.12, height: 0.5 });
+  const body = box({ size: [0.6, 0.3, 0.4] });
+  const barrel = cylinder({ radius: 0.12, height: 0.5 });
   if (!body.ok || !barrel.ok) throw new Error('primitive build failed');
   return {
     parts: [
@@ -34,7 +30,7 @@ const UNREACHABLE = {
 
 describe('deliverAsset on two primitive parts', () => {
   it('delivers a budget-passing asset with the kernel quads, islands and step trail', () => {
-    const result = deliverAsset(twoPrimitives(), 'mobile-prop', { exact, sizes: [0.1] });
+    const result = deliverAsset(twoPrimitives(), 'mobile-prop', { sizes: [0.1] });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     const { report, mesh } = result.value;
@@ -58,8 +54,8 @@ describe('deliverAsset on two primitive parts', () => {
   });
 
   it('is deterministic: two runs produce identical mesh arrays and report', () => {
-    const a = deliverAsset(twoPrimitives(), 'mobile-prop', { exact, sizes: [0.1] });
-    const b = deliverAsset(twoPrimitives(), 'mobile-prop', { exact, sizes: [0.1] });
+    const a = deliverAsset(twoPrimitives(), 'mobile-prop', { sizes: [0.1] });
+    const b = deliverAsset(twoPrimitives(), 'mobile-prop', { sizes: [0.1] });
     if (!a.ok || !b.ok) throw new Error('delivery failed');
     expect(a.value.mesh.vertices).toEqual(b.value.mesh.vertices);
     expect(a.value.mesh.indices).toEqual(b.value.mesh.indices);
@@ -67,7 +63,7 @@ describe('deliverAsset on two primitive parts', () => {
   });
 
   it('falsifier: no size fitting the profile is delivery-no-size-fits with every attempt listed', () => {
-    const result = deliverAsset(twoPrimitives(), UNREACHABLE, { exact, sizes: [0.1, 0.2] });
+    const result = deliverAsset(twoPrimitives(), UNREACHABLE, { sizes: [0.1, 0.2] });
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error.code).toBe('delivery-no-size-fits');
@@ -78,24 +74,14 @@ describe('deliverAsset on two primitive parts', () => {
 
   it('falsifier: empty source, duplicate part names and a non-positive size are delivery-invalid-argument', () => {
     const base = twoPrimitives();
-    const empty = deliverAsset({ parts: [] }, 'mobile-prop', { exact, sizes: [0.1] });
+    const empty = deliverAsset({ parts: [] }, 'mobile-prop', { sizes: [0.1] });
     expect(empty.ok ? '' : empty.error.code).toBe('delivery-invalid-argument');
     const first = base.parts[0];
     if (first === undefined) throw new Error('no part');
-    const dup = deliverAsset({ parts: [first, first] }, 'mobile-prop', { exact, sizes: [0.1] });
+    const dup = deliverAsset({ parts: [first, first] }, 'mobile-prop', { sizes: [0.1] });
     expect(dup.ok ? '' : dup.error.code).toBe('delivery-invalid-argument');
-    const zero = deliverAsset(base, 'mobile-prop', { exact, sizes: [0] });
+    const zero = deliverAsset(base, 'mobile-prop', { sizes: [0] });
     expect(zero.ok ? '' : zero.error.code).toBe('delivery-invalid-argument');
-  });
-
-  it('falsifier: a part every mesher route refuses is delivery-part-refused with each route tried', () => {
-    const refuse = () =>
-      err(new ModelingError({ code: 'model-invalid-argument', expected: 'a meshable shape' }));
-    const refusing = { ...exact, quadrangulate: refuse } as unknown as ExactStage;
-    const result = deliverAsset(twoPrimitives(), 'mobile-prop', { exact: refusing, sizes: [0.1] });
-    expect(result.ok ? '' : result.error.code).toBe('delivery-part-refused');
-    const tried = result.ok ? [] : (result.error.detail.tried as unknown[]);
-    expect(tried).toHaveLength(4);
   });
 });
 
@@ -117,10 +103,10 @@ function nonFlatTexels(
   return n;
 }
 
-/** A filleted body: its rounded edges are detail the coarse base cannot represent, unlike the planar box. */
-function filletedParts(): DeliverySource {
-  const body = exact.filletBox({ size: [0.6, 0.3, 0.4], radius: 0.06 });
-  const barrel = exact.cylinder({ radius: 0.12, height: 0.5 });
+/** A curved body + cylinder: smooth curvature differs between coarse and fine detail, unlike a planar box. */
+function curvedParts(): DeliverySource {
+  const body = cylinder({ radius: 0.2, height: 0.3 });
+  const barrel = cylinder({ radius: 0.12, height: 0.5 });
   if (!body.ok || !barrel.ok) throw new Error('primitive build failed');
   return {
     parts: [
@@ -133,7 +119,6 @@ function filletedParts(): DeliverySource {
 describe('deliverAsset LOD chain (step 5)', () => {
   it('builds LOD1..n as coarser quads with the same parts, each with fewer triangles', () => {
     const result = deliverAsset(twoPrimitives(), 'mobile-prop', {
-      exact,
       sizes: [0.1],
       lods: [0.13, 0.16],
     });
@@ -157,7 +142,7 @@ describe('deliverAsset LOD chain (step 5)', () => {
   });
 
   it('without lods the result has no LOD mesh and no lod step', () => {
-    const result = deliverAsset(twoPrimitives(), 'mobile-prop', { exact, sizes: [0.1] });
+    const result = deliverAsset(twoPrimitives(), 'mobile-prop', { sizes: [0.1] });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.value.lods).toEqual([]);
@@ -166,65 +151,16 @@ describe('deliverAsset LOD chain (step 5)', () => {
 
   it('falsifier: a LOD not coarser than the delivered size is delivery-invalid-argument', () => {
     const result = deliverAsset(twoPrimitives(), 'mobile-prop', {
-      exact,
       sizes: [0.1],
       lods: [0.1],
     });
     expect(result.ok ? '' : result.error.code).toBe('delivery-invalid-argument');
   });
-
-  it('falsifier: a LOD that opens a seam chain is refused with the boundary numbers', () => {
-    const real = exact;
-    const damaged = {
-      ...real,
-      quadrangulate: (
-        shape: Parameters<typeof real.quadrangulate>[0],
-        opts: Parameters<typeof real.quadrangulate>[1],
-      ) => {
-        const r = real.quadrangulate(shape, opts);
-        if (!r.ok || opts.size !== 0.16) return r;
-        const mesh = r.value.mesh.clone();
-        mesh.removeFace(mesh.faces()[0] as number);
-        return { ...r, value: { ...r.value, mesh } };
-      },
-    } as unknown as ExactStage;
-    const result = deliverAsset(twoPrimitives(), 'mobile-prop', {
-      exact: damaged,
-      sizes: [0.1],
-      lods: [0.16],
-    });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error.code).toBe('delivery-kernel-failed');
-    const cause = result.error.detail.cause as { freeChains: number };
-    expect(cause.freeChains).toBeGreaterThan(0);
-  });
-});
-
-describe('deliverAsset UV overlap repair (step 6)', () => {
-  // The blaster is the only reproducer found: primitives and their pairs lay out with zero exact overlap.
-  it('the mobile-hero blaster delivery has no exact UV overlap pairs', { timeout: 120000 }, () => {
-    const parts = buildBlaster().parts.map((p) => ({
-      name: p.name,
-      shape: p.shape,
-      material: p.material,
-    }));
-    const merge = { BodyMetal: 'Atlas', DarkHardware: 'Atlas', Glass: 'Atlas', Accent: 'Atlas' };
-    const result = deliverAsset({ parts }, 'mobile-hero', { exact, sizes: [0.9], merge });
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.value.report.uv.exactOverlapPairs).toBe(0);
-    expect(result.value.report.attempts[0]?.triangles).toBe(11170);
-    expect(result.value.report.steps.find((s) => s.step === 'pack')?.detail.resolveOverlaps).toBe(
-      2,
-    );
-  });
 });
 
 describe('deliverAsset texture byte budget (step 4)', () => {
   it('the verdict estimate equals the bytes the bake really produces', () => {
-    const result = deliverAsset(filletedParts(), 'mobile-prop', {
-      exact,
+    const result = deliverAsset(curvedParts(), 'mobile-prop', {
       sizes: [0.1],
       detailSize: 0.04,
       bake: { resolution: 128, maps: ['normal'] },
@@ -239,8 +175,7 @@ describe('deliverAsset texture byte budget (step 4)', () => {
 
   it('falsifier: a bake over the profile texture limit is delivery-no-size-fits with budget-texture-bytes', () => {
     const tight = { ...ASSET_OUTPUT_PROFILES['mobile-prop'], maxTextureBytes: 1024 };
-    const result = deliverAsset(filletedParts(), tight, {
-      exact,
+    const result = deliverAsset(curvedParts(), tight, {
       sizes: [0.1],
       detailSize: 0.04,
       bake: { resolution: 128, maps: ['normal'] },
@@ -254,7 +189,7 @@ describe('deliverAsset texture byte budget (step 4)', () => {
 
   it('without a bake the texture limit is not checked', () => {
     const tight = { ...ASSET_OUTPUT_PROFILES['mobile-prop'], maxTextureBytes: 1 };
-    const result = deliverAsset(twoPrimitives(), tight, { exact, sizes: [0.1] });
+    const result = deliverAsset(twoPrimitives(), tight, { sizes: [0.1] });
     expect(result.ok).toBe(true);
   });
 
@@ -267,9 +202,9 @@ describe('deliverAsset texture byte budget (step 4)', () => {
 
 describe('deliverAsset default slot merge (step 3)', () => {
   function threeMaterials(): DeliverySource {
-    const body = exact.box({ size: [0.6, 0.3, 0.4] });
-    const barrel = exact.cylinder({ radius: 0.12, height: 0.5 });
-    const cap = exact.box({ size: [0.1, 0.1, 0.1] });
+    const body = box({ size: [0.6, 0.3, 0.4] });
+    const barrel = cylinder({ radius: 0.12, height: 0.5 });
+    const cap = box({ size: [0.1, 0.1, 0.1] });
     if (!body.ok || !barrel.ok || !cap.ok) throw new Error('primitive build failed');
     return {
       parts: [
@@ -282,7 +217,7 @@ describe('deliverAsset default slot merge (step 3)', () => {
   const TWO_SLOTS = { ...ASSET_OUTPUT_PROFILES['mobile-prop'], maxMaterials: 2 };
 
   it('folds slots down to the profile limit when no merge is given, and records the merge applied', () => {
-    const result = deliverAsset(threeMaterials(), TWO_SLOTS, { exact, sizes: [0.1] });
+    const result = deliverAsset(threeMaterials(), TWO_SLOTS, { sizes: [0.1] });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.value.report.stats.materials).toBe(2);
@@ -300,7 +235,6 @@ describe('deliverAsset default slot merge (step 3)', () => {
 
   it('falsifier: with the default disabled by an explicit empty merge the same source is delivery-no-size-fits', () => {
     const result = deliverAsset(threeMaterials(), TWO_SLOTS, {
-      exact,
       sizes: [0.1],
       merge: {},
     });
@@ -313,7 +247,6 @@ describe('deliverAsset default slot merge (step 3)', () => {
 
   it('an explicit merge overrides the default', () => {
     const result = deliverAsset(threeMaterials(), TWO_SLOTS, {
-      exact,
       sizes: [0.1],
       merge: { Glass: 'BodyMetal' },
     });
@@ -326,8 +259,7 @@ describe('deliverAsset default slot merge (step 3)', () => {
 
 describe('deliverAsset bake', () => {
   it('bakes normal and AO of the delivered base, one group per part, and the normal map carries detail', () => {
-    const result = deliverAsset(filletedParts(), 'mobile-prop', {
-      exact,
+    const result = deliverAsset(curvedParts(), 'mobile-prop', {
       sizes: [0.1],
       bake: { resolution: 128, maps: ['normal', 'ao'] },
     });
@@ -348,8 +280,7 @@ describe('deliverAsset bake', () => {
   });
 
   it('the exported normals are the base frame the bake used (same normal set, split at the crease angle)', () => {
-    const result = deliverAsset(filletedParts(), 'mobile-prop', {
-      exact,
+    const result = deliverAsset(curvedParts(), 'mobile-prop', {
       sizes: [0.1],
       bake: { resolution: 128, maps: ['normal'] },
     });
@@ -382,7 +313,6 @@ describe('deliverAsset bake', () => {
 
   it('falsifier: a kernel refusal is reported as data, pass false with no textures, and the flat asset still ships', () => {
     const result = deliverAsset(twoPrimitives(), 'mobile-prop', {
-      exact,
       sizes: [0.1],
       bake: { resolution: 0, maps: ['normal'] },
     });
@@ -398,7 +328,6 @@ describe('deliverAsset bake', () => {
 
   it('falsifier: a bake with no maps is delivery-invalid-argument', () => {
     const result = deliverAsset(twoPrimitives(), 'mobile-prop', {
-      exact,
       sizes: [0.1],
       bake: { resolution: 128, maps: [] },
     });
@@ -406,7 +335,7 @@ describe('deliverAsset bake', () => {
   });
 
   it('without a bake request the report has no bake and the asset has no textures', () => {
-    const result = deliverAsset(twoPrimitives(), 'mobile-prop', { exact, sizes: [0.1] });
+    const result = deliverAsset(twoPrimitives(), 'mobile-prop', { sizes: [0.1] });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.value.report.bake).toBeUndefined();
@@ -424,7 +353,6 @@ describe('deliverAsset material atlas (step 7)', () => {
 
   it('the atlas holds each source slot colour over its own texels', { timeout: 120000 }, () => {
     const result = deliverAsset({ parts: twoPrimitives().parts }, 'desktop-hero', {
-      exact,
       sizes: [0.6],
       merge: { BodyMetal: 'Atlas', DarkHardware: 'Atlas' },
       albedo: { size: 64, colors: LINEAR },
@@ -450,7 +378,6 @@ describe('deliverAsset material atlas (step 7)', () => {
 
   it('refuses an atlas colour missing for a used source slot', () => {
     const result = deliverAsset({ parts: twoPrimitives().parts }, 'desktop-hero', {
-      exact,
       sizes: [0.6],
       albedo: { size: 64, colors: { BodyMetal: [0.5, 0.5, 0.5] } },
     });
@@ -465,7 +392,6 @@ describe('deliverAsset session on the result (step 8)', () => {
     timeout: 120000,
   }, () => {
     const result = deliverAsset({ parts: twoPrimitives().parts }, 'desktop-hero', {
-      exact,
       sizes: [0.6],
       merge: { BodyMetal: 'Atlas', DarkHardware: 'Atlas' },
     });

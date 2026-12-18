@@ -12,6 +12,7 @@ import {
 } from '../host/engine-configuration.js';
 import { gameProjectionSource } from '../host/game-projection-source.js';
 import { hostStartupScript, nativeStartupDocument } from '../host/startup-source.js';
+import { type HostVersions, hostVersions } from '../host/versions.js';
 import type { DevKitAppOptions } from '../plugin-build.js';
 import type { BuildOptions, ProjectFacts } from '../types.js';
 import { desktopAddon } from './desktop-addon.js';
@@ -166,12 +167,13 @@ export async function prepareDesktopBuild(
   const adapter = existsSync(runtime)
     ? runtime
     : fileURLToPath(new URL('./desktop-platform.ts', import.meta.url));
+  const versions = await hostVersions(facts);
   const entry = resolve(generated, 'desktop-main.ts');
   const taskWorker = resolve(generated, 'desktop-runtime-pack-worker.ts');
   await Promise.all([
     writeFile(
       entry,
-      desktopSource(facts, adapter, options, definition, addon.fileName, taskWorker),
+      desktopSource(facts, adapter, options, definition, addon.fileName, taskWorker, versions),
     ),
     writeFile(
       taskWorker,
@@ -251,6 +253,7 @@ function desktopSource(
   definition: EngineConfigurationDefinition,
   nativeFile: string,
   taskWorker: string,
+  versions: HostVersions,
 ): string {
   const assembly = nativeHostSource(options, { target: 'desktop' });
   const desktopWidth = options.desktop?.width ?? 1280;
@@ -282,7 +285,7 @@ function desktopSource(
   };`;
   return `import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, release as osRelease } from 'node:os';
 import { join } from 'node:path';
 import { env } from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -328,7 +331,7 @@ try {
   releases.push(() => platform.dispose());
   const display = value(platform.display());
   canvas.width = display.drawingWidth; canvas.height = display.drawingHeight;
-  const ui = await createBlitzUi({ wasm: wasm('ui'), html: ${JSON.stringify(nativeStartupDocument(facts.name))}, font: await readFile(new URL('ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2', base)), fontFamily: 'Noto Sans SC Variable', width: display.drawingWidth, height: display.drawingHeight, pixelRatio: display.pixelRatio, resources: { baseUrl: desktopPackageUrl, read: async (url, signal) => { const response = await fetcher(url, { signal }); if (!response.ok) throw new Error('Cannot read UI resource: ' + url); return new Uint8Array(await response.arrayBuffer()); } } });
+  const ui = await createBlitzUi({ wasm: wasm('ui'), html: ${JSON.stringify(nativeStartupDocument(facts.name, undefined, versions))}, font: await readFile(new URL('ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2', base)), fontFamily: 'Noto Sans SC Variable', width: display.drawingWidth, height: display.drawingHeight, pixelRatio: display.pixelRatio, resources: { baseUrl: desktopPackageUrl, read: async (url, signal) => { const response = await fetcher(url, { signal }); if (!response.ok) throw new Error('Cannot read UI resource: ' + url); return new Uint8Array(await response.arrayBuffer()); } } });
   if (lifetime.signal.aborted) { ui.dispose(); throw lifetime.signal.reason; }
   releases.push(() => ui.dispose());
   const preedit = ui.document.createElement('div');
@@ -340,8 +343,15 @@ try {
   const stopPreeditFocus = ui.input.subscribeFocus(clearPreedit);
   releases.push(() => { stopPreeditFocus(); ui.document.removeEventListener('compositionupdate', updatePreedit); ui.document.removeEventListener('compositionend', clearPreedit); clearPreedit(); });
   trace('ui-created');
-  const host = { document: ui.document, events: ui.document, surface: () => window.canvas, now: () => platform.now().unwrap(), visible: () => platform.visible(), reducedMotion: false, reload: () => void close().catch(fail) };
-  startup = ${hostStartupScript(true, 'host')};
+  const formatDesktopDriver = s => { const g = typeof s?.adapterName === 'string' ? s.adapterName.trim() : '', d = typeof s?.adapterDriver === 'string' ? s.adapterDriver.trim() : '', i = typeof s?.adapterDriverInfo === 'string' ? s.adapterDriverInfo.trim() : '', base = d && g && d.toLowerCase() === g.toLowerCase() ? '' : d; if (!base) return i; if (!i || base.toLowerCase().includes(i.toLowerCase())) return base; if (i.toLowerCase().includes(base.toLowerCase())) return i; return base + ' (' + i + ')'; };
+  const readDesktopEnvironment = () => {
+    const statsRes = kernel.getThreadStats();
+    const s = statsRes.ok ? statsRes.value : null;
+    const osName = process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux';
+    return { os: osName + ' ' + osRelease(), arch: process.arch, runtime: 'Native (Node ' + process.versions.node + ')', backend: s?.backendName || 'Native', gpu: s?.adapterName || '', driver: formatDesktopDriver(s) };
+  };
+  const host = { document: ui.document, events: ui.document, surface: () => window.canvas, now: () => platform.now().unwrap(), visible: () => platform.visible(), reducedMotion: false, reload: () => void close().catch(fail), environment: readDesktopEnvironment };
+  startup = ${hostStartupScript(true, 'host', undefined, undefined, undefined, versions)};
   releases.push(() => startup.destroy());
   const gamepads = value(window.gamepads()) === null ? undefined : () => value(window.gamepads());
   input = createDesktopInput(ui.input, locked => value(window.setPointerLock(locked)), { setImeArea: area => value(window.setImeArea(area)), gamepads });
@@ -401,7 +411,7 @@ try {
     ? { read: () => Boolean(window.facts().unwrap().fullscreen), set: next => value(window.setFullscreen(Boolean(next))) }
     : undefined;
   const caseCapture = createDesktopCaseCapture({ casesDirectory: join(homedir(), 'Desktop', 'ForgeaX-Cases') });
-  activation = activate({ app, graphics, canvas, ui, input, virtualControls: gameInput.virtualControls, wasm, audio, gameProjection, saves: gameSaves.saves, files, fullscreen, caseCapture, generation: 1, signal: lifetime.signal, active: () => !lifetime.signal.aborted });
+  activation = activate({ app, graphics, canvas, ui, input, wasm, audio, gameProjection, saves: gameSaves.saves, files, fullscreen, caseCapture, generation: 1, signal: lifetime.signal, active: () => !lifetime.signal.aborted });
   await activation; lifetime.signal.throwIfAborted();
   ready = true; trace('project-roots-active'); startup.prepare();
   if (env.FORGEAX_DESKTOP_TRACE === '1') {

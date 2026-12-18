@@ -1566,62 +1566,51 @@ impl selectors::Element for BlitzNode<'_> {
                 .element_state()
                 .intersects(ElementState::VISITED_OR_UNVISITED),
             NonTSPseudoClass::Checked => self.element_state().contains(ElementState::CHECKED),
-            NonTSPseudoClass::Valid => false,
-            NonTSPseudoClass::Invalid => false,
-            NonTSPseudoClass::Defined => false,
-            NonTSPseudoClass::Disabled => self.element_state().contains(ElementState::DISABLED),
-            NonTSPseudoClass::Enabled => self.element_state().contains(ElementState::ENABLED),
+            NonTSPseudoClass::Valid => self.constraint_validity() == Some(true),
+            NonTSPseudoClass::Invalid => self.constraint_validity() == Some(false),
+            NonTSPseudoClass::Defined => {
+                self.element_data().is_some_and(|el| el.is_defined_element())
+            }
+            NonTSPseudoClass::Disabled => self.is_actually_disabled(),
+            NonTSPseudoClass::Enabled => self.is_actually_enabled(),
             NonTSPseudoClass::Focus => self.element_state().contains(ElementState::FOCUS),
-            NonTSPseudoClass::FocusWithin => false,
+            NonTSPseudoClass::FocusWithin => self.is_focus_within(),
             NonTSPseudoClass::FocusVisible => {
                 self.element_state().contains(ElementState::FOCUSRING)
             }
             NonTSPseudoClass::Fullscreen => false,
             NonTSPseudoClass::Hover => self.element_state().contains(ElementState::HOVER),
-            NonTSPseudoClass::Indeterminate => false,
-            NonTSPseudoClass::Lang(_) => false,
+            NonTSPseudoClass::Indeterminate => self.is_indeterminate(),
+            NonTSPseudoClass::Lang(ref lang) => self.match_element_lang(None, lang),
             NonTSPseudoClass::CustomState(_) => false,
             NonTSPseudoClass::Link => self.element_state().contains(ElementState::UNVISITED),
-            NonTSPseudoClass::PlaceholderShown => self.element_data().is_some_and(|el| {
-                el.text_input_is_multiline().is_some()
-                    && el
-                        .attr(local_name!("placeholder"))
-                        .is_some_and(|p| !p.is_empty())
-                    && el.text_input_data().map_or_else(
-                        || {
-                            if el.name.local == local_name!("textarea") {
-                                self.children.iter().all(|&cid| {
-                                    self.with(cid)
-                                        .text_data()
-                                        .is_none_or(|t| t.content.is_empty())
-                                })
-                            } else {
-                                el.attr(local_name!("value")).is_none_or(|v| v.is_empty())
-                            }
-                        },
-                        |input| input.editor.raw_text().is_empty(),
-                    )
-            }),
-            NonTSPseudoClass::ReadWrite => false,
-            NonTSPseudoClass::ReadOnly => false,
+            NonTSPseudoClass::PlaceholderShown => self.is_placeholder_shown(),
+            NonTSPseudoClass::ReadWrite => self.is_read_write(),
+            NonTSPseudoClass::ReadOnly => self.is_read_only(),
             NonTSPseudoClass::ServoNonZeroBorder => false,
             NonTSPseudoClass::Target => false,
             NonTSPseudoClass::Visited => false,
             NonTSPseudoClass::Autofill => false,
             NonTSPseudoClass::Default => false,
 
-            NonTSPseudoClass::InRange => false,
+            NonTSPseudoClass::InRange => self.is_in_range(),
             NonTSPseudoClass::Modal => self.is_modal_dialog(),
-            NonTSPseudoClass::Open => false,
-            NonTSPseudoClass::Optional => false,
-            NonTSPseudoClass::OutOfRange => false,
+            NonTSPseudoClass::Open => self.is_open_state(),
+            NonTSPseudoClass::Optional => self.is_optional(),
+            NonTSPseudoClass::OutOfRange => self.is_out_of_range(),
             NonTSPseudoClass::PopoverOpen => false,
-            NonTSPseudoClass::Required => false,
+            NonTSPseudoClass::Required => self.is_required(),
             NonTSPseudoClass::UserInvalid => false,
             NonTSPseudoClass::UserValid => false,
-            NonTSPseudoClass::MozMeterOptimum => false,
-            NonTSPseudoClass::MozMeterSubOptimum => false,
-            NonTSPseudoClass::MozMeterSubSubOptimum => false,
+            NonTSPseudoClass::MozMeterOptimum => {
+                self.meter_region() == Some(crate::node::MeterRegion::Optimum)
+            }
+            NonTSPseudoClass::MozMeterSubOptimum => {
+                self.meter_region() == Some(crate::node::MeterRegion::Suboptimal)
+            }
+            NonTSPseudoClass::MozMeterSubSubOptimum => {
+                self.meter_region() == Some(crate::node::MeterRegion::EvenLessGood)
+            }
         }
     }
 
@@ -1776,7 +1765,7 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn state(&self) -> ElementState {
-        *self.element_state()
+        self.computed_element_state()
     }
 
     fn has_part_attr(&self) -> bool {
@@ -1950,15 +1939,26 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn lang_attr(&self) -> Option<style::selector_parser::AttrValue> {
-        None
+        self.own_lang_attr()
+            .map(style::selector_parser::AttrValue::from)
     }
 
     fn match_element_lang(
         &self,
-        _override_lang: Option<Option<style::selector_parser::AttrValue>>,
-        _value: &style::selector_parser::Lang,
+        override_lang: Option<Option<style::selector_parser::AttrValue>>,
+        value: &style::selector_parser::Lang,
     ) -> bool {
-        false
+        let override_str = override_lang
+            .as_ref()
+            .and_then(|opt| opt.as_ref().map(|v| v.as_ref()));
+        let elem_lang = match override_lang {
+            Some(_) => override_str.filter(|s| !s.is_empty()),
+            None => self.resolved_lang(),
+        };
+        let Some(elem_lang) = elem_lang else {
+            return false;
+        };
+        crate::node::form_state::matches_lang_tag(elem_lang, value.as_ref())
     }
 
     fn is_html_document_body_element(&self) -> bool {
@@ -2092,10 +2092,7 @@ impl<'a> TElement for BlitzNode<'a> {
         // content, and it is the only one that takes the embedded-content
         // presentational attributes. The type attribute is matched ASCII
         // case-insensitively, as attribute keywords always are.
-        let is_image_input = *tag == local_name!("input")
-            && elem.attrs().iter().any(|attr| {
-                attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
-            });
+        let is_image_input = elem.normalized_input_type() == Some("image");
 
         // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
         let accepts_lang = elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
@@ -2307,6 +2304,48 @@ impl<'a> TElement for BlitzNode<'a> {
 
         if let Some(lang) = lang {
             push_style(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
+        }
+
+        // WHATWG HTML §15.5.10: `<select>` with `multiple` or display size > 1
+        // renders as an inline list box whose `<optgroup>` and `<option>`
+        // children are block-level items rather than hidden popup entries.
+        // Emitting these at `PresHints` origin overrides the UA `display: none`
+        // rule for collapsed selects while allowing Author CSS to override them.
+        if *tag == local_name!("select") && elem.select_is_listbox() {
+            use style::computed_values::overflow_x::T as Overflow;
+            push_style(PropertyDeclaration::OverflowX(Overflow::Hidden));
+            push_style(PropertyDeclaration::OverflowY(Overflow::Scroll));
+        } else if *tag == local_name!("optgroup") {
+            let in_listbox = self.parent.is_some_and(|pid| {
+                self.with(pid)
+                    .element_data()
+                    .is_some_and(|e| e.select_is_listbox())
+            });
+            if in_listbox {
+                use style::values::specified::Display;
+                push_style(PropertyDeclaration::Display(Display::Block));
+            }
+        } else if *tag == local_name!("option") {
+            let in_listbox = self.parent.is_some_and(|pid| {
+                let parent = self.with(pid);
+                if let Some(pel) = parent.element_data() {
+                    if pel.select_is_listbox() {
+                        return true;
+                    }
+                    if pel.name.local == local_name!("optgroup") {
+                        return parent.parent.is_some_and(|gpid| {
+                            self.with(gpid)
+                                .element_data()
+                                .is_some_and(|e| e.select_is_listbox())
+                        });
+                    }
+                }
+                false
+            });
+            if in_listbox {
+                use style::values::specified::Display;
+                push_style(PropertyDeclaration::Display(Display::Block));
+            }
         }
     }
 

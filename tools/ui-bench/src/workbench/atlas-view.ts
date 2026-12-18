@@ -14,6 +14,12 @@ import {
 } from '../catalog/atlas.ts';
 import { WPT_FLAG_LABELS } from '../catalog/compatibility-matrix.ts';
 import type { BrowserBenchAssets } from '../harness/assets.ts';
+import {
+  attachLazyLiveEngineSession,
+  type LazyLiveSessionHandle,
+  type LiveEngineSession,
+  mountLiveEngineSession,
+} from '../harness/live-engine-session.ts';
 import { type BrowserMirrorHandle, mountBrowserMirror, runBlitzCase } from '../harness/runner.ts';
 import type { CaseRunReport } from '../harness/types.ts';
 import {
@@ -23,15 +29,37 @@ import {
   wireSynchronizedPanDrag,
 } from './drag-controller.ts';
 import { tx, uiText } from './i18n.ts';
-import { paintBlitzCanvas, paintDiffOverlay } from './panels.ts';
+import { inspectPixelAt, paintBlitzCanvas, paintDiffOverlay } from './panels.ts';
+import { hidePixelLoupe, showPixelLoupe } from './pixel-loupe.ts';
 
-export type AtlasCompareMode = 'split' | 'curtain' | 'heatmap';
+export type AtlasCompareMode = 'split' | 'curtain' | 'heatmap' | 'noise';
 export type AxisFilterValue = 'all' | 'divergent' | PropDimensionId;
 
 interface MountedSpecimenHandle {
   readonly mirror: BrowserMirrorHandle;
   readonly curtainMirror: BrowserMirrorHandle | null;
   readonly dragHandle: LiveDualDragHandle | null;
+  readonly liveSession: LiveEngineSession | LazyLiveSessionHandle | null;
+}
+
+const EAGER_LIVE_RE = /overflow(?:-[xy])?\s*:\s*(?:auto|scroll)|@keyframes\b/i;
+const INTERACTIVE_HTML_RE =
+  /<(?:input|button|select|textarea|details|summary|label|option)\b|<a\b[^>]*\bhref\b|\b(?:tabindex|draggable)\s*=|\bcontenteditable\b/i;
+const INTERACTIVE_CSS_RE =
+  /:(?:hover|active|focus|focus-visible|checked|target)\b|\btransition(?:-property)?\s*:/i;
+
+function needsEagerLiveSession(specimen: AtlasSpecimen): boolean {
+  const source = `${specimen.css ?? ''}\n${specimen.bodyHtml}`;
+  return EAGER_LIVE_RE.test(source);
+}
+
+function hasInteractiveCapability(specimen: AtlasSpecimen): boolean {
+  const source = `${specimen.css ?? ''}\n${specimen.bodyHtml}`;
+  return (
+    EAGER_LIVE_RE.test(source) ||
+    INTERACTIVE_HTML_RE.test(specimen.bodyHtml) ||
+    INTERACTIVE_CSS_RE.test(source)
+  );
 }
 
 function matchesAtlasQuery(page: AtlasPage, q: string): boolean {
@@ -247,6 +275,33 @@ function makeSelect(
 
 export interface AtlasRenderCallbacks {
   readonly onOpenInSandbox: (specimen: AtlasSpecimen) => void;
+  readonly onReport?: (report: CaseRunReport) => void;
+}
+
+function enrichAtlasReport(
+  page: AtlasPage,
+  specimen: AtlasSpecimen,
+  report: CaseRunReport,
+): CaseRunReport {
+  return {
+    ...report,
+    caseId: `atlas:${page.id}:${specimen.id}`,
+    title: tx(specimen.title, specimen.titleZh),
+    atlasTarget: {
+      pageId: page.id,
+      specimenId: specimen.id,
+      ...(specimen.expectedStatus === 'unsupported' ? { expectedUnsupported: true } : {}),
+    },
+  };
+}
+
+function focusSpecimenCard(slot: SpecimenDomSlot): void {
+  requestAnimationFrame(() => {
+    slot.card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    slot.card.classList.remove('is-radar-focus');
+    void slot.card.offsetWidth;
+    slot.card.classList.add('is-radar-focus');
+  });
 }
 
 export class AtlasPageController {
@@ -261,6 +316,7 @@ export class AtlasPageController {
     this.lazyObserver = null;
     for (const h of this.activeHandles) {
       h.dragHandle?.dispose();
+      h.liveSession?.dispose();
       h.mirror.dispose();
       h.curtainMirror?.dispose();
     }
@@ -291,6 +347,7 @@ export class AtlasPageController {
     defaultMode: AtlasCompareMode,
     mutation: LiveStyleMutation,
     callbacks: AtlasRenderCallbacks,
+    focusSpecimenId?: string,
   ): Promise<void> {
     this.disposeAll();
     this.stackHost = els.stack;
@@ -388,6 +445,9 @@ export class AtlasPageController {
             psnrs.push(report.pixelDiff.psnrDb);
             matches.push(Math.max(0, 100 - report.pixelDiff.diffPercent));
           }
+          if (isDefaultMutation(mutation)) {
+            callbacks.onReport?.(enrichAtlasReport(page, sp, report));
+          }
           updateHeroStats();
           renderAxisButtons(els.axisBar, page, cardSlots, activeAxis, applyAxisFilter);
           await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -425,6 +485,15 @@ export class AtlasPageController {
         if (!slot) continue;
         cardToIndex.set(slot.card, i);
         this.lazyObserver.observe(slot.card);
+      }
+      const focusIdx =
+        focusSpecimenId !== undefined
+          ? page.specimens.findIndex((sp) => sp.id === focusSpecimenId)
+          : -1;
+      if (focusIdx >= 0) {
+        enqueue(focusIdx);
+        const focusSlot = cardSlots[focusIdx];
+        if (focusSlot !== undefined) focusSpecimenCard(focusSlot);
       }
       if (cardSlots.length > 0) enqueue(0);
     } else {
@@ -496,7 +565,7 @@ export class AtlasPageController {
 
     paintBlitzCanvas(slot.blitzCanvas, report);
     paintBlitzCanvas(slot.curtainBlitzCanvas, report);
-    paintDiffOverlay(slot.heatmapCanvas, report, 'pixel');
+    paintDiffOverlay(slot.heatmapCanvas, report, initialMode === 'noise' ? 'noise' : 'pixel');
     slot.applyReport(report);
     slot.setMode(initialMode);
 
@@ -519,12 +588,34 @@ export class AtlasPageController {
       curtainRef.current?.dispose();
       return null;
     }
+    let liveSession: LiveEngineSession | LazyLiveSessionHandle | null = null;
+    if (dragHandle === null && hasInteractiveCapability(specimen)) {
+      const sessionOpts = {
+        benchCase,
+        assets,
+        canvas: slot.blitzCanvas,
+        mirrorCanvas: slot.curtainBlitzCanvas,
+        observeEl: slot.card,
+        pixelRatio,
+      };
+      liveSession = needsEagerLiveSession(specimen)
+        ? await mountLiveEngineSession(sessionOpts)
+        : attachLazyLiveEngineSession(sessionOpts);
+    }
+    if (expectedToken !== this.renderToken) {
+      liveSession?.dispose();
+      dragHandle?.dispose();
+      mirror.dispose();
+      curtainRef.current?.dispose();
+      return null;
+    }
     this.activeHandles.push({
       mirror,
       get curtainMirror() {
         return curtainRef.current;
       },
       dragHandle,
+      liveSession,
     });
     return report;
   }
@@ -635,6 +726,7 @@ function createSpecimenSkeleton(
 
   const card = document.createElement('article');
   card.className = 'st-specimen-card';
+  card.dataset.specimenId = specimen.id;
 
   const head = document.createElement('div');
   head.className = 'st-specimen-head';
@@ -692,8 +784,9 @@ function createSpecimenSkeleton(
   const btnSplit = makeBtn(tx('Split', '并排'), true);
   const btnCurtain = makeBtn(tx('Curtain', '卷帘拖拽'), false);
   const btnHeat = makeBtn(tx('Heatmap', '热力图'), false);
+  const btnNoise = makeBtn(tx('Noise', '噪点图'), false);
   const btnCode = makeBtn(tx('Full HTML', '完整源码'), false);
-  modeBar.append(btnSplit, btnCurtain, btnHeat, btnCode);
+  modeBar.append(btnSplit, btnCurtain, btnHeat, btnNoise, btnCode);
   right.append(parityBadge, zoomBtn, labBtn, modeBar);
   head.append(info, right);
 
@@ -764,26 +857,79 @@ function createSpecimenSkeleton(
   codePre.textContent = toSpecimenBenchCase(page, specimen).html;
 
   let curtainOpenCb: (() => void) | null = null;
+  let currentReport: CaseRunReport | null = null;
+  let activeMode: AtlasCompareMode = 'split';
+  const defaultDiffMeta = (mode: AtlasCompareMode): string => {
+    if (mode !== 'noise') return tx('8×8 Hotspots', '8×8 偏差热点');
+    const diff = currentReport?.pixelDiff;
+    if (diff === null || diff === undefined) {
+      return tx('0-Tol Noise · Hover pixel to probe', '零容差噪点 · 悬停画布查单点色差');
+    }
+    const exact = diff.exactMatchPercent ?? Math.max(0, 100 - diff.diffPercent);
+    const close = diff.closeMatchPercent ?? Math.max(0, 100 - diff.diffPercent);
+    const sim = diff.similarityPercent ?? Math.max(0, 100 - diff.diffPercent);
+    return tx(
+      `Sim ${sim}% · Δ≤4 ${close}% · Δ0 ${exact}% · Max Δ${diff.maxChannelDelta}`,
+      `综合 ${sim}% · Δ≤4 ${close}% · Δ0 ${exact}% · 最大 Δ${diff.maxChannelDelta}`,
+    );
+  };
+  const syncDiffPane = (mode: AtlasCompareMode): void => {
+    const isNoise = mode === 'noise';
+    heatPane.titleEl.textContent = isNoise ? uiText('noiseDiffPane') : uiText('pixelDiffPane');
+    heatPane.metaEl.textContent = defaultDiffMeta(mode);
+    if (currentReport !== null && (mode === 'heatmap' || isNoise)) {
+      paintDiffOverlay(heatmapCanvas, currentReport, isNoise ? 'noise' : 'pixel');
+    }
+  };
   const setMode = (mode: AtlasCompareMode): void => {
+    activeMode = mode;
+    const isDiff = mode === 'heatmap' || mode === 'noise';
     btnSplit.classList.toggle('active', mode === 'split');
     btnCurtain.classList.toggle('active', mode === 'curtain');
     btnHeat.classList.toggle('active', mode === 'heatmap');
+    btnNoise.classList.toggle('active', mode === 'noise');
     splitGrid.hidden = mode === 'curtain';
     curtainBuilt.wrap.hidden = mode !== 'curtain';
-    browserPane.pane.hidden = mode === 'heatmap';
-    heatPane.pane.hidden = mode !== 'heatmap';
+    browserPane.pane.hidden = isDiff;
+    heatPane.pane.hidden = !isDiff;
+    syncDiffPane(mode);
     if (mode === 'curtain') curtainOpenCb?.();
   };
 
   btnSplit.addEventListener('click', () => setMode('split'));
   btnCurtain.addEventListener('click', () => setMode('curtain'));
   btnHeat.addEventListener('click', () => setMode('heatmap'));
+  btnNoise.addEventListener('click', () => setMode('noise'));
   btnCode.addEventListener('click', () => {
     codePre.hidden = !codePre.hidden;
     btnCode.classList.toggle('active', !codePre.hidden);
   });
 
+  const onProbeMove = (ev: MouseEvent): void => {
+    if (currentReport === null) return;
+    const canvasEl = ev.currentTarget as HTMLCanvasElement;
+    const readout = inspectPixelAt(canvasEl, currentReport, ev.clientX, ev.clientY);
+    const isDiffCanvas = canvasEl === heatmapCanvas;
+    const targetMeta = isDiffCanvas ? heatPane.metaEl : blitzPane.metaEl;
+    targetMeta.textContent = readout;
+    const loupeKind = isDiffCanvas ? (activeMode === 'noise' ? 'noise' : 'heatmap') : 'blitz';
+    showPixelLoupe(canvasEl, currentReport, ev.clientX, ev.clientY, loupeKind, {
+      force: ev.altKey,
+    });
+  };
+  const onProbeLeave = (): void => {
+    hidePixelLoupe();
+    heatPane.metaEl.textContent = defaultDiffMeta(activeMode);
+    blitzPane.metaEl.textContent = uiText('retinaBuffer');
+  };
+  heatmapCanvas.addEventListener('mousemove', onProbeMove);
+  blitzCanvas.addEventListener('mousemove', onProbeMove);
+  heatmapCanvas.addEventListener('mouseleave', onProbeLeave);
+  blitzCanvas.addEventListener('mouseleave', onProbeLeave);
+
   const applyReport = (report: CaseRunReport): void => {
+    currentReport = report;
+    syncDiffPane(activeMode);
     if (report.pixelDiff !== null) {
       const matchPct = Math.max(0, 100 - report.pixelDiff.diffPercent);
       const exp = specimen.expectedStatus;
@@ -860,17 +1006,6 @@ function buildCurtainSection(): {
 } {
   const wrap = document.createElement('div');
   wrap.hidden = true;
-  const sliderRow = document.createElement('div');
-  sliderRow.className = 'st-curtain-bar';
-  const slider = document.createElement('input');
-  slider.type = 'range';
-  slider.min = '0';
-  slider.max = '100';
-  slider.value = '50';
-  const sliderVal = document.createElement('span');
-  sliderVal.className = 'st-mono';
-  sliderVal.textContent = '50%';
-  sliderRow.append(document.createTextNode(uiText('dragCurtain')), slider, sliderVal);
 
   const browserHost = document.createElement('div');
   const blitzCanvas = document.createElement('canvas');
@@ -884,36 +1019,51 @@ function buildCurtainSection(): {
   divider.style.left = '50%';
   const grip = document.createElement('span');
   grip.className = 'st-curtain-handle';
-  grip.textContent = '⇔';
+  grip.textContent = '✥';
+  grip.title = tx(
+    'Drag left/right to compare · Drag up/down to reposition handle',
+    '左右拖动对比 · 上下拖动可避开遮挡位置',
+  );
   divider.append(grip);
 
   const stack = document.createElement('div');
   stack.className = 'st-compare-stack';
   stack.append(browserHost, overlay, divider);
 
+  const formatSplitMeta = (pct: number): string => {
+    const leftPct = Math.round(pct);
+    return tx(
+      `HTML ${leftPct}% | ${100 - leftPct}% ForgeAX UI`,
+      `浏览器 ${leftPct}% | ${100 - leftPct}% ForgeAX UI`,
+    );
+  };
+
+  const vp = wrapViewportPane(
+    tx(
+      'Direct On-Canvas Curtain Wipe (Drag Handle Left/Right · Up/Down)',
+      '画布内直拖卷帘对比（左右拖动分割 · 上下拖动滑块避让）',
+    ),
+    formatSplitMeta(50),
+    'st-dot-cyan',
+    stack,
+  );
+
   const setPct = (pct: number): void => {
-    slider.value = String(pct);
-    sliderVal.textContent = `${Math.round(pct)}%`;
     overlay.style.clipPath = `inset(0 0 0 ${pct}%)`;
     divider.style.left = `${pct}%`;
+    vp.metaEl.textContent = formatSplitMeta(pct);
   };
-  slider.addEventListener('input', () => setPct(Number(slider.value) || 0));
-  wireCurtainDrag(stack, setPct);
+  wireCurtainDrag(stack, setPct, {
+    handleEl: grip,
+    onHandleYChange: (yPct) => {
+      grip.style.top = `${yPct}%`;
+    },
+  });
 
   const grid = document.createElement('div');
   grid.className = 'st-specimen-grid single';
-  grid.append(
-    wrapViewportPane(
-      tx(
-        'Direct On-Canvas Curtain Wipe (Grab Handle to Drag!)',
-        '直接按住画布分割线左右拖动对比！',
-      ),
-      tx('HTML vs ForgeAX UI', '浏览器 vs ForgeAX UI'),
-      'st-dot-cyan',
-      stack,
-    ).pane,
-  );
-  wrap.append(sliderRow, grid);
+  grid.append(vp.pane);
+  wrap.append(grid);
   return { wrap, browserHost, blitzCanvas };
 }
 
@@ -931,7 +1081,12 @@ function wrapViewportPane(
   meta: string,
   dotClass: string,
   child: HTMLElement,
-): { readonly pane: HTMLElement; readonly well: HTMLElement } {
+): {
+  readonly pane: HTMLElement;
+  readonly well: HTMLElement;
+  readonly titleEl: HTMLElement;
+  readonly metaEl: HTMLElement;
+} {
   const pane = document.createElement('div');
   pane.className = 'st-viewport-card';
   const bar = document.createElement('div');
@@ -940,14 +1095,16 @@ function wrapViewportPane(
   lbl.className = 'st-vp-label';
   const dot = document.createElement('span');
   dot.className = dotClass;
-  lbl.append(dot, document.createTextNode(title));
-  const m = document.createElement('span');
-  m.className = 'st-vp-meta';
-  m.textContent = meta;
-  bar.append(lbl, m);
+  const titleEl = document.createElement('span');
+  titleEl.textContent = title;
+  lbl.append(dot, titleEl);
+  const metaEl = document.createElement('span');
+  metaEl.className = 'st-vp-meta';
+  metaEl.textContent = meta;
+  bar.append(lbl, metaEl);
   const well = document.createElement('div');
   well.className = 'st-vp-well';
   well.append(child);
   pane.append(bar, well);
-  return { pane, well };
+  return { pane, well, titleEl, metaEl };
 }

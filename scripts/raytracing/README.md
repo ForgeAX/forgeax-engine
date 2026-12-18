@@ -1007,8 +1007,7 @@ identity and geometric proximity. `analysis.json` retains every ray;
 foreground sheet. This diagnostic threshold is separate from nearest-surface
 distance. A nearby surface does not prove correct first-surface or material
 correspondence. This fixture exposes failure regions; a completed run is not GI
-quality acceptance. See the Harness thin-gap report for frozen captures and its
-standalone capture host.
+quality acceptance.
 
 ## Raw Card atlas display
 

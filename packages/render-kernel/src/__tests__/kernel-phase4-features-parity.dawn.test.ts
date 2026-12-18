@@ -1,3 +1,4 @@
+import { createDebugDrawKernelFeature } from '../pipeline/features/debug-draw-feature.js';
 // Dual-backend GPU parity suite for Phase 3/4 consolidated and new KernelRenderFeatures:
 //   - BoundedVolumetricMediaFeature (unified world-space AABB scattering media)
 //   - DebugDrawKernelFeature (`DebugDrawBatchSource` 16-byte packed batch bridge)
@@ -11,7 +12,6 @@ import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import {
   createAtmosphereSkyKernelFeature,
-  createDebugDrawKernelFeature,
   createFroxelVolumetricFogFeature,
   createSsrKernelFeature,
   createTaaKernelFeature,

@@ -2,15 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { PKG_ROOT, verifyCurrent } from './verify-current.mjs';
-
-const MIRROR_FILES = [
-  'modeling_kernel.wasm',
-  'modeling_kernel.wasm.gz',
-  'modeling_kernel_poly.wasm',
-  'modeling_kernel_poly.wasm.gz',
-  'provenance.json',
-];
+import { MODELING_KERNEL_WASM_FILES, PKG_ROOT, verifyCurrent } from './verify-current.mjs';
 
 function isCurrent(dirName) {
   try {
@@ -25,7 +17,7 @@ function mirrorPair(fromDir, toDir) {
   const srcRoot = resolve(PKG_ROOT, fromDir);
   const dstRoot = resolve(PKG_ROOT, toDir);
   mkdirSync(dstRoot, { recursive: true });
-  for (const name of MIRROR_FILES) {
+  for (const name of MODELING_KERNEL_WASM_FILES) {
     copyFileSync(resolve(srcRoot, name), resolve(dstRoot, name));
   }
 }

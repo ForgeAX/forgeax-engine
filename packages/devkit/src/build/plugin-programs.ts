@@ -27,6 +27,7 @@ import {
   filesystemPathSegments,
   isFilesystemPathWithin,
 } from '../filesystem-path.js';
+import { BROWSER_BUILD_TARGET } from '../host/browser-target.js';
 import { discoverProjectTools, type ProjectToolBinding } from '../tools/project-tools.js';
 import {
   type ExecutionWorkerEntriesApi,
@@ -440,7 +441,7 @@ export async function compilePluginAuthoringCandidate(options: {
     ],
     build: {
       write: false,
-      target: 'esnext',
+      target: target === 'build' || target === 'host' ? 'esnext' : [...BROWSER_BUILD_TARGET],
       minify: false,
       ...(target === 'build' || target === 'host'
         ? { ssr: input }

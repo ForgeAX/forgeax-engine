@@ -117,6 +117,7 @@ export interface PhysicsBodyForceInput {
   readonly fixedStep: number;
   readonly forceN: PhysicsVector;
   readonly pointM: PhysicsVector;
+  readonly wakeUp?: boolean;
 }
 
 export interface PhysicsBodyTorqueInput {
@@ -124,4 +125,5 @@ export interface PhysicsBodyTorqueInput {
   readonly generation: number;
   readonly fixedStep: number;
   readonly torqueNm: PhysicsVector;
+  readonly wakeUp?: boolean;
 }

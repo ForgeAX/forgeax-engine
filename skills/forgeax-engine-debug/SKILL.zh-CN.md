@@ -103,7 +103,7 @@ SDK/compatibility compiler fingerprint 不符，比较真实 Core WASM/glue prov
 
 artifact restore 卡住时，检查 body progress 与外层 transfer deadline。accelerated restore 的25秒 idle retry 保持在原120秒 wall bound 内，exact product SHA/digest 不变；普通下载保自己的 body-idle 策略。其他 ID/digest 和 semantic GPU gate 均不可绕过。checkout git clean 遇 inaccessible dependency shim，只在 checkout 前、runner temporary directory 内，用 noninteractive sudo 清当前 workspace 的 node_modules；后续 install 无法修复更早的 checkout 失败。通过 setup-node-pnpm Node Focus 验真实 shell 的 path/symlink boundary，成功 sibling 按显式声明复用。
 
-denseWatershed 超过五秒时，先找岸线创作中的重复工作。单个 Pack 内可以复用不可变的边系数，用准确最近距离排除不可能的候选；不同变体和坡度计算共享不变量高度，使用准确数值键和独立变体偏移。验证每个采样高度、完整 Pack digest 及完整的插桩 Water 子任务，不做舍入、降低精度或延长时限。DOM toggle 销毁时，先通过所属清理路径注销 section/document 监听，再关闭执行环境。Water CPU 单元与 coverage Focus 按 roster 仅准备 package；R4/R5 船体测试由唯一的组合 owner `@forgeax/water-r5-gpu-mesh-async-pontoons` 负责，不预编译无用的 fleet。保留原始准备失败与消费者 Engine 前置条件；公共 runner 改动后重新执行受影响分片。
+denseWatershed 超过五秒时，先找岸线创作中的重复工作。单个 Pack 内可以复用不可变的边系数，用准确最近距离排除不可能的候选；不同变体和坡度计算共享不变量高度，使用准确数值键和独立变体偏移。验证每个采样高度、完整 Pack digest 及完整的插桩 Water 子任务，不做舍入、降低精度或延长时限。DOM toggle 销毁时，先通过所属清理路径注销 section/document 监听，再关闭执行环境。Water CPU 单元与 coverage Focus 按 roster 仅准备 package（`@forgeax/water-mesh-demo` 与 `@forgeax/water-r8-integration-acceptance`），不预编译无用的 fleet。保留原始准备失败与消费者 Engine 前置条件；公共 runner 改动后重新执行受影响分片。
 
 针对运行 44023395616 的 Dawn 超时，保留 core 普通与原生执行的完整回执，以及未完成 GI 的成本预测。单次遍历的 sequencer 调整回填顺序时，交换完整的 DirectLightGI6 与 Surface owner，并保留 Modeling 首次启动预留。四条 lane、原生生命周期和原有界限不变；Node 与 Dawn 都需重新验证。Three compatibility 变基时，保留 split-node 输入用例的确定性折叠与展开，不按历史布局拟合。ShaderCompiler/Modeling 单元与类型检查仅准备 package；源码 coverage 保留当前前置条件。AudioWorker 的冷依赖优化发生在页面导入之前，保留立体声与超时判定。
 
@@ -293,7 +293,7 @@ SDKbootstrap/publication 比 Node/npm/pnpm 实际与.nvmrc/.npm-version/.pnpm-ve
 
 SDKfullscene 超时在另 admittedcarrier 测 exactartifact 再改 source/test，backend/viewport/60ready 保；首 ready 和后60各90s、总180，记 phase，是 functional 边界非 perf 豁免。full_scene_runner 可 qualifiedLinux 承 npmdiagnostic 和 project/source archive，exactarchivejourney+npmboth 验、每 owner 共享 taskadmit、privatehostconfig 隔离。runnerpolicyconditional 每 literal branch 按 poolcapowner 验，dynamiclabel 未验证不能 exempt/忽 unselected；复杂度超拆 branchaggregation 与 scalar/matrix 分类，完整 policy+complexity/failclosed。
 
-cookbookmissingexport 修独立 Harnessrecipe、fullcookbook 编当前 Engine，再按[docinput](../../scripts/ci/README.md)更新显式 Preflightpin。Packdraft 修后仍 declarationerror 比 sourcedigest/draftrevision，explicitreopen 用 Packserializedrefresh 保留 edit，nativeauthoringrecovery 先验、不改 Viewwait/parametercontrol。Render benchmark.test.mjs Nodecontract 归 Primarynode，Vitest 只排这些、source tests 保。“emptyframe”先 samplecoord/fullreadback，可 subject 不在两个 backgroundprobe，pixelthreshold/lifecycle 保，fullsmoke 要 LODfixtureproducer。
+Packdraft 修后仍 declarationerror 比 sourcedigest/draftrevision，explicitreopen 用 Packserializedrefresh 保留 edit，nativeauthoringrecovery 先验、不改 Viewwait/parametercontrol。Render benchmark.test.mjs Nodecontract 归 Primarynode，Vitest 只排这些、source tests 保。“emptyframe”先 samplecoord/fullreadback，可 subject 不在两个 backgroundprobe，pixelthreshold/lifecycle 保，fullsmoke 要 LODfixtureproducer。
 
 nativeUI 先 artifacts/ui-*/pairedsnapshot，WASMprovenance/browserversion、Host 原生 editmodifier，exactfileCIprofileFocus、geometrypixel lifecycle 保。Browsermeasuredcoverage 缺 cost 只 completedexactchild 更新，85%floor/inherited/cases 保，skippedinterrupt 不 measure。不同 runner 相反 geometry 先 actualChrome，reuse/cache 都 versionpolicy，不交替实现/重试选兼容 runner。Workerreplacement-epoch 保留 report、realtermination，先 rendercreditwait 不改 frame deadline，stale/duplicatefence/recovery。[split](../../scripts/ci/README.md)。
 
@@ -437,7 +437,7 @@ Mesh interchange 保留不同 format/material/camera/skin route；重复 OBJ/GLB
 
 Rapier cache miss 比较 build-rapier-native.mjs 的 key、cache entry 和 verify，producer content key 拥有完整 input closure。验证成功后 post-step upload 卡住，按 [Build inputs](../../scripts/ci/README.md)检查 verified payload cache；跨 run 复用 payload，不额外上传 Cargo target archive。fetch 401/exit128 检查 URL 匹配 checkout HTTP 配置：临时 Git repo 经 git-http-environment.mjs 接收凭据并有界 fetch，不打印或持久化 authorization header。
 
-多个输入准备同时失败先查 core producer，成功 upload 后才能 fanout。prepare-ci-inputs Action 先验证恢复字节，真实 source miss 才准备 wgpu/Rapier；成功恢复路径不做 native preparation。filtered pnpm install 若没有 ignore-scripts 仍运行 root hook，先查 Harness clone postinstall 成本再归因 Rust/cache。以最后执行的 producer log 区分 Action download 与 artifact transfer；Getting action download info 在 composite 前卡住也可能源于未使用 cold-path Action。wgpu fallback 共用 payload 的 GitHub cache Action，避免另解析 Rust-cache Action。
+多个输入准备同时失败先查 core producer，成功 upload 后才能 fanout。prepare-ci-inputs Action 先验证恢复字节，真实 source miss 才准备 wgpu/Rapier；成功恢复路径不做 native preparation。filtered pnpm install 若没有 ignore-scripts 仍运行 root hook，先查 root postinstall 成本再归因 Rust/cache。以最后执行的 producer log 区分 Action download 与 artifact transfer；Getting action download info 在 composite 前卡住也可能源于未使用 cold-path Action。wgpu fallback 共用 payload 的 GitHub cache Action，避免另解析 Rust-cache Action。
 
 cold install 对比下载平台与真实 host。普通 CI 在 install/run/exec 全程保持 PNPM_CONFIG_SUPPORTED_ARCHITECTURES 一致；仅 install 临时 flag 会使 pnpm12 重装 broad closure。prepare-pnpm-workspace.mjs --install 不使用 force/root postinstall；filtered frozen install 同一 preparer 加 filter，先 cleanup 后解析依赖，不扩大 closure。SDK PR preflight、benchmark、SDK source-rebuild reinstall 同路径；退役 workspace importer 不构成重生成 lockfile 的理由。SDK 发布仍要完整 installed platform closure，准备归 distribution owner，不能改全局 workspace policy。
 
@@ -527,38 +527,38 @@ compact manifest failure 查 v4 source fragment/resolved receipt fact；相同 n
 | 症状 | 可能原因 | 参考 |
 |:--|:--|:--|
 | Linux/CI 无可用 GPU，需要 CPU profiling；requestAdapter() 为 null 或只有 software adapter | 没有可用 GPU；software WebGPU 会把 CPU 测量消耗在模拟上。 | [RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
-| 纹理 demo 为白方块，缺纹理/光照渐变 | texture paramValues 保留 unresolved GUID string，未转换 Handle。 | White textures |
-| spawn-data-unknown-field 或实体不可见/灰色 | data 字段拼错或已过期，例如 MeshRenderer.material 应为 materials。 | Spawn fields |
-| 注册 MaterialAsset 报 shader not registered | pack.json shader identifier 过期。 | Shader identifiers |
-| 所有断言通过，CI 仍失败 | teardown 的 unhandled rejection 令退出码为1。 | Exit status |
-| 只有新工作目录 ENOENT/unresolved package | 未初始化 submodule 或缺构建输出。 | Worktree setup |
-| warm HMR 后纹理消失 | vite-plugin-pack DDC 丢 sourcePath 或写入 source tree。 | Pack HMR |
-| 仅 Windows 失败或 CRLF diff | 缺 LF attributes 或路径分隔符处理。 | Windows |
-| cubemap 上下颠倒 | skybox.wgsl 重复 V-flip。 | Skybox V-flip |
-| 矩阵正确且 cascade 运行，CSM 阴影仍全亮 | 负 viewZ 与正 splitPlanes 比较选近 cascade；远处投影离开 tile 返回1.0。 | CSM depth sign |
-| castShadow 已开但 mesh 不投影 | 手写 material 没 ShadowCaster，未进 shadow depth pass。 | ShadowCaster |
-| Standard material 冷启动/无 IBL 时黑 | async Skylight cubemap 是唯一 ambient source。 | Ambient readiness |
-| 多 mesh glTF node 绑定所有 mesh 的 material | bridge 未按 meshIndex 筛选。 | glTF materials |
+| 纹理 demo 为白方块，缺纹理/光照渐变 | texture paramValues 保留 unresolved GUID string，未转换 Handle。 | [材质技能](../forgeax-engine-material/SKILL.zh-CN.md)、[Assets Runtime](../../packages/assets-runtime/README.md) |
+| spawn-data-unknown-field 或实体不可见/灰色 | data 字段拼错或已过期，例如 MeshRenderer.material 应为 materials。 | [Scene 契约](../../packages/scene/README.md) |
+| 注册 MaterialAsset 报 shader not registered | pack.json shader identifier 过期。 | [Shader 技能](../forgeax-engine-shader/SKILL.zh-CN.md)、[Pack](../../packages/pack/README.md) |
+| 所有断言通过，CI 仍失败 | teardown 的 unhandled rejection 令退出码为1。 | [CI 操作指南](../../scripts/ci/README.md) |
+| 只有新工作目录 ENOENT/unresolved package | 未初始化 submodule 或缺构建输出。 | [源码准备](../../README.md#get-started)、[CI 操作指南](../../scripts/ci/README.md) |
+| warm HMR 后纹理消失 | vite-plugin-pack DDC 丢 sourcePath 或写入 source tree。 | [vite-plugin-pack](../../packages/vite-plugin-pack/README.md) |
+| 仅 Windows 失败或 CRLF diff | 缺 LF attributes 或路径分隔符处理。 | [CI 操作指南](../../scripts/ci/README.md) |
+| cubemap 上下颠倒 | skybox.wgsl 重复 V-flip。 | [渲染管线技能](../forgeax-engine-render-pipeline/SKILL.zh-CN.md)、[RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
+| 矩阵正确且 cascade 运行，CSM 阴影仍全亮 | 负 viewZ 与正 splitPlanes 比较选近 cascade；远处投影离开 tile 返回1.0。 | [Render 契约](../../packages/render/README.md)、[RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
+| castShadow 已开但 mesh 不投影 | 手写 material 没 ShadowCaster，未进 shadow depth pass。 | [材质技能](../forgeax-engine-material/SKILL.zh-CN.md)、[Render 契约](../../packages/render/README.md) |
+| Standard material 冷启动/无 IBL 时黑 | async Skylight cubemap 是唯一 ambient source。 | [材质技能](../forgeax-engine-material/SKILL.zh-CN.md)、[Render 契约](../../packages/render/README.md) |
+| 多 mesh glTF node 绑定所有 mesh 的 material | bridge 未按 meshIndex 筛选。 | [Import 契约](../../packages/import/README.md)、[资产技能](../forgeax-engine-assets/SKILL.zh-CN.md) |
 | 帧中仅一个 mesh 缺失，onError 的 rhi-descriptor-invalid 指出缺 @location(N) | material vertex stage 读取 mesh layout 不含的 attribute；renderer 跳过该 draw，不创建非法 pipeline。补 attribute（三角列表 MeshBuilder 补 normal/uv/tangent），或改用不读它的 material。 | `packages/render/src/vertex-input-guard.ts` |
-| pbr-skin pipeline 缺 binding/vertex slot5 | Skin shader 复用 standard PBR layout，JOINTS_0/WEIGHTS_0 未上传。 | Skin pipeline |
-| Browser skin 黑而 Dawn 通过，VBO 为768而非1152字节 | parser、bridge、mesh-loader、render-data、pipeline context 或 extraction 链中断。 | Attribute chain |
-| hello-skin dev Fox 报 asset-not-imported 为黑，smoke 通过 | 缺 build/submodule，或 sibling 占端口。 | Fox dev loading |
-| clip/world matrix 推进但 Skin 停 bind pose | palette allocator/dynamic-offset/extract 连接错误、MAX_JOINTS 溢出，或注册 SkinAsset 前 async instantiate。Skin.joints.length=0 与 JointCountMismatchError 指向最后一种；e5e68b35 增 SceneAsset.skinGuids 和 fail-fast skin-asset-unresolved。 | Static skin |
-| 历史 SDK 的 FBX skin animation 变形/翻转 | 已删 binding.cc 将 Euler degree 误读 quaternion 且只 sample 一轴；ufbx bridge.c 用 ufbx_evaluate_transform。 | Historical FBX deformation |
-| FBX parity snapshot 失败 | bridge.c 的 axis conversion、material classification、node filtering 或 animation extraction 漂移。 | FBX parity |
-| FBX WASM ENOENT | contributor checkout 缺 generated pkg payload。 | FBX WASM |
-| FBX WASM Browser 初始化成功，Node 失败 | ENVIRONMENT flag 或 Node 版本不符。 | Node WASM |
-| 首帧 SkinPaletteOverflowError needs=16384 cap=16320 | MAX_JOINTS=256 超过 PR361 确立的 pbr-skin group2 binding1 容量。 | Palette overflow |
-| Edge adapter-unavailable 且黑屏 | Browser 设置禁用 hardware GL。 | Edge configuration |
-| 启动/发布只报 WebGPU、adapter-unavailable 或 object Object | 诊断被压平或只观察一个 backend channel，不足以判断机器不受支持。 | Capability diagnosis |
-| WebGL2 fallback validation panic：storage/uniform mismatch 或 VIEW_FORMATS | variant key、graph viewFormats、texture reinterpretation 缺 capability gate。 | Fallback gates |
-| WebKit 报 mesh SSBO ceiling0B 且黑屏 | downlevel default 的 maxStorageBufferBindingSize=0 被误当真实上限。 | SSBO ceiling |
-| WebKit submit 后黑屏/GPU loss，但无 onError | wgpu error-sink 失败没传 JS。 | Submit errors |
-| WebKit probe 报 Surface does not exist，但 hello-triangle 正常 | probe main 有限循环后返回，未保留 Renderer；GC finalize WASM Surface。 | Probe lifetime |
+| pbr-skin pipeline 缺 binding/vertex slot5 | Skin shader 复用 standard PBR layout，JOINTS_0/WEIGHTS_0 未上传。 | [Skinning 契约](../../packages/geometry/src/skinning/README.md)、[Shader 技能](../forgeax-engine-shader/SKILL.zh-CN.md) |
+| Browser skin 黑而 Dawn 通过，VBO 为768而非1152字节 | parser、bridge、mesh-loader、render-data、pipeline context 或 extraction 链中断。 | [Skinning 契约](../../packages/geometry/src/skinning/README.md)、[RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
+| hello-skin dev Fox 报 asset-not-imported 为黑，smoke 通过 | 缺 build/submodule，或 sibling 占端口。 | [资产技能](../forgeax-engine-assets/SKILL.zh-CN.md)、[源码准备](../../README.md#get-started) |
+| clip/world matrix 推进但 Skin 停 bind pose | palette allocator/dynamic-offset/extract 连接错误、MAX_JOINTS 溢出，或注册 SkinAsset 前 async instantiate。Skin.joints.length=0 与 JointCountMismatchError 指向最后一种；SceneAsset.skinGuids 和 fail-fast skin-asset-unresolved 守卫注册顺序。 | [Skinning 契约](../../packages/geometry/src/skinning/README.md)、[Skin palettes](../../packages/render/README.md#skin-palettes) |
+| 历史 SDK 的 FBX skin animation 变形/翻转 | 已删 binding.cc 将 Euler degree 误读 quaternion 且只 sample 一轴；ufbx bridge.c 用 ufbx_evaluate_transform。 | [FBX 包](../../packages/fbx/README.md) |
+| FBX parity snapshot 失败 | bridge.c 的 axis conversion、material classification、node filtering 或 animation extraction 漂移。 | [FBX 包](../../packages/fbx/README.md) |
+| FBX WASM ENOENT | contributor checkout 缺 generated pkg payload。 | [FBX 包](../../packages/fbx/README.md) |
+| FBX WASM Browser 初始化成功，Node 失败 | ENVIRONMENT flag 或 Node 版本不符。 | [FBX 包](../../packages/fbx/README.md) |
+| 首帧 SkinPaletteOverflowError needs=16384 cap=16320 | MAX_JOINTS=256 超过 pbr-skin group2 binding1 容量。 | [Skin palettes](../../packages/render/README.md#skin-palettes) |
+| Edge adapter-unavailable 且黑屏 | Browser 设置禁用 hardware GL。 | [Runtime 契约](../../packages/runtime/README.md)、[App 技能](../forgeax-engine-app/SKILL.zh-CN.md) |
+| 启动/发布只报 WebGPU、adapter-unavailable 或 object Object | 诊断被压平或只观察一个 backend channel，不足以判断机器不受支持。 | [Runtime 契约](../../packages/runtime/README.md)、[DevKit 启动诊断](../../packages/devkit/README.md#startup-diagnostics) |
+| WebGL2 fallback validation panic：storage/uniform mismatch 或 VIEW_FORMATS | variant key、graph viewFormats、texture reinterpretation 缺 capability gate。 | [Render WASM](../../packages/render-wasm/README.md)、[RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
+| WebKit 报 mesh SSBO ceiling0B 且黑屏 | downlevel default 的 maxStorageBufferBindingSize=0 被误当真实上限。 | [Render WASM](../../packages/render-wasm/README.md)、[Render Kernel](../../packages/render-kernel/README.md) |
+| WebKit submit 后黑屏/GPU loss，但无 onError | wgpu error-sink 失败没传 JS。 | [Render WASM](../../packages/render-wasm/README.md)、[Runtime 契约](../../packages/runtime/README.md) |
+| WebKit probe 报 Surface does not exist，但 hello-triangle 正常 | probe main 有限循环后返回，未保留 Renderer；GC finalize WASM Surface。 | [Render WASM](../../packages/render-wasm/README.md)、[Runtime 契约](../../packages/runtime/README.md) |
 | CI job/cache/skip 行为与旧排障说明不同 | workflow 已变化，应用旧建议前核对失败 commit。 | [CI operating guide](../../scripts/ci/README.md) |
-| 长会话 GPU buffer/texture/cubemap 数持续增长 | store eviction、instance buffer、transient resize 或 handle-keyed WeakMap 缺对称释放。 | Resource growth |
+| 长会话 GPU buffer/texture/cubemap 数持续增长 | store eviction、instance buffer、transient resize 或 handle-keyed WeakMap 缺对称释放。 | [性能技能](../forgeax-engine-performance/SKILL.zh-CN.md)、[Render WASM](../../packages/render-wasm/README.md) |
 
-打开对应 recipe，以当前失败 frame/process 验证假设；package contract 仍是设计权威。
+打开对应契约或技能，以当前失败 frame/process 验证假设；package contract 仍是设计权威。
 
 ### SDK、原生执行与 MCP 消费者
 

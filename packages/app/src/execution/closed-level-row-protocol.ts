@@ -1,9 +1,9 @@
 import type { RenderPublicationIdentity } from '@forgeax/engine-render';
+import type { RenderPublication } from '@forgeax/engine-runtime';
 import type {
   ClosedLevelAssetPublication,
-  RenderPublication,
   RenderPublicationRows,
-} from '@forgeax/engine-render/internal';
+} from '@forgeax/engine-runtime/internal/publication';
 
 /** Metadata and matrices travel on their own control lane, with one unacknowledged chunk. */
 export const CLOSED_LEVEL_ROWS_PER_CHUNK = 32;

@@ -76,8 +76,6 @@ Controls remain four bytes per texel. A selected Material and its five source-im
 
 Canonical closure admission re-derives controls and verifies each section's material, sampler and original author indices. The Renderer admits shared layer references and the per-Terrain source-byte budget before capture. Invalid candidates cannot publish a partially changed root.
 
-See material ID implementation and verification.
-
 ## Runtime and queries
 
 The owning plugin registers `Terrain` in `World.components` through its ordinary component lease; a directly constructed World uses `world.components.register(Terrain).unwrap()`. One entity retains a managed Terrain asset handle. `assets.create({ kind: 'terrain', ...source })` accepts author height/weight arrays and managed layer handles without a Catalog. Engine assembles the domain decoders for its derived outputs. A standalone `AssetRegistry` must install `samplerContribution` from Render before creating or editing the closure; a missing owner rejects the whole candidate without publishing any outputs. Pack source GUIDs are linked once during loading. The root and all derived outputs are admitted atomically before rendering. Render expands a view-local section draw roster, selects continuous screen-size LOD and clamps to resident levels. Adjacent edges use the coarser of their two LODs. The shared kernel morphs XZ and decoded height using `2^k − 1` normalization; Standard color, GBuffer, depth, temporal and shadow use the same surface coordinates.
@@ -116,5 +114,3 @@ Collision adopts through its fixed-step publication; rendering and physics readi
 > The foundation is a bounded closure, not world streaming. CDLOD, virtual-texture page pools, biome streaming and holes require their own measured admission; they are not enabled by this package.
 
 Pure kernels and compiler gates accompany the implementation. Real backend, browser pack-fetch, visual, timing, recovery and RHI Debug evidence belongs to the terrain scene and delivery report. Passing a pure-kernel test alone does not establish rendering acceptance.
-
-Implementation, runtime evidence and performance boundaries.

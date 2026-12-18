@@ -1,29 +1,13 @@
-import { describe, expect, it } from 'vitest';
-import {
-  createNativeStandardSceneRenderer,
-  isNativeRenderKernelAvailable,
-} from '../desktop/index.js';
-import { TemporalHistoryPool } from '../graph/temporal-history.js';
-import {
-  computePssmSplits,
-  computeTexelSnappedCascades,
-  createCsmRetainedState,
-  createTexelSnappedCsmScratch,
-} from '../pipeline/csm-math.js';
-import { createAutoExposureKernelFeature } from '../pipeline/features/auto-exposure-feature.js';
-import { createLumenHwrtKernelFeature } from '../pipeline/features/lumen-hwrt-feature.js';
 import {
   computeSnappedRcOrigin,
   LUMEN_RC_SAMPLING_WGSL,
   LUMEN_RT_HELPERS_WGSL,
   LUMEN_SHARED_COMMON_WGSL,
   RC_CELL_SPACING_0,
-  WGSL_LUMEN_RC_SH,
-  WGSL_LUMEN_RC_UPDATE,
-} from '../pipeline/features/lumen-radiance-cache.js';
-import {
   WGSL_LUMEN_COMPOSITE_V2,
   WGSL_LUMEN_GI_RESOLVE,
+  WGSL_LUMEN_RC_SH,
+  WGSL_LUMEN_RC_UPDATE,
   WGSL_LUMEN_REFL_DENOISE,
   WGSL_LUMEN_REFL_SPATIAL,
   WGSL_LUMEN_REFL_TRACE_HWRT,
@@ -33,7 +17,25 @@ import {
   WGSL_LUMEN_SP_PLACE_UNIFORM,
   WGSL_LUMEN_SP_PROJECT_SH,
   WGSL_LUMEN_SP_TRACE_HWRT,
-} from '../pipeline/features/lumen-screen-probe-shaders.js';
+} from '@forgeax/engine-shader';
+import {
+  computePssmSplits,
+  computeTexelSnappedCascades,
+  createCsmRetainedState,
+  createTexelSnappedCsmScratch,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  packKernelMeshChannels,
+} from '@forgeax/engine-shader/kernel-srp';
+import { describe, expect, it } from 'vitest';
+import {
+  createNativeStandardSceneRenderer,
+  isNativeRenderKernelAvailable,
+} from '../desktop/index.js';
+import { TemporalHistoryPool } from '../graph/temporal-history.js';
+import { createAutoExposureKernelFeature } from '../pipeline/features/auto-exposure-feature.js';
+import { createLumenHwrtKernelFeature } from '../pipeline/features/lumen-hwrt-feature.js';
 import {
   applyTsrJitterToCamera,
   computeTsrJitter,
@@ -41,12 +43,6 @@ import {
   tsrHalton,
   tsrJitterSampleCount,
 } from '../pipeline/features/tsr-feature.js';
-import {
-  kernelMat4LookAt,
-  kernelMat4Multiply,
-  kernelMat4Perspective,
-  packKernelMeshChannels,
-} from '../pipeline/math.js';
 
 function createBoxMesh(hx: number, hy: number, hz: number) {
   const positions = new Float32Array([
@@ -479,25 +475,19 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
     }
   }, 20_000);
 
-  it('enforces RAY_FLAG_FORCE_OPAQUE, backface rejection, neutral sky, and albedo-modulated SS bounce', () => {
-    const rtShaders = [
-      LUMEN_RT_HELPERS_WGSL,
-      WGSL_LUMEN_RC_UPDATE,
-      WGSL_LUMEN_SP_TRACE_HWRT,
-      WGSL_LUMEN_REFL_TRACE_HWRT,
-    ];
-    for (const src of rtShaders) {
-      expect(src).not.toMatch(/RayDesc\(\s*0u\s*,/);
-      expect(src).not.toMatch(/RayDesc\(\s*0x04u\s*,/);
-    }
-    expect(LUMEN_RT_HELPERS_WGSL).toContain('RayDesc(0x05u,');
-    // UE 5.8.1 LumenRadianceCacheHardwareRayTracing.usf: RAY_FLAG_NONE (0x00u) to hit backfaces cleanly.
-    expect(WGSL_LUMEN_RC_UPDATE).toContain('RayDesc(0x00u,');
-    expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('RayDesc(0x01u,');
-    expect(WGSL_LUMEN_REFL_TRACE_HWRT).toContain('RayDesc(0x01u,');
+  it('enforces bindless AnyHit traversal, real doubleSided backface rejection, neutral sky, and albedo-modulated SS bounce', () => {
+    expect(LUMEN_RT_HELPERS_WGSL).toContain('fn rt_trace_primary_masked(');
+    expect(LUMEN_RT_HELPERS_WGSL).toContain('fn rt_eval_hit_surface(');
+    expect(LUMEN_RT_HELPERS_WGSL).toContain('while (rayQueryProceed(&rq))');
+    expect(LUMEN_RT_HELPERS_WGSL).toContain('rayQueryConfirmIntersection(&rq);');
+    expect(LUMEN_RT_HELPERS_WGSL).toContain('rayQueryTerminate(&rq);');
+    expect(LUMEN_RT_HELPERS_WGSL).toContain('RayDesc(0x04u,');
+    expect(LUMEN_RT_HELPERS_WGSL).toContain('RT_MAT_FLAG_DOUBLE_SIDED');
+    expect(WGSL_LUMEN_RC_UPDATE).toContain('rt_trace_primary_masked(');
+    expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('rt_trace_primary_masked(');
+    expect(WGSL_LUMEN_REFL_TRACE_HWRT).toContain('rt_trace_primary_masked(');
 
     expect(LUMEN_SHARED_COMMON_WGSL).toContain('var sky = sky_col * sky_int;');
-    expect(LUMEN_RT_HELPERS_WGSL).toContain('fetch_hit_world_normal_sided');
     expect(WGSL_LUMEN_SP_GATHER).toContain('var t_diffuse: texture_2d<f32>');
     expect(WGSL_LUMEN_SP_PROJECT_SH).toContain('lumen_sh3_diffuse_transfer_div_pi');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('t_sp_oct_mip');

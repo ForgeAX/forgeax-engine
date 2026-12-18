@@ -1,14 +1,16 @@
 // Wave 1A P0 Render Worker GPU end-to-end parity gate on Dawn Metal:
-// Verifies that Terrain, WaterBodyInstance + WaterZoneInstance (3-layer MaterialAsset.parent),
+// Verifies that Terrain, WaterBodyInstance + WaterZoneInstance (flat buildWaterMaterialFamily),
 // and VolumetricCloudLayer (authored evaluateCloudMedium + CloudParameters) all render
 // through the split RenderPublisher -> encodeRenderPublication -> createKernelPublishedRendererAdapter
 // -> createKernelCompatRenderer pipeline instead of silently dropping to empty frames.
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { terrainContribution } from '@forgeax/engine-assets-runtime/terrain';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
-import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
+import { createKernelCompatRenderer, createRenderPublisher } from '@forgeax/engine-runtime';
+import { RENDER_WORLD_COMPONENTS } from '@forgeax/engine-runtime/internal/publication';
 import {
   GlobalTransform,
   propagateTransforms,
@@ -52,8 +54,6 @@ import {
   VolumetricFog,
   VolumetricFogSamplingValue,
 } from '../../../render/src/index';
-import { RENDER_WORLD_COMPONENTS } from '../../../render/src/internal';
-import { createRenderPublisher } from '../../../render/src/publication/publisher';
 import type { Terrain as TerrainComponent } from '../../../terrain/src/index';
 import { buildWaterMaterialFamily, waterAssetDecoderContributions } from '../../../water/src/index';
 
@@ -140,6 +140,7 @@ async function renderWorldThroughWorkerBridgeDetailed(
   const identity = { source: 'wave1a-worker-e2e', epoch: 1 } as const;
   const workerAssets = new AssetRegistry();
   workerAssets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+  workerAssets.installDecoder(terrainContribution.kind, terrainContribution.decoder);
   workerAssets.installDecoder(cloudMaterialDecoder.kind, cloudMaterialDecoder.decoder);
   workerAssets.installDecoder(
     cloudMaterialInstanceDecoder.kind,
@@ -231,6 +232,7 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
   it('renders Terrain with multi-layer checkerboard texture through RenderPublisher -> Worker bridge', async () => {
     const assets = new AssetRegistry();
     assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+    assets.installDecoder(terrainContribution.kind, terrainContribution.decoder);
     const world = new World({ assets });
     world.components.register(Terrain).unwrap();
 
@@ -323,7 +325,7 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
     expect(cyanCount).toBeGreaterThan(200);
   }, 60_000);
 
-  it('renders WaterBodyInstance + WaterZoneInstance with 3-layer MaterialAsset.parent through Worker bridge', async () => {
+  it('renders WaterBodyInstance + WaterZoneInstance with flat buildWaterMaterialFamily through Worker bridge', async () => {
     const renderWaterWorker = async (
       absorptionPerM: readonly [number, number, number],
     ): Promise<readonly [number, number, number]> => {
@@ -331,6 +333,7 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
       for (const contribution of waterAssetDecoderContributions)
         assets.installDecoder(contribution.kind, contribution.decoder);
       assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+      assets.installDecoder(terrainContribution.kind, terrainContribution.decoder);
       const world = new World({ assets });
       world.components.register(Terrain).unwrap();
 
@@ -341,37 +344,21 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
         foamAmount: 0.0,
         surfaceCrestFoamAmount: 0.0,
       });
+      const oceanRaw = family.outputs['material/water/ocean'];
+      if (oceanRaw === undefined) {
+        throw new Error('Missing generated water material family ocean output');
+      }
       publishRuntimeAssets(assets, [
-        {
-          guid: family.guids.root,
-          asset: {
-            kind: 'material',
-            passes: [{ name: 'color', program: { module: 'forgeax::single-layer-water' } }],
-            parameters: family.outputs['material/water/root']?.parameters,
-            values: family.outputs['material/water/root']?.values,
-          } as unknown as MaterialAsset,
-        },
-        {
-          guid: family.guids.instance,
-          asset: {
-            kind: 'material',
-            parent: family.guids.root,
-            values: family.outputs['material/water/instance']?.values,
-          } as unknown as MaterialAsset,
-          refs: [family.guids.root],
-        },
         {
           guid: family.guids.ocean,
           asset: {
             kind: 'material',
-            parent: family.guids.instance,
-            values: family.outputs['material/water/ocean']?.values,
+            passes: [{ name: 'color', program: { module: 'forgeax::single-layer-water' } }],
+            parameters: oceanRaw.parameters,
+            values: oceanRaw.values,
           } as unknown as MaterialAsset,
-          refs: [family.guids.instance],
         },
       ]);
-      (await assets.load(family.guids.root, 'material')).unwrap();
-      (await assets.load(family.guids.instance, 'material')).unwrap();
       (await assets.load(family.guids.ocean, 'material')).unwrap();
 
       const sandMat = assets

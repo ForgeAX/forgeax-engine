@@ -2,207 +2,111 @@ import type {
   AndroidBackendPolicy,
   FrameReceipt,
   FrameReceiptObservation,
-  Renderer,
   RendererOptions,
 } from '@forgeax/engine-render';
-import type {
-  KernelReadbackResult,
-  KernelRenderFeature,
-  KernelStandardOutputEffectsInput,
-  KernelStandardPipelineFrame,
-  KernelStandardSceneRenderer,
-  RenderKernelExecutionTarget,
-} from '@forgeax/engine-render-kernel';
-import type {
-  CaptureFrameOptions,
-  EncodedTape,
-  RecorderAttachment,
-} from '@forgeax/engine-rhi-debug';
+import type * as RK from '@forgeax/engine-render-kernel';
+import type { CaptureFrameOptions, EncodedTape } from '@forgeax/engine-rhi-debug';
 import CanvasTarget from 'three/src/renderers/common/CanvasTarget.js';
 import type Color4 from 'three/src/renderers/common/Color4.js';
+import type CommonR from 'three/src/renderers/common/Renderer.js';
 import type { RenderItem } from 'three/src/renderers/common/Renderer.js';
 import type { WebGPURendererParameters as UpstreamParameters } from 'three/src/renderers/webgpu/WebGPURenderer.js';
+import * as THREE from 'three/src/Three.Core.js';
+import { invalid, ThreeCompatibilityError, unsupported } from './errors.js';
 import {
-  type BufferGeometry,
-  type Camera,
-  Color,
-  type ColorRepresentation,
-  type CoordinateSystem,
-  type CubeCamera,
-  CubeTexture,
-  FloatType,
-  HalfFloatType,
-  NoToneMapping,
-  type Object3D,
-  PCFShadowMap,
-  type RenderTarget,
-  Scene,
-  type ShadowMapType,
-  SRGBColorSpace,
-  type Texture,
-  type ToneMapping,
-  UnsignedByteType,
-  Vector2,
-  Vector4,
-  WebGPUCoordinateSystem,
-} from 'three/src/Three.Core.js';
-import type { DirectCompatibilityLedger } from './direct/direct-compat-ledger';
-import { captureDirectCubeEnvironment } from './direct/direct-cube-capture';
-import {
-  type DirectKernelHostOptions,
+  type DirectCanvasTarget,
   type DirectKernelInspectResult,
-  type DirectPlanarCaptureSpec,
-  ThreeDirectKernelHost,
-} from './direct/direct-renderer-host';
-import type { DirectTslPostGraphPlan } from './direct/direct-tsl-post-compiler';
-import { filteredEnvironmentTexture } from './environment-source';
-import { invalid, ThreeCompatibilityError, unsupported } from './errors';
-import type { ThreeGpuAdapterInfo } from './host/contract';
-import { formatRhiAdapterInfo, THREE_HOST_ADAPTER_INFO } from './host/internal';
+  syncCamCoord,
+  ThinRendererFacade,
+} from './facade/thin-renderer-facade.js';
 import {
   type ContextNodeLike,
+  copyAndValidateThreeVolumetricFog,
   resolveContextNodeOutput,
   resolveThreeOutputEffects,
   type ThreeOutputEffects,
   type ThreeOutputEffectsOptions,
-} from './output-effects';
+  type ThreeVolumetricFogOptions,
+} from './output-effects.js';
 import {
+  activeThreePostProcessing,
   disposeThreePostProcessing,
   getDirectCompatibilityLedger,
   renderThreePostProcessing,
   type ThreePostProcessing,
-} from './post-processing';
-import type { RendererCallbacks } from './renderer-events';
+} from './post-processing.js';
+import type { RendererCallbacks } from './renderer-events.js';
+import { type StaticAuditMode, setStaticAuditMode } from './scene/static-contract.js';
 import {
-  copyAndValidateThreeVolumetricFog,
-  type ThreeVolumetricFogOptions,
-} from './volumetric-fog-validate';
-import { captureThreeCubeCamera, filterThreeEnvironment } from './webgl-environment';
+  captureThreeCubeCamera,
+  filteredEnvironmentTexture,
+  filterThreeEnvironment,
+} from './webgl-environment.js';
+
+type Obj = THREE.Object3D;
+type Cam = THREE.Camera;
+type RT = THREE.RenderTarget;
+type Tex = THREE.Texture;
+type V2 = THREE.Vector2;
+type V4 = THREE.Vector4;
+type KFeat = RK.KernelRenderFeature<RK.KernelStandardPipelineFrame>;
+type PresentFn = (f: {
+  readonly id: RK.TextureId;
+  readonly width: number;
+  readonly height: number;
+}) => void;
+type SizeFn = () => { readonly width: number; readonly height: number } | undefined;
+type SortFn = ((a: RenderItem, b: RenderItem) => number) | null;
 
 export type ThreeExecutionMode = 'direct-kernel';
-
 export interface WebGPURendererParameters extends Omit<UpstreamParameters, 'canvas'> {
-  readonly canvas?: HTMLCanvasElement | OffscreenCanvas;
-  readonly forgeax?: {
-    /** Execution path (single authority: 'direct-kernel'). */
-    readonly mode?: ThreeExecutionMode;
-    /** Receives a sampled output texture for a canvas hosted outside the browser. */
-    readonly presentCanvas?: DirectKernelHostOptions['presentCanvas'];
-    /** Creates an independently owned execution target for a hosted canvas. */
-    readonly createCanvasTarget?: DirectKernelHostOptions['createCanvasTarget'];
-    /** Optional pre-created RenderKernelExecutionTarget (Native/WASM/WebGL2). */
-    readonly kernel?: RenderKernelExecutionTarget;
-    /** Optional scriptable pipeline features installed on KernelStandardSceneRenderer. */
-    readonly kernelFeatures?: readonly KernelRenderFeature<KernelStandardPipelineFrame>[];
-    /** Prepares external display layers before the default framebuffer is rendered. */
-    readonly prepareDisplayFrame?: () => void;
-    /** Optional headless target override. */
-    readonly headless?: boolean;
-    /** Optional swapchain/output surface format (e.g. 'bgra8unorm' on Metal/DX12). */
-    readonly outputFormat?: GPUTextureFormat;
-    /** Optional callback returning physical swapchain dimensions when 3D render extent may differ. */
-    readonly getSurfaceSize?: DirectKernelHostOptions['getSurfaceSize'];
-    /** Optional shadow map resolution. */
-    readonly shadowMapSize?: number;
-    /** Opt-in RHI debug recorder attachment (defaults to false for zero per-frame overhead). */
-    readonly rhiDebug?: boolean;
-    /**
-     * Android-only backend admission policy when `backend` is omitted (ignored on non-Android).
-     * `WebGPURenderer` defaults to `'permissive'`; `WebGLRenderer` defaults to `'conservative'`.
-     */
-    readonly androidBackendPolicy?: AndroidBackendPolicy;
-    readonly renderer?: Pick<
-      RendererOptions,
-      'renderBackend' | 'androidBackendPolicy' | 'profiler'
-    >;
-  };
+  readonly canvas?: HTMLCanvasElement | OffscreenCanvas | undefined;
+  readonly forgeax?:
+    | Partial<{
+        readonly mode: ThreeExecutionMode | undefined;
+        readonly presentCanvas: PresentFn | undefined;
+        readonly createCanvasTarget: (() => DirectCanvasTarget) | undefined;
+        readonly kernel: RK.RenderKernelExecutionTarget | undefined;
+        readonly kernelFeatures: readonly KFeat[] | undefined;
+        readonly prepareDisplayFrame: (() => void) | undefined;
+        readonly headless: boolean | undefined;
+        readonly outputFormat: GPUTextureFormat | undefined;
+        readonly getSurfaceSize: SizeFn | undefined;
+        readonly shadowMapSize: number | undefined;
+        readonly respectForceWebGL: boolean | undefined;
+        readonly rhiDebug: boolean | undefined;
+        readonly androidBackendPolicy: AndroidBackendPolicy | undefined;
+        readonly renderer:
+          | Pick<RendererOptions, 'renderBackend' | 'androidBackendPolicy' | 'profiler'>
+          | undefined;
+      }>
+    | undefined;
 }
-
-interface ThreeFrameSource {
+type ThreeFrameSource = {
   readonly uuid: string;
   readonly name: string;
   readonly type: string;
   readonly entityKey: string;
-}
-
-export interface ThreeFrameCapture {
+};
+export type ThreeFrameCapture = {
   readonly tape: EncodedTape;
   readonly receipt: FrameReceipt;
   readonly sources: readonly ThreeFrameSource[];
   readonly observation: FrameReceiptObservation;
-}
-
-const configureOutputEffects = Symbol('configureOutputEffects');
-const configureVolumetricFog = Symbol('configureVolumetricFog');
-const readFrame = Symbol('readFrame');
-const readFrameReceipt = Symbol('readFrameReceipt');
-
-export interface ThreeFrameObservation {
-  readonly receipt: FrameReceipt;
-  readonly observe: (
-    request: Parameters<Renderer['observe']>[1],
-  ) => ReturnType<Renderer['observe']>;
-}
-
-/** Snapshot the latest submission without gathering scene diagnostics or redrawing. */
-export function readThreeFrame(renderer: WebGPURenderer): ThreeFrameObservation | undefined {
-  return renderer[readFrame]();
-}
-
-export interface ThreeFramePacingOptions {
-  /** Maximum outstanding display receipts. Defaults to two. */
-  readonly maxFramesInFlight?: number;
-}
-
-/** Admit a synchronous display draw on a host tick when a frame credit is available. */
-export function paceThreeDisplayFrames<Args extends unknown[]>(
-  renderer: WebGPURenderer,
-  draw: (...args: Args) => void,
-  { maxFramesInFlight = 2 }: ThreeFramePacingOptions = {},
-): (...args: Args) => boolean {
-  if (!Number.isSafeInteger(maxFramesInFlight) || maxFramesInFlight < 1)
-    invalid('maxFramesInFlight must be a positive safe integer').unwrap();
-  let pending = 0;
-  let submitting = false;
-  const release = () => {
-    pending -= 1;
-  };
-  return (...args) => {
-    if (submitting || pending >= maxFramesInFlight) return false;
-    const previous = renderer[readFrameReceipt]();
-    let receipt: FrameReceipt | undefined;
-    submitting = true;
-    try {
-      draw(...args);
-    } finally {
-      submitting = false;
-      receipt = renderer[readFrameReceipt]();
-      if (receipt !== undefined && receipt !== previous) {
-        pending += 1;
-        void (receipt.creditCompleted ?? receipt.completed).then(release, release);
-      }
-    }
-    return receipt !== previous && receipt?.presentation === 'ready';
-  };
-}
-
-/** Select native display effects for a Three camera in Standard output order. */
-export function setThreeOutputEffects(
-  renderer: WebGPURenderer,
-  camera: Camera,
-  options: ThreeOutputEffectsOptions | null,
-): void {
-  renderer[configureOutputEffects](camera, options);
-}
-
-/** Replace the bounded native uniform media owned by this Three scene. */
-export function setThreeVolumetricFog(
-  renderer: WebGPURenderer,
-  scene: Scene,
-  options: readonly ThreeVolumetricFogOptions[],
-): void {
-  renderer[configureVolumetricFog](scene, options);
-}
+};
+export const setThreeOutputEffects = (
+  r: WebGPURenderer,
+  c: Cam,
+  o: ThreeOutputEffectsOptions | null,
+): void => r.setFx(c, o);
+export const setThreeVolumetricFog = (
+  r: WebGPURenderer,
+  s: THREE.Scene,
+  o: readonly ThreeVolumetricFogOptions[],
+): void => r.setVf(s, o);
+const must = (ok: boolean, err: () => { unwrap(): never }): void => {
+  if (!ok) err().unwrap();
+};
 
 const ALLOWED_RENDERER_PARAMS = new Set([
   'canvas',
@@ -221,233 +125,42 @@ const ALLOWED_RENDERER_PARAMS = new Set([
   'trackTimestamp',
 ]);
 
-/** Bytes of kernel calls a WebGL2 renderer without WebGPU keeps for an RHI Debug capture. */
-const KERNEL_JOURNAL_BUDGET_BYTES = 64 * 1024 * 1024;
-
-function notReady(subject: string, hint: string): ThreeCompatibilityError {
-  return new ThreeCompatibilityError('renderer-not-ready', subject, hint);
-}
-
-type SyncableCamera = Camera & {
-  readonly isPerspectiveCamera?: boolean;
-  readonly isOrthographicCamera?: boolean;
-  readonly isArrayCamera?: boolean;
-  readonly near?: number;
-  readonly far?: number;
-  readonly cameras?: readonly Camera[];
-  updateProjectionMatrix?: () => void;
-};
-
-function isCopiedWebGLPerspectiveDepthRow(
-  near: number,
-  far: number,
-  invDepth: number,
-  m10: number,
-  m11: number,
-  m14: number,
-  m15: number,
-): boolean {
-  if (near <= 0 || Math.abs(m11 + 1) > 1e-6 || Math.abs(m15) > 1e-6) return false;
-  const gl10 = -(far + near) * invDepth;
-  const gl14 = -(2 * far * near) * invDepth;
-  return (
-    Math.abs(m14 - gl14) <= 1e-4 * Math.abs(gl14) &&
-    Math.abs(m10 - gl10) <= 1e-4 * (1 + Math.abs(gl10))
+function checkParams(p: WebGPURendererParameters) {
+  for (const k of Object.keys(p))
+    must(
+      ALLOWED_RENDERER_PARAMS.has(k) || p[k as keyof WebGPURendererParameters] === undefined,
+      () => unsupported(`WebGPURenderer parameter ${k}`),
+    );
+  must(!p.logarithmicDepthBuffer, () =>
+    unsupported('logarithmicDepthBuffer requires native logarithmic depth writers'),
   );
-}
-
-function isCopiedWebGLOrthoDepthRow(
-  near: number,
-  far: number,
-  invDepth: number,
-  m10: number,
-  m11: number,
-  m14: number,
-  m15: number,
-): boolean {
-  if (Math.abs(m11) > 1e-6 || Math.abs(m15 - 1) > 1e-6) return false;
-  const gl10 = -2 * invDepth;
-  const gl14 = -(far + near) * invDepth;
-  return (
-    Math.abs(m10 - gl10) <= 1e-4 * Math.abs(gl10) &&
-    Math.abs(m14 - gl14) <= 1e-4 * (1 + Math.abs(gl14))
+  const samples = p.samples || (p.antialias ? 4 : 0);
+  must(samples === 0 || samples === 1 || samples === 4, () =>
+    unsupported('WebGPURenderer samples outside 0/1/4'),
   );
+  const out = p.outputBufferType ?? THREE.HalfFloatType;
+  must(out === THREE.HalfFloatType || out === THREE.UnsignedByteType, () =>
+    unsupported('WebGPURenderer outputBufferType'),
+  );
+  const dom =
+    p.canvas !== undefined
+      ? p.canvas
+      : p.forgeax?.kernel !== undefined || p.forgeax?.headless === true
+        ? ({ width: 300, height: 150 } as unknown as OffscreenCanvas)
+        : typeof document !== 'undefined'
+          ? document.createElement('canvas')
+          : unsupported('WebGPURenderer requires canvas outside a browser').unwrap();
+  return { samples, out: out as typeof THREE.HalfFloatType | typeof THREE.UnsignedByteType, dom };
 }
 
-/**
- * Remaps a standard WebGL `[-1, 1]` NDC-Z projection matrix in place to WebGPU `[0, 1]`
- * when a camera already tagged with `WebGPUCoordinateSystem` had its `projectionMatrix`
- * overwritten from an unrendered WebGL camera (e.g. `artCam.projectionMatrix.copy(gameCam.projectionMatrix)`).
- * Strictly validates both Z-row entries (`m[10]`, `m[14]`) and excludes oblique/custom projections
- * so valid WebGPU, reversed-Z, infinite-far, and Reflector oblique matrices are never modified.
- */
-function remapCopiedWebGLProjectionToWebGPU(camera: SyncableCamera): void {
-  const near = camera.near;
-  const far = camera.far;
-  if (
-    typeof near !== 'number' ||
-    typeof far !== 'number' ||
-    !Number.isFinite(near) ||
-    !Number.isFinite(far) ||
-    far <= near
-  ) {
-    return;
-  }
-  const m = camera.projectionMatrix.elements;
-  const m2 = m[2] as number;
-  const m3 = m[3] as number;
-  const m6 = m[6] as number;
-  const m7 = m[7] as number;
-  if (Math.abs(m2) > 1e-6 || Math.abs(m6) > 1e-6 || Math.abs(m3) > 1e-6 || Math.abs(m7) > 1e-6) {
-    return;
-  }
-  const m10 = m[10] as number;
-  const m11 = m[11] as number;
-  const m14 = m[14] as number;
-  const m15 = m[15] as number;
-  const invDepth = 1 / (far - near);
-  const isWebGLDepthRow =
-    camera.isPerspectiveCamera === true
-      ? isCopiedWebGLPerspectiveDepthRow(near, far, invDepth, m10, m11, m14, m15)
-      : camera.isOrthographicCamera === true
-        ? isCopiedWebGLOrthoDepthRow(near, far, invDepth, m10, m11, m14, m15)
-        : false;
-  if (!isWebGLDepthRow) return;
-  m[2] = 0.5 * (m2 + m3);
-  m[6] = 0.5 * (m6 + m7);
-  m[10] = 0.5 * (m10 + m11);
-  m[14] = 0.5 * (m14 + m15);
-  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
-}
-
-function syncCameraProjectionForCoordinateSystem(
-  camera: SyncableCamera,
-  coord: CoordinateSystem,
-): void {
-  if (camera.coordinateSystem !== coord) {
-    camera.coordinateSystem = coord;
-    if (typeof camera.updateProjectionMatrix === 'function') {
-      camera.updateProjectionMatrix();
-    }
-  } else if (coord === WebGPUCoordinateSystem) {
-    remapCopiedWebGLProjectionToWebGPU(camera);
-  }
-  if (camera.isArrayCamera === true && camera.cameras !== undefined) {
-    for (const sub of camera.cameras) {
-      syncCameraProjectionForCoordinateSystem(sub as SyncableCamera, coord);
-    }
-  }
-}
-
-function resolveRendererDomElement(
-  parameters: WebGPURendererParameters,
-): HTMLCanvasElement | OffscreenCanvas {
-  if (parameters.canvas !== undefined) return parameters.canvas;
-  const directHeadless =
-    parameters.forgeax?.kernel !== undefined || parameters.forgeax?.headless === true;
-  if (directHeadless) return { width: 300, height: 150 } as unknown as OffscreenCanvas;
-  if (typeof document === 'undefined') {
-    unsupported('WebGPURenderer requires canvas outside a browser').unwrap();
-  }
-  return document.createElement('canvas');
-}
-
-function isAndroidHost(): boolean {
-  const nav = (
-    globalThis as {
-      navigator?: {
-        userAgent?: string;
-        userAgentData?: { platform?: string };
-      };
-    }
-  ).navigator;
-  if (typeof nav?.userAgentData?.platform === 'string') {
-    if (nav.userAgentData.platform.toLowerCase() === 'android') return true;
-  }
-  return typeof nav?.userAgent === 'string' && /\bandroid\b/i.test(nav.userAgent);
-}
-
-function resolveNativeGraphicsApi(backendName: string | undefined): string | undefined {
-  if (backendName === undefined || backendName.length === 0) return undefined;
-  switch (backendName) {
-    case 'Vulkan':
-      return 'Vulkan';
-    case 'Metal':
-      return 'Metal';
-    case 'Dx12':
-      return 'DX12';
-    case 'Gl':
-      return isAndroidHost() ? 'OpenGL ES' : 'OpenGL';
-    case 'BrowserWebGpu':
-      return 'WebGPU';
-    default:
-      return backendName;
-  }
-}
-
-function mergeDirectOutputEffects(
-  camFx: ThreeOutputEffects | undefined,
-  postFx: KernelStandardOutputEffectsInput | undefined,
-  elapsedSeconds: number,
-): KernelStandardOutputEffectsInput | undefined {
-  if (camFx === undefined && postFx === undefined) return undefined;
-  const lens = camFx?.lens;
-  const vCol = lens?.vignetteColor;
-  const vignetteColor: readonly [number, number, number] | undefined =
-    postFx?.vignetteColor ??
-    (vCol !== undefined ? [vCol[0] ?? 0, vCol[1] ?? 0, vCol[2] ?? 0] : undefined);
-  return {
-    ...(camFx?.temperature !== undefined ? { temperature: camFx.temperature } : {}),
-    ...(camFx?.tint !== undefined ? { tint: camFx.tint } : {}),
-    ...(lens !== undefined
-      ? {
-          vignetteIntensity: lens.vignetteIntensity,
-          vignetteRadius: lens.vignetteRadius,
-          vignetteSoftness: lens.vignetteSoftness,
-          grainIntensity: lens.grainIntensity,
-          grainSize: lens.grainSize,
-        }
-      : {}),
-    ...postFx,
-    ...(vignetteColor === undefined ? {} : { vignetteColor }),
-    elapsedSeconds: postFx?.elapsedSeconds ?? elapsedSeconds,
-  };
-}
-
-/** Three.js r187 `WebGPURenderer` facade running directly on ForgeAX `RenderKernel`. */
 export class WebGPURenderer {
-  private outputEffects?: WeakMap<Camera, ThreeOutputEffects>;
-  private directVolumetricFog?: WeakMap<Scene, readonly ThreeVolumetricFogOptions[]>;
-  private inDirectReflectorPass = false;
-  private activeDirectReflectorScene: Object3D | null = null;
-  private activeDirectReflectorBounces = false;
-  private pendingPlanarCaptures: DirectPlanarCaptureSpec[] = [];
-
-  [configureOutputEffects](camera: Camera, options: ThreeOutputEffectsOptions | null): void {
-    const next = options === null ? undefined : resolveThreeOutputEffects(options);
-    if (next === undefined) this.outputEffects?.delete(camera);
-    else {
-      this.outputEffects ??= new WeakMap();
-      this.outputEffects.set(camera, next);
-    }
-  }
-
-  [configureVolumetricFog](scene: Scene, options: readonly ThreeVolumetricFogOptions[]): void {
-    const copied = copyAndValidateThreeVolumetricFog(options);
-    if (copied.length === 0) this.directVolumetricFog?.delete(scene);
-    else {
-      this.directVolumetricFog ??= new WeakMap();
-      this.directVolumetricFog.set(scene, copied);
-    }
-  }
-
+  readonly directKernel = true;
+  [activeThreePostProcessing]?: ThreePostProcessing | undefined = undefined;
   readonly domElement: HTMLCanvasElement | OffscreenCanvas;
-  onDeviceLost: RendererCallbacks['onDeviceLost'] = (info) => {
-    console.error(`THREE.WebGPURenderer: ${info.message}`, info);
-  };
-  onError: RendererCallbacks['onError'] = (info) => {
-    console.error(`THREE.WebGPURenderer: Uncaptured ${info.api} ${info.type}: ${info.message}`);
-  };
+  onDeviceLost: RendererCallbacks['onDeviceLost'] = (i) =>
+    console.error(`THREE.WebGPURenderer: ${i.message}`, i);
+  onError: RendererCallbacks['onError'] = (i) =>
+    console.error(`THREE.WebGPURenderer: Uncaptured ${i.api} ${i.type}: ${i.message}`);
   autoClear = true;
   autoClearColor = true;
   autoClearDepth = true;
@@ -455,20 +168,14 @@ export class WebGPURenderer {
   sortObjects = true;
   transparent = true;
   opaque = true;
-  readonly shadowMap: {
-    enabled: boolean;
-    autoUpdate: boolean;
-    needsUpdate: boolean;
-    transmitted: boolean;
-    type: ShadowMapType;
-  } = {
+  readonly shadowMap = {
     enabled: false,
     autoUpdate: true,
     needsUpdate: false,
     transmitted: false,
-    type: PCFShadowMap,
+    type: THREE.PCFShadowMap as THREE.ShadowMapType,
   };
-  readonly coordinateSystem: CoordinateSystem = WebGPUCoordinateSystem;
+  readonly coordinateSystem: THREE.CoordinateSystem = THREE.WebGPUCoordinateSystem;
   readonly isWebGPURenderer = true;
   readonly isRenderer = true;
   readonly depth: boolean;
@@ -476,93 +183,339 @@ export class WebGPURenderer {
   readonly reversedDepthBuffer: boolean;
   readonly logarithmicDepthBuffer = false;
   readonly alpha: boolean;
-  private sampleCount = 0;
-  private renderTarget: RenderTarget | null = null;
-  private activeMRT: Parameters<
-    import('three/src/renderers/common/Renderer.js').default['setMRT']
-  >[0] = null;
-  private activeRenderObjectFunction: Parameters<
-    import('three/src/renderers/common/Renderer.js').default['setRenderObjectFunction']
-  >[0] = null;
-  private asyncTargetOperation = false;
-  private readonly capturedCubeTargets = new WeakSet<Texture>();
-  private pendingEnvironmentOps = 0;
-  private environmentOperations: Promise<void> = Promise.resolve();
-  private readonly waitingEnvironmentOps: {
-    readonly operation: () => Promise<void>;
-    readonly attempts: number;
-  }[] = [];
-  private environmentFailure: unknown;
-  private activeCubeFace = 0;
-  private activeMipmapLevel = 0;
-  private readonly outputType: typeof HalfFloatType | typeof UnsignedByteType;
-  toneMapping: ToneMapping = NoToneMapping;
+  toneMapping: THREE.ToneMapping = THREE.NoToneMapping;
   toneMappingExposure = 1;
-  outputColorSpace: string = SRGBColorSpace;
+  outputColorSpace: string = THREE.SRGBColorSpace;
   contextNode: ContextNodeLike | null = null;
   readonly executionMode: ThreeExecutionMode = 'direct-kernel';
   readonly androidBackendPolicy: AndroidBackendPolicy;
-  /** Lightweight backend descriptor for r187 `three/webgpu` callers inspecting `renderer.backend`. */
-  readonly backend: {
-    readonly isWebGPUBackend: boolean;
-    readonly isWebGLBackend: boolean;
-    readonly isForgeaxDirectBackend: boolean;
-    readonly graphicsApi: string;
-    readonly device?:
-      | {
-          readonly limits: { readonly maxTextureArrayLayers: number };
-          readonly queue: { onSubmittedWorkDone(): Promise<void> };
-        }
-      | undefined;
-    has(): boolean;
-    get(): undefined;
-    updateBinding(): void;
-  };
-  private backendIsWebGPU = true;
-  private backendGraphicsApi: string | undefined;
-  private recorder: RecorderAttachment | undefined;
-  private readonly initializing: Promise<void>;
-  private directHost: ThreeDirectKernelHost | undefined;
-  private readonly prepareDisplayFrame: (() => void) | undefined;
-  private preparingDisplayFrame = false;
-  private disposed = false;
-  private disposing: Promise<void> | undefined;
-  private captureAbort: AbortController | undefined;
-  private canvasTarget: CanvasTarget;
-  private readonly canvasSize = new Vector2();
-  private readonly canvasRectangle = new Vector4();
-  private readonly clearColorValue = new Color(0);
-  private clearAlpha = 1;
-  private loop: ((time: number) => void) | null = null;
-  private animationRequest: number | undefined;
-  private directReceipt: FrameReceipt | undefined;
-
+  facade: ThinRendererFacade | undefined;
   readonly info = {
     autoReset: true,
     frame: 0,
     calls: 0,
     render: { frame: 0, calls: 0, frameCalls: 0, drawCalls: 0, triangles: 0, points: 0, lines: 0 },
     compute: { calls: 0, frameCalls: 0 },
-    memory: {
-      geometries: 0,
-      textures: 0,
-      programs: 0,
-      renderTargets: 0,
-      total: 0,
-    },
+    memory: { geometries: 0, textures: 0, programs: 0, renderTargets: 0, total: 0 },
     programs: [] as unknown[],
     reset(): void {
-      // Per Three.js WebGPURenderer Info.js, reset() clears per-frame counters only;
-      // monotonic lifetime counters (`calls`, `render.calls`, `compute.calls`) persist.
-      this.render.frameCalls = 0;
-      this.render.drawCalls = 0;
-      this.render.triangles = 0;
-      this.render.points = 0;
-      this.render.lines = 0;
-      this.compute.frameCalls = 0;
+      this.render.frameCalls =
+        this.render.drawCalls =
+        this.render.triangles =
+        this.render.points =
+        this.render.lines =
+        this.compute.frameCalls =
+          0;
     },
   };
+  readonly backend;
+  readonly st;
 
+  constructor(p: WebGPURendererParameters = {}) {
+    const { samples, out, dom } = checkParams(p);
+    this.domElement = dom;
+    this.alpha = p.alpha ?? true;
+    this.depth = p.depth ?? true;
+    this.stencil = p.stencil ?? false;
+    this.reversedDepthBuffer = p.reversedDepthBuffer ?? false;
+    this.androidBackendPolicy =
+      p.forgeax?.androidBackendPolicy ?? p.forgeax?.renderer?.androidBackendPolicy ?? 'permissive';
+    this.st = {
+      fx: undefined as WeakMap<Cam, ThreeOutputEffects> | undefined,
+      vf: undefined as WeakMap<THREE.Scene, readonly ThreeVolumetricFogOptions[]> | undefined,
+      cc: new THREE.Color(0),
+      ca: this.alpha ? 0 : 1,
+      tSort: null as SortFn,
+      samples,
+      outType: out,
+      ct: new CanvasTarget(dom),
+      rt: null as RT | null,
+      face: 0,
+      mip: 0,
+      mrt: null as Parameters<CommonR['setMRT']>[0],
+      roFn: null as Parameters<CommonR['setRenderObjectFunction']>[0],
+      postOvr: undefined as ThreePostProcessing | undefined,
+      prepFn: p.forgeax?.prepareDisplayFrame,
+      preping: false,
+      cubes: new WeakSet<Tex>(),
+      dispP: undefined as Promise<void> | undefined,
+      envPend: 0,
+      envP: Promise.resolve(),
+      envErr: undefined as unknown,
+      envWait: [] as { op: () => Promise<void>; n: number }[],
+      loop: null as ((t: number, frame?: XRFrame) => void) | null,
+      raf: undefined as number | undefined,
+      cSz: new THREE.Vector2(),
+    };
+    const host = new ThinRendererFacade(this, p);
+    this.facade = host;
+    for (const k of ['geometries', 'textures', 'programs', 'renderTargets', 'total'] as const)
+      Object.defineProperty(this.info.memory, k, {
+        enumerable: true,
+        get: () => this.facade?.memoryStats()[k] ?? 0,
+      });
+    const self = this;
+    const forceWebGlCompat =
+      (p as { forceWebGL?: boolean }).forceWebGL === true && p.forgeax?.respectForceWebGL === true;
+    this.backend = {
+      get isWebGPUBackend() {
+        return forceWebGlCompat ? false : (self.facade?.isWgpu ?? true);
+      },
+      get isWebGLBackend() {
+        return forceWebGlCompat ? true : !(self.facade?.isWgpu ?? true);
+      },
+      get graphicsApi() {
+        return (
+          self.facade?.api ??
+          (!forceWebGlCompat && (self.facade?.isWgpu ?? true) ? 'WebGPU' : 'WebGL 2')
+        );
+      },
+      get device() {
+        const l = self.facade?.gpuDeviceLimits;
+        return l
+          ? { limits: l, queue: { onSubmittedWorkDone: () => Promise.resolve() } }
+          : undefined;
+      },
+      isForgeaxDirectBackend: true as const,
+      has: () => false,
+      get: () => undefined,
+      updateBinding: () => undefined,
+    };
+    host.startInit();
+  }
+
+  get recorder() {
+    return this.facade?.rec;
+  }
+  get directHost() {
+    return this.facade;
+  }
+
+  setFx(c: Cam, o: ThreeOutputEffectsOptions | null): void {
+    const n = o === null ? undefined : resolveThreeOutputEffects(o);
+    if (!n) this.st.fx?.delete(c);
+    else {
+      this.st.fx ??= new WeakMap();
+      this.st.fx.set(c, n);
+    }
+  }
+  setVf(sc: THREE.Scene, o: readonly ThreeVolumetricFogOptions[]): void {
+    const cp = copyAndValidateThreeVolumetricFog(o);
+    if (!cp.length) this.st.vf?.delete(sc);
+    else {
+      this.st.vf ??= new WeakMap();
+      this.st.vf.set(sc, cp);
+    }
+  }
+
+  get framesSubmitted(): number {
+    return this.facade?.framesSubmitted ?? 0;
+  }
+  trimResourcePools = (): void => {
+    this.facade?.trimResourcePools();
+  };
+  setStaticAuditMode = (m: StaticAuditMode): void => setStaticAuditMode(m);
+  async init(): Promise<this> {
+    this.alive();
+    await this.facade?.initP;
+    this.ready();
+    return this;
+  }
+
+  get samples(): number {
+    return this.st.samples;
+  }
+  set samples(v: number) {
+    this.free();
+    must(v === 0 || v === 1 || v === 4, () => unsupported('WebGPURenderer samples outside 0/1/4'));
+    this.st.samples = v;
+  }
+  get initialized(): boolean {
+    return this.facade?.isReady === true;
+  }
+  hasInitialized = () => this.initialized;
+  getOutputBufferType = () => this.st.outType;
+  getColorBufferType = () => this.st.outType;
+  get currentToneMapping(): THREE.ToneMapping {
+    return this.st.rt !== null
+      ? THREE.NoToneMapping
+      : this.contextNode != null
+        ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
+            .toneMapping
+        : this.toneMapping;
+  }
+  get currentColorSpace(): string {
+    return this.st.rt !== null
+      ? this.st.rt.texture.colorSpace || 'srgb-linear'
+      : this.contextNode != null
+        ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
+            .outputColorSpace
+        : this.outputColorSpace;
+  }
+  get isOutputTarget(): boolean {
+    return this.st.rt === null;
+  }
+  get needsFrameBufferTarget(): boolean {
+    return true;
+  }
+  get currentSamples(): number {
+    return this.st.rt?.samples ?? this.st.samples;
+  }
+  getActiveCubeFace = () => this.st.face;
+  getActiveMipmapLevel = () => this.st.mip;
+  getCanvasTarget = () => this.st.ct;
+
+  private clampCt(r: V4, t = this.st.ct): boolean {
+    const sz = t.getSize(this.st.cSz);
+    if (
+      ![r.x, r.y, r.z, r.w].every(Number.isFinite) ||
+      r.z <= 0 ||
+      r.w <= 0 ||
+      r.x <= -1 ||
+      r.y <= -1 ||
+      r.x >= sz.x ||
+      r.y >= sz.y ||
+      r.x + r.z - sz.x >= 1 ||
+      r.y + r.w - sz.y >= 1
+    )
+      return false;
+    const [cx, cy] = [Math.max(0, r.x), Math.max(0, r.y)];
+    const [cz, cw] = [Math.min(r.z - (cx - r.x), sz.x - cx), Math.min(r.w - (cy - r.y), sz.y - cy)];
+    if (cz <= 0 || cw <= 0) return false;
+    r.set(cx, cy, cz, cw);
+    return true;
+  }
+  private checkCt(t = this.st.ct): void {
+    must(t.domElement === this.domElement, () =>
+      unsupported('CanvasTarget switching to another canvas requires native surface rebinding'),
+    );
+    const sz = t.getSize(this.st.cSz);
+    must(
+      [sz.x, sz.y, t.getPixelRatio()].every((v) => Number.isFinite(v) && v > 0),
+      () => invalid('CanvasTarget size/pixelRatio'),
+    );
+    const vp = (t as CanvasTarget & { _viewport: V4 & { minDepth?: number; maxDepth?: number } })
+      ._viewport;
+    must((vp.minDepth ?? 0) === 0 && (vp.maxDepth ?? 1) === 1, () =>
+      unsupported('Viewport depth ranges require native per-draw depth state'),
+    );
+    must(this.clampCt(vp, t), () =>
+      invalid('Renderer viewport: a positive rectangle within the canvas'),
+    );
+    if (t.getScissorTest()) {
+      const sc = t.getScissor(new THREE.Vector4());
+      must(this.clampCt(sc, t), () =>
+        invalid('Renderer scissor: a positive rectangle within the canvas'),
+      );
+      t.setScissor(sc);
+    }
+    const dbs = t.getDrawingBufferSize(this.st.cSz);
+    if (this.domElement.width !== dbs.x) this.domElement.width = dbs.x;
+    if (this.domElement.height !== dbs.y) this.domElement.height = dbs.y;
+  }
+
+  setCanvasTarget = (t: CanvasTarget) => {
+    this.free();
+    this.checkCt(t);
+    this.st.ct = t;
+  };
+  setSize = (w: number, h: number, s = true) => {
+    this.free();
+    must(w > 0 && h > 0 && Number.isFinite(w + h), () => invalid('Renderer.setSize'));
+    this.st.ct.setSize(w, h, s && 'style' in this.domElement);
+  };
+  getViewport = (t: V4) => this.st.ct.getViewport(t);
+  setViewport = (x: number | V4, y?: number, w?: number, h?: number, minD = 0, maxD = 1) => {
+    this.free();
+    must(minD === 0 && maxD === 1, () =>
+      unsupported('Viewport depth ranges require native per-draw depth state'),
+    );
+    this.st.ct.setViewport(typeof x === 'number' ? new THREE.Vector4(x, y, w, h) : x);
+  };
+  getScissor = (t: V4) => this.st.ct.getScissor(t);
+  setScissor = (x: number | V4, y?: number, w?: number, h?: number) => {
+    this.free();
+    const r = typeof x === 'number' ? new THREE.Vector4(x, y, w, h) : x;
+    must(r.toArray().every(Number.isFinite), () => invalid('Renderer.setScissor'));
+    this.st.ct.setScissor(r);
+  };
+  getScissorTest = () => this.st.ct.getScissorTest();
+  setScissorTest = (v: boolean) => {
+    this.free();
+    this.st.ct.setScissorTest(v);
+  };
+  getSize = (t: V2) => this.st.ct.getSize(t);
+  getDrawingBufferSize = (t: V2) => this.st.ct.getDrawingBufferSize(t);
+  setDrawingBufferSize = (w: number, h: number, r: number) => {
+    this.free();
+    must(w > 0 && h > 0 && r > 0 && Number.isFinite(w + h + r), () =>
+      invalid('Renderer.setDrawingBufferSize'),
+    );
+    this.st.ct.setDrawingBufferSize(w, h, r);
+  };
+  getPixelRatio = () => this.st.ct.getPixelRatio();
+  setPixelRatio = (r = 1) => {
+    this.free();
+    must(Number.isFinite(r) && r > 0, () => invalid('Renderer.setPixelRatio'));
+    this.st.ct.setPixelRatio(r);
+  };
+  setClearColor = (c: THREE.ColorRepresentation, a = 1) => {
+    this.alive();
+    this.st.cc.set(c);
+    this.setClearAlpha(a);
+  };
+  getClearColor(t: Color4): Color4;
+  getClearColor<T extends THREE.Color>(t: T): T;
+  getClearColor<T extends THREE.Color>(t: T): T {
+    t.copy(this.st.cc);
+    if ('a' in t) t.a = this.st.ca;
+    return t;
+  }
+  setClearAlpha = (a: number) => {
+    this.alive();
+    must(Number.isFinite(a) && a >= 0 && a <= 1, () => invalid('Renderer.setClearAlpha'));
+    this.st.ca = a;
+  };
+  getClearAlpha = () => this.st.ca;
+  getClearDepth = () => (this.reversedDepthBuffer ? 0 : 1);
+  setClearDepth = (d: number) => {
+    this.alive();
+    must(d === 1, () => unsupported('Custom depth clears require native attachment clear values'));
+  };
+  getClearStencil = () => 0;
+  setClearStencil = (s: number) => {
+    this.alive();
+    must(s === 0, () =>
+      unsupported('Custom stencil clears require native attachment clear values'),
+    );
+  };
+
+  private clearSel(color: boolean, depth: boolean, stencil: boolean, imm = false): void {
+    this.free();
+    if (this.st.envErr !== undefined) throw this.st.envErr;
+    if (this.st.envPend > 0 && !imm) return;
+    if (this.st.rt === null) this.checkCt();
+    if (!(color || (this.depth && depth) || (this.stencil && stencil))) return;
+    const sz = this.st.ct.getDrawingBufferSize(this.st.cSz);
+    this.ready().clear(sz.x, sz.y, this.st.cc, this.st.ca, color, depth, this.st.rt);
+  }
+  clear(c = true, d = true, s = true): void {
+    this.clearSel(c, d, s);
+  }
+  clearColor = () => this.clear(true, false, false);
+  clearDepth = () => this.clear(false, true, false);
+  clearStencil = () => this.clear(false, false, true);
+  clearAsync = async (c = true, d = true, s = true) => {
+    await this.init();
+    this.clearSel(c, d, s, true);
+  };
+  clearColorAsync = () => this.clearAsync(true, false, false);
+  clearDepthAsync = () => this.clearAsync(false, true, false);
+  clearStencilAsync = () => this.clearAsync(false, false, true);
+
+  protected directRenderCounts() {
+    return this.facade?.isReady ? this.facade.lastFrameCounts() : undefined;
+  }
   protected recordRenderCallInfo(): void {
     if (this.info.autoReset) this.info.reset();
     this.info.frame += 1;
@@ -570,1566 +523,388 @@ export class WebGPURenderer {
     this.info.render.frame += 1;
     this.info.render.calls += 1;
     this.info.render.frameCalls += 1;
-    const counts = this.directRenderCounts();
-    if (counts !== undefined) {
-      this.info.render.drawCalls += counts.calls;
-      this.info.render.triangles += counts.triangles;
+    const c = this.directRenderCounts();
+    if (c) {
+      this.info.render.drawCalls += c.calls;
+      this.info.render.triangles += c.triangles;
     }
   }
 
-  private validateConstructorParameters(parameters: WebGPURendererParameters): void {
-    for (const key of Object.keys(parameters)) {
-      if (
-        !ALLOWED_RENDERER_PARAMS.has(key) &&
-        parameters[key as keyof WebGPURendererParameters] !== undefined
-      ) {
-        unsupported(`WebGPURenderer parameter ${key}`).unwrap();
-      }
-    }
-    if (parameters.logarithmicDepthBuffer) {
-      unsupported('logarithmicDepthBuffer requires native logarithmic depth writers').unwrap();
-    }
-  }
-
-  constructor(parameters: WebGPURendererParameters = {}) {
-    this.validateConstructorParameters(parameters);
-    this.prepareDisplayFrame = parameters.forgeax?.prepareDisplayFrame;
-    this.alpha = parameters.alpha ?? true;
-    this.clearAlpha = this.alpha ? 0 : 1;
-    this.depth = parameters.depth ?? true;
-    this.stencil = parameters.stencil ?? false;
-    this.reversedDepthBuffer = parameters.reversedDepthBuffer ?? false;
-    this.samples = parameters.samples || (parameters.antialias ? 4 : 0);
-    if (![0, 1, 4].includes(this.samples)) {
-      unsupported('WebGPURenderer samples outside 0/1/4').unwrap();
-    }
-    const output = parameters.outputBufferType ?? HalfFloatType;
-    if (output !== HalfFloatType && output !== UnsignedByteType) {
-      unsupported('WebGPURenderer outputBufferType').unwrap();
-    }
-    this.outputType = output as typeof HalfFloatType | typeof UnsignedByteType;
-    this.androidBackendPolicy =
-      parameters.forgeax?.androidBackendPolicy ??
-      parameters.forgeax?.renderer?.androidBackendPolicy ??
-      'permissive';
-    const owner = this;
-    Object.defineProperties(this.info.memory, {
-      geometries: {
-        enumerable: true,
-        get: () => owner.directHost?.memoryStats().geometries ?? 0,
-      },
-      textures: {
-        enumerable: true,
-        get: () => owner.directHost?.memoryStats().textures ?? 0,
-      },
-      programs: {
-        enumerable: true,
-        get: () => owner.directHost?.memoryStats().programs ?? 0,
-      },
-      renderTargets: {
-        enumerable: true,
-        get: () => owner.directHost?.memoryStats().renderTargets ?? 0,
-      },
-      total: {
-        enumerable: true,
-        get: () => owner.directHost?.memoryStats().total ?? 0,
-      },
-    });
-    this.backend = {
-      get isWebGPUBackend(): boolean {
-        return owner.backendIsWebGPU;
-      },
-      get isWebGLBackend(): boolean {
-        return !owner.backendIsWebGPU;
-      },
-      get graphicsApi(): string {
-        return owner.backendGraphicsApi ?? (owner.backendIsWebGPU ? 'WebGPU' : 'WebGL 2');
-      },
-      get device():
-        | {
-            readonly limits: { readonly maxTextureArrayLayers: number };
-            readonly queue: { onSubmittedWorkDone(): Promise<void> };
-          }
-        | undefined {
-        const limits = owner.directHost?.gpuDeviceLimits;
-        if (limits === undefined) return undefined;
-        return {
-          limits,
-          queue: {
-            onSubmittedWorkDone: () => Promise.resolve(),
-          },
-        };
-      },
-      isForgeaxDirectBackend: true,
-      has: () => false,
-      get: () => undefined,
-      updateBinding: () => undefined,
-    };
-    this.domElement = resolveRendererDomElement(parameters);
-    this.canvasTarget = new CanvasTarget(this.domElement);
-    const format = output === HalfFloatType ? 'rgba16float' : 'rgba8unorm';
-    this.initializing = this.initializeDirectKernel(parameters.forgeax, parameters.canvas, format);
-    void this.initializing.catch(() => undefined);
-  }
-
-  /**
-   * The renderer's own kernel: it creates its device and presents to the canvas. RHI Debug
-   * records the WebGPU device, on WebGL2 the kernel's WebGPU twin, or its journal when the host
-   * has no WebGPU.
-   */
-  private async resolveOwningKernelForInit(
-    options: WebGPURendererParameters['forgeax'],
-    canvas: HTMLCanvasElement | OffscreenCanvas | undefined,
-    forceWebGl2 = false,
-  ): Promise<NonNullable<DirectKernelHostOptions['owningKernel']>> {
-    // The kernel binds a DOM or Worker canvas only.
-    if (
-      canvas !== undefined &&
-      !(typeof HTMLCanvasElement !== 'undefined' && canvas instanceof HTMLCanvasElement) &&
-      !(typeof OffscreenCanvas !== 'undefined' && canvas instanceof OffscreenCanvas)
-    ) {
-      throw notReady(
-        'WebGPURenderer canvas',
-        'pass an HTMLCanvasElement or OffscreenCanvas, set forgeax.headless for a renderer without a canvas surface, or supply forgeax.createCanvasTarget',
-      );
-    }
-    const selection = await import('@forgeax/engine-runtime/internal/backend-selection');
-    const loadedModule = await selection.loadKernelWasmModule();
-    if (!loadedModule.ok) {
-      throw notReady(
-        'WebGPURenderer kernel',
-        `the render-wasm kernel payload could not be loaded: ${loadedModule.reason}`,
-      );
-    }
-    const module = loadedModule.module;
-    const backend = forceWebGl2
-      ? 'webgl2'
-      : await selection.selectKernelDeviceBackend({
-          renderBackend: options?.renderer?.renderBackend,
-          androidBackendPolicy: this.androidBackendPolicy,
-        });
-    // On WebGPU the recorder is attached unless the caller opts out; WebGL2 records only on
-    // an explicit request, because its twin repeats every kernel call.
-    const record = backend === 'webgpu' ? options?.rhiDebug !== false : options?.rhiDebug === true;
-    this.backendIsWebGPU = backend === 'webgpu';
-    this.backendGraphicsApi = backend === 'webgpu' ? 'WebGPU' : 'WebGL 2';
-    return {
-      module: module as NonNullable<DirectKernelHostOptions['owningKernel']>['module'],
-      backend,
-      ...(record
-        ? {
-            gpuDeviceObserver: {
-              deviceCreated: async (device: GPUDevice) => {
-                const { attachGpuDeviceRecorder } = await import('@forgeax/engine-rhi-debug');
-                const surface =
-                  (canvas?.getContext('webgpu') as GPUCanvasContext | null | undefined) ??
-                  undefined;
-                const attached = await attachGpuDeviceRecorder(
-                  device,
-                  surface === undefined ? {} : { surface },
-                );
-                if (this.recorder !== undefined) await this.recorder.dispose();
-                this.recorder = attached.unwrap();
-              },
-              journalBudgetBytes: KERNEL_JOURNAL_BUDGET_BYTES,
-              journalCreated: async (read) => {
-                const { createKernelJournalRecorder } = await import('@forgeax/engine-rhi-debug');
-                if (this.recorder !== undefined) await this.recorder.dispose();
-                this.recorder = createKernelJournalRecorder(read);
-              },
-            },
-          }
-        : {}),
-    };
-  }
-
-  private async initializeDirectKernel(
-    options: WebGPURendererParameters['forgeax'],
-    explicitCanvas: HTMLCanvasElement | OffscreenCanvas | undefined,
-    format: 'rgba16float' | 'rgba8unorm',
-  ): Promise<void> {
-    let owningKernel: DirectKernelHostOptions['owningKernel'];
-    const headless = options?.headless ?? explicitCanvas === undefined;
-    const bootstraps = options?.kernel === undefined && options?.createCanvasTarget === undefined;
-    if (bootstraps) {
-      owningKernel = await this.resolveOwningKernelForInit(
-        options,
-        headless ? undefined : explicitCanvas,
-      );
-    }
-    const makeHost = () =>
-      new ThreeDirectKernelHost({
-        kernel: options?.kernel,
-        owningKernel,
-        canvas: explicitCanvas,
-        presentCanvas: options?.presentCanvas,
-        createCanvasTarget: options?.createCanvasTarget,
-        alpha: this.alpha,
-        headless,
-        flipYRenderTargetBaseColor: this.coordinateSystem !== WebGPUCoordinateSystem,
-        outputFormat: options?.outputFormat ?? (format === 'rgba16float' ? 'rgba8unorm' : format),
-        getSurfaceSize: options?.getSurfaceSize,
-        shadowMapSize: options?.shadowMapSize,
-        features: options?.kernelFeatures,
-        onDeviceLost: (info) =>
-          this.onDeviceLost(info as Parameters<RendererCallbacks['onDeviceLost']>[0]),
-        onError: (info) => this.onError(info as Parameters<RendererCallbacks['onError']>[0]),
-      });
-    let host = makeHost();
-    try {
-      await host.init();
-    } catch (error) {
-      host.dispose();
-      const selection = await import('@forgeax/engine-runtime/internal/backend-selection');
-      if (
-        owningKernel !== undefined &&
-        selection.mayRetryKernelOnWebGl2(
-          options?.renderer?.renderBackend,
-          owningKernel.backend,
-          error instanceof Error ? error.message : String(error),
-        )
-      ) {
-        owningKernel = await this.resolveOwningKernelForInit(
-          options,
-          headless ? undefined : explicitCanvas,
-          true,
-        );
-        if (owningKernel !== undefined) {
-          host = makeHost();
-          try {
-            await host.init();
-          } catch (retryError) {
-            host.dispose();
-            throw retryError;
-          }
-          if (this.disposed) {
-            host.dispose();
-            return;
-          }
-          this.directHost = host;
-          return;
-        }
-      }
-      if (this.recorder !== undefined) {
-        (await this.recorder.dispose()).unwrap();
-      }
-      throw error;
-    }
-    if (this.disposed) {
-      host.dispose();
-      return;
-    }
-    if (host.nativeBackendName !== undefined) {
-      this.backendIsWebGPU = host.nativeBackendName !== 'Gl';
-      this.backendGraphicsApi = resolveNativeGraphicsApi(host.nativeBackendName);
-    }
-    this.directHost = host;
-  }
-
-  async init(): Promise<this> {
-    this.assertAlive();
-    await this.initializing;
-    this.readyDirect();
-    return this;
-  }
-
-  async [THREE_HOST_ADAPTER_INFO](): Promise<ThreeGpuAdapterInfo> {
-    if (this.disposed) return formatRhiAdapterInfo(undefined, undefined);
-    try {
-      await this.initializing;
-    } catch {
-      return formatRhiAdapterInfo(undefined, undefined);
-    }
-    return formatRhiAdapterInfo(this.directHost?.gpuBackendKind, this.directHost?.gpuAdapterInfo);
-  }
-
-  get samples(): number {
-    return this.sampleCount;
-  }
-  set samples(value: number) {
-    this.assertNotCapturing();
-    if (![0, 1, 4].includes(value)) unsupported('WebGPURenderer samples outside 0/1/4').unwrap();
-    this.sampleCount = value;
-  }
-  get initialized(): boolean {
-    return !this.disposed && (this.directHost?.isReady ?? false);
-  }
-  hasInitialized(): boolean {
-    return this.initialized;
-  }
-  getOutputBufferType(): typeof HalfFloatType | typeof UnsignedByteType {
-    return this.outputType;
-  }
-  getColorBufferType(): typeof HalfFloatType | typeof UnsignedByteType {
-    return this.getOutputBufferType();
-  }
-  get currentToneMapping(): ToneMapping {
-    if (this.renderTarget !== null) return NoToneMapping;
-    return this.contextNode != null
-      ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
-          .toneMapping
-      : this.toneMapping;
-  }
-  get currentColorSpace(): string {
-    if (this.renderTarget !== null) {
-      return this.renderTarget.texture.colorSpace || 'srgb-linear';
-    }
-    return this.contextNode != null
-      ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
-          .outputColorSpace
-      : this.outputColorSpace;
-  }
-  get isOutputTarget(): boolean {
-    return this.renderTarget === null;
-  }
-  get needsFrameBufferTarget(): boolean {
-    return true;
-  }
-  get currentSamples(): number {
-    return this.renderTarget?.samples ?? this.samples;
-  }
-  getActiveCubeFace(): number {
-    return this.activeCubeFace;
-  }
-  getActiveMipmapLevel(): number {
-    return this.activeMipmapLevel;
-  }
-
-  getCanvasTarget(): CanvasTarget {
-    return this.canvasTarget;
-  }
-
-  setCanvasTarget(target: CanvasTarget): void {
-    this.assertNotCapturing();
-    this.validateCanvasTarget(target);
-    this.applyCanvasExtent(target);
-    this.canvasTarget = target;
-  }
-
-  private validateCanvasTarget(target: CanvasTarget): void {
-    if (target.domElement !== this.domElement) {
-      unsupported(
-        'CanvasTarget switching to another canvas requires native surface rebinding',
-      ).unwrap();
-    }
-    const size = target.getSize(this.canvasSize);
-    const ratio = target.getPixelRatio();
-    if (
-      !Number.isFinite(size.x) ||
-      !Number.isFinite(size.y) ||
-      !Number.isFinite(ratio) ||
-      size.x <= 0 ||
-      size.y <= 0 ||
-      ratio <= 0
-    ) {
-      invalid('CanvasTarget size/pixelRatio').unwrap();
-    }
-    this.validateCanvasViewport(target, size.x, size.y);
-    if (target.getScissorTest()) {
-      const scissor = target.getScissor(this.canvasRectangle);
-      if (!this.clampWithinCanvas(scissor, target)) {
-        invalid('Renderer scissor: a positive rectangle within the canvas').unwrap();
-      }
-      target.setScissor(scissor);
-    }
-  }
-
-  private clampWithinCanvas(rectangle: Vector4, target = this.canvasTarget): boolean {
-    const size = target.getSize(this.canvasSize);
-    if (
-      !Number.isFinite(rectangle.x) ||
-      !Number.isFinite(rectangle.y) ||
-      !Number.isFinite(rectangle.z) ||
-      !Number.isFinite(rectangle.w) ||
-      rectangle.z <= 0 ||
-      rectangle.w <= 0 ||
-      rectangle.x <= -1 ||
-      rectangle.y <= -1 ||
-      rectangle.x >= size.x ||
-      rectangle.y >= size.y ||
-      rectangle.x + rectangle.z - size.x >= 1 ||
-      rectangle.y + rectangle.w - size.y >= 1
-    ) {
-      return false;
-    }
-    const clampedX = Math.max(0, rectangle.x);
-    const clampedY = Math.max(0, rectangle.y);
-    const clampedZ = Math.min(rectangle.z - (clampedX - rectangle.x), size.x - clampedX);
-    const clampedW = Math.min(rectangle.w - (clampedY - rectangle.y), size.y - clampedY);
-    if (clampedZ <= 0 || clampedW <= 0) return false;
-    rectangle.set(clampedX, clampedY, clampedZ, clampedW);
-    return true;
-  }
-
-  private validateCanvasViewport(target: CanvasTarget, width: number, height: number): void {
-    const viewport = (
-      target as CanvasTarget & {
-        _viewport: Vector4 & { minDepth?: number; maxDepth?: number };
-      }
-    )._viewport;
-    if ((viewport.minDepth ?? 0) !== 0 || (viewport.maxDepth ?? 1) !== 1) {
-      unsupported('Viewport depth ranges require native per-draw depth state').unwrap();
-    }
-    if (!this.clampWithinCanvas(viewport, target) || width <= 0 || height <= 0) {
-      invalid('Renderer viewport: a positive rectangle within the canvas').unwrap();
-    }
-  }
-
-  private applyCanvasExtent(target: CanvasTarget): void {
-    const size = target.getDrawingBufferSize(this.canvasSize);
-    if (this.domElement.width !== size.x) this.domElement.width = size.x;
-    if (this.domElement.height !== size.y) this.domElement.height = size.y;
-  }
-
-  setSize(width: number, height: number, updateStyle = true): void {
-    this.assertNotCapturing();
-    if (![width, height].every((dimension) => Number.isFinite(dimension) && dimension > 0)) {
-      invalid('Renderer.setSize').unwrap();
-    }
-    this.canvasTarget.setSize(width, height, updateStyle && 'style' in this.domElement);
-  }
-
-  getViewport(target: Vector4): Vector4 {
-    return this.canvasTarget.getViewport(target);
-  }
-  setViewport(
-    x: number | Vector4,
-    y?: number,
-    width?: number,
-    height?: number,
-    minDepth = 0,
-    maxDepth = 1,
-  ): void {
-    this.assertNotCapturing();
-    const rectangle = typeof x === 'number' ? new Vector4(x, y, width, height) : x;
-    if (minDepth !== 0 || maxDepth !== 1) {
-      unsupported('Viewport depth ranges require native per-draw depth state').unwrap();
-    }
-    this.canvasTarget.setViewport(rectangle);
-  }
-  getScissor(target: Vector4): Vector4 {
-    return this.canvasTarget.getScissor(target);
-  }
-  setScissor(x: number | Vector4, y?: number, width?: number, height?: number): void {
-    this.assertNotCapturing();
-    const rectangle = typeof x === 'number' ? new Vector4(x, y, width, height) : x;
-    if (!rectangle.toArray().every(Number.isFinite)) invalid('Renderer.setScissor').unwrap();
-    this.canvasTarget.setScissor(rectangle);
-  }
-  getScissorTest(): boolean {
-    return this.canvasTarget.getScissorTest();
-  }
-  setScissorTest(enabled: boolean): void {
-    this.assertNotCapturing();
-    this.canvasTarget.setScissorTest(enabled);
-  }
-
-  getSize(target: Vector2): Vector2 {
-    return this.canvasTarget.getSize(target);
-  }
-  getDrawingBufferSize(target: Vector2): Vector2 {
-    return this.canvasTarget.getDrawingBufferSize(target);
-  }
-  setDrawingBufferSize(width: number, height: number, pixelRatio: number): void {
-    this.assertNotCapturing();
-    if (![width, height, pixelRatio].every((value) => Number.isFinite(value) && value > 0)) {
-      invalid('Renderer.setDrawingBufferSize').unwrap();
-    }
-    this.canvasTarget.setDrawingBufferSize(width, height, pixelRatio);
-  }
-  getPixelRatio(): number {
-    return this.canvasTarget.getPixelRatio();
-  }
-  setPixelRatio(ratio = 1): void {
-    this.assertNotCapturing();
-    if (!Number.isFinite(ratio) || ratio <= 0) invalid('Renderer.setPixelRatio').unwrap();
-    this.canvasTarget.setPixelRatio(ratio);
-  }
-  setClearColor(color: ColorRepresentation, alpha = 1): void {
-    this.assertAlive();
-    this.clearColorValue.set(color);
-    this.setClearAlpha(alpha);
-  }
-  getClearColor(target: Color4): Color4;
-  getClearColor<T extends Color>(target: T): T;
-  getClearColor(target: Color): Color;
-  getClearColor<T extends Color>(target: T): T {
-    target.copy(this.clearColorValue);
-    if ('a' in target) target.a = this.clearAlpha;
-    return target;
-  }
-  setClearAlpha(alpha: number): void {
-    this.assertAlive();
-    if (!Number.isFinite(alpha) || alpha < 0 || alpha > 1) {
-      invalid('Renderer.setClearAlpha').unwrap();
-    }
-    this.clearAlpha = alpha;
-  }
-  getClearAlpha(): number {
-    return this.clearAlpha;
-  }
-
-  getClearDepth(): number {
-    return this.reversedDepthBuffer ? 0 : 1;
-  }
-  setClearDepth(depth: number): void {
-    this.assertAlive();
-    if (depth !== 1) {
-      unsupported('Custom depth clears require native attachment clear values').unwrap();
-    }
-  }
-  getClearStencil(): number {
-    return 0;
-  }
-  setClearStencil(stencil: number): void {
-    this.assertAlive();
-    if (stencil !== 0) {
-      unsupported('Custom stencil clears require native attachment clear values').unwrap();
-    }
-  }
-  clearColor(): void {
-    this.clear(true, false, false);
-  }
-  clearDepth(): void {
-    this.clear(false, true, false);
-  }
-  clearStencil(): void {
-    this.clear(false, false, true);
-  }
-  async clearColorAsync(): Promise<void> {
-    await this.init();
-    this.clearColor();
-  }
-  async clearDepthAsync(): Promise<void> {
-    await this.init();
-    this.clearDepth();
-  }
-  async clearStencilAsync(): Promise<void> {
-    await this.init();
-    this.clearStencil();
-  }
-
-  clear(color = true, depth = true, stencil = true): void {
-    this.clearSelected(color, depth, stencil);
-  }
-
-  private ensureDisplayCanvas(): void {
-    if (this.renderTarget !== null) return;
-    this.validateCanvasTarget(this.canvasTarget);
-    this.applyCanvasExtent(this.canvasTarget);
-  }
-
-  private async beginAsyncTargetOperation(): Promise<void> {
-    await this.init();
-    this.assertNotCapturing();
-    if (this.asyncTargetOperation) invalid('Concurrent target operations').unwrap();
-  }
-
-  private clearSelected(color: boolean, depth: boolean, stencil: boolean, immediate = false): void {
-    this.assertNotCapturing();
-    if (this.environmentFailure !== undefined) throw this.environmentFailure;
-    if (this.pendingEnvironmentOps > 0 && !immediate) return;
-    if (this.asyncTargetOperation) {
-      invalid('Await the active target operation before clearing').unwrap();
-    }
-    this.ensureDisplayCanvas();
-    if (!(color || (this.depth && depth) || (this.stencil && stencil))) return;
-    const host = this.readyDirect();
-    const size = this.canvasTarget.getDrawingBufferSize(this.canvasSize);
-    host.clear({
-      width: size.x,
-      height: size.y,
-      clearColor: this.clearColorValue,
-      clearAlpha: this.clearAlpha,
-      color,
-      depth,
-      stencil,
-      renderTarget: this.renderTarget,
-    });
-  }
-
-  async clearAsync(color = true, depth = true, stencil = true): Promise<void> {
-    await this.init();
-    this.clearSelected(color, depth, stencil, true);
-  }
-
-  render(scene: Object3D, camera: Camera): void {
-    if (this.environmentFailure !== undefined) throw this.environmentFailure;
-    if (this.pendingEnvironmentOps > 0) return;
-    this.renderScene(scene, camera);
-    this.flushWaitingEnvironmentOps();
-  }
-
-  [getDirectCompatibilityLedger](): DirectCompatibilityLedger | undefined {
-    return this.directHost?.compatibilityLedger;
-  }
-
-  /** Clears accumulated direct-kernel compatibility diagnostic buckets. */
-  clearCompatibilityDiagnostics(): void {
-    this.directHost?.clearCompatibilityDiagnostics();
-  }
-
-  [disposeThreePostProcessing](plan: DirectTslPostGraphPlan): void {
-    this.directHost?.evictTslPostPlan(plan);
-  }
-
-  [renderThreePostProcessing](scene: Object3D, camera: Camera, post: ThreePostProcessing): void {
-    if (this.environmentFailure !== undefined) throw this.environmentFailure;
-    if (this.pendingEnvironmentOps > 0) return;
-    if (this.renderTarget !== null) {
-      unsupported('EffectComposer requires the renderer display target').unwrap();
-    }
-    this.renderScene(scene, camera, post);
-    this.flushWaitingEnvironmentOps();
-  }
-
-  private renderScene(scene: Object3D, camera: Camera, post?: ThreePostProcessing): void {
-    this.assertNotCapturing();
-    if (this.asyncTargetOperation) {
-      invalid('Await the active target operation before rendering').unwrap();
-    }
-    this.renderDirectScene(scene, camera, post);
-  }
-
-  private resolveRenderTargetViewRectangles(rt: RenderTarget): {
-    readonly viewport?: readonly [number, number, number, number] | undefined;
-    readonly scissor?: readonly [number, number, number, number] | undefined;
-  } {
-    const w = Math.max(1, Math.floor(rt.width));
-    const h = Math.max(1, Math.floor(rt.height));
-    const vp = rt.viewport;
-    const sc = rt.scissor;
-    const fullVp = vp.x === 0 && vp.y === 0 && vp.z === w && vp.w === h;
-    const fullSc = sc.x === 0 && sc.y === 0 && sc.z === w && sc.w === h;
-    return {
-      ...(fullVp ? {} : { viewport: [vp.x, h - vp.y - vp.w, vp.z, vp.w] as const }),
-      ...(rt.scissorTest && !fullSc
-        ? { scissor: [sc.x, h - sc.y - sc.w, sc.z, sc.w] as const }
-        : {}),
-    };
-  }
-
-  private resolveCanvasPixelRectangle(
-    rectangle: Vector4,
-    width: number,
-    height: number,
-    ratio: number,
-    cssHeight: number,
-  ): readonly [number, number, number, number] {
-    const x = Math.max(0, Math.min(width - 1, Math.round(rectangle.x * ratio)));
-    const y = Math.max(
-      0,
-      Math.min(height - 1, Math.round((cssHeight - rectangle.y - rectangle.w) * ratio)),
-    );
-    return [
-      x,
-      y,
-      Math.max(1, Math.min(width - x, Math.round(rectangle.z * ratio))),
-      Math.max(1, Math.min(height - y, Math.round(rectangle.w * ratio))),
-    ];
-  }
-
-  private resolveCanvasScissorRectangle(
-    width: number,
-    height: number,
-    ratio: number,
-    cssSize: Vector2,
-    vp: Vector4,
-  ): readonly [number, number, number, number] | undefined {
-    if (!this.canvasTarget.getScissorTest()) return undefined;
-    const sc = this.canvasTarget.getScissor(new Vector4());
-    const eps = 1e-4;
-    if (
-      sc.x < vp.x - eps ||
-      sc.y < vp.y - eps ||
-      sc.x + sc.z > vp.x + vp.z + eps ||
-      sc.y + sc.w > vp.y + vp.w + eps
-    ) {
-      unsupported('Clearing with a scissor box outside the viewport is unsupported').unwrap();
-    }
-    const fullSc = sc.x === 0 && sc.y === 0 && sc.z === cssSize.x && sc.w === cssSize.y;
-    if (fullSc) return undefined;
-    return this.resolveCanvasPixelRectangle(sc, width, height, ratio, cssSize.y);
-  }
-
-  private resolveDirectViewRectangles(
-    width: number,
-    height: number,
-  ): {
-    readonly viewport?: readonly [number, number, number, number] | undefined;
-    readonly scissor?: readonly [number, number, number, number] | undefined;
-  } {
-    if (this.renderTarget !== null) {
-      return this.resolveRenderTargetViewRectangles(this.renderTarget);
-    }
-    const ratio = this.canvasTarget.getPixelRatio();
-    const cssSize = this.canvasTarget.getSize(this.canvasSize);
-    const vp = this.canvasTarget.getViewport(this.canvasRectangle);
-    const fullVp = vp.x === 0 && vp.y === 0 && vp.z === cssSize.x && vp.w === cssSize.y;
-    const viewport = fullVp
-      ? undefined
-      : this.resolveCanvasPixelRectangle(vp, width, height, ratio, cssSize.y);
-    const scissor = this.resolveCanvasScissorRectangle(width, height, ratio, cssSize, vp);
-    return { viewport, scissor };
-  }
-
-  private resolveDirectClippingPlane(): readonly [number, number, number, number] | undefined {
-    const planes = (
-      this as unknown as {
-        readonly clippingPlanes?: readonly {
-          readonly normal: { readonly x: number; readonly y: number; readonly z: number };
-          readonly constant: number;
-        }[];
-      }
-    ).clippingPlanes;
-    const first = planes?.[0];
-    return first === undefined
-      ? undefined
-      : [first.normal.x, first.normal.y, first.normal.z, first.constant];
-  }
-
-  private updateDirectReflectors(
-    host: ThreeDirectKernelHost,
-    scene: Object3D,
-    camera: Camera,
-  ): readonly DirectPlanarCaptureSpec[] | undefined {
-    if (this.renderTarget !== null || this.inDirectReflectorPass) return undefined;
-    const reflectors = host.resolveSceneReflectors(scene);
-    if (reflectors.size === 0) return undefined;
-    this.syncCameraCoordinateSystem(camera);
-    if (camera.parent === null) camera.updateMatrixWorld();
-    this.pendingPlanarCaptures = [];
-    this.inDirectReflectorPass = true;
-    this.activeDirectReflectorScene = scene;
-    this.activeDirectReflectorBounces = false;
-    try {
-      for (const [reflectorBase, material] of reflectors) {
-        this.activeDirectReflectorBounces =
-          (reflectorBase as { readonly bounces?: boolean }).bounces === true;
-        reflectorBase.target.updateWorldMatrix(true, false);
-        reflectorBase.updateBefore({ scene, camera, renderer: this, material });
-      }
-      return this.pendingPlanarCaptures.length > 0 ? this.pendingPlanarCaptures : undefined;
-    } finally {
-      this.inDirectReflectorPass = false;
-      this.activeDirectReflectorScene = null;
-      this.activeDirectReflectorBounces = false;
-      this.pendingPlanarCaptures = [];
-    }
-  }
-
-  private validateDirectRenderTarget(rt: RenderTarget): void {
-    const targetTextures = rt.textures.length > 0 ? rt.textures : [rt.texture];
-    if (
-      targetTextures.some((tex) => tex.type === FloatType) &&
-      (!this.hasFeature('float32-filterable') || !this.hasFeature('float32-blendable'))
-    ) {
-      unsupported(
-        'FloatType render targets require float32-filterable and float32-blendable',
-      ).unwrap();
-    }
-    if (
-      rt.scissorTest &&
-      this.autoClear &&
-      (this.autoClearColor || this.autoClearDepth || this.autoClearStencil)
-    ) {
-      unsupported('Clearing inside a scissor box is unsupported').unwrap();
-    }
-  }
-
-  private resolveDirectSampleCount(post?: ThreePostProcessing): 1 | 4 {
-    if (this.renderTarget !== null) {
-      return this.renderTarget.samples > 1 ? 4 : 1;
-    }
-    const tslPost = post?.tslPostGraph;
-    if (tslPost !== undefined) {
-      const liveSamples = tslPost.primaryPassOptions?.samples;
-      if (typeof liveSamples === 'number') {
-        return liveSamples > 1 ? 4 : 1;
-      }
-      if (tslPost.primarySampleCount !== undefined) {
-        return tslPost.primarySampleCount;
-      }
-    }
-    return this.samples === 4 ? 4 : 1;
-  }
-
-  private buildDirectPostFields(post?: ThreePostProcessing) {
-    if (post === undefined) return {};
-    return {
-      ao: post.ao && {
-        enabled: true,
-        radius: post.ao.radius,
-        ...(post.ao.thickness === undefined ? {} : { thickness: post.ao.thickness }),
-        intensity: post.ao.intensity,
-        samples: post.ao.samples,
-      },
-      tslPostGraph: post.tslPostGraph,
-      bloom: post.bloom && {
-        enabled: true,
-        threshold: post.bloom.threshold,
-        intensity: post.bloom.intensity / 3,
-        radius: post.bloom.radius,
-      },
-    };
-  }
-
-  private buildDirectRenderOptions(
-    host: { readonly framesSubmitted: number },
-    scene: Object3D,
-    camera: Camera,
+  private runScene(
+    scene: Obj,
+    camera: Cam,
     post?: ThreePostProcessing,
-    planarCaptures?: readonly DirectPlanarCaptureSpec[],
-  ) {
-    const size = this.canvasTarget.getDrawingBufferSize(this.canvasSize);
-    const width = size.x;
-    const height = size.y;
-    const rects = this.resolveDirectViewRectangles(width, height);
-    if (this.renderTarget !== null) {
-      this.validateDirectRenderTarget(this.renderTarget);
-    }
-    const camFx = this.outputEffects?.get(camera);
-    const contextOut =
-      this.renderTarget === null && post?.toneMapping === undefined && this.contextNode != null
-        ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
-        : undefined;
-    return {
-      width,
-      height,
-      pixelRatio: this.canvasTarget.getPixelRatio(),
-      clearColor: this.clearColorValue,
-      clearAlpha: this.clearAlpha,
-      clearColorOp: (this.autoClear && this.autoClearColor ? 'clear' : 'load') as 'clear' | 'load',
-      clearDepthOp: (this.autoClear && this.autoClearDepth ? 'clear' : 'load') as 'clear' | 'load',
-      viewport: rects.viewport,
-      scissor: rects.scissor,
-      clippingPlane: this.resolveDirectClippingPlane(),
-      toneMapping: post?.toneMapping ?? contextOut?.toneMapping ?? this.toneMapping,
-      toneMappingExposure: post?.toneMappingExposure ?? this.toneMappingExposure,
-      ...(contextOut?.honorMaterialToneMapped === true ? { honorMaterialToneMapped: true } : {}),
-      shadowMapEnabled: this.shadowMap.enabled,
-      shadowMapAutoUpdate: this.shadowMap.autoUpdate || this.shadowMap.needsUpdate,
-      shadowMapType: this.shadowMap.type,
-      updateMatrices: true,
-      renderTarget: this.renderTarget,
-      activeCubeFace: this.activeCubeFace,
-      activeMipmapLevel: this.activeMipmapLevel,
-      sortObjects: this.sortObjects,
-      isReflectorPass: this.inDirectReflectorPass,
-      ...(planarCaptures !== undefined && planarCaptures.length > 0 ? { planarCaptures } : {}),
-      transparentSort: this.transparentSort as
-        | ((
-            a: { id: number; z: number; renderOrder: number; groupOrder: number },
-            b: { id: number; z: number; renderOrder: number; groupOrder: number },
-          ) => number)
-        | null,
-      sampleCount: this.resolveDirectSampleCount(post),
-      fxaa: post?.fxaa ?? camFx?.fxaa,
-      outputEffects: mergeDirectOutputEffects(
-        camFx,
-        post?.outputEffects,
-        host.framesSubmitted * 0.016,
-      ),
-      volumetricFog: scene instanceof Scene ? this.directVolumetricFog?.get(scene) : undefined,
-      ...this.buildDirectPostFields(post),
-    };
-  }
-
-  private syncCameraCoordinateSystem(camera: Camera): void {
-    const coord = this.coordinateSystem;
-    syncCameraProjectionForCoordinateSystem(camera as SyncableCamera, coord);
-  }
-
-  private renderDirectScene(scene: Object3D, camera: Camera, post?: ThreePostProcessing): void {
-    const host = this.readyDirect();
-    this.ensureDisplayCanvas();
-    this.syncCameraCoordinateSystem(camera);
-    this.sceneCallback(scene, camera, 'onBeforeRender');
-    this.syncCameraCoordinateSystem(camera);
-    if (
-      this.inDirectReflectorPass &&
-      scene === this.activeDirectReflectorScene &&
-      !this.activeDirectReflectorBounces &&
-      this.renderTarget !== null &&
-      host.canQueueSameFramePlanarCapture(this.renderTarget, this.activeMipmapLevel)
-    ) {
-      const cap = host.preparePlanarCapture(
-        scene,
-        camera,
-        this.buildDirectRenderOptions(host, scene, camera, post),
-        this.pendingPlanarCaptures.length,
-      );
-      if (cap !== undefined) {
-        this.pendingPlanarCaptures.push(cap);
-        this.sceneCallback(scene, camera, 'onAfterRender');
-        return;
-      }
-    }
-    if (
-      this.prepareDisplayFrame !== undefined &&
-      this.renderTarget === null &&
-      !this.inDirectReflectorPass &&
-      !this.preparingDisplayFrame
-    ) {
-      this.preparingDisplayFrame = true;
+    ticket?: number,
+  ): RK.FrameSubmitReceipt {
+    const host = this.ready();
+    if (this.st.rt === null) this.checkCt();
+    syncCamCoord(camera, this.coordinateSystem);
+    if (scene instanceof THREE.Scene)
+      Reflect.apply(scene.onBeforeRender, scene, [this, scene, camera, this.st.rt]);
+    if (this.st.rt === null && this.st.prepFn && !this.st.preping && ticket === undefined) {
+      this.st.preping = true;
       try {
-        this.prepareDisplayFrame();
+        this.st.prepFn();
       } finally {
-        this.preparingDisplayFrame = false;
+        this.st.preping = false;
       }
     }
-    const planarCaptures = this.updateDirectReflectors(host, scene, camera);
-    const submitted = host.render(
-      scene,
-      camera,
-      this.buildDirectRenderOptions(host, scene, camera, post, planarCaptures),
-    );
-    if (this.shadowMap.needsUpdate) this.shadowMap.needsUpdate = false;
-    this.recordRenderCallInfo();
-    const frameId = host.framesSubmitted;
-    let completedPromise:
-      | Promise<
-          | { readonly ok: true; readonly value: undefined }
-          | { readonly ok: false; readonly error: unknown }
-        >
-      | undefined;
-    this.directReceipt = {
-      frameId,
-      deviceGeneration: 1,
-      // Producer-derived: a submission still waiting on pipelines has not drawn the scene.
-      presentation: submitted.receipt.status === 'ready' ? 'ready' : 'pending',
-      get completed() {
-        completedPromise ??= host.waitForGPU().then(
-          () => ({ ok: true as const, value: undefined }),
-          (error: unknown) => ({ ok: false as const, error }),
-        );
-        return completedPromise;
-      },
-    } as unknown as FrameReceipt;
-    this.sceneCallback(scene, camera, 'onAfterRender');
-  }
-
-  /** Renders a scene and returns GPU readback RGBA8 pixels directly from RenderKernel. */
-  async renderAndReadbackDirect(scene: Object3D, camera: Camera): Promise<KernelReadbackResult> {
-    await this.init();
-    const host = this.readyDirect();
-    this.ensureDisplayCanvas();
-    this.syncCameraCoordinateSystem(camera);
-    this.sceneCallback(scene, camera, 'onBeforeRender');
-    this.syncCameraCoordinateSystem(camera);
-    const planarCaptures = this.updateDirectReflectors(host, scene, camera);
-    const opts = this.buildDirectRenderOptions(host, scene, camera, undefined, planarCaptures);
-    const res = await host.renderAndReadback(scene, camera, opts);
-    this.recordRenderCallInfo();
-    this.sceneCallback(scene, camera, 'onAfterRender');
-    return res;
-  }
-
-  /** Registers a scriptable KernelRenderFeature on the direct RenderKernel pipeline. */
-  registerKernelFeature(feature: KernelRenderFeature<KernelStandardPipelineFrame>): void {
-    this.readyDirect().registerFeature(feature);
-  }
-
-  /** Unregisters a scriptable KernelRenderFeature from the direct RenderKernel pipeline. */
-  unregisterKernelFeature(name: string): boolean {
-    return this.readyDirect().unregisterFeature(name);
-  }
-
-  /** Returns RenderKernel-direct inspection state. */
-  inspectDirectKernel(): DirectKernelInspectResult {
-    return this.readyDirect().inspect();
-  }
-
-  async setAnimationLoop(
-    callback: ((time: number, frame?: XRFrame) => void) | null,
-  ): Promise<void> {
-    this.assertAlive();
-    if (this.animationRequest !== undefined) cancelAnimationFrame(this.animationRequest);
-    this.animationRequest = undefined;
-    this.loop = callback;
-    if (callback === null) return;
-    if (typeof requestAnimationFrame !== 'function') {
-      unsupported('setAnimationLoop requires requestAnimationFrame').unwrap();
-    }
-    await this.initializing;
-    if (!this.disposed && this.loop === callback && this.animationRequest === undefined) {
-      this.schedule();
-    }
-  }
-  getAnimationLoop(): ((time: number, frame?: XRFrame) => void) | null {
-    return this.loop;
-  }
-
-  private schedule(): void {
-    this.animationRequest = requestAnimationFrame((time) => {
-      this.animationRequest = undefined;
-      if (this.disposed || this.loop === null) return;
-      try {
-        if (this.captureAbort === undefined) this.loop(time);
-      } finally {
-        if (!this.disposed && this.loop !== null && this.animationRequest === undefined) {
-          this.schedule();
-        }
-      }
+    const rcp = host.submitScene(scene, camera, {
+      ...(post ? { post } : {}),
+      ...(ticket !== undefined ? { ticket } : {}),
     });
-  }
-
-  inspect(): {
-    renderer: DirectKernelInspectResult & { readonly frame: number };
-    sourceWork: { readonly sync: number };
-    sources: readonly never[];
-    receipt: FrameReceipt | undefined;
-  } {
-    const info = this.readyDirect().inspect();
-    return {
-      renderer: {
-        ...info,
-        frame: info.renderer.framesSubmitted,
-      },
-      sourceWork: {
-        sync: info.lastSync?.sceneRevision ?? 0,
-      },
-      sources: [],
-      receipt: this.directReceipt,
-    };
-  }
-
-  [readFrameReceipt](): FrameReceipt | undefined {
-    return this.disposed ? undefined : this.directReceipt;
-  }
-
-  [readFrame](): ThreeFrameObservation | undefined {
-    const receipt = this[readFrameReceipt]();
-    if (receipt === undefined) return undefined;
-    const host = this.directHost;
-    return {
-      receipt,
-      observe: async (request) => {
-        const wantDisplay = request?.include?.includes('final-display') === true;
-        if (wantDisplay && host?.isReady) {
-          const rb = await host.readbackLastDisplay();
-          if (rb !== undefined) {
-            return {
-              ok: true as const,
-              value: {
-                observations: [
-                  {
-                    domain: 'final-display',
-                    colorSpace: 'srgb',
-                    bytes: rb.pixels,
-                    metadata: {
-                      frameId: receipt.frameId,
-                      deviceGeneration: 1,
-                      format: rb.format,
-                      graphGeneration: 1,
-                      textureIdentity: 'direct-kernel-output',
-                      readbackIdentity: 'direct-kernel-readback',
-                      width: rb.width,
-                      height: rb.height,
-                      bytesPerRow: rb.width * 4,
-                      footprint: { resourceCount: 1, bindGroupCount: 0 },
-                    },
-                  },
-                ],
-              },
-            } as unknown as ReturnType<ThreeFrameObservation['observe']>;
-          }
-        }
-        return {
-          ok: true as const,
-          value: { observations: [] },
-        } as unknown as ReturnType<ThreeFrameObservation['observe']>;
-      },
-    };
-  }
-
-  private async withRecorderCapture(
-    options: CaptureFrameOptions,
-    run: (
-      recorder: RecorderAttachment | undefined,
-      pending: ReturnType<RecorderAttachment['captureFrame']> | undefined,
-    ) => Promise<ThreeFrameCapture>,
-  ): Promise<ThreeFrameCapture> {
-    const abort = new AbortController();
-    this.captureAbort = abort;
-    const signal =
-      options.signal === undefined ? abort.signal : AbortSignal.any([abort.signal, options.signal]);
-    const recorder = this.recorder;
-    const pending = recorder?.captureFrame({ ...options, signal });
-    try {
-      if (recorder !== undefined) (await recorder.frameBoundary()).unwrap();
-      this.assertAlive();
-      signal.throwIfAborted();
-      return await run(recorder, pending);
-    } finally {
-      abort.abort();
-      await pending;
-      if (this.captureAbort === abort) this.captureAbort = undefined;
-    }
-  }
-
-  private async resolveCaptureTape(
-    pending: ReturnType<RecorderAttachment['captureFrame']> | undefined,
-  ): Promise<EncodedTape> {
-    return pending !== undefined
-      ? (await pending).unwrap()
-      : ({
-          tape: new Uint8Array(0),
-          digest: '',
-          bytes: 0,
-          chunks: 0,
-        } as unknown as EncodedTape);
-  }
-
-  /** Capture one already prepared scene through the RHI recorder and RenderKernel readback. */
-  async captureFrame(
-    scene: Object3D,
-    camera: Camera,
-    options: CaptureFrameOptions = {},
-  ): Promise<ThreeFrameCapture> {
-    this.assertNotCapturing();
-    if (this.asyncTargetOperation) invalid('Concurrent target operations').unwrap();
-    const host = this.readyDirect();
-    return this.withRecorderCapture(options, async (recorder, pending) => {
-      const rb = await this.renderAndReadbackDirect(scene, camera);
-      if (recorder !== undefined) (await recorder.frameBoundary()).unwrap();
-      const receipt =
-        this.directReceipt ??
-        ({
-          frameId: host.inspect().renderer.framesSubmitted,
-          deviceGeneration: 1,
-          presentation: 'ready',
-          completed: Promise.resolve({ ok: true as const, value: undefined }),
-        } as unknown as FrameReceipt);
-      const tape = await this.resolveCaptureTape(pending);
-      const observation = {
-        observations: [
-          {
-            domain: 'final-display',
-            colorSpace: 'srgb',
-            bytes: rb.pixels,
-            metadata: {
-              frameId: receipt.frameId,
-              deviceGeneration: 1,
-              format: rb.format,
-              graphGeneration: 1,
-              textureIdentity: 'direct-kernel-output',
-              readbackIdentity: 'direct-kernel-readback',
-              width: rb.width,
-              height: rb.height,
-              bytesPerRow: rb.width * 4,
-              footprint: { resourceCount: 1, bindGroupCount: 0 },
-            },
-          },
-        ],
-      } as unknown as FrameReceiptObservation;
-      const sources: ThreeFrameSource[] = [
-        {
-          uuid: camera.uuid,
-          name: camera.name,
-          type: camera.type,
-          entityKey: `three:camera:${camera.id}`,
+    if (this.st.rt === null && this.shadowMap.needsUpdate) this.shadowMap.needsUpdate = false;
+    this.recordRenderCallInfo();
+    if (ticket === undefined) {
+      let done: Promise<{ ok: true; value: undefined } | { ok: false; error: unknown }> | undefined;
+      host.rcp = {
+        frameId: host.framesSubmitted,
+        deviceGeneration: 1,
+        presentation: rcp.status === 'ready' ? 'ready' : 'pending',
+        get completed() {
+          done ??= host.waitForGPU().then(
+            () => ({ ok: true as const, value: undefined }),
+            (error: unknown) => ({ ok: false as const, error }),
+          );
+          return done;
         },
-      ];
-      scene.traverseVisible((obj) => {
-        const rec = obj as {
-          isMesh?: boolean;
-          isLine?: boolean;
-          isPoints?: boolean;
-          isSprite?: boolean;
-          isLight?: boolean;
-        };
-        if (rec.isMesh || rec.isLine || rec.isPoints || rec.isSprite || rec.isLight) {
-          sources.push({
-            uuid: obj.uuid,
-            name: obj.name,
-            type: obj.type,
-            entityKey: `three:${obj.id}`,
-          });
-        }
-      });
-      return { tape, receipt, sources, observation };
+      } as unknown as FrameReceipt;
+    }
+    if (scene instanceof THREE.Scene)
+      Reflect.apply(scene.onAfterRender, scene, [this, scene, camera, this.st.rt]);
+    return rcp;
+  }
+
+  render(scene: Obj, camera: Cam): void {
+    if (this.st.envErr !== undefined) throw this.st.envErr;
+    if (this.st.envPend > 0) return;
+    this.free();
+    const post = this.st.postOvr ?? this[activeThreePostProcessing];
+    must(!post || this.st.rt === null, () =>
+      unsupported('PostProcessing requires the renderer display target'),
+    );
+    this.runScene(scene, camera, post);
+    if (this.st.envWait.length && this.st.rt === null)
+      for (const w of this.st.envWait.splice(0)) this.enqEnv(w.op, w.n);
+  }
+  [getDirectCompatibilityLedger] = (): undefined => undefined;
+  clearCompatibilityDiagnostics = (): void => {};
+  [disposeThreePostProcessing] = (_p: unknown): void => {};
+  [renderThreePostProcessing](scene: Obj, camera: Cam, post: ThreePostProcessing): void {
+    must(this.st.rt === null, () =>
+      unsupported('PostProcessing requires the renderer display target'),
+    );
+    const prev = this.st.postOvr;
+    this.st.postOvr = post;
+    try {
+      this.render(scene, camera);
+    } finally {
+      this.st.postOvr = prev;
+    }
+  }
+
+  async renderAndReadbackDirect(scene: Obj, camera: Cam): Promise<RK.KernelReadbackResult> {
+    await this.init();
+    const host = this.ready();
+    const ticket = host.nextTicket();
+    this.runScene(scene, camera, undefined, ticket);
+    return host.readTicket(ticket);
+  }
+
+  registerKernelFeature = (f: KFeat) => this.ready().registerFeature(f);
+  unregisterKernelFeature = (name: string) => this.ready().unregisterFeature(name);
+  inspectDirectKernel = (): DirectKernelInspectResult => this.ready().inspect();
+  getKernelSceneRenderer = () => this.facade?.pipelineRenderer;
+
+  setAnimationLoop = async (cb: ((time: number, frame?: XRFrame) => void) | null) => {
+    this.alive();
+    if (this.st.raf !== undefined) cancelAnimationFrame(this.st.raf);
+    this.st.raf = undefined;
+    this.st.loop = cb;
+    if (cb === null) return;
+    must(typeof globalThis.requestAnimationFrame === 'function', () =>
+      unsupported('setAnimationLoop requires requestAnimationFrame'),
+    );
+    await this.facade?.initP;
+    if (!this.facade?.disp && this.st.loop === cb && this.st.raf === undefined) this.sched();
+  };
+  getAnimationLoop = () => this.st.loop;
+  private sched(): void {
+    this.st.raf = requestAnimationFrame((t) => {
+      this.st.raf = undefined;
+      if (this.facade?.disp || !this.st.loop) return;
+      try {
+        if (!this.facade?.capAb) this.st.loop(t);
+      } finally {
+        if (!this.facade?.disp && this.st.loop !== null && this.st.raf === undefined) this.sched();
+      }
     });
   }
 
-  dispose(): Promise<void> {
-    if (this.disposing !== undefined) return this.disposing;
-    this.disposed = true;
-    this.loop = null;
-    if (this.animationRequest !== undefined) cancelAnimationFrame(this.animationRequest);
-    this.captureAbort?.abort();
-    this.disposing = (async () => {
-      await this.initializing.catch(() => undefined);
-      const directHost = this.directHost;
-      this.directHost = undefined;
-      directHost?.dispose();
+  inspect = () => {
+    const i = this.ready().inspect();
+    return {
+      renderer: { ...i, frame: i.renderer.framesSubmitted },
+      sourceWork: { sync: i.lastSync?.sceneRevision ?? 0 },
+      sources: [] as const,
+      receipt: this.facade?.rcp,
+    };
+  };
+
+  captureFrame = (
+    scene: Obj,
+    camera: Cam,
+    options: CaptureFrameOptions = {},
+  ): Promise<ThreeFrameCapture> => {
+    this.free();
+    return this.ready().captureFrame(scene, camera, options, () =>
+      this.renderAndReadbackDirect(scene, camera),
+    );
+  };
+
+  dispose = (): Promise<void> => {
+    if (this.st.dispP) return this.st.dispP;
+    this.st.loop = null;
+    if (this.st.raf !== undefined) cancelAnimationFrame(this.st.raf);
+    const h = this.facade;
+    if (!h) {
+      this.st.ct.dispose();
+      this.st.dispP = Promise.resolve();
+      return this.st.dispP;
+    }
+    h.capAb?.abort();
+    this.st.dispP = (async () => {
+      await h.initP.catch(() => undefined);
+      h.dispose();
       try {
-        if (this.recorder !== undefined) (await this.recorder.dispose()).unwrap();
+        if (h.rec) (await h.rec.dispose()).unwrap();
       } finally {
-        this.canvasTarget.dispose();
+        this.st.ct.dispose();
       }
     })();
-    return this.disposing;
-  }
+    return this.st.dispP;
+  };
 
   getContext(): GPUCanvasContext {
-    const host = this.readyDirect();
-    const context = this.domElement.getContext('webgpu');
-    if (context === null) {
-      if (host.nativeBackendName !== undefined) return null as unknown as GPUCanvasContext;
-      return unsupported('Renderer.getContext requires a WebGPU canvas').unwrap();
-    }
-    return context as GPUCanvasContext;
+    const host = this.ready();
+    const ctx = this.domElement.getContext('webgpu');
+    return ctx !== null
+      ? (ctx as GPUCanvasContext)
+      : host.nativeBackendName !== undefined
+        ? (null as unknown as GPUCanvasContext)
+        : unsupported('Renderer.getContext requires a WebGPU canvas').unwrap();
   }
-
-  async renderAsync(scene: Object3D, camera: Camera): Promise<void> {
-    const expectedTarget = this.renderTarget;
-    const expectedFace = this.activeCubeFace;
-    const expectedMip = this.activeMipmapLevel;
+  renderAsync = async (scene: Obj, camera: Cam) => {
+    const [t, f, m] = [this.st.rt, this.st.face, this.st.mip];
     await this.init();
-    if (
-      this.renderTarget !== expectedTarget ||
-      this.activeCubeFace !== expectedFace ||
-      this.activeMipmapLevel !== expectedMip
-    ) {
-      invalid('RenderTarget binding changed while renderAsync was pending').unwrap();
-    }
-    const host = this.readyDirect();
-    this.renderDirectScene(scene, camera);
-    await host.waitForGPU();
-  }
-
-  async readRenderTargetPixelsAsync(
-    target: RenderTarget,
+    must(this.st.rt === t && this.st.face === f && this.st.mip === m, () =>
+      invalid('RenderTarget binding changed while renderAsync was pending'),
+    );
+    this.runScene(scene, camera);
+    await this.ready().waitForGPU();
+  };
+  readRenderTargetPixelsAsync = async (
+    t: RT,
     x: number,
     y: number,
-    width: number,
-    height: number,
-    textureIndex = 0,
-    activeCubeFace = 0,
-  ): Promise<Uint8Array | Uint16Array | Float32Array> {
-    await this.beginAsyncTargetOperation();
-    return this.readyDirect().readRenderTargetPixelsAsync(
-      target,
-      x,
-      y,
-      width,
-      height,
-      textureIndex,
-      activeCubeFace,
+    w: number,
+    h: number,
+    ti = 0,
+    face = 0,
+  ) => {
+    await this.init();
+    this.free();
+    return this.ready().readRenderTargetPixelsAsync(t, x, y, w, h, ti, face, this.st.mip);
+  };
+  captureCubeAsync = async (
+    camera: THREE.CubeCamera,
+    scene: THREE.Scene,
+    options?: { readonly sigma?: number },
+  ) => {
+    must(camera.activeMipmapLevel === 0, () =>
+      unsupported('Cube environment capture requires mip 0', camera.uuid),
     );
-  }
-
-  private validateCubeCaptureInput(
-    camera: CubeCamera,
-    options?: { readonly sigma?: number | undefined },
-  ): number {
-    if (camera.activeMipmapLevel !== 0) {
-      unsupported(
-        'Cube environment capture requires mip 0; use explicit target writes for other mips',
-        camera.uuid,
-      ).unwrap();
-    }
     const sigma = options?.sigma ?? 0;
-    if (!Number.isFinite(sigma) || sigma < 0) {
-      invalid('Cube environment capture sigma must be a finite non-negative number').unwrap();
-    }
-    return sigma;
-  }
-
-  /** Six ordered face captures followed by native GGX PMREM filtering. */
-  async captureCubeAsync(
-    camera: CubeCamera,
-    scene: Scene,
-    options?: { readonly sigma?: number | undefined },
-  ): Promise<void> {
-    const sigma = this.validateCubeCaptureInput(camera, options);
-    await this.beginAsyncTargetOperation();
-    await captureDirectCubeEnvironment(
-      this.readyDirect(),
+    must(Number.isFinite(sigma) && sigma >= 0, () =>
+      invalid('Cube environment capture sigma must be a finite non-negative number'),
+    );
+    await this.init();
+    this.free();
+    await this.ready().captureCubeAsync(
       camera,
       scene,
-      this.clearColorValue,
-      this.clearAlpha,
+      this.st.cc,
+      this.st.ca,
       this.shadowMap.enabled,
       sigma,
     );
-  }
-
-  async prepareEnvironment(_texture: Texture): Promise<void> {
-    await this.beginAsyncTargetOperation();
-  }
-
-  async initTextureAsync(texture: Texture): Promise<void> {
+  };
+  prepareEnvironment = async (_t: Tex) => {
     await this.init();
-    await this.readyDirect().initTextureAsync(texture);
-  }
-
-  initTexture(_texture: Texture): void {
-    this.assertNotCapturing();
-    this.readyDirect();
-  }
-
-  hasFeature(name: string): boolean {
-    return this.directHost?.isReady === true ? this.directHost.hasFeature(name) : false;
-  }
-  async hasFeatureAsync(name: string): Promise<boolean> {
+    this.free();
+  };
+  initTextureAsync = async (t: Tex) => {
+    await this.init();
+    await this.ready().initTextureAsync(t);
+  };
+  initTexture = (t: Tex) => {
+    this.free();
+    this.ready().assets.ensureRuntimeTexture(t);
+  };
+  hasFeature = (name: string) => this.facade?.hasFeature(name) ?? false;
+  hasInitializedFeature = (name: string) => this.hasFeature(name);
+  hasFeatureAsync = async (name: string) => {
     await this.init();
     return this.hasFeature(name);
-  }
+  };
 
-  private enqueueEnvironmentOperation(operation: () => Promise<void>, attempts = 0): void {
-    this.pendingEnvironmentOps++;
-    this.environmentOperations = this.environmentOperations
-      .then(() =>
-        this.environmentFailure === undefined && !this.disposed ? operation() : undefined,
-      )
-      .catch((error: unknown) => {
-        if (this.disposed) return;
-        if (
-          error instanceof ThreeCompatibilityError &&
-          error.code === 'renderer-not-ready' &&
-          attempts < 240
-        ) {
-          this.waitingEnvironmentOps.push({ operation, attempts: attempts + 1 });
-        } else {
-          this.environmentFailure ??= error;
-        }
+  protected enqEnv(op: () => Promise<void>, n = 0): void {
+    this.st.envPend++;
+    this.st.envP = this.st.envP
+      .then(() => (this.st.envErr === undefined && !this.facade?.disp ? op() : undefined))
+      .catch((e: unknown) => {
+        if (this.facade?.disp) return;
+        if (e instanceof ThreeCompatibilityError && e.code === 'renderer-not-ready' && n < 240)
+          this.st.envWait.push({ op, n: n + 1 });
+        else this.st.envErr ??= e;
       })
       .finally(() => {
-        this.pendingEnvironmentOps--;
+        this.st.envPend--;
       });
   }
-
-  private flushWaitingEnvironmentOps(): void {
-    if (this.waitingEnvironmentOps.length === 0 || this.renderTarget !== null) return;
-    for (const { operation, attempts } of this.waitingEnvironmentOps.splice(0)) {
-      this.enqueueEnvironmentOperation(operation, attempts);
-    }
+  [captureThreeCubeCamera](c: THREE.CubeCamera, s: THREE.Scene, sigma = 0): void {
+    this.st.cubes.add(c.renderTarget.texture);
+    this.enqEnv(() => this.captureCubeAsync(c, s, { sigma }));
   }
-
-  /** r187 `CubeCamera.update` / `PMREMGenerator.fromScene` on `WebGPURenderer`. */
-  [captureThreeCubeCamera](camera: CubeCamera, scene: Scene, sigma = 0): void {
-    this.capturedCubeTargets.add(camera.renderTarget.texture);
-    this.enqueueEnvironmentOperation(() => this.captureCubeAsync(camera, scene, { sigma }));
-  }
-
-  /** r187 `PMREMGenerator.fromCubemap` on `WebGPURenderer`. */
-  [filterThreeEnvironment](texture: Texture): Texture {
-    if (!(texture instanceof CubeTexture) || !texture.isRenderTargetTexture) {
+  [filterThreeEnvironment](t: Tex): Tex {
+    must(t instanceof THREE.CubeTexture && t.isRenderTargetTexture === true, () =>
       unsupported(
         'PMREMGenerator.fromCubemap requires the texture of a cube render target',
-        texture.uuid,
-      ).unwrap();
-    }
-    if (!this.capturedCubeTargets.has(texture)) {
-      this.enqueueEnvironmentOperation(() => this.prepareEnvironment(texture));
-    }
-    return filteredEnvironmentTexture(texture);
+        t.uuid,
+      ),
+    );
+    if (!this.st.cubes.has(t)) this.enqEnv(() => this.prepareEnvironment(t));
+    return filteredEnvironmentTexture(t);
   }
 
   async waitForGPU(): Promise<void> {
-    await this.environmentOperations;
-    if (this.environmentFailure !== undefined) throw this.environmentFailure;
-    await this.readyDirect().waitForGPU();
+    await this.st.envP;
+    if (this.st.envErr !== undefined) throw this.st.envErr;
+    await this.ready().waitForGPU();
   }
-
-  compile(scene: Object3D, camera: Camera, targetScene: Scene | null = null): void {
-    this.assertNotCapturing();
-    const size = this.canvasTarget.getDrawingBufferSize(this.canvasSize);
-    this.directHost?.compileScene(scene, camera, size.x, size.y, targetScene);
+  compile(s: Obj, c: Cam, ts: THREE.Scene | null = null): void {
+    this.free();
+    const sz = this.st.ct.getDrawingBufferSize(this.st.cSz);
+    this.facade?.compileScene(s, c, sz.x, sz.y, ts);
   }
-
-  async compileAsync(
-    scene: Object3D,
-    camera: Camera,
-    targetScene: Scene | null = null,
-  ): Promise<void> {
-    this.assertNotCapturing();
+  async compileAsync(s: Obj, c: Cam, ts: THREE.Scene | null = null): Promise<void> {
+    this.free();
     await this.init();
-    const host = this.readyDirect();
-    const size = this.canvasTarget.getDrawingBufferSize(this.canvasSize);
-    const syncedFullScene = host.compileScene(scene, camera, size.x, size.y, targetScene);
-    if (syncedFullScene) {
-      await host.waitForGPU();
-    } else {
-      await host.waitForPendingShaders();
-    }
+    const h = this.ready();
+    const sz = this.st.ct.getDrawingBufferSize(this.st.cSz);
+    if (h.compileScene(s, c, sz.x, sz.y, ts)) await h.waitForGPU();
+    else await h.waitForPendingShaders();
   }
-
-  compute(computeNodes: unknown, _dispatchSize: number | readonly number[] | null = null): void {
-    this.assertNotCapturing();
-    this.readyDirect();
-    const count = Array.isArray(computeNodes) ? computeNodes.length : computeNodes == null ? 0 : 1;
-    this.info.compute.calls += count;
-    this.info.compute.frameCalls += count;
-  }
-
-  async computeAsync(
-    computeNodes: unknown,
-    dispatchSize: number | readonly number[] | null = null,
-  ): Promise<void> {
-    this.assertNotCapturing();
+  compute = (nodes: unknown, _d: number | readonly number[] | null = null) => {
+    this.free();
+    this.ready();
+    const n = Array.isArray(nodes) ? nodes.length : nodes == null ? 0 : 1;
+    this.info.compute.calls += n;
+    this.info.compute.frameCalls += n;
+  };
+  computeAsync = async (nodes: unknown, d: number | readonly number[] | null = null) => {
+    this.free();
     await this.init();
-    this.compute(computeNodes, dispatchSize);
-  }
-
-  async getArrayBufferAsync(
-    attribute: { readonly array?: ArrayBufferView } | null | undefined,
-    _target: unknown = null,
-    offset = 0,
-    count = -1,
-  ): Promise<ArrayBuffer> {
-    this.assertNotCapturing();
+    this.compute(nodes, d);
+  };
+  getArrayBufferAsync = async (
+    a: { readonly array?: ArrayBufferView } | null | undefined,
+    _t: unknown = null,
+    off = 0,
+    cnt = -1,
+  ): Promise<ArrayBuffer> => {
+    this.free();
     await this.init();
-    const view = attribute?.array;
-    if (view === undefined || view === null) return new ArrayBuffer(0);
-    const start = Math.max(0, Math.min(offset, view.byteLength));
-    const end =
-      count < 0 ? view.byteLength : Math.max(start, Math.min(start + count, view.byteLength));
-    return new Uint8Array(view.buffer, view.byteOffset + start, end - start).slice().buffer;
-  }
-
-  hasCompatibility(name: string): boolean {
-    this.readyDirect();
-    return name === 'texture-compare';
-  }
-
-  hasUploadedTexture(texture: Texture | null | undefined): boolean {
-    return this.directHost?.hasUploadedTexture(texture) ?? false;
-  }
-
-  hasUploadedGeometry(geometry: BufferGeometry | null | undefined): boolean {
-    return this.directHost?.hasUploadedGeometry(geometry) ?? false;
-  }
-
-  setOpaqueSort(_method: ((a: RenderItem, b: RenderItem) => number) | null): void {
-    this.assertNotCapturing();
-  }
-
-  private transparentSort: ((a: RenderItem, b: RenderItem) => number) | null = null;
-  setTransparentSort(method: ((a: RenderItem, b: RenderItem) => number) | null): void {
-    this.assertNotCapturing();
-    this.transparentSort = method;
-  }
-
-  resetState(): void {
-    this.readyDirect();
-  }
-
-  getMaxAnisotropy(): number {
-    this.readyDirect();
+    const v = a?.array;
+    if (!v) return new ArrayBuffer(0);
+    const s = Math.max(0, Math.min(off, v.byteLength));
+    const e = cnt < 0 ? v.byteLength : Math.max(s, Math.min(s + cnt, v.byteLength));
+    return new Uint8Array(v.buffer, v.byteOffset + s, e - s).slice().buffer;
+  };
+  hasCompatibility = (n: string) => {
+    this.ready();
+    return n === 'texture-compare';
+  };
+  hasUploadedTexture = (t?: Tex | null) => this.facade?.assets?.hasUploadedTexture(t) ?? false;
+  hasUploadedGeometry = (g?: THREE.BufferGeometry | null) =>
+    this.facade?.assets?.hasUploadedGeometry(g) ?? false;
+  setOpaqueSort = (_m: SortFn) => this.free();
+  setTransparentSort = (m: SortFn) => {
+    this.free();
+    this.st.tSort = m;
+  };
+  resetState = () => {
+    this.ready();
+  };
+  getMaxAnisotropy = () => {
+    this.ready();
     return 16;
-  }
-
-  getMRT(): Parameters<import('three/src/renderers/common/Renderer.js').default['setMRT']>[0] {
-    return this.activeMRT;
-  }
-  setMRT(
-    value: Parameters<import('three/src/renderers/common/Renderer.js').default['setMRT']>[0],
-  ): this {
-    this.activeMRT = value;
+  };
+  getMRT = () => this.st.mrt;
+  setMRT = (v: Parameters<CommonR['setMRT']>[0]): this => {
+    this.st.mrt = v;
     return this;
+  };
+  getRenderObjectFunction = () => this.st.roFn;
+  setRenderObjectFunction = (v: Parameters<CommonR['setRenderObjectFunction']>[0]) => {
+    this.st.roFn = v;
+  };
+  setRenderTarget(target: RT | null, face = 0, mip = 0): void {
+    this.free();
+    if (this.st.envErr !== undefined) throw this.st.envErr;
+    if (this.st.envPend > 0) return;
+    must(
+      Number.isInteger(face) && face >= 0 && face <= 5 && Number.isSafeInteger(mip) && mip >= 0,
+      () => invalid('Renderer.setRenderTarget face/mip selectors'),
+    );
+    const fltMs =
+      target !== null &&
+      (target.samples ?? 0) > 1 &&
+      (target.textures.length > 0 ? target.textures : [target.texture]).some(
+        (t) => t.type === THREE.FloatType,
+      );
+    must(!fltMs, () => unsupported('FloatType render targets cannot be multisampled in WebGPU'));
+    this.st.rt = target;
+    this.st.face = face;
+    this.st.mip = mip;
   }
-  getRenderObjectFunction(): Parameters<
-    import('three/src/renderers/common/Renderer.js').default['setRenderObjectFunction']
-  >[0] {
-    return this.activeRenderObjectFunction;
-  }
-  setRenderObjectFunction(
-    value: Parameters<
-      import('three/src/renderers/common/Renderer.js').default['setRenderObjectFunction']
-    >[0],
-  ): void {
-    this.activeRenderObjectFunction = value;
-  }
+  getRenderTarget = () => this.st.rt;
 
-  setRenderTarget(
-    target: import('three/src/Three.Core.js').RenderTarget | null,
-    activeCubeFace = 0,
-    activeMipmapLevel = 0,
-  ): void {
-    this.assertNotCapturing();
-    if (this.environmentFailure !== undefined) throw this.environmentFailure;
-    if (this.pendingEnvironmentOps > 0) return;
-    if (this.asyncTargetOperation) {
-      invalid('Await the active target operation before switching targets').unwrap();
-    }
-    if (
-      !Number.isInteger(activeCubeFace) ||
-      activeCubeFace < 0 ||
-      activeCubeFace > 5 ||
-      !Number.isSafeInteger(activeMipmapLevel) ||
-      activeMipmapLevel < 0
-    ) {
-      invalid('Renderer.setRenderTarget face/mip selectors').unwrap();
-    }
-    if (target !== null && (target.samples ?? 0) > 1) {
-      const textures = target.textures.length > 0 ? target.textures : [target.texture];
-      if (textures.some((tex) => tex.type === FloatType)) {
-        unsupported('FloatType render targets cannot be multisampled in WebGPU').unwrap();
-      }
-    }
-    this.renderTarget = target;
-    this.activeCubeFace = activeCubeFace;
-    this.activeMipmapLevel = activeMipmapLevel;
-  }
-  getRenderTarget(): RenderTarget | null {
-    return this.renderTarget;
-  }
-
-  private sceneCallback(
-    scene: Object3D,
-    camera: Camera,
-    event: 'onBeforeRender' | 'onAfterRender',
-  ): void {
-    if (scene instanceof Scene) {
-      Reflect.apply(scene[event], scene, [this, scene, camera, this.renderTarget]);
-    }
-  }
-
-  protected directRenderCounts():
-    | { readonly calls: number; readonly triangles: number }
-    | undefined {
-    if (this.directHost === undefined || !this.directHost.isReady) return undefined;
-    return this.directHost.lastFrameCounts();
-  }
-
-  private assertAlive(): void {
-    if (this.disposed) {
+  private alive(): void {
+    if (!this.facade || this.facade.disp)
       throw new ThreeCompatibilityError(
         'renderer-disposed',
         'WebGPURenderer',
         'Create a new renderer.',
       );
-    }
   }
-
-  /**
-   * Returns the shared `KernelStandardSceneRenderer` backing this `WebGPURenderer`,
-   * allowing Native ECS (`createEcsSceneSource` / `createKernelRenderHostFromRenderer`)
-   * and native `KernelRenderFeature`s to converge into the same 4-BGL scene and frame.
-   */
-  getKernelSceneRenderer(): KernelStandardSceneRenderer | undefined {
-    return this.directHost?.pipelineRenderer;
-  }
-
-  private assertNotCapturing(): void {
-    this.assertAlive();
-    if (this.captureAbort !== undefined) {
+  private free(): void {
+    this.alive();
+    if (this.facade?.capAb)
       throw new ThreeCompatibilityError(
         'renderer-capture-busy',
         'WebGPURenderer',
         'Await the current capture before rendering or capturing again.',
       );
-    }
   }
-
-  private readyDirect(): ThreeDirectKernelHost {
-    this.assertAlive();
-    if (this.directHost === undefined || !this.directHost.isReady) {
-      throw notReady('WebGPURenderer(direct-kernel)', 'Await renderer.init() before rendering.');
-    }
-    return this.directHost;
+  protected ready(): ThinRendererFacade {
+    this.alive();
+    if (!this.facade?.isReady)
+      throw new ThreeCompatibilityError(
+        'renderer-not-ready',
+        'WebGPURenderer(direct-kernel)',
+        'Await renderer.init() before rendering.',
+      );
+    return this.facade;
   }
 }

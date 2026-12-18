@@ -32,7 +32,7 @@ that has not been checked against code, or depends on a later milestone.
 The `./brep` export is on main, so these obligations apply to any change to that export:
 
 - AGENTS.md module-map row for the exact stage.
-- Capability catalog, feature-lab feature and Harness manual kept in one change.
+- Capability catalog and feature-lab feature kept in one change.
 - `reference/operations.md` and `reference/exact.md` updated with the public surface.
 - The `forgeax-engine-modeling` skill updated.
 

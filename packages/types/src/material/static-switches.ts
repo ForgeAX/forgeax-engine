@@ -33,8 +33,6 @@ export const MATERIAL_STATIC_SWITCH_NAMES = [
   'waterInfo',
   'waterBakedSimulation',
   'waterFluidSimulation',
-  'waterShallowSimulation',
-  'waterShallowAdditive',
   'waterOceanPatch',
   'waterVisualNormalDetail',
   'waterOceanAdvectionThreePhase',
@@ -44,12 +42,10 @@ export const MATERIAL_STATIC_SWITCH_NAMES = [
   'waterFixedDepth',
   'waterFlowmap',
   'waterNormalTexture',
-  'waterFoam',
   'waterRefraction',
   'waterReflections',
   'waterSsr',
   'waterRiver',
-  'waterOceanFoam',
   'waterTransitionLake',
   'waterTransitionOcean',
 ] as const;
@@ -120,21 +116,10 @@ const DISABLE_BY_NAMES: readonly (readonly [MaterialStaticSwitchName, readonly s
   ['objectSpaceNormal', ['normalMapSpace']],
   ['directMultiscattering', ['directMultiscatteringLut']],
   ['waterNormalTexture', ['waterNormalTexture']],
-  ['waterOceanFoam', ['waterVolumeNoiseTexture']],
-  ['waterFoam', ['waterVolumeNoiseTexture', 'waterFoamTexture', 'waterFoamNormalTexture']],
   ['waterFlowmap', ['waterFlowTexture', 'waterFlowNormalTexture', 'waterNoiseTexture']],
 ];
 
 const REQUIRE_TRUE_NAMES: readonly (readonly [MaterialStaticSwitchName, readonly string[]])[] = [
-  [
-    'waterShallowSimulation',
-    [
-      'waterShallowGridTexture',
-      'waterShallowNormalTexture',
-      'waterShallowFoamTexture',
-      'waterShallowMappingTexture',
-    ],
-  ],
   ['waterOceanPatch', ['waterOceanPatchTexture']],
   ['waterVisualNormalDetail', ['NormalDetailTex']],
 ];

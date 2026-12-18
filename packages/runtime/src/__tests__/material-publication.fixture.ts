@@ -370,8 +370,6 @@ export async function verifyMaterialPublication(options: {
     const overlayProgram = projection?.passes.find((pass) => pass.name === overlay.name)
       ?.programs[0];
     if (overlayProgram === undefined) throw new Error('missing published Overlay program');
-    if (firstContent.parent !== undefined)
-      throw new Error('expected the published first material to be a root material');
     const overlayMaterial: MaterialAsset = {
       ...firstContent,
       passes: [

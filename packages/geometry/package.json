@@ -15,6 +15,10 @@
     "./skinning": {
       "types": "./dist/skinning/index.d.ts",
       "import": "./dist/skinning/index.mjs"
+    },
+    "./navmesh": {
+      "types": "./dist/navmesh/index.d.ts",
+      "import": "./dist/navmesh/index.mjs"
     }
   },
   "main": "./dist/index.mjs",

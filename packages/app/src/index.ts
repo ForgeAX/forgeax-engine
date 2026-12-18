@@ -1,14 +1,17 @@
-export * from './configuration';
 export type {
   EngineConfigurationControl,
   EngineConfigurationInspection,
 } from './configuration-control';
 export { createEngineConfigurationControl } from './configuration-control';
+export type { EngineConfigurationDefinition, EngineStartupPlan } from './configuration-core';
 export {
   createEngineConfigurationStore,
+  EngineConfigurationError,
   type EngineConfigurationHost,
   prepareEngineStartup,
   projectEngineStartup,
+  resolveEngineStartup,
+  withEngineSettings,
 } from './configuration-core';
 export {
   captureWebGpuStubProfile,
@@ -17,66 +20,44 @@ export {
   installWebGpuStub,
   type WebGpuStubProfile,
 } from './execution/webgpu-stub';
-export { renderStartupCover, STARTUP_COVER_STYLES } from './startup-cover';
 // App owns frame progress; callers supply native host facts.
 // Browser construction is the explicit @forgeax/engine/app/browser entry.
 
-export type {
-  Effect,
-  EffectMeta,
-  Fiber,
-  Inject,
-  Plugin,
-} from '@forgeax/engine-plugin';
-export { Context } from '@forgeax/engine-plugin';
 export {
   createFullscreenRenderFeature,
   type FullscreenRenderFeatureOptions,
 } from '@forgeax/engine-render/authoring';
 // Live load progress: Engine producers and App sessions share one page model.
 export {
-  addLoadPhases,
   addLoadWork,
   beginLoadSession,
   beginLoadWork,
   collectLoadTimeline,
-  DEFAULT_LOAD_PROGRESS_LABELS,
   describeLoadProgress,
-  ENGINE_STARTUP_PHASES,
   endLoadSession,
-  type LoadPhaseDefinition,
-  type LoadPhaseProgress,
-  type LoadPhaseState,
-  type LoadProgressLabelInput,
-  type LoadProgressLabels,
-  type LoadProgressSnapshot,
-  type LoadProgressView,
-  type LoadTimelineInspection,
-  type LoadTimelineKind,
-  type LoadTimelineRealmSnapshot,
-  type LoadTimelineRecord,
-  type LoadTimelineSnapshot,
-  type LoadWork,
   markLoadTimeline,
   readLoadProgress,
   resolveLoadProgressLabels,
-  subscribeLoadProgress,
 } from '@forgeax/engine-types';
 export { createAppFromAssemble as createApp } from './app-assembly';
+export { createAssetRuntimeAssembly } from './asset-runtime-catalog';
 export type {
-  AssetDecoderContributionRef,
+  AssetDecoderSelectionMode,
   AssetRuntimeAssembly,
   AssetRuntimeAssemblyError,
   AssetRuntimeAssemblyOptions,
-} from './asset-runtime-catalog';
-export { assembleAssetRuntime, createAssetRuntimeAssembly } from './asset-runtime-catalog';
+} from './asset-runtime-core';
+export { assembleAssetRuntime } from './asset-runtime-core';
 export {
   type BrowserFrameCompleted,
   type BrowserFrameProgress,
   type BrowserFrameSubmitted,
   FORGEAX_FRAME_COMPLETED_EVENT,
   FORGEAX_FRAME_SUBMITTED_EVENT,
+  readBrowserFrameCompleted,
+  readBrowserFrameSubmitted,
   resetBrowserFrameProgress,
+  subscribeBrowserFrameCompleted,
   subscribeBrowserFrameSubmitted,
 } from './browser-frame-signal';
 export { canvasAspectPlugin } from './canvas-policy';

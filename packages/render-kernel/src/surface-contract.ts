@@ -127,3 +127,11 @@ export function compileSurfaceWgslModule(
     dynamicUniformIndices,
   };
 }
+
+export {
+  buildStandardPbrIblSnippets,
+  buildStandardPbrPhysicalFinishWgsl,
+  buildStandardPbrReflectionSetupWgsl,
+  buildStandardPbrSampleBlocks,
+  type StandardPbrSkipSamplesSpec,
+} from '@forgeax/engine-shader';

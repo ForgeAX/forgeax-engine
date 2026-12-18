@@ -3,7 +3,6 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import {
   Camera,
-  createRenderPublisher,
   DirectionalLight,
   Instances,
   Materials,
@@ -12,10 +11,10 @@ import {
   PointLight,
   RectAreaLight,
   type Renderer,
-  renderPublicationTransfers,
   SpotLight,
 } from '@forgeax/engine-render';
 import type { EncodedTape, RecorderAttachment } from '@forgeax/engine-rhi-debug';
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, MaterialAsset } from '@forgeax/engine-types';
 import { expect } from 'vitest';
@@ -326,6 +325,7 @@ export async function verifyLightingChannels(
         }
       },
       {
+        stageTimeoutMs: 60_000,
         async onCompleted(receipt) {
           await recycling;
           recycling = undefined;

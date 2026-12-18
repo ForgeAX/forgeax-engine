@@ -1,9 +1,9 @@
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   CMD_BEGIN_COMPUTE_PASS,
   CMD_SET_SCISSOR,
   CMD_SET_VIEWPORT,
-  COLOR_DOMAIN_LINEAR_LDR,
   FrameRecorder,
 } from '../command-stream.js';
 import type {
@@ -32,16 +32,7 @@ import {
   sanitizeDofDepthRange,
 } from '../pipeline/features/depth-of-field-feature.js';
 import { createLightShaftsKernelFeature } from '../pipeline/features/light-shafts-feature.js';
-import { createOutlineKernelFeature } from '../pipeline/features/outline-feature.js';
 import { createPlanarReflectionKernelFeature } from '../pipeline/features/planar-reflection-feature.js';
-import {
-  createSmaaKernelFeature,
-  SMAA_BLEND_PASS,
-  SMAA_DEFER_BLEND_EXTRA_KEY,
-  SMAA_EDGES_PASS,
-  SMAA_WEIGHTS_EXTRA_KEY,
-  SMAA_WEIGHTS_PASS,
-} from '../pipeline/features/smaa-feature.js';
 import {
   computeStereoEyeRects,
   createStereoCompositeKernelFeature,
@@ -51,7 +42,6 @@ import {
   createVfxKernelFeature,
   linearizeVfxReverseZDepth,
 } from '../pipeline/features/vfx-feature.js';
-import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 const GPU_BUF_STORAGE = 0x80;
 const GPU_BUF_VERTEX = 0x20;
@@ -471,201 +461,6 @@ describe('Stream C4: Depth of Field', () => {
       expect(dof.feature.samplesSceneColorOnly).toBe(true);
     } finally {
       dof.dispose();
-    }
-  });
-});
-
-describe('Stream C4: SMAA linear-LDR seam handoff', () => {
-  it('publishes targets.extras["smaa-weights"] and defers smaa-blend when standard-output-v2 owns encode', () => {
-    const rec = createRecordingAssets();
-    const smaa = createSmaaKernelFeature(rec.assets, {
-      outputFormat: 'rgba8unorm',
-      linearLdrFormat: 'rgba16float',
-      deferBlendToStandardOutput: true,
-    }).unwrap();
-    try {
-      const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
-      const targets = seedBaseTargets(builder);
-      const linearLdr = builder
-        .createTexture('standard-ldr-linear', {
-          format: 'rgba16float',
-          colorDomain: COLOR_DOMAIN_LINEAR_LDR,
-        })
-        .unwrap();
-      builder
-        .addRasterPass('standard-grade', {
-          reads: [targets.sceneColor],
-          colorAttachments: [{ target: linearLdr, loadOp: 'clear', storeOp: 'store' }],
-          encode() {},
-        })
-        .unwrap();
-      targets.setCurrentColor(linearLdr);
-      targets.setExtra('standard-ldr-linear', linearLdr);
-      targets.setExtra('smaa-edge-source', targets.sceneColor);
-
-      smaa.feature.install(builder, targets).unwrap();
-      const weights = targets.extras[SMAA_WEIGHTS_EXTRA_KEY];
-      expect(weights).toBeDefined();
-      expect(weights?.format).toBe('rgba8unorm');
-      // Leaves currentColor on linear-LDR seam so standard-graph emits fs_smaa_encode.
-      expect(targets.currentColor.id).toBe(linearLdr.id);
-
-      const compiled = builder.compile({ surfaceSize: { width: 128, height: 128 } }).unwrap();
-      const passNames = compiled.inspect().passes.map((p) => p.name);
-      expect(passNames).toContain(SMAA_EDGES_PASS);
-      expect(passNames).toContain(SMAA_WEIGHTS_PASS);
-      expect(passNames).not.toContain(SMAA_BLEND_PASS);
-      expect(rec.shaders.some((s) => s.desc.fragmentEntryPoint === 'fs_smaa_encode')).toBe(false);
-    } finally {
-      smaa.dispose();
-    }
-    // Zero GPU resource leaks on dispose (textures + sampler + shaders all destroyed).
-    expect(rec.destroyedTextures.length).toBe(rec.createdTextures.length);
-    expect(rec.destroyedSamplers.length).toBe(rec.createdSamplers.length);
-    expect(rec.destroyedShaders.length).toBe(rec.shaders.length);
-  });
-
-  it('honors dynamic targets.extras["smaa-defer-blend"] and preserves standalone blend fallback', () => {
-    const rec = createRecordingAssets();
-    const smaa = createSmaaKernelFeature(rec.assets, { outputFormat: 'rgba8unorm' }).unwrap();
-    try {
-      // Dynamic defer via extras key
-      const b1 = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
-      const t1 = seedBaseTargets(b1);
-      t1.setExtra(SMAA_DEFER_BLEND_EXTRA_KEY, t1.sceneColor);
-      smaa.feature.install(b1, t1).unwrap();
-      expect(t1.extras[SMAA_WEIGHTS_EXTRA_KEY]).toBeDefined();
-      const p1 = b1
-        .compile({ surfaceSize: { width: 64, height: 64 } })
-        .unwrap()
-        .inspect().passes;
-      expect(p1.map((p) => p.name)).not.toContain(SMAA_BLEND_PASS);
-
-      // Standalone fallback still publishes smaa-weights AND runs smaa-blend
-      const b2 = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
-      const t2 = seedBaseTargets(b2);
-      smaa.feature.install(b2, t2).unwrap();
-      expect(t2.extras[SMAA_WEIGHTS_EXTRA_KEY]).toBeDefined();
-      const p2 = b2
-        .compile({ surfaceSize: { width: 64, height: 64 } })
-        .unwrap()
-        .inspect().passes;
-      expect(p2.map((p) => p.name)).toContain(SMAA_BLEND_PASS);
-    } finally {
-      smaa.dispose();
-    }
-  });
-});
-
-describe('Stream C4: Outline lazy MSAA, HDR format, and linear-LDR seam', () => {
-  const sampleDraw = {
-    vertexBuf: 1 as BufferId,
-    vertexCount: 3,
-    indexBuf: undefined,
-    indexCount: 0,
-    isUint32: false,
-    model: IDENT_MAT4,
-    alpha: 1,
-    alphaCutoff: 0,
-    baseColorTex: undefined,
-  };
-
-  it('never compiles texture_depth_multisampled_2d on WebGL2 or resolved 4x MSAA for both modes', () => {
-    const rec = createRecordingAssets({ rejectMsaaDepthShader: true });
-    const outline = createOutlineKernelFeature(rec.assets, {
-      supportsMsaaDepth: false,
-      rgba16floatRenderable: false,
-    }).unwrap();
-    try {
-      // Zero MSAA shaders at init.
-      expect(rec.shaders.some((s) => s.desc.code.includes('texture_depth_multisampled_2d'))).toBe(
-        false,
-      );
-
-      // Standard selection outline on linear-LDR seam with resolved 4x MSAA depth.
-      outline.update({
-        distanceField: false,
-        firstStep: 0,
-        paramsBytes: new Uint8Array(32),
-        draws: [sampleDraw],
-      });
-      const bStd = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
-      const tStd = seedBaseTargets(bStd, {
-        colorFormat: 'rgba8unorm',
-        depthSampleCount: 4,
-        withResolvedDepth: true,
-        hdrFormat: 'rgba8unorm',
-      });
-      outline.feature.install(bStd, tStd).unwrap();
-      const stdInfo = bStd
-        .compile({ surfaceSize: { width: 64, height: 64 } })
-        .unwrap()
-        .inspect();
-      expect(stdInfo.resources.find((r) => r.name === 'outline-color')?.format).toBe('rgba8unorm');
-
-      // Distance outline pre-grade HDR pass respecting targets.hdrFormat.
-      outline.update({
-        distanceField: true,
-        firstStep: 2,
-        paramsBytes: new Uint8Array(672),
-        draws: [sampleDraw],
-      });
-      const bDist = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
-      const tDist = seedBaseTargets(bDist, {
-        colorFormat: 'rgba8unorm',
-        depthSampleCount: 4,
-        withResolvedDepth: true,
-        hdrFormat: 'rgba8unorm',
-      });
-      outline.feature.install(bDist, tDist).unwrap();
-      const distInfo = bDist
-        .compile({ surfaceSize: { width: 64, height: 64 } })
-        .unwrap()
-        .inspect();
-      expect(distInfo.resources.find((r) => r.name === 'outline-distance-color')?.format).toBe(
-        'rgba8unorm',
-      );
-      expect(outline.feature.stage).toBe('after-motion-blur');
-      expect(outline.feature.after).toContain('kernel.camera-post-effects');
-      expect(outline.feature.after).toContain('kernel.auto-exposure');
-      expect(outline.feature.before).not.toContain('kernel.camera-post-effects');
-      expect(rec.shaders.some((s) => s.desc.code.includes('texture_depth_multisampled_2d'))).toBe(
-        false,
-      );
-    } finally {
-      outline.dispose();
-    }
-    expect(rec.destroyedShaders.length).toBe(rec.shaders.length);
-  });
-
-  it('lazily compiles MSAA depth shaders only when actual depth target is 4x MSAA without resolvedDepth', () => {
-    const rec = createRecordingAssets();
-    const outline = createOutlineKernelFeature(rec.assets, { supportsMsaaDepth: true }).unwrap();
-    try {
-      expect(rec.shaders.some((s) => s.desc.code.includes('texture_depth_multisampled_2d'))).toBe(
-        false,
-      );
-      outline.update({
-        distanceField: true,
-        firstStep: 1,
-        paramsBytes: new Uint8Array(672),
-        draws: [sampleDraw],
-      });
-      const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
-      const msaaColor = builder
-        .createTexture('msaa-color', { format: 'rgba16float', sampleCount: 4 })
-        .unwrap();
-      const targets = seedBaseTargets(builder, {
-        depthSampleCount: 4,
-        withResolvedDepth: false,
-        extras: { msaaColor },
-      });
-      outline.feature.install(builder, targets).unwrap();
-      expect(rec.shaders.some((s) => s.desc.code.includes('texture_depth_multisampled_2d'))).toBe(
-        true,
-      );
-    } finally {
-      outline.dispose();
     }
   });
 });

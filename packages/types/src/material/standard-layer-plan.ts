@@ -24,7 +24,7 @@ export interface StandardLayerPlanEntry {
  * `deriveStandardLayerPlan`; texture axes are optional supplements and do not
  * make an otherwise complete layer incomplete.
  */
-export const STANDARD_LAYER_PARAMETER_GROUPS = Object.freeze({
+export const STANDARD_LAYER_PARAMETER_GROUPS = /* @__PURE__ */ Object.freeze({
   anisotropy: ['anisotropyStrength', 'anisotropyRotation'] as const,
   iridescence: [
     'iridescence',
@@ -80,15 +80,16 @@ export function standardPhysicalTextureFields(
 }
 
 /** Scalar + texture names whose declaration selects a physical Standard layer. */
-export const STANDARD_PHYSICAL_PARAMETER_NAMES = new Set<string>([
-  ...STANDARD_LAYER_PARAMETER_GROUPS.anisotropy,
-  ...STANDARD_LAYER_PARAMETER_GROUPS.iridescence,
-  ...STANDARD_LAYER_PARAMETER_GROUPS.sheen,
-  ...STANDARD_LAYER_PARAMETER_GROUPS.clearcoat,
-  ...STANDARD_LAYER_PARAMETER_GROUPS.diffuseTransmission,
-  'clearcoatNormalScale',
-  ...STANDARD_PHYSICAL_TEXTURE_FIELDS,
-]);
+export const STANDARD_PHYSICAL_PARAMETER_NAMES = /* @__PURE__ */ (() =>
+  new Set<string>([
+    ...STANDARD_LAYER_PARAMETER_GROUPS.anisotropy,
+    ...STANDARD_LAYER_PARAMETER_GROUPS.iridescence,
+    ...STANDARD_LAYER_PARAMETER_GROUPS.sheen,
+    ...STANDARD_LAYER_PARAMETER_GROUPS.clearcoat,
+    ...STANDARD_LAYER_PARAMETER_GROUPS.diffuseTransmission,
+    'clearcoatNormalScale',
+    ...STANDARD_PHYSICAL_TEXTURE_FIELDS,
+  ]))();
 
 /** Existing transmission owner fields; they are not a physical layer. */
 export const STANDARD_TRANSMISSION_PARAMETER_NAMES = new Set<string>([
@@ -122,7 +123,7 @@ export class MaterialPhysicalContractError extends Error {
   }
 }
 
-const LAYER_PARAMETERS: readonly StandardLayerPlanEntry[] = [
+const LAYER_PARAMETERS: readonly StandardLayerPlanEntry[] = /* @__PURE__ */ (() => [
   { name: 'anisotropy', parameters: STANDARD_LAYER_PARAMETER_GROUPS.anisotropy },
   { name: 'iridescence', parameters: STANDARD_LAYER_PARAMETER_GROUPS.iridescence },
   { name: 'sheen', parameters: STANDARD_LAYER_PARAMETER_GROUPS.sheen },
@@ -131,7 +132,7 @@ const LAYER_PARAMETERS: readonly StandardLayerPlanEntry[] = [
     name: 'diffuseTransmission',
     parameters: STANDARD_LAYER_PARAMETER_GROUPS.diffuseTransmission,
   },
-];
+])();
 
 function planIdentity(
   mode: StandardLayerMode,

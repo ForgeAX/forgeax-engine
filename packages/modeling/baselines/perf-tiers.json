@@ -2,12 +2,12 @@
   "schema": "forgeax-modeling-perf-tiers/1",
   "note": "Times are machine- and load-dependent; the gate compares the p90 of gateClock with the absolute tier budget, not with these numbers.",
   "gateClock": "thread-cpu",
-  "calibrationMs": 39.7,
+  "calibrationMs": 35.3,
   "host": {
-    "cpu": "AMD EPYC 9K65 192-Core Processor",
-    "cores": 32,
-    "node": "v24.22.0",
-    "loadAverage": 13.2
+    "cpu": "Apple M4 Pro",
+    "cores": 12,
+    "node": "v26.4.0",
+    "loadAverage": 13.8
   },
   "cases": [
     {
@@ -15,21 +15,21 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 0.34,
-      "p90Ms": 0.68,
-      "cpuMedianMs": 0,
-      "cpuP90Ms": 2.92,
-      "finishMedianMs": 0.23,
+      "medianMs": 0.09,
+      "p90Ms": 0.16,
+      "cpuMedianMs": 0.09,
+      "cpuP90Ms": 0.17,
+      "finishMedianMs": 0.05,
       "faces": 6,
       "triangles": 12,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.05
+          "medianMs": 0.02
         },
         {
           "op": "uv.project",
-          "medianMs": 0.04
+          "medianMs": 0.01
         }
       ]
     },
@@ -38,29 +38,29 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 0.68,
-      "p90Ms": 0.88,
-      "cpuMedianMs": 0,
-      "cpuP90Ms": 4,
-      "finishMedianMs": 0.31,
+      "medianMs": 0.14,
+      "p90Ms": 0.19,
+      "cpuMedianMs": 0.14,
+      "cpuP90Ms": 0.2,
+      "finishMedianMs": 0.06,
       "faces": 14,
       "triangles": 28,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.04
+          "medianMs": 0.01
         },
         {
           "op": "inset",
-          "medianMs": 0.1
+          "medianMs": 0.03
         },
         {
           "op": "extrude",
-          "medianMs": 0.08
+          "medianMs": 0.02
         },
         {
           "op": "uv.project",
-          "medianMs": 0.04
+          "medianMs": 0.01
         }
       ]
     },
@@ -69,25 +69,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 7.37,
-      "p90Ms": 9.59,
-      "cpuMedianMs": 7.99,
-      "cpuP90Ms": 9.4,
-      "finishMedianMs": 3.53,
+      "medianMs": 0.88,
+      "p90Ms": 1.14,
+      "cpuMedianMs": 0.88,
+      "cpuP90Ms": 1.14,
+      "finishMedianMs": 0.37,
       "faces": 384,
       "triangles": 768,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.45
+          "medianMs": 0.13
         },
         {
           "op": "twist",
-          "medianMs": 2.94
+          "medianMs": 0.34
         },
         {
           "op": "uv.project",
-          "medianMs": 0.42
+          "medianMs": 0.05
         }
       ]
     },
@@ -96,25 +96,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 2.75,
-      "p90Ms": 4,
-      "cpuMedianMs": 4,
-      "cpuP90Ms": 4,
-      "finishMedianMs": 0.98,
+      "medianMs": 0.38,
+      "p90Ms": 0.41,
+      "cpuMedianMs": 0.38,
+      "cpuP90Ms": 0.41,
+      "finishMedianMs": 0.15,
       "faces": 136,
       "triangles": 272,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.2
+          "medianMs": 0.05
         },
         {
           "op": "bend",
-          "medianMs": 0.99
+          "medianMs": 0.15
         },
         {
           "op": "uv.project",
-          "medianMs": 0.11
+          "medianMs": 0.02
         }
       ]
     },
@@ -123,25 +123,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 8.23,
-      "p90Ms": 9.81,
-      "cpuMedianMs": 8,
-      "cpuP90Ms": 11.86,
-      "finishMedianMs": 1.18,
+      "medianMs": 1.64,
+      "p90Ms": 1.83,
+      "cpuMedianMs": 1.64,
+      "cpuP90Ms": 1.84,
+      "finishMedianMs": 0.14,
       "faces": 98,
       "triangles": 252,
       "ops": [
         {
           "op": "cylinder",
-          "medianMs": 0.24
+          "medianMs": 0.02
         },
         {
           "op": "bevel",
-          "medianMs": 6.37
+          "medianMs": 1.46
         },
         {
           "op": "uv.project",
-          "medianMs": 0.17
+          "medianMs": 0.02
         }
       ]
     },
@@ -150,25 +150,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 7.27,
-      "p90Ms": 8.57,
-      "cpuMedianMs": 8,
-      "cpuP90Ms": 8,
-      "finishMedianMs": 0.79,
+      "medianMs": 2.33,
+      "p90Ms": 2.58,
+      "cpuMedianMs": 2.33,
+      "cpuP90Ms": 2.58,
+      "finishMedianMs": 0.15,
       "faces": 32,
       "triangles": 120,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.05
+          "medianMs": 0.01
         },
         {
           "op": "difference",
-          "medianMs": 6.11
+          "medianMs": 2.11
         },
         {
           "op": "uv.project",
-          "medianMs": 0.07
+          "medianMs": 0.01
         }
       ]
     },
@@ -177,25 +177,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 6.99,
-      "p90Ms": 8.43,
-      "cpuMedianMs": 7.99,
-      "cpuP90Ms": 8.29,
-      "finishMedianMs": 2.22,
+      "medianMs": 0.74,
+      "p90Ms": 0.92,
+      "cpuMedianMs": 0.74,
+      "cpuP90Ms": 0.92,
+      "finishMedianMs": 0.31,
       "faces": 384,
       "triangles": 768,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.15
+          "medianMs": 0.04
         },
         {
           "op": "subdivide",
-          "medianMs": 4.28
+          "medianMs": 0.34
         },
         {
           "op": "uv.project",
-          "medianMs": 0.24
+          "medianMs": 0.05
         }
       ]
     },
@@ -204,21 +204,21 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 1.99,
-      "p90Ms": 2.92,
-      "cpuMedianMs": 2.88,
-      "cpuP90Ms": 4,
-      "finishMedianMs": 1.24,
+      "medianMs": 0.42,
+      "p90Ms": 0.46,
+      "cpuMedianMs": 0.42,
+      "cpuP90Ms": 0.46,
+      "finishMedianMs": 0.19,
       "faces": 194,
       "triangles": 404,
       "ops": [
         {
           "op": "sweep",
-          "medianMs": 0.56
+          "medianMs": 0.2
         },
         {
           "op": "uv.project",
-          "medianMs": 0.13
+          "medianMs": 0.03
         }
       ]
     },
@@ -227,29 +227,29 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 1.28,
-      "p90Ms": 1.73,
-      "cpuMedianMs": 0,
-      "cpuP90Ms": 4,
-      "finishMedianMs": 0.83,
+      "medianMs": 0.29,
+      "p90Ms": 0.37,
+      "cpuMedianMs": 0.29,
+      "cpuP90Ms": 0.37,
+      "finishMedianMs": 0.15,
       "faces": 120,
       "triangles": 240,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.03
+          "medianMs": 0.01
         },
         {
           "op": "inset",
-          "medianMs": 0.06
+          "medianMs": 0.02
         },
         {
           "op": "array",
-          "medianMs": 0.23
+          "medianMs": 0.08
         },
         {
           "op": "uv.project",
-          "medianMs": 0.08
+          "medianMs": 0.02
         }
       ]
     },
@@ -258,1138 +258,21 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 2.19,
-      "p90Ms": 2.65,
-      "cpuMedianMs": 3.61,
-      "cpuP90Ms": 4,
-      "finishMedianMs": 1.63,
+      "medianMs": 0.36,
+      "p90Ms": 0.37,
+      "cpuMedianMs": 0.36,
+      "cpuP90Ms": 0.37,
+      "finishMedianMs": 0.26,
       "faces": 242,
       "triangles": 572,
       "ops": [
         {
           "op": "revolve",
-          "medianMs": 0.39
+          "medianMs": 0.07
         },
         {
           "op": "uv.project",
-          "medianMs": 0.16
-        }
-      ]
-    },
-    {
-      "name": "recipe hinge",
-      "tier": "runtime",
-      "budgetMs": 100,
-      "runs": 20,
-      "medianMs": 67.27,
-      "p90Ms": 92.29,
-      "cpuMedianMs": 67.21,
-      "cpuP90Ms": 87.36,
-      "finishMedianMs": 7.63,
-      "faces": 810,
-      "triangles": 1932,
-      "ops": [
-        {
-          "op": "append",
-          "medianMs": 0.34
-        },
-        {
-          "op": "append",
-          "medianMs": 0.34
-        },
-        {
-          "op": "revolve",
-          "medianMs": 0.19
-        },
-        {
-          "op": "revolve",
-          "medianMs": 0.16
-        },
-        {
-          "op": "revolve",
-          "medianMs": 0.17
-        },
-        {
-          "op": "revolve",
-          "medianMs": 0.19
-        },
-        {
-          "op": "revolve",
-          "medianMs": 0.18
-        },
-        {
-          "op": "revolve",
-          "medianMs": 0.25
-        },
-        {
-          "op": "tag",
-          "medianMs": 0.45
-        },
-        {
-          "op": "assign",
-          "medianMs": 0.12
-        },
-        {
-          "op": "assign",
-          "medianMs": 0.2
-        },
-        {
-          "op": "markSharp",
-          "medianMs": 0.68
-        },
-        {
-          "op": "tag",
-          "medianMs": 0.13
-        },
-        {
-          "op": "uv.project",
-          "medianMs": 0.48
-        }
-      ]
-    },
-    {
-      "name": "recipe gear 12",
-      "tier": "runtime",
-      "budgetMs": 100,
-      "runs": 20,
-      "medianMs": 41.91,
-      "p90Ms": 45.15,
-      "cpuMedianMs": 39.84,
-      "cpuP90Ms": 44.22,
-      "finishMedianMs": 5.35,
-      "faces": 724,
-      "triangles": 1696,
-      "ops": [
-        {
-          "op": "extrudePolygon",
-          "medianMs": 1.63
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.31
-        },
-        {
-          "op": "bevel",
-          "medianMs": 24.81
-        },
-        {
-          "op": "bevel",
-          "medianMs": 6.84
-        },
-        {
-          "op": "assign",
-          "medianMs": 0.15
-        },
-        {
-          "op": "markSharp",
-          "medianMs": 0.55
-        },
-        {
-          "op": "tag",
-          "medianMs": 0.13
-        },
-        {
-          "op": "uv.project",
-          "medianMs": 0.36
-        }
-      ]
-    },
-    {
-      "name": "recipe coil spring",
-      "tier": "runtime",
-      "budgetMs": 100,
-      "runs": 20,
-      "medianMs": 21.14,
-      "p90Ms": 22.16,
-      "cpuMedianMs": 19.91,
-      "cpuP90Ms": 23.92,
-      "finishMedianMs": 4.21,
-      "faces": 642,
-      "triangles": 1292,
-      "ops": [
-        {
-          "op": "polygon",
           "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.01
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.04
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.01
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.01
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.03
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.01
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.01
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.04
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.01
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.03
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.03
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.04
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.05
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.04
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.04
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.04
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.04
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.04
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.04
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.05
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.02
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.05
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.05
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.05
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.05
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.06
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.03
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.07
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.07
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.04
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.09
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.08
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.09
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.09
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.09
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.09
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.09
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.09
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.09
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.09
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.1
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.09
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.1
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.1
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.06
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.1
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.1
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.06
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.1
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.06
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.05
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.1
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.06
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.06
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.1
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.06
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.06
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.11
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.06
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.06
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.12
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.12
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.12
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.12
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.12
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.12
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.07
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "extrude",
-          "medianMs": 0.13
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "translate",
-          "medianMs": 0.08
-        },
-        {
-          "op": "fillHoles",
-          "medianMs": 0.17
-        },
-        {
-          "op": "assign",
-          "medianMs": 0.09
-        },
-        {
-          "op": "markSharp",
-          "medianMs": 0.38
-        },
-        {
-          "op": "tag",
-          "medianMs": 0.09
-        },
-        {
-          "op": "uv.project",
-          "medianMs": 0.3
         }
       ]
     },
@@ -1398,29 +281,29 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 21.36,
-      "p90Ms": 22.23,
-      "cpuMedianMs": 19.96,
-      "cpuP90Ms": 23.92,
-      "finishMedianMs": 8.82,
+      "medianMs": 4.3,
+      "p90Ms": 4.83,
+      "cpuMedianMs": 4.29,
+      "cpuP90Ms": 4.82,
+      "finishMedianMs": 1.29,
       "faces": 1536,
       "triangles": 2976,
       "ops": [
         {
           "op": "sphere",
-          "medianMs": 1.27
+          "medianMs": 0.25
         },
         {
           "op": "cylinder",
-          "medianMs": 0.55
+          "medianMs": 0.07
         },
         {
           "op": "shrinkwrap",
-          "medianMs": 9.49
+          "medianMs": 2.47
         },
         {
           "op": "uv.project",
-          "medianMs": 0.74
+          "medianMs": 0.16
         }
       ]
     },
@@ -1429,25 +312,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 48.79,
-      "p90Ms": 58.28,
-      "cpuMedianMs": 47.75,
-      "cpuP90Ms": 59.2,
-      "finishMedianMs": 12.41,
+      "medianMs": 13.95,
+      "p90Ms": 14.16,
+      "cpuMedianMs": 13.95,
+      "cpuP90Ms": 14.16,
+      "finishMedianMs": 1.64,
       "faces": 1920,
       "triangles": 3744,
       "ops": [
         {
           "op": "sphere",
-          "medianMs": 1.38
+          "medianMs": 0.26
         },
         {
           "op": "layer",
-          "medianMs": 34.35
+          "medianMs": 11.81
         },
         {
           "op": "uv.project",
-          "medianMs": 0.93
+          "medianMs": 0.22
         }
       ]
     },
@@ -1456,25 +339,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 11.25,
-      "p90Ms": 13.57,
-      "cpuMedianMs": 12,
-      "cpuP90Ms": 15.84,
-      "finishMedianMs": 6.6,
+      "medianMs": 1.97,
+      "p90Ms": 2.03,
+      "cpuMedianMs": 1.97,
+      "cpuP90Ms": 2.03,
+      "finishMedianMs": 0.95,
       "faces": 1152,
       "triangles": 2208,
       "ops": [
         {
           "op": "sphere",
-          "medianMs": 1.26
+          "medianMs": 0.24
         },
         {
           "op": "translate",
-          "medianMs": 2.36
+          "medianMs": 0.63
         },
         {
           "op": "uv.project",
-          "medianMs": 0.59
+          "medianMs": 0.13
         }
       ]
     },
@@ -1483,25 +366,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 11.03,
-      "p90Ms": 12.37,
-      "cpuMedianMs": 11.93,
-      "cpuP90Ms": 13.16,
-      "finishMedianMs": 2.79,
+      "medianMs": 1.75,
+      "p90Ms": 1.93,
+      "cpuMedianMs": 1.75,
+      "cpuP90Ms": 1.92,
+      "finishMedianMs": 0.44,
       "faces": 400,
       "triangles": 836,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.48
+          "medianMs": 0.13
         },
         {
           "op": "knife",
-          "medianMs": 7.12
+          "medianMs": 1.13
         },
         {
           "op": "uv.project",
-          "medianMs": 0.27
+          "medianMs": 0.05
         }
       ]
     },
@@ -1510,25 +393,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 13.01,
-      "p90Ms": 20.29,
-      "cpuMedianMs": 12,
-      "cpuP90Ms": 19.64,
-      "finishMedianMs": 7.28,
+      "medianMs": 1.9,
+      "p90Ms": 2.04,
+      "cpuMedianMs": 1.9,
+      "cpuP90Ms": 2.04,
+      "finishMedianMs": 0.82,
       "faces": 896,
       "triangles": 1728,
       "ops": [
         {
           "op": "sphere",
-          "medianMs": 0.8
+          "medianMs": 0.12
         },
         {
           "op": "extrude",
-          "medianMs": 4.58
+          "medianMs": 0.85
         },
         {
           "op": "uv.project",
-          "medianMs": 0.68
+          "medianMs": 0.1
         }
       ]
     },
@@ -1537,25 +420,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 4.63,
-      "p90Ms": 5.54,
-      "cpuMedianMs": 4,
-      "cpuP90Ms": 7.98,
-      "finishMedianMs": 2.18,
+      "medianMs": 0.89,
+      "p90Ms": 0.93,
+      "cpuMedianMs": 0.89,
+      "cpuP90Ms": 0.93,
+      "finishMedianMs": 0.36,
       "faces": 384,
       "triangles": 768,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.4
+          "medianMs": 0.12
         },
         {
           "op": "spherize",
-          "medianMs": 1.75
+          "medianMs": 0.35
         },
         {
           "op": "uv.project",
-          "medianMs": 0.2
+          "medianMs": 0.05
         }
       ]
     },
@@ -1564,137 +447,25 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 43.76,
-      "p90Ms": 52.52,
-      "cpuMedianMs": 43.36,
-      "cpuP90Ms": 50.92,
-      "finishMedianMs": 17.1,
+      "medianMs": 8.71,
+      "p90Ms": 9.2,
+      "cpuMedianMs": 8.71,
+      "cpuP90Ms": 9.18,
+      "finishMedianMs": 2.59,
       "faces": 2673,
       "triangles": 5246,
       "ops": [
         {
           "op": "sphere",
-          "medianMs": 5.07
+          "medianMs": 0.99
         },
         {
           "op": "delete",
-          "medianMs": 2.38
+          "medianMs": 0.9
         },
         {
           "op": "strands",
-          "medianMs": 17.37
-        },
-        {
-          "op": "uv.project",
-          "medianMs": 1.53
-        }
-      ]
-    },
-    {
-      "name": "strands 24 clumps on a scalp 32x16",
-      "tier": "runtime",
-      "budgetMs": 100,
-      "runs": 20,
-      "medianMs": 12.66,
-      "p90Ms": 13.93,
-      "cpuMedianMs": 11.94,
-      "cpuP90Ms": 16,
-      "finishMedianMs": 4.9,
-      "faces": 797,
-      "triangles": 1530,
-      "ops": [
-        {
-          "op": "sphere",
-          "medianMs": 0.57
-        },
-        {
-          "op": "strands",
-          "medianMs": 6.47
-        },
-        {
-          "op": "uv.project",
-          "medianMs": 0.43
-        }
-      ]
-    },
-    {
-      "name": "layer conform band of body 64x32 (F2 size)",
-      "tier": "runtime",
-      "budgetMs": 100,
-      "runs": 20,
-      "medianMs": 32.49,
-      "p90Ms": 33.51,
-      "cpuMedianMs": 31.76,
-      "cpuP90Ms": 35.69,
-      "finishMedianMs": 15.89,
-      "faces": 2752,
-      "triangles": 5376,
-      "ops": [
-        {
-          "op": "sphere",
-          "medianMs": 1.97
-        },
-        {
-          "op": "layer",
-          "medianMs": 13.08
-        },
-        {
-          "op": "uv.project",
-          "medianMs": 1.38
-        }
-      ]
-    },
-    {
-      "name": "knife project aperture on hull 64x32 (F1 size)",
-      "tier": "runtime",
-      "budgetMs": 100,
-      "runs": 20,
-      "medianMs": 39.87,
-      "p90Ms": 52.32,
-      "cpuMedianMs": 39.66,
-      "cpuP90Ms": 51.85,
-      "finishMedianMs": 12.51,
-      "faces": 2076,
-      "triangles": 4064,
-      "ops": [
-        {
-          "op": "sphere",
-          "medianMs": 2.03
-        },
-        {
-          "op": "knife",
-          "medianMs": 23.98
-        },
-        {
-          "op": "uv.project",
-          "medianMs": 1.07
-        }
-      ]
-    },
-    {
-      "name": "shell with a return flange on every edge of a creased 12x12 panel",
-      "tier": "runtime",
-      "budgetMs": 100,
-      "runs": 20,
-      "medianMs": 37.64,
-      "p90Ms": 38.74,
-      "cpuMedianMs": 37.19,
-      "cpuP90Ms": 39.88,
-      "finishMedianMs": 3.19,
-      "faces": 512,
-      "triangles": 1024,
-      "ops": [
-        {
-          "op": "plane",
-          "medianMs": 0.2
-        },
-        {
-          "op": "rotate",
-          "medianMs": 0.13
-        },
-        {
-          "op": "shell",
-          "medianMs": 33.59
+          "medianMs": 3.93
         },
         {
           "op": "uv.project",
@@ -1703,33 +474,145 @@
       ]
     },
     {
+      "name": "strands 24 clumps on a scalp 32x16",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 2.47,
+      "p90Ms": 2.71,
+      "cpuMedianMs": 2.46,
+      "cpuP90Ms": 2.7,
+      "finishMedianMs": 0.83,
+      "faces": 797,
+      "triangles": 1530,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 0.13
+        },
+        {
+          "op": "strands",
+          "medianMs": 1.4
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.09
+        }
+      ]
+    },
+    {
+      "name": "layer conform band of body 64x32 (F2 size)",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 5.21,
+      "p90Ms": 5.94,
+      "cpuMedianMs": 5.21,
+      "cpuP90Ms": 5.89,
+      "finishMedianMs": 2.15,
+      "faces": 2752,
+      "triangles": 5376,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 0.38
+        },
+        {
+          "op": "layer",
+          "medianMs": 2.4
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.26
+        }
+      ]
+    },
+    {
+      "name": "knife project aperture on hull 64x32 (F1 size)",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 6.91,
+      "p90Ms": 7.29,
+      "cpuMedianMs": 6.9,
+      "cpuP90Ms": 7.29,
+      "finishMedianMs": 1.59,
+      "faces": 2076,
+      "triangles": 4064,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 0.39
+        },
+        {
+          "op": "knife",
+          "medianMs": 4.71
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.2
+        }
+      ]
+    },
+    {
+      "name": "shell with a return flange on every edge of a creased 12x12 panel",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 11.29,
+      "p90Ms": 11.48,
+      "cpuMedianMs": 11.29,
+      "cpuP90Ms": 11.48,
+      "finishMedianMs": 0.43,
+      "faces": 512,
+      "triangles": 1024,
+      "ops": [
+        {
+          "op": "plane",
+          "medianMs": 0.04
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "shell",
+          "medianMs": 10.71
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.06
+        }
+      ]
+    },
+    {
       "name": "shell with a return flange on every edge of a creased 32x32 panel",
       "tier": "offline",
       "budgetMs": 7500,
       "runs": 3,
-      "medianMs": 235.11,
-      "p90Ms": 241.37,
-      "cpuMedianMs": 236.18,
-      "cpuP90Ms": 240.66,
-      "finishMedianMs": 16.42,
+      "medianMs": 69.07,
+      "p90Ms": 71.86,
+      "cpuMedianMs": 68.78,
+      "cpuP90Ms": 71.25,
+      "finishMedianMs": 1.96,
       "faces": 2672,
       "triangles": 5344,
       "ops": [
         {
           "op": "plane",
-          "medianMs": 0.88
+          "medianMs": 0.19
         },
         {
           "op": "rotate",
-          "medianMs": 0.68
+          "medianMs": 0.26
         },
         {
           "op": "shell",
-          "medianMs": 215.25
+          "medianMs": 65.27
         },
         {
           "op": "uv.project",
-          "medianMs": 1.33
+          "medianMs": 0.26
         }
       ]
     },
@@ -1738,25 +621,25 @@
       "tier": "offline",
       "budgetMs": 7500,
       "runs": 3,
-      "medianMs": 112.56,
-      "p90Ms": 124.92,
-      "cpuMedianMs": 108.62,
-      "cpuP90Ms": 125.94,
-      "finishMedianMs": 6.88,
+      "medianMs": 76.65,
+      "p90Ms": 86.51,
+      "cpuMedianMs": 76.59,
+      "cpuP90Ms": 86.45,
+      "finishMedianMs": 2.09,
       "faces": 414,
       "triangles": 1724,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.08
+          "medianMs": 0.03
         },
         {
           "op": "difference",
-          "medianMs": 103.08
+          "medianMs": 73.93
         },
         {
           "op": "uv.project",
-          "medianMs": 0.42
+          "medianMs": 0.1
         }
       ]
     },
@@ -1765,25 +648,25 @@
       "tier": "offline",
       "budgetMs": 7500,
       "runs": 3,
-      "medianMs": 73.3,
-      "p90Ms": 74.63,
-      "cpuMedianMs": 71.46,
-      "cpuP90Ms": 75.4,
-      "finishMedianMs": 2.42,
+      "medianMs": 32.91,
+      "p90Ms": 35.79,
+      "cpuMedianMs": 32.68,
+      "cpuP90Ms": 34.8,
+      "finishMedianMs": 0.49,
       "faces": 240,
       "triangles": 612,
       "ops": [
         {
           "op": "revolve",
-          "medianMs": 0.37
+          "medianMs": 0.07
         },
         {
           "op": "difference",
-          "medianMs": 31.39
+          "medianMs": 12.23
         },
         {
           "op": "uv.project",
-          "medianMs": 0.29
+          "medianMs": 0.05
         }
       ]
     },
@@ -1792,73 +675,73 @@
       "tier": "offline",
       "budgetMs": 7500,
       "runs": 3,
-      "medianMs": 368,
-      "p90Ms": 391.96,
-      "cpuMedianMs": 363.56,
-      "cpuP90Ms": 386.44,
-      "finishMedianMs": 10.31,
+      "medianMs": 171.31,
+      "p90Ms": 175.33,
+      "cpuMedianMs": 155.94,
+      "cpuP90Ms": 161.32,
+      "finishMedianMs": 1.79,
       "faces": 758,
       "triangles": 2540,
       "ops": [
         {
           "op": "revolve",
-          "medianMs": 0.75
+          "medianMs": 0.15
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.45
+          "medianMs": 0.6
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.37
+          "medianMs": 0.53
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.36
+          "medianMs": 0.51
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.35
+          "medianMs": 0.5
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.34
+          "medianMs": 0.5
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.36
+          "medianMs": 0.5
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.33
+          "medianMs": 0.5
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.33
+          "medianMs": 0.5
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.35
+          "medianMs": 0.49
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.38
+          "medianMs": 0.49
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.33
+          "medianMs": 0.52
         },
         {
           "op": "cleanup.planar",
-          "medianMs": 0.32
+          "medianMs": 0.51
         },
         {
           "op": "difference",
-          "medianMs": 165.1
+          "medianMs": 83.42
         },
         {
           "op": "uv.project",
-          "medianMs": 0.74
+          "medianMs": 0.15
         }
       ]
     },
@@ -1867,29 +750,29 @@
       "tier": "offline",
       "budgetMs": 7500,
       "runs": 3,
-      "medianMs": 345.15,
-      "p90Ms": 399.73,
-      "cpuMedianMs": 341.72,
-      "cpuP90Ms": 397.02,
-      "finishMedianMs": 27.31,
+      "medianMs": 88.14,
+      "p90Ms": 102.88,
+      "cpuMedianMs": 87.84,
+      "cpuP90Ms": 89.85,
+      "finishMedianMs": 3.23,
       "faces": 4523,
       "triangles": 8988,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.1
+          "medianMs": 0.06
         },
         {
           "op": "sphere",
-          "medianMs": 0.5
+          "medianMs": 0.26
         },
         {
           "op": "voxel.union",
-          "medianMs": 315.5
+          "medianMs": 83.75
         },
         {
           "op": "uv.project",
-          "medianMs": 2.33
+          "medianMs": 0.47
         }
       ]
     },
@@ -1898,25 +781,25 @@
       "tier": "offline",
       "budgetMs": 7500,
       "runs": 3,
-      "medianMs": 255.75,
-      "p90Ms": 316.14,
-      "cpuMedianMs": 254.04,
-      "cpuP90Ms": 312.52,
-      "finishMedianMs": 8.57,
+      "medianMs": 104.06,
+      "p90Ms": 130.3,
+      "cpuMedianMs": 103.67,
+      "cpuP90Ms": 130.14,
+      "finishMedianMs": 2.12,
       "faces": 2904,
       "triangles": 2904,
       "ops": [
         {
           "op": "sphere",
-          "medianMs": 2.16
+          "medianMs": 0.26
         },
         {
           "op": "remesh",
-          "medianMs": 243.76
+          "medianMs": 101.27
         },
         {
           "op": "uv.project",
-          "medianMs": 1.2
+          "medianMs": 0.42
         }
       ]
     },
@@ -1925,25 +808,25 @@
       "tier": "offline",
       "budgetMs": 7500,
       "runs": 3,
-      "medianMs": 292.88,
-      "p90Ms": 349.34,
-      "cpuMedianMs": 288.72,
-      "cpuP90Ms": 344.42,
-      "finishMedianMs": 9.9,
+      "medianMs": 65.52,
+      "p90Ms": 90.03,
+      "cpuMedianMs": 65.53,
+      "cpuP90Ms": 89.98,
+      "finishMedianMs": 1.83,
       "faces": 1728,
       "triangles": 3456,
       "ops": [
         {
           "op": "box",
-          "medianMs": 0.26
+          "medianMs": 0.08
         },
         {
           "op": "subdivide",
-          "medianMs": 16.95
+          "medianMs": 1.73
         },
         {
           "op": "uv.auto",
-          "medianMs": 261.19
+          "medianMs": 61.89
         }
       ]
     },
@@ -1952,17 +835,17 @@
       "tier": "offline",
       "budgetMs": 7500,
       "runs": 3,
-      "medianMs": 339.54,
-      "p90Ms": 381.62,
-      "cpuMedianMs": 339.38,
-      "cpuP90Ms": 378.82,
-      "finishMedianMs": 3.48,
+      "medianMs": 25.09,
+      "p90Ms": 46.93,
+      "cpuMedianMs": 25.06,
+      "cpuP90Ms": 46.91,
+      "finishMedianMs": 0.47,
       "faces": 348,
       "triangles": 688,
       "ops": [
         {
           "op": "surface",
-          "medianMs": 335.39
+          "medianMs": 24.46
         }
       ]
     },
@@ -1971,33 +854,33 @@
       "tier": "runtime",
       "budgetMs": 100,
       "runs": 20,
-      "medianMs": 22.5,
-      "p90Ms": 23.49,
-      "cpuMedianMs": 23.79,
-      "cpuP90Ms": 24.6,
-      "finishMedianMs": 6.95,
+      "medianMs": 2.58,
+      "p90Ms": 2.71,
+      "cpuMedianMs": 2.58,
+      "cpuP90Ms": 2.72,
+      "finishMedianMs": 1.25,
       "faces": 1280,
       "triangles": 2560,
       "ops": [
         {
           "op": "plane",
-          "medianMs": 0.31
+          "medianMs": 0.05
         },
         {
           "op": "rotate",
-          "medianMs": 0.17
+          "medianMs": 0.06
         },
         {
           "op": "supportLoops",
-          "medianMs": 0.51
+          "medianMs": 0.14
         },
         {
           "op": "subdivide",
-          "medianMs": 13.62
+          "medianMs": 0.91
         },
         {
           "op": "uv.project",
-          "medianMs": 0.6
+          "medianMs": 0.14
         }
       ]
     }

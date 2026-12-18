@@ -112,8 +112,6 @@ function exhaustiveSwitchOnRenderCode(
     case 'lens-effects-invalid-parameter':
     case 'lens-flare-invalid-parameter':
     case 'light-shafts-invalid-parameter':
-    case 'barrel-distortion-invalid-parameter':
-    case 'outline-invalid-parameter':
       return code;
     case 'owner-stage-failed':
       return code;
@@ -203,8 +201,6 @@ function exhaustiveSwitchOnRenderCode(
     case 'volume-invalid-parameters':
       return code;
     case 'camera-view-invalid':
-      return code;
-    case 'stereo-camera-invalid':
       return code;
     default: {
       const exhaustive: never = code;
@@ -627,25 +623,11 @@ function narrowRenderError(err: Exclude<RenderError, { code: MaterialDomainMisma
       void err.detail.minimum;
       void err.detail.maximum;
       break;
-    case 'barrel-distortion-invalid-parameter':
-      void err.detail.field;
-      void err.detail.value;
-      void err.detail.expected;
-      break;
-    case 'outline-invalid-parameter':
-      void err.detail.field;
-      void err.detail.value;
-      void err.expected;
-      break;
     case 'sun-cardinality':
       void err.detail.field;
       void err.detail.value;
       break;
     case 'camera-view-invalid':
-      void err.detail.field;
-      void err.detail.value;
-      break;
-    case 'stereo-camera-invalid':
       void err.detail.field;
       void err.detail.value;
       break;

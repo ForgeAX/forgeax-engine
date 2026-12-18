@@ -190,9 +190,6 @@ export function snapshotCollider(data: ColliderData): ColliderSnapshot {
  * carries both the on/off switch and the value: `autoStepMaxHeight === 0`
  * disables auto-step, `snapToGroundDist === 0` disables snap-to-ground.
  *
- * 2D and 3D reuse this same component (plan-strategy D-9): every field is a
- * dimension-agnostic scalar, so no separate 2D component is needed.
- *
  * | Field | Type | Default | Purpose |
  * |:--|:--|:--|:--|
  * | `offset` | `f32` | `0.01` | Skin thickness, prevents penetration |
@@ -213,31 +210,7 @@ export const CharacterController = defineComponent('CharacterController', {
   grounded: { type: 'bool', default: false, transient: true },
 });
 
-/**
- * Tuning and engine-written state of `stepCharacterMotor`. Spawn it beside
- * `CharacterController` on the kinematic character entity.
- *
- * | Field | Type | Default | Description |
- * |:--|:--|:--|:--|
- * | `gravity` | `f32` | `9.81` | Downward acceleration (m/s^2) |
- * | `jumpSpeed` | `f32` | `5` | Upward speed given by a jump (m/s) |
- * | `coyoteSeconds` | `f32` | `0.1` | How long after leaving ground a jump is still accepted (0 = off) |
- * | `verticalVelocity` | `f32` | `0` | Engine-written: current vertical speed (m/s) |
- * | `airSeconds` | `f32` | `0` | Engine-written: time since ground was lost; a jump spends the window |
- * | `velocityX/Y/Z` | `f32` | `0` | Engine-written: velocity the last step resolved to (m/s) |
- */
-export const CharacterMotor = defineComponent('CharacterMotor', {
-  gravity: { type: 'f32', default: 9.81 },
-  jumpSpeed: { type: 'f32', default: 5 },
-  coyoteSeconds: { type: 'f32', default: 0.1 },
-  verticalVelocity: { type: 'f32', default: 0, transient: true },
-  airSeconds: { type: 'f32', default: 0, transient: true },
-  velocityX: { type: 'f32', default: 0, transient: true },
-  velocityY: { type: 'f32', default: 0, transient: true },
-  velocityZ: { type: 'f32', default: 0, transient: true },
-});
-
-/** Read-side row of {@link CharacterController}; both Rapier adapters apply the same tuning. */
+/** Read-side row of {@link CharacterController}. */
 export type CharacterControllerData = ShapeOf<SchemaOf<typeof CharacterController>>;
 
 export function readCharacterController(
@@ -293,7 +266,6 @@ export type DeformableData = ShapeOf<SchemaOf<typeof Deformable>>;
 const PHYSICS_COMPONENTS: readonly Component[] = [
   TransformInterpolation,
   CharacterController,
-  CharacterMotor,
   Collider,
   CollidingEntities,
   Deformable,

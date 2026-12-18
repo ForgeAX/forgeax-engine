@@ -229,17 +229,6 @@ Display and cube rays retain atmospheric scattering up to a planet intersection.
 Ground reflection belongs to `atmosphere_multiple_scattering_texel`; the display
 background adds no Lambertian planet surface. Keep the default ground albedo
 independent of authored terrain materials and Skylight tint.
-## Water terminal continuity
-
-`water_transition_continuity` consumes WaterMesh v8 `WCN1` numeric support from
-actual paired coverage. Vertex lookup and fragment triangle interpolation use
-original unit-grid coordinates, before horizontal displacement. Full support
-selects the target mean plane and unmasked target Gerstner phase/current and
-previous clocks; source depth/flow remain source-owned. Outside support the
-existing deformation is unchanged. Intermediate normals use the actual
-rendered triangle derivative, evaluated uniformly before selection. There is no
-per-fragment polygon/ring-distance loop and no extra inter-stage location.
-See the [Water policy and limitations](../water/README.md#optional-terminal-surface-continuity).
 
 The bounded plain storage-forward publication domain admits `LEAN_LIGHTING`
 independently of `DIRECTIONAL_SHADOW_SIMPLE`. Lean lighting excludes only modifiers
@@ -622,7 +611,8 @@ as before.
 
 | Function | Stage | Contract |
 |:--|:--|:--|
-| `deform_vertex(input : SurfaceVertexInput) -> SurfaceVertex` | Vertex | Runs once per vertex on the authored object-space vertex, after morph targets and before texture displacement and skinning. Its position and normal are used by the color, depth, shadow and velocity entries alike. The eight UV sets it returns are what `evaluate_surface` reads as `uv0`..`uv7`, so a set the material does not sample carries two vertex-computed values to the fragment stage. Start from `surfaceVertex(input)`. |
+| `deform_vertex(input : SurfaceVertexInput) -> SurfaceVertex` | Vertex | Runs once per vertex on the authored object-space vertex, after morph targets and before texture displacement and skinning. Its position and normal are used by the color, depth, shadow and velocity entries alike. The eight UV sets it returns are what `evaluate_surface` reads as `uv0`..`uv7`, so a set the material does not sample carries two vertex-computed values to the fragment stage. Start from `surfaceVertex(input)`. When `deform_vertex` depends on `input.frameTime` and no `deform_vertex_previous` is declared, motion-writing passes automatically evaluate it a second time at the preceding submitted sample's time. |
+| `deform_vertex_previous(input : SurfaceVertexInput) -> vec3<f32>` | Vertex (motion passes only) | Optional companion to `deform_vertex` for stateful deformation driven by prior-frame material state or a cheaper position-only previous evaluation. Receives the authored object-space vertex with `input.frameTime` set to the preceding submitted sample's time and returns the preceding object-space position. Skipped on shadow, depth-only, forward-only and coverage-only passes. |
 | `finish_surface(input : SurfaceInput, surface : SurfaceData, lighting : SurfaceLighting) -> vec3<f32>` | Fragment | Returns the color the pass writes, before fog and output encoding. `lighting.color` is what the engine would have written; the direct and indirect, diffuse and specular terms and the emission are the parts it was summed from, ahead of any physical layer. |
 
 ```wgsl
@@ -640,7 +630,8 @@ fn finish_surface(input : SurfaceInput, surface : SurfaceData, lighting : Surfac
 
 | Consequence | Rule |
 |:--|:--|
-| `deform_vertex` | The material gives up the position-only depth and shadow streams and the proof that its vertices stay inside the mesh bounds (`positionBounds: 'standard-surface'`). It keeps the depth prepass, whose entry runs the same function. Its velocity is that of the object: the hook's own motion writes none. Where the hook animates, raise `SurfaceData.reactive` so temporal antialiasing keeps less history there instead of trailing. |
+| `deform_vertex` | The material gives up the position-only depth and shadow streams and the proof that its vertices stay inside the mesh bounds (`positionBounds: 'standard-surface'`). It keeps the depth prepass, whose entry runs the same function. Pure time-dependent deformation automatically writes vertex motion vectors by evaluating `deform_vertex` at the preceding submitted frame's time on motion-writing passes only; stateful deformation supplies `deform_vertex_previous` instead. Static `deform_vertex` (no `frameTime`, no `deform_vertex_previous`) pays no previous-frame evaluation. |
+| `deform_vertex_previous` | Requires `deform_vertex` on a Standard Surface. Rejected on single-layer medium/water models or without `deform_vertex`. |
 | `finish_surface` | Forward passes only. A deferred resolve lights every material with one program, so a finishing Surface declares no deferred pass; the compiler rejects one that does. |
 | Both | Standard Surfaces only; the single-layer medium and water models keep their own contracts. A wrong signature is `material-surface-abi-mismatch`. |
 
@@ -851,8 +842,7 @@ and checks mode and terrain-layer independence.
 
 The real WebGL regression inspects the GLSL actually submitted to the driver,
 checks both providers numerically, and rejects reintroduced shader arrays or
-texture bindings on the default path. Simulator performance and delivery evidence
-are in the platform verification report.
+texture bindings on the default path.
 
 ## MaterialAsset and shader route
 
@@ -1118,7 +1108,6 @@ a binding-contract change so runtime and shader layouts agree.
 
 - [`@forgeax/engine-types` MaterialAsset](../types/README.md#materialasset-route)
 - [`@forgeax/engine-pack` cook contract](../pack/README.md#materialasset-cook-contract)
-- `MaterialAsset migration`
 
 ## Surface authoring checklist
 
@@ -1281,9 +1270,6 @@ explicit null events, including finite mapped/smoothed normals across the geomet
 hemisphere. Surface admission validates values; BSDF value/PDF own directional
 hemisphere clipping. Existing Standard energy conventions remain unchanged.
 
-The shader delivery audit
-records publication, variant and memory evidence for the public Engine package.
-
 ## Direct material parameter regions
 
 A producer receipt records the actual aligned parameter region. A direct program
@@ -1424,3 +1410,38 @@ unused references, and shares immutable bindings and entry reads. Owned JSON kee
 selected reflection validation lazy; a malformed selected ABI still fails before
 use. The runtime can read existing `5.0.0` publications. Build-time shared/prepared
 inputs must match the current producer version and rebuild obsolete publications.
+
+## Cluster LOD selection controls and limits
+
+Default Cluster LOD frames retain the V2 `motionHistoryMode: 'cut-signature'` and
+`cpuSelectionMode: 'full-cpu-cut'` paths so `counterSource: 'cpu-estimate'`, exact
+submitted-triangle accounting and whole-instance cut invalidation remain unchanged
+without eager proxy table construction at `registerAsset`.
+
+Opt-in `motionHistoryMode: 'rigid-transform'` and `cpuSelectionMode: 'tier-proxy'`
+(which lazily builds its spatial-error proxy table on first use) are experimental
+controls rather than default production guarantees:
+
+- Conservative `tier-proxy` estimates can promote capacity tiers and increase peak
+  dynamic buffer bytes on complex multi-prototype scenes without a confirmed
+  whole-frame interval improvement.
+- If a `tier-proxy` underestimate causes a GPU-only single-slot overflow while the
+  CPU pre-pass still reports `overflow: false`, the Hardware Raster fallback draw
+  forces `motionValid = false`, whereas Visibility Buffer temporal invalidation
+  only observes CPU `cutChangedObjectIds`. Pixel-level velocity and temporal
+  ghosting readback for this opt-in path remains unverified; rely on the V2
+  default when full temporal invalidation is required.
+- Default GPU cluster emission remains `gpuTraversalMode: 'flat'`. Opt-in
+  `gpuTraversalMode: 'hierarchy-frustum'` lazily uploads the spatial BVH and
+  compact 16-byte visible-cluster records (keeping `<= 8` storage buffers per
+  compute stage and full DAG group decisions for T04 parity). On current
+  workloads it reduces emitted triangles via cluster frustum culling without a
+  confirmed whole-frame speedup while adding dynamic visible-record bytes, so
+  `'flat'` remains the default. Two-pass Reverse-Z HZB cluster occlusion
+  (`buildClusterLodHzbCullWgsl` / `buildClusterLodHzbRetestWgsl`) and direct
+  vertex-pulling (`buildClusterLodDirectPullWgsl`) are standalone experimental
+  kernels verified in Dawn harnesses rather than wired into the default
+  `StandardRenderer` frame graph.
+- Opt-in on-demand streaming residency (`ClusterLodStreamingResidencyManager` in `@forgeax/engine-shader/kernel-srp`, binary `FXCR` Root Pack / `FXCP` Detail Page codecs in `@forgeax/engine-pack`, and `ClusterLodStreamingScenePublisher` / `ClusterLodStreamingScheduler` in `@forgeax/engine-render-kernel`) imposes zero overhead when unused. Assets start strictly from Root Pack `R`, expand replacement groups atomically only after every required detail page passes decode, real GPU transfer submission, and monotonic token-guarded fence completion, reject duplicate/stale-generation/stale-fence/mismatched-page arrivals without leaking physical slots, keep failed root admissions or publications transactional (preserving the prior generation/version for clean retry), defer GPU mesh and slot reclamation until `onFrameCompleted`, enforce hard GPU budget & per-frame upload caps across scoped `gpuLedger`/`cpuLedger` accounting (roots, directories, active/retiring meshes and slots, in-flight staging, bounded CPU download/decode queues), and restore Root Packs first on device recovery.
+- Optional detail-page compression (`FXCP` v2: `'quantized-pos'` and `'quantized-pos-oct-normal'`) quantizes all vertices on one shared asset-level power-of-two integer grid (validated strictly within signed `int32` coordinate and `uint16` per-page delta bounds, falling back the entire asset uniformly to `'uncompressed'` when unquantizable) so cross-page and root-to-detail seams decode with zero cracks while preserving hard-edge normals, UVs, and mirrored-UV tangent handedness (`w = +-1`).
+- Standalone multi-view GPU page-request compute kernel (`buildClusterLodStreamingRequestWgsl` / `decodeGpuStreamingPageRequests` in `@forgeax/engine-shader/kernel-srp`) is verified on Dawn GPU and bridged to `ClusterLodStreamingScheduler.stepFrame({ gpuRequests })`; default non-streaming `StandardRenderer` paths do not allocate or dispatch it.

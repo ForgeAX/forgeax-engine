@@ -84,6 +84,21 @@ function measurePixelDelta(
   };
 }
 
+function writeDiffVisuals(
+  heatmap: Uint8ClampedArray | undefined,
+  noise: Uint8ClampedArray | undefined,
+  offset: number,
+  sample: { ar: number; ag: number; ab: number; maxPx: number },
+  isDiff: boolean,
+): void {
+  if (heatmap !== undefined) {
+    writeHeatmapPixel(heatmap, offset, sample.ar, sample.ag, sample.ab, sample.maxPx, isDiff);
+  }
+  if (noise !== undefined) {
+    writeNoisePixel(noise, offset, sample.maxPx);
+  }
+}
+
 export function compareRgba(
   a: Uint8Array | Uint8ClampedArray,
   b: Uint8Array | Uint8ClampedArray,
@@ -95,6 +110,7 @@ export function compareRgba(
   const totalPixels = Math.max(1, width * height);
   const len = Math.min(a.length, b.length, totalPixels * 4);
   const heatmap = buildHeatmap ? new Uint8ClampedArray(totalPixels * 4) : undefined;
+  const noise = buildHeatmap ? new Uint8ClampedArray(totalPixels * 4) : undefined;
   const gridCols = 8;
   const gridRows = 8;
   const tileDiffs = new Uint32Array(gridCols * gridRows);
@@ -102,6 +118,8 @@ export function compareRgba(
   const tileMax = new Uint16Array(gridCols * gridRows);
 
   let diffPixels = 0;
+  let exactPixels = 0;
+  let closePixels = 0;
   let maxChannelDelta = 0;
   let sumDelta = 0;
   let sqErrSum = 0;
@@ -110,24 +128,25 @@ export function compareRgba(
     const i = px * 4;
     if (i + 3 >= len) break;
     const sample = measurePixelDelta(a, b, i);
-    if (sample.maxPx > maxChannelDelta) maxChannelDelta = sample.maxPx;
+    maxChannelDelta = Math.max(maxChannelDelta, sample.maxPx);
+    exactPixels += sample.maxPx === 0 ? 1 : 0;
+    closePixels += sample.maxPx <= 4 ? 1 : 0;
     sumDelta += sample.meanDelta;
     sqErrSum += sample.sqErr;
 
     const tileIdx = computeTileIndex(px, width, height, gridCols, gridRows);
     tileCounts[tileIdx] = (tileCounts[tileIdx] ?? 0) + 1;
-    if (sample.maxPx > (tileMax[tileIdx] ?? 0)) tileMax[tileIdx] = sample.maxPx;
+    tileMax[tileIdx] = Math.max(tileMax[tileIdx] ?? 0, sample.maxPx);
 
     const isDiff = sample.maxPx > channelThreshold;
     if (isDiff) {
       diffPixels += 1;
       tileDiffs[tileIdx] = (tileDiffs[tileIdx] ?? 0) + 1;
     }
-    if (heatmap !== undefined) {
-      writeHeatmapPixel(heatmap, i, sample.ar, sample.ag, sample.ab, sample.maxPx, isDiff);
-    }
+    writeDiffVisuals(heatmap, noise, i, sample, isDiff);
   }
 
+  const meanAbsDelta = sumDelta / totalPixels;
   const mse = sqErrSum / totalPixels;
   const rmse = Math.sqrt(mse);
   const psnrDb = mse <= 1e-6 ? 99.99 : round2(20 * Math.log10(255 / rmse));
@@ -139,12 +158,16 @@ export function compareRgba(
     totalPixels,
     diffPixels,
     diffPercent: Number(((diffPixels / totalPixels) * 100).toFixed(3)),
+    exactMatchPercent: Number(((exactPixels / totalPixels) * 100).toFixed(2)),
+    closeMatchPercent: Number(((closePixels / totalPixels) * 100).toFixed(2)),
+    similarityPercent: Number((Math.max(0, 1 - meanAbsDelta / 255) * 100).toFixed(2)),
     maxChannelDelta,
-    meanAbsDelta: Number((sumDelta / totalPixels).toFixed(3)),
+    meanAbsDelta: Number(meanAbsDelta.toFixed(3)),
     rmse: round2(rmse),
     psnrDb,
     hotspots,
     ...(heatmap !== undefined ? { heatmapRgba: heatmap } : {}),
+    ...(noise !== undefined ? { noiseRgba: noise } : {}),
   };
 }
 
@@ -201,6 +224,41 @@ function writeHeatmapPixel(
   out[offset] = intensity;
   out[offset + 1] = maxDelta > 64 ? 48 : 196;
   out[offset + 2] = maxDelta > 64 ? 96 : 64;
+  out[offset + 3] = 255;
+}
+
+function writeNoisePixel(out: Uint8ClampedArray, offset: number, maxDelta: number): void {
+  if (maxDelta === 0) {
+    out[offset] = 7;
+    out[offset + 1] = 11;
+    out[offset + 2] = 18;
+    out[offset + 3] = 255;
+    return;
+  }
+  if (maxDelta <= 4) {
+    out[offset] = 34;
+    out[offset + 1] = 211;
+    out[offset + 2] = 238;
+    out[offset + 3] = 255;
+    return;
+  }
+  if (maxDelta <= 24) {
+    out[offset] = 250;
+    out[offset + 1] = 204;
+    out[offset + 2] = 21;
+    out[offset + 3] = 255;
+    return;
+  }
+  if (maxDelta <= 80) {
+    out[offset] = 251;
+    out[offset + 1] = 146;
+    out[offset + 2] = 60;
+    out[offset + 3] = 255;
+    return;
+  }
+  out[offset] = 244;
+  out[offset + 1] = 63;
+  out[offset + 2] = 94;
   out[offset + 3] = 255;
 }
 
@@ -309,7 +367,7 @@ export function scanHitMatrix(
     for (let x = Math.floor(step / 2); x < width; x += step) {
       totalProbes += 1;
       const brTarget = describeElementTarget(browserDoc.elementFromPoint(x, y));
-      const blTarget = describeElementTarget(blitzUi.elementFromPoint(x, y));
+      const blTarget = describeElementTarget(blitzUi.document.elementFromPoint(x, y));
       if (brTarget !== blTarget) {
         diffs.push({ x, y, browserTarget: brTarget, blitzTarget: blTarget });
       }

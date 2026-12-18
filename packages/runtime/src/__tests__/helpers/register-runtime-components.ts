@@ -18,12 +18,6 @@ import {
   Visibility,
 } from '@forgeax/engine-render';
 import {
-  SpriteAnimation,
-  SpriteInstances,
-  SpriteRegionOverride,
-  Tilemap,
-} from '@forgeax/engine-render/authoring';
-import {
   ChildOf,
   Children,
   GlobalTransform,
@@ -51,10 +45,6 @@ const RUNTIME_COMPONENTS: readonly Component[] = [
   SkyboxBackground,
   SortKey,
   SpotLight,
-  SpriteAnimation,
-  SpriteInstances,
-  SpriteRegionOverride,
-  Tilemap,
   Transform,
   GlobalTransform,
   VideoPlayer,

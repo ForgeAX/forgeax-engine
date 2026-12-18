@@ -148,25 +148,24 @@ describe('performance tiers (decision 2026-10-22)', () => {
     expect(overBudget(timing(260), loadScale(40, 60))).toBe(true);
   });
 
-  it('rejects hinge rebuild work beyond the maximum scaled budget and accepts the normal hinge', {
+  it('rejects rebuild work beyond the maximum scaled budget and accepts the normal case', {
     timeout: 120000,
   }, () => {
     const committed = JSON.parse(readFileSync(REPORT, 'utf8')) as { calibrationMs?: number };
     const reference = committed.calibrationMs ?? 0;
-    const hinge = PERF_CASES.find((c) => c.name === 'recipe hinge') as PerfCase;
-    const normal = measure(hinge, reference);
+    const target = PERF_CASES.find((c) => c.tier === 'runtime' && c.name !== 'box') as PerfCase;
+    const normal = measure(target, reference);
     expect(overBudget(normal.timing, normal.scale)).toBe(false);
     const maximumBudgetMs = normal.timing.budgetMs * LOAD_SCALE_CAP;
     const slowed: PerfCase = {
-      ...hinge,
+      ...target,
       build: () => {
-        // A fast host can legitimately finish two hinges inside the real budget.
         const start = gateTimeMs();
         do {
-          const result = hinge.build().finish({ key: 'perf' });
+          const result = target.build().finish({ key: 'perf' });
           if (!result.ok) throw new Error(result.error.message);
         } while (gateTimeMs() - start <= maximumBudgetMs);
-        return hinge.build();
+        return target.build();
       },
     };
     const slow = measure(slowed, reference);

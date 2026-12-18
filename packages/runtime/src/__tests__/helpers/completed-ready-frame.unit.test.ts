@@ -1,7 +1,7 @@
 import type { FrameReceipt } from '@forgeax/engine-render';
+import { RendererContractFailureError } from '@forgeax/engine-render-kernel';
 import { err, ok } from '@forgeax/engine-types';
 import { afterEach, expect, it, vi } from 'vitest';
-import { RendererContractFailureError } from '../../../../render/src/errors/render';
 import { completedReadyFrame } from './completed-ready-frame';
 
 afterEach(() => vi.useRealTimers());

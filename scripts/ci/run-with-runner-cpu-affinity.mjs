@@ -309,18 +309,22 @@ export function constrainRunnerGpuThreads(
     read = (path) => readFileSync(path, 'utf8'),
     list = (path) => readdirSync(path),
     bind = (tid, cpus) => {
-      try {
-        execFileSync('taskset', ['--pid', '--cpu-list', cpus, String(tid)], {
-          stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: 1000,
-        });
-      } catch (error) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-          read(`/proc/${tid}/status`);
-        } catch (missing) {
-          if (missing.code === 'ENOENT') error.code = 'ESRCH';
+          execFileSync('taskset', ['--pid', '--cpu-list', cpus, String(tid)], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 10_000,
+          });
+          return;
+        } catch (error) {
+          try {
+            read(`/proc/${tid}/status`);
+          } catch (missing) {
+            if (missing.code === 'ENOENT') error.code = 'ESRCH';
+          }
+          if (error.code === 'ETIMEDOUT' && attempt === 0) continue;
+          throw error;
         }
-        throw error;
       }
     },
   } = {},

@@ -18,7 +18,7 @@ export interface NativePhysicsWorldConfig {
 
 export interface NativePhysicsCapabilities {
   readonly backend: 'native-rust' | 'wasm-rapier';
-  readonly dim: 2 | 3;
+  readonly dim: 3;
   readonly arch?: string;
   readonly os?: string;
   readonly simdEnabled: boolean;

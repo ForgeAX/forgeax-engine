@@ -117,12 +117,16 @@ export interface PixelDiffStats {
   readonly totalPixels: number;
   readonly diffPixels: number;
   readonly diffPercent: number;
+  readonly exactMatchPercent?: number;
+  readonly closeMatchPercent?: number;
+  readonly similarityPercent?: number;
   readonly maxChannelDelta: number;
   readonly meanAbsDelta: number;
   readonly rmse: number;
   readonly psnrDb: number;
   readonly hotspots: readonly PixelHotspot[];
   readonly heatmapRgba?: Uint8ClampedArray;
+  readonly noiseRgba?: Uint8ClampedArray;
 }
 
 export interface FrameTimingStats {
@@ -159,6 +163,12 @@ export interface PaintProfileSnapshot {
   readonly paintAttempts: number | null;
 }
 
+export interface AtlasDefectTarget {
+  readonly pageId: string;
+  readonly specimenId: string;
+  readonly expectedUnsupported?: boolean;
+}
+
 export interface CaseRunReport {
   readonly caseId: string;
   readonly title: string;
@@ -183,6 +193,8 @@ export interface CaseRunReport {
   readonly blitzParityDiff: PixelDiffStats | null;
   readonly pixelSanity: PixelSanityReport | null;
   readonly blitzPixels: Uint8Array | null;
+  readonly browserPixels?: Uint8ClampedArray | null;
+  readonly atlasTarget?: AtlasDefectTarget;
 }
 
 export interface ProfileAnomaly {
@@ -226,6 +238,7 @@ export interface RadarDefect {
   readonly severity: Severity;
   readonly summary: string;
   readonly detail: string;
+  readonly atlasTarget?: AtlasDefectTarget;
 }
 
 export interface ExtraFontAsset {

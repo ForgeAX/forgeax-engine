@@ -13,8 +13,8 @@ import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
 import type { AssetRegistry, CatalogSource } from '@forgeax/engine-assets-runtime';
 import type { AudioBackend } from '@forgeax/engine-audio';
 import type { TimePolicy, World } from '@forgeax/engine-ecs';
-import type { ActionConfig, InputBackend } from '@forgeax/engine-input';
-import type { PhysicsWorld, PhysicsWorld2D } from '@forgeax/engine-physics';
+import type { InputBackend } from '@forgeax/engine-input';
+import type { PhysicsWorld } from '@forgeax/engine-physics';
 import type { Platform } from '@forgeax/engine-platform';
 import type { Context, Plugin, PluginPrograms } from '@forgeax/engine-plugin';
 import type { Profiler } from '@forgeax/engine-profiler';
@@ -42,7 +42,7 @@ import type {
 } from '@forgeax/engine-types';
 import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 
-import type { AssetRuntimeAssemblyError } from './asset-runtime-catalog';
+import type { AssetDecoderSelectionMode, AssetRuntimeAssemblyError } from './asset-runtime-core';
 import type { AppError, AppErrorCode } from './errors';
 import type { ExecutionControl, ExecutionOptions } from './execution';
 import type {
@@ -120,6 +120,13 @@ export interface AppAssembleArgs {
   readonly assetCatalog?: CatalogSource;
   /** Explicit owner decoder contributions; no app-side decoder discovery is performed. */
   readonly assetDecoders?: readonly AssetDecoderContributionRef[];
+  /**
+   * `'extend'` (default) prepends default 3D decoders before `assetDecoders`.
+   * `'explicit'` installs only `assetDecoders ?? []` without pulling default optional domains.
+   */
+  readonly assetDecoderMode?: AssetDecoderSelectionMode;
+  /** Asset kinds that must be decodable before replacing a live catalog publication. */
+  readonly requiredAssetDecoderKinds?: readonly string[];
   /** Program definitions owned by this realm's existing asset provider. */
   readonly pluginPrograms?: PluginPrograms;
   /** Opt-in producer; construct realm-bound hosts/imports inside an execution bootstrap when used. */
@@ -196,6 +203,18 @@ export interface CreateAppOptions extends InputAttachOptions {
   readonly assetCatalog?: CatalogSource;
   /** Explicit owner decoder contributions; no app-side decoder discovery is performed. */
   readonly assetDecoders?: readonly AssetDecoderContributionRef[];
+  /**
+   * `'extend'` (default) prepends default 3D decoders before `assetDecoders`.
+   * `'explicit'` installs only `assetDecoders ?? []` without pulling default optional domains.
+   */
+  readonly assetDecoderMode?: AssetDecoderSelectionMode;
+  /** Asset kinds that must be decodable before replacing a live catalog publication. */
+  readonly requiredAssetDecoderKinds?: readonly string[];
+  /**
+   * Composition preset for canvas-form App creation: `'full'` (default 3D preset)
+   * or `'core'` (minimal core without animation/audio presets).
+   */
+  readonly profile?: 'full' | 'core';
   /** Program definitions owned by this realm's existing asset provider. */
   readonly pluginPrograms?: PluginPrograms;
   /** Opt-in producer; construct realm-bound hosts/imports inside an execution bootstrap when used. */
@@ -277,19 +296,6 @@ export interface CreateAppOptions extends InputAttachOptions {
   readonly gpuDeviceObserver?: RendererOptions['gpuDeviceObserver'];
   /** Fixture seam for deterministic device failure tests; see `RendererOptions`. */
   readonly deviceFaults?: RendererOptions['deviceFaults'];
-  /**
-   * Action mapping configuration (M1: action semantic abstraction layer).
-   *
-   * Declares named actions (e.g. 'jump', 'moveRight') bound to raw input sources
-   * (key, mouseButton, gamepadButton, gamepadAxis). The engine derives per-frame
-   * action states via `deriveActionStates()` and exposes them via
-   * `snap.action(name).isPressed()`. Duplicate action names follow last-wins
-   * semantics (D-8).
-   *
-   * This is canvas-form only. Assemble-form hosts and Pack game plugins call
-   * `installInputMap(world, map)`.
-   */
-  readonly inputMap?: readonly ActionConfig[] | undefined;
   /** Source-realm admission, sampled after update; UI-only preserves pending scene edits. */
   readonly sceneAdmission?: () => SceneAdmission;
   /** Explicit profiler capability shared by the host and renderer. */
@@ -375,7 +381,7 @@ export interface App {
    * resolves ONLY after the WASM module is loaded, so this field is
    * populated immediately when createApp returns (AC-06: no timing gap).
    */
-  readonly physics?: PhysicsWorld | PhysicsWorld2D | undefined;
+  readonly physics?: PhysicsWorld | undefined;
   /**
    * Immediate-mode debug-draw overlay instance (feat-20260615 debug-draw M5).
    *

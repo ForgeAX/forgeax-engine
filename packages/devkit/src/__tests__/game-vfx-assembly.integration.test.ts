@@ -76,7 +76,7 @@ it.each([
     nativePlanning: true,
     retainedResources: true,
     renderPipelineCapacity: 3,
-    target: 'tauri',
+    target: 'browser',
   },
   ...(['declarations', 'retained', 'unknown'] as const).map((mode) => ({
     name: `resource admission ${mode}`,
@@ -146,7 +146,7 @@ it.each([
     nativePlanning: false,
     retainedResources: true,
     renderPipelineCapacity: 3,
-    target: 'tauri',
+    target: 'browser',
   },
 ] as const)('assembles the same generated VFX selections in source and Render realms: $name', async ({
   search,
@@ -306,9 +306,8 @@ it.each([
     expect(data.vfxRetainedResources).toBe(retainedResources);
     const source = await bootstrap(structuredClone(data));
     const renderer = await bootstrap(structuredClone(data));
-    const cache = target === 'tauri' ? { channel: 'fixture-storage' } : undefined;
-    expect(source.runtimePacks.cache).toEqual(cache);
-    expect(renderer.runtimePacks.cache).toEqual(cache);
+    expect(source.runtimePacks.cache).toBeUndefined();
+    expect(renderer.runtimePacks.cache).toBeUndefined();
     expect(source.features[0].viewGraph).toBe(isolateViewGraph ? 'transient' : undefined);
     expect(renderer.features[0].viewGraph).toBe(source.features[0].viewGraph);
     expect(capturedOptions).toHaveLength(2);

@@ -1,0 +1,195 @@
+import { PIPELINE_WGSL_ASSETS } from './shader-deps.js';
+// Shared WGSL building blocks for Waves B, C, and D core shaders:
+// - Reverse-Z 3-typed-array shadows (CSM 2d-array, Spot 2d-array, gated Point cube-array)
+//   with signed view-space Z cascade selection (`DTL-P0-6`) and GLES 4-tap `textureLoad` compare.
+// - Authoritative Heitz 64x64 LTC RectArea lighting (`lighting-rect-area.wgsl`) with hardware
+//   filtering and `!float16Filterable` manual bilinear `textureLoad` fallback (`E-P0-5`, `CAP-P0-7`).
+// - Inline Stachowiak 2015 glossy Planar Reflection (`planar-reflection.wgsl`, `P1-5`).
+// - Infinite Reverse-Z safe depth linearizer, per-pixel solar transmittance, and `surfaceMipBias`.
+
+import { DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL, PLANAR_REFLECTION_WGSL } from './shader-deps.js';
+
+/** Bit 13 of `ViewUniform.view_flags.x`: external `addOpaqueFogPasses` owns opaque fog (zero double-fogging). */
+export const KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG = 8192;
+
+/** Bit 14 of `ViewUniform.view_flags.x`: apply per-pixel solar transmittance on primary directional sun. */
+export const KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE = 16384;
+
+/** Bit 0 of `ViewUniform.subsurface_profile_meta.w`: Lumen RC translucency GI volume bound at `t_ssao_mask`. */
+export const KERNEL_VIEW_LUMEN_TRANSLUCENCY_GI_BIT = 1;
+
+/** Bit 1 of `ViewUniform.subsurface_profile_meta.w`: Lumen HZB + post-Lumen color bound for transparent inline SSR. */
+export const KERNEL_VIEW_LUMEN_TRANSLUCENCY_SSR_BIT = 2;
+
+/** Float index of `ViewUniform.view_flags.z` carrying optional `surfaceMipBias` (0.0 when unset). */
+export const KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET = 182;
+
+/** Samples the 256x128 (8x4 Z-slices of 32x32) camera-centered +/-24m Lumen translucency GI volume from `t_ssao_mask`. */
+export const KERNEL_LUMEN_TRANSLUCENCY_GI_WGSL: string =
+  PIPELINE_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-gi'];
+
+/** Zero-returning stub used when `forwardExtras` (`t_ssao_mask`) is unavailable. */
+export const KERNEL_LUMEN_TRANSLUCENCY_GI_DISABLED_WGSL: string =
+  PIPELINE_WGSL_ASSETS['lighting/ltc-planar/lumen-translucency-gi-disabled'];
+
+const PLANAR_STRUCT_END = PLANAR_REFLECTION_WGSL.indexOf('const PLANAR_GLOSSY_MAX_TAPS');
+if (PLANAR_STRUCT_END < 0) {
+  throw new Error('PLANAR_REFLECTION_WGSL missing PLANAR_GLOSSY_MAX_TAPS anchor');
+}
+
+/** Canonical 112-byte `PlanarReflectionUniform` WGSL struct from `packages/shader/src/planar-reflection.wgsl`. */
+export const KERNEL_PLANAR_REFLECTION_STRUCT_WGSL = PLANAR_REFLECTION_WGSL.slice(
+  0,
+  PLANAR_STRUCT_END,
+).trim();
+
+/**
+ * Authoritative `samplePlanarGlossy` + `samplePlanarReflection` WGSL functions from
+ * `packages/shader/src/planar-reflection.wgsl` (struct stripped so bindings can declare it once).
+ */
+export const KERNEL_PLANAR_REFLECTION_FUNCS_WGSL =
+  PLANAR_REFLECTION_WGSL.slice(PLANAR_STRUCT_END).trim();
+
+/** Infinite Reverse-Z safe depth linearizer (`DTL-P0-6`): `near / max(d + (1 - d) * (near / far), 1e-7)`. */
+export const KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL =
+  PIPELINE_WGSL_ASSETS['lighting/ltc-planar/reverse-z-linear-depth'];
+
+/** Material 2D texture sampling helper honoring `View.surfaceMipBias` (`DTL-P0-5`). */
+export const KERNEL_SAMPLE_MATERIAL_BIASED_WGSL =
+  PIPELINE_WGSL_ASSETS['lighting/ltc-planar/sample-material-biased'];
+
+/**
+ * Authoritative Heitz LTC geometric core (`packages/shader/src/lighting-rect-area.wgsl:42-136`).
+ * Preserves the kernel RectArea corner winding (`+half_w - half_h`, `-half_w - half_h`,
+ * `-half_w + half_h`, `+half_w + half_h`) shared by Three.js (`direct-camera-env.ts`) and ECS
+ * (`ecs-extract.ts`), with optional two-sided hemisphere flip.
+ */
+export const KERNEL_LTC_CORE_WGSL = PIPELINE_WGSL_ASSETS['lighting/ltc-planar/ltc-core'];
+
+export interface KernelLtcRectAreaOptions {
+  readonly manualBilinear?: boolean | undefined;
+  readonly samplerIdent: string;
+  readonly lambertTex?: string | undefined;
+  readonly ggxTex?: string | undefined;
+}
+
+/**
+ * Generates authoritative 64x64 Heitz LTC RectArea evaluation WGSL (`eval_rect_area_ltc_standard`
+ * and `eval_rect_area_ltc_diffuse`), supporting both hardware filtering and `!float16Filterable`
+ * manual bilinear `textureLoad` sampling (`LTC_MANUAL_BILINEAR`).
+ */
+export function kernelLtcRectAreaWgsl(options: KernelLtcRectAreaOptions): string {
+  const lambertTex = options.lambertTex ?? 't_ltc_lambert';
+  const ggxTex = options.ggxTex ?? 't_ltc_ggx';
+  const sampleHelper =
+    options.manualBilinear === true
+      ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/sample-helper-sample-ltc-lut-2d']
+      : PIPELINE_WGSL_ASSETS['lighting/ltc-planar/sample-helper-ltc'].replaceAll(
+          '__FX_TPL_0__',
+          String(options.samplerIdent),
+        );
+  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/sample-helper-eval-rect-area-ltc-diffuse']
+    .replaceAll('__FX_TPL_0__', String(sampleHelper))
+    .replaceAll('__FX_TPL_1__', String(lambertTex))
+    .replaceAll('__FX_TPL_2__', String(ggxTex));
+}
+
+/**
+ * Generates per-pixel atmospheric solar transmittance (`kernel_eval_solar_transmittance`)
+ * evaluated on the primary directional sun light even when opaque fog is owned externally.
+ */
+export function kernelSolarTransmittanceWgsl(
+  viewUniform: string,
+  fnName = 'kernel_eval_solar_transmittance',
+): string {
+  const pvtExpr =
+    viewUniform === 'u_view'
+      ? `select(vec3<f32>(0.0), ${viewUniform}.translated_world_origin.xyz, ${viewUniform}.subsurface_profile_meta.z != 0u)`
+      : `${viewUniform}.translated_world_origin.xyz`;
+  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/pvt-expr']
+    .replaceAll('__FX_TPL_0__', String(fnName))
+    .replaceAll('__FX_TPL_1__', String(fnName))
+    .replaceAll('__FX_TPL_2__', String(viewUniform))
+    .replaceAll('__FX_TPL_3__', String(viewUniform))
+    .replaceAll('__FX_TPL_4__', String(viewUniform))
+    .replaceAll('__FX_TPL_5__', String(pvtExpr))
+    .replaceAll('__FX_TPL_6__', String(fnName))
+    .replaceAll('__FX_TPL_7__', String(fnName))
+    .replaceAll('__FX_TPL_8__', String(viewUniform))
+    .replaceAll('__FX_TPL_9__', String(viewUniform))
+    .replaceAll('__FX_TPL_10__', String(viewUniform))
+    .replaceAll('__FX_TPL_11__', String(viewUniform))
+    .replaceAll('__FX_TPL_12__', String(viewUniform))
+    .replaceAll('__FX_TPL_13__', String(viewUniform))
+    .replaceAll('__FX_TPL_14__', String(viewUniform))
+    .replaceAll('__FX_TPL_15__', String(viewUniform))
+    .replaceAll('__FX_TPL_16__', String(viewUniform))
+    .replaceAll('__FX_TPL_17__', String(viewUniform));
+}
+
+/**
+ * WebGL2 / GLES-safe 4-tap `textureLoad` bilinear depth compare on `texture_depth_2d_array`,
+ * matching `packages/shader/src/shadow-pcf.wgsl:63-83` for Reverse-Z (`depthRef > stored`).
+ */
+export const KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL =
+  PIPELINE_WGSL_ASSETS['lighting/ltc-planar/shadow-manual-compare-2-d-array'];
+
+export interface KernelReverseZTypedShadowOptions {
+  readonly compare: 'textureSampleCompareLevel' | 'textureSampleCompare';
+  readonly pointShadow: boolean;
+  readonly manualCompare2dArray?: boolean | undefined;
+}
+
+/**
+ * Authoritative Reverse-Z 3-typed-array shadow receiver WGSL (`t_shadow_csm: texture_depth_2d_array`,
+ * `t_shadow_spot: texture_depth_2d_array`, gated `t_shadow_point: texture_depth_cube_array`) with:
+ * - Signed view-space Z (`-viewZ`) cascade selection (`pick_cascade_layer`, `DTL-P0-6`)
+ * - Positive Reverse-Z receiver bias (`depthRef = proj.z + max(normalBias * (1 - nDotL), depthBias)`)
+ * - `CompareFunction::Greater` hardware comparison and Reverse-Z PCSS/Vogel/Soft/Projected PCF.
+ */
+export function kernelReverseZTypedShadowWgsl(options: KernelReverseZTypedShadowOptions): string {
+  const { compare, pointShadow, manualCompare2dArray = false } = options;
+  const compare2dArrayExpr = manualCompare2dArray
+    ? 'shadow_sample_compare_2d_array_manual(shadow_map, uv, layer, depth_ref)'
+    : `${compare}(shadow_map, s_shadow, uv, layer, depth_ref)`;
+  const pointShadowWgsl = pointShadow
+    ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/point-shadow-sample-shadow-cube-vogel']
+        .replaceAll('__FX_TPL_0__', String(compare))
+        .replaceAll('__FX_TPL_1__', String(compare))
+    : PIPELINE_WGSL_ASSETS['lighting/ltc-planar/point-shadow-sample-point-shadow-pcf'];
+  const rawCsmHelpers =
+    compare === 'textureSampleCompareLevel'
+      ? PIPELINE_WGSL_ASSETS['lighting/ltc-planar/raw-csm-helpers']
+      : '';
+  const dirSampleBody =
+    compare === 'textureSampleCompareLevel'
+      ? PIPELINE_WGSL_ASSETS[
+          'lighting/ltc-planar/dir-sample-body-compare-texture-sample-compare-level'
+        ]
+      : PIPELINE_WGSL_ASSETS['lighting/ltc-planar/dir-sample-compare'];
+
+  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/dir-sample-body-lighting-channels-match']
+    .replaceAll('__FX_TPL_0__', String(DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL))
+    .replaceAll(
+      '__FX_TPL_1__',
+      String(manualCompare2dArray ? KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL : ''),
+    )
+    .replaceAll('__FX_TPL_2__', String(compare2dArrayExpr))
+    .replaceAll('__FX_TPL_3__', String(rawCsmHelpers))
+    .replaceAll('__FX_TPL_4__', String(dirSampleBody))
+    .replaceAll('__FX_TPL_5__', String(pointShadowWgsl));
+}
+
+/**
+ * WebGL2 / GLES-safe Reverse-Z 2-typed-array shadow receiver for `uniformPbrShader`
+ * (`t_shadow_csm: texture_depth_2d_array` + `t_shadow_spot: texture_depth_2d_array`):
+ * - Uses 4-tap `textureLoad` manual depth compare (`shadow-pcf.wgsl:63-83`)
+ * - Selects CSM cascades by signed view-space Z (`-viewZ`, `DTL-P0-6`)
+ * - Positive Reverse-Z receiver bias + Reverse-Z PCSS blocker search.
+ */
+export function kernelUniformFallbackReverseZShadowWgsl(): string {
+  return PIPELINE_WGSL_ASSETS['lighting/ltc-planar/fb-calc-receiver-plane-gradient'].replaceAll(
+    '__FX_TPL_0__',
+    String(KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL),
+  );
+}

@@ -74,13 +74,22 @@ describe('live generation isolation imports', () => {
     expect(() => project(sceneWater.replace('waterMaterialFamilySlots', 'waterPlugin'))).toThrow();
   });
 
-  it('admits authored timers and tweens while rejecting their systems', () => {
+  it('rejects retired timer, tween, orbitPosition and CharacterMotor imports', () => {
     const timed = source('@forgeax/engine/scene').replace(
       "import { model, sel } from '@forgeax/engine/scene';",
-      "import { Timer, TimerFinish, Tween, TweenEase } from '@forgeax/engine/scene';",
+      "import { Timer, Tween } from '@forgeax/engine/scene';",
     );
-    expect(() => project(timed)).not.toThrow();
-    expect(() => project(timed.replace('TweenEase', 'AdvanceTimers'))).toThrow();
+    expect(() => project(timed)).toThrow();
+    const orbit = source('@forgeax/engine/scene').replace(
+      "import { model, sel } from '@forgeax/engine/scene';",
+      "import { orbitPosition, Transform } from '@forgeax/engine/scene';",
+    );
+    expect(() => project(orbit)).toThrow();
+    const motor = source('@forgeax/engine/physics').replace(
+      "import { model, sel } from '@forgeax/engine/physics';",
+      "import { CharacterMotor } from '@forgeax/engine/physics';",
+    );
+    expect(() => project(motor)).toThrow();
   });
 
   it('admits the pointer-target marker while rejecting its plugin', () => {
@@ -92,15 +101,6 @@ describe('live generation isolation imports', () => {
       expect(() => project(text)).not.toThrow();
       expect(() => project(text.replace('Pickable', 'pointerTargetsPlugin'))).toThrow();
     }
-  });
-
-  it('admits the pure camera placement function while rejecting scene runtime helpers', () => {
-    const placed = source('@forgeax/engine/scene').replace(
-      "import { model, sel } from '@forgeax/engine/scene';",
-      "import { orbitPosition, Transform } from '@forgeax/engine/scene';",
-    );
-    expect(() => project(placed)).not.toThrow();
-    expect(() => project(placed.replace('orbitPosition', 'stepOrbitFollow'))).toThrow();
   });
 
   it('keeps rejecting packages outside the pure generation surface', () => {

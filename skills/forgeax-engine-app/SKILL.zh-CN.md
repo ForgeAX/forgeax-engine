@@ -88,6 +88,8 @@ const report = result.value.execution.report();
 | 无 WebGPU adapter | 保持 auto，支持的 Worker WebGL2 仍可用；report.capabilities.workerWebGpu 看准入，report.render.capabilities.backendKind 看实际后端。 |
 | Shared numeric kernels | kernels:auto，提供 COOP/COEP，检查真实 kernelDispatch。 |
 | Host-only bootstrap | engine:false，依赖 policy 保持 auto/false。 |
+| 选择渲染后端（仅启动期） | 配置 `rendering.renderBackend: 'auto' \| 'webgpu' \| 'webgl2'` 或浏览器地址附加 `?forgeax-render-backend=webgpu\|webgl2\|auto`，切换需重载页面。 |
+| 统计真实渲染 FPS | 在浏览器前端通过 `@forgeax/engine/app` 的 `subscribeBrowserFrameCompleted` 订阅并计数 `event.presentation === 'ready'`；勿在 ECS `Update` 中统计渲染 FPS（双 Worker 模式下渲染过载时逻辑仍会继续步进）。 |
 | 不可变 native local carrier | engine:false 时传同 graph localBootstrap 保留 decoder/component 身份，bootstrap 仍为 Worker URL，见 [execution contract](../../packages/app/README.md#worker-execution)。 |
 | Kernel 部分写入 | app.execution.rebuild()，改用新 World 身份。 |
 | 固定呈现帧率，如30 | app.execution.setFrameRateLimit(30)，null 移除；仍基于 display callback 准入，World time 不变。 |
@@ -100,7 +102,7 @@ kernel workers 接 eligible shared numeric span，与 render placement 独立。
 
 ## 无 GPU 的 CPU 诊断 stub
 
-createApp(canvas,{gpuStub:profile}) 在 main capability probe 前装 App 的 WebGPU stub，转发到 Engine/Render Worker，均在 Renderer 前安装。Worker WebGPU 计为可用，使拓扑与 GPU host 一致。generated host 把 ?forgeax-gpu-stub=1 映射到 DEFAULT_WEBGPU_STUB_PROFILE。仅用于 CPU attribution，见测量参考。
+createApp(canvas,{gpuStub:profile}) 在 main capability probe 前装 App 的 WebGPU stub，转发到 Engine/Render Worker，均在 Renderer 前安装。Worker WebGPU 计为可用，使拓扑与 GPU host 一致。generated host 把 ?forgeax-gpu-stub=1 映射到 DEFAULT_WEBGPU_STUB_PROFILE。仅用于 CPU attribution，见 [WebGPU stub](../../packages/app/README.md#webgpu-stub) 与[性能技能](../forgeax-engine-performance/SKILL.zh-CN.md)。
 
 ## 可选 CPU profiling
 
@@ -123,7 +125,7 @@ profiler.phaseCatalog 提供 App/Render owner 关系；离线用 validateProfile
 
 ## 加载时间线
 
-默认以可忽略成本记录，无需附加。在任意 realm 从 @forgeax/engine/app 调 markLoadTimeline('home-ready')/('map-ready') 标记里程碑，await collectLoadTimeline() 或 globalThis.__forgeaxLoadTimeline.collect() 汇总所有 realm。record kinds/limits 见性能测量。
+默认以可忽略成本记录，无需附加。在任意 realm 从 @forgeax/engine/app 调 markLoadTimeline('home-ready')/('map-ready') 标记里程碑，await collectLoadTimeline() 或 globalThis.__forgeaxLoadTimeline.collect() 汇总所有 realm。record kinds/limits 见 [Load progress](../../packages/app/README.md#load-progress) 与[性能技能](../forgeax-engine-performance/SKILL.zh-CN.md)。
 
 ## Render 拥有的证据边界
 

@@ -7,7 +7,7 @@ scene and the kernel. Forgeax owns GPU submission, resource lifetime and RHI cap
 renderer. Shader programs are cooked at build time, except GLSL `ShaderPass`
 fragments, which are translated on first use.
 
-Start with the package design and maintenance guide for ownership, field synchronization, proposed direct ECS access and the evidence for a compatibility claim. The [package design map](#package-design-map) below links directly to this revision's code. The earlier compatibility review records version-specific measurements and physical texture recipes.
+The [package design map](#package-design-map) below links directly to this revision's code for ownership, field synchronization, and supported compatibility boundaries.
 WebGL backends are outside the target. The supported Three post-processing
 addon sequence is described below. The 118 public CPU addon subpaths share
 the facade's original constructor family and import no native renderer or cooked
@@ -144,13 +144,12 @@ non-null targets.
 | When changing | Start in this package | Behavior to preserve |
 |:--|:--|:--|
 | r187 exports, declarations, loaders and CPU addons | [Public facade](src/index.ts), [CPU exports](src/cpu.ts), [bundled Three sources](tsup.config.ts), [API inventory](scripts/audit-api.mjs) | Imports must resolve to the same constructor family. A name or type match establishes API availability. Native consumption needs a behavioral check. |
-| Rendering a Three scene | [Renderer](src/renderer.ts), [WebGL-named entry](src/webgl-renderer.ts), [kernel host](src/direct/direct-renderer-host.ts) | Both renderer names drive one RenderKernel host. No ECS World or entity mirror sits between the Three scene and the kernel. |
-| Attaching a Three scene to a shared kernel renderer | [Scene source](src/direct/direct-scene-source.ts), [transform binding](src/direct/transform-binding.ts) | The host owns simulation and submission. Only explicitly bound objects synchronize, in one direction. |
-| Scene walk, culling and draw order | [Scene sink](src/direct/direct-scene-sink.ts), [frustum culling](src/direct/direct-frustum-cull.ts), [transparent order](src/direct/direct-transparent-sort.ts) | The walk writes changed rows as binary scene deltas. Culling follows `Frustum.intersectsObject()`. |
-| Geometry, materials, textures and GPU lifetime | [Geometry](src/direct/direct-geometry-packing.ts), [materials](src/direct/direct-material-packing.ts), [textures](src/direct/direct-texture-packing.ts), [asset cache](src/direct/direct-asset-cache.ts) | Each packer is the one authority for its payload. The cache owns GPU resource lifetime. |
-| TSL materials | [Node surface](src/direct/direct-node-surface.ts) | TSL roots compile to WGSL for the kernel's standard scene renderer. |
-| Post-processing and composer | [Render pipeline](src/direct/direct-render-pipeline.ts), [TSL post compiler](src/direct/direct-tsl-post-compiler.ts), [Composer](src/addons/postprocessing/EffectComposer.ts) | Preserve pass order and the point where a result becomes visible to later consumers. |
-| Environment capture | [Cube capture](src/direct/direct-cube-capture.ts), [PMREM and CubeCamera entry](src/webgl-environment.ts) | Six faces are captured into one HDR target and filtered natively. |
+| Rendering a Three scene | [Renderer](src/renderer.ts), [WebGL-named entry](src/webgl-renderer.ts), [thin renderer facade](src/facade/thin-renderer-facade.ts) | Both renderer names drive one RenderKernel host. No ECS World or entity mirror sits between the Three scene and the kernel. |
+| Scene walk, culling and draw order | [Thin scene sync](src/scene/thin-scene-sync.ts), [retained scene sync](../render-kernel/src/retained-scene-sync.ts), [scene-sync primitives](../render-kernel/src/scene-sync-primitives.ts) | The walk writes changed rows as binary scene deltas and binds dynamic transforms to the kernel slab. |
+| Geometry, materials, textures and GPU lifetime | [Thin asset bridge](src/assets/thin-asset-bridge.ts), [retained asset bridge](../render-kernel/src/retained-asset-bridge.ts), [asset primitives](../render-kernel/src/asset-primitives.ts) | Self-describing packing primitives own payload conversion while the retained asset bridge owns GPU resource lifetime. |
+| TSL materials | [WGSL node builder](src/tsl/forgeax-wgsl-node-builder.ts), [disk cache version](src/tsl/disk-cache.ts), [WGSL surface primitives](../render-kernel/src/wgsl-surface-primitives.ts) | TSL roots compile to 4-BGL WGSL for the kernel standard scene renderer. |
+| Post-processing | [PostProcessing](src/post-processing.ts), [TSL post feature adapter](src/tsl/post-feature-adapter.ts), [output effects](src/output-effects.ts) | Preserve pass order and the point where a result becomes visible to later consumers. |
+| Environment capture | [Target pool primitives](../render-kernel/src/target-pool-primitives.ts), [PMREM and CubeCamera entry](src/webgl-environment.ts) | Six faces are captured into one HDR target and filtered natively. |
 
 **Hierarchy and transforms.** Scene consumes finite authored local TRS and preserves the source hierarchy with `ChildOf`. Scene derives `Children` and composes `GlobalTransform`, including affine world transforms inherited from non-uniformly scaled parents. The same pass writes back to the Three matrix cache. Rounded source quaternions are accepted as authored.
 
@@ -341,109 +340,9 @@ runtime light edits.
 > raises a compatibility error. A uniform contribution can use the additive
 > ambient input alongside an environment.
 
-## Three addon post-processing
+## Post-processing
 
-The `addons/postprocessing/` subpaths support an `EffectComposer(renderer)`
-display sequence of `RenderPass`, optional `GTAOPass`, optional
-`UnrealBloomPass`, any number of fullscreen passes, and `OutputPass`, which
-may itself be followed by fullscreen passes. Pass `enabled` settings control their
-native graph work. The renderer owns scene MSAA, AO, HDR Bloom, and output
-encoding. Parameters map to the native filter and composition methods.
-The adapter multiplies r187 `UnrealBloomPass.strength` by nine at submission so
-the native HDR composite applies the same gain to the filtered levels.
-
-The GTAOPass adapter requests Standard GTAO with internal geometry inputs.
-Deferred uses GTAO and Forward uses Standard SSAO. Radius and intensity map
-to the active Standard method, and AO contributes to indirect lighting.
-The active renderer supplies the display size and GPU outputs.
-
-### Fullscreen passes
-
-A fullscreen pass is an r187 `ShaderPass` with its original GLSL, or a
-`ThreeFullscreenPass` with a cooked program. They run in composer order: after
-AO and Bloom on linear HDR color when placed before `OutputPass`, and on the
-display-encoded image when placed after it.
-
-```ts
-import { ShaderPass } from '@forgeax/engine/three/addons/postprocessing/ShaderPass.js';
-
-composer.addPass(new RenderPass(scene, camera));
-composer.addPass(new OutputPass());
-composer.addPass(new ShaderPass({ uniforms, vertexShader, fragmentShader })); // unchanged WebGL source
-```
-
-A `ShaderPass` is compiled to WGSL when first used. This package assembles the
-program exactly as r187 `WebGLProgram` does (its precision and compatibility
-prefix, the material's defines, the built-in uniforms and attributes,
-`#include <chunk>` resolution and marked loop unrolling) and hands that GLSL ES
-3.00 source to the shader compiler's WebGL dialect, the compiler Physical
-materials already load on demand. The compiler, not this package, parses the
-source and resolves its uniforms, samplers and varyings; the uniform layout
-written each frame is the one its reflection reports.
-
-The pass joins the chain once its program and pipeline exist, as any native
-effect does; frames keep presenting until then. A program follows its
-material's `version`: set `material.needsUpdate` after editing shader source.
-A source the compiler rejects throws from `composer.render()` with its
-diagnostic and line.
-
-| ShaderPass input | Contract |
-| :-- | :-- |
-| Fragment | The pass's GLSL as written, for `ShaderMaterial` or `RawShaderMaterial`, GLSL ES 1.00 or 3.00. |
-| Vertex | Compiled to learn the varyings it writes, then replaced by the native fullscreen triangle. The fragment may read one `vec2` varying, which receives the fullscreen coordinate. |
-| Coordinates | That coordinate, `gl_FragCoord` and lookups of the input all use GLSL's bottom-left origin. |
-| Input | One sampler named by `textureID` (default `tDiffuse`), bound to the preceding pass. A function it is passed to reads it the same way. |
-| Uniforms | Scalars, `bool`, vectors, matrices, structs and arrays of them, read from `pass.uniforms` every frame. The built-in fragment uniforms hold r187's fullscreen camera. |
-| Conformance | Every program in r187 `examples/jsm/shaders` compiles untouched, checked by `glsl-program.test.ts`; its `KNOWN_GAPS` names the exception (functions called through a prototype). |
-
-A cooked pass imports `ThreeFullscreenPass` from `@forgeax/engine/three`,
-registers its `ThreeFullscreenProgram` in the renderer's
-`forgeax.fullscreenPrograms` option, and is constructed with a `ShaderMaterial`
-and that same program.
-
-| Input | Contract |
-| :-- | :-- |
-| Program | Build-produced WGSL with `vs_main` and `fs_main`. Group 1 binds the preceding linear HDR texture at binding 0, its sampler at binding 1, and uniform bytes at binding 2. |
-| Material | Float and float-vector uniforms by name, with depth testing, depth writes, and transparency disabled. The publication declares uniform widths and word offsets. |
-| Execution | The graph writes a distinct HDR target. Disabled passes publish no draw. Final output uses the existing tone and color-space transform. |
-
-### Passes that draw for themselves
-
-A `Pass` subclass that is none of the above runs as written: the composer
-gives it r187's `writeBuffer` and `readBuffer`, linear HDR targets it owns,
-and calls `render(renderer, writeBuffer, readBuffer, deltaTime, maskActive)`
-in order, swapping the buffers after a pass with `needsSwap`. Each
-`renderer.render` inside it, including a `FullScreenQuad` with a GLSL
-`ShaderMaterial`, is an ordinary ordered target submission. The passes after
-the last such pass are the effects of the native frame that presents the result.
-
-```ts
-class SceneMSAAPass extends Pass { // multisample the scene, resolve once into the chain
-  rt = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, samples: 4 });
-  fsq = new FullScreenQuad(new THREE.ShaderMaterial({ uniforms: { t: { value: this.rt.texture } }, vertexShader, fragmentShader }));
-  setSize(w, h) { this.rt.setSize(w, h); }
-  render(r, writeBuffer) {
-    r.setRenderTarget(this.rt); r.clear(); r.render(scene, camera);
-    r.setRenderTarget(writeBuffer); this.fsq.render(r);
-  }
-}
-composer.addPass(new SceneMSAAPass());
-composer.addPass(new UnrealBloomPass(size, 0.2, 0.7, 1.1));
-composer.addPass(new OutputPass());
-```
-
-| Chain | Contract |
-| :-- | :-- |
-| `RenderPass` first, native passes after | One native frame, as before. |
-| Any pass that draws for itself | Runs for real; with `WebGPURenderer` its target writes need a warmed renderer, with `WebGLRenderer` an unprepared frame is skipped. |
-| `GTAOPass` after such a pass | Draws for itself too, as r187's own program: its normal and depth render of the scene into a target with a `depthTexture`, its occlusion and denoise, and its multiply over what the lead pass drew. An application's wrapper around `render` runs. Directly after a `RenderPass` it stays native ambient occlusion. |
-| Passes in an order the native frame lacks | A fullscreen pass ahead of Bloom, a `ShaderPass` sampling textures besides its input, a `RenderPass` with an override material or clear settings: these and every pass before them draw for themselves, and the rest stay native. |
-| `composer.renderToScreen = false` | Every pass runs as r187 runs it; the result is `composer.readBuffer`. |
-| A render target passed to the constructor | r187's first buffer; its clone is the second. |
-| Other r187 passes | `@forgeax/engine/three/addons/postprocessing/<Pass>.js` publishes r187's own passes. Film, DotScreen, Glitch, Halftone, RenderPixelated, Texture, Clear, Save, Bloom, LUT, FXAA, SSAO, SAO, SSR, Outline and Bokeh run as written under a Dawn gate; Afterimage and SMAA create DOM images and run under a browser gate. Their pixels are r187's own programs and are not compared. |
-
-> [!NOTE]
-> `MaskPass` needs WebGL's stencil state and is rejected.
+Use Three.js `PostProcessing` / `RenderPipeline` with TSL nodes (`pass(scene, camera)` + `bloom(...)` / `ao(...)` / custom TSL stages). Legacy WebGL `EffectComposer` and `addons/postprocessing/*` wrappers have been retired.
 
 ## Mesh ShaderMaterial
 
@@ -842,31 +741,6 @@ camera changes on the default ordering path. First use and source replacement
 still use view admission. Geometry and material edits continue to be observed.
 The native renderer consumes the source `frustumCulled` setting in both draw lanes.
 
-## Share a native World
-
-`createThreeSceneSource(renderer, { namespace })` attaches a Three scene to an existing
-`KernelStandardSceneRenderer` as its own scene source, beside the native World's
-`EcsSceneSource`. Both draw in one frame: one shadow atlas, one opaque pass, one
-transparent order and one present. No ECS entity mirrors a Three object.
-
-```ts
-const three = THREE.createThreeSceneSource(renderer, { namespace: 'three' }).unwrap();
-// Each frame, after the host's own simulation:
-three.sync(scene, { camera }).unwrap();
-// The host submits the frame through its renderer.
-// Later: releases this source's partition; the renderer and the World remain.
-three.dispose();
-```
-
-The host owns the frame loop and submission. `sync` writes the scene into this
-source's partition and never submits or presents. Three lights stay out of the
-kernel scene unless `publishLights` is true. `extractCamera(camera, options)` and
-`extractFog(scene)` return the kernel inputs for a host that draws through the Three
-camera, and `compatibilityReport()` lists what the direct path did not translate.
-A Three-led host does the reverse: `WebGPURenderer.getKernelSceneRenderer()` returns
-the renderer to attach an `EcsSceneSource` to. Both directions are accepted by
-[the unified scene source test](src/__tests__/unified-scene-source.dawn.test.ts).
-
 ## Pending textures and shadows
 
 `TextureLoader.load()` returns immediately. Rendering continues while its image
@@ -938,28 +812,6 @@ The API inventory reports names and TypeScript admission, including unsupported
 native-dependent surfaces. It is not a compatibility percentage. Its full-surface
 `--check` remains deliberately red while those interfaces are missing.
 
-### Pace a host-owned display loop
-
-Wrap the display draw when the host owns its own animation loop. The wrapper
-defaults to two in-flight display receipts and accepts `maxFramesInFlight` as
-a positive integer override.
-
-```ts
-import { paceThreeDisplayFrames } from '@forgeax/engine/three';
-
-const drawDisplay = paceThreeDisplayFrames(renderer, () => renderer.render(scene, camera));
-// Call once per host tick after updating the scene.
-drawDisplay();
-```
-
-Use one wrapper per display loop and submit at most one display frame in each
-synchronous callback. The wrapper also accepts an `EffectComposer.render()`
-callback. It skips saturated ticks and returns whether a new ready display
-frame was submitted. This return value describes admission and readiness.
-Completion and errors are available through the renderer's existing receipt and
-diagnostic interfaces. Explicit `render()` and offscreen rendering retain their
-existing contracts.
-
 ### Profile a render loop
 
 Use the existing Renderer profiler and GPU pass timing options to sample the CPU
@@ -968,7 +820,7 @@ browser-side [frame capture helper](../../skills/forgeax-engine-performance/scri
 Import it from the local tools directory in the project running the capture.
 
 ```ts
-import { readThreeFrame, WebGPURenderer } from '@forgeax/engine/three';
+import { WebGPURenderer } from '@forgeax/engine/three';
 import { createProfiler } from '@forgeax/engine-profiler';
 import { createThreeFrameCapture } from './tools/three_frame_capture.mjs';
 
@@ -981,7 +833,7 @@ const renderer = new WebGPURenderer({
 // Start after normal scene preparation has completed.
 const capture = createThreeFrameCapture({
   profiler,
-  readFrame: () => readThreeFrame(renderer),
+  readFrame: () => renderer.inspect(),
   frameLimit: 24,
 });
 
@@ -999,7 +851,7 @@ const profile = await capture.finish();
 > [!NOTE]
 > The helper records the latest submission from each synchronous callback. Use
 > one display submission per callback, including an ordinary
-> `EffectComposer.render()`. Call `readThreeFrame` immediately after a different
+> `PostProcessing.render()`. Call `renderer.inspect()` immediately after a different
 > draw when you need to observe that draw independently.
 
 The result preserves unsubmitted and pending callbacks. Its `cpu` value is the
@@ -1058,9 +910,7 @@ Sprite scale must stay positive and nonsingular. Position preparation reads valu
 only from exact UniformNode leaves, so rejected self-referential texture getters
 are never evaluated before admission. Transform-only edits retain material handles
 and publish no material assets. Use `MeshPhysicalMaterial.anisotropy` and
-`anisotropyRotation` for the Standard brushed-metal lobe. The
-[brushed-metal example](example/anisotropy.html) compares two directions with
-an isotropic control. `anisotropyNode` remains outside the supported node inputs.
+`anisotropyRotation` for the Standard brushed-metal lobe (`anisotropyNode` remains outside the supported node inputs).
 
 Admission checks fixed leaf shapes and original method references; it neither
 walks a graph nor mirrors nodes or materials. Successful leaf admission reuses

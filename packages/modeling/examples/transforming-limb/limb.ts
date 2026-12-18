@@ -6,13 +6,17 @@ import {
   model,
   type Point2,
   type PosePath,
-  type RecipePart,
   type Rig,
-  recipes,
   rig,
   sel,
 } from '@forgeax/engine-modeling';
 import type { SessionFactory } from '../case/record.ts';
+import {
+  localBallBearing,
+  localHinge,
+  localHydraulicCylinder,
+  localSlideRail,
+} from '../local-hardware.ts';
 
 /**
  * Case C-107 (a C-100 part): the front-left corner of the car that becomes the robot's
@@ -43,11 +47,6 @@ const ELBOW: readonly [number, number, number] = [0, -0.1, 0.42];
 const SWING: readonly [number, number, number] = [0.2, -0.2, 0.05];
 const HINGE: readonly [number, number, number] = [0.075, 0.1, 0.2];
 
-function unwrap(part: ReturnType<typeof recipes.hinge>): RecipePart {
-  if (!part.ok) throw part.error;
-  return part.value;
-}
-
 function circle(center: Point2, radius: number, n = 24): Point2[] {
   return Array.from({ length: n }, (_, i) => {
     const t = (2 * Math.PI * i) / n;
@@ -75,10 +74,12 @@ function stadium(a: Point2, b: Point2, radius: number, n = 12): Point2[] {
  * Straight-line code: tools map every journal entry to its line.
  */
 export function buildLimb(p: LimbParameters = LIMB_DEFAULTS, session: SessionFactory = () => model()): Model {
-  const bearing = unwrap(recipes.ballBearing({ bore: 0.05, outer: 0.09, width: 0.02, segments: 24, name: 'bearing' }));
-  const hinge = unwrap(recipes.hinge({ length: 0.24, leafWidth: 0.06, thickness: 0.006, pin: 0.012, knuckles: 5, holes: 2, name: 'fhinge' }));
-  const rail = unwrap(recipes.slideRail({ length: 0.3, width: 0.02, position: 1, name: 'rail' }));
-  const cylinder = unwrap(recipes.hydraulicCylinder({ bore: 0.03, rod: 0.015, stroke: p.stroke, extension: 0, segments: 24, name: 'ram' }));
+  const bearing = localBallBearing({ bore: 0.05, outer: 0.09, width: 0.02, segments: 24, name: 'bearing' });
+  const hinge = localHinge({ length: 0.24, leafWidth: 0.06, thickness: 0.006, pin: 0.012, openAngle: 180, name: 'fhinge' });
+  hinge.model.translate(sel.all(), [0, -0.12, 0]);
+  const rail = localSlideRail({ length: 0.3, width: 0.02, carriage: 0.044, position: 1, name: 'rail' });
+  rail.model.translate(sel.all(), [0, 0, -0.15]);
+  const cylinder = localHydraulicCylinder({ bore: 0.03, rod: 0.015, stroke: p.stroke, extension: 0, segments: 24, name: 'ram' });
 
   const m = session('limb');
   // Chassis: a side plate with the shoulder bearing seat, a top flange and the bearing.

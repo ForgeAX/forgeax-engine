@@ -117,7 +117,7 @@ export interface BuildOptions extends ProjectCommandOptions {
   readonly htmlHead?: string;
   /** Validation-only storage-capable WebGPU raster programs; omitted publishes portable variants. */
   readonly materialProfile?: 'webgpu-storage';
-  readonly target?: 'browser' | 'wechat' | 'tauri' | 'native';
+  readonly target?: 'browser' | 'wechat' | 'native';
   /**
    * With the native target: build the OS-independent game directory for the ForgeaX
    * Player instead of the Node desktop entry. Opt-in until the Player replaces that route.
@@ -140,7 +140,7 @@ export interface PackageOptions extends ProjectCommandOptions {
   readonly output?: string;
   readonly format?: PackageFormat;
   /** Destination platform. Native packages support windows x64, macos arm64, android arm64, and ios arm64. */
-  readonly platform?: TauriPlatform;
+  readonly platform?: PackagePlatform;
   readonly arch?: 'x64' | 'arm64';
   readonly publisher?: string;
   readonly version?: string;
@@ -159,14 +159,12 @@ export interface PackageOptions extends ProjectCommandOptions {
   readonly portable?: boolean;
   /** Optional custom Windows .ico path; defaults to the official ForgeAX Engine icon. */
   readonly icon?: string;
-  /** Export the Tauri project without installing or invoking native toolchains. */
-  readonly prepareOnly?: boolean;
   /** Store large Web ZIP JSON documents zstd-compressed; `false` keeps plain JSON. Defaults to true. */
   readonly compress?: boolean;
 }
 
-export type PackageFormat = 'web-zip' | 'single-html' | 'tauri' | 'native';
-export type TauriPlatform = 'windows' | 'macos' | 'linux' | 'android' | 'ios';
+export type PackageFormat = 'web-zip' | 'single-html' | 'native';
+export type PackagePlatform = 'windows' | 'macos' | 'linux' | 'android' | 'ios';
 
 export type CaptureBackend = 'auto' | 'software' | 'hardware';
 /** Adapter lane observed in the browser; `unknown` when no adapter is reported. */
@@ -279,7 +277,6 @@ const FORBIDDEN_PACKAGE_OPTIONS = {
     ...WINDOWS_NATIVE_EXCLUSIVE_OPTIONS,
     'notaryKeychainProfile',
   ] as const,
-  tauri: ['compress'] as const,
 } as const satisfies Record<string, readonly PackageOptionKey[]>;
 
 /** Table-driven exclusion check shared by all packaging command entrypoints. */

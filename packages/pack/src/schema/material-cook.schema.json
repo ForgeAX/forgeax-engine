@@ -78,8 +78,8 @@
                 "version": { "const": "water-deformation/1" },
                 "inputs": {
                   "type": "array",
-                  "minItems": 13,
-                  "maxItems": 13,
+                  "minItems": 15,
+                  "maxItems": 15,
                   "items": {
                     "type": "object",
                     "required": ["name", "type"],
@@ -172,6 +172,7 @@
       "properties": {
         "parent": {
           "type": "array",
+          "maxItems": 0,
           "items": {
             "type": "string"
           }
@@ -559,7 +560,7 @@
                           "enum": ["forward", "deferred"]
                         },
                         "geometry": {
-                          "enum": ["mesh", "skinned", "sprite", "sprite-instances"]
+                          "enum": ["mesh", "skinned", "terrain"]
                         },
                         "pass": {
                           "enum": ["forward", "shadow", "depth"]

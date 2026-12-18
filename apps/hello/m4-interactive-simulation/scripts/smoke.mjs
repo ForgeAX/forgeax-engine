@@ -38,30 +38,6 @@ try {
   run('character fixed-step/collision', ['--filter', '@forgeax/hello-character', 'smoke']);
   run('audio app lifecycle', ['--filter', '@forgeax/hello-audio', 'smoke']);
   run('audio browser gesture/spatial pan/collision cleanup', ['--filter', '@forgeax/hello-audio', 'smoke:browser']);
-  // Keep each Rapier 2D file in its own Vitest process. Running both files
-  // through the root workspace config retains the first WASM lifecycle in
-  // the runner and can exhaust the 2 GiB Node heap before the second file.
-  const physics2dArgs = [
-    '--filter',
-    '@forgeax/engine-physics-rapier2d',
-    'exec',
-    'vitest',
-    'run',
-    '--config',
-    'vitest.config.ts',
-    '--testNamePattern',
-    'AC-12|ECS bridge|despawn|collision|free-fall|kinematic|gravity|error',
-    ...BOUNDED_VITEST_ARGS,
-  ];
-  run('2D physics ECS/KCC move-and-slide lifecycle', [
-    ...physics2dArgs,
-    '__tests__/moveandslide-2d.test.ts',
-  ]);
-  run('2D physics ECS/KCC free-fall lifecycle', [
-    ...physics2dArgs,
-    '__tests__/free-fall-collision.test.ts',
-  ]);
-  console.log('[m4-interactive] 2D physics ECS/KCC lifecycle: PASS');
   run('physics lifecycle tests', [
     '--filter',
     '@forgeax/engine-physics-rapier3d',

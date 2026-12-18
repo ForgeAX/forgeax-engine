@@ -1,16 +1,19 @@
 import type { Plugin, PluginPrograms } from '@forgeax/engine-plugin';
+import type { RenderTargetAuthoring } from '@forgeax/engine-render';
 import {
-  type AsyncDynamicGeometryHost,
-  createAsyncDynamicGeometryHost,
   type FrameReceipt,
   querySubmittedTerrainHeight,
   type Renderer,
   type RenderFeature,
-  type RenderTargetAuthoring,
   type SsrAdmissionIdentity,
   type SubmittedTerrainHeightRequest,
 } from '@forgeax/engine-render';
-import { err, ok, type Result } from '@forgeax/engine-types';
+import {
+  type AsyncDynamicGeometryHost,
+  createAsyncDynamicGeometryHost,
+} from '@forgeax/engine-runtime';
+import { type AssetDecoderContributionRef, err, ok, type Result } from '@forgeax/engine-types';
+import type { AssetDecoderSelectionMode } from '../asset-runtime-core';
 import { EngineConfigurationError, freezeConfiguration } from '../configuration-core';
 import type { AppError as AppErrorType } from '../errors';
 import type { RuntimePackOptions } from '../runtime-packs.js';
@@ -41,6 +44,14 @@ export interface PreparedExecutionBootstrap {
   readonly plugins?: readonly Plugin[];
   /** Water for this realm: `appWater` of `@forgeax/engine/water/app`. */
   readonly water?: AppWater;
+  /** Composition preset for this realm: `'full'` (default 3D preset) or `'core'` (narrow core). */
+  readonly profile?: 'full' | 'core';
+  /** Explicit owner decoder contributions for this realm. */
+  readonly assetDecoders?: readonly AssetDecoderContributionRef[];
+  /** `'extend'` (default) or `'explicit'` decoder selection for this realm. */
+  readonly assetDecoderMode?: AssetDecoderSelectionMode;
+  /** Asset kinds required before replacing a live catalog publication in this realm. */
+  readonly requiredAssetDecoderKinds?: readonly string[];
 }
 
 /** Realm-local Host bridge available to execution bootstrap plugins. */

@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Minimal local fallback capability. External remote HTTPS pages receive zero Tauri native command permissions.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

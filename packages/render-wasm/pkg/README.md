@@ -215,7 +215,7 @@ bash packages/render-wasm/build.sh            # or pnpm -F @forgeax/engine-rende
 pnpm -F @forgeax/engine-render-wasm fetch-wasm
 ```
 
-Path A requires Rust >= 1.93, target `wasm32-unknown-unknown` and `wasm-pack` (see CONTRIBUTING.md, Rust toolchain). Local `rust-toolchain.toml` pins 1.93; rustup normally applies it automatically. Check `rustup show` if it does not.
+Path A requires Rust >= 1.93, target `wasm32-unknown-unknown`, and `wasm-pack` (see the [workspace setup guide](../../README.md#get-started)). Local `rust-toolchain.toml` pins 1.93; rustup normally applies it automatically. Check `rustup show` if it does not.
 
 Path B runs automatically and nonfatally from postinstall when `pkg/` is missing: offline access, private repositories without `GITHUB_TOKEN` or unpublished bundles warn without blocking `pnpm install`. The shared downloader tries Node `fetch`, then `gh` and native `curl` (`curl.exe` on Windows) on handshake failure. Every path remains pinned to this repository, the `wasm-artifacts` tag and a content-keyed asset. Asset names include the source hash from `scripts/content-key.mjs`, covering `src/**/*.rs`, `Cargo.{toml,lock}`, `rust-toolchain.toml` and `build.sh`. CI's `publish-render-wasm-release` job publishes on main pushes. Source changes alter the asset name so stale `pkg/` output cannot be served, preventing `.d.ts` / `rhi.rs` drift.
 
@@ -254,7 +254,7 @@ production repeatedly parses and composes real Naga modules, so size-only
 optimization consumed the original build deadline. The existing 5 MiB gzip
 metric remains unchanged. Source code, validation and the complete variant fleet
 remain the same; generated bundles keep their source key, byte hashes and
-compiler fingerprint. See the [measured source compiler recovery](../../scripts/ci/README.md#failure-recovery).
+compiler fingerprint. See the [measured source compiler recovery](../../scripts/ci/README.md).
 
 A WASM instance retains one imported Naga graph only when the public preprocessor
 reports no definition dependencies or module definitions in any imported source.

@@ -1510,8 +1510,7 @@ test('production Dawn profiles conserve ordinary files and reserve the observed 
         if (process.env.FORGEAX_CI_CORE_VALIDATION === '1') {
           assert.equal(dawnSplitSmokeOwnerCosts().size, 0);
           for (const file of [
-            'packages/water/src/render/__tests__/advanced-shallow-history.dawn.test.ts',
-            'packages/render/src/__tests__/level-initial-view.dawn.test.ts',
+                        'packages/render/src/__tests__/level-initial-view.dawn.test.ts',
             'packages/render/src/__tests__/raytracing/screen-probe-reconstruction.dawn.test.ts',
           ]) {
             assert.ok(lanes.flat().includes(file) && DAWN_ORDINARY_EXCLUSIVE_FILES.has(file), file);
@@ -1548,7 +1547,6 @@ test('planar capture and low-limit transmission share serial Surface admission',
     'packages/runtime/src/__tests__/planar-reflection.dawn.test.ts',
     'packages/runtime/src/__tests__/standard-planar-reflection.dawn.test.ts',
     'packages/runtime/src/__tests__/cooked-transmission-low-limit.dawn.test.ts',
-    'packages/render/src/__tests__/standard-lean-inputs.dawn.test.ts',
   ]) {
     assert.ok(owner.files.includes(file), file);
     assert.equal(DAWN_GATE_GROUPS.filter((group) => group.files.includes(file)).length, 1);

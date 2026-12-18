@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
 import { buildVisibilityDistanceField } from '@forgeax/engine-geometry';
-import { packGlobalSdfComposition } from '../../../render/src/raytracing/global-sdf';
+import { packGlobalSdfComposition } from '../../src/host-bridge/global-sdf/global-sdf.js';
 
 const CARD_LOOKUP_PROJECTION_BYTES = 80;
 const CARD_OWNER_EMPTY = 0xffff_ffff;

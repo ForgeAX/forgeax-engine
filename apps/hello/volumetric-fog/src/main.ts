@@ -9,7 +9,7 @@ import { createApp } from '@forgeax/engine-app/browser';
 import {
   createBoxGeometry,
   createPlaneGeometry,
-  createTeapotGeometry,
+  createTorusGeometry,
 } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import {
@@ -199,13 +199,13 @@ const spawnMesh = (
     )
     .unwrap();
 
-const teapotResult = createTeapotGeometry(0.8, 18);
-if (!teapotResult.ok)
-  throw new Error(`volumetric-fog teapot build failed: ${teapotResult.error.code}`);
+const subjectResult = createTorusGeometry(0.8, 0.28, 24, 48);
+if (!subjectResult.ok)
+  throw new Error(`volumetric-fog subject build failed: ${subjectResult.error.code}`);
 const floorResult = createPlaneGeometry(100, 100);
 if (!floorResult.ok)
   throw new Error(`volumetric-fog floor build failed: ${floorResult.error.code}`);
-const teapotHandle = assets.create(teapotResult.value).unwrap();
+const subjectHandle = assets.create(subjectResult.value).unwrap();
 const floorHandle = assets.create(floorResult.value).unwrap();
 const diagnosticOccluderResult = createBoxGeometry(0.82, 0.45, 0.82);
 if (!diagnosticOccluderResult.ok) {
@@ -236,8 +236,8 @@ const floor = spawnMesh(floorHandle, [0, -3, 0], [1, 1, 1], floorMaterial, floor
 app.world
   .addComponent(floor, { component: ShadowParticipation, data: { cast: false, receive: true } })
   .unwrap();
-const teapotRotation = quat.fromEuler(quat.create(), 0, scenePose?.teapotRotationY ?? 0, 0, 'XYZ');
-spawnMesh(teapotHandle, [0, 0, 0], [1, 1, 1], stoneMaterial, teapotRotation);
+const subjectRotation = quat.fromEuler(quat.create(), 0, scenePose?.teapotRotationY ?? 0, 0, 'XYZ');
+spawnMesh(subjectHandle, [0, 0, 0], [1, 1, 1], stoneMaterial, subjectRotation);
 if (
   variant === 'diagnostic-ceiling-occluder' ||
   diagnosticOccluderNoShadow ||

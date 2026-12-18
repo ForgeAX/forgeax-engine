@@ -42,7 +42,7 @@ CI manifest transport 在原生 Node 直接加载 publication TypeScript 源码�
 
 ## 颜色与光照对齐交接
 
-parity report 指出 shader 或输出域偏差时，先看 [parity README](../../apps/parity/color-lighting/README.md)，再按状态恢复表选择 owner。对比相同 `SceneCase`、`CaseReport`；只有源码名称一致而无独立生产者证据不能通过。
+parity report 指出 shader 或输出域偏差时，先看 [parity README](../../apps/parity/color-lighting/README.md) 及其生成的 `report/color-lighting-parity/status-index.json` 选择 owner。对比相同 `SceneCase`、`CaseReport`；只有源码名称一致而无独立生产者证据不能通过。
 
 ## 路径
 
@@ -128,7 +128,7 @@ Engine 贡献者检出中的独立 Dawn fixture 若使用创作材质包，通�
 - 材质形式：[材质技能](../forgeax-engine-material/SKILL.zh-CN.md)。
 - 资产目录与 Pack roots：[资产技能](../forgeax-engine-assets/SKILL.zh-CN.md)。
 - Shader 包：[`packages/shader/README.md`](../../packages/shader/README.md)。
-- 迁移指南。
+- 规范 MaterialAsset 路径：[`packages/pack/README.md`](../../packages/pack/README.md#canonical-materialasset-path)。
 
 ## 运行时源码所有权
 

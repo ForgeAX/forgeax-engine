@@ -118,7 +118,9 @@ changed since production, set `FORGEAX_E03_PRODUCER_HEAD` to that exact producer
 commit; source, module, shader and payload verification still applies. Reports
 retain the actual producer HEAD and input digests. CPU admission does not prove GPU
 readiness; both backends must complete all five receipt phases. See
-the input contract.
+[`scripts/prepare-lod-incremental-inputs.mjs`](scripts/prepare-lod-incremental-inputs.mjs)
+and [`scripts/load-lod-producer-inputs.mjs`](scripts/load-lod-producer-inputs.mjs)
+for the input preparation and verification contract.
 
 The existing LOD inspection's `root.guid` is a diagnostic string:
 `asset-handle:<World assetHandle>`. It is not the source Pack `AssetGuid`.

@@ -1,5 +1,5 @@
+import { MaterialAuthoringContractError, Materials } from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
-import { MaterialAuthoringContractError, Materials } from '../materials';
 
 const custom = {
   surfaceModule: 'test::cutout-surface',

@@ -9,15 +9,10 @@ import {
   WATER_BUOYANCY_RESOURCE,
   WATER_SYSTEM_RESOURCE,
   WATER_VISUAL_CONTACTS_RESOURCE,
-  type WaterAdvancedSimulation,
   type WaterBuoyancyState,
-  type WaterCapabilitySelection,
-  type WaterOceanPatch,
   WaterQueryFlags,
   type WaterSystem,
   type WaterVisualContactState,
-  waterAdvancedOutputNames,
-  waterOceanPatchOutputNames,
 } from '@forgeax/engine/water';
 import {
   WaterBuoyancy,
@@ -75,7 +70,7 @@ import {
   runtimeBinding,
 } from '@forgeax/apps-shared/asset-runtime-config';
 import { createApp } from '@forgeax/engine/app/browser';
-import { EngineContent } from '@forgeax/engine/content';
+import { WaterContent } from '@forgeax/engine/water/content';
 import { type EntityHandle, FixedTime, FixedUpdate, Time, Update } from '@forgeax/engine/ecs';
 import { INPUT_SNAPSHOT_RESOURCE_KEY, type InputSnapshot } from '@forgeax/engine/input';
 import { mat4, quat, vec3 } from '@forgeax/engine/math';
@@ -93,7 +88,6 @@ import {
   MeshRenderer,
   perspective,
   type RenderInspection,
-  renderFeatureTextureSource,
   ScreenSpaceReflection,
   SKYBOX_MODE_CUBEMAP,
   SkyboxBackground,
@@ -160,7 +154,6 @@ type Mode =
   | 'R1'
   | 'R5'
   | 'R6'
-  | 'R7-shallow'
   | 'R7-bake'
   | 'R7-fft';
 type View = 'near' | 'middle' | 'far' | 'underwater';
@@ -168,19 +161,6 @@ const element = <T extends HTMLElement = HTMLElement>(id: string) => {
   const found = document.getElementById(id);
   if (!found) throw new Error(`Missing element ${id}`);
   return found as T;
-};
-const selections: Record<Mode, WaterCapabilitySelection> = {
-  Q0: { quality: 'Q0', configuration: 'surface' },
-  Q1: { quality: 'Q1', configuration: 'surface' },
-  Q2: { quality: 'Q2', configuration: 'surface-without-ssr' },
-  Q3: { quality: 'Q3', configuration: 'surface' },
-  Q4: { quality: 'Q4', configuration: null },
-  R1: { quality: null, configuration: 'gpu-mesh', subfeature: 'gpu-mesh' },
-  R5: { quality: null, configuration: 'async-buoyancy', subfeature: 'async-buoyancy' },
-  R6: { quality: null, configuration: 'fluid-simulation', subfeature: 'fluid-simulation' },
-  'R7-shallow': { quality: null, configuration: 'advanced-simulation', subfeature: 'advanced-shallow' },
-  'R7-bake': { quality: null, configuration: 'advanced-simulation', subfeature: 'river-bake' },
-  'R7-fft': { quality: null, configuration: 'advanced-simulation', subfeature: 'ocean-fft' },
 };
 const regions: Record<string, Vector> = {
   ship: [0, 3, 0],
@@ -402,11 +382,11 @@ async function main() {
     Q3: {
       bodies: {
         ocean: {
-          surface: EngineContent.water.materials.ocean,
-          lod: EngineContent.water.materials['ocean-lod'],
+          surface: WaterContent.materials.ocean,
+          lod: WaterContent.materials['ocean-lod'],
         },
       },
-      far: EngineContent.water.materials.far,
+      far: WaterContent.materials.far,
     },
     Q4: {
       bodies: {
@@ -439,9 +419,6 @@ async function main() {
     await assets.load(guid('fluid/coast-local'), 'water-simulation-recipe')
   ).unwrap();
   const originalLocalRecipe = assets.read(localRecipe).unwrap();
-  const r7Recipe = (
-    await assets.load(guid('fluid/coast-r7-shallow'), 'water-simulation-recipe')
-  ).unwrap();
   const ironBallEntryEffect = (
     await assets.load(guid('effect/iron-ball-entry'), 'particle-effect')
   ).unwrap();
@@ -624,9 +601,7 @@ async function main() {
   };
   let shipResetRequested = false;
   let fireRequested = false;
-  let localSimulation: WaterOceanPatch | undefined;
-  let r7Simulation: WaterAdvancedSimulation | undefined;
-  let localBindingIdentity: string | undefined;
+
   const splashSettings: { -readonly [Key in keyof typeof waterEntrySplashDefaults]: number } = {
     ...waterEntrySplashDefaults,
   };
@@ -672,7 +647,6 @@ async function main() {
     },
     { once: true },
   );
-  water().setUnderwaterTraceFilterMask(0x0001_0002).unwrap();
   const position = (): Vector => {
     const matrix = readPresentationWorldMatrix(world, ship);
     return matrix
@@ -801,7 +775,6 @@ async function main() {
     materials: materials.map((handle) => assets.read(handle).unwrap()),
     fluid: world.get(oceanFoam, WaterFluidSimulation).unwrap(),
     ssr: world.get(camera, ScreenSpaceReflection),
-    asyncEnabled: buoyancy().asyncEnabled,
     useAsyncPath: world.get(ship, WaterPontoonSet).unwrap().useAsyncPath,
   });
   let transaction:
@@ -819,7 +792,6 @@ async function main() {
         materialHandles: readonly WaterMaterialHandle[];
         materialRevisions: readonly number[];
         legacyFluidEnabled: boolean;
-        asyncCompletedBefore: number;
         status: 'preparing' | 'awaiting-completion';
         blockers: readonly string[];
         before: ReturnType<typeof configurationSnapshot>;
@@ -926,9 +898,6 @@ async function main() {
       } else if (ssr.ok) world.removeComponent(camera, ScreenSpaceReflection).unwrap();
     });
     restore(() => {
-      buoyancy().asyncEnabled = failed.before.asyncEnabled;
-    });
-    restore(() => {
       world.set(ship, WaterPontoonSet, { useAsyncPath: failed.before.useAsyncPath }).unwrap();
     });
     requestedMode = failed.previous;
@@ -969,9 +938,6 @@ async function main() {
       zone,
       bodies: snapshots,
       readMesh: (zoneGuid, viewIdentity) => water().zoneMeshView(zoneGuid, viewIdentity),
-      get async() {
-        return buoyancy().async;
-      },
       get legacy() {
         return water().fluid.inspect()[`scene-entity:${oceanFoam}`];
       },
@@ -980,10 +946,11 @@ async function main() {
     });
   };
   const requiresFoamValidation = () =>
-    materials.some((handle) => assets.read(handle).unwrap().staticSwitches?.waterFoam === true);
+    materials.some(
+      (handle) => assets.read(handle).unwrap().values?.waterFoamTexture !== undefined,
+    );
   const capabilities = (mode: Mode, inspection: RenderInspection) => {
     const settings = assets.read(zoneAsset).unwrap(),
-      async = buoyancy().async,
       rendererFacts = inspectWaterRenderCapabilities(inspection),
       cpuMesh =
         mode === 'Q3' && activeMode === 'Q3' && transaction === undefined
@@ -1014,7 +981,6 @@ async function main() {
       );
     return configurationCapabilityReport(
       mode,
-      selections[mode],
       JSON.stringify([
         sourceKey,
         COAST_SEED,
@@ -1024,7 +990,6 @@ async function main() {
         windStrength,
         element<HTMLInputElement>('local-water-enabled').checked,
         assets.revision(localRecipe).unwrap(),
-        assets.revision(r7Recipe).unwrap(),
         bodies.map((body) => assets.revision(body.handle).unwrap()),
         materials.map((handle) => [
           assets.revision(handle).unwrap(),
@@ -1034,11 +999,9 @@ async function main() {
         qualityMaterialHandles.Q4.map((handle) => assets.revision(handle).unwrap()),
       ]),
       settings,
-      async.execution,
       inspectDeviceFacts(inspection.capabilities, inspection.limits ?? {}),
       renderer,
       physicsFacts(),
-      element<HTMLInputElement>('local-water-enabled').checked,
     );
   };
   const readRuntimeParameters = () => ({
@@ -1092,13 +1055,9 @@ async function main() {
       })),
     },
     localDisturbance: {
-      model: requestedMode === 'R7-shallow' ? 'water-body-shallow/2' : 'mode-projected-gravity/1',
-      composition: 'additive-residual',
-      cpuBuoyancyFeedback:
-        requestedMode !== 'R7-shallow' && element<HTMLInputElement>('local-water-enabled').checked,
-      config: assets.read(requestedMode === 'R7-shallow' ? r7Recipe : localRecipe).unwrap(),
       enabled: element<HTMLInputElement>('local-water-enabled').checked,
-      state: (requestedMode === 'R7-shallow' ? r7Simulation : localSimulation)?.inspect() ?? null,
+      config: assets.read(localRecipe).unwrap(),
+      fluid: water().fluid.inspect(),
     },
     ironBalls: balls.map((ball) => ({
       ...ball,
@@ -1121,7 +1080,6 @@ async function main() {
       latest,
       completedReceipt,
       () => world.getResource(Time).elapsed,
-      () => requireDemoMethod(physics(), 'getSolverClock', 'getSolverClock')(),
       (handle) => assets.source(handle),
       regions,
       materials,
@@ -1135,8 +1093,6 @@ async function main() {
     visualContacts: contacts(),
     composition: waterComposition(
       activeMode,
-      selections[activeMode],
-      element<HTMLInputElement>('local-water-enabled').checked,
       materials.map((handle) => assets.read(handle).unwrap()),
       world.get(oceanFoam, WaterFluidSimulation).unwrap().enabled,
       water().fluid.inspect()[`scene-entity:${oceanFoam}`] ?? null,
@@ -1162,7 +1118,9 @@ async function main() {
           values: {
             ...material.values,
             surfaceCrestFoamAmount:
-              enabled && mode !== 'R6' && material.staticSwitches?.waterOceanFoam === true ? 1 : 0,
+              enabled && mode !== 'R6' && material.values?.surfaceCrestFoamAmount !== undefined
+                ? 1
+                : 0,
           },
         })
         .unwrap();
@@ -1257,7 +1215,7 @@ async function main() {
               originalZone.waterInfo.resolution.widthPx <= maximumDimension &&
               originalZone.waterInfo.resolution.heightPx <= maximumDimension &&
               maximumLayers >= 1;
-          if (!q3DeviceReady || originalZone.gpuMesh !== undefined) {
+          if (!q3DeviceReady) {
             element<HTMLSelectElement>('quality').value = requestedMode;
             message('Q3 所需 CPU 网格与 WaterInfo 设备闭合不可用');
             record('configuration-unavailable', {
@@ -1314,7 +1272,6 @@ async function main() {
         assets.revision(handle).unwrap(),
       ),
       legacyFluidEnabled: false,
-      asyncCompletedBefore: buoyancy().async.completed,
       status: 'preparing',
       blockers: [],
       before,
@@ -1402,7 +1359,6 @@ async function main() {
             data: { maxDistance: 180, thickness: 0.3, maxRoughness: 0.65 },
           })
           .unwrap();
-      buoyancy().asyncEnabled = mode === 'R5';
       world.set(ship, WaterPontoonSet, { useAsyncPath: mode === 'R5' }).unwrap();
       transaction.legacyFluidEnabled = applyCrestComposition(mode);
       transaction.materialRevisions = transaction.materialHandles.map((handle) =>
@@ -1561,16 +1517,10 @@ async function main() {
       .map((row) => `${row.owner}.${row.name}: ${row.status}`)
       .join(' · ');
     element('mode-badge').textContent = `${activeMode} 光学${
-      element<HTMLInputElement>('local-water-enabled').checked
-        ? activeMode === 'R7-shallow'
-          ? ' + 浅水'
-          : ' + 色散水波'
-        : ''
+      element<HTMLInputElement>('local-water-enabled').checked ? ' + 色散水波' : ''
     }`;
     element('frame').textContent = String(completedFrames);
-    element('memory').textContent = budget.estimate.ok
-      ? `${(budget.estimate.value.concurrentBytes / 1048576).toFixed(1)} MiB · 当前图估算`
-      : '未知';
+    element('memory').textContent = `${budget.resourceCount} 资源 (${budget.textureCount} 纹理 / ${budget.bufferCount} 缓冲)`;
     element('receipt').textContent = completedReceipt
       ? `D${completedReceipt.deviceGeneration} / F${completedReceipt.frameId}`
       : '--';
@@ -1578,11 +1528,7 @@ async function main() {
       element('facts').textContent = JSON.stringify(
         {
           capability,
-          unknownBudgetResources: budget.unknown,
-          budgetCoverage: budget.coverage,
-          budgetLifetimeCoverage: budget.lifetimeCoverage,
-          graphGenerationAllocation: budget.generationAllocation,
-          async: buoyancy().async,
+          budget,
           shipPosition: position(),
           zone: water().zoneSnapshots(),
         },
@@ -1634,137 +1580,12 @@ async function main() {
             }
           };
           retireEntryPlayersAndCommitWind();
-          if (
-            !localSimulation ||
-            localSimulation.recipe.contentVersion !== String(assets.revision(localRecipe).unwrap())
-          ) {
-            water().removeOceanPatch();
-            const asset = assets.read(localRecipe).unwrap();
-            if (asset.system !== 'water-advanced')
-              throw new Error('The local recipe is not water-advanced');
-            localSimulation = water()
-              .requestOceanPatch({
-                guid: guid('fluid/coast-local'),
-                contentVersion: String(assets.revision(localRecipe).unwrap()),
-                asset,
-              })
-              .unwrap();
-          }
-          const reconcileShallowSimulation = () => {
-            const r7Selected = requestedMode === 'R7-shallow';
-            const body = bodySnapshot(
-              requireDemoValue(bodies[0], 'accepted authored scene member'),
-            );
-            if (r7Selected && body && r7Simulation?.body.generation !== body.sceneGeneration) {
-              if (r7Simulation) water().removeAdvancedSimulation(r7Simulation);
-              const asset = assets.read(r7Recipe).unwrap();
-              if (asset.system !== 'water-advanced')
-                throw new Error('The R7 recipe is not water-advanced');
-              r7Simulation = water()
-                .createAdvancedSimulation(
-                  {
-                    guid: guid('fluid/coast-r7-shallow'),
-                    contentVersion: String(assets.revision(r7Recipe).unwrap()),
-                    asset,
-                  },
-                  body.guid,
-                )
-                .unwrap();
-            } else if (!body && r7Simulation) {
-              water().removeAdvancedSimulation(r7Simulation);
-              r7Simulation = undefined;
-            }
-            return { r7Selected, body };
-          };
-          const { r7Selected, body } = reconcileShallowSimulation();
-          const bindLocalSimulationOutputs = () => {
-            const bindingIdentity = r7Selected ? `r7:${body?.guid ?? ''}` : 'dispersive';
-            if (bindingIdentity !== localBindingIdentity && (!r7Selected || body)) {
-              const names =
-                r7Selected && body
-                  ? waterAdvancedOutputNames(
-                      guid('fluid/coast-r7-shallow'),
-                      body.guid,
-                      world.identity,
-                    )
-                  : waterOceanPatchOutputNames(guid('fluid/coast-local'), world.identity);
-              for (const handle of materials) {
-                const material = assets.read(handle).unwrap();
-                if (material.staticSwitches?.waterShallowSimulation !== true) continue;
-                assets
-                  .update(handle, {
-                    values: {
-                      ...material.values,
-                      waterShallowGridTexture: {
-                        source: renderFeatureTextureSource(names.materialGrid),
-                      },
-                      waterShallowNormalTexture: {
-                        source: renderFeatureTextureSource(names.materialNormal),
-                      },
-                      waterShallowFoamTexture: { source: renderFeatureTextureSource(names.foam) },
-                      waterShallowMappingTexture: {
-                        source: renderFeatureTextureSource(names.mapping),
-                      },
-                    },
-                  })
-                  .unwrap();
-              }
-              localBindingIdentity = bindingIdentity;
-              if (transaction)
-                transaction.materialRevisions = materials.map((handle) =>
-                  assets.revision(handle).unwrap(),
-                );
-            }
-          };
-          bindLocalSimulationOutputs();
-          const updateLocalSimulations = () => {
-            const localEnabled = element<HTMLInputElement>('local-water-enabled').checked;
-            requireDemoValue(localSimulation, 'admitted local simulation').setEnabled(
-              !r7Selected && localEnabled,
-            );
-            water()
-              .configureOceanPatchQueries(
-                !r7Selected && localEnabled && body
-                  ? {
-                      worldIdentity: world.identity,
-                      bodyGuid: body.guid,
-                      bodyGeneration: body.sceneGeneration,
-                      maximumAgeSeconds: 0.25,
-                    }
-                  : undefined,
-              )
-              .unwrap();
-            requireDemoValue(localSimulation, 'admitted local simulation')
-              .update(world.getResource(Time).delta)
-              .unwrap();
-            r7Simulation?.setEnabled(r7Selected && localEnabled);
-            if (r7Selected && r7Simulation) {
-              const dynamics = physics().getCommittedBodyDynamics?.(ship);
-              if (dynamics?.ok) {
-                const forward = rotateWaterVector(dynamics.value.rotation, [1, 0, 0]);
-                const centerXZ = [
-                  Math.round((dynamics.value.positionM[0] + forward[0] * 8) * 2) / 2,
-                  Math.round((dynamics.value.positionM[2] + forward[2] * 8) * 2) / 2,
-                ] as const;
-                r7Simulation
-                  .update({
-                    deltaSeconds: world.getResource(Time).delta,
-                    timeSeconds: world.getResource(Time).elapsed,
-                    centerXZ,
-                    yawRadians: 0,
-                  })
-                  .unwrap();
-              }
-            }
-          };
-          updateLocalSimulations();
           for (const ball of balls) {
             if (!ball.attachment || ball.entryPlayerRetired) continue;
             const values = sampleWaterEntryAttachment(
               water(),
               ball.attachment,
               world.getResource(Time).elapsed,
-              physics().getSolverClock?.(),
             );
             if (values) {
               const patched = vfxControl.patchPlayerParameters({
@@ -1865,18 +1686,6 @@ async function main() {
                       positionM: [center[0] + x * 2, 0, center[2] + z * 2],
                       timeSeconds: world.getResource(Time).elapsed,
                       expectedBodyGeneration: body.sceneGeneration,
-                      nativePhysics: {
-                        completedStep: requireDemoMethod(
-                          physics(),
-                          'getSolverClock',
-                          'getSolverClock',
-                        )().completedStep,
-                        timeSeconds: requireDemoMethod(
-                          physics(),
-                          'getSolverClock',
-                          'getSolverClock',
-                        )().simulationTimeSeconds,
-                      },
                       flags:
                         WaterQueryFlags.ComputeLocation |
                         WaterQueryFlags.ComputeNormal |
@@ -2391,20 +2200,34 @@ async function main() {
                   },
                   splashSettings,
                 );
-                if (localSimulation && localSimulation.inspect().state.status !== 'disabled') {
-                  const impulse = localSimulation.enqueueWaveImpulse({
-                    ...waterEntryWaveImpulse({
-                      entryPosition: ball.entry.positionM,
-                      entryVelocity: ball.entry.velocityMps,
-                      surfaceNormal: ball.entry.normalYUp,
-                      entryRadiusM: ball.radiusM,
-                    }),
-                    timeSeconds: solverClock.simulationTimeSeconds,
-                    sourceReceiver: { entity: ball.entity, generation: dynamics.generation },
+                const emitEntryFluidWave = () => {
+                  const fluidInstanceId = `scene-entity:${oceanFoam}`;
+                  const fluidState = water().fluid.inspect()[fluidInstanceId];
+                  if (!fluidState || fluidState.kind === 'disabled' || !ball.entry) return;
+                  const wave = waterEntryWaveImpulse({
+                    entryPosition: ball.entry.positionM,
+                    entryVelocity: ball.entry.velocityMps,
+                    surfaceNormal: ball.entry.normalYUp,
+                    entryRadiusM: ball.radiusM,
+                  });
+                  const impulse = water().fluid.enqueueImpulse(fluidInstanceId, {
+                    kind: 'splash',
+                    positionM: [
+                      wave.positionXZ[0],
+                      ball.entry.positionM[1] ?? 0,
+                      wave.positionXZ[1],
+                    ],
+                    radiusM: wave.radiusM,
+                    heightDeltaM: -Math.min(wave.velocityImpulseMps * 0.12, ball.radiusM),
+                    foamStrength: Math.min(1, wave.velocityImpulseMps * 0.25),
+                    lifetimeSeconds: entryParameters.lifetime,
+                    startOffsetSeconds: 0,
+                    strengthOverLifePower: 1.5,
                   });
                   record('iron-ball-entry-wave', { entity: ball.entity, result: impulse });
                   if (!impulse.ok) report(impulse.error);
-                }
+                };
+                emitEntryFluidWave();
                 const startEntryPresentation = () => {
                   const patched = vfxControl.patchPlayerParameters({
                     player: ball.entryPlayer,
@@ -2469,7 +2292,6 @@ async function main() {
                     ? { ok: true, value: snapshotWaterBuoyancyStepForTrace(row.result.value) }
                     : { ok: false, error: json('', row.result.error) },
                 })),
-                async: buoyancy().async,
               }),
             );
           }
@@ -2828,8 +2650,8 @@ async function main() {
     try {
       if (transaction) throw new Error('Wait for configuration completion');
       world.set(ship, WaterContactProbeSet, { enabled }).unwrap();
-      updateVisibleWater((values, accepted) =>
-        accepted.switches.waterFoam === false || values.contactFoamAmount === undefined
+      updateVisibleWater((values) =>
+        values.contactFoamAmount === undefined
           ? values
           : { ...values, contactFoamAmount: Number(enabled) },
       );
@@ -2849,11 +2671,9 @@ async function main() {
       const source = observeWaterMaterial(
         requireDemoValue(modeMaterialHandles(activeMode)[0], 'active waterline material'),
       );
-      if (source.switches.waterFoam === false || source.switches.waterOceanFoam !== true)
+      if (source.values.sceneDepthFoamAmount === undefined)
         throw new Error('The active rendering branch disables waterline foam');
-      updateVisibleWater((values, accepted) =>
-        accepted.switches.waterFoam === false ||
-        accepted.switches.waterOceanFoam !== true ||
+      updateVisibleWater((values) =>
         values.sceneDepthFoamAmount === undefined
           ? values
           : { ...values, sceneDepthFoamAmount: enabled ? 1.2 : 0 },
@@ -2872,7 +2692,7 @@ async function main() {
       const source = observeWaterMaterial(
         requireDemoValue(modeMaterialHandles(activeMode)[0], 'active crest material'),
       );
-      if (source.switches.waterFoam === false || source.switches.waterOceanFoam !== true)
+      if (source.values.surfaceCrestFoamAmount === undefined)
         throw new Error('The active rendering branch disables crest foam');
       applyCrestComposition(activeMode);
       record('crests-enabled', { enabled });
@@ -3567,14 +3387,10 @@ async function main() {
     const hasExtinction =
       source.values.absorptionPerM !== undefined && source.values.scatteringPerM !== undefined;
     const controls = materialControlNames.map((name) => {
-      const foam = name.toLowerCase().includes('foam');
       const normal = name.startsWith('normal');
       const disabled =
         source.values[name] === undefined ||
-        (foam && source.switches.waterFoam === false) ||
-        (normal && source.switches.waterNormalTexture === false) ||
-        ((name.startsWith('surfaceCrest') || name.startsWith('sceneDepth')) &&
-          source.switches.waterOceanFoam !== true);
+        (normal && source.switches.waterNormalTexture === false);
       const value = source.values[name] ?? '当前分支未发布此参数';
       return observedField(
         name,
@@ -3586,10 +3402,7 @@ async function main() {
           );
           if (
             accepted.values[name] === undefined ||
-            (foam && accepted.switches.waterFoam === false) ||
-            (normal && accepted.switches.waterNormalTexture === false) ||
-            ((name.startsWith('surfaceCrest') || name.startsWith('sceneDepth')) &&
-              accepted.switches.waterOceanFoam !== true)
+            (normal && accepted.switches.waterNormalTexture === false)
           )
             throw new Error('The active rendering branch does not admit this effect');
           const number = finiteNumber(
@@ -3602,10 +3415,7 @@ async function main() {
           updateVisibleWater((values, accepted) => {
             if (
               accepted.values[name] === undefined ||
-              (foam && accepted.switches.waterFoam === false) ||
-              (normal && accepted.switches.waterNormalTexture === false) ||
-              ((name.startsWith('surfaceCrest') || name.startsWith('sceneDepth')) &&
-                accepted.switches.waterOceanFoam !== true)
+              (normal && accepted.switches.waterNormalTexture === false)
             )
               return values;
             return { ...values, [name]: number };
@@ -3911,10 +3721,11 @@ async function main() {
         const material = observeWaterMaterial(
           requireDemoValue(modeMaterialHandles(activeMode)[0], 'active foam material'),
         );
-        const enabled = material.switches.waterFoam !== false;
-        for (const id of ['crests-enabled', 'depth-foam-enabled'])
-          element<HTMLInputElement>(id).disabled =
-            Boolean(transaction) || !enabled || material.switches.waterOceanFoam !== true;
+        const enabled = material.values.waterFoamTexture !== undefined;
+        element<HTMLInputElement>('crests-enabled').disabled =
+          Boolean(transaction) || !enabled || material.values.surfaceCrestFoamAmount === undefined;
+        element<HTMLInputElement>('depth-foam-enabled').disabled =
+          Boolean(transaction) || !enabled || material.values.sceneDepthFoamAmount === undefined;
         syncCheck('contacts-enabled', world.get(ship, WaterContactProbeSet).unwrap().enabled);
         syncCheck('depth-foam-enabled', Number(material.values.sceneDepthFoamAmount) > 0);
         syncCheck(
@@ -4016,7 +3827,7 @@ async function main() {
         if (!(profile in COAST_MESH_PROFILES)) throw new Error('Unknown coast mesh profile');
         setMode(activeMode, profile);
       },
-      localSimulation: () => (requestedMode === 'R7-shallow' ? r7Simulation : localSimulation),
+      fluid: () => water().fluid.inspect(),
       setCameraPose: (pose: { eye: Vector; target: Vector }) => {
         eye = [...pose.eye];
         target = [...pose.target];

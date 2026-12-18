@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { box, cylinder } from '../build';
-import { booleanSolids, filletBox } from '../ops';
+import { booleanSolids } from '../ops';
 import type { Shape } from '../types';
-import { constraintsOfFace, deriveFeatureConstraints, inspectConstraints } from '../validate';
+import { constraintsOfFace, deriveFeatureConstraints } from '../validate';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!r.ok) throw new Error(JSON.stringify(r.error));
@@ -61,19 +61,9 @@ describe('deriveFeatureConstraints', () => {
     }
   });
 
-  it('a filleted box has tangent chains and no sharp edge', () => {
-    const set = must(deriveFeatureConstraints(must(filletBox({ size: [2, 3, 4], radius: 0.25 }))));
-    expect(set.constraints.some((c) => c.origin === 'sharp-edge')).toBe(false);
-    const chains = set.constraints.filter((c) => c.kind === 'continue-across');
-    expect(chains.length).toBeGreaterThan(0);
-    expect(chains.every((c) => c.origin === 'g1-chain' && c.hard === false)).toBe(true);
-  });
-
   it('is deterministic and JSON-safe', () => {
-    const a = JSON.stringify(must(inspectConstraints(drilled())));
-    const b = JSON.stringify(must(inspectConstraints(drilled())));
+    const a = JSON.stringify(must(deriveFeatureConstraints(drilled())));
+    const b = JSON.stringify(must(deriveFeatureConstraints(drilled())));
     expect(a).toBe(b);
-    const back = JSON.parse(a) as { byKind: Record<string, number> };
-    expect(back.byKind['even-count']).toBeGreaterThan(0);
   });
 });

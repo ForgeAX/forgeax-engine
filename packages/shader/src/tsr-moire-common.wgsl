@@ -47,7 +47,9 @@ fn tsrMoireClamp(inputLumaTex: texture_2d<f32>, historyTex: texture_2d<f32>,
   let own = tsrMoireSquared(inputLumaTex, pixel);
   let inputC2 = min(max(own, inputBound.x), inputBound.y);
   let historyC2 = min(max(tsrMoireSquared(historyTex, pixel), historyBound.x), historyBound.y);
-  let sceneGcs = tsrLinearToGcs(tsrLoadIn(opaqueTex, pixel).rgb * tsrExposure(params.flicker.z));
+  let sceneGcs = tsrLinearToGcs(
+    tsrLoadIn(opaqueTex, pixel).rgb * tsrSceneToExposed(params.flicker.z, params.preExposure.x),
+  );
   let sceneLuma = dot(sceneGcs * sceneGcs, vec3<f32>(1.0 / 3.0));
   let modification = max(abs(own - sceneLuma) - TSR_MOIRE_LUMA_ENCODING_ERROR, 0.0);
   return vec4<f32>(inputC2, historyC2, modification, own);
@@ -201,7 +203,48 @@ fn tsrMoireHistory(updateTex: texture_2d<f32>, fieldTex: texture_2d<f32>,
   let fadeIn = saturate(count * params.flicker.x - 0.5);
   let error = (abs(variation * inverseCount) + count * TSR_MOIRE_ENCODING_ERROR) * fadeIn;
   let modification = tsrLoadIn(fieldTex, pixel).z;
+  let thinWeight = tsrDetectThinRidge(fieldTex, tsrLoadIn(guideTex, pixel).a, tsrLoadIn(edgeTex, pixel).b > 0.5, isStatic, pixel);
+  var moireOut = vec4<f32>(saturate(error * isStatic - modification), 0.0, 0.0, 0.0);
+  moireOut.g = thinWeight;
   return TsrMoireHistoryResult(
     vec4<f32>(own.w, gradient * (127.0 / 255.0) + 127.0 / 255.0, variation, quantized / TSR_MOIRE_MAX_COUNT),
-    vec4<f32>(saturate(error * isStatic - modification), 0.0, 0.0, 0.0));
+    moireOut);
+}
+
+fn tsrRidgeAxisScore(center: f32, sideA: f32, sideB: f32, tanA: f32, tanB: f32) -> f32 {
+  let dA = center - sideA;
+  let dB = center - sideB;
+  if (dA * dB <= 0.0) {
+    return 0.0;
+  }
+  let strength = min(abs(dA), abs(dB));
+  let tangentDiff = min(abs(center - tanA), abs(center - tanB));
+  return select(0.0, strength, tangentDiff < strength * 0.65);
+}
+
+fn tsrThinSignal(fieldTex: texture_2d<f32>, p: vec2<i32>, histWeight: f32) -> f32 {
+  let f = tsrLoadIn(fieldTex, p);
+  return max(f.w, f.y * histWeight);
+}
+
+fn tsrDetectThinRidge(fieldTex: texture_2d<f32>, guideAlpha: f32, depthEdge: bool, isStatic: f32, pixel: vec2<i32>) -> f32 {
+  if ((params.resurrection.z & 4u) == 0u || guideAlpha < 0.5) {
+    return 0.0;
+  }
+  let hw = saturate(isStatic * 2.0 - 1.0);
+  let c = tsrThinSignal(fieldTex, pixel, hw);
+  let w = tsrThinSignal(fieldTex, pixel + vec2<i32>(-1, 0), hw);
+  let e = tsrThinSignal(fieldTex, pixel + vec2<i32>(1, 0), hw);
+  let n = tsrThinSignal(fieldTex, pixel + vec2<i32>(0, -1), hw);
+  let s = tsrThinSignal(fieldTex, pixel + vec2<i32>(0, 1), hw);
+  let nw = tsrThinSignal(fieldTex, pixel + vec2<i32>(-1, -1), hw);
+  let ne = tsrThinSignal(fieldTex, pixel + vec2<i32>(1, -1), hw);
+  let sw = tsrThinSignal(fieldTex, pixel + vec2<i32>(-1, 1), hw);
+  let se = tsrThinSignal(fieldTex, pixel + vec2<i32>(1, 1), hw);
+  let sH = tsrRidgeAxisScore(c, n, s, w, e);
+  let sV = tsrRidgeAxisScore(c, w, e, n, s);
+  let sD1 = tsrRidgeAxisScore(c, nw, se, ne, sw);
+  let sD2 = tsrRidgeAxisScore(c, ne, sw, nw, se);
+  let peak = max(max(sH, sV), max(sD1, sD2));
+  return saturate((peak - 0.03) * 6.0) * select(0.65, 1.0, depthEdge);
 }

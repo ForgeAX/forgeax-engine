@@ -67,7 +67,7 @@ Fiber 决定 ECS 贡献是否存在；`world.update(deltaSeconds)` 仍直接执�
 
 ## 保存的路径与按距离跟随
 
-在 World realm 安装 `@forgeax/engine/navigation/path` 的 `pathPlugin()`。普通 keyed SceneAsset 中创作 `Path`、`PathFollower`，通过 Pack/GUID 交付。`FixedUpdate` 在 Scene propagation 前推进带符号 world-unit distance。物理实体选择 desired motion，增加 `DesiredPathPose`，由现有 motor 消费。轴、缩放、重新导入、封闭错误恢复见 [Path README](../../packages/navigation/src/path/README.md)。使用独立 accuracy/World performance gates；真实 Pack/browser/RHI 证据见 [path-follow](../../apps/perf/path-follow)。
+在 World realm 安装 `@forgeax/engine/scene/path` 的 `pathPlugin()`。普通 keyed SceneAsset 中创作 `Path`、`PathFollower`，通过 Pack/GUID 交付。`FixedUpdate` 在 Scene propagation 前推进带符号 world-unit distance。物理实体选择 desired motion，增加 `DesiredPathPose`，由现有 motor 消费。轴、缩放、重新导入、封闭错误恢复见 [Scene 契约](../../packages/scene/README.md)。使用独立 accuracy/World performance gates 验证。
 
 ## 曲线驱动关节链
 

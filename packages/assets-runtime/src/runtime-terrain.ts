@@ -5,7 +5,6 @@ import {
   terrainHeightMipOffset,
   terrainSampleHeight,
 } from '@forgeax/engine-terrain';
-import { buildTerrainAssets } from '@forgeax/engine-terrain/cook';
 import {
   type Asset,
   AssetError,
@@ -33,6 +32,23 @@ export type TerrainInput = TerrainSource & {
   readonly kind: 'terrain';
   readonly materialEncoding?: TerrainMaterialEncoding;
 };
+
+/** Optional synchronous terrain cooker supplied by `@forgeax/engine-assets-runtime/terrain`. */
+export type TerrainOutputsBuilder = (
+  source: TerrainSource,
+  guid: (key: string) => string,
+  assets: Readonly<Record<string, Asset>>,
+  materialEncoding?: TerrainMaterialEncoding,
+) => Result<Readonly<Record<string, Asset>>, { readonly expected: string }>;
+
+/** Internal hook attached by the selectable terrain runtime contribution. */
+export const TERRAIN_RUNTIME_BUILDER = Symbol.for('forgeax.assetsRuntime.terrainBuilder');
+
+export function getTerrainRuntimeBuilder(decoder: unknown): TerrainOutputsBuilder | undefined {
+  if (decoder === null || typeof decoder !== 'object') return undefined;
+  const builder = (decoder as Record<symbol, unknown>)[TERRAIN_RUNTIME_BUILDER];
+  return typeof builder === 'function' ? (builder as TerrainOutputsBuilder) : undefined;
+}
 
 const authorFields = new Set([
   'columns',
@@ -65,7 +81,17 @@ export function prepareTerrainOutputs(
   input: TerrainInput,
   records: AssetRecords,
   resolve: (guid: string) => AssetHandle | undefined,
+  buildAssets?: TerrainOutputsBuilder,
 ): Result<Readonly<Record<string, Asset>>, AssetError> {
+  if (buildAssets === undefined)
+    return err(
+      new AssetError({
+        code: 'asset-invalid-value',
+        expected:
+          'an installed terrain runtime producer (terrainContribution from @forgeax/engine-assets-runtime/terrain)',
+        hint: 'install terrainContribution from @forgeax/engine-assets-runtime/terrain or pass terrainBuilder to AssetRegistry before creating runtime Terrain assets',
+      }),
+    );
   let source: TerrainInput;
   try {
     source = copyAssetData(input);
@@ -111,7 +137,7 @@ export function prepareTerrainOutputs(
     if (!borrowed.ok) return borrowed;
     const assets = Object.fromEntries(borrowed.value);
     // These keys only name values in this private candidate; they are not GUIDs.
-    const outputs = buildTerrainAssets(source, (key) => key, assets, source.materialEncoding);
+    const outputs = buildAssets(source, (key) => key, assets, source.materialEncoding);
     return outputs.ok ? outputs : err(invalid(outputs.error.expected));
   } catch (cause) {
     if (cause instanceof AssetError) return err(cause);

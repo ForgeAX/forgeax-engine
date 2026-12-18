@@ -233,19 +233,33 @@ export function renderFilterableRadar(
     return;
   }
   container.replaceChildren(
-    ...visible.slice(0, 80).map((d) => {
+    ...visible.slice(0, 120).map((d) => {
       const item = document.createElement('div');
       const jumpable = d.caseId !== 'PROFILE';
       item.className = `wb-card-item ${d.severity}${jumpable ? ' clickable' : ''}`;
       const loc = localizeDefectSummary(d);
-      const caseBadge = d.caseId === 'PROFILE' ? tx('PROFILE', '规范画像') : d.caseId;
+      const caseBadge =
+        d.caseId === 'PROFILE'
+          ? tx('PROFILE', '规范画像')
+          : d.atlasTarget !== undefined
+            ? tx(`Atlas·${d.atlasTarget.pageId}`, `图谱·${d.atlasTarget.pageId}`)
+            : d.caseId;
       item.textContent = `[${localizeSeverityBadge(d.severity)}][${caseBadge}] ${loc.summary}`;
       const detail = document.createElement('div');
       detail.className = 'wb-card-sub';
-      detail.textContent = loc.detail;
+      detail.textContent =
+        d.atlasTarget !== undefined && d.caseTitle.length > 0
+          ? `${d.caseTitle} · ${loc.detail}`
+          : loc.detail;
       item.append(detail);
       if (jumpable) {
-        item.title = tx(`Jump to ${d.caseId}`, `点击跳转至压测场景 ${d.caseId} 现场复现`);
+        item.title =
+          d.atlasTarget !== undefined
+            ? tx(
+                `Jump to Atlas ${d.atlasTarget.pageId} / ${d.atlasTarget.specimenId}`,
+                `点击跳转至图谱 ${d.atlasTarget.pageId} 对应对比块现场复现`,
+              )
+            : tx(`Jump to ${d.caseId}`, `点击跳转至压测场景 ${d.caseId} 现场复现`);
         item.addEventListener('click', () => onJump(d));
       }
       return item;

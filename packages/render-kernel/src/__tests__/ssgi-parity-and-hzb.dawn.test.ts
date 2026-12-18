@@ -6,6 +6,18 @@
 //   4. Temporal reprojection + 3x3 variance-clamped accumulation convergence at low ray budget (1x6)
 
 import { decodeImage } from '@forgeax/engine-rhi-debug';
+import {
+  buildSsgiApplyWgsl,
+  buildSsgiTemporalWgsl,
+  buildSsgiTraceWgsl,
+} from '@forgeax/engine-shader';
+import {
+  kernelMat4Invert,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  kernelMat4PerspectiveStandard,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   packSsgiTraceUniforms,
@@ -13,18 +25,6 @@ import {
   SSGI_TRACE_UNIFORM_FLOATS,
   type SsgiPassConfig,
 } from '../pipeline/features/ssgi-feature.js';
-import {
-  buildSsgiApplyWgsl,
-  buildSsgiTemporalWgsl,
-  buildSsgiTraceWgsl,
-} from '../pipeline/features/ssgi-shaders.js';
-import {
-  kernelMat4Invert,
-  kernelMat4LookAt,
-  kernelMat4Multiply,
-  kernelMat4Perspective,
-  kernelMat4PerspectiveStandard,
-} from '../pipeline/math.js';
 
 const SKIP_DAWN = process.env.FORGEAX_SKIP_DAWN === '1';
 

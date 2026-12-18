@@ -1,8 +1,9 @@
 ---
 name: forgeax-engine-navigation
 description: >-
-  ForgeAX bounded graph/grid and static NavMesh navigation. Use when baking ground
-  clearance, projecting routes, avoiding nearby characters, or following paths through physics.
+  ForgeAX build-time Recast NavMesh baking and runtime corridor pathfinding. Use when baking
+  static ground clearance in a Pack, loading a navigation-mesh asset, or querying project,
+  ground, and findPath routes at runtime.
 ---
 
 # forgeax-engine-navigation
@@ -11,23 +12,14 @@ description: >-
 
 | Need | Entry |
 |:--|:--|
-| Authored network or weighted tile grid | `createNavigationGraph` / `createNavigationGrid`; query `findPath` with an expansion budget |
-| Static finite-size ground navigation | Build selected indexed Mesh/world placement through `@forgeax/engine/import/navigation-bake`; return the POD as an ordinary Pack output |
-| Fixed world-space surface query | Load `navigation-mesh`, pass `assets.read(handle)` to `createNavigationMesh`, then `project` / `ground` / `findPath` with explicit limits; this copied query remains fixed |
-| Physical character | Install `physics3d` and `navigationCharacterPlugin(handle)` using the managed asset from `world.assets`; release the caller reference after installation; author NavigationCharacter + kinematic capsule; assign `setNavigationTarget` |
-| Local point following | `NavigationAgent`, `navigationPlugin`, `setNavigationPath`; local Transform coordinates and speed |
-| Bounded nearby-agent intent | `solveNavigationAvoidance`; consume actual velocity and inspect saturation; optional candidate admission must remain bounded |
-| Runtime navigation edits | `assets.update` / `replace` revises polygon/settings content; actual queries and motor steps adopt once per changed active version; old routes cancel before motion even when sourceDigest stays unchanged |
-| Pause / cancel / replacement | Idle/following toggles; empty setNavigationPath; `setNavigationMesh(world, handle).unwrap()` followed by explicit retarget |
+| Build-time static ground NavMesh bake | Call `bakeNavigationMesh({ geometry, settings })` from `@forgeax/engine/import/navigation-bake` inside a `.pack.ts` `build()`; return the `NavigationMeshAsset` POD as an ordinary Pack output (`kind: 'navigation-mesh'`). |
+| Register runtime decoder & load asset | Install `navigationMeshContribution.decoder` via `assets.installDecoder(navigationMeshContribution.kind, navigationMeshContribution.decoder)` from `@forgeax/engine/geometry/navmesh`, then `await assets.load(guid, navigationMeshContribution.kind)`. |
+| Runtime projection & corridor pathfinding | Pass `assets.read(handle).unwrap()` to `createNavigationMesh(asset)` (or validate first with `validateNavigationMesh`), then call `navMesh.project(pos, maxDist)`, `navMesh.ground(pos, maxDist)`, or `navMesh.findPath(start, goal, { maxProjection, maxVisited })`. |
+| Actor movement & collision resolution | `NavigationMesh` is pure query data (no automatic steering, avoidance, or World writes). Feed returned `points` (`Float32Array` xyz triples) into your gameplay movement system or kinematic `CharacterController` (`PhysicsWorld.moveAndSlide`). |
+| Runtime NavMesh updates | Commit updated `NavigationMeshAsset` content with `assets.update` / `assets.replace`, then rebuild the `NavigationMesh` query instance from `assets.read(handle)` and cancel/recompute active routes. |
 
-A route supplies movement intent. `navigationPlugin` point following writes Transform directly and performs no collision resolution. For a solid actor, use the physical-character entry and size its collider and baked clearance from the actor's complete footprint, including scale and turning. Custom grid queries must enforce the same body clearance; a free centre cell does not prove the body fits. Geometry edits require updated collision geometry and navigation content through their owners; updating a rendered mesh alone updates neither.
+A route supplies movement intent only. Size `settings.radius`, `settings.height`, `settings.maxStep`, and `settings.maxSlopeDeg` from the actor's real collision footprint and turning clearance. Geometry edits require updating collision geometry and navigation content through their respective owners; updating a rendered mesh alone updates neither. `bakeNavigationMesh` runs in Node/build time (Pack builds); browser runtime consumes the baked `NavigationMeshAsset` through `@forgeax/engine/geometry/navmesh`.
 
-Use the [Navigation contract](../../packages/navigation/README.md) for capsule scale,
-KCC offset, fixed ordering, asset freshness and limits. Observe actual displacement
-and blocked state; a congested local solver is not a traffic scheduler. Physical
-controllers are excluded from the point follower. Invalid/unreachable/budget results
-never prove arrival. Rebuild a faulted World through its owning App recovery route.
+Use the [Geometry NavMesh contract](../../packages/geometry/README.md) for baked navmesh layout, validation limits, and query error codes (`navigation-invalid-input`, `navigation-projection-miss`, `navigation-unreachable`, `navigation-budget-exceeded`). Invalid, unreachable, or budget-exhausted results never prove arrival.
 
-Run package tests and the contract's geometry, Catalog, real KCC, browser/Worker and
-performance recipes. For unexplained visible output, capture the real frame through
-RHI Debug before editing shaders/materials.
+Run package tests and verify real actor movement along computed corridors in browser/runtime checks. For unexplained visible output, capture the real frame through RHI Debug before editing shaders/materials.

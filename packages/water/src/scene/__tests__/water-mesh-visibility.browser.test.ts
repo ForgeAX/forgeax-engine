@@ -156,7 +156,7 @@ function visibilityScenario(label: string, lane: 'forward' | 'deferred') {
   const motion = label === 'forward-motion' || label === 'forward-msaa-motion';
   const msaa = label === 'forward-msaa' || label === 'forward-msaa-motion';
   const forwardSsr = label === 'forward-ssr';
-  const taa = label === 'compact-deferred-taa' || label === 'compact-deferred-gpu-taa';
+  const taa = label === 'compact-deferred-taa';
   const ssr = label === 'compact-deferred-ssr' || forwardSsr;
   return {
     compact,
@@ -186,7 +186,7 @@ function countWaterColorChanges(visible: Uint8Array, absent: Uint8Array): number
 async function mountWaterVisibility(
   world: World,
   assets: RendererHostAssembly['assets'],
-  mode: 'cpu' | 'gpu',
+  mode: 'cpu',
   needsImmersion: boolean,
   needsOpaqueBackdrop: boolean,
 ) {
@@ -312,14 +312,12 @@ async function exerciseOrderedImmersion(
 
 it.each([
   { mode: 'cpu', lane: 'forward', label: 'cpu' },
-  { mode: 'gpu', lane: 'forward', label: 'gpu' },
   { mode: 'cpu', lane: 'forward', label: 'forward-msaa' },
   { mode: 'cpu', lane: 'forward', label: 'forward-motion' },
   { mode: 'cpu', lane: 'forward', label: 'forward-msaa-motion' },
   { mode: 'cpu', lane: 'forward', label: 'forward-ssr' },
   { mode: 'cpu', lane: 'deferred', label: 'compact-deferred-ssr' },
   { mode: 'cpu', lane: 'deferred', label: 'compact-deferred-taa' },
-  { mode: 'gpu', lane: 'deferred', label: 'compact-deferred-gpu-taa' },
 ] as const)('renders visible WaterMesh for 60 completed frames ($label)', {
   timeout: 60_000,
 }, async ({ mode, lane, label }) => {
@@ -359,7 +357,7 @@ it.each([
       },
       scenePlugin(),
       ...(label === 'cpu' ? [physics3d] : []),
-      waterScenePlugin(label === 'cpu' ? { underwaterTraceFilterMask: 0x0002_0002 } : {}),
+      waterScenePlugin(),
     ]);
     const errors: unknown[] = [];
     unsubscribe = renderer.subscribe((event) => {
@@ -556,7 +554,7 @@ it.each([
           changedPixels,
           movingGraphGenerations: [...movingGraphGenerations],
           underwaterChangedPixels,
-          geometry: state?.outputs.geometry,
+          dirty: state?.dirty,
           frame: inspection.frame,
           waterInfo: inspection.waterGraph?.waterInfo,
           bindings: inspection.meshMaterialBindings,
@@ -570,7 +568,7 @@ it.each([
       1024,
     );
     expect(completedFrames).toBeGreaterThanOrEqual(60);
-    expect(state?.outputs.geometry).toBe('ready');
+    expect(state?.dirty).toBe(false);
     expect(errors).toEqual([]);
     expect(inspection.meshMaterialBindings).toEqual(
       expect.arrayContaining([
@@ -592,7 +590,7 @@ it.each([
             expect.objectContaining({
               bodyGuid: `scene-entity:${water}`,
               frameGeneration: inspection.frame?.frameId,
-              outputGeneration: state?.outputGenerations.waterInfo,
+              outputGeneration: state?.sceneGeneration,
             }),
           ]),
         }),

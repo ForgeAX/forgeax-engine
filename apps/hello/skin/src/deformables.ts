@@ -2,15 +2,15 @@
 // under a dropped ball, with the physics debug overlay one switch away.
 import { createApp } from '@forgeax/engine-app/browser';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
-import { defineSystem, type EntityHandle, Time, Update } from '@forgeax/engine/ecs';
+import { defineSystem, type EntityHandle, FixedTime, FixedUpdate } from '@forgeax/engine/ecs';
 import {
   PhysicsDebugLines,
   PhysicsSimulationControl,
   PhysicsWorldResource,
   Wind,
 } from '@forgeax/engine-physics';
-import rapier3dPlugin from '@forgeax/engine-physics-rapier3d';
-import { debugLines, Name, Transform } from '@forgeax/engine/scene';
+import rapier3dPlugin, { PhysicsStepSimulation, PhysicsSyncBackend } from '@forgeax/engine-physics-rapier3d';
+import { debugLines, Name, PropagateTransformsFixed, Transform } from '@forgeax/engine/scene';
 import {
   configureRuntimeAssetCatalog,
   createRuntimeAssetImportTransport,
@@ -117,12 +117,13 @@ async function start() {
   };
   world
     .addSystem(
-      Update,
+      FixedUpdate,
       defineSystem({
         name: 'showcase-walk',
+        before: [PropagateTransformsFixed, PhysicsSyncBackend],
         queries: [],
         fn: () => {
-          const dt = Math.min(world.getResource(Time).delta, 1 / 30);
+          const dt = world.getResource(FixedTime).delta;
           if (!sim.paused && gait !== 'stop') {
             if (gait === 'dash' && (dashLeft -= dt) <= 0) gait = 'walk';
             const speed = gait === 'dash' ? WALK.dashSpeed : WALK.speed;
@@ -140,8 +141,18 @@ async function start() {
               })
               .unwrap();
           }
-          measure();
         },
+      }),
+    )
+    .unwrap();
+  world
+    .addSystem(
+      FixedUpdate,
+      defineSystem({
+        name: 'showcase-measure',
+        after: [PhysicsStepSimulation],
+        queries: [],
+        fn: measure,
       }),
     )
     .unwrap();

@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import {
   projectDirectionalShadowInspection,
   resolveDirectionalShadowBackendAdmission,
-} from '../../../render/src/assembly/directional-shadow-inspection';
+} from '../directional-shadow-inspection';
 
 describe('M3 Browser backend admission', () => {
   it('admits WebGL2 PCSS without changing the cascade layer contract', () => {

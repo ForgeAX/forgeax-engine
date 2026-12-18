@@ -105,7 +105,8 @@ fn tsrAnalyze(pixel: vec2<i32>, dilatedOrigin: vec2<i32>) -> TsrAnalysisResult {
   // so MeasureRejection preserves full local contrast/variation on the same jittered lattice as
   // dilated velocity, opaque flicker luma, and spatial AA.
   let inputGcs = tsrLinearToGcs(
-    textureLoad(scene, clamp(pixel, vec2<i32>(0), maxIn), 0).rgb * tsrExposure(params.flicker.z),
+    textureLoad(scene, clamp(pixel, vec2<i32>(0), maxIn), 0).rgb *
+      tsrSceneToExposed(params.flicker.z, params.preExposure.x),
   );
   let historyExposureRatio = tsrExposureRatio(params.flicker.z, params.flicker.w);
   var reprojectedGuide = vec4<f32>(0.0);

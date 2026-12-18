@@ -443,7 +443,7 @@ describe('newCommand', () => {
   });
 
   it('pins the supported package manager in shipped templates', async () => {
-    for (const template of ['empty', 'game-2d', 'game-3d']) {
+    for (const template of ['empty', 'game-3d']) {
       const packageJson = JSON.parse(
         await readFile(
           resolve(import.meta.dirname, '../../../../templates', template, 'package.json'),
@@ -677,9 +677,10 @@ describe('newCommand', () => {
             argv: ['pnpm', 'exec', 'forgeax', 'help', '--tree', '--json'],
           },
         },
-        engineUpdate: { status: 'skipped', currentVersion: '0.0.0-test', reason: 'offline' },
       }),
     });
+    if (!defaultResult.ok) throw new Error('expected empty template creation to succeed');
+    expect('engineUpdate' in (defaultResult.value as Record<string, unknown>)).toBe(false);
     expect(JSON.parse(await readFile(resolve(defaultRoot, 'forge.json'), 'utf8'))).toEqual(
       expect.objectContaining({ id: 'default-game', name: 'default-game' }),
     );
@@ -700,6 +701,29 @@ describe('newCommand', () => {
       ok: false,
       error: expect.objectContaining({ code: 'engine-template-not-found' }),
     });
+  });
+
+  it('rejects the retired game-2d template with last supported release guidance without touching existing files', async () => {
+    const sdk = await sdkFixture(false);
+    const existingRoot = resolve(sdk.root, '..', 'existing-2d-project');
+    await mkdir(existingRoot, { recursive: true });
+    await writeFile(resolve(existingRoot, 'keep.txt'), 'user-owned-file\n');
+
+    const retiredResult = await newCommand({ root: existingRoot, template: 'game-2d' });
+    expect(retiredResult).toEqual({
+      ok: false,
+      error: expect.objectContaining({
+        code: 'engine-template-retired',
+        hint: expect.stringContaining('v4'),
+        detail: expect.objectContaining({
+          template: 'game-2d',
+          lastSupportedRelease: 'v4',
+          templates: ['empty', 'game-3d'],
+        }),
+      }),
+    });
+    expect(await readdir(existingRoot)).toEqual(['keep.txt']);
+    expect(await readFile(resolve(existingRoot, 'keep.txt'), 'utf8')).toBe('user-owned-file\n');
   });
 
   it('installs template dependencies from the registry without frozen lockfile', async () => {

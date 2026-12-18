@@ -26,7 +26,7 @@
 import { execSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import type { Asset, ParticleEffectAsset, TilesetAsset } from '../index';
+import type { Asset, ParticleEffectAsset } from '../index';
 
 const REPO_ROOT = resolve(import.meta.dirname ?? '.', '..', '..', '..', '..');
 const TYPES_SOURCES = [
@@ -99,8 +99,6 @@ function describeOrdinaryAsset(
             return 'FontAsset';
           case 'render-pipeline':
             return 'RenderPipelineAsset';
-          case 'tileset':
-            return 'TilesetAsset';
           case 'video':
             return 'VideoAsset';
           case 'navigation-mesh':
@@ -146,7 +144,6 @@ const ASSET_MEMBER_NAMES = [
   'AudioClipAsset',
   'FontAsset',
   'RenderPipelineAsset',
-  'TilesetAsset',
   'VideoAsset',
   'ParticleEffectAsset',
   'WaterBodyAsset',
@@ -214,7 +211,6 @@ describe('M2 Asset union cardinality grep gate (16 members, OOS-2 POD no-name)',
 
   it('does not expose removed durable identity fields on public PODs', () => {
     expectTypeOf<ParticleEffectAsset>().not.toMatchTypeOf<{ readonly guid: string }>();
-    expectTypeOf<TilesetAsset>().not.toMatchTypeOf<{ readonly guid: string }>();
   });
 
   it('(a) exhaustive switch over Asset.kind covers all 17 discriminants', () => {
@@ -228,7 +224,7 @@ describe('M2 Asset union cardinality grep gate (16 members, OOS-2 POD no-name)',
 
   it('(c) no Asset union member interface has a name field', () => {
     const counts = countNameFieldsPerAssetInterface();
-    expect(counts.size).toBe(16);
+    expect(counts.size).toBe(15);
 
     for (const count of counts.values()) {
       expect(count).toBe(0);

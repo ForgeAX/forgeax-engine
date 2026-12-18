@@ -121,6 +121,8 @@ impl WgpuKernelExecutor {
                 if let Some(entry) = self.textures.get_mut(&tex_id) {
                     entry.avg_linear_rgb = estimate_texture_avg_linear_rgb(format, raw_w, raw_h, b);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                self.invalidate_surface_cache_for_texture(tex_id);
             }
             return true;
         }
@@ -625,6 +627,7 @@ impl WgpuKernelExecutor {
         if had_old_texture {
             self.rebuild_materials_referencing_texture(tex_id);
         }
+        self.scene_accel.mark_textures_dirty();
     }
 
     /// Binds a caller-owned texture view as `tex_id`, replacing any view already borrowed under
@@ -675,6 +678,7 @@ impl WgpuKernelExecutor {
 
     pub(super) fn invalidate_borrowed_texture_consumers(&mut self, tex_id: u32) {
         self.invalidate_frame_bg_cache();
+        self.scene_accel.mark_textures_dirty();
         if let Some(ref mut s4) = self.scene_4bgl {
             s4.clear_bound_texture(&self.device, tex_id);
         }
@@ -690,6 +694,7 @@ impl WgpuKernelExecutor {
             let bytes = Self::tex_bytes(&tex);
             self.defer_or_destroy_texture(tex.texture);
             self.invalidate_frame_bg_cache();
+            self.scene_accel.mark_textures_dirty();
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.clear_bound_texture(&self.device, tex_id);
             }
@@ -893,6 +898,8 @@ impl WgpuKernelExecutor {
             if stage_bytes > 0 {
                 self.note_staging_write(stage_bytes);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            self.invalidate_surface_cache_for_texture(tex_id);
         }
         Ok(())
     }

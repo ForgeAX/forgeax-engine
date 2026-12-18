@@ -10,6 +10,7 @@ import { resetFreeCamera, stepFreeCamera, type FreeCameraState } from '../free-c
 import { isPlaying } from '../gameplay-state';
 import { FreeCameraMotion, GameplayInput, PlayerMotion } from '../components/gameplay';
 import { GAME_DEFAULT_GAMEPLAY_CONFIG } from '../resources/gameplay';
+import { isGameActionJustPressed, isGameActionPressed, readGameMoveVector } from '../resources/input';
 
 export type PlayerMovementSystemContext = {
   readonly world: World;
@@ -49,13 +50,13 @@ export function installPlayerMovementSystem(ctx: PlayerMovementSystemContext): v
         walkSpeed: freeMotionResult.value.walkSpeed,
         runSpeed: freeMotionResult.value.runSpeed,
       };
-      const arrowUp = snap.action('arrowUp').isPressed();
-      const arrowDown = snap.action('arrowDown').isPressed();
-      const arrowLeft = snap.action('arrowLeft').isPressed();
-      const arrowRight = snap.action('arrowRight').isPressed();
+      const arrowUp = isGameActionPressed(snap, 'arrowUp');
+      const arrowDown = isGameActionPressed(snap, 'arrowDown');
+      const arrowLeft = isGameActionPressed(snap, 'arrowLeft');
+      const arrowRight = isGameActionPressed(snap, 'arrowRight');
       const mode = ctx.getMode();
       const am = mode === 'topdown';
-      const move = snap.getVector('moveLeft', 'moveRight', 'moveBack', 'moveForward');
+      const move = readGameMoveVector(snap);
       const f = move.y + (am ? ((arrowUp ? 1 : 0) - (arrowDown ? 1 : 0)) : 0);
       const s = move.x + (am ? ((arrowRight ? 1 : 0) - (arrowLeft ? 1 : 0)) : 0);
       let mvx = 0;
@@ -71,8 +72,8 @@ export function installPlayerMovementSystem(ctx: PlayerMovementSystemContext): v
         const rgtZ = fwdX;
         faceX = fwdX;
         faceZ = fwdZ;
-        const vertical = Number(snap.action('freeUp').isPressed()) - Number(snap.action('freeDown').isPressed());
-        const delta = stepFreeCamera(freeCamera, dt, [fwdX * f + rgtX * s, vertical, fwdZ * f + rgtZ * s], snap.action('freeRun').isPressed(), snap.mouse.wheelDelta);
+        const vertical = Number(isGameActionPressed(snap, 'freeUp')) - Number(isGameActionPressed(snap, 'freeDown'));
+        const delta = stepFreeCamera(freeCamera, dt, [fwdX * f + rgtX * s, vertical, fwdZ * f + rgtZ * s], isGameActionPressed(snap, 'freeRun'), snap.mouse.wheelDelta);
         px = Math.max(-config.movement.bound, Math.min(config.movement.bound, px + (delta[0] ?? 0)));
         pz = Math.max(-config.movement.bound, Math.min(config.movement.bound, pz + (delta[2] ?? 0)));
         freeY = Math.max(0.2, freeY + (delta[1] ?? 0));
@@ -89,7 +90,7 @@ export function installPlayerMovementSystem(ctx: PlayerMovementSystemContext): v
       if (mode !== 'fps' && ctx.physics?.hasBody(ctx.root)) {
         const before = ctx.world.get(ctx.root, CharacterController);
         grounded = before.ok && before.value.grounded === true;
-        if (snap.action('jump').justPressed() && grounded) {
+        if (isGameActionJustPressed(snap, 'jump') && grounded) {
           vy = config.movement.jumpVelocity;
           grounded = false;
         }

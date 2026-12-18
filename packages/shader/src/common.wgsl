@@ -98,7 +98,7 @@ fn viewAlphaHashSample(fragmentPosition : vec4<f32>) -> vec4<f32> {
 // Keep linear HDR writes finite and representable by rgba16float without
 // applying an LDR clamp. NaN/Inf remains an upstream producer failure.
 fn clampLinearHdr(color : vec3<f32>) -> vec3<f32> {
-  return clamp(color, vec3<f32>(0.0), vec3<f32>(65504.0));
+  return select(vec3<f32>(0.0), min(color, vec3<f32>(65504.0)), color >= vec3<f32>(0.0));
 }
 
 // Clamp to IEEE-754 f16 finite range (< 65504) and reject negative / NaN values
@@ -206,8 +206,9 @@ struct View {
   temporalPreviousViewProj : mat4x4<f32>,
   // x = near, y = far, z = orthographic, w = projected Forward sun occupies R.
   temporalProjection : vec4<f32>,
-  // Accepted camera origin at the previous submitted frame. This occupies
-  // the existing tail padding and keeps temporal reprojection on one SSOT.
+  // Accepted camera origin at the previous submitted frame. W <= 0.5 marks invalid
+  // temporal history; W > 0.5 marks valid history and carries (1.0 + deltaSeconds)
+  // between the current and preceding submitted frames (1.0 when deltaSeconds is 0).
   temporalPreviousCameraPos : vec4<f32>,
   // SSR authoring facts share the fixed View UBO tail. x/y/z are the validated
   // maxDistance/thickness/maxRoughness values; w is a finite enabled sentinel (> 0.5).
@@ -262,6 +263,14 @@ struct View {
   lightFunctionAtlas : vec4<f32>,
 #endif
 };
+
+// Frame elapsed seconds at the preceding submitted temporal sample.
+// Invalid temporal history (w <= 0.5) and legacy callers (w == 1.0) return the
+// current frame time so no vertex motion is invented across cuts or resets.
+fn viewPreviousFrameTime(v : View) -> f32 {
+  if (!(v.temporalPreviousCameraPos.w > 0.5)) { return v.fogHeightOpacity.w; }
+  return v.fogHeightOpacity.w - (v.temporalPreviousCameraPos.w - 1.0);
+}
 
 // The mirror-only route fades to the environment twice as early as GGX.
 fn screenSpaceReflectionRoughnessFade(roughness: f32, maxRoughness: f32, glossy: bool) -> f32 {
@@ -648,40 +657,13 @@ struct ShadowCasterCascade {
 // setBindGroup(3, instancesBg) at :2985, and drawn with
 // drawIndexed(indexCount, instanceCount, 0, 0) at :2898.
 //
-// Reuses the STORAGE_BUFFER_AVAILABLE axis (D-2) — the uniform fallback
+// Reuses the STORAGE_BUFFER_AVAILABLE axis — the uniform fallback
 // array<InstanceData, 128> caps at MAX_UNIFORM_INSTANCES=128, same as
 // the meshes array. No new INSTANCE_STORAGE_AVAILABLE axis.
-//
-// feat-20260625-sprite-instances-and-tilemap-terrain-static-batch M2 / w7
-// (plan-strategy §2 D-1 + §2 D-4 + research §Q-R-4.1-4.4): the
-// PER_INSTANCE_REGION axis is declared in sprite.wgsl ONLY (D-4 keeps
-// pbr / unlit at their existing 2-variant count). When the sprite
-// pipeline composes this module with `PER_INSTANCE_REGION = true`, the
-// InstanceData struct grows from 64 B (mat4) to 96 B (mat4 + vec4) so
-// the record stage can interleave per-instance UV regions into the same
-// single GPU buffer that already carries the per-instance mat4 (single
-// binding slot, BGL zero-modification per D-R-4). The conditional sits
-// at the tail of the struct so the pre-feat 64 B layout stays
-// byte-identical when PER_INSTANCE_REGION is undefined (sprite-atlas
-// + every non-sprite material).
-//
-// Uniform-fallback safety (R-6): worst case is
-//   96 B × MAX_UNIFORM_INSTANCES (128) = 10240 B
-// which is below the WebGL2 UBO floor of 16384 B; the 128 cap survives
-// the stride bump.
 struct InstanceData {
   localFromInstance : mat4x4<f32>,
 #if STORAGE_BUFFER_AVAILABLE == true
   previousLocalFromInstance : mat4x4<f32>,
-#endif
-#if PER_INSTANCE_REGION == true
-  // Per-instance atlas region: .xy = (uMin, vMin), .zw = (uW, vH). Pairs
-  // with the legacy `material.region` UBO field (sprite.wgsl Material
-  // struct, 16 B at byte offset 16). Sprite vs_main picks between the
-  // material-level fallback (legacy, single-material-per-draw) and the
-  // per-instance value via the same `#if PER_INSTANCE_REGION == true`
-  // gate so a single sprite.wgsl source supports both shapes.
-  region : vec4<f32>,
 #endif
 };
 

@@ -1,7 +1,8 @@
 // Closed case registry for the L4 quad evaluator. Every id here is part of the shared yardstick that
 // L2 (B-rep quads) and L3 (triangle remesh) report against; changing a reference changes their scores.
 
-import { box, cylinder, sphere, tessellate, torus } from '@forgeax/engine-modeling/brep';
+import { box, cylinder, sphere, torus } from '../../src/brep/build.ts';
+import { tessellate } from '../../src/brep/tessellate.ts';
 import { FEATURE_CASES } from './cases-feature.ts';
 import { cross, dot, type EvalMesh, type Vec3 } from './mesh.ts';
 

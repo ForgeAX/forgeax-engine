@@ -7,33 +7,27 @@
 
 ForgeAX 微信小游戏开发与诊断。适用于通过官方 AI DevTools 构建或运行普通游戏、验证模拟器和真机行为，以及调查原生 UI、渲染、性能与内存。
 
-准确的官方 CLI 契约以腾讯已安装的 `wechatide-skill` 为准。本技能提供 Engine 集成、可复用工具和经过实测的诊断方法。从相关行开始；Sources 中的历史观察是限定范围的结果，不要求重复所有既往实验。
+准确的官方 CLI 契约以腾讯已安装的 `wechatide-skill` 为准。本技能提供 Engine 集成、`scripts/` 下的可复用工具与经过实测的诊断流程。从下方相关行开始，脚本参数用 `--help` 查看。
 
 ## 选择下一步
 
-| 任务 | 阅读 |
+| 任务 | 所属契约 / 脚本 |
 |:--|:--|
-| 新会话或不熟悉的症状 | 现场指南 |
-| 安装、查找官方工具，连接远程主机 | 设置 |
-| 登录二维码、客户端授权、待处理任务和工具结果 | 工具使用 |
-| 构建、压缩、验证和传输普通发行产物 | 构建 |
-| 管理一个模拟器，找到实际游戏 realm，检查 UI 并操作控件 | 模拟器 |
-| 发现手机、使用官方预览、捕获原始失败和编辑表单 | Android 设备 |
-| 启动卡住、原生错误字段缺失、包读取或插件等待 | 结构化启动流程 |
-| 在 Android 准备独立的原生触点 | 多点触控 |
-| WASM 增长、原生完成或资源未释放 | 内存诊断 |
-| 帧慢、Host 争用、UI 与场景 CPU/GPU 归因 | 性能 |
+| 构建、压缩、验证和传输普通发行产物 | [DevKit 微信打包](../../packages/devkit/README.md#wechat-mini-game)、[打包目录与二进制资产](../../packages/platform-wechat/README.md#packaged-catalog-and-binary-assets)、[build_digest_probe.mjs](scripts/build_digest_probe.mjs) |
+| 管理一个模拟器，找到实际游戏 realm，检查 UI 并操作控件 | [wechatide.py](scripts/wechatide.py)、[wait_game.py](scripts/wait_game.py)、[recover_simulator_report.py](scripts/recover_simulator_report.py)、[trace_simulator_keyboard.py](scripts/trace_simulator_keyboard.py) |
+| 发现 Android 手机、截屏、驱动输入与反向端口转发 | [android_device.py](scripts/android_device.py)、[android_game_capture.py](scripts/android_game_capture.py)、[android_game_input.py](scripts/android_game_input.py)、[android_reverse.py](scripts/android_reverse.py) |
+| 启动卡住、原生错误字段缺失、包读取或插件等待 | [diagnose_phone_startup.py](scripts/diagnose_phone_startup.py)、[phone_startup_report_prefix.js](scripts/phone_startup_report_prefix.js)、[phone_report_recovery.mjs](scripts/phone_report_recovery.mjs) |
+| 在 Android 准备独立的原生触点 | [android_game_multitouch.py](scripts/android_game_multitouch.py) |
+| WASM 增长、原生完成或资源未释放 | [analyze_phone_lifetime.py](scripts/analyze_phone_lifetime.py)、[measure_wasm.mjs](scripts/measure_wasm.mjs)、[原生图形初始化](../../packages/platform-wechat/README.md#packaged-native-graphics-initialization) |
+| 帧慢、Host 争用、UI 与场景 CPU/GPU 归因 | [analyze_frame_receipts.mjs](scripts/analyze_frame_receipts.mjs)、[profile_game_cpu.mjs](scripts/profile_game_cpu.mjs)、[analyze_game_scene_profile.mjs](scripts/analyze_game_scene_profile.mjs)、[mac_headroom.py](scripts/mac_headroom.py)、[android_headroom.py](scripts/android_headroom.py) |
 | 可复用的 Engine 优化技术，离线 CPU/GPU 或 A/B 分析 | [Engine 性能](../forgeax-engine-performance/SKILL.zh-CN.md) |
-| 使用已完成帧计时，重复行走、跑步、跳跃及相机旋转 | 玩法基准 |
-| HTML/CSS 布局、字形、控件和 GPU UI 一致性 | Blitz |
-| 摇杆、奔跑、跳跃、相机及输入取消 | 移动游戏 |
-| 像素被裁切、缺失或后端差异原因不明 | 先做画布正向对照，再做 RHI 捕获并检查着色器源码 |
-| 原生时钟与显示、全局对象缺失、资源启动或 Host 生命周期 | Engine 集成 |
-| 本地执行、经典 Worker、V2 准入及集成 | Worker 执行 |
-| 原生 socket、音频、远程资源或磁盘缓存 | 原生服务 |
-| 选择可复用脚本或回归测试 | 工具箱 |
-| 判断结果证明了什么，并发布证据 | 验证 |
-| 核对官方权威或带日期的资格记录 | 来源 |
+| 使用已完成帧计时，重复行走、跑步、跳跃及相机旋转 | [build_gameplay_benchmark.mjs](scripts/build_gameplay_benchmark.mjs)、[run_simulator_gameplay_benchmark.mjs](scripts/run_simulator_gameplay_benchmark.mjs)、[run_phone_gameplay_benchmark.py](scripts/run_phone_gameplay_benchmark.py)、[analyze_gameplay_performance.mjs](scripts/analyze_gameplay_performance.mjs) |
+| HTML/CSS 布局、字形、控件和 GPU UI 一致性 | [ui-blitz 契约](../../packages/ui-blitz/README.md)、[build_blitz_probe.py](scripts/build_blitz_probe.py)、[run_ui_gpu_benchmark.mjs](scripts/run_ui_gpu_benchmark.mjs)、[analyze_ui_cpu_profile.py](scripts/analyze_ui_cpu_profile.py) |
+| 像素被裁切、缺失或后端差异原因不明 | 先用 [sample_canvas.py](scripts/sample_canvas.py) / [read_canvas.js](scripts/read_canvas.js) 做画布正向对照，再用 [capture_rhi.py](scripts/capture_rhi.py)、[collect_shader_sources.py](scripts/collect_shader_sources.py) 与 [RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
+| 原生时钟与显示、全局对象缺失、资源启动或 Host 生命周期 | [启动标准与文本读取](../../packages/platform-wechat/README.md#bootstrap-standards-and-published-text)、[执行范围](../../packages/platform-wechat/README.md#execution-scope) |
+| 本地执行与 Worker 边界 | [执行范围](../../packages/platform-wechat/README.md#execution-scope)、[同域消息通道](../../packages/platform-wechat/README.md#same-realm-message-channels)、[build_worker_probe.mjs](scripts/build_worker_probe.mjs) |
+| 原生 socket、音频、远程资源或磁盘缓存 | [原生联机传输](../../packages/platform-wechat/README.md#native-multiplayer-transport)、[原生音频](../../packages/platform-wechat/README.md#native-audio)、[远程发行与磁盘缓存](../../packages/platform-wechat/README.md#remote-publications-and-disposable-disk-cache) |
+| 运行可复用脚本回归测试 | [test_scripts.py](scripts/test_scripts.py) 与 `skills/forgeax-engine-wechat/scripts/__tests__/` |
 
 ## 以实际游戏为权威
 

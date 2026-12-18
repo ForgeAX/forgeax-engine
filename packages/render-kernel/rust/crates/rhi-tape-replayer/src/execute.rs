@@ -7,15 +7,15 @@ use forgeax_rhi_tape_recorder::texel_layout::compute_texture_layout;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::decode::{
+    is_command_closure_kind, BootstrapEntry, DecodedTape, ReplayError, TapeWorkEntry,
+};
 use crate::descriptors::{
     parse_address_mode, parse_as_flags_and_mode, parse_bind_group_layout_entries,
     parse_blend_component, parse_color, parse_compare_function, parse_extent_3d, parse_filter_mode,
     parse_index_format, parse_mipmap_filter_mode, parse_origin_3d, parse_primitive_topology,
     parse_stencil_face, parse_texture_aspect, parse_texture_dimension, parse_texture_format,
     parse_vertex_format, parse_view_dimension, replay_buffer_usages, replay_texture_usages,
-};
-use crate::v7_decode::{
-    is_command_closure_kind, BootstrapEntry, DecodedTape, ReplayError, TapeWorkEntry,
 };
 
 pub const QUERIES_PER_SET: u32 = 4096;
@@ -350,6 +350,7 @@ impl ReplayExecutor {
             | wgpu::Features::RG11B10UFLOAT_RENDERABLE
             | wgpu::Features::DEPTH32FLOAT_STENCIL8
             | wgpu::Features::INDIRECT_FIRST_INSTANCE
+            | wgpu::Features::PRIMITIVE_INDEX
             | wgpu::Features::TEXTURE_COMPRESSION_BC
             | wgpu::Features::TEXTURE_COMPRESSION_ETC2
             | wgpu::Features::TEXTURE_COMPRESSION_ASTC
@@ -358,7 +359,10 @@ impl ReplayExecutor {
             | wgpu::Features::SHADER_F16
             | wgpu::Features::BGRA8UNORM_STORAGE
             | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER
-            | wgpu::Features::DUAL_SOURCE_BLENDING;
+            | wgpu::Features::DUAL_SOURCE_BLENDING
+            | wgpu::Features::TEXTURE_BINDING_ARRAY
+            | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING
+            | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY;
         let required_features = supported & optional_mask;
         let experimental_features = if required_features.intersects(rq_mask) {
             unsafe { wgpu::ExperimentalFeatures::enabled() }
@@ -2340,6 +2344,44 @@ impl ReplayExecutor {
                 ReplayError::event_failed(event_index, kind, "lookup", "missing resourceHandleIds")
             })?;
 
+        let mut view_arrays: Vec<(usize, Vec<&wgpu::TextureView>)> = Vec::new();
+        for (idx, item) in entries_arr.iter().enumerate() {
+            if item.get("resourceKind").and_then(Value::as_str) == Some("textureViewArray") {
+                let ids = item
+                    .get("viewHandleIds")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        ReplayError::event_failed(
+                            event_index,
+                            kind,
+                            "lookup",
+                            "missing viewHandleIds for textureViewArray",
+                        )
+                    })?;
+                let mut views = Vec::with_capacity(ids.len());
+                for vid_val in ids {
+                    let vid = vid_val.as_str().ok_or_else(|| {
+                        ReplayError::event_failed(
+                            event_index,
+                            kind,
+                            "lookup",
+                            "non-string handleId in textureViewArray",
+                        )
+                    })?;
+                    let view = self.table.texture_views.get(vid).ok_or_else(|| {
+                        ReplayError::event_failed(
+                            event_index,
+                            kind,
+                            "lookup",
+                            format!("missing textureView {vid} in textureViewArray"),
+                        )
+                    })?;
+                    views.push(&view.view);
+                }
+                view_arrays.push((idx, views));
+            }
+        }
+
         let mut entries = Vec::with_capacity(entries_arr.len());
         for (idx, item) in entries_arr.iter().enumerate() {
             let binding = item.get("binding").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -2347,6 +2389,21 @@ impl ReplayExecutor {
                 .get("resourceKind")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            if rkind == "textureViewArray" {
+                let (_, views) = view_arrays.iter().find(|(i, _)| *i == idx).ok_or_else(|| {
+                    ReplayError::event_failed(
+                        event_index,
+                        kind,
+                        "lookup",
+                        "missing resolved textureViewArray",
+                    )
+                })?;
+                entries.push(wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureViewArray(views.as_slice()),
+                });
+                continue;
+            }
             let rid = handle_arr.get(idx).and_then(Value::as_str).ok_or_else(|| {
                 ReplayError::event_failed(event_index, kind, "lookup", "missing resourceHandleId")
             })?;

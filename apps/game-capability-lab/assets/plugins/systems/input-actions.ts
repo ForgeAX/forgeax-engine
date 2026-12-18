@@ -7,6 +7,7 @@ import type { CustomProjectileMesh } from '../custom-projectile-mesh';
 import { isPlaying } from '../gameplay-state';
 import { applyAssetLabAction, type AssetLabActionContext, type AssetLabActionResult } from '../asset-lab-actions';
 import type { LightingModeHandle } from '../lighting-mode';
+import { isGameActionJustPressed } from '../resources/input';
 
 export type InputActionsSystemContext = AssetLabActionContext & {
   readonly readInput: () => InputSnapshot;
@@ -27,16 +28,16 @@ export function installInputActionsSystem(ctx: InputActionsSystemContext): void 
       const snap = ctx.readInput();
       ctx.gameplayAudio?.setMusicPlaying(true);
       ctx.gameplayAudio?.rearm();
-      if (snap.action('lightingMode').justPressed()) ctx.lightingMode.toggle();
-      if (ctx.customProjectile !== undefined && snap.action('meshUv').justPressed()) ctx.toggleCustomProjectileMesh(ctx.customProjectile);
+      if (isGameActionJustPressed(snap, 'lightingMode')) ctx.lightingMode.toggle();
+      if (ctx.customProjectile !== undefined && isGameActionJustPressed(snap, 'meshUv')) ctx.toggleCustomProjectileMesh(ctx.customProjectile);
       const applyAssetLab = (action: Parameters<typeof applyAssetLabAction>[1]): void => {
         ctx.onAssetLabResult?.(applyAssetLabAction(ctx, action));
       };
-      if (snap.action('jpegTexture').justPressed()) applyAssetLab('jpeg-texture');
-      if (snap.action('videoTexture').justPressed()) applyAssetLab('video-texture');
-      if (snap.action('targetProfile').justPressed()) applyAssetLab('target-profile');
-      if (snap.action('spriteAtlas').justPressed()) applyAssetLab('sprite-atlas');
-      if (snap.action('fontSource').justPressed()) applyAssetLab('font-source');
+      if (isGameActionJustPressed(snap, 'jpegTexture')) applyAssetLab('jpeg-texture');
+      if (isGameActionJustPressed(snap, 'videoTexture')) applyAssetLab('video-texture');
+      if (isGameActionJustPressed(snap, 'targetProfile')) applyAssetLab('target-profile');
+      if (isGameActionJustPressed(snap, 'spriteAtlas')) applyAssetLab('sprite-atlas');
+      if (isGameActionJustPressed(snap, 'fontSource')) applyAssetLab('font-source');
     },
   });
 ctx.world.addSystem(Update, systemToken1).unwrap();

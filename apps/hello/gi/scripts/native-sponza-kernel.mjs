@@ -47,6 +47,7 @@ import {
   commandForKey,
   consumeNativePointerEvents,
   consumeNativeWindowEvents,
+  createOrbitDeltaSmoother,
   createRoamCamera,
   exposureForControls,
   initialHardwareRayTracing,
@@ -109,6 +110,10 @@ const CURATED_DEBUG_VIEWS = [
   'lit',
   'indirect-gi',
   'reflections',
+  'surface-cache',
+  'surface-cache-card-placement',
+  'surface-cache-cards-3d',
+  'surface-cache-atlas',
   'screen-probes',
   'radiance-cache',
   'radiance-cache-surface',
@@ -297,7 +302,14 @@ async function setupSponzaWorld(state, shaderManifestUrl, onAssetsLoaded) {
     .unwrap()
     .forEach((row) => {
       world
-        .set(row.entity, DirectionalLight, { castShadow: true, cascadeCount: 4, shadowDistance: 45 })
+        .set(row.entity, DirectionalLight, {
+          castShadow: true,
+          cascadeCount: 4,
+          shadowDistance: 45,
+          mapSize: 2048,
+          splitLambda: 0.65,
+          contactShadowLength: 0.15,
+        })
         .unwrap();
     });
   world
@@ -429,6 +441,7 @@ function applyCommand(cmd, ctx) {
     autoExpHandle?.resetHistory();
   } else if (cmd === 'toggle-orbit') {
     state.autoOrbit = !state.autoOrbit;
+    if (state.autoOrbit) state.orbitDeltaSmoother.reset();
   } else if (cmd === 'toggle-fullscreen' && !headless) {
     const nextFs = !state.fullscreen;
     kernel.flush();
@@ -784,6 +797,7 @@ function createInitialRunnerState(kernel, initStats, defaultCamera) {
     automaticExposure: autoExposureInit,
     exposureEv: initialEv,
     autoOrbit: initialOrbit,
+    orbitDeltaSmoother: createOrbitDeltaSmoother(),
     roam: createRoamCamera(defaultCamera),
     displayFps: 60.0,
     displayMaxGapMs: 16.7,
@@ -825,8 +839,11 @@ async function runFrameLoop(ctx, cameraTransform, startup, aliveDuringStartup, o
     if (!ev.alive) break;
     while (state.pendingCommands.length > 0) applyCommand(state.pendingCommands.shift(), ctx);
 
+    const orbitDeltaSeconds = headless
+      ? frameDeltaSeconds
+      : state.orbitDeltaSmoother.next(frameDeltaSeconds);
     state.roam = state.autoOrbit
-      ? { ...state.roam, yaw: state.roam.yaw + 0.35 * frameDeltaSeconds }
+      ? { ...state.roam, yaw: state.roam.yaw + 0.35 * orbitDeltaSeconds }
       : advanceRoamCamera(state.roam, state.heldKeys, frameDeltaSeconds, ev.look);
     const pose = roamCameraPose(state.roam);
     world.set(cameraEntity, Transform, cameraTransform(pose)).unwrap();

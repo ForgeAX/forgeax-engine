@@ -7,7 +7,7 @@
 # @forgeax/multiplayer-snake
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white)](../../tsconfig.base.json)
-[![WebSocket](https://img.shields.io/badge/transport-WebSocket-4353ff)](../../packages/net)
+[![WebSocket](https://img.shields.io/badge/transport-WebSocket-4353ff)](src/shared/transport.ts)
 [![WebGPU](https://img.shields.io/badge/rendering-WebGPU-005A9C?logo=webgpu&logoColor=white)](../../packages/runtime)
 [![ECS](https://img.shields.io/badge/state-archetype_ECS-6E56CF)](../../packages/ecs)
 
@@ -130,10 +130,10 @@ m17-late-join-baseline
 
 ## 恢复所有者与浏览器证据
 
-`@forgeax/engine-net` 是 application session recovery 的唯一 owner。`NetSession` 负责逻辑
-session、endpoint 替换、有界 ACK/retry 记账、epoch/sequence 门控和终态清理。
-`@forgeax/engine-net/websocket` 只提供浏览器/Node endpoint 与 connector 机制。本 app 负责
-Snake 命令和表现层；它不负责重连 socket、保留 ACK ledger，也不会把 socket-open 当作 authority。
+`src/shared/session.ts` 与 `src/shared/protocol.ts` 负责本 demo 的应用会话恢复和紧凑二进制快照协议。
+会话层拥有逻辑 session、传输替换、有界 ACK/retry 记账、epoch/sequence 门控和终态清理；
+`src/shared/transport.ts` 基于浏览器原生 WebSocket 与 Node `ws` 提供二进制帧传输。
+表现层（`src/client.ts`）只消费已接纳快照并发送 Snake 命令，不会把 socket-open 当作 authority。
 
 | 身份或状态 | 本 demo 中的含义 |
 |:--|:--|
@@ -160,6 +160,7 @@ const outcome = session.recover();
 ```
 
 浏览器证明会把结构化 trace、visual report 和 PNG 产物写入
+`artifacts/multiplayer-snake-browser-reconnect/`（本地忽略目录，不提交到仓库）。
 视觉 target 是 `multiplayer-snake-reconnect`，包含两个 expectation：
 
 - `authority-derived-convergence`：resync 后画布显示 authority 派生的 roster，没有陈旧或重复的复制 entity；
@@ -190,28 +191,25 @@ flowchart TB
     subgraph GAME["游戏层：multiplayer-snake"]
         RULES["SnakeGameState + tickSimulation"]
         COMMANDS["join / ready / direction 语义"]
-        PROJECTION["projectGameState + snakeProfile"]
+        SESSION["session + 紧凑二进制协议 + WebSocket 传输"]
         PRESENTATION["颜色 + 棋盘 + HUD + 网格转换"]
     end
     subgraph ENGINE["引擎层：@forgeax/engine-*"]
         APP["engine-app：帧循环 + 调度"]
         ECS["engine-ecs：World + entity + component"]
-        NET["engine-net：authority/replica + baseline/delta"]
-        WS["engine-net/websocket：浏览器/Node 传输"]
         RUNTIME["engine-runtime：相机 + mesh + material + WebGPU"]
         TYPES["engine-types：Result + 共享类型契约"]
     end
     RULES --> APP
-    PROJECTION --> ECS
-    COMMANDS --> NET
-    NET --> WS
-    ECS --> NET
+    RULES --> SESSION
+    COMMANDS --> SESSION
+    PRESENTATION --> ECS
     PRESENTATION --> RUNTIME
     APP --> ECS
     APP --> RUNTIME
     TYPES --> APP
     TYPES --> ECS
-    TYPES --> NET
+    TYPES --> SESSION
 ```
 
 ### 引擎提供什么
@@ -219,9 +217,7 @@ flowchart TB
 | 引擎能力 | 本 demo 如何使用 | 仍然保持通用的部分 |
 |:--|:--|:--|
 | `engine-app` | 创建 app，并驱动 `Update` / `FixedUpdate` 和渲染 | 帧循环、delta 处理、renderer 生命周期和结构化 app 错误 |
-| `engine-ecs` | 在 `World` 中存储 `Snake`、`GridPosition`、`SnakeBody`、`SnakeSession` | schema 定义的 entity、system、resource、调度、spawn/despawn 和类型化 component 访问 |
-| `engine-net` | 服务端挂载 authority，浏览器挂载 replica | `NetSession` 恢复所有权、稳定的 `SessionId`、transport `PeerId` 映射、有界 ACK/retry 记账、protocol-v2 baseline/delta、snapshot 和 entity 引用重映射 |
-| `engine-net/websocket` | 连接浏览器和 Node authority | WebSocket endpoint/connector 机制、二进制帧、浏览器 client endpoint 和 Node listener；不拥有 application recovery policy |
+| `engine-ecs` | 在 `World` 中存储本地渲染实体并调度服务端/客户端系统 | schema 定义的 entity、system、resource、调度、spawn/despawn 和类型化 component 访问 |
 | `engine-runtime` | 渲染 cube、material、camera 和 transform | 相机/渲染提取、mesh/material 资源、render graph 执行和 WebGPU backend 集成 |
 | `engine-types` | 提供共享的 `Result` 风格契约和类型化失败 | 跨 package 的 POD 类型和显式成功/失败处理 |
 
@@ -232,7 +228,7 @@ flowchart TB
 | 蛇的规则 | [`src/shared/rules.ts`](src/shared/rules.ts) | 移动、碰撞、食物、分数、身体增长、死亡和 30 tick 重生都是 Snake 语义 |
 | 玩家协议含义 | [`src/shared/commands.ts`](src/shared/commands.ts) | `[0]`、`[1, direction]` 和 `[2]` 之所以表示 join、方向和 ready，是因为本游戏这样定义 |
 | 接纳策略 | [`src/server.ts`](src/server.ts) | “至少两个 ready peer”、四人上限和开局时机是本 demo 的大厅规则 |
-| 复制数据选择 | [`src/shared/components.ts`](src/shared/components.ts) | 引擎可以复制一个 profile，但由游戏决定哪些 component 描述一局 Snake |
+| 复制数据选择 | [`src/shared/protocol.ts`](src/shared/protocol.ts) | 由游戏自行定义线协议、快照与对局状态 |
 | Authority 到 ECS 的投影 | [`src/server.ts`](src/server.ts) | 把普通 `SnakeState` 映射为蛇头、segment、食物和 session entity 是游戏逻辑 |
 | 表现层 | [`src/client.ts`](src/client.ts)、[`index.html`](index.html) | 玩家颜色、边界、HUD 文案、键盘映射和网格坐标转换都是产品决策 |
 | 证明场景 | [`src/__tests__/`](src/__tests__/) 和 [`scripts/`](scripts/) | join、增长、死亡、迟加入、断线、重连/resync 和视觉 falsifier 是本游戏的验收场景 |
@@ -241,9 +237,9 @@ flowchart TB
 
 可以问一句：**另一种完全不同的游戏能否复用这段代码，同时完全不知道 Snake 的存在？**
 
-- 如果可以，它应该属于引擎 package 或引擎 adapter。例如 `createReplicaCoordinator()` 可以复制任意 profile，`connectWebSocketClientEndpoint()` 也不知道 payload 代表“向左转”。
-- 恢复状态、ACK/retry 边界、epoch/baseline 接纳以及 `SessionId`/`PeerId` 映射属于 `@forgeax/engine-net`；WebSocket adapter 只提供 endpoint 机制。
-- 如果不可以，它就属于这个 demo。例如 `isOpposite()`、`spawnFood()`、`initialSnakeCells()`、`playerNetworkId % 2` 和 `gridToWorldPosition()` 都编码了 Snake 或本 demo 的表现选择。
+- 如果可以，它应该属于引擎 package（调度、ECS 存储、渲染与类型契约）。
+- 多人协议、恢复状态、ACK/retry 边界、epoch/baseline 接纳以及 WebSocket 传输均由游戏自行拥有（`src/shared/session.ts`、`src/shared/protocol.ts`、`src/shared/transport.ts`），因为网络策略与线协议属于具体游戏。
+- 游戏规则与表现层（例如 `isOpposite()`、`spawnFood()`、`initialSnakeCells()`、`playerNetworkId % 2` 和 `gridToWorldPosition()`）同样属于本 demo。
 
 边界也可以从数据流看出来：
 
@@ -355,7 +351,7 @@ payload 不包含玩家身份。WebSocket endpoint 提供 `PeerId`，authority �
 
 ## ECS 与复制模型
 
-[`src/shared/components.ts`](src/shared/components.ts) 定义机器可读的 component schema 和一个 replication profile：
+[`src/shared/protocol.ts`](src/shared/protocol.ts) 定义游戏自有的线协议与快照 schema：
 
 | Component | 作用 | 是否复制 |
 |:--|:--|:--:|
@@ -385,7 +381,7 @@ profile 复制带有 `Networked` 的 entity 以及面向游戏的 component。`p
 - 读取 `replica.snapshot()` 和 `replica.readComponent()`；
 - 从快照派生蛇头、身体、食物和 session HUD 数据；
 - 使用 `Transform`、`MeshFilter`、`MeshRenderer` 创建或更新本地渲染实体；
-- 蛇头和蛇身按 `replica.present(id, GridPosition)` 摆放：每接受一个新格子，在一个移动间隔内平滑滑动过去（`snakeGlide`）；HUD 和游戏状态仍读取复制的格子；
+- 由游戏侧表现状态根据被接纳的 `GridPosition`、`replica.generation` 和本地 `EntityHandle` 在一个移动间隔内平滑滑动蛇头和蛇身（瞬移和新基线立即对齐）；HUD 和游戏状态仍读取复制的格子；
 - 删除快照中已经不存在的本地渲染实体；
 - 在等待阶段只发送一次 `ready`。
 
@@ -415,7 +411,7 @@ $$
 
 已有客户端丢失 socket 时，同一个逻辑 `SessionId` 会保留，而替换后的 attachment 会得到新的
 `PeerId`。replica 保持冻结且非权威，直到 authority 为新 epoch 发送 `sequence: 1` 的完整
-baseline；之后的 publication cycle 才能发送 delta。baseline 之前的命令由 `NetSession` 拒绝，
+baseline；之后的 publication cycle 才能发送 delta。baseline 之前的命令由会话层拒绝，
 Snake client 不需要再维护第二套恢复生命周期。
 
 ## 源码索引
@@ -426,7 +422,7 @@ Snake client 不需要再维护第二套恢复生命周期。
 | 客户端连接、replica 派生、渲染、键盘输入 | [`src/client.ts`](src/client.ts) |
 | authority 组装和 ECS 投影 | [`src/server.ts`](src/server.ts) |
 | 二进制命令和校验 | [`src/shared/commands.ts`](src/shared/commands.ts) |
-| 复制 component schema | [`src/shared/components.ts`](src/shared/components.ts) |
+| 线协议与快照 schema | [`src/shared/protocol.ts`](src/shared/protocol.ts) |
 | 确定性游戏规则 | [`src/shared/rules.ts`](src/shared/rules.ts) |
 | 语义收敛快照 | [`src/shared/convergence.ts`](src/shared/convergence.ts) |
 | WebSocket authority/browser e2e 编排 | [`scripts/authority-e2e.mjs`](scripts/authority-e2e.mjs)、[`scripts/browser-e2e.mjs`](scripts/browser-e2e.mjs) |

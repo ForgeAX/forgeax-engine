@@ -82,8 +82,6 @@ describe('VideoAsset POD shape (M1 baseline)', () => {
                 return 'font';
               case 'render-pipeline':
                 return 'render-pipeline';
-              case 'tileset':
-                return 'tileset';
               case 'video':
                 return 'video';
               case 'navigation-mesh':

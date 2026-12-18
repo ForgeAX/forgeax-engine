@@ -12,19 +12,19 @@ import { cloudMaterialKind } from '@forgeax/engine-render/authoring';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import { testAssets } from './helpers/runtime-assets';
 import {
   countRgbDifferences,
-  createBarrelRendererFixture,
-  readBarrelPixels,
-} from './barrel-distortion-gpu-fixture';
-import { testAssets } from './helpers/runtime-assets';
+  createGpuRendererFixture,
+  readGpuPixels,
+} from './post-process-gpu-fixture';
 
 it('submits current cloud transport and history through ordered Forward and Deferred views', {
   timeout: 180_000,
 }, async () => {
   const width = 64;
   const height = 48;
-  const fixture = await createBarrelRendererFixture({ width, height });
+  const fixture = await createGpuRendererFixture({ width, height });
   const { renderer, device } = fixture;
   const world = new World();
   const errors: unknown[] = [];
@@ -91,7 +91,7 @@ it('submits current cloud transport and history through ordered Forward and Defe
     };
     const history = () =>
       Object.values(renderer.inspect({ fields: ['cloudLayer'] }).cloudLayer ?? {})[0]?.mode0;
-    const pixels = () => readBarrelPixels(device, fixture.renderTarget, width, height);
+    const pixels = () => readGpuPixels(device, fixture.renderTarget, width, height);
     const original = renderer.inspect().profile;
 
     for (const renderPath of ['forward', 'deferred'] as const) {

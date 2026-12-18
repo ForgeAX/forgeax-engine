@@ -11,6 +11,7 @@ import type {
 import type { CreateKernelWater } from '@forgeax/engine-render/kernel';
 import { createKernelCompatRenderer, EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { buildKernelCompatOptions } from '@forgeax/engine-runtime/internal/renderer-host';
+import type { AssetDecoderContributionRef } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { createRenderFeatureHost, type RenderFeatureHost } from './renderer-plugin';
 import { pickViewportHitEntity } from './viewport-hit-picker';
@@ -31,12 +32,14 @@ export async function constructKernelBrowserRendererHost(
     Parameters<typeof createKernelCompatRenderer>[1]
   >['gpuDeviceObserver'],
   water?: CreateKernelWater,
+  assetDecoderContributions?: readonly AssetDecoderContributionRef[],
 ): Promise<Result<KernelCompatBrowserRendererHost, EngineEnvironmentError>> {
   try {
     const compat = await createKernelCompatRenderer(canvas, {
       ...(water === undefined ? {} : { water }),
       ...buildKernelCompatOptions(canvas, rendererOpts, bundler),
       ...(assets === undefined ? {} : { assets }),
+      ...(assetDecoderContributions === undefined ? {} : { assetDecoderContributions }),
       ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
       pickViewportHit: pickViewportHitEntity,
     });

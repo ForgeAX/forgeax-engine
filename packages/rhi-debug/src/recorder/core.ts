@@ -113,8 +113,6 @@ function isMappableBuffer(usage: number): boolean {
   return (usage & (BUFFER_USAGE_MAP_READ | BUFFER_USAGE_MAP_WRITE)) !== 0;
 }
 
-export { TAPE_FORMAT_VERSION } from '../protocol/types';
-
 enum RecorderState {
   Idle = 'idle',
   Armed = 'armed',
@@ -169,6 +167,12 @@ interface RecorderInternal {
   blobPool: Map<string, ArrayBuffer>;
   handleMap: WeakMap<object, RegisteredHandleEntry>;
   textureViewHandleMap: WeakMap<GPUTextureView, HandleId>;
+  swapchainTextures: WeakSet<object>;
+  deferredSwapchainViews: WeakMap<
+    object,
+    { readonly texture: GPUTexture; readonly desc: GPUTextureViewDescriptor | undefined }
+  >;
+  ensureSwapchainViewHandle: (view: object) => HandleId | undefined;
   externalTextures: WeakSet<object>;
   pendingExternalBindings: WeakMap<
     object,

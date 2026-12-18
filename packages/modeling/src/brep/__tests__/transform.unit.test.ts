@@ -1,80 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { interpolate } from '../../nurbs';
-import { loft, sweep, transformShape } from '../build';
-import { measure } from '../measure';
+import { meshVolume } from '../../geom';
+import { box, cylinder, sphere, torus, transformShape } from '../build';
 import { tessellate } from '../tessellate';
 import type { Shape, Surface } from '../types';
 import { validate } from '../validate';
-import {
-  deviation,
-  must,
-  nurbsSurfaceCount,
-  skewPlacement,
-  tessellationGap,
-  zTurn,
-} from './placement-support';
-
-const SQUARE = [
-  [-0.25, -0.25],
-  [0.25, -0.25],
-  [0.25, 0.25],
-  [-0.25, 0.25],
-] as const;
-
-const curvedPath = () =>
-  must(
-    interpolate(
-      [
-        [0, 0, 0],
-        [1, 0.5, 1],
-        [0.5, 1.5, 2],
-        [-0.5, 1, 3],
-      ],
-      { degree: 3 },
-    ),
-  );
-
-function sweptPart(): Shape {
-  return must(
-    sweep({
-      profile: SQUARE,
-      path: { kind: 'nurbs', curve: curvedPath() },
-      xHint: [0, 0, 1],
-      stations: 9,
-    }),
-  );
-}
-
-function loftedPart(): Shape {
-  const frame = (z: number) => ({
-    o: [0, 0, z] as [number, number, number],
-    x: [1, 0, 0] as [number, number, number],
-    y: [0, 1, 0] as [number, number, number],
-    z: [0, 0, 1] as [number, number, number],
-  });
-  const ring = (h: number) =>
-    [
-      [-h, -h],
-      [h, -h],
-      [h, h],
-      [-h, h],
-    ] as const;
-  return must(
-    loft({
-      mode: 'smooth',
-      sections: [
-        { profile: ring(1), frame: frame(0) },
-        { profile: ring(0.6), frame: frame(1.5) },
-        { profile: ring(0.8), frame: frame(3) },
-      ],
-    }),
-  );
-}
+import { deviation, must, skewPlacement, tessellationGap, zTurn } from './placement-support';
 
 function checkExactMove(part: Shape) {
   const p = skewPlacement(0.7);
   const moved = must(transformShape(part, p));
-  expect(nurbsSurfaceCount(part)).toBeGreaterThan(0);
 
   const report = validate(moved);
   expect(report.ok, JSON.stringify(report.issues)).toBe(true);
@@ -82,30 +16,29 @@ function checkExactMove(part: Shape) {
 
   expect(deviation(part, moved, p)).toBeLessThanOrEqual(1e-12);
 
-  // Area is exact. Volume is a grid flux integral of p.n over NURBS faces, which is not exactly
-  // translation-invariant; the rotation-only check below isolates the transform from that quadrature.
-  const m0 = must(measure(part));
-  const m1 = must(measure(moved));
-  expect(Math.abs(m1.area - m0.area)).toBeLessThanOrEqual(1e-9 * m0.area);
-  expect(Math.abs(m1.volume - m0.volume)).toBeLessThanOrEqual(2e-4 * Math.abs(m0.volume));
-  const turned = must(transformShape(part, zTurn(0.7)));
-  expect(Math.abs(must(measure(turned)).volume - m0.volume)).toBeLessThanOrEqual(
-    1e-12 * Math.abs(m0.volume),
-  );
-
   const t0 = must(tessellate(part));
   const t1 = must(tessellate(moved));
+  const v0 = meshVolume(t0);
+  const v1 = meshVolume(t1);
+  expect(Math.abs(v1 - v0)).toBeLessThanOrEqual(1e-9 * Math.abs(v0));
+  const turned = must(transformShape(part, zTurn(0.7)));
+  expect(Math.abs(meshVolume(must(tessellate(turned))) - v0)).toBeLessThanOrEqual(
+    1e-9 * Math.abs(v0),
+  );
   expect(tessellationGap(t0, t1, p)).toBeLessThanOrEqual(1e-9);
   return moved;
 }
 
-describe('transformShape moves NURBS geometry exactly', () => {
-  it('moves a swept NURBS part under a skew-axis placement', () => {
-    checkExactMove(sweptPart());
-  });
-
-  it('moves a smooth-lofted NURBS part under a skew-axis placement', () => {
-    checkExactMove(loftedPart());
+describe('transformShape moves analytic and NURBS geometry exactly', () => {
+  it('moves analytic primitives under a skew-axis placement', () => {
+    for (const part of [
+      must(box({ size: [1.5, 2, 0.8] })),
+      must(cylinder({ radius: 0.6, height: 1.8 })),
+      must(sphere({ radius: 0.9 })),
+      must(torus({ major: 1.2, minor: 0.35 })),
+    ]) {
+      checkExactMove(part);
+    }
   });
 
   it('moves a rational quarter-circle surface exactly and keeps its weights', () => {
@@ -138,7 +71,8 @@ describe('transformShape moves NURBS geometry exactly', () => {
         knotsV: [0, 0, 1, 1],
       },
     };
-    const shape = { ...sweptPart(), vertices: [], curves: [], surfaces: [arc] } as Shape;
+    const base = must(box({ size: [1, 1, 1] }));
+    const shape = { ...base, vertices: [], curves: [], surfaces: [arc] } as Shape;
     const p = skewPlacement(0.7);
     const moved = must(transformShape(shape, p));
     const movedSurface = moved.surfaces[0];
@@ -165,8 +99,28 @@ describe('transformShape moves NURBS geometry exactly', () => {
     expect(deviation(shape, unweighted, p)).toBeGreaterThan(1e-3);
   });
 
-  it('falsifier: control points left unmoved are caught by the sample check', () => {
-    const part = sweptPart();
+  it('falsifier: NURBS control points left unmoved are caught by the sample check', () => {
+    const patch: Surface = {
+      kind: 'nurbs',
+      surface: {
+        degreeU: 1,
+        degreeV: 1,
+        points: [
+          [
+            [0, 0, 0],
+            [0, 1, 0],
+          ],
+          [
+            [1, 0, 0],
+            [1, 1, 0],
+          ],
+        ],
+        knotsU: [0, 0, 1, 1],
+        knotsV: [0, 0, 1, 1],
+      },
+    };
+    const base = must(box({ size: [1, 1, 1] }));
+    const part = { ...base, vertices: [], curves: [], surfaces: [patch] } as Shape;
     const p = skewPlacement(0.7);
     const moved = must(transformShape(part, p));
     const unmoved = { ...moved, surfaces: part.surfaces, curves: part.curves };

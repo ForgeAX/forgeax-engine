@@ -32,7 +32,6 @@ export interface AssetTagMap {
   'animation-graph': 'AnimationGraph';
   font: 'FontAsset';
   'render-pipeline': 'RenderPipelineAsset';
-  tileset: 'TilesetAsset';
   video: 'VideoAsset';
   'particle-effect': 'ParticleEffectAsset';
   'subsurface-profile': 'SubsurfaceProfileAsset';

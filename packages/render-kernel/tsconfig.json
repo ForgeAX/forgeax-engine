@@ -21,6 +21,15 @@
   "references": [
     {
       "path": "../types"
+    },
+    {
+      "path": "../shader"
+    },
+    {
+      "path": "../native-runtime"
+    },
+    {
+      "path": "../rhi-debug"
     }
   ]
 }

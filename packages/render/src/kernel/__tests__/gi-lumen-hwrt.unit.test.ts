@@ -1,25 +1,28 @@
 import { World } from '@forgeax/engine-ecs';
 import {
+  DEFAULT_STANDARD_PROFILE,
   FrameRecorder,
+  freezeRenderProfile,
+  isViewportOutputMode,
   type KernelAssetApi,
   type KernelCullSummary,
   type KernelOwnedAssetApi,
   kernelErr,
+  LUMEN_HWRT_FEATURE_IDENTITY,
   ok,
   type RenderKernelExecutionTarget,
+  renderProfileForQuality,
+  renderProfileForRequirements,
   type ShaderProgramId,
+  type StandardGiProfile,
   type TextureId,
+  validateRenderProfile,
 } from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
-import { freezeRenderProfile, validateRenderProfile } from '../../assembly/renderer-profile';
+import { EcsAutowireSync, resolveKernelHwrtCapability } from '../../bridge/feature-syncers';
 import { Camera, perspective } from '../../components/camera';
-import { DirectionalLight } from '../../components/directional-light';
-import { Skylight } from '../../components/skylight';
-import { LUMEN_HWRT_FEATURE_IDENTITY } from '../../inspection-types';
-import { DEFAULT_STANDARD_PROFILE, type StandardGiProfile } from '../../pipeline/standard-profile';
-import { renderProfileForQuality, renderProfileForRequirements } from '../../quality';
-import { EcsAutowireSync } from '../ecs-autowire-sync';
-import { resolveKernelHwrtCapability } from '../gi-controller';
+import { DirectionalLight, Skylight } from '../../components/index';
+import { createViewportOutputExtension } from '../../debug-view';
 import { createKernelRenderHost } from '../kernel-render-host';
 
 interface MockKernelTracker {
@@ -438,11 +441,6 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
           getLastResetReason: () => undefined,
           dispose: () => {},
         }),
-      enableSmaa: () =>
-        ok({
-          feature: { name: 'm', stage: 'post-process', install: () => ok(undefined) },
-          dispose: () => {},
-        }),
       enableVolumetricFog: () =>
         ok({
           feature: { name: 'v', stage: 'post-opaque', install: () => ok(undefined) },
@@ -495,5 +493,45 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
     expect(diag.fallbackReason).toBe('native-tlas-unavailable');
     expect(diag.active).toBe(false);
     expect(diag.error).toContain('native-tlas-unavailable');
+  });
+
+  it('validates maxReflectionBounces as 1 | 2 in StandardLumenHwrtGi profiles', () => {
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: { mode: 'lumen-hwrt', maxReflectionBounces: 1 },
+      }),
+    ).toBeUndefined();
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: { mode: 'lumen-hwrt', maxReflectionBounces: 2 },
+      }),
+    ).toBeUndefined();
+    expect(
+      validateRenderProfile({
+        ...DEFAULT_STANDARD_PROFILE,
+        gi: { mode: 'lumen-hwrt', maxReflectionBounces: 3 as unknown as 2 },
+      }),
+    ).toContain('maxReflectionBounces');
+  });
+
+  it('exposes surface-cache-card-placement and surface-cache-cards-3d viewport output modes', () => {
+    expect(isViewportOutputMode('surface-cache-card-placement')).toBe(true);
+    expect(isViewportOutputMode('surface-cache-cards-3d')).toBe(true);
+    const ext = createViewportOutputExtension('surface-cache-card-placement');
+    expect(ext.getMode()).toBe('surface-cache-card-placement');
+    ext.setMode('surface-cache-cards-3d');
+    expect(ext.getMode()).toBe('surface-cache-cards-3d');
+    const resolved = ext.resolveView({
+      deviceCaps: { storageBuffer: true, maxColorAttachments: 4, backendKind: 'native-wgpu' },
+      deviceLimits: { maxColorAttachmentBytesPerSample: 64 },
+      profile: DEFAULT_STANDARD_PROFILE,
+      ambientOcclusionEnabled: true,
+      compactGbuffer: false,
+      hasReceiverGeometry: true,
+    });
+    expect(resolved.effectiveMode).toBe('surface-cache-cards-3d');
+    expect(resolved.topologyBucket).toBe('lighting-only');
   });
 });

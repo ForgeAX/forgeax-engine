@@ -4,7 +4,7 @@ import { toMaterialAsset } from '../bridge.js';
 import type { GltfMaterialIr } from '../parse-gltf.js';
 
 describe('glTF material bridge values', () => {
-  it('publishes a parent-bearing child with only inherited contract and authored values', () => {
+  it('publishes a self-contained root material without parent inheritance (D12)', () => {
     const standardRootGuid = '01a065d4-47dd-789f-96b4-36b9326abc02' as unknown as AssetGuid;
     const material = toMaterialAsset(
       {
@@ -15,16 +15,16 @@ describe('glTF material bridge values', () => {
       { standardRootGuid },
     );
 
-    expect(material).toEqual({
-      kind: 'material',
-      parent: standardRootGuid,
-      values: {
-        baseColor: [0.5, 0.75, 0.25, 1],
-        metallic: 0.5,
-        roughness: 0.7,
-      },
+    expect(material.parent).toBeUndefined();
+    expect(material.kind).toBe('material');
+    expect(material.colorSpace).toBe('linear');
+    expect(material.passes).toBeDefined();
+    expect(material.parameters).toBeDefined();
+    expect(material.values).toEqual({
+      baseColor: [0.5, 0.75, 0.25, 1],
+      metallic: 0.5,
+      roughness: 0.7,
     });
-    expect(Object.keys(material).sort()).toEqual(['kind', 'parent', 'values']);
   });
 
   it('preserves all four base-color channels for factor and texture composition', () => {

@@ -1,4 +1,5 @@
 import {
+  buildMeshCollision,
   copyMeshAttribute,
   createBoxGeometry,
   deriveVertexLayoutProjection,
@@ -589,6 +590,125 @@ it('keeps the presentation streams owned across canonical reads, copies and fixe
     capture.retire().unwrap().step(4).unwrap();
     expect(records.inspect().snapshotBytes).toBe(0);
   } finally {
+    assets.dispose();
+  }
+});
+
+it('invalidates stale cooked collision on accepted range edits while keeping failed edits atomic', () => {
+  const assets = new AssetRegistry();
+  const base = createBoxGeometry(2, 2, 2).unwrap();
+  const collision = buildMeshCollision(base).unwrap();
+  const handle = assets.createOwned({ ...base, collision }).unwrap();
+  const observer = assets.observe().unwrap();
+  try {
+    expect(assets.read(handle).unwrap().collision).toEqual(collision);
+    const revBefore = assets.revision(handle).unwrap();
+
+    // Failed multi-range edit must keep collision, vertices, bounds and revision untouched.
+    const rejected = assets.writeRange(handle, [
+      { attribute: 'position', first: 0, values: Float32Array.of(3, 4, 5) },
+      { attribute: 'normal', first: 0, values: Float32Array.of(0, Number.NaN, 1) },
+    ]);
+    expect(rejected.ok).toBe(false);
+    expect(assets.revision(handle).unwrap()).toBe(revBefore);
+    expect(assets.read(handle).unwrap().collision).toEqual(collision);
+    expect(observer.read().unwrap().changes).toHaveLength(0);
+
+    // Accepted range edit removes stale cooked collision atomically with the vertex write.
+    assets
+      .writeRange(handle, { attribute: 'position', first: 0, values: Float32Array.of(3, 4, 5) })
+      .unwrap();
+    const after = assets.read(handle).unwrap();
+    expect(after.collision).toBeUndefined();
+    expect(after.aabb?.[3]).toBe(3);
+    expect(after.aabb?.[4]).toBe(4);
+    expect(after.aabb?.[5]).toBe(5);
+    const changes = observer.read().unwrap().changes;
+    expect(changes).toHaveLength(1);
+    expect(changes[0]?.fields).toEqual(expect.arrayContaining(['aabb', 'collision']));
+    expect(changes[0]?.ranges).toHaveLength(1);
+  } finally {
+    observer.dispose();
+    assets.dispose();
+  }
+});
+
+it('coalesces touching strided mesh ranges, keeps disjoint regions separate, and clears superseded ranges on replace', () => {
+  const assets = new AssetRegistry();
+  const records = runtimeAssets(assets);
+  const mesh = createBoxGeometry(2, 2, 2).unwrap();
+  const originalVertices = mesh.vertices;
+  const handle = assets.createOwned(mesh).unwrap();
+  // createOwned adopts the caller's whole vertex buffer without copying its backing storage.
+  expect(records.borrow<MeshAsset>(handle).unwrap().vertices.buffer).toBe(originalVertices.buffer);
+
+  const observer = assets.observe().unwrap();
+  const stride = deriveVertexLayoutProjection(mesh.attributes).arrayStride;
+  try {
+    // Two touching single-vertex position writes coalesce into one 2-vertex range,
+    // while a third disjoint write stays separate.
+    assets
+      .writeRange(handle, { attribute: 'position', first: 1, values: Float32Array.of(2, 0, 0) })
+      .unwrap();
+    assets
+      .writeRange(handle, { attribute: 'position', first: 2, values: Float32Array.of(3, 0, 0) })
+      .unwrap();
+    assets
+      .writeRange(handle, { attribute: 'position', first: 10, values: Float32Array.of(4, 0, 0) })
+      .unwrap();
+
+    const batch = observer.read().unwrap();
+    expect(batch.changes).toHaveLength(1);
+    expect(batch.changes[0]?.ranges).toEqual([
+      {
+        path: ['vertices'],
+        byteOffset: 1 * stride,
+        byteLength: stride + 12,
+        rowBytes: 12,
+        byteStride: stride,
+      },
+      {
+        path: ['vertices'],
+        byteOffset: 10 * stride,
+        byteLength: 12,
+        rowBytes: 12,
+        byteStride: stride,
+      },
+    ]);
+    batch.accept();
+
+    // A full replace supersedes prior pending vertex ranges and fences stale revisions.
+    const staleRev = assets.revision(handle).unwrap();
+    assets
+      .writeRange(handle, { attribute: 'position', first: 0, values: Float32Array.of(5, 0, 0) })
+      .unwrap();
+    expect(assets.replaceAtRevision(handle, staleRev, createBoxGeometry(4, 4, 4).unwrap()).ok).toBe(
+      false,
+    );
+    assets.replace(handle, createBoxGeometry(4, 4, 4).unwrap()).unwrap();
+    const afterReplace = observer.read().unwrap();
+    expect(afterReplace.changes).toHaveLength(1);
+    expect(afterReplace.changes[0]?.fields).toContain('vertices');
+    expect(afterReplace.changes[0]?.ranges).toEqual([]);
+    afterReplace.accept();
+
+    // Release frees CPU storage and rejects late edits without affecting a replacement handle.
+    assets.release(handle).unwrap();
+    expect(records.inspect().bytes).toBe(0);
+    expect(
+      assets.writeRange(handle, {
+        attribute: 'position',
+        first: 0,
+        values: Float32Array.of(1, 2, 3),
+      }).ok,
+    ).toBe(false);
+    const replacement = assets.createOwned(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+    expect(replacement).not.toBe(handle);
+    expect(assets.read(replacement).unwrap().aabb).toEqual(
+      Float32Array.of(-0.5, -0.5, -0.5, 0.5, 0.5, 0.5),
+    );
+  } finally {
+    observer.dispose();
     assets.dispose();
   }
 });

@@ -24,9 +24,10 @@ forgeax-engine. A **leaf** package: depends on `@forgeax/engine-ecs` (`Result`),
   triangle edge, while `createEdgesGeometry(source, thresholdAngleDegrees?)`
   keeps boundary, non-manifold, and threshold-surviving surface edges. Both
   return the same `Result<MeshAsset, AssetError>` shape from the public barrel.
-- **2D primitives**: `create2dGeometry` turns the twelve Bevy `2d_shapes` primitive
-  definitions into triangle-list or line-list `MeshAsset` values, while
-  `create2dRingGeometry` builds the reusable ring variants used by the same gallery.
+- **NavMesh queries (`@forgeax/engine-geometry/navmesh`)**: selectable subpath
+  entry exporting `validateNavigationMesh`, `createNavigationMesh`, and
+  `navigationMeshContribution` for polygon projection, ground sampling, corridor
+  pathfinding, and late-loaded decoding without automatic steering or World writes.
 - **Style**: pure functions -- no classes, no mutation, no side effects. Every
   factory returns `Result<MeshAsset, AssetError>` (charter P3 explicit failure).
   Caller owns the returned `MeshAsset`; the package never touches GPU or ECS.
@@ -278,32 +279,6 @@ Geometry retains domain admission and offset checks instead of relying on a
 triangulator's partial output. Source comparison, CPU benchmarks and production
 Renderer/RHI Debug evidence are in the modeling report.
 
-### 2D primitive geometry
-
-`Shape2d` is the closed input union for circles, sectors, segments, ellipses,
-annuli, capsules, rhombi, rectangles, regular polygons, triangles, segments, and
-polylines. `create2dGeometry(shape)` returns a filled mesh for closed shapes and a
-`line-list` mesh for `segment` / `polyline`. `create2dRingGeometry(shape, thickness)`
-returns the ring form for closed non-annulus shapes; ellipse and sector rings follow
-the same visual approximation as Bevy's source example. `compute2dBounds(shape, pose)`
-derives the transformed AABB and bounding circle from that same shape contract.
-Curve bounds are analytic and independent of tessellation resolution: circles,
-annuli, ellipses, capsules and circular sectors/segments need no mesh allocation.
-Polygonal and open shapes retain their exact vertex extrema. Invalid authored
-resolution still fails the shared shape admission.
-
-```ts
-import { create2dGeometry, create2dRingGeometry } from '@forgeax/engine-geometry';
-
-const filled = create2dGeometry({ kind: 'circle', radius: 50 });
-const ring = create2dRingGeometry({ kind: 'rectangle', width: 50, height: 100 }, 5);
-const arc = create2dGeometry(
-  { kind: 'circular-sector', radius: 40, angle: Math.PI / 2 },
-  { uv: { kind: 'circular-mask', angle: -Math.PI / 4 } },
-);
-if (!filled.ok || !ring.ok) return;
-```
-
 ## API surface
 
 ### Procedural geometry factories
@@ -437,9 +412,7 @@ Key differences from Three.js:
 | "I want to load a glTF file" | `@forgeax/engine-gltf` importer, then `@forgeax/engine-assets-runtime` (`assets.load(guid, 'mesh')`) |
 | "I want to read the world-space position / forward / up from a spawned entity" | `@forgeax/engine-math` (`mat4.getTranslation` / `getForward` / `getUp`) |
 
-## Knowledge-base references
-
-Cross-vendor reading for contributors:
+## Related references
 
 - [`../math/README.md`](../math/README.md) -- leaf-package README paradigm (progressive disclosure)
 - [`../runtime/README.md`](../runtime/README.md) -- MeshFilter / MeshRenderer / AssetRegistry API
@@ -621,8 +594,6 @@ identity is checked by the capture consumer before GPU allocation. This preparat
 has CPU/codec/cooker tests; representative GPU capture and residency acceptance
 belongs to the ongoing software-representation iteration.
 
-Measured examples, pinned source references and RHI replay evidence: advanced modeling report.
-
 ### Mesh publication boundary
 
 `MeshDistanceField` is shared POD in Types; Geometry owns its builders, identity
@@ -707,11 +678,4 @@ Surface-edge ordering reads the weld identities of its selected endpoints.
 Changing an exact representative within a weld group preserves that identity;
 the same endpoint records feed final line packing.
 
-See the [skinning entry](src/skinning/README.md) for `@forgeax/engine/geometry/skinning`.
-
-## Tile cell encoding
-
-| Symbol | Kind | Notes |
-|:--|:--|:--|
-| `encodeTileBits(tileId, flipH, flipV, flipDiagonal, ...)` | function | packs a tile cell into a `u32` |
-| `decodeTileBits(packed)` | function | `{ tileId, flipH, flipV, flipDiagonal }` |
+See the [skinning entry](src/skinning/README.md) for `@forgeax/engine/geometry/skinning`, and `@forgeax/engine-geometry/navmesh` for selectable NavMesh queries and `navigationMeshContribution`.

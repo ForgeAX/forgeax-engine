@@ -5,36 +5,26 @@ import {
   ok,
   type Result,
   sha256,
-  WATER_ADVANCED_DEBUG_WRITER_ORDER,
   WATER_BODY_DEFAULT_SHAPE_DILATION_M,
   type WaterBodyGeometrySnapshot,
   type WaterWaveSetSource,
   type WaterWaveSource,
+  waterBodyReferenceLayout,
 } from '@forgeax/engine-types';
-import {
-  BODY_COOKED_MESH_FIELDS,
-  BODY_REFERENCE_FIELDS,
-  copyFrozenWaterPayload,
-} from './asset-payload.js';
-import { resolveWaterSplinePoints } from './body-spline.js';
+import { waterQuaternionUp, waterSplineBounds } from './body-spline.js';
 import type { WaterAsset, WaterBodyAsset, WaterBodySourceAsset, WaterError } from './contracts.js';
+import { MAX_WATER_MESH_TESSELLATION_FACTOR, requireWaterValue } from './contracts.js';
 import { validWaterFluidConfiguration } from './fluid-simulation.js';
-import { firstRingCrossing } from './polygon.js';
-import { requireWaterValue } from './required-value.js';
+import { firstRingCrossing, twiceSignedRingArea } from './polygon.js';
 import {
-  anyVal,
   arr,
   asRecord,
   bool,
-  closedKeys,
   closedRecord,
   enumOf,
   fieldsOf,
   finite,
   finiteVec,
-  gpuFinite,
-  gpuNonneg,
-  gpuPositive,
   guid,
   hasText,
   intRange,
@@ -48,44 +38,63 @@ import {
   positiveVec2,
   pow2,
   safeInt,
-  sha256Hex,
   u32,
   type ValidationRecord,
-  type ValidationRule,
   vec,
 } from './validation-schema.js';
-import { MAX_WATER_MESH_TESSELLATION_FACTOR } from './water-mesh-budget.js';
 import { validWaterWaveSource, waterWaveAmplitudeBound } from './waves.js';
 
-const normalRtFmt = enumOf('rgba16float', 'rgba32float');
-const bodyTypeRule = enumOf('river', 'lake', 'ocean', 'custom');
-const optGuid = opt(guid);
-const optNonneg = opt(nonnegative);
-const guidList = arr(guid);
-const unitRange = numRange(0, 1);
-const cellRadius = intRange(0, 8);
-const optionalClosed = (value: unknown, keys: readonly string[] | string) =>
-  value === undefined || closedKeys(value, keys);
-const invalidSource = (
+const optionalGuid = opt(guid);
+const optionalNonnegative = opt(nonnegative);
+const guidArray = arr(guid);
+
+function invalidSource(
   expected: string,
   hint: string,
   detail?: unknown,
-): Result<never, WaterError> =>
-  err({ code: 'invalid-source', expected, hint, ...(detail === undefined ? {} : { detail }) });
+): Result<never, WaterError> {
+  return err({
+    code: 'invalid-source',
+    expected,
+    hint,
+    ...(detail === undefined ? {} : { detail }),
+  });
+}
 
-// ---- Polygon & spline helpers ----
+const COOKED_BODY_FIELDS = [
+  'riverSegmentMeshGuids',
+  'visibleMeshGuid',
+  'waterInfoMeshGuid',
+  'dilatedWaterInfoMeshGuid',
+  'collisionMeshGuid',
+  'waterGeometryVersion',
+  'oceanCenterM',
+  'geometryAuthoringWorldMatrixM',
+  'geometrySnapshot',
+] as const;
 
-function validPolygon(value: unknown): boolean {
+const BODY_REFERENCE_FIELDS = waterBodyReferenceLayout()
+  .registry.map(([field]) => field)
+  .filter((field) => field !== 'collision.meshGuid' && field !== 'riverSegmentMeshGuids');
+
+const OCEAN_ONLY_FIELDS = [
+  'heightOffsetM',
+  'oceanExtentM',
+  'oceanCenterM',
+  'centerOnWaterZone',
+  'savedZoneLocationWorldXZ',
+] as const;
+
+function validAuthoredPolygon(value: unknown): boolean {
   if (!Array.isArray(value) || value.length < 3) return false;
-  for (const point of value) if (!finiteVec(point, 2)) return false;
-  const points = value as readonly (readonly [number, number])[];
-  let twiceArea = 0;
-  for (let i = 0; i < points.length; i++) {
-    const a = requireWaterValue(points[i]),
-      b = requireWaterValue(points[(i + 1) % points.length]);
-    if (a[0] === b[0] && a[1] === b[1]) return false;
-    twiceArea += a[0] * b[1] - b[0] * a[1];
+  for (let i = 0; i < value.length; i++) {
+    const current = value[i];
+    const next = value[(i + 1) % value.length];
+    if (!finiteVec(current, 2) || !finiteVec(next, 2)) return false;
+    if (current[0] === next[0] && current[1] === next[1]) return false;
   }
+  const points = value as readonly (readonly [number, number])[];
+  const twiceArea = twiceSignedRingArea(points);
   return (
     Number.isFinite(twiceArea) &&
     Math.abs(twiceArea) > Number.EPSILON &&
@@ -93,142 +102,439 @@ function validPolygon(value: unknown): boolean {
   );
 }
 
-const validUnitQuat = (v: unknown): boolean =>
-  finiteVec(v, 4) && Math.abs(Math.hypot(...v) - 1) <= 1e-5;
-const validNonZeroQuat = (v: unknown): boolean => finiteVec(v, 4) && Math.hypot(...v) > 0;
+const validCookedRingHeader = (value: unknown): boolean =>
+  Array.isArray(value) && value.length >= 3 && finiteVec(value[0], 2);
 
-function versionedSplineOrientationValid(point: ValidationRecord): boolean {
-  const q = point.rotationQuat as readonly number[] | undefined;
-  if (!validUnitQuat(q) || point.rollAngle !== 0) return false;
-  const upLength = Math.hypot(...point.up);
-  if (!Number.isFinite(upLength) || upLength <= 0) return false;
-  const [qx, qy, qz, qw] = q as readonly [number, number, number, number];
-  const expectedUp = [
-    2 * (qx * qy - qw * qz),
-    1 - 2 * (qx * qx + qz * qz),
-    2 * (qy * qz + qw * qx),
-  ];
-  if (
-    point.up.some(
-      (value: number, axis: number) =>
-        Math.abs(value / upLength - requireWaterValue(expectedUp[axis])) > 1e-5,
-    )
-  )
-    return false;
-  return (
-    (point.arriveRotationQuat === undefined || validUnitQuat(point.arriveRotationQuat)) &&
-    (point.leaveRotationQuat === undefined || validUnitQuat(point.leaveRotationQuat))
-  );
-}
+const validUnitQuaternion = (value: unknown): boolean =>
+  finiteVec(value, 4) && Math.abs(Math.hypot(...value) - 1) <= 1e-5;
 
 const splinePointSchema = closedRecord({
   ...fieldsOf(finite, 'inputKey rollAngle velocityMPerSec audioIntensity'),
   ...fieldsOf(vec(3), 'positionM arriveTangentM leaveTangentM'),
-  ...fieldsOf(opt(validNonZeroQuat), 'rotationQuat arriveRotationQuat leaveRotationQuat'),
+  ...fieldsOf(
+    opt((value) => finiteVec(value, 4) && Math.hypot(...value) > 0),
+    'rotationQuat arriveRotationQuat leaveRotationQuat',
+  ),
   ...fieldsOf(nonnegative, 'widthM depthM'),
   interpolationMode: opt(enumOf('linear', 'curve', 'curve-clamped', 'curve-custom-tangent')),
-  up: (v) => finiteVec(v, 3) && Math.hypot(...v) > 0,
+  up: (value) => finiteVec(value, 3) && Math.hypot(...value) > 0,
   angleUnit: lit('degrees'),
 });
 
-function validSplinePoint(spline: ValidationRecord, point: unknown, index?: number): boolean {
-  if (!splinePointSchema(point)) return false;
-  if (index !== undefined && point.inputKey !== index) return false;
+function validVersionedSplineQuaternion(point: ValidationRecord): boolean {
+  const rotation = point.rotationQuat as readonly [number, number, number, number] | undefined;
+  if (!validUnitQuaternion(rotation) || point.rollAngle !== 0 || !rotation) return false;
+  const upLength = Math.hypot(...point.up);
+  const expectedUp = waterQuaternionUp(rotation);
+  return !point.up.some(
+    (component: number, axis: number) =>
+      Math.abs(component / upLength - requireWaterValue(expectedUp[axis])) > 1e-5,
+  );
+}
+
+function validSplinePoint(spline: ValidationRecord, point: unknown, index: number): boolean {
+  if (!splinePointSchema(point) || point.inputKey !== index) return false;
   if (spline.interpolationVersion !== 'water-spline/2') return true;
-  if (!point.rotationQuat || !versionedSplineOrientationValid(point)) return false;
+  if (
+    !validVersionedSplineQuaternion(point) ||
+    !opt(validUnitQuaternion)(point.arriveRotationQuat) ||
+    !opt(validUnitQuaternion)(point.leaveRotationQuat)
+  ) {
+    return false;
+  }
   return (
     (point.interpolationMode ?? 'curve') !== 'curve-custom-tangent' ||
     Boolean(point.arriveRotationQuat && point.leaveRotationQuat)
   );
 }
 
-// ---- Dispersive Ocean & Advanced Simulation schemas ----
+function collisionVerticalRange(
+  source: WaterBodySourceAsset,
+  surfaceY: number,
+): readonly [number, number] {
+  const { collision } = source;
+  if (!collision.enabled) return [Infinity, -Infinity];
+  const heightOffset = Number(collision.collisionHeightOffsetM || 0);
+  if (source.type === 'lake' && collision.channelDepthM) {
+    return [source.baseHeightM - collision.channelDepthM, source.baseHeightM + heightOffset];
+  }
+  if (source.type === 'ocean' && collision.collisionHalfHeightM) {
+    return [surfaceY - 2 * collision.collisionHalfHeightM, surfaceY + heightOffset];
+  }
+  return [Infinity, -Infinity];
+}
 
-const validDispersiveCollision = closedRecord({
-  kind: enumOf('simple', 'distance-field'),
-  collisionGroups: u32,
-  maxElements: intRange(1, 100),
-  fieldStepM: gpuPositive,
-  maximumFieldSamplesPerColumn: intRange(2, 512),
+export function waterQueryVolume(
+  source: WaterBodySourceAsset,
+): Omit<WaterBodyGeometrySnapshot['queryVolume'], 'digest'> {
+  const surfaceY =
+    source.baseHeightM + (source.type === 'ocean' ? Number(source.heightOffsetM || 0) : 0);
+  let waveMinY = surfaceY;
+  let waveMaxY = surfaceY;
+  if (source.type === 'river') {
+    const splineBounds = waterSplineBounds(source.spline);
+    waveMinY = splineBounds.minFloorYM;
+    waveMaxY = splineBounds.maxM[1];
+  }
+  const [collisionMinY, collisionMaxY] = collisionVerticalRange(source, surfaceY);
+  const underwaterDepth = Number(source.underwaterSettings?.maxDepthM || 0);
+  const minimumYM = Math.min(
+    waveMinY - Math.max(source.maxWaveHeightM, underwaterDepth),
+    collisionMinY,
+  );
+  const maximumYM = Math.max(waveMaxY + source.maxWaveHeightM, collisionMaxY);
+  return minimumYM < maximumYM
+    ? { version: 1, minimumYM, maximumYM }
+    : { version: 1, minimumYM: minimumYM - 5e-5, maximumYM: maximumYM + 5e-5 };
+}
+
+// Lightweight structural and bounds validation for Pack-cooked geometry snapshots (avoids O(V+I) rescans).
+const cookedBoundaryHeaderFields = {
+  outer: validCookedRingHeader,
+  holes: arr(validCookedRingHeader),
+};
+
+const geometrySnapshotSchema = closedRecord({
+  queryFootprint: closedRecord({
+    version: lit(1),
+    digest: hasText,
+    ...cookedBoundaryHeaderFields,
+  }),
+  queryVolume: closedRecord(
+    { version: lit(1), digest: hasText, ...fieldsOf(finite, 'minimumYM maximumYM') },
+    (volume) => volume.minimumYM < volume.maximumYM,
+  ),
+  waterMeshFootprint: opt(
+    closedRecord({ version: lit(1), digest: hasText, rings: arr(validCookedRingHeader, 1) }),
+  ),
+  collisionDescriptor: nullable(
+    closedRecord(
+      {
+        version: enumOf(1, 2),
+        digest: hasText,
+        footprint: closedRecord(cookedBoundaryHeaderFields),
+        ...fieldsOf(finite, 'minimumYM maximumYM'),
+        ...fieldsOf(
+          opt((value) => Array.isArray(value) && value.length >= 1),
+          'riverSegmentConvexes riverSegmentConvexTopCapVertexIndices',
+        ),
+        customMesh: opt(
+          closedRecord({
+            meshGuid: guid,
+            vertices: (value) =>
+              Array.isArray(value) && value.length >= 9 && value.length % 3 === 0,
+            indices: (value) => Array.isArray(value) && value.length >= 3 && value.length % 3 === 0,
+          }),
+        ),
+      },
+      (descriptor) =>
+        descriptor.minimumYM <= descriptor.maximumYM &&
+        (descriptor.minimumYM !== descriptor.maximumYM || descriptor.customMesh !== undefined) &&
+        (descriptor.version === 2
+          ? !Object.hasOwn(descriptor, 'customMesh') &&
+            Boolean(
+              descriptor.riverSegmentConvexes && descriptor.riverSegmentConvexTopCapVertexIndices,
+            )
+          : !Object.hasOwn(descriptor, 'riverSegmentConvexTopCapVertexIndices')),
+    ),
+  ),
 });
 
-const validDispersiveFoam = closedRecord({
-  slopeThreshold: gpuNonneg,
-  emissionPerSecond: gpuNonneg,
-  decayPerSecond: gpuNonneg,
-});
+function validGeometrySnapshot(asset: ValidationRecord): boolean {
+  const snapshot = asset.geometrySnapshot;
+  if (snapshot === undefined) return true;
+  const expectsCustomFootprint = asset.type === 'custom' && asset.flags.affectsWaterMesh === true;
+  if (
+    !geometrySnapshotSchema(snapshot) ||
+    expectsCustomFootprint !== (snapshot.waterMeshFootprint !== undefined)
+  ) {
+    return false;
+  }
+  return snapshot.collisionDescriptor === null
+    ? !asset.collision.enabled
+    : Boolean(asset.collision.enabled);
+}
 
-const periodicBoundary = closedRecord({ kind: lit('periodic') });
-const absorbingBoundary = closedRecord({
-  kind: lit('absorbing'),
-  widthM: gpuPositive,
-  dampingPerSecond: gpuPositive,
-});
+const ALLOWED_COLLISION_TYPES: Readonly<Record<string, readonly string[]>> = {
+  river: ['none', 'river-prism'],
+  lake: ['none', 'polygon'],
+  ocean: ['none', 'polygon'],
+  custom: ['none', 'polygon', 'custom-mesh'],
+};
 
-function validDispersiveSlabs(value: ValidationRecord): boolean {
-  const slabs: unknown = value.sourceSlabBoundariesM;
+function validBodyCollisionKind(bodyType: string, collision: ValidationRecord): boolean {
+  if (!ALLOWED_COLLISION_TYPES[bodyType]?.includes(collision.type)) return false;
+  if (collision.type === 'none') return !collision.enabled;
+  if (collision.type === 'custom-mesh') {
+    return collision.points === undefined && (!collision.enabled || guid(collision.meshGuid));
+  }
+  if (collision.type === 'polygon' && bodyType === 'custom') {
+    return validAuthoredPolygon(collision.points);
+  }
+  return collision.points === undefined;
+}
+
+function validBodyCollisionExtents(bodyType: string, collision: ValidationRecord): boolean {
+  if (bodyType !== 'lake' && collision.channelDepthM !== undefined) return false;
+  if (
+    bodyType !== 'ocean' &&
+    (collision.collisionHalfHeightM !== undefined || collision.collisionHalfExtentsM !== undefined)
+  ) {
+    return false;
+  }
+  if (!collision.enabled) return true;
+  const heightOffset = Number(collision.collisionHeightOffsetM || 0);
+  if (bodyType === 'lake') {
+    return collision.channelDepthM !== undefined && collision.channelDepthM + heightOffset > 0;
+  }
+  if (bodyType === 'ocean') {
+    return (
+      collision.collisionHalfHeightM !== undefined &&
+      collision.collisionHalfExtentsM !== undefined &&
+      2 * collision.collisionHalfHeightM + heightOffset > 0
+    );
+  }
+  return true;
+}
+
+function validBodyProducts(asset: ValidationRecord): boolean {
+  const segments = asset.riverSegmentMeshGuids as readonly string[] | undefined;
+  if (
+    segments !== undefined &&
+    (asset.type !== 'river' ||
+      asset.renderOptions?.visible === false ||
+      segments.length !== asset.spline.points.length - 1 ||
+      new Set(segments).size !== segments.length)
+  ) {
+    return false;
+  }
+  if (asset.type === 'custom') {
+    if (asset.flags.affectsWaterMesh && !guid(asset.customMeshOverrideGuid)) return false;
+    if (asset.dilatedWaterInfoMeshGuid !== undefined) return false;
+  }
+  if (asset.waterGeometryVersion !== 2 || !asset.flags.affectsWaterInfo) return true;
+  const dilationM = Number(asset.shapeDilationM ?? WATER_BODY_DEFAULT_SHAPE_DILATION_M);
   return (
-    Array.isArray(slabs) &&
-    slabs.length >= 5 &&
-    slabs.length <= 65 &&
-    (slabs.length - 1) % 4 === 0 &&
-    slabs[0] === -value.referenceDepthM &&
-    slabs[slabs.length - 1] === 0 &&
-    slabs.every(
-      (height, index) =>
-        gpuFinite(height) &&
-        (index === 0 || gpuPositive(Math.fround(height) - Math.fround(slabs[index - 1]))),
-    )
+    guid(asset.waterInfoMeshGuid) &&
+    (asset.type === 'custom' || dilationM <= 0 || guid(asset.dilatedWaterInfoMeshGuid))
   );
 }
 
-const dispersiveBaseFields: Record<string, ValidationRule> = {
-  ...fieldsOf(gpuPositive, 'domainLengthM referenceDepthM gravityMPerSec2 maximumIntervalSeconds'),
-  ...fieldsOf(opt(gpuNonneg), 'entryWaveMultiplier surfaceTransportMultiplier'),
-  algorithm: lit('mode-projected-gravity/1'),
-  fftResolution: pow2(8, 2048),
-  centerXZ: vec(2, gpuFinite),
-  baseHeightM: gpuFinite,
-  sourceSlabBoundariesM: anyVal,
-  collisions: validDispersiveCollision,
-  waveDampingPerSecond: opt(gpuPositive),
-  boundary: anyVal,
-  foam: validDispersiveFoam,
-  normalRtFormat: normalRtFmt,
-  gridMesh: lit(null),
+const bodyRecordSchema = closedRecord({
+  ...Object.fromEntries(
+    BODY_REFERENCE_FIELDS.map((field) => [
+      field,
+      field === 'surfaceMaterialGuid' ? guid : optionalGuid,
+    ]),
+  ),
+  ...fieldsOf(
+    optionalNonnegative,
+    'fixedWaterDepthM maxWaveHeightOffsetM channelDepthM shapeDilationM',
+  ),
+  kind: lit('water-body'),
+  type: enumOf('river', 'lake', 'ocean', 'custom'),
+  spline: closedRecord({
+    closed: bool,
+    points: arr(isRecord),
+    interpolationVersion: opt(lit('water-spline/2')),
+    metadataDefaults: opt(
+      closedRecord({
+        ...fieldsOf(nonnegative, 'widthM depthM'),
+        ...fieldsOf(finite, 'velocityMPerSec audioIntensity'),
+      }),
+    ),
+  }),
+  baseHeightM: finite,
+  overlapPriority: intRange(-8192, 8191),
+  maxWaveHeightM: nonnegative,
+  flags: closedRecord(fieldsOf(bool, 'affectsWaterInfo affectsWaterMesh affectsLandscape')),
+  collision: closedRecord({
+    ...fieldsOf(opt(positive), 'channelDepthM collisionHalfHeightM'),
+    collisionGroups: opt(u32),
+    type: enumOf('none', 'river-prism', 'polygon', 'custom-mesh'),
+    enabled: bool,
+    points: opt(arr(vec(2))),
+    meshGuid: optionalGuid,
+    collisionHalfExtentsM: opt(positiveVec2),
+    collisionHeightOffsetM: opt(finite),
+  }),
+  queryFootprint: validAuthoredPolygon,
+  holes: opt(arr(validAuthoredPolygon)),
+  oceanExtentM: opt(positiveVec2),
+  centerOnWaterZone: opt(bool),
+  savedZoneLocationWorldXZ: opt(vec(2)),
+  heightOffsetM: opt(finite),
+  customMeshOverrideGuid: optionalGuid,
+  underwaterSettings: opt(
+    closedRecord({
+      enabled: bool,
+      priority: (value) => typeof value === 'number' && Number.isInteger(value),
+      blendRadiusM: optionalNonnegative,
+      blendWeight: opt(numRange(0, 1)),
+      maxDepthM: nonnegative,
+    }),
+  ),
+  geometryCook: opt(closedRecord(fieldsOf(positive, 'splineToleranceM collisionToleranceM'))),
+  renderOptions: opt(closedRecord(fieldsOf(opt(bool), 'castShadow receiveShadow visible'))),
+  waveBounds: opt(
+    closedRecord(
+      { ...fieldsOf(finite, 'minimumM maximumM'), edgeBlendWidthM: nonnegative },
+      (bounds) => bounds.minimumM <= bounds.maximumM,
+    ),
+  ),
+  riverSegmentMeshGuids: opt(guidArray),
+  waterGeometryVersion: opt(lit(2)),
+  oceanCenterM: opt(vec(2)),
+  geometryAuthoringWorldMatrixM: opt(vec(16)),
+  geometrySnapshot: opt(isRecord),
+});
+
+function validBodyTypeRules(asset: ValidationRecord): boolean {
+  const { type, spline, maxWaveHeightOffsetM: waveOffset } = asset;
+  const pointCount = spline.points.length;
+  const topologyValid =
+    type === 'river' || type === 'custom'
+      ? !spline.closed && pointCount >= 2
+      : type === 'ocean'
+        ? Boolean(spline.closed) && (pointCount === 0 || pointCount >= 3)
+        : Boolean(spline.closed) && pointCount >= 3;
+  if (!topologyValid) return false;
+  if (
+    waveOffset !== undefined &&
+    (waveOffset > asset.maxWaveHeightM || (type !== 'river' && type !== 'lake'))
+  ) {
+    return false;
+  }
+  if (type === 'ocean') {
+    return (
+      Boolean(asset.oceanExtentM) &&
+      asset.holes === undefined &&
+      asset.customMeshOverrideGuid === undefined
+    );
+  }
+  return (
+    !OCEAN_ONLY_FIELDS.some((key) => asset[key] !== undefined) &&
+    (type === 'lake' || asset.holes === undefined) &&
+    (type === 'custom' || asset.customMeshOverrideGuid === undefined)
+  );
+}
+
+function validateWaterBodyPayload(asset: ValidationRecord): string | undefined {
+  if (!bodyRecordSchema(asset) || !validBodyTypeRules(asset)) {
+    return 'closed WaterBody schema and type constraints';
+  }
+  if (
+    !asset.spline.points.every((point: unknown, index: number) =>
+      validSplinePoint(asset.spline, point, index),
+    )
+  ) {
+    return 'valid WaterBody spline points';
+  }
+  if (
+    !validBodyCollisionKind(asset.type, asset.collision) ||
+    !validBodyCollisionExtents(asset.type, asset.collision)
+  ) {
+    return 'valid WaterBody collision';
+  }
+  if (
+    asset.type === 'custom' &&
+    asset.flags.affectsWaterInfo &&
+    !guid(asset.customMeshOverrideGuid)
+  ) {
+    return 'Custom WaterInfo participation requires customMeshOverrideGuid';
+  }
+  return validBodyProducts(asset) && validGeometrySnapshot(asset)
+    ? undefined
+    : 'valid WaterBody geometry products and snapshot';
+}
+
+const zoneExtentSchema = closedRecord(fieldsOf(positive, 'spanXM spanZM'));
+const waterZoneSchema = closedRecord({
+  ...fieldsOf(optionalGuid, 'farMaterialGuid farOwnerBodyGuid'),
+  ...fieldsOf(opt(finite), 'farWaterLevelM priority'),
+  kind: lit('water-zone'),
+  extentM: zoneExtentSchema,
+  tileSizeM: positive,
+  tessellationFactor: intRange(0, MAX_WATER_MESH_TESSELLATION_FACTOR),
+  lodScale: positive,
+  waterInfo: closedRecord({
+    resolution: closedRecord(fieldsOf(intRange(1, Number.MAX_SAFE_INTEGER), 'widthPx heightPx')),
+    format: enumOf('rgba16f', 'rgba32f'),
+    blurRadius: nonnegative,
+    localTessellation: bool,
+    localExtentM: opt(vec(3, positive)),
+  }),
+  farExtentM: opt(zoneExtentSchema),
+  farMeshBoundary: opt(enumOf('zone', 'view-window')),
+});
+
+function validateWaterZonePayload(asset: ValidationRecord): string | undefined {
+  if (!waterZoneSchema(asset)) return 'closed WaterZone schema without retired gpuMesh';
+  if (
+    asset.farMeshBoundary === 'view-window' &&
+    (!asset.waterInfo.localTessellation || !asset.farExtentM || !asset.farMaterialGuid)
+  ) {
+    return 'view-window far boundary requires localTessellation, farExtentM, and farMaterialGuid';
+  }
+  const farPairingOk =
+    asset.farWaterLevelM === undefined
+      ? asset.farOwnerBodyGuid === undefined
+      : asset.farExtentM !== undefined && guid(asset.farOwnerBodyGuid);
+  return farPairingOk ? undefined : 'paired farWaterLevelM and farOwnerBodyGuid';
+}
+
+const waveSchema = closedRecord(
+  {
+    directionXZ: vec(2),
+    wavelengthM: positive,
+    amplitudeM: nonnegative,
+    steepness: finite,
+  },
+  (wave) => Math.hypot(wave.directionXZ[0], wave.directionXZ[1]) > 0,
+);
+
+const generatedWaveSourceSchema = closedRecord(
+  {
+    ...fieldsOf(hasText, 'generatorId generatorVersion'),
+    kind: lit('generated'),
+    seed: safeInt(Number.MIN_SAFE_INTEGER),
+    generatorConfig: isRecord,
+  },
+  (waveSource) =>
+    Object.values(waveSource.generatorConfig).every((val) => bool(val) || finite(val)),
+);
+
+const waveSetCommonFields = {
+  ...fieldsOf(nonnegative, 'depthMaskM maxWaveHeightM'),
+  kind: lit('water-wave-set'),
+  timeSource: enumOf('fixed-step', 'scene-clock'),
 };
 
-const dispersiveCrossCheck = (v: ValidationRecord): boolean =>
-  gpuPositive(Math.fround(v.domainLengthM) / v.fftResolution) &&
-  validDispersiveSlabs(v) &&
-  (v.boundary?.kind === 'periodic'
-    ? periodicBoundary(v.boundary)
-    : absorbingBoundary(v.boundary) && v.boundary.widthM < v.domainLengthM / 2);
+const waveSetSchema = closedRecord({
+  ...waveSetCommonFields,
+  waveSource: (waveSource) =>
+    generatedWaveSourceSchema(waveSource) ||
+    closedRecord({ kind: lit('predefined'), waves: arr(waveSchema) })(waveSource),
+});
 
-const validDispersiveOceanV1 = closedRecord(dispersiveBaseFields, dispersiveCrossCheck);
-const validDispersiveOceanV2 = closedRecord(
-  { ...dispersiveBaseFields, visualNormalDetailFft: anyVal },
-  dispersiveCrossCheck,
-);
+const cookedWaveSetSchema = closedRecord({
+  ...waveSetCommonFields,
+  ...fieldsOf(opt(hasText), 'generatorId generatorVersion'),
+  sourceMode: enumOf('generated', 'predefined'),
+  sourceSeed: opt(safeInt(Number.MIN_SAFE_INTEGER)),
+  generatorConfig: opt(isRecord),
+  inputDigest: hasText,
+  waves: arr(waveSchema, 1),
+});
 
-const visualNormalDetailSchema = closedRecord(
-  {
-    ...fieldsOf(gpuPositive, 'domainLengthM normalDomainSizeM gravityMPerSec2 timeScale'),
-    ...fieldsOf(gpuFinite, 'windAngleDegrees windSpeedMPerSec windAlignment slosh'),
-    noiseTextureGuid: guid,
-    fftResolution: pow2(8, 1024),
-    phillipsAmplitude: gpuNonneg,
-    normalRtFormat: normalRtFmt,
-  },
-  (c) =>
-    gpuPositive(Math.fround(c.domainLengthM) / c.fftResolution) &&
-    gpuPositive(Math.fround(c.normalDomainSizeM) / c.fftResolution),
-);
+function validFluidSimulationRecipe(asset: ValidationRecord): boolean {
+  if (!guid(asset.impulseNoiseGuid)) return false;
+  return validWaterFluidConfiguration(
+    asset.terrainMode === 'none' ? { ...asset, terrainMode: 'constant-depth' } : asset,
+  );
+}
 
-const validVisualNormalDetailFft = (value: unknown, textureGuids: readonly string[]): boolean =>
-  visualNormalDetailSchema(value) && textureGuids.includes(value.noiseTextureGuid);
-
-const legacyOceanFftSchema = closedRecord({
+const spectrumFftSchema = closedRecord({
   ...fieldsOf(finite, 'windAngleDegrees windSpeedMPerSec slosh chopHack'),
   ...fieldsOf(positive, 'domainLengthM normalDomainSizeM gravityMPerSec2 timeScale'),
   algorithm: lit('ocean-spectrum-fft/2'),
@@ -238,707 +544,54 @@ const legacyOceanFftSchema = closedRecord({
   windAlignment: intRange(0, 20),
   twiddle: lit('positive'),
   normalization: lit('none'),
-  normalRtFormat: normalRtFmt,
+  normalRtFormat: enumOf('rgba16float', 'rgba32float'),
   gridMesh: nullable(closedRecord({ extentM: positiveVec2 })),
 });
 
-const rigidDisabled = closedRecord({ kind: lit('disabled') });
-const rigidActive = closedRecord({
-  kind: enumOf('simple', 'distance-field'),
-  accurate: bool,
-  useWaterHeightForCollision: bool,
-  collisionGroups: u32,
-  collisionOffsetCells: gpuFinite,
-  overlapThicknessCells: gpuNonneg,
-  softCollisionFalloffM: gpuNonneg,
-  maxElements: intRange(1, 100),
-});
-const validAdvancedRigidMeshCollisions = (value: unknown): boolean =>
-  asRecord(value)?.kind === 'disabled' ? rigidDisabled(value) : rigidActive(value);
-
-const debugBaseSchema = closedRecord({
-  enabled: bool,
-  writers: arr(isRecord),
-  foamEmission: bool,
-});
-const debugSpeedWriter = closedRecord({
-  kind: lit('height-collider-speed'),
-  speedMultiplier: gpuNonneg,
-});
-const debugKindWriter = closedRecord({ kind: hasText });
-
-function validAdvancedDebug(
-  value: unknown,
-  profile: keyof typeof WATER_ADVANCED_DEBUG_WRITER_ORDER,
-): boolean {
-  if (!debugBaseSchema(value) || (profile !== 'river-shallow/2' && value.foamEmission))
-    return false;
-  const allowed: readonly string[] = WATER_ADVANCED_DEBUG_WRITER_ORDER[profile];
-  const kinds = new Set<string>();
-  return value.writers.every((writer: ValidationRecord) => {
-    if (typeof writer.kind !== 'string' || !allowed.includes(writer.kind) || kinds.has(writer.kind))
+const advancedRecipeSchema = closedRecord(
+  {
+    ...fieldsOf(guidArray, 'materialGuids textureGuids'),
+    kind: lit('water-simulation-recipe'),
+    system: lit('water-advanced'),
+    configurationVersion: lit(1),
+    enabledFeatures: arr(enumOf('riverBake', 'oceanPatch')),
+    riverBakeConfig: opt(
+      closedRecord({
+        sourceBodyGuid: guid,
+        outputSourceKey: hasText,
+        bakeExtentM: positiveVec2,
+        queryFootprint: validAuthoredPolygon,
+        bakedGrid: opt(isRecord),
+      }),
+    ),
+    oceanPatchConfig: opt(spectrumFftSchema),
+  },
+  (asset) => {
+    const features = asset.enabledFeatures as readonly string[];
+    const textureGuids = asset.textureGuids as readonly string[];
+    if (
+      new Set(features).size !== features.length ||
+      features.includes('oceanPatch') !== (asset.oceanPatchConfig !== undefined) ||
+      features.includes('riverBake') !== (asset.riverBakeConfig !== undefined)
+    ) {
       return false;
-    kinds.add(writer.kind);
-    return writer.kind === 'height-collider-speed'
-      ? debugSpeedWriter(writer)
-      : debugKindWriter(writer);
-  });
-}
-
-const deltaSourceDefault = closedRecord({ kind: lit('source-default') });
-const deltaAppCap = closedRecord({ kind: lit('application-cap'), maximumDeltaSeconds: positive });
-const validAdvancedSubsteps = closedRecord({
-  numSteps: intRange(1, 64),
-  simSpeed: positive,
-  timeStepSource: lit('frame-delta'),
-  deltaLimit: (v) =>
-    asRecord(v)?.kind === 'source-default' ? deltaSourceDefault(v) : deltaAppCap(v),
-});
-
-const foamCriterion = closedRecord(
-  { range: vec(2), multiplier: nonnegative },
-  (c) => c.range[0] <= c.range[1] && (c.multiplier === 0 || c.range[0] < c.range[1]),
-);
-const positiveOrderedRange: ValidationRule = (v) =>
-  finiteVec(v, 2) &&
-  requireWaterValue(v[0]) >= 0 &&
-  requireWaterValue(v[1]) > requireWaterValue(v[0]);
-const validAdvancedFoam = closedRecord(
-  {
-    advectionVelocityMultiplier: nonnegative,
-    dissipationRatePerSecond: nonnegative,
-    dissipationSubtractionPerSecond: nonnegative,
-    minimum: nonnegative,
-    maximum: nonnegative,
-    emission: closedRecord({
-      vorticity: foamCriterion,
-      curvature: foamCriterion,
-      speed: foamCriterion,
-      depthDifference: foamCriterion,
-      multiplier: nonnegative,
-      maximum: nonnegative,
-      depthRestrictionRangeM: positiveOrderedRange,
-      speedRestrictionRangeMPerSec: positiveOrderedRange,
-    }),
-  },
-  (f) => f.maximum >= f.minimum,
-);
-
-const validAdvancedShallowStage = closedRecord(
-  {
-    ...fieldsOf(
-      bool,
-      'keepWaterDepthInsideColliders distributeOverlapVolume complexUpwind upwind depthLimiter edgeDissipationEnabled runLiveSimulation followPawn waterInfoRequired beautyEnabled',
-    ),
-    ...fieldsOf(
-      nonnegative,
-      'initialDepthM frictionPerSecond advectionVelocityMultiplier velocityDissipationPerSecond thinFilmDepthM thinFilmDampingPerSecond overlapVolumeMultiplier',
-    ),
-    ...fieldsOf(positive, 'gravityMPerSec2 maximumVelocityMPerSec dryDepthM integrationDepthMax'),
-    ...fieldsOf(
-      cellRadius,
-      'overlapRadiusCells postSimVelocityBlurRadiusCells normalSmoothingRadiusCells',
-    ),
-    stageProfile: enumOf('water-body-shallow/2', 'river-shallow/2'),
-    gridResolution: vec(2, intRange(8, 1024)),
-    extentM: positiveVec2,
-    baseHeightM: finite,
-    maximumDepthM: finite,
-    advection: enumOf('bilinear', 'cubic'),
-    collisionFalloff: numRange(0, 1, false, true),
-    rigidMeshCollisions: validAdvancedRigidMeshCollisions,
-    normalFoamRange: (v) =>
-      vec(2, gpuFinite)(v) &&
-      requireWaterValue((v as number[])[0]) <= requireWaterValue((v as number[])[1]),
-    startFadeSeconds: gpuPositive,
-    foam: validAdvancedFoam,
-    debug: anyVal,
-    materialGuids: guidList,
-    normalRtFormat: normalRtFmt,
-  },
-  (s) =>
-    s.maximumDepthM > s.dryDepthM &&
-    s.initialDepthM <= s.maximumDepthM &&
-    validAdvancedDebug(s.debug, s.stageProfile),
-);
-
-const riverBakeCommonFields: Record<string, ValidationRule> = {
-  ...fieldsOf(guid, 'textureGuid sourceRecipeGuid sourceBodyGuid'),
-  ...fieldsOf(
-    safeInt(),
-    'sourceBodyGeneration simulationGeneration sequence frameId deviceGeneration graphGeneration',
-  ),
-  ...fieldsOf(intRange(3, 1024), 'width height'),
-  sourceRecipeVersion: hasText,
-  originXZ: vec(2),
-  originYM: finite,
-  spacingXZ: positiveVec2,
-};
-const riverBakeGridV2 = closedRecord(
-  {
-    version: lit('water-river-bake/2'),
-    ...riverBakeCommonFields,
-    normalTextureGuid: guid,
-    normalBasis: lit('lattice-axis0-axis1-up/1'),
-    sourceWorldMatrixM: vec(16),
-    sourceGeometryProjectionHash: sha256Hex,
-    sourceFrame: closedRecord({
-      generation: safeInt(),
-      sequence: safeInt(),
-      step: safeInt(1),
-      timeSeconds: nonnegative,
-    }),
-  },
-  (g) =>
-    g.sourceFrame.generation === g.simulationGeneration && g.sourceFrame.sequence === g.sequence,
-);
-
-function validRiverBakedGrid(
-  value: unknown,
-  bakeExtentM: readonly number[],
-  gridResolution: readonly number[],
-): boolean {
-  const grid = asRecord(value);
-  if (!grid) return false;
-  return (
-    riverBakeGridV2(grid) &&
-    gridResolution[0] === grid.width &&
-    gridResolution[1] === grid.height &&
-    requireWaterValue(grid.spacingXZ[0]) === requireWaterValue(bakeExtentM[0]) / grid.width &&
-    requireWaterValue(grid.spacingXZ[1]) === requireWaterValue(bakeExtentM[1]) / grid.height
-  );
-}
-
-const riverBakeConfigSchema = closedRecord({
-  sourceBodyGuid: guid,
-  outputSourceKey: hasText,
-  bakeExtentM: positiveVec2,
-  queryFootprint: validPolygon,
-  bakedGrid: anyVal,
-});
-
-// ---- Body geometry digests & vertical extrema ----
-
-const COOKED_BODY_METADATA_FIELDS = [
-  'riverSegmentMeshGuids',
-  'waterGeometryVersion',
-  'oceanCenterM',
-  'geometryAuthoringWorldMatrixM',
-  'geometrySnapshot',
-] as const;
-const COOKED_BODY_FIELDS = [...BODY_COOKED_MESH_FIELDS, ...COOKED_BODY_METADATA_FIELDS] as const;
-const BODY_FIELDS = [
-  'kind',
-  'type',
-  'spline',
-  'baseHeightM',
-  'fixedWaterDepthM',
-  'overlapPriority',
-  'maxWaveHeightM',
-  'maxWaveHeightOffsetM',
-  'channelDepthM',
-  'shapeDilationM',
-  'flags',
-  'collision',
-  'queryFootprint',
-  'oceanExtentM',
-  'centerOnWaterZone',
-  'savedZoneLocationWorldXZ',
-  'heightOffsetM',
-  'transitionContinuity',
-  'underwaterSettings',
-  'geometryCook',
-  'renderOptions',
-  'waveBounds',
-  ...BODY_REFERENCE_FIELDS,
-  ...COOKED_BODY_METADATA_FIELDS,
-] as const;
-
-export function waterQueryFootprintDigest(
-  source: WaterBodySourceAsset,
-  footprint: Omit<WaterBodyGeometrySnapshot['queryFootprint'], 'digest'>,
-  cooked?: Pick<WaterBodyAsset, 'oceanCenterM' | 'geometryAuthoringWorldMatrixM'>,
-): string {
-  return sha256(
-    canonicalJson({
-      version: footprint.version,
-      inputs: {
-        type: source.type,
-        spline: source.spline,
-        queryFootprint: source.queryFootprint,
-        oceanExtentM: source.oceanExtentM,
-        centerOnWaterZone: source.centerOnWaterZone,
-        savedZoneLocationWorldXZ: source.savedZoneLocationWorldXZ,
-        oceanCenterM: cooked?.oceanCenterM,
-        geometryAuthoringWorldMatrixM: cooked?.geometryAuthoringWorldMatrixM,
-        geometryCook: source.geometryCook,
-      },
-      outer: footprint.outer,
-      holes: footprint.holes,
-    }),
-  );
-}
-
-export function waterMeshFootprintDigest(
-  source: WaterBodySourceAsset,
-  footprint: Omit<NonNullable<WaterBodyGeometrySnapshot['waterMeshFootprint']>, 'digest'>,
-): string {
-  return sha256(
-    canonicalJson({
-      version: footprint.version,
-      meshGuid: source.type === 'custom' ? source.customMeshOverrideGuid : undefined,
-      rings: footprint.rings,
-    }),
-  );
-}
-
-export function waterCollisionDescriptorDigest(
-  source: WaterBodySourceAsset,
-  descriptor: NonNullable<WaterBodyGeometrySnapshot['collisionDescriptor']> extends infer D
-    ? D extends { digest: string }
-      ? Omit<D, 'digest'>
-      : never
-    : never,
-): string {
-  const spline = source.type === 'river' || source.type === 'lake' ? source.spline : undefined;
-  return sha256(
-    canonicalJson({
-      version: descriptor.version,
-      inputs: {
-        type: source.type,
-        spline,
-        baseHeightM: source.baseHeightM,
-        heightOffsetM: source.type === 'ocean' ? source.heightOffsetM : undefined,
-        collision: source.collision,
-      },
-      footprint: descriptor.footprint,
-      minimumYM: descriptor.minimumYM,
-      maximumYM: descriptor.maximumYM,
-      riverSegmentConvexes: descriptor.riverSegmentConvexes,
-      ...(descriptor.version === 2
-        ? {
-            riverSegmentConvexTopCapVertexIndices: descriptor.riverSegmentConvexTopCapVertexIndices,
-          }
-        : {}),
-      ...('customMesh' in descriptor ? { customMesh: descriptor.customMesh } : {}),
-    }),
-  );
-}
-
-/** Stable semantic identity for the River geometry and query facts carried by a Bake. */
-export function waterRiverBakeGeometryProjectionHash(body: WaterBodyAsset): string | undefined {
-  if (body.type !== 'river') return undefined;
-  const geometry = body.geometrySnapshot;
-  const descriptor = geometry?.collisionDescriptor;
-  const convexes = descriptor?.riverSegmentConvexes;
-  const topCaps = descriptor?.riverSegmentConvexTopCapVertexIndices;
-  if (!geometry?.queryFootprint || !geometry.queryVolume) return undefined;
-  if (
-    !body.collision.enabled
-      ? descriptor !== null
-      : descriptor?.version !== 2 ||
-        !convexes ||
-        !topCaps ||
-        convexes.length === 0 ||
-        topCaps.length !== convexes.length ||
-        convexes.some(
-          (segment, segmentIndex) =>
-            segment.length === 0 ||
-            segment.length !== topCaps[segmentIndex]?.length ||
-            segment.some((hull, hullIndex) => {
-              const roles = topCaps[segmentIndex]?.[hullIndex];
-              return (
-                hull.length !== 8 ||
-                roles?.length !== 4 ||
-                roles.some((index, roleIndex) => index !== [4, 5, 6, 7][roleIndex])
-              );
-            }),
-        )
-  )
-    return undefined;
-  const spline = {
-    closed: body.spline.closed,
-    ...(body.spline.interpolationVersion === undefined
-      ? {}
-      : { interpolationVersion: body.spline.interpolationVersion }),
-    ...(body.spline.metadataDefaults === undefined
-      ? {}
-      : {
-          metadataDefaults: {
-            widthM: body.spline.metadataDefaults.widthM,
-            depthM: body.spline.metadataDefaults.depthM,
-            velocityMPerSec: body.spline.metadataDefaults.velocityMPerSec,
-          },
-        }),
-    points: body.spline.points.map((point) => ({
-      inputKey: point.inputKey,
-      ...(point.interpolationMode === undefined
-        ? {}
-        : { interpolationMode: point.interpolationMode }),
-      ...(point.rotationQuat === undefined ? {} : { rotationQuat: point.rotationQuat }),
-      ...(point.arriveRotationQuat === undefined
-        ? {}
-        : { arriveRotationQuat: point.arriveRotationQuat }),
-      ...(point.leaveRotationQuat === undefined
-        ? {}
-        : { leaveRotationQuat: point.leaveRotationQuat }),
-      positionM: point.positionM,
-      arriveTangentM: point.arriveTangentM,
-      leaveTangentM: point.leaveTangentM,
-      up: point.up,
-      rollAngle: point.rollAngle,
-      angleUnit: point.angleUnit,
-      widthM: point.widthM,
-      depthM: point.depthM,
-      velocityMPerSec: point.velocityMPerSec,
-    })),
-  };
-  return sha256(
-    canonicalJson({
-      version: 'water-river-query-geometry/1',
-      source: {
-        spline,
-        baseHeightM: body.baseHeightM,
-        collision: {
-          type: body.collision.type,
-          enabled: body.collision.enabled,
-          collisionHeightOffsetM: body.collision.collisionHeightOffsetM,
-        },
-        geometryCook: body.geometryCook,
-      },
-      queryFootprint: {
-        version: geometry.queryFootprint.version,
-        outer: geometry.queryFootprint.outer,
-        holes: geometry.queryFootprint.holes,
-      },
-      queryVolume: {
-        version: geometry.queryVolume.version,
-        minimumYM: geometry.queryVolume.minimumYM,
-        maximumYM: geometry.queryVolume.maximumYM,
-      },
-      collisionDescriptor:
-        descriptor == null
-          ? null
-          : {
-              version: descriptor.version,
-              footprint: descriptor.footprint,
-              minimumYM: descriptor.minimumYM,
-              maximumYM: descriptor.maximumYM,
-              riverSegmentConvexes: convexes,
-              riverSegmentConvexTopCapVertexIndices: topCaps,
-            },
-    }),
-  );
-}
-
-function hermiteRange(
-  startY: number,
-  endY: number,
-  startTangentY: number,
-  endTangentY: number,
-  keyDelta: number,
-  offsetStart = 0,
-  offsetEnd = 0,
-): readonly [number, number] {
-  const a = 2 * startY - 2 * endY + keyDelta * (startTangentY + endTangentY);
-  const b = -3 * startY + 3 * endY - keyDelta * (2 * startTangentY + endTangentY);
-  const c = keyDelta * startTangentY - (offsetEnd - offsetStart);
-  const d = startY - offsetStart;
-  const evaluate = (t: number) => ((a * t + b) * t + c) * t + d;
-  const values = [evaluate(0), evaluate(1)];
-  const qa = 3 * a,
-    qb = 2 * b,
-    qc = c;
-  const scale = Math.max(1, Math.abs(qa), Math.abs(qb), Math.abs(qc));
-  if (Math.abs(qa) <= Number.EPSILON * scale * 8) {
-    if (Math.abs(qb) > Number.EPSILON * scale * 8) {
-      const root = -qc / qb;
-      if (root > 0 && root < 1) values.push(evaluate(root));
     }
-  } else {
-    const discriminant = qb * qb - 4 * qa * qc;
-    if (discriminant >= 0) {
-      const root = Math.sqrt(discriminant);
-      for (const t of [(-qb - root) / (2 * qa), (-qb + root) / (2 * qa)])
-        if (t > 0 && t < 1) values.push(evaluate(t));
+    if (asset.oceanPatchConfig && !textureGuids.includes(asset.oceanPatchConfig.noiseTextureGuid)) {
+      return false;
     }
-  }
-  return [Math.min(...values), Math.max(...values)];
-}
-
-function riverVerticalExtrema(source: WaterBodySourceAsset): readonly [number, number] {
-  const points = resolveWaterSplinePoints(source.spline);
-  let minimumY = Number.POSITIVE_INFINITY,
-    maximumY = Number.NEGATIVE_INFINITY;
-  const segmentCount = source.spline.closed ? points.length : points.length - 1;
-  const closedKeyDelta =
-    points.length > 1
-      ? requireWaterValue(points[1]).inputKey - requireWaterValue(points[0]).inputKey
-      : 1;
-  for (let index = 0; index < segmentCount; index++) {
-    const start = requireWaterValue(points[index]),
-      end = requireWaterValue(points[(index + 1) % points.length]);
-    const keyDelta = index === points.length - 1 ? closedKeyDelta : end.inputKey - start.inputKey;
-    if (start.interpolationMode === 'linear') {
-      minimumY = Math.min(
-        minimumY,
-        start.positionM[1] - start.depthM,
-        end.positionM[1] - end.depthM,
-      );
-      maximumY = Math.max(maximumY, start.positionM[1], end.positionM[1]);
-      continue;
-    }
-    const top = hermiteRange(
-      start.positionM[1],
-      end.positionM[1],
-      start.leaveTangentM[1],
-      end.arriveTangentM[1],
-      keyDelta,
-    );
-    const bottom = hermiteRange(
-      start.positionM[1],
-      end.positionM[1],
-      start.leaveTangentM[1],
-      end.arriveTangentM[1],
-      keyDelta,
-      start.depthM,
-      end.depthM,
-    );
-    minimumY = Math.min(minimumY, bottom[0]);
-    maximumY = Math.max(maximumY, top[1]);
-  }
-  if (segmentCount === 0) {
-    const point = requireWaterValue(points[0]);
-    return [point.positionM[1] - point.depthM, point.positionM[1]];
-  }
-  return [minimumY, maximumY];
-}
-
-export function waterQueryVolume(
-  source: WaterBodySourceAsset,
-): Omit<WaterBodyGeometrySnapshot['queryVolume'], 'digest'> {
-  const surface = source.baseHeightM + (source.type === 'ocean' ? (source.heightOffsetM ?? 0) : 0);
-  const riverRange = source.type === 'river' ? riverVerticalExtrema(source) : undefined;
-  const waveMinimum = riverRange?.[0] ?? surface;
-  const waveMaximum = riverRange?.[1] ?? surface;
-  let minimumYM =
-    waveMinimum - Math.max(source.maxWaveHeightM, source.underwaterSettings?.maxDepthM ?? 0);
-  let maximumYM = waveMaximum + source.maxWaveHeightM;
-  if (source.collision.enabled && source.type === 'lake' && source.collision.channelDepthM) {
-    minimumYM = Math.min(minimumYM, source.baseHeightM - source.collision.channelDepthM);
-    maximumYM = Math.max(
-      maximumYM,
-      source.baseHeightM + (source.collision.collisionHeightOffsetM ?? 0),
-    );
-  }
-  if (
-    source.type === 'ocean' &&
-    source.collision.enabled &&
-    source.collision.collisionHalfHeightM
-  ) {
-    const center =
-      surface -
-      source.collision.collisionHalfHeightM +
-      (source.collision.collisionHeightOffsetM ?? 0) / 2;
-    const half =
-      source.collision.collisionHalfHeightM + (source.collision.collisionHeightOffsetM ?? 0) / 2;
-    minimumYM = Math.min(minimumYM, center - half);
-    maximumYM = Math.max(maximumYM, center + half);
-  }
-  if (minimumYM === maximumYM) {
-    minimumYM -= 5e-5;
-    maximumYM += 5e-5;
-  }
-  return { version: 1, minimumYM, maximumYM };
-}
-
-export function waterQueryVolumeDigest(
-  source: WaterBodySourceAsset,
-  volume: Omit<WaterBodyGeometrySnapshot['queryVolume'], 'digest'>,
-): string {
-  return sha256(
-    canonicalJson({
-      version: volume.version,
-      inputs: {
-        type: source.type,
-        spline: source.spline,
-        baseHeightM: source.baseHeightM,
-        heightOffsetM: source.heightOffsetM,
-        maxWaveHeightM: source.maxWaveHeightM,
-        underwaterSettings: source.underwaterSettings,
-        collision: source.collision,
-      },
-      minimumYM: volume.minimumYM,
-      maximumYM: volume.maximumYM,
-    }),
-  );
-}
-
-// ---- Geometry snapshot validation ----
-
-const boundarySchema = closedRecord({ outer: validPolygon, holes: arr(validPolygon) });
-const queryFootprintSchema = closedRecord({
-  version: lit(1),
-  digest: sha256Hex,
-  outer: validPolygon,
-  holes: arr(validPolygon),
-});
-const queryVolumeSchema = closedRecord(
-  { version: lit(1), digest: sha256Hex, minimumYM: finite, maximumYM: finite },
-  (v) => v.minimumYM < v.maximumYM,
-);
-const waterMeshFootprintSchema = closedRecord({
-  version: lit(1),
-  digest: sha256Hex,
-  rings: arr(validPolygon, 1),
-});
-const riverConvexesRule = arr(arr(arr(vec(3), 4), 1));
-const geometryCustomMeshSchema = closedRecord(
-  {
-    meshGuid: guid,
-    vertices: arr(finite, 9),
-    indices: arr(safeInt(), 3),
-  },
-  (m) =>
-    m.vertices.length % 3 === 0 &&
-    m.indices.length % 3 === 0 &&
-    m.indices.every((index: number) => index < m.vertices.length / 3),
-);
-const collisionDescriptorSchema = closedRecord(
-  {
-    version: enumOf(1, 2),
-    digest: sha256Hex,
-    footprint: boundarySchema,
-    minimumYM: finite,
-    maximumYM: finite,
-    riverSegmentConvexes: opt(riverConvexesRule),
-    riverSegmentConvexTopCapVertexIndices: anyVal,
-    customMesh: opt(geometryCustomMeshSchema),
-  },
-  (d) => d.minimumYM <= d.maximumYM && (d.minimumYM !== d.maximumYM || d.customMesh !== undefined),
-);
-
-function validGeometryRiverTopCaps(
-  source: WaterBodySourceAsset,
-  descriptor: ValidationRecord,
-): boolean {
-  const topCapRoles = descriptor.riverSegmentConvexTopCapVertexIndices;
-  if (descriptor.version === 1)
+    const grid = asset.riverBakeConfig?.bakedGrid as
+      | { readonly textureGuid?: string; readonly normalTextureGuid?: string }
+      | undefined;
     return (
-      topCapRoles === undefined &&
-      !Object.hasOwn(descriptor, 'riverSegmentConvexTopCapVertexIndices')
+      !grid ||
+      (typeof grid.textureGuid === 'string' &&
+        typeof grid.normalTextureGuid === 'string' &&
+        [grid.textureGuid, grid.normalTextureGuid].every((id) =>
+          textureGuids.some((declared) => declared.toLowerCase() === id.toLowerCase()),
+        ))
     );
-  const convexes = descriptor.riverSegmentConvexes;
-  return (
-    source.type === 'river' &&
-    descriptor.customMesh === undefined &&
-    !Object.hasOwn(descriptor, 'customMesh') &&
-    Array.isArray(convexes) &&
-    Array.isArray(topCapRoles) &&
-    topCapRoles.length === convexes.length &&
-    topCapRoles.every(
-      (segment: unknown, segmentIndex: number) =>
-        Array.isArray(segment) &&
-        segment.length === convexes[segmentIndex]?.length &&
-        segment.every(
-          (indices: unknown, hullIndex: number) =>
-            convexes[segmentIndex]?.[hullIndex]?.length === 8 &&
-            Array.isArray(indices) &&
-            indices.length === 4 &&
-            indices.every(
-              (index: unknown, roleIndex: number) =>
-                typeof index === 'number' &&
-                Number.isSafeInteger(index) &&
-                index === [4, 5, 6, 7][roleIndex],
-            ),
-        ),
-    )
-  );
-}
-
-function validGeometryDigests(
-  asset: ValidationRecord,
-  source: WaterBodySourceAsset,
-  snapshot: ValidationRecord,
-): boolean {
-  const { queryFootprint: qf, queryVolume: qv, collisionDescriptor: descriptor } = snapshot;
-  if (
-    qv.digest !==
-      waterQueryVolumeDigest(source, {
-        version: 1,
-        minimumYM: qv.minimumYM,
-        maximumYM: qv.maximumYM,
-      }) ||
-    qf.digest !==
-      waterQueryFootprintDigest(
-        source,
-        { version: 1, outer: qf.outer, holes: qf.holes },
-        {
-          oceanCenterM: asset.oceanCenterM,
-          geometryAuthoringWorldMatrixM: asset.geometryAuthoringWorldMatrixM,
-        },
-      )
-  )
-    return false;
-  if (descriptor === null) return !source.collision.enabled;
-  return (
-    source.collision.enabled &&
-    (source.type !== 'river' || Boolean(descriptor.riverSegmentConvexes)) &&
-    (source.type !== 'custom' ||
-      source.collision.type !== 'custom-mesh' ||
-      descriptor.customMesh?.meshGuid === source.collision.meshGuid) &&
-    descriptor.digest ===
-      waterCollisionDescriptorDigest(
-        source,
-        descriptor as NonNullable<WaterBodyGeometrySnapshot['collisionDescriptor']>,
-      )
-  );
-}
-
-function validGeometrySnapshot(asset: ValidationRecord): boolean {
-  const snapshot = asset.geometrySnapshot;
-  if (snapshot === undefined) return true;
-  if (
-    !closedKeys(snapshot, [
-      'queryFootprint',
-      'queryVolume',
-      'waterMeshFootprint',
-      'collisionDescriptor',
-    ]) ||
-    !queryFootprintSchema(snapshot.queryFootprint) ||
-    !queryVolumeSchema(snapshot.queryVolume)
-  )
-    return false;
-  const source = Object.fromEntries(
-    Object.entries(asset).filter(
-      ([key]) => !(COOKED_BODY_FIELDS as readonly string[]).includes(key),
-    ),
-  ) as WaterBodySourceAsset;
-  const customWaterMeshOptIn = source.type === 'custom' && source.flags?.affectsWaterMesh === true;
-  const wmf = snapshot.waterMeshFootprint;
-  if (customWaterMeshOptIn !== (wmf !== undefined)) return false;
-  if (
-    wmf !== undefined &&
-    (!waterMeshFootprintSchema(wmf) ||
-      wmf.digest !== waterMeshFootprintDigest(source, { version: 1, rings: wmf.rings }))
-  )
-    return false;
-  const descriptor = snapshot.collisionDescriptor;
-  if (
-    descriptor !== null &&
-    (!collisionDescriptorSchema(descriptor) || !validGeometryRiverTopCaps(source, descriptor))
-  )
-    return false;
-  return validGeometryDigests(asset, source, snapshot);
-}
-
-// ---- Wave schemas & deterministic Simple Gerstner generator ----
-
-const WAVE_SOURCE_FIELDS = ['directionXZ', 'wavelengthM', 'amplitudeM', 'steepness'] as const;
-const validWaveSchema = (value: unknown) =>
-  closedKeys(value, WAVE_SOURCE_FIELDS) &&
-  WAVE_SOURCE_FIELDS.every((field) => Object.hasOwn(value, field)) &&
-  validWaterWaveSource(value);
+  },
+);
 
 export type WaterWaveGeneratorInput = Extract<
   WaterWaveSetSource['waveSource'],
@@ -965,6 +618,23 @@ export type SimpleGerstnerWaveGeneratorConfig = Readonly<{
   steepnessFalloff: number;
 }>;
 
+export const SIMPLE_GERSTNER_WAVE_GENERATOR_DEFAULTS: SimpleGerstnerWaveGeneratorConfig =
+  Object.freeze({
+    count: 16,
+    randomness: 0.8,
+    wavelengthMinM: 5.21,
+    wavelengthMaxM: 60,
+    wavelengthFalloff: 2,
+    amplitudeMinM: 0.015,
+    amplitudeMaxM: 0.18,
+    amplitudeFalloff: 2,
+    windAngleDegrees: 0,
+    directionAngularSpreadDegrees: 60,
+    largeWaveSteepness: 0.055,
+    smallWaveSteepness: 0.025,
+    steepnessFalloff: 1,
+  });
+
 const validSimpleGerstnerConfig = closedRecord(
   {
     ...fieldsOf(
@@ -975,266 +645,209 @@ const validSimpleGerstnerConfig = closedRecord(
     count: safeInt(1, 4096),
     windAngleDegrees: numRange(-180, 180),
   },
-  (c) => c.wavelengthMaxM >= c.wavelengthMinM && c.amplitudeMaxM >= c.amplitudeMinM,
+  (config) =>
+    config.wavelengthMaxM >= config.wavelengthMinM && config.amplitudeMaxM >= config.amplitudeMinM,
 );
 
+/** UE 5.8 UGerstnerWaterWaveGeneratorSimple::GenerateGerstnerWaves_Implementation with FRandomStream parity. */
 function generateSimpleGerstner(
   source: WaterWaveGeneratorInput,
 ): Result<readonly WaterWaveSource[], WaterError> {
-  if (!validSimpleGerstnerConfig(source.generatorConfig))
-    return invalidSource(
-      'Simple Gerstner config with bounded count/ranges, nonnegative falloffs and valid wind spread',
-      'provide count, wavelength/amplitude ranges and falloffs, wind angle/spread, and steepness range',
-    );
-  if (!intRange(-2147483648, 2147483647)(source.seed))
-    return invalidSource(
-      'signed 32-bit deterministic wave seed',
-      'use an integer seed in [-2147483648, 2147483647]',
-    );
+  if (
+    !validSimpleGerstnerConfig(source.generatorConfig) ||
+    !intRange(-2147483648, 2147483647)(source.seed)
+  ) {
+    return invalidSource('valid Simple Gerstner config and 32-bit seed', 'check generator config');
+  }
   const config = source.generatorConfig as unknown as SimpleGerstnerWaveGeneratorConfig;
   const f32 = Math.fround;
-  const randomBits = new Uint32Array(1);
-  const randomFloat = new Float32Array(randomBits.buffer);
-  let seed = source.seed >>> 0;
-  const random = () => {
-    seed = (Math.imul(seed, 196314165) + 907633515) >>> 0;
-    randomBits[0] = 0x3f800000 | (seed >>> 9);
-    return f32(requireWaterValue(randomFloat[0]) - 1);
+  const seedBits = new Uint32Array(1);
+  const floatView = new Float32Array(seedBits.buffer);
+  let state = source.seed >>> 0;
+  const nextRandom = () => {
+    state = (Math.imul(state, 196314165) + 907633515) >>> 0;
+    seedBits[0] = 0x3f800000 | (state >>> 9);
+    return f32(requireWaterValue(floatView[0]) - 1);
   };
-  const range = (min: number, max: number) =>
-    f32(f32(min) + f32(f32(f32(max) - f32(min)) * random()));
-  const lerp = (min: number, max: number, alpha: number) =>
-    f32(f32(min) + f32(f32(f32(max) - f32(min)) * alpha));
-  const pow = (base: number, exponent: number) => f32(base ** exponent);
-  const degreesToRadians = (degrees: number) => f32(f32(degrees) * f32(Math.PI / 180));
-  const windAngle = degreesToRadians(config.windAngleDegrees);
-  const windX = f32(Math.cos(windAngle));
-  const windZ = f32(Math.sin(windAngle));
-  const inverseCount = f32(1 / config.count);
-  const randomnessMin = f32(f32(config.randomness) * f32(-inverseCount));
-  const randomnessMax = f32(f32(config.randomness) * inverseCount);
+  const lerpF32 = (min: number, max: number, t: number) =>
+    f32(f32(min) + f32(f32(f32(max) - f32(min)) * t));
+  const toRadians = (deg: number) => f32(f32(deg) * f32(Math.PI / 180));
+
+  const windRadians = toRadians(config.windAngleDegrees);
+  const windX = f32(Math.cos(windRadians));
+  const windZ = f32(Math.sin(windRadians));
+  const invCount = f32(1 / config.count);
+  const jitterMin = f32(f32(config.randomness) * f32(-invCount));
+  const jitterMax = f32(f32(config.randomness) * invCount);
   const waves: WaterWaveSource[] = [];
-  for (let index = 0; index < config.count; index++) {
-    const alpha = Math.max(
-      0,
-      Math.min(1, f32(f32(1 - f32(index / config.count)) + range(randomnessMin, randomnessMax))),
-    );
+
+  for (let i = 0; i < config.count; i++) {
+    const ratio = f32(i / config.count);
+    const jitter = lerpF32(jitterMin, jitterMax, nextRandom());
+    const alpha = Math.max(0, Math.min(1, f32(f32(1 - ratio) + jitter)));
     let directionXZ: readonly [number, number] = [windX, windZ];
-    if (index > 0) {
-      const angle = degreesToRadians(
-        range(-config.directionAngularSpreadDegrees, config.directionAngularSpreadDegrees),
+    if (i > 0) {
+      const spreadDeg = lerpF32(
+        -config.directionAngularSpreadDegrees,
+        config.directionAngularSpreadDegrees,
+        nextRandom(),
       );
-      const cosine = f32(Math.cos(angle));
-      const sine = f32(Math.sin(angle));
+      const spreadRadians = toRadians(spreadDeg);
+      const cosSpread = f32(Math.cos(spreadRadians));
+      const sinSpread = f32(Math.sin(spreadRadians));
       directionXZ = [
-        f32(f32(windX * cosine) - f32(windZ * sine)),
-        f32(f32(windX * sine) + f32(windZ * cosine)),
+        f32(f32(windX * cosSpread) - f32(windZ * sinSpread)),
+        f32(f32(windX * sinSpread) + f32(windZ * cosSpread)),
       ];
     }
-    const steepnessAlpha = pow(f32(index / config.count), config.steepnessFalloff);
     waves.push(
       Object.freeze({
         directionXZ: Object.freeze(directionXZ),
-        wavelengthM: lerp(
+        wavelengthM: lerpF32(
           config.wavelengthMinM,
           config.wavelengthMaxM,
-          pow(alpha, config.wavelengthFalloff),
+          f32(alpha ** config.wavelengthFalloff),
         ),
         amplitudeM: Math.max(
-          lerp(config.amplitudeMinM, config.amplitudeMaxM, pow(alpha, config.amplitudeFalloff)),
+          lerpF32(
+            config.amplitudeMinM,
+            config.amplitudeMaxM,
+            f32(alpha ** config.amplitudeFalloff),
+          ),
           0.0001,
         ),
-        steepness: lerp(config.largeWaveSteepness, config.smallWaveSteepness, steepnessAlpha),
+        steepness: lerpF32(
+          config.largeWaveSteepness,
+          config.smallWaveSteepness,
+          f32(ratio ** config.steepnessFalloff),
+        ),
       }),
     );
   }
   return ok(Object.freeze(waves));
 }
 
-const plainNumericConfig = (value: unknown): boolean =>
-  isRecord(value) &&
-  Object.getPrototypeOf(value) === Object.prototype &&
-  Object.values(value).every((entry) => bool(entry) || finite(entry));
-
-// ---- Top-level payload validators ----
-
 type CookedWaterAsset = Extract<Asset, { kind: `water-${string}` }>;
 
-function waterPayloadIssue(value: unknown): string | undefined {
-  const asset = asRecord(value);
-  if (!asset) return 'a water asset object';
-  switch (asset.kind) {
-    case 'water-body':
-      return validateWaterBodyPayload(asset);
-    case 'water-zone':
-      return validateWaterZonePayload(asset);
-    case 'water-wave-set':
-      return validateWaveSetSchema(asset) ?? validateWaveSetSource(asset);
-    case 'water-simulation-recipe':
-      return validateWaterSimulationRecipePayload(asset);
-    default:
-      return 'one of the four water asset kinds';
-  }
-}
-
 export function validateWaterAsset(value: unknown): Result<WaterAsset, WaterError> {
-  const expected = waterPayloadIssue(value);
-  return expected === undefined
+  const asset = asRecord(value);
+  if (!asset) return invalidSource('a water asset object', 'repair the water asset payload');
+  let issue: string | undefined;
+  if (asset.kind === 'water-body') {
+    issue = validateWaterBodyPayload(asset);
+  } else if (asset.kind === 'water-zone') {
+    issue = validateWaterZonePayload(asset);
+  } else if (asset.kind === 'water-wave-set') {
+    issue = waveSetSchema(asset) ? undefined : 'valid WaveSet schema';
+  } else if (asset.kind === 'water-simulation-recipe') {
+    issue =
+      asset.system === 'fluid-simulation'
+        ? validFluidSimulationRecipe(asset)
+          ? undefined
+          : 'valid fluid-simulation recipe'
+        : advancedRecipeSchema(asset)
+          ? undefined
+          : 'valid water-advanced recipe';
+  } else {
+    issue = 'one of the four water asset kinds';
+  }
+  return issue === undefined
     ? ok(value as WaterAsset)
-    : invalidSource(expected, 'repair the water asset payload before publishing it');
+    : invalidSource(issue, 'repair the water asset payload before publishing it');
 }
 
-export function validateWaterRuntimeBody(
-  value: unknown,
-): Result<import('./contracts.js').WaterBodyAsset, WaterError> {
+export function validateWaterRuntimeBody(value: unknown): Result<WaterBodyAsset, WaterError> {
   const checked = validateWaterAsset(value);
-  if (!checked.ok || checked.value.kind !== 'water-body')
+  if (!checked.ok || checked.value.kind !== 'water-body') {
     return invalidSource(
       'valid m/Y-up WaterBody payload',
       'publish a WaterBody in the ForgeAX Pack coordinate convention',
     );
+  }
   const body = checked.value as WaterBodyAsset;
-  if (
-    !body.geometrySnapshot ||
-    (body.collision.enabled && !body.geometrySnapshot.collisionDescriptor)
-  )
-    return invalidSource(
-      'Pack-cooked WaterBody with digest-verified query and enabled collision descriptors',
-      'cook this body through the Pack Water geometry cooker before runtime admission',
-    );
-  return ok(body);
+  return body.geometrySnapshot &&
+    (!body.collision.enabled || Boolean(body.geometrySnapshot.collisionDescriptor))
+    ? ok(body)
+    : invalidSource(
+        'Pack-cooked WaterBody with query and enabled collision descriptors',
+        'cook this body through buildWaterPackOutputs',
+      );
 }
 
-const cookedWaveSetSchema = closedRecord(
-  {
-    kind: lit('water-wave-set'),
-    sourceMode: enumOf('generated', 'predefined'),
-    sourceSeed: anyVal,
-    generatorId: anyVal,
-    generatorVersion: anyVal,
-    generatorConfig: anyVal,
-    inputDigest: sha256Hex,
-    waves: arr(validWaveSchema, 1),
-    depthMaskM: nonnegative,
-    maxWaveHeightM: nonnegative,
-    timeSource: enumOf('fixed-step', 'scene-clock'),
-  },
-  (a) => {
-    const provenance =
-      a.sourceMode === 'generated'
-        ? safeInt(Number.MIN_SAFE_INTEGER)(a.sourceSeed) &&
-          hasText(a.generatorId) &&
-          hasText(a.generatorVersion) &&
-          plainNumericConfig(a.generatorConfig)
-        : a.sourceSeed === undefined &&
-          a.generatorId === undefined &&
-          a.generatorVersion === undefined &&
-          a.generatorConfig === undefined;
-    if (!provenance) return false;
-    const source =
-      a.sourceMode === 'generated'
-        ? {
-            kind: 'generated',
-            seed: a.sourceSeed,
-            generatorId: a.generatorId,
-            generatorVersion: a.generatorVersion,
-            generatorConfig: a.generatorConfig,
-          }
-        : { kind: 'predefined', waves: a.waves };
-    return a.inputDigest === sha256(canonicalJson(source));
-  },
-);
-
 export function validateWaterRuntimeAsset(value: unknown): Result<CookedWaterAsset, WaterError> {
-  if (asRecord(value)?.kind === 'water-wave-set')
+  if (asRecord(value)?.kind === 'water-wave-set') {
     return cookedWaveSetSchema(value)
       ? ok(value as CookedWaterAsset)
       : invalidSource(
-          'cooked WaveSet payload with resolved waves and source digest',
-          'cook authored waveSource data before runtime admission',
+          'cooked WaveSet payload with resolved waves',
+          'cook authored waveSource data',
         );
+  }
   const checked = validateWaterAsset(value);
-  return checked.ok
-    ? ok(checked.value as CookedWaterAsset)
-    : (checked as Result<never, WaterError>);
+  return checked.ok ? ok(checked.value as CookedWaterAsset) : checked;
 }
 
-// ---- Cooking entrypoints ----
-
-function cookedBodyFieldError(source: WaterBodySourceAsset): WaterError | undefined {
-  return COOKED_BODY_FIELDS.some((field) => Object.hasOwn(source, field))
-    ? {
-        code: 'invalid-source',
-        expected:
-          'WaterBody source without Pack-owned geometry outputs, snapshots or derived Ocean center',
-        hint: 'remove derived geometry fields; the Pack cooker generates and digests those outputs',
-      }
-    : undefined;
-}
-
-function cookAdmittedWaveSet(
-  source: WaterWaveSetSource,
+export function resolveWaterWaveSetWaves(
+  waveSource: WaterWaveSetSource['waveSource'],
   generateWaves?: WaterWaveGenerator,
-): Result<import('./contracts.js').WaterWaveSetAsset, WaterError> {
+): Result<readonly WaterWaveSource[], WaterError> {
   let waves: readonly WaterWaveSource[];
-  if (source.waveSource.kind === 'generated') {
+  if (waveSource.kind === 'generated') {
     const isBuiltIn =
-      source.waveSource.generatorId === SIMPLE_GERSTNER_WAVE_GENERATOR_ID &&
-      source.waveSource.generatorVersion === SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION;
-    const generate = isBuiltIn ? generateSimpleGerstner : generateWaves;
-    if (!generate)
+      waveSource.generatorId === SIMPLE_GERSTNER_WAVE_GENERATOR_ID &&
+      waveSource.generatorVersion === SIMPLE_GERSTNER_WAVE_GENERATOR_VERSION;
+    const generator = isBuiltIn ? generateSimpleGerstner : generateWaves;
+    if (!generator) {
       return invalidSource(
-        `registered deterministic generator ${source.waveSource.generatorId}@${source.waveSource.generatorVersion}`,
-        'install the matching generator before cooking',
-      );
-    let first: Result<readonly WaterWaveSource[], WaterError>;
-    let second: Result<readonly WaterWaveSource[], WaterError>;
-    try {
-      first = generate(source.waveSource);
-      second = generate(source.waveSource);
-    } catch {
-      return invalidSource(
-        'deterministic wave generator output',
-        'fix the generator and cook again',
+        `registered deterministic generator ${waveSource.generatorId}`,
+        'install the matching generator',
       );
     }
-    if (!first.ok || !second.ok || canonicalJson(first.value) !== canonicalJson(second.value))
-      return invalidSource(
-        'repeatable deterministic output from the declared generator version',
-        'fix the generator or source configuration',
-      );
-    waves = first.value;
-  } else waves = source.waveSource.waves;
-  if (!waves.length || !waves.every(validWaterWaveSource))
+    const generated = generator(waveSource);
+    if (!generated.ok) return generated;
+    waves = generated.value;
+  } else {
+    waves = waveSource.waves;
+  }
+  if (!Array.isArray(waves) || !waves.every(validWaterWaveSource)) {
+    return invalidSource('valid wave list', 'repair wave list');
+  }
+  return ok(waves);
+}
+
+function cookWaveSetAsset(
+  asset: WaterWaveSetSource,
+  generateWaves?: WaterWaveGenerator,
+): Result<CookedWaterAsset, WaterError> {
+  const { waveSource } = asset;
+  const resolvedWaves = resolveWaterWaveSetWaves(waveSource, generateWaves);
+  if (!resolvedWaves.ok) return resolvedWaves;
+  const waves = resolvedWaves.value;
+  const amplitudeBoundM = waterWaveAmplitudeBound(waves);
+  if (asset.maxWaveHeightM < amplitudeBoundM) {
     return invalidSource(
-      'at least one finite wave with non-zero direction and positive wavelength',
-      'repair the wave list or generator output',
+      'maxWaveHeightM at least WaveSet amplitude sum',
+      'increase maxWaveHeightM',
+      { amplitudeBoundM },
     );
-  const generatedHeightBound = waterWaveAmplitudeBound(waves);
-  if (source.maxWaveHeightM < generatedHeightBound)
-    return invalidSource(
-      'maxWaveHeightM at least the sum of WaveSet wave amplitudes',
-      'increase the conservative WaveSet height bound before cooking',
-      { amplitudeBoundM: generatedHeightBound, maxWaveHeightM: source.maxWaveHeightM },
-    );
-  const generated = source.waveSource.kind === 'generated';
+  }
   return ok(
-    copyFrozenWaterPayload({
+    Object.freeze({
       kind: 'water-wave-set',
-      sourceMode: source.waveSource.kind,
-      ...(generated
+      sourceMode: waveSource.kind,
+      ...(waveSource.kind === 'generated'
         ? {
-            sourceSeed: source.waveSource.seed,
-            generatorId: source.waveSource.generatorId,
-            generatorVersion: source.waveSource.generatorVersion,
-            generatorConfig: source.waveSource.generatorConfig,
+            sourceSeed: waveSource.seed,
+            generatorId: waveSource.generatorId,
+            generatorVersion: waveSource.generatorVersion,
+            generatorConfig: waveSource.generatorConfig,
           }
         : {}),
-      inputDigest: sha256(canonicalJson(source.waveSource)),
+      inputDigest: sha256(canonicalJson(waveSource)),
       waves,
-      depthMaskM: source.depthMaskM,
-      maxWaveHeightM: source.maxWaveHeightM,
-      timeSource: source.timeSource,
+      depthMaskM: asset.depthMaskM,
+      maxWaveHeightM: asset.maxWaveHeightM,
+      timeSource: asset.timeSource,
     }),
   );
 }
@@ -1246,517 +859,16 @@ export function cookWaterAsset(
   const checked = validateWaterAsset(source);
   if (!checked.ok) return checked;
   const asset = checked.value;
-  if (asset.kind === 'water-wave-set') return cookAdmittedWaveSet(asset, options.generateWaves);
-  if (asset.kind === 'water-body') {
-    const fields = cookedBodyFieldError(asset);
-    if (fields !== undefined) return err(fields);
+  if (
+    asset.kind === 'water-body' &&
+    COOKED_BODY_FIELDS.some((field) => Object.hasOwn(asset, field))
+  ) {
+    return invalidSource(
+      'WaterBody source without Pack-owned derived geometry fields',
+      'remove derived geometry fields',
+    );
   }
-  return ok(copyFrozenWaterPayload(asset));
-}
-
-// ---- WaterBody validation ----
-
-const transitionContinuitySchema = closedRecord(
-  { target: lit('ocean'), endpoint: lit('end'), reachM: finite, blendWidthM: positive },
-  (c) => c.reachM > c.blendWidthM,
-);
-const bodySplineSchema = closedRecord({
-  closed: anyVal,
-  points: anyVal,
-  interpolationVersion: opt(lit('water-spline/2')),
-  metadataDefaults: opt(
-    closedRecord({
-      widthM: nonnegative,
-      depthM: nonnegative,
-      velocityMPerSec: finite,
-      audioIntensity: finite,
-    }),
-  ),
-});
-const bodyFlagsSchema = closedRecord({
-  affectsWaterInfo: bool,
-  affectsWaterMesh: bool,
-  affectsLandscape: bool,
-});
-const underwaterSettingsSchema = closedRecord({
-  enabled: bool,
-  priority: (v) => typeof v === 'number' && Number.isInteger(v),
-  blendRadiusM: optNonneg,
-  blendWeight: opt(unitRange),
-  maxDepthM: nonnegative,
-});
-const geometryCookSchema = closedRecord({
-  splineToleranceM: positive,
-  collisionToleranceM: positive,
-});
-const waveBoundsSchema = closedRecord(
-  { minimumM: finite, maximumM: finite, edgeBlendWidthM: nonnegative },
-  (b) => b.minimumM <= b.maximumM,
-);
-
-function validWaterGeometryProducts(asset: ValidationRecord): boolean {
-  if (!optNonneg(asset.shapeDilationM)) return false;
-  if (asset.waterGeometryVersion !== undefined && asset.waterGeometryVersion !== 2) return false;
-  if (
-    asset.type === 'custom' &&
-    asset.flags?.affectsWaterMesh === true &&
-    !guid(asset.customMeshOverrideGuid)
-  )
-    return false;
-  if (
-    asset.dilatedWaterInfoMeshGuid !== undefined &&
-    (!guid(asset.dilatedWaterInfoMeshGuid) ||
-      asset.type === 'custom' ||
-      asset.flags?.affectsWaterInfo !== true ||
-      asset.shapeDilationM === 0)
-  )
-    return false;
-  if (asset.waterGeometryVersion === 2 && asset.flags?.affectsWaterInfo === true) {
-    if (!guid(asset.waterInfoMeshGuid)) return false;
-    if (
-      asset.type !== 'custom' &&
-      (asset.shapeDilationM ?? WATER_BODY_DEFAULT_SHAPE_DILATION_M) > 0 &&
-      !guid(asset.dilatedWaterInfoMeshGuid)
-    )
-      return false;
-  }
-  return true;
-}
-
-const COLLISION_TYPES_BY_BODY: Readonly<Record<string, readonly string[]>> = {
-  river: ['none', 'river-prism'],
-  lake: ['none', 'polygon'],
-  ocean: ['none', 'polygon'],
-  custom: ['none', 'polygon', 'custom-mesh'],
-};
-
-function validCollision(value: unknown, bodyType: string): boolean {
-  const c = asRecord(value);
-  if (!c || !bool(c.enabled) || !COLLISION_TYPES_BY_BODY[bodyType]?.includes(c.type)) return false;
-  if (!opt(arr(vec(2)))(c.points) || !optGuid(c.meshGuid)) return false;
-  const isLakeOrOcean = bodyType === 'lake' || bodyType === 'ocean';
-  if (isLakeOrOcean && c.points !== undefined) return false;
-  if (c.type === 'none') return !c.enabled;
-  if (c.type === 'river-prism') return c.points === undefined;
-  if (c.type === 'custom-mesh') return c.points === undefined && (!c.enabled || guid(c.meshGuid));
-  return isLakeOrOcean ? c.points === undefined : validPolygon(c.points);
-}
-
-function validateWaterBodyPayload(asset: ValidationRecord): string | undefined {
-  if (
-    asset.transitionContinuity !== undefined &&
-    (asset.type !== 'river' || !transitionContinuitySchema(asset.transitionContinuity))
-  )
-    return 'optional River terminal continuity with finite positive blend width and longer endpoint reach';
-  return (
-    validateBodySchema(asset) ??
-    validateBodySpline(asset) ??
-    validateBodyAssetReferences(asset) ??
-    validateBodyCollisionNumbers(asset) ??
-    validateBodyCollisionExtent(asset) ??
-    validateBodyOceanAndCustomSettings(asset) ??
-    validateBodyRenderingSettings(asset)
-  );
-}
-
-function validateBodySchema(asset: ValidationRecord): string | undefined {
-  if (asset.type === 'custom' && asset.customMeshOverrideGuid === undefined) {
-    if (asset.flags?.affectsWaterInfo === true)
-      return 'Custom WaterInfo participation requires customMeshOverrideGuid';
-    if (asset.flags?.affectsWaterMesh === true)
-      return 'Custom WaterMesh participation requires customMeshOverrideGuid';
-  }
-  if (
-    !closedKeys(asset, BODY_FIELDS) ||
-    !bodySplineSchema(asset.spline) ||
-    !closedKeys(asset.flags, 'affectsWaterInfo affectsWaterMesh affectsLandscape') ||
-    !closedKeys(
-      asset.collision,
-      'collisionGroups type enabled points meshGuid channelDepthM collisionHalfHeightM collisionHalfExtentsM collisionHeightOffsetM',
-    ) ||
-    !opt(vec(16))(asset.geometryAuthoringWorldMatrixM) ||
-    !optionalClosed(
-      asset.underwaterSettings,
-      'enabled priority maxDepthM blendRadiusM blendWeight',
-    ) ||
-    !optionalClosed(asset.geometryCook, 'splineToleranceM collisionToleranceM') ||
-    !optionalClosed(asset.renderOptions, 'castShadow receiveShadow visible') ||
-    !optionalClosed(asset.waveBounds, 'minimumM maximumM edgeBlendWidthM') ||
-    !validGeometrySnapshot(asset)
-  )
-    return 'closed WaterBody schema using only ForgeAX meter fields and a digest-verified geometry snapshot';
-  return validWaterGeometryProducts(asset)
-    ? undefined
-    : 'valid Pack water geometry version and required independent WaterInfo/Dilation mesh references';
-}
-
-function validateBodySpline(asset: ValidationRecord): string | undefined {
-  const closed = asset.spline?.closed;
-  const points = asset.spline?.points;
-  if (
-    !bodyTypeRule(asset.type) ||
-    !bool(closed) ||
-    !Array.isArray(points) ||
-    points.length < 2 ||
-    ((asset.type === 'river' || asset.type === 'custom') && closed) ||
-    ((asset.type === 'lake' || asset.type === 'ocean') && (!closed || points.length < 3))
-  )
-    return 'River and Custom open splines, Lake and Ocean closed splines, and supported versioned Water spline interpolation';
-  for (const [index, point] of points.entries())
-    if (!validSplinePoint(asset.spline, point, index))
-      return 'spline points use supported Water modes, canonical rotation keys for water-spline/2, sequential keys, finite positions, tangents, metadata and degree roll';
-  return undefined;
-}
-
-function validBodyReferences(asset: ValidationRecord): boolean {
-  if (!BODY_REFERENCE_FIELDS.every((field) => optGuid(asset[field]))) return false;
-  if (!optGuid(asset.collision?.meshGuid)) return false;
-  const segs = asset.riverSegmentMeshGuids;
-  if (
-    segs !== undefined &&
-    (asset.type !== 'river' ||
-      asset.renderOptions?.visible === false ||
-      !guidList(segs) ||
-      segs.length !== asset.spline.points.length - 1 ||
-      new Set(segs).size !== segs.length)
-  )
-    return false;
-  return (
-    (asset.visibleMeshGuid === undefined || asset.type !== 'river') &&
-    (asset.waterInfoMeshGuid === undefined || asset.flags?.affectsWaterInfo === true) &&
-    (asset.collisionMeshGuid === undefined ||
-      (asset.collision?.enabled &&
-        asset.type !== 'river' &&
-        asset.collision.type !== 'custom-mesh'))
-  );
-}
-
-function validBodyHeights(asset: ValidationRecord): boolean {
-  const waveOffset = asset.maxWaveHeightOffsetM;
-  return (
-    finite(asset.baseHeightM) &&
-    optNonneg(asset.fixedWaterDepthM) &&
-    (asset.heightOffsetM === undefined ||
-      (asset.type === 'ocean' && finite(asset.heightOffsetM))) &&
-    typeof asset.overlapPriority === 'number' &&
-    Number.isInteger(asset.overlapPriority) &&
-    nonnegative(asset.maxWaveHeightM) &&
-    (waveOffset === undefined ||
-      (nonnegative(waveOffset) &&
-        waveOffset <= asset.maxWaveHeightM &&
-        (asset.type === 'river' || asset.type === 'lake'))) &&
-    optNonneg(asset.channelDepthM)
-  );
-}
-
-function validateBodyAssetReferences(asset: ValidationRecord): string | undefined {
-  if (
-    !validBodyReferences(asset) ||
-    !validBodyHeights(asset) ||
-    !bodyFlagsSchema(asset.flags) ||
-    !validCollision(asset.collision, asset.type) ||
-    !validPolygon(asset.queryFootprint)
-  )
-    return 'valid material/asset GUIDs, nonnegative fixed water depth, wave height and ShapeDilationM, Ocean-only heightOffsetM, complete body flags, collision and non-degenerate simple query polygon';
-  return asset.overlapPriority < -8192 || asset.overlapPriority > 8191
-    ? 'WaterBody overlapPriority in [-8192, 8191]'
-    : undefined;
-}
-
-function validateBodyCollisionNumbers(asset: ValidationRecord): string | undefined {
-  const c = asset.collision;
-  if (!opt(u32)(c.collisionGroups)) return 'unsigned packed water collisionGroups';
-  if (!opt(positive)(c.channelDepthM)) return 'positive Lake collision channelDepthM in meters';
-  if (!opt(positive)(c.collisionHalfHeightM))
-    return 'positive Ocean collisionHalfHeightM in meters';
-  if (!opt(positiveVec2)(c.collisionHalfExtentsM))
-    return 'positive Ocean world collision XZ half extents in meters';
-  if (!opt(finite)(c.collisionHeightOffsetM)) return 'finite collisionHeightOffsetM in meters';
-  return undefined;
-}
-
-function validateBodyCollisionExtent(asset: ValidationRecord): string | undefined {
-  const c = asset.collision;
-  if (asset.type === 'lake' && c.enabled) {
-    if (c.channelDepthM === undefined) return 'Lake collision channelDepthM in meters';
-    if (requireWaterValue(c.channelDepthM) + (c.collisionHeightOffsetM ?? 0) <= 0)
-      return 'Lake collision half-height channelDepthM/2 + collisionHeightOffsetM/2 must be positive';
-  }
-  if (asset.type !== 'lake' && c.channelDepthM !== undefined)
-    return 'Lake-only collision channelDepthM';
-  if (asset.type === 'ocean' && c.enabled) {
-    if (c.collisionHalfHeightM === undefined) return 'Ocean collisionHalfHeightM in meters';
-    if (c.collisionHalfExtentsM === undefined)
-      return 'Ocean collisionHalfExtentsM in world meters, independent of visible OceanExtents';
-    if (2 * requireWaterValue(c.collisionHalfHeightM) + (c.collisionHeightOffsetM ?? 0) <= 0)
-      return 'Ocean collision half-height collisionHalfHeightM + collisionHeightOffsetM/2 must be positive';
-  }
-  if (asset.type !== 'ocean' && c.collisionHalfHeightM !== undefined)
-    return 'Ocean-only collisionHalfHeightM';
-  if (asset.type !== 'ocean' && c.collisionHalfExtentsM !== undefined)
-    return 'Ocean-only collisionHalfExtentsM';
-  return undefined;
-}
-
-function validateBodyOceanAndCustomSettings(asset: ValidationRecord): string | undefined {
-  if (asset.type === 'ocean' && !positiveVec2(asset.oceanExtentM))
-    return 'positive Ocean body extent in meters independent from the Zone span';
-  if (!opt(vec(2))(asset.oceanCenterM)) return 'finite actor-local Ocean visible center in meters';
-  if (!opt(bool)(asset.centerOnWaterZone)) return 'boolean centerOnWaterZone setting';
-  if (!opt(vec(2))(asset.savedZoneLocationWorldXZ))
-    return 'finite saved Zone world XZ location in meters';
-  if (
-    asset.type !== 'ocean' &&
-    (asset.oceanCenterM !== undefined ||
-      asset.centerOnWaterZone !== undefined ||
-      asset.savedZoneLocationWorldXZ !== undefined)
-  )
-    return 'Ocean-only center and saved Zone location fields';
-  if (asset.type !== 'ocean' && asset.oceanExtentM !== undefined)
-    return 'Ocean-only body extent in meters';
-  if (asset.type === 'custom' && !optGuid(asset.customMeshOverrideGuid))
-    return 'optional Custom override mesh GUID';
-  if (asset.type !== 'custom' && asset.customMeshOverrideGuid !== undefined)
-    return 'Custom-only override mesh on a Custom body';
-  return undefined;
-}
-
-function validateBodyRenderingSettings(asset: ValidationRecord): string | undefined {
-  if (asset.underwaterSettings !== undefined && !underwaterSettingsSchema(asset.underwaterSettings))
-    return 'typed underwater settings in meters';
-  if (asset.geometryCook !== undefined && !geometryCookSchema(asset.geometryCook))
-    return 'typed geometry cook tolerances in meters';
-  if (
-    asset.renderOptions !== undefined &&
-    Object.values(asset.renderOptions).some((value) => !bool(value))
-  )
-    return 'typed boolean render options';
-  if (asset.waveBounds !== undefined && !waveBoundsSchema(asset.waveBounds))
-    return 'typed meter wave bounds';
-  return undefined;
-}
-
-// ---- WaterZone validation ----
-
-const zoneGpuMeshSchema = closedRecord({
-  supersampling: intRange(1, 8),
-  msaaSamples: enumOf(1, 4),
-  occlusion: enumOf('disabled', 'hzb', 'precise', 'hzb-precise'),
-});
-const zoneExtentSchema = closedRecord({ spanXM: positive, spanZM: positive });
-const zoneWaterInfoSchema = closedRecord({
-  resolution: closedRecord({
-    widthPx: intRange(1, Number.MAX_SAFE_INTEGER),
-    heightPx: intRange(1, Number.MAX_SAFE_INTEGER),
-  }),
-  format: enumOf('rgba16f', 'rgba32f'),
-  blurRadius: nonnegative,
-  localTessellation: bool,
-  localExtentM: opt(vec(3, positive)),
-});
-
-function validFarZone(asset: ValidationRecord): boolean {
-  const { farExtentM, farMaterialGuid, farMeshBoundary, farWaterLevelM, farOwnerBodyGuid } = asset;
-  if (farExtentM !== undefined && !zoneExtentSchema(farExtentM)) return false;
-  if (!optGuid(farMaterialGuid)) return false;
-  if (farMeshBoundary === 'view-window') {
-    if (
-      !asset.waterInfo.localTessellation ||
-      farExtentM === undefined ||
-      farMaterialGuid === undefined
-    )
-      return false;
-  } else if (farMeshBoundary !== undefined && farMeshBoundary !== 'zone') return false;
-  if (farWaterLevelM === undefined) return farOwnerBodyGuid === undefined;
-  return finite(farWaterLevelM) && farExtentM !== undefined && guid(farOwnerBodyGuid);
-}
-
-function validateWaterZonePayload(asset: ValidationRecord): string | undefined {
-  if (
-    !closedKeys(
-      asset,
-      'kind extentM tileSizeM tessellationFactor lodScale gpuMesh waterInfo farExtentM farMaterialGuid farMeshBoundary farWaterLevelM farOwnerBodyGuid priority',
-    ) ||
-    !closedKeys(asset.extentM, 'spanXM spanZM') ||
-    !optionalClosed(asset.farExtentM, 'spanXM spanZM') ||
-    !closedKeys(asset.waterInfo, 'resolution format blurRadius localTessellation localExtentM') ||
-    !closedKeys(asset.waterInfo?.resolution, 'widthPx heightPx')
-  )
-    return 'closed WaterZone schema in meters and XZ';
-  if (asset.gpuMesh !== undefined && !zoneGpuMeshSchema(asset.gpuMesh))
-    return 'GPU WaterMesh supersampling 1..8, WebGPU MSAA 1/4 and a closed occlusion mode';
-  if (
-    !zoneExtentSchema(asset.extentM) ||
-    !positive(asset.tileSizeM) ||
-    !intRange(0, MAX_WATER_MESH_TESSELLATION_FACTOR)(asset.tessellationFactor) ||
-    !positive(asset.lodScale) ||
-    !zoneWaterInfoSchema(asset.waterInfo) ||
-    !validFarZone(asset)
-  )
-    return `finite Zone dimensions, WaterInfo settings, ForgeAX-budgeted TessellationFactor in [0, ${MAX_WATER_MESH_TESSELLATION_FACTOR}], view-window far boundary with local tessellation, far extent and material, and paired no-Ocean far level/owner with far extent`;
-  return undefined;
-}
-
-// ---- WaveSet validation ----
-
-function validateWaveSetSchema(asset: ValidationRecord): string | undefined {
-  const ws = asset.waveSource;
-  if (
-    !closedKeys(asset, ['kind', 'waveSource', 'depthMaskM', 'maxWaveHeightM', 'timeSource']) ||
-    !closedKeys(
-      ws,
-      ws?.kind === 'generated'
-        ? ['kind', 'seed', 'generatorId', 'generatorVersion', 'generatorConfig']
-        : ['kind', 'waves'],
-    ) ||
-    (ws?.kind === 'predefined' &&
-      (!Array.isArray(ws.waves) ||
-        !ws.waves.every((wave: unknown) => closedKeys(wave, WAVE_SOURCE_FIELDS))))
-  )
-    return 'closed WaveSet schema with XZ and meter-valued waves';
-  if (
-    !enumOf('generated', 'predefined')(ws?.kind) ||
-    !nonnegative(asset.depthMaskM) ||
-    !nonnegative(asset.maxWaveHeightM) ||
-    !enumOf('fixed-step', 'scene-clock')(asset.timeSource)
-  )
-    return 'wave source, nonnegative meter dimensions and time source';
-  return undefined;
-}
-
-function validateWaveSetSource(asset: ValidationRecord): string | undefined {
-  const ws = asset.waveSource;
-  const waves = ws.kind === 'generated' ? [] : ws.waves;
-  if (!Array.isArray(waves)) return 'predefined wave list';
-  if (
-    ws.kind === 'generated' &&
-    (!safeInt(Number.MIN_SAFE_INTEGER)(ws.seed) ||
-      !hasText(ws.generatorId) ||
-      !hasText(ws.generatorVersion) ||
-      !isRecord(ws.generatorConfig) ||
-      Object.values(ws.generatorConfig).some((v) => !bool(v) && !finite(v)))
-  )
-    return 'generated wave safe-integer seed, generator id/version and finite record configuration';
-  for (const wave of waves)
-    if (!validWaterWaveSource(wave))
-      return 'finite waves with non-zero XZ direction and positive meter wavelength';
-  return undefined;
-}
-
-// ---- SimulationRecipe validation ----
-
-const FLUID_RECIPE_KEYS =
-  'kind system configurationVersion solverMode terrainMode resolution virtualFps maxStepsPerFrame gridExtentM waveFoam targets injectionLimits maxImpulses impulseNoiseGuid parameters shallowFoamEnabled foamEnabled materialGuids textureGuids';
-const ADVANCED_RECIPE_KEYS =
-  'kind system configurationVersion enabledFeatures shallowStageConfig substepConfig riverBakeConfig oceanPatchConfig materialGuids textureGuids';
-
-function validateWaterSimulationRecipePayload(asset: ValidationRecord): string | undefined {
-  if (
-    !closedKeys(
-      asset,
-      asset.system === 'fluid-simulation' ? FLUID_RECIPE_KEYS : ADVANCED_RECIPE_KEYS,
-    )
-  )
-    return 'closed SimulationRecipe schema';
-  if (!guidList(asset.materialGuids) || !guidList(asset.textureGuids))
-    return 'simulation material and texture GUID lists';
-  if (asset.system === 'fluid-simulation')
-    return validWaterFluidConfiguration(asset) && guid(asset.impulseNoiseGuid)
-      ? undefined
-      : 'version-1 built-in fluid settings, empty materialGuids/textureGuids and per-channel injection limits';
-  if (asset.system !== 'water-advanced') return 'fluid-simulation or water-advanced';
-  return (
-    validateAdvancedFeatureConfiguration(asset) ??
-    validateAdvancedShallowConfiguration(asset) ??
-    validateAdvancedRiverBakeConfiguration(asset) ??
-    validateAdvancedOceanPatchConfiguration(asset) ??
-    validateDisabledAdvancedConfiguration(asset)
-  );
-}
-
-function validateAdvancedFeatureConfiguration(asset: ValidationRecord): string | undefined {
-  const features = asset.enabledFeatures;
-  if (
-    !enumOf(1, 2)(asset.configurationVersion) ||
-    !Array.isArray(features) ||
-    new Set(features).size !== features.length ||
-    features.some(
-      (f: unknown) => !enumOf('shallow', 'shallowFoam', 'riverBake', 'oceanPatch')(String(f)),
-    )
-  )
-    return 'closed advanced-water feature list';
-  return asset.configurationVersion === 2 && !features.includes('oceanPatch')
-    ? 'configuration version 2 requires the OceanPatch visual FFT child'
-    : undefined;
-}
-
-function validateAdvancedShallowConfiguration(asset: ValidationRecord): string | undefined {
-  if (
-    asset.enabledFeatures.includes('shallow') &&
-    (!validAdvancedShallowStage(asset.shallowStageConfig) ||
-      !validAdvancedSubsteps(asset.substepConfig))
-  )
-    return 'closed shallow stage and positive substep configuration';
-  if (
-    asset.enabledFeatures.includes('shallowFoam') &&
-    (!asset.enabledFeatures.includes('shallow') ||
-      asset.shallowStageConfig?.stageProfile !== 'water-body-shallow/2')
-  )
-    return 'shallowFoam requires the WaterBody shallow stage profile';
-  return undefined;
-}
-
-function validateAdvancedRiverBakeConfiguration(asset: ValidationRecord): string | undefined {
-  if (!asset.enabledFeatures.includes('riverBake')) return undefined;
-  const cfg = asset.riverBakeConfig;
-  if (
-    !asset.enabledFeatures.includes('shallow') ||
-    !riverBakeConfigSchema(cfg) ||
-    cfg.bakeExtentM.some((v: number, i: number) => v !== asset.shallowStageConfig?.extentM[i]) ||
-    asset.shallowStageConfig?.stageProfile !== 'river-shallow/2' ||
-    (cfg.bakedGrid !== undefined &&
-      !validRiverBakedGrid(cfg.bakedGrid, cfg.bakeExtentM, asset.shallowStageConfig.gridResolution))
-  )
-    return 'River Bake requires shallow, a River source and positive extent with a simple query polygon';
-  const grid = cfg.bakedGrid;
-  if (
-    grid?.version === 'water-river-bake/2' &&
-    ![grid.textureGuid, grid.normalTextureGuid].every((textureGuid) =>
-      asset.textureGuids.some(
-        (declaredGuid: string) => declaredGuid.toLowerCase() === textureGuid.toLowerCase(),
-      ),
-    )
-  )
-    return 'version-2 River Bake requires both grid and direct solver-normal textures in the recipe texture closure';
-  return undefined;
-}
-
-function validateAdvancedOceanPatchConfiguration(asset: ValidationRecord): string | undefined {
-  if (!asset.enabledFeatures.includes('oceanPatch')) return undefined;
-  const cfg = asset.oceanPatchConfig;
-  const valid =
-    cfg?.algorithm === 'mode-projected-gravity/1'
-      ? asset.configurationVersion === 1
-        ? validDispersiveOceanV1(cfg)
-        : validDispersiveOceanV2(cfg) &&
-          validVisualNormalDetailFft(cfg.visualNormalDetailFft, asset.textureGuids)
-      : asset.configurationVersion === 1 &&
-        legacyOceanFftSchema(cfg) &&
-        asset.textureGuids.includes(cfg.noiseTextureGuid);
-  return valid
-    ? undefined
-    : 'closed OceanPatch wind, texture, positive FFT, normal format and mesh flag';
-}
-
-function validateDisabledAdvancedConfiguration(asset: ValidationRecord): string | undefined {
-  if (
-    !asset.enabledFeatures.includes('shallow') &&
-    (asset.shallowStageConfig !== undefined || asset.substepConfig !== undefined)
-  )
-    return 'shallow-only stage and substep configuration';
-  if (!asset.enabledFeatures.includes('riverBake') && asset.riverBakeConfig !== undefined)
-    return 'riverBake-only configuration';
-  if (!asset.enabledFeatures.includes('oceanPatch') && asset.oceanPatchConfig !== undefined)
-    return 'oceanPatch-only configuration';
-  return undefined;
+  return asset.kind === 'water-wave-set'
+    ? cookWaveSetAsset(asset, options.generateWaves)
+    : ok(Object.freeze({ ...asset }) as CookedWaterAsset);
 }

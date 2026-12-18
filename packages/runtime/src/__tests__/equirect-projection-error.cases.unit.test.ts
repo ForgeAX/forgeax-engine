@@ -10,7 +10,7 @@ afterEach(() => vi.restoreAllMocks());
 
   describe('equirect-projection-failed error class shape', () => {
     it('has .code === equirect-projection-failed', async () => {
-      const { EquirectProjectionFailedError } = await import('../../../render/src/errors/render');
+      const { EquirectProjectionFailedError } = await import('@forgeax/engine-render-kernel');
       const err = new EquirectProjectionFailedError(42, {
         code: 'invalid-source-format',
         expected: 'linear HDR',
@@ -20,7 +20,7 @@ afterEach(() => vi.restoreAllMocks());
     });
 
     it('exposes .detail.handle === the constructor argument', async () => {
-      const { EquirectProjectionFailedError } = await import('../../../render/src/errors/render');
+      const { EquirectProjectionFailedError } = await import('@forgeax/engine-render-kernel');
       const err = new EquirectProjectionFailedError(42, {
         code: 'invalid-source-format',
         expected: 'linear HDR',
@@ -31,7 +31,7 @@ afterEach(() => vi.restoreAllMocks());
     });
 
     it('exposes non-empty .hint with actionable guidance', async () => {
-      const { EquirectProjectionFailedError } = await import('../../../render/src/errors/render');
+      const { EquirectProjectionFailedError } = await import('@forgeax/engine-render-kernel');
       const err = new EquirectProjectionFailedError(42, {
         code: 'invalid-source-format',
         expected: 'linear HDR',
@@ -43,7 +43,7 @@ afterEach(() => vi.restoreAllMocks());
     });
 
     it('exposes .expected describing expected state', async () => {
-      const { EquirectProjectionFailedError } = await import('../../../render/src/errors/render');
+      const { EquirectProjectionFailedError } = await import('@forgeax/engine-render-kernel');
       const err = new EquirectProjectionFailedError(42, {
         code: 'invalid-source-format',
         expected: 'linear HDR',
@@ -55,7 +55,7 @@ afterEach(() => vi.restoreAllMocks());
     });
 
     it('extends Error so it can be thrown and caught', async () => {
-      const { EquirectProjectionFailedError } = await import('../../../render/src/errors/render');
+      const { EquirectProjectionFailedError } = await import('@forgeax/engine-render-kernel');
       const err = new EquirectProjectionFailedError(42, {
         code: 'invalid-source-format',
         expected: 'linear HDR',
@@ -71,7 +71,7 @@ afterEach(() => vi.restoreAllMocks());
       // The actual TS union membership is verified by typecheck: if
       // 'equirect-projection-failed' is not in RenderErrorCode, no expression
       // can assign err.code to a RenderErrorCode-typed variable.
-      const { EquirectProjectionFailedError } = await import('../../../render/src/errors/render');
+      const { EquirectProjectionFailedError } = await import('@forgeax/engine-render-kernel');
       const err = new EquirectProjectionFailedError(42, {
         code: 'invalid-source-format',
         expected: 'linear HDR',
@@ -87,7 +87,7 @@ afterEach(() => vi.restoreAllMocks());
       // the equirect handle, it binds the white-cube fallback and fires this
       // structured error ONCE (it does not retry; R-2/AC-09). The record-stage
       // integration is covered by the M3 lazy-projection tests + smoke gate.
-      const { EquirectProjectionFailedError } = await import('../../../render/src/errors/render');
+      const { EquirectProjectionFailedError } = await import('@forgeax/engine-render-kernel');
       const err = new EquirectProjectionFailedError(42, {
         code: 'invalid-source-format',
         expected: 'linear HDR',

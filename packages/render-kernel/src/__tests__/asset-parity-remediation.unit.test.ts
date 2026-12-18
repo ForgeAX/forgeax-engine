@@ -1,6 +1,10 @@
+import {
+  MATERIAL_UBO_FLOATS,
+  packMaterialParams,
+  prefilterEnvironmentCubemapRgba16f,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { KernelRenderGraphBuilder } from '../graph/builder.js';
-import { prefilterEnvironmentCubemapRgba16f } from '../pipeline/env-pmrem.js';
 import {
   buildKernel4BglCustomSurfaceWgsl,
   WGSL_KERNEL_4BGL_GBUFFER,
@@ -13,7 +17,6 @@ import {
   KERNEL_WGSL_PBR_BRDF,
   KERNEL_WGSL_PERTURB_NORMAL_ARB,
 } from '../pipeline/shared-shaders.js';
-import { MATERIAL_UBO_FLOATS, packMaterialParams } from '../pipeline/standard-renderer-helpers.js';
 
 describe('PBR & pipeline asset-parity remediation invariants', () => {
   it('negates T and B on backfaces and uses V2P-P1-1 Gram-Schmidt re-orthogonalized TBN in decode_tangent_normal', () => {

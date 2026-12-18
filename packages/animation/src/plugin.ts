@@ -11,12 +11,9 @@ import { AnimationLod } from './animation-lod';
 import { AnimationPlayer } from './animation-player';
 import { AnimatedBy, AnimationTargetId, AnimationTargets } from './animation-target';
 import { AnimationBindingError } from './errors';
-import { clearPlaybackIntervals } from './playback-interval';
-import { clearPropertyBindings } from './property-binding';
 import { clearRigs } from './rig';
 import { AnimationRootMotion } from './root-motion';
 import { registerAdvanceAnimationPlayer } from './systems/advance-animation-player';
-import { registerEvaluateAnimationGraph } from './systems/evaluate-animation-graph';
 import { clearAnimationEvents } from './timeline';
 
 /** Serializable assembly choice; World remains the sole clock. */
@@ -47,10 +44,8 @@ function registerAnimationComponents(world: World): () => void {
     world.components.register(component).unwrap(),
   );
   return () => {
-    clearPropertyBindings(world);
     clearRigs(world);
     clearAnimationEvents(world);
-    clearPlaybackIntervals(world);
     for (let index = leases.length - 1; index >= 0; index -= 1) leases[index]?.dispose();
   };
 }
@@ -63,10 +58,6 @@ export function animationPlugin(options: AnimationPlaybackOptions = {}): Plugin 
     inject: ['world'],
     apply(ctx) {
       ctx.effect(() => registerAnimationComponents(ctx.world), 'animation/components');
-      ctx.effect(
-        () => registerEvaluateAnimationGraph(ctx.world, schedule),
-        'animation/evaluate-graph',
-      );
       ctx.effect(
         () => registerAdvanceAnimationPlayer(ctx.world, schedule),
         'animation/advance-player',

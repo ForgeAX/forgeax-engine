@@ -183,11 +183,7 @@ function dryProgramWitnesses(rows: readonly Row[]): Row[] {
   return rows.filter((row) => choices.has(programChoice(row)));
 }
 
-export async function testStandardTransmissionOutputs(
-  waves: boolean,
-  rgba16: boolean,
-  expectedRows: number,
-): Promise<void> {
+export async function testStandardTransmissionOutputs(expectedRows: number): Promise<void> {
   const { wire, registry } = await loadEngineTemplateRegistry();
   const declaration = wire.materialShaders.find(
     ({ identifier }) => identifier === STANDARD_PBR_IDENTIFIER,
@@ -199,22 +195,14 @@ export async function testStandardTransmissionOutputs(
     ({ identifier }) => identifier === STANDARD_PBR_IDENTIFIER,
   );
   if (standard === undefined) throw new Error('Missing Standard PBR registry row');
-  const rows = standard.variants
-    .filter(
-      ({ defines }) =>
-        defines.WATER_WAVES_AVAILABLE === waves && defines.WATER_INFO_RGBA16 === rgba16,
-    )
-    .map(({ defines, definesKey }) => ({
-      defines: selectShaderProgramDefines(program, defines).unwrap().defines,
-      definesKey,
-    }));
+  const rows = standard.variants.map(({ defines, definesKey }) => ({
+    defines: selectShaderProgramDefines(program, defines).unwrap().defines,
+    definesKey,
+  }));
   expect(rows.filter(({ defines }) => !defines.FORWARD_INLINE_SSR)).toHaveLength(expectedRows);
-  expect(rows.filter(({ defines }) => defines.FORWARD_INLINE_SSR)).toHaveLength(
-    !waves ? (rgba16 ? 56 : 360) : 296,
-  );
-  const dry = !waves && !rgba16;
-  const coreDry = dry && process.env.FORGEAX_CI_CORE_VALIDATION === '1';
-  const witnesses = coreDry ? dryProgramWitnesses(rows) : dry ? rows : resourceWitnesses(rows);
+  expect(rows.filter(({ defines }) => defines.FORWARD_INLINE_SSR)).toHaveLength(360);
+  const coreDry = process.env.FORGEAX_CI_CORE_VALIDATION === '1';
+  const witnesses = coreDry ? dryProgramWitnesses(rows) : rows;
   expect(witnesses.length).toBeGreaterThan(0);
   const choices = new Map<string, string>();
   const compiled = new Set<string>();
@@ -222,7 +210,7 @@ export async function testStandardTransmissionOutputs(
   const batches = Array.from({ length: Math.ceil(witnesses.length / batchSize) }, (_, i) =>
     witnesses.slice(i * batchSize, (i + 1) * batchSize),
   );
-  describe.sequential(`compiled Standard transmission outputs with waves=${waves} and rgba16=${rgba16}`, () => {
+  describe.sequential('compiled Standard transmission outputs', () => {
     let compiler: ReturnType<typeof createBatchCompiler> | undefined;
     for (const [index, batch] of batches.entries()) {
       it(`checks batch ${index + 1} of ${batches.length}`, { timeout: 60_000 }, async () => {
@@ -238,7 +226,7 @@ export async function testStandardTransmissionOutputs(
           if (code === undefined)
             throw new Error(`Missing compiled Standard output ${row.definesKey}`);
           expectResources(row, code);
-          if (!waves && !rgba16) expectProgramChoice(row, code, choices);
+          expectProgramChoice(row, code, choices);
           compiled.add(row.definesKey);
         }
       });
@@ -246,7 +234,7 @@ export async function testStandardTransmissionOutputs(
     afterAll(async () => {
       await compiler?.close();
       expect(compiled.size).toBe(witnesses.length);
-      if (!waves && !rgba16) {
+      {
         if (coreDry) {
           // Portable inline SSR adds thirteen witnesses and twelve distinct programs.
           expect(compiled.size).toBe(153);

@@ -10,7 +10,12 @@ async function createAuthorityBundle(directory) {
   const outfile = join(directory, 'authority.cjs');
   await build({
     absWorkingDir: root,
-    stdin: { contents: `export { startServer } from './src/server.ts'; export { NetSessionResource } from '@forgeax/engine-net';`, resolveDir: root, sourcefile: 'authority-entry.ts', loader: 'ts' },
+    stdin: {
+      contents: `export { startServer } from './src/server.ts'; export { SnakeAuthorityResource } from './src/shared/session.ts';`,
+      resolveDir: root,
+      sourcefile: 'authority-entry.ts',
+      loader: 'ts',
+    },
     outfile,
     bundle: true,
     format: 'cjs',
@@ -26,7 +31,8 @@ export async function startAuthority({ port, ...options } = {}) {
   for (let attempt = 0; ; attempt++) {
     try {
       const authority = await startAuthorityAttempt({
-        ...options, port: attempt === 0 && port !== undefined ? port : 20_000 + Math.floor(Math.random() * 20_000),
+        ...options,
+        port: attempt === 0 && port !== undefined ? port : 20_000 + Math.floor(Math.random() * 20_000),
       });
       return { ...authority, startupAttempts: attempt + 1 };
     } catch (error) {
@@ -44,18 +50,18 @@ async function startAuthorityAttempt({ port, timeoutMs = 10_000, tickMs = 16, ob
   const entry = join(directory, 'entry.cjs');
   await writeFile(
     entry,
-    `const { startServer, NetSessionResource } = require(${JSON.stringify(bundle)});\n` +
+    `const { startServer, SnakeAuthorityResource } = require(${JSON.stringify(bundle)});\n` +
       `(async () => {\n` +
       `const port = Number(process.env.FORGEAX_AUTHORITY_PORT || 0);\n` +
       `const server = await startServer(port, { withClock: false });\n` +
       `process.stdout.write(JSON.stringify({ port: server.port, hostPort: server.hostPort }) + '\\n');\n` +
-      `const session = server.world.getResource(NetSessionResource);\n` +
+      `const authority = server.world.getResource(SnakeAuthorityResource);\n` +
       `let previousObservation = '';\n` +
       `let previousPeerCount = -1;\n` +
       `let publishBlockedUntil = 0;\n` +
       `let heldAfterFirstPublication = false;\n` +
       `const writeObservation = () => {\n` +
-      `  const recovery = session.getRecoverySnapshot();\n` +
+      `  const recovery = authority.getRecoverySnapshot();\n` +
       `  const observation = JSON.stringify({\n` +
       `    kind: 'authority-net-session',\n` +
       `    state: recovery.state.kind,\n` +
@@ -64,16 +70,16 @@ async function startAuthorityAttempt({ port, timeoutMs = 10_000, tickMs = 16, ob
       `    sequence: recovery.sequence,\n` +
       `    acknowledgedSequence: recovery.acknowledgedSequence,\n` +
       `    pendingPackets: recovery.pendingPackets,\n` +
-`    ownedResources: recovery.ownedResources,\n` +
-`    peerIds: session.getPeerSnapshot().peerIds,\n` +
-      `    publications: session.getReplicationSnapshot(),\n` +
-`    game: {\n` +
-`      tick: server.game.tick,\n` +
-`      started: server.game.started,\n` +
-`      gameplayTick: server.game.gameplayTick,\n` +
-`      snakes: [...server.game.snakes.values()].map((snake) => ({ sessionId: snake.sessionId, cells: snake.cells.length })),\n` +
-`    },\n` +
-`  });\n` +
+      `    ownedResources: recovery.ownedResources,\n` +
+      `    peerIds: authority.getConnectionIds(),\n` +
+      `    publications: authority.getPublicationSnapshot(),\n` +
+      `    game: {\n` +
+      `      tick: server.game.tick,\n` +
+      `      started: server.game.started,\n` +
+      `      gameplayTick: server.game.gameplayTick,\n` +
+      `      snakes: [...server.game.snakes.values()].map((snake) => ({ sessionId: snake.sessionId, cells: snake.cells.length })),\n` +
+      `    },\n` +
+      `  });\n` +
       `  if (observation !== previousObservation) {\n` +
       `    previousObservation = observation;\n` +
       `    process.stdout.write(observation + '\\n');\n` +
@@ -81,16 +87,16 @@ async function startAuthorityAttempt({ port, timeoutMs = 10_000, tickMs = 16, ob
       `};\n` +
       `const interval = setInterval(() => {\n` +
       `  writeObservation();\n` +
-      `  session.receiveEvents();\n` +
+      `  authority.receiveEvents();\n` +
       `  writeObservation();\n` +
-      `  const peerCount = session.getPeerSnapshot().peerIds.length;\n` +
+      `  const peerCount = authority.getConnectionIds().length;\n` +
       `  if (peerCount !== previousPeerCount) {\n` +
       `    previousPeerCount = peerCount;\n` +
       `    publishBlockedUntil = Date.now() + ${JSON.stringify(observablePeerChangeDelayMs)};\n` +
       `    heldAfterFirstPublication = false;\n` +
       `  }\n` +
       `  if (Date.now() < publishBlockedUntil) return;\n` +
-      `  if (session.getRecoverySnapshot().pendingPackets > 0) {\n` +
+      `  if (authority.getRecoverySnapshot().pendingPackets > 0) {\n` +
       `    writeObservation();\n` +
       `    return;\n` +
       `  }\n` +
@@ -103,7 +109,7 @@ async function startAuthorityAttempt({ port, timeoutMs = 10_000, tickMs = 16, ob
       `    heldAfterFirstPublication = true;\n` +
       `    publishBlockedUntil = Date.now() + ${JSON.stringify(observablePeerChangeDelayMs)};\n` +
       `  }\n` +
-      `  session.receiveEvents();\n` +
+      `  authority.receiveEvents();\n` +
       `  writeObservation();\n` +
       `}, ${tickMs});\n` +
       `process.on('SIGTERM', async () => { clearInterval(interval); await server.close(); process.exit(0); });\n` +

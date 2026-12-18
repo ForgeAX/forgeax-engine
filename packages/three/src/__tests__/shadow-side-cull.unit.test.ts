@@ -14,8 +14,8 @@ import {
   type Side,
 } from 'three/src/Three.Core.js';
 import { expect, it, vi } from 'vitest';
-import { ThreeDirectAssetCache } from '../direct/direct-asset-cache';
-import { ThreeDirectSceneSink } from '../direct/direct-scene-sink';
+import { ThinThreeAssetBridge } from '../assets/thin-asset-bridge';
+import { ThinThreeSceneSync } from '../scene/thin-scene-sync';
 
 // A front-facing surface with an explicit shadowSide needs its own shadow pipeline. DoubleSide
 // once fell through to the default shadow pipeline, which culls like the surface, so a sheet
@@ -44,12 +44,9 @@ it.each([
     removeMaterial: vi.fn(),
     removeTexture: vi.fn(),
   } as unknown as KernelStandardSceneRenderer;
-  const sink = new ThreeDirectSceneSink(
-    {} as never,
-    renderer,
-    new ThreeDirectAssetCache(renderer),
-    undefined,
+  const sink = new ThinThreeSceneSync(
     { sceneRevision: 0 } as never,
+    new ThinThreeAssetBridge(renderer),
   );
   const group = new Group();
   group.add(

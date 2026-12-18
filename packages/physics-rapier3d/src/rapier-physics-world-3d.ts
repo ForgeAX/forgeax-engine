@@ -11,6 +11,7 @@ import {
 import { type Vec3, vec3 } from '@forgeax/engine-math';
 import {
   applyJointDrive,
+  assertNoLegacy2DPhysicsConfig,
   type BodyMotion,
   CharacterController,
   Collider,
@@ -75,6 +76,7 @@ import {
   validJointDrive,
 } from '@forgeax/engine-physics';
 import {
+  type CharacterUpVector,
   configureRapierRigidBodyDesc,
   type Fxp1FfiCallCounters,
   type Fxp1StepCounters,
@@ -92,6 +94,7 @@ import {
   type BodyMotionWriteback,
   localPositionForWorld3D,
   type PackedPoseBuffer,
+  rotateAttachedColliders3D,
   translateAttachedColliders3D,
   validateBodyAxes,
   writeNativeBodyMotion,
@@ -124,9 +127,11 @@ import {
 import {
   authoredColliderChanged,
   authoredColliderDescription,
-  characterMovementDeltaTime,
+  characterMovementOptions,
   createPhysicsSyncState,
   findSyncQueryRow,
+  hasNonTransformProjectionChange,
+  matchesUnchangedRootDynamic,
   PHYSICS_DT_MAX,
   type PhysicsSyncDescriptor,
   type PhysicsSyncState,
@@ -261,8 +266,8 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     },
   });
 
-  /** @internal The App caller owns fixed-boundary source acceptance and its exact content guard. */
-  _beginStaticResidency(
+  /** Optional static-group staging capability for level residency. */
+  beginStaticResidency(
     world: World,
     members: readonly StaticResidentMember[],
     guard: () => Result<void, unknown>,
@@ -279,18 +284,34 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     return this.staticResidency.begin(world, members, guard, sourceParticipants);
   }
 
-  /** @internal Owner facts used to settle frame-independent retirement. */
-  _inspectStaticResidency() {
+  /** Owner facts used to settle frame-independent retirement. */
+  inspectStaticResidency() {
     return {
       ...this.staticResidency.inspect(),
       pendingContactPairs: this.staticContactTransitions.size,
     };
   }
 
+  /** @internal Transitional alias for App level callers migrating to `beginStaticResidency`. */
+  _beginStaticResidency(
+    world: World,
+    members: readonly StaticResidentMember[],
+    guard: () => Result<void, unknown>,
+    sourceParticipants?: number,
+  ) {
+    return this.beginStaticResidency(world, members, guard, sourceParticipants);
+  }
+
+  /** @internal Transitional alias for `inspectStaticResidency`. */
+  _inspectStaticResidency() {
+    return this.inspectStaticResidency();
+  }
+
   private currentBatchMode: PhysicsBatchMode = 'fxp1';
 
   constructor(rapier: Rapier3DModule, options: PhysicsOptions = {}) {
     super();
+    assertNoLegacy2DPhysicsConfig(options);
     const solverIterations = validateSolverIterations(options.solverIterations);
     this.nativeStepTimingEnabled = validateProfileNativeStepTimings(
       options.profileNativeStepTimings,
@@ -919,6 +940,11 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     return this.deformables.pickParticles(entity, query);
   }
 
+  setDeformableMaterial(entity: number, material: SoftBodyMaterialDesc): SoftBodyVoidResult {
+    this.assertActive('setDeformableMaterial');
+    return this.deformables.setMaterial(entity, material);
+  }
+
   setDeformableKinematicTargets(
     entity: number,
     desc: SoftBodyKinematicTargetsInput,
@@ -1524,7 +1550,12 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       input,
       finitePhysicsVector(input.forceN, 3) && finitePhysicsVector(input.pointM, 3),
       'force and application point must be finite three-component SI vectors',
-      (body) => body.addForceAtPoint(toRapierVec3(input.forceN), toRapierVec3(input.pointM), true),
+      (body) =>
+        body.addForceAtPoint(
+          toRapierVec3(input.forceN),
+          toRapierVec3(input.pointM),
+          input.wakeUp ?? true,
+        ),
     );
   }
 
@@ -1533,7 +1564,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       input,
       finitePhysicsVector(input.torqueNm, 3),
       'torque must be a finite SI vector',
-      (body) => body.addTorque(toRapierVec3(input.torqueNm), true),
+      (body) => body.addTorque(toRapierVec3(input.torqueNm), input.wakeUp ?? true),
     );
   }
 
@@ -2083,12 +2114,12 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
 
   moveAndSlide(entity: number, desiredDelta: Vec3, options?: MoveAndSlideOptions): Vec3 {
     this.assertActive('moveAndSlide');
-    const deltaTime = characterMovementDeltaTime(options);
+    const { deltaTime, up } = characterMovementOptions(options);
     this.contactDeltaTime = 0;
     if (this.recoveryBlocked())
       throw DerivedPhysicsError.from('derived-recovery-invalid', { entity });
     return this.withNativeExecution(() =>
-      this.computeMove(entity, desiredDelta, options, deltaTime),
+      this.computeMove(entity, desiredDelta, options, deltaTime, up),
     );
   }
 
@@ -2113,6 +2144,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     desiredDelta: Vec3,
     options: MoveAndSlideOptions | undefined,
     deltaTime: number | undefined,
+    up: CharacterUpVector,
   ): Vec3 {
     const RAPIER = this.rapierModule;
     const body = requireCharacterBody(entity, this.bodyForEntity(entity), RAPIER);
@@ -2125,6 +2157,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       entity,
       cc,
       deltaTime !== 0 && options?.applyImpulsesToDynamicBodies !== false,
+      up,
     );
 
     const delta = toRapierVec3(desiredDelta);
@@ -2322,6 +2355,17 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
         this.syncAuthoredPose(entity, descriptor.transform, scaledCollider, 'static');
     } else if (bodyType === 'kinematic' && !descriptor.hasCharacterController) {
       this.syncAuthoredPose(entity, descriptor.transform, scaledCollider, 'kinematic');
+    } else if (bodyType === 'kinematic' && descriptor.hasCharacterController) {
+      // CharacterController owns translation via moveAndSlide; sync game-authored
+      // rotation and collider scale immediately without overwriting body position.
+      this.syncCharacterOrientationAndScale(
+        entity,
+        !samePhysicsValue(previous?.transform.rotation, descriptor.transform.rotation)
+          ? descriptor.transform.rotation
+          : undefined,
+        descriptor.transform.scale,
+        scaledCollider,
+      );
     } else if (bodyType === 'dynamic') {
       if (this.solverAuthoredPoseChanges.delete(entity)) {
         const body = this.bodyForEntity(entity);
@@ -2623,6 +2667,11 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     }
 
     const batch = state.projection.read();
+    const configChanged = hasNonTransformProjectionChange(
+      batch,
+      transformComponent,
+      globalTransformComponent,
+    );
     const updates: { index: number; descriptor: PhysicsSyncDescriptor | undefined }[] = [];
     const sourceOwnedTypeRejections: SourceOwnedTypeRejection[] = [];
     for (const index of batch.indices) {
@@ -2631,6 +2680,12 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       if (previous !== undefined && previous.entity !== entity) this.removeEntity(previous.entity);
       if (entity === undefined) {
         updates.push({ index, descriptor: undefined });
+        continue;
+      }
+      if (
+        previous !== undefined &&
+        this.tryFastSyncDynamicBody(state, entity, previous, configChanged)
+      ) {
         continue;
       }
       const descriptor =
@@ -2652,6 +2707,34 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     this.syncTerrain(world);
     this.deformables.sync(world, globalTransformComponent);
     this.joints.sync(world);
+  }
+
+  /**
+   * Zero-allocation fast path for root, non-disabled dynamic bodies whose only
+   * dirty component is Transform/GlobalTransform (typically written by
+   * PhysicsWriteback) with unchanged scale.
+   */
+  private tryFastSyncDynamicBody(
+    state: PhysicsSyncState,
+    entity: EntityHandle,
+    previous: PhysicsSyncDescriptor,
+    configChanged: boolean,
+  ): boolean {
+    if (
+      previous.entity !== entity ||
+      previous.rigidBody.type !== RigidBodyTypeValue.dynamic ||
+      !this.entityMap.has(entity)
+    )
+      return false;
+    if (
+      (this.derivedBodies.size > 0 && this.derivedBodies.has(entity)) ||
+      (this.solverAuthoredPoseChanges.size > 0 && this.solverAuthoredPoseChanges.has(entity)) ||
+      this.staticResidency.owns(entity)
+    )
+      return false;
+    if (!matchesUnchangedRootDynamic(state, entity, previous, configChanged)) return false;
+    this.motionReadback.enroll(entity);
+    return true;
   }
   /**
    * Remove an entity's cached KCC and unregister it from the Rapier world
@@ -2737,29 +2820,35 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       throw cause;
     }
   }
-  /**
-   * Synchronize a static or kinematic body's Rapier pose and collider shape from
-   * the resolved Transform pose. Dynamic bodies own their pose after creation.
-   */
-  syncAuthoredPose(
+  private syncCharacterOrientationAndScale(
     entity: number,
-    transform: PhysicsTransform3D,
-    collider: ColliderSnapshot | undefined,
-    bodyType: 'static' | 'kinematic',
+    rotation: PhysicsTransform3D['rotation'] | undefined,
+    scale: PhysicsTransform3D['scale'],
+    scaledCollider: ColliderSnapshot | undefined,
   ): void {
-    this.assertActive('syncAuthoredPose');
+    if (rotation === undefined && scaledCollider === undefined) return;
     const record = this.entityMap.get(entity);
     const body = this.bodyForEntity(entity);
     if (!record || !body) return;
-    if (bodyType === 'static') {
-      body.setTranslation(transform.position, true);
-      body.setRotation(transform.rotation, true);
-    } else {
-      body.setNextKinematicTranslation(transform.position);
-      body.setNextKinematicRotation(transform.rotation);
+    if (rotation !== undefined) {
+      body.setNextKinematicRotation(rotation);
+      body.setRotation(rotation, true);
+      rotateAttachedColliders3D(body, rotation);
+      this.notifyMotion(entity, true);
     }
-    this.notifyMotion(entity, true);
-    this.setEntityScale(record, transform.scale);
+    if (scaledCollider !== undefined) {
+      this.syncAuthoredColliderScale(entity, record, body, scale, scaledCollider);
+    }
+  }
+
+  private syncAuthoredColliderScale(
+    entity: number,
+    record: PhysicsEntityRecord,
+    body: RapierRigidBody,
+    scale: PhysicsTransform3D['scale'],
+    collider: ColliderSnapshot | undefined,
+  ): void {
+    this.setEntityScale(record, scale);
     const [scaleX, scaleY, scaleZ] = record.scale;
     if (collider === undefined) return;
     const rapierCollider = this.bodyColliders(body).find((shape) =>
@@ -2795,6 +2884,31 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
         // Source and scale changes use the same staged authored replacement above.
         break;
     }
+  }
+
+  /**
+   * Synchronize a static or kinematic body's Rapier pose and collider shape from
+   * the resolved Transform pose. Dynamic bodies own their pose after creation.
+   */
+  syncAuthoredPose(
+    entity: number,
+    transform: PhysicsTransform3D,
+    collider: ColliderSnapshot | undefined,
+    bodyType: 'static' | 'kinematic',
+  ): void {
+    this.assertActive('syncAuthoredPose');
+    const record = this.entityMap.get(entity);
+    const body = this.bodyForEntity(entity);
+    if (!record || !body) return;
+    if (bodyType === 'static') {
+      body.setTranslation(transform.position, true);
+      body.setRotation(transform.rotation, true);
+    } else {
+      body.setNextKinematicTranslation(transform.position);
+      body.setNextKinematicRotation(transform.rotation);
+    }
+    this.notifyMotion(entity, true);
+    this.syncAuthoredColliderScale(entity, record, body, transform.scale, collider);
   }
   // ─── ECS integration helpers ───────────────────────────────────────────
   /**

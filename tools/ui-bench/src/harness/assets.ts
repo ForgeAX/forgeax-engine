@@ -302,11 +302,13 @@ export function loadBrowserBenchAssets(): Promise<BrowserBenchAssets> {
       throw new Error('Failed to load primary DejaVu Sans benchmark font');
     }
     const wasmBuf = await wasmResp.arrayBuffer();
-    const cssRules = loadedFonts.map((f) => {
-      const b64 = bytesToBase64(f.bytes);
-      const weightRule = f.family === 'Antonio' ? `${f.weight}` : '100 900';
-      return `@font-face { font-family: '${f.family}'; src: url('data:font/ttf;base64,${b64}') format('truetype'); font-weight: ${weightRule}; font-style: normal; }`;
-    });
+    const cssRules = [
+      'html, body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }',
+      ...loadedFonts.map((f) => {
+        const b64 = bytesToBase64(f.bytes);
+        return `@font-face { font-family: '${f.family}'; src: url('data:font/ttf;base64,${b64}') format('truetype'); font-weight: ${f.weight}; font-style: normal; }`;
+      }),
+    ];
     return {
       wasm: createWasmHostFromBytes(new Uint8Array(wasmBuf)),
       font: primary.bytes,

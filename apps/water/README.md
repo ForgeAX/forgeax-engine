@@ -1,8 +1,9 @@
 # Water demonstration suite
 
-The gallery discovers seven applications: the combined R0–R2 island watershed,
-R3 optics, the combined R4–R5 boat experience, R6 local fluid, R7 advanced water,
-R8 entry experiment, and the independent integrated coast showcase.
+The gallery discovers five applications: the combined R0–R2 island watershed
+(`water-mesh`), R3 optics (`r3-slw-reflection-underwater`), R6 local fluid
+(`r6-legacy-rt-fluid`), R7 advanced water (`r7-advanced-shallow-bake-fft`),
+and the independent integrated coast showcase (`r8-integration-acceptance`).
 Each formal entry owns one World and scene. R7 retains shallow, River Bake
 and Ocean views inside its shared Renderer. The combined watershed embeds
 Scene/Zone lifecycle, authored Body geometry, TerrainProvider, WaterMesh,
@@ -22,9 +23,8 @@ branch changes are reconciled by the demanded form observation. Static material
 switches are publication facts in these shared panels, while runtime values use
 the accepted material update owner.
 
-The dedicated R8 entry experiment covers native residuals and the independent
-v2 visual-normal FFT. The original integrated coast remains a separate showcase.
-The combined world replaces the earlier R0/R1 museum presentation.
+The integrated coast remains a standalone showcase, while the combined island
+watershed replaces the earlier R0/R1 museum presentation.
 R6 and R7 use the same laboratory architecture with authored textured basin
 beds, gauge assemblies and closer station framing. These presentation assets
 leave the stage's geometry, query and simulation ownership intact.
@@ -32,5 +32,5 @@ leave the stage's geometry, query and simulation ownership intact.
 Development servers enable the existing App RHI recorder. Set
 `FORGEAX_RHI_CAPTURE_ROOT` to an external directory for tape uploads. See the
 application README and the owning [Water contract](../../packages/water/README.md)
-for operation details. Validation narratives belong in the Harness Water docs;
-raw screenshots, timings and tapes stay outside the source checkout.
+for operation details. Raw screenshots, timings and tapes stay outside the source
+checkout.

@@ -15,8 +15,7 @@
 // (`undefined` for pick, `[]`/`undefined` for the vertex queries).
 
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
-import { Entity, type EntityHandle, type World } from '@forgeax/engine-ecs';
-import { decodeTileBits } from '@forgeax/engine-geometry';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { box3, mat4, ray, type Vec3Like, vec3 } from '@forgeax/engine-math';
 import {
   Camera,
@@ -24,18 +23,10 @@ import {
   glyphTextGeometry,
   MeshFilter,
   MeshRenderer,
-  tilemapGeometry,
 } from '@forgeax/engine-render';
-import { GlyphText, Tilemap } from '@forgeax/engine-render/authoring';
+import { GlyphText } from '@forgeax/engine-render/authoring';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
-import {
-  type AssetError,
-  type AssetHandle,
-  err,
-  type MeshAsset,
-  ok,
-  type Result,
-} from '@forgeax/engine-types';
+import type { AssetError, AssetHandle, MeshAsset } from '@forgeax/engine-types';
 
 interface PickCameraMissingDetail {
   readonly cameraEntity: number;
@@ -63,11 +54,8 @@ export function* meshQueryEntities(world: World): Generator<EntityHandle> {
   for (const row of world
     .query({ read: [Transform, GlobalTransform, MeshFilter, MeshRenderer] })
     .unwrap())
-    if (!world.hasComponent(row.entity, GlyphText) && !world.hasComponent(row.entity, Tilemap))
-      yield row.entity;
+    if (!world.hasComponent(row.entity, GlyphText)) yield row.entity;
   for (const row of world.query({ read: [Transform, GlobalTransform, GlyphText] }).unwrap())
-    yield row.entity;
-  for (const row of world.query({ read: [Transform, GlobalTransform, Tilemap] }).unwrap())
     yield row.entity;
 }
 
@@ -78,10 +66,6 @@ export function queryMesh(
   | { readonly mesh: MeshAsset; readonly assetHandle?: AssetHandle<'mesh'> }
   | { readonly bounds: MeshAsset['aabb']; readonly unavailable: AssetError }
   | undefined {
-  if (world.hasComponent(entity, Tilemap)) {
-    const mesh = tilemapGeometry(world, entity);
-    return mesh === undefined ? undefined : { mesh };
-  }
   if (world.hasComponent(entity, GlyphText)) {
     const mesh = glyphTextGeometry(world, entity);
     return mesh === undefined ? undefined : { mesh };
@@ -398,44 +382,4 @@ export function pickWithScreenRay(world: World, screenRay: ScreenRay): PickHit |
     (r[2] as number) + (r[5] as number) * bestDistance,
   );
   return { entity: bestEntity, point, distance: bestDistance };
-}
-
-export type PickTileError =
-  | { readonly code: 'tilemap-not-found'; readonly tilemapEntity: EntityHandle }
-  | { readonly code: 'tilemap-component-missing'; readonly tilemapEntity: EntityHandle };
-
-export interface PickTileHit {
-  readonly tilemapEntity: EntityHandle;
-  readonly cellX: number;
-  readonly cellY: number;
-  readonly tileId: number;
-}
-
-export function pickTile(
-  world: World,
-  tilemapEntity: EntityHandle,
-  worldX: number,
-  worldY: number,
-): Result<PickTileHit | null, PickTileError> {
-  if (!world.get(tilemapEntity, Entity).ok)
-    return err({ code: 'tilemap-not-found', tilemapEntity });
-  const row = world.get(tilemapEntity, Tilemap);
-  if (!row.ok) return err({ code: 'tilemap-component-missing', tilemapEntity });
-  const tilemap = row.value;
-  const transform = world.get(tilemapEntity, GlobalTransform);
-  const local = transform.ok
-    ? mat4.transformPoint(vec3.create(), mat4.invert(mat4.create(), transform.value.world), [
-        worldX,
-        worldY,
-        0,
-      ])
-    : ([worldX, worldY] as const);
-  const width = tilemap.tileSize[0] ?? 0,
-    height = tilemap.tileSize[1] ?? 0;
-  if (!(width > 0) || !(height > 0) || !local.every(Number.isFinite)) return ok(null);
-  const cellX = Math.floor(local[0] / width),
-    cellY = Math.floor(local[1] / height);
-  if (cellX < 0 || cellY < 0 || cellX >= tilemap.cols || cellY >= tilemap.rows) return ok(null);
-  const tileId = decodeTileBits(tilemap.tiles[cellY * tilemap.cols + cellX] ?? 0).tileId;
-  return ok(tileId === 0 ? null : { tilemapEntity, cellX, cellY, tileId });
 }

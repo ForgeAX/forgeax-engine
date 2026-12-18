@@ -9,7 +9,6 @@ import {
   PointLight,
   SpotLight,
 } from '@forgeax/engine-render';
-import { SPRITE_PREMULTIPLIED_ALPHA_BLEND } from '@forgeax/engine-render/authoring';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
@@ -23,7 +22,6 @@ function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }
 
 it.each([
   'standard',
-  'sprite-lit',
 ] as const)('renders the complete Standard local-light corpus across uniform pages with %s through real WebGL2 integer textures', {
   timeout: 180_000,
 }, async (surface) => {
@@ -50,39 +48,11 @@ it.each([
     receiverPixels.push({ x: Math.round((x + 2) * 16), y: Math.round((y + 2) * 16) });
     const material = testAssets(world)
       .create(
-        surface === 'standard'
-          ? Materials.standard({
-              baseColor: [1, 1, 1, 1],
-              metallic: 0,
-              roughness: 0.65 + index / 100,
-            })
-          : {
-              kind: 'material',
-              passes: [
-                {
-                  name: 'Forward',
-                  program: { module: 'forgeax::sprite-lit' },
-                  renderState: {
-                    blend: SPRITE_PREMULTIPLIED_ALPHA_BLEND,
-                    tags: { LightMode: 'Forward' },
-                    queue: 3000,
-                  },
-                },
-              ],
-              parameters: [
-                { name: 'colorTint', type: 'vec4' },
-                { name: 'region', type: 'vec4' },
-                { name: 'pivotAndSize', type: 'vec4' },
-                { name: 'slicesAndMode', type: 'vec4' },
-                { name: 'baseColorTexture', type: 'texture' },
-              ],
-              values: {
-                colorTint: [0.65 + index / 100, 1, 1, 1],
-                region: [0, 0, 1, 1],
-                pivotAndSize: [0.5, 0.5, 1, 1],
-                slicesAndMode: [0, 0, 0, 0],
-              },
-            },
+        Materials.standard({
+          baseColor: [1, 1, 1, 1],
+          metallic: 0,
+          roughness: 0.65 + index / 100,
+        }),
       )
       .unwrap();
     world
@@ -91,10 +61,7 @@ it.each([
         {
           component: MeshFilter,
           data: {
-            assetHandle:
-              surface === 'standard'
-                ? testAssets(world).create(createPrimitiveMesh('cube').unwrap()).unwrap()
-                : testAssets(world).create(createPrimitiveMesh('quad').unwrap()).unwrap(),
+            assetHandle: testAssets(world).create(createPrimitiveMesh('cube').unwrap()).unwrap(),
           },
         },
         { component: MeshRenderer, data: { materials: [material], lightingChannels: 0x80000000 } },

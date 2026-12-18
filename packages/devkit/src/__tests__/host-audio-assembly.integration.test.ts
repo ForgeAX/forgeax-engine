@@ -334,9 +334,14 @@ it('projects the main-realm audio engine used by the native backend into GameHos
       ])
       .unwrap();
     consumer.consume({
-      kind: 'set-acoustic-routes',
-      entityId: 99,
-      routes: { fallback: 0, buses: [{ bus: 'game', gain: 1 }] },
+      kind: 'set-bus-volume',
+      bus: 'game',
+      volume: 0.75,
+    });
+    consumer.consume({
+      kind: 'set-bus-mute',
+      bus: 'game',
+      muted: false,
     });
     expect(consumer.state().lastError).toBeNull();
   } finally {

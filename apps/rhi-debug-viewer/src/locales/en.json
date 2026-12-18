@@ -124,7 +124,6 @@
   "compiling": "Compiling WGSL and rendering a temporary preview...",
   "previewReady": "Preview ready ({{provenance}}); pixels {{digest}}; canonical tape unchanged.",
   "operationDetail": "operation detail",
-  "versionMismatch": "expected v{{expected}}, found v{{found}}",
   "tonemap": "Tonemap",
   "tonemapClamp": "clamp",
   "tonemapAuto": "auto",

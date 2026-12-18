@@ -17,8 +17,6 @@ import type {
 import { applyRustOpPacket, execRustOpPacketWithExtra } from './model-rust';
 import type { Attribution, OpDiagnostic, RepairSink, RoleCounts } from './ops';
 import type { Point2 } from './primitives';
-import { toRegion } from './region2d';
-import type { SheetMetalSpec } from './sheet';
 import type { LimitKind, LimitOptions, LimitSurface } from './subd-limit';
 export const STRIP_TUNING = {
   snap: true,
@@ -410,77 +408,6 @@ export function rustKnife(
     .i32(attribution.tag)
     .f64(tolerance);
   return applyRustOpPacket(store, RUST_MESH_OP_IDS.KNIFE, w.finish(), diagnostics);
-}
-
-/** Rust-backed `sheet` metal folding over `RustEditMeshStore`. */
-export function rustSheet(
-  store: RustEditMeshStore,
-  spec: SheetMetalSpec,
-  attribution: Attribution,
-  tolerance: number,
-): Result<RoleCounts, ModelingError> {
-  const region = toRegion(spec.outline);
-  if (region.length !== 1) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'outline is one shape (an outline with optional holes)',
-        { shapes: region.length },
-      ),
-    );
-  }
-  const shape = region[0];
-  if (shape === undefined || !Array.isArray(shape.outer)) {
-    return err(
-      modelingError(
-        'model-invalid-argument',
-        'outline loops have at least 3 finite [x, y] points',
-        { points: 0 },
-      ),
-    );
-  }
-  const w = new PacketWriter(256);
-  w.f64(spec.thickness)
-    .optF64(spec.kFactor)
-    .f64(tolerance)
-    .i32(attribution.label)
-    .i32(attribution.material)
-    .i32(attribution.tag)
-    .u32(1)
-    .u32(shape.outer.length);
-  for (const p of shape.outer) {
-    w.vec2(
-      Array.isArray(p) && p.length === 2
-        ? [p[0] as number, p[1] as number]
-        : [Number.NaN, Number.NaN],
-    );
-  }
-  const holes = shape.holes ?? [];
-  w.u32(holes.length);
-  for (const hole of holes) {
-    const pts = Array.isArray(hole) ? hole : [];
-    w.u32(pts.length);
-    for (const p of pts) {
-      w.vec2(
-        Array.isArray(p) && p.length === 2
-          ? [p[0] as number, p[1] as number]
-          : [Number.NaN, Number.NaN],
-      );
-    }
-  }
-  w.u32(spec.bends.length);
-  for (const bend of spec.bends) {
-    const a =
-      Array.isArray(bend.line?.[0]) && bend.line[0].length === 2
-        ? bend.line[0]
-        : ([Number.NaN, Number.NaN] as Point2);
-    const b =
-      Array.isArray(bend.line?.[1]) && bend.line[1].length === 2
-        ? bend.line[1]
-        : ([Number.NaN, Number.NaN] as Point2);
-    w.vec2(a).vec2(b).f64(bend.angle).f64(bend.radius);
-  }
-  return applyRustOpPacket(store, RUST_MESH_OP_IDS.SHEET, w.finish());
 }
 
 function writePipeEdgeRadii(w: PacketWriter, edgeRadius: PipeNetworkOptions['edgeRadius']): void {

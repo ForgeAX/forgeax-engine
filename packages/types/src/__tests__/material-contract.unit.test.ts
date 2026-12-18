@@ -85,37 +85,16 @@ describe('MaterialAsset contract', () => {
     expectTypeOf(root).toMatchTypeOf<MaterialAsset>();
   });
 
-  it('accepts a single-parent derived contract with full value replacement', () => {
-    const derived = {
+  it('rejects parent inheritance at compile time', () => {
+    const legacyChild: MaterialAsset = {
       kind: 'material',
+      // @ts-expect-error - parent inheritance is removed; materials are flat explicit definitions.
       parent: guid,
       values: {
         baseColor: [0.1, 0.4, 0.9, 1],
-        normalTexture: null,
       },
-    } satisfies MaterialAsset;
-
-    expectTypeOf(derived.parent).toEqualTypeOf<AssetGuid>();
-    expectTypeOf(derived.values).toMatchTypeOf<MaterialAsset['values']>();
-  });
-
-  it('rejects a root contract override on a parent-bearing child', () => {
-    const derived = {
-      kind: 'material',
-      parent: guid,
-      // @ts-expect-error - parent-bearing children inherit the root pass contract.
-      passes: [
-        {
-          name: 'forward',
-          program: {
-            module: 'project::toon',
-            moduleSlots: { lighting: 'project::toon-lighting' },
-          },
-        },
-      ],
-    } satisfies MaterialAsset;
-
-    void derived;
+    };
+    void legacyChild;
   });
 
   it('rejects legacy fields and unknown values', () => {
@@ -170,25 +149,21 @@ describe('MaterialAsset contract', () => {
     ).toThrow(/material compiler macro fields are not supported/);
   });
 
-  it('rejects forbidden fields on a parent-bearing child with structured detail', () => {
+  it('rejects legacy parent-bearing material data with structured detail', () => {
     try {
       assertMaterialAsset({
         kind: 'material',
-        parent: 'root-guid' as never,
-        colorSpace: 'linear',
-        passes: [{ name: 'forward', program: standardProgram }],
-        parameters: [],
+        parent: 'root-guid',
         values: {},
       });
-      throw new Error('expected parent child contract failure');
+      throw new Error('expected legacy parent failure');
     } catch (error) {
       expect(error).toMatchObject({
-        code: 'material-child-contract-invalid',
+        code: 'material-parent-unsupported',
         detail: {
           material: 'material',
           parent: 'root-guid',
-          forbidden: ['colorSpace', 'passes', 'parameters'],
-          action: 'remove-forbidden-fields',
+          action: 'inline-material',
         },
       });
     }
@@ -208,19 +183,16 @@ describe('MaterialAsset contract', () => {
   });
 });
 
-it('inherits the root MRT interface and rejects malformed output authoring', () => {
+it('preserves MRT outputs on flat materials and rejects malformed output authoring', () => {
   const outputs = [
     { name: 'color', format: 'rgba16float' },
     { name: 'id', format: 'r32uint' },
   ] as const;
-  const parent: MaterialAsset = {
+  const flat: MaterialAsset = {
     kind: 'material',
     passes: [{ name: 'Forward', program: standardProgram, outputs }],
   };
-  const resolved = resolveMaterialAsset('child', {
-    parent,
-    child: { kind: 'material', parent: 'parent' as unknown as AssetGuid },
-  });
+  const resolved = resolveMaterialAsset('flat', { flat });
   expect(resolved.ok).toBe(true);
   if (resolved.ok) expect(resolved.value.asset.passes?.[0]?.outputs).toEqual(outputs);
   for (const invalid of [

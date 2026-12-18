@@ -1,8 +1,8 @@
 // Identity and recipe of the cooked water pack the execution-tier test authors from.
 
-import { EngineContent } from '@forgeax/engine-content';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import type { WaterFluidSimulationSource } from '@forgeax/engine-types';
+import { WaterContent } from '@forgeax/engine-water/content';
 
 export const waterTiersPackage = definePackageId('019a0000-0000-7000-8000-000000000722');
 export const waterTiersGuid = (key: string) =>
@@ -36,7 +36,7 @@ export function waterTiersRecipe(): WaterFluidSimulationSource & {
     gridExtentM: [24, 24],
     waveFoam: { resolution: 64, gridExtentM: 24 },
     maxImpulses: 256,
-    impulseNoiseGuid: EngineContent.water.textures['impulse-noise'],
+    impulseNoiseGuid: WaterContent.textures['impulse-noise'],
     targets: {
       height: color('ripple-height-m', [0, 0, 0, 1]),
       velocity: {

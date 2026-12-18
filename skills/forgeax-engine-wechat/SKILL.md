@@ -11,34 +11,27 @@ description: >-
 [Simplified Chinese](SKILL.zh-CN.md)
 
 Use Tencent's installed `wechatide-skill` for the exact official CLI contract.
-This skill supplies Engine integration, reusable tools and field-tested diagnosis.
-Start with the relevant row; the historical observations in Sources are scoped
-results, not a requirement to repeat every past experiment.
+This skill supplies Engine integration, reusable scripts under `scripts/`, and field-tested diagnosis.
+Start with the relevant row below; run any script with `--help` for its exact flags.
 
 ## Choose the next action
 
-| Task | Read |
+| Task | Owner contract / script |
 | --- | --- |
-| New session or an unfamiliar symptom | Field guide |
-| Install/find official tools; connect a remote machine | Setup |
-| Login QR, client authorization, pending tasks and tool-result handling | Tooling |
-| Build, compress, validate and transfer the ordinary publication | Build |
-| Own one simulator, find the actual game realm, inspect UI and drive controls | Simulator |
-| Discover a phone, use official preview, capture original failures and edit forms | Android device |
-| Startup stalls, missing native error fields, package reads or plugin waits | Structured startup workflow |
-| Prepare independent native contacts on Android | Multi-touch |
-| WASM growth, native completion or resources not retiring | Memory diagnosis |
-| Slow frames, host contention, UI/scene CPU and GPU attribution | Performance |
-| Repeatable walk/run/jump and camera rotation with completed-frame timing | Gameplay benchmark |
-| HTML/CSS layout, glyphs, controls and GPU UI parity | Blitz |
-| Joystick, run, jump, camera and input cancellation | Mobile game |
-| Clipped/missing pixels or an unexplained backend difference | Canvas positive control, then RHI capture and shader sources |
-| Native clock/display, missing globals, resource startup or Host lifecycle | Engine integration |
-| Local execution, classic Worker or V2 admission and integration | Worker execution |
-| Native sockets, audio, remote resources or disk cache | Native services |
-| Select a reusable script or its regression suite | Toolbox |
-| Decide what a result proves and publish evidence | Verification |
-| Check official authorities or dated qualification | Sources |
+| Build, compress, validate and transfer the ordinary publication | [DevKit WeChat packaging](../../packages/devkit/README.md#wechat-mini-game), [Packaged Catalog and binary assets](../../packages/platform-wechat/README.md#packaged-catalog-and-binary-assets), [build_digest_probe.mjs](scripts/build_digest_probe.mjs) |
+| Own one simulator, find the actual game realm, inspect UI and drive controls | [wechatide.py](scripts/wechatide.py), [wait_game.py](scripts/wait_game.py), [recover_simulator_report.py](scripts/recover_simulator_report.py), [trace_simulator_keyboard.py](scripts/trace_simulator_keyboard.py) |
+| Discover an Android phone, capture screens, drive input and set up reverse port forwarding | [android_device.py](scripts/android_device.py), [android_game_capture.py](scripts/android_game_capture.py), [android_game_input.py](scripts/android_game_input.py), [android_reverse.py](scripts/android_reverse.py) |
+| Startup stalls, missing native error fields, package reads or plugin waits | [diagnose_phone_startup.py](scripts/diagnose_phone_startup.py), [phone_startup_report_prefix.js](scripts/phone_startup_report_prefix.js), [phone_report_recovery.mjs](scripts/phone_report_recovery.mjs) |
+| Prepare independent native contacts on Android | [android_game_multitouch.py](scripts/android_game_multitouch.py) |
+| WASM growth, native completion or resources not retiring | [analyze_phone_lifetime.py](scripts/analyze_phone_lifetime.py), [measure_wasm.mjs](scripts/measure_wasm.mjs), [Packaged native graphics initialization](../../packages/platform-wechat/README.md#packaged-native-graphics-initialization) |
+| Slow frames, host contention, UI/scene CPU and GPU attribution | [analyze_frame_receipts.mjs](scripts/analyze_frame_receipts.mjs), [profile_game_cpu.mjs](scripts/profile_game_cpu.mjs), [analyze_game_scene_profile.mjs](scripts/analyze_game_scene_profile.mjs), [mac_headroom.py](scripts/mac_headroom.py), [android_headroom.py](scripts/android_headroom.py), [Engine performance](../forgeax-engine-performance/SKILL.md) |
+| Repeatable walk/run/jump and camera rotation with completed-frame timing | [build_gameplay_benchmark.mjs](scripts/build_gameplay_benchmark.mjs), [run_simulator_gameplay_benchmark.mjs](scripts/run_simulator_gameplay_benchmark.mjs), [run_phone_gameplay_benchmark.py](scripts/run_phone_gameplay_benchmark.py), [analyze_gameplay_performance.mjs](scripts/analyze_gameplay_performance.mjs) |
+| HTML/CSS layout, glyphs, controls and GPU UI parity | [ui-blitz contract](../../packages/ui-blitz/README.md), [build_blitz_probe.py](scripts/build_blitz_probe.py), [run_ui_gpu_benchmark.mjs](scripts/run_ui_gpu_benchmark.mjs), [analyze_ui_cpu_profile.py](scripts/analyze_ui_cpu_profile.py) |
+| Clipped/missing pixels or an unexplained backend difference | [sample_canvas.py](scripts/sample_canvas.py) and [read_canvas.js](scripts/read_canvas.js), then [capture_rhi.py](scripts/capture_rhi.py), [collect_shader_sources.py](scripts/collect_shader_sources.py), and [forgeax-engine-rhi-debug](../forgeax-engine-rhi-debug/SKILL.md) |
+| Native clock/display, missing globals, resource startup or Host lifecycle | [Bootstrap standards and published text](../../packages/platform-wechat/README.md#bootstrap-standards-and-published-text), [Execution scope](../../packages/platform-wechat/README.md#execution-scope) |
+| Local execution and Worker boundaries | [Execution scope](../../packages/platform-wechat/README.md#execution-scope), [Same-realm message channels](../../packages/platform-wechat/README.md#same-realm-message-channels), [build_worker_probe.mjs](scripts/build_worker_probe.mjs) |
+| Native sockets, audio, remote resources or disk cache | [Native multiplayer transport](../../packages/platform-wechat/README.md#native-multiplayer-transport), [Native audio](../../packages/platform-wechat/README.md#native-audio), [Remote publications and disposable disk cache](../../packages/platform-wechat/README.md#remote-publications-and-disposable-disk-cache) |
+| Run the reusable script regression suite | [test_scripts.py](scripts/test_scripts.py) and `skills/forgeax-engine-wechat/scripts/__tests__/` |
 
 ## Quick start & workflow
 

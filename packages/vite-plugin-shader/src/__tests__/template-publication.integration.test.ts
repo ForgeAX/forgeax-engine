@@ -1,17 +1,17 @@
-import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler';
 import { expect, it } from 'vitest';
 import { forgeaxShader } from '../index.js';
+
+const alphaTestPack = fileURLToPath(new URL('./fixtures/alpha-test.pack.json', import.meta.url));
 
 it('publishes native Engine sources through Vite with one prepared Cluster layout', async () => {
   const emitted: { fileName: string; source: string | Uint8Array }[] = [];
   const plugin = forgeaxShader({
     publication: 'source',
     compressManifest: false,
-    materialPackages: [
-      resolve('apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.pack.json'),
-    ],
+    materialPackages: [alphaTestPack],
   });
   const context = {
     emitFile(asset: { fileName: string; source: string | Uint8Array }) {
@@ -107,9 +107,7 @@ it('uses templates by default while preserving authored material programs and th
   const emitted: { fileName: string; source: string | Uint8Array }[] = [];
   const plugin = forgeaxShader({
     compressManifest: false,
-    materialPackages: [
-      resolve('apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.pack.json'),
-    ],
+    materialPackages: [alphaTestPack],
   });
   const context = {
     emitFile(asset: { fileName: string; source: string | Uint8Array }) {

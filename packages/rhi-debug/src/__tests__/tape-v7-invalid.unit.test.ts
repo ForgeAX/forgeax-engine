@@ -3,7 +3,7 @@ import { decodeTape, encodeTape } from '../protocol/codec';
 import type { Tape } from '../protocol/types';
 
 const tape: Tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+  header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
   bootstrap: [],
   events: [],
   blobs: [],
@@ -15,7 +15,7 @@ function encodedTape(): Uint8Array {
   return result.value;
 }
 
-describe('v7 tape rejection boundary', () => {
+describe('tape rejection boundary', () => {
   it.each([
     ['truncated', (bytes: Uint8Array) => bytes.slice(0, bytes.length - 1)],
     ['bad magic', (bytes: Uint8Array) => new Uint8Array([0, ...bytes.slice(1)])],
@@ -32,12 +32,12 @@ describe('v7 tape rejection boundary', () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.error.code).toBe('tape-invalid');
-    expect(result.error.expected).toContain('v7');
+    expect(result.error.expected).toContain('RHI debug tape');
     expect(result.error.hint.length).toBeGreaterThan(0);
   });
 
   it('rejects missing event fields and lifecycle violations', () => {
-    const invalid = new TextEncoder().encode(JSON.stringify({ formatVersion: 7 }));
+    const invalid = new TextEncoder().encode(JSON.stringify({ header: {} }));
     const result = decodeTape(invalid);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error.code).toBe('tape-invalid');

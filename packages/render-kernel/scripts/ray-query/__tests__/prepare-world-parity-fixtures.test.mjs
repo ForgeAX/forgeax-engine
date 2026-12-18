@@ -32,7 +32,7 @@ test('clean-checkout canonical world parity fixture imports belong to the planne
     plan.commands[0].slice(2)).map((entry) => entry.manifest.name));
   const producerFiles = [
     resolve(root, 'packages/render-kernel/scripts/ray-query/world-traversal-native.fixture.ts'),
-    resolve(root, 'packages/render/src/raytracing/global-sdf.ts'),
+    resolve(root, 'packages/render-kernel/src/host-bridge/global-sdf/global-sdf.ts'),
   ];
   const required = producerFiles.flatMap((path) => {
     const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest);

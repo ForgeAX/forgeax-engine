@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync, rmSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hasExpandedSource } from '../lib/source-repository.mjs';
+import { cleanPreCheckoutSubmoduleLocks } from './prepare-source-checkout.mjs';
 import { submoduleGitEnvironment } from './submodule-git-environment.mjs';
 
 const assetPath = 'forgeax-engine-assets';
@@ -80,23 +81,8 @@ export function prepareAssetsCheckout(root = process.cwd(), { sourceRoot } = {})
   // Actions assigns this workspace exclusively to the current job. A fetch
   // interrupted in an earlier job can leave shallow.lock in retained submodule
   // metadata. Preserve local/current-job locks and foreign Git directories.
-  if (
-    process.env.GITHUB_ACTIONS === 'true' &&
-    process.env.GITHUB_WORKSPACE &&
-    resolve(process.env.GITHUB_WORKSPACE) === resolve(root)
-  ) {
-    const lock = resolve(ownedDirectory, 'shallow.lock');
-    const checkoutTime = Math.max(
-      ...['HEAD', 'FETCH_HEAD']
-        .map((name) => resolve(root, checked(['rev-parse', '--git-path', name])))
-        .filter(existsSync)
-        .map((path) => statSync(path).mtimeMs),
-    );
-    if (existsSync(lock) && statSync(lock).mtimeMs < checkoutTime) {
-      rmSync(lock);
-      repaired = true;
-      console.error(`[assets-checkout] removed pre-checkout shallow.lock path=${assetPath}`);
-    }
+  if (cleanPreCheckoutSubmoduleLocks(root, ownedDirectory, checked, assetPath, 'assets-checkout')) {
+    repaired = true;
   }
   checked(['submodule', 'sync', '--recursive', '--', assetPath], environment);
   if (initialized && run(['-C', assetPath, 'rev-parse', '--verify', 'HEAD']).status !== 0) {

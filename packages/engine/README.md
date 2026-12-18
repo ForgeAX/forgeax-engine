@@ -91,9 +91,7 @@ from an Engine workspace build, an explicit `addonPath`, or `FORGEAX_NATIVE_ADDO
 Install the stable channel with `pnpm add --save-exact @forgeax/engine`.
 Test builds require `pnpm add --save-exact @forgeax/engine@rc`; development builds
 require `pnpm add --save-exact @forgeax/engine@next`.
-Release producers and hotfix maintainers follow this repository's [release contract](./RELEASING.md), including the local Linux development release route. The broader shared policy is documented in ForgeaX Engine release guidance.
-The single-package release report
-records the 0.4.0 source, publication and consumer evidence.
+Release producers and hotfix maintainers follow this repository's [release contract](./RELEASING.md), including the local Linux development release route.
 
 The facade build stages the complete forwarding inventory before publishing each
 changed file by atomic rename. Existing imports remain readable during a rebuild;

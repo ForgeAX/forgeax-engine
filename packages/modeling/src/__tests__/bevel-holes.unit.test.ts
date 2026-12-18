@@ -1,17 +1,33 @@
 import { describe, expect, it } from 'vitest';
 import { type Model, model, type OpReport } from '../model';
-import { circle } from '../recipes/common';
-import { gearOutline } from '../recipes/gear';
+import { circle, type Point2 } from '../primitives';
 import { type EdgeSelector, sel } from '../selectors';
 import { expectContract } from './contract';
 
+/** Simple spur-gear outline in the XY plane for holed-cap bevel testing. */
+function gearLikeOutline(pitchR: number, teeth: number, mod: number): Point2[] {
+  const rootR = pitchR - 1.2 * mod;
+  const tipR = pitchR + 0.95 * mod;
+  const pts: Point2[] = [];
+  const step = (2 * Math.PI) / teeth;
+  for (let i = 0; i < teeth; i++) {
+    const a0 = i * step;
+    pts.push(
+      [rootR * Math.cos(a0), rootR * Math.sin(a0)],
+      [rootR * Math.cos(a0 + step * 0.16), rootR * Math.sin(a0 + step * 0.16)],
+      [tipR * Math.cos(a0 + step * 0.34), tipR * Math.sin(a0 + step * 0.34)],
+      [tipR * Math.cos(a0 + step * 0.5), tipR * Math.sin(a0 + step * 0.5)],
+      [rootR * Math.cos(a0 + step * 0.66), rootR * Math.sin(a0 + step * 0.66)],
+    );
+  }
+  return pts;
+}
+
 /** Gear-like extrusion with a central bore: caps are convex partitions through the hole. */
 function gearBlank(): Model {
-  const outline = gearOutline(0.004, 18, 20, 4);
-  if (!outline.ok) throw outline.error;
   const m = model();
   m.extrudePolygon({
-    points: outline.value.points,
+    points: gearLikeOutline((0.004 * 18) / 2, 18, 0.004),
     holes: [circle(0.012, 32)],
     depth: 0.012,
     label: 'g',

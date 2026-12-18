@@ -119,7 +119,7 @@ it.skipIf(
         partial: true,
         windows,
         controllerSha256: createHash('sha256')
-          .update(readFileSync('packages/render/src/pipeline/dynamic-resolution.ts'))
+          .update(readFileSync('packages/render/src/components/dynamic-resolution.ts'))
           .digest('hex'),
       });
       return result;
@@ -185,7 +185,7 @@ it.skipIf(
           head: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
           status: execFileSync('git', ['status', '--short'], { encoding: 'utf8' }).trim(),
           controllerSha256: createHash('sha256')
-            .update(readFileSync('packages/render/src/pipeline/dynamic-resolution.ts'))
+            .update(readFileSync('packages/render/src/components/dynamic-resolution.ts'))
             .digest('hex'),
           renderRuntimeSha256: Object.fromEntries(
             readdirSync('packages/render/dist')

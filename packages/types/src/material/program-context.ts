@@ -19,7 +19,7 @@ export interface MaterialCookRasterContext {
    * a sibling of the plain program and selected only on frames that admit SSR.
    */
   readonly inlineReflection?: true;
-  readonly geometry: 'mesh' | 'skinned' | 'sprite' | 'sprite-instances' | 'terrain';
+  readonly geometry: 'mesh' | 'skinned' | 'terrain';
   readonly pass: 'forward' | 'shadow' | 'depth';
   readonly profile: 'forgeax-material-wgsl-v1';
   readonly toolchain: 'naga-oil';

@@ -33,13 +33,35 @@ function invalid(guid: string, reason: string): Result<never, AssetLoadError> {
   });
 }
 
-function sameTuple(left: AssetPublicationTuple, right: PackExpectation): boolean {
-  return (
-    (right.scopeId === undefined || left.scopeId === right.scopeId) &&
-    left.generation === right.generation &&
-    left.digest === right.digest &&
-    left.outputSetDigest === right.outputSetDigest
-  );
+function formatTupleValue(value: unknown): string {
+  if (typeof value === 'number') return String(value);
+  if (typeof value !== 'string') return typeof value;
+  return value.length <= 24 ? value : `${value.slice(0, 23)}…`;
+}
+
+function tupleMismatchDetail(
+  pack: Partial<PackV2<unknown>>,
+  expected: PackExpectation,
+): string | undefined {
+  if (typeof pack.scopeId !== 'string') {
+    return `scopeId: expected ${formatTupleValue(expected.scopeId ?? 'string')}, actual ${formatTupleValue(pack.scopeId)}`;
+  }
+  if (expected.scopeId !== undefined && pack.scopeId !== expected.scopeId) {
+    return `scopeId: expected ${formatTupleValue(expected.scopeId)}, actual ${formatTupleValue(pack.scopeId)}`;
+  }
+  if (!Number.isSafeInteger(pack.generation) || pack.generation !== expected.generation) {
+    return `generation: expected ${formatTupleValue(expected.generation)}, actual ${formatTupleValue(pack.generation)}`;
+  }
+  if (typeof pack.digest !== 'string' || pack.digest !== expected.digest) {
+    return `digest: expected ${formatTupleValue(expected.digest)}, actual ${formatTupleValue(pack.digest)}`;
+  }
+  if (
+    typeof pack.outputSetDigest !== 'string' ||
+    pack.outputSetDigest !== expected.outputSetDigest
+  ) {
+    return `outputSetDigest: expected ${formatTupleValue(expected.outputSetDigest)}, actual ${formatTupleValue(pack.outputSetDigest)}`;
+  }
+  return undefined;
 }
 
 /**
@@ -165,14 +187,8 @@ export function validatePackEnvelope(
   const pack = value as Partial<PackV2<unknown>>;
   if (pack.schemaVersion !== '2.0.0' || pack.kind !== 'internal-text-package')
     return invalid('', 'schemaVersion or kind');
-  if (
-    typeof pack.scopeId !== 'string' ||
-    !Number.isSafeInteger(pack.generation) ||
-    typeof pack.digest !== 'string' ||
-    typeof pack.outputSetDigest !== 'string' ||
-    !sameTuple(pack as AssetPublicationTuple, expected)
-  )
-    return invalid('', 'publication tuple mismatch');
+  const mismatch = tupleMismatchDetail(pack, expected);
+  if (mismatch !== undefined) return invalid('', `publication tuple mismatch (${mismatch})`);
   return validatePackAssets(pack.assets);
 }
 

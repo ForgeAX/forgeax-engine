@@ -1,60 +1,40 @@
-// feat-20260713-animation-state-machine-plugin M5 / w33 (AC-13).
+// Code-driven multi-slot animation blending + additive rig layer demo (D13).
 //
-// Demonstrates the full AnimationGraph evaluation pipeline:
-//   defineAnimationGraph -> evaluateAnimationGraph (auto, default path) -> N-slot weights[]
+// Computes N-slot AnimationPlayer weights directly in ordinary TypeScript:
+//   slot 0: Survey (base layer 0)          -> 1 - locomotion
+//   slot 1: Walk   (base layer 0)          -> locomotion * (1 - walkRunRatio)
+//   slot 2: Run    (base layer 0)          -> locomotion * walkRunRatio
+//   slot 3: Survey (additive layer 1)      -> overlayOn ? 0.3 : 0
 //
-// DAG structure (7 nodes, constructed below with defineAnimationGraph):
-//
-//   node 0: clip(survey)          -- surveyBase, in outer Blend
-//   node 1: clip(walk)            -- walkLeaf, in inner Blend
-//   node 2: clip(run)             -- runLeaf, in inner Blend
-//   node 3: blend([1, 2])         -- walkRunBlend (inner Blend normalizing Walk/Run)
-//   node 4: blend([0, 3])         -- baseBlend (outer Blend normalizing Survey vs walkRunBlend)
-//   node 5: clip(survey, 0.3)     -- overlayLeaf (synthetic additive, static weight 0.3)
-//   node 6: add(4, [5])           -- root Add (base + additive overlay, non-normalizing)
-//
-// Keyboard: adjusts only nodeWeights[] per frame.
+// Keyboard:
 //   [A]/[D]:  decrease/increase locomotion (Survey <-> Walk/Run blend ratio)
-//   [W]/[S]:  decrease/increase walkRunRatio (Walk <-> Run ratio inside inner Blend)
-//   [O]:      toggle overlay (nodeWeights[5] = 1 or 0)
+//   [W]/[S]:  decrease/increase walkRunRatio (Walk <-> Run ratio)
+//   [O]:      toggle additive overlay (0.3 or 0)
 //   [Space]:  toggle paused
-//
-// evaluateAnimationGraph (registered by animationPlugin, runs before advance)
-// post-order-computes weights[] from nodeWeights each frame -- the caller
-// NEVER writes weights[] directly (AC-13 core demo intent).
-//
-// HUD shows weights[] + total sum; when overlay is on, sum > 1 (Add is
-// non-normalizing, so the additive layer's 0.3 stacks on top).
 
-import { InputFrameStartScan } from "@forgeax/engine-input";
-import { defineSystem } from "@forgeax/engine-ecs";
-import { configureRuntimeAssetCatalog, createRuntimeAssetImportTransport, runtimeBinding } from '@forgeax/apps-shared/asset-runtime-config';
-import { createApp } from '@forgeax/engine-app/browser';
-import { ENTITY_NULL_RAW, Update } from '@forgeax/engine-ecs';
-import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-input';
-import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { AssetGuid } from '@forgeax/engine-pack/guid';
+import {
+  configureRuntimeAssetCatalog,
+  createRuntimeAssetImportTransport,
+  runtimeBinding,
+} from '@forgeax/apps-shared/asset-runtime-config';
 import {
   AnimationPlayer,
   AnimationTargetId,
   bindAnimationTargets,
-  defineAnimationGraph,
+  bindRig,
 } from '@forgeax/engine-animation';
-
-import { ChildOf, Transform } from '@forgeax/engine-scene';
-
+import { createApp } from '@forgeax/engine-app/browser';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { defineSystem, ENTITY_NULL_RAW, Update } from '@forgeax/engine-ecs';
 import { Skin, skinningPlugin } from '@forgeax/engine-geometry/skinning';
-
-import { Camera } from '@forgeax/engine-render';
-import { perspective } from '@forgeax/engine-render';
+import { INPUT_SNAPSHOT_RESOURCE_KEY, InputFrameStartScan } from '@forgeax/engine-input';
+import { AssetGuid } from '@forgeax/engine-pack/guid';
+import { Camera, DirectionalLight, perspective, SceneInstance } from '@forgeax/engine-render';
 import { EngineEnvironmentError } from '@forgeax/engine-runtime';
-import { SceneInstance } from '@forgeax/engine-render';
-import { DirectionalLight } from '@forgeax/engine-render';
-
-
+import { ChildOf, Transform } from '@forgeax/engine-scene';
+import type { AssetHandle } from '@forgeax/engine-types';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { refreshHud } from './hud';
-
 
 // Fox.glb sub-asset GUIDs (same as hello-skin; sourced from Fox.glb.meta.json).
 const FOX_SCENE_GUID = '019eb2ce-6232-74a0-8da7-00be6d2f8774';
@@ -63,6 +43,8 @@ const CLIPS = [
   { name: 'Walk', guid: '019eb2ce-6233-74f3-a877-ebea0a513ea9' },
   { name: 'Run', guid: '019eb2ce-6233-74f3-a877-ebeb96c4f15d' },
 ] as const;
+
+const OVERLAY_WEIGHT = 0.3;
 
 const canvas = document.querySelector<HTMLCanvasElement>('#app');
 if (!canvas) throw new Error('[animation-graph] missing <canvas id="app">');
@@ -75,11 +57,29 @@ bootstrap(canvas).catch((err: unknown) => {
   else console.error('[animation-graph] error:', err);
 });
 
+export function computeLocomotionWeights(
+  locomotion: number,
+  walkRunRatio: number,
+  overlayOn: boolean,
+): Float32Array {
+  const clampedLoco = Math.min(1, Math.max(0, locomotion));
+  const clampedRatio = Math.min(1, Math.max(0, walkRunRatio));
+  return new Float32Array([
+    1 - clampedLoco,
+    clampedLoco * (1 - clampedRatio),
+    clampedLoco * clampedRatio,
+    overlayOn ? OVERLAY_WEIGHT : 0,
+  ]);
+}
+
 async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   const appRes = await createApp(
     target,
     { plugins: [skinningPlugin()] },
-    { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },
+    {
+      ...forgeaxBundlerAdapter(),
+      importTransport: createRuntimeAssetImportTransport(runtimeBinding),
+    },
   );
   if (!appRes.ok) {
     console.error('[animation-graph] createApp failed:', appRes.error);
@@ -113,6 +113,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
   }
   const sceneHandle = sceneRes.value;
 
+  const clipHandles = new Map<string, AssetHandle<'animation-clip'>>();
   for (const def of CLIPS) {
     const guidRes = AssetGuid.parse(def.guid);
     if (!guidRes.ok) {
@@ -124,41 +125,23 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
       console.error('[animation-graph] load failed for', def.name, clipRes.error);
       return;
     }
+    clipHandles.set(def.name, clipRes.value);
   }
 
-  const findClipGuid = (name: string): string => {
-    const entry = CLIPS.find((clip) => clip.name === name);
-    if (entry === undefined) throw new Error(`[animation-graph] clip '${name}' not found`);
-    return entry.guid;
-  };
-  // Build DAG: Add(base=Blend(Survey, Blend(Walk,Run)), additive=[overlay@0.3]).
-  // Node indices (construction order):
-  //   0: surveyBase clip(survey)
-  //   1: walkLeaf   clip(walk)
-  //   2: runLeaf    clip(run)
-  //   3: walkRunBlend  blend([1,2])
-  //   4: baseBlend     blend([0,3])
-  //   5: overlayLeaf   clip(survey, weight=0.3)  <- synthetic additive
-  //   6: root          add(4, [5])
-  const graphResult = defineAnimationGraph((b) => {
-    const surveyBase = b.clip(findClipGuid('Survey'));
-    const walkLeaf = b.clip(findClipGuid('Walk'));
-    const runLeaf = b.clip(findClipGuid('Run'));
-    const walkRunBlend = b.blend([walkLeaf, runLeaf]);
-    const baseBlend = b.blend([surveyBase, walkRunBlend]);
-    const overlayLeaf = b.clip(findClipGuid('Survey'), 0.3);
-    return b.add(baseBlend, [overlayLeaf]);
-  });
-  if (!graphResult.ok) {
-    console.error('[animation-graph] defineAnimationGraph failed:', graphResult.error.code);
-    return;
+  const surveyClip = clipHandles.get('Survey');
+  const walkClip = clipHandles.get('Walk');
+  const runClip = clipHandles.get('Run');
+  if (surveyClip === undefined || walkClip === undefined || runClip === undefined) {
+    throw new Error('[animation-graph] required Fox clips failed to load');
   }
-  const graphHandle = assets.create(graphResult.value).unwrap();
 
   // Instantiate Fox scene + find the Skin-bearing entity.
   const instRes = assets.instantiate(sceneHandle, world);
   if (!instRes.ok) {
-    console.error('[animation-graph] instantiate failed:', (instRes.error as { code: string }).code);
+    console.error(
+      '[animation-graph] instantiate failed:',
+      (instRes.error as { code: string }).code,
+    );
     return;
   }
   const root = instRes.value;
@@ -186,29 +169,23 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
     console.error('[animation-graph] no Skin entity in instantiated scene');
     return;
   }
-  // Assign AnimationPlayer with graph handle.
-    // nodeWeights default to 1 per node (evaluateAnimationGraph falls back to 1
-    // when nodeWeights[i] is out of range), so an empty array is a valid start.
-    // We write a full 7-element nodeWeights to make the keyboard-driven params
-    // explicit and discoverable. nodeSpeeds drives per-node time advancement;
-    // default 0 means eval uses the fallback 0 speed, so we set non-zero for the
-    // clip leaves we want to animate.
-    //
-    // Initial params: locomotion=0.5, walkRunRatio=0.5, overlayOn=false.
+
+  // Direct multi-slot AnimationPlayer + additive overlay rig layer.
+  let locomotion = 0.5;
+  let walkRunRatio = 0.5;
+  let overlayOn = false;
+  let paused = false;
+
   world.addComponent(root, {
-      component: AnimationPlayer,
-      data: {
-        graph: graphHandle,
-        // nodeWeights[i] = runtime weight for node i (multiplied by static weight).
-        // locomotion=0.5: nodeWeights[0]=0.5 (Survey), nodeWeights[3]=0.5 (walkRunBlend)
-        // walkRunRatio=0.5: nodeWeights[1]=0.5 (Walk), nodeWeights[2]=0.5 (Run)
-        // overlayOn=false: nodeWeights[5]=0 (overlayLeaf off)
-        nodeWeights: new Float32Array([0.5, 0.5, 0.5, 0.5, 1, 0, 1]),
-        // nodeSpeeds: advance rate for each node's per-node time.
-        // Clip leaves (0,1,2,5) advance at speed 1; blend/add internal nodes ignored.
-        nodeSpeeds: new Float32Array([1, 1, 1, 0, 0, 1, 0]),
-        looping: true,
-      },
+    component: AnimationPlayer,
+    data: {
+      clips: [surveyClip, walkClip, runClip, surveyClip],
+      times: new Float64Array([0, 0, 0, 0]),
+      weights: computeLocomotionWeights(locomotion, walkRunRatio, overlayOn),
+      speeds: new Float32Array([1, 1, 1, 1]),
+      layers: new Uint8Array([0, 0, 0, 1]),
+      looping: true,
+    },
   });
   const playerEnt = root as EntityHandle;
   const bound = bindAnimationTargets(world, playerEnt, animationTargets);
@@ -218,6 +195,13 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
       bound.error.code,
       bound.error.detail,
     );
+    return;
+  }
+  const rigRes = bindRig(world, playerEnt, {
+    layers: [{ name: 'overlay', mode: 'additive', space: 'local' }],
+  });
+  if (!rigRes.ok) {
+    console.error('[animation-graph] bindRig failed:', rigRes.error.code, rigRes.error.detail);
     return;
   }
 
@@ -241,14 +225,7 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
     })
     .unwrap();
 
-  // Mutable parameter state owned by the keyboard system.
-  let locomotion = 0.5;
-  let walkRunRatio = 0.5;
-  let overlayOn = false;
-  let paused = false;
   const STEP = 0.05;
-
-  // Press-edge tracking for held-key params (A/D/W/S) and toggle-edge (O/Space).
   let prevA = false;
   let prevD = false;
   let prevW = false;
@@ -258,38 +235,17 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
 
   const hudEl = document.getElementById('ag-hud');
 
-  // Helper: rewrite nodeWeights from current param values and optionally update HUD.
   const applyParams = (ent: EntityHandle): void => {
-    // Clamp params to [0, 1].
     locomotion = Math.min(1, Math.max(0, locomotion));
     walkRunRatio = Math.min(1, Math.max(0, walkRunRatio));
-    // nodeWeights[i] for each node (7 nodes, indices 0-6):
-    //   0: surveyBase  -> 1 - locomotion
-    //   1: walkLeaf    -> 1 - walkRunRatio
-    //   2: runLeaf     -> walkRunRatio
-    //   3: walkRunBlend-> locomotion
-    //   4: baseBlend   -> 1 (fixed, Blend node weight)
-    //   5: overlayLeaf -> overlayOn ? 1 : 0
-    //   6: root Add    -> 1 (fixed)
     world.set(ent, AnimationPlayer, {
       paused,
-      nodeWeights: new Float32Array([
-        1 - locomotion,
-        1 - walkRunRatio,
-        walkRunRatio,
-        locomotion,
-        1,
-        overlayOn ? 1 : 0,
-        1,
-      ]),
+      weights: computeLocomotionWeights(locomotion, walkRunRatio, overlayOn),
     });
   };
 
-  // ag-graph-keyboard system: reads input each frame and updates nodeWeights.
-  // Runs after input-frame-start-scan, before animation eval.
-  // Only nodeWeights are written -- weights[] is NEVER touched directly.
-  const systemToken1 = defineSystem({
-    name: 'ag-graph-keyboard',
+  const keyboardSystem = defineSystem({
+    name: 'ag-playback-keyboard',
     after: [InputFrameStartScan],
     queries: [],
     fn: () => {
@@ -297,19 +253,41 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
 
       if (snap !== undefined) {
         let changed = false;
-        const curA = snap.keyboard.down('a') || snap.keyboard.down('A') || snap.keyboard.down('ArrowLeft');
-        const curD = snap.keyboard.down('d') || snap.keyboard.down('D') || snap.keyboard.down('ArrowRight');
-        const curW = snap.keyboard.down('w') || snap.keyboard.down('W') || snap.keyboard.down('ArrowUp');
-        const curS = snap.keyboard.down('s') || snap.keyboard.down('S') || snap.keyboard.down('ArrowDown');
+        const curA =
+          snap.keyboard.down('a') || snap.keyboard.down('A') || snap.keyboard.down('ArrowLeft');
+        const curD =
+          snap.keyboard.down('d') || snap.keyboard.down('D') || snap.keyboard.down('ArrowRight');
+        const curW =
+          snap.keyboard.down('w') || snap.keyboard.down('W') || snap.keyboard.down('ArrowUp');
+        const curS =
+          snap.keyboard.down('s') || snap.keyboard.down('S') || snap.keyboard.down('ArrowDown');
         const curO = snap.keyboard.down('o') || snap.keyboard.down('O');
         const curSpace = snap.keyboard.down(' ');
 
-        if (curA && !prevA) { locomotion -= STEP; changed = true; }
-        if (curD && !prevD) { locomotion += STEP; changed = true; }
-        if (curW && !prevW) { walkRunRatio -= STEP; changed = true; }
-        if (curS && !prevS) { walkRunRatio += STEP; changed = true; }
-        if (curO && !prevO) { overlayOn = !overlayOn; changed = true; }
-        if (curSpace && !prevSpace) { paused = !paused; changed = true; }
+        if (curA && !prevA) {
+          locomotion -= STEP;
+          changed = true;
+        }
+        if (curD && !prevD) {
+          locomotion += STEP;
+          changed = true;
+        }
+        if (curW && !prevW) {
+          walkRunRatio -= STEP;
+          changed = true;
+        }
+        if (curS && !prevS) {
+          walkRunRatio += STEP;
+          changed = true;
+        }
+        if (curO && !prevO) {
+          overlayOn = !overlayOn;
+          changed = true;
+        }
+        if (curSpace && !prevSpace) {
+          paused = !paused;
+          changed = true;
+        }
 
         prevA = curA;
         prevD = curD;
@@ -318,17 +296,14 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
         prevO = curO;
         prevSpace = curSpace;
 
-        if (changed) applyParams(playerEnt!);
+        if (changed) applyParams(playerEnt);
       }
 
-      // HUD refreshes every frame regardless of input availability.
-      // weights[] change each frame as animations advance in nodeTimes.
-      refreshHud(hudEl, world, playerEnt!, { locomotion, walkRunRatio, overlayOn, paused });
+      refreshHud(hudEl, world, playerEnt, { locomotion, walkRunRatio, overlayOn, paused });
     },
   });
-world.addSystem(Update, systemToken1);
+  world.addSystem(Update, keyboardSystem);
 
-  // Kick initial HUD render on the first frame.
   applyParams(playerEnt);
 
   const startRes = app.start();
@@ -336,7 +311,9 @@ world.addSystem(Update, systemToken1);
     console.error('[animation-graph] app.start() failed:', startRes.error);
     return;
   }
-  console.log('[animation-graph] ready -- keyboard: [A/D] locomotion  [W/S] walkRunRatio  [O] overlay  [Space] pause');
+  console.log(
+    '[animation-graph] ready -- keyboard: [A/D] locomotion  [W/S] walkRunRatio  [O] overlay  [Space] pause',
+  );
 }
 
 function resizeCanvasToDisplaySize(canvas: HTMLCanvasElement): void {

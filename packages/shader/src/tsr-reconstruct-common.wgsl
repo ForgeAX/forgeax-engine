@@ -158,39 +158,244 @@ fn tsrReconstructionInput(pixel: vec2<u32>, size: vec2<u32>) -> TsrReconstructio
   return TsrReconstructionInput(uv, currentUv, tsrPixel(currentUv, textureDimensions(scene)),
     coveragePixel, secondaryPixel, pixel.x & 7u);
 }
-fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: vec2<i32>,
-  coverageOrigin: vec2<i32>, secondaryOrigin: vec2<i32>, useSecondaryCache: bool) -> TsrReconstructionResult {
+struct TsrReprojectionFieldSample {
+  geometry: TsrGeometry,
+  motionCorrectionUv: vec2<f32>,
+  upscaleCorrection: f32,
+};
+
+struct TsrBilateralAxis {
+  wPos: f32,
+  wNeg: f32,
+  valid: bool,
+};
+
+fn tsrEvalBilateralPair(
+  zc: f32,
+  zPos: f32,
+  zNeg: f32,
+  okPos: bool,
+  okNeg: bool,
+  finalDeriv: f32,
+) -> TsrBilateralAxis {
+  let bothOk = okPos && okNeg;
+  let variation = select(1e6, abs(zc - (zPos + zNeg) * 0.5), bothOk);
+  let diffPos = abs(zPos - zc);
+  let diffNeg = abs(zNeg - zc);
+  var wPos = select(0.0, saturate(1.5 - min(diffPos, variation) / finalDeriv), okPos);
+  var wNeg = select(0.0, saturate(1.5 - min(diffNeg, variation) / finalDeriv), okNeg);
+  let sumW = wPos + wNeg;
+  if (sumW <= 1e-5) {
+    return TsrBilateralAxis(0.0, 0.0, false);
+  }
+  let inv = 1.0 / sumW;
+  return TsrBilateralAxis(wPos * inv, wNeg * inv, true);
+}
+
+fn tsrJacobianUpscaleFactor(jPxX: vec2<f32>, jPxY: vec2<f32>) -> f32 {
+  let vecE = vec2<f32>(1.0, 0.0) + jPxX;
+  let vecS = vec2<f32>(0.0, 1.0) + jPxY;
+  return sqrt(max(dot(vecE, vecE), 1.0) * max(dot(vecS, vecS), 1.0));
+}
+
+struct TsrBilateralJacobian {
+  jE: vec2<f32>,
+  jS: vec2<f32>,
+  valid: bool,
+};
+
+fn tsrComputeBilateralJacobianAxes(
+  anchor: vec2<i32>,
+  maxInput: vec2<i32>,
+  centerTuple: vec4<f32>,
+  dirE: vec2<i32>,
+  dirS: vec2<i32>,
+) -> TsrBilateralJacobian {
+  let zc = tsrCommonDeviceZ(centerTuple, params.depthModel);
+  let vc = centerTuple.xy * params.inputSize;
+  let distScale = length(vec2<f32>(dirE));
+  let zErr = max(tsrCommonPixelDeviceZError(centerTuple, params.depthModel) * distScale, 1e-6);
+
+  let pE = clamp(anchor + dirE, vec2<i32>(0), maxInput);
+  let pW = clamp(anchor - dirE, vec2<i32>(0), maxInput);
+  let pS = clamp(anchor + dirS, vec2<i32>(0), maxInput);
+  let pN = clamp(anchor - dirS, vec2<i32>(0), maxInput);
+
+  let tE = tsrLoadInputDilated(pE);
+  let tW = tsrLoadInputDilated(pW);
+  let tS = tsrLoadInputDilated(pS);
+  let tN = tsrLoadInputDilated(pN);
+
+  let okE = any(pE != anchor) && tE.z >= 0.0 && tE.w < 2.0 && tsrLoadInputDilatedEdge(pE).g < 0.5;
+  let okW = any(pW != anchor) && tW.z >= 0.0 && tW.w < 2.0 && tsrLoadInputDilatedEdge(pW).g < 0.5;
+  let okS = any(pS != anchor) && tS.z >= 0.0 && tS.w < 2.0 && tsrLoadInputDilatedEdge(pS).g < 0.5;
+  let okN = any(pN != anchor) && tN.z >= 0.0 && tN.w < 2.0 && tsrLoadInputDilatedEdge(pN).g < 0.5;
+
+  let zE = select(zc, tsrCommonDeviceZ(tE, params.depthModel), okE);
+  let zW = select(zc, tsrCommonDeviceZ(tW, params.depthModel), okW);
+  let zS = select(zc, tsrCommonDeviceZ(tS, params.depthModel), okS);
+  let zN = select(zc, tsrCommonDeviceZ(tN, params.depthModel), okN);
+
+  let dE = select(1e6, abs(zE - zc), okE);
+  let dW = select(1e6, abs(zW - zc), okW);
+  let dEW = select(1e6, abs(zE - zW), okE && okW);
+  let dS = select(1e6, abs(zS - zc), okS);
+  let dN = select(1e6, abs(zN - zc), okN);
+  let dSN = select(1e6, abs(zS - zN), okS && okN);
+
+  let minDerivE = min(dEW, min(dE, dW));
+  let minDerivS = min(dSN, min(dS, dN));
+  let finalDerivE = max(min(max(minDerivE, zErr), max(minDerivS, 8.0 * zErr)), 1e-6);
+  let finalDerivS = max(min(max(minDerivS, zErr), max(minDerivE, 8.0 * zErr)), 1e-6);
+
+  let axisE = tsrEvalBilateralPair(zc, zE, zW, okE, okW, finalDerivE);
+  let axisS = tsrEvalBilateralPair(zc, zS, zN, okS, okN, finalDerivS);
+  if (!axisE.valid && !axisS.valid) {
+    return TsrBilateralJacobian(vec2<f32>(0.0), vec2<f32>(0.0), false);
+  }
+  let vE = tE.xy * params.inputSize;
+  let vW = tW.xy * params.inputSize;
+  let vS = tS.xy * params.inputSize;
+  let vN = tN.xy * params.inputSize;
+  let jE = (vE - vc) * axisE.wPos + (vc - vW) * axisE.wNeg;
+  let jS = (vS - vc) * axisS.wPos + (vc - vN) * axisS.wNeg;
+  return TsrBilateralJacobian(jE, jS, true);
+}
+
+fn tsrEvaluateReprojectionField(
+  inputPixel: vec2<i32>,
+  currentUv: vec2<f32>,
+  baseGeometry: TsrGeometry,
+  edgeCenter: vec4<f32>,
+  allowBoundaryOffset: bool,
+) -> TsrReprojectionFieldSample {
+  if ((params.resurrection.z & 2u) == 0u) {
+    return TsrReprojectionFieldSample(baseGeometry, vec2<f32>(0.0), 1.0);
+  }
+  let maxInput = max(vec2<i32>(params.inputSize) - vec2<i32>(1), vec2<i32>(0));
+  let rawDko = clamp(
+    currentUv * params.inputSize - (vec2<f32>(inputPixel) + vec2<f32>(0.5)),
+    vec2<f32>(-0.5),
+    vec2<f32>(0.5),
+  );
+  var anchor = inputPixel;
+  var geometry = baseGeometry;
+  var jacobianCoord = rawDko;
+
+  if (allowBoundaryOffset) {
+    let dilateOffset = tsrDecodeDilateOffset(edgeCenter.g);
+    if (any(dilateOffset != vec2<i32>(0))) {
+      let offsetF = vec2<f32>(dilateOffset);
+      let backPixel = clamp(inputPixel - dilateOffset, vec2<i32>(0), maxInput);
+      let backEdge = tsrLoadInputDilatedEdge(backPixel);
+      let backTuple = tsrLoadInputDilated(backPixel);
+      let useBackSide = dot(rawDko, offsetF) < -0.125 &&
+        backEdge.g < 0.5 &&
+        (backTuple.z < 0.0 || (geometry.packed.z >= 0.0 && backTuple.z > geometry.packed.z));
+      if (useBackSide) {
+        anchor = backPixel;
+        geometry = TsrGeometry(backTuple, edgeCenter.b > 0.5);
+        jacobianCoord = rawDko + offsetF;
+      } else {
+        anchor = clamp(inputPixel + dilateOffset, vec2<i32>(0), maxInput);
+        jacobianCoord = rawDko - offsetF;
+      }
+    }
+  }
+
+  if (geometry.packed.z < 0.0 || geometry.packed.w >= 2.0) {
+    return TsrReprojectionFieldSample(geometry, vec2<f32>(0.0), 1.0);
+  }
+
+  let anchorTuple = select(geometry.packed, tsrLoadInputDilated(anchor), allowBoundaryOffset);
+  let cardinal = tsrComputeBilateralJacobianAxes(
+    anchor,
+    maxInput,
+    anchorTuple,
+    vec2<i32>(1, 0),
+    vec2<i32>(0, 1),
+  );
+  var jPxX = cardinal.jE;
+  var jPxY = cardinal.jS;
+  if (!cardinal.valid) {
+    let diag = tsrComputeBilateralJacobianAxes(
+      anchor,
+      maxInput,
+      anchorTuple,
+      vec2<i32>(1, 1),
+      vec2<i32>(-1, 1),
+    );
+    if (diag.valid) {
+      jPxX = (diag.jE - diag.jS) * 0.5;
+      jPxY = (diag.jE + diag.jS) * 0.5;
+    } else {
+      jPxX = vec2<f32>(0.0);
+      jPxY = vec2<f32>(0.0);
+    }
+  }
+  jPxX = clamp(jPxX, vec2<f32>(-2.0), vec2<f32>(2.0));
+  jPxY = clamp(jPxY, vec2<f32>(-2.0), vec2<f32>(2.0));
+  let corrPx = jPxX * jacobianCoord.x + jPxY * jacobianCoord.y;
+  let invInput = vec2<f32>(1.0) / max(params.inputSize, vec2<f32>(1.0));
+  let upscaleCorr = 1.0 / max(tsrJacobianUpscaleFactor(jPxX, jPxY), 1.0);
+  return TsrReprojectionFieldSample(geometry, corrPx * invInput, upscaleCorr);
+}
+
+struct TsrReconstructionTrace {
+  output: TsrReconstructionResult,
+  filteredColor: vec3<f32>,
+  rawHistory: vec3<f32>,
+  clampedHistory: vec3<f32>,
+  normCurrentWeight: f32,
+  normHistoryWeight: f32,
+  reprojectionMotionUv: vec2<f32>,
+  previousUv: vec2<f32>,
+  prevValidity: f32,
+  disableClamp: f32,
+  lfr: f32,
+  reactive: f32,
+  historySampleValid: bool,
+  disoccluded: bool,
+  resurrected: bool,
+};
+
+fn tsrReconstructTrace(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: vec2<i32>,
+  coverageOrigin: vec2<i32>, secondaryOrigin: vec2<i32>, useSecondaryCache: bool) -> TsrReconstructionTrace {
   let uv=input.uv;
   let currentUv=input.currentUv;
   let sourcePixel=input.sourcePixel;
   let coveragePixel=input.coveragePixel;
-  // UE 5.8.1 TemporalSuperResolution.cpp:3214: index all input-domain maps (decision, dilated,
-  // dilatedEdge, spatial) on the jittered InputPPCo = ViewportUV * InputSize + InputJitter lattice.
   let sceneSize = textureDimensions(scene);
   let inputSizeU = vec2<u32>(params.inputSize);
   let inputPixel = select(tsrPixel(currentUv, inputSizeU), sourcePixel, all(sceneSize == inputSizeU));
-  let exposure = tsrExposure(params.flicker.z);
+  let exposure = tsrSceneToExposed(params.flicker.z, params.preExposure.x);
   let nearest = tsrCachedScene(sourcePixel,inputOrigin);
   let analysis = tsrLoadInputDecision(inputPixel);
-  // Single-authority dilated geometry from tsr-dilate (matches tsr-analyze and UE TSRUpdateHistory).
+  let edgeCenter = tsrLoadInputDilatedEdge(inputPixel);
   let inputGeometry = TsrGeometry(
     tsrLoadInputDilated(inputPixel),
-    tsrLoadInputDilatedEdgeB(inputPixel) > 0.5,
+    edgeCenter.b > 0.5,
   );
+  let hasFullCoverage = TSR_RECONSTRUCT_HAS_COVERAGE && params.hasCoverage != 0u;
   var geometry = inputGeometry;
-  if (TSR_RECONSTRUCT_HAS_COVERAGE && params.hasCoverage != 0u) {
+  if (hasFullCoverage) {
     let ratio=vec2<f32>(textureDimensions(coverage))/params.inputSize;
     let coverageRadius=min(3,i32(ceil(max(ratio.x,ratio.y))));
     let full = tsrCoverageGeometry(coveragePixel,coverageRadius,coverageOrigin,input.column);
     if (full.packed.z >= 0.0) { geometry = full; }
     if (inputGeometry.packed.z >= 0.0 && inputGeometry.packed.w >= 1.0) { geometry = inputGeometry; }
   }
+  let fieldSample = tsrEvaluateReprojectionField(
+    inputPixel,
+    currentUv,
+    geometry,
+    edgeCenter,
+    !hasFullCoverage,
+  );
+  geometry = fieldSample.geometry;
   let packed = geometry.packed;
   let temporal = unpackSceneTemporalV1(packed);
-  // A resurrected pixel reads the persistent snapshot where its surface was in the snapshot frame,
-  // replacing the reprojection (UE OverwriteReprojectionFieldWithResurrection, TSRRejectShading.usf:
-  // 334-377, and the resurrected history slice fetch, TSRUpdateHistory.usf:849, 982-983). Its speed
-  // is that displacement (usf:837).
+
   var snapshot = vec3<f32>(0.0);
   var resurrected = false;
   if (params.analysisValid != 0u && params.resurrection.x != 0u && temporal.validDepth &&
@@ -198,14 +403,14 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
     snapshot = tsrResurrectionScreen(uv, temporal.viewDepth, params.clipToResurrectionClip, params.projectionZ);
     resurrected = snapshot.z > 0.0;
   }
-  // A parallax disocclusion reprojects with the velocity of the surface that covered it (UE hole
-  // filling, TSRDecimateHistory.usf:435-472); it stays disoccluded for the spatial kernels below.
-  let dilatedPrev = params.resurrection.z != 0u;
+
+  let dilatedPrev = (params.resurrection.z & 1u) != 0u;
   let prevTexSize = vec2<f32>(textureDimensions(previousTemporal));
   let prevExtentF = select(prevTexSize, max(params.previousInputSize, vec2<f32>(1.0)), dilatedPrev);
   let velScaleF = select(prevTexSize, params.outputSize, dilatedPrev);
   let prevJitter = select(vec2<f32>(0.0), params.previousJitter, dilatedPrev);
-  let reprojection = tsrReproject(temporal, previousTemporal, uv, temporal.motionUv,
+  let baseMotionUv = temporal.motionUv + fieldSample.motionCorrectionUv;
+  let reprojection = tsrReproject(temporal, previousTemporal, uv, baseMotionUv,
     params.depthModel, params.clipToPrevClip, params.rotationalClipToPrevClip, params.projectionZ, geometry.depthEdge,
     prevJitter, prevExtentF, velScaleF);
   let motionUv = select(reprojection.motionUv, uv - tsrScreenToUv(snapshot.xy), resurrected);
@@ -216,28 +421,25 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
     reactive = max(reactive, tsrSecondaryReactive(input.secondaryPixel, secondaryOrigin, useSecondaryCache));
   }
   let speed = length(motionUv*vec2<f32>(size));
-  // The snapshot keeps no scene temporal, so a resurrection has no geometry to match; the reject
-  // stage already judged it closer than the history.
   let valid = params.historyValid != 0u && tsrInside(previousUv) &&
     (resurrected || reprojection.usable) && reactive < 1.0;
-  // History weights follow UE 5.8.1 TSRUpdateHistory.usf:1109-1168 and 1261-1300 with
-  // r.TSR.History.SampleCount=16, ShadingRejection.SampleCount=2 and
-  // Velocity.WeightClampingSampleCount=4/PixelSpeed=1 (TemporalSuperResolution.cpp:1933,
-  // 3220-3224). Validity is stored in metadata.r in the 8-bit encoding of usf:1300.
+
   let h = 1.0/TSR_HISTORY_SAMPLE_COUNT;
-  let inputToHistory = f32(size.x)/params.inputSize.x;
+  let inputToHistory = (f32(size.x)/params.inputSize.x) * fieldSample.upscaleCorrection;
   let analysed = params.analysisValid != 0u;
   let lfr = select(1.0, analysis.r, analysed);
-  // UE TSRRejectShading.usf:863-864: a parallax disocclusion that is not resurrected
-  // must clamp history and reset validity even when input-res decision did not see it.
-  let disableClamp = select(0.0, analysis.g, analysed && !disoccluded);
+  let hasPixelAnim = (params.resurrection.z & 8u) != 0u && reactive > 0.0 && reactive < 0.99;
+  let disableClamp = select(
+    0.0,
+    analysis.g,
+    analysed && !disoccluded && !reprojection.clampBox && !hasPixelAnim,
+  );
   let decreaseValidity = select(select(0.0, analysis.b, analysed), 1.0, disoccluded);
   let sizeF = vec2<f32>(size);
   var prevValidity = 0.0;
   if (valid && resurrected) { prevValidity = tsrHistoryValidity(resurrectedMetadata, previousUv, sizeF); }
   else if (valid) { prevValidity = tsrHistoryValidity(previousMetadata, previousUv, sizeF); }
-  // Spatial anti-aliasing (usf:1093-1107): O moves toward the edge side by the input pixel offset,
-  // fully where history is off-screen or disoccluded and otherwise as history is rejected.
+
   let aa = tsrLoadInputSpatial(inputPixel);
   let aaOffset = tsrAaDecode(aa.xy);
   let aaLerp = select(1.0, saturate(1.0 - lfr*4.0), valid && !disoccluded);
@@ -246,34 +448,43 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
   let kernelPixel = clamp(vec2<i32>(floor(outputPosition)), vec2<i32>(0), sceneExtent - 1);
   let dKO = tsrInputOffset(outputPosition, kernelPixel);
   let blendFactor = select(1.0, 1.0 - lfr, valid);
-  // MaxValidity = 1 - WeightClampingRejection * DecreaseValidityMultiplier (usf:1124-1134).
-  // Engine reactivity (translucency, secondary and coverage producers) decreases validity too.
   let clampedPrev = min(prevValidity,
     1.0 - (1.0 - TSR_REJECTED_SAMPLE_COUNT*h)*max(decreaseValidity, reactive));
   let coarseCurrent = tsrSampleWeight(1.0, dKO, 0.0)*h;
-  let idealCurrent = tsrSampleWeight(inputToHistory, dKO, 0.0)*h;
+  let idealCurrent = tsrSampleWeight(max(inputToHistory, 1.0), dKO, 0.0)*h;
   let refiningHysteresis = select(1.0, idealCurrent/(clampedPrev + idealCurrent), clampedPrev + idealCurrent > 0.0);
   let coarseRejected = min(coarseCurrent*tsrPrevWeightMultiplier(blendFactor), 1.0);
   let coarseRefining = min(coarseCurrent*tsrPrevWeightMultiplier(refiningHysteresis), 1.0);
   let refining = min(select(1.0, 0.0, coarseRejected < coarseRefining), saturate(clampedPrev*TSR_HISTORY_SAMPLE_COUNT));
-  // The kernel narrows to the history/input ratio only where history is accepted and
-  // refining; rejected or off-screen pixels keep a one-input-pixel kernel (usf:1160-1164).
   let kernelLerp = select(0.0, saturate(lfr*16.0 - 13.0)*refining, valid && !disoccluded);
-  // Input noise softens the kernel where history is not accepted (usf:1158-1161).
+  let effRatio = max(inputToHistory, 1.0);
   let kernelCenter = select(tsrCachedScene(kernelPixel, inputOrigin).rgb, nearest.rgb, all(kernelPixel == sourcePixel));
   let filtered = tsrFilteredInput(dKO, kernelPixel, textureDimensions(scene), inputOrigin,
-    mix(1.0 - 0.5*aa.z, inputToHistory, kernelLerp), exposure, kernelCenter);
+    mix(1.0 - 0.5*aa.z, effRatio, kernelLerp), exposure, kernelCenter);
   let current = filtered.color;
-  let currentWeight = tsrSampleWeight(mix(1.0, inputToHistory, kernelLerp), dKO, 0.0)*h;
+  let currentWeight = tsrSampleWeight(mix(1.0, effRatio, kernelLerp), dKO, 0.0)*h;
   var prevWeight = min(select(coarseCurrent, currentWeight, currentWeight > 0.0)*tsrPrevWeightMultiplier(blendFactor), clampedPrev);
   prevWeight = min(prevWeight, 1.0 - currentWeight);
   var result = current;
-  // CONFIG_SELECTIVE_REPROJECTION: skip history color fetches when history contributes zero weight.
+  var rawHistOut = vec3<f32>(0.0);
+  var clampedHistOut = vec3<f32>(0.0);
+  var normCurrW = 1.0;
+  var normHistW = 0.0;
+  var histSampled = false;
   if (valid && prevWeight > 0.0) {
     let historyKernel = tsrCatmull5Coords(previousUv, sizeF);
     var reprojected: vec3<f32>;
-    if (resurrected) { reprojected = tsrHistory(resurrectedColor, historyKernel); }
-    else { reprojected = tsrHistory(previousColor, historyKernel); }
+    if (resurrected) {
+      reprojected = min(
+        tsrHistory(resurrectedColor, historyKernel) * tsrExposure(params.preExposure.z),
+        vec3<f32>(TSR_MAX_10_BIT_FLOAT),
+      );
+    } else {
+      reprojected = min(
+        tsrHistory(previousColor, historyKernel) * tsrExposure(params.preExposure.y),
+        vec3<f32>(TSR_MAX_10_BIT_FLOAT),
+      );
+    }
     let clampedHistory = clamp(reprojected, filtered.low, filtered.high);
     let blendClamped = (1.0 - disableClamp)*tsrHdrWeight4(clampedHistory, exposure);
     let blendRaw = disableClamp*tsrHdrWeight4(reprojected, exposure);
@@ -287,11 +498,42 @@ fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: v
     let blendHistory = prevWeight*tsrHdrWeightY(tsrLuma4(history), exposure);
     let blendCurrent = currentWeight*tsrHdrWeight4(current, exposure);
     let total = blendHistory + blendCurrent;
-    if (total > 0.0) { result = history + (current - history)*(blendCurrent/total); }
+    rawHistOut = reprojected;
+    clampedHistOut = history;
+    histSampled = true;
+    if (total > 0.0) {
+      normCurrW = blendCurrent / total;
+      normHistW = blendHistory / total;
+      result = history + (current - history)*normCurrW;
+    }
   }
   let validity = ceil(255.0*(currentWeight + prevWeight))/255.0;
-  let safeResult = select(vec3<f32>(0.0), result, result == result);
-  return TsrReconstructionResult(
-    vec4<f32>(clamp(safeResult,vec3<f32>(0.0),vec3<f32>(TSR_MAX_10_BIT_FLOAT)),nearest.a), packed,
-    vec4<f32>(validity,lfr,reactive,1.0));
+  let safeResult = clamp(select(vec3<f32>(0.0), result, result == result), vec3<f32>(0.0), vec3<f32>(TSR_MAX_10_BIT_FLOAT));
+  let outRes = TsrReconstructionResult(
+    vec4<f32>(safeResult, nearest.a),
+    packed,
+    vec4<f32>(validity, lfr, reactive, 1.0),
+  );
+  return TsrReconstructionTrace(
+    outRes,
+    current,
+    rawHistOut,
+    clampedHistOut,
+    normCurrW,
+    normHistW,
+    motionUv,
+    previousUv,
+    prevValidity,
+    disableClamp,
+    lfr,
+    reactive,
+    histSampled,
+    disoccluded,
+    resurrected,
+  );
+}
+
+fn tsrReconstruct(input: TsrReconstructionInput, size: vec2<u32>, inputOrigin: vec2<i32>,
+  coverageOrigin: vec2<i32>, secondaryOrigin: vec2<i32>, useSecondaryCache: bool) -> TsrReconstructionResult {
+  return tsrReconstructTrace(input, size, inputOrigin, coverageOrigin, secondaryOrigin, useSecondaryCache).output;
 }

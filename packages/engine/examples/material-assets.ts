@@ -6,14 +6,12 @@ import type { AssetGuid, MaterialAsset } from '@forgeax/engine/types';
 export async function loadMaterialAndWatchCatalog(
   assets: AssetRegistry,
   world: World,
-  parentGuid: AssetGuid,
   materialGuid: AssetGuid,
   textureGuid: AssetGuid,
   samplerGuid: AssetGuid,
 ) {
   const material: MaterialAsset = {
     kind: 'material',
-    parent: parentGuid,
     values: {
       baseColor: [0.2, 0.55, 0.95, 1],
       baseColorTexture: {
@@ -25,6 +23,7 @@ export async function loadMaterialAndWatchCatalog(
         },
       },
     },
+    passes: [{ name: 'forward', program: { module: 'forgeax_material::standard' } }],
   };
   void material;
 

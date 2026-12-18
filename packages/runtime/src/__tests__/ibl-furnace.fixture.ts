@@ -19,7 +19,7 @@ import {
   openReplay,
   type RecorderAttachment,
   requestReplayBackend,
-  type V7Tape,
+  type Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
@@ -320,7 +320,7 @@ export async function renderFurnace(
 }
 
 /** Reduces only the recorded shading module to single scattering. */
-function withSingleScatter(tape: V7Tape, handleId: string | undefined): V7Tape {
+function withSingleScatter(tape: Tape, handleId: string | undefined): Tape {
   let patched = 0;
   const bootstrap = tape.bootstrap.map((resource) => {
     const create = resource.create;
@@ -332,7 +332,7 @@ function withSingleScatter(tape: V7Tape, handleId: string | undefined): V7Tape {
     return { ...resource, create: { ...create, wgslCode } };
   });
   if (patched !== 1) throw new Error(`expected one recorded shading module, patched ${patched}`);
-  return { ...tape, bootstrap } as V7Tape;
+  return { ...tape, bootstrap } as Tape;
 }
 
 /**
@@ -385,7 +385,7 @@ export async function replayFurnace(
     );
     const readWork = skyboxWork ?? target;
     const readColor = readWork.attachments?.colorViewHandleIds[0] ?? color;
-    const read = async (source: V7Tape) => {
+    const read = async (source: Tape) => {
       const device = (await requestReplayBackend(source, navigator.gpu)).unwrap();
       const replay = (await openReplay(source, device)).unwrap();
       try {

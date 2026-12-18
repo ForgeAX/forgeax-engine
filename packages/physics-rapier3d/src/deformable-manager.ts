@@ -94,6 +94,10 @@ interface ResolvedConfig {
   readonly collisionGroups: number;
   readonly solverGroups: number;
   readonly tensionOnly: boolean;
+  readonly oriented: boolean;
+  readonly surfaceRadius: number | undefined;
+  readonly contactSkin: number | undefined;
+  readonly additionalIterations: number | undefined;
   readonly volumePreservation: boolean;
   readonly cellModel: 'volume' | 'corotational' | 'neohookean';
   readonly solver: 'constraints' | 'fem';
@@ -458,6 +462,60 @@ const SHEAR_EDGE_RATIO = 1.2;
 /** Shear spring frequency as a fraction of the thread (stretch) spring's. */
 const SHEAR_SOFTNESS = 0.3;
 
+function clothSpringSets(
+  asset: ClothAsset | undefined,
+  topology: Uint32Array,
+  rest: Float32Array,
+  config: ResolvedConfig,
+): {
+  edges?: Uint32Array;
+  bendEdges?: Uint32Array;
+  softEdgeCount?: number;
+  softEdgeSoftness?: { naturalFrequency: number; dampingRatio: number };
+} {
+  if (!asset) return {};
+  const edges = asset.edges && asset.edges.length >= 2 ? Uint32Array.from(asset.edges) : undefined;
+  // Bend springs join the far corners of neighbouring triangles; without a bend material they
+  // would only act as stiff in-plane struts. A tension-only cloth keeps them.
+  const bendEdges =
+    asset.bendEdges && asset.bendEdges.length >= 2
+      ? Uint32Array.from(asset.bendEdges)
+      : config.material.bendSoftness !== undefined || config.tensionOnly
+        ? deriveTrimeshBendEdges(topology)
+        : undefined;
+  const weave = !edges && !config.tensionOnly ? deriveWeaveEdges(topology, rest) : undefined;
+  if (weave)
+    return {
+      edges: weave.edges,
+      ...(bendEdges ? { bendEdges } : {}),
+      softEdgeCount: weave.shearCount,
+      softEdgeSoftness: {
+        naturalFrequency: config.naturalFrequency * SHEAR_SOFTNESS,
+        dampingRatio: config.dampingRatio,
+      },
+    };
+  return {
+    ...(edges ? { edges } : {}),
+    ...(bendEdges ? { bendEdges } : {}),
+  };
+}
+
+function clothSurfaceOverrides(config: ResolvedConfig): {
+  oriented?: false;
+  surfaceRadius?: number;
+  contactSkin?: number;
+  additionalIterations?: number;
+} {
+  return {
+    ...(config.oriented === false ? { oriented: false } : {}),
+    ...(config.surfaceRadius !== undefined ? { surfaceRadius: config.surfaceRadius } : {}),
+    ...(config.contactSkin !== undefined ? { contactSkin: config.contactSkin } : {}),
+    ...(config.additionalIterations !== undefined
+      ? { additionalIterations: config.additionalIterations }
+      : {}),
+  };
+}
+
 function resolveClothConfig(
   physics: ClothPhysics | undefined,
   inst: DeformableData,
@@ -492,6 +550,10 @@ function resolveClothConfig(
   const restitution = physics?.restitution ?? 0.02;
   const selfContacts = physics?.selfContacts ?? false;
   const tensionOnly = physics?.tensionOnly ?? preset.tensionOnly;
+  const oriented = physics?.oriented !== false;
+  const surfaceRadius = physics?.surfaceRadius;
+  const contactSkin = physics?.contactSkin;
+  const additionalIterations = physics?.additionalIterations;
   const material: SoftBodyMaterialDesc = {
     edgeSoftness: stretch,
     ...(bend ? { bendSoftness: bend } : {}),
@@ -509,6 +571,10 @@ function resolveClothConfig(
     inst.collisionGroups >>> 0,
     inst.solverGroups >>> 0,
     tensionOnly,
+    oriented,
+    surfaceRadius,
+    contactSkin,
+    additionalIterations,
   ]);
   const materialKey = JSON.stringify(material);
   return {
@@ -528,6 +594,10 @@ function resolveClothConfig(
     collisionGroups: inst.collisionGroups >>> 0,
     solverGroups: inst.solverGroups >>> 0,
     tensionOnly,
+    oriented,
+    surfaceRadius,
+    contactSkin,
+    additionalIterations,
     volumePreservation: false,
     cellModel: 'volume',
     solver: 'constraints',
@@ -630,6 +700,10 @@ function resolveFleshConfig(
     collisionGroups: inst.collisionGroups >>> 0,
     solverGroups: inst.solverGroups >>> 0,
     tensionOnly: false,
+    oriented: true,
+    surfaceRadius: undefined,
+    contactSkin: undefined,
+    additionalIterations: undefined,
     volumePreservation,
     cellModel,
     solver,
@@ -1342,33 +1416,14 @@ export class DeformableManager {
     transformPoints(this.tempMatrix, rest, worldScratch);
     const pinnedNodes = def.useAssetPins ? [...(asset.pinnedNodes ?? [])] : [];
 
-    // Bend springs join the far corners of neighbouring triangles; without a bend material they
-    // would only act as stiff in-plane struts.
-    // A tension-only cloth keeps them: they go slack with the rest and only limit its reach.
-    const bendEdges =
-      kind === 'cloth' && (config.material.bendSoftness !== undefined || config.tensionOnly)
-        ? deriveTrimeshBendEdges(topology)
-        : undefined;
-    // The weave is the default fabric model; a tension-only cloth uses one spring for every edge.
-    const weave =
-      kind === 'cloth' && !config.tensionOnly ? deriveWeaveEdges(topology, rest) : undefined;
-
+    const clothAsset = kind === 'cloth' ? (asset as ClothAsset) : undefined;
     const created =
       kind === 'cloth'
         ? this.host.createTrimeshSoftBody({
             vertices: worldScratch,
             indices: topology,
-            ...(bendEdges ? { bendEdges } : {}),
-            ...(weave
-              ? {
-                  edges: weave.edges,
-                  softEdgeCount: weave.shearCount,
-                  softEdgeSoftness: {
-                    naturalFrequency: config.naturalFrequency * SHEAR_SOFTNESS,
-                    dampingRatio: config.dampingRatio,
-                  },
-                }
-              : {}),
+            ...clothSurfaceOverrides(config),
+            ...clothSpringSets(clothAsset, topology, rest, config),
             naturalFrequency: config.naturalFrequency,
             dampingRatio: config.dampingRatio,
             particleMass: config.particleMass,
@@ -1549,6 +1604,25 @@ export class DeformableManager {
       );
     }
     return ok(pickBySphere(positions, count, soft, query.origin, query.radius, excludePinned));
+  }
+
+  setMaterial(entity: number, material: SoftBodyMaterialDesc): SoftBodyVoidResult {
+    const rec = this.requireRecord(entity);
+    if (!rec.ok) return rec;
+    const res = this.host.setSoftBodyMaterial(rec.value.body, material);
+    if (!res.ok) return res;
+    const merged: SoftBodyMaterialDesc = {
+      ...rec.value.config.material,
+      ...material,
+    };
+    rec.value.config = {
+      ...rec.value.config,
+      material: merged,
+      materialKey: JSON.stringify(merged),
+      naturalFrequency: merged.edgeSoftness?.naturalFrequency ?? rec.value.config.naturalFrequency,
+      dampingRatio: merged.edgeSoftness?.dampingRatio ?? rec.value.config.dampingRatio,
+    };
+    return res;
   }
 
   setKinematicTargets(entity: number, desc: SoftBodyKinematicTargetsInput): SoftBodyVoidResult {

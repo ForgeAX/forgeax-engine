@@ -1,3 +1,4 @@
+import type { RenderPublication } from '@forgeax/engine-runtime';
 // Real WebGPU GPU viewport-hit proxy pass for split Render Worker KernelRenderHost.
 // Warms up a lightweight `viewport-hit-proxy` render pipeline on the Render Worker's
 // GPUDevice, renders 1-indexed entity IDs into an `r32uint` target inside a
@@ -7,7 +8,6 @@
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
 import { mat4 } from '@forgeax/engine-math';
 import type { ViewportHitRequest, ViewportHitResult } from '@forgeax/engine-render';
-import type { RenderPublication } from '@forgeax/engine-render/internal';
 import type { MeshAsset } from '@forgeax/engine-types';
 
 type RenderPublicationMetadata = RenderPublication['metadata'];
@@ -388,16 +388,41 @@ export function createWorkerGpuViewportHitController(
       }
       if (disposed || signal?.aborted) return { kind: 'stale', reason: 'cancelled' };
       const snapshot = getSnapshot();
+      if (
+        request.deviceGeneration !== undefined &&
+        snapshot.deviceGeneration !== request.deviceGeneration
+      ) {
+        return { kind: 'stale', reason: 'device-generation' };
+      }
       const cam = snapshot.metadata?.cameras[0];
       const width = Math.max(1, Math.round(request.width));
       const height = Math.max(1, Math.round(request.height));
       if (cam === undefined) return { kind: 'unavailable', reason: 'no-ready-frame' };
+      if (
+        !Number.isFinite(request.x) ||
+        !Number.isFinite(request.y) ||
+        request.x < 0 ||
+        request.y < 0 ||
+        request.x >= width ||
+        request.y >= height
+      ) {
+        return {
+          kind: 'miss',
+          entity: null,
+          frameId: snapshot.frameId,
+          publicationRevision: snapshot.publicationRevision,
+        };
+      }
       const viewProj = buildCameraViewProj(cam, width, height);
       if (viewProj === undefined) return { kind: 'unavailable', reason: 'view-coverage' };
-      const px = Math.min(width - 1, Math.max(0, Math.floor(request.x)));
-      const py = Math.min(height - 1, Math.max(0, Math.floor(request.y)));
+      const px = Math.floor(request.x);
+      const py = Math.floor(request.y);
       const hitIndex = await encodeAndReadback(pipeline, viewProj, snapshot, width, height, px, py);
       if (disposed || signal?.aborted) return { kind: 'stale', reason: 'cancelled' };
+      const afterReadback = getSnapshot();
+      if (afterReadback.deviceGeneration !== snapshot.deviceGeneration) {
+        return { kind: 'stale', reason: 'device-generation' };
+      }
       if (hitIndex === 0) {
         return {
           kind: 'miss',

@@ -1,3 +1,4 @@
+import type { TsrCiLaneRecord } from '@forgeax/engine-rhi-debug';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import type { RhiDevice } from './test-rhi-types.fixture';
@@ -690,6 +691,112 @@ export function registerTsrFeedbackCases(
           .filter((_, i) => i % 4 === 0)
           .every((v) => v <= REJECTED_VALIDITY),
       ).toBe(true);
+    } finally {
+      rig.dispose();
+    }
+  });
+}
+
+const coreDegradationLedger: TsrCiLaneRecord[] = [];
+
+export function getTsrCoreDegradationLedger(): readonly TsrCiLaneRecord[] {
+  return coreDegradationLedger;
+}
+
+export function registerTsrCoreDegradationCases(
+  backend: Pick<typeof webgpu, 'rhi' | 'createShaderModuleImmediate' | 'disposeDevice'> = webgpu,
+  execution: 'compute' | 'raster' = 'compute',
+  coreProfile = false,
+) {
+  const { rhi, createShaderModuleImmediate } = backend;
+  let device: RhiDevice;
+  beforeAll(async () => {
+    device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+  });
+  afterAll(() => {
+    if (device !== undefined) backend.disposeDevice(device);
+  });
+  const tsrFeedback = (...args: Parameters<typeof createFeedback>) =>
+    createFeedback(args[0], args[1], args[2], args[3], args[4], execution, args[6]);
+
+  it(`[core-${execution}] detects motion velocity sign degradation and preserves true moving edge`, async () => {
+    const normal = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d), 8, 8);
+    const wrong = tsrFeedback(
+      device,
+      (d) =>
+        createShaderModuleImmediate(device, {
+          ...d,
+          code: d.code.replaceAll(
+            'let previousUv = uv - motionUv;',
+            'let previousUv = uv + motionUv;',
+          ),
+        }),
+      8,
+      8,
+    );
+    const pattern = (shift: number) =>
+      Array.from({ length: 8 }, (_, i) => {
+        const v = (i - shift + 80) % 8 < 3 ? 1 : 0;
+        return [v, v, v, 1];
+      }).flat();
+    try {
+      for (let i = 0; i < 24; i++) {
+        normal.draw(pattern(0));
+        wrong.draw(pattern(0));
+      }
+      const input = pattern(1);
+      const a = await normal.read(normal.draw(input, { motion: 1 / 8 }).color);
+      const b = await wrong.read(wrong.draw(input, { motion: 1 / 8 }).color);
+      const error = (values: number[]) =>
+        values.reduce((sum, v, i) => sum + (i % 4 === 3 ? 0 : Math.abs(v - (input[i] ?? 0))), 0) /
+        24;
+      expect(error(a)).toBeLessThan(0.01);
+      expect(error(b)).toBeGreaterThan(0.02);
+      coreDegradationLedger.push({
+        id: `tsr-core-motion-sign-${execution}`,
+        execution,
+        required: true,
+        status: 'executed',
+        antialiasMode: 'tsr',
+        expectedFrames: 25,
+        completedFrames: 25,
+        reason: `Executed ${execution} motion-sign & degradation falsifier (coreProfile=${coreProfile})`,
+      });
+    } finally {
+      normal.dispose();
+      wrong.dispose();
+    }
+  });
+
+  it(`[core-${execution}] clamps disoccluded history and bounds pixel-animation reactivity without losing stability`, async () => {
+    const rig = tsrFeedback(device, (d) => createShaderModuleImmediate(device, d), 8, 16);
+    const bright = Array.from({ length: 8 }, () => [3, 3, 3, 1]).flat();
+    const dark = Array.from({ length: 8 }, () => [0.05, 0.05, 0.05, 1]).flat();
+    try {
+      for (let i = 0; i < 16; i++) rig.draw(bright);
+      // Sudden shading/disocclusion step to dark must reject stale bright radiance
+      const stepFrame = rig.draw(dark, { reactive: 0.85 });
+      const stepColor = await rig.read(stepFrame.color);
+      const meanR = stepColor.filter((_, idx) => idx % 4 === 0).reduce((a, b) => a + b, 0) / 16;
+      expect(meanR).toBeLessThan(0.15);
+      // Pixel animation (0.85 < 1.0) still retains bounded anti-aliasing validity (> 1/16 single-frame weight)
+      let animFrame = stepFrame;
+      for (let i = 0; i < 6; i++) animFrame = rig.draw(dark, { reactive: 0.85 });
+      const animValidity = (await rig.read(animFrame.metadata, 1)).filter(
+        (_, idx) => idx % 4 === 0,
+      );
+      expect(Math.max(...animValidity)).toBeGreaterThan(0.12);
+      expect(Math.max(...animValidity)).toBeLessThan(0.45);
+      coreDegradationLedger.push({
+        id: `tsr-core-disocclusion-pixel-anim-${execution}`,
+        execution,
+        required: true,
+        status: 'executed',
+        antialiasMode: 'tsr',
+        expectedFrames: 23,
+        completedFrames: 23,
+        reason: `Executed ${execution} 50%-scale disocclusion & pixel-animation clamp witness`,
+      });
     } finally {
       rig.dispose();
     }

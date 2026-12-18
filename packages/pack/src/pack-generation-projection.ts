@@ -65,18 +65,9 @@ for (const [entry, names] of Object.entries({
     'ChildOf',
     'Children',
     'Mobility',
-    'Timer',
-    'TimerClock',
-    'TimerFinish',
-    'TimerMode',
-    'Tween',
-    'TweenEase',
-    'TweenMode',
     'WaterZoneInstance',
     'WaterBodyInstance',
     'WaterTerrainProvider',
-    // Pure placement math for an authored camera pose.
-    'orbitPosition',
   ]),
   terrain: new Set(['Terrain']),
   water: new Set([
@@ -89,7 +80,6 @@ for (const [entry, names] of Object.entries({
   ]),
   physics: new Set([
     'CharacterController',
-    'CharacterMotor',
     'Collider',
     'ColliderShapeValue',
     'RigidBody',

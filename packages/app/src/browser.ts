@@ -406,7 +406,7 @@ async function selectBrowserExecution(
 }
 
 // Browser host capabilities share the browser entry without loading local rendering.
-export { assembleAssetRuntime } from './asset-runtime-catalog';
+export { assembleAssetRuntime } from './asset-runtime-core';
 export { EngineConfigurationError, withEngineSettings } from './configuration';
 export { createRendererInspectionError } from './errors';
 export { activateExecutionRoot } from './execution/project-root';

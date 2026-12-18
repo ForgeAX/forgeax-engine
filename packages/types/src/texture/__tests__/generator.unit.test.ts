@@ -79,7 +79,7 @@ it('admits normal-roughness mip filtering only for generated linear RGBA8 output
     expect(validateTextureGenerator(withFilter(patch)).ok).toBe(false);
 });
 
-it('admits compute volume generation only for a single published 3D R8 target', () => {
+it('admits compute volume generation only for a single published 3D R8 or RGBA8 target', () => {
   const volume = {
     shape: { viewDimension: '3d', extent: { width: 7, height: 5, depth: 3 } },
     format: 'r8unorm',
@@ -94,7 +94,15 @@ it('admits compute volume generation only for a single published 3D R8 target', 
   };
   const source = { ...recipe(), outputs: { color: volume }, transient: {}, passes: [pass] };
   expect(validateTextureGenerator(source).ok).toBe(true);
-  for (const color of [output, { ...volume, format: 'rgba8unorm' }]) {
+  expect(
+    validateTextureGenerator({ ...source, outputs: { color: { ...volume, format: 'rgba8unorm' } } })
+      .ok,
+  ).toBe(true);
+  for (const color of [
+    output,
+    { ...volume, format: 'rgba16float' },
+    { ...volume, format: 'rgba8unorm-srgb', colorSpace: 'srgb' },
+  ]) {
     expect(validateTextureGenerator({ ...source, outputs: { color } }).ok).toBe(false);
   }
   expect(

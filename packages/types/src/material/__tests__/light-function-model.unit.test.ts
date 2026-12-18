@@ -3,10 +3,9 @@ import type { AssetGuid } from '../../index.js';
 import {
   assertMaterialAsset,
   isMaterialRootDomain,
-  MATERIAL_CHILD_FORBIDDEN_FIELDS,
   type MaterialAsset,
-  MaterialChildContractError,
   MaterialLightFunctionContractError,
+  MaterialParentUnsupportedError,
   type MaterialPass,
   type MaterialRootAsset,
 } from '../asset.js';
@@ -106,7 +105,7 @@ describe('Light Function material model contracts', () => {
     expect(isMaterialLightFunctionDeclaration('demo::lf_clouds')).toBe(false);
   });
 
-  it('admits a root Light Function material and allows child MIC value overrides only', () => {
+  it('admits an explicit flat Light Function material and preserves authored values', () => {
     const root: MaterialRootAsset = {
       kind: 'material',
       domain: 'light-function',
@@ -117,14 +116,13 @@ describe('Light Function material model contracts', () => {
       ],
       values: { intensity: 0.8 },
     };
-    const child: MaterialAsset = {
-      kind: 'material',
-      parent: 'root-lf' as unknown as AssetGuid,
+    const variant: MaterialAsset = {
+      ...root,
       values: { intensity: 1.5, tint: [1, 0.5, 0.2] },
     };
 
     expect(() => assertMaterialAsset(root, 'root-lf')).not.toThrow();
-    expect(() => assertMaterialAsset(child, 'child-lf')).not.toThrow();
+    expect(() => assertMaterialAsset(variant, 'variant-lf')).not.toThrow();
 
     const resolvedRoot = resolveMaterialAsset('root-lf', { 'root-lf': root });
     expect(resolvedRoot.ok).toBe(true);
@@ -134,15 +132,14 @@ describe('Light Function material model contracts', () => {
       expect(resolvedRoot.value.asset.values).toEqual({ intensity: 0.8 });
     }
 
-    const resolvedChild = resolveMaterialAsset('child-lf', {
-      'root-lf': root,
-      'child-lf': child,
+    const resolvedVariant = resolveMaterialAsset('variant-lf', {
+      'variant-lf': variant,
     });
-    expect(resolvedChild.ok).toBe(true);
-    if (resolvedChild.ok) {
-      expect(resolvedChild.value.asset.domain).toBe('light-function');
-      expect(resolvedChild.value.asset.lightFunction).toEqual({ module: 'demo::lf_flicker' });
-      expect(resolvedChild.value.asset.values).toEqual({
+    expect(resolvedVariant.ok).toBe(true);
+    if (resolvedVariant.ok) {
+      expect(resolvedVariant.value.asset.domain).toBe('light-function');
+      expect(resolvedVariant.value.asset.lightFunction).toEqual({ module: 'demo::lf_flicker' });
+      expect(resolvedVariant.value.asset.values).toEqual({
         intensity: 1.5,
         tint: [1, 0.5, 0.2],
       });
@@ -232,7 +229,7 @@ describe('Light Function material model contracts', () => {
     );
   });
 
-  it('rejects staticSwitches, particleInputs, and subsurfaceProfile on light-function roots and children', () => {
+  it('rejects staticSwitches, particleInputs, and subsurfaceProfile on light-function materials', () => {
     const base = {
       kind: 'material' as const,
       domain: 'light-function' as const,
@@ -257,37 +254,6 @@ describe('Light Function material model contracts', () => {
       'lf-subsurface-profile',
       'invalid-declaration',
     );
-
-    for (const [label, extra] of [
-      ['staticSwitches', { staticSwitches: { alphaClipping: true } }],
-      [
-        'particleInputs',
-        { particleInputs: [{ name: 'life', type: 'f32', visibility: 'fragment', lane: 0 }] },
-      ],
-      ['subsurfaceProfile', { subsurfaceProfile: 'skin-profile' }],
-    ] as const) {
-      const child = {
-        kind: 'material' as const,
-        parent: 'root-lf' as unknown as AssetGuid,
-        ...extra,
-      };
-      expect(
-        resolveMaterialAsset(`child-${label}`, {
-          'root-lf': base,
-          [`child-${label}`]: child as MaterialAsset,
-        }),
-      ).toMatchObject({
-        ok: false,
-        error: {
-          code: 'material-light-function-contract-invalid',
-          detail: {
-            material: `child-${label}`,
-            reason: 'invalid-declaration',
-            action: 'repair-light-function-contract',
-          },
-        },
-      });
-    }
   });
 
   it('allows only cooked LightFunctionBake passes and rejects authored passes', () => {
@@ -363,52 +329,47 @@ describe('Light Function material model contracts', () => {
     expectLightFunctionError({ ...base, passes: [] }, 'lf-empty-passes', 'invalid-declaration');
   });
 
-  it('forbids structural lightFunction and domain overrides on MaterialChildAsset', () => {
-    expect(MATERIAL_CHILD_FORBIDDEN_FIELDS).toContain('domain');
-    expect(MATERIAL_CHILD_FORBIDDEN_FIELDS).toContain('lightFunction');
+  it('rejects legacy parent-bearing Light Function material data explicitly', () => {
     const root: MaterialRootAsset = {
       kind: 'material',
       domain: 'light-function',
       lightFunction: { module: 'demo::lf_base' },
     };
-    const invalidChild = {
+    const legacyChild = {
       kind: 'material' as const,
       parent: 'root-lf' as unknown as AssetGuid,
-      domain: 'light-function' as const,
-      lightFunction: { module: 'demo::lf_override' },
+      values: { intensity: 1.5 },
     };
 
     try {
-      assertMaterialAsset(invalidChild, 'child-lf');
-      throw new Error('expected child structural override failure');
+      assertMaterialAsset(legacyChild, 'child-lf');
+      throw new Error('expected legacy parent failure');
     } catch (error) {
-      expect(error).toBeInstanceOf(MaterialChildContractError);
+      expect(error).toBeInstanceOf(MaterialParentUnsupportedError);
       expect(error).toMatchObject({
-        code: 'material-child-contract-invalid',
+        code: 'material-parent-unsupported',
         detail: {
-          code: 'material-child-contract-invalid',
+          code: 'material-parent-unsupported',
           material: 'child-lf',
           parent: 'root-lf',
-          forbidden: ['domain', 'lightFunction'],
-          action: 'remove-forbidden-fields',
+          action: 'inline-material',
         },
       });
     }
 
     const resolved = resolveMaterialAsset('child-lf', {
       'root-lf': root,
-      'child-lf': invalidChild as unknown as MaterialAsset,
+      'child-lf': legacyChild as unknown as MaterialAsset,
     });
     expect(resolved).toMatchObject({
       ok: false,
       error: {
-        code: 'material-child-contract-invalid',
+        code: 'material-parent-unsupported',
         detail: {
-          code: 'material-child-contract-invalid',
+          code: 'material-parent-unsupported',
           material: 'child-lf',
           parent: 'root-lf',
-          forbidden: ['domain', 'lightFunction'],
-          action: 'remove-forbidden-fields',
+          action: 'inline-material',
         },
       },
     });

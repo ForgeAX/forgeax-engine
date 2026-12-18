@@ -51,6 +51,7 @@ const DEFAULT_WIDTH = 1280;
 const DEFAULT_HEIGHT = 720;
 // Cold shader initialization shares the GPU with already running targets.
 const DEFAULT_READY_TIMEOUT_MS = 120_000;
+const DEFAULT_CAPTURE_TIMEOUT_MS = 60_000;
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 
 function deferred<T>() {
@@ -1205,7 +1206,11 @@ export function createDevKitWorkspaceProvider(
           id,
           operation,
           signal,
-          operation === 'openPreview' ? readyTimeoutMs : undefined,
+          operation === 'openPreview'
+            ? readyTimeoutMs
+            : operation === 'capture'
+              ? (options.readyTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS)
+              : undefined,
           destTarget,
           destination.previewOwner,
         );

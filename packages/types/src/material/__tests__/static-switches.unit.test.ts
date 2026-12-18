@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import type { AssetGuid } from '../../index.js';
 import {
   assertMaterialAsset,
   type MaterialAsset,
@@ -9,8 +8,6 @@ import { resolveMaterialAsset } from '../resolve.js';
 import { deriveStandardLayerPlan } from '../standard-layer-plan.js';
 import { isMaterialStaticSwitches, selectMaterialStaticContract } from '../static-switches.js';
 
-const rootId = '00000000-0000-0000-0000-000000000000';
-const parent = new Uint8Array(16) as AssetGuid;
 const root: MaterialAsset = {
   kind: 'material',
   passes: [{ name: 'forward', program: { module: 'forgeax_material::standard' } }],
@@ -89,14 +86,13 @@ describe('material static switches', () => {
     expect(selectMaterialStaticContract(custom).parameters).toEqual(parameters);
   });
 
-  it('inherits and overrides choices without changing the parent author contract', () => {
-    const child: MaterialAsset = {
-      kind: 'material',
-      parent,
+  it('composes static switch overrides explicitly in TypeScript without mutating base material', () => {
+    const composed: MaterialAsset = {
+      ...root,
       staticSwitches: { clearcoat: false, textures: false },
     };
-    assertMaterialAsset(child);
-    const resolved = resolveMaterialAsset('child', { [rootId]: root, child }).unwrap().asset;
+    assertMaterialAsset(composed);
+    const resolved = resolveMaterialAsset('composed', { composed }).unwrap().asset;
     expect(resolved.staticSwitches).toEqual({ clearcoat: false, textures: false });
     const selected = selectMaterialStaticContract(resolved);
     expect(selected.parameters?.map((p) => p.name)).toEqual(['baseColor']);
@@ -153,10 +149,10 @@ describe('material static switches', () => {
   });
 });
 
-it('allows a child to re-enable a disabled parent feature without losing its declarations', () => {
+it('re-enables a disabled feature via explicit TypeScript composition without losing declarations', () => {
   const disabledRoot = { ...root, staticSwitches: { clearcoat: false } };
-  const child: MaterialAsset = { kind: 'material', parent, staticSwitches: { clearcoat: true } };
-  const resolved = resolveMaterialAsset('child', { [rootId]: disabledRoot, child }).unwrap().asset;
+  const composed: MaterialAsset = { ...disabledRoot, staticSwitches: { clearcoat: true } };
+  const resolved = resolveMaterialAsset('composed', { composed }).unwrap().asset;
   const selected = selectMaterialStaticContract(resolved);
   expect(selected.parameters?.map((parameter) => parameter.name)).toContain('clearcoat');
   expect(selected.values?.clearcoatTexture).toBe('coat-map');

@@ -460,12 +460,10 @@ The plugin builds a `reverseDeps: Map<moduleId, Set<rootEntryId>>` during `trans
 - Bevy `pbr.wgsl` exemplar — <https://github.com/bevyengine/bevy/blob/main/crates/bevy_pbr/src/render/pbr.wgsl>
 - naga upstream (v30) — <https://github.com/gfx-rs/wgpu/tree/trunk/naga>
 
-**Closed-loop decisions:**
+**Design invariants:**
 
-- plan-strategy §S-5 / §S-7 / §S-9 — `feat-20260508-shader-pipeline-mvp/plan-strategy.md`
-- M2/M3/M4 decisions — `feat-20260512-naga-oil-composition-hmr/plan-decisions.md` — D-04 / D-05 / D-07 / D-08 / D-11 / D-12 (moduleId convention + error taxonomy + anonymous-entry placeholder + offset passthrough)
-- charter proposition 3 (machine-readable > prose) + AC-15 (no `err.message.match()`) — AI-first contract
-- AGENTS.md §Error model — family-level `ShaderErrorCode` + `ShaderErrorDetail` row (T-22 anchored).
+- `moduleId` conventions, closed error taxonomy, anonymous-entry placeholder handling, and source-offset passthrough are enforced by this package's unit tests and schemas.
+- Machine-readable structured errors (`ShaderErrorCode` + `ShaderErrorDetail`) are required; consumers must not match error prose strings (`err.message.match()`).
 
 ## Program compilation lifetime
 

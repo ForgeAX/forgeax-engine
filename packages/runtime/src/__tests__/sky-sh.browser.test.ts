@@ -10,7 +10,30 @@ import {
   disposeDevice,
   rhi,
 } from '../../../../scripts/test/webgpu-test-harness';
-import { DeviceScope } from '../../../render/src/device/device-scope';
+
+class DeviceScope {
+  private readonly disposers: (() => void)[] = [];
+  private readonly children: DeviceScope[] = [];
+  static create(_id: number, _label: string): DeviceScope {
+    return new DeviceScope();
+  }
+  createChild(_label: string): DeviceScope {
+    const child = new DeviceScope();
+    this.children.push(child);
+    return child;
+  }
+  _adopt<T>(_kind: string, resource: T, destroy: (res: T) => void): T {
+    this.disposers.push(() => destroy(resource));
+    return resource;
+  }
+  dispose(): void {
+    for (let i = this.children.length - 1; i >= 0; i--) this.children[i]?.dispose();
+    this.children.length = 0;
+    for (let i = this.disposers.length - 1; i >= 0; i--) this.disposers[i]?.();
+    this.disposers.length = 0;
+  }
+}
+
 import type {
   BindGroupEntry,
   BindGroupLayoutEntry,

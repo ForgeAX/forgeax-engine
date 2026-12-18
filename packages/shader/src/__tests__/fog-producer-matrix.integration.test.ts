@@ -7,7 +7,6 @@ import { describe, expect, it } from 'vitest';
 const TRANSLUCENT_WRITERS = [
   'default-standard-pbr.wgsl',
   'unlit.wgsl',
-  'sprite.wgsl',
   'msdf-text.wgsl',
   'points-lines.wgsl',
 ] as const;

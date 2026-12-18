@@ -2,6 +2,7 @@ import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { AssetGuid } from '@forgeax/engine-pack';
 import type { Renderer, RenderFeature, RenderFeatureWork } from '@forgeax/engine-render';
 import { MeshFilter } from '@forgeax/engine-render';
+import { PARTICLE_MESH_VERTEX_BUFFER } from '@forgeax/engine-render-kernel';
 import {
   createMaterialProgramArtifactReceipt,
   SHADER_PROJECT_MANIFEST_VERSION,
@@ -15,7 +16,6 @@ import {
   publishShaderManifest,
 } from '@forgeax/engine-vite-plugin-shader';
 import { assert, expect, onTestFinished } from 'vitest';
-import { PARTICLE_MESH_VERTEX_BUFFER } from '../../../render/src/features/particle-mesh-layout';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { frameRequest, preparedWorld } from './render-feature-prepared-graphics.fixture';
 

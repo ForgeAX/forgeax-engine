@@ -1,16 +1,21 @@
 import {
-  type MetricSize,
   type Model,
   model,
   type OpReport,
   type Point2,
   path,
-  recipes,
   region2d,
   sel,
   textRegion,
   type Tuple3,
 } from '@forgeax/engine-modeling';
+import {
+  localGear,
+  localHexBolt,
+  localHinge,
+  localHydraulicCylinder,
+  type MetricSize,
+} from '../local-hardware.ts';
 
 /**
  * Hard-surface kit of case C-410 (sci-fi mech, high-to-low bake). Every part is described
@@ -176,14 +181,13 @@ function scaleLayer<T extends Layer>(l: T, k: number): T {
 }
 
 const snapCache = new Map<string, Uint8Array>();
-/** A hex bolt head standing on z = 0 along +Z (recipe `hexBolt`, shank sunk into the plate). */
+/** A hex bolt head standing on z = 0 along +Z (local hex bolt, shank sunk into the plate). */
 export function boltSnapshot(size: MetricSize): Uint8Array {
   const hit = snapCache.get(size);
   if (hit) return hit;
   const d = Number(size.slice(1)) / 1000;
-  const r = recipes.hexBolt({ size, length: 2 * d, segments: 24, name: 'bolt' });
-  if (!r.ok) throw new Error(`hexBolt ${size}: ${r.error.code}`);
-  const b = r.value.model;
+  const r = localHexBolt({ size, length: 2 * d, segments: 24, name: 'bolt' });
+  const b = r.model;
   check(b, b.rotate(sel.all(), 'x', 90));
   const snap = b.snapshot();
   snapCache.set(size, snap);
@@ -402,9 +406,8 @@ export function hub(target: Model, o: { radius: number; width: number; axis: 'x'
   }
   if (has(l, 'fasteners') && o.gear !== false) {
     const teeth = Math.max(16, Math.round((o.radius * 0.62 * 2) / 0.008));
-    const g = recipes.gear({ module: (o.radius * 0.62 * 2) / teeth, teeth, width: 0.018, webHoles: o.radius >= 0.12 ? 5 : 0, name: 'gear' });
-    if (!g.ok) throw new Error(`gear: ${g.error.code} ${JSON.stringify(g.error.detail)}`);
-    const gm = g.value.model;
+    const g = localGear({ module: (o.radius * 0.62 * 2) / teeth, teeth, width: 0.018, webHoles: o.radius >= 0.12 ? 5 : 0, name: 'gear' });
+    const gm = g.model;
     check(gm, gm.rotate(sel.all(), 'x', -90));
     check(gm, gm.translate(sel.all(), [0, o.width / 2 + 0.009 - 0.002, 0]));
     check(m, m.append(gm, { tag: 'gear' }));
@@ -454,17 +457,15 @@ export function strut(target: Model, o: { size: Tuple3; place: Place; material?:
   count('struts');
 }
 
-/** A hydraulic ram (recipe) between two points; high 48 segments, low 12 (silhouette kept). */
+/** A hydraulic ram between two points; high 48 segments, low 12 (silhouette kept). */
 export function ram(target: Model, o: { from: Tuple3; to: Tuple3; bore: number }, l: Level): void {
   const len = Math.hypot(o.to[0] - o.from[0], o.to[1] - o.from[1], o.to[2] - o.from[2]);
-  const probe = recipes.hydraulicCylinder({ bore: o.bore, rod: o.bore * 0.5, stroke: len * 0.45, extension: 0.5, segments: 16, name: 'ram' });
-  if (!probe.ok) throw new Error(`ram: ${probe.error.code} ${JSON.stringify(probe.error.detail)}`);
-  const pin = probe.value.dimensions.pinToPin as number;
+  const probe = localHydraulicCylinder({ bore: o.bore, rod: o.bore * 0.5, stroke: len * 0.45, extension: 0.5, segments: 16, name: 'ram' });
+  const pin = probe.dimensions.pinToPin as number;
   const stroke = (len * 0.45 * len) / pin;
-  const r = recipes.hydraulicCylinder({ bore: o.bore, rod: o.bore * 0.5, stroke, extension: 0.5, segments: l.high ? 48 : 12, name: 'ram' });
-  if (!r.ok) throw new Error(`ram: ${r.error.code}`);
-  const m = r.value.model;
-  const base = r.value.anchors.baseEye as Tuple3;
+  const r = localHydraulicCylinder({ bore: o.bore, rod: o.bore * 0.5, stroke, extension: 0.5, segments: l.high ? 48 : 12, name: 'ram' });
+  const m = r.model;
+  const base = r.anchors.baseEye as Tuple3;
   check(m, m.translate(sel.all(), [-base[0], -base[1], -base[2]]));
   const d: Tuple3 = [(o.to[0] - o.from[0]) / len, (o.to[1] - o.from[1]) / len, (o.to[2] - o.from[2]) / len];
   const tilt = Math.acos(Math.max(-1, Math.min(1, d[1]))) / DEG;
@@ -534,12 +535,11 @@ export function greebles(target: Model, o: { rect: Rect; z: number; n: number; s
       check(m, m.cylinder({ radiusTop: 0.012, radiusBottom: 0.014, height: 0.014, radialSegments: 16, center: [cx, cy, o.z + 0.007], material: 'steel', tag: `cap${i}` }));
       check(m, m.rotate(sel.tag(`cap${i}`), 'x', 90, [cx, cy, o.z + 0.007]));
     } else {
-      const h = recipes.hinge({ length: 0.05, leafWidth: 0.014, thickness: 0.002, pin: 0.004, name: 'hatch' });
-      if (!h.ok) throw new Error(`hinge ${h.error.code} ${JSON.stringify(h.error.detail)}`);
+      const h = localHinge({ length: 0.05, leafWidth: 0.014, thickness: 0.002, pin: 0.004, name: 'hatch' });
       const hatch = session();
       check(hatch, hatch.box({ size: [0.07, 0.05, 0.008], center: [0, -0.03, 0.004], material: 'accent', tag: 'hatch' }));
       check(hatch, hatch.bevel(sel.edges.dihedral('>', 60), { width: 0.002, segments: 1 }));
-      const hm = h.value.model;
+      const hm = h.model;
       check(hm, hm.rotate(sel.all(), 'z', 90));
       check(hm, hm.translate(sel.all(), [0, 0.002, 0.004]));
       check(hatch, hatch.append(hm, { tag: 'hinge' }));

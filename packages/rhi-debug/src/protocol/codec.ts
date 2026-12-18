@@ -5,7 +5,6 @@ import { gzip, ungzip } from '#tape-gzip';
 import { type createRhiDebugError, debugFailure, invalidTape } from '../errors';
 import {
   type RhiCallEvent,
-  TAPE_FORMAT_VERSION,
   TAPE_MAGIC,
   type Tape,
   type TapeBlobCompression,
@@ -14,13 +13,10 @@ import {
 import { validateTape } from './validation';
 
 const MAGIC_BYTES = new TextEncoder().encode(TAPE_MAGIC);
-/** Fixed container preamble: magic, version, index length, payload length. */
-export const TAPE_PREAMBLE_BYTES = MAGIC_BYTES.byteLength + 12;
+/** Fixed container preamble: magic, index length, payload length. */
+export const TAPE_PREAMBLE_BYTES = MAGIC_BYTES.byteLength + 8;
 
 type TapeInvalid = ReturnType<typeof createRhiDebugError<'tape-invalid'>>;
-type TapeDecodeError =
-  | TapeInvalid
-  | ReturnType<typeof createRhiDebugError<'tape-version-unsupported'>>;
 
 /** One blob-table row: where a payload lives in the container and its SHA-256. */
 export interface TapeBlobEntry {
@@ -93,9 +89,8 @@ export function encodeTapeParts(
   const head = new Uint8Array(TAPE_PREAMBLE_BYTES + jsonBytes.byteLength);
   head.set(MAGIC_BYTES, 0);
   const view = new DataView(head.buffer);
-  view.setUint32(MAGIC_BYTES.byteLength, TAPE_FORMAT_VERSION, true);
-  view.setUint32(MAGIC_BYTES.byteLength + 4, jsonBytes.byteLength, true);
-  view.setUint32(MAGIC_BYTES.byteLength + 8, offset, true);
+  view.setUint32(MAGIC_BYTES.byteLength, jsonBytes.byteLength, true);
+  view.setUint32(MAGIC_BYTES.byteLength + 4, offset, true);
   head.set(jsonBytes, TAPE_PREAMBLE_BYTES);
   return ok({ parts: [head, ...payloads], byteLength: head.byteLength + offset });
 }
@@ -160,7 +155,7 @@ export function* sliceParts(
 /** Reads the preamble and returns where the index ends and how long the container is. */
 export function readTapePreamble(
   preamble: Uint8Array,
-): Result<{ readonly indexEnd: number; readonly byteLength: number }, TapeDecodeError> {
+): Result<{ readonly indexEnd: number; readonly byteLength: number }, TapeInvalid> {
   if (preamble.byteLength < TAPE_PREAMBLE_BYTES)
     return debugFailure('tape-invalid', { stage: 'decode', cause: 'container is truncated' });
   for (let i = 0; i < MAGIC_BYTES.byteLength; i++) {
@@ -171,14 +166,8 @@ export function readTapePreamble(
       });
   }
   const view = new DataView(preamble.buffer, preamble.byteOffset, TAPE_PREAMBLE_BYTES);
-  const version = view.getUint32(MAGIC_BYTES.byteLength, true);
-  if (version !== TAPE_FORMAT_VERSION)
-    return debugFailure('tape-version-unsupported', {
-      foundVersion: version,
-      expectedVersion: 7,
-    });
-  const indexEnd = TAPE_PREAMBLE_BYTES + view.getUint32(MAGIC_BYTES.byteLength + 4, true);
-  const payloadLength = view.getUint32(MAGIC_BYTES.byteLength + 8, true);
+  const indexEnd = TAPE_PREAMBLE_BYTES + view.getUint32(MAGIC_BYTES.byteLength, true);
+  const payloadLength = view.getUint32(MAGIC_BYTES.byteLength + 4, true);
   return ok({ indexEnd, byteLength: indexEnd + payloadLength });
 }
 
@@ -189,7 +178,7 @@ export function readTapePreamble(
 export function decodeTapeContainerIndex(
   prefix: Uint8Array,
   byteLength: number,
-): Result<TapeContainerIndex, TapeDecodeError> {
+): Result<TapeContainerIndex, TapeInvalid> {
   const preamble = readTapePreamble(prefix);
   if (!preamble.ok) return preamble;
   const { indexEnd } = preamble.value;
@@ -205,11 +194,12 @@ export function decodeTapeContainerIndex(
     return debugFailure('tape-invalid', { stage: 'decode', cause: 'canonical JSON is invalid' });
   }
   if (
-    wire?.header?.formatVersion !== TAPE_FORMAT_VERSION ||
+    wire?.header == null ||
+    typeof wire.header !== 'object' ||
     !Array.isArray(wire.events) ||
     !Array.isArray(wire.blobs)
   )
-    return invalidTape('required v7 fields are missing');
+    return invalidTape('required tape fields are missing');
   const payloadLength = byteLength - indexEnd;
   for (const blob of wire.blobs) {
     if (
@@ -235,10 +225,7 @@ export function decodeTapeContainerIndex(
   return validateTape(index);
 }
 
-export function decodeTape(bytes: Uint8Array): Result<Tape, TapeDecodeError> {
-  const legacy = decodeLegacyVersion(bytes);
-  if (legacy !== undefined)
-    return debugFailure('tape-version-unsupported', { foundVersion: legacy, expectedVersion: 7 });
+export function decodeTape(bytes: Uint8Array): Result<Tape, TapeInvalid> {
   const decoded = decodeTapeContainerIndex(bytes, bytes.byteLength);
   if (!decoded.ok) return decoded;
   const index = decoded.value;
@@ -262,18 +249,6 @@ export function decodeTape(bytes: Uint8Array): Result<Tape, TapeDecodeError> {
     blobs.push({ hash: blob.hash, bytes: raw, compression: blob.compression });
   }
   return ok({ header: index.header, bootstrap: index.bootstrap, events: index.events, blobs });
-}
-
-function decodeLegacyVersion(bytes: Uint8Array): number | undefined {
-  if (bytes.length === 0 || bytes[0] !== 123) return undefined;
-  try {
-    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { formatVersion?: unknown };
-    return typeof parsed.formatVersion === 'number' && parsed.formatVersion !== 7
-      ? parsed.formatVersion
-      : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function canonicalJson(value: unknown): string | undefined {

@@ -73,7 +73,7 @@ function main() {
   if (
     !/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') ||
     !/^[0-9a-f]{40}$/.test(head ?? '') ||
-    !/^vitest-(?:browser-shard-[0-3]|dawn-[1-4]-of-4)$/.test(name ?? '') ||
+    !/^vitest-(?:browser-shard-\d+|dawn-\d+-of-\d+)$/.test(name ?? '') ||
     !/^\d+$/.test(budget ?? '') ||
     !Number.isSafeInteger(Number(budget) * 1000) ||
     Number(budget) <= 0 ||

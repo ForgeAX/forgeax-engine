@@ -8,9 +8,9 @@ import {
   MeshRenderer,
   type RenderFeature,
   type RenderFeatureSubmission,
-  renderPublicationTransfers,
 } from '@forgeax/engine-render';
-import { renderPublicationTiming } from '@forgeax/engine-render/internal';
+import { renderPublicationTransfers } from '@forgeax/engine-runtime';
+import { renderPublicationTiming } from '@forgeax/engine-runtime/internal/publication';
 import { Transform } from '@forgeax/engine-scene';
 import { DEFAULT_UNLIT_PARAM_SCHEMA, ShaderRegistry } from '@forgeax/engine-shader';
 import { ok, ShaderSource } from '@forgeax/engine-types';
@@ -1924,7 +1924,7 @@ it('bounds one geometry observation, validates its source epoch and cancels with
   }
 });
 
-function stalledFrameFixture(frameTimeoutMs: number | null | undefined) {
+function stalledFrameFixture(frameTimeoutMs: number | null | undefined, rhiCapture = false) {
   vi.stubGlobal('Worker', CreditWorker);
   const assets = new AssetRegistry({
     shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
@@ -1940,6 +1940,7 @@ function stalledFrameFixture(frameTimeoutMs: number | null | undefined) {
       canvas,
       startupTimeoutMs: 90_000,
       ...(frameTimeoutMs === undefined ? {} : { frameTimeoutMs }),
+      ...(rhiCapture ? { diagnostics: { rhiCapture: true } } : {}),
       bootstrapUrl: '',
       workers: workerSelection({ render: true, kernels: false }),
     },
@@ -2013,6 +2014,48 @@ it('keeps the 30 s GPU completion floor under the default frame timeout and wait
   } finally {
     await bounded.source.dispose();
     await unbounded.source.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('extends the published frame watchdog across an active RHI frame capture and restores it afterward', async () => {
+  vi.useFakeTimers();
+  const f = stalledFrameFixture(undefined, true);
+  try {
+    await f.source.start(f.canvas);
+    const worker = CreditWorker.current;
+    f.publish();
+    await vi.advanceTimersByTimeAsync(10_000);
+    const pendingCapture = f.source.captureFrame();
+    const request = worker.controls.at(-1);
+    if (request?.kind !== 'capture') throw new Error('Expected capture command');
+    // Past the ordinary 30 s frame floor, an active 60 s RHI capture must not kill the Render Worker.
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(f.lost()).toEqual([]);
+    worker.emit({
+      kind: 'capture-result',
+      requestId: request.requestId,
+      result: {
+        ok: true,
+        value: {
+          kind: 'rhi-tape',
+          bytes: new Uint8Array([1, 2, 3]),
+          submittedFrame: {
+            status: 'remote-complete',
+            captureGeneration: 1,
+            receipt: { frameId: 1, deviceGeneration: 1, graphGeneration: 1 },
+          },
+        },
+      },
+    });
+    expect((await pendingCapture).ok).toBe(true);
+    // Once capture settles, a still-unretired frame resumes the 30 s watchdog.
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(f.lost()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(f.lost()).toHaveLength(1);
+  } finally {
+    await f.source.dispose();
     vi.useRealTimers();
   }
 });
@@ -2127,4 +2170,79 @@ it('projects frozen GiDiagnostics across inspect-result and configuration-result
     await source.dispose();
   }
   expect(source.readGiDiagnostics()).toBeUndefined();
+});
+
+it('grants render-preparation admission when an async scene first populates after an empty frame 1, then returns to steady framing', async () => {
+  vi.stubGlobal('Worker', CreditWorker);
+  const assets = new AssetRegistry({
+    shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
+  });
+  const world = new World({ assets });
+  const canvas = {} as OffscreenCanvas;
+  const messages: EngineToHostMessage[] = [];
+  const source = new SourceRenderWorker(
+    world,
+    assets,
+    {
+      kind: 'init',
+      canvas,
+      startupTimeoutMs: 90_000,
+      bootstrapUrl: '',
+      workers: workerSelection({ render: true, kernels: false }),
+    },
+    (message) => messages.push(message),
+  );
+  const makeFrame = (frameId: number) => ({
+    kind: 'frame' as const,
+    worldIdentity: world.identity,
+    frameId,
+    deltaSeconds: 1 / 60,
+    canvasWidth: 32,
+    canvasHeight: 32,
+    inputSample: {
+      downKeys: new Set<string>(),
+      upKeys: new Set<string>(),
+      buttons: [false, false, false] as const,
+      movementX: 0,
+      movementY: 0,
+      wheelDelta: 0,
+      focused: true,
+      pointerLocked: false,
+    },
+  });
+  await source.start(canvas);
+  try {
+    // Frame 1: empty World while async startup scene is still loading.
+    world.update(1 / 60).unwrap();
+    source.publish(makeFrame(1), 0);
+    expect(messages.filter((m) => m.kind === 'frame-admission')).toEqual([]);
+
+    // Frame 2: scene instantiates its first renderable mesh.
+    const meshHandle = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+    world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: meshHandle } },
+        { component: MeshRenderer, data: {} },
+      )
+      .unwrap();
+    world.update(1 / 60).unwrap();
+    source.publish(makeFrame(2), 1 / 60);
+    expect(messages.filter((m) => m.kind === 'frame-admission')).toEqual([
+      {
+        kind: 'frame-admission',
+        worldIdentity: world.identity,
+        frameId: 2,
+        phase: 'render-preparation',
+      },
+    ]);
+
+    // Frame 3: steady-state frame after scene population stays on the normal source deadline.
+    messages.length = 0;
+    world.update(1 / 60).unwrap();
+    source.publish(makeFrame(3), 2 / 60);
+    expect(messages.filter((m) => m.kind === 'frame-admission')).toEqual([]);
+  } finally {
+    await source.dispose();
+  }
 });

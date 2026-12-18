@@ -1,32 +1,38 @@
+// UE 5.8 UWaterBodyComponent::QueryWaterInfoClosestToWorldLocation single-pass query pipeline,
+// wired to O(1) 3.0 m 3D voxel-cached spline preparations, lazy spline-key evaluation, and precomputed flag sets.
+
 import { err, ok, type Result } from '@forgeax/engine-types';
+import { evaluateWaterSplineAtKey, type WaterSplinePoint } from './body-spline.js';
 import {
-  interpolateWaterSplineRotation,
-  resolveWaterSplinePoints,
-  type WaterSplinePoint,
-} from './body-spline.js';
-import type {
-  Vec3,
-  WaterBakedQueryGrid,
-  WaterBodySnapshot,
-  WaterError,
-  WaterOperationObserver,
-  WaterQueryField,
-  WaterQueryInput,
-  WaterQueryResult,
-  WaterTerrainQuerySample,
+  requireWaterValue,
+  type Vec3,
+  type WaterBakedQueryGrid,
+  type WaterBodyAsset,
+  type WaterBodySnapshot,
+  type WaterError,
+  type WaterQueryField,
+  WaterQueryFlags,
+  type WaterQueryInput,
+  type WaterQueryResult,
+  type WaterTerrainQuerySample,
 } from './contracts.js';
-import { WaterQueryFlags } from './contracts.js';
-import { inverseTransformPoint, transformPoint } from './mesh-transforms.js';
-import { beginWaterOperation, endWaterOperation } from './operation-observation.js';
+import { inverseTransformPoint, transformPoint, vecNormalize } from './mesh-transforms.js';
 import {
-  closingWaterSplinePoint,
-  nearestLiveWaterSplineKey,
   nearestPreparedWaterSplineKey,
+  prepareWaterQuerySpline,
   type WaterQuerySplinePreparation,
 } from './query-spline.js';
-import { requireWaterValue } from './required-value.js';
-import { finite, openRecord, positive, safeInt, vec } from './validation-schema.js';
 import {
+  finite,
+  finiteVec,
+  hasText,
+  openRecord,
+  positive,
+  safeInt,
+  vec,
+} from './validation-schema.js';
+import {
+  type CookedGerstnerWaveSet,
   evaluateGerstnerWavesCpuFull,
   evaluateGerstnerWavesCpuSimple,
   prepareWaterBodyWaves,
@@ -45,227 +51,175 @@ export type WaterQueryBodySnapshot = Pick<
   | 'exclusionVolumes'
 >;
 
-type SplineSample = {
-  readonly key: number;
-  readonly positionM: Vec3;
-  readonly tangentM: Vec3;
-  readonly up: Vec3;
-  readonly depthM: number;
-  readonly velocityMPerSec: number;
-};
-
 const FALLBACK_OCEAN_DEPTH_M = 30;
-const F = WaterQueryFlags;
+const SURFACE_COMPANION_FLAGS =
+  WaterQueryFlags.ComputeLocation |
+  WaterQueryFlags.ComputeNormal |
+  WaterQueryFlags.ComputeDepth |
+  WaterQueryFlags.ComputeImmersionDepth;
 
-const queryErr = (
+const ORDERED_QUERY_FIELDS: readonly WaterQueryField[] = [
+  'location',
+  'normal',
+  'velocity',
+  'depth',
+  'immersion',
+  'waves',
+];
+const VALID_FIELD_SETS: readonly ReadonlySet<WaterQueryField>[] = Object.freeze(
+  Array.from({ length: 64 }, (_, mask) =>
+    Object.freeze(
+      new Set<WaterQueryField>(ORDERED_QUERY_FIELDS.filter((_, bit) => (mask & (1 << bit)) !== 0)),
+    ),
+  ),
+);
+
+const PREPARED_SPLINE_CACHE = new WeakMap<WaterBodyAsset['spline'], WaterQuerySplinePreparation>();
+const PREPARED_WAVE_CACHE = new WeakMap<
+  WaterQueryBodySnapshot['dependencies'],
+  Map<string, WaterBodyWavePreparation>
+>();
+
+function getPreparedSpline(spline: WaterBodyAsset['spline']): WaterQuerySplinePreparation {
+  let prepared = PREPARED_SPLINE_CACHE.get(spline);
+  if (!prepared) {
+    prepared = prepareWaterQuerySpline(spline);
+    PREPARED_SPLINE_CACHE.set(spline, prepared);
+  }
+  return prepared;
+}
+
+function getPreparedWaves(snapshot: WaterQueryBodySnapshot): WaterBodyWavePreparation {
+  let byBodyKey = PREPARED_WAVE_CACHE.get(snapshot.dependencies);
+  if (!byBodyKey) {
+    byBodyKey = new Map();
+    PREPARED_WAVE_CACHE.set(snapshot.dependencies, byBodyKey);
+  }
+  const cacheKey = `${snapshot.asset.type}:${snapshot.asset.waveSetGuid ?? ''}`;
+  let prepared = byBodyKey.get(cacheKey);
+  if (!prepared) {
+    prepared = prepareWaterBodyWaves(snapshot);
+    byBodyKey.set(cacheKey, prepared);
+  }
+  return prepared;
+}
+
+function queryError(
   code: WaterError['code'],
   expected: string,
   hint: string,
   detail?: unknown,
-): Result<never, WaterError> =>
-  err({ code, expected, hint, ...(detail === undefined ? {} : { detail }) });
-
-function normalize(v: Vec3): Vec3 {
-  const length = Math.hypot(v[0], v[1], v[2]) || 1;
-  return [v[0] / length, v[1] / length, v[2] / length];
+): Result<never, WaterError> {
+  return err({ code, expected, hint, ...(detail === undefined ? {} : { detail }) });
 }
 
-function transformNormal(m: readonly number[], v: Vec3): Vec3 {
-  const a = requireWaterValue(m[0]),
-    b = requireWaterValue(m[4]),
-    c = requireWaterValue(m[8]),
-    d = requireWaterValue(m[1]),
-    e = requireWaterValue(m[5]),
-    f = requireWaterValue(m[9]),
-    g = requireWaterValue(m[2]),
-    h = requireWaterValue(m[6]),
-    i = requireWaterValue(m[10]);
-  const A = e * i - f * h,
-    B = f * g - d * i,
-    C = d * h - e * g;
-  const det = a * A + b * B + c * C;
-  if (Math.abs(det) < 1e-12) return normalize(v);
-  return normalize([
-    (A * v[0] + B * v[1] + C * v[2]) / det,
-    ((c * h - b * i) * v[0] + (a * i - c * g) * v[1] + (c * d - a * f) * v[2]) / det,
-    ((b * f - c * e) * v[0] + (b * g - a * h) * v[1] + (a * e - b * d) * v[2]) / det,
+function transformNormal(matrix: readonly number[], normal: Vec3): Vec3 {
+  const m00 = requireWaterValue(matrix[0]);
+  const m10 = requireWaterValue(matrix[1]);
+  const m20 = requireWaterValue(matrix[2]);
+  const m01 = requireWaterValue(matrix[4]);
+  const m11 = requireWaterValue(matrix[5]);
+  const m21 = requireWaterValue(matrix[6]);
+  const m02 = requireWaterValue(matrix[8]);
+  const m12 = requireWaterValue(matrix[9]);
+  const m22 = requireWaterValue(matrix[10]);
+  const cof0 = m11 * m22 - m12 * m21;
+  const cof1 = m12 * m20 - m10 * m22;
+  const cof2 = m10 * m21 - m11 * m20;
+  const det = m00 * cof0 + m01 * cof1 + m02 * cof2;
+  if (Math.abs(det) < 1e-12) return vecNormalize(normal);
+  return vecNormalize([
+    (cof0 * normal[0] + cof1 * normal[1] + cof2 * normal[2]) / det,
+    ((m02 * m21 - m01 * m22) * normal[0] +
+      (m00 * m22 - m02 * m20) * normal[1] +
+      (m02 * m10 - m00 * m12) * normal[2]) /
+      det,
+    ((m01 * m12 - m02 * m11) * normal[0] +
+      (m01 * m20 - m00 * m21) * normal[1] +
+      (m00 * m11 - m01 * m10) * normal[2]) /
+      det,
   ]);
 }
 
-function evaluateSegment(a: WaterSplinePoint, b: WaterSplinePoint, key: number): SplineSample {
-  const keyDelta = b.inputKey - a.inputKey;
-  const t = keyDelta > 0 ? Math.max(0, Math.min(1, (key - a.inputKey) / keyDelta)) : 0;
-  const linear = a.interpolationMode === 'linear';
-  const invDelta = 1 / Math.max(keyDelta, 1e-8);
-  const t2 = t * t,
-    t3 = t2 * t;
-  const positionM: [number, number, number] = [0, 0, 0],
-    tangentM: [number, number, number] = [0, 0, 0];
-  for (const axis of [0, 1, 2] as const) {
-    const p0 = requireWaterValue(a.positionM[axis]),
-      p1 = requireWaterValue(b.positionM[axis]);
-    if (linear) {
-      positionM[axis] = p0 + (p1 - p0) * t;
-      tangentM[axis] = (p1 - p0) * invDelta;
-    } else {
-      const m0 = requireWaterValue(a.leaveTangentM[axis]) * keyDelta,
-        m1 = requireWaterValue(b.arriveTangentM[axis]) * keyDelta;
-      positionM[axis] =
-        (2 * t3 - 3 * t2 + 1) * p0 +
-        (t3 - 2 * t2 + t) * m0 +
-        (-2 * t3 + 3 * t2) * p1 +
-        (t3 - t2) * m1;
-      tangentM[axis] =
-        ((6 * t2 - 6 * t) * p0 +
-          (3 * t2 - 4 * t + 1) * m0 +
-          (-6 * t2 + 6 * t) * p1 +
-          (3 * t2 - 2 * t) * m1) *
-        invDelta;
-    }
-  }
-  const q = interpolateWaterSplineRotation(a, b, t);
-  const up: Vec3 = q
-    ? [
-        2 * (q[0] * q[1] - q[3] * q[2]),
-        1 - 2 * (q[0] ** 2 + q[2] ** 2),
-        2 * (q[1] * q[2] + q[3] * q[0]),
-      ]
-    : normalize([
-        a.up[0] + (b.up[0] - a.up[0]) * t,
-        a.up[1] + (b.up[1] - a.up[1]) * t,
-        a.up[2] + (b.up[2] - a.up[2]) * t,
-      ]);
-  return {
-    key,
-    positionM,
-    tangentM,
-    up,
-    depthM: a.depthM + (b.depthM - a.depthM) * t,
-    velocityMPerSec: a.velocityMPerSec + (b.velocityMPerSec - a.velocityMPerSec) * t,
-  };
+function worldTangentDirection(matrix: readonly number[], localTangent: Vec3): Vec3 {
+  return vecNormalize([
+    requireWaterValue(matrix[0]) * localTangent[0] +
+      requireWaterValue(matrix[4]) * localTangent[1] +
+      requireWaterValue(matrix[8]) * localTangent[2],
+    requireWaterValue(matrix[1]) * localTangent[0] +
+      requireWaterValue(matrix[5]) * localTangent[1] +
+      requireWaterValue(matrix[9]) * localTangent[2],
+    requireWaterValue(matrix[2]) * localTangent[0] +
+      requireWaterValue(matrix[6]) * localTangent[1] +
+      requireWaterValue(matrix[10]) * localTangent[2],
+  ]);
 }
 
-function splineAtKey(
+function nearestSplineKeyForSnapshot(
   snapshot: WaterQueryBodySnapshot,
-  key: number,
-  points: readonly WaterSplinePoint[],
-): SplineSample | undefined {
-  if (points.length === 0) return undefined;
-  const first = requireWaterValue(points[0]);
-  const last = requireWaterValue(points.at(-1));
-  const step = points.length > 1 ? requireWaterValue(points[1]).inputKey - first.inputKey || 1 : 0;
-  const maxKey = last.inputKey + (snapshot.asset.spline.closed && points.length > 1 ? step : 0);
-  if (key < first.inputKey || key > maxKey) return undefined;
-  if (points.length === 1)
-    return {
-      key,
-      positionM: first.positionM,
-      tangentM: first.leaveTangentM,
-      up: first.up,
-      depthM: first.depthM,
-      velocityMPerSec: first.velocityMPerSec,
-    };
-  if (snapshot.asset.spline.closed && key >= last.inputKey)
-    return evaluateSegment(
-      last,
-      closingWaterSplinePoint(points, step),
-      Math.min(key, last.inputKey + step),
-    );
-  if (key === first.inputKey) return evaluateSegment(first, requireWaterValue(points[1]), key);
-  if (key === last.inputKey) return evaluateSegment(requireWaterValue(points.at(-2)), last, key);
-  const index = points.findIndex(
-    (_, i) => i + 1 < points.length && key <= requireWaterValue(points[i + 1]).inputKey,
-  );
-  return index < 0
-    ? undefined
-    : evaluateSegment(requireWaterValue(points[index]), requireWaterValue(points[index + 1]), key);
-}
-
-function nearestSplineKey(
-  snapshot: WaterQueryBodySnapshot,
-  positionM: Vec3,
-  points: readonly WaterSplinePoint[],
-  preparation?: WaterQuerySplinePreparation,
+  worldPositionM: Vec3,
+  prepared: WaterQuerySplinePreparation,
 ): number {
-  const local = inverseTransformPoint(snapshot.worldMatrixM, positionM) ?? positionM;
-  return preparation
-    ? nearestPreparedWaterSplineKey(preparation, local)
-    : nearestLiveWaterSplineKey(points, snapshot.asset.spline.closed, local);
+  const localProbe = inverseTransformPoint(snapshot.worldMatrixM, worldPositionM) ?? worldPositionM;
+  return nearestPreparedWaterSplineKey(prepared, localProbe);
 }
 
-/** Current accepted world spline geometry for the synchronous River force owner. */
+/** Current accepted world spline geometry for synchronous River force & query consumers. */
 export function waterSplineSample(
   snapshot: WaterQueryBodySnapshot,
   positionM: Vec3,
 ): Readonly<{ key: number; positionM: Vec3; tangent: Vec3; speedMps: number }> | undefined {
-  const points = resolveWaterSplinePoints(snapshot.asset.spline);
-  const key = nearestSplineKey(snapshot, positionM, points);
-  const sample = splineAtKey(snapshot, key, points);
+  const prepared = getPreparedSpline(snapshot.asset.spline);
+  const key = nearestSplineKeyForSnapshot(snapshot, positionM, prepared);
+  const sample = evaluateWaterSplineAtKey(snapshot.asset.spline.closed, key, prepared.points);
   if (!sample) return undefined;
-  const origin = transformPoint(snapshot.worldMatrixM, [0, 0, 0]);
-  const tangent = transformPoint(snapshot.worldMatrixM, sample.tangentM);
-  return Object.freeze({
+  return {
     key,
     positionM: transformPoint(snapshot.worldMatrixM, sample.positionM),
-    tangent: normalize([tangent[0] - origin[0], tangent[1] - origin[1], tangent[2] - origin[2]]),
+    tangent: worldTangentDirection(snapshot.worldMatrixM, sample.leaveTangentM),
     speedMps: sample.velocityMPerSec,
-  });
+  };
 }
 
-function pointInExclusion(
-  position: Vec3,
+function pointInExclusionVolume(
+  worldPositionM: Vec3,
   volume: WaterBodySnapshot['exclusionVolumes'][number],
 ): boolean {
-  const local = inverseTransformPoint(volume.worldMatrixM, position);
-  if (!local) return false;
-  return local.every(
-    (value, axis) =>
-      Math.abs(value - requireWaterValue(volume.centerM[axis])) <=
-      requireWaterValue(volume.halfExtentsM[axis]) + 1e-8,
+  const local = inverseTransformPoint(volume.worldMatrixM, worldPositionM);
+  return Boolean(
+    local &&
+      Math.abs(local[0] - volume.centerM[0]) <= volume.halfExtentsM[0] + 1e-8 &&
+      Math.abs(local[1] - volume.centerM[1]) <= volume.halfExtentsM[1] + 1e-8 &&
+      Math.abs(local[2] - volume.centerM[2]) <= volume.halfExtentsM[2] + 1e-8,
   );
 }
 
-export function readonlySetView<T>(value: ReadonlySet<T>): ReadonlySet<T> {
-  const facade: ReadonlySet<T> = Object.freeze({
-    get size() {
-      return value.size;
-    },
-    has: (entry: T) => value.has(entry),
-    entries: () => value.entries(),
-    keys: () => value.keys(),
-    values: () => value.values(),
-    [Symbol.iterator]: () => value[Symbol.iterator](),
-    forEach: (callback: (value: T, value2: T, set: ReadonlySet<T>) => void, thisArg?: unknown) => {
-      value.forEach((entry) => {
-        callback.call(thisArg, entry, entry, facade);
-      });
-    },
-  });
-  return facade;
-}
+const isBakedQueryEnabled = (baked: WaterQueryInput['baked']): boolean =>
+  Boolean(baked?.enabled && baked.componentValid && baked.dataValid);
 
 export function waterQueryNeedsTerrain(
-  snapshot: WaterBodySnapshot | undefined,
-  input: WaterQueryInput,
-): boolean {
-  return preparedWaterQueryNeedsTerrain(snapshot, input);
-}
-
-/** Internal Admitted Body route. */
-export function preparedWaterQueryNeedsTerrain(
   snapshot: WaterQueryBodySnapshot | undefined,
   input: WaterQueryInput,
-  preparation?: WaterBodyWavePreparation,
 ): boolean {
-  if (!snapshot || (snapshot.asset.type !== 'lake' && snapshot.asset.type !== 'ocean'))
+  if (
+    !snapshot ||
+    (snapshot.asset.type !== 'lake' && snapshot.asset.type !== 'ocean') ||
+    isBakedQueryEnabled(input.baked)
+  ) {
     return false;
-  const flags = input.flags;
-  if (input.baked?.enabled && input.baked.componentValid && input.baked.dataValid) return false;
-  if ((flags & (F.ComputeDepth | F.ComputeImmersionDepth)) !== 0) return true;
-  const companions = F.ComputeLocation | F.ComputeNormal | F.ComputeDepth | F.ComputeImmersionDepth;
-  if ((flags & F.IncludeWaves) === 0 || (flags & companions) === 0 || !snapshot.asset.waveSetGuid)
-    return false;
-  return (preparation ?? prepareWaterBodyWaves(snapshot)).cooked?.ok === true;
+  }
+  if (
+    (input.flags & (WaterQueryFlags.ComputeDepth | WaterQueryFlags.ComputeImmersionDepth)) !==
+    0
+  ) {
+    return true;
+  }
+  return (
+    (input.flags & WaterQueryFlags.IncludeWaves) !== 0 &&
+    (input.flags & SURFACE_COMPANION_FLAGS) !== 0 &&
+    Boolean(snapshot.asset.waveSetGuid) &&
+    getPreparedWaves(snapshot).cooked?.ok === true
+  );
 }
 
 const bakedGridSchema = openRecord(
@@ -275,608 +229,522 @@ const bakedGridSchema = openRecord(
     originY: finite,
     originXZ: vec(2),
     spacingXZ: vec(2, positive),
-    samples: (v) => v instanceof Float32Array,
+    samples: (value): value is Float32Array => value instanceof Float32Array,
   },
-  (g) => g.samples.length === g.width * g.height * 4,
+  (grid) => grid.samples.length === grid.width * grid.height * 4,
 );
 
-function sampleBaked(
-  grid: WaterBakedQueryGrid,
-  x: number,
-  z: number,
-): { height: number; depth: number; vx: number; vz: number } | undefined {
-  if (!bakedGridSchema(grid)) return undefined;
-  const fx = (x - grid.originXZ[0]) / grid.spacingXZ[0],
-    fz = (z - grid.originXZ[1]) / grid.spacingXZ[1];
-  if (!(fx > 0 && fx < grid.width - 1 && fz > 0 && fz < grid.height - 1))
-    return { height: 0, depth: 0, vx: 0, vz: 0 };
-  const x0 = Math.floor(fx),
-    z0 = Math.floor(fz),
-    tx = fx - x0,
-    tz = fz - z0;
-  const out = [0, 0, 0, 0];
-  for (let ch = 0; ch < 4; ch++) {
-    const a0 = requireWaterValue(grid.samples[(z0 * grid.width + x0) * 4 + ch]);
-    const a1 = requireWaterValue(grid.samples[(z0 * grid.width + x0 + 1) * 4 + ch]);
-    const b0 = requireWaterValue(grid.samples[((z0 + 1) * grid.width + x0) * 4 + ch]);
-    const b1 = requireWaterValue(grid.samples[((z0 + 1) * grid.width + x0 + 1) * 4 + ch]);
-    if (
-      !Number.isFinite(a0) ||
-      !Number.isFinite(a1) ||
-      !Number.isFinite(b0) ||
-      !Number.isFinite(b1)
-    )
-      return undefined;
-    out[ch] = (a0 * (1 - tx) + a1 * tx) * (1 - tz) + (b0 * (1 - tx) + b1 * tx) * tz;
-  }
-  return {
-    height: requireWaterValue(out[0]),
-    depth: requireWaterValue(out[1]),
-    vx: requireWaterValue(out[2]),
-    vz: requireWaterValue(out[3]),
-  };
+interface BakedSample {
+  readonly height: number;
+  readonly depth: number;
+  readonly vx: number;
+  readonly vz: number;
 }
 
-const terrainSampleValid = openRecord({
+function sampleBakedGrid(
+  grid: WaterBakedQueryGrid,
+  worldX: number,
+  worldZ: number,
+): BakedSample | undefined {
+  if (!bakedGridSchema(grid)) return undefined;
+  const gx = (worldX - grid.originXZ[0]) / grid.spacingXZ[0];
+  const gz = (worldZ - grid.originXZ[1]) / grid.spacingXZ[1];
+  if (!(gx > 0 && gx < grid.width - 1 && gz > 0 && gz < grid.height - 1)) {
+    return { height: 0, depth: 0, vx: 0, vz: 0 };
+  }
+  const x0 = Math.floor(gx);
+  const z0 = Math.floor(gz);
+  const tx = gx - x0;
+  const tz = gz - z0;
+  const row0 = (z0 * grid.width + x0) * 4;
+  const row1 = ((z0 + 1) * grid.width + x0) * 4;
+  const channels: [number, number, number, number] = [0, 0, 0, 0];
+  for (let ch = 0; ch < 4; ch++) {
+    const a0 = requireWaterValue(grid.samples[row0 + ch]);
+    const a1 = requireWaterValue(grid.samples[row0 + 4 + ch]);
+    const b0 = requireWaterValue(grid.samples[row1 + ch]);
+    const b1 = requireWaterValue(grid.samples[row1 + 4 + ch]);
+    if (!finite(a0) || !finite(a1) || !finite(b0) || !finite(b1)) return undefined;
+    channels[ch] = (a0 * (1 - tx) + a1 * tx) * (1 - tz) + (b0 * (1 - tx) + b1 * tx) * tz;
+  }
+  return { height: channels[0], depth: channels[1], vx: channels[2], vz: channels[3] };
+}
+
+const terrainSampleSchema = openRecord({
   heightM: finite,
-  providerGuid: (v) => typeof v === 'string' && v.length > 0,
+  providerGuid: hasText,
   providerVersion: safeInt(Number.MIN_SAFE_INTEGER),
   zoneGeneration: safeInt(Number.MIN_SAFE_INTEGER),
   groundGeneration: safeInt(Number.MIN_SAFE_INTEGER),
 });
 
-function validateQueryFlags(rawFlags: number): Result<number, WaterError> {
-  let flags = rawFlags;
-  if ((flags & (F.ComputeDepth | F.ComputeImmersionDepth)) !== 0) flags |= F.ComputeLocation;
-  const companions = F.ComputeLocation | F.ComputeNormal | F.ComputeDepth | F.ComputeImmersionDepth;
-  if ((flags & F.IncludeWaves) !== 0 && (flags & companions) === 0)
-    return queryErr(
-      'invalid-query-flags',
-      'IncludeWaves accompanies location, normal, depth, or immersion',
-      'add a query field flag before requesting waves',
-    );
-  if ((flags & F.SimpleWaves) !== 0 && (flags & F.IncludeWaves) === 0)
-    return queryErr(
-      'invalid-query-flags',
-      'SimpleWaves accompanies IncludeWaves',
-      'request IncludeWaves with SimpleWaves',
-    );
-  return ok(flags);
-}
-
+/** UE 5.8 UWaterBodyComponent::CheckAndAjustQueryFlags + input generation gates. */
 function validateQueryInput(
   snapshot: WaterQueryBodySnapshot,
   input: WaterQueryInput,
   terrainSample?: WaterTerrainQuerySample,
 ): Result<number, WaterError> {
-  if (
-    !input ||
-    typeof input !== 'object' ||
-    !Array.isArray(input.positionM) ||
-    input.positionM.length !== 3 ||
-    !Array.from(input.positionM).every(Number.isFinite)
-  )
-    return queryErr(
+  if (!input || typeof input !== 'object' || !finiteVec(input.positionM, 3)) {
+    return queryError(
       'invalid-query-flags',
-      'a three-component finite Water query position and complete query input',
-      'repair the query inputs before requesting a WaterBody sample',
+      'finite 3D Water query position',
+      'repair query inputs',
     );
+  }
   if (
     input.expectedBodyGeneration !== undefined &&
     input.expectedBodyGeneration !== snapshot.sceneGeneration
-  )
-    return queryErr(
+  ) {
+    return queryError(
       'stale-generation',
-      'the requested WaterBody generation matches the accepted Scene snapshot',
-      'retry against the current body snapshot',
+      'matching accepted WaterBody generation',
+      'retry against current Body snapshot',
       { expected: input.expectedBodyGeneration, actual: snapshot.sceneGeneration },
     );
+  }
   if (
-    ![...input.positionM, input.timeSeconds, input.flags].every(Number.isFinite) ||
-    !Number.isSafeInteger(input.flags) ||
-    input.flags < 0 ||
+    !safeInt(0)(input.flags) ||
     (input.flags & ~0xff) !== 0 ||
-    (input.splineKey !== undefined && !Number.isFinite(input.splineKey))
-  )
-    return queryErr(
+    !finite(input.timeSeconds) ||
+    (input.splineKey !== undefined && !finite(input.splineKey))
+  ) {
+    return queryError(
       'invalid-query-flags',
-      'finite position/time/key and only Water query flag bits 0..7',
-      'repair the query inputs before requesting a WaterBody sample',
+      'finite time/key and WaterQueryFlags bits 0..7',
+      'repair query inputs',
       { flags: input.flags, splineKey: input.splineKey },
     );
+  }
   if (
     terrainSample &&
-    (!terrainSampleValid(terrainSample) ||
+    (!terrainSampleSchema(terrainSample) ||
       snapshot.binding.kind !== 'bound' ||
       terrainSample.zoneGeneration !== snapshot.binding.zoneGeneration)
-  )
-    return queryErr(
+  ) {
+    return queryError(
       'stale-generation',
-      'the Terrain sample belongs to the Body current bound Zone generation',
-      'discard the stale provider sample and retry the query against the current Zone ground snapshot',
+      'Terrain sample matching bound WaterZone generation',
+      'resample current Zone ground',
       { terrainSample, binding: snapshot.binding },
     );
-  return validateQueryFlags(input.flags);
+  }
+  let flags = input.flags;
+  if ((flags & (WaterQueryFlags.ComputeDepth | WaterQueryFlags.ComputeImmersionDepth)) !== 0) {
+    flags |= WaterQueryFlags.ComputeLocation;
+  }
+  if ((flags & WaterQueryFlags.IncludeWaves) !== 0 && (flags & SURFACE_COMPANION_FLAGS) === 0) {
+    return queryError(
+      'invalid-query-flags',
+      'IncludeWaves accompanied by a surface field flag',
+      'add location/normal/depth/immersion',
+    );
+  }
+  if ((flags & WaterQueryFlags.SimpleWaves) !== 0 && (flags & WaterQueryFlags.IncludeWaves) === 0) {
+    return queryError(
+      'invalid-query-flags',
+      'SimpleWaves accompanied by IncludeWaves',
+      'set IncludeWaves with SimpleWaves',
+    );
+  }
+  return ok(flags);
 }
 
-function resolveWaveAdmission(
+interface LazySplineContext {
+  splineKey: number | undefined;
+  point: WaterSplinePoint | undefined;
+  readonly get: () => Result<WaterSplinePoint, WaterError>;
+}
+
+function createLazySplineContext(
   snapshot: WaterQueryBodySnapshot,
+  input: WaterQueryInput,
+): LazySplineContext {
+  const ctx: LazySplineContext = {
+    splineKey: input.splineKey,
+    point: undefined,
+    get() {
+      if (ctx.point) return ok(ctx.point);
+      const { spline } = snapshot.asset;
+      if (spline.points.length === 0) {
+        return queryError(
+          'null-spline-metadata',
+          'non-empty spline metadata for spline query',
+          'repair Body spline',
+        );
+      }
+      const prepared = getPreparedSpline(spline);
+      ctx.splineKey ??= nearestSplineKeyForSnapshot(snapshot, input.positionM, prepared);
+      const evaluated = evaluateWaterSplineAtKey(spline.closed, ctx.splineKey, prepared.points);
+      if (!evaluated) {
+        return queryError(
+          'query-data-unavailable',
+          'splineKey within Body spline domain',
+          'pass a valid splineKey',
+          { splineKey: ctx.splineKey },
+        );
+      }
+      ctx.point = evaluated;
+      return ok(evaluated);
+    },
+  };
+  return ctx;
+}
+
+interface PlaneState {
+  planeY: number;
+  planeNormal: Vec3;
+  surfaceNormal: Vec3;
+  depth: number;
+  velocity: Vec3;
+  source: WaterQueryResult['source'];
+}
+
+function resolveNonFlatFrame(
+  worldMatrixM: readonly number[],
   input: WaterQueryInput,
   flags: number,
-  mode: 'synchronous' | 'solver-safe',
-  preparation?: WaterBodyWavePreparation,
-  observe?: WaterOperationObserver,
-) {
-  const asset = snapshot.asset;
-  let prepared = preparation;
-  if (prepared === undefined) {
-    const scope = beginWaterOperation(observe, 'water/query/wave-preparation');
-    try {
-      prepared = prepareWaterBodyWaves(snapshot);
-    } finally {
-      endWaterOperation(scope);
+  excluded: boolean,
+  defaultY: number,
+  defaultNormal: Vec3,
+  bakedSample: BakedSample | undefined,
+  spline: LazySplineContext,
+): Result<{ planeY: number; planeNormal: Vec3; source: WaterQueryResult['source'] }, WaterError> {
+  let planeY = defaultY;
+  let planeNormal = defaultNormal;
+  let source: WaterQueryResult['source'] = 'plane';
+  if (!excluded && (flags & WaterQueryFlags.ComputeLocation) !== 0) {
+    if (bakedSample && input.baked) {
+      planeY = input.baked.grid.originY + bakedSample.height;
+      source = 'baked';
+    } else {
+      const sp = spline.get();
+      if (!sp.ok) return sp;
+      planeY = transformPoint(worldMatrixM, sp.value.positionM)[1];
+      source = 'spline';
     }
   }
-  const waveSupportedType =
-    mode === 'solver-safe'
-      ? asset.type === 'lake' || asset.type === 'ocean'
-      : asset.type !== 'river';
-  const cookedWaves = prepared.cooked;
-  const supportsWaves = waveSupportedType && cookedWaves?.ok === true;
-  const nextFlags =
-    (flags & F.IncludeWaves) !== 0 && supportsWaves
-      ? flags | F.ComputeLocation | F.ComputeDepth
-      : flags;
-  const excluded =
-    mode === 'synchronous' &&
-    (nextFlags & F.IgnoreExclusionVolumes) === 0 &&
-    snapshot.exclusionVolumes.some((volume) => pointInExclusion(input.positionM, volume));
-  if (!excluded && waveSupportedType && asset.waveSetGuid && (nextFlags & F.IncludeWaves) !== 0) {
-    if (prepared.dependency?.status === 'valid' && !cookedWaves?.ok)
-      return queryErr(
-        'query-data-unavailable',
-        'the specified body WaveSet has a valid cooked CPU wave closure',
-        'refresh the body dependency snapshot and repair the WaveSet before querying waves',
-        { waveSetGuid: asset.waveSetGuid },
-      );
-    if (prepared.dependency?.status !== 'valid')
-      return queryErr(
-        'query-data-unavailable',
-        'the specified Body WaveSet dependency is admitted and available',
-        'refresh the body dependency snapshot before querying waves',
-        { waveSetGuid: asset.waveSetGuid, status: prepared.dependency?.status ?? 'missing' },
-      );
+  if ((flags & WaterQueryFlags.ComputeNormal) !== 0) {
+    if (bakedSample && input.baked) {
+      const { grid } = input.baked;
+      const [x, , z] = input.positionM;
+      const rightH = sampleBakedGrid(grid, x + grid.spacingXZ[0], z)?.height ?? bakedSample.height;
+      const upH = sampleBakedGrid(grid, x, z + grid.spacingXZ[1])?.height ?? bakedSample.height;
+      planeNormal = vecNormalize([
+        -(rightH - bakedSample.height) / grid.spacingXZ[0],
+        1,
+        -(upH - bakedSample.height) / grid.spacingXZ[1],
+      ]);
+      source = 'baked';
+    } else {
+      const sp = spline.get();
+      if (!sp.ok) return sp;
+      planeNormal = transformNormal(worldMatrixM, sp.value.up);
+      source = 'spline';
+    }
   }
-  return ok({ flags: nextFlags, supportsWaves, excluded, cookedWaves });
-}
-
-interface QueryWants {
-  readonly location: boolean;
-  readonly normal: boolean;
-  readonly depth: boolean;
-  readonly immersion: boolean;
-  readonly velocity: boolean;
-  readonly waves: boolean;
-}
-
-interface QuerySurfaceState {
-  splineKey: number | undefined;
-  planeY: number;
-  depth: number;
-  source: WaterQueryResult['source'];
-  normal: Vec3;
-  velocity: Vec3;
-}
-
-function requiresSplineEvaluation(
-  asset: WaterQueryBodySnapshot['asset'],
-  wants: QueryWants,
-  excluded: boolean,
-  bakedEnabled: boolean,
-  flatBaseY: number,
-  terrainSample?: WaterTerrainQuerySample,
-): boolean {
-  const isSplineBody = asset.type === 'river' || asset.type === 'custom';
-  return (
-    (isSplineBody &&
-      (wants.normal || wants.depth || (!excluded && (wants.location || wants.velocity)))) ||
-    (asset.type === 'lake' &&
-      wants.depth &&
-      !bakedEnabled &&
-      (terrainSample === undefined || flatBaseY < terrainSample.heightM)) ||
-    (!excluded && wants.velocity && asset.spline.points.length > 0)
-  );
-}
-
-function resolveRequestedSpline(
-  snapshot: WaterQueryBodySnapshot,
-  input: WaterQueryInput,
-  wants: QueryWants,
-  excluded: boolean,
-  bakedEnabled: boolean,
-  flatBaseY: number,
-  terrainSample?: WaterTerrainQuerySample,
-  splinePreparation?: WaterQuerySplinePreparation,
-  observe?: WaterOperationObserver,
-): Result<{ spline?: SplineSample; splineKey?: number }, WaterError> {
-  const asset = snapshot.asset;
-  if (!requiresSplineEvaluation(asset, wants, excluded, bakedEnabled, flatBaseY, terrainSample))
-    return ok(input.splineKey === undefined ? {} : { splineKey: input.splineKey });
-  if (asset.spline.points.length === 0)
-    return queryErr(
-      'null-spline-metadata',
-      'the specified Body has registered spline metadata for this query path',
-      'repair the source spline metadata before querying this Body',
-    );
-  let splineKey = input.splineKey;
-  let spline: SplineSample | undefined;
-  const scope = beginWaterOperation(observe, 'water/query/spline-evaluation');
-  try {
-    const points = splinePreparation?.points ?? resolveWaterSplinePoints(asset.spline);
-    splineKey ??= nearestSplineKey(snapshot, input.positionM, points, splinePreparation);
-    spline = splineAtKey(snapshot, splineKey, points);
-  } finally {
-    endWaterOperation(scope);
-  }
-  return spline
-    ? ok({ spline, splineKey })
-    : queryErr(
-        'query-data-unavailable',
-        'the supplied spline input key selects a valid spline segment',
-        'pass a valid key for this Body; query never relocates an explicit key',
-        { splineKey },
-      );
+  return ok({ planeY, planeNormal, source });
 }
 
 function resolvePlaneDepth(
-  assetType: WaterQueryBodySnapshot['asset']['type'],
+  asset: WaterBodyAsset,
+  isFlat: boolean,
   planeY: number,
-  spline: SplineSample | undefined,
   input: WaterQueryInput,
+  bakedSample: BakedSample | undefined,
+  spline: LazySplineContext,
   terrainSample?: WaterTerrainQuerySample,
-): { depth: number; source: WaterQueryResult['source'] } {
-  if (assetType === 'river' || assetType === 'custom')
-    return { depth: Math.max(0, spline?.depthM ?? 0), source: spline ? 'spline' : 'plane' };
-  const terrain = terrainSample?.heightM;
-  if (terrain !== undefined && Number.isFinite(terrain) && planeY - terrain >= 0)
-    return { depth: Math.max(0, planeY - terrain), source: 'terrain' };
-  return assetType === 'lake'
-    ? { depth: Math.max(0, spline?.depthM ?? 0), source: 'spline' }
-    : { depth: Math.max(0, input.oceanFallbackDepthM ?? FALLBACK_OCEAN_DEPTH_M), source: 'plane' };
+): Result<{ depth: number; source: WaterQueryResult['source'] }, WaterError> {
+  const th = terrainSample?.heightM;
+  if (bakedSample) return ok({ depth: bakedSample.depth, source: 'baked' });
+  if (isFlat && th !== undefined && finite(th) && planeY >= th) {
+    return ok({ depth: Math.max(0, planeY - th), source: 'terrain' });
+  }
+  if (!isFlat || asset.type === 'lake') {
+    const sp = spline.get();
+    return sp.ok ? ok({ depth: Math.max(0, sp.value.depthM), source: 'spline' }) : sp;
+  }
+  return ok({
+    depth: Math.max(0, input.oceanFallbackDepthM ?? FALLBACK_OCEAN_DEPTH_M),
+    source: 'plane',
+  });
 }
 
-function resolveBaseSurface(
+function evaluatePlaneState(
   snapshot: WaterQueryBodySnapshot,
   input: WaterQueryInput,
-  wants: QueryWants,
-  mode: 'synchronous' | 'solver-safe',
+  flags: number,
   excluded: boolean,
-  bakedEnabled: boolean,
+  bakedSample: BakedSample | undefined,
+  spline: LazySplineContext,
   terrainSample?: WaterTerrainQuerySample,
-  splinePreparation?: WaterQuerySplinePreparation,
-  observe?: WaterOperationObserver,
-): Result<QuerySurfaceState, WaterError> {
-  const asset = snapshot.asset;
-  const isSplineBody = asset.type === 'river' || asset.type === 'custom';
-  const flatBasePoint = transformPoint(snapshot.worldMatrixM, [
-    0,
-    asset.baseHeightM + (asset.type === 'ocean' ? (asset.heightOffsetM ?? 0) : 0),
-    0,
-  ]);
-  const splineResult = resolveRequestedSpline(
-    snapshot,
-    input,
-    wants,
-    excluded,
-    bakedEnabled,
-    flatBasePoint[1],
-    terrainSample,
-    splinePreparation,
-    observe,
-  );
-  if (!splineResult.ok) return splineResult;
-  const { spline, splineKey } = splineResult.value;
-  const basePoint = isSplineBody
-    ? transformPoint(snapshot.worldMatrixM, spline?.positionM ?? [0, asset.baseHeightM, 0])
-    : flatBasePoint;
-  const planeY = basePoint[1];
-  let source: WaterQueryResult['source'] = spline && isSplineBody ? 'spline' : 'plane';
-  const normal: Vec3 =
-    mode === 'solver-safe' && !isSplineBody
-      ? [0, 1, 0]
-      : transformNormal(
-          snapshot.worldMatrixM,
-          isSplineBody ? (spline?.up ?? [0, 1, 0]) : [0, 1, 0],
-        );
-  let velocity: Vec3 = [0, 0, 0];
-  if (spline) {
-    const tangent = transformPoint(snapshot.worldMatrixM, spline.tangentM);
-    const origin = transformPoint(snapshot.worldMatrixM, [0, 0, 0]);
-    const dir = normalize([tangent[0] - origin[0], tangent[1] - origin[1], tangent[2] - origin[2]]);
-    velocity = [
-      dir[0] * spline.velocityMPerSec,
-      dir[1] * spline.velocityMPerSec,
-      dir[2] * spline.velocityMPerSec,
-    ];
-  }
+): Result<PlaneState, WaterError> {
+  const { asset, worldMatrixM } = snapshot;
+  const isFlat = asset.type === 'lake' || asset.type === 'ocean';
+  const oceanOffset = asset.type === 'ocean' ? (asset.heightOffsetM ?? 0) : 0;
+  let planeY = transformPoint(worldMatrixM, [0, asset.baseHeightM + oceanOffset, 0])[1];
+  let planeNormal = transformNormal(worldMatrixM, [0, 1, 0]);
   let depth = 0;
-  if (wants.depth) {
-    const resolved = resolvePlaneDepth(asset.type, planeY, spline, input, terrainSample);
-    depth = resolved.depth;
-    source = resolved.source;
+  let velocity: Vec3 = [0, 0, 0];
+  let source: WaterQueryResult['source'] = 'plane';
+
+  if (!isFlat) {
+    const frame = resolveNonFlatFrame(
+      worldMatrixM,
+      input,
+      flags,
+      excluded,
+      planeY,
+      planeNormal,
+      bakedSample,
+      spline,
+    );
+    if (!frame.ok) return frame;
+    planeY = frame.value.planeY;
+    planeNormal = frame.value.planeNormal;
+    source = frame.value.source;
   }
-  return ok({ splineKey, planeY, depth, source, normal, velocity });
+
+  if ((flags & WaterQueryFlags.ComputeDepth) !== 0) {
+    const depthRes = resolvePlaneDepth(
+      asset,
+      isFlat,
+      planeY,
+      input,
+      bakedSample,
+      spline,
+      terrainSample,
+    );
+    if (!depthRes.ok) return depthRes;
+    depth = depthRes.value.depth;
+    source = depthRes.value.source;
+  }
+
+  if ((flags & WaterQueryFlags.ComputeVelocity) !== 0 && !excluded) {
+    if (bakedSample) {
+      velocity = [bakedSample.vx, 0, bakedSample.vz];
+      source = 'baked';
+    } else if (asset.spline.points.length > 0) {
+      const sp = spline.get();
+      if (!sp.ok) return sp;
+      const dir = worldTangentDirection(worldMatrixM, sp.value.leaveTangentM);
+      const speed = sp.value.velocityMPerSec;
+      velocity = [dir[0] * speed, dir[1] * speed, dir[2] * speed];
+      if (!isFlat) source = 'spline';
+    }
+  }
+
+  return ok({
+    planeY,
+    planeNormal,
+    surfaceNormal: planeNormal,
+    depth,
+    velocity,
+    source: excluded ? 'exclusion' : source,
+  });
 }
 
-function applyBakedFields(
-  state: QuerySurfaceState,
-  assetType: WaterQueryBodySnapshot['asset']['type'],
+/** UE 5.8 UWaterBodyComponent::GetWaveInfoAtPosition overlay. */
+function applyWaveOverlay(
+  asset: WaterBodyAsset,
   input: WaterQueryInput,
-  wants: QueryWants,
-): Result<void, WaterError> {
-  const baked = input.baked;
-  if (!baked) return ok(undefined);
-  const sample = sampleBaked(baked.grid, input.positionM[0], input.positionM[2]);
-  if (!sample)
-    return queryErr(
-      'query-data-unavailable',
-      'baked query grid has finite spacing and a width*height RGBA sample payload',
-      'repair the baked water query grid before using it',
-    );
-  if (wants.depth) {
-    state.depth = sample.depth;
-    state.source = 'baked';
+  plane: PlaneState,
+  flags: number,
+  excluded: boolean,
+  supportsWaves: boolean,
+  cookedWaveSet: CookedGerstnerWaveSet | undefined,
+  terrainSample?: WaterTerrainQuerySample,
+): { surfaceY: number; waveInfo: WaterQueryResult['waveInfo'] } {
+  const baseSurfaceY = excluded ? input.positionM[1] : plane.planeY;
+  if ((flags & WaterQueryFlags.IncludeWaves) === 0) {
+    return { surfaceY: baseSurfaceY, waveInfo: undefined };
   }
-  if (wants.velocity) {
-    state.velocity = [sample.vx, 0, sample.vz];
-    state.source = 'baked';
-  }
-  if (assetType !== 'lake' && assetType !== 'ocean') {
-    if (wants.location) {
-      state.planeY = baked.grid.originY + sample.height;
-      state.source = 'baked';
+  const inactive = excluded || !supportsWaves;
+  if (inactive || !cookedWaveSet) {
+    if (excluded && (flags & WaterQueryFlags.ComputeNormal) !== 0 && supportsWaves) {
+      plane.surfaceNormal = [0, 1, 0];
     }
-    if (wants.normal) {
-      const right =
-        sampleBaked(baked.grid, input.positionM[0] + baked.grid.spacingXZ[0], input.positionM[2])
-          ?.height ?? sample.height;
-      const up =
-        sampleBaked(baked.grid, input.positionM[0], input.positionM[2] + baked.grid.spacingXZ[1])
-          ?.height ?? sample.height;
-      state.normal = normalize([
-        -(right - sample.height) / baked.grid.spacingXZ[0],
-        1,
-        -(up - sample.height) / baked.grid.spacingXZ[1],
-      ]);
-      state.source = 'baked';
-    }
+    return {
+      surfaceY: baseSurfaceY,
+      waveInfo: {
+        timeSeconds: inactive ? 0 : input.timeSeconds,
+        heightM: 0,
+        maxHeightM: 0,
+        attenuation: 1,
+        normalYUp: inactive ? [0, 1, 0] : plane.planeNormal,
+      },
+    };
   }
-  return ok(undefined);
+  const oceanBelowTerrain =
+    asset.type === 'ocean' && terrainSample !== undefined && plane.planeY < terrainSample.heightM;
+  const attenuation = oceanBelowTerrain
+    ? 0
+    : waterWaveDepthAttenuation(plane.depth, cookedWaveSet.depthMaskM);
+  let heightM = 0;
+  let waveNormal = plane.planeNormal;
+  if (!oceanBelowTerrain) {
+    const waveInput = {
+      waves: cookedWaveSet.waves,
+      positionXZ: [input.positionM[0], input.positionM[2]] as const,
+      timeSeconds: input.timeSeconds,
+      depthM: plane.depth,
+      depthMaskM: cookedWaveSet.depthMaskM,
+    };
+    if ((flags & WaterQueryFlags.SimpleWaves) !== 0) {
+      heightM = evaluateGerstnerWavesCpuSimple(waveInput);
+    } else {
+      const full = evaluateGerstnerWavesCpuFull(waveInput);
+      heightM = full.displacementM[1];
+      waveNormal = [
+        plane.planeNormal[0] + (full.normalYUp[0] - plane.planeNormal[0]) * attenuation,
+        plane.planeNormal[1] + (full.normalYUp[1] - plane.planeNormal[1]) * attenuation,
+        plane.planeNormal[2] + (full.normalYUp[2] - plane.planeNormal[2]) * attenuation,
+      ];
+      if ((flags & WaterQueryFlags.ComputeNormal) !== 0) plane.surfaceNormal = waveNormal;
+    }
+  } else if (
+    (flags & WaterQueryFlags.SimpleWaves) === 0 &&
+    (flags & WaterQueryFlags.ComputeNormal) !== 0
+  ) {
+    plane.surfaceNormal = waveNormal;
+  }
+  if ((flags & WaterQueryFlags.ComputeDepth) !== 0) plane.depth += heightM;
+  return {
+    surfaceY: plane.planeY + heightM,
+    waveInfo: {
+      timeSeconds: input.timeSeconds,
+      heightM,
+      maxHeightM: cookedWaveSet.maxWaveHeightM * attenuation,
+      attenuation,
+      normalYUp: waveNormal,
+    },
+  };
+}
+
+function assembleQueryResult(
+  snapshot: WaterQueryBodySnapshot,
+  input: WaterQueryInput,
+  flags: number,
+  excluded: boolean,
+  plane: PlaneState,
+  surfaceY: number,
+  splineKey: number | undefined,
+  waveInfo: WaterQueryResult['waveInfo'],
+  terrainSample?: WaterTerrainQuerySample,
+): WaterQueryResult {
+  const planeY = excluded ? input.positionM[1] : plane.planeY;
+  return {
+    bodyGuid: snapshot.guid,
+    bodyGeneration: snapshot.sceneGeneration,
+    adjustedFlags: flags,
+    valid: requireWaterValue(VALID_FIELD_SETS[flags & 0x3f]),
+    excluded,
+    source: plane.source,
+    ...((flags & WaterQueryFlags.ComputeLocation) !== 0
+      ? {
+          locationM: [input.positionM[0], planeY, input.positionM[2]] as const,
+          surfaceM: [input.positionM[0], surfaceY, input.positionM[2]] as const,
+        }
+      : {}),
+    ...((flags & WaterQueryFlags.ComputeNormal) !== 0
+      ? { normalYUp: plane.surfaceNormal, planeNormalYUp: plane.planeNormal }
+      : {}),
+    ...((flags & WaterQueryFlags.ComputeDepth) !== 0 ? { depthM: plane.depth } : {}),
+    ...((flags & WaterQueryFlags.ComputeImmersionDepth) !== 0
+      ? { immersionM: excluded ? 0 : surfaceY - input.positionM[1] }
+      : {}),
+    ...((flags & WaterQueryFlags.ComputeVelocity) !== 0
+      ? { velocityMPerSec: excluded ? ([0, 0, 0] as const) : plane.velocity }
+      : {}),
+    ...(splineKey !== undefined ? { splineKey } : {}),
+    ...(terrainSample !== undefined ? { terrainSample } : {}),
+    ...(waveInfo !== undefined ? { waveInfo } : {}),
+  };
 }
 
 export function queryWaterBodySnapshot(
   snapshot: WaterQueryBodySnapshot | undefined,
   input: WaterQueryInput,
   terrainSample?: WaterTerrainQuerySample,
-  mode: 'synchronous' | 'solver-safe' = 'synchronous',
-  observe?: WaterOperationObserver,
 ): Result<WaterQueryResult, WaterError> {
-  return queryPreparedWaterBodySnapshot(
-    snapshot,
-    input,
-    terrainSample,
-    mode,
-    undefined,
-    undefined,
-    observe,
-  );
-}
-
-function evaluateQueryWaves(
-  snapshot: WaterQueryBodySnapshot,
-  input: WaterQueryInput,
-  state: QuerySurfaceState,
-  wants: QueryWants,
-  flags: number,
-  excluded: boolean,
-  supportsWaves: boolean,
-  cookedWaves: WaterBodyWavePreparation['cooked'],
-  terrainSample?: WaterTerrainQuerySample,
-  observe?: WaterOperationObserver,
-): { surfaceY: number; waveInfo: WaterQueryResult['waveInfo'] } {
-  let surfaceY = excluded ? input.positionM[1] : state.planeY;
-  let waveNormal = state.normal;
-  const inactive = excluded || !supportsWaves;
-  let waveInfo: WaterQueryResult['waveInfo'] = wants.waves
-    ? {
-        timeSeconds: inactive ? 0 : input.timeSeconds,
-        heightM: 0,
-        maxHeightM: 0,
-        attenuation: 1,
-        normalYUp: inactive ? ([0, 1, 0] satisfies Vec3) : waveNormal,
-      }
-    : undefined;
-  if (inactive || !wants.waves || !cookedWaves?.ok) return { surfaceY, waveInfo };
-  const belowOceanTerrain =
-    snapshot.asset.type === 'ocean' &&
-    terrainSample !== undefined &&
-    state.planeY < terrainSample.heightM;
-  const attenuation = belowOceanTerrain
-    ? 0
-    : waterWaveDepthAttenuation(state.depth, cookedWaves.value.depthMaskM);
-  const waveInput = {
-    waves: cookedWaves.value.waves,
-    positionXZ: [input.positionM[0], input.positionM[2]] as const,
-    timeSeconds: input.timeSeconds,
-    depthM: state.depth,
-    depthMaskM: cookedWaves.value.depthMaskM,
-  };
-  const simpleWaves = (flags & F.SimpleWaves) !== 0;
-  let full: ReturnType<typeof evaluateGerstnerWavesCpuFull> | undefined;
-  let waveHeight: number;
-  const scope = beginWaterOperation(observe, 'water/query/wave-evaluation');
-  try {
-    full = simpleWaves ? undefined : evaluateGerstnerWavesCpuFull(waveInput);
-    waveHeight = belowOceanTerrain
-      ? 0
-      : simpleWaves
-        ? evaluateGerstnerWavesCpuSimple(waveInput)
-        : requireWaterValue(full).displacementM[1];
-  } finally {
-    endWaterOperation(scope);
-  }
-  surfaceY += waveHeight;
-  if (full)
-    waveNormal = [
-      state.normal[0] + (full.normalYUp[0] - state.normal[0]) * attenuation,
-      state.normal[1] + (full.normalYUp[1] - state.normal[1]) * attenuation,
-      state.normal[2] + (full.normalYUp[2] - state.normal[2]) * attenuation,
-    ];
-  if (wants.normal && !simpleWaves) state.normal = waveNormal;
-  if (wants.depth) state.depth += waveHeight;
-  waveInfo = {
-    timeSeconds: input.timeSeconds,
-    heightM: waveHeight,
-    maxHeightM: cookedWaves.value.maxWaveHeightM * attenuation,
-    attenuation,
-    normalYUp: waveNormal,
-  };
-  return { surfaceY, waveInfo };
-}
-
-function publishQueryResult(
-  snapshot: WaterQueryBodySnapshot,
-  input: WaterQueryInput,
-  state: QuerySurfaceState,
-  wants: QueryWants,
-  flags: number,
-  excluded: boolean,
-  supportsWaves: boolean,
-  planeLocation: Vec3,
-  planeNormal: Vec3,
-  surfaceY: number,
-  waveInfo: WaterQueryResult['waveInfo'],
-  terrainSample?: WaterTerrainQuerySample,
-): WaterQueryResult {
-  const valid = new Set<WaterQueryField>(
-    (['location', 'normal', 'depth', 'immersion', 'velocity', 'waves'] as const).filter(
-      (field) => wants[field],
-    ),
-  );
-  if (excluded) {
-    state.source = 'exclusion';
-    state.velocity = [0, 0, 0];
-    if (wants.normal && wants.waves && supportsWaves) state.normal = [0, 1, 0];
-  }
-  return Object.freeze({
-    bodyGuid: snapshot.guid,
-    bodyGeneration: snapshot.sceneGeneration,
-    adjustedFlags: flags,
-    valid: readonlySetView(valid),
-    ...(wants.location
-      ? {
-          locationM: planeLocation,
-          surfaceM: [input.positionM[0], surfaceY, input.positionM[2]] as const,
-        }
-      : {}),
-    ...(wants.normal ? { normalYUp: state.normal, planeNormalYUp: planeNormal } : {}),
-    ...(wants.depth ? { depthM: state.depth } : {}),
-    ...(wants.immersion ? { immersionM: excluded ? 0 : surfaceY - input.positionM[1] } : {}),
-    ...(wants.velocity ? { velocityMPerSec: state.velocity } : {}),
-    ...(state.splineKey === undefined ? {} : { splineKey: state.splineKey }),
-    excluded,
-    source: state.source,
-    ...(terrainSample ? { terrainSample } : {}),
-    ...(waveInfo ? { waveInfo: Object.freeze(waveInfo) } : {}),
-  });
-}
-
-/** Internal Admitted Body route. */
-export function queryPreparedWaterBodySnapshot(
-  snapshot: WaterQueryBodySnapshot | undefined,
-  input: WaterQueryInput,
-  terrainSample?: WaterTerrainQuerySample,
-  mode: 'synchronous' | 'solver-safe' = 'synchronous',
-  preparation?: WaterBodyWavePreparation,
-  splinePreparation?: WaterQuerySplinePreparation,
-  observe?: WaterOperationObserver,
-): Result<WaterQueryResult, WaterError> {
-  if (!snapshot)
-    return queryErr(
+  if (!snapshot) {
+    return queryError(
       'body-unregistered',
-      'a mounted, registered WaterBody instance',
-      'mount the requested Scene WaterBody before querying it',
+      'mounted WaterBody instance',
+      'mount WaterBody before querying',
     );
-  const inputFlags = validateQueryInput(snapshot, input, terrainSample);
-  if (!inputFlags.ok) return inputFlags;
-  const waveAdmission = resolveWaveAdmission(
-    snapshot,
-    input,
-    inputFlags.value,
-    mode,
-    preparation,
-    observe,
-  );
-  if (!waveAdmission.ok) return waveAdmission;
-  const { flags, supportsWaves, excluded, cookedWaves } = waveAdmission.value;
-  const wants: QueryWants = {
-    location: (flags & F.ComputeLocation) !== 0,
-    normal: (flags & F.ComputeNormal) !== 0,
-    depth: (flags & F.ComputeDepth) !== 0,
-    immersion: (flags & F.ComputeImmersionDepth) !== 0,
-    velocity: (flags & F.ComputeVelocity) !== 0,
-    waves: (flags & F.IncludeWaves) !== 0,
-  };
-  const bakedEnabled =
-    mode === 'synchronous' &&
-    Boolean(input.baked?.enabled && input.baked.componentValid && input.baked.dataValid);
-  const baseSurface = resolveBaseSurface(
-    snapshot,
-    input,
-    wants,
-    mode,
-    excluded,
-    bakedEnabled,
-    terrainSample,
-    splinePreparation,
-    observe,
-  );
-  if (!baseSurface.ok) return baseSurface;
-  const state = baseSurface.value;
-  if (bakedEnabled) {
-    const baked = applyBakedFields(state, snapshot.asset.type, input, wants);
-    if (!baked.ok) return baked;
   }
-  const planeLocation: Vec3 = [
-    input.positionM[0],
-    excluded ? input.positionM[1] : state.planeY,
-    input.positionM[2],
-  ];
-  const planeNormal = state.normal;
-  const { surfaceY, waveInfo } = evaluateQueryWaves(
+  const checkedFlags = validateQueryInput(snapshot, input, terrainSample);
+  if (!checkedFlags.ok) return checkedFlags;
+
+  const { asset } = snapshot;
+  const preparedWaves = getPreparedWaves(snapshot);
+  const supportsWaves = asset.type !== 'river' && preparedWaves.cooked?.ok === true;
+  const flags =
+    (checkedFlags.value & WaterQueryFlags.IncludeWaves) !== 0 && supportsWaves
+      ? checkedFlags.value | WaterQueryFlags.ComputeLocation | WaterQueryFlags.ComputeDepth
+      : checkedFlags.value;
+  const excluded =
+    (flags & WaterQueryFlags.IgnoreExclusionVolumes) === 0 &&
+    snapshot.exclusionVolumes.some((vol) => pointInExclusionVolume(input.positionM, vol));
+  if (
+    !excluded &&
+    asset.type !== 'river' &&
+    asset.waveSetGuid &&
+    (flags & WaterQueryFlags.IncludeWaves) !== 0 &&
+    !supportsWaves
+  ) {
+    return queryError(
+      'query-data-unavailable',
+      'admitted cooked WaveSet dependency for IncludeWaves query',
+      'refresh Body WaveSet dependency before querying waves',
+      { waveSetGuid: asset.waveSetGuid, status: preparedWaves.dependency?.status ?? 'missing' },
+    );
+  }
+
+  let bakedSample: BakedSample | undefined;
+  if (isBakedQueryEnabled(input.baked) && input.baked) {
+    bakedSample = sampleBakedGrid(input.baked.grid, input.positionM[0], input.positionM[2]);
+    if (!bakedSample) {
+      return queryError(
+        'query-data-unavailable',
+        'finite width*height RGBA baked query grid',
+        'repair baked query grid',
+      );
+    }
+  }
+
+  const spline = createLazySplineContext(snapshot, input);
+  const planeRes = evaluatePlaneState(
     snapshot,
     input,
-    state,
-    wants,
+    flags,
+    excluded,
+    bakedSample,
+    spline,
+    terrainSample,
+  );
+  if (!planeRes.ok) return planeRes;
+  const plane = planeRes.value;
+  const { surfaceY, waveInfo } = applyWaveOverlay(
+    asset,
+    input,
+    plane,
     flags,
     excluded,
     supportsWaves,
-    cookedWaves,
+    preparedWaves.cooked?.ok ? preparedWaves.cooked.value : undefined,
     terrainSample,
-    observe,
   );
+
   return ok(
-    publishQueryResult(
+    assembleQueryResult(
       snapshot,
       input,
-      state,
-      wants,
       flags,
       excluded,
-      supportsWaves,
-      planeLocation,
-      planeNormal,
+      plane,
       surfaceY,
+      spline.splineKey,
       waveInfo,
       terrainSample,
     ),

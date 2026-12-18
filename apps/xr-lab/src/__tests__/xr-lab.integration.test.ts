@@ -2,13 +2,9 @@ import { AudioSource, AudioSpatialModelValue } from '@forgeax/engine-audio';
 import { createRapier3DPhysicsWorld, loadRapier3D } from '@forgeax/engine-physics-rapier3d';
 import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import {
-  applySnapTurnToXrOrigin,
-  applyTeleportToXrOrigin,
   MockXrTransport,
-  sampleParabolicTeleportArc,
   setFxr1HandJoint,
   setXrEnvironmentBlendMode,
-  XrGrabbable,
   XrHandJointIndex,
   XrSpatialAnchorStore,
 } from '@forgeax/engine-xr';
@@ -141,69 +137,45 @@ describe('ForgeaX XR Lab — Phase 1 Tier 1 ECS, Physics & Interaction Suite', (
     expect(summary.throughputBitsPerSecond).toBeGreaterThan(6.0);
   });
 
-  it('Scene 3 (Bowman 3DUI Workbench): parabolic teleport, head-pivot snap-turn, grip grab/throw & haptics', () => {
+  it('Scene 3 (Bowman 3DUI Workbench): XrOrigin relocation, raw controller poses/input, haptics, and session exit', () => {
     const transport = new MockXrTransport();
     const rig = createXrLabRig(transport);
     const bench = spawnWorkbench3duiScene(rig.world);
+    expect(bench.workbenchBlocks.length).toBe(3);
 
-    // 1) Parabolic teleport arc hits floor cleanly with reused Float32Array scratch
-    const arcScratch = new Float32Array(32 * 3);
-    const arcHit = sampleParabolicTeleportArc(
-      [0, 1.2, 0],
-      [0, 0.25, -0.97],
-      { speed: 6.0, gravity: 9.81, floorY: 0, maxSteps: 32, stepDt: 0.05 },
-      arcScratch,
-    );
-    expect(arcHit.hit).toBe(true);
-    expect(arcHit.point[1]).toBeCloseTo(0, 5);
-    expect(arcHit.point[2]).toBeLessThan(-2.5);
-
-    // 2) Teleport XrOrigin while head is physically offset (+0.4m X, -0.3m Z) in tracking room
+    // 1) Relocate XrOrigin via ordinary Transform update while head is physically offset in tracking room
     transport.nextFrame.head.pos.set([0.4, 1.6, -0.3]);
-    expect(applyTeleportToXrOrigin(rig.world, rig.origin, [0.4, 1.6, -0.3], [2.0, 0.0, -3.0])).toBe(
-      true,
-    );
+    rig.world.set(rig.origin, Transform, { pos: [1.6, 0.0, -2.7] }).unwrap();
     stepXrLabFrame(rig);
-    const headAfterTeleport = rig.world.get(rig.head, GlobalTransform).unwrap().world;
-    expect(headAfterTeleport[12]).toBeCloseTo(2.0, 4);
-    expect(headAfterTeleport[14]).toBeCloseTo(-3.0, 4);
+    const headAfterRelocate = rig.world.get(rig.head, GlobalTransform).unwrap().world;
+    expect(headAfterRelocate[12]).toBeCloseTo(2.0, 4);
+    expect(headAfterRelocate[14]).toBeCloseTo(-3.0, 4);
 
-    // 3) Comfort snap-turn (+45 deg) pivots around the user's HEAD XZ — head stays pinned at (2.0, -3.0)!
-    expect(applySnapTurnToXrOrigin(rig.world, rig.origin, [0.4, 1.6, -0.3], Math.PI / 4)).toBe(
-      true,
-    );
-    stepXrLabFrame(rig);
-    const headAfterTurn = rig.world.get(rig.head, GlobalTransform).unwrap().world;
-    expect(headAfterTurn[12]).toBeCloseTo(2.0, 4);
-    expect(headAfterTurn[14]).toBeCloseTo(-3.0, 4);
-
-    // 4) Reset origin to (0,0,0) and perform direct grip grab -> swing -> release throw on block 0
-    const block0 = bench.grabbableBlocks[0];
-    if (block0 === undefined) throw new Error('expected grabbable block 0');
-    rig.world.set(rig.origin, Transform, { pos: [0, 0, 0], quat: [0, 0, 0, 1] });
+    // 2) Reset origin and verify raw left controller grip pose, squeeze value, and haptics intent
+    rig.world.set(rig.origin, Transform, { pos: [0, 0, 0], quat: [0, 0, 0, 1] }).unwrap();
     transport.nextFrame.head.pos.set([0, 1.6, 0]);
     transport.nextFrame.controllers[0].grip.pos.set([-0.25, 0.92, -0.65]);
     transport.nextFrame.controllers[0].squeeze = 0.9;
-    const g1 = stepXrLabFrame(rig, 1 / 90);
-    expect(g1.grabEvents.grabbed.length).toBe(1);
-    expect(g1.grabEvents.grabbed[0]?.entity).toBe(block0);
+    const step1 = stepXrLabFrame(rig, 1 / 90);
+    expect(step1.frame.controllers[0].squeeze).toBeCloseTo(0.9, 4);
+    const leftGripWorld = rig.world.get(rig.leftController, GlobalTransform).unwrap().world;
+    expect(leftGripWorld[12]).toBeCloseTo(-0.25, 4);
+    expect(leftGripWorld[13]).toBeCloseTo(0.92, 4);
+    expect(leftGripWorld[14]).toBeCloseTo(-0.65, 4);
+
+    const hapticsRes = step1.session.triggerHaptics('left', {
+      amplitude: 0.6,
+      durationNs: 20_000_000n,
+      frequencyHz: 160,
+    });
+    expect(hapticsRes.ok).toBe(true);
     expect(transport.hapticsLog.length).toBe(1);
-    expect(rig.world.get(block0, XrGrabbable).unwrap().grabbedByHand).toBe(0);
 
-    // Swing left hand forward along -Z over 3 frames
-    for (let i = 1; i <= 3; i++) {
-      transport.nextFrame.controllers[0].grip.pos.set([-0.25, 0.92 + i * 0.03, -0.65 - i * 0.06]);
-      stepXrLabFrame(rig, 1 / 90);
-    }
-
-    // Release grip -> block detaches with positive forward throw velocity along -Z and +Y
-    transport.nextFrame.controllers[0].squeeze = 0.0;
-    const gRelease = stepXrLabFrame(rig, 1 / 90);
-    expect(gRelease.grabEvents.released.length).toBe(1);
-    const vel = gRelease.grabEvents.released[0]?.linearVelocity ?? [0, 0, 0];
-    expect(vel[1]).toBeGreaterThan(1.5);
-    expect(vel[2]).toBeLessThan(-3.0);
-    expect(rig.world.get(block0, XrGrabbable).unwrap().grabbedByHand).toBe(-1);
+    // 3) Session exit stops rendering and clears viewsValid cleanly
+    transport.nextFrame.sessionState = 'stopping';
+    const stopped = stepXrLabFrame(rig, 1 / 90);
+    expect(stopped.frame.shouldRender).toBe(false);
+    expect(stopped.frame.viewsValid).toBe(false);
   });
 
   it('Scene 4 (Phase 2 — 26-Joint Hand Pinch, HRTF AudioSource, Stereo Camera Sync & Static HUD Zero-Reraster)', () => {
@@ -245,7 +217,7 @@ describe('ForgeaX XR Lab — Phase 1 Tier 1 ECS, Physics & Interaction Suite', (
     ).toBe(1);
     expect(paintCalls).toBe(2);
 
-    // 4) 26-joint right-hand pinch grabs pinchBlock at (0.15, 1.25, -0.45), lifts it, and releases
+    // 4) Raw 26-joint right-hand pinch tracking evaluates distance, midpoint, and hysteresis without stock grab policy
     transport.nextFrame.rightHandTracked = true;
     setFxr1HandJoint(
       transport.nextFrame.rightHandJoints,
@@ -258,10 +230,12 @@ describe('ForgeaX XR Lab — Phase 1 Tier 1 ECS, Physics & Interaction Suite', (
       [0.155, 1.25, -0.45],
     );
     const pinchStart = stepXrLabFrame(rig, 1 / 90);
-    expect(pinchStart.handPinchEvents.grabbed.length).toBe(1);
-    expect(pinchStart.handPinchEvents.grabbed[0]?.entity).toBe(p2.pinchBlock);
+    expect(pinchStart.handPinchStates[1].tracked).toBe(true);
+    expect(pinchStart.handPinchStates[1].pinching).toBe(true);
+    expect(pinchStart.handPinchStates[1].midpoint[0]).toBeCloseTo(0.15, 4);
+    expect(pinchStart.handPinchStates[1].midpoint[1]).toBeCloseTo(1.25, 4);
 
-    // Lift pinched block upward
+    // Move hand upward while maintaining pinch
     setFxr1HandJoint(
       transport.nextFrame.rightHandJoints,
       XrHandJointIndex.thumbTip,
@@ -272,10 +246,11 @@ describe('ForgeaX XR Lab — Phase 1 Tier 1 ECS, Physics & Interaction Suite', (
       XrHandJointIndex.indexTip,
       [0.155, 1.4, -0.45],
     );
-    stepXrLabFrame(rig, 1 / 90);
-    expect(rig.world.get(p2.pinchBlock, Transform).unwrap().pos[1]).toBeCloseTo(1.4, 3);
+    const pinchLifted = stepXrLabFrame(rig, 1 / 90);
+    expect(pinchLifted.handPinchStates[1].pinching).toBe(true);
+    expect(pinchLifted.handPinchStates[1].midpoint[1]).toBeCloseTo(1.4, 3);
 
-    // Open fingers (> 0.036m) -> clean release
+    // Open fingers (> 0.036m) -> clean pinch release
     setFxr1HandJoint(
       transport.nextFrame.rightHandJoints,
       XrHandJointIndex.thumbTip,
@@ -287,7 +262,7 @@ describe('ForgeaX XR Lab — Phase 1 Tier 1 ECS, Physics & Interaction Suite', (
       [0.19, 1.4, -0.45],
     );
     const pinchRelease = stepXrLabFrame(rig, 1 / 90);
-    expect(pinchRelease.handPinchEvents.released.length).toBe(1);
+    expect(pinchRelease.handPinchStates[1].pinching).toBe(false);
   });
 
   it('Scene 5 (Phase 3 — MR Passthrough Alpha, Spatial Mesh Table Rapier3D Collision & Spatial Anchors)', async () => {

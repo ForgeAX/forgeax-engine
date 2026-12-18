@@ -154,9 +154,8 @@ multisampled pass 读 works[i].attachments.colorResolveViewHandleIds 的 1x targ
 
 ## 协议与生命周期规则
 
-- 仅接受 RHITAPE、formatVersion: 7。
-- replay 前验证 canonical JSON、digest、typed array、handles、blobs、cardinality、create/dispose history。
-- 明确拒绝 2 至 6 版。
+- 仅接受当前 `RHITAPE` 二进制容器（15 字节前缀：`RHITAPE` + `jsonLen` + `payloadLen`，无协议版本号或向后兼容代码）。
+- replay 前验证 canonical JSON、digest、typed array、handles、blobs、seed 标记（`'omitted' | 'written'`）、cardinality、create/dispose history。
 - EventBrowser/PipelineState/TextureViewer/ResourceInspector/DevKit inspect 共用 workIndex。
 - ResourceTable 验证 generation、拥有 disposal。
 - BLAS/TLAS 是普通 bootstrap acceleration-structure，按最后 pre-capture build 重建；帧内 build 是 command event。ray-query work 先读 binding.accelerationStructure 的 status、instanceCount、blasHandleIds；unbuilt/错误实例数是 build producer 问题，不是 traversal shader。用 `replayDeviceRequest(tape, ...)` 或 `forgeax rhi` 的 `openNativeRhiReplaySession`（`@forgeax/engine-render-kernel/native` / `forgeax-rhi-tape-replayer`）打开回放会话；含加速结构的 tape 需要硬件 Ray Query 支持。
@@ -171,7 +170,6 @@ multisampled pass 读 works[i].attachments.colorResolveViewHandleIds 的 1x targ
 | capture-unavailable | 真实 live host 启用 recorder，调用其 rhiCapture root；无帧则保留启动错误。 |
 | capture-snapshot-failed / capture-timeout | 保留原 cause/detail.progress，区分 queue drain 与具名资源 readback 再选 owner。 |
 | tape-invalid | 保留原始 bytes，源过时时重新捕获。 |
-| tape-version-unsupported | 换 v7 producer，旧格式不是兼容输入。 |
 | replay-capability-mismatch | fresh backend 满足录制能力或重录；BLAS/TLAS 要 caps.rayQuery.supported 为 true。 |
 | replay-position-invalid | 从当前 FrameModel 选 workIndex。 |
 | readback-unsupported | 保留结构证据，报告缺失 format capability；先试 outputs 再判定无可读内容。 |
@@ -209,11 +207,11 @@ Core 不得导入 DOM、Node filesystem、PNG encoder、Viewer state。Vite brid
 
 ## 验证
 
-原生 Ray Query 分歧用 [native-ray-query.yml](../../.github/workflows/native-ray-query.yml) 的原生 `render-kernel` Ray Query 校验套件，设 `FORGEAX_REQUIRE_NATIVE_RAY_QUERY=1`（原生抓帧与 CLI 回放回归见 `packages/devkit/src/__tests__/rhi-debug-native-capture.integration.test.ts`，也可显式设 `FORGEAX_RHI_REPLAY_PROVIDER=native` 强制走原生回放）。foundation 覆盖真实 auto-exposure histogram/readback，gather 覆盖 captured screen-probe depth-pyramid barrier regression。记录真实 adapter，native captures 与完整 Dawn evidence 分开保留。
+原生 Ray Query 分歧用原生 `render-kernel` Ray Query 校验套件，设 `FORGEAX_REQUIRE_NATIVE_RAY_QUERY=1`（原生抓帧与 CLI 回放回归见 `packages/devkit/src/__tests__/rhi-debug-native-capture.integration.test.ts`，也可显式设 `FORGEAX_RHI_REPLAY_PROVIDER=native` 强制走原生回放）。foundation 覆盖真实 auto-exposure histogram/readback，gather 覆盖 captured screen-probe depth-pyramid barrier regression。记录真实 adapter，native captures 与完整 Dawn evidence 分开保留。
 
 ```bash
-FORGEAX_SKIP_HARNESS_SYNC=1 pnpm exec tsc -b packages/rhi-debug/tsconfig.json --pretty false
-FORGEAX_SKIP_HARNESS_SYNC=1 pnpm --filter @forgeax/engine-rhi-debug exec vitest run --config vitest.config.ts src/__tests__
+pnpm exec tsc -b packages/rhi-debug/tsconfig.json --pretty false
+pnpm --filter @forgeax/engine-rhi-debug exec vitest run --config vitest.config.ts src/__tests__
 pnpm test:browser
 pnpm test:dawn
 ```

@@ -332,6 +332,8 @@ fn resolveSsrAt(uv : vec2<f32>, fullSize : vec2<u32>) -> SsrTemporalSample {
     previousDepth = viewDistance(priorClip.z / max(abs(priorClip.w), 1e-8));
   }
   let history = sampleSsrHistory(historyUv, fullSize, previousDepth, normal);
+  let preExpCorr = select(1.0, view.temporalProjection.w, view.temporalProjection.w > 0.0);
+  let historyColor = vec4<f32>(min(history.color.rgb * preExpCorr, vec3<f32>(65504.0)), history.color.a);
   let size = textureDimensions(currentTrace, 0);
   let pixel = clamp(vec2<i32>(floor(currentUv * vec2<f32>(size))), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
   // No current hit means the existing resolver deliberately accepts straight
@@ -345,7 +347,7 @@ fn resolveSsrAt(uv : vec2<f32>, fullSize : vec2<u32>) -> SsrTemporalSample {
     current.color.a <= 0.0 && !history.missing));
   let resolved = resolveSsrTemporal(
     current.color,
-    history.color,
+    historyColor,
     history.color.a,
     history.missing,
     bounds.lower,
@@ -446,7 +448,9 @@ fn waterHistoryBilinear(uv: vec2<f32>) -> vec4<f32> {
     textureLoad(previousHistory, clamp(first + vec2<i32>(1, 0), vec2<i32>(0), last), 0), fraction.x);
   let bottom = mix(textureLoad(previousHistory, clamp(first + vec2<i32>(0, 1), vec2<i32>(0), last), 0),
     textureLoad(previousHistory, clamp(first + vec2<i32>(1, 1), vec2<i32>(0), last), 0), fraction.x);
-  return mix(top, bottom, fraction.y);
+  let preExpCorr = select(1.0, view.temporalProjection.w, view.temporalProjection.w > 0.0);
+  let blended = mix(top, bottom, fraction.y);
+  return vec4<f32>(min(blended.rgb * preExpCorr, vec3<f32>(65504.0)), blended.a);
 }
 
 // Water's SSR TAA uses the five-sample plus filter and clamps all RGBA lanes.

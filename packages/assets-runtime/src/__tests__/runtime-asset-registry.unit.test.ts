@@ -271,21 +271,18 @@ describe('runtime Registry content', () => {
     }
   });
 
-  test('adopts complete material inheritance and never consults it during runtime reads', async () => {
+  test('rejects legacy material parent inheritance explicitly at runtime create', async () => {
     const assets = new AssetRegistry();
     publishRuntimeAssets(assets, [{ guid, asset: material() }]);
     (await assets.load(guid, 'material')).unwrap();
     const parsed = AssetGuid.parse(guid);
     if (!parsed.ok) throw parsed.error;
-    const child = assets
-      .create({ kind: 'material', parent: parsed.value, values: { roughness: 0.2 } })
-      .unwrap();
-    expect(assets.read(child).unwrap().parent).toBeUndefined();
-    expect(assets.read(child).unwrap().values).toEqual({ roughness: 0.2, metallic: 0 });
-    publishRuntimeAssets(assets, [{ guid, asset: material(0.8) }]);
-    const before = runtimeAssets(assets).version(child).unwrap();
-    expect(assets.read(child).unwrap().values?.roughness).toBe(0.2);
-    expect(runtimeAssets(assets).version(child).unwrap()).toBe(before);
+    const child = assets.create({
+      kind: 'material',
+      parent: parsed.value as never,
+      values: { roughness: 0.2 },
+    });
+    expect(child).toMatchObject({ ok: false, error: { code: 'material-parent-unsupported' } });
   });
 
   test('source adoption captures the versions of resource dependencies', async () => {

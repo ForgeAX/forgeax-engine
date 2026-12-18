@@ -308,7 +308,7 @@ fn construct_entry_list(doc: &BaseDocument, form_id: NodeId, submitter_id: NodeI
             continue;
         }
 
-        let element_type = element.attr(local_name!("type"));
+        let element_type = element.normalized_input_type();
 
         //  If any of the following are true:
         //   field has a datalist element ancestor;
@@ -357,11 +357,25 @@ fn construct_entry_list(doc: &BaseDocument, form_id: NodeId, submitter_id: NodeI
             continue;
         };
 
-        // TODO: If the field element is a select element,
-        //  then for each option element in the select element's
-        //  list of options whose selectedness is true and that is not disabled,
-        //  create an entry with name and the value of the option element,
-        //  and append it to entry list.
+        // If the field element is a select element,
+        // then for each option element in the select element's
+        // list of options whose selectedness is true and that is not disabled,
+        // create an entry with name and the value of the option element,
+        // and append it to entry list.
+        if element.name.local == local_name!("select") {
+            if let Some(options) = doc.select_options(node.id) {
+                for option_id in options {
+                    if doc.option_selected(option_id) == Some(true)
+                        && !doc.option_disabled(option_id)
+                    {
+                        if let Some(value) = doc.option_value(option_id) {
+                            create_entry(name, value.as_str().into());
+                        }
+                    }
+                }
+            }
+            continue;
+        }
 
         // Otherwise, if the field element is an input element whose type attribute is in the Checkbox state or the Radio Button state, then:
         if element.name.local == local_name!("input")

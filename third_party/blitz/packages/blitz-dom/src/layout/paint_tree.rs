@@ -150,6 +150,11 @@ impl Node {
             return cached;
         }
         let mut bounds = *self.scrollable_overflow();
+        if !self.clips_overflow()
+            && let Some(marker_rect) = self.outside_list_marker_rect()
+        {
+            bounds = bounds.union(marker_rect.scale_from_origin(scale));
+        }
         let scroll = *self.scroll_offset();
         let mut include = |id, position: Point<f32>| {
             let child = &self.tree()[id];

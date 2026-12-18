@@ -1,4 +1,4 @@
-import { encodeTape, tapeDigest, type V7Tape } from '@forgeax/engine-rhi-debug';
+import { encodeTape, type Tape, tapeDigest } from '@forgeax/engine-rhi-debug';
 import { ok, type Result } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -12,15 +12,15 @@ import {
 import type { CommandResult } from '../types';
 import { createStubReplayDevice } from './helpers/stub-gpu-device';
 
-const tape: V7Tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+const tape: Tape = {
+  header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
   bootstrap: [],
   events: [],
   blobs: [],
 };
 
-const workTape: V7Tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: 7, blobCount: 0 },
+const workTape: Tape = {
+  header: { rhiCaps: {}, eventCount: 7, blobCount: 0 },
   bootstrap: [
     {
       handleId: 'buffer:probes',

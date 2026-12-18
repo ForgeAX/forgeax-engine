@@ -22,7 +22,6 @@ export function builtinAssetKinds() {
     'sampler',
     'font',
     'render-pipeline',
-    'tileset',
     'video',
     'skeleton',
     'cloth',

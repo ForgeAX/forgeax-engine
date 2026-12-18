@@ -1,6 +1,7 @@
 import type { GameHost } from '@forgeax/engine/app';
 import { mountUi, type UiAsset, type UiInstance } from '@forgeax/engine/ui';
-import { installPlayerControls } from './player-controls.ts';
+import { PlayerHud } from '../shared/player-protocol.ts';
+import { installPlayerControls, type TouchControlSink } from './player-controls.ts';
 import { installPlayerHud } from './player-hud.ts';
 
 export interface GuideUiOptions {
@@ -12,10 +13,10 @@ export interface GuideUiOptions {
   readonly crosshair?: boolean;
 }
 
-/** Mounts the guide UI: engine -> HUD over the port, touch controls -> virtual input controls. */
+/** Mounts the guide UI: engine -> HUD over the port, touch controls -> PlayerHud commands. */
 export async function createGuideUi(
   asset: UiAsset,
-  host: Pick<GameHost, 'uiRoot' | 'controlMode' | 'port' | 'presentationPort' | 'virtualControls'>,
+  host: Pick<GameHost, 'uiRoot' | 'controlMode' | 'port' | 'presentationPort'>,
   options: GuideUiOptions = {},
 ): Promise<UiInstance> {
   const root = host.uiRoot;
@@ -38,13 +39,19 @@ export async function createGuideUi(
     const shadow = ui.host.shadowRoot;
     const port = host.presentationPort ?? host.port;
     let touch: ReturnType<typeof installPlayerControls> | undefined;
-    if (host.virtualControls && shadow) {
-      touch = installPlayerControls(shadow, host.virtualControls);
-      releases.push(() => touch?.dispose());
-    }
     if (port && shadow) {
       const hud = installPlayerHud(shadow, port);
       releases.push(() => hud.dispose());
+      const channel = PlayerHud.subscribe(port);
+      releases.push(() => channel.dispose());
+      const sink: TouchControlSink = {
+        setAxis: (name, x, y) => channel.send({ kind: 'touch-axis', name, x, y }),
+        addAxis: (name, x, y) => channel.send({ kind: 'touch-axis', name, x, y, delta: true }),
+        setButton: (name, pressed) => channel.send({ kind: 'touch-button', name, pressed }),
+        reset: () => channel.send({ kind: 'touch-reset' }),
+      };
+      touch = installPlayerControls(shadow, sink);
+      releases.push(() => touch?.dispose());
     }
     let lastMode: string | undefined;
     const update = () => {

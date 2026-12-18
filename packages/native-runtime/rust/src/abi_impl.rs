@@ -1136,6 +1136,39 @@ pub fn kernel_readback_buffer(_: u64, _: u32, _: u32, _: u32) -> Result<Vec<u8>,
 }
 
 #[cfg(feature = "render")]
+pub fn kernel_begin_read_buffer(kernel: u64, buf_id: u32, size: u32) -> Result<u32, String> {
+    registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .begin_read_buffer(buf_id, size)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_begin_read_buffer(_: u64, _: u32, _: u32) -> Result<u32, String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
+pub fn kernel_poll_read_buffer(kernel: u64, ticket_id: u32) -> Result<Vec<u8>, String> {
+    let opt = registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .poll_read_buffer(ticket_id)
+        .map_err(|e| e.to_string())?;
+    Ok(opt.unwrap_or_default())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_poll_read_buffer(_: u64, _: u32) -> Result<Vec<u8>, String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
 pub fn kernel_readback_ticket(kernel: u64, ticket_id: u32) -> Result<Vec<u8>, String> {
     let (width, height, format, pixels) = registry()
         .kernels
@@ -3668,10 +3701,16 @@ mod kernel_stats_wire_tests {
             gpu_pool_texture_count: 12,
             frame_bg_cache_len: 8,
             surface_format: Some("bgra8unorm".to_owned()),
+            adapter_name: "Adreno (TM) 740".to_owned(),
+            backend_name: "Vulkan".to_owned(),
+            adapter_driver: "Qualcomm".to_owned(),
+            adapter_driver_info: "512.744.0".to_owned(),
             rt_triangle_count: 99,
             ..Default::default()
         };
         let v = serde_json::to_value(&stats).expect("serialize NativeThreadStats");
+        assert_eq!(v["adapterDriver"], "Qualcomm");
+        assert_eq!(v["adapterDriverInfo"], "512.744.0");
         assert_eq!(v["submittedFrames"], 42);
         assert_eq!(v["lastEncodeSubmitUs"], 1234.5);
         assert_eq!(v["lastSyncGpuUs"], 100.0);
@@ -3694,7 +3733,7 @@ mod kernel_stats_wire_tests {
 
 
 // ============================================================================
-// Physics (FXP1 3D + 2D)
+// Physics (FXP1 3D)
 // ============================================================================
 
 pub fn physics_create_world(dim: u32, config_json: &str) -> Result<u64, String> {
@@ -3778,5 +3817,17 @@ pub fn physics_capabilities_json(world: u64) -> Result<String, String> {
     {
         let _ = world;
         Err("physics feature is not compiled in forgeax-native-runtime".to_owned())
+    }
+}
+
+pub fn naga_call_json(request_json: &str) -> Result<String, String> {
+    #[cfg(feature = "render")]
+    {
+        crate::naga_cabi::call_json(request_json)
+    }
+    #[cfg(not(feature = "render"))]
+    {
+        let _ = request_json;
+        Err("render/naga feature is not compiled in forgeax-native-runtime".to_owned())
     }
 }

@@ -31,7 +31,7 @@ export class Fxp1BodySet {
 }
 
 export interface SharedGeometryHost {
-  readonly dim: 2 | 3;
+  readonly dim: 3;
   allocHandle(): number;
   emitUpsertSharedGeometry(geometry: number, shape: Fxp1AnyShape): void;
   emitWriteSharedHeightfield(geometry: number, indices: Uint32Array, values: Float32Array): void;
@@ -93,7 +93,7 @@ export class Fxp1ColliderSet {
     if (!col?.valid || !this.sharedGeometries.has(geometry)) return false;
     const sx = scale.x;
     const sy = scale.y;
-    const sz = this.host.dim === 2 ? 1 : (scale.z ?? 1);
+    const sz = scale.z ?? 1;
     if (
       !Number.isFinite(sx) ||
       sx <= 0 ||

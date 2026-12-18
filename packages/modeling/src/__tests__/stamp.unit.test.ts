@@ -1,6 +1,7 @@
 import type { TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { recipes } from '../recipes';
+import { model } from '../model';
+import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
 import { type Stamp, stamp } from './helpers/stamp';
 import {
@@ -51,16 +52,32 @@ function normalAngles(a: TextureAsset, b: TextureAsset, region: TrimRegion): num
   return out;
 }
 
-describe('stamp.boltHex against recipes.hexBolt (BK17 gate)', () => {
+describe('stamp.boltHex against modeled hex head (BK17 gate)', () => {
   const M12 = { across: 0.018, height: 0.0075 };
   const analytic = must(stamp.boltHex(M12));
   const side = analytic.size[0];
-  /** The M12 recipe bolt stood up on the module plane: head on z = 0..k, centered. */
+  /** The M12 hex bolt head stood up on the module plane: head on z = 0..k, centered. */
   function meshBolt() {
-    const part = must(recipes.hexBolt({ size: 'M12', length: 0.024 }));
-    part.model.rotate(sel.all(), 'x', 90);
-    part.model.translate(sel.all(), [side / 2, side / 2, 0]);
-    return part.model;
+    const m = model();
+    const radius = M12.across / Math.sqrt(3);
+    const hex: Point2[] = Array.from({ length: 6 }, (_, i) => {
+      const a = Math.PI / 6 + (i * Math.PI) / 3;
+      return [radius * Math.cos(a), radius * Math.sin(a)];
+    });
+    m.extrudePolygon({
+      points: hex,
+      depth: M12.height,
+      label: 'head',
+    });
+    m.bevel(
+      sel
+        .createdBy('head', 'top')
+        .toEdges('touching')
+        .and(sel.createdBy('head', 'side').toEdges('touching')),
+      { width: 0.05 * M12.across, segments: 1 },
+    );
+    m.translate(sel.all(), [side / 2, side / 2, 0]);
+    return m;
   }
   const settings = {
     maps: ['normal', 'ao'] as const,

@@ -200,7 +200,7 @@ async function buildPackSources(context: BuildProductionOptions) {
         policy,
         transportIdentity: (packageId) =>
           JSON.stringify([
-            'shared-binary/1',
+            'shared-binary/2',
             RUNTIME_PACK_SUFFIX,
             context.materialProgramTransport ?? 'bytes',
             context.basePrefix || '/',
@@ -308,6 +308,15 @@ function importedArtifactPath(assetGuid: string, key: string): string {
   return CONTENT_ADDRESSED_PROGRAM.test(key) ? `shared/${key}` : `${assetGuid}-${key}.bin`;
 }
 
+function contentHashedAssetPath(basePath: string, suffix: string, bytes: Uint8Array): string {
+  const normalized = basePath.startsWith('assets/') ? basePath : `assets/${basePath}`;
+  const hash = sha256Hex(bytes).slice(0, 16);
+  if (normalized.endsWith(suffix)) {
+    return `${normalized.slice(0, -suffix.length)}.${hash}${suffix}`;
+  }
+  return `${normalized}.${hash}`;
+}
+
 function emitFileUrl(sink: BuildProductionSink, file: BuildProductionFile): string {
   return sink.fileUrl(sink.getFileName(sink.emitFile(file)));
 }
@@ -339,33 +348,52 @@ async function emitPackDocument(
       source: artifact.bytes,
     });
   }
+  const packBytes = new TextEncoder().encode(
+    JSON.stringify(projectMaterialPackTransport(options.pack)),
+  );
   const packageUrl = emitFileUrl(work.context.sink, {
     type: 'asset',
-    fileName: options.packageName.startsWith('assets/')
-      ? options.packageName
-      : `assets/${options.packageName}`,
+    fileName: contentHashedAssetPath(options.packageName, RUNTIME_PACK_SUFFIX, packBytes),
     name: options.packageName,
     originalFileName: options.originalFileName,
-    source: new TextEncoder().encode(JSON.stringify(projectMaterialPackTransport(options.pack))),
+    source: packBytes,
   });
+  const publication =
+    options.publication === undefined
+      ? undefined
+      : options.publication.current === undefined
+        ? options.publication
+        : {
+            ...options.publication,
+            current: {
+              ...options.publication.current,
+              packageUrl,
+            },
+          };
   const receiptUrls = new Map<string, string>();
   for (const receipt of options.receipts ?? []) {
     const guid = receipt.guid.toLowerCase();
+    const receiptText = JSON.stringify({
+      ...receipt,
+      ...defined({ outputDigest: receipt.outputDigest ?? options.receiptOutputDigest }),
+    });
+    const receiptBytes = new TextEncoder().encode(receiptText);
     receiptUrls.set(
       guid,
       emitFileUrl(work.context.sink, {
         type: 'asset',
-        fileName: `assets/${guid}.receipt.json`,
+        fileName: contentHashedAssetPath(`${guid}.receipt.json`, '.receipt.json', receiptBytes),
         name: `${guid}.receipt.json`,
         originalFileName: options.originalFileName,
-        source: JSON.stringify({
-          ...receipt,
-          ...defined({ outputDigest: receipt.outputDigest ?? options.receiptOutputDigest }),
-        }),
+        source: receiptText,
       }),
     );
   }
-  publishImportedCatalogRows(work.importedEntries, { ...options, packageUrl }, receiptUrls);
+  publishImportedCatalogRows(
+    work.importedEntries,
+    { ...options, ...defined({ publication }), packageUrl },
+    receiptUrls,
+  );
   return packageUrl;
 }
 

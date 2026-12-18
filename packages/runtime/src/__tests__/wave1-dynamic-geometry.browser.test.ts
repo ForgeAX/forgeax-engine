@@ -23,7 +23,6 @@ import {
   ANTIALIAS_TAA,
   BLOOM_DISABLED,
   Camera,
-  createAsyncDynamicGeometryHost,
   DirectionalLight,
   type DynamicGeometryCandidate,
   Materials,
@@ -31,6 +30,7 @@ import {
   MeshRenderer,
   PointLight,
 } from '@forgeax/engine-render';
+import { createAsyncDynamicGeometryHost } from '@forgeax/engine-runtime';
 import { ChildOf, propagateTransforms, scenePlugin, Transform } from '@forgeax/engine-scene';
 import { type AssetHandle, err, type MeshAsset, ok } from '@forgeax/engine-types';
 import { expect, it, onTestFailed, vi } from 'vitest';

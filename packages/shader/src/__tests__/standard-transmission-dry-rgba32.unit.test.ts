@@ -1,3 +1,3 @@
 import { testStandardTransmissionOutputs } from './standard-transmission-outputs.fixture.js';
 
-await testStandardTransmissionOutputs(false, false, 1992);
+await testStandardTransmissionOutputs(1992);

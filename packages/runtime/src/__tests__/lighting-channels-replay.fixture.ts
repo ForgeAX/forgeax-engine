@@ -9,9 +9,9 @@ import {
   type EncodedTape,
   encodeTape,
   openReplay,
+  type RhiCallEvent,
   replayDeviceRequest,
   tapeDigest,
-  type V7RhiCallEvent,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
 import { expect } from 'vitest';
@@ -31,7 +31,7 @@ function required<T>(value: T | undefined): T {
 }
 
 /** The actual draw owns its first-instance source, including indirect GPU output. */
-function firstInstanceRead(draw: V7RhiCallEvent, workIndex: number): number | BatchReadRequest {
+function firstInstanceRead(draw: RhiCallEvent, workIndex: number): number | BatchReadRequest {
   if (draw.kind === 'draw' || draw.kind === 'drawIndexed') return draw.firstInstance;
   if (draw.kind === 'drawIndirect' || draw.kind === 'drawIndexedIndirect') {
     return {
@@ -47,7 +47,7 @@ function firstInstanceRead(draw: V7RhiCallEvent, workIndex: number): number | Ba
 }
 
 /** Read the GPU address tables once, then follow their pointers on the CPU. */
-function channelAddresses(geometry: WorkEntry, draw: V7RhiCallEvent) {
+function channelAddresses(geometry: WorkEntry, draw: RhiCallEvent) {
   const visibleItems = geometry.bindings.find(
     (binding) => binding.groupIndex === 3 && binding.binding === 2,
   );
@@ -377,7 +377,7 @@ export async function verifyChannelReplay(
 
   if (!name.endsWith('nonmatch')) return;
   let replaced = 0;
-  const bypass = <T extends V7RhiCallEvent | Record<string, unknown>>(event: T): T => {
+  const bypass = <T extends RhiCallEvent | Record<string, unknown>>(event: T): T => {
     if (event.kind !== 'createShaderModule' || typeof event.wgslCode !== 'string') return event;
     let code = event.wgslCode.replace(
       /fn\s+\w*lightingChannelsMatch\w*\([\s\S]*?\)\s*->\s*bool\s*\{[^}]*\}/gu,

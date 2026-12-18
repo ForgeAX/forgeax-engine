@@ -3,7 +3,7 @@ import {
   type ClosedLevelAssetHold,
   type ClosedLevelAssetPublication,
   encodeClosedLevelRows,
-} from '@forgeax/engine-render/internal';
+} from '@forgeax/engine-runtime/internal/publication';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { ok, type ResultOk } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';

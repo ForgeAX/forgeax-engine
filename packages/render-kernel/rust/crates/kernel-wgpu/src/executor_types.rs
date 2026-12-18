@@ -6,8 +6,8 @@ use crate::types::{
 };
 use forgeax_render_kernel_core::planner::{
     PHYS_BEGIN_COMPUTE_PASS, PHYS_BEGIN_RENDER_PASS, PHYS_COPY_BUFFER, PHYS_COPY_TEXTURE,
-    PHYS_DEF_BINDING_SET, PHYS_GENERATE_MIPS, PHYS_RASTER_NATIVE_UI, PHYS_REQUEST_READBACK,
-    TEMP_TEXTURE_TAG_BIT,
+    PHYS_DEF_BINDING_SET, PHYS_GENERATE_MIPS, PHYS_PREPARE_SURFACE_CACHE, PHYS_RASTER_NATIVE_UI,
+    PHYS_REQUEST_READBACK, TEMP_TEXTURE_TAG_BIT,
 };
 use forgeax_render_kernel_core::pso::SURFACE_SWAPCHAIN_HANDLE;
 use std::collections::HashMap;
@@ -28,6 +28,47 @@ pub(super) const BINDING_KIND_SCENE_SLOT_DRAW: u32 = 12;
 pub(super) const BINDING_KIND_SCENE_VISIBLE_ROWS: u32 = 13;
 pub(super) const BINDING_KIND_SCENE_RETEST_ARGS: u32 = 14;
 pub(super) const BINDING_KIND_SCENE_RETEST_ROWS: u32 = 15;
+pub(super) const BINDING_KIND_SCENE_LIGHTS: u32 = 16;
+pub(super) const BINDING_KIND_SCENE_LIGHT_TREE: u32 = 17;
+pub(super) const BINDING_KIND_SCENE_RT_TEX_TABLE: u32 = 18;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_MESH_CARDS: u32 = 19;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_CARDS: u32 = 20;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_CARD_PAGES: u32 = 21;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_PAGE_TABLE: u32 = 22;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_DEPTH_ATLAS: u32 = 23;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_ALBEDO_ATLAS: u32 = 24;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_NORMAL_ATLAS: u32 = 25;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_EMISSIVE_ATLAS: u32 = 26;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_PARAMS: u32 = 27;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_DIRECT_ATLAS: u32 = 28;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_INDIRECT_ATLAS: u32 = 29;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_FINAL_ATLAS: u32 = 30;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_DIRECT_STORAGE: u32 = 31;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_INDIRECT_STORAGE: u32 = 32;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_FINAL_STORAGE: u32 = 33;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_PAGE_STATE: u32 = 34;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const BINDING_KIND_SCENE_SC_TILE_SHADOW_DS: u32 = 35;
+pub(super) const BINDING_KIND_MESH_VB: u32 = 36;
+pub(super) const BINDING_KIND_MESH_IB: u32 = 37;
+pub(super) const BINDING_KIND_MATERIAL_SLOT: u32 = 38;
+pub(super) const BINDING_KIND_SCENE_OBJECTS: u32 = 39;
 pub(super) const BINDING_TEX_SUBRESOURCE_FLAG: u32 = 1 << 30;
 pub(super) const COPY_TEX_TO_BUFFER_FLAG: u32 = 0x8000_0000;
 pub(super) const LOAD_OP_LOAD: u32 = 1;
@@ -80,7 +121,10 @@ fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) face: u32) ->
 }
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  return textureSampleLevel(t_src, s_src, normalize(in.dir), 0.0);
+  let c = textureSampleLevel(t_src, s_src, normalize(in.dir), 0.0);
+  // NaN-safe FP16 clamp: prevents NaN/Inf/negative radiance from propagating down cubemap mips.
+  let safe_rgb = select(vec3<f32>(0.0), min(c.rgb, vec3<f32>(65504.0)), c.rgb >= vec3<f32>(0.0));
+  return vec4<f32>(safe_rgb, c.a);
 }
 "#;
 
@@ -199,8 +243,18 @@ pub(crate) struct NativeMesh {
     pub(crate) version: u64,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) rt_indices: Option<Vec<u32>>,
+    /// Packed 48-byte (`[u32; 12]`) per-triangle RT attributes (UV0, smooth normals, face normal/tangent, UV density).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) rt_face_normals: Option<Vec<[f32; 4]>>,
+    pub(crate) rt_triangles: Option<Vec<[u32; 12]>>,
+    /// Tight local-space AABB `(min, max)` per submesh, lazily computed alongside `rt_triangles`
+    /// so multi-submesh meshes (e.g. merged glTF scenes) get tight per-submesh Surface Cache cards.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) submesh_local_bounds: Option<Vec<([f32; 3], [f32; 3])>>,
+    /// Adaptive multi-card build templates per submesh (or a 1-element list for single-submesh
+    /// meshes), lazily computed once during `ensure_rt_mesh_tables`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) submesh_card_templates:
+        Option<Vec<crate::surface_cache_card_build::MeshCardBuildTemplate>>,
 }
 
 #[derive(Clone)]
@@ -212,11 +266,11 @@ pub(crate) struct NativeTex {
     pub(super) array_view: Option<wgpu::TextureView>,
     pub(super) width: u32,
     pub(super) height: u32,
-    pub(super) format: wgpu::TextureFormat,
-    pub(super) samples: u32,
+    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) samples: u32,
     pub(super) mip_level_count: u32,
-    pub(super) array_layer_count: u32,
-    pub(super) is_3d: bool,
+    pub(crate) array_layer_count: u32,
+    pub(crate) is_3d: bool,
     pub(super) label: Option<Box<str>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) avg_linear_rgb: [f32; 3],
@@ -294,13 +348,13 @@ pub(crate) struct NativeMaterial {
     pub(super) uniform_buffer: wgpu::Buffer,
     pub(super) uniform_size: u64,
     pub(crate) base_color_texture_id: Option<u32>,
-    pub(super) normal_texture_id: Option<u32>,
-    pub(super) metallic_roughness_texture_id: Option<u32>,
-    pub(super) emissive_texture_id: Option<u32>,
-    pub(super) occlusion_texture_id: Option<u32>,
+    pub(crate) normal_texture_id: Option<u32>,
+    pub(crate) metallic_roughness_texture_id: Option<u32>,
+    pub(crate) emissive_texture_id: Option<u32>,
+    pub(crate) occlusion_texture_id: Option<u32>,
     pub(super) sampler_id: Option<u32>,
     pub(super) dynamic_texture_ids: Vec<u32>,
-    pub(super) custom_bindings: Vec<NativeCustomMaterialBinding>,
+    pub(crate) custom_bindings: Vec<NativeCustomMaterialBinding>,
     pub(super) bind_group: Option<wgpu::BindGroup>,
     pub(super) custom_bind_group: Option<wgpu::BindGroup>,
     /// Lazily populated per-`custom_mat_layout_idx` bind groups when a pass overrides the
@@ -684,7 +738,7 @@ pub(super) fn stream_has_persistent_side_effects(phys_cmds: &[u32]) -> bool {
         }
         match opcode {
             PHYS_GENERATE_MIPS | PHYS_COPY_BUFFER | PHYS_BEGIN_COMPUTE_PASS
-            | PHYS_REQUEST_READBACK => {
+            | PHYS_REQUEST_READBACK | PHYS_PREPARE_SURFACE_CACHE => {
                 return true;
             }
             PHYS_COPY_TEXTURE if word_len >= 5 => {
@@ -739,6 +793,7 @@ pub(super) fn stream_requests_scene_accel(phys_cmds: &[u32]) -> bool {
                 if kind == BINDING_KIND_SCENE_TLAS
                     || kind == BINDING_KIND_SCENE_RT_INSTANCES
                     || kind == BINDING_KIND_SCENE_RT_TRIANGLES
+                    || kind == BINDING_KIND_SCENE_RT_TEX_TABLE
                 {
                     return true;
                 }

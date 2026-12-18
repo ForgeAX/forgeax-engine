@@ -4,9 +4,6 @@
 
 #import forgeax_ssr::forward::{forwardSsrWater}
 #import forgeax_pbr::sky_sh_polynomial::{SkyShPolynomial}
-#if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
-#import forgeax_material::water_transition_continuity::{waterMeshTransitionContinuity}
-#endif
 #pragma material_slot surface
 #pragma material_slot deformation
 #import forgeax_material::slot::surface::{evaluate_surface}
@@ -33,7 +30,8 @@
 #import forgeax_pbr::lighting_directional::{evalDirectionalShadowFactorAtPixel}
 #import forgeax_pbr::standard_lighting::{SkylightUniforms, sampleSkylightDiffuse, sampleStandardReflectionRadiance, evaluateStandardDirect}
 #import forgeax_pbr::brdf::{standardDielectricF0}
-#import forgeax_view::atmosphere::{view_apply_ground_direct_solar, view_atmosphere}
+#import forgeax_view::atmosphere::{view_apply_ground_direct_solar}
+#import forgeax_view::fog::{view_fog}
 #import forgeax_atmosphere::optics::{AtmosphereTransport}
 #ifdef CLUSTER_FORWARD_AVAILABLE
 #import forgeax_standard::cluster::{sampleStandardAmbientOcclusion}
@@ -98,12 +96,10 @@ struct WaterSceneMaterialRow { payload: array<vec4<f32>, MATERIAL_SCENE_ROW_VEC4
 @group(1) @binding(12) var surfaceNearestLayerTexture: texture_2d<f32>;
 @group(1) @binding(13) var surfaceNearestDepthSampler: sampler;
 @group(1) @binding(14) var surfaceNearestDepthTexture: texture_2d<f32>;
-#if WATER_OCEAN_FOAM == true
-#if WATER_USE_FOAM == true
+#if WATER_DYNAMIC_FOAM_AVAILABLE == true
 @group(1) @binding(17) var surfaceFoamSimulationSampler: sampler;
 @group(1) @binding(18) var surfaceFoamSimulationTexture: texture_2d<f32>;
 @group(1) @binding(19) var surfaceFoamHeightSampler: sampler;
-#endif
 #endif
 #endif
 
@@ -143,7 +139,7 @@ fn waterVertex(vertex: WaterVertexInput, index: u32, shadow: bool) -> WaterVerte
 #if MATERIAL_WATER_DEFORMATION_AVAILABLE == true
   let deformationInput = waterDeformationInput(tile.bodyIndex, tile.waveBodyIndex, current, previous, normal,
     view.cameraPos, tile.waveRelativeXZ, select(0u, 1u, tile.far), waterVertexFlowMPerSec(flow));
-  var deformation = waterMeshTransitionContinuity(deformationInput, deform_water_vertex(deformationInput), index, vertex.position.xz);
+  var deformation = deform_water_vertex(deformationInput);
   currentPosition = deformation.currentPositionM;
   previousPosition = deformation.previousPositionM;
   currentNormal = deformation.currentNormalYUp;
@@ -325,52 +321,182 @@ struct WaterSceneSample {
 };
 
 fn waterSceneSample(pixelPosition: vec2<f32>) -> WaterSceneSample {
-  let size = textureDimensions(surfaceRawDepthTexture);
-  let pixel = clamp(vec2<i32>(floor(pixelPosition)), vec2<i32>(0), vec2<i32>(size) - vec2<i32>(1));
-  let uv = (vec2<f32>(pixel) + vec2<f32>(0.5)) / vec2<f32>(size);
+  let sizeF = vec2<f32>(max(textureDimensions(surfaceBackdropTexture), vec2<u32>(1u)));
+  return waterSceneSampleInRect(pixelPosition, vec2<f32>(0.0), sizeF);
+}
+
+fn waterSceneSampleInRect(
+  pixelPosition: vec2<f32>,
+  rectMinPx: vec2<f32>,
+  rectMaxPx: vec2<f32>,
+) -> WaterSceneSample {
+  let colorSize = max(vec2<i32>(textureDimensions(surfaceBackdropTexture)), vec2<i32>(1));
+  let depthSize = max(vec2<i32>(textureDimensions(surfaceRawDepthTexture)), vec2<i32>(1));
+  let colorSizeF = vec2<f32>(colorSize);
+  let depthSizeF = vec2<f32>(depthSize);
+  let rect = waterNormalizeSubViewportRectPx(rectMinPx, rectMaxPx, colorSizeF);
+  let clampedPos = waterClampSubViewportRectPos(pixelPosition, rect.xy, rect.zw, colorSizeF);
+  let minColorPx = vec2<i32>(floor(rect.xy));
+  let maxColorPx = max(minColorPx, vec2<i32>(floor(rect.zw)) - vec2<i32>(1));
+  let colorPixel = clamp(vec2<i32>(floor(clampedPos)), minColorPx, maxColorPx);
+  let depthScale = depthSizeF / colorSizeF;
+  let depthRect = waterNormalizeSubViewportRectPx(rect.xy * depthScale, rect.zw * depthScale, depthSizeF);
+  let minDepthPx = vec2<i32>(floor(depthRect.xy));
+  let maxDepthPx = max(minDepthPx, vec2<i32>(floor(depthRect.zw)) - vec2<i32>(1));
+  let depthPixel = clamp(vec2<i32>(floor(clampedPos * depthScale)), minDepthPx, maxDepthPx);
+  let activeSpan = max(rect.zw - rect.xy, vec2<f32>(1.0));
+  let uv = clamp((vec2<f32>(colorPixel) + vec2<f32>(0.5) - rect.xy) / activeSpan, vec2<f32>(0.0), vec2<f32>(1.0));
   return WaterSceneSample(
-    textureLoad(surfaceBackdropTexture, pixel, 0).rgb,
-    textureLoad(surfaceRawDepthTexture, pixel, 0).r,
+    textureLoad(surfaceBackdropTexture, colorPixel, 0).rgb,
+    textureLoad(surfaceRawDepthTexture, depthPixel, 0).r,
     uv,
   );
 }
 
-// Device depth varies affinely across a rasterized triangle. Project the
-// current water fragment's plane to each tap on the same raster lattice.
-// Each contributing texel must contain a finite opaque hit behind that plane.
+// UE 5.8 SingleLayerWaterCommon.ush:47-61 GetSingleLayerWaterRefractionUVMinMax (PixelSafeGuardBand = 0.55)
+// & SampleSceneDepthWithoutWaterBilateral: clamp refracted color & depth taps strictly inside the active
+// sub-viewport / DRS rectangle [uvMin + 0.55 * invTexSize, uvMax - 0.55 * invTexSize] so distorted UVs
+// never bleed into unrendered texels outside the active viewport.
+fn waterClampSubViewportPos(pixelPos: vec2<f32>, sizeF: vec2<f32>) -> vec2<f32> {
+  return waterClampSubViewportRectPos(pixelPos, vec2<f32>(0.0), sizeF, sizeF);
+}
+
+fn waterNormalizeSubViewportRectPx(
+  rectMinPx: vec2<f32>,
+  rectMaxPx: vec2<f32>,
+  sizeF: vec2<f32>,
+) -> vec4<f32> {
+  let safeSize = max(sizeF, vec2<f32>(1.0));
+  let validRect = rectMaxPx.x > rectMinPx.x + 1e-4 && rectMaxPx.y > rectMinPx.y + 1e-4;
+  let minPx = select(vec2<f32>(0.0), clamp(floor(rectMinPx), vec2<f32>(0.0), safeSize - vec2<f32>(1.0)), validRect);
+  let maxPx = select(safeSize, clamp(floor(rectMaxPx), minPx + vec2<f32>(1.0), safeSize), validRect);
+  return vec4<f32>(minPx, maxPx);
+}
+
+fn waterRefractionSafeRectPx(
+  rectMinPx: vec2<f32>,
+  rectMaxPx: vec2<f32>,
+  sizeF: vec2<f32>,
+) -> vec4<f32> {
+  let rect = waterNormalizeSubViewportRectPx(rectMinPx, rectMaxPx, sizeF);
+  let midPx = 0.5 * (rect.xy + rect.zw);
+  let safeMin = min(rect.xy + vec2<f32>(0.55), midPx);
+  let safeMax = max(safeMin, rect.zw - vec2<f32>(0.55));
+  return vec4<f32>(safeMin, safeMax);
+}
+
+fn waterRefractionSafeUvMinMax(
+  uvMin: vec2<f32>,
+  uvMax: vec2<f32>,
+  invTexSize: vec2<f32>,
+) -> vec4<f32> {
+  let lo = clamp(uvMin, vec2<f32>(0.0), vec2<f32>(1.0));
+  let hi = clamp(uvMax, lo, vec2<f32>(1.0));
+  let midUv = 0.5 * (lo + hi);
+  let guardUv = vec2<f32>(0.55) * max(invTexSize, vec2<f32>(0.0));
+  let safeMin = min(lo + guardUv, midUv);
+  let safeMax = max(safeMin, hi - guardUv);
+  return vec4<f32>(safeMin, safeMax);
+}
+
+fn waterClampRefractionUv(
+  uv: vec2<f32>,
+  uvMin: vec2<f32>,
+  uvMax: vec2<f32>,
+  invTexSize: vec2<f32>,
+) -> vec2<f32> {
+  let bounds = waterRefractionSafeUvMinMax(uvMin, uvMax, invTexSize);
+  return clamp(uv, bounds.xy, bounds.zw);
+}
+
+fn waterClampSubViewportRectPos(
+  pixelPos: vec2<f32>,
+  rectMinPx: vec2<f32>,
+  rectMaxPx: vec2<f32>,
+  sizeF: vec2<f32>,
+) -> vec2<f32> {
+  let bounds = waterRefractionSafeRectPx(rectMinPx, rectMaxPx, sizeF);
+  return clamp(pixelPos, bounds.xy, bounds.zw);
+}
+
+fn waterBilateralTapValid(
+  tapDepth: f32,
+  tapPosition: vec2<f32>,
+  waterPosition: vec3<f32>,
+  waterDepthGradient: vec2<f32>,
+  slopeTolerance: f32,
+) -> bool {
+  let projectedWaterDepth = waterPosition.z + dot(waterDepthGradient, tapPosition - waterPosition.xy);
+  return tapDepth > 0.0 && tapDepth < min(projectedWaterDepth + slopeTolerance, 1.0);
+}
+
 fn waterRefractedSceneSample(
   original: WaterSceneSample,
   waterPosition: vec3<f32>,
   waterDepthGradient: vec2<f32>,
   offset: vec2<f32>,
 ) -> WaterSceneSample {
+  let sizeF = vec2<f32>(max(textureDimensions(surfaceBackdropTexture), vec2<u32>(1u)));
+  return waterRefractedSceneSampleInRect(original, waterPosition, waterDepthGradient, offset, vec2<f32>(0.0), sizeF);
+}
+
+fn waterRefractedSceneSampleInRect(
+  original: WaterSceneSample,
+  waterPosition: vec3<f32>,
+  waterDepthGradient: vec2<f32>,
+  offset: vec2<f32>,
+  rectMinPx: vec2<f32>,
+  rectMaxPx: vec2<f32>,
+) -> WaterSceneSample {
   if (!(original.rawDepth > 0.0 && original.rawDepth < waterPosition.z) ||
       all(abs(offset) <= vec2<f32>(1e-5))) {
     return original;
   }
-  let size = vec2<i32>(textureDimensions(surfaceRawDepthTexture));
-  let displacedPosition = waterPosition.xy + offset;
+  let colorSize = max(vec2<i32>(textureDimensions(surfaceBackdropTexture)), vec2<i32>(1));
+  let depthSize = max(vec2<i32>(textureDimensions(surfaceRawDepthTexture)), vec2<i32>(1));
+  let colorSizeF = vec2<f32>(colorSize);
+  let depthSizeF = vec2<f32>(depthSize);
+  let rect = waterNormalizeSubViewportRectPx(rectMinPx, rectMaxPx, colorSizeF);
+  let minColorPx = vec2<i32>(floor(rect.xy));
+  let maxColorPx = max(minColorPx, vec2<i32>(floor(rect.zw)) - vec2<i32>(1));
+  let depthScale = depthSizeF / colorSizeF;
+  let depthRect = waterNormalizeSubViewportRectPx(rect.xy * depthScale, rect.zw * depthScale, depthSizeF);
+  let minDepthPx = vec2<i32>(floor(depthRect.xy));
+  let maxDepthPx = max(minDepthPx, vec2<i32>(floor(depthRect.zw)) - vec2<i32>(1));
+  let displacedPosition = waterClampSubViewportRectPos(waterPosition.xy + offset, rect.xy, rect.zw, colorSizeF);
   let position = displacedPosition - vec2<f32>(0.5);
   let first = vec2<i32>(floor(position));
   let fraction = fract(position);
-  var color = vec3<f32>(0.0);
-  var rawDepth = 0.0;
+  let slopeTolerance = max(abs(waterDepthGradient.x), abs(waterDepthGradient.y));
+  var colorSum = vec3<f32>(0.0);
+  var depthSum = 0.0;
+  var uvSum = vec2<f32>(0.0);
+  var weightSum = 0.0;
   for (var y = 0; y < 2; y++) {
     for (var x = 0; x < 2; x++) {
-      let weight = select(1.0 - fraction.x, fraction.x, x == 1) *
+      let bilinearWeight = select(1.0 - fraction.x, fraction.x, x == 1) *
         select(1.0 - fraction.y, fraction.y, y == 1);
-      if (weight == 0.0) { continue; }
-      let pixel = first + vec2<i32>(x, y);
-      if (any(pixel < vec2<i32>(0)) || any(pixel >= size)) { return original; }
-      let tapDepth = textureLoad(surfaceRawDepthTexture, pixel, 0).r;
-      let tapPosition = vec2<f32>(pixel) + vec2<f32>(0.5);
-      let waterDepth = waterPosition.z + dot(waterDepthGradient, tapPosition - waterPosition.xy);
-      if (!(tapDepth > 0.0 && tapDepth < min(waterDepth, 1.0))) { return original; }
-      rawDepth += tapDepth * weight;
-      color += textureLoad(surfaceBackdropTexture, pixel, 0).rgb * weight;
+      if (bilinearWeight <= 0.0) { continue; }
+      let colorPixel = clamp(first + vec2<i32>(x, y), minColorPx, maxColorPx);
+      let tapPosition = vec2<f32>(colorPixel) + vec2<f32>(0.5);
+      let depthTapPos = waterClampSubViewportRectPos(tapPosition * depthScale, depthRect.xy, depthRect.zw, depthSizeF);
+      let depthPixel = clamp(vec2<i32>(floor(depthTapPos)), minDepthPx, maxDepthPx);
+      let tapDepth = textureLoad(surfaceRawDepthTexture, depthPixel, 0).r;
+      if (waterBilateralTapValid(tapDepth, tapPosition, waterPosition, waterDepthGradient, slopeTolerance)) {
+        weightSum += bilinearWeight;
+        depthSum += tapDepth * bilinearWeight;
+        colorSum += textureLoad(surfaceBackdropTexture, colorPixel, 0).rgb * bilinearWeight;
+        uvSum += tapPosition * bilinearWeight;
+      }
     }
   }
-  return WaterSceneSample(color, rawDepth, displacedPosition / vec2<f32>(size));
+  if (weightSum <= 1e-5) {
+    return original;
+  }
+  let invWeight = 1.0 / weightSum;
+  let activeSpan = max(rect.zw - rect.xy, vec2<f32>(1.0));
+  let viewportUv = clamp((uvSum * invWeight - rect.xy) / activeSpan, vec2<f32>(0.0), vec2<f32>(1.0));
+  return WaterSceneSample(colorSum * invWeight, depthSum * invWeight, viewportUv);
 }
 fn waterEnvBrdf(normal: vec3<f32>, toCamera: vec3<f32>, ior: f32, roughness: f32) -> f32 {
   let f = (ior - 1.0) / (ior + 1.0);
@@ -394,7 +520,13 @@ fn waterColor(
   input: WaterVertexOutput, surface: SingleLayerWaterSurfaceData, frontFacing: bool, applyAerial: bool,
 ) -> WaterColorOutput {
   let surfaceDepthM = -sceneViewZ(input.currentClip, view.temporalProjection);
-  let original = waterSceneSample(input.clip.xy);
+  let backdropExtent = vec2<f32>(max(textureDimensions(surfaceBackdropTexture), vec2<u32>(1u)));
+  let activeViewExtent = select(
+    backdropExtent,
+    min(backdropExtent, vec2<f32>(view.viewportWidth, view.viewportHeight)),
+    view.viewportWidth > 0.0 && view.viewportHeight > 0.0,
+  );
+  let original = waterSceneSampleInRect(input.clip.xy, vec2<f32>(0.0), activeViewExtent);
   let normal = normalize(select(-surface.normalWS, surface.normalWS, frontFacing));
   let toCamera = normalize(view.cameraPos - input.positionWS);
   let roughness = clamp(surface.roughness, 0.0, 1.0);
@@ -423,7 +555,7 @@ fn waterColor(
   let shallowFade = clamp(thicknessM / 0.30, 0.0, 1.0);
   let waterDepthGradient = vec2<f32>(dpdxFine(input.clip.z), dpdyFine(input.clip.z));
   let offset = 4.0 * bufferOffset * biasFade * shallowFade;
-  behind = waterRefractedSceneSample(original, input.clip.xyz, waterDepthGradient, offset);
+  behind = waterRefractedSceneSampleInRect(original, input.clip.xyz, waterDepthGradient, offset, vec2<f32>(0.0), activeViewExtent);
 #endif
   let behindWorld = waterWorld(behind.uv, behind.rawDepth);
   let behindDepthM = -sceneViewZ(view.worldViewProj * vec4<f32>(behindWorld, 1.0), view.temporalProjection);
@@ -488,7 +620,8 @@ fn waterColor(
   let coverage = clamp(surface.coverage * input.maskAndVertexFlow.x, 0.0, 1.0);
   var color = basePassColor;
   if (applyAerial && frontFacing) {
-    let air = view_atmosphere(view, input.positionWS);
+    let fog = view_fog(view, input.positionWS);
+    let air = AtmosphereTransport(fog.inscatter, fog.transmittance);
     let throughput = transmittance * lightTransmittance * colorScale * waterVisibility;
     color = waterAerialColor(basePassColor, transmission * waterVisibility, throughput, air);
   }

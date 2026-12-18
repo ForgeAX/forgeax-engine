@@ -133,6 +133,7 @@ export interface LiveDevDaemonOptions {
   readonly workers?: ExecutionWorkersOptions;
   readonly animation?: AnimationPlaybackOptions;
   readonly rhiCapture?: boolean;
+  readonly port?: number;
   readonly carrier?: BrowserCarrierAdapter;
   readonly carrierRun?: BrowserCarrierRunIdentity;
 }
@@ -219,7 +220,19 @@ interface LiveDevDaemonState {
   executionRoot: string;
   inputSnapshot: Awaited<ReturnType<typeof createRunSnapshot>> | undefined;
   observation:
-    | { capturedAt: string; revision: string; frameId: number | undefined; png: string }
+    | {
+        capturedAt: string;
+        revision: string;
+        frameId: number | undefined;
+        runId?: string;
+        worldIdentity?: string;
+        viewport?: { width: number; height: number };
+        backend?: 'hardware' | 'software' | 'unknown';
+        objectIdentityAvailable: false;
+        objectIdentityUnavailableReason: 'observer-stream-has-no-hit-data';
+        referenceKind: 'frame';
+        png: string;
+      }
     | undefined;
   observationTimer: ReturnType<typeof setTimeout> | undefined;
   observationInFlight: Promise<void> | undefined;
@@ -235,6 +248,7 @@ interface LiveDevDaemonState {
   readonly animation: AnimationPlaybackOptions;
   /** Attach the existing RHI recorder to the live App when explicitly requested. */
   readonly rhiCapture: boolean;
+  readonly requestedPort: number | undefined;
   readonly gpuPassTiming: boolean;
   session: BrowserCaptureSession | undefined;
   projectUrl: string | undefined;
@@ -1624,7 +1638,7 @@ async function replaceProjectProcess(state: LiveDevDaemonState, generation: numb
   if (!policy.ok) throw policy.error;
   const budget = policy.value;
   await stopProjectProcess(state);
-  const projectPort = await replacementProjectPort(state.projectUrl);
+  const projectPort = state.requestedPort ?? (await replacementProjectPort(state.projectUrl));
   const child = spawn(
     process.execPath,
     // The daemon owns the control endpoint, while the project child owns the
@@ -1984,6 +1998,17 @@ function lookDriver(
     releaseCamera: async () => {
       await camera('simulation.observation?.release();');
     },
+    temporalSettleFrames: async () => {
+      const value = (await camera('return simulation.observation?.camera.get();')) as {
+        readonly camera?: { readonly antialias?: unknown };
+      } | null;
+      const aa = value?.camera?.antialias;
+      // Match UE 5.8 r.TSR.History.SampleCount = 16 (ANTIALIAS_TSR = 5), Halton-8 for
+      // TAA (ANTIALIAS_TAA = 3), and +2 frames otherwise to drain the render-worker queue.
+      if (aa === 5) return 16;
+      if (aa === 3) return 8;
+      return 2;
+    },
     // The Renderer owns capture progress; a realm without renderer inspection has none to wait for.
     pendingReflectionProbes: async () => {
       const pending = await bridgeEval(
@@ -2241,9 +2266,14 @@ async function runLiveOperation(
       return false;
     };
     if (!requireHealthyCapture(before)) return;
+    let capturedCamera: unknown;
     const checkCameraReady = async (): Promise<boolean> => {
       try {
-        await bridgeCall(state, 'return simulation.observation?.camera.get();', 5_000).promise;
+        capturedCamera = await bridgeCall(
+          state,
+          'return simulation.observation?.camera.get();',
+          5_000,
+        ).promise;
         return true;
       } catch (error) {
         replyFailure(
@@ -2308,7 +2338,15 @@ async function runLiveOperation(
           revision: after.revision,
           ...(verifying ? { verified: 'runtime' as const } : {}),
           ...(state.snapshot ? { runId: after.runId, inputVersion: after.inputVersion } : {}),
+          ...(after.worldIdentity === undefined ? {} : { worldIdentity: after.worldIdentity }),
+          backend: after.backend,
           frameId: record.runtime.engineFrameId,
+          viewport: { width: record.pixels.width, height: record.pixels.height },
+          ...(capturedCamera !== null && typeof capturedCamera === 'object'
+            ? { camera: capturedCamera }
+            : {}),
+          objectIdentityAvailable: false as const,
+          objectIdentityUnavailableReason: 'capture-image-has-no-hit-data' as const,
           screenshot: { kind: 'screenshot', ...screenshot },
           report: reportArtifact,
           pixels: {
@@ -2682,13 +2720,24 @@ function pollRunObservation(state: LiveDevDaemonState): void {
           state.session === session &&
           state.status.revision === revision &&
           png.byteLength <= 4 * 1024 * 1024
-        )
+        ) {
+          const viewport = session.report().viewport;
           state.observation = {
             capturedAt: new Date().toISOString(),
             revision,
             frameId: state.status.frameId,
+            ...(state.status.runId === undefined ? {} : { runId: state.status.runId }),
+            ...(state.status.worldIdentity === undefined
+              ? {}
+              : { worldIdentity: state.status.worldIdentity }),
+            ...(viewport === undefined ? {} : { viewport }),
+            backend: state.status.backend,
+            objectIdentityAvailable: false,
+            objectIdentityUnavailableReason: 'observer-stream-has-no-hit-data',
+            referenceKind: 'frame',
             png: `data:image/png;base64,${Buffer.from(png).toString('base64')}`,
           };
+        }
       }
     } catch {
       // Status carries target failures; a missed observation never fails the run.
@@ -2756,6 +2805,14 @@ function stopLiveDaemon(state: LiveDevDaemonState): Promise<void> {
   return state.stopPromise;
 }
 
+function resolveRequestedLiveDevPort(optionPort: number | undefined): number | undefined {
+  if (optionPort !== undefined && Number.isInteger(optionPort) && optionPort > 0) return optionPort;
+  const rawEnvPort = Number(process.env.FORGEAX_DEV_PORT);
+  return Number.isInteger(rawEnvPort) && rawEnvPort > 0 && rawEnvPort <= 65535
+    ? rawEnvPort
+    : undefined;
+}
+
 export async function runLiveDevDaemon(
   rootInput: string,
   port: number,
@@ -2775,6 +2832,7 @@ export async function runLiveDevDaemon(
           runId: `live-dev-run-${randomUUID()}`,
         });
   const rhiCapture = options.rhiCapture ?? process.env.FORGEAX_DEV_RHI_CAPTURE === '1';
+  const requestedPort = resolveRequestedLiveDevPort(options.port);
   const state: LiveDevDaemonState = {
     root,
     ownerClaimed: false,
@@ -2798,6 +2856,7 @@ export async function runLiveDevDaemon(
         ? environmentAnimationPlayback()
         : animationPlayback(options.animation),
     rhiCapture,
+    requestedPort,
     gpuPassTiming: process.env.FORGEAX_GPU_PASS_TIMING === '1',
     session: undefined,
     projectUrl: undefined,
@@ -3336,7 +3395,7 @@ async function awaitExistingOwner(
 interface LiveStartOptions
   extends Pick<
     LiveDevDaemonOptions,
-    'snapshot' | 'headless' | 'backend' | 'workers' | 'animation' | 'rhiCapture'
+    'snapshot' | 'headless' | 'backend' | 'workers' | 'animation' | 'rhiCapture' | 'port'
   > {
   /** Explicit process-local composition; never sent through detached CLI arguments. */
   readonly inProcess?: {
@@ -3486,6 +3545,7 @@ function daemonEnvironment(options: LiveStartOptions): NodeJS.ProcessEnv {
     ...(options.rhiCapture === undefined
       ? {}
       : { FORGEAX_DEV_RHI_CAPTURE: options.rhiCapture ? '1' : '0' }),
+    ...(options.port === undefined ? {} : { FORGEAX_DEV_PORT: String(options.port) }),
   };
 }
 

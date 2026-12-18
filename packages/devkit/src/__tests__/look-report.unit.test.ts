@@ -65,6 +65,26 @@ describe('parseLookRequest', () => {
     [{ viewports: '390' }, 'live-look-invalid-viewports'],
     [{ cameras: [] }, 'live-look-invalid-cameras'],
     [{ cameras: [{ position: [0, 1, 2] }] }, 'live-look-invalid-camera'],
+    [
+      { cameras: [{ position: [0, 1, 2], target: [0, 0, 0], lens: null }] },
+      'live-look-invalid-camera',
+    ],
+    [
+      { cameras: [{ position: [0, 1, 2], target: [0, 0, 0], lens: { fov: 44 } }] },
+      'live-look-invalid-camera',
+    ],
+    [
+      { cameras: [{ position: [0, 1, 2], target: [0, 0, 0], lens: { fov: 0 } }] },
+      'live-look-invalid-camera',
+    ],
+    [
+      { cameras: [{ position: [0, 1, 2], target: [0, 0, 0], lens: { near: 10, far: 5 } }] },
+      'live-look-invalid-camera',
+    ],
+    [
+      { cameras: [{ position: [0, 1, 2], target: [0, 0, 0], lens: { projection: 'fisheye' } }] },
+      'live-look-invalid-camera',
+    ],
     [{ hideUi: 'yes' }, 'live-look-invalid-hide-ui'],
     [{ samples: [] }, 'live-look-invalid-samples'],
     [{ samples: [[1]] }, 'live-look-invalid-samples'],

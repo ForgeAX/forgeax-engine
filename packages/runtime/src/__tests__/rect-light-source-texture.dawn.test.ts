@@ -9,7 +9,7 @@ import {
   openReplay,
   type ReplaySession,
   replayDeviceRequest,
-  type V7Tape as Tape,
+  type Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';

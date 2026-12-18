@@ -11,6 +11,7 @@ import { type ESTree, type Plugin, parseAst, Visitor, build as viteBuild } from 
 import { publishChecksummedFile } from './archive.js';
 import { staticPackEntryUrlPrefix } from './build/execution-workers.js';
 import { DIST_MANIFEST_FILE, type DistArtifact, type DistManifest, mediaType } from './dist.js';
+import { BROWSER_BUILD_TARGET } from './host/browser-target.js';
 import { createEngineWorkspaceResolverForProject } from './host.js';
 import type { CommandError, CommandResult } from './types.js';
 import { completeCommand } from './types.js';
@@ -161,7 +162,7 @@ function prepareZstdDecoderSource(): Promise<string> {
       build: {
         write: false,
         minify: true,
-        target: 'esnext',
+        target: [...BROWSER_BUILD_TARGET],
         lib: { entry, name: '__forgeaxZstd', formats: ['iife'] },
       },
     });
@@ -588,7 +589,7 @@ const singleHtmlViteOptions = {
   worker: { format: 'es' },
   build: {
     write: false,
-    target: 'esnext',
+    target: [...BROWSER_BUILD_TARGET] as string[],
     minify: true,
     assetsInlineLimit: 0,
     rolldownOptions: {
@@ -1559,8 +1560,10 @@ export async function writeSingleHtml(
 export function packageFormatError(format: string): CommandResult<never> {
   return errorResult(
     'package-format-unsupported',
-    'package format to be web-zip, single-html, tauri or native',
-    'Use web-zip for HTTPS hosting or single-html for a self-contained file:// delivery.',
+    'package format to be web-zip, single-html or native',
+    format === 'tauri'
+      ? 'Tauri packaging was retired in ForgeAX Engine v5. Use native or web-zip/single-html, or stay on the last v4 release for Tauri builds.'
+      : 'Use web-zip for HTTPS hosting, single-html for a self-contained file:// delivery, or native for native installers.',
     { format },
   );
 }

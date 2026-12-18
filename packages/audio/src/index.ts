@@ -19,17 +19,6 @@ export {
   type AudioErrorDetail,
 } from '@forgeax/engine-types';
 export {
-  type AcousticEnvironment,
-  type AcousticParameter,
-  AcousticRegion,
-  type AcousticRoutes,
-  AcousticShapeValue,
-  acousticFailure,
-  createAcousticRegionSystem,
-  validateAcousticEnvironment,
-  validateAcousticRoutes,
-} from './acoustic-regions';
-export {
   type AudioClipIdentity,
   audioContribution,
   validAudioStream,
@@ -37,7 +26,6 @@ export {
 export * from './audio-backend';
 export * from './audio-buses';
 export * from './audio-intent';
-export * from './music';
 export {
   type AudioPlaybackRateLease,
   AudioTickOrder,

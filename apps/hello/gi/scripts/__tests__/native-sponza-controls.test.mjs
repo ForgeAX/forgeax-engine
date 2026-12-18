@@ -4,6 +4,7 @@ import { quat, vec3 } from '@forgeax/engine-math';
 import {
   advanceRoamCamera,
   consumeNativeWindowEvents,
+  createOrbitDeltaSmoother,
   createRoamCamera,
   initialHardwareRayTracing,
   initialReflections,
@@ -117,4 +118,32 @@ test('strafe and arrow turns follow the Engine camera right basis', () => {
   const negativeXStrafe = advanceRoamCamera(negativeXCamera, new Set(['KeyD']), 1 / 60);
   const negativeXDelta = negativeXStrafe.origin.map((value, index) => value - negativeXCamera.origin[index]);
   assert.ok(dot(negativeXDelta, negativeXAxes.right) > 0, 'D must retain camera-right handedness when facing -X');
+});
+
+test('orbit delta smoother absorbs VSync FIFO sawtooth spikes while tracking sustained frame rate', () => {
+  const smoother = createOrbitDeltaSmoother();
+  // Fixed 60fps input stays exact
+  assert.ok(Math.abs(smoother.next(1 / 60) - 1 / 60) < 1e-12);
+
+  // Simulate a 33.3ms missed VSync followed by a 4.2ms swapchain drain followed by 33.3ms
+  const d1 = smoother.next(0.0333);
+  const d2 = smoother.next(0.0042);
+  const d3 = smoother.next(0.0333);
+  const ratio12 = Math.max(d1 / d2, d2 / d1);
+  const ratio23 = Math.max(d2 / d3, d3 / d2);
+  assert.ok(ratio12 < 1.25, `expected smooth adjacent step ratio, got ${ratio12}`);
+  assert.ok(ratio23 < 1.25, `expected smooth adjacent step ratio, got ${ratio23}`);
+
+  // Non-finite and extreme outlier inputs stay bounded
+  const before = smoother.next(1 / 60);
+  assert.equal(smoother.next(Number.NaN), before);
+  assert.ok(smoother.next(0.5) <= 0.05);
+
+  // Converges smoothly on sustained 30fps and resets cleanly
+  smoother.reset();
+  let cur = 0;
+  for (let i = 0; i < 40; i++) cur = smoother.next(1 / 30);
+  assert.ok(Math.abs(cur - 1 / 30) < 0.001, `expected convergence near 1/30s, got ${cur}`);
+  smoother.reset();
+  assert.ok(Math.abs(smoother.next(1 / 60) - 1 / 60) < 1e-12);
 });

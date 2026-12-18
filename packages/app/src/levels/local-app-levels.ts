@@ -3,11 +3,11 @@ import type { AssetContentLease } from '@forgeax/engine-assets-runtime/internal'
 import type { World } from '@forgeax/engine-ecs';
 import { PhysicsWorldResource } from '@forgeax/engine-physics';
 import { MeshFilter, MeshRenderer, type Renderer } from '@forgeax/engine-render';
+import type { SourceViewPreparation } from '@forgeax/engine-render/internal';
 import {
-  type SourceViewPreparation,
   StagedMeshSourceError,
   type StagedMeshSourceStatus,
-} from '@forgeax/engine-render/internal';
+} from '@forgeax/engine-runtime/internal/publication';
 import type { SceneRosterObservation } from '@forgeax/engine-scene/internal';
 import { err, ok } from '@forgeax/engine-types';
 import { AppLevelOwner } from './app-level-owner';
@@ -115,6 +115,16 @@ export function createLocalLevelOwner(
     },
     physics: () =>
       world.hasResource(PhysicsWorldResource) ? world.getResource(PhysicsWorldResource) : undefined,
+    disposeOwnedPhysics: () => {
+      if (!world.hasResource(PhysicsWorldResource)) return;
+      const physics = world.getResource(PhysicsWorldResource);
+      if (
+        physics !== undefined &&
+        physics !== null &&
+        typeof (physics as { dispose?: unknown }).dispose === 'function'
+      )
+        (physics as { dispose(): void }).dispose();
+    },
   });
 }
 

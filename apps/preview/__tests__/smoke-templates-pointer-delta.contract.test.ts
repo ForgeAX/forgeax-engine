@@ -37,7 +37,6 @@ describe('template smoke locked pointer delta', () => {
     expect(smokeSource).toContain("{ root: resolve(ROOT, 'templates/empty'), slug: 'empty'");
     expect(smokeSource).toContain("{ root: resolve(ROOT, 'templates/game-3d'), slug: 'game-3d'");
     expect(smokeSource).toContain("resolve(ROOT, 'apps/game-capability-lab')");
-    expect(smokeSource).toContain("resolve(ROOT, 'apps/showcase/brotato-3d')");
     expect(smokeSource).toContain('missing project descriptor');
     expect(smokeSource).not.toContain('PROJECT_ROOTS');
     expect(smokeSource).not.toContain('readdirSync(parent');
@@ -59,10 +58,6 @@ describe('template smoke locked pointer delta', () => {
         slug: 'game-capability-lab',
         roots: ['/apps/game-capability-lab/assets/resonance-forge.pack.ts'],
       },
-      {
-        slug: 'brotato-3d',
-        roots: ['/apps/showcase/brotato-3d/assets/brotato-3d.pack.ts', '/preview/sky.hdr.meta.json'],
-      },
     ];
 
     expect(selectTemplateAssetRoots(rootsByTemplate, selected)).toEqual([
@@ -72,12 +67,10 @@ describe('template smoke locked pointer delta', () => {
     expect(selectTemplateAssetRoots(rootsByTemplate, selected)).not.toEqual(
       expect.arrayContaining([
         '/apps/game-capability-lab/assets/resonance-forge.pack.ts',
-        '/apps/showcase/brotato-3d/assets/brotato-3d.pack.ts',
       ]),
     );
-    expect(selectTemplateAssetRoots(rootsByTemplate, ['brotato-3d'])).toEqual([
-      '/apps/showcase/brotato-3d/assets/brotato-3d.pack.ts',
-      '/preview/sky.hdr.meta.json',
+    expect(selectTemplateAssetRoots(rootsByTemplate, ['game-capability-lab'])).toEqual([
+      '/apps/game-capability-lab/assets/resonance-forge.pack.ts',
     ]);
     expect(selectTemplateAssetRoots(rootsByTemplate, parseTemplateSmokeSlugs(undefined))).toEqual(
       rootsByTemplate.flatMap(({ roots }) => roots),
@@ -88,10 +81,10 @@ describe('template smoke locked pointer delta', () => {
     const sky = '/preview/sky.hdr.meta.json';
     const groups = [
       { slug: 'game-capability-lab', roots: ['/capability/game.pack.json', sky] },
-      { slug: 'brotato-3d', roots: ['/brotato/game.pack.json', sky] },
+      { slug: 'game-3d', roots: ['/game-3d/game.pack.json', sky] },
     ];
     expect(selectTemplateAssetRoots(groups, [])).toEqual([
-      '/capability/game.pack.json', sky, '/brotato/game.pack.json',
+      '/capability/game.pack.json', sky, '/game-3d/game.pack.json',
     ]);
   });
 
@@ -254,7 +247,7 @@ describe('template startup asset ownership', () => {
     expect(viteConfigSource).toContain(
       "roots: [...gameCapabilityPackRoots, ...externalAssetRoots.filter((root) => existsSync(root))]",
     );
-    expect(viteConfigSource).toContain("slug: 'brotato-3d',\n      roots: [\n        skyMetaPath,");
+    expect(viteConfigSource).toContain("slug: 'game-3d',");
     expect(viteConfigSource).not.toContain('const game3dOnlySmoke');
     expect(viteConfigSource.match(/externalAssetRoots\.filter/g)).toHaveLength(1);
   });

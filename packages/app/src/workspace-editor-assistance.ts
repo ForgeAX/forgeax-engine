@@ -118,20 +118,20 @@ export function createWorkspaceEditorAssistance(
     )
       return unavailable('stale-frame');
     if (
-      frame.barrelDistortion === undefined ||
-      frame.barrelDistortion.width !== canvas.width ||
-      frame.barrelDistortion.height !== canvas.height
+      frame.displayMapping === undefined ||
+      frame.displayMapping.width !== canvas.width ||
+      frame.displayMapping.height !== canvas.height
     )
       return unavailable('extent-or-mapping');
     const point = { x: 0, y: 0 };
-    if (!displayToScenePixel(point, frame.barrelDistortion, input.x, input.y))
+    if (!displayToScenePixel(point, frame.displayMapping, input.x, input.y))
       return unavailable('invalid-position');
     return { frame, point };
   };
   const pick = (input: WorkspaceDisplayPick) => {
     const { frame, point } = mapping(input);
     const data = frame.editorAssistance;
-    if (data === undefined) return { frame, point };
+    if (data === undefined) return { frame, point, viewIdentity: input.viewIdentity };
     const view =
       input.viewIdentity ?? (data.views.length === 1 ? data.views[0]?.identity : undefined);
     if (view === undefined) return unavailable('ambiguous-view');
@@ -144,9 +144,9 @@ export function createWorkspaceEditorAssistance(
       ...point,
     });
     if (hit.status === 'unavailable') return unavailable(hit.reason);
-    if (hit.status === 'miss') return { frame, point };
+    if (hit.status === 'miss') return { frame, point, viewIdentity: view };
     if (!world.componentsOf(hit.action.entity).ok) return unavailable('retired-entity');
-    return { action: hit.action, frame, point };
+    return { action: hit.action, frame, point, viewIdentity: view };
   };
   return {
     pick,

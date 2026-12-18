@@ -80,12 +80,6 @@ buffers available until the I/O promise settles.
 
 The storage interfaces and error codes are in [storage.ts](src/storage.ts).
 
-## Cross-platform verification
-
-The implementation verification record identifies the tested
-browser and official WeChat simulator builds, retained evidence, and incomplete
-targets. It does not expand this package's runtime contract.
-
 ## Task pool
 
 `createTaskPool({ kinds, workerFactory?, workers? })` runs registered task kinds

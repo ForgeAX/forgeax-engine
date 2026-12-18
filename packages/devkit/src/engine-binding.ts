@@ -69,8 +69,15 @@ export async function runtimeDependencyEntries(manifest: string): Promise<string
   return entries;
 }
 
-export async function browserDependencyScanEntries(manifest: string): Promise<string[]> {
-  return ['**/*.html', 'execution-bootstrap.ts', ...(await runtimeDependencyEntries(manifest))];
+export async function browserDependencyScanEntries(
+  manifest: string,
+  extraManifests: readonly string[] = [],
+): Promise<string[]> {
+  const entries = new Set<string>(['**/*.html', 'execution-bootstrap.ts']);
+  for (const target of [manifest, ...extraManifests]) {
+    for (const entry of await runtimeDependencyEntries(target)) entries.add(entry);
+  }
+  return [...entries];
 }
 
 export const ENGINE_BINDING_SCHEMA_VERSION = '1.0.0' as const;
@@ -769,11 +776,15 @@ function engineWorkspaceResolver(
         }
       }
       const app = packages.get('@forgeax/engine-app');
+      const ui = packages.get('@forgeax/engine-ui');
       return app === undefined
         ? undefined
         : {
             optimizeDeps: {
-              entries: await browserDependencyScanEntries(resolve(app.root, 'package.json')),
+              entries: await browserDependencyScanEntries(
+                resolve(app.root, 'package.json'),
+                ui === undefined ? [] : [resolve(ui.root, 'package.json')],
+              ),
             },
           };
     },

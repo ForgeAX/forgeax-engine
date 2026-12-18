@@ -1,7 +1,14 @@
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { engineApiTiers, publicEngineFacades, publicEngineMembers } from './public-facades.mjs';
+import * as ts from 'typescript';
+import {
+  SDK_OWNED_FACADES,
+  engineApiTiers,
+  publicEngineFacades,
+  publicEngineMembers,
+} from './public-facades.mjs';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repositoryRoot = resolve(packageRoot, '../..');
@@ -33,6 +40,74 @@ for (const { source, subpath, hasDefault } of publicEngineFacades(members)) {
   outputs.set(`facades/${subpath}.mjs`, facadeSource);
   outputs.set(`facades/${subpath}.d.ts`, facadeSource);
 }
+
+// Compile embedded SDK content modules (D42) directly into dist/content/* and
+// expose them through dist/facades/content*.{mjs,d.ts} without requiring a
+// standalone @forgeax/engine-content carrier package.
+const sdkOwnedSources = SDK_OWNED_FACADES.filter(({ source }) =>
+  existsSync(resolve(packageRoot, source)),
+);
+if (sdkOwnedSources.length > 0) {
+  const rootNames = sdkOwnedSources.map(({ source }) => resolve(packageRoot, source));
+  const outRoot = resolve(packageRoot, 'dist/content');
+  // Sibling .d.ts files are emitted by `tsc -b` after package JS builds; map
+  // workspace imports to their TypeScript sources when dist declarations are absent.
+  const sourceFallbackPaths = {
+    '@forgeax/engine-pack/guid': [resolve(repositoryRoot, 'packages/pack/src/guid.ts')],
+    '@forgeax/engine-types': [resolve(repositoryRoot, 'packages/types/src/index.ts')],
+    '@forgeax/engine-water/content': [resolve(repositoryRoot, 'packages/water/src/content.ts')],
+  };
+  const activePaths = Object.fromEntries(
+    Object.entries(sourceFallbackPaths).filter(([, [target]]) => existsSync(target)),
+  );
+  const compilerOptions = {
+    declaration: true,
+    emitDeclarationOnly: false,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    outDir: outRoot,
+    paths: activePaths,
+    skipLibCheck: true,
+    strict: true,
+    target: ts.ScriptTarget.ES2022,
+  };
+  const program = ts.createProgram(rootNames, compilerOptions);
+  const contentSrcRoot = resolve(packageRoot, 'src/content');
+  const contentFiles = program
+    .getSourceFiles()
+    .filter(
+      (sf) =>
+        !sf.isDeclarationFile &&
+        sf.fileName.startsWith(`${contentSrcRoot}/`) &&
+        !sf.fileName.includes('/__tests__/'),
+    );
+  const errors = contentFiles
+    .flatMap((sf) => ts.getPreEmitDiagnostics(program, sf))
+    .filter((d) => d.category === ts.DiagnosticCategory.Error && d.code !== 6059);
+  if (errors.length > 0) {
+    const formatted = ts.formatDiagnosticsWithColorAndContext(errors, {
+      getCanonicalFileName: (f) => f,
+      getCurrentDirectory: () => packageRoot,
+      getNewLine: () => '\n',
+    });
+    throw new Error(`engine-sdk-content-compile-failed:\n${formatted}`);
+  }
+  for (const sf of contentFiles) {
+    const emitResult = program.emit(sf, (fileName, text) => {
+      outputs.set(`content/${basename(fileName)}`, text);
+    });
+    const emitErrors = emitResult.diagnostics.filter((d) => d.category === ts.DiagnosticCategory.Error);
+    if (emitErrors.length > 0) {
+      throw new Error(`engine-sdk-content-emit-failed: ${emitErrors.length} error(s)`);
+    }
+  }
+  for (const { subpath, facadeTarget } of sdkOwnedSources) {
+    const facadeSource = `export * from '${facadeTarget}';\n`;
+    outputs.set(`facades/${subpath}.mjs`, facadeSource);
+    outputs.set(`facades/${subpath}.d.ts`, facadeSource);
+  }
+}
+
 const staging = await mkdtemp(resolve(packageRoot, '.facade-build-'));
 try {
   for (const [path, content] of outputs) {

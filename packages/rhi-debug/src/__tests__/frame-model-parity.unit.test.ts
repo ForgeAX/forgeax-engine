@@ -5,7 +5,7 @@ import type { Tape } from '../protocol/types';
 
 function makeTape(): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 15, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: 15, blobCount: 0 },
     bootstrap: [
       {
         handleId: 'buffer-1',
@@ -163,7 +163,7 @@ describe('FrameModel canonical projection', () => {
 
   it('resolves pipeline, shader, and bind-group facts from the bootstrap closure', () => {
     const tape: Tape = {
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 5, blobCount: 0 },
+      header: { rhiCaps: {}, eventCount: 5, blobCount: 0 },
       bootstrap: [
         {
           handleId: 'texture:sample',
@@ -323,7 +323,7 @@ describe('FrameModel canonical projection', () => {
       firstInstance: 0,
     };
     const tape: Tape = {
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 6, blobCount: 0 },
+      header: { rhiCaps: {}, eventCount: 6, blobCount: 0 },
       bootstrap: [
         buffer('buffer:static'),
         buffer('buffer:view'),
@@ -417,7 +417,7 @@ describe('FrameModel canonical projection', () => {
       firstInstance: 0,
     };
     const tape: Tape = {
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 6, blobCount: 0 },
+      header: { rhiCaps: {}, eventCount: 6, blobCount: 0 },
       bootstrap: [
         {
           handleId: 'bgl:group1',
@@ -515,7 +515,7 @@ describe('FrameModel canonical projection', () => {
 
   it('projects MSAA resolve targets index-aligned with color attachments', () => {
     const tape: Tape = {
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 3, blobCount: 0 },
+      header: { rhiCaps: {}, eventCount: 3, blobCount: 0 },
       bootstrap: [],
       events: [
         {
@@ -554,7 +554,7 @@ describe('FrameModel canonical projection', () => {
 
   it('projects the written 3d depth slice index-aligned with color attachments', () => {
     const tape: Tape = {
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 3, blobCount: 0 },
+      header: { rhiCaps: {}, eventCount: 3, blobCount: 0 },
       bootstrap: [],
       events: [
         {

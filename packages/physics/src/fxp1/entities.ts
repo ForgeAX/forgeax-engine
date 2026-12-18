@@ -170,16 +170,12 @@ export class Fxp1RigidBody {
     return this.world.getBodyNextTranslation(this.slot);
   }
 
-  nextRotation(): Fxp1Quat | number {
-    return this.world.dim === 2
-      ? this.world.getBodyNextRotation2D(this.slot)
-      : this.world.getBodyNextRotation3D(this.slot);
+  nextRotation(): Fxp1Quat {
+    return this.world.getBodyNextRotation3D(this.slot);
   }
 
-  rotation(): Fxp1Quat | number {
-    return this.world.dim === 2
-      ? this.world.getBodyRotation2D(this.slot)
-      : this.world.getBodyRotation3D(this.slot);
+  rotation(): Fxp1Quat {
+    return this.world.getBodyRotation3D(this.slot);
   }
   setRotation(rot: { x: number; y: number; z: number; w: number } | number, wakeUp = true): void {
     const q = normQuat(rot);
@@ -197,9 +193,8 @@ export class Fxp1RigidBody {
     this.world.setBodyLinvel(this.slot, this.handle, vel.x, vel.y, vel.z ?? 0, wakeUp);
   }
 
-  angvel(): Fxp1Vec3 | number {
-    const a = this.world.getBodyAngvel(this.slot);
-    return this.world.dim === 2 ? a.z : a;
+  angvel(): Fxp1Vec3 {
+    return this.world.getBodyAngvel(this.slot);
   }
   setAngvel(vel: { x: number; y: number; z?: number } | number, wakeUp = true): void {
     if (typeof vel === 'number') {
@@ -273,17 +268,13 @@ export class Fxp1RigidBody {
   principalInertiaLocalFrame(): Fxp1Quat {
     return this.world.readBodyDynamicsSync(this.slot, this.handle).principalInertiaLocalFrame;
   }
-  effectiveAngularInertia(): Fxp1SdpMatrix3 | number {
+  effectiveAngularInertia(): Fxp1SdpMatrix3 {
     const snap = this.world.readBodyDynamicsSync(this.slot, this.handle);
-    return this.world.dim === 2
-      ? (snap.effectiveInertia[5] ?? 0)
-      : new Fxp1SdpMatrix3(snap.effectiveInertia);
+    return new Fxp1SdpMatrix3(snap.effectiveInertia);
   }
-  effectiveWorldInvInertia(): Fxp1SdpMatrix3 | number {
+  effectiveWorldInvInertia(): Fxp1SdpMatrix3 {
     const snap = this.world.readBodyDynamicsSync(this.slot, this.handle);
-    return this.world.dim === 2
-      ? (snap.effectiveInvInertia[5] ?? 0)
-      : new Fxp1SdpMatrix3(snap.effectiveInvInertia);
+    return new Fxp1SdpMatrix3(snap.effectiveInvInertia);
   }
   setAdditionalMass(mass: number, wakeUp = true): void {
     this.world.setBodyAdditionalMass(this.slot, this.handle, mass, wakeUp);
@@ -309,7 +300,7 @@ export class Fxp1RigidBody {
     this.world.recomputeBodyMassFromColliders(this.slot, this.handle);
   }
 
-  // Wire force/impulse kind codes matching Rust World3D/World2D::cmd_apply_forces_batch:
+  // Wire force/impulse kind codes matching Rust World3D::cmd_apply_forces_batch:
   // 0=add_force, 1=add_torque, 2=apply_impulse, 3=apply_torque_impulse,
   // 4=add_force_at_point, 5=apply_impulse_at_point, 6=reset_forces, 7=reset_torques.
   addForce(f: { x: number; y: number; z?: number }, wakeUp = true): void {
@@ -378,6 +369,7 @@ export class Fxp1Collider {
   desc: Fxp1ColliderDesc;
   worldPos: Fxp1Vec3 = { x: 0, y: 0, z: 0 };
   worldRot: Fxp1Quat = { x: 0, y: 0, z: 0, w: 1 };
+  private worldPoseEpoch = -1;
   _cachedShape: Fxp1AnyShape | undefined;
   valid = true;
 
@@ -399,10 +391,17 @@ export class Fxp1Collider {
     return this.valid;
   }
 
+  ensureWorldPose(): void {
+    if (this.parentBody !== null && this.worldPoseEpoch !== this.world.colliderPoseEpoch) {
+      this.refreshWorldPoseFromParent();
+    }
+  }
+
   refreshWorldPoseFromParent(): void {
     if (!this.parentBody) {
       this.worldPos = { ...this.desc.translation };
       this.worldRot = { ...this.desc.rotation };
+      this.worldPoseEpoch = 0;
       return;
     }
     const bp = this.world.getBodyTranslation(this.parentBody.slot);
@@ -410,6 +409,7 @@ export class Fxp1Collider {
     const composed = composeWorldPose(bp, bq, this.desc.translation, this.desc.rotation);
     this.worldPos = composed.pos;
     this.worldRot = composed.rot;
+    this.worldPoseEpoch = this.world.colliderPoseEpoch;
   }
 
   parent(): Fxp1RigidBody | null {
@@ -497,15 +497,19 @@ export class Fxp1Collider {
   }
 
   translation(): Fxp1Vec3 {
+    this.ensureWorldPose();
     return { ...this.worldPos };
   }
   setTranslation(pos: { x: number; y: number; z?: number }): void {
     const p = normVec3(pos);
-    this.worldPos = p;
-    if (!this.parentBody) {
-      this.desc.translation = p;
-      this.world.syncColliderUpdate(this);
+    if (this.parentBody) {
+      this.ensureWorldPose();
+      this.worldPos = p;
+      return;
     }
+    this.worldPos = p;
+    this.desc.translation = p;
+    this.world.syncColliderUpdate(this);
   }
   translationWrtParent(): Fxp1Vec3 {
     return { ...this.desc.translation };
@@ -516,23 +520,23 @@ export class Fxp1Collider {
     this.world.syncColliderUpdate(this);
   }
 
-  rotation(): Fxp1Quat | number {
-    return this.world.dim === 2
-      ? 2 * Math.atan2(this.worldRot.z, this.worldRot.w)
-      : { ...this.worldRot };
+  rotation(): Fxp1Quat {
+    this.ensureWorldPose();
+    return { ...this.worldRot };
   }
   setRotation(rot: { x: number; y: number; z: number; w: number } | number): void {
     const q = normQuat(rot);
-    this.worldRot = q;
-    if (!this.parentBody) {
-      this.desc.rotation = q;
-      this.world.syncColliderUpdate(this);
+    if (this.parentBody) {
+      this.ensureWorldPose();
+      this.worldRot = q;
+      return;
     }
+    this.worldRot = q;
+    this.desc.rotation = q;
+    this.world.syncColliderUpdate(this);
   }
-  rotationWrtParent(): Fxp1Quat | number {
-    return this.world.dim === 2
-      ? 2 * Math.atan2(this.desc.rotation.z, this.desc.rotation.w)
-      : { ...this.desc.rotation };
+  rotationWrtParent(): Fxp1Quat {
+    return { ...this.desc.rotation };
   }
   setRotationWrtParent(rot: { x: number; y: number; z: number; w: number } | number): void {
     this.desc.rotation = normQuat(rot);
@@ -1004,7 +1008,13 @@ export class Fxp1CharacterController {
     return { ...this.config.up };
   }
   setUp(up: { x: number; y: number; z?: number }): void {
-    this.config.up = normVec3(up);
+    const raw = normVec3(up);
+    const len = Math.hypot(raw.x, raw.y, raw.z);
+    const next =
+      Number.isFinite(len) && len > 1e-6 ? { x: raw.x / len, y: raw.y / len, z: raw.z / len } : raw;
+    const cur = this.config.up;
+    if (Object.is(cur.x, next.x) && Object.is(cur.y, next.y) && Object.is(cur.z, next.z)) return;
+    this.config.up = next;
     this.world.markKccConfigDirty(this);
   }
   maxSlopeClimbAngle(): number {

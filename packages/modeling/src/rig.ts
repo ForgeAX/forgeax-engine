@@ -27,12 +27,6 @@ import { maxOf, minOf, pushAll } from './arrays';
 import { extractFaces } from './boolean';
 import { registerCapturedRig } from './capture';
 import {
-  type Choreography,
-  type ChoreographyOptions,
-  choreograph,
-  rigMotionReport,
-} from './choreograph';
-import {
   type ComputeJobReport,
   type ComputeLocation,
   computeCacheKey,
@@ -79,6 +73,7 @@ import type { EditMesh } from './mesh';
 import { meshShells } from './mesh-topology';
 import type { Model, OpStatus } from './model';
 import { model } from './model';
+import { rigMotionReport } from './motion-report';
 import { rigPhaseClaims, rigSweep, type SweepOverlap, type SweptVolume } from './motion-space';
 import {
   convexHull,
@@ -304,7 +299,7 @@ export interface MotionReportOptions {
   readonly fps?: number;
   /** Joint speed below which a group is still (rad/s or m/s, default 0.02). */
   readonly still?: number;
-  /** Read points (e.g. from `choreograph`): each needs a hold of `hold` frames after it (default 8). */
+  /** Optional time stamps to check for a still hold of `hold` frames after each (default 8). */
   readonly readPoints?: readonly { readonly phase: string; readonly at: number }[];
   readonly hold?: number;
 }
@@ -2014,37 +2009,6 @@ export class Rig {
       });
     }
     return ok(out);
-  }
-
-  /**
-   * Choreograph phases into a path for this rig: each phase's joints follow its beat (quintic
-   * ease, anticipation dip, overshoot settle, staggered windows), keyed at phase-window times,
-   * with the read points (phase ends and their holds) for a shot list. A beat that drives a
-   * joint past its limits fails unless `limits: 'clamp'`, which holds and reports it.
-   */
-  choreograph(options: ChoreographyOptions): Result<Choreography, ModelingError> {
-    if (this.failure !== undefined) return err(this.failure);
-    const known = new Set(this._table.map((j) => j.name));
-    const unknown = (Array.isArray(options.phases) ? options.phases : []).flatMap((p) =>
-      [...Object.keys(p.from), ...Object.keys(p.to), ...(p.joints ?? [])]
-        .filter((j) => !known.has(j))
-        .map((joint) => ({ phase: p.id, joint })),
-    );
-    if (unknown.length > 0) {
-      return invalidArgument('phase joints that exist in the rig', {
-        unknown: unknown.slice(0, 16),
-      });
-    }
-    for (const p of options.phases) {
-      for (const name of [...Object.keys(p.from), ...Object.keys(p.to), ...(p.joints ?? [])]) {
-        const follower = this.followerError(this.index.get(name) as number);
-        if (follower !== undefined) return err(follower);
-      }
-    }
-    return choreograph(options, (name) => {
-      const joint = this._table.find((j) => j.name === name);
-      return joint === undefined ? undefined : rangeOf(joint);
-    });
   }
 
   /**

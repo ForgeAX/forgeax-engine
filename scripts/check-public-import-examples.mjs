@@ -387,6 +387,22 @@ for (const file of scanFiles) {
       const resolvedTarget = resolveTarget(target);
       const record = resolvedTarget.record;
       if (record === undefined) {
+        if (target.packageName === '@forgeax/engine') {
+          const facade = umbrellaFacadePaths(target.subpath);
+          if (
+            umbrellaManifestAllows(target.subpath) &&
+            fs.existsSync(facade.declaration) &&
+            fs.existsSync(facade.runtime)
+          ) {
+            const exports = facadeExports(target.subpath);
+            for (const name of namesFromList(match[1])) {
+              if (!exports.has(name)) {
+                findings.push(`${location}: ${name} is not exported by ${target.packageName}`);
+              }
+            }
+            continue;
+          }
+        }
         findings.push(`${location}: package ${target.packageName} does not exist in packages/`);
         continue;
       }

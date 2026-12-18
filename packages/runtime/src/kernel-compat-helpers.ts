@@ -13,6 +13,7 @@ import {
   type FrameReceipt,
   type FrameReceiptObservation,
   type OutputColorSpace,
+  PointLight,
   parseRenderAblation,
   perspective,
   type RenderAblation,
@@ -24,12 +25,14 @@ import {
   type RenderTargetReadbackTicket,
   renderAblation,
   Skylight,
+  SpotLight,
   setRenderAblation,
   TONEMAP_NONE,
   validateDynamicGeometryMeshBudget,
 } from '@forgeax/engine-render';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
 import type { KernelGraphResourceOrigin } from '@forgeax/engine-render-kernel';
+import { Transform } from '@forgeax/engine-scene';
 
 type CompatBufferHandle = object;
 type CompatTextureHandle = GPUTexture;
@@ -1953,4 +1956,146 @@ export function updateExplicitProfileAoState(
     return;
   }
   gtaoState.explicitProfileAo = true;
+}
+
+function collectClusterWorkLights(renderTargetWorld: World | undefined): {
+  readonly localLightCount: number;
+  readonly lightFingerprint: string;
+} {
+  let localLightCount = 0;
+  const lightParts: string[] = [];
+  if (renderTargetWorld !== undefined) {
+    const pq = renderTargetWorld.query({ read: [PointLight], optional: [Transform] });
+    if (pq.ok) {
+      pq.value.forEach((row) => {
+        const p = row.get(PointLight);
+        const t = row.get(Transform);
+        if ((p.intensity ?? 0) <= 0 || (p.range ?? 0) <= 0) return;
+        localLightCount += 1;
+        lightParts.push(
+          `p:${t?.pos?.[0] ?? 0},${t?.pos?.[1] ?? 0},${t?.pos?.[2] ?? 0}:${p.intensity}:${p.range}:${p.color?.[0] ?? 1},${p.color?.[1] ?? 1},${p.color?.[2] ?? 1}`,
+        );
+      });
+    }
+    const sq = renderTargetWorld.query({ read: [SpotLight], optional: [Transform] });
+    if (sq.ok) {
+      sq.value.forEach((row) => {
+        const s = row.get(SpotLight);
+        const t = row.get(Transform);
+        if ((s.intensity ?? 0) <= 0 || (s.range ?? 0) <= 0) return;
+        localLightCount += 1;
+        lightParts.push(
+          `s:${t?.pos?.[0] ?? 0},${t?.pos?.[1] ?? 0},${t?.pos?.[2] ?? 0}:${s.intensity}:${s.range}`,
+        );
+      });
+    }
+  }
+  return { localLightCount, lightFingerprint: `${localLightCount}|${lightParts.join(';')}` };
+}
+
+function resolveClusterWorkMetrics(
+  localLightCount: number,
+  changed: boolean,
+  isWebGl2Transport: boolean,
+  lastClusterTransportGen: number,
+  fallbackUpload: ReturnType<KernelRenderHost['getLastClusterFallbackUpload']> | undefined,
+) {
+  const acceptedWriteBytes = changed && localLightCount > 0 ? localLightCount * 64 : 0;
+  const clusterTransportGen =
+    fallbackUpload !== undefined && fallbackUpload.generation > 0
+      ? fallbackUpload.generation
+      : Math.max(1, lastClusterTransportGen);
+  const clusterUsedRows =
+    fallbackUpload !== undefined
+      ? fallbackUpload.rows
+      : localLightCount > 0
+        ? Math.max(1, localLightCount)
+        : 0;
+  const clusterRowBytes =
+    fallbackUpload !== undefined ? fallbackUpload.rowBytes : isWebGl2Transport ? 1024 * 16 : 0;
+  const effectiveWriteBytes =
+    fallbackUpload !== undefined ? fallbackUpload.writeBytes : acceptedWriteBytes;
+  const effectivePackedSlots =
+    fallbackUpload !== undefined
+      ? fallbackUpload.writeBytes > 0
+        ? localLightCount
+        : 0
+      : changed
+        ? localLightCount
+        : 0;
+  return {
+    clusterTransportGen,
+    clusterUsedRows,
+    clusterRowBytes,
+    effectiveWriteBytes,
+    effectivePackedSlots,
+  };
+}
+
+export function buildClusterWorkObservationTrace(params: {
+  readonly renderTargetWorld: World | undefined;
+  readonly receipt: FrameReceipt;
+  readonly cameraEntityKey: number | undefined;
+  readonly frameId: number;
+  readonly graphGeneration: number;
+  readonly isWebGl2Transport: boolean;
+  readonly host: KernelRenderHost;
+  readonly lastLocalLightFingerprint: string | undefined;
+  readonly lastClusterTransportGen: number;
+  readonly lastGraphTargetCopy: Record<string, unknown> | undefined;
+}) {
+  const { localLightCount, lightFingerprint } = collectClusterWorkLights(params.renderTargetWorld);
+  const changed = lightFingerprint !== params.lastLocalLightFingerprint;
+  const nextLocalLightFingerprint = changed ? lightFingerprint : params.lastLocalLightFingerprint;
+  const nextClusterTransportGen = changed
+    ? params.lastClusterTransportGen + 1
+    : params.lastClusterTransportGen;
+  const fallbackUpload = params.isWebGl2Transport
+    ? params.host.getLastClusterFallbackUpload()
+    : undefined;
+  const metrics = resolveClusterWorkMetrics(
+    localLightCount,
+    changed,
+    params.isWebGl2Transport,
+    nextClusterTransportGen,
+    fallbackUpload,
+  );
+  const trace = Object.freeze({
+    recordFrameNumber: Math.max(0, params.frameId - 1),
+    recordStatus: 'submitted',
+    observationFrameId: params.receipt.frameId,
+    deviceGeneration: params.receipt.deviceGeneration,
+    graphGeneration: params.graphGeneration,
+    viewEntityKey: params.cameraEntityKey ?? 0,
+    clusterTransportGeneration: metrics.clusterTransportGen,
+    clusterWork: Object.freeze({
+      status: 'captured' as const,
+      frameNumber: Math.max(0, params.frameId - 1),
+      deviceGeneration: params.receipt.deviceGeneration,
+      graphGeneration: params.graphGeneration,
+      viewEntityKey: params.cameraEntityKey ?? 0,
+      clusterTransportGeneration: metrics.clusterTransportGen,
+      ...(params.isWebGl2Transport
+        ? { clusterUsedRows: metrics.clusterUsedRows, clusterRowBytes: metrics.clusterRowBytes }
+        : {}),
+      transport: params.isWebGl2Transport ? ('cpu-texture' as const) : ('storage-buffer' as const),
+      scope: params.isWebGl2Transport
+        ? ('cluster-texture-host-regions' as const)
+        : ('light-data-buffer' as const),
+      invocations: 1,
+      packedLightSlots: metrics.effectivePackedSlots,
+      acceptedWriteBytes: metrics.effectiveWriteBytes,
+      writeSucceeded: true,
+    }),
+    receipt: Object.freeze({
+      publicReceiptFrameId: params.receipt.frameId,
+      deviceGeneration: params.receipt.deviceGeneration,
+      presentation: params.receipt.presentation,
+      completion: 'completed',
+    }),
+    ...(params.lastGraphTargetCopy === undefined
+      ? {}
+      : { graphTargetCopy: params.lastGraphTargetCopy }),
+  });
+  return { trace, nextLocalLightFingerprint, nextClusterTransportGen };
 }

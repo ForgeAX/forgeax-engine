@@ -1,24 +1,17 @@
 // Host-owned native audio: one Context, accepted bus graph, bounded sources and generation fencing.
 
 import { mat4, vec3 } from '@forgeax/engine-math';
-import { type AudioClipAsset, err, ok, type Result } from '@forgeax/engine-types';
-import {
-  type AcousticEnvironment,
-  type AcousticRoutes,
-  type AudioBus,
-  AudioError,
-  type AudioListenerPose,
-  type AudioPlayOptions,
-  type AudioSourcePose,
-  type AudioState,
-  acousticFailure,
-  type BusName,
-  DEFAULT_AUDIO_BUSES,
-  validAudioStream,
-  validateAcousticRoutes,
-} from '../index.js';
+import { type AudioClipAsset, AudioError, err, ok, type Result } from '@forgeax/engine-types';
+import type {
+  AudioListenerPose,
+  AudioPlayOptions,
+  AudioSourcePose,
+  AudioState,
+  BusName,
+} from '../audio-backend.js';
+import { type AudioBus, DEFAULT_AUDIO_BUSES } from '../audio-buses.js';
+import { validAudioStream } from '../audio-stream.js';
 import { BusGraph } from './bus-graph';
-import type { MusicOutput } from './music-transport';
 import {
   type AudioStreamState,
   type PcmStreamFetcher,
@@ -56,92 +49,7 @@ function rampParam(
   if (!immediate) param.linearRampToValueAtTime(to, now + GAIN_TRANSITION_SECONDS);
 }
 
-interface RouteNode {
-  readonly node: GainNode;
-  from: number;
-  to: number;
-  start: number;
-}
-
-class SourceBusRoutes {
-  private readonly nodes = new Map<string, RouteNode>();
-  private automatic: AcousticRoutes = { fallback: 1, buses: [] };
-  constructor(
-    private readonly context: BaseAudioContext,
-    private readonly output: AudioNode,
-    private base: string,
-    private readonly input: (bus: string) => GainNode | undefined,
-  ) {}
-  get busIds(): string[] {
-    return [...this.nodes.keys()];
-  }
-  private ramp(route: RouteNode, value: number, initial: boolean): void {
-    const now = this.context.currentTime;
-    const t = Math.max(0, Math.min(1, (now - route.start) / GAIN_TRANSITION_SECONDS));
-    const from = initial ? value : route.from + (route.to - route.from) * t;
-    rampParam(route.node.gain, now, from, value, initial);
-    route.from = from;
-    route.to = value;
-    route.start = now;
-  }
-  update(automatic: AcousticRoutes, base = this.base, initial = false): Result<void, AudioError> {
-    const checked = validateAcousticRoutes(automatic);
-    if (!checked.ok) return checked;
-    const targets = new Map<string, number>([[base, automatic.fallback]]);
-    for (const r of automatic.buses) targets.set(r.bus, (targets.get(r.bus) ?? 0) + r.gain);
-    for (const id of targets.keys())
-      if (!this.input(id)) return acousticFailure('source region references an unconfigured bus');
-    const added: string[] = [];
-    try {
-      for (const id of targets.keys()) {
-        if (this.nodes.has(id)) continue;
-        const node = this.context.createGain();
-        node.gain.value = 0;
-        this.nodes.set(id, { node, from: 0, to: 0, start: this.context.currentTime });
-        added.push(id);
-        this.output.connect(node);
-        const target = this.input(id);
-        if (!target) throw new Error('configured acoustic bus disappeared');
-        node.connect(target);
-      }
-    } catch (cause) {
-      for (const id of added) {
-        const route = this.nodes.get(id);
-        if (route) {
-          this.output.disconnect(route.node);
-          route.node.disconnect();
-          this.nodes.delete(id);
-        }
-      }
-      return acousticFailure(`source route connection failed: ${String(cause)}`);
-    }
-    for (const [id, route] of this.nodes) this.ramp(route, targets.get(id) ?? 0, initial);
-    this.base = base;
-    this.automatic = structuredClone(automatic);
-    return ok(undefined);
-  }
-  setBase(bus: string): Result<void, AudioError> {
-    return this.update(this.automatic, bus);
-  }
-  reconnect(input: (id: string) => GainNode | undefined): void {
-    for (const [id, route] of this.nodes) {
-      const next = input(id);
-      if (!next) throw new Error('retained acoustic bus missing from candidate');
-      route.node.disconnect();
-      route.node.connect(next);
-    }
-  }
-  dispose(): void {
-    for (const route of this.nodes.values()) {
-      this.output.disconnect(route.node);
-      route.node.disconnect();
-    }
-    this.nodes.clear();
-  }
-}
-
 interface ActiveSource {
-  routes?: SourceBusRoutes;
   sourceKey: string | undefined;
   bus: string;
   node: AudioBufferSourceNode | undefined;
@@ -151,6 +59,7 @@ interface ActiveSource {
   playbackRate: number;
   volume: number;
   offset: number;
+  startAt: number | undefined;
   startedAt: number;
   filters: readonly AudioNode[];
   analyser: AnalyserNode | undefined;
@@ -217,7 +126,6 @@ export class WebAudioEngine {
   private switchingOutput = false;
   private closed = false;
   private globalPlaybackRate = 1;
-  private musicTap: GainNode | undefined;
   private readonly streamBudget = new StreamBudget();
   private readonly graph = new BusGraph(DEFAULT_AUDIO_BUSES);
   private readonly pendingClips = new Map<
@@ -408,18 +316,10 @@ export class WebAudioEngine {
   // AudioBackend implementation
   // -----------------------------------------------------------------------
 
-  /** Same Context and accepted music bus; native objects stay in this Host realm. */
-  musicOutput(): MusicOutput | undefined {
-    if (this.retireClosedContext()) return undefined;
-    const context = this.ensureContext();
-    if (!context) return undefined;
-    const output = this.graph.input('music');
-    if (!output) return undefined;
-    if (!this.musicTap) {
-      this.musicTap = context.createGain();
-      this.musicTap.connect(output);
-    }
-    return { context, output: this.musicTap };
+  /** Current AudioContext hardware clock in seconds, or null if no live context exists yet. */
+  get currentTime(): number | null {
+    if (this.retireClosedContext() || !this.ctx) return null;
+    return this.ctx.currentTime;
   }
 
   decode(bytes: Uint8Array): Promise<AudioBuffer> {
@@ -439,18 +339,15 @@ export class WebAudioEngine {
 
   play(entityId: number, clip: AudioBuffer | AudioClipAsset, opts: AudioPlayOptions): void {
     if (this.retireClosedContext()) return;
-    if (
-      opts.acousticRoutes &&
-      !this.recordGraphResult(this.checkAcousticRoutes(opts.acousticRoutes)).ok
-    )
-      return;
     if (opts.spatialBlend > 0 && !this.validSpatialOptions(opts)) {
       this.recordSpatialFailure();
       return;
     }
     const playbackRate = opts.playbackRate ?? 1;
     const fromPosition = opts.fromPosition ?? 0;
+    const startAt = opts.startAt;
     if (!isPos(playbackRate) || !isNonNeg(fromPosition)) return;
+    if (startAt !== undefined && !isNonNeg(startAt)) return;
     if ('kind' in clip && clip.bytes !== undefined) {
       this.playEncodedClip(entityId, clip.sourceKey, clip.bytes, opts);
       return;
@@ -512,6 +409,7 @@ export class WebAudioEngine {
       playbackRate,
       volume: opts.volume,
       offset: clipPosition(fromPosition, opts.loop, duration),
+      startAt,
       startedAt: ctx.currentTime,
       filters: [],
       analyser: undefined,
@@ -519,7 +417,6 @@ export class WebAudioEngine {
       panner,
     };
     this.sources.set(entityId, source);
-    if (opts.acousticRoutes) this.applyAcousticRoutes(source, opts.acousticRoutes, true);
     if (streamClip?.stream) {
       source.stream = new PcmStreamPlayer(
         streamClip as Extract<AudioClipAsset, { stream: unknown }>,
@@ -594,21 +491,24 @@ export class WebAudioEngine {
     node.loop = source.loop;
     node.playbackRate.value = source.playbackRate * this.globalPlaybackRate;
     node.connect(source.filters[0] ?? source.sourceGain);
+    const when =
+      source.startAt !== undefined && source.startAt > ctx.currentTime ? source.startAt : 0;
+    source.startAt = undefined;
     source.node = node;
-    source.startedAt = ctx.currentTime;
+    source.startedAt = when > 0 ? when : ctx.currentTime;
     if (!source.loop) {
       node.onended = () => {
         if (this.sources.get(entityId)?.node === node) this.stop(entityId);
       };
     }
-    node.start(0, source.offset);
+    node.start(when, source.offset);
   }
 
   private advance(source: ActiveSource): void {
     if (!source.node || !this.ctx) return;
     const now = this.ctx.currentTime;
-    source.offset +=
-      Math.max(0, now - source.startedAt) * source.playbackRate * this.globalPlaybackRate;
+    if (now <= source.startedAt) return;
+    source.offset += (now - source.startedAt) * source.playbackRate * this.globalPlaybackRate;
     if (source.loop && source.buffer && source.buffer.duration > 0)
       source.offset %= source.buffer.duration;
     source.startedAt = now;
@@ -634,7 +534,6 @@ export class WebAudioEngine {
     if (!source) return;
     source.stream?.dispose();
     this.disconnectNode(source);
-    source.routes?.dispose();
     source.sourceGain.disconnect();
     source.panner?.disconnect();
     for (const filter of source.filters) filter.disconnect();
@@ -676,6 +575,7 @@ export class WebAudioEngine {
       return;
     }
     if (paused) {
+      source.startAt = undefined;
       if (!source.node) return;
       this.advance(source);
       this.disconnectNode(source);
@@ -702,6 +602,7 @@ export class WebAudioEngine {
     const source = this.sources.get(entityId);
     if (!source) return;
     const playing = source.node !== undefined;
+    source.startAt = undefined;
     this.disconnectNode(source);
     if (source.stream) {
       source.stream.seek(position);
@@ -878,17 +779,7 @@ export class WebAudioEngine {
   }
 
   private reconnectBuses = (input: (id: string) => GainNode | undefined): void => {
-    if (this.musicTap) {
-      const music = input('music');
-      if (!music) throw new Error('retained music bus missing from candidate');
-      this.musicTap.disconnect();
-      this.musicTap.connect(music);
-    }
     for (const source of this.sources.values()) {
-      if (source.routes) {
-        source.routes.reconnect(input);
-        continue;
-      }
       const output = source.panner ?? source.sourceGain;
       // Preserve the optional analyser tap on sourceGain.
       output.disconnect();
@@ -946,10 +837,6 @@ export class WebAudioEngine {
     this.patchPending(entityId, { bus });
     const source = this.sources.get(entityId);
     if (!source || bus === source.bus) return;
-    if (source.routes) {
-      if (this.recordGraphResult(source.routes.setBase(bus)).ok) source.bus = bus;
-      return;
-    }
     const next = this.graph.input(bus);
     if (!next) {
       missingBus();
@@ -963,53 +850,7 @@ export class WebAudioEngine {
   }
 
   private retainedBusIds(): string[] {
-    return [...this.sources.values()]
-      .flatMap((source) => source.routes?.busIds ?? [source.bus])
-      .concat(this.musicTap ? ['music'] : []);
-  }
-  private checkAcousticRoutes(routes: AcousticRoutes): Result<void, AudioError> {
-    const checked = validateAcousticRoutes(routes);
-    if (!checked.ok) return checked;
-    return routes.buses.every((r) => this.graph.has(r.bus))
-      ? ok(undefined)
-      : acousticFailure('region source bus is not configured');
-  }
-  private applyAcousticRoutes(
-    source: ActiveSource,
-    routes: AcousticRoutes,
-    initial: boolean,
-  ): Result<void, AudioError> {
-    if (!this.ctx) return acousticFailure('audio context is unavailable');
-    const output = source.panner ?? source.sourceGain;
-    if (!source.routes) {
-      const mixer = new SourceBusRoutes(this.ctx, output, source.bus, (id) => this.graph.input(id));
-      const result = this.recordGraphResult(
-        mixer.update(initial ? routes : { fallback: 1, buses: [] }, source.bus, true),
-      );
-      if (!result.ok) {
-        mixer.dispose();
-        return result;
-      }
-      const base = this.graph.input(source.bus);
-      if (base) output.disconnect(base);
-      source.routes = mixer;
-    }
-    return this.recordGraphResult(source.routes.update(routes, source.bus, initial));
-  }
-  setAcousticRoutes(entityId: number, routes: AcousticRoutes): Result<void, AudioError> {
-    if (this.retireClosedContext()) return acousticFailure('audio context is closed');
-    const result = this.recordGraphResult(this.checkAcousticRoutes(routes));
-    if (!result.ok) return result;
-    const source = this.sources.get(entityId);
-    if (source) {
-      const applied = this.applyAcousticRoutes(source, routes, false);
-      if (!applied.ok) return applied;
-    }
-    this.patchPending(entityId, { acousticRoutes: structuredClone(routes) });
-    return ok(undefined);
-  }
-  setAcousticEnvironment(environment: readonly AcousticEnvironment[]): void {
-    this.runGraph(() => this.graph.setEnvironment(environment));
+    return [...this.sources.values()].map((source) => source.bus);
   }
   setBusWet(bus: string, wet: number): void {
     this.runGraph(() => this.graph.setWet(bus, wet));
@@ -1102,8 +943,6 @@ export class WebAudioEngine {
     this.closed = true;
     this.pendingClips.clear();
     for (const entityId of this.sources.keys()) this.stop(entityId);
-    this.musicTap?.disconnect();
-    this.musicTap = undefined;
     this.graph.dispose();
     this.removeGestureListener();
     if (this.ctx) {

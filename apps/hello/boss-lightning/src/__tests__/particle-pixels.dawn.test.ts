@@ -70,7 +70,7 @@ console.log(frameLimit);`,
 
   it('keeps independent advanced topology oracles in the Dawn path', () => {
     const source = readFileSync(smokePath, 'utf8');
-    for (const topology of ['textureSheet', 'pivot', 'softParticle', 'sorting', 'ribbon', 'trail', 'beam']) {
+    for (const topology of ['textureSheet', 'pivot', 'softParticle', 'sorting', 'ribbon', 'trail']) {
       expect(source).toContain(topology);
     }
     expect(source).toContain('topologyCounters');

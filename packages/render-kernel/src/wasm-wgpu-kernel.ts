@@ -51,7 +51,7 @@ import { type JournaledWasmWgpuKernel, journalWasmWgpuKernel } from './wasm-wgpu
 import { type MirroredWasmWgpuKernel, mirrorWasmWgpuKernel } from './wasm-wgpu-mirror';
 
 /** The order in which the Rust kernel's `device_limits` reports its device's limits. */
-const KERNEL_DEVICE_LIMIT_NAMES = [
+export const KERNEL_DEVICE_LIMIT_NAMES = [
   'maxTextureDimension2D',
   'maxTextureArrayLayers',
   'maxSampledTexturesPerShaderStage',
@@ -62,6 +62,10 @@ const KERNEL_DEVICE_LIMIT_NAMES = [
   'maxVertexAttributes',
   'maxColorAttachments',
   'maxColorAttachmentBytesPerSample',
+  'maxStorageTexturesPerShaderStage',
+  'maxComputeWorkgroupsPerDimension',
+  'maxStorageBufferBindingSize',
+  'maxBufferSize',
 ] as const;
 
 export interface RawWasmWgpuKernel {
@@ -79,6 +83,8 @@ export interface RawWasmWgpuKernel {
   supports_depth32float_stencil8?(): boolean;
   supports_hzb_occlusion?(): boolean;
   supports_indirect_first_instance?(): boolean;
+  supports_primitive_index?(): boolean;
+  peak_mesh_retiring_bytes?(): number;
   supports_cube_array_depth?(): boolean;
   supports_float16_filterable?(): boolean;
   supports_r16float_renderable?(): boolean;
@@ -516,6 +522,7 @@ export class WasmWgpuRenderKernel
   private readonly workDoneWaiters: { readonly serial: number; readonly resolve: () => void }[] =
     [];
   private workDonePoll: ReturnType<typeof setTimeout> | undefined;
+  private workDoneEmptyPolls = 0;
   /** The browser queue that announces completion; `null` on a device without one. */
   private workDoneQueue: GPUQueue | null | undefined;
   /** Live headless WebGPU capture twin following a WebGL2 kernel, if any. */
@@ -858,6 +865,16 @@ export class WasmWgpuRenderKernel
   supportsIndirectFirstInstance(): boolean {
     if (this.disposed || this.rawPoisoned) return false;
     return this.raw.supports_indirect_first_instance?.() === true;
+  }
+
+  supportsPrimitiveIndex(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    return this.raw.supports_primitive_index?.() === true;
+  }
+
+  peakMeshRetiringBytes(): number | undefined {
+    if (this.disposed || this.rawPoisoned) return undefined;
+    return this.raw.peak_mesh_retiring_bytes?.() ?? 0;
   }
 
   supportsCubeArrayDepth(): boolean {
@@ -1431,6 +1448,24 @@ export class WasmWgpuRenderKernel
       ...(typeof this.raw.begin_read_buffer === 'function' &&
       typeof this.raw.poll_read_buffer === 'function'
         ? {
+            beginReadBuffer: (id: BufferId, size: number): number | undefined => {
+              if (this.disposed) return undefined;
+              const ticketRes = wrapWasmCall(
+                'WasmWgpuRenderKernel.beginReadBuffer',
+                () => this.raw.begin_read_buffer?.(id, size),
+                id,
+              );
+              return ticketRes.ok ? ticketRes.value : undefined;
+            },
+            pollReadBuffer: (ticketId: number): Uint8Array | undefined => {
+              if (this.disposed) return undefined;
+              const polled = wrapWasmCall(
+                'WasmWgpuRenderKernel.pollReadBuffer',
+                () => this.raw.poll_read_buffer?.(ticketId),
+                ticketId,
+              );
+              return polled.ok ? polled.value : undefined;
+            },
             readBuffer: async (id: BufferId, size: number): Promise<Uint8Array | undefined> => {
               if (this.disposed) return undefined;
               const owner = 'WasmWgpuRenderKernel.readBuffer';
@@ -1916,6 +1951,17 @@ export class WasmWgpuRenderKernel
     return res;
   }
 
+  private notifyAfterFrameSubmit(): void {
+    if (this.frameBatchDepth > 0) this.frameBatchSubmitted = true;
+    else if (this.observerFrameDepth > 0) this.observerFrameSubmitted = true;
+    else this.frameSubmitted?.();
+    if (this.deviceErrorListeners.size > 0) {
+      const deviceError = this.raw.take_device_error?.();
+      if (deviceError !== undefined)
+        for (const listener of this.deviceErrorListeners) listener(deviceError);
+    }
+  }
+
   submitFrame(recorder: FrameRecorder): Result<FrameSubmitReceipt, KernelError> {
     if (this.activeFrameId === undefined) {
       return kernelErr(
@@ -1964,14 +2010,7 @@ export class WasmWgpuRenderKernel
       return this.raw.submit_frame_words(slice.length, recorder.uniformDataSlice);
     });
     if (!submitRes.ok) return submitRes;
-    if (this.frameBatchDepth > 0) this.frameBatchSubmitted = true;
-    else if (this.observerFrameDepth > 0) this.observerFrameSubmitted = true;
-    else this.frameSubmitted?.();
-    if (this.deviceErrorListeners.size > 0) {
-      const deviceError = this.raw.take_device_error?.();
-      if (deviceError !== undefined)
-        for (const listener of this.deviceErrorListeners) listener(deviceError);
-    }
+    this.notifyAfterFrameSubmit();
 
     const rPtr = this.raw.receipt_ptr();
     const r = new Uint32Array(this.mem(), rPtr, 10);
@@ -2153,6 +2192,7 @@ export class WasmWgpuRenderKernel
         this.workDoneQueue = device?.queue ?? null;
       }
       if (this.workDoneQueue === null) {
+        if (this.workDonePoll === undefined) this.workDoneEmptyPolls = 0;
         this.scheduleWorkDonePoll();
         return;
       }
@@ -2160,8 +2200,14 @@ export class WasmWgpuRenderKernel
       // waiters settle in the task the browser reports completion in. A timer here would add
       // its delay to every completed-frame interval.
       const wake = () => {
-        if (!this.disposed && !this.rawPoisoned && this.settleWorkDoneWaiters() > 0)
-          this.scheduleWorkDonePoll();
+        if (this.disposed || this.rawPoisoned) return;
+        if (this.settleWorkDoneWaiters() > 0) {
+          queueMicrotask(() => {
+            if (!this.disposed && !this.rawPoisoned && this.settleWorkDoneWaiters() > 0) {
+              this.scheduleWorkDonePoll(0);
+            }
+          });
+        }
       };
       this.workDoneQueue.onSubmittedWorkDone().then(wake, wake);
     });
@@ -2181,21 +2227,44 @@ export class WasmWgpuRenderKernel
       waiter.resolve();
       settled += 1;
     }
-    this.workDoneWaiters.splice(0, settled);
+    if (settled > 0) {
+      this.workDoneWaiters.splice(0, settled);
+      this.workDoneEmptyPolls = 0;
+    }
     return this.workDoneWaiters.length;
   }
 
-  /** One timer serves every waiter of a device that completes work only when polled. */
-  private scheduleWorkDonePoll(): void {
+  /**
+   * One adaptive-backoff timer serves every waiter of a device that completes work only when polled
+   * (such as WebGL2 fence syncs), coalescing empty busy-queue polls while staying prompt when idle.
+   */
+  private scheduleWorkDonePoll(overrideDelayMs?: number): void {
     if (this.workDonePoll !== undefined) return;
+    const delayMs =
+      overrideDelayMs ??
+      (this.workDoneQueue !== null
+        ? 0
+        : this.workDoneEmptyPolls === 0
+          ? 1
+          : this.workDoneEmptyPolls === 1
+            ? 4
+            : 8);
     this.workDonePoll = setTimeout(() => {
       this.workDonePoll = undefined;
-      if (!this.disposed && !this.rawPoisoned && this.settleWorkDoneWaiters() > 0)
+      if (this.disposed || this.rawPoisoned) return;
+      this.workDoneEmptyPolls += 1;
+      if (this.settleWorkDoneWaiters() > 0) {
         this.scheduleWorkDonePoll();
-    }, 0);
+      }
+    }, delayMs);
   }
 
   private releaseWorkDoneWaiters(): void {
+    if (this.workDonePoll !== undefined) {
+      clearTimeout(this.workDonePoll);
+      this.workDonePoll = undefined;
+    }
+    this.workDoneEmptyPolls = 0;
     this.captureTwin?.releaseWaiters();
     for (const waiter of this.workDoneWaiters.splice(0)) waiter.resolve();
   }

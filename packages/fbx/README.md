@@ -271,7 +271,7 @@ SDK production runs `src/__tests__/animation-fidelity.integration.test.ts` after
 
 FBX mesh publication retains source UV-set presence and sends a dense canonical attribute map to Geometry for interleaved vertex packing and portable encoding. Skin joints remain uint16, weights remain float32, missing intermediate UV slots are zero-filled, and FBX normal/tangent defaults remain producer-owned. Invalid attribute storage or cardinality fails through the Geometry packing error before publication.
 
-`parseMaterial(raw)` projects one source material without a synthetic source index.
+`parseMaterial(raw, options)` and `extractFbxMaterialFacts(raw, options)` expose truthful source material facts (slots, texture references, UV channels, unmodified DCC properties, and structured loss/unmapped diagnostics) without heuristically fitting DCC shading models into PBR look-dev. Callers supply explicit material replacements via `options.materialReplacements`, `importSettings.materialReplacements`, or `sourceOverrides[sourceKey].materialReplacement`.
 `resolveFbxTexturePath(request, candidates)` consumes paths already relative to
 the source directory; it does not need or interpret the FBX filename.
 

@@ -1,6 +1,13 @@
-import { describe, expect, it, vi } from 'vitest';
-import { buildWaterMeshView, type WaterMeshBuildInput } from '../water-mesh.js';
-import { WATER_MESH_INSTANCE_LAYOUT, WATER_MESH_INSTANCE_STRIDE_BYTES } from '../water-mesh-abi.js';
+import { describe, expect, it } from 'vitest';
+import {
+  buildWaterMeshView,
+  isWaterMeshLayoutReceiptValid,
+  WATER_MESH_INSTANCE_LAYOUT,
+  WATER_MESH_INSTANCE_SCHEMA_VERSION,
+  WATER_MESH_INSTANCE_STRIDE_BYTES,
+  type WaterMeshBuildInput,
+  waterMeshFlatFarBoundaryMask,
+} from '../water-mesh.js';
 
 const input: WaterMeshBuildInput = {
   zoneGuid: 'zone',
@@ -10,6 +17,7 @@ const input: WaterMeshBuildInput = {
   tileSizeM: 8,
   tessellationFactor: 2,
   lodScale: 1,
+  far: { extentM: [128, 128], materialKey: 'far-water' },
   bodies: [
     {
       guid: 'ocean',
@@ -20,7 +28,7 @@ const input: WaterMeshBuildInput = {
       priority: 0,
       materialKey: 'water',
       waveOriginXZ: [0, 0],
-      baseHeightM: 0,
+      baseHeightM: 2,
       maxWaveHeightM: 0,
       polygon: {
         outer: [
@@ -46,79 +54,75 @@ function build(observerM: readonly [number, number, number]) {
   return buildWaterMeshView(input, { viewId: 'serialization', observerM }).unwrap();
 }
 
-function expectCoverage(view: ReturnType<typeof build>) {
-  const data = new DataView(view.instanceBytes.buffer, view.instanceBytes.byteOffset);
-  const expected = new Uint8Array(view.coverageBytes.byteLength);
-  const coverage = new DataView(expected.buffer);
-  let word = 0;
-  for (const [index, instance] of view.instances.entries()) {
-    const rings = instance.far ? undefined : instance.coverageRings;
-    if (!rings?.length) continue;
-    const offset = index * WATER_MESH_INSTANCE_STRIDE_BYTES;
-    expect(
-      data.getUint32(offset + WATER_MESH_INSTANCE_LAYOUT.offsets.coverageWordOffset, true),
-    ).toBe((view.instances.length * WATER_MESH_INSTANCE_STRIDE_BYTES) / 4 + word);
-    expect(
-      data.getUint32(offset + WATER_MESH_INSTANCE_LAYOUT.offsets.coverageRingCount, true),
-    ).toBe(rings.length);
-    coverage.setUint32(word++ * 4, rings.length, true);
-    for (const ring of rings) coverage.setUint32(word++ * 4, ring.length, true);
-    for (const ring of rings)
-      for (const point of ring)
-        for (const value of point) coverage.setFloat32(word++ * 4, value, true);
-  }
-  expect(view.coverageBytes).toEqual(expected);
-}
-
-describe('WaterMesh complete serialization owner', () => {
-  it('does not allocate four-byte backing per coverage coordinate', () => {
-    const Original = globalThis.ArrayBuffer;
-    let tinyBackings = 0;
-    vi.stubGlobal(
-      'ArrayBuffer',
-      new Proxy(Original, {
-        construct(target, args) {
-          if (args[0] === 4) tinyBackings++;
-          return Reflect.construct(target, args);
-        },
-      }),
+describe('WaterMesh pure quadtree v8 serialization', () => {
+  it('packs 96-byte v8 tile records without Clipper2 coverage side-tables', () => {
+    const view = build([3.7, 8, 20.3]);
+    expect(WATER_MESH_INSTANCE_SCHEMA_VERSION).toBe(8);
+    expect(WATER_MESH_INSTANCE_STRIDE_BYTES).toBe(96);
+    expect(view.coverageBytes.byteLength).toBe(0);
+    expect(view.instanceBytes.byteLength).toBe(view.instances.length * 96);
+    expect(isWaterMeshLayoutReceiptValid(view.layout, view.instanceBytes, view.coverageBytes)).toBe(
+      true,
     );
-    let result: ReturnType<typeof build>;
-    try {
-      result = build([3.7, 8, 20.3]);
-    } finally {
-      vi.unstubAllGlobals();
+
+    const dv = new DataView(
+      view.instanceBytes.buffer,
+      view.instanceBytes.byteOffset,
+      view.instanceBytes.byteLength,
+    );
+    const o = WATER_MESH_INSTANCE_LAYOUT.offsets;
+    for (const [idx, inst] of view.instances.entries()) {
+      const base = idx * 96;
+      expect(dv.getFloat32(base + o.originX, true)).toBeCloseTo(inst.originXZ[0], 5);
+      expect(dv.getFloat32(base + o.originZ, true)).toBeCloseTo(inst.originXZ[1], 5);
+      expect(dv.getFloat32(base + o.extentX, true)).toBeCloseTo(inst.extentXZ[0], 5);
+      expect(dv.getFloat32(base + o.extentZ, true)).toBeCloseTo(inst.extentXZ[1], 5);
+      expect(dv.getUint32(base + o.quadsPerEdge, true)).toBe(inst.quadsPerEdge);
+      expect(dv.getUint32(base + o.coverageRingCount, true)).toBe(0);
     }
-    expectCoverage(result);
-    expect(result.coverageBytes.byteLength).toBeGreaterThan(4);
-    expect(tinyBackings).toBe(0);
   });
 
-  it('retains complete little-endian coverage, receipt hashes and detached old results', () => {
+  it('retains detached little-endian buffers across successive camera view builds', () => {
     const previous = build([3.7, 8, 20.3]);
-    const bytes = previous.instanceBytes.slice(),
-      coverage = previous.coverageBytes.slice();
-    const layout = structuredClone(previous.layout);
-    const draws = previous.buckets
+    const prevBytes = previous.instanceBytes.slice();
+    const prevLayout = structuredClone(previous.layout);
+    const heldDraws = previous.buckets
       .flatMap((bucket) => bucket.ownerDraws)
       .map((draw) => ({
         draw,
         bytes: draw.instanceBytes.slice(),
-        coverage: draw.coverageBytes.slice(),
         layout: structuredClone(draw.layout),
       }));
-    expectCoverage(previous);
+
     const next = build([-25.5, 18, 50.25]);
-    expectCoverage(next);
     expect(next.instanceBytes.buffer).not.toBe(previous.instanceBytes.buffer);
-    expect(next.coverageBytes.buffer).not.toBe(previous.coverageBytes.buffer);
-    expect(previous.instanceBytes).toEqual(bytes);
-    expect(previous.coverageBytes).toEqual(coverage);
-    expect(previous.layout).toEqual(layout);
-    for (const held of draws) {
+    expect(previous.instanceBytes).toEqual(prevBytes);
+    expect(previous.layout).toEqual(prevLayout);
+    for (const held of heldDraws) {
       expect(held.draw.instanceBytes).toEqual(held.bytes);
-      expect(held.draw.coverageBytes).toEqual(held.coverage);
       expect(held.draw.layout).toEqual(held.layout);
+    }
+  });
+
+  it('encodes continuous morph flags and flat far boundary masks at byte offsets 58 and 92', () => {
+    const view = build([3.7, 40, 20.3]);
+    const nearTiles = view.instances.filter((t) => !t.far);
+    const farTiles = view.instances.filter((t) => t.far);
+    expect(nearTiles.length).toBeGreaterThan(0);
+    expect(farTiles).toHaveLength(8);
+    const mask = waterMeshFlatFarBoundaryMask(view.instances, 'ocean', 1, 2, {
+      minM: [0, 0],
+      maxM: [64, 64],
+    });
+    expect(mask).toBe(15);
+    const dv = new DataView(view.instanceBytes.buffer);
+    for (const [idx, inst] of view.instances.entries()) {
+      const flags = dv.getUint16(idx * 96 + WATER_MESH_INSTANCE_LAYOUT.offsets.flags, true);
+      expect(Boolean(flags & 1)).toBe(inst.far);
+      expect(Boolean(flags & 2)).toBe(inst.shouldMorph);
+      expect(
+        dv.getUint32(idx * 96 + WATER_MESH_INSTANCE_LAYOUT.offsets.flatFarBoundaryMask, true),
+      ).toBe(inst.far ? 0 : 15);
     }
   });
 });

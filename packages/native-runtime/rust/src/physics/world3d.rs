@@ -1457,11 +1457,22 @@ impl World3D {
         let autostep_w = r.read_f32("autostepMinWidth")?.max(0.0);
         let snap = r.read_f32("snapToGround")?.max(0.0);
         let mass = r.read_f32("characterMass")?.max(0.0);
-        let up = if r.remaining() >= 12 {
+        let raw_up = if r.remaining() >= 12 {
             r.read_vec3("kccUp")?
         } else {
             [0.0, 1.0, 0.0]
         };
+        let up_v = vec3(raw_up);
+        let up_len = up_v.length();
+        if !up_len.is_finite() || up_len <= 1.0e-6 {
+            return Err(PhysicsWireError::new(
+                PhysicsErrorCode::InvalidConfig,
+                "kccUp",
+                "KCC up direction must be a nonzero finite vector",
+            ));
+        }
+        let up_n = up_v / up_len;
+        let up = [up_n.x, up_n.y, up_n.z];
         self.kcc_configs.insert(
             entity_key,
             KccConfig3D {

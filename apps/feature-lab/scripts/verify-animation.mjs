@@ -34,7 +34,7 @@ const difference = (a, b) => {
 };
 
 try {
-  for (const slug of (process.env.ANIMATION_FEATURES ?? 'property-animation,inverse-kinematics,skeleton-retargeting,animation-blending,timeline-root-motion').split(',')) {
+  for (const slug of (process.env.ANIMATION_FEATURES ?? 'inverse-kinematics,skeleton-retargeting,animation-blending,timeline-root-motion').split(',')) {
     const page = await browser.newPage({
       viewport: { width: 1400, height: 820 },
       deviceScaleFactor: 1,
@@ -301,7 +301,6 @@ try {
               }
               const compact = {
                 digest: captured.digest,
-                formatVersion: tape.header.formatVersion,
                 works: model.works.length,
                 events: tape.events.length,
                 unseededResources: model.unseededResources,

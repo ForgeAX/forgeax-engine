@@ -6,14 +6,14 @@ import {
   type MaterialAsset,
   type MaterialParameter,
   type MaterialValue,
-  materialChildForbiddenFields,
 } from './asset.js';
 import type { MaterialError } from './errors.js';
 import { createMaterialError, MATERIAL_PARALLAX_HINTS } from './errors.js';
-import { materialPhysicalContractResult } from './standard-layer-plan.js';
 import { STANDARD_DISPLACEMENT_MODES } from './standard-schema.js';
 
-const DISPLACEMENT_MODE_VALUES: readonly unknown[] = Object.values(STANDARD_DISPLACEMENT_MODES);
+const DISPLACEMENT_MODE_VALUES: readonly unknown[] = /* @__PURE__ */ Object.values(
+  STANDARD_DISPLACEMENT_MODES,
+);
 
 export type MaterialTable = Readonly<Record<string, MaterialAsset | SubsurfaceProfileAsset>>;
 
@@ -200,65 +200,6 @@ function validateValues(
   );
 }
 
-function mergeMaterialValues(
-  parent: MaterialAsset,
-  child: MaterialAsset,
-): Record<string, MaterialValue> {
-  const values = new Map<string, MaterialValue>();
-  for (const [name, value] of Object.entries(parent.values ?? {})) {
-    if (value !== null) values.set(name, value);
-  }
-  for (const [name, value] of Object.entries(child.values ?? {})) {
-    if (value === null) values.delete(name);
-    else values.set(name, value);
-  }
-  return Object.fromEntries(values);
-}
-
-function mergeMaterial(parent: MaterialAsset, child: MaterialAsset): MaterialAsset {
-  const values = mergeMaterialValues(parent, child);
-  const particleInputs = parent.particleInputs ?? child.particleInputs;
-  const staticSwitches = { ...parent.staticSwitches, ...child.staticSwitches };
-  return {
-    kind: 'material',
-    ...((child.subsurfaceProfile ?? parent.subsurfaceProfile) === undefined
-      ? {}
-      : { subsurfaceProfile: child.subsurfaceProfile ?? parent.subsurfaceProfile }),
-    ...(parent.colorSpace !== undefined ? { colorSpace: parent.colorSpace } : {}),
-    ...(parent.passes !== undefined && parent.passes.length > 0 ? { passes: parent.passes } : {}),
-    ...(parent.parameters !== undefined ? { parameters: parent.parameters } : {}),
-    ...(Object.keys(staticSwitches).length === 0 ? {} : { staticSwitches }),
-    ...(particleInputs === undefined ? {} : { particleInputs }),
-    ...(parent.domain === undefined ? {} : { domain: parent.domain }),
-    ...(parent.surface === undefined ? {} : { surface: parent.surface }),
-    ...(parent.lightFunction === undefined ? {} : { lightFunction: parent.lightFunction }),
-    ...(Object.keys(values).length > 0 ? { values } : {}),
-  };
-}
-
-function validateChildParameters(
-  material: string,
-  parent: readonly MaterialParameter[] | undefined,
-  child: readonly MaterialParameter[] | undefined,
-): Result<true, MaterialError> {
-  if (child === undefined) return ok(true);
-  const parentByName = new Map((parent ?? []).map((parameter) => [parameter.name, parameter]));
-  const extras = child.filter((parameter) => !parentByName.has(parameter.name)).map((p) => p.name);
-  const conflicts = child
-    .filter((parameter) => parentByName.get(parameter.name)?.type !== parameter.type)
-    .map((parameter) => parameter.name);
-  if (extras.length === 0 && conflicts.length === 0) return ok(true);
-  return err(
-    materialPhysicalContractResult({
-      material,
-      layer: 'root',
-      ...(extras.length === 0 ? {} : { missing: extras }),
-      ...(conflicts.length === 0 ? {} : { conflicting: conflicts }),
-      reason: 'child-parameter',
-    }),
-  );
-}
-
 function materialAt(table: MaterialSource, id: string): MaterialAsset | undefined {
   const asset = typeof table === 'function' ? table(id) : table[id];
   return asset?.kind === 'material' ? asset : undefined;
@@ -295,85 +236,37 @@ function rootMaterialValues(values: MaterialAsset['values']): Record<string, Mat
   return Object.fromEntries(valueMap);
 }
 
-function resolveChain(
-  id: string,
+function resolveFlatMaterial(
   leaf: string,
   table: MaterialSource,
-  stack: readonly string[],
 ): Result<ResolvedMaterial, MaterialError> {
-  if (stack.includes(id)) {
-    return err(
-      createMaterialError('material-circular-inheritance', {
-        code: 'material-circular-inheritance',
-        leaf,
-        chain: [...stack, id],
-      }),
-    );
-  }
-  const current = materialAt(table, id);
+  const current = materialAt(table, leaf);
   if (current === undefined) {
     return err(
-      createMaterialError('material-parent-not-found', {
-        code: 'material-parent-not-found',
-        leaf,
-        missingParent: id,
-        chain: [...stack, id],
+      createMaterialError('material-not-found', {
+        code: 'material-not-found',
+        material: leaf,
       }),
     );
   }
-  const parent = current.parent === undefined ? undefined : materialGuidText(current.parent);
-  if (parent === undefined) {
-    const lightFunctionContract = validateLightFunctionRoot(id, current);
-    if (!lightFunctionContract.ok) return lightFunctionContract;
-    if (missingMaterialPass(current)) {
-      return err(
-        createMaterialError('material-no-effective-pass', {
-          code: 'material-no-effective-pass',
-          material: leaf,
-        }),
-      );
-    }
-    const values = rootMaterialValues(current.values);
-    const effective = effectiveMaterialValues(current.parameters, values);
-    const valid = validateValues(id, effective, current.parameters);
-    if (!valid.ok) return valid;
-    const parallax = validateParallaxNormal(id, effective);
-    if (!parallax.ok) return parallax;
-    return ok({ leaf, chain: [id], asset: { ...current, values } });
-  }
-
-  const forbidden = materialChildForbiddenFields(current);
-  if (forbidden.length > 0) {
+  const legacyParent = (current as { readonly parent?: unknown }).parent;
+  if (legacyParent !== undefined) {
     return err(
-      createMaterialError('material-child-contract-invalid', {
-        code: 'material-child-contract-invalid',
-        material: id,
-        parent,
-        forbidden,
-        action: 'remove-forbidden-fields',
+      createMaterialError('material-parent-unsupported', {
+        code: 'material-parent-unsupported',
+        material: leaf,
+        parent:
+          typeof legacyParent === 'string' || legacyParent instanceof Uint8Array
+            ? materialGuidText(legacyParent)
+            : String(legacyParent),
+        action: 'inline-material',
       }),
     );
   }
 
-  const parentResult = resolveChain(parent, leaf, table, [...stack, id]);
-  if (!parentResult.ok) return parentResult;
-  const parameterContract = validateChildParameters(
-    id,
-    parentResult.value.asset.parameters,
-    current.parameters,
-  );
-  if (!parameterContract.ok) return parameterContract;
-  const valid = validateValues(id, current.values ?? {}, parentResult.value.asset.parameters);
-  if (!valid.ok) return valid;
-  const merged = mergeMaterial(parentResult.value.asset, current);
-  const mergedLightFunctionContract = validateLightFunctionRoot(id, merged);
-  if (!mergedLightFunctionContract.ok) return mergedLightFunctionContract;
-  const parallax = validateParallaxNormal(
-    id,
-    effectiveMaterialValues(merged.parameters, merged.values),
-  );
-  if (!parallax.ok) return parallax;
-  if (missingMaterialPass(merged)) {
+  const lightFunctionContract = validateLightFunctionRoot(leaf, current);
+  if (!lightFunctionContract.ok) return lightFunctionContract;
+  if (missingMaterialPass(current)) {
     return err(
       createMaterialError('material-no-effective-pass', {
         code: 'material-no-effective-pass',
@@ -381,14 +274,20 @@ function resolveChain(
       }),
     );
   }
-  return ok({ leaf, chain: [...parentResult.value.chain, id], asset: merged });
+  const values = rootMaterialValues(current.values);
+  const effective = effectiveMaterialValues(current.parameters, values);
+  const valid = validateValues(leaf, effective, current.parameters);
+  if (!valid.ok) return valid;
+  const parallax = validateParallaxNormal(leaf, effective);
+  if (!parallax.ok) return parallax;
+  return ok({ leaf, chain: [leaf], asset: { ...current, values } });
 }
 
 export function resolveMaterialAsset(
   leaf: string,
   table: MaterialSource,
 ): Result<ResolvedMaterial, MaterialError> {
-  const result = resolveChain(leaf, leaf, table, []);
+  const result = resolveFlatMaterial(leaf, table);
   if (!result.ok) return result;
   const asset = result.value.asset;
   if (asset.subsurfaceProfile === undefined) return result;

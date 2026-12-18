@@ -59,16 +59,18 @@ fn fs_main() -> @location(0) vec4<f32> {
     {
         let m = exec.meshes.get(&1).unwrap();
         assert!(
-            m.rt_indices.is_none() && m.rt_face_normals.is_none(),
+            m.rt_indices.is_none() && m.rt_triangles.is_none(),
             "create_mesh must stay lazy for HWRT CPU tables until scene_accel is actually used"
         );
         if exec.ray_query_supported() {
             // Lazy GPU readback hydration must reconstruct exact face normal [0, 0, 1] on demand.
-            exec.ensure_rt_mesh_tables(&[1]);
+            let empty_scene = RetainedRenderScene::new();
+            exec.ensure_rt_mesh_tables(&empty_scene, &[1], false);
             let m = exec.meshes.get(&1).unwrap();
-            let normals = m.rt_face_normals.as_ref().expect("hydrated face normals");
-            assert_eq!(normals.len(), 1);
-            assert!((normals[0][2] - 1.0).abs() < 1e-4, "normal={:?}", normals[0]);
+            let tris = m.rt_triangles.as_ref().expect("hydrated rt triangles");
+            assert_eq!(tris.len(), 1);
+            let expected_z_oct = crate::scene_accel::pack_oct_snorm2x16([0.0, 0.0, 1.0]);
+            assert_eq!(tris[0][9], expected_z_oct, "face_n oct16={:#x}", tris[0][9]);
             assert_eq!(m.rt_indices.as_deref(), Some(&[0u32, 1, 2][..]));
         }
     }
@@ -90,7 +92,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     {
         let m = exec.meshes.get(&1).unwrap();
         assert!(
-            m.rt_indices.is_none() && m.rt_face_normals.is_none(),
+            m.rt_indices.is_none() && m.rt_triangles.is_none(),
             "trim_pool_textures must drop unused HWRT CPU tables when scene_accel was never used"
         );
     }
@@ -3373,22 +3375,24 @@ fn split_vertex_streams_updates_mesh_vertex_stride_for_hwrt_and_face_normals() {
         let eager_mesh = exec.meshes.get(&MESH_RT_EAGER_ID).unwrap();
         assert_eq!(eager_mesh.vertex_stride, 12);
         assert!(
-            eager_mesh.rt_face_normals.is_none(),
-            "set_mesh_vertex_streams must invalidate stale pre-split rt_face_normals"
+            eager_mesh.rt_triangles.is_none(),
+            "set_mesh_vertex_streams must invalidate stale pre-split rt_triangles"
         );
         if exec.ray_query_supported() {
-            exec.ensure_rt_mesh_tables(&[MESH_RT_EAGER_ID]);
+            let empty_scene = RetainedRenderScene::new();
+            exec.ensure_rt_mesh_tables(&empty_scene, &[MESH_RT_EAGER_ID], false);
             let hydrated = exec
                 .meshes
                 .get(&MESH_RT_EAGER_ID)
                 .unwrap()
-                .rt_face_normals
+                .rt_triangles
                 .as_ref()
-                .expect("re-hydrated split-stream normals");
-            assert!(
-                (hydrated[0][2] - 1.0).abs() < 1e-4,
-                "hydrated normal={:?}",
-                hydrated[0]
+                .expect("re-hydrated split-stream triangles");
+            let expected_z_oct = crate::scene_accel::pack_oct_snorm2x16([0.0, 0.0, 1.0]);
+            assert_eq!(
+                hydrated[0][9], expected_z_oct,
+                "hydrated face normal oct16={:#x}, expected {:#x}",
+                hydrated[0][9], expected_z_oct
             );
         }
     }
@@ -3943,7 +3947,7 @@ fn translated_world_f64_shifts_objects_without_f32_cancellation() {
         return;
     };
     let mut staging = crate::staging_ring::FrameUploadStaging::new();
-    let stats = s4.sync_scene_and_instances(&exec.device, &mut staging, None, &mut scene, &[0]);
+    let stats = s4.sync_scene_and_instances(&exec.device, &exec.queue, &mut staging, None, &mut scene, &[0]);
     assert_eq!(stats.dirty_rows_uploaded, 1);
     exec.remove_object_world_origin_f64(42);
 }

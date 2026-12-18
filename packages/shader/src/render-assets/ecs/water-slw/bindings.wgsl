@@ -1,0 +1,10 @@
+@group(1) @binding(3) var waterInfoTexture: texture_2d<f32>;
+@group(1) @binding(4) var waterInfoSampler: sampler;
+@group(1) @binding(5) var<uniform> waterInfoDescriptor: WaterInfoDescriptor;
+@group(1) @binding(6) var<uniform> waterMaterialDrawData: WaterMaterialDrawData;
+@group(1) @binding(10) var surfaceRawDepthTexture: texture_depth_2d;
+@group(1) @binding(11) var waterFoamTexture: texture_2d<f32>;
+@group(1) @binding(12) var waterNormalTexture: texture_2d<f32>;
+@group(1) @binding(13) var waterFluidTexture: texture_2d<f32>;
+@group(1) @binding(14) var waterOceanTexture: texture_2d<f32>;
+@group(1) @binding(15) var waterOceanFoamTexture: texture_2d<f32>;

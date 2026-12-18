@@ -1,5 +1,6 @@
 import type { Result } from '@forgeax/engine-types';
-import { type ModelingError, type Point2, recipes, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type ModelingError, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { localHydraulicCylinder } from '../local-hardware.ts';
 import type { StencilSpec } from './s6b-paint.ts';
 import { airfoil, by, chaikin, type DetailPart, detailSession, edgeDistance2, ellipse, finishDetail, hexCells, inside2, inset2, ranged, ring, roundedRect, spanAt, stencilOn } from './s6c-kit.ts';
 
@@ -574,9 +575,8 @@ export function scissorHinge(o: HingeOptions): Result<DetailPart, ModelingError>
   // Text up along the bracket (+Z): the plate's width runs along -X.
   if (o.stencil !== undefined) stencilOn(m, o.stencil, [0.015, -0.03, 0.085], [0, 1, 0], [-1, 0, 0], piece('stencil'));
   // Gas strut from the bracket's top toward the arm.
-  const strut = recipes.hydraulicCylinder({ name: `${o.name}-strut`, bore: 0.022, rod: 0.01, stroke: 0.1, extension: 0.4, segments: 16 });
-  if (!strut.ok) return strut;
-  const s = strut.value.model;
+  const strut = localHydraulicCylinder({ name: `${o.name}-strut`, bore: 0.022, rod: 0.01, stroke: 0.1, extension: 0.4, segments: 16 });
+  const s = strut.model;
   s.rotate(sel.all(), 'x', -62);
   s.translate(sel.all(), [-0.04, -0.012, 0.13]);
   m.append(s);

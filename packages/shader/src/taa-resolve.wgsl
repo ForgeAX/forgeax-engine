@@ -37,8 +37,8 @@ struct TaaResolveParams {
   flickerInvThreshold : f32,
   // 1 / (RefreshRateToFrameRateCap * MaxParallaxVelocity * width / 1920).
   flickerInvMaxParallax : f32,
-  // WebGL2 uniform bindings must span a 16-byte multiple.
-  _pad1 : u32,
+  // PrevSceneColorPreExposureCorrection (P_N / P_{N-1}, <= 0 defaults to 1.0).
+  prevPreExposureCorrection : f32,
 };
 
 struct TaaResolveOutput {
@@ -503,7 +503,9 @@ fn sampleTaaHistory(uv : vec2<f32>) -> vec4<f32> {
         vec2<f32>(positions[x].x, positions[y].y), 0.0) * weights[x].x * weights[y].y;
     }
   }
-  return max(color, vec4<f32>(0.0));
+  let sampled = max(color, vec4<f32>(0.0));
+  let preExpCorr = select(1.0, params.prevPreExposureCorrection, params.prevPreExposureCorrection > 0.0);
+  return vec4<f32>(min(sampled.rgb * preExpCorr, vec3<f32>(65504.0)), sampled.a);
 }
 
 fn fs_taa_resolve(in : FullscreenOutput) -> TaaResolveOutput {

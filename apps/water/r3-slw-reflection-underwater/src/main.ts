@@ -756,9 +756,7 @@ async function main() {
               lodMaterialGuid: snapshot.asset.lodMaterialGuid,
               underwaterPostProcessMaterialGuid: snapshot.asset.underwaterPostProcessMaterialGuid,
               overlapPriority: snapshot.asset.overlapPriority,
-              outputs: snapshot.outputs,
-              outputGenerations: snapshot.outputGenerations,
-              outputReceipts: snapshot.outputReceipts,
+              dirty: snapshot.dirty,
             },
           ];
     });
@@ -809,7 +807,6 @@ async function main() {
               zoneGeneration: mesh.zoneGeneration,
               viewId: mesh.viewId,
               publicationGeneration: mesh.publicationGeneration,
-              digest: mesh.digest,
               current: mesh.current,
               receipt: {
                 selectedTileCount: mesh.receipt.selectedTileCount,

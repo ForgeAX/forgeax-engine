@@ -105,11 +105,9 @@ describe('Surface Pack publication', () => {
     });
   });
 
-  it('cold-cooks a child through the Pack-owned root table and publishes its parent ref', async () => {
+  it('rejects legacy parent-bearing material inheritance explicitly at cook time', async () => {
     const root = await mkdtemp(join(tmpdir(), 'forgeax-surface-root-child-'));
     onTestFinished(() => rm(root, { recursive: true, force: true }));
-    // The graph contract needs a real cooked parent with a color parameter.
-    // The Standard family and its artifact matrix are exercised above.
     const rootMaterial = Materials.unlit([1, 1, 1, 1]);
     const child = {
       kind: 'material' as const,
@@ -117,25 +115,13 @@ describe('Surface Pack publication', () => {
       values: { baseColor: [0.4, 0.45, 0.47, 1] },
     };
     const { createMaterialPackCooker } = await import(compilerModule);
-    const draft = await createMaterialPackCooker([root], { profile: 'webgpu-storage' }).cook({
-      guid: CHILD_GUID,
-      source: child,
-      table: { [ROOT_GUID]: rootMaterial, [CHILD_GUID]: child },
-    });
-    const cooked = draft.payload.cooked as {
-      readonly authored: { readonly parent?: string };
-      readonly resolved: {
-        readonly parameters: readonly { readonly name: string }[];
-        readonly values: Readonly<Record<string, unknown>>;
-      };
-      readonly refs: { readonly parent: readonly string[] };
-    };
-    expect(cooked.authored.parent).toBe(ROOT_GUID);
-    expect(cooked.refs.parent).toEqual([ROOT_GUID]);
-    expect(cooked.resolved.parameters.map((parameter) => parameter.name)).toContain('baseColor');
-    expect(cooked.resolved.values.baseColor).toEqual([0.4, 0.45, 0.47, 1]);
-    expect(draft.refs).toContain(ROOT_GUID);
-    expect(Object.keys(draft.artifacts).length).toBeGreaterThan(0);
+    await expect(
+      createMaterialPackCooker([root], { profile: 'webgpu-storage' }).cook({
+        guid: CHILD_GUID,
+        source: child,
+        table: { [ROOT_GUID]: rootMaterial, [CHILD_GUID]: child },
+      }),
+    ).rejects.toMatchObject({ code: 'material-parent-unsupported' });
   }, 30_000);
 
   it('does not publish an artifact when a physical material requests Deferred', async () => {

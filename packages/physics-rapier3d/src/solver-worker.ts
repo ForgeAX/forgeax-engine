@@ -115,11 +115,15 @@ export async function runRapierSolverWorker(
             : failSolver(entity, 'solver callback read window has ended'),
         applyForceAtPoint: (input) =>
           applyAction(input, [...input.forceN, ...input.pointM], 'force', (body) =>
-            body.addForceAtPoint(toRapierVec3(input.forceN), toRapierVec3(input.pointM), true),
+            body.addForceAtPoint(
+              toRapierVec3(input.forceN),
+              toRapierVec3(input.pointM),
+              input.wakeUp ?? true,
+            ),
           ),
         applyTorque: (input) =>
           applyAction(input, input.torqueNm, 'torque', (body) =>
-            body.addTorque(toRapierVec3(input.torqueNm), true),
+            body.addTorque(toRapierVec3(input.torqueNm), input.wakeUp ?? true),
           ),
         raycast: (origin, direction, maxDistance, filterMask) =>
           canRead()

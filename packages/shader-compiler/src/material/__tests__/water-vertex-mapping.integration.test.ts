@@ -96,7 +96,6 @@ describe('independent Water vertex mapping', () => {
     'none',
     'default',
     'custom',
-    'inherited',
   ] as const)('selects stock pixel deformation helpers from the resolved %s deformation', async (selection) => {
     const asset = material({});
     if (asset.surface?.deformation === undefined) throw new Error('Missing fixture deformation');
@@ -121,13 +120,13 @@ describe('independent Water vertex mapping', () => {
     await expect(
       cookMaterialAsset(
         {
-          material: selection === 'inherited' ? 'child' : 'root',
-          table: { root, child: { kind: 'material', parent: 'root' } },
+          material: 'root',
+          table: { root },
           sources,
         },
         async (_source, options) => {
           expect(options?.defines?.WATER_DEFAULT_DEFORMATION_AVAILABLE).toBe(
-            selection === 'default' || selection === 'inherited',
+            selection === 'default',
           );
           throw new Error('Resolved deformation define checked');
         },
@@ -136,9 +135,8 @@ describe('independent Water vertex mapping', () => {
   });
 
   it.each([
-    { model: 'standard', waves: false },
-    { model: 'standard', waves: true },
     { model: 'single-layer-water', waves: false },
+    { model: 'single-layer-water', waves: true },
     { model: 'single-layer-water-fluid', waves: false },
   ] as const)('cooks stock $model textures with waves=$waves and the shared default deformation provider', async ({
     model,
@@ -208,26 +206,17 @@ describe('independent Water vertex mapping', () => {
       table: {
         'stock-textured-deformation': {
           ...stock,
-          parameters:
-            model === 'standard'
-              ? standardSurfaceParameters([{ name: 'normalTexture', type: 'texture' }])
-              : stockWaterParameters,
+          parameters: stockWaterParameters,
           surface: {
             ...stock.surface,
-            model: model === 'standard' ? 'standard' : 'single-layer-water',
-            module:
-              model === 'standard'
-                ? 'forgeax_material::default_standard_surface'
-                : 'forgeax_material::water_surface',
+            model: 'single-layer-water',
+            module: 'forgeax_material::water_surface',
           },
           passes: [
             {
               name: 'forward',
               program: {
-                module:
-                  model === 'standard'
-                    ? 'forgeax_material::standard'
-                    : 'forgeax::single-layer-water',
+                module: 'forgeax::single-layer-water',
               },
             },
           ],
@@ -253,6 +242,31 @@ describe('independent Water vertex mapping', () => {
       ).toBe(true);
       expect(compiled.wgsl).toContain('textureSample');
     }
+  });
+
+  it('rejects Water deformation on forgeax_material::standard after purging Standard PBR water variants', async () => {
+    const stock = material({ waterVertexMapping: false, waterWaves: true });
+    if (stock.surface === undefined) throw new Error('Missing fixture Surface');
+    const result = await cookMaterialAsset({
+      material: 'standard-water-deformation',
+      table: {
+        'standard-water-deformation': {
+          ...stock,
+          parameters: standardSurfaceParameters([{ name: 'normalTexture', type: 'texture' }]),
+          surface: {
+            ...stock.surface,
+            model: 'standard',
+            module: 'forgeax_material::default_standard_surface',
+          },
+          passes: [{ name: 'forward', program: { module: 'forgeax_material::standard' } }],
+        },
+      },
+      sources,
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      error: { code: 'material-surface-abi-mismatch' },
+    });
   });
 
   it.each([

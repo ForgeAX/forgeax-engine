@@ -41,9 +41,6 @@
       "path": "../physics"
     },
     {
-      "path": "../navigation"
-    },
-    {
       "path": "../physics-rapier3d"
     }
   ]

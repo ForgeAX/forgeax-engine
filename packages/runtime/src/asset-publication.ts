@@ -1,9 +1,12 @@
 import { AssetRegistry, validateAssetBudgetBytes } from '@forgeax/engine-assets-runtime';
 import type { BundlerOptions } from '@forgeax/engine-render/internal/host-contract';
+import type { AssetDecoderContributionRef } from '@forgeax/engine-types';
 import { postSpawnResolveJoints } from '../../render/src/scene-instances/post-spawn-resolve-joints';
-import { installDefaultAssetDecoders } from './asset-contributions';
 import { createEngineMetrics } from './engine-metrics-internal';
+import { installAssetDecoderContributions } from './install-asset-decoders';
 import { stagePublicationShaders } from './shader-publication';
+
+export { installAssetDecoderContributions };
 
 /** Stage the source Registry and shader readiness before the App installs its decoder leases. */
 export function stagePublicationAssets(
@@ -30,11 +33,20 @@ export function stagePublicationAssets(
 /** Obtain the source asset assembly after its CPU shader catalog is ready. */
 export async function createPublicationAssets(
   bundler?: BundlerOptions,
-  options?: { readonly assetBudgetBytes?: number },
+  options?: {
+    readonly assetBudgetBytes?: number;
+    /** Explicit decoder subset; when omitted, installs the full built-in 3D decoder roster. */
+    readonly assetDecoderContributions?: readonly AssetDecoderContributionRef[];
+  },
 ): Promise<AssetRegistry> {
   const { assets, ready } = stagePublicationAssets(bundler, options);
   try {
-    installDefaultAssetDecoders(assets);
+    if (options?.assetDecoderContributions !== undefined) {
+      installAssetDecoderContributions(assets, options.assetDecoderContributions);
+    } else {
+      const { installDefaultAssetDecoders } = await import('./asset-contributions');
+      installDefaultAssetDecoders(assets);
+    }
     await ready;
     return assets;
   } catch (cause) {

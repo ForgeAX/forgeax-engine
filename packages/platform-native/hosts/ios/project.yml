@@ -56,6 +56,12 @@ targets:
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: true
         UIApplicationSupportsIndirectInputEvents: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default Configuration
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).ForgeaxSceneDelegate
         # Enable 120 Hz ProMotion CADisplayLink frame pacing on supported iPhones/iPads.
         CADisableMinimumFrameDurationOnPhone: true
         UISupportedInterfaceOrientations:

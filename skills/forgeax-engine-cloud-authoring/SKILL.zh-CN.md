@@ -6,10 +6,9 @@
 
 ## 选择路径
 
-这条路径通过纹理组改变云形和覆盖率。把现有云层接进场景、调整光照、风或云影，
-以及使用入门材质，见 [Render Pipeline：体积云](../forgeax-engine-render-pipeline/SKILL.zh-CN.md#volumetric-clouds)。
-如果固定其他设置后，未修改的纹理组也出现同样缺陷，先用
-[RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) 抓取实际失败帧。
+无需自制贴图或手写 WGSL 时，直接使用引擎内置的 `EngineContent.clouds` 母材质（对齐 UE `M_SimpleVolumetricCloud`）与预设（`cumulus`、`stratocumulus`、`overcast`、`wispy`），见 [Render Pipeline：体积云](../forgeax-engine-render-pipeline/SKILL.zh-CN.md#volumetric-clouds)。
+
+仅在需要通过四贴图采样云程序精确匹配天空参考图时使用本指南。若未修改纹理组在相同控制下复现缺陷，先用 [RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) 抓取实际失败帧。
 
 烘焙前确认当前 Engine 版本、纹理 Pack、采样式云程序和对照纹理组。此流程需要云
 布局、区域遮罩、高度剖面、3D 云体噪声四个兼容的纹理参数。Render 的可复制示例用来

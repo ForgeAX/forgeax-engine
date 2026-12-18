@@ -1,0 +1,2222 @@
+import {
+  type AssetRevisionGuard,
+  copyAssetData,
+  runtimeAssetSource,
+  runtimeAssets,
+} from '@forgeax/engine-assets-runtime/internal';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { FixedTime } from '@forgeax/engine-ecs';
+import { readComponentMutationEpoch } from '@forgeax/engine-ecs/projection';
+import { worldRead } from '@forgeax/engine-ecs/world-read';
+import { Skin } from '@forgeax/engine-geometry/skinning';
+import { AssetGuid } from '@forgeax/engine-pack/guid';
+import { PhysicsWorldResource } from '@forgeax/engine-physics';
+import { MeshFilter, MeshRenderer, type Renderer } from '@forgeax/engine-render';
+import { Transform } from '@forgeax/engine-scene';
+import type { AssetHandle } from '@forgeax/engine-types';
+import { err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
+import type { AsyncDynamicGeometryHost } from './async-dynamic-geometry';
+import {
+  type CandidateSkinGuard,
+  captureCandidateSkinGuard,
+  captureInitialCandidateSkinGuard,
+  hasCandidateSkin,
+  type SkinBindingInput,
+} from './candidate-skin-binding';
+import {
+  cancelledDynamicGeometryPreparation,
+  type DynamicGeometryCandidate,
+  type DynamicGeometryContentInput,
+  DynamicGeometryError,
+  type DynamicGeometryLifecycle,
+  type DynamicGeometryOrdering,
+  type DynamicGeometryPrepareInput,
+  type DynamicGeometryReceipt,
+  type DynamicGeometryRecordStageLane,
+  dynamicGeometryFailure,
+  MeshResidencyError,
+  sameCandidateCredential,
+} from './dynamic-geometry';
+import type { MeshPipelinePreparation } from './record';
+import { packedRowsEligible, trimToPackedRows } from './record';
+
+/** Only detached snapshot storage is transferred; retained version data stays with assets. */
+export function meshTransfers(mesh: MeshAsset): ArrayBuffer[] {
+  const buffers = new Set<ArrayBuffer>();
+  for (const value of [mesh.vertices, mesh.indices, mesh.aabb, ...Object.values(mesh.attributes)]) {
+    const buffer = value instanceof ArrayBuffer ? value : value?.buffer;
+    if (buffer instanceof ArrayBuffer) buffers.add(buffer);
+  }
+  return [...buffers];
+}
+
+interface DynamicGeometryAdmissionHost
+  extends Pick<
+    Renderer,
+    | 'acceptDynamicGeometry'
+    | 'acceptDynamicGeometryCandidates'
+    | 'isDynamicGeometryCurrent'
+    | 'dynamicGeometryReceipt'
+    | 'cancelDynamicGeometry'
+    | 'retireDynamicGeometry'
+    | 'retireSupersededDynamicGeometry'
+  > {
+  /** @internal Detach cleanup keeps candidate GPU residency receipt-safe. */
+  invalidateDynamicGeometryWorld(world: World): void;
+  /** @internal A failed atomic swap blocks all later frame submission for this World. */
+  dynamicGeometryFault(world: World): DynamicGeometryError | undefined;
+  /** Publish only candidates consumed by the attached ECS render snapshot. */
+  publishDynamicGeometry(
+    frame: {
+      readonly frameId: number;
+      readonly deviceGeneration: number;
+      readonly completed?: Promise<unknown>;
+    },
+    sourceWorld?: World,
+    fixedStep?: number,
+  ): readonly DynamicGeometryReceipt[];
+}
+
+interface PhysicsPublicationLike {
+  readonly revision: number;
+  readonly fixedStep: number;
+}
+
+/** One admitted group member: the caller's credential and its exact host record. */
+interface CandidateEntry {
+  readonly input: DynamicGeometryCandidate;
+  readonly record: HostCandidateRecord;
+}
+
+type MeshReferenceCounts = Map<AssetHandle<'mesh'>, number>;
+
+/** A transfer between two bindings cancels out when both name the same mesh. */
+function captureMeshReferencePair(
+  world: World,
+  first: AssetHandle<'mesh'>,
+  second: AssetHandle<'mesh'>,
+  requireLiveAsset: boolean,
+): (firstDelta?: number) => boolean {
+  const firstCount = runtimeAssets(world.assets).refcount(first);
+  const secondCount = runtimeAssets(world.assets).refcount(second);
+  const matches = (handle: AssetHandle<'mesh'>, count: number): boolean =>
+    runtimeAssets(world.assets).refcount(handle) === count &&
+    (!requireLiveAsset || runtimeAssets(world.assets).resolveAsset(handle).ok);
+  return (firstDelta = 0) =>
+    first === second
+      ? matches(second, secondCount)
+      : matches(first, firstCount + firstDelta) && matches(second, secondCount - firstDelta);
+}
+
+interface HostCandidateRecord {
+  skin?: CandidateSkinGuard;
+  pipelinePreparation?: MeshPipelinePreparation;
+  materialIsCurrent?: () => boolean;
+  /** Credential plus the lifecycle state this host last issued or observed. */
+  candidate: DynamicGeometryCandidate;
+  /** Private snapshot metadata; exclusive storage can move to the remote residency owner. */
+  readonly mesh: MeshAsset;
+  readonly assetRevision: AssetRevisionGuard;
+  /** New intrinsic allocations can move to a remote owner; author buffers never do. */
+  readonly meshTransfers: readonly ArrayBuffer[];
+  readonly world: World;
+  readonly entity: number;
+  readonly previousMeshHandle: AssetHandle<'mesh'>;
+  readonly meshHandle: AssetHandle<'mesh'>;
+  residency: DynamicGeometryResidency | undefined;
+  /** Pending remote allocation also retains the original candidate budget. */
+  residencyPending?: Promise<void>;
+  /** Opt-in retirement waits for this exact successor's consumed publication. */
+  retirementSuccessor?: HostCandidateRecord;
+  /** One terminal owner; failure leaves its fence unresolved and its receipt retained. */
+  cleanup?: {
+    readonly completed: Promise<void>;
+    readonly receipt: DynamicGeometryReceipt | undefined;
+  };
+  readonly generation: number;
+  /** Renderer lease retained while the candidate is staged but not ECS-owned. */
+  meshLeaseHeld: boolean;
+  /** Previous ECS MeshFilter lease retained until the candidate lifecycle ends. */
+  previousMeshLeaseHeld: boolean;
+}
+
+/** A remote allocation already tracks its own submissions; a local lease may track here. */
+export interface DynamicGeometryResidency {
+  release(evict?: boolean): Promise<void> | undefined;
+  commit?(): boolean;
+  isCurrent?(): boolean;
+  track?(completion: Promise<unknown> | number): void;
+}
+
+export interface DynamicGeometryResidencyPort {
+  readonly maxConcurrentPreparations: number;
+  /** Optional collective proof: change before any issued lease's isCurrent
+   * answer changes. Unknown physical owners retain individual live checks. */
+  currentnessToken?(): object | undefined;
+  prepare(
+    input: {
+      readonly world: World;
+      readonly entity?: number;
+      readonly meshHandle: AssetHandle<'mesh'>;
+      readonly assetRevision: number;
+      readonly mesh: MeshAsset;
+      readonly pipelinePreparation?: MeshPipelinePreparation;
+    },
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly waitForCapacity?: boolean;
+      /** Private snapshot allocations only; the source owner retains no mutable aliases. */
+      readonly transfers?: readonly ArrayBuffer[];
+    },
+  ): Promise<Result<DynamicGeometryResidency & { isCurrent(): boolean }, DynamicGeometryError>>;
+}
+
+function fixedStepOf(world: World): number | undefined {
+  try {
+    return world.getResource(FixedTime).tick;
+  } catch {
+    return undefined;
+  }
+}
+
+function hasRenderableBinding(world: World, entity: number | undefined): boolean {
+  if (entity === undefined || !Number.isInteger(entity)) return false;
+  return (
+    world.hasComponent(entity as EntityHandle, Transform) &&
+    world.hasComponent(entity as EntityHandle, MeshFilter) &&
+    world.hasComponent(entity as EntityHandle, MeshRenderer)
+  );
+}
+
+function meshHandleOf(world: World, entity: number | undefined): AssetHandle<'mesh'> | undefined {
+  if (entity === undefined || !Number.isInteger(entity)) return undefined;
+  return world[worldRead].getFieldValue(entity as EntityHandle, MeshFilter, 'assetHandle') as
+    | AssetHandle<'mesh'>
+    | undefined;
+}
+
+function hasMaterialIdentity(
+  world: World,
+  entity: number | undefined,
+  mesh: MeshAsset,
+  identity: string | undefined,
+): boolean {
+  if (identity === undefined) return true;
+  const normalized = identity.trim();
+  if (normalized.length === 0 || entity === undefined) return false;
+  const material = world.get(entity as EntityHandle, MeshRenderer);
+  if (!material.ok) return false;
+  const values = (material.value as { readonly materials?: readonly unknown[] }).materials ?? [];
+  if (
+    mesh.materialSlots.some((slot) => slot.sourceKey === normalized || slot.slotName === normalized)
+  )
+    return true;
+  if (
+    mesh.materialSlots.some(
+      (slot) =>
+        slot.defaultMaterial !== undefined &&
+        (typeof slot.defaultMaterial === 'number'
+          ? world.assets === undefined
+            ? undefined
+            : runtimeAssetSource(world.assets, slot.defaultMaterial)
+          : AssetGuid.format(slot.defaultMaterial)
+        )?.toLowerCase() === normalized.toLowerCase(),
+    )
+  )
+    return true;
+  return values.some((value) => {
+    if (String(value) === normalized) return true;
+    try {
+      const resolved = runtimeAssets(world.assets).resolveAsset(value as never);
+      if (!resolved.ok || typeof resolved.value !== 'object' || resolved.value === null)
+        return false;
+      const payload = resolved.value as { readonly sourceKey?: unknown; readonly guid?: unknown };
+      return payload.sourceKey === normalized || payload.guid === normalized;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function resolveMeshAsset(world: World, meshHandle: AssetHandle<'mesh'>): MeshAsset | undefined {
+  const resolved = runtimeAssets(world.assets).resolveAsset<MeshAsset>(meshHandle);
+  return resolved.ok && resolved.value.kind === 'mesh' ? resolved.value : undefined;
+}
+
+/**
+ * Owned Render copy of the World mesh. Opt-in packed-rows copies an eligible
+ * static raster mesh without its canonical channels; the World mesh stays full.
+ * Throws like `read()` when the handle is not readable.
+ */
+function readPreparationMesh(
+  world: World,
+  meshHandle: AssetHandle<'mesh'>,
+  renderAttributes: DynamicGeometryPrepareInput['renderAttributes'],
+): MeshAsset {
+  const assets = runtimeAssets(world.assets);
+  if (renderAttributes === 'packed-rows') {
+    const borrowed = assets.resolveAsset<MeshAsset>(meshHandle).unwrap();
+    if (borrowed.kind === 'mesh' && packedRowsEligible(borrowed))
+      return trimToPackedRows(borrowed, copyAssetData);
+  }
+  return assets.read<MeshAsset>(meshHandle).unwrap();
+}
+
+const dgFail = dynamicGeometryFailure;
+
+const invalidErr = (
+  expected: string,
+  hint: string,
+  detail?: { readonly candidateId?: string; readonly actual?: unknown },
+) => new DynamicGeometryError('dynamic-geometry-invalid', expected, hint, detail);
+
+const invalidFailure = (
+  expected: string,
+  hint: string,
+  detail?: { readonly candidateId?: string; readonly actual?: unknown },
+) => dgFail('dynamic-geometry-invalid', expected, hint, detail);
+
+const notAttachedFailure = (
+  expected: string,
+  hint: string,
+  detail?: { readonly candidateId?: string; readonly actual?: unknown },
+) => dgFail('dynamic-geometry-world-not-attached', expected, hint, detail);
+
+const receiptMismatchFailure = (expected: string, hint: string, candidateId?: string) =>
+  dgFail(
+    'dynamic-geometry-receipt-mismatch',
+    expected,
+    hint,
+    candidateId === undefined ? {} : { candidateId },
+  );
+
+const candidateStateFailure = (expected: string, hint: string, candidateId?: string) =>
+  dgFail(
+    'dynamic-geometry-candidate-state',
+    expected,
+    hint,
+    candidateId === undefined ? {} : { candidateId },
+  );
+
+const gpuNotReadyFailure = (
+  expected: string,
+  hint: string,
+  detail?: { readonly candidateId?: string; readonly actual?: unknown },
+) => dgFail('dynamic-geometry-gpu-not-ready', expected, hint, detail);
+
+const orderingFailure = (
+  expected: string,
+  hint: string,
+  detail?: { readonly candidateId?: string; readonly actual?: unknown },
+) => dgFail('dynamic-geometry-ordering-required', expected, hint, detail);
+
+function materialRasterShape(m: {
+  readonly passes?: unknown;
+  readonly materialProgramKeys?: unknown;
+  readonly renderState?: unknown;
+  readonly materialParamSchema?: unknown;
+}): string {
+  return JSON.stringify([m.passes, m.materialProgramKeys, m.renderState, m.materialParamSchema]);
+}
+
+function captureInput(
+  input: DynamicGeometryPrepareInput,
+): Result<DynamicGeometryContentInput, DynamicGeometryError> {
+  const mesh = resolveMeshAsset(input.world as World, input.meshHandle);
+  return mesh === undefined
+    ? invalidFailure(
+        'a live mesh reference from the attached World asset owner',
+        'create or load the mesh through the World asset service',
+      )
+    : ok({ ...input, mesh, admittedMesh: true });
+}
+
+function physicsPublicationOf(
+  world: World,
+  entity: number,
+  admitting = false,
+): PhysicsPublicationLike | undefined {
+  if (!world.hasResource(PhysicsWorldResource)) return undefined;
+  try {
+    const physics = world.getResource(PhysicsWorldResource);
+    return admitting
+      ? physics.getDerivedAdmission?.(entity)
+      : physics.getDerivedPublication?.(entity);
+  } catch {
+    return undefined;
+  }
+}
+
+interface DynamicGeometryHostOptions {
+  readonly capturePipelinePreparation?:
+    | ((input: {
+        readonly world: World;
+        readonly entity: number;
+        readonly meshHandle: AssetHandle<'mesh'>;
+        readonly mesh: MeshAsset;
+      }) => Result<MeshPipelinePreparation, DynamicGeometryError>)
+    | undefined;
+  readonly lifecycle: DynamicGeometryLifecycle;
+  readonly attachedWorlds: ReadonlySet<World>;
+  readonly currentGeneration: () => number;
+  /** Renderer record-stage proof for the most recently submitted frame. */
+  readonly isConsumedByRenderFrame?: (candidate: DynamicGeometryCandidate, world: World) => boolean;
+  readonly recordStageLane?: (
+    candidate: DynamicGeometryCandidate,
+    world: World,
+  ) => DynamicGeometryRecordStageLane | unknown;
+  /** Optional post-commit notification; RenderScene owns per-surface temporal rejection. */
+  readonly onTopologyChanged?: () => void;
+  /** The source tick carried by a consumed remote publication, never a second clock. */
+  readonly publishedFixedStep?: (world: World) => number | undefined;
+}
+
+function createDynamicGeometryHostOwner(options: DynamicGeometryHostOptions) {
+  const {
+    lifecycle,
+    attachedWorlds,
+    currentGeneration,
+    isConsumedByRenderFrame,
+    recordStageLane = () => undefined,
+  } = options;
+  const hostCandidates = new Map<string, HostCandidateRecord>();
+  let hasDeferredRetirements = false;
+  const faultedWorlds = new WeakMap<World, DynamicGeometryError>();
+  const releasePipelinePreparation = (record: HostCandidateRecord) => {
+    delete record.pipelinePreparation;
+    delete record.materialIsCurrent;
+  };
+  let currentnessRevision: object = Object.freeze({});
+  const invalidateCurrentness = () => {
+    currentnessRevision = Object.freeze({});
+  };
+  let observedGeneration = -1;
+  let batchActive = false;
+  const fault = (
+    world: World,
+    cause: unknown,
+    expected = 'the attached World and managed MeshAsset leases remain in a known state',
+    hint = 'rebuild the paired World and Renderer before further simulation or rendering',
+  ): DynamicGeometryError => {
+    const existing = faultedWorlds.get(world);
+    if (existing !== undefined) return existing;
+    const error =
+      cause instanceof DynamicGeometryError
+        ? cause
+        : new DynamicGeometryError('dynamic-geometry-invalid', expected, hint, { actual: cause });
+    faultedWorlds.set(world, error);
+
+    return error;
+  };
+  const throwFault = (world: World, cause: unknown): never => {
+    throw fault(world, cause);
+  };
+  const faultInvalid = (
+    world: World,
+    expected: string,
+    hint: string,
+    detail?: { readonly candidateId?: string; readonly actual?: unknown },
+  ) => fault(world, invalidErr(expected, hint, detail));
+  const ensureHealthyWorld = (world: World): void => {
+    const priorFault = faultedWorlds.get(world);
+    if (priorFault !== undefined) throw priorFault;
+    if (world.execution.health !== 'healthy')
+      throw faultInvalid(
+        world,
+        'the attached World execution state is healthy before dynamic geometry admission',
+        'rebuild the poisoned World and its paired Renderer',
+        { actual: world.execution },
+      );
+  };
+  const releaseLease = (
+    record: HostCandidateRecord,
+    field: 'meshLeaseHeld' | 'previousMeshLeaseHeld',
+    handle: AssetHandle<'mesh'>,
+    expected: string,
+    hint: string,
+  ): DynamicGeometryError | undefined => {
+    if (!record[field]) return undefined;
+    const released = runtimeAssets(record.world.assets).release(handle);
+    if (!released.ok)
+      return invalidErr(expected, hint, {
+        candidateId: record.candidate.candidateId,
+        actual: released.error,
+      });
+    record[field] = false;
+    return undefined;
+  };
+  const releaseMeshLeases = (record: HostCandidateRecord): DynamicGeometryError | undefined => {
+    const candidateError = releaseLease(
+      record,
+      'meshLeaseHeld',
+      record.meshHandle,
+      'the Renderer candidate lease remains a live runtime asset reference',
+      'retain the MeshAsset handle until candidate cancellation or ECS acceptance completes',
+    );
+    const previousError = releaseLease(
+      record,
+      'previousMeshLeaseHeld',
+      record.previousMeshHandle,
+      'the previous ECS MeshFilter binding remains a live runtime asset reference',
+      'retain the previous MeshAsset until candidate cancellation, retirement, or invalidation completes',
+    );
+    return candidateError ?? previousError;
+  };
+  const synchronizeGeneration = (): number => {
+    const generation = currentGeneration();
+    if (observedGeneration !== generation) {
+      for (const record of hostCandidates.values()) {
+        if (record.generation !== generation) {
+          // The old DeviceScope owns the GPU destruction. The World shared
+          // reference is independent and must be released here even when a
+          // generation changes before the next explicit cancellation.
+          try {
+            scheduleCandidateCleanup(record, true);
+          } catch (cause) {
+            fault(record.world, cause);
+          }
+        }
+      }
+      // A failed or fenced owner still holds its lifecycle budget. Advancing
+      // the lifecycle generation would release that budget without recovery.
+      if ([...hostCandidates.values()].some((record) => record.generation !== generation))
+        return generation;
+      lifecycle.invalidateGeneration(generation);
+      observedGeneration = generation;
+    }
+    return generation;
+  };
+  const candidateRecord = (
+    candidate: DynamicGeometryCandidate,
+  ): HostCandidateRecord | undefined => {
+    const record = hostCandidates.get(candidate.candidateId);
+    if (record === undefined || !sameCandidateCredential(candidate, record.candidate))
+      return undefined;
+    return record;
+  };
+  const candidateFrameConsumed = (world: World, candidate: DynamicGeometryCandidate): boolean => {
+    const record = candidateRecord(candidate);
+    if (
+      record === undefined ||
+      record.cleanup !== undefined ||
+      record.candidate.state === 'prepared' ||
+      !record.assetRevision.matchesCurrent() ||
+      record.skin?.isCurrent() === false ||
+      !hasRenderableBinding(world, candidate.entity) ||
+      meshHandleOf(world, candidate.entity) !== candidate.meshHandle ||
+      !hasMaterialIdentity(world, candidate.entity, record.mesh, candidate.materialIdentity)
+    )
+      return false;
+    return isConsumedByRenderFrame === undefined ? true : isConsumedByRenderFrame(candidate, world);
+  };
+  const successorRecordMatches = (
+    record: HostCandidateRecord,
+    successor: DynamicGeometryCandidate,
+    next: HostCandidateRecord | undefined,
+    allowAccepted: boolean,
+    requireSameHandle: boolean,
+  ): next is HostCandidateRecord => {
+    if (next === undefined || next === record || next.cleanup !== undefined) return false;
+    const nextOk =
+      next.candidate.state === 'published' ||
+      (allowAccepted && next.candidate.state === 'accepted');
+    const succOk = successor.state === 'accepted' || successor.state === 'published';
+    if (!nextOk || !succOk || next.world !== record.world || next.entity !== record.entity)
+      return false;
+    if (requireSameHandle && next.meshHandle !== record.meshHandle) return false;
+    if (next.generation !== record.generation || next.generation !== currentGeneration())
+      return false;
+    return (
+      next.candidate.revision > record.candidate.revision &&
+      next.residency !== undefined &&
+      next.residency !== record.residency
+    );
+  };
+  const successorReceiptsMatch = (
+    record: HostCandidateRecord,
+    next: HostCandidateRecord,
+  ): boolean => {
+    if (lifecycle.receipt(record.candidate) === undefined) return false;
+    const nextState = next.candidate;
+    if (nextState.state !== 'published') return true;
+    const receipt = lifecycle.receipt(nextState);
+    return (
+      receipt?.recordStageConsumed === true &&
+      receipt.candidateId === nextState.candidateId &&
+      receipt.generation === next.generation &&
+      receipt.deviceGeneration === next.generation &&
+      receipt.revision === nextState.revision
+    );
+  };
+  const hasNewerAdmittedEntityCandidate = (next: HostCandidateRecord, minRev: number): boolean => {
+    for (const other of hostCandidates.values()) {
+      if (
+        other.world === next.world &&
+        other.entity === next.entity &&
+        other.cleanup === undefined &&
+        other.candidate.revision > minRev &&
+        (other.candidate.state === 'accepted' || other.candidate.state === 'published')
+      )
+        return true;
+    }
+    return false;
+  };
+  const hasSuccessorBinding = (
+    record: HostCandidateRecord,
+    successor: DynamicGeometryCandidate | undefined,
+    allowAccepted = false,
+    requireSameHandle = true,
+  ) => {
+    if (successor === undefined || record.candidate.state !== 'published') return false;
+    const next = candidateRecord(successor);
+    if (!successorRecordMatches(record, successor, next, allowAccepted, requireSameHandle))
+      return false;
+    const nextState = next.candidate;
+    if (!successorReceiptsMatch(record, next)) return false;
+    // Refuse an earlier published proof when a newer admitted generation
+    // of this same entity already exists. This scan is opt-in retirement,
+    // never a per-frame registry or a new retained index.
+    if (hasNewerAdmittedEntityCandidate(next, nextState.revision)) return false;
+    if (
+      next.residency?.isCurrent?.() !== true ||
+      next.materialIsCurrent?.() === false ||
+      !hasRenderableBinding(next.world, next.entity) ||
+      !hasMaterialIdentity(next.world, next.entity, next.mesh, nextState.materialIdentity)
+    )
+      return false;
+    // Recheck after live/custom currentness and material observations.
+    return (
+      candidateRecord(record.candidate) === record &&
+      record.cleanup === undefined &&
+      candidateRecord(successor) === next &&
+      next.candidate === nextState &&
+      next.cleanup === undefined &&
+      next.generation === currentGeneration() &&
+      attachedWorlds.has(next.world) &&
+      !faultedWorlds.has(next.world) &&
+      meshHandleOf(next.world, next.entity) === next.meshHandle
+    );
+  };
+  const capturePipelines = (record: HostCandidateRecord): Result<void, DynamicGeometryError> => {
+    if (record.pipelinePreparation !== undefined) return ok(undefined);
+    if (record.skin?.isCurrent() === false)
+      return invalidFailure(
+        'candidate Skin source is unchanged since preparation',
+        'prepare again after changing the render binding',
+      );
+    if (options.capturePipelinePreparation === undefined)
+      return hasCandidateSkin(record.world, record.entity)
+        ? invalidFailure(
+            'Skin candidates use the full Renderer projection owner',
+            'prepare through the rendering host with complete Skin material and binding facts',
+          )
+        : ok(undefined);
+    const binding = record.world.get(record.entity as EntityHandle, MeshRenderer);
+    if (!binding.ok)
+      return invalidFailure(
+        'candidate material binding is live',
+        'prepare the current render entity',
+      );
+    const handles = [...binding.value.materials];
+    const captured = options.capturePipelinePreparation(record);
+    if (!captured.ok) return captured;
+    if (record.skin?.isCurrent() === false)
+      return invalidFailure(
+        'candidate Skin source is unchanged during capture',
+        'prepare again after changing the render binding',
+      );
+    const skin = captureCandidateSkinGuard(
+      record.world,
+      record.entity,
+      captured.value.template.snapshot.skinBinding as SkinBindingInput | undefined,
+    );
+    if (skin === undefined || !skin.isCurrent()) {
+      skin?.release();
+      return invalidFailure(
+        'candidate Skin membership and Skeleton revision are live',
+        'prepare again from the current Skin source',
+      );
+    }
+    record.skin?.release();
+    record.skin = skin;
+    const materialHandles = [
+      ...new Set(
+        captured.value.materials
+          .map((row) => row.value.materialHandle ?? 0)
+          .filter((handle) => handle !== 0),
+      ),
+    ];
+    record.pipelinePreparation = captured.value;
+    let contentRevision = runtimeAssets(record.world.assets).currentRevision;
+    let runtimeRevisions = materialHandles.map((handle) =>
+      runtimeAssets(record.world.assets).version(handle),
+    );
+    let rasterCurrent = true;
+    record.materialIsCurrent = () => {
+      if (!rasterCurrent) return false;
+      const current = record.world.get(record.entity as EntityHandle, MeshRenderer);
+      if (
+        !current.ok ||
+        current.value.materials.length !== handles.length ||
+        !handles.every((handle, index) => current.value.materials[index] === handle)
+      ) {
+        rasterCurrent = false;
+        return false;
+      }
+      const revision = runtimeAssets(record.world.assets).currentRevision;
+      if (revision === contentRevision) return true;
+      contentRevision = revision;
+      const nextRevisions = materialHandles.map((handle) =>
+        runtimeAssets(record.world.assets).version(handle),
+      );
+      const unchanged = nextRevisions.every((next, index) => {
+        const previous = runtimeRevisions[index];
+        return next.ok && previous?.ok === true && next.value === previous.value;
+      });
+      runtimeRevisions = nextRevisions;
+      if (unchanged) return true;
+      // Only this pending candidate is re-extracted after one of its material
+      // roots changes. Numeric-only edits retain the captured raster proof.
+      const next = options.capturePipelinePreparation?.(record);
+      if (next?.ok !== true) {
+        rasterCurrent = false;
+        return false;
+      }
+      const previous = captured.value.materials.map((row) => row.value);
+      const materials = next.value.materials.map((row) => row.value);
+      rasterCurrent =
+        previous.length === materials.length &&
+        previous.every((material, index) => {
+          const other = materials[index];
+          return (
+            other !== undefined &&
+            material.materialHandle === other.materialHandle &&
+            material.standardTextureMask === other.standardTextureMask &&
+            materialRasterShape(material) === materialRasterShape(other) &&
+            Number(material.paramSnapshot?.alphaCutoff ?? 0) > 0 ===
+              Number(other.paramSnapshot?.alphaCutoff ?? 0) > 0 &&
+            Number(material.paramSnapshot?.alphaHash ?? 0) > 0.5 ===
+              Number(other.paramSnapshot?.alphaHash ?? 0) > 0.5 &&
+            Number(material.paramSnapshot?.transmission ?? 0) > 0 ===
+              Number(other.paramSnapshot?.transmission ?? 0) > 0
+          );
+        });
+      return rasterCurrent;
+    };
+    return ok(undefined);
+  };
+  const scheduleCandidateCleanup = (
+    record: HostCandidateRecord,
+    force = false,
+    terminal?: 'cancel' | 'retire',
+  ): Promise<void> | undefined => {
+    releasePipelinePreparation(record);
+    if (record.cleanup !== undefined) return record.cleanup.completed;
+    let complete!: () => void;
+    const completed = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    record.cleanup = { completed, receipt: lifecycle.receipt(record.candidate) };
+
+    const cancel = (completion?: Promise<void>): void => {
+      const cancelled = lifecycle.cancel(record.candidate, completion);
+      if (!cancelled.ok) throw cancelled.error;
+      record.candidate = Object.freeze({ ...record.candidate, state: 'cancelled' as const });
+    };
+    const finish = (deferred: boolean): void => {
+      // A failed submitted fence or another fault during asynchronous cleanup
+      // cannot prove terminal release. Preserve this owner for paired rebuild.
+      if (deferred && faultedWorlds.has(record.world)) return;
+      const released = releaseMeshLeases(record);
+      if (released === undefined) {
+        record.assetRevision.dispose();
+        record.skin?.release();
+      }
+      if (released !== undefined) throw released;
+      if (terminal === 'cancel' && !deferred) cancel();
+      if (record.candidate.state === 'retired') {
+        const finalized = lifecycle.finalizeRetirement(record.candidate);
+        if (!finalized.ok) throw finalized.error;
+      }
+      hostCandidates.delete(record.candidate.candidateId);
+
+      complete();
+    };
+    if (terminal === 'retire') {
+      const retired = lifecycle.retire(record.candidate);
+      if (!retired.ok) throw retired.error;
+      record.candidate = Object.freeze({ ...record.candidate, state: 'retired' as const });
+    }
+    const finishDeferred = (promise: Promise<unknown>): Promise<void> => {
+      if (terminal === 'cancel') cancel(completed);
+      void promise.then(
+        () => {
+          try {
+            finish(true);
+          } catch (cause) {
+            fault(record.world, cause);
+          }
+        },
+        (cause) => fault(record.world, cause),
+      );
+      return completed;
+    };
+    if (record.residencyPending !== undefined)
+      return finishDeferred(
+        record.residencyPending.then(() =>
+          record.residency?.release(force || record.candidate.state !== 'published'),
+        ),
+      );
+    const completion = record.residency?.release(force || record.candidate.state !== 'published');
+    if (completion === undefined) {
+      finish(false);
+      return undefined;
+    }
+    return finishDeferred(completion);
+  };
+  /** The attached World a nonempty candidate group names through its first credential. */
+  const groupWorld = (
+    candidates: readonly DynamicGeometryCandidate[],
+  ): Result<World, DynamicGeometryError> => {
+    if (!Array.isArray(candidates) || candidates.length === 0)
+      return invalidFailure(
+        'a geometry group is a nonempty array of owned prepared candidates',
+        'prepare one candidate per entity and retry the group admission',
+      );
+    const first = candidates[0];
+    if (first === undefined || first === null || typeof first !== 'object')
+      return dgFail(
+        'dynamic-geometry-candidate-not-found',
+        'every geometry candidate is an object issued by this Renderer',
+        'discard the invalid candidate and use a prepared credential',
+      );
+    const world = first.world as World;
+    if (world === null || typeof world !== 'object' || !attachedWorlds.has(world))
+      return notAttachedFailure(
+        'candidate and fixed-step ordering belong to the same attached World',
+        'attach the World before accepting dynamic geometry',
+      );
+    return ok(world);
+  };
+  /** Resolve one group member to its exact prepared host record, one per distinct entity. */
+  const groupEntry = (
+    candidate: DynamicGeometryCandidate | undefined,
+    index: number,
+    world: World,
+    ordering: DynamicGeometryOrdering,
+    uniqueEntities: Set<number>,
+  ): Result<CandidateEntry, DynamicGeometryError> => {
+    if (candidate === undefined || candidate === null || typeof candidate !== 'object')
+      return dgFail(
+        'dynamic-geometry-candidate-not-found',
+        'every geometry candidate is an object issued by this Renderer',
+        'discard the invalid candidate and use a prepared credential',
+        { actual: { inputIndex: index } },
+      );
+    const candidateWorld = candidate.world as World;
+    if (candidateWorld === null || typeof candidateWorld !== 'object')
+      return notAttachedFailure(
+        'every candidate belongs to the attached World',
+        'discard the invalid credential and prepare it against the attached World',
+        { actual: { inputIndex: index } },
+      );
+    const byId = hostCandidates.get(candidate.candidateId);
+    const record = candidateRecord(candidate);
+    if (record === undefined)
+      return dgFail(
+        byId === undefined
+          ? 'dynamic-geometry-candidate-not-found'
+          : 'dynamic-geometry-receipt-mismatch',
+        'admission uses the exact host candidate owner and lifecycle credential',
+        'discard altered or stale credentials and use the value returned by preparation',
+        { candidateId: candidate.candidateId, actual: { inputIndex: index } },
+      );
+    if (
+      candidateWorld !== world ||
+      candidate.world !== ordering?.world ||
+      !attachedWorlds.has(world)
+    )
+      return notAttachedFailure(
+        'all candidates and fixed-step ordering belong to the same attached World',
+        'attach the World and submit its PhysicsWorld ordering before accepting geometry',
+        { candidateId: candidate.candidateId, actual: { inputIndex: index } },
+      );
+    ensureHealthyWorld(candidateWorld);
+    if (
+      record.cleanup !== undefined ||
+      record.candidate.state !== 'prepared' ||
+      candidate.state !== 'prepared'
+    )
+      return candidateStateFailure(
+        'admission consumes each prepared candidate exactly once',
+        'retain the accepted or published receipt instead of admitting it again',
+        candidate.candidateId,
+      );
+    if (!uniqueEntities.add(record.entity))
+      return invalidFailure(
+        'a geometry group contains one candidate per distinct entity',
+        'prepare one candidate per entity and retry the group admission',
+        { candidateId: candidate.candidateId, actual: { entity: record.entity } },
+      );
+    return ok({ input: candidate, record });
+  };
+  /** Whether the candidate lost its standard GPU residency, material or pipeline currentness. */
+  const gpuResidencyLost = (
+    input: DynamicGeometryCandidate,
+    record: HostCandidateRecord,
+  ): boolean =>
+    !record.assetRevision.matchesCurrent() ||
+    record.skin?.isCurrent() === false ||
+    !input.gpuReady ||
+    record.residency === undefined ||
+    record.residency.isCurrent?.() === false ||
+    record.materialIsCurrent?.() === false;
+  /** Fault unless both held MeshAsset references resolve and are reflected in the asset store. */
+  const assertMeshReferencesResolve = (
+    world: World,
+    input: DynamicGeometryCandidate,
+    record: HostCandidateRecord,
+  ): void => {
+    for (const handle of [record.meshHandle, record.previousMeshHandle]) {
+      const resolved = runtimeAssets(world.assets).resolveAsset(handle);
+      if (!resolved.ok)
+        throw faultInvalid(
+          world,
+          'each held MeshAsset asset reference resolves before and after the ECS swap',
+          'rebuild the paired World and Renderer because a managed payload is unavailable',
+          { candidateId: input.candidateId, actual: resolved.error },
+        );
+      if (runtimeAssets(world.assets).refcount(handle) < 1)
+        throw faultInvalid(
+          world,
+          'each Renderer-owned MeshAsset asset-reference lease is reflected in its store',
+          'rebuild the paired World and Renderer because a managed lease cannot be proven',
+          { candidateId: input.candidateId, actual: { handle } },
+        );
+    }
+  };
+  /**
+   * Whether one admitted entry is still ready at this fixed step: active device
+   * generation, current GPU residency, held leases, current tick, live ECS
+   * binding and, when paired, the current physics admission.
+   */
+  const entryReadiness = (
+    world: World,
+    { input, record }: CandidateEntry,
+    ordering: DynamicGeometryOrdering,
+    generation: number,
+    currentFixedStep: number | undefined,
+  ): Result<void, DynamicGeometryError> => {
+    if (input.generation !== generation || record.generation !== generation)
+      return dgFail(
+        'dynamic-geometry-generation-mismatch',
+        'every candidate uses the active Renderer device generation',
+        'prepare candidates again against the active device generation',
+        { candidateId: input.candidateId, actual: { generation, candidate: input.generation } },
+      );
+    if (gpuResidencyLost(input, record))
+      return gpuNotReadyFailure(
+        'every candidate retains standard GPU residency before acceptance',
+        'repair GPU residency and prepare the candidate again',
+        { candidateId: input.candidateId },
+      );
+    if (!record.meshLeaseHeld || !record.previousMeshLeaseHeld)
+      throw faultInvalid(
+        world,
+        'both Renderer-owned MeshAsset asset-reference leases remain held until commit',
+        'rebuild the paired World and Renderer because a managed lease was lost',
+        { candidateId: input.candidateId },
+      );
+    if (
+      currentFixedStep === undefined ||
+      input.fixedStep === undefined ||
+      input.fixedStep > currentFixedStep ||
+      ordering.fixedStep !== currentFixedStep
+    )
+      return orderingFailure(
+        'ordering matches the current World tick, no earlier than preparation',
+        'accept prepared candidates during the current fixed-step admission',
+        {
+          candidateId: input.candidateId,
+          actual: { candidate: input.fixedStep, currentFixedStep, ordering: ordering.fixedStep },
+        },
+      );
+    if (
+      !hasRenderableBinding(world, record.entity) ||
+      !hasMaterialIdentity(world, record.entity, record.mesh, input.materialIdentity)
+    )
+      return invalidFailure(
+        'the candidate remains bound to a live ECS MeshFilter and MeshRenderer',
+        'keep the candidate MeshFilter binding intact until the consuming draw',
+        { candidateId: input.candidateId },
+      );
+    if (meshHandleOf(world, record.entity) !== record.previousMeshHandle)
+      return invalidFailure(
+        'the old MeshFilter binding remains visible until candidate acceptance',
+        'reconcile the entity and prepare a fresh candidate before retrying',
+        { candidateId: input.candidateId },
+      );
+    assertMeshReferencesResolve(world, input, record);
+    if (input.physicsEntity === undefined) return ok(undefined);
+    const publication = physicsPublicationOf(world, input.physicsEntity, true);
+    if (
+      publication === undefined ||
+      publication.fixedStep !== currentFixedStep ||
+      publication.revision !== input.revision
+    )
+      return orderingFailure(
+        'candidate physicsEntity has the active paired PhysicsWorld admission',
+        'accept geometry inside admitDerivedShapeCandidates commitGeometry before physics step',
+        { candidateId: input.candidateId, actual: publication },
+      );
+    return ok(undefined);
+  };
+  /** Prepared or accepted candidates of the group's entities that this admission replaces. */
+  const supersededRecords = (
+    world: World,
+    uniqueEntities: ReadonlySet<number>,
+    admitted: readonly DynamicGeometryCandidate[],
+  ): HostCandidateRecord[] => {
+    const superseded: HostCandidateRecord[] = [];
+    for (const record of hostCandidates.values()) {
+      if (
+        record.world === world &&
+        uniqueEntities.has(record.entity) &&
+        !admitted.some((candidate) => candidate.candidateId === record.candidate.candidateId) &&
+        (record.candidate.state === 'prepared' || record.candidate.state === 'accepted')
+      )
+        superseded.push(record);
+    }
+    return superseded;
+  };
+  /** Each touched entity's MeshFilter binding and each held mesh handle's reference count before staging. */
+  const preflightBindings = (
+    world: World,
+    entries: readonly CandidateEntry[],
+    superseded: readonly HostCandidateRecord[],
+  ): { bindings: Map<number, AssetHandle<'mesh'> | undefined>; counts: MeshReferenceCounts } => {
+    const bindings = new Map<number, AssetHandle<'mesh'> | undefined>();
+    const counts: MeshReferenceCounts = new Map();
+    const captureCount = (handle: AssetHandle<'mesh'>): void => {
+      if (!counts.has(handle)) counts.set(handle, runtimeAssets(world.assets).refcount(handle));
+    };
+    const capture = (record: HostCandidateRecord): void => {
+      if (!bindings.has(record.entity))
+        bindings.set(record.entity, meshHandleOf(world, record.entity));
+      captureCount(record.meshHandle);
+      captureCount(record.previousMeshHandle);
+    };
+    for (const { record } of entries) capture(record);
+    for (const record of superseded) capture(record);
+    return { bindings, counts };
+  };
+  /**
+   * Snapshot lifecycle history, host reservations and receipts; the returned
+   * probe answers whether a refused batch left all of them unchanged.
+   */
+  const captureHostState = (): (() => boolean) => {
+    const lifecycleBefore = JSON.stringify(lifecycle.inspect());
+    const hostBefore = Array.from(hostCandidates, ([id, record]) => ({
+      id,
+      record,
+      candidate: record.candidate,
+      meshLeaseHeld: record.meshLeaseHeld,
+      previousMeshLeaseHeld: record.previousMeshLeaseHeld,
+    }));
+    const receiptsBefore = hostBefore.map(({ candidate }) => lifecycle.receipt(candidate));
+    return () =>
+      JSON.stringify(lifecycle.inspect()) === lifecycleBefore &&
+      hostBefore.length === hostCandidates.size &&
+      hostBefore.every(
+        ({ id, record, candidate, meshLeaseHeld, previousMeshLeaseHeld }, index) =>
+          hostCandidates.get(id) === record &&
+          record.candidate === candidate &&
+          record.meshLeaseHeld === meshLeaseHeld &&
+          record.previousMeshLeaseHeld === previousMeshLeaseHeld &&
+          JSON.stringify(lifecycle.receipt(candidate)) === JSON.stringify(receiptsBefore[index]),
+      );
+  };
+  /** Whether a healthy World exposes exactly these MeshFilter bindings and managed reference counts. */
+  const bindingsAndReferencesMatch = (
+    world: World,
+    expectedBindings: ReadonlyMap<number, AssetHandle<'mesh'> | undefined>,
+    expectedCounts: MeshReferenceCounts,
+  ): boolean => {
+    if (world.execution.health !== 'healthy') return false;
+    for (const [entity, expected] of expectedBindings) {
+      if (meshHandleOf(world, entity) !== expected) return false;
+    }
+    for (const [handle, count] of expectedCounts) {
+      const resolved = runtimeAssets(world.assets).resolveAsset(handle);
+      if (!resolved.ok || runtimeAssets(world.assets).refcount(handle) !== count) return false;
+    }
+    return true;
+  };
+  const tryWithRollback = <T>(
+    world: World,
+    rollback: (cause: unknown) => DynamicGeometryError | undefined,
+    action: () => T,
+    expected: string,
+    hint: string,
+    candidateId?: string,
+  ): T => {
+    try {
+      return action();
+    } catch (cause) {
+      throw (
+        rollback(cause) ??
+        faultInvalid(world, expected, hint, {
+          ...(candidateId === undefined ? {} : { candidateId }),
+          actual: cause,
+        })
+      );
+    }
+  };
+  /** Stage every MeshFilter swap in group order; a refused write rolls the whole batch back. */
+  const stageSwaps = (
+    world: World,
+    entries: readonly CandidateEntry[],
+    attempted: HostCandidateRecord[],
+    rollback: (cause: unknown) => DynamicGeometryError | undefined,
+  ): Result<void, DynamicGeometryError> => {
+    for (const { input, record } of entries) {
+      attempted.push(record);
+      const swapped = tryWithRollback(
+        world,
+        rollback,
+        () =>
+          world.set(record.entity as EntityHandle, MeshFilter, {
+            assetHandle: record.meshHandle,
+          }),
+        'ECS MeshFilter writes either commit or return a recoverable Result',
+        'rebuild the paired World and Renderer after an unexpected write exception',
+        input.candidateId,
+      );
+      if (!swapped.ok) {
+        const rollbackFault = rollback(swapped.error);
+        if (rollbackFault !== undefined) throw rollbackFault;
+        return invalidFailure(
+          'a refused MeshFilter swap restores the complete preflight snapshot',
+          'retain the prepared candidates and retry after the ECS write barrier is healthy',
+          { candidateId: input.candidateId, actual: swapped.error },
+        );
+      }
+    }
+    return ok(undefined);
+  };
+  /** The reference counts every staged swap moves from the previous handle to the candidate's. */
+  const committedReferenceCounts = (
+    entries: readonly CandidateEntry[],
+    referenceCounts: MeshReferenceCounts,
+  ): MeshReferenceCounts => {
+    const expected = new Map(referenceCounts);
+    for (const { record } of entries) {
+      if (record.previousMeshHandle === record.meshHandle) continue;
+      const previous = expected.get(record.previousMeshHandle);
+      const candidate = expected.get(record.meshHandle);
+      if (previous !== undefined) expected.set(record.previousMeshHandle, previous - 1);
+      if (candidate !== undefined) expected.set(record.meshHandle, candidate + 1);
+    }
+    return expected;
+  };
+  /** Adopt each committed credential into its host record and its preflighted residency. */
+  const adoptAccepted = (
+    world: World,
+    entries: readonly CandidateEntry[],
+    accepted: readonly DynamicGeometryCandidate[],
+  ): void => {
+    if (accepted.length !== entries.length)
+      throw faultInvalid(
+        world,
+        'lifecycle acceptance returns one committed credential per staged ECS entity',
+        'rebuild the paired World and Renderer because the batch commit shape changed',
+        { actual: { expected: entries.length, received: accepted.length } },
+      );
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index];
+      const committed = accepted[index];
+      if (entry === undefined || committed === undefined)
+        throw fault(world, new Error('lifecycle acceptance returned an incomplete batch'));
+      entry.record.candidate = committed;
+      if (entry.record.residency?.commit?.() === false)
+        throw fault(
+          world,
+          new Error('preflighted mesh residency changed during candidate adoption'),
+        );
+      releasePipelinePreparation(entry.record);
+      invalidateCurrentness();
+    }
+  };
+  /** Carry each explicit deferred-retirement request from a superseded record to its exact successor. */
+  const carryRetirementSuccessors = (
+    superseded: readonly HostCandidateRecord[],
+    entries: readonly CandidateEntry[],
+  ): void => {
+    if (!hasDeferredRetirements) return;
+    for (const record of hostCandidates.values()) {
+      const previous = record.retirementSuccessor;
+      if (previous === undefined || !superseded.includes(previous)) continue;
+      const replacement = entries.find(
+        ({ record: next }) =>
+          next.world === previous.world &&
+          next.entity === previous.entity &&
+          next.generation === previous.generation &&
+          next.previousMeshHandle === previous.meshHandle &&
+          next.candidate.revision > previous.candidate.revision,
+      );
+      if (replacement !== undefined) record.retirementSuccessor = replacement.record;
+    }
+  };
+  /** Clean up superseded candidates and invalidate temporal geometry, collecting every failure. */
+  const postCommitFailures = (
+    world: World,
+    superseded: readonly HostCandidateRecord[],
+  ): DynamicGeometryError[] => {
+    const failures: DynamicGeometryError[] = [];
+    for (const record of superseded) {
+      try {
+        scheduleCandidateCleanup(record, false, 'cancel');
+      } catch (cause) {
+        failures.push(
+          faultInvalid(
+            world,
+            'GPU residency release and superseded candidate cleanup complete after commit',
+            'rebuild the paired World and Renderer after a post-commit cleanup failure',
+            { candidateId: record.candidate.candidateId, actual: cause },
+          ),
+        );
+      }
+    }
+    try {
+      options.onTopologyChanged?.();
+    } catch (cause) {
+      failures.push(
+        faultInvalid(
+          world,
+          'the temporal geometry owner accepts one invalidation after the ECS batch commits',
+          'rebuild the paired World and Renderer after a post-commit callback failure',
+          { actual: cause },
+        ),
+      );
+    }
+    return failures;
+  };
+  /** Stage, verify and commit a preflighted group; any refusal restores the preflight snapshot. */
+  const commitGroup = (
+    world: World,
+    entries: readonly CandidateEntry[],
+    candidatesForLifecycle: readonly DynamicGeometryCandidate[],
+    ordering: DynamicGeometryOrdering,
+    uniqueEntities: ReadonlySet<number>,
+  ): Result<readonly DynamicGeometryCandidate[], DynamicGeometryError> => {
+    const superseded = supersededRecords(world, uniqueEntities, candidatesForLifecycle);
+    const { bindings: bindingBefore, counts: referenceCounts } = preflightBindings(
+      world,
+      entries,
+      superseded,
+    );
+    for (const { record } of entries) {
+      if (bindingBefore.get(record.entity) !== record.previousMeshHandle)
+        return invalidFailure(
+          'all old MeshFilter bindings remain unchanged through whole-batch preflight',
+          'reconcile the entity and prepare a fresh candidate before retrying',
+          { candidateId: record.candidate.candidateId },
+        );
+    }
+    const stateWasPreserved = captureHostState();
+    const attempted: HostCandidateRecord[] = [];
+    const rollback = (cause: unknown): DynamicGeometryError | undefined => {
+      const rollbackRestoreFault = (candidateId: string, actual: unknown) =>
+        faultInvalid(
+          world,
+          'every staged MeshFilter write can be restored through the ECS write barrier',
+          'rebuild the paired World and Renderer after an uncertain rollback',
+          { candidateId, actual },
+        );
+      for (let record = attempted.pop(); record !== undefined; record = attempted.pop()) {
+        const previous = bindingBefore.get(record.entity);
+        const current = meshHandleOf(world, record.entity);
+        if (current === previous) continue;
+        if (current !== record.meshHandle)
+          return faultInvalid(
+            world,
+            'a failed batch swap exposes only its previous or attempted MeshFilter handle',
+            'rebuild the paired World and Renderer because rollback found an unexpected binding',
+            { candidateId: record.candidate.candidateId, actual: { cause, current, previous } },
+          );
+        try {
+          const restored = world.set(record.entity as EntityHandle, MeshFilter, {
+            assetHandle: record.previousMeshHandle,
+          });
+          if (!restored.ok && meshHandleOf(world, record.entity) !== previous)
+            return rollbackRestoreFault(record.candidate.candidateId, {
+              cause,
+              restore: restored.error,
+            });
+        } catch (restoreCause) {
+          return rollbackRestoreFault(record.candidate.candidateId, { cause, restoreCause });
+        }
+      }
+      if (
+        !bindingsAndReferencesMatch(world, bindingBefore, referenceCounts) ||
+        !stateWasPreserved()
+      )
+        return faultInvalid(
+          world,
+          'a refused batch restores all MeshFilter bindings, asset references, lifecycle history, and reservations',
+          'rebuild the paired World and Renderer because rollback could not be proven',
+          { actual: cause },
+        );
+      return undefined;
+    };
+    const staged = stageSwaps(world, entries, attempted, rollback);
+    if (!staged.ok) return staged;
+
+    const expectedCommittedCounts = committedReferenceCounts(entries, referenceCounts);
+    const expectedCommittedBindings = new Map(bindingBefore);
+    for (const { record } of entries)
+      expectedCommittedBindings.set(record.entity, record.meshHandle);
+    if (!bindingsAndReferencesMatch(world, expectedCommittedBindings, expectedCommittedCounts)) {
+      const rollbackFault = rollback('post-stage binding or asset-reference verification failed');
+      if (rollbackFault !== undefined) throw rollbackFault;
+      return invalidFailure(
+        'the full ECS batch exposes the staged handles with exact managed-reference counts',
+        'repair the MeshAsset bindings and retry from the retained prepared candidates',
+      );
+    }
+
+    const accepted = tryWithRollback(
+      world,
+      rollback,
+      () => lifecycle.acceptCandidates(candidatesForLifecycle, ordering),
+      'lifecycle acceptance commits the preflighted candidate batch once',
+      'rebuild the paired World and Renderer after an uncertain lifecycle commit',
+    );
+    if (!accepted.ok) {
+      const rollbackFault = rollback(accepted.error);
+      if (rollbackFault !== undefined) throw rollbackFault;
+      return err(accepted.error);
+    }
+    adoptAccepted(world, entries, accepted.value);
+    carryRetirementSuccessors(superseded, entries);
+    const failures = postCommitFailures(world, superseded);
+    if (failures.length > 0) throw failures[0];
+    return ok(accepted.value);
+  };
+  const acceptCandidates = (
+    candidates: readonly DynamicGeometryCandidate[],
+    ordering: DynamicGeometryOrdering,
+  ): Result<readonly DynamicGeometryCandidate[], DynamicGeometryError> => {
+    const admitted = groupWorld(candidates);
+    if (!admitted.ok) return admitted;
+    const world = admitted.value;
+    ensureHealthyWorld(world);
+    if (batchActive)
+      throwFault(world, new Error('dynamic geometry admission reentered its ECS swap'));
+    batchActive = true;
+    try {
+      const generation = currentGeneration();
+      const uniqueEntities = new Set<number>();
+      const entries: CandidateEntry[] = [];
+      for (let index = 0; index < candidates.length; index += 1) {
+        const entry = groupEntry(candidates[index], index, world, ordering, uniqueEntities);
+        if (!entry.ok) return entry;
+        entries.push(entry.value);
+      }
+      if (ordering === undefined || !Number.isInteger(ordering.fixedStep) || ordering.fixedStep < 0)
+        return orderingFailure(
+          'ordering names the attached World and a non-negative current fixed step',
+          'accept candidates during their current paired fixed-step admission',
+        );
+
+      const currentFixedStep = fixedStepOf(world);
+      for (const entry of entries) {
+        const ready = entryReadiness(world, entry, ordering, generation, currentFixedStep);
+        if (!ready.ok) return ready;
+      }
+
+      const candidatesForLifecycle = entries.map(({ input }) => input);
+      const validated = lifecycle.validateCandidates(candidatesForLifecycle, ordering);
+      if (!validated.ok) return err(validated.error);
+      return commitGroup(world, entries, candidatesForLifecycle, ordering, uniqueEntities);
+    } finally {
+      batchActive = false;
+    }
+  };
+  const validatePreparationTarget = (
+    world: World,
+    input: DynamicGeometryContentInput,
+  ): Result<
+    {
+      readonly meshHandle: AssetHandle<'mesh'>;
+      readonly fixedStep: number;
+      readonly previousMeshHandle: AssetHandle<'mesh'>;
+    },
+    DynamicGeometryError
+  > => {
+    if (input.entity === undefined || !hasRenderableBinding(world, input.entity))
+      return invalidFailure(
+        'the candidate entity and MeshAsset payload belong to the attached World',
+        'attach MeshFilter/MeshRenderer and pass the payload resolved by its runtime asset reference',
+        { actual: { entity: input.entity, meshHandle: input.meshHandle } },
+      );
+    if (input.meshHandle === undefined)
+      return gpuNotReadyFailure(
+        'the standard MeshAsset shared handle is present before Renderer admission',
+        'allocate the MeshAsset through assets.create and retry after asset projection',
+        { actual: { entity: input.entity, meshHandle: input.meshHandle } },
+      );
+    const meshHandle = input.meshHandle;
+    if (!hasMaterialIdentity(world, input.entity, input.mesh, input.materialIdentity))
+      return invalidFailure(
+        'the candidate MeshAsset and material identity belong to the attached World',
+        'pass the payload resolved by its runtime asset reference and its live material slot identity',
+        { actual: { entity: input.entity, meshHandle } },
+      );
+    const fixedStep = fixedStepOf(world);
+    if (fixedStep === undefined)
+      return orderingFailure(
+        'the attached World exposes its ECS FixedTime resource',
+        'prepare geometry from an initialized World fixed-step schedule',
+      );
+    const previousMeshHandle = meshHandleOf(world, input.entity);
+    if (previousMeshHandle === undefined)
+      return invalidFailure(
+        'the prepared entity retains a live MeshFilter binding',
+        'keep the ECS render entity alive while staging geometry',
+        { actual: { entity: input.entity } },
+      );
+    return ok({ meshHandle, fixedStep, previousMeshHandle });
+  };
+  const beginPreparation = (
+    request: DynamicGeometryPrepareInput,
+    candidate?: DynamicGeometryCandidate,
+  ): Result<HostCandidateRecord, DynamicGeometryError> => {
+    const world = request.world as World;
+    if (!attachedWorlds.has(world))
+      return notAttachedFailure(
+        'the candidate World is attached to this Renderer',
+        'call renderer.attach(world) before preparing dynamic geometry',
+      );
+    ensureHealthyWorld(world);
+    const captured = captureInput(request);
+    if (!captured.ok) return captured;
+    const input = captured.value;
+    const generation = synchronizeGeneration();
+    ensureHealthyWorld(world);
+    const validatedTarget = validatePreparationTarget(world, input);
+    if (!validatedTarget.ok) return validatedTarget;
+    const { meshHandle, fixedStep, previousMeshHandle } = validatedTarget.value;
+    let assetRevision: AssetRevisionGuard | undefined;
+    let revisionTransferred = false;
+    const referencesMatch = captureMeshReferencePair(world, previousMeshHandle, meshHandle, true);
+    const lifecycleBefore = JSON.stringify(lifecycle.inspect());
+    const preparationWasRestored = (): boolean =>
+      world.execution.health === 'healthy' &&
+      meshHandleOf(world, input.entity) === previousMeshHandle &&
+      JSON.stringify(lifecycle.inspect()) === lifecycleBefore &&
+      referencesMatch();
+    try {
+      const previousRetained = runtimeAssets(world.assets).retain(previousMeshHandle);
+      if (!previousRetained.ok) {
+        if (!preparationWasRestored()) throw fault(world, previousRetained.error);
+        return invalidFailure(
+          'the previous ECS MeshFilter binding remains live for Renderer preparation',
+          'retain the current MeshAsset handle before staging replacement geometry',
+          { actual: previousRetained.error },
+        );
+      }
+      const retained = runtimeAssets(world.assets).retain(meshHandle);
+      if (!retained.ok) {
+        const releasedPrevious = runtimeAssets(world.assets).release(previousMeshHandle);
+        if (!releasedPrevious.ok || !preparationWasRestored())
+          throw fault(world, { candidate: retained.error, previous: releasedPrevious });
+        return invalidFailure(
+          'the candidate MeshAsset asset reference remains live for Renderer preparation',
+          'retain the World-owned MeshAsset handle before staging a candidate',
+          { actual: retained.error },
+        );
+      }
+      const releaseRetained = (): DynamicGeometryError | undefined => {
+        const releasedCandidate = runtimeAssets(world.assets).release(meshHandle);
+        const releasedPrevious = runtimeAssets(world.assets).release(previousMeshHandle);
+        if (!releasedCandidate.ok || !releasedPrevious.ok)
+          return invalidErr(
+            'failed candidate preparation releases both World asset-reference leases',
+            'repair the runtime asset references before retrying geometry preparation',
+            {
+              actual: {
+                candidate: releasedCandidate.ok ? undefined : releasedCandidate.error,
+                previous: releasedPrevious.ok ? undefined : releasedPrevious.error,
+              },
+            },
+          );
+        return undefined;
+      };
+      const prepared =
+        candidate === undefined
+          ? lifecycle.prepare({ ...input, fixedStep }, generation)
+          : ok(candidate);
+      if (!prepared.ok) {
+        const released = releaseRetained();
+        if (released !== undefined || !preparationWasRestored())
+          throw fault(world, released ?? prepared.error);
+        return prepared;
+      }
+      const abortPrepared = (cause: unknown): void => {
+        const cancelled =
+          candidate === undefined ? lifecycle.cancel(prepared.value) : ok(undefined);
+        const released = releaseRetained();
+        if (!cancelled.ok || released !== undefined || !preparationWasRestored())
+          throw fault(world, { cause, cancelled, released });
+      };
+      const captured = runtimeAssets(world.assets).captureRevision(meshHandle);
+      if (!captured.ok) {
+        abortPrepared(captured.error);
+        return invalidFailure(
+          'a complete candidate asset revision closure',
+          'repair the candidate asset references before retrying',
+          { actual: captured.error },
+        );
+      }
+      assetRevision = captured.value;
+      let mesh: MeshAsset;
+      try {
+        mesh = readPreparationMesh(world, meshHandle, request.renderAttributes);
+      } catch (cause) {
+        abortPrepared(cause);
+        throw cause;
+      }
+      const skin = captureInitialCandidateSkinGuard(world, Number(input.entity));
+      const record: HostCandidateRecord = {
+        ...skin,
+        candidate: prepared.value,
+        mesh,
+        assetRevision,
+        meshTransfers: meshTransfers(mesh),
+        world,
+        entity: input.entity as number,
+        previousMeshHandle,
+        meshHandle,
+        residency: undefined,
+        generation,
+        meshLeaseHeld: true,
+        previousMeshLeaseHeld: true,
+      };
+      hostCandidates.set(prepared.value.candidateId, record);
+      revisionTransferred = true;
+
+      return ok(record);
+    } catch (cause) {
+      if (preparationWasRestored()) throw cause;
+      throw fault(world, cause);
+    } finally {
+      if (!revisionTransferred) assetRevision?.dispose();
+    }
+  };
+  const syncCandidateWorld = (candidate: DynamicGeometryCandidate): void => {
+    const world = candidate.world as World;
+    if (world !== null && typeof world === 'object') ensureHealthyWorld(world);
+    synchronizeGeneration();
+    if (world !== null && typeof world === 'object') ensureHealthyWorld(world);
+  };
+  const commitTerminalCleanup = (
+    record: HostCandidateRecord,
+    terminal: 'cancel' | 'retire',
+  ): Result<void, DynamicGeometryError> => {
+    try {
+      scheduleCandidateCleanup(record, false, terminal);
+      return ok(undefined);
+    } catch (cause) {
+      throw fault(record.world, cause);
+    }
+  };
+  const retire = (
+    candidate: DynamicGeometryCandidate,
+    successor?: DynamicGeometryCandidate,
+  ): Result<void, DynamicGeometryError> => {
+    syncCandidateWorld(candidate);
+    const record = candidateRecord(candidate);
+    if (record === undefined)
+      return hostCandidates.has(candidate.candidateId)
+        ? receiptMismatchFailure(
+            'retirement uses the exact host candidate owner and lifecycle credential',
+            'discard the altered credential and use the value returned by acceptance',
+            candidate.candidateId,
+          )
+        : lifecycle.retire(candidate);
+    if (candidate.state !== 'accepted' && candidate.state !== 'published')
+      return receiptMismatchFailure(
+        'retirement uses a candidate state issued by the host lifecycle',
+        'discard the altered credential and use the value returned by acceptance',
+        candidate.candidateId,
+      );
+    const bindingIsLive = meshHandleOf(record.world, record.entity) === record.meshHandle;
+    if (bindingIsLive && !hasSuccessorBinding(record, successor, true))
+      return invalidFailure(
+        'retirement does not evict the MeshFilter that still consumes the candidate',
+        'swap the ECS MeshFilter through its write barrier before retiring this geometry',
+        { candidateId: candidate.candidateId },
+      );
+    if (bindingIsLive && successor !== undefined) {
+      const next = candidateRecord(successor);
+      if (next?.candidate.state === 'accepted') {
+        record.retirementSuccessor = next;
+        hasDeferredRetirements = true;
+        return ok(undefined);
+      }
+    }
+    if (record.cleanup !== undefined)
+      return record.candidate.state === 'retired'
+        ? ok(undefined)
+        : candidateStateFailure(
+            'retirement cannot replace an already-owned terminal cleanup',
+            'retain the terminal owner until its cleanup fence completes',
+            candidate.candidateId,
+          );
+    if (lifecycle.receipt(record.candidate) === undefined) return lifecycle.retire(candidate);
+    return commitTerminalCleanup(record, 'retire');
+  };
+  /** Restore the accepted mesh through the ECS barrier before cancelling its residency. */
+  const restoreAcceptedBinding = (
+    record: HostCandidateRecord,
+    candidate: DynamicGeometryCandidate,
+  ): Result<never, DynamicGeometryError> | undefined => {
+    const currentHandle = meshHandleOf(record.world, record.entity);
+    if (currentHandle !== record.meshHandle && currentHandle !== record.previousMeshHandle)
+      return invalidFailure(
+        'cancel does not overwrite a newer ECS MeshFilter binding',
+        'reconcile the live entity before cancelling this candidate',
+        { candidateId: candidate.candidateId },
+      );
+    if (currentHandle === record.meshHandle) {
+      const referencesMatch = captureMeshReferencePair(
+        record.world,
+        record.meshHandle,
+        record.previousMeshHandle,
+        false,
+      );
+      const before = JSON.stringify(lifecycle.inspect());
+      try {
+        const restored = record.world.set(record.entity as EntityHandle, MeshFilter, {
+          assetHandle: record.previousMeshHandle,
+        });
+        const unchanged =
+          record.world.execution.health === 'healthy' &&
+          JSON.stringify(lifecycle.inspect()) === before &&
+          referencesMatch(restored.ok ? -1 : 0) &&
+          meshHandleOf(record.world, record.entity) ===
+            (restored.ok ? record.previousMeshHandle : currentHandle);
+        if (!unchanged)
+          throw new Error(
+            'cancellation scalar write did not preserve its binding and lease contract',
+          );
+        if (!restored.ok)
+          return invalidFailure(
+            'cancel restores the previous MeshFilter through the ECS write barrier',
+            'restore the entity before retrying cancellation',
+            { candidateId: candidate.candidateId, actual: restored.error },
+          );
+      } catch (cause) {
+        throw fault(record.world, cause);
+      }
+    }
+    return undefined;
+  };
+  const host: DynamicGeometryAdmissionHost = {
+    acceptDynamicGeometry(candidate, ordering) {
+      const accepted = acceptCandidates([candidate], ordering);
+      if (!accepted.ok) return accepted;
+      const result = accepted.value[0];
+      if (result === undefined)
+        throw fault(candidate.world as World, new Error('empty accepted batch'));
+      return ok(result);
+    },
+    acceptDynamicGeometryCandidates: acceptCandidates,
+    isDynamicGeometryCurrent(candidate) {
+      const record = candidateRecord(candidate);
+      return (
+        record !== undefined &&
+        record.cleanup === undefined &&
+        record.residency !== undefined &&
+        record.assetRevision.matchesCurrent() &&
+        record.skin?.isCurrent() !== false &&
+        record.residency.isCurrent?.() !== false &&
+        (record.candidate.state !== 'prepared' || record.materialIsCurrent?.() !== false) &&
+        record.generation === currentGeneration() &&
+        attachedWorlds.has(record.world) &&
+        !faultedWorlds.has(record.world)
+      );
+    },
+    dynamicGeometryReceipt(candidate) {
+      const world = candidate.world as World;
+      if (world !== null && typeof world === 'object' && faultedWorlds.has(world)) return undefined;
+      synchronizeGeneration();
+      if (candidate.generation !== currentGeneration() || faultedWorlds.has(world))
+        return undefined;
+      return lifecycle.receipt(candidate);
+    },
+    dynamicGeometryFault(world) {
+      return faultedWorlds.get(world);
+    },
+    cancelDynamicGeometry(candidate) {
+      syncCandidateWorld(candidate);
+      const record = candidateRecord(candidate);
+      if (record === undefined)
+        return hostCandidates.has(candidate.candidateId)
+          ? receiptMismatchFailure(
+              'cancellation uses the exact host candidate owner and lifecycle credential',
+              'discard the altered credential and use the value returned by preparation',
+              candidate.candidateId,
+            )
+          : lifecycle.cancel(candidate);
+      const issued = record.candidate.state;
+      const unpublished = issued === 'prepared' || issued === 'accepted';
+      if (
+        unpublished
+          ? candidate.state !== issued
+          : candidate.state !== 'accepted' && candidate.state !== 'published'
+      )
+        return receiptMismatchFailure(
+          'cancellation uses the candidate state issued by the host lifecycle',
+          'discard the altered credential and use the value returned by preparation or acceptance',
+          candidate.candidateId,
+        );
+      if (!unpublished || record.cleanup !== undefined || record.generation !== currentGeneration())
+        return candidateStateFailure(
+          'only current unpublished geometry without terminal cleanup may be cancelled',
+          'retain the terminal owner until its cleanup fence completes',
+          candidate.candidateId,
+        );
+      if (issued === 'accepted') {
+        const failed = restoreAcceptedBinding(record, candidate);
+        if (failed !== undefined) return failed;
+      }
+      return commitTerminalCleanup(record, 'cancel');
+    },
+    invalidateDynamicGeometryWorld(world) {
+      const doomed = [...hostCandidates.values()].filter((record) => record.world === world);
+      const completions: Promise<void>[] = [];
+      for (const record of doomed) {
+        try {
+          const completion = scheduleCandidateCleanup(record, true);
+          if (completion !== undefined) completions.push(completion);
+        } catch (cause) {
+          fault(record.world, cause);
+          if (record.cleanup !== undefined) completions.push(record.cleanup.completed);
+        }
+      }
+      lifecycle.invalidateWorld(
+        world,
+        completions.length === 0 ? undefined : Promise.all(completions),
+      );
+    },
+    retireDynamicGeometry: (candidate) => retire(candidate),
+    retireSupersededDynamicGeometry: (candidate, successor) => retire(candidate, successor),
+    publishDynamicGeometry(frame, sourceWorld, fixedStep) {
+      const flushDeferredRetirements = () => {
+        if (!hasDeferredRetirements) return;
+        hasDeferredRetirements = false;
+        for (const record of hostCandidates.values()) {
+          const next = record.retirementSuccessor;
+          if (next === undefined) continue;
+          if (
+            record.cleanup !== undefined ||
+            candidateRecord(next.candidate) !== next ||
+            next.cleanup !== undefined ||
+            (next.candidate.state !== 'accepted' && next.candidate.state !== 'published')
+          ) {
+            delete record.retirementSuccessor;
+            continue;
+          }
+          if (
+            next.candidate.state === 'published' &&
+            hasSuccessorBinding(record, next.candidate, false, false)
+          ) {
+            delete record.retirementSuccessor;
+            try {
+              scheduleCandidateCleanup(record, false, 'retire');
+            } catch (cause) {
+              throw fault(record.world, cause);
+            }
+          } else {
+            hasDeferredRetirements = true;
+          }
+        }
+      };
+      synchronizeGeneration();
+      const receipts: DynamicGeometryReceipt[] = [];
+      if (
+        sourceWorld !== undefined &&
+        attachedWorlds.has(sourceWorld) &&
+        !faultedWorlds.has(sourceWorld)
+      ) {
+        const world = sourceWorld;
+        const worldFixedStep = fixedStepOf(world);
+        if (worldFixedStep === undefined) return [];
+        // Local draws derive the tick from their attached World. A remote draw
+        // must carry the consumed source tick; missing evidence cannot borrow
+        // the current simulation time.
+        const publicationFixedStep =
+          fixedStep ??
+          (options.publishedFixedStep === undefined
+            ? worldFixedStep
+            : options.publishedFixedStep(world));
+        if (publicationFixedStep === undefined) return [];
+        receipts.push(
+          ...lifecycle.publishFrame(
+            frame,
+            world,
+            publicationFixedStep,
+            (candidate) => {
+              const candidateWorld = candidate.world as World;
+              if (candidateWorld !== world || !attachedWorlds.has(candidateWorld)) return false;
+              if (!candidateFrameConsumed(candidateWorld, candidate)) return false;
+              const actualFixedStep = publicationFixedStep;
+              if (candidate.fixedStep === undefined || actualFixedStep === undefined) return false;
+              // RenderFrameInput.fixedStep is an assertion from the host, not a
+              // second clock. It may name a later World tick in a multi-fixed-step
+              // host frame, but it cannot manufacture a step the attached World
+              // has not actually published. An explicit mismatch remains a hard
+              // rejection; omission uses the World-derived value above.
+              if (
+                (options.publishedFixedStep === undefined
+                  ? worldFixedStep !== actualFixedStep
+                  : worldFixedStep < actualFixedStep) ||
+                actualFixedStep < candidate.fixedStep
+              )
+                return false;
+              if (candidate.physicsEntity !== undefined) {
+                const publication = physicsPublicationOf(candidateWorld, candidate.physicsEntity);
+                if (
+                  publication === undefined ||
+                  publication.fixedStep < candidate.fixedStep ||
+                  publication.revision !== candidate.revision
+                )
+                  return false;
+              }
+              return true;
+            },
+            (cand) => {
+              const l = recordStageLane?.(cand, world);
+              return typeof l === 'string' ? (l as DynamicGeometryRecordStageLane) : undefined;
+            },
+          ),
+        );
+      }
+      for (const receipt of receipts) {
+        const record = hostCandidates.get(receipt.candidateId);
+        if (record !== undefined) {
+          if (record.candidate.state !== 'published')
+            record.candidate = Object.freeze({ ...record.candidate, state: 'published' as const });
+          if (receipt.frame.completed !== undefined) {
+            void receipt.frame.completed.then(undefined, (cause) => {
+              record.cleanup ??= { completed: new Promise(() => {}), receipt };
+              fault(record.world, cause);
+            });
+            try {
+              record.residency?.track?.(receipt.frame.completed);
+            } catch (cause) {
+              record.cleanup = { completed: new Promise(() => {}), receipt };
+              throw fault(record.world, cause);
+            }
+          }
+        }
+      }
+      flushDeferredRetirements();
+      return receipts;
+    },
+  };
+  const prepareResidencyAsync = async (
+    record: HostCandidateRecord,
+    port: DynamicGeometryResidencyPort,
+    signal?: AbortSignal,
+    waitForCapacity = false,
+  ): Promise<Result<DynamicGeometryCandidate, DynamicGeometryError>> => {
+    const cancelled = () =>
+      new DynamicGeometryError(
+        'dynamic-geometry-candidate-state',
+        'preparation is current and has not been cancelled',
+        'discard the stale preparation',
+      );
+    if (signal?.aborted) return err(cancelled());
+    const captured = capturePipelines(record);
+    if (!captured.ok) {
+      await scheduleCandidateCleanup(record, false, 'cancel');
+      return captured;
+    }
+    const pending = Promise.resolve().then(() =>
+      port.prepare(
+        {
+          world: record.world,
+          entity: record.entity,
+          meshHandle: record.meshHandle,
+          assetRevision: record.assetRevision.version(record.meshHandle).unwrap(),
+          mesh: record.mesh,
+          ...(record.pipelinePreparation === undefined
+            ? {}
+            : { pipelinePreparation: record.pipelinePreparation }),
+        },
+        {
+          ...(signal === undefined ? {} : { signal }),
+          waitForCapacity,
+          transfers: record.meshTransfers,
+        },
+      ),
+    );
+    record.residencyPending = pending.then((result) => {
+      if (result.ok) {
+        record.residency = result.value;
+      }
+    });
+    void record.residencyPending.catch((cause) => fault(record.world, cause));
+    const cancel = () => {
+      try {
+        scheduleCandidateCleanup(record, false, 'cancel');
+      } catch (cause) {
+        fault(record.world, cause);
+      }
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const resident = await pending;
+      await record.residencyPending;
+      delete record.residencyPending;
+      if (!resident.ok) {
+        await scheduleCandidateCleanup(record, false, 'cancel');
+        return resident;
+      }
+      const stale = !attachedWorlds.has(record.world)
+        ? new DynamicGeometryError(
+            'dynamic-geometry-world-not-attached',
+            'the preparation World is still attached',
+            'discard preparation from the detached World',
+          )
+        : record.generation !== currentGeneration()
+          ? new DynamicGeometryError(
+              'dynamic-geometry-generation-mismatch',
+              'preparation belongs to the current Render generation',
+              'prepare geometry again after Render recovery',
+            )
+          : signal?.aborted ||
+              record.cleanup !== undefined ||
+              !record.assetRevision.matchesCurrent() ||
+              record.skin?.isCurrent() === false
+            ? cancelled()
+            : !resident.value.isCurrent() || record.materialIsCurrent?.() === false
+              ? new DynamicGeometryError(
+                  'dynamic-geometry-gpu-not-ready',
+                  'the prepared physical allocation remains current',
+                  'prepare geometry again after Render readiness',
+                )
+              : undefined;
+      if (stale !== undefined) {
+        await scheduleCandidateCleanup(record, true, 'cancel');
+        return err(stale);
+      }
+      ensureHealthyWorld(record.world);
+      return ok(record.candidate);
+    } catch (cause) {
+      throw fault(record.world, cause);
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+  };
+  const cancelPreparedBatch = (candidates: readonly DynamicGeometryCandidate[]): void => {
+    for (const candidate of candidates) {
+      const record = hostCandidates.get(candidate.candidateId);
+      if (record === undefined) lifecycle.cancel(candidate);
+      else scheduleCandidateCleanup(record, record.residency !== undefined, 'cancel');
+    }
+  };
+  const beginBatch = (
+    inputs: readonly DynamicGeometryPrepareInput[],
+  ): Result<readonly HostCandidateRecord[], DynamicGeometryError> => {
+    const generation = synchronizeGeneration();
+    const contents: DynamicGeometryContentInput[] = [];
+    for (const input of inputs) {
+      if (!attachedWorlds.has(input.world as World))
+        return notAttachedFailure(
+          'each candidate World is attached',
+          'attach the World before preparing geometry',
+        );
+      const content = captureInput(input);
+      if (!content.ok) return content;
+      const fixedStep = fixedStepOf(input.world as World);
+      contents.push({ ...content.value, ...(fixedStep === undefined ? {} : { fixedStep }) });
+    }
+    const prepared = lifecycle.prepareCandidates(contents, generation);
+    if (!prepared.ok) return prepared;
+    const records: HostCandidateRecord[] = [];
+    try {
+      for (const [index, input] of inputs.entries()) {
+        const candidate = prepared.value[index];
+        if (candidate === undefined) throw new Error('incomplete prepared geometry roster');
+        const result = beginPreparation(input, candidate);
+        if (!result.ok) {
+          cancelPreparedBatch(prepared.value);
+          return result;
+        }
+        records.push(result.value);
+      }
+      return ok(records);
+    } catch (cause) {
+      cancelPreparedBatch(prepared.value);
+      throw cause;
+    }
+  };
+  return {
+    host,
+    /** A live candidate of this World still uploads this mesh handle to Render. */
+    pendingMeshPreparation(world: World, meshHandle: number): boolean {
+      for (const record of hostCandidates.values())
+        if (
+          record.world === world &&
+          (record.meshHandle as number) === meshHandle &&
+          record.residency === undefined &&
+          record.candidate.state === 'prepared'
+        )
+          return true;
+      return false;
+    },
+    currentnessRevision: () => currentnessRevision,
+    fault,
+    ensureHealthyWorld,
+    async prepareAsync(
+      input: DynamicGeometryPrepareInput,
+      port: DynamicGeometryResidencyPort,
+      signal?: AbortSignal,
+    ): Promise<Result<DynamicGeometryCandidate, DynamicGeometryError>> {
+      if (signal?.aborted) return cancelledDynamicGeometryPreparation();
+      const prepared = beginPreparation(input);
+      return prepared.ok ? prepareResidencyAsync(prepared.value, port, signal) : prepared;
+    },
+    async prepareBatchAsync(
+      inputs: readonly DynamicGeometryPrepareInput[],
+      port: DynamicGeometryResidencyPort,
+      signal?: AbortSignal,
+    ): Promise<Result<readonly DynamicGeometryCandidate[], DynamicGeometryError>> {
+      if (signal?.aborted) return cancelledDynamicGeometryPreparation();
+      const begun = beginBatch(inputs);
+      if (!begun.ok) return begun;
+      const candidates = begun.value.map((record) => record.candidate);
+      for (const record of begun.value) {
+        const captured = capturePipelines(record);
+        if (!captured.ok) {
+          cancelPreparedBatch(candidates);
+          return captured;
+        }
+      }
+      const results: DynamicGeometryCandidate[] = [];
+      // The port arbitrates shared physical credits across concurrent rosters.
+      // Drain every started member before returning a refusal or native fault.
+      for (let offset = 0; offset < begun.value.length; offset += port.maxConcurrentPreparations) {
+        const window = begun.value.slice(offset, offset + port.maxConcurrentPreparations);
+        let prepared: Result<DynamicGeometryCandidate, DynamicGeometryError>[];
+        try {
+          prepared = await Promise.all(
+            window.map((record) => prepareResidencyAsync(record, port, signal, true)),
+          );
+        } catch (cause) {
+          // A fault intentionally retains cleanup fences and their budget for
+          // paired recovery. Drain physical prepares without waiting for those
+          // fences to declare a release they cannot attest.
+          await Promise.allSettled(window.map((record) => record.residencyPending));
+          cancelPreparedBatch(candidates);
+          throw cause;
+        }
+        const refused = prepared.find((result) => !result.ok);
+        if (refused !== undefined && !refused.ok) {
+          cancelPreparedBatch(candidates);
+          return refused;
+        }
+        for (const result of prepared) if (result.ok) results.push(result.value);
+      }
+      return ok(Object.freeze(results));
+    },
+  };
+}
+
+/** Use the same candidate/World owner with an asynchronous physical residency port. */
+export function createDynamicGeometrySourceHost(
+  options: Omit<DynamicGeometryHostOptions, 'currentGeneration'> & {
+    readonly currentGeneration: () => number | undefined;
+    readonly residency: DynamicGeometryResidencyPort;
+  },
+): AsyncDynamicGeometryHost &
+  Pick<
+    DynamicGeometryAdmissionHost,
+    'publishDynamicGeometry' | 'invalidateDynamicGeometryWorld' | 'dynamicGeometryFault'
+  > & {
+    /** Whether a prepared, not yet resident candidate of this World uploads this mesh handle. */
+    readonly pendingMeshPreparation: (world: World, meshHandle: number) => boolean;
+  } {
+  if (
+    !Number.isSafeInteger(options.residency.maxConcurrentPreparations) ||
+    options.residency.maxConcurrentPreparations < 1
+  )
+    throw new RangeError('residency preparation concurrency must be a positive safe integer');
+  const owner = createDynamicGeometryHostOwner({
+    ...options,
+    currentGeneration: () => options.currentGeneration() ?? 0,
+  });
+  const currentness = new WeakMap<
+    World,
+    {
+      generation: number;
+      residency: object;
+      owner: object;
+      assets: number;
+      materials: number;
+      skins: number;
+      structure: number;
+      token: object;
+    }
+  >();
+  const requireGeneration = <T>(
+    run: () => Promise<Result<T, DynamicGeometryError>>,
+  ): Promise<Result<T, DynamicGeometryError>> =>
+    options.currentGeneration() === undefined
+      ? Promise.resolve(
+          gpuNotReadyFailure(
+            'the source has an active Render generation',
+            'wait for Render readiness before preparing geometry',
+          ),
+        )
+      : run();
+  return {
+    ...owner.host,
+    pendingMeshPreparation: owner.pendingMeshPreparation,
+    currentGeneration: options.currentGeneration,
+    dynamicGeometryCurrentness(world) {
+      const generation = options.currentGeneration();
+      const residency = options.residency.currentnessToken?.();
+      if (
+        generation === undefined ||
+        residency === undefined ||
+        !options.attachedWorlds.has(world) ||
+        owner.host.dynamicGeometryFault(world) !== undefined
+      )
+        return undefined;
+      const revision = owner.currentnessRevision(),
+        assets = runtimeAssets(world.assets).currentRevision,
+        materials = readComponentMutationEpoch(world, MeshRenderer),
+        skins = readComponentMutationEpoch(world, Skin),
+        structure = world.getStructureEpoch(),
+        previous = currentness.get(world);
+      if (
+        previous?.generation === generation &&
+        previous.residency === residency &&
+        previous.owner === revision &&
+        previous.assets === assets &&
+        previous.materials === materials &&
+        previous.skins === skins &&
+        previous.structure === structure
+      )
+        return previous.token;
+      const token = Object.freeze({});
+      currentness.set(world, {
+        generation,
+        residency,
+        owner: revision,
+        assets,
+        materials,
+        skins,
+        structure,
+        token,
+      });
+      return token;
+    },
+    prepareDynamicGeometry: (input, preparation) =>
+      requireGeneration(() => owner.prepareAsync(input, options.residency, preparation?.signal)),
+    prepareDynamicGeometryCandidates: (inputs, preparation) =>
+      requireGeneration(() =>
+        owner.prepareBatchAsync(inputs, options.residency, preparation?.signal),
+      ),
+    async prepareMeshResidency(world, meshHandle, preparation) {
+      const failure = (code: MeshResidencyError['code'], actual?: unknown) =>
+        err(
+          new MeshResidencyError(
+            code,
+            'a live source MeshAsset and current physical residency',
+            'wait for Render readiness and retain the MeshAsset through preparation',
+            actual,
+          ),
+        );
+      if (!options.attachedWorlds.has(world)) return failure('mesh-residency-world-not-attached');
+      owner.ensureHealthyWorld(world);
+      const mesh = resolveMeshAsset(world, meshHandle);
+      if (mesh === undefined) return failure('mesh-residency-invalid-handle');
+      const generation = options.currentGeneration();
+      if (generation === undefined || preparation?.signal?.aborted)
+        return failure('mesh-residency-gpu-not-ready');
+      const captured = runtimeAssets(world.assets).snapshot(meshHandle);
+      if (!captured.ok) return failure('mesh-residency-invalid-handle', captured.error);
+      const snapshot = captured.value;
+      const retained = runtimeAssets(world.assets).retain(meshHandle);
+      if (!retained.ok) {
+        snapshot.dispose();
+        return failure('mesh-residency-invalid-handle', retained.error);
+      }
+      const releaseWorld = () => {
+        runtimeAssets(world.assets).release(meshHandle).unwrap();
+        snapshot.dispose();
+      };
+      let result: Awaited<ReturnType<DynamicGeometryResidencyPort['prepare']>>;
+      try {
+        result = await options.residency.prepare(
+          {
+            world,
+            meshHandle,
+            assetRevision: snapshot.version(meshHandle).unwrap(),
+            mesh: snapshot.read<MeshAsset>(meshHandle).unwrap(),
+          },
+          preparation,
+        );
+      } catch (cause) {
+        // Unknown physical ownership keeps its source reference for paired
+        // recovery, exactly like a failed dynamic candidate preparation.
+        throw owner.fault(world, cause);
+      }
+      if (!result.ok) {
+        releaseWorld();
+        return failure('mesh-residency-gpu-failed', result.error);
+      }
+      const residency = result.value;
+      let active = true;
+      const isCurrent = () =>
+        active &&
+        options.attachedWorlds.has(world) &&
+        options.currentGeneration() === generation &&
+        snapshot.matchesCurrent() &&
+        residency.isCurrent();
+      const release = (evict: boolean) => {
+        if (!active) return;
+        active = false;
+        try {
+          const completion = residency.release(evict);
+          if (completion === undefined) releaseWorld();
+          else void completion.then(releaseWorld).catch((cause) => owner.fault(world, cause));
+        } catch (cause) {
+          throw owner.fault(world, cause);
+        }
+      };
+      if (preparation?.signal?.aborted || !isCurrent()) {
+        release(true);
+        return failure('mesh-residency-gpu-not-ready');
+      }
+      return ok({
+        isCurrent,
+        commit: (entity) => {
+          if (!isCurrent() || meshHandleOf(world, entity) !== meshHandle) {
+            release(true);
+            return false;
+          }
+          release(false);
+          return true;
+        },
+        cancel: () => release(true),
+      });
+    },
+  };
+}

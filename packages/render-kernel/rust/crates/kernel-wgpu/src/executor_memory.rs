@@ -293,6 +293,18 @@ impl WgpuKernelExecutor {
         self.pool_textures.values().map(Self::tex_bytes).sum()
     }
 
+    #[inline]
+    pub fn peak_mesh_retiring_bytes(&self) -> u64 {
+        self.peak_mesh_retiring_bytes
+    }
+
+    #[inline]
+    pub(crate) fn record_mesh_retiring_bytes(&mut self, simultaneous_bytes: u64) {
+        if simultaneous_bytes > self.peak_mesh_retiring_bytes {
+            self.peak_mesh_retiring_bytes = simultaneous_bytes;
+        }
+    }
+
     pub fn last_exec_breakdown(&self) -> FrameExecBreakdown {
         self.last_exec_breakdown
     }
@@ -361,6 +373,12 @@ impl WgpuKernelExecutor {
             .sum();
         let dyn_tex_bytes: u64 = self.dynamic_textures.values().map(Self::tex_bytes).sum();
         let buf_bytes: u64 = self.buffers.values().map(|b| b.size()).sum();
+        let deferred_buf_bytes: u64 = self
+            .frame_batch
+            .deferred_destroy_buffers
+            .iter()
+            .map(|b| b.size())
+            .sum();
         let mat_bytes: u64 = self.materials.values().map(|m| m.uniform_size).sum();
         let accel_stats = self.scene_accel.stats();
         let accel_bytes = accel_stats.instance_buffer_bytes + accel_stats.triangle_buffer_bytes;
@@ -372,6 +390,7 @@ impl WgpuKernelExecutor {
             + tex_bytes
             + dyn_tex_bytes
             + buf_bytes
+            + deferred_buf_bytes
             + mat_bytes
             + accel_bytes
             + hzb_bytes
@@ -471,7 +490,7 @@ impl WgpuKernelExecutor {
             if !self.scene_accel_ever_used && self.scene_accel.stats().blas_count == 0 {
                 for mesh in self.meshes.values_mut() {
                     mesh.rt_indices = None;
-                    mesh.rt_face_normals = None;
+                    mesh.rt_triangles = None;
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]

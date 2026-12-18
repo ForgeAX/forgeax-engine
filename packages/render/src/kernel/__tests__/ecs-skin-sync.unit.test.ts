@@ -6,9 +6,8 @@ import type { KernelSceneSource } from '@forgeax/engine-render-kernel';
 import { ChildOf, GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { SkeletonAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { MeshFilter } from '../../components/mesh-filter';
-import { MeshRenderer } from '../../components/mesh-renderer';
-import { EcsSkinSync } from '../ecs-skin-sync';
+import { EcsSkinSync } from '../../bridge/ecs-scene-bridge';
+import { MeshFilter, MeshRenderer } from '../../components/index';
 
 const JOINTS = 8;
 

@@ -1,7 +1,7 @@
 // Temporal, Dynamic Resolution, Motion Blur, and Recovery inspection helpers for KernelCompatRenderer.
 
-import type { World } from '@forgeax/engine-ecs';
-import { Camera, DynamicResolution, MotionBlur } from '@forgeax/engine-render';
+import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { Camera, DynamicResolution, getActiveCamera, MotionBlur } from '@forgeax/engine-render';
 
 export interface CompatTemporalWorldState {
   readonly drsActive: boolean;
@@ -105,16 +105,25 @@ function readCameraIdentityAndHistoryVersion(
   cameraEntityKey?: number | undefined,
 ): { readonly viewIdentity: string; readonly historyVersion: number } {
   if (world === undefined) return { viewIdentity: 'primary', historyVersion: 0 };
+  const activeEntity =
+    cameraEntityKey === undefined
+      ? (getActiveCamera(world)?.entity as EntityHandle | undefined)
+      : undefined;
+  const targetKey =
+    cameraEntityKey ??
+    (activeEntity !== undefined && world.hasComponent(activeEntity, Camera)
+      ? Number(activeEntity)
+      : undefined);
   const q = world.query({ read: [Camera] });
   if (!q.ok) return { viewIdentity: 'primary', historyVersion: 0 };
-  let viewIdentity = cameraEntityKey !== undefined ? `camera:${cameraEntityKey}` : 'primary';
+  let viewIdentity = targetKey !== undefined ? `camera:${targetKey}` : 'primary';
   let historyVersion = 0;
   let found = false;
   q.value.forEach((row) => {
     if (found) return;
     const entityNum = Number(row.entity);
-    if (cameraEntityKey !== undefined) {
-      if (entityNum !== cameraEntityKey) return;
+    if (targetKey !== undefined) {
+      if (entityNum !== targetKey) return;
     } else {
       const cam = row.get(Camera);
       if ((cam.target ?? 0) !== 0) return;
@@ -469,6 +478,7 @@ export function buildCompatMotionBlurInspection(state: CompatTemporalWorldState)
 export function buildCompatRecoveryInspection(
   state: 'alive' | 'device-lost' | 'recovering' | 'disposed',
   deviceGeneration: number,
+  staleLossEvents = 0,
 ) {
   return Object.freeze({
     phase:
@@ -477,5 +487,6 @@ export function buildCompatRecoveryInspection(
         : ('idle' as const),
     lastOutcome: deviceGeneration > 0 ? ('succeeded' as const) : ('none' as const),
     ...(deviceGeneration > 0 ? { candidateGeneration: deviceGeneration } : {}),
+    staleLossEvents,
   });
 }

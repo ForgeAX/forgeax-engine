@@ -1,0 +1,237 @@
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
+
+type FieldVec3 = readonly [number, number, number];
+
+import { ok } from '@forgeax/engine-types';
+import { rayGeometryKey, rayReferenceFailure } from './scene.js';
+import {
+  packSdfScene,
+  SDF_SAMPLE_WGSL,
+  type SdfMeshInstance,
+  sdfInstanceKey,
+} from './sdf-query.js';
+import {
+  packWorldBoundsPool,
+  WORLD_BOUNDS_POOL_MAX_BYTES,
+  WORLD_BOUNDS_POOL_WGSL,
+  type WorldBoundsPoolOptions,
+} from './world-bounds-pool.js';
+
+export const GlobalSdfVoxelStatus = { unwritten: 0, complete: 1, missingField: 2 } as const;
+/** Private composition/World adapter, including the source-owned tuple at byte48. */
+export const GLOBAL_SDF_SETTINGS_BYTES = 64;
+export interface GlobalSdfGrid {
+  readonly origin: FieldVec3;
+  readonly dimensions: FieldVec3;
+  readonly spacing: number;
+  readonly maxDistance: number;
+  readonly coverageDistance: number;
+}
+// The output is a diagnostic composition, not a triangle hit or Card identity.
+// Each voxel is { distance: f32, coverage: f32, status: u32, nearestInstance: u32 }.
+export const GLOBAL_SDF_VOXEL_STRIDE = 16;
+let cachedComposeWgsl: string | undefined;
+export function getGlobalSdfComposeWgsl(): string {
+  cachedComposeWgsl ??= RENDER_WGSL_ASSETS['raytracing/global-sdf/compose']
+    .replaceAll('__FX_RTPL_0__', String(SDF_SAMPLE_WGSL))
+    .replaceAll('__FX_RTPL_1__', String(WORLD_BOUNDS_POOL_WGSL))
+    .replaceAll('__FX_RTPL_2__', String(GlobalSdfVoxelStatus.missingField))
+    .replaceAll('__FX_RTPL_3__', String(GlobalSdfVoxelStatus.complete))
+    .replaceAll('__FX_RTPL_4__', String(GlobalSdfVoxelStatus.missingField));
+  return cachedComposeWgsl;
+}
+
+/** Validate the canonical f32 grid without allocating field or GPU storage. */
+export function normalizeGlobalSdfGrid(grid: GlobalSdfGrid) {
+  if (!grid || !Array.isArray(grid.origin) || !Array.isArray(grid.dimensions))
+    return rayReferenceFailure('global SDF requires origin and dimension triples');
+  const numeric = [...grid.origin, grid.spacing, grid.maxDistance, grid.coverageDistance];
+  if (
+    grid.origin.length !== 3 ||
+    grid.dimensions.length !== 3 ||
+    !numeric.every((v) => Number.isFinite(Math.fround(v))) ||
+    Math.fround(grid.spacing) <= 0 ||
+    Math.fround(grid.maxDistance) <= 0 ||
+    grid.coverageDistance < 0 ||
+    grid.coverageDistance > grid.maxDistance ||
+    grid.dimensions.some((v) => !Number.isInteger(v) || v < 1 || v > 128)
+  )
+    return rayReferenceFailure(
+      'global SDF requires finite origin, positive spacing/range, 0..maxDistance coverage and 1..128 samples per axis',
+    );
+  // Match the f32 inputs used by WGSL, including rounding of its multiply.
+  // Checking every center is bounded to 384 scalar samples and catches loss
+  // of spacing at the far end of a grid crossing an f32 exponent boundary.
+  for (let a = 0; a < 3; a++) {
+    let previous = -Infinity;
+    for (let i = 0; i < (grid.dimensions[a] ?? 0); i++) {
+      const center = Math.fround(
+        Math.fround(grid.origin[a] ?? 0) + Math.fround(i * Math.fround(grid.spacing)),
+      );
+      if (!Number.isFinite(center) || center <= previous)
+        return rayReferenceFailure(
+          'global SDF sample centers must remain distinct finite f32 positions',
+        );
+      previous = center;
+    }
+  }
+  const frozen: GlobalSdfGrid = {
+    origin: [Math.fround(grid.origin[0]), Math.fround(grid.origin[1]), Math.fround(grid.origin[2])],
+    dimensions: [grid.dimensions[0], grid.dimensions[1], grid.dimensions[2]],
+    spacing: Math.fround(grid.spacing),
+    maxDistance: Math.fround(grid.maxDistance),
+    coverageDistance: Math.fround(grid.coverageDistance),
+  };
+  return ok(frozen);
+}
+
+function boundsPoolOptions(
+  count: number,
+  spacing: number,
+  options: { readonly capacity?: number; readonly index?: boolean; readonly maxBytes?: number },
+): WorldBoundsPoolOptions {
+  return {
+    maxBytes: options.maxBytes ?? WORLD_BOUNDS_POOL_MAX_BYTES,
+    rowCapacity: options.capacity ?? count,
+    index: options.index ?? true,
+    candidateRadius: Math.fround(Math.fround(spacing * 0.5) * 3),
+  };
+}
+
+/** Reference/debug consumers request CPU bytes, including the initially empty voxel image. */
+export function packGlobalSdfComposition(...inputs: Parameters<typeof planGlobalSdfComposition>) {
+  const plan = planGlobalSdfComposition(...inputs);
+  if (!plan.ok) return plan;
+  const { data } = plan.value;
+  return ok({ ...plan.value, data: { ...data, voxels: new Uint8Array(data.voxels) } });
+}
+
+/** Canonical frozen scene/grid projection shared by reference and Renderer owners. */
+export function planGlobalSdfComposition(
+  source: readonly SdfMeshInstance[],
+  grid: GlobalSdfGrid,
+  boundsOptions: {
+    readonly capacity?: number;
+    readonly index?: boolean;
+    readonly maxBytes?: number;
+    /** Accepted SceneFieldRows revision. Diagnostic-only composition may omit it. */
+    readonly sourceEpoch?: number;
+  } = {},
+) {
+  const normalized = normalizeGlobalSdfGrid(grid);
+  if (!normalized.ok) return normalized;
+  const frozen = normalized.value;
+  const packed = packSdfScene(
+    source,
+    1024,
+    Math.max(1, boundsOptions.capacity ?? source.length),
+    boundsOptions.sourceEpoch,
+  );
+  if (!packed.ok) return packed;
+  const sources = source.map((m) => ({
+    instanceId: m.instanceId,
+    key: sdfInstanceKey(m),
+    geometryKey: rayGeometryKey(m, 'missing' in m.field ? 'missing' : m.field.meshDigest),
+  }));
+  const objects = packGlobalSdfObjectBounds(source);
+  if (!objects.ok) return objects;
+  const objectBytes = objects.value;
+  const count = grid.dimensions[0] * grid.dimensions[1] * grid.dimensions[2];
+  const settings = new Uint8Array(GLOBAL_SDF_SETTINGS_BYTES),
+    sv = new DataView(settings.buffer);
+  [...frozen.origin, frozen.spacing].forEach((v, i) => {
+    sv.setFloat32(i * 4, v, true);
+  });
+  [...frozen.dimensions, source.length].forEach((v, i) => {
+    sv.setUint32(16 + i * 4, v, true);
+  });
+  sv.setFloat32(32, frozen.maxDistance, true);
+  sv.setFloat32(36, frozen.coverageDistance, true);
+  const sourceExpected =
+    boundsOptions.sourceEpoch === undefined
+      ? undefined
+      : Object.freeze([
+          packed.value.instances.byteLength / 4,
+          packed.value.fields.byteLength / 4,
+          source.length,
+          boundsOptions.sourceEpoch,
+        ] as const);
+  if (sourceExpected) new Uint32Array(settings.buffer).set(sourceExpected, 12);
+  const pool = packWorldBoundsPool(
+    objectBytes,
+    packed.value.instances,
+    source.length,
+    boundsPoolOptions(source.length, frozen.spacing, boundsOptions),
+  );
+  if (!pool.ok) return pool;
+  const data = {
+    instances: packed.value.instances,
+    fields: packed.value.fields,
+    bounds: pool.value.bytes,
+    settings,
+    voxels: count * GLOBAL_SDF_VOXEL_STRIDE,
+  };
+  return ok({
+    grid: frozen,
+    voxelCount: count,
+    sources,
+    data,
+    surface: packed.value.surface,
+    placementBounds: packed.value.placementBounds,
+    sourceExpected,
+    boundsIndexCoverage: pool.value.coverage,
+  });
+}
+
+/** The same admitted local bounds/pose row is used by cold packing and in-place placement edits. */
+export function packGlobalSdfObjectBounds(source: readonly SdfMeshInstance[]) {
+  const objectBytes = new Uint8Array(Math.max(1, source.length) * 48),
+    view = new DataView(objectBytes.buffer);
+  for (const [i, m] of source.entries()) {
+    const t = Array.from(m.transform, Math.fround);
+    const axes = [0, 4, 8].map((a) => [t[a] ?? 0, t[a + 1] ?? 0, t[a + 2] ?? 0]);
+    const scales = axes.map((a) => Math.hypot(...a));
+    if (
+      !scales.every((v) => Math.fround(v) > 0 && Number.isFinite(Math.fround(v))) ||
+      ![...m.field.bounds.min, ...m.field.bounds.max].every((v) => Number.isFinite(Math.fround(v)))
+    )
+      return rayReferenceFailure(
+        'global SDF bounds and transform scales must be finite f32 values',
+      );
+    for (let a = 0; a < 3; a++)
+      for (let b = a + 1; b < 3; b++) {
+        const x = axes[a],
+          y = axes[b];
+        if (!x || !y) return rayReferenceFailure('missing transform axis');
+        const dot = x.reduce((n, v, k) => n + v * (y[k] ?? 0), 0);
+        if (Math.abs(dot) > 1e-5 * (scales[a] ?? 0) * (scales[b] ?? 0))
+          return rayReferenceFailure(
+            'global SDF composition requires orthogonal transform axes; shear is not qualified',
+            true,
+          );
+      }
+    const b =
+      !('missing' in m.field) && m.field.policy.kind === 'sampled-visibility'
+        ? m.field.policy.traceBounds
+        : m.field.bounds;
+    [
+      ...b.min,
+      'missing' in m.field
+        ? 0
+        : Number(
+            m.field.policy.kind === 'sampled-visibility'
+              ? m.field.policy.mostlyTwoSided
+              : m.field.policy.kind === 'two-sided',
+          ),
+      ...b.max,
+      0,
+      ...scales,
+      Math.min(...scales),
+    ].forEach((v, k) => {
+      view.setFloat32(i * 48 + k * 4, v, true);
+    });
+  }
+  return ok(objectBytes);
+}
+
+export const GLOBAL_SDF_COMPOSE_WGSL = getGlobalSdfComposeWgsl();

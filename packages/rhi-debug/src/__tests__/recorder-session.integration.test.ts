@@ -205,7 +205,6 @@ describe('RecorderSession direct GPUDevice consumer', () => {
     const decoded = decodeTape(result.value.bytes);
     expect(decoded.ok).toBe(true);
     if (!decoded.ok) return;
-    expect(decoded.value.header.formatVersion).toBe(7);
     expect(decoded.value.header.eventCount).toBe(1);
     expect(decoded.value.events[0]?.kind).toBe('frameMark');
   });

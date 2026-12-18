@@ -1,15 +1,16 @@
-import { type MeshAsset, type PrimitiveTopology, withClipping } from '@forgeax/engine-types';
-import { describe, expect, it } from 'vitest';
 import {
+  admitPointsLines,
+  Materials,
+  type PointsLinesAdmissionInput,
   PointsLinesBudgetExceededError,
   PointsLinesInvalidStyleError,
   PointsLinesMaterialUnsupportedError,
   PointsLinesPrepareFailedError,
   PointsLinesStyleUnsupportedError,
   PointsLinesTopologyMismatchError,
-} from '../../errors/render';
-import { Materials } from '../../materials';
-import { admitPointsLines, type PointsLinesAdmissionInput } from '../../points-lines/admission';
+} from '@forgeax/engine-render-kernel';
+import { type MeshAsset, type PrimitiveTopology, withClipping } from '@forgeax/engine-types';
+import { describe, expect, it } from 'vitest';
 
 const unlitMaterial = Materials.unlit([1, 0.5, 0.25, 1]);
 

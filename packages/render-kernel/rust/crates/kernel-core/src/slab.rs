@@ -243,6 +243,15 @@ impl<T: Copy + Default> NativeSlab<T> {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.alive_bits.clear();
+        self.dirty_bits.clear();
+        self.free_slots.clear();
+        self.high_water = 0;
+        self.live_count = 0;
+    }
+
     #[inline]
     pub fn clear_all_dirty(&mut self) {
         for w in &mut self.dirty_bits {
@@ -342,6 +351,50 @@ pub fn compose_trs_mat4(row: &LocalTransformRow) -> [f32; 16] {
     ]
 }
 
+/// Exact column-major 4×4 matrix inverse (returns `MAT4_IDENTITY` if singular).
+#[inline]
+pub fn invert_mat4(m: &[f32; 16]) -> [f32; 16] {
+    let (a00, a01, a02, a03) = (m[0], m[1], m[2], m[3]);
+    let (a10, a11, a12, a13) = (m[4], m[5], m[6], m[7]);
+    let (a20, a21, a22, a23) = (m[8], m[9], m[10], m[11]);
+    let (a30, a31, a32, a33) = (m[12], m[13], m[14], m[15]);
+    let b00 = a00 * a11 - a01 * a10;
+    let b01 = a00 * a12 - a02 * a10;
+    let b02 = a00 * a13 - a03 * a10;
+    let b03 = a01 * a12 - a02 * a11;
+    let b04 = a01 * a13 - a03 * a11;
+    let b05 = a02 * a13 - a03 * a12;
+    let b06 = a20 * a31 - a21 * a30;
+    let b07 = a20 * a32 - a22 * a30;
+    let b08 = a20 * a33 - a23 * a30;
+    let b09 = a21 * a32 - a22 * a31;
+    let b10 = a21 * a33 - a23 * a31;
+    let b11 = a22 * a33 - a23 * a32;
+    let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return MAT4_IDENTITY;
+    }
+    let inv = 1.0 / det;
+    [
+        (a11 * b11 - a12 * b10 + a13 * b09) * inv,
+        (a02 * b10 - a01 * b11 - a03 * b09) * inv,
+        (a31 * b05 - a32 * b04 + a33 * b03) * inv,
+        (a22 * b04 - a21 * b05 - a23 * b03) * inv,
+        (a12 * b08 - a10 * b11 - a13 * b07) * inv,
+        (a00 * b11 - a02 * b08 + a03 * b07) * inv,
+        (a32 * b02 - a30 * b05 - a33 * b01) * inv,
+        (a20 * b05 - a22 * b02 + a23 * b01) * inv,
+        (a10 * b10 - a11 * b08 + a13 * b06) * inv,
+        (a01 * b08 - a00 * b10 - a03 * b06) * inv,
+        (a30 * b04 - a31 * b02 + a33 * b00) * inv,
+        (a21 * b02 - a20 * b04 - a23 * b00) * inv,
+        (a11 * b07 - a10 * b09 - a12 * b06) * inv,
+        (a00 * b09 - a01 * b07 + a02 * b06) * inv,
+        (a31 * b01 - a30 * b03 - a32 * b00) * inv,
+        (a20 * b03 - a21 * b01 + a22 * b00) * inv,
+    ]
+}
+
 /// Column-major 4×4 matrix multiplication `a * b`.
 #[inline]
 pub fn mul_mat4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
@@ -380,6 +433,8 @@ pub struct SceneSlabs {
     /// Cached topological order (parents strictly before children) rebuilt only when hierarchy changes.
     topo_order: Vec<u32>,
     hierarchy_dirty: bool,
+    retained_skin_bindings: Vec<Option<SkinBoneBinding>>,
+    active_skin_joints: Vec<u32>,
 }
 
 impl Default for SceneSlabs {
@@ -398,7 +453,66 @@ impl SceneSlabs {
             slot_object_ids: Vec::new(),
             topo_order: Vec::new(),
             hierarchy_dirty: false,
+            retained_skin_bindings: Vec::new(),
+            active_skin_joints: Vec::new(),
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.local_transforms.clear();
+        self.global_transforms.clear();
+        self.hierarchy.clear();
+        self.bone_matrices.clear();
+        self.slot_object_ids.clear();
+        self.topo_order.clear();
+        self.hierarchy_dirty = false;
+        self.retained_skin_bindings.clear();
+        self.active_skin_joints.clear();
+    }
+
+    /// Ensures a specific unified transform slot is registered with `parent_slot` and `object_id`.
+    pub fn upsert_node(&mut self, slot: u32, parent_slot: u32, object_id: u32) {
+        if !self.global_transforms.is_alive(slot) {
+            self.global_transforms.write_slot(slot, MAT4_IDENTITY);
+            self.global_transforms.clear_dirty(slot);
+        }
+        if !self.local_transforms.is_alive(slot) {
+            self.local_transforms.write_slot(slot, LocalTransformRow::default());
+        }
+        let mut topo_changed = true;
+        if let Some(existing) = self.hierarchy.get(slot).copied() {
+            if existing.parent_slot == parent_slot && existing.object_id == object_id {
+                topo_changed = false;
+            }
+        }
+        if topo_changed {
+            self.hierarchy.write_slot(
+                slot,
+                HierarchyNode {
+                    parent_slot,
+                    object_id,
+                    depth: 0,
+                    flags: 0,
+                    _reserved: 0,
+                },
+            );
+            self.bind_slot_object(slot, object_id);
+            self.hierarchy_dirty = true;
+            self.local_transforms.mark_dirty(slot);
+        }
+    }
+
+    /// Writes a local TRS row directly into `local_transforms[slot]`, ensuring slot residency.
+    pub fn set_local_transform(&mut self, slot: u32, row: LocalTransformRow) {
+        if !self.global_transforms.is_alive(slot) {
+            self.global_transforms.write_slot(slot, MAT4_IDENTITY);
+            self.global_transforms.clear_dirty(slot);
+        }
+        if !self.hierarchy.is_alive(slot) {
+            self.hierarchy.write_slot(slot, HierarchyNode::default());
+            self.hierarchy_dirty = true;
+        }
+        self.local_transforms.write_slot(slot, row);
     }
 
     /// Allocates a unified transform slot across local, global, and hierarchy tables.
@@ -545,8 +659,8 @@ impl SceneSlabs {
             };
             self.local_transforms.clear_dirty(slot);
 
-            let prev = self.global_transforms.get(slot).copied().unwrap_or(MAT4_IDENTITY);
-            if !mat4_bits_equal(&prev, &world_mat) {
+            let prev_opt = self.global_transforms.get(slot).copied();
+            if prev_opt.is_none_or(|prev| !mat4_bits_equal(&prev, &world_mat)) {
                 self.global_transforms.write_slot(slot, world_mat);
                 if node.object_id != 0 {
                     scene.set_object_transform_direct(node.object_id, world_mat);
@@ -575,6 +689,86 @@ impl SceneSlabs {
         updated
     }
 
+    /// Registers or updates retained skin bone bindings keyed by `dst_joint_index`.
+    /// Passing `bone_transform_slot == INVALID_SLAB_SLOT` unregisters that joint slot.
+    pub fn upsert_skin_bindings(&mut self, bindings: &[SkinBoneBinding]) {
+        for b in bindings {
+            let dst = b.dst_joint_index as usize;
+            if b.bone_transform_slot == INVALID_SLAB_SLOT {
+                if dst < self.retained_skin_bindings.len() && self.retained_skin_bindings[dst].take().is_some() {
+                    self.bone_matrices.free(b.dst_joint_index);
+                    if let Some(pos) = self.active_skin_joints.iter().position(|&j| j == b.dst_joint_index) {
+                        self.active_skin_joints.swap_remove(pos);
+                    }
+                }
+                continue;
+            }
+            if dst >= self.retained_skin_bindings.len() {
+                self.retained_skin_bindings.resize(dst + 1, None);
+            }
+            let is_new = self.retained_skin_bindings[dst].is_none();
+            self.retained_skin_bindings[dst] = Some(*b);
+            if is_new {
+                self.active_skin_joints.push(b.dst_joint_index);
+            }
+        }
+    }
+
+    /// Recomputes all retained skinning joint matrices in Rust after hierarchy propagation.
+    pub fn recompute_retained_skinned_joints(&mut self, scene: &mut RetainedRenderScene) -> u32 {
+        if self.active_skin_joints.is_empty() {
+            return 0;
+        }
+        let mut min_joint = u32::MAX;
+        let mut max_joint = 0u32;
+        let mut computed = 0u32;
+        let mut cached_root_slot = INVALID_SLAB_SLOT;
+        let mut cached_root_inv = MAT4_IDENTITY;
+        for i in 0..self.active_skin_joints.len() {
+            let dst_idx = self.active_skin_joints[i];
+            let Some(b) = self.retained_skin_bindings.get(dst_idx as usize).and_then(|x| *x) else {
+                continue;
+            };
+            let Some(&bone_world) = self.global_transforms.get(b.bone_transform_slot) else {
+                continue;
+            };
+            let bone_local = if b.root_inv_slot != INVALID_SLAB_SLOT {
+                if let Some(&root_world) = self.global_transforms.get(b.root_inv_slot) {
+                    if cached_root_slot != b.root_inv_slot {
+                        cached_root_slot = b.root_inv_slot;
+                        cached_root_inv = invert_mat4(&root_world);
+                    }
+                    mul_mat4(&cached_root_inv, &bone_world)
+                } else {
+                    bone_world
+                }
+            } else {
+                bone_world
+            };
+            let joint_mat = mul_mat4(&bone_local, &b.inv_bind_matrix);
+            let dst = dst_idx as usize;
+            let already_seeded = self.bone_matrices.is_alive(dst_idx);
+            if dst >= scene.skin_joints.len() {
+                scene.skin_joints.resize(dst + 1, MAT4_IDENTITY);
+            } else if already_seeded && mat4_bits_equal(&scene.skin_joints[dst], &joint_mat) {
+                continue;
+            }
+            self.bone_matrices.write_slot(dst_idx, joint_mat);
+            scene.skin_joints[dst] = joint_mat;
+            if dst_idx < min_joint {
+                min_joint = dst_idx;
+            }
+            if dst_idx > max_joint {
+                max_joint = dst_idx;
+            }
+            computed += 1;
+        }
+        if computed > 0 {
+            scene.skin_dirty_ranges.push((min_joint, max_joint - min_joint + 1));
+        }
+        computed
+    }
+
     /// Computes skinning joint matrices in Rust from `global_transforms` and writes them
     /// directly into `bone_matrices` and `RetainedRenderScene::skin_joints`.
     pub fn compute_skinned_joints(
@@ -588,13 +782,19 @@ impl SceneSlabs {
         let mut min_joint = u32::MAX;
         let mut max_joint = 0u32;
         let mut computed = 0u32;
+        let mut cached_root_slot = INVALID_SLAB_SLOT;
+        let mut cached_root_inv = MAT4_IDENTITY;
         for b in bindings {
             let Some(&bone_world) = self.global_transforms.get(b.bone_transform_slot) else {
                 continue;
             };
             let bone_local = if b.root_inv_slot != INVALID_SLAB_SLOT {
-                if let Some(&root_inv) = self.global_transforms.get(b.root_inv_slot) {
-                    mul_mat4(&root_inv, &bone_world)
+                if let Some(&root_world) = self.global_transforms.get(b.root_inv_slot) {
+                    if cached_root_slot != b.root_inv_slot {
+                        cached_root_slot = b.root_inv_slot;
+                        cached_root_inv = invert_mat4(&root_world);
+                    }
+                    mul_mat4(&cached_root_inv, &bone_world)
                 } else {
                     bone_world
                 }
@@ -813,7 +1013,7 @@ mod tests {
         );
         let root_inv = slabs.alloc_transform_slot(
             LocalTransformRow {
-                position: [-4.0, 0.0, 0.0],
+                position: [4.0, 0.0, 0.0],
                 ..Default::default()
             },
             INVALID_SLAB_SLOT,
@@ -845,5 +1045,82 @@ mod tests {
         assert!((scene.skin_joints[0][12] - 8.0).abs() < 1e-5);
         assert!((scene.skin_joints[1][12] - 4.0).abs() < 1e-5);
         assert_eq!(scene.skin_dirty_ranges, vec![(0, 2)]);
+    }
+
+    #[test]
+    fn apply_delta_recomputes_existing_skinned_joints_when_new_binding_upserts_same_frame() {
+        use crate::scene::{
+            DELTA_FLAG_BASELINE, OP_SLAB_COMPUTE_SKIN_JOINTS, OP_SLAB_SET_LOCAL_TRS,
+            OP_SLAB_UPSERT_NODES, SCENE_DELTA_MAGIC, SCENE_DELTA_VERSION,
+        };
+        fn build_delta(rev: u32, base_rev: u32, flags: u32, op_count: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(64 + payload.len());
+            out.extend_from_slice(&SCENE_DELTA_MAGIC.to_le_bytes());
+            out.extend_from_slice(&SCENE_DELTA_VERSION.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes()); // epoch
+            out.extend_from_slice(&rev.to_le_bytes());
+            out.extend_from_slice(&base_rev.to_le_bytes());
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&op_count.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.resize(64, 0);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let mut scene = RetainedRenderScene::new();
+        let mut slabs = SceneSlabs::new();
+
+        // Frame 1: register bone A at x=10 (dst_joint_index = 0) and bone B at x=20.
+        let mut p1 = Vec::new();
+        p1.extend_from_slice(&(OP_SLAB_UPSERT_NODES as u32).to_le_bytes());
+        p1.extend_from_slice(&2u32.to_le_bytes());
+        for s in [0u32, 1u32] {
+            p1.extend_from_slice(&s.to_le_bytes());
+            p1.extend_from_slice(&INVALID_SLAB_SLOT.to_le_bytes());
+            p1.extend_from_slice(&0u32.to_le_bytes());
+        }
+        p1.extend_from_slice(&(OP_SLAB_SET_LOCAL_TRS as u32).to_le_bytes());
+        p1.extend_from_slice(&2u32.to_le_bytes());
+        for (s, x) in [(0u32, 10.0f32), (1u32, 20.0f32)] {
+            p1.extend_from_slice(&s.to_le_bytes());
+            for f in [x, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0f32] {
+                p1.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        p1.extend_from_slice(&(OP_SLAB_COMPUTE_SKIN_JOINTS as u32).to_le_bytes());
+        p1.extend_from_slice(&1u32.to_le_bytes());
+        p1.extend_from_slice(&0u32.to_le_bytes());
+        p1.extend_from_slice(&INVALID_SLAB_SLOT.to_le_bytes());
+        p1.extend_from_slice(&0u32.to_le_bytes());
+        p1.extend_from_slice(&0u32.to_le_bytes());
+        for f in MAT4_IDENTITY {
+            p1.extend_from_slice(&f.to_le_bytes());
+        }
+        let d1 = build_delta(1, 0, DELTA_FLAG_BASELINE, 3, &p1);
+        scene.apply_scene_delta_with_slabs(&mut slabs, &d1).unwrap();
+        assert!((scene.skin_joints[0][12] - 10.0).abs() < 1e-5);
+
+        // Frame 2: move bone 0 to x=35 AND simultaneously bind dst_joint_index=1 -> bone 1.
+        let mut p2 = Vec::new();
+        p2.extend_from_slice(&(OP_SLAB_SET_LOCAL_TRS as u32).to_le_bytes());
+        p2.extend_from_slice(&1u32.to_le_bytes());
+        p2.extend_from_slice(&0u32.to_le_bytes());
+        for f in [35.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0f32] {
+            p2.extend_from_slice(&f.to_le_bytes());
+        }
+        p2.extend_from_slice(&(OP_SLAB_COMPUTE_SKIN_JOINTS as u32).to_le_bytes());
+        p2.extend_from_slice(&1u32.to_le_bytes());
+        p2.extend_from_slice(&1u32.to_le_bytes());
+        p2.extend_from_slice(&INVALID_SLAB_SLOT.to_le_bytes());
+        p2.extend_from_slice(&1u32.to_le_bytes());
+        p2.extend_from_slice(&0u32.to_le_bytes());
+        for f in MAT4_IDENTITY {
+            p2.extend_from_slice(&f.to_le_bytes());
+        }
+        let d2 = build_delta(2, 1, 0, 2, &p2);
+        scene.apply_scene_delta_with_slabs(&mut slabs, &d2).unwrap();
+        assert!((scene.skin_joints[0][12] - 35.0).abs() < 1e-5);
+        assert!((scene.skin_joints[1][12] - 20.0).abs() < 1e-5);
     }
 }

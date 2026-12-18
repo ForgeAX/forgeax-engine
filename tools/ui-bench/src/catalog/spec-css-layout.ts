@@ -278,6 +278,8 @@ export const SPEC_CSS_LAYOUT: readonly AtlasPage[] = [
       'inset: 0',
       'z-index',
       'overflow: hidden',
+      'overflow: auto',
+      'overflow: scroll',
       'visibility: hidden',
       'float: left',
     ],
@@ -331,6 +333,58 @@ export const SPEC_CSS_LAYOUT: readonly AtlasPage[] = [
           <div class="sp-card" style="height:78px;font-size:10px;line-height:1.35;">
             <span style="float:left;width:26px;height:26px;background:#a855f7;border-radius:5px;margin:0 6px 2px 0;text-align:center;line-height:26px;font-weight:700;font-size:13px;">F</span>
             Floated emblem wraps multi-line body copy cleanly around its box.
+          </div>
+        </div>`,
+      },
+      {
+        id: 'overflow-scroll-auto-bars',
+        title:
+          '03 · overflow: auto & overflow: scroll — Vertical / Horizontal Scrollbars & Live Wheel Scroll',
+        titleZh:
+          '03 · overflow: auto / scroll 滚动条与可交互滚轮滚动 (纵向列表 · 双向轨道 · 横向条)',
+        description:
+          'Compares overflow-y: auto, overflow: scroll (both axes), and overflow-x: auto horizontal strips with live wheel scrolling.',
+        descriptionZh:
+          '同屏对比纵向自动滚动条（overflow-y: auto）、双向强制滚动条（overflow: scroll）及横向滚动容器，支持直接在画布内滚轮滚动。',
+        attrs: ['overflow-y: auto', 'overflow: scroll', 'overflow-x: auto'],
+        height: 146,
+        css: `.sc-grid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:8px; }
+              .sc-col { min-width:0; }
+              .sc-box { background:#131b2e; border:1px solid #334155; border-radius:7px; padding:5px 7px; height:86px; font-size:10px; overscroll-behavior:contain; }
+              .sc-row { padding:3px 5px; border-bottom:1px solid rgba(148,163,184,0.16); color:#cbd5e1; white-space:nowrap; }
+              .sc-strip { display:flex; flex-wrap:nowrap; gap:5px; width:max-content; padding-top:16px; }
+              .sc-pill { flex:0 0 auto; padding:4px 8px; border-radius:5px; background:#1e293b; border:1px solid #38bdf8; color:#e0f2fe; font-weight:600; }`,
+        bodyHtml: `<div class="sc-grid">
+          <div class="sc-col">
+            <div class="sc-box" style="overflow-y:auto;">
+              <div class="sc-row">#01 Quest: Starfall</div>
+              <div class="sc-row">#02 Quest: Iron Gate</div>
+              <div class="sc-row">#03 Quest: Deep Core</div>
+              <div class="sc-row">#04 Quest: Void Rift</div>
+              <div class="sc-row">#05 Quest: Solar Arc</div>
+              <div class="sc-row">#06 Quest: Apex Raid</div>
+            </div>
+            <div class="sp-caption">overflow-y: auto</div>
+          </div>
+          <div class="sc-col">
+            <div class="sc-box" style="overflow:scroll;">
+              <div style="width:220px;">
+                <div class="sc-row">Wide X+Y Telemetry Row 01</div>
+                <div class="sc-row">Wide X+Y Telemetry Row 02</div>
+                <div class="sc-row">Wide X+Y Telemetry Row 03</div>
+                <div class="sc-row">Wide X+Y Telemetry Row 04</div>
+                <div class="sc-row">Wide X+Y Telemetry Row 05</div>
+              </div>
+            </div>
+            <div class="sp-caption">overflow: scroll</div>
+          </div>
+          <div class="sc-col">
+            <div class="sc-box" style="overflow-x:auto;overflow-y:hidden;">
+              <div class="sc-strip">
+                <span class="sc-pill">Tank</span><span class="sc-pill">Healer</span><span class="sc-pill">Ranger</span><span class="sc-pill">Mage</span><span class="sc-pill">Rogue</span>
+              </div>
+            </div>
+            <div class="sp-caption">overflow-x: auto</div>
           </div>
         </div>`,
       },

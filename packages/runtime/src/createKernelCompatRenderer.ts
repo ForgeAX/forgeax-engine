@@ -1,3 +1,4 @@
+import { type RenderPublicationMessage, RenderPublicationTargetOwner } from './publication/record';
 // `Renderer`-compatible adapter over `createKernelRenderer` / `KernelRenderHost`.
 // Allows `createApp`, `tools/view` viewports/previews, and full-featured ECS apps (input,
 // picking, debug-draw, Cordis plugins, observation readback) to run on the unified RenderKernel
@@ -7,23 +8,21 @@ import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, Time, type World } from '@forgeax/engine-ecs';
 import {
   appliedOutputColorSpace,
-  type BarrelDistortionMapping,
   Camera,
   DEFAULT_STANDARD_PROFILE,
+  type DynamicGeometryCandidate,
   defaultViewportOutputInspection,
   type FramebufferSnapshotTicket,
   type FrameDomainObservation,
   type FrameReceipt,
   type FrameReceiptObservation,
-  type GpuPassTimingObservation,
-  type GpuPassTimingRef,
+  getActiveCamera,
   type InstallReceivedWorldSystems,
   isOutputColorSpace,
   isViewportOutputMode,
   MeshRenderer,
   type OutputColorSpace,
   type OutputColorSpaceReport,
-  PointLight,
   type RenderAblation,
   type RenderError,
   type Renderer,
@@ -31,11 +30,8 @@ import {
   type RenderFeature,
   type RenderFrameInput,
   type RenderProfile,
-  type RenderPublicationMessage,
-  RenderPublicationTargetOwner,
   type RenderTargetReadbackTicket,
   type RenderWorldLease,
-  SpotLight,
   type SsrAdmissionIdentity,
   type SurfaceDynamicInputFrame,
   type ViewportHitRequest,
@@ -47,7 +43,6 @@ import {
 import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import {
   createViewportHitCapture,
-  createViewportHitRequests,
   RenderFeatureRegistrationConflictError,
   renderGraphCompileCount,
   type ViewportHitCapture,
@@ -61,10 +56,14 @@ import type {
   KernelStandardPipelineFrame,
   TextureOrTempId,
 } from '@forgeax/engine-render-kernel';
-import { Transform } from '@forgeax/engine-scene';
-import { err, type MaterialAsset, ok, type Result } from '@forgeax/engine-types';
-import type { RhiCanvasTarget, RhiCaps } from '@forgeax/engine-types/internal/rhi';
-import { installDefaultAssetDecoders } from './asset-contributions';
+import {
+  type AssetDecoderContributionRef,
+  err,
+  type MaterialAsset,
+  ok,
+  type Result,
+} from '@forgeax/engine-types';
+import type { RhiCanvasTarget } from '@forgeax/engine-types/internal/rhi';
 import { stagePublicationAssets } from './asset-publication';
 import {
   type CreateKernelRendererOptions,
@@ -72,6 +71,7 @@ import {
   type KernelRuntimeRenderer,
 } from './createKernelRenderer';
 import { createEngineMetrics } from './engine-metrics-internal';
+import { installAssetDecoderContributions } from './install-asset-decoders';
 import {
   appendCompatShadowPassNames,
   createCompatInstanceTracker,
@@ -82,6 +82,7 @@ import {
   applyStandardCompatOutputPolicy,
   applyStandardProfileGtao,
   applyStandardProfileOcclusion,
+  buildClusterWorkObservationTrace,
   buildStandardOutputWorldOptions,
   CAPTURABLE_COMPAT_GRAPH_TEXTURES,
   type CompatObservationDomain,
@@ -134,22 +135,16 @@ import {
 import {
   buildCompatCapabilities,
   buildShadowWorkloadObservation,
-  buildTimingObservationFromData,
   type CompatInspectOptions,
   collectShadowCastersMeta,
-  combineTimingParts,
   countExplicitlyHiddenEntities,
   createCompatInspection,
   hasPublishedPointShadowProgram,
   inspectForwardScreenShadowEligibility,
-  makeTimingUnavailable,
-  type RetainedTimingCapture,
-  type RetainedTimingPart,
   readActiveDeferredSsr,
   resolveCameraAntialiasLabel,
   resolveWorldShadowClippingSignature,
   type SsrFormatProbeState,
-  validateCompatGpuPassTimingOptions,
   worldHasActiveSsr,
 } from './kernel-compat-inspection';
 import { KernelCompatPublicationReceiver } from './kernel-compat-publication';
@@ -162,7 +157,7 @@ import {
   type EvaluatedPublishedFeatureFeedback,
   encodeNativeTextureReadback,
   evaluatePublishedFeatures,
-  extractSubmittedBarrelMapping,
+  extractSubmittedDisplayMapping,
   inspectCanvasExtentForDraw,
   type KernelCompatCurrentFrameObservation,
   type NativeSurfaceReadbackCapture,
@@ -177,23 +172,30 @@ import {
   type PreparedDisplayViews,
 } from './kernel-compat-targets';
 import { createCompatTemporalTracker } from './kernel-compat-temporal';
+import { createCompatTimingRetentionController } from './kernel-compat-timings';
 import { createKernelCompatVolumetricTracker } from './kernel-compat-volumetric';
 import {
   createKernelGpuHitProxyFeeder,
+  createViewportHitRequests,
   type KernelGpuHitProxyFeeder,
 } from './kernel-gpu-hit-proxy';
 import { createMaterialSourceCompiler } from './material-source-compiler';
+import type { SubmittedDisplayMapping } from './picking/display-picking';
 import { worldReadsDestinationAlpha } from './scene-destination-alpha';
 import { stagePublicationShaders } from './shader-publication';
 export type KernelCompatViewportHitPicker = (
   world: World,
   request: ViewportHitRequest,
-  mapping: BarrelDistortionMapping,
+  mapping: SubmittedDisplayMapping,
 ) => EntityHandle | null;
 
 export interface CreateKernelCompatRendererOptions extends CreateKernelRendererOptions {
   /** Optional bundler/publication options (`shaderManifestUrl`, `importTransport`, etc.). */
   readonly bundler?: BundlerOptions | undefined;
+  /** Optional physics draw validator supplied when physics is active in the realm. */
+  readonly validateWorldPhysics?:
+    | ((world: World, pending: readonly DynamicGeometryCandidate[] | undefined) => boolean)
+    | undefined;
   /** Optional CPU/geometry ray-pick resolver invoked by `renderer.requestViewportHit`. */
   readonly pickViewportHit?: KernelCompatViewportHitPicker | undefined;
   /** Optional initial `RenderFeature` list to adapt onto `KernelRenderHost`. */
@@ -228,6 +230,8 @@ export interface CreateKernelCompatRendererOptions extends CreateKernelRendererO
   readonly dynamicGeometryMeshBudgetBytes?: RendererOptions['dynamicGeometryMeshBudgetBytes'];
   /** Optional asset byte budget forwarded from `createRenderer`. */
   readonly assetBudgetBytes?: RendererOptions['assetBudgetBytes'];
+  /** Optional host-owned replacement presentation surface factory for device recovery. */
+  readonly resolveRecoveryCanvas?: RendererOptions['resolveRecoveryCanvas'];
 }
 
 export interface KernelCompatDebugDrawHost {
@@ -473,6 +477,12 @@ export async function createKernelCompatRenderer(
   let publicationReady: Promise<unknown> | undefined;
   const deferPublication = options.bundler?.readShaderManifest !== undefined;
   let publicationSucceeded = !deferPublication;
+  let resolvedDecoderContributions: readonly AssetDecoderContributionRef[] | undefined =
+    options.assetDecoderContributions;
+  if (resolvedDecoderContributions === undefined && effectiveAssets === undefined) {
+    const { defaultAssetDecoderContributions } = await import('./asset-contributions');
+    resolvedDecoderContributions = defaultAssetDecoderContributions;
+  }
   if (
     effectiveAssets === undefined &&
     (options.bundler !== undefined || options.publicationSource !== undefined)
@@ -482,7 +492,9 @@ export async function createKernelCompatRenderer(
     staged.assets.setMaterialSourceCompiler(
       createMaterialSourceCompiler(staged.assets.shaderRegistry, undefined),
     );
-    installDefaultAssetDecoders(staged.assets);
+    if (resolvedDecoderContributions !== undefined) {
+      installAssetDecoderContributions(staged.assets, resolvedDecoderContributions);
+    }
     effectiveAssets = staged.assets;
     publicationReady = staged.ready;
   }
@@ -543,12 +555,18 @@ export async function createKernelCompatRenderer(
   const created = await createKernelRenderer(canvas, {
     ...options,
     deviceFaults: resolvedDeviceFaults,
+    ...(resolvedDecoderContributions === undefined
+      ? {}
+      : { assetDecoderContributions: resolvedDecoderContributions }),
     ...(effectiveAssets === undefined ? {} : { assets: effectiveAssets }),
     ...(specularAaWgsl === undefined ? {} : { specularAaWgsl }),
     ...(environmentMultiScatteringWgsl === undefined ? {} : { environmentMultiScatteringWgsl }),
     ...(forwardPositionOnlyDepth === undefined ? {} : { forwardPositionOnlyDepth }),
   } as CreateKernelRendererOptions);
   if (!created.ok) return created;
+  let activeCanvas = canvas;
+  let activeRecoveryAbort: AbortController | undefined;
+  let staleLossEvents = 0;
   let kernelRenderer = created.value;
   let host = kernelRenderer.host;
   const assets = kernelRenderer.assets;
@@ -585,13 +603,14 @@ export async function createKernelCompatRenderer(
     }
     applyStandardProfileOcclusion(host, currentProfile, occlusionState);
     applyStandardProfileGtao(host, currentProfile, gtaoState);
+    host.setQualityBudgets?.(currentProfile.quality);
     host.setGiConfig(currentProfile.gi);
     host.setRoughRefractionEnabled(currentProfile.roughRefraction === true);
-    host.setAtmosphereAerialQuality(
-      currentProfile.atmosphere?.aerialPerspectiveQuality === 'fast' ? 'fast' : 'rgb',
-    );
+    host.setAtmosphereAerialQuality(currentProfile.atmosphere?.aerialPerspectiveQuality);
   } else {
+    host.setQualityBudgets?.(currentProfile.quality);
     host.setRoughRefractionEnabled(currentProfile.roughRefraction === true);
+    host.setAtmosphereAerialQuality(currentProfile.atmosphere?.aerialPerspectiveQuality);
   }
   if (options.features !== undefined) {
     for (const feature of options.features) {
@@ -623,15 +642,23 @@ export async function createKernelCompatRenderer(
   let sparseUiCompositor:
     | Awaited<ReturnType<KernelRenderHost['createSparseUiCompositor']>>
     | undefined;
-  if (
-    options.ui?.kind === 'sparse-strips' &&
-    Object.values(options.ui.shaders).every((s) => typeof s === 'string' && s.trim().length > 0) &&
-    kernelRenderer.ownedGpuDevice !== undefined
-  ) {
-    sparseUiCompositor = await host.createSparseUiCompositor({
+  const createSparseUiCompositorForDevice = async (
+    targetHost: KernelRenderHost,
+    targetRenderer: KernelRuntimeRenderer,
+  ): Promise<typeof sparseUiCompositor> => {
+    if (
+      options.ui?.kind !== 'sparse-strips' ||
+      !Object.values(options.ui.shaders).every(
+        (s) => typeof s === 'string' && s.trim().length > 0,
+      ) ||
+      targetRenderer.ownedGpuDevice === undefined
+    ) {
+      return undefined;
+    }
+    return targetHost.createSparseUiCompositor({
       source: options.ui,
-      device: kernelRenderer.ownedGpuDevice,
-      format: kernelRenderer.outputFormat,
+      device: targetRenderer.ownedGpuDevice,
+      format: targetRenderer.outputFormat,
       createShaderModule: async (dev, code) => dev.createShaderModule({ code }),
       retire: (owner, release) => {
         void owner.queue.onSubmittedWorkDone().then(
@@ -646,7 +673,8 @@ export async function createKernelCompatRenderer(
         );
       },
     });
-  }
+  };
+  sparseUiCompositor = await createSparseUiCompositorForDevice(host, kernelRenderer);
   const sparseUiDisplayReadbacks = new Map<number, NativeSurfaceReadbackCapture>();
   const warmedUiScenePipelines = new Map<string, 'pending' | 'ready'>();
   let uiWarmShaderModule: GPUShaderModule | undefined;
@@ -660,11 +688,15 @@ export async function createKernelCompatRenderer(
     const mq = world.query({ read: [MeshRenderer] });
     if (!mq.ok) return false;
     const worldAssets = (world.assets as typeof assets | undefined) ?? assets;
+    const seenHandles = new Set<number>();
     let sigParts: string[] | undefined;
     mq.value.forEach((row) => {
       const mr = row.get(MeshRenderer);
       const handle = mr.materials?.[0];
       if (handle === undefined) return;
+      const handleNum = Number(handle);
+      if (seenHandles.has(handleNum)) return;
+      seenHandles.add(handleNum);
       const snap = worldAssets.snapshot(handle);
       if (!snap.ok) return;
       try {
@@ -781,9 +813,14 @@ export async function createKernelCompatRenderer(
       : undefined,
   );
 
-  const timingConfig = validateCompatGpuPassTimingOptions(options.gpuPassTiming);
-  const retainedTimings = new Map<number, RetainedTimingCapture>();
-  let latestKnownGoodTiming: GpuPassTimingRef | undefined;
+  const timingRetention = createCompatTimingRetentionController({
+    gpuPassTiming: options.gpuPassTiming,
+    getKernelRenderer: () => kernelRenderer,
+    getHost: () => host,
+    getState: () => state,
+    getDeviceGeneration: () => deviceGeneration,
+    getGraphGeneration: () => graphGeneration,
+  });
   const observationStats = {
     liveByteLength: 0,
     liveCount: 0,
@@ -1098,7 +1135,7 @@ export async function createKernelCompatRenderer(
   let lastObservationDomains: readonly CompatObservationDomain[] = [];
   let attachedWorld: World | undefined;
   let lastSubmittedWorld: World | undefined;
-  let lastSubmittedMapping: BarrelDistortionMapping | undefined;
+  let lastSubmittedMapping: SubmittedDisplayMapping | undefined;
   let lastPublishedReceipt: FrameReceipt | undefined;
   let committedPerFramePassNames: readonly string[] | undefined;
   let committedCameraViews:
@@ -1189,21 +1226,29 @@ export async function createKernelCompatRenderer(
     isDeviceLost: () => state === 'device-lost' || state === 'recovering',
     onError: (error) => emit({ kind: 'error', error }),
   });
+  const bindFeatureErrorListener = (targetHost: KernelRenderHost): void => {
+    targetHost.setFeatureErrorListener((error) => {
+      if (targetHost !== host || state === 'disposed') return;
+      emit({ kind: 'error', error });
+    });
+  };
   host.setExternalTextureResolver(externalTextures);
   host.setFallbackShaderRegistry(assets.shaderRegistry);
-  host.setFeatureErrorListener((error) => emit({ kind: 'error', error }));
+  bindFeatureErrorListener(host);
   const dynamicGeometry = createKernelDynamicGeometryController({
     getGeneration: () => deviceGeneration,
     getAttachedWorld: () => attachedWorld,
     getAssets: () => assets,
     getNativeDevice: () => {
       if (state !== 'alive') return undefined;
-      const dev = externalTextures.nativeDevice();
-      return dev.ok ? dev.value : undefined;
+      return externalTextures.peekNativeDevice();
     },
     getRenderPath: () =>
       currentProfile.renderPath === 'auto' ? undefined : currentProfile.renderPath,
     maxMeshBytes: options.dynamicGeometryMeshBudgetBytes,
+    ...(options.validateWorldPhysics === undefined
+      ? {}
+      : { validateWorldPhysics: options.validateWorldPhysics }),
   });
   const frameRetention = createKernelFrameRetentionTracker();
   const volumetricTracker = createKernelCompatVolumetricTracker();
@@ -1230,12 +1275,52 @@ export async function createKernelCompatRenderer(
       );
     }
     transitionState('recovering');
+    unsubscribeDeviceError?.();
+    unsubscribeDeviceError = undefined;
     kernelRenderer.dispose();
-    const recreated = await createKernelRenderer(canvas, {
+    let recoveryCanvas = activeCanvas;
+    if (options.resolveRecoveryCanvas !== undefined) {
+      const abortController = new AbortController();
+      activeRecoveryAbort = abortController;
+      try {
+        recoveryCanvas = await options.resolveRecoveryCanvas(abortController.signal);
+      } catch (cause) {
+        if (activeRecoveryAbort === abortController) activeRecoveryAbort = undefined;
+        if (currentState() !== 'recovering') {
+          return err(
+            makeKernelCompatError(
+              'KernelCompatRenderer was disposed during recovery',
+              'renderer-state-invalid',
+            ),
+          );
+        }
+        transitionState('device-lost');
+        const message = cause instanceof Error ? cause.message : String(cause);
+        return err(
+          makeKernelCompatError(`recovery canvas request failed: ${message}`, 'recovery-failed'),
+        );
+      }
+      if (activeRecoveryAbort === abortController) activeRecoveryAbort = undefined;
+      if (currentState() !== 'recovering') {
+        return err(
+          makeKernelCompatError(
+            'KernelCompatRenderer was disposed during recovery',
+            'renderer-state-invalid',
+          ),
+        );
+      }
+    }
+    const recreated = await createKernelRenderer(recoveryCanvas, {
       ...options,
       deviceFaults: resolvedDeviceFaults,
+      ...(resolvedDecoderContributions === undefined
+        ? {}
+        : { assetDecoderContributions: resolvedDecoderContributions }),
       assets,
-    });
+      ...(specularAaWgsl === undefined ? {} : { specularAaWgsl }),
+      ...(environmentMultiScatteringWgsl === undefined ? {} : { environmentMultiScatteringWgsl }),
+      ...(forwardPositionOnlyDepth === undefined ? {} : { forwardPositionOnlyDepth }),
+    } as CreateKernelRendererOptions);
     if (currentState() !== 'recovering') {
       if (recreated.ok) recreated.value.dispose();
       return err(
@@ -1266,8 +1351,18 @@ export async function createKernelCompatRenderer(
         return probe;
       }
     }
+    activeCanvas = recoveryCanvas;
     kernelRenderer = recreated.value;
     host = kernelRenderer.host;
+    if (publicationSucceeded) {
+      installBootMaterialShaderManifest(assets.shaderRegistry, kernelRenderer.kernelDeviceCaps);
+    }
+    const nextSsrFormatKnown =
+      options.ssrIdentity !== undefined && kernelRenderer.kernelDeviceCaps !== undefined;
+    ssrProbe.probeExecutions = nextSsrFormatKnown ? 1 : 0;
+    ssrProbe.probeCompleted = nextSsrFormatKnown;
+    ssrProbe.probeOk =
+      nextSsrFormatKnown && kernelRenderer.kernelDeviceCaps?.backendKind === 'webgpu';
     host.setDeviceGeneration(deviceGeneration + 2);
     outputColorSpaceReport =
       kernelRenderer.outputColorSpaceReport ?? appliedOutputColorSpace('srgb');
@@ -1278,11 +1373,10 @@ export async function createKernelCompatRenderer(
     occlusionState.refused = false;
     applyStandardProfileOcclusion(host, currentProfile, occlusionState);
     applyStandardProfileGtao(host, currentProfile, gtaoState);
+    host.setQualityBudgets?.(currentProfile.quality);
     host.setGiConfig(currentProfile.gi);
     host.setRoughRefractionEnabled(currentProfile.roughRefraction === true);
-    host.setAtmosphereAerialQuality(
-      currentProfile.atmosphere?.aerialPerspectiveQuality === 'fast' ? 'fast' : 'rgb',
-    );
+    host.setAtmosphereAerialQuality(currentProfile.atmosphere?.aerialPerspectiveQuality);
     for (const feature of installedFeatures) {
       installWrappedFeature(feature);
     }
@@ -1293,13 +1387,14 @@ export async function createKernelCompatRenderer(
     compatReadbackDevice.drainAll();
     viewportOutput = host.setViewportOutputMode(viewportOutputMode);
     host.clearSubmittedTerrainReceipts();
-    clearRetainedTimings();
+    timingRetention.clearAll();
     clearAllObservationTicketState();
     targetRegistry.rebindHost(host);
     host.setRenderTargetResolver((w, ref) => targetRegistry.resolveTargetForHost(w, ref));
     externalTextures.recover();
     host.setExternalTextureResolver(externalTextures);
     host.setFallbackShaderRegistry(assets.shaderRegistry);
+    bindFeatureErrorListener(host);
     dynamicGeometry.reset();
     frameRetention.reset();
     volumetricTracker.reset();
@@ -1317,8 +1412,25 @@ export async function createKernelCompatRenderer(
     warmedUiScenePipelines.clear();
     uiWarmShaderModule = undefined;
     uiWarmShaderDevice = undefined;
-    if (sparseUiCompositor !== undefined && kernelRenderer.ownedGpuDevice !== undefined) {
-      await sparseUiCompositor.recover(kernelRenderer.ownedGpuDevice);
+    if (sparseUiCompositor !== undefined) {
+      if (kernelRenderer.ownedGpuDevice !== undefined) {
+        await sparseUiCompositor.recover(kernelRenderer.ownedGpuDevice);
+      } else {
+        sparseUiCompositor.dispose();
+        sparseUiCompositor = undefined;
+      }
+    } else if (kernelRenderer.ownedGpuDevice !== undefined) {
+      sparseUiCompositor = await createSparseUiCompositorForDevice(host, kernelRenderer);
+    }
+    if (currentState() !== 'recovering') {
+      sparseUiCompositor?.dispose();
+      sparseUiCompositor = undefined;
+      return err(
+        makeKernelCompatError(
+          'KernelCompatRenderer was disposed during recovery',
+          'renderer-state-invalid',
+        ),
+      );
     }
     viewportHitRequests.invalidate('device-generation');
     activeHitFrameState = undefined;
@@ -1334,211 +1446,6 @@ export async function createKernelCompatRenderer(
     if (previous === nextState) return;
     state = nextState;
     emit({ kind: 'state-changed', previous, current: nextState });
-  };
-
-  const pendingDisplayTimingParts: RetainedTimingPart[] = [];
-  const clearPendingDisplayTimingParts = (): void => {
-    for (const part of pendingDisplayTimingParts) {
-      part.handle.release();
-    }
-    pendingDisplayTimingParts.length = 0;
-  };
-
-  const clearRetainedTimings = (): void => {
-    clearPendingDisplayTimingParts();
-    for (const entry of retainedTimings.values()) {
-      entry.handle?.release();
-      entry.handle = undefined;
-    }
-    retainedTimings.clear();
-  };
-
-  const resolveRetainedTimingEntry = (
-    entry: RetainedTimingCapture,
-  ): Promise<GpuPassTimingObservation> => {
-    if (entry.resolved !== undefined) return Promise.resolve(entry.resolved);
-    if (entry.resolving !== undefined) return entry.resolving;
-    const handle = entry.handle;
-    if (handle === undefined) {
-      return Promise.resolve({
-        status: 'failed',
-        error: {
-          code: 'timestamp-readback-failed',
-          expected: 'GPU timing capture recorded for submitted frame',
-          hint: 'verify the frame executed on a device with timestamp-query enabled',
-          detail: { frameId: entry.frameId },
-        },
-        ...(latestKnownGoodTiming === undefined ? {} : { latestKnownGood: latestKnownGoodTiming }),
-      });
-    }
-    const pending = handle.resolve().then((resolved) => {
-      entry.resolving = undefined;
-      entry.handle = undefined;
-      if (!resolved.ok) {
-        const failed: GpuPassTimingObservation = {
-          status: 'failed',
-          error: {
-            code: 'timestamp-readback-failed',
-            expected: 'GPU timing readback to succeed',
-            hint: resolved.error.message,
-            detail: { frameId: entry.frameId },
-          },
-          ...(latestKnownGoodTiming === undefined
-            ? {}
-            : { latestKnownGood: latestKnownGoodTiming }),
-        };
-        entry.resolved = failed;
-        return failed;
-      }
-      const obs = buildTimingObservationFromData(entry, resolved.value);
-      entry.resolved = obs;
-      if (obs.status === 'complete' || obs.status === 'partial') {
-        latestKnownGoodTiming = {
-          frameId: entry.frameId,
-          deviceGeneration: entry.deviceGeneration,
-          graphGeneration: entry.graphGeneration,
-        };
-      }
-      return obs;
-    });
-    entry.resolving = pending;
-    return pending;
-  };
-
-  const retainFrameTiming = (
-    submittedFrameId: number,
-    completed: ReturnType<typeof createSubmissionCompletion>,
-  ): void => {
-    if (timingConfig === undefined || timingConfig.invalidReason !== undefined) {
-      clearPendingDisplayTimingParts();
-      return;
-    }
-    const finalHandle = kernelRenderer.consumeLastFrameTimingHandle?.();
-    const finalPassNames = host.inspectGraph()?.passes.map((p) => p.name) ?? [];
-    const parts: RetainedTimingPart[] = pendingDisplayTimingParts.splice(0);
-    if (finalHandle !== undefined) {
-      parts.push({ passNames: finalPassNames, handle: finalHandle });
-    }
-    const { passNames, handle } =
-      parts.length > 0
-        ? combineTimingParts(parts)
-        : { passNames: finalPassNames, handle: undefined };
-    const backendKind: RhiCaps['backendKind'] =
-      kernelRenderer.backendKind === 'wgpu-webgl2' ? 'wgpu-webgl2' : 'webgpu';
-    const capturedGeneration = deviceGeneration;
-    const entry: RetainedTimingCapture = {
-      frameId: submittedFrameId,
-      deviceGeneration: capturedGeneration,
-      graphGeneration,
-      backendKind,
-      passNames,
-      handle,
-    };
-    retainedTimings.set(submittedFrameId, entry);
-    if (handle !== undefined) {
-      void completed.then((res) => {
-        if (
-          res.ok &&
-          state === 'alive' &&
-          deviceGeneration === capturedGeneration &&
-          entry.handle !== undefined &&
-          entry.resolved === undefined
-        ) {
-          void resolveRetainedTimingEntry(entry);
-        }
-      });
-    }
-    while (retainedTimings.size > timingConfig.retentionFrames) {
-      const oldestKey = retainedTimings.keys().next().value;
-      if (oldestKey === undefined) break;
-      const evicted = retainedTimings.get(oldestKey);
-      evicted?.handle?.release();
-      retainedTimings.delete(oldestKey);
-    }
-    const maxActiveHandles = Math.max(1, timingConfig.maxFramesInFlight - 1);
-    let activeHandles = 0;
-    for (const candidate of retainedTimings.values()) {
-      if (candidate.handle !== undefined && candidate.resolved === undefined) activeHandles += 1;
-    }
-    if (activeHandles > maxActiveHandles) {
-      for (const candidate of retainedTimings.values()) {
-        if (activeHandles <= maxActiveHandles) break;
-        if (
-          candidate.handle !== undefined &&
-          candidate.resolved === undefined &&
-          candidate.resolving === undefined
-        ) {
-          candidate.handle.release();
-          candidate.handle = undefined;
-          activeHandles -= 1;
-        }
-      }
-    }
-  };
-
-  const observeTimingsForReceipt = async (
-    receipt: FrameReceipt,
-  ): Promise<GpuPassTimingObservation> => {
-    const caps = kernelRenderer.kernelDeviceCaps;
-    if (timingConfig === undefined) {
-      return makeTimingUnavailable(
-        'gpu-timing-not-enabled',
-        'gpuPassTiming option enabled at renderer construction',
-        'pass gpuPassTiming: {} when constructing the renderer',
-        caps,
-      );
-    }
-    if (timingConfig.invalidReason !== undefined) {
-      return {
-        status: 'unavailable',
-        reason: timingConfig.invalidReason,
-        capability: {
-          timestampQuery: caps?.timestampQuery === true,
-          timestampPeriodNanoseconds: caps?.timestampPeriodNanoseconds ?? null,
-        },
-      };
-    }
-    const period = caps?.timestampPeriodNanoseconds;
-    if (
-      caps?.timestampQuery !== true ||
-      typeof period !== 'number' ||
-      !Number.isFinite(period) ||
-      period <= 0
-    ) {
-      return makeTimingUnavailable(
-        'timestamp-query-unsupported',
-        'the active device exposes timestamp-query',
-        'use a backend that supports timestamp-query',
-        caps,
-      );
-    }
-    const entry = retainedTimings.get(receipt.frameId);
-    if (receipt.deviceGeneration !== deviceGeneration) {
-      return {
-        status: 'failed',
-        error: {
-          code: 'timing-device-generation-stale',
-          expected: 'receipt from the active deviceGeneration',
-          hint: 'discard timing receipts from prior device generations after recovery',
-          detail: { frameId: receipt.frameId, deviceGeneration: receipt.deviceGeneration },
-        },
-        ...(latestKnownGoodTiming === undefined ? {} : { latestKnownGood: latestKnownGoodTiming }),
-      };
-    }
-    if (entry === undefined) {
-      return {
-        status: 'failed',
-        error: {
-          code: 'timing-retention-expired',
-          expected: 'receipt within retentionFrames window and active deviceGeneration',
-          hint: 'observe frame receipts before retentionFrames newer frames are submitted',
-          detail: { frameId: receipt.frameId, deviceGeneration: receipt.deviceGeneration },
-        },
-        ...(latestKnownGoodTiming === undefined ? {} : { latestKnownGood: latestKnownGoodTiming }),
-      };
-    }
-    if (entry.resolved !== undefined) return entry.resolved;
-    return resolveRetainedTimingEntry(entry);
   };
 
   const pendingSubmissionAbort = new Set<(error: RenderError) => void>();
@@ -1561,9 +1468,13 @@ export async function createKernelCompatRenderer(
     const lostPromise = target.deviceLost;
     if (lostPromise === undefined) return;
     void lostPromise.then((info) => {
-      if (state !== 'alive' || target !== kernelRenderer) return;
+      if (target !== kernelRenderer) {
+        staleLossEvents += 1;
+        return;
+      }
+      if (state !== 'alive') return;
       const reason = String((info as { readonly reason?: unknown } | null)?.reason ?? 'unknown');
-      clearRetainedTimings();
+      timingRetention.clearAll();
       lastSubmittedMapping = undefined;
       const message = String((info as { readonly message?: unknown } | null)?.message ?? 'unknown');
       const lossHint = `device-lost reason: ${reason}; message: ${message}`;
@@ -1606,6 +1517,9 @@ export async function createKernelCompatRenderer(
         syncPublishedTargets: (targets, targetSources) =>
           targetRegistry.syncPublishedTargets(targets, targetSources),
         worldSystems: options.receivedWorldSystems,
+        ...(resolvedDecoderContributions === undefined
+          ? {}
+          : { assetDecoderContributions: resolvedDecoderContributions }),
       });
       const accepted = publicationReceiver.accept(publication);
       if (!accepted.ok) return err(accepted.error);
@@ -1658,7 +1572,7 @@ export async function createKernelCompatRenderer(
         refreshLiveObservationStats();
       }
     }
-    if (renderTargetWorld !== undefined) retainFrameTiming(frameId, completed);
+    if (renderTargetWorld !== undefined) timingRetention.retainFrame(frameId, completed);
     lastPublishedReceipt = publication !== undefined ? receipt : undefined;
     if (publication !== undefined && publicationReceiver !== undefined) {
       publishedMeshes.recordFrame(frameId, publicationReceiver.drawnEntityMeshes());
@@ -1682,7 +1596,7 @@ export async function createKernelCompatRenderer(
 
   const commitSubmittedWorldState = (
     world: World | undefined,
-    mapping: BarrelDistortionMapping | undefined,
+    mapping: SubmittedDisplayMapping | undefined,
     width: number,
     height: number,
     cameraEntityKey?: number | undefined,
@@ -1741,7 +1655,7 @@ export async function createKernelCompatRenderer(
   const buildSubmittedFrameReceipt = (params: {
     readonly world: World | undefined;
     readonly domains: readonly CompatObservationDomain[] | undefined;
-    readonly mapping: BarrelDistortionMapping | undefined;
+    readonly mapping: SubmittedDisplayMapping | undefined;
     readonly completed: ReturnType<typeof createSubmissionCompletion>;
     readonly coldVolumePending: boolean;
   }): FrameReceipt => {
@@ -1788,7 +1702,7 @@ export async function createKernelCompatRenderer(
           }
         : {}),
       ...(params.domains === undefined ? {} : { observationDomains: params.domains }),
-      ...(params.mapping === undefined ? {} : { barrelDistortion: params.mapping }),
+      ...(params.mapping === undefined ? {} : { displayMapping: params.mapping }),
       ...(shadowWorkload === undefined ? {} : { shadowWorkload }),
       ...(editorAssistance === undefined ? {} : { editorAssistance }),
       completed: params.completed,
@@ -1965,7 +1879,7 @@ export async function createKernelCompatRenderer(
       emit({ kind: 'error', error: offscreenRes.error });
       return offscreenRes;
     }
-    clearPendingDisplayTimingParts();
+    timingRetention.clearPendingDisplayParts();
     for (const view of displayViews) {
       if (!view.needsRender) continue;
       const viewDeferredSsr =
@@ -2004,20 +1918,12 @@ export async function createKernelCompatRenderer(
         ...(viewDeferredSsr !== undefined ? { deferredSsr: viewDeferredSsr } : {}),
       });
       if (!result.ok) {
-        clearPendingDisplayTimingParts();
+        timingRetention.clearPendingDisplayParts();
         if (useMultiViewBatch) host.abortFrameBatch();
         emit({ kind: 'error', error: result.error });
         return err(result.error);
       }
-      if (timingConfig !== undefined && timingConfig.invalidReason === undefined) {
-        const viewHandle = kernelRenderer.consumeLastFrameTimingHandle?.();
-        if (viewHandle !== undefined) {
-          pendingDisplayTimingParts.push({
-            passNames: host.inspectGraph()?.passes.map((p) => p.name) ?? [],
-            handle: viewHandle,
-          });
-        }
-      }
+      timingRetention.captureDisplayViewPart();
       const viewExecuted = host.getExecutedPassNames();
       const viewRawPasses =
         viewExecuted.length > 0
@@ -2037,6 +1943,575 @@ export async function createKernelCompatRenderer(
     });
   };
 
+  const validateRenderTargetWorldScene = (renderTargetWorld: World): Result<void, RenderError> => {
+    const sssValid = validateDeferredSubsurfaceScene(
+      renderTargetWorld,
+      assets,
+      currentProfile.renderPath,
+    );
+    if (!sssValid.ok) {
+      emit({ kind: 'error', error: sssValid.error });
+      return sssValid;
+    }
+    const compactValid = validateCompactGbufferScene(
+      renderTargetWorld,
+      assets,
+      currentProfile.renderPath,
+      currentProfile.gbufferFormat,
+    );
+    if (!compactValid.ok) {
+      emit({ kind: 'error', error: compactValid.error });
+      return compactValid;
+    }
+    return ok(undefined);
+  };
+
+  const resolveForwardAndGtaoState = (renderTargetWorld: World, pointShadowsPublished: boolean) => {
+    const forwardScreenEligibility = inspectForwardScreenShadowEligibility(
+      renderTargetWorld,
+      currentProfile,
+      pointShadowsPublished,
+    );
+    const forwardAoActive =
+      currentProfile.renderPath === 'forward' &&
+      isAmbientOcclusionActive(renderTargetWorld, currentProfile, gtaoState);
+    const forwardAoResolved = forwardAoActive
+      ? readEffectiveAmbientOcclusion(renderTargetWorld, currentProfile)
+      : undefined;
+    const isWebGl2Backend =
+      kernelRenderer.kernelDeviceCaps?.backendKind === 'wgpu-webgl2' ||
+      kernelRenderer.backendKind === 'wgpu-webgl2';
+    const forwardScreenShadowActive =
+      forwardScreenEligibility.eligible &&
+      !isWebGl2Backend &&
+      !worldHasActiveSsr(renderTargetWorld);
+    const hasForwardScreenShadowLights =
+      forwardScreenEligibility.hasDirectionalShadow ||
+      forwardScreenEligibility.localShadowCount > 0;
+    const forwardScreenShadowWillProject =
+      forwardScreenShadowActive &&
+      hasForwardScreenShadowLights &&
+      (!forwardAoActive || forwardScreenEligibility.inlineAoPossible);
+    const isForwardStandardPath =
+      currentProfile.renderPath !== 'deferred' &&
+      currentProfile.directOutput !== true &&
+      currentProfile.forwardPrepass !== false &&
+      !forwardScreenShadowWillProject;
+    const activeFwdSsrRaw = isForwardStandardPath
+      ? readActiveDeferredSsr(renderTargetWorld)
+      : undefined;
+    const useForwardInlineSsr = activeFwdSsrRaw !== undefined;
+    const useForwardFullDepthSsao = isForwardStandardPath && forwardAoActive;
+    const inlineForwardAoActive =
+      forwardScreenShadowActive && forwardAoActive && forwardScreenEligibility.inlineAoPossible;
+    syncForwardGtaoFeature(inlineForwardAoActive || useForwardFullDepthSsao, renderTargetWorld);
+    return {
+      forwardScreenEligibility,
+      forwardAoActive,
+      forwardAoResolved,
+      isForwardStandardPath,
+      useForwardInlineSsr,
+      useForwardFullDepthSsao,
+    };
+  };
+
+  const syncForwardGtaoFeature = (disableGtao: boolean, renderTargetWorld: World): void => {
+    if (disableGtao) {
+      if (gtaoState.installed && gtaoState.active) {
+        host.setFeatureEnabled('kernel.gtao', false);
+        gtaoState.active = false;
+      }
+      return;
+    }
+    applyStandardProfileGtao(host, currentProfile, gtaoState, renderTargetWorld, true);
+  };
+
+  const resolveSceneHdrFormat = (
+    renderTargetWorld: World,
+    isDeferred: boolean,
+    ticketSet: ReceiptReadbackTicketSet | undefined,
+  ): 'rgba16float' | 'rg11b10ufloat' | undefined => {
+    if (isDeferred || currentProfile.directOutput === true) return undefined;
+    const canUseRg11 =
+      options.surfaceAlphaMode !== 'premultiplied' &&
+      kernelRenderer.kernelDeviceCaps?.rg11b10ufloatRenderable === true &&
+      ticketSet?.hdrTicketId === undefined &&
+      ticketSet?.ldrTicketId === undefined;
+    if (canUseRg11 && !worldReadsDestinationAlpha(renderTargetWorld, assets)) {
+      return 'rg11b10ufloat';
+    }
+    return kernelRenderer.kernelDeviceCaps?.rgba16floatRenderable === true
+      ? 'rgba16float'
+      : undefined;
+  };
+
+  const resolveCameraHistoryVersion = (
+    renderTargetWorld: World,
+    directCamera: EntityHandle | undefined,
+  ): number => {
+    const targetCamera =
+      directCamera ?? (getActiveCamera(renderTargetWorld)?.entity as EntityHandle | undefined);
+    if (targetCamera !== undefined) {
+      const camRes = renderTargetWorld.get(targetCamera, Camera);
+      if (camRes.ok) return camRes.value.historyVersion ?? 0;
+    }
+    const cq = renderTargetWorld.query({ read: [Camera] });
+    if (!cq.ok) return 0;
+    let version = 0;
+    let foundCam = false;
+    cq.value.forEach((row) => {
+      if (foundCam) return;
+      foundCam = true;
+      version = row.get(Camera).historyVersion ?? 0;
+    });
+    return version;
+  };
+
+  const buildDeferredAoSubmitOption = (renderTargetWorld: World, isDeferred: boolean) => {
+    if (!isDeferred || !isAmbientOcclusionActive(renderTargetWorld, currentProfile, gtaoState)) {
+      return undefined;
+    }
+    const resolved = readEffectiveAmbientOcclusion(renderTargetWorld, currentProfile);
+    const radius =
+      resolved.ecsAo !== undefined &&
+      typeof resolved.ecsAo.radius === 'number' &&
+      Number.isFinite(resolved.ecsAo.radius)
+        ? resolved.ecsAo.radius
+        : typeof currentProfile.ambientOcclusion?.radius === 'number' &&
+            Number.isFinite(currentProfile.ambientOcclusion.radius)
+          ? currentProfile.ambientOcclusion.radius
+          : 2.0;
+    const q = resolved.quality;
+    const qualityPermutation = q <= 20 ? 0 : q <= 45 ? 1 : q <= 70 ? 2 : q <= 90 ? 3 : 4;
+    return {
+      enabled: true,
+      method: resolved.method,
+      radius,
+      intensity: resolved.intensity,
+      spatialFilter: resolved.spatialFilter,
+      temporalFilter: currentProfile.ambientOcclusion?.gtao?.temporalFilter,
+      downsample: currentProfile.ambientOcclusion?.gtao?.downsample,
+      useNormals: currentProfile.ambientOcclusion?.gtao?.useNormals,
+      execution: gtaoState.executionOverride,
+      power: currentProfile.ambientOcclusion?.power,
+      bias: currentProfile.ambientOcclusion?.bias,
+      fadeDistance: currentProfile.ambientOcclusion?.fadeDistance,
+      fadeRadius: currentProfile.ambientOcclusion?.fadeRadius,
+      falloffEnd: currentProfile.ambientOcclusion?.gtao?.falloffEnd,
+      thicknessBlend: currentProfile.ambientOcclusion?.gtao?.thicknessBlend,
+      numAngles: currentProfile.ambientOcclusion?.gtao?.numAngles,
+      filterWidth: currentProfile.ambientOcclusion?.gtao?.filterWidth,
+      temporalBlendWeight: currentProfile.ambientOcclusion?.gtao?.temporalBlendWeight,
+      qualityPermutation,
+    };
+  };
+
+  const beginDrawHitCapture = (
+    renderTargetWorld: World,
+    mapping: SubmittedDisplayMapping | undefined,
+  ): ViewportHitCapture | undefined => {
+    const hitCollecting = options.pickViewportHit === undefined && viewportHitRequests.collecting;
+    if (!hitCollecting) return undefined;
+    const hitCapture = createViewportHitCapture(
+      (mapping?.camera ?? {}) as never,
+      !viewportHitRequests.collectingDraws,
+    );
+    if (gpuHitProxyFeeder !== undefined) {
+      gpuHitProxyFeeder.populate(renderTargetWorld, assets, mapping, hitCapture);
+    } else {
+      host.beginViewportHitCapture(hitCapture);
+    }
+    return hitCapture;
+  };
+
+  const armGraphTargetCapture = (): number => {
+    activeGraphTargetCaptureMappedName = undefined;
+    activeGraphTargetCaptureCandidates = undefined;
+    activeGraphTargetCaptureTicketId = 0;
+    activeGraphTargetCaptureExecuted = false;
+    if (pendingGraphTargetCapture === undefined) return 0;
+    const mappedName = resolveCompatGraphTargetMappedName(pendingGraphTargetCapture.name);
+    const candidates = resolveCompatGraphTargetCandidates(pendingGraphTargetCapture.name);
+    const capturableCandidates = candidates.filter((c) => CAPTURABLE_COMPAT_GRAPH_TEXTURES.has(c));
+    if (mappedName === undefined && capturableCandidates.length === 0) return 0;
+    setCompatCaptureFeatureInstalled(true);
+    const ticketId = nextReadbackTicket++;
+    activeGraphTargetCaptureMappedName = mappedName;
+    activeGraphTargetCaptureCandidates =
+      mappedName === undefined && capturableCandidates.length > 0
+        ? new Set(capturableCandidates)
+        : undefined;
+    activeGraphTargetCaptureTicketId = ticketId;
+    activeGraphTargetCaptureExecuted = false;
+    return ticketId;
+  };
+
+  const buildForwardScreenShadowOption = (
+    renderTargetWorld: World,
+    forwardState: ReturnType<typeof resolveForwardAndGtaoState>,
+    pointShadowsPublished: boolean,
+  ) => {
+    if (!forwardState.forwardScreenEligibility.eligible || currentProfile.directOutput === true) {
+      return undefined;
+    }
+    return {
+      enabled: true,
+      ambientOcclusion: forwardState.forwardAoActive,
+      aoRadius: forwardState.forwardAoResolved?.radius ?? 0.5,
+      aoBias: forwardState.forwardAoResolved?.bias,
+      aoIntensity: forwardState.forwardAoResolved?.intensity ?? 1.0,
+      aoStrength: worldHasIndirectAmbientSource(renderTargetWorld) ? 1.0 : 0.0,
+      gatherSpot:
+        (currentProfile as { readonly forwardShadowSpotFilter?: string })
+          .forwardShadowSpotFilter === 'gather',
+      viewFade:
+        (currentProfile as { readonly forwardShadowViewFade?: boolean }).forwardShadowViewFade ===
+        true,
+      pointShadowsPublished,
+    };
+  };
+
+  const finalizeDrawHitCapture = (
+    submitOk: boolean,
+    hitCapture: ViewportHitCapture | undefined,
+    mapping: SubmittedDisplayMapping | undefined,
+    width: number,
+    height: number,
+    displayViewsCount: number,
+  ): void => {
+    if (submitOk && hitCapture !== undefined) {
+      activeHitFrameState = {};
+      viewportHitRequests.capture({
+        state: activeHitFrameState,
+        capture: hitCapture,
+        mapping,
+        width,
+        height,
+        gpuDriven: false,
+        unsupportedView: displayViewsCount > 1,
+      });
+    } else {
+      activeHitFrameState = undefined;
+      viewportHitRequests.discardFrame();
+    }
+  };
+
+  const checkUnresolvedVideos = (renderTargetWorld: World): void => {
+    const unresolvedVideos =
+      (
+        host.ecsSource as { consumeUnresolvedVideoErrorCount?: () => number }
+      ).consumeUnresolvedVideoErrorCount?.() ?? 0;
+    if (unresolvedVideos > 0 && !worldHasVideoSourceProvider(renderTargetWorld)) {
+      emit({
+        kind: 'error',
+        error: makeKernelCompatError(
+          'Video texture upload unsupported: no live video frame source or importExternalTexture capability',
+          'device-operation-failed',
+          {
+            cause: {
+              code: 'video-upload-unsupported',
+              expected: 'a live VIDEO_SOURCE_PROVIDER_KEY source or WebGPU importExternalTexture',
+              hint: 'insert VIDEO_SOURCE_PROVIDER_KEY on the World or run on a backend with importExternalTexture support',
+            },
+          },
+        ),
+      });
+    }
+  };
+
+  const captureGraphTargetDirect = (
+    cap: NonNullable<typeof pendingGraphTargetCapture>,
+    dev: NonNullable<ReturnType<typeof getOptionalHostRhiDevice>>,
+    realTarget: ReturnType<typeof getOptionalHostGraphTarget>,
+    srcTexture: NonNullable<NonNullable<ReturnType<typeof getOptionalHostGraphTarget>>['texture']>,
+  ): void => {
+    const encRes = dev.createCommandEncoder({ label: 'compat-graph-target-capture' });
+    if (!encRes.ok) return;
+    encRes.value.copyTextureToBuffer(
+      { texture: srcTexture },
+      {
+        buffer: cap.buffer,
+        offset: 0,
+        bytesPerRow: cap.bytesPerRow,
+        rowsPerImage: cap.height,
+      },
+      { width: cap.width, height: cap.height, depthOrArrayLayers: 1 },
+    );
+    const cmdRes = encRes.value.finish();
+    if (!cmdRes.ok) return;
+    dev.queue.submit([cmdRes.value]);
+    const recordFrameNumber = frameId;
+    const textureIdentity = getStableTextureIdentity(srcTexture);
+    const fmt = realTarget?.format ?? cap.expected?.format ?? 'rgba8unorm';
+    const usage = realTarget?.usage ?? cap.expected?.usage ?? 0x11;
+    const sample = realTarget?.sampleCount ?? 1;
+    if (realTarget === undefined) {
+      recordedGraphTargetSnapshots.set(cap.name, {
+        name: cap.name,
+        recordFrameNumber,
+        graphGeneration,
+        textureIdentity,
+        descriptor: {
+          format: fmt,
+          width: cap.width,
+          height: cap.height,
+          size: { width: cap.width, height: cap.height },
+          usage,
+          sample,
+        },
+      });
+    }
+    lastGraphTargetCopy = Object.freeze({
+      targetName: cap.name,
+      recordFrameNumber,
+      encoded: true,
+      reason: undefined,
+      ...(cap.expected?.identity === undefined ? {} : { expectedIdentity: cap.expected.identity }),
+      actualIdentity: Object.freeze({
+        graphGeneration,
+        recordFrameNumber,
+        textureIdentity,
+      }),
+    });
+  };
+
+  const captureGraphTargetReadbackFallback = (
+    cap: NonNullable<typeof pendingGraphTargetCapture>,
+    ticketId: number,
+  ): void => {
+    const recordFrameNumber = frameId;
+    const resolvedTarget = resolveCompatGraphTarget(cap.name, recordFrameNumber);
+    const compatBuf = isCompatKernelReadbackBuffer(cap.buffer) ? cap.buffer : undefined;
+    const rbPromise = host.readbackTicket(ticketId).then((rbRes) => {
+      if (!rbRes.ok || compatBuf === undefined || compatBuf.destroyed) return;
+      const rb = rbRes.value;
+      const bpp = compatFormatBytesPerTexel(rb.format);
+      const srcRowBytes = rb.width * bpp;
+      const copyRowBytes = Math.min(srcRowBytes, cap.bytesPerRow, cap.width * bpp);
+      const copyRows = Math.min(rb.height, cap.height);
+      for (let y = 0; y < copyRows; y += 1) {
+        const srcOff = y * srcRowBytes;
+        const dstOff = y * cap.bytesPerRow;
+        if (
+          dstOff + copyRowBytes <= compatBuf.bytes.byteLength &&
+          srcOff + copyRowBytes <= rb.pixels.byteLength
+        ) {
+          compatBuf.bytes.set(rb.pixels.subarray(srcOff, srcOff + copyRowBytes), dstOff);
+        }
+      }
+    });
+    if (compatBuf !== undefined) compatBuf.setPendingRead(rbPromise);
+    compatReadbackDevice.trackWork(rbPromise);
+    const textureIdentity = resolvedTarget?.textureIdentity ?? 0;
+    lastGraphTargetCopy = Object.freeze({
+      targetName: cap.name,
+      recordFrameNumber,
+      encoded: true,
+      reason: undefined,
+      ...(cap.expected?.identity === undefined ? {} : { expectedIdentity: cap.expected.identity }),
+      actualIdentity: Object.freeze({
+        graphGeneration,
+        recordFrameNumber,
+        textureIdentity,
+      }),
+    });
+  };
+
+  const processPendingGraphTargetCapture = (kernelGraphCaptureTicketId: number): void => {
+    lastGraphTargetCopy = undefined;
+    if (pendingGraphTargetCapture === undefined) return;
+    const cap = pendingGraphTargetCapture;
+    pendingGraphTargetCapture = undefined;
+    const dev = getOptionalHostRhiDevice(host);
+    const realTarget = getOptionalHostGraphTarget(host, cap.name);
+    const srcTexture = realTarget?.texture;
+    if (dev !== undefined && srcTexture !== undefined) {
+      captureGraphTargetDirect(cap, dev, realTarget, srcTexture);
+    } else if (activeGraphTargetCaptureExecuted && kernelGraphCaptureTicketId !== 0) {
+      captureGraphTargetReadbackFallback(cap, kernelGraphCaptureTicketId);
+    } else if (kernelGraphCaptureTicketId !== 0) {
+      host.discardReadbackTicket(kernelGraphCaptureTicketId);
+    }
+  };
+
+  const buildForwardInlineSsrOption = (
+    renderTargetWorld: World,
+    forwardState: ReturnType<typeof resolveForwardAndGtaoState>,
+    directCamera: EntityHandle | undefined,
+  ) => {
+    if (!forwardState.isForwardStandardPath) return undefined;
+    const activeFwdSsr = readActiveDeferredSsr(renderTargetWorld, directCamera);
+    if (activeFwdSsr === undefined) return undefined;
+    const historyVersion = forwardState.useForwardInlineSsr
+      ? resolveCameraHistoryVersion(renderTargetWorld, directCamera)
+      : 0;
+    return {
+      enabled: true,
+      maxDistance: activeFwdSsr.maxDistance ?? 12,
+      thickness: activeFwdSsr.thickness ?? 0.2,
+      maxRoughness: activeFwdSsr.maxRoughness ?? 0.65,
+      historyVersion,
+    };
+  };
+
+  const buildForwardFullDepthSsaoOption = (
+    forwardState: ReturnType<typeof resolveForwardAndGtaoState>,
+  ) => {
+    if (!forwardState.useForwardFullDepthSsao || forwardState.forwardAoResolved === undefined) {
+      return undefined;
+    }
+    return {
+      enabled: true,
+      radius: forwardState.forwardAoResolved.radius,
+      bias: forwardState.forwardAoResolved.bias,
+      intensity: forwardState.forwardAoResolved.intensity,
+    };
+  };
+
+  const buildCompactGbufferOptions = (renderTargetWorld: World, isDeferred: boolean) => {
+    if (!isDeferred || currentProfile.gbufferFormat !== 'default') return {};
+    return {
+      compactGbuffer: true,
+      ...(detectCompactReceiverChannels(renderTargetWorld) === 'channels'
+        ? { compactGbufferChannels: true }
+        : {}),
+    };
+  };
+
+  const buildSubmitRenderScaleOption = (activeDrsScale: number): { renderScale?: number } => {
+    const effective = Math.min(activeDrsScale, currentProfile.quality?.resolutionScale ?? 1);
+    return effective < 0.999 ? { renderScale: effective } : {};
+  };
+
+  const buildSubmitWorldOptions = (opts: {
+    readonly renderTargetWorld: World;
+    readonly width: number;
+    readonly height: number;
+    readonly dt: number;
+    readonly sampleTime: number;
+    readonly display: (ReturnType<typeof prepareAndSubmitDisplayViews> & {
+      readonly ok: true;
+    })['value'];
+    readonly isDeferred: boolean;
+    readonly sceneHdrFormat: 'rgba16float' | 'rg11b10ufloat' | undefined;
+    readonly forwardState: ReturnType<typeof resolveForwardAndGtaoState>;
+    readonly pointShadowsPublished: boolean;
+    readonly geometryLane: 'automatic' | 'direct' | undefined;
+    readonly ticketSet: ReceiptReadbackTicketSet | undefined;
+    readonly targetFrame: PreparedCompatTargetFrame;
+  }) => {
+    const { renderTargetWorld, isDeferred, forwardState } = opts;
+    const activeDrsScale = temporalTracker.resolveDrsScale(
+      renderTargetWorld,
+      resolveCameraAntialiasLabel(renderTargetWorld),
+    );
+    const deferredAo = buildDeferredAoSubmitOption(renderTargetWorld, isDeferred);
+    const deferredSsr = isDeferred ? readActiveDeferredSsr(renderTargetWorld) : undefined;
+    const forwardInlineSsr = buildForwardInlineSsrOption(
+      renderTargetWorld,
+      forwardState,
+      opts.display.directCamera,
+    );
+    const forwardFullDepthSsao = buildForwardFullDepthSsaoOption(forwardState);
+    const forwardScreenShadow = buildForwardScreenShadowOption(
+      renderTargetWorld,
+      forwardState,
+      opts.pointShadowsPublished,
+    );
+    return {
+      width: opts.width,
+      height: opts.height,
+      deviceGeneration,
+      deltaSeconds: opts.dt,
+      elapsedSeconds: opts.sampleTime,
+      frameId: frameId + 1,
+      cameraEntity: opts.display.directCamera,
+      displayCameraViews: opts.display.views,
+      lightFunctionCameraPositions: opts.display.lightFunctionCameraPositions,
+      renderPath: currentProfile.renderPath,
+      ...(currentProfile.lightCount !== undefined
+        ? { maxLocalLights: currentProfile.lightCount }
+        : {}),
+      ...(currentProfile.subsurfaceQuality !== undefined
+        ? { subsurfaceQuality: currentProfile.subsurfaceQuality }
+        : {}),
+      ...(isDeferred && currentProfile.visibleSurface === true ? { visibleSurface: true } : {}),
+      forwardPrepass: currentProfile.forwardPrepass,
+      directOutput: currentProfile.directOutput,
+      ...(opts.sceneHdrFormat !== undefined ? { sceneHdrFormat: opts.sceneHdrFormat } : {}),
+      ...(forwardInlineSsr !== undefined ? { forwardInlineSsr } : {}),
+      ...(forwardFullDepthSsao !== undefined ? { forwardFullDepthSsao } : {}),
+      ...(opts.geometryLane !== undefined ? { geometryLane: opts.geometryLane } : {}),
+      ...(deferredAo !== undefined ? { deferredAo } : {}),
+      ...(deferredSsr !== undefined ? { deferredSsr } : {}),
+      ibl: currentProfile.ibl,
+      ...buildCompactGbufferOptions(renderTargetWorld, isDeferred),
+      ...(currentProfile.visibilityBuffer === true ? { visibilityBuffer: true } : {}),
+      ...(currentProfile.clusterLod !== undefined ? { clusterLod: currentProfile.clusterLod } : {}),
+      virtualShadowMap: currentProfile.virtualShadowMap,
+      ...(isDeferred && currentProfile.deferredDirectionalShadowReceiver === 'projected'
+        ? { projectedDirectionalShadow: true }
+        : {}),
+      ...(forwardScreenShadow !== undefined ? { forwardScreenShadow } : {}),
+      ...buildSubmitRenderScaleOption(activeDrsScale),
+      readbackTicketId: opts.ticketSet?.displayTicketId,
+      hdrReadbackTicketId: opts.ticketSet?.hdrTicketId,
+      ldrReadbackTicketId: opts.ticketSet?.ldrTicketId,
+      visibleSurfaceReadbackTicketId: opts.ticketSet?.visibleSurfaceTicketId,
+      ...buildStandardOutputWorldOptions(
+        standardOutputPolicy,
+        currentProfile,
+        outputColorSpaceReport.effective,
+      ),
+      contactShadows: currentProfile.contactShadows,
+      snapshotCopies:
+        opts.targetFrame.snapshotCopies.length > 0 ? opts.targetFrame.snapshotCopies : undefined,
+      extraReadbacks:
+        opts.targetFrame.extraReadbacks.length > 0 ? opts.targetFrame.extraReadbacks : undefined,
+    };
+  };
+
+  const handleSubmitKernelWorldFailure = (
+    submitRes: {
+      readonly ok: false;
+      readonly failureStage: Parameters<typeof volumetricTracker.onDrawFailed>[1];
+      readonly error: RenderError;
+    },
+    batchStarted: boolean,
+    resized: boolean,
+    prevWidth: number,
+    prevHeight: number,
+    prevGraphGeneration: number,
+  ): Result<SubmittedDisplayMapping | undefined, RenderError> => {
+    clearOptionalPostRenderSurfaceHook(host);
+    if (batchStarted) host.abortFrameBatch();
+    if (resized) {
+      kernelRenderer.resize(prevWidth, prevHeight);
+      graphGeneration = prevGraphGeneration;
+    }
+    volumetricTracker.onDrawFailed(deviceGeneration, submitRes.failureStage);
+    emit({ kind: 'error', error: submitRes.error });
+    return err(submitRes.error);
+  };
+
+  const recordRenderedCamerasForDraw = (
+    renderTargetWorld: World,
+    directCamera: EntityHandle | undefined,
+    width: number,
+    height: number,
+  ): void => {
+    if (directCamera !== undefined) {
+      targetRegistry.recordCameraRendered(
+        renderTargetWorld,
+        directCamera,
+        width,
+        height,
+        frameId + 1,
+      );
+      return;
+    }
+  };
+
   const executeRenderTargetWorldDraw = (params: {
     readonly renderTargetWorld: World;
     readonly world: World | undefined;
@@ -2052,109 +2527,35 @@ export async function createKernelCompatRenderer(
     readonly ticketSet: ReceiptReadbackTicketSet | undefined;
     readonly targetFrame: PreparedCompatTargetFrame;
     readonly geometryLane?: 'automatic' | 'direct' | undefined;
-  }): Result<BarrelDistortionMapping | undefined, RenderError> => {
+  }): Result<SubmittedDisplayMapping | undefined, RenderError> => {
     const mapping =
       params.world === undefined
         ? undefined
-        : extractSubmittedBarrelMapping(
+        : extractSubmittedDisplayMapping(
             params.world,
             params.width,
             params.height,
             params.cameraEntityKey,
           );
-    const sssValid = validateDeferredSubsurfaceScene(
-      params.renderTargetWorld,
-      assets,
-      currentProfile.renderPath,
-    );
-    if (!sssValid.ok) {
-      emit({ kind: 'error', error: sssValid.error });
-      return sssValid;
-    }
-    const compactValid = validateCompactGbufferScene(
-      params.renderTargetWorld,
-      assets,
-      currentProfile.renderPath,
-      currentProfile.gbufferFormat,
-    );
-    if (!compactValid.ok) {
-      emit({ kind: 'error', error: compactValid.error });
-      return compactValid;
-    }
+    const sceneValid = validateRenderTargetWorldScene(params.renderTargetWorld);
+    if (!sceneValid.ok) return sceneValid;
+
     const pointShadowsPublished = hasPublishedPointShadowProgram(assets);
-    const forwardScreenEligibility = inspectForwardScreenShadowEligibility(
+    const forwardState = resolveForwardAndGtaoState(
       params.renderTargetWorld,
-      currentProfile,
       pointShadowsPublished,
     );
-    const forwardAoActive =
-      currentProfile.renderPath === 'forward' &&
-      isAmbientOcclusionActive(params.renderTargetWorld, currentProfile, gtaoState);
-    const forwardAoResolved = forwardAoActive
-      ? readEffectiveAmbientOcclusion(params.renderTargetWorld, currentProfile)
-      : undefined;
-    const isWebGl2Backend =
-      kernelRenderer.kernelDeviceCaps?.backendKind === 'wgpu-webgl2' ||
-      kernelRenderer.backendKind === 'wgpu-webgl2';
-    const forwardScreenShadowActive =
-      forwardScreenEligibility.eligible &&
-      !isWebGl2Backend &&
-      !worldHasActiveSsr(params.renderTargetWorld);
-    const hasForwardScreenShadowLights =
-      forwardScreenEligibility.hasDirectionalShadow ||
-      forwardScreenEligibility.localShadowCount > 0;
-    const forwardScreenShadowWillProject =
-      forwardScreenShadowActive &&
-      hasForwardScreenShadowLights &&
-      (!forwardAoActive || forwardScreenEligibility.inlineAoPossible);
-    const isForwardStandardPath =
-      currentProfile.renderPath !== 'deferred' &&
-      currentProfile.directOutput !== true &&
-      currentProfile.forwardPrepass !== false &&
-      !forwardScreenShadowWillProject;
-    const activeFwdSsrRaw = isForwardStandardPath
-      ? readActiveDeferredSsr(params.renderTargetWorld)
-      : undefined;
-    const useForwardInlineSsr = activeFwdSsrRaw !== undefined;
-    const useForwardFullDepthSsao = isForwardStandardPath && forwardAoActive;
-    const inlineForwardAoActive =
-      forwardScreenShadowActive && forwardAoActive && forwardScreenEligibility.inlineAoPossible;
-    if (inlineForwardAoActive || useForwardFullDepthSsao) {
-      if (gtaoState.installed && gtaoState.active) {
-        host.setFeatureEnabled('kernel.gtao', false);
-        gtaoState.active = false;
-      }
-    } else {
-      applyStandardProfileGtao(host, currentProfile, gtaoState, params.renderTargetWorld, true);
-    }
     dynamicGeometry.warmWorldMeshes(params.renderTargetWorld);
     const isDeferred = currentProfile.renderPath === 'deferred';
-    const worldUsesDstAlphaBlend =
-      !isDeferred &&
-      currentProfile.directOutput !== true &&
-      options.surfaceAlphaMode !== 'premultiplied' &&
-      kernelRenderer.kernelDeviceCaps?.rg11b10ufloatRenderable === true &&
-      params.ticketSet?.hdrTicketId === undefined &&
-      params.ticketSet?.ldrTicketId === undefined &&
-      worldReadsDestinationAlpha(params.renderTargetWorld, assets);
-    const hasActiveBarrel = mapping !== undefined && Math.abs(mapping.strength) > 1e-6;
-    const sceneHdrFormat: 'rgba16float' | 'rg11b10ufloat' | undefined =
-      !isDeferred && currentProfile.directOutput !== true
-        ? options.surfaceAlphaMode !== 'premultiplied' &&
-          kernelRenderer.kernelDeviceCaps?.rg11b10ufloatRenderable === true &&
-          params.ticketSet?.hdrTicketId === undefined &&
-          params.ticketSet?.ldrTicketId === undefined &&
-          !hasActiveBarrel &&
-          !worldUsesDstAlphaBlend
-          ? 'rg11b10ufloat'
-          : kernelRenderer.kernelDeviceCaps?.rgba16floatRenderable === true
-            ? 'rgba16float'
-            : undefined
-        : undefined;
-    let display: ReturnType<typeof prepareAndSubmitDisplayViews>;
+    const sceneHdrFormat = resolveSceneHdrFormat(
+      params.renderTargetWorld,
+      isDeferred,
+      params.ticketSet,
+    );
+
     let batchStarted = false;
     try {
-      display = prepareAndSubmitDisplayViews(
+      const display = prepareAndSubmitDisplayViews(
         params.renderTargetWorld,
         params.targetFrame,
         params.cameraEntityKey,
@@ -2165,255 +2566,56 @@ export async function createKernelCompatRenderer(
         params.geometryLane,
         sceneHdrFormat,
       );
-      if (!display.ok) {
-        return display;
-      }
+      if (!display.ok) return display;
+
       batchStarted = display.value.useMultiViewBatch;
-      const { views: displayViews, lightFunctionCameraPositions } = display.value;
       frameRetention.beforeDraw(host);
-      const activeDrsScale = temporalTracker.resolveDrsScale(
-        params.renderTargetWorld,
-        resolveCameraAntialiasLabel(params.renderTargetWorld),
-      );
       const compileCountBefore = renderGraphCompileCount();
-      const deferredAoActive =
-        isDeferred && isAmbientOcclusionActive(params.renderTargetWorld, currentProfile, gtaoState);
-      const deferredAoResolved = deferredAoActive
-        ? readEffectiveAmbientOcclusion(params.renderTargetWorld, currentProfile)
-        : undefined;
-      const deferredAoRadius =
-        deferredAoResolved === undefined
-          ? undefined
-          : deferredAoResolved.ecsAo !== undefined &&
-              typeof deferredAoResolved.ecsAo.radius === 'number' &&
-              Number.isFinite(deferredAoResolved.ecsAo.radius)
-            ? deferredAoResolved.ecsAo.radius
-            : typeof currentProfile.ambientOcclusion?.radius === 'number' &&
-                Number.isFinite(currentProfile.ambientOcclusion.radius)
-              ? currentProfile.ambientOcclusion.radius
-              : 2.0;
-      const deferredSsr = isDeferred ? readActiveDeferredSsr(params.renderTargetWorld) : undefined;
-      let camHistoryVersion = 0;
-      if (useForwardInlineSsr) {
-        const camEnt = display.value.directCamera;
-        if (camEnt !== undefined) {
-          const camRes = params.renderTargetWorld.get(camEnt, Camera);
-          if (camRes.ok) camHistoryVersion = camRes.value.historyVersion ?? 0;
-        } else {
-          const cq = params.renderTargetWorld.query({ read: [Camera] });
-          if (cq.ok) {
-            let foundCam = false;
-            cq.value.forEach((row) => {
-              if (foundCam) return;
-              foundCam = true;
-              camHistoryVersion = row.get(Camera).historyVersion ?? 0;
-            });
-          }
-        }
-      }
-      const activeFwdSsr = isForwardStandardPath
-        ? readActiveDeferredSsr(params.renderTargetWorld, display.value.directCamera)
-        : undefined;
-      const hitCollecting = options.pickViewportHit === undefined && viewportHitRequests.collecting;
-      let hitCapture: ViewportHitCapture | undefined;
-      if (hitCollecting) {
-        hitCapture = createViewportHitCapture(
-          (mapping?.camera ?? {}) as never,
-          !viewportHitRequests.collectingDraws,
-        );
-        if (gpuHitProxyFeeder !== undefined) {
-          gpuHitProxyFeeder.populate(params.renderTargetWorld, assets, mapping, hitCapture);
-        } else {
-          host.beginViewportHitCapture(hitCapture);
-        }
-      }
+      const submitOptions = buildSubmitWorldOptions({
+        renderTargetWorld: params.renderTargetWorld,
+        width: params.width,
+        height: params.height,
+        dt: params.dt,
+        sampleTime: params.sampleTime,
+        display: display.value,
+        isDeferred,
+        sceneHdrFormat,
+        forwardState,
+        pointShadowsPublished,
+        geometryLane: params.geometryLane,
+        ticketSet: params.ticketSet,
+        targetFrame: params.targetFrame,
+      });
+
+      const hitCapture = beginDrawHitCapture(params.renderTargetWorld, mapping);
+      const kernelGraphCaptureTicketId = armGraphTargetCapture();
       let submitRes: ReturnType<typeof submitKernelWorldChecked>;
-      let kernelGraphCaptureTicketId = 0;
-      activeGraphTargetCaptureMappedName = undefined;
-      activeGraphTargetCaptureCandidates = undefined;
-      activeGraphTargetCaptureTicketId = 0;
-      activeGraphTargetCaptureExecuted = false;
-      if (pendingGraphTargetCapture !== undefined) {
-        const mappedName = resolveCompatGraphTargetMappedName(pendingGraphTargetCapture.name);
-        const candidates = resolveCompatGraphTargetCandidates(pendingGraphTargetCapture.name);
-        const capturableCandidates = candidates.filter((c) =>
-          CAPTURABLE_COMPAT_GRAPH_TEXTURES.has(c),
-        );
-        if (mappedName !== undefined || capturableCandidates.length > 0) {
-          setCompatCaptureFeatureInstalled(true);
-          kernelGraphCaptureTicketId = nextReadbackTicket++;
-          activeGraphTargetCaptureMappedName = mappedName;
-          activeGraphTargetCaptureCandidates =
-            mappedName === undefined && capturableCandidates.length > 0
-              ? new Set(capturableCandidates)
-              : undefined;
-          activeGraphTargetCaptureTicketId = kernelGraphCaptureTicketId;
-          activeGraphTargetCaptureExecuted = false;
-        }
-      }
       try {
-        submitRes = submitKernelWorldChecked(host, params.renderTargetWorld, {
-          width: params.width,
-          height: params.height,
-          deviceGeneration,
-          deltaSeconds: params.dt,
-          elapsedSeconds: params.sampleTime,
-          frameId: frameId + 1,
-          cameraEntity: display.value.directCamera,
-          displayCameraViews: displayViews,
-          lightFunctionCameraPositions,
-          renderPath: currentProfile.renderPath,
-          ...(currentProfile.lightCount !== undefined
-            ? { maxLocalLights: currentProfile.lightCount }
-            : {}),
-          ...(currentProfile.subsurfaceQuality !== undefined
-            ? { subsurfaceQuality: currentProfile.subsurfaceQuality }
-            : {}),
-          ...(currentProfile.renderPath === 'deferred' && currentProfile.visibleSurface === true
-            ? { visibleSurface: true }
-            : {}),
-          forwardPrepass: currentProfile.forwardPrepass,
-          directOutput: currentProfile.directOutput,
-          ...(sceneHdrFormat !== undefined ? { sceneHdrFormat } : {}),
-          ...(activeFwdSsr !== undefined
-            ? {
-                forwardInlineSsr: {
-                  enabled: true,
-                  maxDistance: activeFwdSsr.maxDistance ?? 12,
-                  thickness: activeFwdSsr.thickness ?? 0.2,
-                  maxRoughness: activeFwdSsr.maxRoughness ?? 0.65,
-                  historyVersion: camHistoryVersion,
-                },
-              }
-            : {}),
-          ...(useForwardFullDepthSsao && forwardAoResolved !== undefined
-            ? {
-                forwardFullDepthSsao: {
-                  enabled: true,
-                  radius: forwardAoResolved.radius,
-                  bias: forwardAoResolved.bias,
-                  intensity: forwardAoResolved.intensity,
-                },
-              }
-            : {}),
-          ...(params.geometryLane !== undefined ? { geometryLane: params.geometryLane } : {}),
-          ...(deferredAoActive && deferredAoResolved !== undefined
-            ? {
-                deferredAo: {
-                  enabled: true,
-                  method: deferredAoResolved.method,
-                  radius: deferredAoRadius,
-                  intensity: deferredAoResolved.intensity,
-                  spatialFilter: deferredAoResolved.spatialFilter,
-                  temporalFilter: currentProfile.ambientOcclusion?.gtao?.temporalFilter,
-                  downsample: currentProfile.ambientOcclusion?.gtao?.downsample,
-                  useNormals: currentProfile.ambientOcclusion?.gtao?.useNormals,
-                  execution: gtaoState.executionOverride,
-                  power: currentProfile.ambientOcclusion?.power,
-                  bias: currentProfile.ambientOcclusion?.bias,
-                  fadeDistance: currentProfile.ambientOcclusion?.fadeDistance,
-                  fadeRadius: currentProfile.ambientOcclusion?.fadeRadius,
-                  falloffEnd: currentProfile.ambientOcclusion?.gtao?.falloffEnd,
-                  thicknessBlend: currentProfile.ambientOcclusion?.gtao?.thicknessBlend,
-                  numAngles: currentProfile.ambientOcclusion?.gtao?.numAngles,
-                  filterWidth: currentProfile.ambientOcclusion?.gtao?.filterWidth,
-                  temporalBlendWeight: currentProfile.ambientOcclusion?.gtao?.temporalBlendWeight,
-                  qualityPermutation:
-                    deferredAoResolved.quality <= 20
-                      ? 0
-                      : deferredAoResolved.quality <= 45
-                        ? 1
-                        : deferredAoResolved.quality <= 70
-                          ? 2
-                          : deferredAoResolved.quality <= 90
-                            ? 3
-                            : 4,
-                },
-              }
-            : {}),
-          ...(deferredSsr !== undefined ? { deferredSsr } : {}),
-          ibl: currentProfile.ibl,
-          ...(currentProfile.renderPath === 'deferred' && currentProfile.gbufferFormat === 'default'
-            ? {
-                compactGbuffer: true,
-                ...(detectCompactReceiverChannels(params.renderTargetWorld) === 'channels'
-                  ? { compactGbufferChannels: true }
-                  : {}),
-              }
-            : {}),
-          ...(currentProfile.renderPath === 'deferred' &&
-          currentProfile.deferredDirectionalShadowReceiver === 'projected'
-            ? { projectedDirectionalShadow: true }
-            : {}),
-          ...(forwardScreenEligibility.eligible && currentProfile.directOutput !== true
-            ? {
-                forwardScreenShadow: {
-                  enabled: true,
-                  ambientOcclusion: forwardAoActive,
-                  aoRadius: forwardAoResolved?.radius ?? 0.5,
-                  aoBias: forwardAoResolved?.bias,
-                  aoIntensity: forwardAoResolved?.intensity ?? 1.0,
-                  aoStrength: worldHasIndirectAmbientSource(params.renderTargetWorld) ? 1.0 : 0.0,
-                  gatherSpot:
-                    (currentProfile as { readonly forwardShadowSpotFilter?: string })
-                      .forwardShadowSpotFilter === 'gather',
-                  viewFade:
-                    (currentProfile as { readonly forwardShadowViewFade?: boolean })
-                      .forwardShadowViewFade === true,
-                  pointShadowsPublished,
-                },
-              }
-            : {}),
-          ...(activeDrsScale < 0.999 ? { renderScale: activeDrsScale } : {}),
-          readbackTicketId: params.ticketSet?.displayTicketId,
-          hdrReadbackTicketId: params.ticketSet?.hdrTicketId,
-          ldrReadbackTicketId: params.ticketSet?.ldrTicketId,
-          visibleSurfaceReadbackTicketId: params.ticketSet?.visibleSurfaceTicketId,
-          ...buildStandardOutputWorldOptions(
-            standardOutputPolicy,
-            currentProfile,
-            outputColorSpaceReport.effective,
-          ),
-          contactShadows: currentProfile.contactShadows,
-          snapshotCopies:
-            params.targetFrame.snapshotCopies.length > 0
-              ? params.targetFrame.snapshotCopies
-              : undefined,
-          extraReadbacks:
-            params.targetFrame.extraReadbacks.length > 0
-              ? params.targetFrame.extraReadbacks
-              : undefined,
-        });
+        submitRes = submitKernelWorldChecked(host, params.renderTargetWorld, submitOptions);
       } finally {
         activeGraphTargetCaptureMappedName = undefined;
         activeGraphTargetCaptureTicketId = 0;
-        if (hitCollecting && gpuHitProxyFeeder === undefined) host.endViewportHitCapture();
+        if (hitCapture !== undefined && gpuHitProxyFeeder === undefined)
+          host.endViewportHitCapture();
       }
-      if (submitRes.ok && hitCapture !== undefined) {
-        activeHitFrameState = {};
-        viewportHitRequests.capture({
-          state: activeHitFrameState,
-          capture: hitCapture,
-          mapping,
-          width: params.width,
-          height: params.height,
-          gpuDriven: false,
-          unsupportedView: (displayViews?.length ?? 0) > 1,
-        });
-      } else {
-        activeHitFrameState = undefined;
-        viewportHitRequests.discardFrame();
-      }
+
+      finalizeDrawHitCapture(
+        submitRes.ok,
+        hitCapture,
+        mapping,
+        params.width,
+        params.height,
+        display.value.views?.length ?? 0,
+      );
       if (!submitRes.ok) {
-        clearOptionalPostRenderSurfaceHook(host);
-        if (batchStarted) host.abortFrameBatch();
-        if (params.resized) {
-          kernelRenderer.resize(params.prevWidth, params.prevHeight);
-          graphGeneration = params.prevGraphGeneration;
-        }
-        volumetricTracker.onDrawFailed(deviceGeneration, submitRes.failureStage);
-        emit({ kind: 'error', error: submitRes.error });
-        return err(submitRes.error);
+        return handleSubmitKernelWorldFailure(
+          submitRes,
+          batchStarted,
+          params.resized,
+          params.prevWidth,
+          params.prevHeight,
+          params.prevGraphGeneration,
+        );
       }
       if (
         renderGraphCompileCount() > compileCountBefore &&
@@ -2422,26 +2624,7 @@ export async function createKernelCompatRenderer(
         graphGeneration += 1;
         recordedGraphTargetSnapshots.clear();
       }
-      const unresolvedVideos =
-        (
-          host.ecsSource as { consumeUnresolvedVideoErrorCount?: () => number }
-        ).consumeUnresolvedVideoErrorCount?.() ?? 0;
-      if (unresolvedVideos > 0 && !worldHasVideoSourceProvider(params.renderTargetWorld)) {
-        emit({
-          kind: 'error',
-          error: makeKernelCompatError(
-            'Video texture upload unsupported: no live video frame source or importExternalTexture capability',
-            'device-operation-failed',
-            {
-              cause: {
-                code: 'video-upload-unsupported',
-                expected: 'a live VIDEO_SOURCE_PROVIDER_KEY source or WebGPU importExternalTexture',
-                hint: 'insert VIDEO_SOURCE_PROVIDER_KEY on the World or run on a backend with importExternalTexture support',
-              },
-            },
-          ),
-        });
-      }
+      checkUnresolvedVideos(params.renderTargetWorld);
       if (batchStarted) {
         const batchRes = host.endFrameBatch();
         if (!batchRes.ok) {
@@ -2454,126 +2637,13 @@ export async function createKernelCompatRenderer(
       for (const mark of display.value.pendingRenderedMarks) {
         mark();
       }
-      if (display.value.directCamera !== undefined) {
-        targetRegistry.recordCameraRendered(
-          params.renderTargetWorld,
-          display.value.directCamera,
-          params.width,
-          params.height,
-          frameId + 1,
-        );
-      } else {
-        targetRegistry.recordStereoCamerasRendered(
-          params.renderTargetWorld,
-          params.width,
-          params.height,
-          frameId + 1,
-        );
-      }
-      lastGraphTargetCopy = undefined;
-      if (pendingGraphTargetCapture !== undefined) {
-        const cap = pendingGraphTargetCapture;
-        pendingGraphTargetCapture = undefined;
-        const dev = getOptionalHostRhiDevice(host);
-        const realTarget = getOptionalHostGraphTarget(host, cap.name);
-        const srcTexture = realTarget?.texture;
-        if (dev !== undefined && srcTexture !== undefined) {
-          const encRes = dev.createCommandEncoder({ label: 'compat-graph-target-capture' });
-          if (encRes.ok) {
-            encRes.value.copyTextureToBuffer(
-              { texture: srcTexture },
-              {
-                buffer: cap.buffer,
-                offset: 0,
-                bytesPerRow: cap.bytesPerRow,
-                rowsPerImage: cap.height,
-              },
-              { width: cap.width, height: cap.height, depthOrArrayLayers: 1 },
-            );
-            const cmdRes = encRes.value.finish();
-            if (cmdRes.ok) {
-              dev.queue.submit([cmdRes.value]);
-              const recordFrameNumber = frameId;
-              const textureIdentity = getStableTextureIdentity(srcTexture);
-              const fmt = realTarget?.format ?? cap.expected?.format ?? 'rgba8unorm';
-              const usage = realTarget?.usage ?? cap.expected?.usage ?? 0x11;
-              const sample = realTarget?.sampleCount ?? 1;
-              if (realTarget === undefined) {
-                recordedGraphTargetSnapshots.set(cap.name, {
-                  name: cap.name,
-                  recordFrameNumber,
-                  graphGeneration,
-                  textureIdentity,
-                  descriptor: {
-                    format: fmt,
-                    width: cap.width,
-                    height: cap.height,
-                    size: { width: cap.width, height: cap.height },
-                    usage,
-                    sample,
-                  },
-                });
-              }
-              lastGraphTargetCopy = Object.freeze({
-                targetName: cap.name,
-                recordFrameNumber,
-                encoded: true,
-                reason: undefined,
-                ...(cap.expected?.identity === undefined
-                  ? {}
-                  : { expectedIdentity: cap.expected.identity }),
-                actualIdentity: Object.freeze({
-                  graphGeneration,
-                  recordFrameNumber,
-                  textureIdentity,
-                }),
-              });
-            }
-          }
-        } else if (activeGraphTargetCaptureExecuted && kernelGraphCaptureTicketId !== 0) {
-          const recordFrameNumber = frameId;
-          const resolvedTarget = resolveCompatGraphTarget(cap.name, recordFrameNumber);
-          const ticketId = kernelGraphCaptureTicketId;
-          const compatBuf = isCompatKernelReadbackBuffer(cap.buffer) ? cap.buffer : undefined;
-          const rbPromise = host.readbackTicket(ticketId).then((rbRes) => {
-            if (!rbRes.ok || compatBuf === undefined || compatBuf.destroyed) return;
-            const rb = rbRes.value;
-            const bpp = compatFormatBytesPerTexel(rb.format);
-            const srcRowBytes = rb.width * bpp;
-            const copyRowBytes = Math.min(srcRowBytes, cap.bytesPerRow, cap.width * bpp);
-            const copyRows = Math.min(rb.height, cap.height);
-            for (let y = 0; y < copyRows; y += 1) {
-              const srcOff = y * srcRowBytes;
-              const dstOff = y * cap.bytesPerRow;
-              if (
-                dstOff + copyRowBytes <= compatBuf.bytes.byteLength &&
-                srcOff + copyRowBytes <= rb.pixels.byteLength
-              ) {
-                compatBuf.bytes.set(rb.pixels.subarray(srcOff, srcOff + copyRowBytes), dstOff);
-              }
-            }
-          });
-          if (compatBuf !== undefined) compatBuf.setPendingRead(rbPromise);
-          compatReadbackDevice.trackWork(rbPromise);
-          const textureIdentity = resolvedTarget?.textureIdentity ?? 0;
-          lastGraphTargetCopy = Object.freeze({
-            targetName: cap.name,
-            recordFrameNumber,
-            encoded: true,
-            reason: undefined,
-            ...(cap.expected?.identity === undefined
-              ? {}
-              : { expectedIdentity: cap.expected.identity }),
-            actualIdentity: Object.freeze({
-              graphGeneration,
-              recordFrameNumber,
-              textureIdentity,
-            }),
-          });
-        } else if (kernelGraphCaptureTicketId !== 0) {
-          host.discardReadbackTicket(kernelGraphCaptureTicketId);
-        }
-      }
+      recordRenderedCamerasForDraw(
+        params.renderTargetWorld,
+        display.value.directCamera,
+        params.width,
+        params.height,
+      );
+      processPendingGraphTargetCapture(kernelGraphCaptureTicketId);
     } catch (e) {
       if (batchStarted) host.abortFrameBatch();
       throw e;
@@ -2587,6 +2657,367 @@ export async function createKernelCompatRenderer(
       params.cameraEntityKey,
     );
     return ok(mapping);
+  };
+
+  const validateDeferredAntialiasForDraw = (
+    world: World | undefined,
+    cameraEntityKey: number | undefined,
+  ): RenderError | undefined => {
+    if (world === undefined || currentProfile.renderPath !== 'deferred') return undefined;
+    const antialiasLabel = resolveCameraAntialiasLabel(world, cameraEntityKey);
+    if (antialiasLabel !== 'msaa' && antialiasLabel !== 'msaa-fxaa') return undefined;
+    const error = makeKernelCompatError(
+      `Deferred rendering does not support camera.antialias='${antialiasLabel}'`,
+      'device-operation-failed',
+      {
+        cause: {
+          code: 'resource-descriptor-invalid',
+          detail: { field: 'camera.antialias', actual: antialiasLabel },
+        },
+      },
+    );
+    emit({ kind: 'error', error });
+    return error;
+  };
+
+  const validateSurfaceDynamicInputForDraw = (
+    renderTargetWorld: World | undefined,
+  ): RenderError | undefined => {
+    const dynInputFrame = host.getSurfaceDynamicInput();
+    if (dynInputFrame === undefined || renderTargetWorld === undefined) return undefined;
+    const pageSchema = dynInputFrame.page.schema;
+    const pageFieldSig = `${pageSchema.name}|${pageSchema.fields.map((f) => `${f.name}:${f.type}`).join(',')}`;
+    const worldAssets =
+      (renderTargetWorld as unknown as { readonly assets?: AssetRegistry }).assets ?? assets;
+    const mrQ = renderTargetWorld.query({ read: [MeshRenderer] });
+    if (!mrQ.ok) return undefined;
+    let schemaMismatch = false;
+    mrQ.value.forEach((row) => {
+      if (schemaMismatch) return;
+      const handles: readonly unknown[] = row.get(MeshRenderer).materials ?? [];
+      for (const handle of handles) {
+        if (typeof handle !== 'number' || handle <= 0) continue;
+        const matRes = worldAssets.read(handle as never);
+        if (!matRes.ok) continue;
+        const matRaw = matRes.value as { readonly kind?: unknown } | undefined;
+        if (matRaw?.kind !== 'material') continue;
+        const mat = matRaw as MaterialAsset;
+        if (mat.surface?.model !== 'single-layer-medium') continue;
+        let proj: ReturnType<NonNullable<AssetRegistry['getMaterialProjectionForPayload']>>;
+        try {
+          proj = worldAssets.getMaterialProjectionForPayload?.(mat);
+        } catch {
+          proj = undefined;
+        }
+        const expectedSchema = proj?.surface?.dynamicInput ?? mat.surface?.dynamicInput;
+        if (expectedSchema === undefined) continue;
+        const expectedSig = `${expectedSchema.name}|${expectedSchema.fields.map((f: { readonly name: string; readonly type: string }) => `${f.name}:${f.type}`).join(',')}`;
+        if (expectedSig !== pageFieldSig) {
+          schemaMismatch = true;
+          return;
+        }
+      }
+    });
+    if (!schemaMismatch) return undefined;
+    const error = makeKernelCompatError(
+      'the submitted Surface dynamic page matches the cooked MaterialProgramAbi layout',
+      'resource-descriptor-invalid',
+    );
+    emit({ kind: 'error', error });
+    return error;
+  };
+
+  const applyGeometryLaneForDraw = (
+    rawGeometryLane: string | undefined,
+  ): 'automatic' | 'direct' | undefined => {
+    const geometryLane: 'automatic' | 'direct' | undefined =
+      rawGeometryLane === 'direct' || rawGeometryLane === 'automatic' ? rawGeometryLane : undefined;
+    lastRequestedLane =
+      rawGeometryLane === 'direct'
+        ? 'direct'
+        : rawGeometryLane === 'gpu-driven'
+          ? 'gpu-driven'
+          : 'automatic';
+    host.setSceneVelocityGpuDriven(
+      rawGeometryLane === 'automatic' || rawGeometryLane === 'gpu-driven',
+    );
+    return geometryLane;
+  };
+
+  const emitGtaoCandidatePreparationFault = (): FrameReceipt => {
+    gtaoState.candidatePreparationFaultArmed = false;
+    const faultError = makeKernelCompatError(
+      'GTAO candidate preparation fault injected before graph promotion',
+      'graph-build-failed',
+      {
+        cause: {
+          code: 'gtao-candidate-preparation-fault-injected',
+          detail: { phase: 'post-allocation-before-promotion' },
+        },
+      },
+    );
+    emit({ kind: 'error', error: faultError });
+    frameId += 1;
+    const faultReceipt: FrameReceipt = Object.freeze({
+      frameId,
+      deviceGeneration,
+      graphGeneration,
+      presentation: 'pending' as const,
+      presentationPendingReason: 'graph-build-failed',
+      draws: 0,
+      completed: Promise.resolve(ok(undefined)),
+    }) as unknown as FrameReceipt;
+    lastPublishedReceipt = faultReceipt;
+    return faultReceipt;
+  };
+
+  const encodeNativeSparseUiFrame = (
+    ownedGpuDevice: NonNullable<typeof kernelRenderer.ownedGpuDevice>,
+    presentationTexture: NonNullable<
+      ReturnType<NonNullable<typeof kernelRenderer.getPresentationTexture>>
+    >,
+    width: number,
+    height: number,
+    wantsSparseUiDisplayReadback: boolean,
+    skipSceneForPendingUi: boolean,
+    renderTargetWorld: World | undefined,
+  ): RenderError | undefined => {
+    if (sparseUiCompositor === undefined) return undefined;
+    const nextFrameId = frameId + 1;
+    const rawEncoder = ownedGpuDevice.createCommandEncoder({
+      label: 'forgeax::sparse-ui-frame',
+    });
+    const encoded = sparseUiCompositor.encode(
+      nextFrameId,
+      rawEncoder,
+      presentationTexture,
+      skipSceneForPendingUi || renderTargetWorld === undefined,
+    );
+    if (encoded.kind === 'failed') {
+      const uiErrObj = makeKernelCompatError(encoded.detail, encoded.code);
+      emit({ kind: 'error', error: uiErrObj });
+      return uiErrObj;
+    }
+    if (wantsSparseUiDisplayReadback) {
+      const capture = encodeNativeTextureReadback(
+        ownedGpuDevice,
+        rawEncoder,
+        presentationTexture,
+        width,
+        height,
+        kernelRenderer.outputFormat,
+      );
+      sparseUiDisplayReadbacks.set(nextFrameId, capture);
+    }
+    if (skipSceneForPendingUi || renderTargetWorld === undefined) {
+      const fault = options.deviceFaults?.beforeSubmit?.();
+      if (fault !== undefined) {
+        const faultErr = makeKernelCompatError(
+          fault.hint ?? 'GPU UI submission rejected by deviceFaults.beforeSubmit',
+          fault.code ?? 'queue-submit-failed',
+        );
+        emit({ kind: 'error', error: faultErr });
+        return faultErr;
+      }
+    }
+    ownedGpuDevice.queue.submit([rawEncoder.finish()]);
+    return undefined;
+  };
+
+  const createFrameCompletionPromise = (
+    submittedDeviceGen: number,
+  ): Promise<Result<void, RenderError>> =>
+    new Promise<Result<void, RenderError>>((resolve) => {
+      let settled = false;
+      const finish = (result: Result<void, RenderError>): void => {
+        if (settled) return;
+        settled = true;
+        pendingSubmissionAbort.delete(onLoss);
+        targetRegistry.drainRetiringTemporalBytes();
+        resolve(result);
+      };
+      const onLoss = (error: RenderError): void => {
+        finish(err(error));
+      };
+      pendingSubmissionAbort.add(onLoss);
+      void createSubmissionCompletion(kernelRenderer.onSubmittedWorkDone).then((res) => {
+        if (state !== 'alive' || deviceGeneration !== submittedDeviceGen) {
+          finish(
+            err(
+              makeKernelCompatError(
+                'Device lost before frame submission completed',
+                'device-operation-failed',
+              ),
+            ),
+          );
+          return;
+        }
+        finish(res);
+      });
+    });
+
+  const recordClusterWorkObservation = (
+    renderTargetWorld: World | undefined,
+    receipt: FrameReceipt,
+    cameraEntityKey: number | undefined,
+  ): void => {
+    const isWebGl2Transport =
+      kernelRenderer.kernelDeviceCaps?.backendKind === 'wgpu-webgl2' ||
+      kernelRenderer.backendKind === 'wgpu-webgl2';
+    const { trace, nextLocalLightFingerprint, nextClusterTransportGen } =
+      buildClusterWorkObservationTrace({
+        renderTargetWorld,
+        receipt,
+        cameraEntityKey,
+        frameId,
+        graphGeneration,
+        isWebGl2Transport,
+        host,
+        lastLocalLightFingerprint,
+        lastClusterTransportGen,
+        lastGraphTargetCopy,
+      });
+    lastLocalLightFingerprint = nextLocalLightFingerprint;
+    lastClusterTransportGen = nextClusterTransportGen;
+    lastConformanceTrace = trace;
+    conformanceTraceByFrame.set(receipt.frameId, trace);
+    if (conformanceTraceByFrame.size > 32) {
+      const oldest = conformanceTraceByFrame.keys().next().value;
+      if (oldest !== undefined) conformanceTraceByFrame.delete(oldest);
+    }
+  };
+
+  const executeSparseUiAndWorldDraw = (params: {
+    readonly world: World | undefined;
+    readonly renderTargetWorld: World | undefined;
+    readonly width: number;
+    readonly height: number;
+    readonly prevWidth: number;
+    readonly prevHeight: number;
+    readonly prevGraphGeneration: number;
+    readonly resized: boolean;
+    readonly dt: number;
+    readonly worldElapsedSeconds: number;
+    readonly cameraEntityKey: number | undefined;
+    readonly ticketSet: ReceiptReadbackTicketSet | undefined;
+    readonly targetFrame: PreparedCompatTargetFrame;
+    readonly geometryLane: 'automatic' | 'direct' | undefined;
+  }): Result<SubmittedDisplayMapping | undefined, RenderError> => {
+    const ownedGpuDevice = kernelRenderer.ownedGpuDevice;
+    const presentationTexture =
+      sparseUiCompositor !== undefined ? kernelRenderer.getPresentationTexture?.() : undefined;
+    const useNativeSparseUi =
+      sparseUiCompositor !== undefined &&
+      ownedGpuDevice !== undefined &&
+      presentationTexture !== undefined &&
+      presentationTexture !== null;
+    const wantsSparseUiDisplayReadback =
+      useNativeSparseUi && params.ticketSet?.displayTicketId !== undefined;
+    if (wantsSparseUiDisplayReadback && params.ticketSet !== undefined) {
+      params.ticketSet.displayTicketId = undefined;
+    }
+    const skipSceneForPendingUi =
+      useNativeSparseUi && (uiScenePipelinePending || !worldHasCamera(params.world));
+    let mapping: SubmittedDisplayMapping | undefined;
+    if (params.renderTargetWorld !== undefined && !skipSceneForPendingUi) {
+      const execRes = executeRenderTargetWorldDraw({
+        renderTargetWorld: params.renderTargetWorld,
+        world: params.world,
+        width: params.width,
+        height: params.height,
+        prevWidth: params.prevWidth,
+        prevHeight: params.prevHeight,
+        prevGraphGeneration: params.prevGraphGeneration,
+        resized: params.resized,
+        dt: params.dt,
+        sampleTime: params.worldElapsedSeconds,
+        cameraEntityKey: params.cameraEntityKey,
+        ticketSet: params.ticketSet,
+        targetFrame: params.targetFrame,
+        geometryLane: params.geometryLane,
+      });
+      if (!execRes.ok) return execRes;
+      mapping = execRes.value;
+    }
+    if (useNativeSparseUi && ownedGpuDevice !== undefined && presentationTexture != null) {
+      const uiErr = encodeNativeSparseUiFrame(
+        ownedGpuDevice,
+        presentationTexture,
+        params.width,
+        params.height,
+        wantsSparseUiDisplayReadback,
+        skipSceneForPendingUi,
+        params.renderTargetWorld,
+      );
+      if (uiErr !== undefined) return err(uiErr);
+    }
+    return ok(mapping);
+  };
+
+  const finalizeDrawnReceipt = (
+    input: RenderFrameInput,
+    world: World | undefined,
+    renderTargetWorld: World | undefined,
+    domains: readonly CompatObservationDomain[] | undefined,
+    mapping: SubmittedDisplayMapping | undefined,
+    ticketSet: ReceiptReadbackTicketSet | undefined,
+    targetFrame: PreparedCompatTargetFrame,
+    publication: RenderPublicationMessage | undefined,
+    publishedFeatures: ReturnType<typeof preparePublishedFeaturesForDraw>,
+    cameraEntityKey: number | undefined,
+    width: number,
+    height: number,
+  ): FrameReceipt => {
+    frameId += 1;
+    const coldVolumePending = volumetricTracker.needsColdPreparation(world, deviceGeneration);
+    const completed = createFrameCompletionPromise(deviceGeneration);
+    const receipt = buildSubmittedFrameReceipt({
+      world,
+      domains,
+      mapping,
+      completed,
+      coldVolumePending,
+    });
+    if (activeHitFrameState !== undefined) {
+      const primaryState = activeHitFrameState;
+      activeHitFrameState = undefined;
+      viewportHitRequests.submit(
+        receipt,
+        primaryState,
+        world?.identity,
+        publicationReceiver?.lastAcceptedPacket()?.revision,
+        frameId,
+      );
+    } else {
+      viewportHitRequests.discardFrame();
+    }
+    if (clusterWorkObservationEnabled) {
+      recordClusterWorkObservation(renderTargetWorld, receipt, cameraEntityKey);
+    }
+    finalizeFrameSubmissionTracking(
+      world,
+      renderTargetWorld,
+      ticketSet,
+      targetFrame,
+      publication,
+      receipt,
+      completed,
+      width,
+      height,
+    );
+    notifyPublishedFeatureCallbacks(input, publishedFeatures, receipt);
+    emit(
+      Object.freeze({
+        kind: 'frame-submitted',
+        frameId: receipt.frameId,
+        deviceGeneration: receipt.deviceGeneration,
+        ...(receipt.graphGeneration === undefined
+          ? {}
+          : { graphGeneration: receipt.graphGeneration }),
+        receipt,
+      }),
+    );
+    return receipt;
   };
 
   const rendererAdapter = {
@@ -2679,87 +3110,17 @@ export async function createKernelCompatRenderer(
       lastObservationDomains = domains ?? [];
       const ticketSet = allocateReadbackTicketSet(domains, () => nextReadbackTicket++);
 
-      let mapping: BarrelDistortionMapping | undefined;
       const cameraEntityKey = (input.camera as { readonly entityKey?: number } | undefined)
         ?.entityKey;
-      if (world !== undefined && currentProfile.renderPath === 'deferred') {
-        const antialiasLabel = resolveCameraAntialiasLabel(world, cameraEntityKey);
-        if (antialiasLabel === 'msaa' || antialiasLabel === 'msaa-fxaa') {
-          const error = makeKernelCompatError(
-            `Deferred rendering does not support camera.antialias='${antialiasLabel}'`,
-            'device-operation-failed',
-            {
-              cause: {
-                code: 'resource-descriptor-invalid',
-                detail: { field: 'camera.antialias', actual: antialiasLabel },
-              },
-            },
-          );
-          emit({ kind: 'error', error });
-          return err(error);
-        }
-      }
+      const aaError = validateDeferredAntialiasForDraw(world, cameraEntityKey);
+      if (aaError !== undefined) return err(aaError);
+
       const renderTargetWorld = resolveRenderTargetWorld(world);
-      const dynInputFrame = host.getSurfaceDynamicInput();
-      if (dynInputFrame !== undefined && renderTargetWorld !== undefined) {
-        const pageSchema = dynInputFrame.page.schema;
-        const pageFieldSig = `${pageSchema.name}|${pageSchema.fields.map((f) => `${f.name}:${f.type}`).join(',')}`;
-        const worldAssets =
-          (renderTargetWorld as unknown as { readonly assets?: AssetRegistry }).assets ?? assets;
-        const mrQ = renderTargetWorld.query({ read: [MeshRenderer] });
-        if (mrQ.ok) {
-          let schemaMismatch = false;
-          mrQ.value.forEach((row) => {
-            if (schemaMismatch) return;
-            const mr = row.get(MeshRenderer);
-            const handles: readonly unknown[] = mr.materials ?? [];
-            for (const handle of handles) {
-              if (typeof handle !== 'number' || handle <= 0) continue;
-              const matRes = worldAssets.read(handle as never);
-              if (!matRes.ok) continue;
-              const matRaw = matRes.value as { readonly kind?: unknown } | undefined;
-              if (matRaw?.kind !== 'material') continue;
-              const mat = matRaw as MaterialAsset;
-              if (mat.surface?.model !== 'single-layer-medium') continue;
-              let proj: ReturnType<NonNullable<AssetRegistry['getMaterialProjectionForPayload']>>;
-              try {
-                proj = worldAssets.getMaterialProjectionForPayload?.(mat);
-              } catch {
-                proj = undefined;
-              }
-              const expectedSchema = proj?.surface?.dynamicInput ?? mat.surface?.dynamicInput;
-              if (expectedSchema === undefined) continue;
-              const expectedSig = `${expectedSchema.name}|${expectedSchema.fields.map((f: { readonly name: string; readonly type: string }) => `${f.name}:${f.type}`).join(',')}`;
-              if (expectedSig !== pageFieldSig) {
-                schemaMismatch = true;
-                return;
-              }
-            }
-          });
-          if (schemaMismatch) {
-            const error = makeKernelCompatError(
-              'the submitted Surface dynamic page matches the cooked MaterialProgramAbi layout',
-              'resource-descriptor-invalid',
-            );
-            emit({ kind: 'error', error });
-            return err(error);
-          }
-        }
-      }
+      const dynInputError = validateSurfaceDynamicInputForDraw(renderTargetWorld);
+      if (dynInputError !== undefined) return err(dynInputError);
+
       const rawGeometryLane = (input as unknown as { readonly geometryLane?: string }).geometryLane;
-      const geometryLane: 'automatic' | 'direct' | undefined =
-        rawGeometryLane === 'direct' || rawGeometryLane === 'automatic'
-          ? rawGeometryLane
-          : undefined;
-      lastRequestedLane =
-        rawGeometryLane === 'direct'
-          ? 'direct'
-          : rawGeometryLane === 'gpu-driven'
-            ? 'gpu-driven'
-            : 'automatic';
-      host.setSceneVelocityGpuDriven(
-        rawGeometryLane === 'automatic' || rawGeometryLane === 'gpu-driven',
-      );
+      const geometryLane = applyGeometryLaneForDraw(rawGeometryLane);
       const targetFrame = targetRegistry.prepareFrame(
         renderTargetWorld,
         width,
@@ -2768,295 +3129,43 @@ export async function createKernelCompatRenderer(
         frameId + 1,
       );
       if (gtaoState.candidatePreparationFaultArmed) {
-        gtaoState.candidatePreparationFaultArmed = false;
-        const faultError = makeKernelCompatError(
-          'GTAO candidate preparation fault injected before graph promotion',
-          'graph-build-failed',
-          {
-            cause: {
-              code: 'gtao-candidate-preparation-fault-injected',
-              detail: { phase: 'post-allocation-before-promotion' },
-            },
-          },
-        );
-        emit({ kind: 'error', error: faultError });
-        frameId += 1;
-        const faultReceipt: FrameReceipt = Object.freeze({
-          frameId,
-          deviceGeneration,
-          graphGeneration,
-          presentation: 'pending' as const,
-          presentationPendingReason: 'graph-build-failed',
-          draws: 0,
-          completed: Promise.resolve(ok(undefined)),
-        }) as unknown as FrameReceipt;
-        lastPublishedReceipt = faultReceipt;
-        return ok(faultReceipt);
-      }
-      const ownedGpuDevice = kernelRenderer.ownedGpuDevice;
-      const presentationTexture =
-        sparseUiCompositor !== undefined ? kernelRenderer.getPresentationTexture?.() : undefined;
-      const useNativeSparseUi =
-        sparseUiCompositor !== undefined &&
-        ownedGpuDevice !== undefined &&
-        presentationTexture !== undefined &&
-        presentationTexture !== null;
-      const wantsSparseUiDisplayReadback =
-        useNativeSparseUi && ticketSet?.displayTicketId !== undefined;
-      if (wantsSparseUiDisplayReadback && ticketSet !== undefined) {
-        ticketSet.displayTicketId = undefined;
-      }
-      const skipSceneForPendingUi =
-        useNativeSparseUi && (uiScenePipelinePending || !worldHasCamera(world));
-      if (renderTargetWorld !== undefined && !skipSceneForPendingUi) {
-        const execRes = executeRenderTargetWorldDraw({
-          renderTargetWorld,
-          world,
-          width,
-          height,
-          prevWidth,
-          prevHeight,
-          prevGraphGeneration,
-          resized,
-          dt,
-          sampleTime: worldElapsedSeconds,
-          cameraEntityKey,
-          ticketSet,
-          targetFrame,
-          geometryLane,
-        });
-        if (!execRes.ok) return execRes;
-        mapping = execRes.value;
-      }
-      if (
-        useNativeSparseUi &&
-        sparseUiCompositor !== undefined &&
-        ownedGpuDevice !== undefined &&
-        presentationTexture !== undefined &&
-        presentationTexture !== null
-      ) {
-        const nextFrameId = frameId + 1;
-        const rawEncoder = ownedGpuDevice.createCommandEncoder({
-          label: 'forgeax::sparse-ui-frame',
-        });
-        const encoded = sparseUiCompositor.encode(
-          nextFrameId,
-          rawEncoder,
-          presentationTexture,
-          skipSceneForPendingUi || renderTargetWorld === undefined,
-        );
-        if (encoded.kind === 'failed') {
-          const uiErrObj = makeKernelCompatError(encoded.detail, encoded.code);
-          emit({ kind: 'error', error: uiErrObj });
-          return err(uiErrObj);
-        }
-        if (wantsSparseUiDisplayReadback) {
-          const capture = encodeNativeTextureReadback(
-            ownedGpuDevice,
-            rawEncoder,
-            presentationTexture,
-            width,
-            height,
-            kernelRenderer.outputFormat,
-          );
-          sparseUiDisplayReadbacks.set(nextFrameId, capture);
-        }
-        if (skipSceneForPendingUi || renderTargetWorld === undefined) {
-          const fault = options.deviceFaults?.beforeSubmit?.();
-          if (fault !== undefined) {
-            const faultErr = makeKernelCompatError(
-              fault.hint ?? 'GPU UI submission rejected by deviceFaults.beforeSubmit',
-              fault.code ?? 'queue-submit-failed',
-            );
-            emit({ kind: 'error', error: faultErr });
-            return err(faultErr);
-          }
-        }
-        ownedGpuDevice.queue.submit([rawEncoder.finish()]);
+        return ok(emitGtaoCandidatePreparationFault());
       }
 
-      frameId += 1;
-      const coldVolumePending = volumetricTracker.needsColdPreparation(world, deviceGeneration);
-      const submittedDeviceGen = deviceGeneration;
-      const completed = new Promise<Result<void, RenderError>>((resolve) => {
-        let settled = false;
-        const finish = (result: Result<void, RenderError>): void => {
-          if (settled) return;
-          settled = true;
-          pendingSubmissionAbort.delete(onLoss);
-          targetRegistry.drainRetiringTemporalBytes();
-          resolve(result);
-        };
-        const onLoss = (error: RenderError): void => {
-          finish(err(error));
-        };
-        pendingSubmissionAbort.add(onLoss);
-        void createSubmissionCompletion(kernelRenderer.onSubmittedWorkDone).then((res) => {
-          if (state !== 'alive' || deviceGeneration !== submittedDeviceGen) {
-            finish(
-              err(
-                makeKernelCompatError(
-                  'Device lost before frame submission completed',
-                  'device-operation-failed',
-                ),
-              ),
-            );
-            return;
-          }
-          finish(res);
-        });
-      });
-      const receipt = buildSubmittedFrameReceipt({
-        world,
-        domains,
-        mapping,
-        completed,
-        coldVolumePending,
-      });
-      if (activeHitFrameState !== undefined) {
-        const primaryState = activeHitFrameState;
-        activeHitFrameState = undefined;
-        viewportHitRequests.submit(
-          receipt,
-          primaryState,
-          world?.identity,
-          publicationReceiver?.lastAcceptedPacket()?.revision,
-          frameId,
-        );
-      } else {
-        viewportHitRequests.discardFrame();
-      }
-      if (clusterWorkObservationEnabled) {
-        let localLightCount = 0;
-        const lightParts: string[] = [];
-        if (renderTargetWorld !== undefined) {
-          const pq = renderTargetWorld.query({ read: [PointLight], optional: [Transform] });
-          if (pq.ok) {
-            pq.value.forEach((row) => {
-              const p = row.get(PointLight);
-              const t = row.get(Transform);
-              if ((p.intensity ?? 0) <= 0 || (p.range ?? 0) <= 0) return;
-              localLightCount += 1;
-              lightParts.push(
-                `p:${t?.pos?.[0] ?? 0},${t?.pos?.[1] ?? 0},${t?.pos?.[2] ?? 0}:${p.intensity}:${p.range}:${p.color?.[0] ?? 1},${p.color?.[1] ?? 1},${p.color?.[2] ?? 1}`,
-              );
-            });
-          }
-          const sq = renderTargetWorld.query({ read: [SpotLight], optional: [Transform] });
-          if (sq.ok) {
-            sq.value.forEach((row) => {
-              const s = row.get(SpotLight);
-              const t = row.get(Transform);
-              if ((s.intensity ?? 0) <= 0 || (s.range ?? 0) <= 0) return;
-              localLightCount += 1;
-              lightParts.push(
-                `s:${t?.pos?.[0] ?? 0},${t?.pos?.[1] ?? 0},${t?.pos?.[2] ?? 0}:${s.intensity}:${s.range}`,
-              );
-            });
-          }
-        }
-        const lightFingerprint = `${localLightCount}|${lightParts.join(';')}`;
-        const changed = lightFingerprint !== lastLocalLightFingerprint;
-        const acceptedWriteBytes = changed && localLightCount > 0 ? localLightCount * 64 : 0;
-        if (changed) {
-          lastLocalLightFingerprint = lightFingerprint;
-          lastClusterTransportGen += 1;
-        }
-        const isWebGl2Transport =
-          kernelRenderer.kernelDeviceCaps?.backendKind === 'wgpu-webgl2' ||
-          kernelRenderer.backendKind === 'wgpu-webgl2';
-        const fallbackUpload = isWebGl2Transport ? host.getLastClusterFallbackUpload() : undefined;
-        const clusterTransportGen =
-          fallbackUpload !== undefined && fallbackUpload.generation > 0
-            ? fallbackUpload.generation
-            : Math.max(1, lastClusterTransportGen);
-        const clusterUsedRows =
-          fallbackUpload !== undefined
-            ? fallbackUpload.rows
-            : localLightCount > 0
-              ? Math.max(1, localLightCount)
-              : 0;
-        const clusterRowBytes =
-          fallbackUpload !== undefined
-            ? fallbackUpload.rowBytes
-            : isWebGl2Transport
-              ? 1024 * 16
-              : 0;
-        const effectiveWriteBytes =
-          fallbackUpload !== undefined ? fallbackUpload.writeBytes : acceptedWriteBytes;
-        const effectivePackedSlots =
-          fallbackUpload !== undefined
-            ? fallbackUpload.writeBytes > 0
-              ? localLightCount
-              : 0
-            : changed
-              ? localLightCount
-              : 0;
-        const trace = Object.freeze({
-          recordFrameNumber: Math.max(0, frameId - 1),
-          recordStatus: 'submitted',
-          observationFrameId: receipt.frameId,
-          deviceGeneration: receipt.deviceGeneration,
-          graphGeneration,
-          viewEntityKey: cameraEntityKey ?? 0,
-          clusterTransportGeneration: clusterTransportGen,
-          clusterWork: Object.freeze({
-            status: 'captured' as const,
-            frameNumber: Math.max(0, frameId - 1),
-            deviceGeneration: receipt.deviceGeneration,
-            graphGeneration,
-            viewEntityKey: cameraEntityKey ?? 0,
-            clusterTransportGeneration: clusterTransportGen,
-            ...(isWebGl2Transport ? { clusterUsedRows, clusterRowBytes } : {}),
-            transport: isWebGl2Transport ? ('cpu-texture' as const) : ('storage-buffer' as const),
-            scope: isWebGl2Transport
-              ? ('cluster-texture-host-regions' as const)
-              : ('light-data-buffer' as const),
-            invocations: 1,
-            packedLightSlots: effectivePackedSlots,
-            acceptedWriteBytes: effectiveWriteBytes,
-            writeSucceeded: true,
-          }),
-          receipt: Object.freeze({
-            publicReceiptFrameId: receipt.frameId,
-            deviceGeneration: receipt.deviceGeneration,
-            presentation: receipt.presentation,
-            completion: 'completed',
-          }),
-          ...(lastGraphTargetCopy === undefined ? {} : { graphTargetCopy: lastGraphTargetCopy }),
-        });
-        lastConformanceTrace = trace;
-        conformanceTraceByFrame.set(receipt.frameId, trace);
-        if (conformanceTraceByFrame.size > 32) {
-          const oldest = conformanceTraceByFrame.keys().next().value;
-          if (oldest !== undefined) conformanceTraceByFrame.delete(oldest);
-        }
-      }
-      finalizeFrameSubmissionTracking(
+      const drawRes = executeSparseUiAndWorldDraw({
         world,
         renderTargetWorld,
-        ticketSet,
-        targetFrame,
-        publication,
-        receipt,
-        completed,
         width,
         height,
-      );
-      notifyPublishedFeatureCallbacks(input, publishedFeatures, receipt);
+        prevWidth,
+        prevHeight,
+        prevGraphGeneration,
+        resized,
+        dt,
+        worldElapsedSeconds,
+        cameraEntityKey,
+        ticketSet,
+        targetFrame,
+        geometryLane,
+      });
+      if (!drawRes.ok) return drawRes;
 
-      emit(
-        Object.freeze({
-          kind: 'frame-submitted',
-          frameId: receipt.frameId,
-          deviceGeneration: receipt.deviceGeneration,
-          ...(receipt.graphGeneration === undefined
-            ? {}
-            : { graphGeneration: receipt.graphGeneration }),
-          receipt,
-        }),
+      return ok(
+        finalizeDrawnReceipt(
+          input,
+          world,
+          renderTargetWorld,
+          domains,
+          drawRes.value,
+          ticketSet,
+          targetFrame,
+          publication,
+          publishedFeatures,
+          cameraEntityKey,
+          width,
+          height,
+        ),
       );
-      return ok(receipt);
     },
     requestObservation(domains: readonly CompatObservationDomain[]) {
       if (state !== 'alive') {
@@ -3199,7 +3308,7 @@ export async function createKernelCompatRenderer(
           );
         }
         const timings = opts.include.includes('timings')
-          ? await observeTimingsForReceipt(receipt)
+          ? await timingRetention.observeForReceipt(receipt)
           : undefined;
         const draws = opts.include.includes('draws')
           ? ({ status: 'unavailable', reason: 'unsupported-lane', draws: [] } as const)
@@ -3299,11 +3408,10 @@ export async function createKernelCompatRenderer(
         currentProfile = nextProfile;
         applyStandardProfileOcclusion(host, currentProfile, occlusionState);
         applyStandardProfileGtao(host, currentProfile, gtaoState);
+        host.setQualityBudgets?.(currentProfile.quality);
         host.setGiConfig(currentProfile.gi);
         host.setRoughRefractionEnabled(currentProfile.roughRefraction === true);
-        host.setAtmosphereAerialQuality(
-          currentProfile.atmosphere?.aerialPerspectiveQuality === 'fast' ? 'fast' : 'rgb',
-        );
+        host.setAtmosphereAerialQuality(currentProfile.atmosphere?.aerialPerspectiveQuality);
       }
       return ok(undefined);
     },
@@ -3500,7 +3608,6 @@ export async function createKernelCompatRenderer(
         backendKind: kernelRenderer.backendKind,
         outputFormat: kernelRenderer.outputFormat,
         outputColorSpaceReport,
-        lastSubmittedMapping,
         deviceCaps: kernelRenderer.kernelDeviceCaps,
         deviceLimits: kernelRenderer.kernelDeviceCaps?.limits,
         viewportOutput,
@@ -3531,6 +3638,7 @@ export async function createKernelCompatRenderer(
         temporalSnapshot: temporalTracker.snapshot(),
         gtaoState,
         lastRequestedLane,
+        staleLossEvents,
       });
     },
     subscribe(listener: (event: Record<string, unknown>) => void) {
@@ -3569,7 +3677,7 @@ export async function createKernelCompatRenderer(
         const result = runCompatDisposeSteps([
           ['listeners.clear', () => listeners.clear()],
           ['receiptReadbackTickets.clear', () => clearAllObservationTicketState()],
-          ['retainedTimings.clear', () => clearRetainedTimings()],
+          ['retainedTimings.clear', () => timingRetention.clearAll()],
           [
             'externalTextures.dispose',
             () => {
@@ -3614,6 +3722,8 @@ export async function createKernelCompatRenderer(
               lastPublishedReceipt = undefined;
               committedPerFramePassNames = undefined;
               committedCameraViews = undefined;
+              activeRecoveryAbort?.abort();
+              activeRecoveryAbort = undefined;
               unsubscribeDeviceError?.();
               unsubscribeDeviceError = undefined;
               compatCaptureFeatureRegistered = false;
@@ -3811,8 +3921,12 @@ export async function createKernelCompatRenderer(
   const optionalDevice = getOptionalHostRhiDevice(host);
   return ok({
     renderer: rendererAdapter,
-    host,
-    kernelRenderer,
+    get host() {
+      return host;
+    },
+    get kernelRenderer() {
+      return kernelRenderer;
+    },
     ...(optionalDevice === undefined ? {} : { device: optionalDevice }),
     assets,
     initialization,

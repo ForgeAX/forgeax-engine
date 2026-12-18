@@ -20,7 +20,7 @@ use crate::text::DrawTextContext;
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
 use anyrender::{PaintScene, Scene};
 use blitz_dom::node::{
-    ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
+    ListItemLayout, ListItemLayoutPosition, NodeData, RasterImageData, TextInputData,
     TextNodeData,
 };
 use blitz_dom::{BaseDocument, ElementData, Node, NodeId, hoisted_child_position, local_name};
@@ -455,8 +455,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if !is_root_element && !is_anon && has_comp_hooks {
             if let Some(styles) = node.primary_styles() {
                 if styles.get_inherited_box().visibility == StyloVisibility::Visible
-                    && !(node.local_name() == "input"
-                        && node.attr(local_name!("type")) == Some("hidden"))
+                    && !node
+                        .element_data()
+                        .is_some_and(|el| el.normalized_input_type() == Some("hidden"))
                 {
                     let effects = styles.get_effects();
                     let opacity = effects.opacity;
@@ -912,6 +913,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     && e.canvas_data().is_none()
                     && e.text_input_data().is_none()
                     && e.checkbox_input_checked().is_none()
+                    && e.progress_state().is_none()
+                    && e.meter_state().is_none()
             })
             && !node
                 .children
@@ -1007,6 +1010,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             }
             if let Some(chk) = el.checkbox_input_checked() {
                 hw.mix(u64::from(chk));
+            }
+            if let Some(progress) = el.progress_state() {
+                match progress {
+                    blitz_dom::node::ProgressState::Indeterminate => hw.mix(0x5052_4F47_0000_0001),
+                    blitz_dom::node::ProgressState::Determinate(r) => {
+                        hw.mix(0x5052_4F47_0000_0002);
+                        hw.mix(r.to_bits());
+                    }
+                }
+            }
+            if let Some(meter) = el.meter_state() {
+                hw.mix(0x4D45_5445_5200_0000 | (meter.region as u64));
+                hw.mix(meter.ratio.to_bits());
             }
         }
         // Mix inline formatting context (`inline_layout_data`) owned directly by `node` (note:
@@ -1172,7 +1188,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // Hide inputs with type=hidden
         // Implemented here rather than using the style engine for performance reasons
-        if node.local_name() == "input" && node.attr(local_name!("type")) == Some("hidden") {
+        if node
+            .element_data()
+            .is_some_and(|el| el.normalized_input_type() == Some("hidden"))
+        {
             return;
         }
 
@@ -1947,14 +1966,17 @@ impl ElementCx<'_, '_> {
             };
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+            let layout_scale = f64::from(text_layout.layout.scale()).max(1e-6);
+            let layout_transform = transform * Affine::scale(self.scale / layout_scale);
 
-            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
+            // Render inline element backgrounds and borders (e.g. `<mark>`, `<span style="background: ...; padding: ...; border-radius: ...">`)
             // behind the text and selection highlight.
             crate::text::draw_inline_backgrounds(
                 scene,
                 text_layout.layout.lines(),
                 self.context.dom,
-                transform,
+                layout_transform,
+                layout_scale,
                 self.node.id,
             );
 
@@ -1963,7 +1985,7 @@ impl ElementCx<'_, '_> {
                 crate::text::draw_text_selection(
                     scene,
                     &text_layout.layout,
-                    transform,
+                    layout_transform,
                     sel_start,
                     sel_end,
                 );
@@ -1977,6 +1999,7 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 self.scale,
+                layout_scale,
                 self.node.id,
                 &mut draw_text_context,
             );
@@ -2097,13 +2120,15 @@ impl ElementCx<'_, '_> {
 
             // Render text
             if !is_empty {
+                let editor_layout = input_data.editor.try_layout().unwrap();
                 let mut draw_text_context = self.context.draw_text_context.borrow_mut();
                 crate::text::stroke_text(
                     scene,
-                    input_data.editor.try_layout().unwrap().lines(),
+                    editor_layout.lines(),
                     self.context.dom,
                     transform,
                     self.scale,
+                    f64::from(editor_layout.scale()),
                     self.node.id,
                     &mut draw_text_context,
                 );
@@ -2118,7 +2143,7 @@ impl ElementCx<'_, '_> {
                             let parley::PositionedLayoutItem::GlyphRun(glyphs) = item else { continue; };
                             let run = glyphs.run();
                             scene.draw_glyphs(
-                                run.font(), run.font_size(), true,
+                                run.font(), run.font_size(), crate::text::should_hint_glyphs(Vec2::ZERO),
                                 bytemuck::cast_slice(run.normalized_coords()), Vec2::ZERO,
                                 Fill::NonZero, &anyrender::Paint::from(Color::WHITE), 1.0,
                                 transform, None,
@@ -2135,47 +2160,15 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_marker(&self, scene: &mut impl PaintScene, pos: Point) {
+    fn draw_marker(&self, scene: &mut impl PaintScene, _pos: Point) {
         if let Some(ListItemLayout {
-            marker,
             position: ListItemLayoutPosition::Outside(layout),
+            ..
         }) = self.list_item
+            && let Some(rect) = self.node.outside_list_marker_rect()
         {
-            // Right align and pad the bullet when rendering outside
-            let x_padding = match marker {
-                Marker::Char(_) => 8.0,
-                Marker::String(_) => 0.0,
-            };
-            // Outside markers are placed outside the list item's border box
-            // (`pos` is the origin of its content box)
-            let item_layout = self.node.final_layout();
-            let x_offset = -(layout.full_width() / layout.scale()
-                + x_padding
-                + item_layout.padding.left
-                + item_layout.border.left);
-
-            // Align the marker with the baseline of the first line of text in the list item
-            let y_offset = if let Some((text_layout, first_text_line)) = &self
-                .element
-                .inline_layout_data
-                .as_ref()
-                .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?)))
-            {
-                (first_text_line.metrics().baseline
-                    - layout.lines().next().unwrap().metrics().baseline)
-                    / layout.scale()
-                    + text_layout.block_offset
-            } else {
-                0.0
-            };
-
-            let pos = Point {
-                x: pos.x + x_offset as f64,
-                y: pos.y + y_offset as f64,
-            };
-
             let transform =
-                self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+                self.transform * Affine::translate((rect.x0 * self.scale, rect.y0 * self.scale));
 
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             crate::text::stroke_text(
@@ -2184,6 +2177,7 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 self.scale,
+                f64::from(layout.scale()),
                 self.node.id,
                 &mut draw_text_context,
             );
@@ -2532,6 +2526,10 @@ mod backdrop_clip_tests {
         Fill {
             bounds: Rect,
         },
+        DrawBoxShadow {
+            translation: Vec2,
+            std_dev: f64,
+        },
     }
 
     #[derive(Default)]
@@ -2607,18 +2605,30 @@ mod backdrop_clip_tests {
         }
         fn draw_box_shadow(
             &mut self,
-            _transform: Affine,
+            transform: Affine,
             _rect: Rect,
             _brush: peniko::Color,
             _radius: f64,
-            _std_dev: f64,
+            std_dev: f64,
         ) {
+            self.ops.push(RecordedOp::DrawBoxShadow {
+                translation: transform.translation(),
+                std_dev,
+            });
         }
     }
 
     fn paint_styled_box(box_style: &str, child_style: Option<&str>) -> RecordingScene {
+        paint_styled_box_at_scale(box_style, child_style, 1.0)
+    }
+
+    fn paint_styled_box_at_scale(
+        box_style: &str,
+        child_style: Option<&str>,
+        scale: f64,
+    ) -> RecordingScene {
         let mut doc = BaseDocument::new(DocumentConfig {
-            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Dark)),
+            viewport: Some(Viewport::new(400, 300, scale as f32, ColorScheme::Dark)),
             ..Default::default()
         });
         doc.add_user_agent_stylesheet("html, body, div { display: block; }");
@@ -2642,7 +2652,7 @@ mod backdrop_clip_tests {
         doc.resolve(0.0);
 
         let mut scene = RecordingScene::default();
-        crate::paint_scene(&mut scene, &mut doc, 1.0, 400, 300, 0, 0);
+        crate::paint_scene(&mut scene, &mut doc, scale, 400, 300, 0, 0);
         scene
     }
 
@@ -2751,6 +2761,207 @@ mod backdrop_clip_tests {
             filter_clip.x0 < 0.0 && filter_clip.y0 < 0.0 && filter_clip.x1 > 80.0 && filter_clip.y1 > 80.0,
             "foreground blur clip must expand beyond border-box, got {:?}",
             filter_clip
+        );
+    }
+
+    #[test]
+    fn outset_box_shadow_scales_blur_and_converts_to_std_dev_at_hidpi() {
+        let scene = paint_styled_box_at_scale(
+            "width:80px;height:80px;background:#fff;box-shadow:4px 6px 10px 2px rgba(0,0,0,0.5);",
+            None,
+            2.0,
+        );
+        let (translation, std_dev) = scene
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                RecordedOp::DrawBoxShadow {
+                    translation,
+                    std_dev,
+                } => Some((*translation, *std_dev)),
+                _ => None,
+            })
+            .expect("expected outset DrawBoxShadow");
+        assert!((translation.x - 8.0).abs() < 1e-3);
+        assert!((translation.y - 12.0).abs() < 1e-3);
+        assert!((std_dev - 10.0).abs() < 1e-3, "expected blur(10) * scale(2) * 0.5 = 10.0, got {std_dev}");
+    }
+
+    #[test]
+    fn inset_box_shadow_scales_offsets_and_converts_blur_to_std_dev_at_hidpi() {
+        let scene = paint_styled_box_at_scale(
+            "width:80px;height:80px;background:#fff;box-shadow:inset 3px 5px 10px 0px rgba(0,0,0,0.5);",
+            None,
+            2.0,
+        );
+        let (translation, std_dev) = scene
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                RecordedOp::DrawBoxShadow {
+                    translation,
+                    std_dev,
+                } => Some((*translation, *std_dev)),
+                _ => None,
+            })
+            .expect("expected inset DrawBoxShadow");
+        assert!((translation.x - 6.0).abs() < 1e-3);
+        assert!((translation.y - 10.0).abs() < 1e-3);
+        assert!((std_dev - 10.0).abs() < 1e-3, "expected blur(10) * scale(2) * 0.5 = 10.0, got {std_dev}");
+    }
+
+    #[test]
+    fn inline_fragment_paints_ancestor_background_padding_border_and_radius() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        doc.add_user_agent_stylesheet("html, body, p { display: block; } mark, span { display: inline; }");
+        let root_id = doc.root_node().id;
+        let style_attr = |v: &str| Attribute {
+            name: qual_name!("style"),
+            value: v.to_string(),
+        };
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html", html), vec![]);
+        let body = m.create_element(qual_name!("body", html), vec![style_attr("margin:0")]);
+        let p = m.create_element(
+            qual_name!("p", html),
+            vec![style_attr("margin:0;padding:20px;font-size:16px;line-height:24px;")],
+        );
+        let mark = m.create_element(
+            qual_name!("mark", html),
+            vec![style_attr(
+                "background:#ffff00;padding:2px 6px;border:2px solid #cc0000;border-radius:6px;",
+            )],
+        );
+        let span = m.create_element(
+            qual_name!("span", html),
+            vec![style_attr("background:#00ff00;")],
+        );
+        let txt = m.create_text_node("hello");
+        m.append_children(span, &[txt]);
+        m.append_children(mark, &[span]);
+        m.append_children(p, &[mark]);
+        m.append_children(body, &[p]);
+        m.append_children(html, &[body]);
+        m.append_children(root_id, &[html]);
+        drop(m);
+        doc.resolve(0.0);
+
+        let mut scene = RecordingScene::default();
+        crate::paint_scene(&mut scene, &mut doc, 1.0, 400, 300, 0, 0);
+
+        // We should record at least the outer `<mark>` background + border fills and the inner `<span>` background fill.
+        let fills: Vec<Rect> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                RecordedOp::Fill { bounds } if bounds.width() > 10.0 && bounds.height() > 10.0 => {
+                    Some(*bounds)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            fills.len() >= 3,
+            "expected outer mark background, border, and inner span background fills, got {:?}",
+            fills
+        );
+        // Outer mark background includes 6px horizontal padding + 2px border on each side, so it must be wider than inner span.
+        let outer_w = fills[0].width();
+        let inner_w = fills.last().unwrap().width();
+        assert!(
+            outer_w > inner_w + 10.0,
+            "expected outer mark box ({outer_w}) to expand for padding+border beyond inner span ({inner_w})"
+        );
+    }
+
+    #[test]
+    fn progress_and_meter_paint_centered_half_height_tracks_and_fills() {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        });
+        doc.add_user_agent_stylesheet("html, body, progress, meter { display: block; }");
+        let root_id = doc.root_node().id;
+        let attr = |name: &str, v: &str| Attribute {
+            name: blitz_dom::QualName::new(
+                None,
+                blitz_dom::ns!(),
+                blitz_dom::LocalName::from(name),
+            ),
+            value: v.to_string(),
+        };
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html", html), vec![]);
+        let body = m.create_element(qual_name!("body", html), vec![attr("style", "margin:0")]);
+        let prog = m.create_element(
+            qual_name!("progress", html),
+            vec![
+                attr("value", "50"),
+                attr("max", "100"),
+                attr("style", "width:200px;height:16px;"),
+            ],
+        );
+        let meter = m.create_element(
+            qual_name!("meter", html),
+            vec![
+                attr("min", "0"),
+                attr("max", "100"),
+                attr("low", "30"),
+                attr("high", "75"),
+                attr("optimum", "90"),
+                attr("value", "75"),
+                attr("style", "width:200px;height:20px;"),
+            ],
+        );
+        m.append_children(body, &[prog, meter]);
+        m.append_children(html, &[body]);
+        m.append_children(root_id, &[html]);
+        drop(m);
+        doc.resolve(0.0);
+
+        let mut scene = RecordingScene::default();
+        crate::paint_scene(&mut scene, &mut doc, 1.0, 400, 300, 0, 0);
+
+        let fills: Vec<Rect> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                RecordedOp::Fill { bounds } => Some(*bounds),
+                _ => None,
+            })
+            .collect();
+        // Progress (200x16 -> track 200x8 centered at y=4..12, 50% fill 100x8)
+        assert!(
+            fills.iter().any(|r| (r.width() - 200.0).abs() < 0.5
+                && (r.height() - 8.0).abs() < 0.5
+                && (r.y0 - 4.0).abs() < 0.5),
+            "expected centered half-height progress track, got {:?}",
+            fills
+        );
+        assert!(
+            fills
+                .iter()
+                .any(|r| (r.width() - 100.0).abs() < 0.5 && (r.height() - 8.0).abs() < 0.5),
+            "expected 50% progress fill bar, got {:?}",
+            fills
+        );
+        // Meter (200x20 at y=16..36 -> track 200x10 centered at y=21..31, 75% fill 150x10)
+        assert!(
+            fills.iter().any(|r| (r.width() - 200.0).abs() < 0.5
+                && (r.height() - 10.0).abs() < 0.5
+                && (r.y0 - 21.0).abs() < 0.5),
+            "expected centered half-height meter track, got {:?}",
+            fills
+        );
+        assert!(
+            fills
+                .iter()
+                .any(|r| (r.width() - 150.0).abs() < 0.5 && (r.height() - 10.0).abs() < 0.5),
+            "expected 75% meter fill bar, got {:?}",
+            fills
         );
     }
 }

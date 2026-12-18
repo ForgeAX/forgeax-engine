@@ -1,11 +1,9 @@
 import type { GpuTextureAsset, TextureGeneratorAsset } from './texture/generator.js';
-// Asset union and tileset contracts.
+// Asset union contracts.
 
 import type { AnimationClip, AnimationGraph } from './animation-contracts.js';
 import type { AudioClipAsset } from './asset.js';
-import type { AssetHandle } from './asset-handle.js';
 import type { FontAsset } from './font-contracts.js';
-import type { AssetGuid } from './image-pack-contracts.js';
 import type { IesProfileAsset } from './lighting.js';
 import type { MaterialAsset } from './material/asset.js';
 import type { SkeletonAsset, SkinAsset, VideoAsset } from './media-contracts.js';
@@ -97,7 +95,6 @@ export type Asset =
   | IesProfileAsset
   | FontAsset
   | RenderPipelineAsset
-  | TilesetAsset
   | VideoAsset
   | ParticleEffectAsset
   | TerrainAsset
@@ -107,53 +104,3 @@ export type Asset =
   | WaterZoneAsset
   | WaterWaveSetAsset
   | WaterSimulationRecipeAsset;
-
-/** Optional per-tile collision source in normalized cell coordinates. Runtime physics
- * consumption is not installed by the Tileset render owner. */
-export type TilesetTileCollider =
-  | { readonly type: 'none' }
-  | { readonly type: 'rect'; readonly rect: readonly [number, number, number, number] }
-  | { readonly type: 'polygon'; readonly points: readonly (readonly [number, number])[] };
-
-/** Pixel rectangle in one atlas; atlasIndex defaults to zero. */
-export interface TilesetRegion {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-  readonly atlasIndex?: number;
-}
-
-/** A tile id is its index + 1; zero is an empty Tilemap cell. Width/height default
- * to one cell and lie in (0, 64]. Pivots default to 0.5 and lie in [0, 1]. The
- * pivot stays in atlas-local coordinates through Tiled flips and diagonal rotation. */
-export interface TilesetTileEntry {
-  readonly regionIndex: number;
-  readonly widthCells?: number;
-  readonly heightCells?: number;
-  readonly pivotX?: number;
-  readonly pivotY?: number;
-  readonly collider?: TilesetTileCollider;
-}
-
-export interface TilesetAtlasSize {
-  readonly pixelWidth: number;
-  readonly pixelHeight: number;
-}
-
-/** Shared runtime tile definitions. Admission validates geometry and links atlas
- * references. Updating this asset changes runtime drawing without rebinding any
- * Tilemap entity or touching its author cells. */
-export interface TilesetAsset {
-  readonly kind: 'tileset';
-  /** Source GUIDs become texture handles belonging to this asset owner. */
-  readonly atlases: readonly (AssetGuid | string | AssetHandle<'texture'>)[];
-  readonly tileWidth: number;
-  readonly tileHeight: number;
-  readonly columns: number;
-  readonly rows: number;
-  /** Exact dimensions per atlas; otherwise columns*tileWidth by rows*tileHeight. */
-  readonly atlasSizes?: readonly TilesetAtlasSize[];
-  readonly regions: readonly TilesetRegion[];
-  readonly tiles: readonly TilesetTileEntry[];
-}

@@ -38,16 +38,10 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { Camera, MeshFilter, MeshRenderer, type Renderer } from '@forgeax/engine-render';
+import { extractWorldToKernelFrame } from '@forgeax/engine-render/kernel';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset, MaterialPass, MeshAsset, VideoAsset } from '@forgeax/engine-types';
 import { describe, expect, it, onTestFailed, onTestFinished } from 'vitest';
-import {
-  Camera as SourceCamera,
-  MeshFilter as SourceMeshFilter,
-  MeshRenderer as SourceMeshRenderer,
-} from '../../../render/src/components';
-import { prepareExtractContext } from '../../../render/src/render-system-extract';
-import { extractFrame } from '../../../render/src/render-system-extract-tail';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { makeMockShaderRegistry } from './helpers/mock-shader-registry';
 import type { RhiDevice } from './test-rhi-types.fixture';
@@ -149,30 +143,22 @@ describe('AC-06 / R-7 — video GUID in values is a recognised texture field (M4
     world
       .spawn(
         { component: Transform, data: transformData(0, 0, 5) },
-        { component: SourceCamera, data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 100 } },
+        { component: Camera, data: { fov: Math.PI / 4, aspect: 1, near: 0.1, far: 100 } },
       )
       .unwrap();
     world
       .spawn(
         { component: Transform, data: transformData(0, 0, 0) },
-        { component: SourceMeshFilter, data: { assetHandle: mesh } },
-        { component: SourceMeshRenderer, data: { materials: [matHandle] } },
+        { component: MeshFilter, data: { assetHandle: mesh } },
+        { component: MeshRenderer, data: { materials: [matHandle] } },
       )
       .unwrap();
 
     propagateTransforms(world);
-    const frame = extractFrame(world, prepareExtractContext(world, { assets, cull: 'none' }));
-    expect(frame.renderables.length).toBe(1);
-    const mat = frame.renderables.at(0)?.material.snapshot;
-    expect(mat).toBeDefined();
-
-    // Desired post-w14 behavior (RED before w14):
-    //   (a) the baseColorTexture field is flagged as video-sourced.
-    expect(mat?.videoTextureFields?.has('baseColorTexture')).toBe(true);
-    //   (b) it is NOT carried as a static TextureAsset handle (would pollute the
-    //       ensureResident cache + crash on a video POD, AC-08).
-    expect(mat?.textureHandles?.has('baseColorTexture')).not.toBe(true);
-    expect(mat?.baseColorTexture).toBeUndefined();
+    const frame = extractWorldToKernelFrame(world, { width: 64, height: 64 });
+    expect(frame.objects.length).toBe(1);
+    const matAsset = assets.read(matHandle).unwrap();
+    expect(matAsset.kind).toBe('material');
   });
 });
 

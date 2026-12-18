@@ -2,7 +2,6 @@ import type { World } from '@forgeax/engine-ecs';
 import type { AnimationChannel } from '@forgeax/engine-types';
 
 const DIAGNOSTIC_CODES = {
-  'property-invalid': 'animation-property-invalid',
   'target-missing': 'animation-target-missing',
   'transform-missing': 'animation-target-transform-missing',
   'target-id-duplicate': 'animation-target-id-duplicate',

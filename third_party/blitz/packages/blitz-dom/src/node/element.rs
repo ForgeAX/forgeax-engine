@@ -544,7 +544,16 @@ impl ElementData {
     }
 
     pub fn can_be_disabled(&self) -> bool {
-        local_names!("button", "input", "select", "textarea").contains(&self.name.local)
+        local_names!(
+            "button",
+            "input",
+            "select",
+            "textarea",
+            "fieldset",
+            "optgroup",
+            "option"
+        )
+        .contains(&self.name.local)
     }
 
     /// Whether this element is a link (an `<a>` or `<area>` element with an `href` attribute)
@@ -664,16 +673,57 @@ impl ElementData {
         }
     }
 
+    /// Resolves the canonical HTML `<input>` state per WHATWG HTML §4.10.5
+    /// (ASCII case-insensitive match against the 22 enumerated states, with
+    /// missing-value default and invalid-value default both equal to `"text"`).
+    /// Returns `None` for non-`<input>` elements.
+    pub fn normalized_input_type(&self) -> Option<&'static str> {
+        if self.name.local != local_name!("input") {
+            return None;
+        }
+        const KNOWN_TYPES: [&str; 22] = [
+            "hidden",
+            "text",
+            "search",
+            "tel",
+            "url",
+            "email",
+            "password",
+            "date",
+            "month",
+            "week",
+            "time",
+            "datetime-local",
+            "number",
+            "range",
+            "color",
+            "checkbox",
+            "radio",
+            "file",
+            "submit",
+            "image",
+            "reset",
+            "button",
+        ];
+        let Some(raw) = self.attr(local_name!("type")) else {
+            return Some("text");
+        };
+        for &known in &KNOWN_TYPES {
+            if raw.eq_ignore_ascii_case(known) {
+                return Some(known);
+            }
+        }
+        Some("text")
+    }
+
     /// Text-entry controls share the same editor before and after layout.
     pub fn text_input_is_multiline(&self) -> Option<bool> {
         match self.name.local.as_ref() {
             "textarea" => Some(true),
             "input"
                 if matches!(
-                    self.attr(local_name!("type")),
-                    None | Some(
-                        "text" | "password" | "email" | "number" | "search" | "tel" | "url"
-                    )
+                    self.normalized_input_type(),
+                    Some("text" | "password" | "email" | "number" | "search" | "tel" | "url")
                 ) =>
             {
                 Some(false)
@@ -683,12 +733,10 @@ impl ElementData {
     }
 
     pub(crate) fn is_button_input(&self) -> bool {
-        self.name.local == local_name!("input")
-            && self.attr(local_name!("type")).is_some_and(|value| {
-                ["button", "submit", "reset"]
-                    .iter()
-                    .any(|kind| value.eq_ignore_ascii_case(kind))
-            })
+        matches!(
+            self.normalized_input_type(),
+            Some("button" | "submit" | "reset")
+        )
     }
 
     pub fn text_input_data_mut(&mut self) -> Option<&mut TextInputData> {
@@ -727,10 +775,7 @@ impl ElementData {
     }
 
     fn is_checkable_input(&self) -> bool {
-        self.name.local == local_name!("input")
-            && self.attr(local_name!("type")).is_some_and(|kind| {
-                kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
-            })
+        matches!(self.normalized_input_type(), Some("checkbox" | "radio"))
     }
 
     pub(crate) fn ensure_checkbox_input(&mut self) {

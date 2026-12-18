@@ -1,0 +1,23 @@
+
+  let trans_tex_r = __FX_TPL_0__.r;
+  let thick_tex_g = __FX_TPL_1__.g;
+  var transmission_factor = clamp(u_mat.physical1.w * trans_tex_r, 0.0, 1.0);
+  let thickness_val = max(u_mat.transmission0.x * thick_tex_g, 0.0);
+  let diff_trans_a = __FX_TPL_2__.a;
+  let diff_trans_col_tex = __FX_TPL_3__.rgb;
+  let diff_trans_factor = clamp(__FX_TPL_4__ * diff_trans_a, 0.0, 1.0);
+  let diff_trans_color = clamp(__FX_TPL_5__ * diff_trans_col_tex, vec3<f32>(0.0), vec3<f32>(1.0));
+  let scatter_mask_tex = __FX_TPL_6__.r;
+  var sss_scatter_weight = clamp(u_mat.subsurface.a * scatter_mask_tex, 0.0, 1.0);
+  var sss_color = clamp(__FX_TPL_7__, vec3<f32>(0.0), vec3<f32>(1.0));
+  var sss_opacity = clamp(__FX_TPL_8__ * scatter_mask_tex, 0.0, 1.0);
+  var thin_tint = clamp(__FX_TPL_9__, vec3<f32>(0.0), vec3<f32>(1.0));
+  var thin_coverage = clamp(__FX_TPL_10__, 0.0, 1.0);
+  let thin_coating = clamp(__FX_TPL_11__, 0.0, 1.0);
+  var eye_iris = vec4<f32>(geom_n, __FX_TPL_12__);
+  let eye_caustic_depth = __FX_TPL_13__;
+  var hair_tangent_ws = in.world_t.xyz;
+  let hair_backlit = __FX_TPL_14__;
+  let cloth_weight = __FX_TPL_15__;
+  let phong_shininess = __FX_TPL_16__;
+  let light_map_intensity = __FX_TPL_17__;

@@ -12,12 +12,9 @@ import type {
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { Instances } from '../../components/instances';
-import { MeshFilter } from '../../components/mesh-filter';
-import { MeshRenderer } from '../../components/mesh-renderer';
-import { Materials } from '../../materials';
-import { kernelObjectTint } from '../ecs-extract';
-import { EcsSceneSource } from '../ecs-scene-source';
+import { Instances, MeshFilter, MeshRenderer } from '../../components/index';
+import { Materials } from '../../index';
+import { EcsSceneSource, kernelObjectTint } from '../index';
 
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 

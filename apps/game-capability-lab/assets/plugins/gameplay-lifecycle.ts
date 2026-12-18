@@ -16,7 +16,8 @@ export function installGameplayLifecycle(ctx: GameplayLifecycleContext): void {
     queries: [] as const,
     after: [InputFrameStartScan, GameLookOrder, GamePickShootOrder],
     fn: () => {
-      if (ctx.readInput().action('reset').justPressed()) ctx.requestReset();
+      const input = ctx.readInput();
+      if (input.keyboard.justPressed('r') || input.keyboard.justPressed('R')) ctx.requestReset();
     },
   }));
 }

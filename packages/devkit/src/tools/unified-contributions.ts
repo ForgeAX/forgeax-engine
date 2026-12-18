@@ -127,7 +127,7 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
   'project.build': schema({
     ...root,
     ...props(string, 'base outDir'),
-    target: enumStr(['browser', 'wechat', 'tauri', 'native']),
+    target: enumStr(['browser', 'wechat', 'native']),
     player: described(
       boolean,
       'With --target native: build the OS-independent game directory for the ForgeaX Player.',
@@ -192,8 +192,8 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
       string,
       'output publisher version channel nodeDist v8HostBinary vcRuntime signThumbprint timestampUrl bundleId signIdentity notaryKeychainProfile icon',
     ),
-    ...props(boolean, 'prepareOnly compress json portable'),
-    format: enumStr(['web-zip', 'single-html', 'tauri', 'native']),
+    ...props(boolean, 'compress json portable'),
+    format: enumStr(['web-zip', 'single-html', 'native']),
     platform: enumStr(['windows', 'macos', 'linux', 'android', 'ios']),
     arch: enumStr(['x64', 'arm64']),
     signStore: enumStr(['user', 'machine']),
@@ -288,10 +288,6 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
     },
     ['kind', 'guid'],
   ),
-  'asset.atlas': schema(
-    { ...root, ...props(string, 'input name output'), maxAtlasSize: integer, json: boolean },
-    ['input', 'name'],
-  ),
   'preview.analyze': rootArtifactJson,
   'profile.capture': schema({
     ...root,
@@ -310,6 +306,7 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
   'dev.start': schema({
     ...root,
     ...props(boolean, 'headless rhiCapture'),
+    port: { type: 'integer', minimum: 1, maximum: 65535 },
     backend: captureBackend,
     workers: executionWorkersSchema,
     animation: animationPlaybackSchema,
@@ -337,7 +334,11 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
   'dev.camera.set': schema({
     ...readyLive,
     ...props(cameraVector, 'position target up'),
-    ...props({ type: 'object' }, 'lens exposure'),
+    lens: described(
+      { type: 'object' },
+      "Optional lens patch ({ projection?: 'perspective'|'orthographic', fov?: radians in (0, pi), aspect?, near?, far?, left?, right?, bottom?, top? }).",
+    ),
+    exposure: { type: 'object' },
   }),
   'dev.focus': schema({
     ...readyLive,
@@ -360,7 +361,7 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
       type: 'array',
       maxItems: 8,
       description:
-        'Fixed observation cameras, each {name?, position, target, up?, lens?} as for dev camera set; omit for the game camera.',
+        'Fixed observation cameras, each {name?, position, target, up?, lens?} as for dev camera set (lens.fov is vertical FOV in radians within (0, pi)); omit for the game camera.',
       items: { type: 'object' },
     },
     viewports: described(
@@ -969,45 +970,38 @@ export function createUnifiedCommandContributions(
       { example: { kind: 'scene', guid: '<scene guid from asset list --type scene>' } },
     ),
     command(
-      'asset.atlas',
-      'Build asset atlas',
-      'Builds a deterministic PNG atlas and sidecar through the Pack producer.',
-      async (args) => {
-        const input = typeof args.input === 'string' ? args.input : undefined;
-        const name = typeof args.name === 'string' ? args.name : undefined;
-        if (input === undefined || name === undefined)
-          return failCommand(
-            'tool-invalid-args',
-            '--input <glob> and --name <prefix>',
-            'Pass the image glob and output prefix, then retry.',
-            {},
-          );
-        const { runAtlasCommand } = await import('@forgeax/engine-pack/cli-asset');
-        const result = await runAtlasCommand(
-          {
-            input,
-            name,
-            ...(typeof args.output === 'string' ? { output: args.output } : {}),
-            ...(typeof args.maxAtlasSize === 'number' ? { maxAtlasSize: args.maxAtlasSize } : {}),
-          },
-          projectRoot,
-        );
-        return result.ok ? completeCommand({ root: projectRoot, ...result.value }) : result;
-      },
-      'build',
-      {
-        capabilities: ['asset-atlas-producer'],
-        errors: ['atlas-empty-input', 'atlas-size-exceeded', 'atlas-region-mismatch'],
-        example: { input: 'assets/frames/*.png', name: 'walk', output: 'dist/assets' },
-      },
-    ),
-    command(
       'preview.analyze',
       'Analyze preview artifacts',
       'Validates artifact identity and required evidence without starting a browser.',
       (args) => runOfflinePreviewAnalysis(projectRoot, args),
     ),
     ...discoverRhiDebugOperations().map(rhi),
+    command(
+      'rhi.tsr',
+      'TSR motion & pixel provenance',
+      'Headless 4-step TSR diagnostic query: run summary without coordinates or View, surface-reprojected pixel trace, final-blend weight attribution (measured/derived/missing), and same-data diagnostic visualization.',
+      async (args) => {
+        const { runCliTsrCommand } = await import('../rhi-debug/tsr-cli.js');
+        const resolvedRoot = typeof args.root === 'string' ? args.root : projectRoot;
+        return (await runCliTsrCommand(resolvedRoot, args as never)) as CommandValue;
+      },
+      'host',
+      {
+        schema: schema({
+          ...root,
+          run: string,
+          artifact: string,
+          view: string,
+          frame: { ...integer, minimum: 0 },
+          x: { ...integer, minimum: 0 },
+          y: { ...integer, minimum: 0 },
+          patch: { ...integer, minimum: 0, maximum: 4 },
+          track: { ...integer, minimum: 0, maximum: 16 },
+          visualizeDir: string,
+          json: boolean,
+        }),
+      },
+    ),
     ...PROFILE_COMMANDS.map(([operation, summary]) =>
       command(
         `profile.${operation}`,
@@ -1039,6 +1033,7 @@ export function createUnifiedCommandContributions(
           ...(typeof args.headless === 'boolean' ? { headless: args.headless } : {}),
           ...liveExecutionOptions(args),
           ...(typeof args.rhiCapture === 'boolean' ? { rhiCapture: args.rhiCapture } : {}),
+          ...(typeof args.port === 'number' ? { port: args.port } : {}),
         })) as CommandValue,
       'host',
     ),
@@ -1099,6 +1094,9 @@ export function createUnifiedCommandContributions(
           ...(typeof args.runtimeArtifact === 'string'
             ? { runtimeArtifactPath: resolve(selectedRoot, args.runtimeArtifact) }
             : {}),
+          ...(typeof args.gameBundleDir === 'string'
+            ? { gameBundleDir: resolve(selectedRoot, args.gameBundleDir) }
+            : {}),
         });
       },
       'host',
@@ -1112,6 +1110,7 @@ export function createUnifiedCommandContributions(
             appName: string,
             version: string,
             runtimeArtifact: string,
+            gameBundleDir: string,
             json: boolean,
           },
           ['platform', 'output', 'bundleId', 'appName'],

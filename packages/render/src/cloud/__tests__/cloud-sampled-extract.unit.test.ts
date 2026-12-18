@@ -1,10 +1,16 @@
-import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { AssetRegistry, gpuTextureContribution } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
-import { AssetError, err, ok, type TextureAsset } from '@forgeax/engine-types';
+import {
+  AssetError,
+  err,
+  type GpuTextureAsset,
+  ok,
+  type TextureAsset,
+} from '@forgeax/engine-types';
 import { afterEach, expect, it, vi } from 'vitest';
-import { DirectionalLight } from '../../components/directional-light';
+import { DirectionalLight } from '../../components/index';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
-import { worldRenderResources } from '../../publication/resource-scope';
+import { worldRenderResources } from '../../resource-scope';
 import { cloudMaterialInstanceKind, cloudMaterialKind } from '../authoring/assets';
 import { cloudIdentity } from '../authoring/identity';
 import {
@@ -261,6 +267,63 @@ it('fails closed when the bound instance has not finished loading', () => {
   }
 });
 
+it('accepts GpuTextureAsset and mixed TextureAsset + GpuTextureAsset bindings', () => {
+  const f = fixture();
+  try {
+    f.assets.installDecoder(gpuTextureContribution.kind, {
+      decode: async ({ envelope }) => ok(envelope.payload as GpuTextureAsset),
+      prepare: (value) => ok(value),
+    });
+    const gpu2dGuid = textureGuid(50);
+    const gpu3dGuid = textureGuid(51);
+    const gpu2dHandle = f.assets
+      .create(gpuTextureContribution.kind, {
+        kind: 'gpu-texture',
+        shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        source: { kind: 'generated', generator: textureGuid(90), output: 'layout' },
+      })
+      .unwrap();
+    const gpu3dHandle = f.assets
+      .create(gpuTextureContribution.kind, {
+        kind: 'gpu-texture',
+        shape: { viewDimension: '3d', extent: { width: 2, height: 2, depth: 2 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        source: { kind: 'generated', generator: textureGuid(90), output: 'body' },
+      })
+      .unwrap();
+    const prevLookup = vi.mocked(f.scope.handleForGuid).getMockImplementation();
+    vi.spyOn(f.scope, 'handleForGuid').mockImplementation((guid) => {
+      if (guid === textureGuid(0)) return gpu2dHandle;
+      if (guid === textureGuid(3)) return gpu3dHandle;
+      if (guid === gpu2dGuid) return gpu2dHandle;
+      if (guid === gpu3dGuid) return gpu3dHandle;
+      return prevLookup?.(guid);
+    });
+    const layer = f.extract().unwrap();
+    if (layer?.status !== 'sampled') throw new Error('Expected sampled cloud');
+    expect(layer.textures).toHaveLength(CLOUD_REFERENCE_TEXTURE_ROLES.length);
+    expect(layer.textures[0]).toMatchObject({
+      role: 'layoutPattern',
+      handle: gpu2dHandle,
+      dimension: '2d',
+    });
+    expect(layer.textures[3]).toMatchObject({
+      role: 'bodyNoise',
+      handle: gpu3dHandle,
+      dimension: '3d',
+    });
+    // Remaining roles continue to use ordinary TextureAsset handles in the same layer.
+    expect(layer.textures[1]?.handle).not.toBe(gpu2dHandle);
+  } finally {
+    f.assets.dispose();
+  }
+});
+
 it('fails closed when the selected texture publication has no ready revision', () => {
   const f = fixture({ layoutPattern: textureGuid(4) });
   const revision = f.scope.assetRevision.bind(f.scope);
@@ -272,6 +335,25 @@ it('fails closed when the selected texture publication has no ready revision', (
     expect(f.extract()).toMatchObject({
       ok: false,
       error: { detail: { field: 'layoutPattern' } },
+    });
+  } finally {
+    f.assets.dispose();
+  }
+});
+
+it.each([
+  [{ multiScatteringOctaves: 3 }, 'multiScatteringOctaves'],
+  [{ phaseG: 1 }, 'phaseG'],
+  [{ phaseBlend: 1.5 }, 'phaseBlend'],
+  [{ shadowSamples: 0 }, 'shadowSamples'],
+  [{ shadowDistanceMeters: -1 }, 'shadowDistanceMeters'],
+  [{ atmosphereTransmittanceMode: 2 }, 'atmosphereTransmittanceMode'],
+])('reports the exact failing lighting field for %j', (component, expectedField) => {
+  const f = fixture({}, component);
+  try {
+    expect(f.extract()).toMatchObject({
+      ok: false,
+      error: { detail: { field: expectedField } },
     });
   } finally {
     f.assets.dispose();

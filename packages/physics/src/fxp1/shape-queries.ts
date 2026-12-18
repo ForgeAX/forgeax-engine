@@ -29,7 +29,7 @@ import { encodeShapePayload } from './wire-codec.js';
 const FXQR_PAYLOAD = 24;
 
 export interface ShapeQueryHost {
-  readonly dim: 2 | 3;
+  readonly dim: 3;
   readonly queryEncoder: Fxp1StreamEncoder;
   execQueryStream(bytes: Uint8Array): FxqrResponseReader;
 }
@@ -43,7 +43,7 @@ export type ShapeOperand =
       readonly rot: Fxp1Quat;
     };
 
-function writeOperand(enc: Fxp1StreamEncoder, op: ShapeOperand, dim: 2 | 3): void {
+function writeOperand(enc: Fxp1StreamEncoder, op: ShapeOperand, dim: 3): void {
   if (op.kind === 'collider') {
     enc.putU32(0);
     enc.putU32(op.handle >>> 0);

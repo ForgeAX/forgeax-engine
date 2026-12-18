@@ -1,5 +1,5 @@
 import { type AssetDecoder, type AssetDecoderInput, ok } from '@forgeax/engine-types';
-import { createUiLoader, type UiAsset, uiAssetContribution } from '@forgeax/engine-ui';
+import { createUiLoader, type UiAsset, uiAssetContribution } from '@forgeax/engine-ui/decoder';
 import { describe, expect, it } from 'vitest';
 import { defineAssetKind } from '../asset-kind';
 import { DecoderRegistry } from '../internal/decoder-registry';

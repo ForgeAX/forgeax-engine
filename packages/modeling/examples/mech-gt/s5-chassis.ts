@@ -1,5 +1,6 @@
-import { type Model, model, path, type Point2, type RecipePart, recipes, sel, type Tuple3 } from '@forgeax/engine-modeling';
+import { type Model, model, path, type Point2, sel, type Tuple3 } from '@forgeax/engine-modeling';
 import type { SessionFactory } from '../case/record.ts';
+import { localBallBearing, localCoilSpring, localGear, localHydraulicCylinder } from '../local-hardware.ts';
 import { CAR, fit, fitX, FRONT_TIRE_DIAMETER, REAR_TIRE_DIAMETER } from './proportions.ts';
 import { carFormJoints } from './pose.ts';
 import { buildS3Car, buildS3Mech } from './s3-rough.ts';
@@ -54,11 +55,6 @@ const DAMPER_X = fitX(0.45);
 const SPREAD = 0.18;
 const ARMS = { front: { upper: 0.2, lower: -0.13 }, rear: { upper: 0.02, lower: -0.15 } } as const;
 
-function part(r: ReturnType<typeof recipes.gear>): RecipePart {
-  if (!r.ok) throw r.error;
-  return r.value;
-}
-
 function circle(radius: number, n: number): Point2[] {
   return Array.from({ length: n }, (_, k) => [radius * Math.cos((k * 2 * Math.PI) / n), radius * Math.sin((k * 2 * Math.PI) / n)] as Point2);
 }
@@ -90,7 +86,7 @@ function corner(session: SessionFactory, c: Corner): Model {
   const { upper, lower } = ARMS[c.axle];
   for (const [arm, dy, radius] of [['upper', upper, 0.012], ['lower', lower, 0.015]] as const) {
     for (const [leg, dz] of [['front', SPREAD], ['rear', -SPREAD]] as const) {
-      const bearing = part(recipes.ballBearing({ bore: 0.02, outer: 0.05, width: 0.018, segments: 24, balls: 6, name: `${n}-${arm}-${leg}-pivot` }));
+      const bearing = localBallBearing({ bore: 0.02, outer: 0.05, width: 0.018, segments: 24, balls: 6, name: `${n}-${arm}-${leg}-pivot` });
       k.append(bearing.model, { tag: wishbones });
       k.rotate(sel.tag(`${n}-${arm}-${leg}-pivot`), 'x', 90);
       k.translate(sel.tag(`${n}-${arm}-${leg}-pivot`), [s * PIVOT_X, c.r + dy, c.z + dz]);
@@ -104,8 +100,8 @@ function corner(session: SessionFactory, c: Corner): Model {
   alongX(k, s * (inner - 0.0575), s * (inner - 0.0075), c.r, c.z, 0.08, { label: `${n}-hub`, tag: `${c.axle}-wheel-${c.side}`, material: 'hub' });
   // Coil-over: a recipe damper with a recipe spring around it, standing on the line above the
   // halfshaft at the front, lying along the car below it at the rear.
-  const damper = part(recipes.hydraulicCylinder({ bore: 0.025, rod: 0.012, stroke: c.axle === 'front' ? 0.025 : 0.08, extension: 0.6, name: `${n}-damper` }));
-  const spring = part(recipes.coilSpring({ radius: 0.036, wire: 0.004, pitch: 0.022, turns: 3, name: `${n}-spring` }));
+  const damper = localHydraulicCylinder({ bore: 0.025, rod: 0.012, stroke: c.axle === 'front' ? 0.025 : 0.08, extension: 0.6, name: `${n}-damper` });
+  const spring = localCoilSpring({ radius: 0.036, wire: 0.004, pitch: 0.022, turns: 3, name: `${n}-spring` });
   k.append(damper.model, { tag: damperTag });
   k.append(spring.model, { tag: damperTag });
   if (c.axle === 'front') {
@@ -242,8 +238,8 @@ function internals(m: Model, session: SessionFactory): void {
   box.uv.project({ mode: 'box', scale: 0.5 });
   box.difference(sel.createdBy('gearbox-cavity-tool'), { label: 'gearbox-cavity', material: 'engine' });
   box.tag(sel.createdBy('gearbox-cavity'), 'gearbox');
-  const big = part(recipes.gear({ module: 0.004, teeth: 30, width: 0.03, bore: 0.02, name: 'gear-drive' }));
-  const small = part(recipes.gear({ module: 0.004, teeth: 20, width: 0.03, bore: 0.016, name: 'gear-driven' }));
+  const big = localGear({ module: 0.004, teeth: 30, width: 0.03, bore: 0.02, name: 'gear-drive' });
+  const small = localGear({ module: 0.004, teeth: 20, width: 0.03, bore: 0.016, name: 'gear-driven' });
   const distance = (big.dimensions.pitchRadius as number) + (small.dimensions.pitchRadius as number) + 0.0015;
   for (const [g, z] of [[big, center[2] + 0.06], [small, center[2] + 0.06 - distance]] as const) {
     const name = g === big ? 'gear-drive' : 'gear-driven';

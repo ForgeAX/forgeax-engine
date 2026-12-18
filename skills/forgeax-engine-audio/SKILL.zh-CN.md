@@ -120,4 +120,4 @@ app.start().unwrap();
 
 保存有界 `MusicScore`，包含 BPM、拍号、循环拍数和普通缓冲片段 GUID。通过公开 `loadMusicScore` 解析，再在 Host 音频工厂调用 `consumer.prepareMusic(requestId, preparedScore)`。每次重建为全新 consumer 准备。玩法通过 `AudioBackend.music` 在拍或小节边界发送完整 stem 增益向量，并消费 `AudioState.music.receipts`；scheduled 回执表示原生准入，applied 回执观察共同 Context 目标。Worker 命令只携带 POD 控制，不能准备编码字节或原生缓冲。
 
-后续 mix、cancel、pause、resume、tempo 控制使用返回的 epoch。迟到请求显式拒绝或移至下一边界。速度变化保留节拍相位并改变音高；不支持流式 stem 和时间拉伸。边界、目标回执、生命周期及普通公开示例见 [Audio 音乐契约](../../packages/audio/README.md#quantized-layered-music)和 [Host 传输契约](../../packages/audio/src/webaudio/README.md#native-musical-transport)。不要创建第二个 Context、时钟或逐 stem 游戏定时器。
+后续 mix、cancel、pause、resume、tempo 控制使用返回的 epoch。迟到请求显式拒绝或移至下一边界。速度变化保留节拍相位并改变音高；不支持流式 stem 和时间拉伸。边界、生命周期及普通公开示例见 [Audio 调度契约](../../packages/audio/README.md#audio-clock-scheduling-and-bus-updates)和 [Host 总线契约](../../packages/audio/src/webaudio/README.md#direct-bus-parameters-and-context-lifetime)。不要创建第二个 Context、时钟或逐 stem 游戏定时器。

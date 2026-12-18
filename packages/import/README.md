@@ -1072,8 +1072,8 @@ ordinary Pack build; source closure/parameters govern input freshness, while the
 asset digest includes transformed geometry, settings and cooker version.
 
 The pinned MIT Recast 0.43.1 implementation and its 338,824-byte WASM payload
-remain on this production route. Player queries use the
-[Navigation contract](../navigation/README.md#static-navigation-assets-and-physical-characters).
+remain on this production route. Runtime queries consume the decoded asset via
+[Geometry](../geometry/README.md) (`@forgeax/engine/geometry/navmesh`).
 
 ## Streamed audio import
 

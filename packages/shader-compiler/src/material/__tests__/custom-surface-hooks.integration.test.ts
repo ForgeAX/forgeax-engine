@@ -147,6 +147,114 @@ describe('Surface finish_surface and deform_vertex', () => {
     expect(JSON.stringify(cooked.ok ? '' : cooked.error)).toContain('deform_vertex signature');
   });
 
+  it('evaluates time-dependent deform_vertex at viewPreviousFrameTime on motion entries, skips shadow, and skips static deform_vertex', async () => {
+    // 1. Time-dependent deform_vertex evaluates previous position in forward/deferred but not shadow-caster.
+    const fwd = await cook(surface(sway), 'forward', { capability: 'storage-buffer-minimum' });
+    expect(fwd.ok, fwd.ok ? '' : fwd.error.message.slice(0, 600)).toBe(true);
+    const fwdWgsl = fwd.unwrap().passes[0]?.compile.wgsl ?? '';
+    expect(fwdWgsl).toMatch(/viewPreviousFrameTime\w*\(/);
+
+    const shadow = await cook(surface(sway), 'shadow-caster', {
+      capability: 'storage-buffer-minimum',
+    });
+    expect(shadow.ok, shadow.ok ? '' : shadow.error.message.slice(0, 600)).toBe(true);
+    expect(shadow.unwrap().passes[0]?.compile.wgsl ?? '').not.toMatch(/viewPreviousFrameTime\w*\(/);
+
+    // 2. Static deform_vertex (even when evaluate_surface uses frameTime) skips previous evaluation.
+    const staticDeformWithFragmentTime = `
+#define_import_path finish_test::surface
+#import forgeax_material::surface_v1::{SurfaceInput, SurfaceData, SurfaceVertexInput, SurfaceVertex, surfaceVertex}
+#import forgeax_material::parameters::{material}
+fn deform_vertex(input: SurfaceVertexInput) -> SurfaceVertex {
+  var vertex = surfaceVertex(input);
+  vertex.positionOS.x += material.rim;
+  return vertex;
+}
+fn evaluate_surface(input: SurfaceInput) -> SurfaceData {
+  return SurfaceData(vec3<f32>(0.3), input.vertexNormalWS, 0.0, 0.7,
+    vec3<f32>(sin(input.frameTime) * 0.1), 1.0, 1.0, 0.0, 0.0);
+}`;
+    const staticCooked = await cook(staticDeformWithFragmentTime, 'forward', {
+      capability: 'storage-buffer-minimum',
+    });
+    expect(staticCooked.ok, staticCooked.ok ? '' : staticCooked.error.message.slice(0, 600)).toBe(
+      true,
+    );
+    expect(staticCooked.unwrap().passes[0]?.compile.wgsl ?? '').not.toMatch(
+      /viewPreviousFrameTime\w*\(/,
+    );
+  });
+
+  it.each([
+    { pass: 'forward', geometry: 'rigid' },
+    { pass: 'forward', geometry: 'skinned' },
+    { pass: 'deferred', geometry: 'rigid' },
+    { pass: 'shadow-caster', geometry: 'rigid' },
+  ] as const)('wires stateful deform_vertex_previous on $geometry $pass (skipped in shadow)', async ({
+    pass,
+    geometry,
+  }) => {
+    const stateful = `
+fn deform_vertex(input: SurfaceVertexInput) -> SurfaceVertex {
+  var vertex = surfaceVertex(input);
+  vertex.positionOS.x += material.rim;
+  return vertex;
+}
+fn deform_vertex_previous(input: SurfaceVertexInput) -> vec3<f32> {
+  return input.positionOS + vec3<f32>(material.prevRim, 0.0, 0.0);
+}`;
+    const cooked = await cook(
+      surface(stateful),
+      pass,
+      {
+        capability: 'storage-buffer-minimum',
+        ...(geometry === 'skinned' ? { geometry } : {}),
+      },
+      {
+        parameters: standardSurfaceParameters([
+          { name: 'rim', type: 'f32' },
+          { name: 'prevRim', type: 'f32' },
+        ]),
+        values: { rim: 0.5, prevRim: 0.25 },
+      },
+    );
+    expect(cooked.ok, cooked.ok ? '' : cooked.error.message.slice(0, 600)).toBe(true);
+    const wgsl = cooked.unwrap().passes[0]?.compile.wgsl ?? '';
+    const calls = wgsl.match(/\bdeform_vertex_previous\(/g) ?? [];
+    if (pass === 'shadow-caster') {
+      // Declaration may be stripped or present, but no vertex entry calls it in shadow-caster.
+      expect(calls.length).toBeLessThanOrEqual(1);
+      expect(wgsl).not.toMatch(/viewPreviousFrameTime\w*\(/);
+    } else {
+      expect(calls.length).toBeGreaterThan(1);
+      expect(wgsl).toMatch(/viewPreviousFrameTime\w*\(/);
+    }
+  });
+
+  it('rejects deform_vertex_previous without deform_vertex or with wrong signature', async () => {
+    const withoutDeform = await cook(
+      surface(
+        'fn deform_vertex_previous(input: SurfaceVertexInput) -> vec3<f32> { return input.positionOS; }',
+      ),
+      'forward',
+    );
+    expect(withoutDeform.ok).toBe(false);
+    expect(JSON.stringify(withoutDeform.ok ? '' : withoutDeform.error)).toContain(
+      'deform_vertex_previous without deform_vertex',
+    );
+
+    const badSig = await cook(
+      surface(
+        `${sway}\nfn deform_vertex_previous(input: SurfaceVertexInput) -> SurfaceVertex { return surfaceVertex(input); }`,
+      ),
+      'forward',
+    );
+    expect(badSig.ok).toBe(false);
+    expect(JSON.stringify(badSig.ok ? '' : badSig.error)).toContain(
+      'deform_vertex_previous signature',
+    );
+  });
+
   it('is rejected in a deferred pass and with another signature', async () => {
     const deferred = await cook(surface(clampAndRim), 'deferred', {
       capability: 'storage-buffer-minimum',

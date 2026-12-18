@@ -1,44 +1,58 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { createWorldContext, World } from '@forgeax/engine-ecs';
-import {
-  createAuthorityCoordinator,
-  createMemoryEndpointPair,
-  createReplicaCoordinator,
-  type NetSession,
-  NetSessionResource,
-  netPlugin,
-} from '@forgeax/engine-net';
+import { World } from '@forgeax/engine-ecs';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it } from 'vitest';
-import { gridToWorldPosition, registerReplicaDerivation, snakeGlide } from '../client';
+import { gridToWorldPosition, registerSnakePresentation } from '../client';
 import clientSource from '../client.ts?raw';
 import { createServerWorld } from '../server';
 import serverSource from '../server.ts?raw';
 import { encodeCommand } from '../shared/commands';
-import { GridPosition, Networked, Snake, SnakeSegment, snakeProfile } from '../shared/components';
+import { encodeSnakePacket, type SnakeWorldState } from '../shared/protocol';
 import { SNAKE_MOVE_INTERVAL_SECONDS } from '../shared/rules';
+import { SnakeClientSession } from '../shared/session';
+import {
+  createMemorySocketPair,
+  type SnakeServerEvent,
+  type SnakeServerTransport,
+} from '../shared/transport';
 
 const disposals: (() => Promise<void>)[] = [];
 afterEach(async () => {
   for (const dispose of disposals.splice(0).reverse()) await dispose();
 });
 
-describe('Snake replica write contract', () => {
-  it('uses NetSession snapshots and SessionId rather than transport identity for consumers', () => {
+function singlePeerTransport(
+  hostSocket: ReturnType<typeof createMemorySocketPair>[0],
+): SnakeServerTransport {
+  return {
+    poll: () => {
+      const out: SnakeServerEvent[] = [];
+      for (const ev of hostSocket.poll()) {
+        if (ev.kind === 'open') out.push({ kind: 'peer-connected', connectionId: 1 });
+        else if (ev.kind === 'close') out.push({ kind: 'peer-disconnected', connectionId: 1 });
+        else out.push({ kind: 'message', connectionId: 1, data: ev.data });
+      }
+      return out;
+    },
+    send: (_id, data) => hostSocket.send(data),
+    disconnect: () => hostSocket.close(),
+    close: () => hostSocket.close(),
+  };
+}
+
+describe('Snake direct presentation contract', () => {
+  it('uses direct Snake session snapshots without @forgeax/engine-net or ECS projection', () => {
     expect(clientSource).toContain('getRecoverySnapshot');
-    expect(clientSource).toContain('SessionId');
     expect(clientSource).toContain('sendToAuthority');
     expect(clientSource).toContain('ownedResources');
-    expect(clientSource).not.toContain('endpoint.send(1 as PeerId');
-    expect(clientSource).not.toContain('installKeyboardInput(endpoint');
+    expect(clientSource).not.toContain('@forgeax/engine-net');
     expect(serverSource).toContain('getRecoverySnapshot');
-    expect(serverSource).toContain('SessionId');
-    expect(serverSource).not.toContain('Map<number, SnakeEntities>');
+    expect(serverSource).not.toContain('@forgeax/engine-net');
+    expect(serverSource).not.toContain('projectGameState');
   });
 
-  it('branches every public lifecycle and structured failure outcome', () => {
+  it('branches every session lifecycle and structured failure outcome', () => {
     expect(clientSource).toContain("case 'connecting'");
     expect(clientSource).toContain("case 'resyncing'");
     expect(clientSource).toContain("case 'active'");
@@ -55,57 +69,69 @@ describe('Snake replica write contract', () => {
     expect(gridToWorldPosition(12, 9)).toEqual([0, -1, 0]);
   });
 
-  it('waits for an accepted baseline before sending one join for the active epoch', () => {
+  it('waits for an accepted baseline before sending one join for the active connection', () => {
     const world = new World({ assets: new AssetRegistry() });
-    const replica = createReplicaCoordinator(world, snakeProfile);
+    const [host, socket] = createMemorySocketPair();
+    const session = new SnakeClientSession({ socket, sessionId: 7 });
     const stateTarget = { dataset: {}, textContent: '' } as unknown as HTMLElement;
-    let joinCount = 0;
-    let active = false;
-    const session = {
-      getRecoverySnapshot: () =>
-        ({
+    const sentPayloads: Uint8Array[] = [];
+    const origSend = session.sendToAuthority.bind(session);
+    session.sendToAuthority = (sid, data) => {
+      const result = origSend(sid, data);
+      if (result.ok) sentPayloads.push(data);
+      return result;
+    };
+
+    registerSnakePresentation(world, session, { stateTarget });
+    expect(world.update(1).ok).toBe(true);
+    expect(sentPayloads).toHaveLength(0);
+
+    const baselineState: SnakeWorldState = {
+      tick: 0,
+      session: {
+        started: true,
+        gameplayTick: 0,
+        startedAtGameplayTick: 0,
+        lastDirectionCommandPlayerNetworkId: 0,
+        lastDirectionCommandGameplayTick: 0,
+      },
+      food: { x: 12, y: 8 },
+      snakes: [],
+    };
+    host
+      .send(
+        encodeSnakePacket({
+          kind: 'baseline',
           sessionId: 7,
-          state: { kind: active ? 'active' : 'resyncing', sessionId: 7, epoch: 0, sequence: 1 },
-          pendingPackets: 0,
-          maxPendingPackets: 32,
-          acknowledgedSequence: 1,
-          reconnectAttempts: 0,
           epoch: 0,
           sequence: 1,
-          ownedResources: { pendingConnects: 0, timers: 0, ledgers: 0, callbacks: 0 },
-        }) as never,
-      sendToAuthority: () => {
-        joinCount += 1;
-        return ok(undefined);
-      },
-    } as Pick<NetSession, 'getRecoverySnapshot' | 'sendToAuthority'>;
+          tick: 0,
+          state: baselineState,
+        }),
+      )
+      .unwrap();
 
-    registerReplicaDerivation(world, replica, { stateTarget }, session);
     expect(world.update(1).ok).toBe(true);
-    expect(joinCount).toBe(0);
-    active = true;
-    expect(world.update(1).ok).toBe(true);
-    expect(joinCount).toBe(1);
+    expect(sentPayloads).toHaveLength(1);
     expect(stateTarget.dataset.joinSent).toBe('true');
     expect(world.update(1).ok).toBe(true);
-    expect(joinCount).toBe(1);
+    expect(sentPayloads).toHaveLength(1);
+    session.dispose();
   });
 
   it('applies a real batch then derives only local render components', async () => {
-    const [authorityEndpoint, replicaEndpoint] = createMemoryEndpointPair();
-    const authority = await createServerWorld(authorityEndpoint);
+    const [hostSocket, clientSocket] = createMemorySocketPair();
+    const authority = await createServerWorld(singlePeerTransport(hostSocket));
     disposals.push(() => authority.host.dispose());
     const world = new World({ assets: new AssetRegistry() });
-    const context = await createWorldContext(world, [netPlugin({ endpoint: replicaEndpoint })]);
-    disposals.push(() => context.fiber.dispose());
-    const replica = createReplicaCoordinator(world, snakeProfile);
-    world.getResource(NetSessionResource).attachReplica(replica, snakeProfile.limits);
+    const session = new SnakeClientSession({ socket: clientSocket, sessionId: 1 });
+    disposals.push(async () => session.dispose());
     const stateTarget = { dataset: {}, textContent: '' } as unknown as HTMLElement;
     const previousDocument = globalThis.document;
-    let renderEntities: ReturnType<typeof registerReplicaDerivation>;
+    let renderEntities: ReturnType<typeof registerSnakePresentation>;
     Reflect.deleteProperty(globalThis, 'document');
     try {
-      renderEntities = registerReplicaDerivation(world, replica, { stateTarget });
+      renderEntities = registerSnakePresentation(world, session, { stateTarget });
     } finally {
       Object.defineProperty(globalThis, 'document', {
         configurable: true,
@@ -113,76 +139,57 @@ describe('Snake replica write contract', () => {
       });
     }
 
-    acceptBaselineAndJoin(authority.world, world);
-    expect(authority.world.update(1).ok).toBe(true);
-    expect(world.update(1).ok).toBe(true);
-    const row = replica.snapshot().find((entry) => entry.components.includes(Snake.name));
-    expect(row).toBeDefined();
-    if (row === undefined) return;
-    const beforeSnake = replica.readComponent(row.id, Snake);
-    const beforePosition = replica.readComponent(row.id, GridPosition);
-    expect(beforeSnake).toBeDefined();
-    expect(beforePosition).toBeDefined();
+    authority.world.update(1 / 60).unwrap();
+    world.update(1 / 60).unwrap();
+    expect(session.getRecoverySnapshot().state.kind).toBe('active');
+    const join = encodeCommand({ kind: 'join' });
+    if (!join.ok) throw join.error;
+    session.sendToAuthority(1, join.value).unwrap();
+    authority.world.update(1 / 60).unwrap();
+    world.update(1 / 60).unwrap();
 
-    // A second Update runs the registered derivation against the same applied data.
-    expect(world.update(1).ok).toBe(true);
-    expect(world.update(1).ok).toBe(true);
-    expect(replica.readComponent(row.id, Snake)).toEqual(beforeSnake);
-    expect(replica.readComponent(row.id, GridPosition)).toEqual(beforePosition);
-    expect(renderEntities?.size).toBe(3);
-    const renderEntity = renderEntities?.get(row.id);
-    expect(renderEntity).toBeDefined();
-    if (renderEntity === undefined) return;
-    expect(world.get(renderEntity, MeshRenderer).unwrap().materials).toHaveLength(1);
-    expect(world.get(renderEntity, MeshRenderer).unwrap().materials[0]).toBeGreaterThan(0);
+    const snake = session.latestState?.snakes[0];
+    expect(snake).toBeDefined();
+    expect(snake?.playerNetworkId).toBe(1);
+    expect(renderEntities.size).toBe(3);
 
-    const segmentRow = replica
-      .snapshot()
-      .find((entry) => entry.components.includes(SnakeSegment.name));
-    expect(segmentRow).toBeDefined();
-    if (segmentRow === undefined) return;
-    const segmentRenderEntity = renderEntities?.get(segmentRow.id);
-    expect(segmentRenderEntity).toBeDefined();
-    if (segmentRenderEntity === undefined) return;
-    expect(world.get(segmentRenderEntity, MeshRenderer).ok).toBe(true);
+    const headEntity = renderEntities.get((snake?.incarnationId ?? 0) * 1024);
+    expect(headEntity).toBeDefined();
+    if (headEntity !== undefined) {
+      expect(world.get(headEntity, MeshRenderer).unwrap().materials).toHaveLength(1);
+      expect(world.get(headEntity, MeshRenderer).unwrap().materials[0]).toBeGreaterThan(0);
+    }
 
-    authorityEndpoint.close();
+    hostSocket.close();
     expect(world.update(1 / 60).ok).toBe(true);
     expect(countRenderEntities(world)).toBe(0);
   });
 
-  it('projects stable player identity separately from the network incarnation id', async () => {
-    const [authorityEndpoint, replicaEndpoint] = createMemoryEndpointPair();
-    const authority = await createServerWorld(authorityEndpoint);
+  it('projects stable player identity separately from incarnation id', async () => {
+    const [hostSocket, clientSocket] = createMemorySocketPair();
+    const authority = await createServerWorld(singlePeerTransport(hostSocket));
     disposals.push(() => authority.host.dispose());
-    const world = new World();
-    const context = await createWorldContext(world, [netPlugin({ endpoint: replicaEndpoint })]);
-    disposals.push(() => context.fiber.dispose());
-    const replica = createReplicaCoordinator(world, snakeProfile);
-    world.getResource(NetSessionResource).attachReplica(replica, snakeProfile.limits);
-    acceptBaselineAndJoin(authority.world, world);
-    authority.world.update(1).unwrap();
-    world.update(1).unwrap();
-    const row = replica.snapshot().find((entry) => entry.components.includes(Snake.name));
-    expect(row).toBeDefined();
-    if (!row) return;
-    const snake = replica.readComponent(row.id, Snake);
-    expect(snake).toEqual(expect.objectContaining({ playerNetworkId: expect.any(Number) }));
+    const session = new SnakeClientSession({ socket: clientSocket, sessionId: 7 });
+    disposals.push(async () => session.dispose());
+
+    authority.world.update(1 / 60).unwrap();
+    session.receiveEvents();
+    const join = encodeCommand({ kind: 'join' });
+    if (!join.ok) throw join.error;
+    session.sendToAuthority(7, join.value).unwrap();
+    authority.world.update(1 / 60).unwrap();
+    session.receiveEvents();
+
+    const snake = session.latestState?.snakes[0];
+    expect(snake).toEqual(
+      expect.objectContaining({
+        playerNetworkId: 7,
+        incarnationId: expect.any(Number),
+      }),
+    );
     expect(snake).not.toHaveProperty('color');
   });
 });
-
-function acceptBaselineAndJoin(authority: World, world: World) {
-  const session = world.getResource(NetSessionResource);
-  expect(session.receiveEvents()).toEqual([]);
-  authority.update(1 / 60).unwrap();
-  world.update(1 / 60).unwrap();
-  const recovery = session.getRecoverySnapshot();
-  expect(recovery.state.kind).toBe('active');
-  const join = encodeCommand({ kind: 'join' });
-  if (!join.ok) throw join.error;
-  session.sendToAuthority(recovery.sessionId, join.value).unwrap();
-}
 
 function countRenderEntities(world: World): number {
   let count = 0;
@@ -191,20 +198,34 @@ function countRenderEntities(world: World): number {
   return count;
 }
 
-describe('Multiplayer Snake replica presentation', () => {
-  it('glides a head between accepted cells while the replicated cell steps', () => {
-    const authorityWorld = new World();
-    const head = authorityWorld
-      .spawn(
-        { component: Networked, data: { enabled: true } },
-        { component: Snake, data: { direction: 1, score: 0, playerNetworkId: 1 } },
-        { component: GridPosition, data: { x: 4, y: 8 } },
-      )
-      .unwrap();
-    const authority = createAuthorityCoordinator(authorityWorld, snakeProfile);
+describe('Multiplayer Snake presentation glide', () => {
+  it('glides a head between accepted cells and snaps on respawn or new epoch baseline', () => {
+    const [host, socket] = createMemorySocketPair();
+    const session = new SnakeClientSession({ socket, sessionId: 1 });
     const world = new World({ assets: new AssetRegistry() });
-    const replica = createReplicaCoordinator(world, snakeProfile, snakeGlide);
-    const renderEntities = registerReplicaDerivation(world, replica);
+    const renderEntities = registerSnakePresentation(world, session);
+
+    const makeState = (x: number, incarnationId = 1): SnakeWorldState => ({
+      tick: 1,
+      session: {
+        started: true,
+        gameplayTick: 1,
+        startedAtGameplayTick: 0,
+        lastDirectionCommandPlayerNetworkId: 0,
+        lastDirectionCommandGameplayTick: 0,
+      },
+      food: { x: 12, y: 8 },
+      snakes: [
+        {
+          playerNetworkId: 1,
+          incarnationId,
+          direction: 'right',
+          score: 0,
+          cells: [{ x, y: 8 }],
+        },
+      ],
+    });
+
     const headX = () => {
       const entity = [...renderEntities.values()][0];
       if (entity === undefined) throw new Error('head was not derived');
@@ -215,18 +236,66 @@ describe('Multiplayer Snake replica presentation', () => {
       return headX();
     };
 
-    replica.apply(authority.publish().unwrap()).unwrap();
-    // A first cell is shown at once.
+    host
+      .send(
+        encodeSnakePacket({
+          kind: 'baseline',
+          sessionId: 1,
+          epoch: 0,
+          sequence: 1,
+          tick: 1,
+          state: makeState(4),
+        }),
+      )
+      .unwrap();
     expect(frame()).toBe(gridToWorldPosition(4, 8)[0]);
-    authorityWorld.set(head, GridPosition, { x: 5, y: 8 }).unwrap();
-    replica.apply(authority.publish().unwrap()).unwrap();
-    expect(replica.readComponent(1, GridPosition)).toMatchObject({ x: 5, y: 8 });
+
+    host
+      .send(
+        encodeSnakePacket({
+          kind: 'delta',
+          sessionId: 1,
+          epoch: 0,
+          sequence: 2,
+          tick: 2,
+          snakes: makeState(5).snakes,
+        }),
+      )
+      .unwrap();
     expect([frame(), frame(), frame(), frame(), frame()]).toEqual(
       [-7.75, -7.5, -7.25, -7, -7].map((x) => expect.closeTo(x, 6)),
     );
-    // A respawn further than one cell away does not sweep across the board.
-    authorityWorld.set(head, GridPosition, { x: 20, y: 8 }).unwrap();
-    replica.apply(authority.publish().unwrap()).unwrap();
+
+    // Respawn / teleport further than 1 cell snaps immediately without sweeping across the board.
+    host
+      .send(
+        encodeSnakePacket({
+          kind: 'delta',
+          sessionId: 1,
+          epoch: 0,
+          sequence: 3,
+          tick: 3,
+          snakes: makeState(20, 2).snakes,
+        }),
+      )
+      .unwrap();
     expect(frame()).toBe(gridToWorldPosition(20, 8)[0]);
+
+    // Fresh baseline at a new epoch snaps immediately without gliding across epochs.
+    host
+      .send(
+        encodeSnakePacket({
+          kind: 'baseline',
+          sessionId: 1,
+          epoch: 1,
+          sequence: 1,
+          tick: 4,
+          state: makeState(21, 2),
+        }),
+      )
+      .unwrap();
+    expect(frame()).toBe(gridToWorldPosition(21, 8)[0]);
+    expect(session.generation).toBe(2);
+    session.dispose();
   });
 });

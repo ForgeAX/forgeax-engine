@@ -10,11 +10,17 @@ import {
   readbackImage,
   summarizeFrame,
   summarizePasses,
+  type Tape,
   tapeDigest,
   usesAccelerationStructures,
-  type V7Tape,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
+import {
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  packKernelMeshChannels,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   createNativeStandardSceneRenderer,
@@ -23,12 +29,6 @@ import {
 } from '../desktop/index.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import { createLumenHwrtKernelFeature } from '../pipeline/features/lumen-hwrt-feature.js';
-import {
-  kernelMat4LookAt,
-  kernelMat4Multiply,
-  kernelMat4Perspective,
-  packKernelMeshChannels,
-} from '../pipeline/math.js';
 
 function createBoxMesh(hx: number, hy: number, hz: number) {
   const positions = new Float32Array([
@@ -153,7 +153,7 @@ function translationMatrix(tx: number, ty: number, tz: number): Float32Array {
   return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1]);
 }
 
-function findFinalColorWorkIndex(tape: V7Tape, width: number, height: number): number {
+function findFinalColorWorkIndex(tape: Tape, width: number, height: number): number {
   const model = buildFrameModel(tape);
   const passes = summarizePasses(model);
   for (let pIdx = passes.length - 1; pIdx >= 0; pIdx--) {
@@ -213,7 +213,7 @@ function passMatchesPattern(
   return pass.pipelines.some((p) => p.label !== null && labelPattern.test(p.label));
 }
 
-function findPassLastWork(tape: V7Tape, labelPattern: RegExp): number | null {
+function findPassLastWork(tape: Tape, labelPattern: RegExp): number | null {
   const model = buildFrameModel(tape);
   const passes = summarizePasses(model);
   for (let idx = passes.length - 1; idx >= 0; idx--) {
@@ -320,7 +320,7 @@ function buildLumenCaptureScene(
 
 async function verifyLumenTapeReplay(
   tapeBytes: Uint8Array,
-  tape: V7Tape,
+  tape: Tape,
   livePixels: Uint8Array,
   width: number,
   height: number,
@@ -519,12 +519,13 @@ describe('NativeRenderKernel.captureRhiFrame (.rhitape v7) end-to-end', () => {
       expect(decodedMem.ok).toBe(true);
       if (!decodedMem.ok) return;
 
-      expect(decodedMem.value.header.formatVersion).toBe(7);
       expect(decodedMem.value.events.filter((e) => e.kind === 'frameMark')).toHaveLength(1);
       expect(decodedMem.value.bootstrap.length).toBeGreaterThan(10);
       const summary = summarizeFrame(buildFrameModel(decodedMem.value));
       expect(summary.passCount).toBeGreaterThanOrEqual(2);
-      expect(summary.unseededResources.length).toBeLessThanOrEqual(1);
+      // Write-before-read transient targets & full-overwritten uniform buffers are tagged
+      // `seed: 'written'` and excluded from `unseededResources`.
+      expect(summary.unseededResources).toEqual([]);
 
       // 3. Capture Frame 4 directly to atomic `.rhitape` file (`{ outputPath }`).
       const tapePath = join(tmpRoot, 'native-frame4.rhitape');
@@ -672,7 +673,6 @@ describe('NativeRenderKernel.captureRhiFrame (.rhitape v7) end-to-end', () => {
       if (!decoded.ok) return;
 
       const tape = decoded.value;
-      expect(tape.header.formatVersion).toBe(7);
       expect(usesAccelerationStructures(tape)).toBe(true);
 
       const summary = summarizeFrame(buildFrameModel(tape));

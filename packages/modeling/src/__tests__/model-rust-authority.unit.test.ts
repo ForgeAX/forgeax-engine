@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest';
-import * as brep from '../brep';
 import { checkInvariants, invariantChecksEnabled } from '../invariants';
 import { EditMesh } from '../mesh';
 import * as rustStoreMod from '../mesh-store-rust';
@@ -174,9 +173,9 @@ describe('Model single-authority Rust contract (lazy read-only editMesh mirror)'
     }
   });
 
-  it('metadata-only ops (patchLayout, brep, featureLine, drawing, threeView error) stay on Rust authority', () => {
+  it('metadata-only ops (patchLayout, featureLine, drawing, threeView error) stay on Rust authority', () => {
     withoutInvariants(() => {
-      const m = model({ exact: brep });
+      const m = model();
       try {
         m.box({ size: [1, 1, 1], tag: 'body' });
         expect(m.store.backend).toBe('rust');
@@ -200,9 +199,6 @@ describe('Model single-authority Rust contract (lazy read-only editMesh mirror)'
             ],
           });
           expect(layoutReport.status).toBe('ok');
-
-          const brepReport = m.brep.box('exactBox', { size: [1, 1, 1] });
-          expect(brepReport.status).toBe('ok');
 
           const flReport = m.featureLine({
             name: 'belt',

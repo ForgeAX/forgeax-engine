@@ -1,8 +1,24 @@
-import { createInputSnapshot, INPUT_MAP_KEY, INPUT_SNAPSHOT_RESOURCE_KEY, type ActionConfig, type InputSnapshot } from '@forgeax/engine-input';
+import {
+  createInputSnapshot,
+  INPUT_SNAPSHOT_RESOURCE_KEY,
+  type GamepadAxisIndex,
+  type GamepadButtonIndex,
+  type InputSnapshot,
+} from '@forgeax/engine-input';
 import type { World } from '@forgeax/engine-ecs';
 
-/** The one authored input contract consumed by the game systems. */
-export const GAME_DEFAULT_INPUT_MAP: readonly ActionConfig[] = [
+export type GameInputBinding =
+  | { readonly type: 'key'; readonly key: string }
+  | { readonly type: 'gamepadButton'; readonly button: GamepadButtonIndex }
+  | { readonly type: 'gamepadAxis'; readonly axis: GamepadAxisIndex; readonly sign: 1 | -1; readonly deadzone?: number };
+
+export interface GameActionConfig {
+  readonly action: string;
+  readonly bindings: readonly GameInputBinding[];
+}
+
+/** Game-owned binding table replacing retired engine action-state derivation (D22). */
+export const GAME_DEFAULT_INPUT_MAP: readonly GameActionConfig[] = [
   { action: 'moveForward', bindings: [{ type: 'key', key: 'w' }, { type: 'key', key: 'W' }, { type: 'gamepadAxis', axis: 1, sign: -1 }] },
   { action: 'moveBack', bindings: [{ type: 'key', key: 's' }, { type: 'key', key: 'S' }, { type: 'gamepadAxis', axis: 1, sign: 1 }] },
   { action: 'moveLeft', bindings: [{ type: 'key', key: 'a' }, { type: 'key', key: 'A' }, { type: 'gamepadAxis', axis: 0, sign: -1 }] },
@@ -27,9 +43,68 @@ export const GAME_DEFAULT_INPUT_MAP: readonly ActionConfig[] = [
   { action: 'arrowRight', bindings: [{ type: 'key', key: 'ArrowRight' }] },
 ];
 
-/** Install the authored action map and expose a frame-zero-safe snapshot reader. */
+const BINDINGS_BY_ACTION = new Map<string, readonly GameInputBinding[]>(
+  GAME_DEFAULT_INPUT_MAP.map((entry) => [entry.action, entry.bindings]),
+);
+
+const DEFAULT_AXIS_DEADZONE = 0.2;
+
+export function readGameActionValue(snap: InputSnapshot, action: string): number {
+  const bindings = BINDINGS_BY_ACTION.get(action);
+  if (bindings === undefined) return 0;
+  let value = 0;
+  const pad = snap.gamepad(0);
+  for (const binding of bindings) {
+    if (binding.type === 'key') {
+      if (snap.keyboard.down(binding.key)) value = 1;
+    } else if (binding.type === 'gamepadButton') {
+      if (pad.connected && pad.button(binding.button)) value = Math.max(value, pad.buttonValue(binding.button) || 1);
+    } else if (binding.type === 'gamepadAxis') {
+      if (!pad.connected) continue;
+      const raw = pad.axis(binding.axis) * binding.sign;
+      const dz = binding.deadzone ?? DEFAULT_AXIS_DEADZONE;
+      if (raw > dz) value = Math.max(value, Math.min(1, (raw - dz) / (1 - dz)));
+    }
+  }
+  return value;
+}
+
+export function isGameActionPressed(snap: InputSnapshot, action: string): boolean {
+  return readGameActionValue(snap, action) > 0;
+}
+
+export function isGameActionJustPressed(snap: InputSnapshot, action: string): boolean {
+  const bindings = BINDINGS_BY_ACTION.get(action);
+  if (bindings === undefined) return false;
+  const pad = snap.gamepad(0);
+  for (const binding of bindings) {
+    if (binding.type === 'key' && snap.keyboard.justPressed(binding.key)) return true;
+    if (binding.type === 'gamepadButton' && pad.connected && pad.justPressed(binding.button)) return true;
+  }
+  return false;
+}
+
+export function isGameActionJustReleased(snap: InputSnapshot, action: string): boolean {
+  const bindings = BINDINGS_BY_ACTION.get(action);
+  if (bindings === undefined) return false;
+  const pad = snap.gamepad(0);
+  for (const binding of bindings) {
+    if (binding.type === 'key' && snap.keyboard.up(binding.key)) return true;
+    if (binding.type === 'gamepadButton' && pad.connected && pad.justReleased(binding.button)) return true;
+  }
+  return false;
+}
+
+export function readGameMoveVector(snap: InputSnapshot): { readonly x: number; readonly y: number } {
+  const rawX = readGameActionValue(snap, 'moveRight') - readGameActionValue(snap, 'moveLeft');
+  const rawY = readGameActionValue(snap, 'moveForward') - readGameActionValue(snap, 'moveBack');
+  const len = Math.hypot(rawX, rawY);
+  if (len > 1) return { x: rawX / len, y: rawY / len };
+  return { x: rawX, y: rawY };
+}
+
+/** Expose a frame-zero-safe snapshot reader for the game systems. */
 export function installGameplayInputMap(world: World): () => InputSnapshot {
-  world.insertResource(INPUT_MAP_KEY, GAME_DEFAULT_INPUT_MAP);
   const empty = createInputSnapshot();
   return () => world.hasResource(INPUT_SNAPSHOT_RESOURCE_KEY)
     ? world.getResource(INPUT_SNAPSHOT_RESOURCE_KEY)

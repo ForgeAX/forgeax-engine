@@ -15,10 +15,10 @@ import { testPlatform } from './platform-fixture';
 
 import { World } from '@forgeax/engine-ecs';
 import type { Renderer } from '@forgeax/engine-render';
+import { RendererContractFailureError } from '@forgeax/engine-render';
 import { ok } from '@forgeax/engine-types';
 import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { describe, expect, it, vi } from 'vitest';
-import { RendererContractFailureError } from '../../../render/src/errors/render';
 
 import { createAppFromAssemble as createApp } from '../app-assembly';
 

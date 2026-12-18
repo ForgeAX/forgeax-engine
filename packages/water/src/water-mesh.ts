@@ -1,44 +1,107 @@
+// Pure quadtree WaterMesh builder aligned to UE 5.8 `WaterQuadTree.cpp` & `WaterMeshSceneProxy.cpp`.
 import { meshFromInterleaved } from '@forgeax/engine-geometry';
 import { AssetError, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
-import { differenceD, FillRule, intersectD, type PathsD, unionD } from 'clipper2-ts';
-import type { Vec2, Vec3 } from './contracts.js';
-import { edgesIntersect, ringContainsPoint as inside } from './polygon.js';
-import { requireWaterValue } from './required-value.js';
-import {
-  finite,
-  finiteVec,
-  intRange,
-  nonnegative,
-  positive,
-  safeInt,
-} from './validation-schema.js';
-import type { WaterMeshLayoutReceipt } from './water-mesh-abi.js';
-import {
-  createWaterMeshLayoutReceipt,
-  WATER_MESH_INSTANCE_LAYOUT,
-  WATER_MESH_INSTANCE_STRIDE_BYTES,
-} from './water-mesh-abi.js';
+import type { Vec2, Vec3, WaterExclusionVolumeSnapshot } from './contracts.js';
 import {
   MAX_WATER_MESH_TEMPLATE_INDICES,
-  MAX_WATER_MESH_TEMPLATE_SET_INDICES,
-  MAX_WATER_MESH_TEMPLATE_SET_VERTICES,
   MAX_WATER_MESH_TEMPLATE_VERTICES,
   MAX_WATER_MESH_TESSELLATION_FACTOR,
   MAX_WATER_MESH_TREE_NODES,
-} from './water-mesh-budget.js';
+  requireWaterValue,
+} from './contracts.js';
+import { inverseTransformPoint } from './mesh-transforms.js';
+import { edgesIntersect, ringContainsPoint } from './polygon.js';
 import {
-  buildWaterMeshContinuity,
-  type WaterMeshContinuitySupport,
-} from './water-mesh-continuity.js';
+  arr,
+  finite,
+  finiteVec,
+  hasText,
+  intRange,
+  nonnegative,
+  openRecord,
+  opt,
+  positive,
+  positiveVec2,
+  safeInt,
+  vec,
+} from './validation-schema.js';
 import { WATER_WAVE_LWC_TILE_LENGTH_M } from './waves.js';
 
-export type { WaterMeshLayoutReceipt } from './water-mesh-abi.js';
-export { WATER_MESH_INSTANCE_LAYOUT_HASH } from './water-mesh-abi.js';
+export const WATER_MESH_INSTANCE_SCHEMA_VERSION = 8 as const;
+export const WATER_MESH_INSTANCE_STRIDE_BYTES = 96 as const;
+export const WATER_MESH_INSTANCE_LAYOUT_HASH = 'eb4baad1' as const;
+
+export const WATER_MESH_INSTANCE_LAYOUT = Object.freeze({
+  schemaVersion: WATER_MESH_INSTANCE_SCHEMA_VERSION,
+  strideBytes: WATER_MESH_INSTANCE_STRIDE_BYTES,
+  offsets: Object.freeze({
+    originX: 0,
+    originZ: 4,
+    extentX: 8,
+    extentZ: 12,
+    waterYM: 16,
+    yMinM: 20,
+    yMaxM: 24,
+    ownerRenderIndex: 28,
+    transitionWaveIndexPlusOne: 32,
+    lod0: 36,
+    lod1: 40,
+    lodScaleM: 44,
+    materialBucket: 48,
+    densityBucket: 52,
+    priorityU16: 56,
+    flags: 58,
+    quadsPerEdge: 60,
+    waveOriginOffsetX: 64,
+    waveOriginOffsetZ: 68,
+    coverageWordOffset: 72,
+    coverageRingCount: 76,
+    cameraRelativeX: 80,
+    cameraRelativeZ: 84,
+    maxMorphLod: 88,
+    flatFarBoundaryMask: 92,
+  }),
+  layoutHash: WATER_MESH_INSTANCE_LAYOUT_HASH,
+});
+
+export type WaterMeshLayoutReceipt = typeof WATER_MESH_INSTANCE_LAYOUT &
+  Readonly<{ byteLength: number; coverageByteLength: number }>;
+
+const EMPTY_COVERAGE_BYTES = new Uint8Array(0);
+
+export function createWaterMeshLayoutReceipt(
+  bytes: Uint8Array,
+  coverage: Uint8Array = EMPTY_COVERAGE_BYTES,
+): WaterMeshLayoutReceipt {
+  return Object.freeze({
+    ...WATER_MESH_INSTANCE_LAYOUT,
+    byteLength: bytes.byteLength,
+    coverageByteLength: coverage.byteLength,
+  });
+}
+
+export function isWaterMeshLayoutReceiptValid(
+  receipt: WaterMeshLayoutReceipt,
+  bytes: Uint8Array,
+  coverage?: Uint8Array,
+): boolean {
+  return (
+    receipt.schemaVersion === WATER_MESH_INSTANCE_SCHEMA_VERSION &&
+    receipt.strideBytes === WATER_MESH_INSTANCE_STRIDE_BYTES &&
+    receipt.layoutHash === WATER_MESH_INSTANCE_LAYOUT_HASH &&
+    receipt.byteLength === bytes.byteLength &&
+    bytes.byteLength % WATER_MESH_INSTANCE_STRIDE_BYTES === 0 &&
+    (coverage === undefined || receipt.coverageByteLength === coverage.byteLength)
+  );
+}
 
 export type WaterMeshPolygon = Readonly<{
   outer: readonly Vec2[];
   holes?: readonly (readonly Vec2[])[];
 }>;
+
+export type WaterMeshFrustumPlane = Readonly<{ normal: Vec3; distance: number }>;
+
 export type WaterMeshBodyInput = Readonly<{
   guid: string;
   generation: number;
@@ -47,9 +110,6 @@ export type WaterMeshBodyInput = Readonly<{
   affectsWaterMesh: boolean;
   priority: number;
   materialKey: string;
-  transitionContinuity?: Readonly<{ centerXZ: Vec2; reachM: number; blendWidthM: number }>;
-  transitionTo?: 'lake' | 'ocean';
-  transitionMaterialKey?: string;
   transitionMaterials?: Readonly<Partial<Record<'lake' | 'ocean', string>>>;
   insertionOrder?: number;
   densityKey?: number;
@@ -59,7 +119,9 @@ export type WaterMeshBodyInput = Readonly<{
   worldYBounds?: readonly [number, number];
   polygon?: WaterMeshPolygon;
   polygonRings?: readonly (readonly Vec2[])[];
+  exclusionVolumes?: readonly WaterExclusionVolumeSnapshot[];
 }>;
+
 export type WaterMeshBuildInput = Readonly<{
   zoneGuid: string;
   zoneGeneration: number;
@@ -68,7 +130,6 @@ export type WaterMeshBuildInput = Readonly<{
   tileSizeM: number;
   tessellationFactor: number;
   lodScale: number;
-  nearMesh?: 'gpu';
   far?: Readonly<{
     extentM: Vec2;
     innerBoundsXZ?: Readonly<{ minM: Vec2; maxM: Vec2 }>;
@@ -78,7 +139,7 @@ export type WaterMeshBuildInput = Readonly<{
   }>;
   bodies: readonly WaterMeshBodyInput[];
 }>;
-export type WaterMeshFrustumPlane = Readonly<{ normal: Vec3; distance: number }>;
+
 export type WaterMeshViewInput = Readonly<{
   viewId: string;
   observerM: Vec3;
@@ -86,11 +147,11 @@ export type WaterMeshViewInput = Readonly<{
   waterInfoBoundsXZ?: Readonly<{ minM: Vec2; maxM: Vec2 }>;
   occluded?: (bounds: Readonly<{ minM: Vec3; maxM: Vec3 }>) => boolean;
 }>;
+
 export type WaterMeshTileInstance = Readonly<{
   originXZ: Vec2;
   cameraRelativeXZ: Vec2;
   waveOriginOffsetXZ: Vec2;
-  coverageRings?: readonly (readonly Vec2[])[];
   sizeM: number;
   extentXZ: Vec2;
   ownerGuid: string;
@@ -117,482 +178,434 @@ export type WaterMeshTileInstance = Readonly<{
   quadsPerEdge: number;
   far: boolean;
   flatFarBoundaryMask: number;
-  continuitySupport?: WaterMeshContinuitySupport;
 }>;
-export type WaterMeshBucket = Readonly<{
-  materialKey: string;
-  densityKey: number;
-  densityIndex: number;
-  instances: readonly WaterMeshTileInstance[];
-  mesh: MeshAsset;
-  vertexCount: number;
-  indexCount: number;
-  ownerDraws: readonly WaterMeshOwnerDraw[];
-}>;
-export type WaterMeshOwnerDraw = Readonly<{
-  drawKey: string;
-  ownerGuid: string;
-  ownerGeneration: number;
-  instances: readonly WaterMeshTileInstance[];
-  instanceBytes: Uint8Array;
-  coverageBytes: Uint8Array;
-  layout: WaterMeshLayoutReceipt;
-  mesh: MeshAsset;
-  vertexCount: number;
-  indexCount: number;
-}>;
-export type WaterMeshViewReceipt = Readonly<{
-  zoneGuid: string;
-  zoneGeneration: number;
-  viewId: string;
-  treeDepth: number;
-  leafCount: number;
-  visibleLeafCount: number;
-  selectedTileCount: number;
-  farInstanceCount: number;
-  buckets: readonly WaterMeshBucket[];
+
+type GridTemplate = Readonly<{ mesh: MeshAsset; vertexCount: number; indexCount: number }>;
+
+type PackedInstanceStream = Readonly<{
   instances: readonly WaterMeshTileInstance[];
   instanceBytes: Uint8Array;
   coverageBytes: Uint8Array;
   layout: WaterMeshLayoutReceipt;
 }>;
 
-type Node = {
+export type WaterMeshOwnerDraw = GridTemplate &
+  PackedInstanceStream &
+  Readonly<{ drawKey: string; ownerGuid: string; ownerGeneration: number }>;
+
+export type WaterMeshBucket = GridTemplate &
+  Readonly<{
+    materialKey: string;
+    densityKey: number;
+    densityIndex: number;
+    instances: readonly WaterMeshTileInstance[];
+    ownerDraws: readonly WaterMeshOwnerDraw[];
+  }>;
+
+export type WaterMeshViewReceipt = PackedInstanceStream &
+  Readonly<{
+    zoneGuid: string;
+    zoneGeneration: number;
+    viewId: string;
+    treeDepth: number;
+    leafCount: number;
+    visibleLeafCount: number;
+    selectedTileCount: number;
+    farInstanceCount: number;
+    buckets: readonly WaterMeshBucket[];
+  }>;
+
+type TileBoundsXZ = readonly [originX: number, originZ: number, spanX: number, spanZ: number];
+type AxisAlignedBox2 = Readonly<{ min: Vec2; max: Vec2 }>;
+type OverlapCoverage = 0 | 1 | 2;
+
+type QuadTreeCandidate = Readonly<{
+  body: WaterMeshBodyInput;
+  order: number;
+  parentPolygonFull: boolean;
+}>;
+
+type QuadTreeNode = {
   x: number;
   z: number;
   size: number;
   extentXZ: Vec2;
   depth: number;
-  children?: Node[];
+  children?: QuadTreeNode[];
   owner?: WaterMeshBodyInput;
   transition?: WaterMeshBodyInput;
   transitionMaterialKey?: string;
-  layers?: readonly Candidate[];
   full: boolean;
 };
-type Candidate = {
-  owner: WaterMeshBodyInput;
-  transition?: WaterMeshBodyInput;
-  transitionMaterialKey?: string;
-  layers?: readonly Candidate[];
-};
-type Box2 = Readonly<{ min: Vec2; max: Vec2 }>;
-type LodDomain = Readonly<{
-  view: WaterMeshViewInput;
-  leafSize: number;
-  lodScale: number;
-  treeDepth: number;
-  rootOriginXZ: Vec2;
-  maxLod: number;
-}>;
 
-const fail = (expected: string, detail: unknown): Result<never, AssetError> =>
+const UNIT_GRID_TEMPLATE_POOL = new Map<number, GridTemplate>();
+const UNIT_QUAD_CORNERS = [
+  [0, 0],
+  [1, 0],
+  [1, 1],
+  [0, 1],
+] as const;
+
+const meshInvalidError = (expected: string, got: unknown): Result<never, AssetError> =>
   err(
     new AssetError({
       code: 'asset-invalid-value',
       expected,
-      hint: 'repair the WaterZone mesh inputs and rebuild the view',
-      detail: { field: 'water-mesh', got: detail },
+      hint: 'repair WaterZone mesh inputs',
+      detail: { field: 'water-mesh', got },
     }),
   );
 
-const finite2 = (v: Vec2) => finiteVec(v, 2);
-const finite3 = (v: Vec3) => finiteVec(v, 3);
-const boxCorners2 = (x: number, z: number, w: number, d: number): readonly Vec2[] => [
-  [x, z],
-  [x + w, z],
-  [x + w, z + d],
-  [x, z + d],
-];
-const pointInPolygon = (polygon: WaterMeshPolygon, point: Vec2): boolean =>
-  inside(polygon.outer, point) && !(polygon.holes ?? []).some((hole) => inside(hole, point));
-const ringHitsBoxEdges = (ring: readonly Vec2[], corners: readonly Vec2[]): boolean =>
-  ring.some((pt, i) => {
-    const next = requireWaterValue(ring[(i + 1) % ring.length]);
-    for (let e = 0; e < 4; e++)
-      if (
-        edgesIntersect(
-          pt,
-          next,
-          requireWaterValue(corners[e]),
-          requireWaterValue(corners[(e + 1) % 4]),
-          1e-9,
-        )
-      )
-        return true;
-    return false;
-  });
-const pointInBox = (pt: Vec2, x: number, z: number, w: number, d: number): boolean =>
-  pt[0] >= x && pt[0] <= x + w && pt[1] >= z && pt[1] <= z + d;
+const resolveBodyYBounds = (body: WaterMeshBodyInput): readonly [number, number] =>
+  body.worldYBounds ?? [
+    body.baseHeightM - body.maxWaveHeightM,
+    body.baseHeightM + body.maxWaveHeightM,
+  ];
 
-function polygonIntersectsBox(
-  polygon: WaterMeshPolygon,
-  x: number,
-  z: number,
-  w: number,
-  d: number,
-): boolean {
-  const corners = boxCorners2(x, z, w, d);
-  const rings = [polygon.outer, ...(polygon.holes ?? [])];
-  return (
-    corners.some((pt) => pointInPolygon(polygon, pt)) ||
-    rings.some((ring) => ring.some((pt) => pointInBox(pt, x, z, w, d))) ||
-    rings.some((ring) => ringHitsBoxEdges(ring, corners))
+const quadsPerEdgeForDensity = (
+  tessellationFactor: number,
+  densityIndex: number,
+  far: boolean,
+): number => (far ? 1 : Math.max(2, 2 ** Math.max(0, tessellationFactor - densityIndex)));
+
+const pointInBoundsXZ = (point: Vec2, [originX, originZ, spanX, spanZ]: TileBoundsXZ): boolean =>
+  point[0] >= originX &&
+  point[0] <= originX + spanX &&
+  point[1] >= originZ &&
+  point[1] <= originZ + spanZ;
+
+const polygonContainsPoint = (polygon: WaterMeshPolygon, point: Vec2): boolean =>
+  ringContainsPoint(polygon.outer, point) &&
+  !(polygon.holes ?? []).some((hole) => ringContainsPoint(hole, point));
+
+const tileCornerPoints = ([originX, originZ, spanX, spanZ]: TileBoundsXZ): readonly Vec2[] =>
+  UNIT_QUAD_CORNERS.map(([u, v]) => [originX + u * spanX, originZ + v * spanZ]);
+
+const distanceToBox2D = (
+  observerX: number,
+  observerZ: number,
+  originX: number,
+  originZ: number,
+  spanX: number,
+  spanZ: number,
+): number =>
+  Math.hypot(
+    Math.max(originX - observerX, 0, observerX - originX - spanX),
+    Math.max(originZ - observerZ, 0, observerZ - originZ - spanZ),
   );
-}
 
-function polygonCoversBox(
-  polygon: WaterMeshPolygon,
-  x: number,
-  z: number,
-  w: number,
-  d: number,
-): boolean {
-  const corners = boxCorners2(x, z, w, d);
-  const rings = [polygon.outer, ...(polygon.holes ?? [])];
-  return (
-    corners.every((pt) => pointInPolygon(polygon, pt)) &&
-    !(polygon.holes ?? []).some((hole) => hole.some((pt) => pointInBox(pt, x, z, w, d))) &&
-    !rings.some((ring) => ringHitsBoxEdges(ring, corners))
-  );
-}
-
-const bodyIntersects = (b: WaterMeshBodyInput, x: number, z: number, w: number, d: number) =>
-  b.polygonRings
-    ? b.polygonRings.some((outer) => polygonIntersectsBox({ outer }, x, z, w, d))
-    : b.polygon !== undefined && polygonIntersectsBox(b.polygon, x, z, w, d);
-
-const bodyCovers = (b: WaterMeshBodyInput, x: number, z: number, w: number, d: number) =>
-  !b.polygonRings && b.polygon !== undefined && polygonCoversBox(b.polygon, x, z, w, d);
-
-const transitionMaterial = (body: WaterMeshBodyInput, target: 'lake' | 'ocean') =>
-  body.transitionMaterials?.[target] ??
-  (body.transitionTo === target ? body.transitionMaterialKey : undefined);
-
-const effectivePriority = (body: WaterMeshBodyInput): number =>
+const computeEffectivePriority = (body: WaterMeshBodyInput): number =>
   body.priority +
-  (body.type === 'river' &&
-  (transitionMaterial(body, 'lake') !== undefined ||
-    transitionMaterial(body, 'ocean') !== undefined)
+  (body.type === 'river' && (body.transitionMaterials?.lake || body.transitionMaterials?.ocean)
     ? 16384
     : 0);
 
-function highestPriority(bodies: readonly WaterMeshBodyInput[]): WaterMeshBodyInput | undefined {
-  let selected: WaterMeshBodyInput | undefined;
-  let selectedOrder = -Infinity;
-  for (let i = 0; i < bodies.length; i++) {
-    const c = requireWaterValue(bodies[i]);
-    const order = c.insertionOrder ?? i;
-    if (
-      selected === undefined ||
-      effectivePriority(c) > effectivePriority(selected) ||
-      (effectivePriority(c) === effectivePriority(selected) && order >= selectedOrder)
-    ) {
-      selected = c;
-      selectedOrder = order;
+const wrapWaveOffsetLwc = (offsetM: number): number =>
+  offsetM -
+  Math.floor((offsetM + WATER_WAVE_LWC_TILE_LENGTH_M * 0.5) / WATER_WAVE_LWC_TILE_LENGTH_M) *
+    WATER_WAVE_LWC_TILE_LENGTH_M;
+
+function groupItemsByKey<T>(items: readonly T[], keyOf: (item: T) => string): T[][] {
+  const grouped = new Map<string, T[]>();
+  for (const item of items) {
+    const key = keyOf(item);
+    const bucket = grouped.get(key);
+    if (bucket) bucket.push(item);
+    else grouped.set(key, [item]);
+  }
+  return [...grouped.values()];
+}
+
+function ringIntersectsTileEdges(ring: readonly Vec2[], corners: readonly Vec2[]): boolean {
+  for (let i = 0; i < ring.length; i++) {
+    const edgeStart = requireWaterValue(ring[i]);
+    const edgeEnd = requireWaterValue(ring[(i + 1) % ring.length]);
+    for (let corner = 0; corner < 4; corner++) {
+      const boxStart = requireWaterValue(corners[corner]);
+      const boxEnd = requireWaterValue(corners[(corner + 1) % 4]);
+      if (edgesIntersect(edgeStart, edgeEnd, boxStart, boxEnd, 1e-9)) return true;
     }
   }
-  return selected;
+  return false;
 }
 
-function selectCandidate(
-  bodies: readonly WaterMeshBodyInput[],
-  x: number,
-  z: number,
-  w: number,
-  d: number,
-): Candidate | undefined {
-  const candidates = bodies.filter(
-    (b) => b.visible && b.affectsWaterMesh && bodyIntersects(b, x, z, w, d),
-  );
-  if (candidates.length === 0) return undefined;
-  const tile: Node = { x, z, size: Math.max(w, d), extentXZ: [w, d], depth: 0, full: false };
-  const pathsByBody = new Map<WaterMeshBodyInput, PathsD>();
-  const pathsFor = (body: WaterMeshBodyInput): PathsD => {
-    let paths = pathsByBody.get(body);
-    if (paths === undefined) {
-      paths = clipBodyToTile(body, tile);
-      pathsByBody.set(body, paths);
-    }
-    return paths;
-  };
-  const order = (b: WaterMeshBodyInput) => b.insertionOrder ?? bodies.indexOf(b);
-  const ordered = [...candidates].sort(
-    (a, b) => effectivePriority(b) - effectivePriority(a) || order(b) - order(a),
-  );
-  const layers = ordered.map((owner): Candidate => {
-    if (owner.type !== 'river') return { owner };
-    const targets = (['lake', 'ocean'] as const).filter(
-      (t) => transitionMaterial(owner, t) !== undefined,
-    );
-    const ownerPaths = pathsFor(owner);
-    const transition = highestPriority(
-      candidates.filter(
-        (b) =>
-          targets.includes(b.type as 'lake' | 'ocean') &&
-          intersectD(ownerPaths, pathsFor(b), FillRule.EvenOdd, 6).length > 0,
-      ),
-    );
-    if (transition === undefined) return { owner };
-    const key = transitionMaterial(owner, transition.type as 'lake' | 'ocean');
-    return { owner, transition, ...(key === undefined ? {} : { transitionMaterialKey: key }) };
-  });
-  return layers[0] === undefined ? undefined : { ...layers[0], layers: Object.freeze(layers) };
-}
+function evaluatePolygonBoxCoverage(
+  polygon: WaterMeshPolygon,
+  bounds: TileBoundsXZ,
+): OverlapCoverage {
+  const holes = polygon.holes ?? [];
+  const allRings = [polygon.outer, ...holes];
+  const outerCorners = tileCornerPoints(bounds);
+  const allCornersInside =
+    outerCorners.every((corner) => polygonContainsPoint(polygon, corner)) &&
+    !holes.some((hole) => hole.some((vertex) => pointInBoundsXZ(vertex, bounds)));
+  if (allCornersInside && !allRings.some((ring) => ringIntersectsTileEdges(ring, outerCorners))) {
+    return 2;
+  }
 
-function allSameCandidate(children: readonly Node[]): boolean {
-  const first = children[0];
-  if (!first?.owner) return false;
-  const sig = (node: Node) =>
-    JSON.stringify(
-      (node.layers ?? []).map((l) => [
-        l.owner.guid,
-        l.owner.generation,
-        l.owner.materialKey,
-        l.owner.densityKey,
-        l.transition?.guid,
-        l.transition?.generation,
-        l.transitionMaterialKey,
-      ]),
-    );
-  const expected = sig(first);
-  return children.every((child) => child.full && sig(child) === expected);
-}
-
-function subdivideNode(
-  node: Node,
-  maxDepth: number,
-  bodies: readonly WaterMeshBodyInput[],
-  bounds: Box2,
-): void {
-  if (node.children || node.depth >= maxDepth) return;
-  const half = node.size / 2;
-  const next = node.depth + 1;
-  node.children = [
-    createNode(node.x, node.z, half, next, maxDepth, bodies, bounds),
-    createNode(node.x + half, node.z, half, next, maxDepth, bodies, bounds),
-    createNode(node.x, node.z + half, half, next, maxDepth, bodies, bounds),
-    createNode(node.x + half, node.z + half, half, next, maxDepth, bodies, bounds),
+  const eps = Math.min(1e-7, bounds[2] * 0.01, bounds[3] * 0.01);
+  const shrunk: TileBoundsXZ = [
+    bounds[0] + eps,
+    bounds[1] + eps,
+    bounds[2] - 2 * eps,
+    bounds[3] - 2 * eps,
   ];
-  if (allSameCandidate(node.children)) node.full = true;
+  const shrunkCorners = tileCornerPoints(shrunk);
+  const intersects =
+    shrunkCorners.some((corner) => polygonContainsPoint(polygon, corner)) ||
+    allRings.some(
+      (ring) =>
+        ring.some((vertex) => pointInBoundsXZ(vertex, shrunk)) ||
+        ringIntersectsTileEdges(ring, shrunkCorners),
+    );
+  return intersects ? 1 : 0;
 }
 
-function createNode(
-  x: number,
-  z: number,
+/**
+ * 3D OBB local-space separating-axis & containment check aligned to `AWaterBodyExclusionVolume`:
+ * 0 = disjoint, 1 = partial overlap, 2 = tile completely swallowed in 3D.
+ */
+function evaluateExclusionBoxOverlap(
+  volume: WaterExclusionVolumeSnapshot,
+  [originX, originZ, spanX, spanZ]: TileBoundsXZ,
+  yMinM: number,
+  yMaxM: number,
+): OverlapCoverage {
+  const matrix = volume.worldMatrixM;
+  const centerWorld: Vec3 = [originX + spanX * 0.5, (yMinM + yMaxM) * 0.5, originZ + spanZ * 0.5];
+  const localCenter = inverseTransformPoint(matrix, centerWorld);
+  const localAxisX = inverseTransformPoint(matrix, [
+    centerWorld[0] + spanX * 0.5,
+    centerWorld[1],
+    centerWorld[2],
+  ]);
+  const localAxisY = inverseTransformPoint(matrix, [
+    centerWorld[0],
+    centerWorld[1] + (yMaxM - yMinM) * 0.5,
+    centerWorld[2],
+  ]);
+  const localAxisZ = inverseTransformPoint(matrix, [
+    centerWorld[0],
+    centerWorld[1],
+    centerWorld[2] + spanZ * 0.5,
+  ]);
+  if (!localCenter || !localAxisX || !localAxisY || !localAxisZ) return 0;
+
+  let completelySwallowed = true;
+  for (const axis of [0, 1, 2] as const) {
+    const centerDistance = Math.abs(localCenter[axis] - volume.centerM[axis]);
+    const projectedRadius =
+      Math.abs(localAxisX[axis] - localCenter[axis]) +
+      Math.abs(localAxisY[axis] - localCenter[axis]) +
+      Math.abs(localAxisZ[axis] - localCenter[axis]);
+    const halfExtent = volume.halfExtentsM[axis] + 1e-6;
+    if (centerDistance - projectedRadius > halfExtent) return 0;
+    if (centerDistance + projectedRadius > halfExtent) completelySwallowed = false;
+  }
+  return completelySwallowed ? 2 : 1;
+}
+
+function evaluateCandidateCoverage(
+  candidate: QuadTreeCandidate,
+  bounds: TileBoundsXZ,
+): { readonly coverage: OverlapCoverage; readonly polygonFull: boolean } {
+  const { body } = candidate;
+  let partiallyExcluded = false;
+  if (body.exclusionVolumes && body.exclusionVolumes.length > 0) {
+    const [yMinM, yMaxM] = resolveBodyYBounds(body);
+    for (const volume of body.exclusionVolumes) {
+      const relation = evaluateExclusionBoxOverlap(volume, bounds, yMinM, yMaxM);
+      if (relation === 2) return { coverage: 0, polygonFull: false };
+      if (relation === 1) partiallyExcluded = true;
+    }
+  }
+
+  if (body.polygonRings) {
+    const hitsAnyRing = body.polygonRings.some(
+      (outer) => evaluatePolygonBoxCoverage({ outer }, bounds) > 0,
+    );
+    return { coverage: hitsAnyRing ? 1 : 0, polygonFull: false };
+  }
+
+  let polygonCoverage: OverlapCoverage = 0;
+  if (candidate.parentPolygonFull || (!body.polygon && body.type === 'ocean')) {
+    polygonCoverage = 2;
+  } else if (body.polygon) {
+    polygonCoverage = evaluatePolygonBoxCoverage(body.polygon, bounds);
+  }
+
+  const polygonFull = polygonCoverage === 2;
+  return { coverage: polygonFull && partiallyExcluded ? 1 : polygonCoverage, polygonFull };
+}
+
+function collapseOrAssignQuadTreeChildren(
+  node: QuadTreeNode,
+  childNodes: readonly QuadTreeNode[],
+): void {
+  const first = childNodes[0];
+  if (
+    !first?.owner ||
+    !childNodes.every(
+      (child) =>
+        child.full &&
+        child.owner === first.owner &&
+        child.transition === first.transition &&
+        child.transitionMaterialKey === first.transitionMaterialKey,
+    )
+  ) {
+    node.children = [...childNodes];
+    return;
+  }
+  node.owner = first.owner;
+  if (first.transition) node.transition = first.transition;
+  else delete node.transition;
+  if (first.transitionMaterialKey) node.transitionMaterialKey = first.transitionMaterialKey;
+  else delete node.transitionMaterialKey;
+  node.full = true;
+}
+
+function buildQuadTreeNode(
+  candidates: readonly QuadTreeCandidate[],
+  treeBounds: AxisAlignedBox2,
+  maxDepth: number,
+  originX: number,
+  originZ: number,
   size: number,
   depth: number,
-  maxDepth: number,
-  bodies: readonly WaterMeshBodyInput[],
-  bounds: Box2,
-): Node {
-  const extentXZ: Vec2 = [
-    Math.max(0, Math.min(x + size, bounds.max[0]) - x),
-    Math.max(0, Math.min(z + size, bounds.max[1]) - z),
-  ];
-  const node: Node = { x, z, size, extentXZ, depth, full: false };
-  if (extentXZ[0] <= 0 || extentXZ[1] <= 0) return node;
-  const candidate = selectCandidate(bodies, x, z, extentXZ[0], extentXZ[1]);
-  if (!candidate) return node;
-  Object.assign(node, {
-    owner: candidate.owner,
-    ...(candidate.transition === undefined ? {} : { transition: candidate.transition }),
-    ...(candidate.transitionMaterialKey === undefined
-      ? {}
-      : { transitionMaterialKey: candidate.transitionMaterialKey }),
-    ...(candidate.layers === undefined ? {} : { layers: candidate.layers }),
-  });
+): QuadTreeNode {
+  const spanX = Math.max(0, Math.min(originX + size, treeBounds.max[0]) - originX);
+  const spanZ = Math.max(0, Math.min(originZ + size, treeBounds.max[1]) - originZ);
+  const node: QuadTreeNode = {
+    x: originX,
+    z: originZ,
+    size,
+    extentXZ: [spanX, spanZ],
+    depth,
+    full: false,
+  };
+  if (spanX <= 0 || spanZ <= 0 || candidates.length === 0) return node;
+
+  const tileBounds: TileBoundsXZ = [originX, originZ, spanX, spanZ];
+  const overlapping: {
+    body: WaterMeshBodyInput;
+    coverage: 1 | 2;
+    order: number;
+    polygonFull: boolean;
+  }[] = [];
+  for (const candidate of candidates) {
+    const { coverage, polygonFull } = evaluateCandidateCoverage(candidate, tileBounds);
+    if (coverage !== 0) {
+      overlapping.push({ body: candidate.body, coverage, order: candidate.order, polygonFull });
+    }
+  }
+  if (overlapping.length === 0) return node;
+
+  overlapping.sort(
+    (left, right) =>
+      computeEffectivePriority(right.body) - computeEffectivePriority(left.body) ||
+      right.order - left.order,
+  );
+  const primary = requireWaterValue(overlapping[0]);
+  const transitionKeyFor = (target: WaterMeshBodyInput) =>
+    target.type === 'lake' || target.type === 'ocean'
+      ? primary.body.transitionMaterials?.[target.type]
+      : undefined;
+  const transitionCandidate =
+    primary.body.type === 'river'
+      ? overlapping.find((entry) => transitionKeyFor(entry.body) !== undefined)
+      : undefined;
+
+  node.owner = primary.body;
+  if (transitionCandidate) {
+    node.transition = transitionCandidate.body;
+    const transitionKey = transitionKeyFor(transitionCandidate.body);
+    if (transitionKey) node.transitionMaterialKey = transitionKey;
+  }
+
   node.full =
-    bodyCovers(candidate.owner, x, z, extentXZ[0], extentXZ[1]) &&
-    (!candidate.transition || bodyCovers(candidate.transition, x, z, extentXZ[0], extentXZ[1]));
-  if (depth < maxDepth && !node.full) subdivideNode(node, maxDepth, bodies, bounds);
+    primary.coverage === 2 &&
+    (primary.body.type !== 'river' ||
+      transitionCandidate?.coverage === 2 ||
+      !overlapping.some((entry) => transitionKeyFor(entry.body) !== undefined));
+
+  if (depth < maxDepth && !node.full) {
+    const childCandidates: QuadTreeCandidate[] = overlapping.map((entry) => ({
+      body: entry.body,
+      order: entry.order,
+      parentPolygonFull: entry.polygonFull,
+    }));
+    const halfSize = size * 0.5;
+    const childNodes = [0, 1, 2, 3].map((quadrant) =>
+      buildQuadTreeNode(
+        childCandidates,
+        treeBounds,
+        maxDepth,
+        originX + (quadrant & 1) * halfSize,
+        originZ + (quadrant >> 1) * halfSize,
+        halfSize,
+        depth + 1,
+      ),
+    );
+    collapseOrAssignQuadTreeChildren(node, childNodes);
+  }
   return node;
 }
 
-function intersectsAabb(
-  bounds: Readonly<{ minM: Vec3; maxM: Vec3 }>,
-  plane: WaterMeshFrustumPlane,
-) {
-  const [nx, ny, nz] = plane.normal;
-  const px = nx >= 0 ? bounds.maxM[0] : bounds.minM[0];
-  const py = ny >= 0 ? bounds.maxM[1] : bounds.minM[1];
-  const pz = nz >= 0 ? bounds.maxM[2] : bounds.minM[2];
-  return nx * px + ny * py + nz * pz + plane.distance >= 0;
+function sampleTileBaseHeightAtLocation(
+  node: QuadTreeNode | undefined,
+  worldX: number,
+  worldZ: number,
+): number | undefined {
+  if (
+    !node?.owner ||
+    !pointInBoundsXZ([worldX, worldZ], [node.x, node.z, node.extentXZ[0], node.extentXZ[1]])
+  ) {
+    return undefined;
+  }
+  if (!node.children) return (node.transition ?? node.owner).baseHeightM;
+  for (const child of node.children) {
+    const sampled = sampleTileBaseHeightAtLocation(child, worldX, worldZ);
+    if (sampled !== undefined) return sampled;
+  }
+  return undefined;
 }
 
-function viewIntersects(
-  view: WaterMeshViewInput,
-  x: number,
-  z: number,
-  size: number,
-  yMin: number,
-  yMax: number,
-): boolean {
-  const wi = view.waterInfoBoundsXZ;
-  if (wi && (x + size < wi.minM[0] || x > wi.maxM[0] || z + size < wi.minM[1] || z > wi.maxM[1]))
+function resolveNodeYBounds(node: QuadTreeNode): readonly [number, number] {
+  const ownerBounds = resolveBodyYBounds(requireWaterValue(node.owner));
+  if (!node.transition) return ownerBounds;
+  const transitionBounds = resolveBodyYBounds(node.transition);
+  return [
+    Math.min(ownerBounds[0], transitionBounds[0]),
+    Math.max(ownerBounds[1], transitionBounds[1]),
+  ];
+}
+
+function nodeIntersectsView(view: WaterMeshViewInput, node: QuadTreeNode): boolean {
+  if (!node.owner) return false;
+  const infoBounds = view.waterInfoBoundsXZ;
+  if (
+    infoBounds &&
+    (node.x + node.size < infoBounds.minM[0] ||
+      node.x > infoBounds.maxM[0] ||
+      node.z + node.size < infoBounds.minM[1] ||
+      node.z > infoBounds.maxM[1])
+  ) {
     return false;
-  const bounds = {
-    minM: [x, yMin, z] satisfies Vec3,
-    maxM: [x + size, yMax, z + size] satisfies Vec3,
+  }
+  const [yMin, yMax] = resolveNodeYBounds(node);
+  const worldBounds: { readonly minM: Vec3; readonly maxM: Vec3 } = {
+    minM: [node.x, yMin, node.z],
+    maxM: [node.x + node.size, yMax, node.z + node.size],
   };
-  return (
-    !view.frustumPlanes?.some((plane) => !intersectsAabb(bounds, plane)) && !view.occluded?.(bounds)
+  const frustumCulled = view.frustumPlanes?.some(
+    ({ normal: [nx, ny, nz], distance }) =>
+      nx * (nx >= 0 ? worldBounds.maxM[0] : worldBounds.minM[0]) +
+        ny * (ny >= 0 ? worldBounds.maxM[1] : worldBounds.minM[1]) +
+        nz * (nz >= 0 ? worldBounds.maxM[2] : worldBounds.minM[2]) +
+        distance <
+      0,
   );
-}
-
-const bodyYBounds = (b: WaterMeshBodyInput): readonly [number, number] =>
-  b.worldYBounds ?? [b.baseHeightM - b.maxWaveHeightM, b.baseHeightM + b.maxWaveHeightM];
-
-const layersForNode = (node: Node): readonly Candidate[] =>
-  node.layers ??
-  (node.owner === undefined
-    ? []
-    : [
-        {
-          owner: node.owner,
-          ...(node.transition === undefined ? {} : { transition: node.transition }),
-          ...(node.transitionMaterialKey === undefined
-            ? {}
-            : { transitionMaterialKey: node.transitionMaterialKey }),
-        },
-      ]);
-
-function layerYBounds(layer: Candidate): readonly [number, number] {
-  const a = bodyYBounds(layer.owner);
-  if (layer.transition === undefined) return a;
-  const b = bodyYBounds(layer.transition);
-  return [Math.min(a[0], b[0]), Math.max(a[1], b[1])];
-}
-
-function nodeViewIntersects(view: WaterMeshViewInput, node: Node): boolean {
-  const layers = layersForNode(node);
-  if (layers.length === 0) return false;
-  let min = Infinity,
-    max = -Infinity;
-  for (const layer of layers) {
-    const [lo, hi] = layerYBounds(layer);
-    min = Math.min(min, lo);
-    max = Math.max(max, hi);
-  }
-  return viewIntersects(view, node.x, node.z, node.size, min, max);
-}
-
-const layerViewIntersects = (view: WaterMeshViewInput, node: Node, layer: Candidate) =>
-  viewIntersects(view, node.x, node.z, node.size, ...layerYBounds(layer));
-
-const heightLod = (observerY: number, waterY: number, scale: number, max: number) => {
-  const d = Math.max(Math.abs(observerY - waterY) / scale - 2, 0) * 2;
-  return d <= 0 ? 0 : Math.max(0, Math.min(max, Math.log2(d)));
-};
-
-const heightMorphForLowestLod = (lod: Readonly<{ logicalLod: number; height: number }>) =>
-  lod.logicalLod === Math.floor(lod.height) ? lod.height - Math.floor(lod.height) : 0;
-
-function chooseLod(node: Node, waterY: number, domain: LodDomain) {
-  const { view, leafSize, lodScale, treeDepth, rootOriginXZ, maxLod } = domain;
-  const scale = leafSize * Math.max(lodScale, 0.5);
-  const height = heightLod(view.observerM[1], waterY, scale, maxLod);
-  const dx = Math.max(node.x - view.observerM[0], 0, view.observerM[0] - node.x - node.size);
-  const dz = Math.max(node.z - view.observerM[2], 0, view.observerM[2] - node.z - node.size);
-  const distance = Math.hypot(dx, dz) / scale;
-  const distanceLod = distance <= 1 ? 0 : Math.log2(distance);
-  let logicalLod = maxLod;
-  for (let level = treeDepth - node.depth; level <= maxLod; level++) {
-    if (level < Math.floor(height)) continue;
-    const size = leafSize * 2 ** level;
-    const x = rootOriginXZ[0] + Math.floor((node.x - rootOriginXZ[0]) / size) * size;
-    const z = rootOriginXZ[1] + Math.floor((node.z - rootOriginXZ[1]) / size) * size;
-    const adx = Math.max(x - view.observerM[0], 0, view.observerM[0] - x - size);
-    const adz = Math.max(z - view.observerM[2], 0, view.observerM[2] - z - size);
-    if (Math.hypot(adx, adz) <= 2 ** (level + 1) * scale) {
-      logicalLod = level;
-      break;
-    }
-  }
-  return { lod: Math.min(maxLod, Math.max(height, distanceLod)), logicalLod, height };
-}
-
-function chooseLayerLod(node: Node, layer: Candidate, domain: LodDomain) {
-  const ownerLod = chooseLod(node, layer.owner.baseHeightM, domain);
-  if (layer.transition === undefined) return ownerLod;
-  const tLod = chooseLod(node, layer.transition.baseHeightM, domain);
-  const finer =
-    tLod.logicalLod < ownerLod.logicalLod ||
-    (tLod.logicalLod === ownerLod.logicalLod && tLod.lod < ownerLod.lod)
-      ? tLod
-      : ownerLod;
-  return { ...finer, lod: Math.min(ownerLod.lod, tLod.lod) };
-}
-
-interface TileInstanceOptions {
-  readonly node: Node;
-  readonly lod: number;
-  readonly treeDepth: number;
-  readonly renderIndices: ReadonlyMap<string, number>;
-  readonly materialKey: string;
-  readonly far: boolean;
-  readonly extentXZ: Vec2;
-  readonly tessellationFactor: number;
-  readonly lodScaleM: number;
-  readonly heightMorph01?: number;
-  readonly coverageRings?: readonly (readonly Vec2[])[];
-  readonly cameraRelativeXZ?: Vec2;
-}
-
-function tileInstance(opts: TileInstanceOptions): WaterMeshTileInstance {
-  const { node, lod, treeDepth, renderIndices, materialKey, far, extentXZ, tessellationFactor } =
-    opts;
-  const owner = requireWaterValue(node.owner);
-  const transitionBody = !far && node.transition !== undefined ? node.transition : undefined;
-  const surface = transitionBody ?? owner;
-  const spatialLod = treeDepth - node.depth;
-  const lod0 = far ? treeDepth : Math.max(spatialLod, Math.floor(lod));
-  const densityCount = Math.max(1, Math.min(tessellationFactor, treeDepth - spatialLod + 1));
-  const densityIndex = far ? 0 : Math.min(lod0 - spatialLod, densityCount - 1);
-  const maxMorphLod = Math.max(lod0, Math.min(treeDepth, Math.max(0, tessellationFactor - 1)));
-  const ownerBounds = bodyYBounds(owner);
-  const surfaceBounds = transitionBody === undefined ? ownerBounds : bodyYBounds(transitionBody);
-  const tile = WATER_WAVE_LWC_TILE_LENGTH_M;
-  const wrap = (v: number) => v - Math.floor((v + tile * 0.5) / tile) * tile;
-  return Object.freeze({
-    originXZ: [node.x, node.z] satisfies Vec2,
-    cameraRelativeXZ: opts.cameraRelativeXZ ?? ([0, 0] satisfies Vec2),
-    waveOriginOffsetXZ: [
-      wrap(node.x - surface.waveOriginXZ[0]),
-      wrap(node.z - surface.waveOriginXZ[1]),
-    ] satisfies Vec2,
-    sizeM: Math.max(...extentXZ),
-    extentXZ,
-    ownerGuid: owner.guid,
-    ownerGeneration: owner.generation,
-    ownerRenderIndex: renderIndices.get(owner.guid) ?? 0,
-    transitionRenderIndex: transitionBody ? (renderIndices.get(transitionBody.guid) ?? 0) : 0,
-    ...(transitionBody === undefined
-      ? {}
-      : {
-          transitionBodyGuid: transitionBody.guid,
-          transitionBodyGeneration: transitionBody.generation,
-        }),
-    priorityU16: Math.max(0, Math.min(65535, Math.round(effectivePriority(owner) + 32768))),
-    yMinM: Math.min(ownerBounds[0], surfaceBounds[0]),
-    yMaxM: Math.max(ownerBounds[1], surfaceBounds[1]),
-    waterYM: surface.baseHeightM - (far ? surface.maxWaveHeightM : 0),
-    fullyCovered: node.full,
-    materialKey,
-    ...(opts.coverageRings === undefined ? {} : { coverageRings: opts.coverageRings }),
-    densityKey: owner.densityKey ?? 0,
-    densityIndex,
-    lod0,
-    lod1: Math.min(lod0 + 1, treeDepth),
-    maxMorphLod,
-    lodScaleM: opts.lodScaleM,
-    heightMorph01: opts.heightMorph01 ?? 0,
-    shouldMorph: !far && lod0 < maxMorphLod,
-    canMorphTwice: !far && lod0 + 1 < maxMorphLod,
-    quadsPerEdge: far ? 1 : Math.max(2, 2 ** Math.max(0, tessellationFactor - densityIndex)),
-    far,
-    flatFarBoundaryMask: 0,
-  });
+  return !frustumCulled && !view.occluded?.(worldBounds);
 }
 
 export function waterMeshFlatFarBoundaryMask(
@@ -602,352 +615,752 @@ export function waterMeshFlatFarBoundaryMask(
   waterYM: number,
   nearBounds: Readonly<{ minM: Vec2; maxM: Vec2 }>,
 ): number {
-  let mask = 0;
+  let boundaryMask = 0;
   for (const tile of instances) {
     if (
       !tile.far ||
       tile.ownerGuid !== ownerGuid ||
       tile.ownerGeneration !== ownerGeneration ||
       Math.fround(tile.waterYM) !== Math.fround(waterYM)
-    )
+    ) {
       continue;
+    }
     for (const axis of [0, 1] as const) {
-      const other = axis === 0 ? 1 : 0;
+      const ortho = 1 - axis;
       if (
-        tile.originXZ[other] > nearBounds.minM[other] ||
-        tile.originXZ[other] + tile.extentXZ[other] < nearBounds.maxM[other]
-      )
+        (tile.originXZ[ortho] ?? 0) > (nearBounds.minM[ortho] ?? 0) ||
+        (tile.originXZ[ortho] ?? 0) + (tile.extentXZ[ortho] ?? 0) < (nearBounds.maxM[ortho] ?? 0)
+      ) {
         continue;
+      }
       if (
         Math.fround(tile.originXZ[axis] + tile.extentXZ[axis]) ===
         Math.fround(nearBounds.minM[axis])
-      )
-        mask |= 1 << (axis * 2);
-      if (Math.fround(tile.originXZ[axis]) === Math.fround(nearBounds.maxM[axis]))
-        mask |= 2 << (axis * 2);
+      ) {
+        boundaryMask |= 1 << (axis * 2);
+      }
+      if (Math.fround(tile.originXZ[axis]) === Math.fround(nearBounds.maxM[axis])) {
+        boundaryMask |= 2 << (axis * 2);
+      }
     }
   }
-  return mask;
+  return boundaryMask;
 }
 
-function clipBodyToTile(body: WaterMeshBodyInput, node: Node): PathsD {
-  const rings =
-    body.polygonRings ?? (body.polygon ? [body.polygon.outer, ...(body.polygon.holes ?? [])] : []);
-  if (rings.length === 0) return [];
-  const paths: PathsD = rings.map((ring) =>
-    ring.map(([x, z]) => ({ x: x - node.x, y: z - node.z })),
-  );
-  const [w, d] = node.extentXZ;
-  return intersectD(
-    paths,
-    [
-      [
-        { x: 0, y: 0 },
-        { x: w, y: 0 },
-        { x: w, y: d },
-        { x: 0, y: d },
-      ],
-    ],
-    FillRule.EvenOdd,
-    6,
-  );
-}
-
-const localCoverageRings = (paths: PathsD): readonly (readonly Vec2[])[] =>
-  Object.freeze(
-    paths
-      .filter((p) => p.length >= 3)
-      .map((p) => Object.freeze(p.map((pt) => [pt.x, pt.y] satisfies Vec2))),
-  );
-
+/**
+ * Pool unit `[0, 1]^2` planar grid meshes by `quadsPerEdge` (aligned to UE 5.8 `FWaterMeshSceneProxy`
+ * static density buckets in `WaterMeshSceneProxy.cpp:176-255`).
+ */
 export function waterMeshGridTemplate(
   tessellationFactor: number,
   densityIndex: number,
   far: boolean,
-): Result<Readonly<{ mesh: MeshAsset; vertexCount: number; indexCount: number }>, AssetError> {
-  const quadsPerEdge = far ? 1 : Math.max(2, 2 ** Math.max(0, tessellationFactor - densityIndex));
-  const vertexCount = (quadsPerEdge + 1) ** 2,
-    indexCount = quadsPerEdge ** 2 * 6;
-  if (
-    !Number.isSafeInteger(vertexCount) ||
-    !Number.isSafeInteger(indexCount) ||
-    vertexCount > MAX_WATER_MESH_TEMPLATE_VERTICES ||
-    indexCount > MAX_WATER_MESH_TEMPLATE_INDICES
-  )
-    return fail('WaterMesh grid template within the vertex/index allocation budget', {
-      tessellationFactor,
-      densityIndex,
-      quadsPerEdge,
-      vertexCount,
-      indexCount,
-    });
-  const floats: number[] = [],
-    indices: number[] = [];
-  for (let row = 0; row <= quadsPerEdge; row++)
-    for (let col = 0; col <= quadsPerEdge; col++)
-      floats.push(
-        col / quadsPerEdge,
-        0,
-        row / quadsPerEdge,
-        0,
-        1,
-        0,
-        col / quadsPerEdge,
-        row / quadsPerEdge,
-      );
-  for (let row = 0; row < quadsPerEdge; row++)
-    for (let col = 0; col < quadsPerEdge; col++) {
-      const a = row * (quadsPerEdge + 1) + col,
-        c = a + quadsPerEdge + 1;
-      indices.push(a, c, a + 1, a + 1, c, c + 1);
-    }
-  const mesh = meshFromInterleaved(new Float32Array(floats), new Uint32Array(indices));
-  return mesh.ok ? ok({ mesh: mesh.value, vertexCount, indexCount }) : mesh;
-}
+): Result<GridTemplate, AssetError> {
+  const quadsPerEdge = quadsPerEdgeForDensity(tessellationFactor, densityIndex, far);
+  const cached = UNIT_GRID_TEMPLATE_POOL.get(quadsPerEdge);
+  if (cached) return ok(cached);
 
-function serialize(
-  instances: readonly WaterMeshTileInstance[],
-  materialKeys: readonly string[],
-  densityKeys: readonly number[],
-) {
-  let coverageWordCount = 0;
-  for (const item of instances) {
-    const rings = item.far ? undefined : item.coverageRings;
-    if (rings?.length) {
-      coverageWordCount += 1 + rings.length;
-      for (const ring of rings) coverageWordCount += ring.length * 2;
-    }
-    if (item.continuitySupport) coverageWordCount += 2 + item.continuitySupport.weights.length;
+  const vertexCount = (quadsPerEdge + 1) ** 2;
+  const indexCount = quadsPerEdge ** 2 * 6;
+  if (
+    !safeInt(1, MAX_WATER_MESH_TEMPLATE_VERTICES)(vertexCount) ||
+    !safeInt(1, MAX_WATER_MESH_TEMPLATE_INDICES)(indexCount)
+  ) {
+    return meshInvalidError('WaterMesh grid template within vertex/index budget', { quadsPerEdge });
   }
-  if (
-    !Number.isSafeInteger(coverageWordCount) ||
-    instances.length * 24 + coverageWordCount > 0x0fff_ffff
-  )
-    throw new RangeError('WaterMesh continuity support exceeds the versioned 28-bit word window');
-  const bytes = new Uint8Array(instances.length * WATER_MESH_INSTANCE_STRIDE_BYTES),
-    data = new DataView(bytes.buffer),
-    coverageBytes = new Uint8Array(coverageWordCount * 4),
-    cov = new DataView(coverageBytes.buffer);
-  let covWord = 0;
-  const o = WATER_MESH_INSTANCE_LAYOUT.offsets;
-  const matIdx = new Map(materialKeys.map((k, i) => [k, i])),
-    denIdx = new Map(densityKeys.map((k, i) => [k, i]));
-  const baseWords = instances.length * (WATER_MESH_INSTANCE_STRIDE_BYTES / 4);
-  instances.forEach((item, index) => {
-    const base = index * WATER_MESH_INSTANCE_STRIDE_BYTES;
-    const f32 = (off: number, val: number) => data.setFloat32(base + off, val, true);
-    const u32w = (off: number, val: number) => data.setUint32(base + off, val, true);
-    f32(o.originX, item.originXZ[0]);
-    f32(o.originZ, item.originXZ[1]);
-    f32(o.extentX, item.extentXZ[0]);
-    f32(o.extentZ, item.extentXZ[1]);
-    f32(o.waterYM, item.waterYM);
-    f32(o.yMinM, item.yMinM);
-    f32(o.yMaxM, item.yMaxM);
-    f32(o.lodScaleM, item.lodScaleM);
-    f32(o.waveOriginOffsetX, item.waveOriginOffsetXZ[0]);
-    f32(o.waveOriginOffsetZ, item.waveOriginOffsetXZ[1]);
-    f32(o.cameraRelativeX, item.cameraRelativeXZ[0]);
-    f32(o.cameraRelativeZ, item.cameraRelativeXZ[1]);
-    u32w(o.ownerRenderIndex, item.ownerRenderIndex);
-    u32w(o.transitionWaveIndexPlusOne, item.transitionRenderIndex);
-    u32w(o.lod0, item.lod0);
-    u32w(o.lod1, item.lod1);
-    u32w(o.maxMorphLod, item.maxMorphLod);
-    u32w(o.flatFarBoundaryMask, item.flatFarBoundaryMask);
-    u32w(o.materialBucket, matIdx.get(item.materialKey) ?? 0);
-    u32w(o.densityBucket, denIdx.get(item.densityKey) ?? 0);
-    u32w(o.quadsPerEdge, item.quadsPerEdge);
-    data.setUint16(base + o.priorityU16, item.priorityU16, true);
-    data.setUint16(
-      base + o.flags,
-      (item.far ? 1 : 0) |
-        (item.shouldMorph ? 2 : 0) |
-        (item.canMorphTwice ? 4 : 0) |
-        (Math.round(item.heightMorph01 * 8191) << 3),
-      true,
-    );
-    const rings = item.far ? undefined : item.coverageRings;
-    if (rings?.length) {
-      u32w(o.coverageWordOffset, baseWords + covWord);
-      u32w(o.coverageRingCount, rings.length);
-      cov.setUint32(covWord++ * 4, rings.length, true);
-      for (const ring of rings) cov.setUint32(covWord++ * 4, ring.length, true);
-      for (const ring of rings)
-        for (const pt of ring) {
-          cov.setFloat32(covWord++ * 4, pt[0], true);
-          cov.setFloat32(covWord++ * 4, pt[1], true);
-        }
+
+  const interleavedVertices = new Float32Array(vertexCount * 8);
+  const triangleIndices = new Uint32Array(indexCount);
+  let floatOffset = 0;
+  for (let row = 0; row <= quadsPerEdge; row++) {
+    const vCoord = row / quadsPerEdge;
+    for (let col = 0; col <= quadsPerEdge; col++) {
+      const uCoord = col / quadsPerEdge;
+      interleavedVertices.set([uCoord, 0, vCoord, 0, 1, 0, uCoord, vCoord], floatOffset);
+      floatOffset += 8;
     }
-    const support = item.continuitySupport;
-    if (support) {
-      const packedSupport = ((baseWords + covWord) * 16) | item.flatFarBoundaryMask;
-      if (packedSupport >>> 0 === 0x57474d31)
-        throw new RangeError(
-          'WaterMesh support offset collides with the reserved GPU header marker',
-        );
-      u32w(o.flatFarBoundaryMask, packedSupport);
-      cov.setUint32(covWord++ * 4, 0x57434e31, true);
-      cov.setUint32(covWord++ * 4, support.weights.length, true);
-      for (const w of support.weights) cov.setFloat32(covWord++ * 4, w, true);
+  }
+
+  let indexOffset = 0;
+  for (let row = 0; row < quadsPerEdge; row++) {
+    for (let col = 0; col < quadsPerEdge; col++) {
+      const topLeft = row * (quadsPerEdge + 1) + col;
+      const bottomLeft = topLeft + quadsPerEdge + 1;
+      triangleIndices.set(
+        [topLeft, bottomLeft, topLeft + 1, topLeft + 1, bottomLeft, bottomLeft + 1],
+        indexOffset,
+      );
+      indexOffset += 6;
     }
-  });
-  return { bytes, coverageBytes, receipt: createWaterMeshLayoutReceipt(bytes, coverageBytes) };
+  }
+
+  const builtMesh = meshFromInterleaved(interleavedVertices, triangleIndices);
+  if (!builtMesh.ok) return builtMesh;
+  const template = Object.freeze({ mesh: builtMesh.value, vertexCount, indexCount });
+  UNIT_GRID_TEMPLATE_POOL.set(quadsPerEdge, template);
+  return ok(template);
 }
 
-const validRing2 = (ring: readonly Vec2[]) => ring.length >= 3 && ring.every(finite2);
-const priorityRule = intRange(-8192, 8191);
-const tessRule = intRange(0, MAX_WATER_MESH_TESSELLATION_FACTOR);
-const nonNegSafeInt = safeInt(0);
-
-const invalidWaterMeshBodyIdentity = (b: WaterMeshBodyInput): boolean =>
-  !b.guid ||
-  !Number.isInteger(b.generation) ||
-  !priorityRule(b.priority) ||
-  (b.insertionOrder !== undefined && !nonNegSafeInt(b.insertionOrder)) ||
-  !finite2(b.waveOriginXZ) ||
-  !finite(b.baseHeightM) ||
-  !nonnegative(b.maxWaveHeightM) ||
-  (b.worldYBounds !== undefined &&
-    (!finite2(b.worldYBounds) || b.worldYBounds[0] > b.worldYBounds[1])) ||
-  !b.materialKey;
-
-const invalidWaterMeshBodyGeometry = (b: WaterMeshBodyInput): boolean =>
-  (b.type === 'river' && b.polygon === undefined) ||
-  (b.polygon !== undefined &&
-    (!validRing2(b.polygon.outer) || (b.polygon.holes?.some((r) => !validRing2(r)) ?? false))) ||
-  (b.polygonRings !== undefined &&
-    (b.type !== 'custom' ||
-      b.polygon !== undefined ||
-      b.polygonRings.length === 0 ||
-      b.polygonRings.some((r) => !validRing2(r))));
-
-const invalidWaterMeshBody = (b: WaterMeshBodyInput): boolean =>
-  invalidWaterMeshBodyIdentity(b) ||
-  invalidWaterMeshBodyGeometry(b) ||
-  (b.transitionContinuity !== undefined &&
-    (b.type !== 'river' ||
-      !finite2(b.transitionContinuity.centerXZ) ||
-      !finite(b.transitionContinuity.reachM) ||
-      !positive(b.transitionContinuity.blendWidthM) ||
-      b.transitionContinuity.reachM <= b.transitionContinuity.blendWidthM));
-
-const invalidWaterMeshDimensions = (
-  input: WaterMeshBuildInput,
-  view: WaterMeshViewInput,
-): boolean =>
-  !input.zoneGuid ||
-  !Number.isInteger(input.zoneGeneration) ||
-  input.zoneGeneration < 0 ||
-  !finite2(input.originXZ) ||
-  !finite2(input.extentM) ||
-  input.extentM.some((v) => v <= 0) ||
-  !positive(input.tileSizeM) ||
-  !tessRule(input.tessellationFactor) ||
-  !finite(input.lodScale) ||
-  !finite3(view.observerM);
-
-const invalidWaterMeshFarInput = (input: WaterMeshBuildInput): boolean =>
-  Boolean(
-    input.far &&
-      (!finite2(input.far.extentM) ||
-        input.far.extentM.some((v) => v <= 0) ||
-        (input.far.ownerGuid === undefined) !== (input.far.waterLevelM === undefined) ||
-        (input.far.waterLevelM !== undefined && !finite(input.far.waterLevelM)) ||
-        (input.far.ownerGuid !== undefined && input.far.ownerGuid.length === 0)),
+function serializeInstances(instances: readonly WaterMeshTileInstance[]): PackedInstanceStream {
+  const materialIndexByKey = new Map(
+    [...new Set(instances.map((tile) => tile.materialKey))].sort().map((key, i) => [key, i]),
+  );
+  const densityIndexByKey = new Map(
+    [...new Set(instances.map((tile) => tile.densityKey))]
+      .sort((left, right) => left - right)
+      .map((key, i) => [key, i]),
   );
 
-function prepareWaterMeshDomain(input: WaterMeshBuildInput, view: WaterMeshViewInput) {
-  if (invalidWaterMeshDimensions(input, view))
-    return fail(
-      'valid WaterMesh Zone and view dimensions in meters with TessellationFactor in [0, 8]',
-      { input, view },
+  const instanceBytes = new Uint8Array(instances.length * WATER_MESH_INSTANCE_STRIDE_BYTES);
+  const floatWords = new Float32Array(instanceBytes.buffer);
+  const uintWords = new Uint32Array(instanceBytes.buffer);
+  const dataView = new DataView(instanceBytes.buffer);
+
+  for (let i = 0; i < instances.length; i++) {
+    const tile = requireWaterValue(instances[i]);
+    const wordOffset = i * 24;
+    const packedFlags =
+      (tile.far ? 1 : 0) |
+      (tile.shouldMorph ? 2 : 0) |
+      (tile.canMorphTwice ? 4 : 0) |
+      (Math.round(tile.heightMorph01 * 8191) << 3);
+
+    floatWords.set([...tile.originXZ, ...tile.extentXZ], wordOffset);
+    floatWords.set([tile.waterYM, tile.yMinM, tile.yMaxM], wordOffset + 4);
+    uintWords.set(
+      [tile.ownerRenderIndex, tile.transitionRenderIndex, tile.lod0, tile.lod1],
+      wordOffset + 7,
     );
-  const lodScaleM = input.tileSizeM * Math.max(input.lodScale, 0.5);
-  if (!positive(lodScaleM))
-    return fail('finite positive WaterMesh LOD scale in meters', {
-      tileSizeM: input.tileSizeM,
-      lodScale: input.lodScale,
-    });
-  const requiredTilesX = Math.ceil(input.extentM[0] / input.tileSizeM),
-    requiredTilesZ = Math.ceil(input.extentM[1] / input.tileSizeM);
-  if (
-    !Number.isSafeInteger(requiredTilesX) ||
-    !Number.isSafeInteger(requiredTilesZ) ||
-    requiredTilesX <= 0 ||
-    requiredTilesZ <= 0
-  )
-    return fail('WaterMesh extent/tile ratios within safe integer tile counts', {
-      requiredTilesX,
-      requiredTilesZ,
-      extentM: input.extentM,
-      tileSizeM: input.tileSizeM,
-    });
-  const halfTilesX = 2 ** Math.ceil(Math.log2(Math.max(1, requiredTilesX / 2)));
-  const halfTilesZ = 2 ** Math.ceil(Math.log2(Math.max(1, requiredTilesZ / 2)));
-  const dimension = Math.max(halfTilesX, halfTilesZ) * 2;
-  const treeDepth = Math.log2(dimension);
-  const maximumTreeNodes = (4 ** (treeDepth + 1) - 1) / 3;
-  if (
-    !Number.isSafeInteger(dimension) ||
-    !Number.isSafeInteger(maximumTreeNodes) ||
-    maximumTreeNodes > MAX_WATER_MESH_TREE_NODES
-  )
-    return fail(`WaterMesh quadtree within ${MAX_WATER_MESH_TREE_NODES} worst-case nodes`, {
-      requiredTilesX,
-      requiredTilesZ,
-      tileDimension: dimension,
-      treeDepth,
-      dimension,
-      maximumTreeNodes,
-      nodeBudget: MAX_WATER_MESH_TREE_NODES,
-    });
-  const quads = Math.max(2, 2 ** input.tessellationFactor);
-  const verts = (quads + 1) ** 2,
-    indices = quads ** 2 * 6;
-  if (
-    !Number.isSafeInteger(verts) ||
-    !Number.isSafeInteger(indices) ||
-    verts > MAX_WATER_MESH_TEMPLATE_VERTICES ||
-    indices > MAX_WATER_MESH_TEMPLATE_INDICES
-  )
-    return fail(
-      'full-resolution WaterMesh grid template within the vertex/index allocation budget',
-      {
-        tessellationFactor: input.tessellationFactor,
-        quadsPerEdge: quads,
-        vertexCount: verts,
-        indexCount: indices,
-      },
+    floatWords[wordOffset + 11] = tile.lodScaleM;
+    uintWords.set(
+      [materialIndexByKey.get(tile.materialKey) ?? 0, densityIndexByKey.get(tile.densityKey) ?? 0],
+      wordOffset + 12,
     );
-  if (invalidWaterMeshFarInput(input))
-    return fail(
-      'valid far extents and a paired explicit no-Ocean far owner and water level',
-      input.far,
-    );
-  if (input.bodies.some(invalidWaterMeshBody))
-    return fail(
-      'generation-bound body geometry, finite WaterMesh rings, waveOriginXZ and integer priority in the WaterBody range [-8192, 8191]',
-      input.bodies,
-    );
-  return ok({ lodScaleM, halfTilesX, halfTilesZ, dimension, treeDepth });
+    dataView.setUint16(wordOffset * 4 + 56, tile.priorityU16, true);
+    dataView.setUint16(wordOffset * 4 + 58, packedFlags, true);
+    uintWords[wordOffset + 15] = tile.quadsPerEdge;
+    floatWords.set(tile.waveOriginOffsetXZ, wordOffset + 16);
+    floatWords.set(tile.cameraRelativeXZ, wordOffset + 20);
+    uintWords.set([tile.maxMorphLod, tile.flatFarBoundaryMask], wordOffset + 22);
+  }
+
+  return {
+    instances,
+    instanceBytes,
+    coverageBytes: EMPTY_COVERAGE_BYTES,
+    layout: createWaterMeshLayoutReceipt(instanceBytes),
+  };
 }
 
-type WaterMeshBuildState = {
-  root?: Node;
-  paths: WeakMap<Node, Map<WaterMeshBodyInput, PathsD>>;
-  templates: Map<string, Readonly<{ mesh: MeshAsset; vertexCount: number; indexCount: number }>>;
-};
-const meshBuildState = (): WaterMeshBuildState => ({ paths: new WeakMap(), templates: new Map() });
+function buildOwnerBuckets(
+  selectedTiles: readonly WaterMeshTileInstance[],
+  tessellationFactor: number,
+): Result<WaterMeshBucket[], AssetError> {
+  const buckets: WaterMeshBucket[] = [];
+  const groupedBuckets = groupItemsByKey(
+    selectedTiles,
+    (tile) =>
+      `${tile.materialKey}\u0000${tile.densityKey}\u0000${tile.densityIndex}\u0000${tile.far}`,
+  );
+
+  for (const bucketTiles of groupedBuckets) {
+    const sampleTile = requireWaterValue(bucketTiles[0]);
+    const templateRes = waterMeshGridTemplate(
+      tessellationFactor,
+      sampleTile.densityIndex,
+      sampleTile.far,
+    );
+    if (!templateRes.ok) return templateRes;
+
+    const instances = Object.freeze(bucketTiles);
+    const ownerDraws = groupItemsByKey(
+      instances,
+      (tile) => `${tile.ownerGuid}\u0000${tile.ownerGeneration}`,
+    )
+      .map((ownerInstances) => {
+        const first = requireWaterValue(ownerInstances[0]);
+        return Object.freeze({
+          drawKey: JSON.stringify([
+            first.ownerGuid,
+            first.ownerGeneration,
+            first.materialKey,
+            first.densityKey,
+            first.densityIndex,
+            first.far,
+          ]),
+          ownerGuid: first.ownerGuid,
+          ownerGeneration: first.ownerGeneration,
+          ...serializeInstances(Object.freeze(ownerInstances)),
+          ...templateRes.value,
+        });
+      })
+      .sort(
+        (left, right) =>
+          left.ownerGuid.localeCompare(right.ownerGuid) ||
+          left.ownerGeneration - right.ownerGeneration,
+      );
+
+    buckets.push(
+      Object.freeze({
+        materialKey: sampleTile.materialKey,
+        densityKey: sampleTile.densityKey,
+        densityIndex: sampleTile.densityIndex,
+        instances,
+        ...templateRes.value,
+        ownerDraws: Object.freeze(ownerDraws),
+      }),
+    );
+  }
+
+  buckets.sort(
+    (left, right) =>
+      left.materialKey.localeCompare(right.materialKey) ||
+      left.densityKey - right.densityKey ||
+      left.densityIndex - right.densityIndex,
+  );
+  return ok(buckets);
+}
+
+const ring2Schema = arr(vec(2), 3);
+const bodyInputSchema = openRecord(
+  {
+    guid: hasText,
+    generation: (value) => typeof value === 'number' && Number.isInteger(value),
+    priority: intRange(-8192, 8191),
+    insertionOrder: opt(safeInt(0)),
+    waveOriginXZ: vec(2),
+    baseHeightM: finite,
+    maxWaveHeightM: nonnegative,
+    materialKey: hasText,
+    worldYBounds: opt((value) => finiteVec(value, 2) && (value[0] ?? 0) <= (value[1] ?? 0)),
+    polygon: opt(openRecord({ outer: ring2Schema, holes: opt(arr(ring2Schema)) })),
+    polygonRings: opt(arr(ring2Schema, 1)),
+  },
+  (body) =>
+    (body.type !== 'river' || body.polygon !== undefined) &&
+    (body.polygonRings === undefined || (body.type === 'custom' && body.polygon === undefined)),
+);
+
+const farInputSchema = opt(
+  openRecord(
+    { extentM: positiveVec2, waterLevelM: opt(finite) },
+    (far) =>
+      (far.ownerGuid === undefined) === (far.waterLevelM === undefined) && far.ownerGuid !== '',
+  ),
+);
+
+const buildHeaderSchema = openRecord({
+  zoneGuid: hasText,
+  zoneGeneration: (value) => typeof value === 'number' && Number.isInteger(value) && value >= 0,
+  originXZ: vec(2),
+  extentM: positiveVec2,
+  tileSizeM: positive,
+  tessellationFactor: intRange(0, MAX_WATER_MESH_TESSELLATION_FACTOR),
+  lodScale: finite,
+});
+
+/**
+ * 4-neighborhood bilinear water height interpolation at observer XZ, aligned to UE 5.8
+ * `FWaterQuadTree::QueryInterpolatedTileBaseHeightAtLocation` (`WaterQuadTree.cpp:826-861`).
+ */
+function queryInterpolatedBaseWaterY(
+  root: QuadTreeNode | undefined,
+  treeBounds: AxisAlignedBox2,
+  leafSizeM: number,
+  observerXZ: Vec2,
+  activeBodies: readonly WaterMeshBodyInput[],
+): number {
+  if (!root?.owner || activeBodies.length === 0) return 0;
+  const halfLeafM = leafSizeM * 0.5;
+  const clampedX = Math.max(
+    treeBounds.min[0] + halfLeafM,
+    Math.min(treeBounds.max[0] - halfLeafM, observerXZ[0]),
+  );
+  const clampedZ = Math.max(
+    treeBounds.min[1] + halfLeafM,
+    Math.min(treeBounds.max[1] - halfLeafM, observerXZ[1]),
+  );
+  const gridX = (clampedX - (treeBounds.min[0] - halfLeafM)) / leafSizeM;
+  const gridZ = (clampedZ - (treeBounds.min[1] - halfLeafM)) / leafSizeM;
+  const indexX = Math.floor(gridX);
+  const indexZ = Math.floor(gridZ);
+  const fracX = gridX - indexX;
+  const fracZ = gridZ - indexZ;
+
+  const baseSampleX = treeBounds.min[0] + (indexX - 0.5) * leafSizeM;
+  const baseSampleZ = treeBounds.min[1] + (indexZ - 0.5) * leafSizeM;
+  const weights = [
+    (1 - fracX) * (1 - fracZ),
+    fracX * (1 - fracZ),
+    (1 - fracX) * fracZ,
+    fracX * fracZ,
+  ];
+
+  let weightedHeightSum = 0;
+  let weightSum = 0;
+  let validHeightSum = 0;
+  let validCount = 0;
+
+  for (let i = 0; i < 4; i++) {
+    const sampleX = baseSampleX + (i & 1) * leafSizeM;
+    const sampleZ = baseSampleZ + (i >> 1) * leafSizeM;
+    const height = sampleTileBaseHeightAtLocation(root, sampleX, sampleZ);
+    if (height === undefined) continue;
+    const weight = weights[i] ?? 0;
+    weightSum += weight;
+    weightedHeightSum += weight * height;
+    validHeightSum += height;
+    validCount++;
+  }
+
+  if (weightSum > 0) return weightedHeightSum / weightSum;
+  if (validCount > 0) return validHeightSum / validCount;
+  return activeBodies[0]?.baseHeightM ?? 0;
+}
+
+function prepareBuildEnvironment(
+  input: WaterMeshBuildInput,
+  view: WaterMeshViewInput,
+  state: { root?: QuadTreeNode },
+) {
+  if (
+    !buildHeaderSchema(input) ||
+    !finiteVec(view.observerM, 3) ||
+    !farInputSchema(input.far) ||
+    !input.bodies.every(bodyInputSchema)
+  ) {
+    return meshInvalidError('valid WaterMesh Zone, view, far, and body inputs', {
+      zoneGuid: input.zoneGuid,
+    });
+  }
+
+  const tileSizeM = input.tileSizeM;
+  const lodScaleM = tileSizeM * Math.max(input.lodScale, 0.5);
+  const requestedTilesX = Math.ceil(input.extentM[0] / tileSizeM);
+  const requestedTilesZ = Math.ceil(input.extentM[1] / tileSizeM);
+  const atLeastOne = safeInt(1);
+  if (!positive(lodScaleM) || !atLeastOne(requestedTilesX) || !atLeastOne(requestedTilesZ)) {
+    return meshInvalidError('WaterMesh tile counts within budget', {
+      requestedTilesX,
+      requestedTilesZ,
+    });
+  }
+
+  const halfTilesX = 2 ** Math.ceil(Math.log2(Math.max(1, requestedTilesX / 2)));
+  const halfTilesZ = 2 ** Math.ceil(Math.log2(Math.max(1, requestedTilesZ / 2)));
+  const gridDimension = Math.max(halfTilesX, halfTilesZ) * 2;
+  const treeDepth = Math.log2(gridDimension);
+  const worldSpanM = gridDimension * tileSizeM;
+  const worstCaseNodeCount = (4 ** (treeDepth + 1) - 1) / 3;
+  if (
+    !atLeastOne(gridDimension) ||
+    !safeInt(1, MAX_WATER_MESH_TREE_NODES)(worstCaseNodeCount) ||
+    !finite(worldSpanM)
+  ) {
+    return meshInvalidError(
+      `WaterMesh quadtree within ${MAX_WATER_MESH_TREE_NODES} worst-case nodes`,
+      { gridDimension, treeDepth },
+    );
+  }
+
+  const zoneBounds: AxisAlignedBox2 = {
+    min: input.originXZ,
+    max: [input.originXZ[0] + input.extentM[0], input.originXZ[1] + input.extentM[1]],
+  };
+  const snappedCenterX =
+    Math.round((input.originXZ[0] + input.extentM[0] * 0.5) / tileSizeM) * tileSizeM;
+  const snappedCenterZ =
+    Math.round((input.originXZ[1] + input.extentM[1] * 0.5) / tileSizeM) * tileSizeM;
+  const treeBounds: AxisAlignedBox2 = {
+    min: [snappedCenterX - halfTilesX * tileSizeM, snappedCenterZ - halfTilesZ * tileSizeM],
+    max: [snappedCenterX + halfTilesX * tileSizeM, snappedCenterZ + halfTilesZ * tileSizeM],
+  };
+  if (
+    !finiteVec(zoneBounds.max, 2) ||
+    !finiteVec(treeBounds.min, 2) ||
+    !finiteVec(treeBounds.max, 2)
+  ) {
+    return meshInvalidError('finite WaterMesh quadtree world extent', {
+      gridDimension,
+      worldSpanM,
+    });
+  }
+
+  const activeBodies = input.bodies.filter((body) => body.visible && body.affectsWaterMesh);
+  const renderIndices = new Map(
+    [...new Set(activeBodies.map((body) => body.guid))].sort().map((guid, i) => [guid, i + 1]),
+  );
+
+  if (!state.root) {
+    const rootCandidates: QuadTreeCandidate[] = activeBodies.map((body, i) => ({
+      body,
+      order: body.insertionOrder ?? i,
+      parentPolygonFull: false,
+    }));
+    state.root = buildQuadTreeNode(
+      rootCandidates,
+      treeBounds,
+      treeDepth,
+      treeBounds.min[0],
+      treeBounds.min[1],
+      worldSpanM,
+      0,
+    );
+  }
+
+  const baseWaterY = queryInterpolatedBaseWaterY(
+    state.root,
+    treeBounds,
+    tileSizeM,
+    [view.observerM[0], view.observerM[2]],
+    activeBodies,
+  );
+  const maxLod = Math.min(treeDepth, Math.max(0, input.tessellationFactor - 1));
+  return ok({
+    input,
+    view,
+    activeBodies,
+    zoneBounds,
+    treeBounds,
+    lodScaleM,
+    treeDepth,
+    maxLod,
+    baseWaterY,
+    renderIndices,
+  });
+}
+
+type BuildEnvironment =
+  ReturnType<typeof prepareBuildEnvironment> extends Result<infer T, unknown> ? T : never;
+
+function selectNodeLod(node: QuadTreeNode, env: BuildEnvironment) {
+  const [observerX, observerY, observerZ] = env.view.observerM;
+  const { lodScaleM, maxLod, treeDepth, treeBounds } = env;
+  const leafSizeM = env.input.tileSizeM;
+  const normalizedHeightDist =
+    Math.max(Math.abs(observerY - env.baseWaterY) / lodScaleM - 2, 0) * 2;
+  const heightLod =
+    normalizedHeightDist <= 0 ? 0 : Math.max(0, Math.min(maxLod, Math.log2(normalizedHeightDist)));
+
+  const normalizedDist2D =
+    distanceToBox2D(observerX, observerZ, node.x, node.z, node.size, node.size) / lodScaleM;
+  let logicalLod = maxLod;
+  for (
+    let level = Math.max(treeDepth - node.depth, Math.floor(heightLod));
+    level <= maxLod;
+    level++
+  ) {
+    const levelSizeM = leafSizeM * 2 ** level;
+    const alignedX =
+      treeBounds.min[0] + Math.floor((node.x - treeBounds.min[0]) / levelSizeM) * levelSizeM;
+    const alignedZ =
+      treeBounds.min[1] + Math.floor((node.z - treeBounds.min[1]) / levelSizeM) * levelSizeM;
+    if (
+      distanceToBox2D(observerX, observerZ, alignedX, alignedZ, levelSizeM, levelSizeM) <=
+      2 ** (level + 1) * lodScaleM
+    ) {
+      logicalLod = level;
+      break;
+    }
+  }
+
+  const continuousDistLod = normalizedDist2D <= 1 ? 0 : Math.log2(normalizedDist2D);
+  return {
+    continuousLod: Math.min(maxLod, Math.max(heightLod, continuousDistLod)),
+    logicalLod,
+    heightLod,
+  };
+}
+
+function createTileInstance(
+  env: BuildEnvironment,
+  node: QuadTreeNode,
+  options: {
+    lod: number;
+    materialKey: string;
+    far: boolean;
+    heightMorph01?: number;
+    overrideWaterYM?: number | undefined;
+  },
+): WaterMeshTileInstance {
+  const owner = requireWaterValue(node.owner);
+  const transitionBody = options.far ? undefined : node.transition;
+  const waveSurfaceBody = transitionBody ?? owner;
+  const tessellationFactor = env.input.tessellationFactor;
+  const spatialLod = env.treeDepth - node.depth;
+  const lod0 = options.far ? env.treeDepth : Math.max(spatialLod, Math.floor(options.lod));
+  const maxDensitySteps = Math.max(1, Math.min(tessellationFactor, env.treeDepth - spatialLod + 1));
+  const densityIndex = options.far ? 0 : Math.min(lod0 - spatialLod, maxDensitySteps - 1);
+  const maxMorphLod = Math.max(lod0, env.maxLod);
+  const [rawMinY, rawMaxY] = resolveNodeYBounds(node);
+  const defaultWaterYM =
+    waveSurfaceBody.baseHeightM - (options.far ? waveSurfaceBody.maxWaveHeightM : 0);
+
+  const originXZ: Vec2 = [node.x, node.z];
+  const cameraRelativeXZ: Vec2 = options.far
+    ? [0, 0]
+    : [env.view.observerM[0] - node.x, env.view.observerM[2] - node.z];
+  const waveOriginOffsetXZ: Vec2 = [
+    wrapWaveOffsetLwc(node.x - waveSurfaceBody.waveOriginXZ[0]),
+    wrapWaveOffsetLwc(node.z - waveSurfaceBody.waveOriginXZ[1]),
+  ];
+
+  return Object.freeze({
+    originXZ,
+    cameraRelativeXZ,
+    waveOriginOffsetXZ,
+    sizeM: Math.max(node.extentXZ[0], node.extentXZ[1]),
+    extentXZ: node.extentXZ,
+    ownerGuid: owner.guid,
+    ownerGeneration: owner.generation,
+    ownerRenderIndex: env.renderIndices.get(owner.guid) ?? 0,
+    transitionRenderIndex: transitionBody ? (env.renderIndices.get(transitionBody.guid) ?? 0) : 0,
+    ...(transitionBody
+      ? {
+          transitionBodyGuid: transitionBody.guid,
+          transitionBodyGeneration: transitionBody.generation,
+        }
+      : {}),
+    priorityU16: Math.max(0, Math.min(65535, Math.round(computeEffectivePriority(owner) + 32768))),
+    yMinM: options.overrideWaterYM ?? rawMinY,
+    yMaxM: options.overrideWaterYM ?? rawMaxY,
+    waterYM: options.overrideWaterYM ?? defaultWaterYM,
+    fullyCovered: node.full,
+    materialKey: options.materialKey,
+    densityKey: owner.densityKey ?? 0,
+    densityIndex,
+    lod0,
+    lod1: Math.min(lod0 + 1, env.treeDepth),
+    maxMorphLod,
+    lodScaleM: env.lodScaleM,
+    heightMorph01: options.heightMorph01 ?? 0,
+    shouldMorph: !options.far && lod0 < maxMorphLod,
+    canMorphTwice: !options.far && lod0 + 1 < maxMorphLod,
+    quadsPerEdge: quadsPerEdgeForDensity(tessellationFactor, densityIndex, options.far),
+    far: options.far,
+    flatFarBoundaryMask: 0,
+  });
+}
+
+function emitQuadTreeTiles(
+  env: BuildEnvironment,
+  node: QuadTreeNode,
+  outTiles: WaterMeshTileInstance[],
+): void {
+  if (!node.owner || !nodeIntersectsView(env.view, node)) return;
+  const lodSelection = selectNodeLod(node, env);
+  const needsFinerSubdivision = lodSelection.continuousLod < env.treeDepth - node.depth;
+
+  if (node.children && !(node.full && !needsFinerSubdivision)) {
+    for (const child of node.children) emitQuadTreeTiles(env, child, outTiles);
+    return;
+  }
+
+  // Implicit on-stack subdivision of pruned homogeneous full subtrees (`WaterQuadTree.cpp:264-284`).
+  if (node.full && needsFinerSubdivision && node.depth < env.treeDepth) {
+    const halfSize = node.size * 0.5;
+    for (let quadrant = 0; quadrant < 4; quadrant++) {
+      const childX = node.x + (quadrant & 1) * halfSize;
+      const childZ = node.z + (quadrant >> 1) * halfSize;
+      const extentXZ: Vec2 = [
+        Math.max(0, Math.min(childX + halfSize, env.treeBounds.max[0]) - childX),
+        Math.max(0, Math.min(childZ + halfSize, env.treeBounds.max[1]) - childZ),
+      ];
+      if (extentXZ[0] > 0 && extentXZ[1] > 0) {
+        const syntheticChild: QuadTreeNode = {
+          ...node,
+          x: childX,
+          z: childZ,
+          size: halfSize,
+          extentXZ,
+          depth: node.depth + 1,
+        };
+        delete syntheticChild.children;
+        emitQuadTreeTiles(env, syntheticChild, outTiles);
+      }
+    }
+    return;
+  }
+
+  const heightFloor = Math.floor(lodSelection.heightLod);
+  const heightMorph01 =
+    lodSelection.logicalLod === heightFloor ? lodSelection.heightLod - heightFloor : 0;
+  const materialKey = (node.transition && node.transitionMaterialKey) || node.owner.materialKey;
+
+  outTiles.push(
+    createTileInstance(env, node, {
+      lod: lodSelection.logicalLod,
+      materialKey,
+      far: false,
+      heightMorph01,
+    }),
+  );
+}
+
+function appendFarDistanceTiles(
+  env: BuildEnvironment,
+  outTiles: WaterMeshTileInstance[],
+): Result<number, AssetError> {
+  const far = env.input.far;
+  if (!far) return ok(0);
+
+  const primaryOcean = env.activeBodies
+    .filter((body) => body.type === 'ocean')
+    .sort((left, right) => right.priority - left.priority)[0];
+  if (
+    !primaryOcean &&
+    far.ownerGuid !== undefined &&
+    !env.activeBodies.some((body) => body.guid === far.ownerGuid)
+  ) {
+    return meshInvalidError('an active WaterMesh body matching explicit no-Ocean far owner', {
+      ownerGuid: far.ownerGuid,
+    });
+  }
+
+  const hasValidOwnerConfig =
+    Boolean(far.materialKey) &&
+    (primaryOcean !== undefined || (far.ownerGuid !== undefined && far.waterLevelM !== undefined));
+  const farOwner = hasValidOwnerConfig
+    ? (primaryOcean ?? env.activeBodies.find((body) => body.guid === far.ownerGuid))
+    : undefined;
+  if (!farOwner || !far.materialKey) return ok(0);
+
+  const innerBounds = far.innerBoundsXZ;
+  if (
+    innerBounds &&
+    !(
+      finiteVec(innerBounds.minM, 2) &&
+      finiteVec(innerBounds.maxM, 2) &&
+      innerBounds.minM[0] < innerBounds.maxM[0] &&
+      innerBounds.minM[1] < innerBounds.maxM[1]
+    )
+  ) {
+    return meshInvalidError('finite ordered far-mesh inner bounds', { innerBoundsXZ: innerBounds });
+  }
+
+  const farInner: AxisAlignedBox2 = innerBounds
+    ? { min: innerBounds.minM, max: innerBounds.maxM }
+    : env.zoneBounds;
+  const [farExtentX, farExtentZ] = far.extentM;
+  const outerMinX = farInner.min[0] - farExtentX;
+  const outerMinZ = farInner.min[1] - farExtentZ;
+  const innerMaxX = farInner.max[0];
+  const innerMaxZ = farInner.max[1];
+  const rowSpanX = innerMaxX - outerMinX + farExtentX;
+  const columnSpanZ = innerMaxZ - farInner.min[1];
+  const overrideWaterYM = primaryOcean ? undefined : far.waterLevelM;
+
+  const horizontalStrips = [
+    outerMinZ,
+    outerMinZ + farExtentZ / 2,
+    innerMaxZ,
+    innerMaxZ + farExtentZ / 2,
+  ].map((originZ) => [outerMinX, originZ, rowSpanX, farExtentZ / 2] as const);
+  const verticalStrips = [
+    outerMinX,
+    outerMinX + farExtentX / 2,
+    innerMaxX,
+    innerMaxX + farExtentX / 2,
+  ].map((originX) => [originX, outerMinZ + farExtentZ, farExtentX / 2, columnSpanZ] as const);
+
+  const ringBoxes = [...horizontalStrips, ...verticalStrips];
+  for (const [originX, originZ, spanX, spanZ] of ringBoxes) {
+    outTiles.push(
+      createTileInstance(
+        env,
+        {
+          x: originX,
+          z: originZ,
+          size: Math.max(spanX, spanZ),
+          extentXZ: [spanX, spanZ],
+          depth: 0,
+          owner: farOwner,
+          full: true,
+        },
+        { lod: env.treeDepth, materialKey: far.materialKey, far: true, overrideWaterYM },
+      ),
+    );
+  }
+  return ok(ringBoxes.length);
+}
+
+function collectRetainedLeaves(node: QuadTreeNode, outLeaves: QuadTreeNode[]): void {
+  if (node.children && !node.full) {
+    for (const child of node.children) collectRetainedLeaves(child, outLeaves);
+    return;
+  }
+  if (node.owner) outLeaves.push(node);
+}
+
+function buildMeshView(
+  input: WaterMeshBuildInput,
+  view: WaterMeshViewInput,
+  state: { root?: QuadTreeNode },
+): Result<WaterMeshViewReceipt, AssetError> {
+  const envResult = prepareBuildEnvironment(input, view, state);
+  if (!envResult.ok) return envResult;
+  const env = envResult.value;
+  const selectedTiles: WaterMeshTileInstance[] = [];
+  const retainedLeaves: QuadTreeNode[] = [];
+  if (state.root) {
+    emitQuadTreeTiles(env, state.root, selectedTiles);
+    collectRetainedLeaves(state.root, retainedLeaves);
+  }
+
+  const farResult = appendFarDistanceTiles(env, selectedTiles);
+  if (!farResult.ok) return farResult;
+  if (farResult.value > 0) {
+    const nearBounds = view.waterInfoBoundsXZ ?? {
+      minM: env.zoneBounds.min,
+      maxM: env.zoneBounds.max,
+    };
+    for (let i = 0; i < selectedTiles.length; i++) {
+      const tile = requireWaterValue(selectedTiles[i]);
+      const mask = tile.far
+        ? 0
+        : waterMeshFlatFarBoundaryMask(
+            selectedTiles,
+            tile.ownerGuid,
+            tile.ownerGeneration,
+            tile.waterYM,
+            nearBounds,
+          );
+      if (mask !== 0) selectedTiles[i] = Object.freeze({ ...tile, flatFarBoundaryMask: mask });
+    }
+  }
+
+  const bucketsResult = buildOwnerBuckets(selectedTiles, input.tessellationFactor);
+  if (!bucketsResult.ok) return bucketsResult;
+  const packed = serializeInstances(
+    Object.freeze(bucketsResult.value.flatMap((bucket) => bucket.instances)),
+  );
+
+  return ok(
+    Object.freeze({
+      zoneGuid: input.zoneGuid,
+      zoneGeneration: input.zoneGeneration,
+      viewId: view.viewId,
+      treeDepth: env.treeDepth,
+      leafCount: retainedLeaves.length,
+      visibleLeafCount: retainedLeaves.filter((leaf) => nodeIntersectsView(view, leaf)).length,
+      selectedTileCount: packed.instances.filter((tile) => !tile.far).length,
+      farInstanceCount: farResult.value,
+      buckets: Object.freeze(bucketsResult.value),
+      ...packed,
+    }),
+  );
+}
 
 export class WaterMeshViewBuilder {
   readonly #input: WaterMeshBuildInput;
-  readonly #state = meshBuildState();
+  readonly #state: { root?: QuadTreeNode } = {};
+
   constructor(input: WaterMeshBuildInput) {
     this.#input = structuredClone(input);
   }
+
   build(view: WaterMeshViewInput): Result<WaterMeshViewReceipt, AssetError> {
-    return buildWaterMeshViewWithState(this.#input, view, this.#state);
+    return buildMeshView(this.#input, view, this.#state);
   }
 }
 
@@ -955,426 +1368,5 @@ export function buildWaterMeshView(
   input: WaterMeshBuildInput,
   view: WaterMeshViewInput,
 ): Result<WaterMeshViewReceipt, AssetError> {
-  return buildWaterMeshViewWithState(input, view, meshBuildState());
-}
-
-const validOrderedBounds = (inner: Readonly<{ minM: Vec2; maxM: Vec2 }> | undefined): boolean =>
-  inner === undefined ||
-  (finite2(inner.minM) &&
-    finite2(inner.maxM) &&
-    inner.minM[0] < inner.maxM[0] &&
-    inner.minM[1] < inner.maxM[1]);
-
-function appendFarTiles(
-  input: WaterMeshBuildInput,
-  active: readonly WaterMeshBodyInput[],
-  zoneBounds: Box2,
-  maxLod: number,
-  lodScaleM: number,
-  renderIndices: ReadonlyMap<string, number>,
-  selected: WaterMeshTileInstance[],
-): Result<number, AssetError> {
-  const far = input.far;
-  const hasOcean = active.some((b) => b.type === 'ocean');
-  if (far?.ownerGuid !== undefined && !hasOcean && !active.some((b) => b.guid === far.ownerGuid))
-    return fail('an active WaterMesh body matching the explicit no-Ocean far owner', {
-      ownerGuid: far.ownerGuid,
-    });
-  if (
-    !far?.materialKey ||
-    !(far.extentM[0] > 0 && far.extentM[1] > 0) ||
-    (!hasOcean && (far.ownerGuid === undefined || far.waterLevelM === undefined))
-  )
-    return ok(0);
-  const inner = far.innerBoundsXZ;
-  if (!validOrderedBounds(inner))
-    return fail('finite ordered far-mesh inner bounds', { innerBoundsXZ: inner });
-  const fb = inner ? { min: inner.minM, max: inner.maxM } : zoneBounds;
-  const [sx, sz] = far.extentM;
-  const x0 = fb.min[0] - sx,
-    z0 = fb.min[1] - sz,
-    x1 = fb.max[0],
-    z1 = fb.max[1],
-    ringW = x1 - x0 + sx,
-    innerD = fb.max[1] - fb.min[1];
-  const sea = active.filter((b) => b.type === 'ocean').sort((a, b) => b.priority - a.priority)[0];
-  const owner = sea ?? active.find((b) => b.guid === far.ownerGuid);
-  if (!owner) return ok(0);
-  const extents: readonly (readonly [number, number, number, number])[] = [
-    [x0, z0, ringW, sz / 2],
-    [x0, z0 + sz / 2, ringW, sz / 2],
-    [x0, z1, ringW, sz / 2],
-    [x0, z1 + sz / 2, ringW, sz / 2],
-    [x0, z0 + sz, sx / 2, innerD],
-    [x0 + sx / 2, z0 + sz, sx / 2, innerD],
-    [x1, z0 + sz, sx / 2, innerD],
-    [x1 + sx / 2, z0 + sz, sx / 2, innerD],
-  ];
-  for (const [x, z, width, depth] of extents) {
-    const node: Node = {
-      x,
-      z,
-      size: Math.max(width, depth),
-      extentXZ: [width, depth],
-      depth: 0,
-      owner,
-      full: true,
-    };
-    const inst = tileInstance({
-      node,
-      lod: maxLod,
-      treeDepth: maxLod,
-      renderIndices,
-      materialKey: far.materialKey,
-      far: true,
-      extentXZ: [width, depth],
-      tessellationFactor: input.tessellationFactor,
-      lodScaleM,
-    });
-    selected.push(
-      !sea && far.waterLevelM !== undefined
-        ? Object.freeze({
-            ...inst,
-            waterYM: far.waterLevelM,
-            yMinM: far.waterLevelM,
-            yMaxM: far.waterLevelM,
-          })
-        : inst,
-    );
-  }
-  return ok(extents.length);
-}
-
-function buildOwnerBuckets(
-  selected: readonly WaterMeshTileInstance[],
-  tessellationFactor: number,
-  templateCache: WaterMeshBuildState['templates'],
-): Result<WaterMeshBucket[], AssetError> {
-  const grouped = new Map<string, WaterMeshTileInstance[]>();
-  for (const inst of selected) {
-    const key = JSON.stringify([inst.materialKey, inst.densityKey, inst.densityIndex, inst.far]);
-    const list = grouped.get(key) ?? [];
-    list.push(inst);
-    grouped.set(key, list);
-  }
-  const templateKeys = new Set(
-    [...grouped.values()].map((list) => {
-      const f = requireWaterValue(list[0]);
-      return JSON.stringify([f.densityIndex, f.far]);
-    }),
-  );
-  let vBudget = 0,
-    iBudget = 0;
-  for (const key of templateKeys) {
-    const [densityIndex, far] = JSON.parse(key) as [number, boolean];
-    const quads = far ? 1 : Math.max(2, 2 ** Math.max(0, tessellationFactor - densityIndex));
-    vBudget += (quads + 1) ** 2;
-    iBudget += quads ** 2 * 6;
-  }
-  if (
-    !Number.isSafeInteger(vBudget) ||
-    !Number.isSafeInteger(iBudget) ||
-    vBudget > MAX_WATER_MESH_TEMPLATE_SET_VERTICES ||
-    iBudget > MAX_WATER_MESH_TEMPLATE_SET_INDICES
-  )
-    return fail('WaterMesh template set within the aggregate vertex/index allocation budget', {
-      templateCount: templateKeys.size,
-      templateVertexBudget: vBudget,
-      templateIndexBudget: iBudget,
-      vertexBudget: MAX_WATER_MESH_TEMPLATE_SET_VERTICES,
-      indexBudget: MAX_WATER_MESH_TEMPLATE_SET_INDICES,
-    });
-  const buckets: WaterMeshBucket[] = [];
-  for (const instances of grouped.values()) {
-    const first = requireWaterValue(instances[0]);
-    const templateKey = JSON.stringify([first.densityIndex, first.far]);
-    let template = templateCache.get(templateKey);
-    if (!template) {
-      const built = waterMeshGridTemplate(tessellationFactor, first.densityIndex, first.far);
-      if (!built.ok) return built;
-      template = built.value;
-      templateCache.set(templateKey, template);
-    }
-    const ownerGroups = new Map<string, WaterMeshTileInstance[]>();
-    for (const inst of instances) {
-      const key = JSON.stringify([inst.ownerGuid, inst.ownerGeneration]);
-      const list = ownerGroups.get(key) ?? [];
-      list.push(inst);
-      ownerGroups.set(key, list);
-    }
-    const ownerDraws: WaterMeshOwnerDraw[] = [];
-    for (const ownerInstances of ownerGroups.values()) {
-      const d = requireWaterValue(ownerInstances[0]);
-      const packed = serialize(
-        ownerInstances,
-        [...new Set(ownerInstances.map((i) => i.materialKey))].sort(),
-        [...new Set(ownerInstances.map((i) => i.densityKey))].sort((a, b) => a - b),
-      );
-      ownerDraws.push(
-        Object.freeze({
-          drawKey: JSON.stringify([
-            d.ownerGuid,
-            d.ownerGeneration,
-            d.materialKey,
-            d.densityKey,
-            d.densityIndex,
-            d.far,
-          ]),
-          ownerGuid: d.ownerGuid,
-          ownerGeneration: d.ownerGeneration,
-          instances: Object.freeze(ownerInstances),
-          instanceBytes: packed.bytes,
-          coverageBytes: packed.coverageBytes,
-          layout: packed.receipt,
-          ...template,
-        }),
-      );
-    }
-    ownerDraws.sort(
-      (a, b) => a.ownerGuid.localeCompare(b.ownerGuid) || a.ownerGeneration - b.ownerGeneration,
-    );
-    buckets.push(
-      Object.freeze({
-        materialKey: first.materialKey,
-        densityKey: first.densityKey,
-        densityIndex: first.densityIndex,
-        instances: Object.freeze(instances),
-        ...template,
-        ownerDraws: Object.freeze(ownerDraws),
-      }),
-    );
-  }
-  buckets.sort(
-    (a, b) =>
-      a.materialKey.localeCompare(b.materialKey) ||
-      a.densityKey - b.densityKey ||
-      a.densityIndex - b.densityIndex,
-  );
-  return ok(buckets);
-}
-
-function selectNearTiles(
-  input: WaterMeshBuildInput,
-  view: WaterMeshViewInput,
-  state: WaterMeshBuildState,
-  active: readonly WaterMeshBodyInput[],
-  bounds: Box2,
-  worldSize: number,
-  treeDepth: number,
-  lodScaleM: number,
-  renderIndices: ReadonlyMap<string, number>,
-) {
-  if (input.nearMesh !== 'gpu' && state.root === undefined)
-    state.root = createNode(bounds.min[0], bounds.min[1], worldSize, 0, treeDepth, active, bounds);
-  const root = state.root;
-  const selected: WaterMeshTileInstance[] = [];
-  const lodDomain: LodDomain = {
-    view,
-    leafSize: input.tileSizeM,
-    lodScale: input.lodScale,
-    treeDepth,
-    rootOriginXZ: bounds.min,
-    maxLod: Math.min(treeDepth, Math.max(0, input.tessellationFactor - 1)),
-  };
-  const emit = (
-    node: Node,
-    layer: Candidate,
-    lod: number,
-    heightMorph01: number,
-    rings: PathsD,
-    materialKey: string,
-  ) => {
-    const coverageRings = localCoverageRings(rings);
-    if (coverageRings.length === 0) return;
-    const drawNode: Node = { ...node, owner: layer.owner };
-    delete drawNode.transition;
-    delete drawNode.transitionMaterialKey;
-    if (layer.transition !== undefined) drawNode.transition = layer.transition;
-    if (layer.transitionMaterialKey !== undefined)
-      drawNode.transitionMaterialKey = layer.transitionMaterialKey;
-    selected.push(
-      tileInstance({
-        node: drawNode,
-        lod,
-        treeDepth,
-        renderIndices,
-        materialKey,
-        far: false,
-        extentXZ: node.extentXZ,
-        tessellationFactor: input.tessellationFactor,
-        lodScaleM,
-        heightMorph01,
-        coverageRings,
-        cameraRelativeXZ: [view.observerM[0] - node.x, view.observerM[2] - node.z],
-      }),
-    );
-  };
-  const traverse = (node: Node) => {
-    if (!node.owner || !nodeViewIntersects(view, node)) return;
-    const layers = layersForNode(node);
-    const layerLods = new Map(layers.map((l) => [l, chooseLayerLod(node, l, lodDomain)]));
-    const needsFiner = layers.some(
-      (l) =>
-        layerViewIntersects(view, node, l) &&
-        requireWaterValue(layerLods.get(l)).lod < treeDepth - node.depth,
-    );
-    if (node.full && needsFiner && node.depth < treeDepth)
-      subdivideNode(node, treeDepth, active, bounds);
-    if (node.children && !(node.full && !needsFiner)) {
-      node.children.forEach(traverse);
-      return;
-    }
-    let claimed: PathsD = [];
-    let tilePaths = state.paths.get(node);
-    if (!tilePaths) {
-      tilePaths = new Map();
-      state.paths.set(node, tilePaths);
-    }
-    const pathsFor = (body: WaterMeshBodyInput): PathsD => {
-      let paths = tilePaths.get(body);
-      if (!paths) {
-        paths = clipBodyToTile(body, node);
-        tilePaths.set(body, paths);
-      }
-      return paths;
-    };
-    for (const layer of layers) {
-      if (!layerViewIntersects(view, node, layer)) continue;
-      const lod = requireWaterValue(layerLods.get(layer));
-      const bodyPaths = pathsFor(layer.owner);
-      if (bodyPaths.length === 0) continue;
-      const visible = claimed.length
-        ? differenceD(bodyPaths, claimed, FillRule.EvenOdd, 6)
-        : bodyPaths;
-      const morph = heightMorphForLowestLod(lod);
-      if (layer.transition && layer.transitionMaterialKey) {
-        const tPaths = pathsFor(layer.transition);
-        emit(
-          node,
-          { owner: layer.owner },
-          lod.logicalLod,
-          morph,
-          differenceD(visible, tPaths, FillRule.EvenOdd, 6),
-          layer.owner.materialKey,
-        );
-        emit(
-          node,
-          layer,
-          lod.logicalLod,
-          morph,
-          intersectD(visible, tPaths, FillRule.EvenOdd, 6),
-          layer.transitionMaterialKey,
-        );
-      } else
-        emit(node, { owner: layer.owner }, lod.logicalLod, morph, visible, layer.owner.materialKey);
-      claimed = claimed.length ? unionD(claimed, bodyPaths, FillRule.EvenOdd, 6) : bodyPaths;
-    }
-  };
-  if (root) traverse(root);
-  const leafNodes: Node[] = [];
-  const collect = (node: Node) => {
-    if (node.children && !node.full) node.children.forEach(collect);
-    else if (node.owner) leafNodes.push(node);
-  };
-  if (root) collect(root);
-  const visible = leafNodes.filter((n) =>
-    layersForNode(n).some((l) => layerViewIntersects(view, n, l)),
-  );
-  return { selected, leafNodes, visible };
-}
-
-function buildWaterMeshViewWithState(
-  input: WaterMeshBuildInput,
-  view: WaterMeshViewInput,
-  state: WaterMeshBuildState,
-): Result<WaterMeshViewReceipt, AssetError> {
-  const domain = prepareWaterMeshDomain(input, view);
-  if (!domain.ok) return domain;
-  const { lodScaleM, halfTilesX, halfTilesZ, dimension, treeDepth } = domain.value;
-  const active = input.bodies.filter((b) => b.visible && b.affectsWaterMesh);
-  if (input.nearMesh === 'gpu' && active.some((b) => b.transitionContinuity !== undefined))
-    return fail(
-      'terminal continuity support from the CPU WaterMesh producer; GPU traversal does not publish this optional payload',
-      input.nearMesh,
-    );
-  const renderIndices = new Map(
-    [...new Set(active.map((b) => b.guid))].sort().map((guid, i) => [guid, i + 1]),
-  );
-  const worldSize = dimension * input.tileSizeM;
-  const zoneBounds: Box2 = {
-    min: input.originXZ,
-    max: [input.originXZ[0] + input.extentM[0], input.originXZ[1] + input.extentM[1]],
-  };
-  const cx =
-    Math.round((input.originXZ[0] + input.extentM[0] * 0.5) / input.tileSizeM) * input.tileSizeM;
-  const cz =
-    Math.round((input.originXZ[1] + input.extentM[1] * 0.5) / input.tileSizeM) * input.tileSizeM;
-  const bounds: Box2 = {
-    min: [cx - halfTilesX * input.tileSizeM, cz - halfTilesZ * input.tileSizeM],
-    max: [cx + halfTilesX * input.tileSizeM, cz + halfTilesZ * input.tileSizeM],
-  };
-  if (
-    !finite(worldSize) ||
-    !finite2(zoneBounds.max) ||
-    !finite2(bounds.min) ||
-    !finite2(bounds.max)
-  )
-    return fail('finite WaterMesh quadtree world extent', {
-      dimension,
-      tileSizeM: input.tileSizeM,
-      originXZ: input.originXZ,
-      extentM: input.extentM,
-    });
-  const { selected, leafNodes, visible } = selectNearTiles(
-    input,
-    view,
-    state,
-    active,
-    bounds,
-    worldSize,
-    treeDepth,
-    lodScaleM,
-    renderIndices,
-  );
-  const farResult = appendFarTiles(
-    input,
-    active,
-    zoneBounds,
-    treeDepth,
-    lodScaleM,
-    renderIndices,
-    selected,
-  );
-  if (!farResult.ok) return farResult;
-  const continuity = buildWaterMeshContinuity(selected, active);
-  if (!continuity.ok) return continuity;
-  for (let i = 0; i < selected.length; i++) selected[i] = requireWaterValue(continuity.value[i]);
-  const bucketsRes = buildOwnerBuckets(selected, input.tessellationFactor, state.templates);
-  if (!bucketsRes.ok) return bucketsRes;
-  const allInstances = Object.freeze(bucketsRes.value.flatMap((b) => b.instances));
-  const packed = serialize(
-    allInstances,
-    [...new Set(allInstances.map((i) => i.materialKey))].sort(),
-    [...new Set(allInstances.map((i) => i.densityKey))].sort((a, b) => a - b),
-  );
-  const selectedTileCount = new Set(
-    allInstances.filter((i) => !i.far).map((i) => JSON.stringify([i.originXZ, i.extentXZ, i.lod0])),
-  ).size;
-  return ok(
-    Object.freeze({
-      zoneGuid: input.zoneGuid,
-      zoneGeneration: input.zoneGeneration,
-      viewId: view.viewId,
-      treeDepth,
-      leafCount: leafNodes.length,
-      visibleLeafCount: visible.length,
-      selectedTileCount,
-      farInstanceCount: farResult.value,
-      buckets: Object.freeze(bucketsRes.value),
-      instances: allInstances,
-      instanceBytes: packed.bytes,
-      coverageBytes: packed.coverageBytes,
-      layout: packed.receipt,
-    }),
-  );
+  return buildMeshView(input, view, {});
 }

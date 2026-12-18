@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mayRetryKernelOnWebGl2, selectKernelDeviceBackend } from '../kernel-device-backend';
+import {
+  mayRetryKernelOnWebGl2,
+  resolveKernelDeviceBackend,
+  resolveWebGl2ObserverTwinAllowed,
+  selectKernelDeviceBackend,
+} from '../kernel-device-backend';
 
 function stubNavigator(navigator: unknown): void {
   vi.stubGlobal('navigator', navigator);
@@ -44,6 +49,60 @@ describe('selectKernelDeviceBackend', () => {
     expect(await selectKernelDeviceBackend({ androidBackendPolicy: 'conservative' })).toBe(
       'webgl2',
     );
+  });
+});
+
+describe('resolveKernelDeviceBackend and resolveWebGl2ObserverTwinAllowed', () => {
+  it('reuses primary auto adapter evidence without a second requestAdapter call', async () => {
+    const requestAdapter = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({});
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (Macintosh)',
+      gpu: { requestAdapter },
+    });
+
+    const decision = await resolveKernelDeviceBackend({ renderBackend: 'auto' });
+    expect(decision).toEqual({
+      requested: 'auto',
+      backend: 'webgl2',
+      reason: 'auto-webgpu-adapter-unavailable',
+      isAndroidHost: false,
+      webgpuAdapterProbed: false,
+    });
+    expect(await resolveWebGl2ObserverTwinAllowed(decision, 'webgl2', false)).toBe(false);
+    expect(requestAdapter).toHaveBeenCalledTimes(1);
+  });
+
+  it('probes once for a diagnostic twin only on explicit non-Android WebGL2 and never after WebGPU failure', async () => {
+    const requestAdapter = vi.fn(async () => ({}));
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (Macintosh)',
+      gpu: { requestAdapter },
+    });
+
+    const explicitWebGl2 = await resolveKernelDeviceBackend({ renderBackend: 'webgl2' });
+    expect(requestAdapter).not.toHaveBeenCalled();
+    expect(await resolveWebGl2ObserverTwinAllowed(explicitWebGl2, 'webgl2', false)).toBe(true);
+    expect(requestAdapter).toHaveBeenCalledTimes(1);
+
+    requestAdapter.mockClear();
+    const autoWebGpu = await resolveKernelDeviceBackend({ renderBackend: 'auto' });
+    expect(autoWebGpu.backend).toBe('webgpu');
+    expect(requestAdapter).toHaveBeenCalledTimes(1);
+    // After a failed WebGPU creation retries on WebGL2, twin probing is disallowed.
+    expect(await resolveWebGl2ObserverTwinAllowed(autoWebGpu, 'webgl2', true)).toBe(false);
+    expect(requestAdapter).toHaveBeenCalledTimes(1);
+  });
+
+  it('never enables or probes a diagnostic twin on Android', async () => {
+    const requestAdapter = vi.fn(async () => ({}));
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) Chrome/126.0 Mobile',
+      gpu: { requestAdapter },
+    });
+
+    const explicitWebGl2 = await resolveKernelDeviceBackend({ renderBackend: 'webgl2' });
+    expect(await resolveWebGl2ObserverTwinAllowed(explicitWebGl2, 'webgl2', false)).toBe(false);
+    expect(requestAdapter).not.toHaveBeenCalled();
   });
 });
 

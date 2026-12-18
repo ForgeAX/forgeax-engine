@@ -35,7 +35,7 @@ import { validateGraphTargetCaptureReadback } from '@forgeax/engine-render/inter
 import type {
   RendererHostAssembly,
   RendererLegacyHostAdapter,
-} from '@forgeax/engine-render/internal/construct-renderer';
+} from '@forgeax/engine-render/internal/host-contract';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import {

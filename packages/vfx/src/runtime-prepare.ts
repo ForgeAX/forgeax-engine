@@ -116,7 +116,6 @@ const REQUIRED_ENTRY_POINTS = [
   'forgeax_vfx_mesh_main',
   'forgeax_vfx_ribbon_main',
   'forgeax_vfx_trail_main',
-  'forgeax_vfx_beam_main',
 ];
 
 const WATER_ENTRY_POINTS = [

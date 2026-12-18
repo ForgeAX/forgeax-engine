@@ -1,7 +1,7 @@
 // ECS `Joint` -> native constraint reconciliation. Each enabled Joint owns one managed joint.
 // A change to its drive retargets the motor in place; any other change, or a rebuilt body,
 // rebuilds the constraint. Reads are allocation-free while nothing changes.
-// Backends own one manager each: 3D passes its poses as they are, 2D as rotations about Z.
+// Backends own one manager each and pass 3D poses directly.
 
 import {
   type Component,

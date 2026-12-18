@@ -239,7 +239,7 @@ async function executeLoadedBlitzCase(
     timingState.lastTimeMs + 32,
   );
   const differential = runBrowserDifferential(browserDoc, ui, benchCase.width, benchCase.height);
-  const pixelDiff = await captureBrowserPixelDiff(
+  const pixelCapture = await captureBrowserPixelDiffWithBuffer(
     browserDoc,
     timingState.lastPixels,
     benchCase.width,
@@ -273,10 +273,11 @@ async function executeLoadedBlitzCase(
     geometryDiffs: differential.geometryDiffs,
     hitDiffs: differential.hitDiffs,
     hitTotalProbes: differential.hitTotalProbes,
-    pixelDiff,
+    pixelDiff: pixelCapture.pixelDiff,
     blitzParityDiff,
     pixelSanity,
     blitzPixels: timingState.lastPixels,
+    browserPixels: pixelCapture.browserPixels,
   };
 }
 
@@ -560,16 +561,30 @@ async function captureSelfParitySafe(
   }
 }
 
-function prepareXhtmlCloneForRaster(browserDoc: Document): HTMLElement | null {
-  const root = browserDoc.documentElement;
-  if (root === null) return null;
-  const clone = root.cloneNode(true) as HTMLElement;
-  clone.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
-
-  for (const bad of Array.from(clone.querySelectorAll('script, link, iframe, video, audio'))) {
-    bad.remove();
+function syncCloneNoScriptDisplay(browserDoc: Document, clone: HTMLElement): void {
+  // SVGImage disables scripting (`@media (scripting)` is false), which would reveal
+  // `<noscript>` fallbacks that are hidden in the live scripting-enabled iframe.
+  // Keep each hidden `<noscript>` element so `:has(noscript)` still matches, while
+  // clearing its fallback contents and enforcing `display: none !important`.
+  const win = browserDoc.defaultView;
+  if (win === null) return;
+  const srcNoscripts = Array.from(browserDoc.querySelectorAll('noscript'));
+  const dstNoscripts = Array.from(clone.querySelectorAll('noscript'));
+  for (let i = 0; i < srcNoscripts.length && i < dstNoscripts.length; i += 1) {
+    const srcNs = srcNoscripts[i];
+    const dstNs = dstNoscripts[i];
+    if (
+      srcNs !== undefined &&
+      dstNs !== undefined &&
+      (win.getComputedStyle(srcNs).display === 'none' || srcNs.getClientRects().length === 0)
+    ) {
+      dstNs.textContent = '';
+      dstNs.setAttribute('style', 'display:none !important');
+    }
   }
+}
 
+function syncCloneInputStates(browserDoc: Document, clone: HTMLElement): void {
   const srcInputs = Array.from(browserDoc.querySelectorAll('input'));
   const dstInputs = Array.from(clone.querySelectorAll('input'));
   for (let i = 0; i < srcInputs.length && i < dstInputs.length; i += 1) {
@@ -581,7 +596,9 @@ function prepareXhtmlCloneForRaster(browserDoc: Document): HTMLElement | null {
       else d.removeAttribute('checked');
     }
   }
+}
 
+function syncCloneShadowRoots(browserDoc: Document, clone: HTMLElement): void {
   const srcHosts = Array.from(browserDoc.querySelectorAll('*'));
   const dstHosts = Array.from(clone.querySelectorAll('*'));
   for (let i = 0; i < srcHosts.length && i < dstHosts.length; i += 1) {
@@ -591,7 +608,9 @@ function prepareXhtmlCloneForRaster(browserDoc: Document): HTMLElement | null {
       dh.innerHTML = sh.innerHTML;
     }
   }
+}
 
+function rewriteCloneImageSources(clone: HTMLElement): void {
   for (const img of Array.from(clone.querySelectorAll('img'))) {
     const src = img.getAttribute('src') ?? '';
     if (src.startsWith('https://blitz-bench.local/')) {
@@ -602,24 +621,50 @@ function prepareXhtmlCloneForRaster(browserDoc: Document): HTMLElement | null {
       img.removeAttribute('src');
     }
   }
+}
+
+function prepareXhtmlCloneForRaster(browserDoc: Document): HTMLElement | null {
+  const root = browserDoc.documentElement;
+  if (root === null) return null;
+  const clone = root.cloneNode(true) as HTMLElement;
+  clone.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
+
+  for (const bad of Array.from(clone.querySelectorAll('script, iframe, video, audio'))) {
+    bad.remove();
+  }
+  // Keep <link> elements in the DOM so `:has(link)` and `link { display: block }`
+  // probes match the live iframe, while stripping `href` so SVGImage never issues
+  // external network fetches.
+  for (const link of Array.from(clone.querySelectorAll('link'))) {
+    link.removeAttribute('href');
+  }
+
+  syncCloneNoScriptDisplay(browserDoc, clone);
+  syncCloneInputStates(browserDoc, clone);
+  syncCloneShadowRoots(browserDoc, clone);
+  rewriteCloneImageSources(clone);
   return clone;
 }
 
-export async function captureBrowserPixelDiff(
+async function captureBrowserPixelDiffWithBuffer(
   browserDoc: Document | undefined,
   blitzPixels: Uint8Array | null,
   width: number,
   height: number,
   pixelRatio: number,
-): Promise<PixelDiffStats | null> {
+): Promise<{ pixelDiff: PixelDiffStats | null; browserPixels: Uint8ClampedArray | null }> {
   if (browserDoc === undefined || blitzPixels === null || typeof XMLSerializer === 'undefined') {
-    return null;
+    return { pixelDiff: null, browserPixels: null };
   }
   try {
     const physW = Math.round(width * pixelRatio);
     const physH = Math.round(height * pixelRatio);
     const clone = prepareXhtmlCloneForRaster(browserDoc);
-    if (clone === null) return null;
+    if (clone === null) return { pixelDiff: null, browserPixels: null };
+
+    if (pixelRatio !== 1) {
+      clone.style.zoom = String(pixelRatio);
+    }
 
     const xmlDoc = document.implementation.createDocument(
       'http://www.w3.org/1999/xhtml',
@@ -629,7 +674,21 @@ export async function captureBrowserPixelDiff(
     const imported = xmlDoc.importNode(clone, true);
     xmlDoc.replaceChild(imported, xmlDoc.documentElement);
     const xhtml = new XMLSerializer().serializeToString(xmlDoc.documentElement);
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${physW}" height="${physH}"><foreignObject width="${width}" height="${height}" transform="scale(${pixelRatio})">${xhtml}</foreignObject></svg>`;
+    // Use CSS `zoom` inside a physical-sized <foreignObject> rather than SVG
+    // `transform="scale(dpr)"`: SVGImage runs at DPR=1, so `transform` snaps
+    // layout & text baselines to 1x CSS integers before scaling, whereas `zoom`
+    // engages Blink's real HiDPI EffectiveZoom device-pixel snapping (matching
+    // the live Retina <iframe> ground truth).
+    // CSS Values & Units Level 3 §5.1.1: rem/rlh resolve against the document root element.
+    // Inside an SVG <foreignObject>, the document root is <svg> (default 16px), not <html>.
+    // Propagate the live iframe <html> computed font-size/line-height onto <svg> so rem/rlh
+    // in the rasterized oracle match the live iframe ground truth.
+    const rootStyle = browserDoc.defaultView?.getComputedStyle(browserDoc.documentElement);
+    const svgRootStyleParts: string[] = [];
+    if (rootStyle?.fontSize) svgRootStyleParts.push(`font-size:${rootStyle.fontSize}`);
+    if (rootStyle?.lineHeight) svgRootStyleParts.push(`line-height:${rootStyle.lineHeight}`);
+    const svgStyleAttr = svgRootStyleParts.length > 0 ? ` style="${svgRootStyleParts.join(";")}"` : "";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${physW}" height="${physH}"${svgStyleAttr}><foreignObject width="${physW}" height="${physH}">${xhtml}</foreignObject></svg>`;
     const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 
     const img = new Image();
@@ -643,13 +702,33 @@ export async function captureBrowserPixelDiff(
     canvas.width = physW;
     canvas.height = physH;
     const ctx = canvas.getContext('2d');
-    if (ctx === null) return null;
+    if (ctx === null) return { pixelDiff: null, browserPixels: null };
     ctx.drawImage(img, 0, 0, physW, physH);
     const browserRgba = ctx.getImageData(0, 0, physW, physH).data;
-    return compareRgba(browserRgba, blitzPixels, physW, physH, 6, true);
+    return {
+      pixelDiff: compareRgba(browserRgba, blitzPixels, physW, physH, 6, true),
+      browserPixels: browserRgba,
+    };
   } catch {
-    return null;
+    return { pixelDiff: null, browserPixels: null };
   }
+}
+
+export async function captureBrowserPixelDiff(
+  browserDoc: Document | undefined,
+  blitzPixels: Uint8Array | null,
+  width: number,
+  height: number,
+  pixelRatio: number,
+): Promise<PixelDiffStats | null> {
+  const res = await captureBrowserPixelDiffWithBuffer(
+    browserDoc,
+    blitzPixels,
+    width,
+    height,
+    pixelRatio,
+  );
+  return res.pixelDiff;
 }
 
 function runBrowserDifferential(

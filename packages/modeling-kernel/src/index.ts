@@ -11,7 +11,6 @@ export * from './boolean-full-ops';
 export * from './brep';
 export * from './brep-ops';
 export * from './brep-quad';
-export * from './brep-query';
 export * from './compute-jobs';
 export * from './drawing-bvh-ops';
 export * from './edit-mesh';

@@ -3,7 +3,30 @@ import {
   SUBSURFACE_DIFFUSION_COMPACT_WGSL,
   SUBSURFACE_DIFFUSION_WGSL,
 } from '@forgeax/engine-shader';
+import type { KernelStandardPipelineFrame } from '@forgeax/engine-shader/kernel-srp';
+import {
+  ANALYTIC_FOG_1X_WGSL,
+  ANALYTIC_FOG_BLEND_STATE,
+  ANALYTIC_FOG_MSAA_WGSL,
+  ANALYTIC_FOG_PASS_NAME,
+  ATMOSPHERE_EXTINCTION_BLEND_STATE,
+  ATMOSPHERE_FAST_AERIAL_BLEND_STATE,
+  ATMOSPHERE_INSCATTER_BLEND_STATE,
+  ATMOSPHERE_OPAQUE_COMPOSITION_PASS_NAME,
+  addOpaqueFogPasses,
+  createOpaqueFogKernelFeature,
+  createOpaqueFogShaderCache,
+  forwardOpaqueFogSplit,
+  ANALYTIC_FOG_REVERSE_Z_LINEAR_DEPTH_WGSL as KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
+  linearizeAnalyticFogReverseZDepth as linearizeReverseZDepth,
+  packAnalyticFogViewUniform,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
+import {
+  type EcsAmbientOcclusionInput,
+  type EcsAutowireHostAdapter,
+  EcsAutowireSync,
+} from '../../../render/src/bridge/feature-syncers.js';
 import {
   buildCloudComposeInPlaceWgsl,
   buildCloudDepthMinMaxHalfWgsl,
@@ -17,17 +40,12 @@ import {
   standardCloudCompositesInPlace,
 } from '../../../render/src/cloud/kernel-feature.js';
 import { CLOUD_FRAME } from '../../../render/src/cloud/kernel-wgsl.js';
-import { AmbientOcclusion } from '../../../render/src/components/ambient-occlusion.js';
-import { VolumetricCloudLayer } from '../../../render/src/components/volumetric-cloud-layer.js';
-import {
-  type EcsAmbientOcclusionInput,
-  type EcsAutowireHostAdapter,
-  EcsAutowireSync,
-} from '../../../render/src/kernel/ecs-autowire-sync.js';
 import {
   type CloudSyncHostAdapter,
   EcsCloudSync,
-} from '../../../render/src/kernel/ecs-cloud-sync.js';
+} from '../../../render/src/cloud/syncer/cloud-sync.js';
+import { AmbientOcclusion } from '../../../render/src/components/ambient-occlusion.js';
+import { VolumetricCloudLayer } from '../../../render/src/components/volumetric-cloud-layer.js';
 import { VolumetricFog } from '../../../render/src/volume/component.js';
 import type {
   KernelAssetApi,
@@ -56,23 +74,6 @@ import type {
   TextureId,
 } from '../handles.js';
 import {
-  ANALYTIC_FOG_1X_WGSL,
-  ANALYTIC_FOG_BLEND_STATE,
-  ANALYTIC_FOG_MSAA_WGSL,
-  ANALYTIC_FOG_PASS_NAME,
-  ATMOSPHERE_EXTINCTION_BLEND_STATE,
-  ATMOSPHERE_FAST_AERIAL_BLEND_STATE,
-  ATMOSPHERE_INSCATTER_BLEND_STATE,
-  ATMOSPHERE_OPAQUE_COMPOSITION_PASS_NAME,
-  addOpaqueFogPasses,
-  createOpaqueFogKernelFeature,
-  createOpaqueFogShaderCache,
-  forwardOpaqueFogSplit,
-  KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
-  linearizeReverseZDepth,
-  packAnalyticFogViewUniform,
-} from '../pipeline/analytic-fog-pass.js';
-import {
   ATMOSPHERE_BACKGROUND_PASS_NAME,
   ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_KEY,
   ATMOSPHERE_CLOUD_SOURCES_EXTRAS_KEY,
@@ -97,7 +98,6 @@ import {
   SUBSURFACE_GBUFFER_V2_PIPELINE_CONSTANTS,
   SUBSURFACE_SCATTER_FEATURE_NAME,
 } from '../pipeline/features/subsurface-scatter-feature.js';
-import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 const GPU_BUF_STORAGE = 0x80;
 const IDENT_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);

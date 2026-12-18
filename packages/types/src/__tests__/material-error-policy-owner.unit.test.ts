@@ -11,9 +11,8 @@ import {
 
 const expectedCodes = [
   'material-output-contract-invalid',
-  'material-parent-not-found',
-  'material-circular-inheritance',
-  'material-child-contract-invalid',
+  'material-not-found',
+  'material-parent-unsupported',
   'material-no-effective-pass',
   'material-value-unknown',
   'material-value-type-mismatch',
@@ -48,21 +47,17 @@ const expectedPolicy = {
     expected: 'ordered named color outputs with valid formats and independent blend/write states',
     hint: 'repair the material output declaration and bind matching RenderGraph attachments',
   },
-  'material-parent-not-found': {
-    expected: 'every parent GUID resolves to a MaterialAsset',
-    hint: 'fix the parent GUID and resolve the material again',
+  'material-not-found': {
+    expected: 'the requested material GUID resolves to a MaterialAsset',
+    hint: 'fix the material GUID or register the material before resolving',
   },
-  'material-circular-inheritance': {
-    expected: 'the parent chain is acyclic',
-    hint: 'remove the repeated GUID from the parent chain',
-  },
-  'material-child-contract-invalid': {
-    expected: 'a parent-bearing material child contains only parent and authored values',
-    hint: 'remove colorSpace, passes, parameters, surface, and lightFunction from the child; let the MaterialTable root provide the effective contract',
+  'material-parent-unsupported': {
+    expected: 'material assets are flat explicit definitions without parent inheritance',
+    hint: 'compose the complete flat MaterialAsset in TypeScript and remove the legacy parent field',
   },
   'material-no-effective-pass': {
     expected: 'the resolved material has at least one pass',
-    hint: 'add a pass to the root material or an inherited parent',
+    hint: 'add a pass to the material',
   },
   'material-value-unknown': {
     expected: 'every value name is declared by the effective contract',

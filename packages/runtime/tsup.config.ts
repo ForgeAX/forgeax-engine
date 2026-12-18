@@ -5,7 +5,8 @@ export default defineConfig({
   ...baseTsupConfig,
   splitting: true,
   entry: [
-    'src/index.ts', 'src/picking/index.ts',
+    'src/index.ts',
+    'src/publication/index.ts', 'src/picking/index.ts',
     'src/asset-publication.ts',
     'src/internal-backend-selection.ts',
     'src/internal-renderer-host-shim.ts',

@@ -348,14 +348,15 @@ it('captures offscreen geometry, clips the opposite half space and records the w
         observation.bytes.byteLength,
       );
       let count = 0;
-      // Positive half floats preserve ordering. 0x211f is approximately 0.01.
+      // Positive half floats preserve ordering. 0x1d1f is ~0.005 (allowing TAA subpixel
+      // edge anti-aliasing on the ~0.0106 planar reflection strip while still rejecting 0).
       for (let y = 0; y < observation.metadata.height; y++) {
         for (let x = 0; x < observation.metadata.width; x++) {
           const offset = y * observation.metadata.bytesPerRow + x * 8;
           const r = view.getUint16(offset, true);
           const g = view.getUint16(offset + 2, true);
           const b = view.getUint16(offset + 4, true);
-          if (r > 0x211f && r < 0x7c00 && g < 0x1000 && b < 0x1000) count++;
+          if (r > 0x1d1f && r < 0x7c00 && g < 0x1000 && b < 0x1000) count++;
         }
       }
       return { count, bytes: observation.bytes };

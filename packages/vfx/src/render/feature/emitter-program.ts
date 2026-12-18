@@ -1,6 +1,6 @@
 import type { RenderFeatureWorkPlan } from '@forgeax/engine-render';
+import type { RenderFeatureGpuProgramDescriptor } from '@forgeax/engine-render/internal';
 import { ownRenderFeatureProgramData } from '@forgeax/engine-render/internal';
-import type { RenderFeatureGpuProgramDescriptor } from '../../../../render/src/features/prepared-gpu-work';
 import type { VfxGpuTickIntent } from '../../index.js';
 import type { VfxComputeBatchProgram } from './batched-compute-program';
 import { registerVfxEntryPointBindings } from './entry-point-layouts';
@@ -23,7 +23,6 @@ const rendererOnlyEntryPoints = new Map<string, ParticleRendererKind>([
   ['forgeax_vfx_mesh_main', 'mesh'],
   ['forgeax_vfx_ribbon_main', 'ribbon'],
   ['forgeax_vfx_trail_main', 'trail'],
-  ['forgeax_vfx_beam_main', 'beam'],
   ['forgeax_vfx_trail_history_main', 'trail'],
   ['forgeax_vfx_trail_offsets_main', 'trail'],
 ]);

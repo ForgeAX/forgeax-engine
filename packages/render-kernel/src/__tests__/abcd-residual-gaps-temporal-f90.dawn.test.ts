@@ -1,3 +1,9 @@
+import {
+  buildKernelDeferredLightingWgsl,
+  WGSL_KERNEL_4BGL_PBR_OIT,
+  WGSL_KERNEL_UNIFORM_PBR_OIT,
+} from '@forgeax/engine-shader';
+import { WGSL_FORWARD_SCREEN_SHADOW_RECEIVER } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   createTaaKernelFeature,
@@ -16,12 +22,6 @@ import {
   TEXTURE_FORMAT_RG11B10_UFLOAT,
   TRANSPARENT_SORT_MODE_LAYER_Y,
 } from '../index.js';
-import { buildKernelDeferredLightingWgsl } from '../pipeline/deferred-lighting-shader.js';
-import { WGSL_FORWARD_SCREEN_SHADOW_RECEIVER } from '../pipeline/forward-screen-shadow.js';
-import {
-  WGSL_KERNEL_4BGL_PBR_OIT,
-  WGSL_KERNEL_UNIFORM_PBR_OIT,
-} from '../pipeline/oit-pbr-shaders.js';
 import { buildKernel4BglPbrWgsl, WGSL_KERNEL_UNIFORM_PBR } from '../pipeline/shaders.js';
 import { kernelPbrDirectLighting } from '../pipeline/shared-shaders.js';
 import { KernelScenePublication, SceneDeltaWriter } from '../scene-delta.js';

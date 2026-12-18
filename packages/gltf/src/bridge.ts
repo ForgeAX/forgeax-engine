@@ -937,7 +937,7 @@ function materialValuesFor(
   return values;
 }
 
-/** Convert a parsed GltfMaterialIr into a standard-root derived MaterialAsset. */
+/** Convert a parsed GltfMaterialIr into a self-contained root MaterialAsset. */
 export function toMaterialAsset(mat: GltfMaterialIr, ctx?: MaterialBridgeContext): MaterialAsset {
   const rootContract = standardRootParameterNames(mat);
   const values = materialValuesFor(mat, rootContract, ctx);
@@ -947,22 +947,17 @@ export function toMaterialAsset(mat: GltfMaterialIr, ctx?: MaterialBridgeContext
       : ctx?.skinned === true
         ? 'forgeax::pbr-skin'
         : 'forgeax::default-standard-pbr';
-  const child = mat.unlit !== true && !rootContract.extended && ctx?.standardRootGuid !== undefined;
   return {
     kind: 'material',
     ...(mat.unlit === true || Object.keys(rootContract.staticSwitches).length === 0
       ? {}
       : { staticSwitches: rootContract.staticSwitches }),
-    ...(child
-      ? { parent: ctx.standardRootGuid }
-      : {
-          colorSpace: 'linear' as const,
-          passes: materialPasses(mat, module, rootContract.extended),
-          parameters:
-            mat.unlit === true
-              ? unlitMaterialParameters('linear')
-              : standardMaterialParameters(rootContract.names),
-        }),
+    colorSpace: 'linear' as const,
+    passes: materialPasses(mat, module, rootContract.extended),
+    parameters:
+      mat.unlit === true
+        ? unlitMaterialParameters('linear')
+        : standardMaterialParameters(rootContract.names),
     values,
   };
 }

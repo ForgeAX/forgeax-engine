@@ -36,7 +36,8 @@ fn tsrResolveHistory(pixel: vec2<i32>) -> vec4<f32> {
       let texel = clamp(vec2<i32>(floor(samplePosition)), vec2<i32>(0), vec2<i32>(historySize) - 1);
       let sample = textureLoad(tsrHistory, texel, 0);
       let offset = abs(samplePosition - position);
-      let w = tsrMitchellNetravali(offset.x) * tsrMitchellNetravali(offset.y) * tsrHdrWeight4(sample.rgb, params.flicker.z);
+      let w = tsrMitchellNetravali(offset.x) * tsrMitchellNetravali(offset.y) *
+        tsrHdrWeight4(sample.rgb, tsrSceneToExposed(params.flicker.z, params.preExposure.x));
       low = min(low, sample);
       high = max(high, sample);
       color += w * sample;

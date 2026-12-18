@@ -1,12 +1,17 @@
-import type { VirtualControls } from '@forgeax/engine/input';
+export interface TouchControlSink {
+  setAxis(name: 'move' | 'look', x: number, y: number): void;
+  addAxis(name: 'move' | 'look', x: number, y: number): void;
+  setButton(name: 'jump' | 'run' | 'transform', pressed: boolean): void;
+  reset(): void;
+}
 
 type Role = 'move' | 'look' | 'jump' | 'run';
 
 /**
- * Presentation-only gestures. They write the virtual controls that the actions in
- * `player/player-input.ts` bind; the World samples them with every other device.
+ * Presentation-only gestures. They forward on-screen stick, look drag and button
+ * events to the World over the game's `PlayerHud` channel.
  */
-export function installPlayerControls(root: ShadowRoot, controls: VirtualControls) {
+export function installPlayerControls(root: ShadowRoot, controls: TouchControlSink) {
   const required = <T extends HTMLElement>(part: string): T => {
     const node = root.querySelector<T>(`[data-ui-part="${part}"]`);
     if (!node) throw new Error(`Player UI requires ${part}`);

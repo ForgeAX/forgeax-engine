@@ -251,7 +251,7 @@ export function collectMaterialCookRefs(material: Partial<MaterialAsset>): Mater
         );
   const textures = textureValues(material.values, textureFields);
   return {
-    parent: material.parent ? [guidText(material.parent)] : [],
+    parent: [],
     textures: unique(
       textures.flatMap((value) => {
         const guid = cookGuidText(value.texture);
@@ -837,6 +837,9 @@ function readMaterialCookRecord<
   if (!header.ok) return header;
   for (const field of ['resolved', 'refs', 'receipt'] as const)
     if (!isObject(value[field])) return invalid(field);
+  const refs = value.refs as Record<string, unknown>;
+  if (Array.isArray(refs.parent) && refs.parent.length > 0)
+    return invalid('refs.parent', 'material parent inheritance is unsupported');
   const resolved = value.resolved as Record<string, unknown>;
   const passNames = validateResolvedMaterial(resolved);
   if (!passNames.ok) return passNames;
@@ -1094,7 +1097,7 @@ const RASTER_CONTEXT_FIELDS: Readonly<Record<string, readonly string[]>> = {
     'uniform-fallback',
   ],
   pipeline: ['forward', 'deferred'],
-  geometry: ['mesh', 'skinned', 'sprite', 'sprite-instances', 'terrain'],
+  geometry: ['mesh', 'skinned', 'terrain'],
   pass: ['forward', 'shadow', 'depth'],
   profile: ['forgeax-material-wgsl-v1'],
   toolchain: ['naga-oil'],

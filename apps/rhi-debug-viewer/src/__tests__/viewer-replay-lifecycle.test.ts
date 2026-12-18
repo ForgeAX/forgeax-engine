@@ -1,4 +1,4 @@
-import { openReplay, type ReplaySession, type V7Tape } from '@forgeax/engine-rhi-debug';
+import { openReplay, type ReplaySession, type Tape } from '@forgeax/engine-rhi-debug';
 import { err, ok } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openViewerReplay } from '../viewer-context';
@@ -12,8 +12,8 @@ vi.mock('@forgeax/engine-rhi-debug', () => ({
   RHITAPE_MIME: 'application/x-forgeax-rhitape',
 }));
 
-const tape: V7Tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
+const tape: Tape = {
+  header: { rhiCaps: {}, eventCount: 0, blobCount: 0 },
   bootstrap: [],
   events: [],
   blobs: [],

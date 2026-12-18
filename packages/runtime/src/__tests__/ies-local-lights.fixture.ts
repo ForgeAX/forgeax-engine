@@ -4,7 +4,6 @@ import { createBoxGeometry, createPlaneGeometry } from '@forgeax/engine-geometry
 import { halfFloat } from '@forgeax/engine-math';
 import {
   Camera,
-  createRenderPublisher,
   Materials,
   MeshFilter,
   MeshRenderer,
@@ -12,9 +11,9 @@ import {
   PointLightShadow,
   RectAreaLight,
   type Renderer,
-  renderPublicationTransfers,
 } from '@forgeax/engine-render';
 import type { EncodedTape, RecorderAttachment } from '@forgeax/engine-rhi-debug';
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, IesProfileAsset } from '@forgeax/engine-types';
 import { expect } from 'vitest';

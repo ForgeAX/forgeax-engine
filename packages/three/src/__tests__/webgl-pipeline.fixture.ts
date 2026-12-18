@@ -1,11 +1,4 @@
 import * as THREE from '@forgeax/engine/three';
-import { EffectComposer } from '@forgeax/engine/three/addons/postprocessing/EffectComposer.js';
-import { GTAOPass } from '@forgeax/engine/three/addons/postprocessing/GTAOPass.js';
-import { OutputPass } from '@forgeax/engine/three/addons/postprocessing/OutputPass.js';
-import type { Pass } from '@forgeax/engine/three/addons/postprocessing/Pass.js';
-import { RenderPass } from '@forgeax/engine/three/addons/postprocessing/RenderPass.js';
-import { ShaderPass } from '@forgeax/engine/three/addons/postprocessing/ShaderPass.js';
-import { UnrealBloomPass } from '@forgeax/engine/three/addons/postprocessing/UnrealBloomPass.js';
 import { decodeImage, toRgba8 } from '@forgeax/engine-rhi-debug';
 import { expect } from 'vitest';
 
@@ -16,7 +9,7 @@ const value = <T>(result: { ok: true; value: T } | { ok: false; error: unknown }
 };
 type Shared = Pick<THREE.WebGLRendererParameters, 'canvas' | 'forgeax'>;
 
-/** Display pixels of frames drawn by `frame` through public `readThreeFrame`. */
+/** Display pixels of frames drawn by `frame` through `directHost.readbackLastDisplay()`. */
 function display(renderer: THREE.WebGLRenderer, frame: () => void) {
   const draw = async () => {
     for (let attempt = 0; attempt < 400; attempt++) {
@@ -35,12 +28,23 @@ function display(renderer: THREE.WebGLRenderer, frame: () => void) {
   };
   const pixels = async () => {
     await draw();
-    const captured = THREE.readThreeFrame(renderer);
-    if (captured === undefined) throw new Error('missing frame');
-    const capture = value(await captured.observe({ include: ['final-display'] }));
-    const image = capture.observations?.find((entry) => entry.domain === 'final-display');
-    if (image === undefined) throw new Error('missing display pixels');
-    const rgba = toRgba8(decodeImage(image.bytes, image.metadata).unwrap());
+    const directHost = Reflect.get(renderer, 'directHost') as
+      | {
+          readbackLastDisplay(): Promise<
+            { pixels: Uint8Array; width: number; height: number; format: string } | undefined
+          >;
+        }
+      | undefined;
+    const rb = await directHost?.readbackLastDisplay();
+    if (rb === undefined) throw new Error('missing display pixels');
+    const rgba = toRgba8(
+      decodeImage(rb.pixels, {
+        width: rb.width,
+        height: rb.height,
+        format: rb.format as 'rgba8unorm' | 'bgra8unorm',
+        bytesPerRow: rb.width * 4,
+      }).unwrap(),
+    );
     return (column: number, row: number) =>
       Array.from(rgba.subarray((row * SIZE + column) * 4, (row * SIZE + column) * 4 + 3));
   };
@@ -182,60 +186,6 @@ export async function verifyWebGLEnvironmentBake(shared: Shared) {
     sphere.material.dispose();
     panel.geometry.dispose();
     panel.material.dispose();
-    await renderer.dispose();
-  }
-}
-
-/**
- * Native `GTAOPass` inside `EffectComposer`: darkens a floor/wall crease
- * while leaving the open floor and upper wall bright.
- */
-export async function verifyWebGLAmbientOcclusion(shared: Shared) {
-  const renderer = new THREE.WebGLRenderer({ ...shared, antialias: false, stencil: false });
-  renderer.setPixelRatio(1);
-  renderer.setSize(SIZE, SIZE, false);
-  const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 20);
-  camera.position.set(0, 1.2, 2.2);
-  camera.lookAt(0, 0.2, -1);
-  const white = new THREE.MeshBasicMaterial({ color: 0xffffff });
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(12, 6), white);
-  floor.rotation.x = -Math.PI / 2;
-  floor.position.z = 2;
-  const wall = new THREE.Mesh(new THREE.PlaneGeometry(12, 6), white);
-  wall.position.set(0, 3, -1);
-  scene.add(floor, wall);
-  const composer = new EffectComposer(renderer);
-  const occlusion = new GTAOPass(scene, camera, SIZE, SIZE);
-  occlusion.updateGtaoMaterial({ radius: 0.6, scale: 1.2, samples: 16 });
-  composer.addPass(new RenderPass(scene, camera));
-  composer.addPass(occlusion);
-  composer.addPass(new OutputPass());
-  const { settle } = display(renderer, () => composer.render());
-  const mean = (at: (column: number, row: number) => number[], row: number, from = 4, to = 60) => {
-    let sum = 0;
-    for (let column = from; column <= to; column += 4) sum += at(column, row)[0] ?? 0;
-    return sum / ((to - from) / 4 + 1);
-  };
-  const crease = (at: (column: number, row: number) => number[]) => {
-    let darkest = 0;
-    for (let row = 1; row < SIZE; row++) if (mean(at, row) < mean(at, darkest)) darkest = row;
-    return darkest;
-  };
-  try {
-    const at = await settle((at) => mean(at, crease(at)) < 242);
-    const row = crease(at);
-    expect(row).toBeGreaterThan(8);
-    expect(row).toBeLessThan(48);
-    expect(mean(at, 60)).toBeGreaterThan(245);
-    expect(mean(at, 2)).toBeGreaterThan(245);
-    expect(mean(at, 60) - mean(at, row)).toBeGreaterThan(8);
-  } finally {
-    composer.dispose();
-    occlusion.dispose();
-    floor.geometry.dispose();
-    wall.geometry.dispose();
-    white.dispose();
     await renderer.dispose();
   }
 }
@@ -383,74 +333,6 @@ export async function verifyWebGLEnvironmentFromScene(shared: Shared) {
     sphere.material.dispose();
     walls.geometry.dispose();
     walls.material.dispose();
-    await renderer.dispose();
-  }
-}
-
-/**
- * EffectComposer native chains (override material, UnrealBloomPass, OutputPass)
- * and structured rejection of unsupported GLSL ShaderPass.
- */
-export async function verifyWebGLComposerModes(shared: Shared) {
-  const renderer = new THREE.WebGLRenderer({ ...shared, antialias: false, stencil: false });
-  renderer.setPixelRatio(1);
-  renderer.setSize(SIZE, SIZE, false);
-  const scene = new THREE.Scene();
-  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
-  camera.position.z = 1;
-  const quad = new THREE.Mesh(
-    new THREE.PlaneGeometry(1, 2),
-    new THREE.MeshBasicMaterial({ color: 0xffffff }),
-  );
-  quad.position.x = -0.5;
-  scene.add(quad);
-  const red = new THREE.MeshBasicMaterial({ color: 0xff0000 });
-  const composers: EffectComposer[] = [];
-  const disposables: { dispose(): void }[] = [quad.geometry, quad.material, red];
-  const chain = (...passes: Pass[]) => {
-    const composer = new EffectComposer(renderer);
-    for (const pass of passes) {
-      composer.addPass(pass);
-      disposables.push(pass);
-    }
-    composers.push(composer);
-    return composer;
-  };
-  try {
-    const first = chain(new RenderPass(scene, camera, red), new OutputPass());
-    const at = await display(renderer, () => first.render()).settle(
-      (at) => (at(16, 32)[0] ?? 0) > 200,
-    );
-    near(at(16, 32), [255, 0, 0]);
-    near(at(48, 32), [0, 0, 0]);
-
-    const bloom = chain(
-      new RenderPass(scene, camera),
-      new UnrealBloomPass(new THREE.Vector2(SIZE, SIZE), 0.35, 0.2, 0.5),
-      new OutputPass(),
-    );
-    const bloomAt = await display(renderer, () => bloom.render()).settle(
-      (at) => (at(16, 32)[0] ?? 0) > 200,
-    );
-    expect(bloomAt(16, 32)[0]).toBeGreaterThan(200);
-
-    const unsupportedShader = chain(
-      new RenderPass(scene, camera),
-      new ShaderPass({
-        uniforms: { tDiffuse: { value: null } },
-        vertexShader:
-          'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
-        fragmentShader:
-          'uniform sampler2D tDiffuse; varying vec2 vUv; void main(){ gl_FragColor = texture2D(tDiffuse, vUv); }',
-      }),
-      new OutputPass(),
-    );
-    expect(() => unsupportedShader.render()).toThrow(
-      /EffectComposer GLSL ShaderPass is not supported/,
-    );
-  } finally {
-    for (const composer of composers) composer.dispose();
-    for (const item of disposables) item.dispose();
     await renderer.dispose();
   }
 }

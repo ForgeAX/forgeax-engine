@@ -19,7 +19,6 @@
     { "path": "../ecs" },
     { "path": "../pack" },
     { "path": "../import" },
-    { "path": "../runtime" },
     { "path": "../geometry" }
   ]
 }

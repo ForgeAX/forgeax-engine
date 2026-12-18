@@ -122,13 +122,7 @@ async function createScene() {
       }),
     () => zones,
   );
-  const body = water.mountBody('body', '1', packed.body as WaterBodyAsset).unwrap();
-  water
-    .acceptOutput('body', 'geometry', body.outputGenerations.geometry, {
-      generation: 1,
-      digest: 'water-info-world-geometry',
-    })
-    .unwrap();
+  water.mountBody('body', '1', packed.body as WaterBodyAsset).unwrap();
   water.observeZoneGroundInputs(zoneGuid, ZONE_GENERATION, []);
 
   const kernel = await createOwnedHeadlessKernel();
@@ -199,7 +193,7 @@ describe('World WaterInfo [dawn]', () => {
         active: false,
         publishedZones: [],
       });
-      expect(scene.water.bodyOutputStatus('body', 'waterInfo')).not.toBe('ready');
+      expect(scene.water.snapshot('body')?.dirty).toBe(true);
 
       scene.frame();
       const status = scene.host.waterSystems.info.status();
@@ -209,7 +203,7 @@ describe('World WaterInfo [dawn]', () => {
         publishedZones: [scene.zoneGuid],
         feature: { captures: 1, pending: 0, rasterised: 1 },
       });
-      expect(scene.water.bodyOutputStatus('body', 'waterInfo')).toBe('ready');
+      expect(scene.water.snapshot('body')?.dirty).toBe(false);
 
       // An unchanged Zone is not rasterised again.
       for (let index = 0; index < 4; index++) scene.frame();
@@ -249,6 +243,36 @@ describe('World WaterInfo [dawn]', () => {
         feature: { captures: 0, bytes: 0 },
       });
       expect(scene.host.waterSystems.info.published(scene.zoneGuid)).toBeUndefined();
+    } finally {
+      scene.dispose();
+    }
+  });
+
+  it('tracks bed readers and reports triangle stream counts in sync status', async () => {
+    const scene = await createScene();
+    try {
+      scene.frame();
+      const bed = scene.host.waterSystems.info.bed(scene.zoneGuid);
+      expect(bed).toBeDefined();
+      const status = scene.host.waterSystems.info.status();
+      expect(status.bedReaders).toBe(1);
+      expect(status.captures).toHaveLength(1);
+      expect(status.captures[0]?.waterTriangles).toBeGreaterThan(0);
+    } finally {
+      scene.dispose();
+    }
+  });
+
+  it('stays inactive without allocating GPU textures when no Zone is present', async () => {
+    const scene = await createScene();
+    try {
+      scene.removeZone();
+      scene.frame();
+      expect(scene.host.waterSystems.info.status()).toMatchObject({
+        active: false,
+        publishedZones: [],
+        issues: [],
+      });
     } finally {
       scene.dispose();
     }

@@ -290,6 +290,45 @@ fn tsrMoireStep5bPixel(
   );
 }
 
+fn tsrMoireFusedThinSignal(lx: i32, ly: i32, minL: vec2<i32>, maxL: vec2<i32>, hw: f32) -> f32 {
+  let cx = clamp(lx, minL.x, maxL.x);
+  let cy = clamp(ly, minL.y, maxL.y);
+  let idx = u32(cy * 32 + cx);
+  let own = tsrMoireUnpack(moireA[idx]).x;
+  let histC2 = tsrMoireUnpack(moireC[idx]).y;
+  return max(own, histC2 * hw);
+}
+
+fn tsrMoireFusedThinRidge(
+  lx: i32,
+  ly: i32,
+  minL: vec2<i32>,
+  maxL: vec2<i32>,
+  guideAlpha: f32,
+  depthEdge: bool,
+  isStatic: f32,
+) -> f32 {
+  if ((params.resurrection.z & 4u) == 0u || guideAlpha < 0.5) {
+    return 0.0;
+  }
+  let hw = saturate(isStatic * 2.0 - 1.0);
+  let c = tsrMoireFusedThinSignal(lx, ly, minL, maxL, hw);
+  let w = tsrMoireFusedThinSignal(lx - 1, ly, minL, maxL, hw);
+  let e = tsrMoireFusedThinSignal(lx + 1, ly, minL, maxL, hw);
+  let n = tsrMoireFusedThinSignal(lx, ly - 1, minL, maxL, hw);
+  let s = tsrMoireFusedThinSignal(lx, ly + 1, minL, maxL, hw);
+  let nw = tsrMoireFusedThinSignal(lx - 1, ly - 1, minL, maxL, hw);
+  let ne = tsrMoireFusedThinSignal(lx + 1, ly - 1, minL, maxL, hw);
+  let sw = tsrMoireFusedThinSignal(lx - 1, ly + 1, minL, maxL, hw);
+  let se = tsrMoireFusedThinSignal(lx + 1, ly + 1, minL, maxL, hw);
+  let sH = tsrRidgeAxisScore(c, n, s, w, e);
+  let sV = tsrRidgeAxisScore(c, w, e, n, s);
+  let sD1 = tsrRidgeAxisScore(c, nw, se, ne, sw);
+  let sD2 = tsrRidgeAxisScore(c, ne, sw, nw, se);
+  let peak = max(max(sH, sV), max(sD1, sD2));
+  return saturate((peak - 0.03) * 6.0) * select(0.65, 1.0, depthEdge);
+}
+
 @compute @workgroup_size(16, 16)
 fn tsr_moire(
   @builtin(global_invocation_id) id: vec3<u32>,
@@ -300,7 +339,7 @@ fn tsr_moire(
   let tileOrigin = vec2<i32>(group.xy * 16u) - vec2<i32>(8);
   let minL = max(vec2<i32>(0), -tileOrigin);
   let maxL = min(vec2<i32>(31), vec2<i32>(params.inputSize) - 1 - tileOrigin);
-  let exposure = tsrExposure(params.flicker.z);
+  let exposure = tsrSceneToExposed(params.flicker.z, params.preExposure.x);
 
   let p0 = tileOrigin + vec2<i32>(i32(lane & 31u), i32(lane >> 5u));
   let a0 = tsrLoadIn(moireOpaqueTex, p0).x;
@@ -357,6 +396,20 @@ fn tsr_moire(
   if (n3_2 < 676u) {
     let c3_2 = tsrMoireDivMod(n3_2, 26u, 2521u) + vec2<i32>(3);
     moireB[u32(c3_2.y * 32 + c3_2.x)] = tsrMoireStep3Pixel(c3_2.x, c3_2.y, minL, maxL);
+  }
+  var thinWeight = 0.0;
+  if ((params.resurrection.z & 4u) != 0u && all(id.xy < vec2<u32>(params.inputSize))) {
+    let tp = vec2<i32>(id.xy);
+    let edgeSample = tsrLoadIn(moireEdgeTex, tp);
+    thinWeight = tsrMoireFusedThinRidge(
+      i32(local.x) + 8,
+      i32(local.y) + 8,
+      minL,
+      maxL,
+      tsrLoadIn(moireGuideTex, tp).a,
+      edgeSample.b > 0.5,
+      1.0 - edgeSample.a,
+    );
   }
   workgroupBarrier();
 
@@ -475,5 +528,5 @@ fn tsr_moire(
   let error = (abs(variation * inverseCount) + count * TSR_MOIRE_ENCODING_ERROR) * fadeIn;
   textureStore(moireHistoryOutput, pixel,
     vec4<f32>(ownVal.y, gradient * (127.0 / 255.0) + 127.0 / 255.0, variation, quantized / TSR_MOIRE_MAX_COUNT));
-  textureStore(moireErrorOutput, pixel, vec4<f32>(saturate(error * isStatic - modification), 0.0, 0.0, 0.0));
+  textureStore(moireErrorOutput, pixel, vec4<f32>(saturate(error * isStatic - modification), thinWeight, 0.0, 0.0));
 }

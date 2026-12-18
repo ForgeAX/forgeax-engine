@@ -1185,10 +1185,19 @@ function inlineDependencyInSurface(
 
 /** Resolve and validate the sole Standard Surface slot at build time. */
 /** The template calls each optional Surface hook only where the Surface declares it. */
-function surfaceHookDefines(contract: SurfaceContract): string {
+function surfaceHookDefines(contract: SurfaceContract, helperUsesFrameTime = false): string {
   const vertex = contract.vertex ? '#define SURFACE_VERTEX_AVAILABLE\n' : '';
+  const vertexPrevious = contract.vertexPrevious
+    ? '#define SURFACE_VERTEX_PREVIOUS_AVAILABLE\n'
+    : '';
+  const vertexTimeMotion =
+    contract.vertex &&
+    !contract.vertexPrevious &&
+    (contract.vertexUsesFrameTime || helperUsesFrameTime)
+      ? '#define SURFACE_VERTEX_TIME_MOTION_AVAILABLE\n'
+      : '';
   const finish = contract.finish ? '#define SURFACE_FINISH_AVAILABLE\n' : '';
-  return `${vertex}${finish}`;
+  return `${vertex}${vertexPrevious}${vertexTimeMotion}${finish}`;
 }
 
 function validateDeformationImports(
@@ -1457,11 +1466,24 @@ export function lowerSurfaceSource(
     collectImports(templateSource, false) ?? collectImports(selected.value.source, true);
   if (failure) return failure;
 
+  const helperUsesFrameTime =
+    validated.value.vertex &&
+    !validated.value.vertexPrevious &&
+    !validated.value.vertexUsesFrameTime &&
+    inlineSurfaceHelpers.some(
+      (helper) =>
+        /\bSurfaceVertexInput\b/u.test(helper.source) && /\bframeTime\b/u.test(helper.source),
+    );
+  const finalTemplateSource = helperUsesFrameTime
+    ? `#define SURFACE_VERTEX_TIME_MOTION_AVAILABLE\n${templateSource}`
+    : templateSource;
+  if (helperUsesFrameTime) closureSources[request.templateModule] = finalTemplateSource;
+
   // Template publication consumes the validated modules without generating an entry program.
   if (projection === 'module-ids') return ok(Object.keys(closureSources));
 
   const source = inlineSurfaceImplementation(
-    templateSource,
+    finalTemplateSource,
     selected.value.source,
     surfaceAbi.value.source,
     parameterSource,

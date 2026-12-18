@@ -1,3 +1,7 @@
+import type {
+  KernelStandardCameraInput,
+  KernelStandardLightInput,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   KERNEL_CLUSTER_HEADER_WORDS,
@@ -5,7 +9,6 @@ import {
   KernelClusterLightingBuilder,
   resolveClusterCameraNearFar,
 } from '../pipeline/cluster-lighting.js';
-import type { KernelStandardCameraInput, KernelStandardLightInput } from '../pipeline/types.js';
 import { OP_SET_CLUSTER_DATA, SceneDeltaWriter } from '../scene-delta.js';
 
 function makePerspectiveReverseZ(

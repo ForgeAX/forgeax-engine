@@ -14,9 +14,7 @@ import { prepareWaterFluidFrame, type WaterFluidRecipe } from '../../index';
 import {
   createWaterFluidKernelFeature as createWaterFluidKernelSimFeature,
   resolveWaterFluidExecutionMode,
-  WATER_FLUID_BAKE_RASTER_PASS,
   WATER_FLUID_PACK_RASTER_PASS,
-  WATER_FLUID_RIPPLE_RASTER_PASS,
   WATER_FLUID_SHALLOW_RASTER_PASS,
 } from '../fluid-kernel-feature';
 
@@ -32,8 +30,8 @@ function recipe(): WaterFluidRecipe {
   return {
     kind: 'water-simulation-recipe',
     system: 'fluid-simulation',
-    configurationVersion: 1,
-    solverMode: 'ripple',
+    configurationVersion: 2,
+    solverMode: 'shallow',
     terrainMode: 'constant-depth',
     resolution: [16, 16],
     virtualFps: 60,
@@ -43,7 +41,7 @@ function recipe(): WaterFluidRecipe {
     maxImpulses: 8,
     impulseNoiseGuid: '00000000-0000-7000-8000-000000000001',
     targets: {
-      height: target('ripple-height-m'),
+      height: target('shallow-depth-bed-m'),
       velocity: target('velocity-xz-m/s'),
       normalHeight: target('normal-xz-height-m'),
       forces: target('height-foam-mask'),
@@ -265,10 +263,8 @@ it.each([
     expect(computeSpy).not.toHaveBeenCalled();
 
     const rasterNames = rasterSpy.mock.calls.map(([name]) => name);
-    expect(rasterNames.some((n) => n.startsWith(WATER_FLUID_RIPPLE_RASTER_PASS))).toBe(true);
     expect(rasterNames.some((n) => n.startsWith(WATER_FLUID_SHALLOW_RASTER_PASS))).toBe(true);
     expect(rasterNames.some((n) => n.startsWith(WATER_FLUID_PACK_RASTER_PASS))).toBe(true);
-    expect(rasterNames.some((n) => n.startsWith(WATER_FLUID_BAKE_RASTER_PASS))).toBe(true);
 
     // No raster pass reads any texture it writes as a color attachment (zero WebGL2 feedback loop).
     for (const [passName, desc] of rasterSpy.mock.calls) {

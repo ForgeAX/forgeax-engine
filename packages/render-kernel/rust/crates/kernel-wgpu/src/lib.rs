@@ -12,8 +12,13 @@ pub mod pipeline_cache;
 pub mod present_mode;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod spirv_cache;
+pub mod rt_skinning;
 pub mod scene_accel;
 pub mod scene_gpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod surface_cache;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod surface_cache_card_build;
 pub(crate) mod shader_label;
 pub(crate) mod staging_ring;
 #[cfg(not(target_arch = "wasm32"))]
@@ -65,6 +70,8 @@ pub use scene_accel::{
     RT_INSTANCE_MASK_OPAQUE, RT_INSTANCE_MASK_TRANSPARENT, SCENE_RT_INSTANCE_STRIDE_BYTES,
 };
 pub use scene_gpu::{Scene4BglState, SceneSyncStats};
+#[cfg(not(target_arch = "wasm32"))]
+pub use surface_cache::SurfaceCacheStats;
 #[cfg(not(target_arch = "wasm32"))]
 pub use thread::DedicatedNativeRenderThread;
 #[cfg(feature = "vello-gpu")]
@@ -1018,6 +1025,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         const WGSL_RAY_QUERY_PROBE: &str = r#"
 enable wgpu_ray_query;
+enable wgpu_binding_array;
 
 struct SceneRtInstance {
   world: mat4x4<f32>,
@@ -1027,7 +1035,31 @@ struct SceneRtInstance {
   albedo_roughness: vec4<f32>,
   emissive_metallic: vec4<f32>,
   geom: vec4<u32>,
+  tex_slots: vec4<u32>,
+  uv_xform0: vec4<f32>,
+  uv_xform1: vec4<f32>,
+  subsurface: vec4<f32>,
 };
+
+struct SceneRtTriangle {
+  w0: vec4<u32>,
+  w1: vec4<u32>,
+  w2: vec4<u32>,
+};
+
+fn oct_unpack_snorm2x16(packed: u32) -> vec3<f32> {
+  let e = unpack2x16snorm(packed);
+  var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  if (n.z < 0.0) {
+    let sx = select(-1.0, 1.0, n.x >= 0.0);
+    let sy = select(-1.0, 1.0, n.y >= 0.0);
+    let ox = (1.0 - abs(n.y)) * sx;
+    let oy = (1.0 - abs(n.x)) * sy;
+    n.x = ox;
+    n.y = oy;
+  }
+  return normalize(n);
+}
 
 struct ProbeOut {
   hit_flag: u32,
@@ -1046,8 +1078,10 @@ struct ProbeOut {
 
 @group(0) @binding(0) var scene_tlas: acceleration_structure;
 @group(0) @binding(1) var<storage, read> scene_rt_instances: array<SceneRtInstance>;
-@group(0) @binding(2) var<storage, read> scene_rt_triangles: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> scene_rt_triangles: array<SceneRtTriangle>;
 @group(0) @binding(3) var<storage, read_write> probe: ProbeOut;
+@group(0) @binding(4) var t_rt_textures: binding_array<texture_2d<f32>, 1024>;
+@group(0) @binding(5) var s_lin: sampler;
 
 @compute @workgroup_size(1)
 fn cs_main() {
@@ -1061,7 +1095,13 @@ fn cs_main() {
   let inter = rayQueryGetCommittedIntersection(&rq);
   if (inter.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
     let inst = scene_rt_instances[inter.instance_custom_data];
-    let n = scene_rt_triangles[inst.geom.x + inter.primitive_index];
+    let tri = scene_rt_triangles[inst.geom.x + inter.primitive_index];
+    let n = oct_unpack_snorm2x16(tri.w2.y);
+    let base_slot = inst.tex_slots.x & 0xFFFFu;
+    var albedo_r = inst.albedo_roughness.x;
+    if (base_slot < 1024u) {
+      albedo_r *= textureSampleLevel(t_rt_textures[base_slot], s_lin, vec2<f32>(0.5, 0.5), 0.0).r;
+    }
     probe.hit_flag = 1u;
     probe.object_id = inst.ids.y;
     probe.mesh_id = inst.ids.z;
@@ -1070,7 +1110,7 @@ fn cs_main() {
     probe.world_z = inst.world[3].z;
     probe.prev_world_z = inst.prev_world[3].z;
     probe.normal_z = n.z;
-    probe.albedo_r = inst.albedo_roughness.x;
+    probe.albedo_r = albedo_r;
     probe.roughness = inst.albedo_roughness.w;
     probe.emissive_g = inst.emissive_metallic.y;
     probe.metallic = inst.emissive_metallic.w;
@@ -1301,13 +1341,24 @@ fn cs_main() {
             )
             .unwrap();
 
+        let lin_sampler = rt
+            .create_sampler(NativeSamplerDesc {
+                mag_filter: Some("linear".to_owned()),
+                min_filter: Some("linear".to_owned()),
+                mipmap_filter: Some("linear".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+
         let dispatch_probe = |frame_id: u64| -> (u32, u32, u32, u32, f32, f32, f32, f32, f32, f32, f32, f32) {
             rt.begin_frame(frame_id, 16, 16).unwrap();
             let mut cmds = Vec::<u32>::new();
-            // Binding set 1: slot 0 = SCENE_TLAS (6), slot 1 = SCENE_RT_INSTANCES (7), slot 2 = SCENE_RT_TRIANGLES (8), slot 3 = BUFFER (3)
-            cmds.push(cmd_header(CMD_DEF_BINDING_SET, 3 + 4 * 3));
+            // Binding set 1: slot 0 = SCENE_TLAS (6), slot 1 = SCENE_RT_INSTANCES (7),
+            // slot 2 = SCENE_RT_TRIANGLES (8), slot 3 = BUFFER (3),
+            // slot 4 = SCENE_RT_TEX_TABLE (18), slot 5 = SAMPLER (4)
+            cmds.push(cmd_header(CMD_DEF_BINDING_SET, 3 + 6 * 3));
             cmds.push(1); // set_id
-            cmds.push(4); // count
+            cmds.push(6); // count
             cmds.push((6u32 << 16) | 0);
             cmds.push(0);
             cmds.push(0);
@@ -1319,6 +1370,12 @@ fn cs_main() {
             cmds.push(0);
             cmds.push((3u32 << 16) | 3);
             cmds.push(out_buf);
+            cmds.push(0);
+            cmds.push((18u32 << 16) | 4);
+            cmds.push(0);
+            cmds.push(0);
+            cmds.push((4u32 << 16) | 5);
+            cmds.push(lin_sampler);
             cmds.push(0);
 
             cmds.push(cmd_header(CMD_BEGIN_COMPUTE_PASS, 2));
@@ -1427,11 +1484,35 @@ struct SceneRtInstance {
   albedo_roughness: vec4<f32>,
   emissive_metallic: vec4<f32>,
   geom: vec4<u32>,
+  tex_slots: vec4<u32>,
+  uv_xform0: vec4<f32>,
+  uv_xform1: vec4<f32>,
+  subsurface: vec4<f32>,
 };
+
+struct SceneRtTriangle {
+  w0: vec4<u32>,
+  w1: vec4<u32>,
+  w2: vec4<u32>,
+};
+
+fn oct_unpack_snorm2x16(packed: u32) -> vec3<f32> {
+  let e = unpack2x16snorm(packed);
+  var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  if (n.z < 0.0) {
+    let sx = select(-1.0, 1.0, n.x >= 0.0);
+    let sy = select(-1.0, 1.0, n.y >= 0.0);
+    let ox = (1.0 - abs(n.y)) * sx;
+    let oy = (1.0 - abs(n.x)) * sy;
+    n.x = ox;
+    n.y = oy;
+  }
+  return normalize(n);
+}
 
 @group(0) @binding(0) var scene_tlas: acceleration_structure;
 @group(0) @binding(1) var<storage, read> scene_rt_instances: array<SceneRtInstance>;
-@group(0) @binding(2) var<storage, read> scene_rt_triangles: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> scene_rt_triangles: array<SceneRtTriangle>;
 @group(0) @binding(3) var<storage, read_write> out_radiance: vec4<f32>;
 
 @compute @workgroup_size(1)
@@ -1449,7 +1530,7 @@ fn cs_main() {
     return;
   }
   let inst = scene_rt_instances[inter.instance_custom_data];
-  let tri_n = scene_rt_triangles[inst.geom.x + inter.primitive_index].xyz;
+  let tri_n = oct_unpack_snorm2x16(scene_rt_triangles[inst.geom.x + inter.primitive_index].w2.y);
   var hit_n = normalize((inst.world * vec4<f32>(tri_n, 0.0)).xyz);
   if (dot(hit_n, ray_dir) > 0.0) {
     hit_n = -hit_n;

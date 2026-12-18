@@ -1,82 +1,81 @@
 // Contact sheet per case comparing the baselines: quad network on the top row, scaled-Jacobian heat below.
-// The kit imports extensionless kernel sources, so run it through vitest (the render test):
+// Run through vitest (the render test):
 //   QB_RENDER_OUT=<dir> npx vitest run scripts/quad-eval/baselines/__tests__/render.test.ts
 // Output: <out>/<case>-sheet.png plus per-tool PNGs under <out>/<case>/.
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  contactSheet,
-  createImage,
-  type Image,
-  renderShape,
-  type SheetCell,
-  toPng,
-} from '../../../examples/brep-kit/index.ts';
+import { encodePng } from '@forgeax/engine-image/png';
 import { parseMesh } from '../mesh.ts';
 import { evaluate } from '../metrics.ts';
-import { BASELINE_CASES, TOOL_NAMES, TOOLS } from './config.ts';
+import { blank, pngOf, RENDER_SIZE, renderJacobian, renderWire } from '../raster.ts';
+import { BASELINE_CASES, TOOLS } from './config.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const CELL = 360;
+const GAP = 8;
+
+function composeContactSheet(
+  topRow: readonly Uint8Array[],
+  bottomRow: readonly Uint8Array[],
+): Uint8Array {
+  const cols = topRow.length;
+  const width = cols * RENDER_SIZE + (cols + 1) * GAP;
+  const height = 2 * RENDER_SIZE + 3 * GAP;
+  const sheet = new Uint8Array(width * height * 4);
+  for (let i = 0; i < sheet.length; i += 4) {
+    sheet[i] = 18;
+    sheet[i + 1] = 20;
+    sheet[i + 2] = 26;
+    sheet[i + 3] = 255;
+  }
+  const rows = [topRow, bottomRow] as const;
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r] as readonly Uint8Array[];
+    const y0 = GAP + r * (RENDER_SIZE + GAP);
+    for (let c = 0; c < row.length; c++) {
+      const cell = row[c] as Uint8Array;
+      const x0 = GAP + c * (RENDER_SIZE + GAP);
+      for (let y = 0; y < RENDER_SIZE; y++) {
+        const srcOff = y * RENDER_SIZE * 4;
+        const dstOff = ((y0 + y) * width + x0) * 4;
+        sheet.set(cell.subarray(srcOff, srcOff + RENDER_SIZE * 4), dstOff);
+      }
+    }
+  }
+  return encodePng(width, height, sheet);
+}
 
 export function renderBaselines(out: string, only?: string): string[] {
   mkdirSync(out, { recursive: true });
   const sheets: string[] = [];
   for (const c of BASELINE_CASES) {
     if (only !== undefined && c.id !== only) continue;
-    const network: SheetCell[] = [];
-    const jac: SheetCell[] = [];
+    const network: Uint8Array[] = [];
+    const jac: Uint8Array[] = [];
     for (const tool of TOOLS) {
       const file = join(here, 'results', tool, `${c.id}.json`);
-      const blank: Image = createImage(CELL, CELL, [30, 32, 40]);
       if (!existsSync(file)) {
-        const why = `${TOOL_NAMES[tool]}: baseline not available`;
-        network.push({ image: blank, caption: why });
-        jac.push({ image: blank, caption: why });
+        const missing = blank([30, 32, 40]);
+        network.push(missing);
+        jac.push(missing);
         continue;
       }
       const parsed = parseMesh(JSON.parse(readFileSync(file, 'utf8')));
       if (!parsed.ok) throw new Error(`${file}: ${parsed.issue.code}`);
       const ev = evaluate(parsed.mesh);
-      const result = renderShape(
-        {
-          positions: parsed.mesh.positions.map(
-            (p) => [p[0], p[1], p[2]] as [number, number, number],
-          ),
-          faces: parsed.mesh.faces,
-        },
-        {
-          modes: ['network', 'jacobian'],
-          views: ['iso'],
-          size: CELL,
-          label: false,
-          legend: 'first',
-        },
-      );
-      if (!result.ok) throw new Error(`${c.id}/${tool}: render failed ${result.error.code}`);
-      const net = result.value.views.find((v) => v.mode === 'network');
-      const jc = result.value.views.find((v) => v.mode === 'jacobian');
-      if (net === undefined || jc === undefined) throw new Error('missing view');
-      const caption = `${TOOL_NAMES[tool]} ${parsed.mesh.faces.length}f, SJ min ${ev.scaledJacobian.min.toFixed(2)}, ${ev.valence.singularities.count} singular, ${ev.inverted.count} inverted`;
-      network.push({ image: net.image, caption });
-      jac.push({
-        image: jc.image,
-        caption: `${TOOL_NAMES[tool]} scaled Jacobian heat (red low, blue high)`,
-      });
+      const net = renderWire(parsed.mesh);
+      const jc = renderJacobian(parsed.mesh, ev.elements);
+      network.push(net);
+      jac.push(jc);
       const dir = join(out, c.id);
       mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, `${tool}-network.png`), toPng(net.image));
-      writeFileSync(join(dir, `${tool}-jacobian.png`), toPng(jc.image));
+      writeFileSync(join(dir, `${tool}-network.png`), pngOf(net));
+      writeFileSync(join(dir, `${tool}-jacobian.png`), pngOf(jc));
     }
-    contactSheet([...network, ...jac], {
-      columns: TOOLS.length,
-      cell: CELL,
-      title: `${c.id}: Instant Meshes | QuadriFlow | QuadWild (target ${c.targetFaces} faces)`,
-      path: join(out, `${c.id}-sheet.png`),
-    });
-    sheets.push(join(out, `${c.id}-sheet.png`));
+    const sheetPath = join(out, `${c.id}-sheet.png`);
+    writeFileSync(sheetPath, composeContactSheet(network, jac));
+    sheets.push(sheetPath);
   }
   return sheets;
 }

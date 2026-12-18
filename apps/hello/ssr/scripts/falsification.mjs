@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { admitSsrM0, SSR_FORMAT_STAGES } from '@forgeax/engine-render';
+import { admitSsrM0, SSR_FORMAT_STAGES } from './ssr-m0-helper.mjs';
 
 const identity = Object.freeze({
   sourceHead: 'falsifier-head',

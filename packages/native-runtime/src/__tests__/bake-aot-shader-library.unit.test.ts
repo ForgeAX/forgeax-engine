@@ -8,14 +8,7 @@ import { describe, expect, it } from 'vitest';
 const pkgRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const repoRoot = resolve(pkgRoot, '..', '..');
 const scriptPath = join(pkgRoot, 'scripts', 'bake-aot-shader-library.mjs');
-const diskCacheSourcePath = join(
-  repoRoot,
-  'packages',
-  'three',
-  'src',
-  'direct',
-  'direct-tsl-disk-cache.ts',
-);
+const diskCacheSourcePath = join(repoRoot, 'packages', 'three', 'src', 'tsl', 'disk-cache.ts');
 
 function readAuthoritativeTslCacheVersion(): number {
   const src = readFileSync(diskCacheSourcePath, 'utf8');
@@ -41,7 +34,7 @@ function makeSampleEntry(shaderKey: string) {
 }
 
 describe('bake-aot-shader-library', () => {
-  it('merges valid current-version TSL template caches and stays synced with direct-tsl-disk-cache.ts', () => {
+  it('merges valid current-version TSL template caches and stays synced with tsl/disk-cache.ts', () => {
     const expectedVersion = readAuthoritativeTslCacheVersion();
     const work = mkdtempSync(join(tmpdir(), 'forgeax-aot-bake-test-'));
     try {

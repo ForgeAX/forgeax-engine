@@ -32,7 +32,7 @@ fn main() -> @location(0) vec4<f32> {
   return vec4<f32>(1.0, 0.0, 0.0, 1.0);
 }`;
 const tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: 22, blobCount: 2 },
+  header: { rhiCaps: {}, eventCount: 22, blobCount: 2 },
   bootstrap: [
     { handleId: 'encoder:1', kind: 'encoder', create: { kind: 'createCommandEncoder', cmdHandleId: 'encoder:1' }, initialData: [] },
     { handleId: 'texture:color', kind: 'texture', create: { kind: 'createTexture', handleId: 'texture:color', desc: { size: [2, 2, 1], format: 'rgba8unorm', usage: 19, dimension: '2d', mipLevelCount: 1, sampleCount: 1 } }, initialData: [{ hash: 'fixture-color', byteOffset: 0, byteLength: colorBytes.byteLength }] },

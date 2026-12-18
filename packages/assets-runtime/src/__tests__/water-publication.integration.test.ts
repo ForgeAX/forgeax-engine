@@ -163,26 +163,24 @@ describe('water source and Registry integration', () => {
     expect(assets.read(handle).unwrap()).toMatchObject({ lodScale: 1 });
   });
 
-  it('resolves a child material through its root for a WaterBody surface slot', async () => {
+  it('loads a flat composed material for a WaterBody surface slot and rejects legacy parent children', async () => {
     const assets = new AssetRegistry();
     installWater(assets);
-    const childBody = { ...body, surfaceMaterialGuid: childMaterialGuid };
+    const baseMaterial = {
+      kind: 'material' as const,
+      passes: [{ name: 'main', program: { module: 'forgeax::standard' } }],
+      parameters: [{ name: 'roughness', type: 'f32' as const }],
+      values: { roughness: 0.9 },
+    };
+    const flatBody = { ...body, surfaceMaterialGuid: childMaterialGuid };
     publishRuntimeAssets(assets, [
-      {
-        guid: materialGuid,
-        asset: {
-          kind: 'material',
-          passes: [{ name: 'main', program: { module: 'forgeax::standard' } }],
-          parameters: [{ name: 'roughness', type: 'f32' }],
-          values: { roughness: 0.9 },
-        },
-      },
+      { guid: materialGuid, asset: baseMaterial },
       {
         guid: childMaterialGuid,
-        asset: { kind: 'material', parent: materialGuid, values: { roughness: 0.25 } },
-        refs: [materialGuid],
+        asset: { ...baseMaterial, values: { ...baseMaterial.values, roughness: 0.25 } },
+        refs: [],
       },
-      { guid: bodyGuid, asset: childBody, refs: [childMaterialGuid, zoneGuid] },
+      { guid: bodyGuid, asset: flatBody, refs: [childMaterialGuid, zoneGuid] },
       { guid: zoneGuid, asset: zone, refs: [] },
     ]);
     onTestFinished(() => assets.dispose());

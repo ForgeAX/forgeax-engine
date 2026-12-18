@@ -1,5 +1,6 @@
-import { readFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AssetRegistry,
@@ -15,12 +16,21 @@ import {
   materialProgramContextForPass,
   validateMaterialTemplatePublication,
 } from '@forgeax/engine-pack/material-cook';
-import { parsePackSourceJson, projectDirectPackJson } from '@forgeax/engine-pack/source';
-import { MeshRenderer } from '@forgeax/engine-render';
+import {
+  definePack,
+  parsePackSourceJson,
+  projectDirectPackJson,
+} from '@forgeax/engine-pack/source';
+import { Materials, MeshRenderer } from '@forgeax/engine-render';
 import { sceneAssetContribution } from '@forgeax/engine-scene';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
-import { type MaterialAsset, resolveMaterialAsset, type SceneAsset } from '@forgeax/engine-types';
+import {
+  type MaterialAsset,
+  ok,
+  resolveMaterialAsset,
+  type SceneAsset,
+} from '@forgeax/engine-types';
 import { createParticleCodeNativeCookerFromRoots } from '@forgeax/engine-vfx-compiler';
 import { expect, it, vi } from 'vitest';
 import { loadMaterialFixture } from '../../../assets-runtime/src/__tests__/fixtures/runtime-material';
@@ -35,9 +45,9 @@ import {
   prepareDirectPackTransport,
 } from '../../../import/src/scriptable-pack-host';
 import { materialAssetOutputProducer } from '../../../import/src/scriptable-pack-output-producers';
-import { materialSampledTextureBudget } from '../../../render/src/material-sampled-texture-budget';
 import { createMaterialPackCooker } from '../../../shader-compiler/src/index';
 import { DEFAULT_MATERIAL_VARIANT_CONTEXT } from '../../../shader-compiler/src/material/variant-context';
+import { materialSampledTextureBudget } from './helpers/material-sampled-texture-budget';
 
 const publicationCooker = createMaterialPackCooker([], { profile: 'webgpu-storage' });
 
@@ -108,18 +118,120 @@ it.each([
   30_000,
 );
 
-it('publishes the Bevy clearcoat template before selecting its WebGPU programs', async ({
+const IMPACT_VFX_WGSL = `#import forgeax_vfx::prelude::{VfxParticle, VfxSpawnContext, VfxUpdateContext, vfx_integrate, vfx_random_spawn}
+
+fn vfx_spawn(ctx: VfxSpawnContext, particle: ptr<function, VfxParticle>) {
+  let angle = vfx_random_spawn(ctx, 0u) * 6.2831853;
+  let radius = sqrt(vfx_random_spawn(ctx, 1u)) * 0.55;
+  (*particle).position = vec3<f32>(cos(angle) * radius, 0.05, sin(angle) * radius);
+  (*particle).velocity = vec3<f32>(cos(angle) * 2.0, 1.6 + vfx_random_spawn(ctx, 2u) * 1.4, sin(angle) * 2.0);
+  (*particle).color = vec4<f32>(0.15, 0.82, 1.0, 1.0);
+  (*particle).sprite_size = vec2<f32>(0.28, 0.28);
+  (*particle).sprite_rotation = 0.0;
+  (*particle).lifetime = 0.72;
+}
+
+fn vfx_update(ctx: VfxUpdateContext, particle: ptr<function, VfxParticle>) {
+  (*particle).velocity = (*particle).velocity * vec3<f32>(0.94, 0.96, 0.94);
+  (*particle).velocity.y = (*particle).velocity.y - 3.6 * ctx.delta;
+  vfx_integrate(ctx, particle);
+  let life = clamp((*particle).age / (*particle).lifetime, 0.0, 1.0);
+  let size = mix(0.28, 0.02, life);
+  (*particle).sprite_size = vec2<f32>(size, size);
+  (*particle).sprite_rotation = (*particle).sprite_rotation + ctx.delta * 4.0;
+  (*particle).color = vec4<f32>(mix(vec3<f32>(0.15, 0.82, 1.0), vec3<f32>(0.25, 0.08, 1.0), life), 1.0 - life);
+}
+`;
+
+function parseGuidOrThrow(value: string) {
+  const result = AssetGuid.parse(value);
+  if (!result.ok) throw result.error;
+  return result.value;
+}
+
+async function createImpactVfxFixture(onCleanup: (fn: () => Promise<void>) => void) {
+  const dir = await mkdtemp(join(tmpdir(), 'forgeax-declared-impact-vfx-'));
+  onCleanup(() => rm(dir, { recursive: true, force: true }));
+  const packageId = '019fb264-3000-7000-8000-000000000080';
+  const materialGuid = AssetGuid.format(
+    AssetGuid.derive(parseGuidOrThrow(packageId), 'material/vfx'),
+  );
+  await writeFile(join(dir, 'impact.vfx.wgsl'), IMPACT_VFX_WGSL, 'utf8');
+  const sourcePath = join(dir, 'impact-vfx.pack.json');
+  const sourceText = JSON.stringify(
+    {
+      schemaVersion: '3.0.0',
+      packageId,
+      assets: {
+        'material/vfx': {
+          kind: 'material',
+          payload: {
+            staticSwitches: { clearcoat: true },
+            passes: [{ name: 'forward', program: { module: 'forgeax_material::standard' } }],
+            values: {
+              baseColor: [0.1, 0.65, 1, 1],
+              emissive: [0.05, 0.55, 1],
+              emissiveIntensity: 8,
+              roughness: 0.25,
+              clearcoat: 0.15,
+            },
+          },
+          refs: [],
+          artifacts: {},
+        },
+        'vfx/impact': {
+          kind: 'particle-effect',
+          payload: {
+            schemaVersion: 3,
+            emitters: [
+              {
+                id: 'impact-burst',
+                capacity: 64,
+                backend: { required: 'gpu' },
+                space: 'local',
+                schedule: { rate: 0, bursts: [{ time: 0, count: 20 }] },
+                bounds: { kind: 'sphere', center: [0, 0, 0], radius: 2.4 },
+                program: { module: 'impact.vfx.wgsl' },
+                renderers: [{ kind: 'billboard', material: materialGuid, blend: 'additive' }],
+              },
+            ],
+          },
+          refs: [materialGuid],
+          artifacts: {},
+        },
+      },
+    },
+    null,
+    2,
+  );
+  await writeFile(sourcePath, sourceText, 'utf8');
+  return { sourcePath, sourceText };
+}
+
+it('publishes a clearcoat template before selecting its WebGPU programs', async ({
   onTestFinished,
 }) => {
-  const sourcePath = fileURLToPath(
-    new URL('../../../../apps/bevy/clearcoat/assets/materials.pack.ts', import.meta.url),
-  );
-  const { default: definition } = await import(sourcePath);
-  const { CLEARCOAT_MATERIAL_GUID } = await import(
-    fileURLToPath(
-      new URL('../../../../apps/bevy/clearcoat/src/material-identity.ts', import.meta.url),
-    )
-  );
+  const packageId = parseGuidOrThrow('019fb264-3000-7000-8000-000000000079');
+  const clearcoatGuid = AssetGuid.derive(packageId, 'material/clearcoat');
+  const definition = definePack({
+    schemaVersion: '2.0.0',
+    packageId,
+    name: 'Clearcoat Fixture',
+    build: () =>
+      ok({
+        'material/clearcoat': Materials.surface({
+          shadingModel: 'clear-coat',
+          baseColor: [0.62, 0.045, 0.018, 1],
+          metallic: 0.15,
+          roughness: 0.4,
+          clearcoat: 1,
+          clearcoatRoughness: 0.08,
+        }),
+      }),
+  });
+  const fixtureDir = await mkdtemp(join(tmpdir(), 'forgeax-clearcoat-fixture-'));
+  onTestFinished(() => rm(fixtureDir, { recursive: true, force: true }));
+  const sourcePath = join(fixtureDir, 'materials.pack.ts');
   const outputs = new AssetOutputProducerRegistry();
   outputs.register(materialAssetOutputProducer);
   const result = await buildScriptablePack({
@@ -133,7 +245,7 @@ it('publishes the Bevy clearcoat template before selecting its WebGPU programs',
   if (!result.ok) throw result.error;
   const [material] = result.value.product.assets;
   if (material === undefined) throw new Error('Published clearcoat material required');
-  expect(material.guid).toBe(AssetGuid.format(CLEARCOAT_MATERIAL_GUID));
+  expect(material.guid).toBe(AssetGuid.format(clearcoatGuid));
   const payload = material.payload as MaterialAsset & { cooked?: unknown; template?: unknown };
   expect(payload.cooked).toBeUndefined();
   const template = validateMaterialTemplatePublication(payload.template).unwrap();
@@ -225,14 +337,11 @@ it('publishes the Bevy clearcoat template before selecting its WebGPU programs',
   });
 }, 30_000);
 
-it('publishes the declared Brotato Standard shorthand and its dependent particle source', async () => {
-  const sourcePath = fileURLToPath(
-    new URL(
-      '../../../../apps/showcase/brotato-3d/assets/brotato-impact-vfx.pack.json',
-      import.meta.url,
-    ),
-  );
-  const parsed = parsePackSourceJson(JSON.parse(await readFile(sourcePath, 'utf8'))).unwrap();
+it('publishes the declared Standard shorthand and its dependent particle source', async ({
+  onTestFinished,
+}) => {
+  const { sourcePath, sourceText } = await createImpactVfxFixture(onTestFinished);
+  const parsed = parsePackSourceJson(JSON.parse(sourceText)).unwrap();
   if (parsed.format !== 'direct') throw new Error('direct authoring required');
   const result = await prepareDirectPackTransport({
     projected: projectDirectPackJson(parsed),
@@ -300,14 +409,10 @@ it('publishes the declared Brotato Standard shorthand and its dependent particle
   );
 }, 30_000);
 
-it('reads only the requested Brotato particle producer before full package publication', async () => {
-  const sourcePath = fileURLToPath(
-    new URL(
-      '../../../../apps/showcase/brotato-3d/assets/brotato-impact-vfx.pack.json',
-      import.meta.url,
-    ),
-  );
-  const sourceText = await readFile(sourcePath, 'utf8');
+it('reads only the requested particle producer before full package publication', async ({
+  onTestFinished,
+}) => {
+  const { sourcePath, sourceText } = await createImpactVfxFixture(onTestFinished);
   const parsed = parsePackSourceJson(JSON.parse(sourceText)).unwrap();
   if (parsed.format !== 'direct') throw new Error('direct authoring required');
   const projected = projectDirectPackJson(parsed);

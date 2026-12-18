@@ -1,14 +1,7 @@
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { AssetGuid } from '@forgeax/engine-pack';
-import {
-  Camera,
-  CameraView,
-  createRenderPublisher,
-  MeshFilter,
-  MeshRenderer,
-  renderPublicationTransfers,
-} from '@forgeax/engine-render';
+import { Camera, CameraView, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import {
   buildFrameModel,
   decodeTape,
@@ -16,6 +9,7 @@ import {
   replayDeviceRequest,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
+import { createRenderPublisher, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { createBuiltinMaterialAsset } from '@forgeax/engine-shader';
 import { ok } from '@forgeax/engine-types';

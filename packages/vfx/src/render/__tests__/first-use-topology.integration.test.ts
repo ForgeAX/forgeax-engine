@@ -13,7 +13,7 @@ import {
 } from './vfx-frame-fixture';
 
 const identity = () => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-const kinds = ['billboard', 'mesh', 'ribbon', 'trail', 'beam'] as const;
+const kinds = ['billboard', 'mesh', 'ribbon', 'trail'] as const;
 const simulation = [
   'spawn',
   'update',
@@ -68,7 +68,6 @@ async function createFixture(
     ...(kind === 'billboard' ? { capacity: 4, sorting: 'view-depth' } : {}),
     ...(kind === 'ribbon' ? { capacity: 4, stripKey: 'alive-index' } : {}),
     ...(kind === 'trail' ? { capacity: 4, historyLength: 4 } : {}),
-    ...(kind === 'beam' ? { capacity: 4, endpointField: 'velocity' } : {}),
   }));
   const inputEmitter = {
     id: 'first-use',
@@ -229,7 +228,7 @@ async function createFixture(
   };
 }
 
-for (let mask = 0; mask < 32; mask += 1) {
+for (let mask = 0; mask < 1 << kinds.length; mask += 1) {
   const selected = kinds.filter((_, index) => (mask & (1 << index)) !== 0);
   it(`prepares only authored VFX topologies: ${selected.join('+') || 'simulation-only'}`, async () => {
     const {

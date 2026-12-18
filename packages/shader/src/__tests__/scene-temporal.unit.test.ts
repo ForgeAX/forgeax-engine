@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const localTemporalShaders = ['unlit.wgsl', 'sprite.wgsl'] as const;
+const localTemporalShaders = ['unlit.wgsl'] as const;
 
 const pbrTemporalConsumers = ['default-standard-pbr.wgsl'] as const;
 

@@ -24,14 +24,10 @@ pub(crate) const REQUIRED_BACKEND_NAME: &str = "Vulkan";
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 compile_error!("forgeax-wgpu-ray-query supports only macOS, Windows, and Linux");
 
-pub(crate) struct NativeContext {
-    pub surface: wgpu::Surface<'static>,
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
-    pub surface_config: wgpu::SurfaceConfiguration,
-    pub capabilities: NativeCapabilities,
-}
-
+#[cfg_attr(
+    not(any(test, feature = "conformance", feature = "reference")),
+    allow(dead_code)
+)]
 pub(crate) struct NativeAdapter {
     pub adapter: wgpu::Adapter,
     pub capabilities: NativeCapabilities,
@@ -41,6 +37,10 @@ pub(crate) struct NativeAdapter {
     pub limits: wgpu::Limits,
 }
 
+#[cfg_attr(
+    not(any(test, feature = "conformance", feature = "reference")),
+    allow(dead_code)
+)]
 pub(crate) fn create_native_instance() -> Result<wgpu::Instance, NativeError> {
     if !wgpu::Instance::enabled_backend_features().contains(REQUIRED_BACKENDS) {
         return Err(NativeError::NativeBackendUnavailable {
@@ -57,6 +57,10 @@ pub(crate) fn create_native_instance() -> Result<wgpu::Instance, NativeError> {
     Ok(wgpu::Instance::new(descriptor))
 }
 
+#[cfg_attr(
+    not(any(test, feature = "conformance", feature = "reference")),
+    allow(dead_code)
+)]
 pub(crate) async fn select_native_adapter(
     instance: &wgpu::Instance,
     compatible_surface: Option<&wgpu::Surface<'_>>,
@@ -105,6 +109,10 @@ pub(crate) async fn select_native_adapter(
     })
 }
 
+#[cfg_attr(
+    not(any(test, feature = "conformance", feature = "reference")),
+    allow(dead_code)
+)]
 pub(crate) async fn request_native_device(
     adapter: &wgpu::Adapter,
     required_features: wgpu::Features,
@@ -127,62 +135,10 @@ pub(crate) async fn request_native_device(
         })
 }
 
-impl NativeContext {
-    pub async fn create<W>(window: W, width: u32, height: u32) -> Result<Self, NativeError>
-    where
-        W: wgpu::DisplayAndWindowHandle + 'static,
-    {
-        let instance = create_native_instance()?;
-        let surface =
-            instance
-                .create_surface(window)
-                .map_err(|error| NativeError::GpuInitialization {
-                    detail: format!("failed to create native surface: {error}"),
-                })?;
-        let selected = select_native_adapter(&instance, Some(&surface)).await?;
-        if !selected.capabilities.ray_query {
-            return Err(NativeError::RayQueryUnsupported {
-                detail: format!(
-                    "adapter '{}' does not expose EXPERIMENTAL_RAY_QUERY",
-                    selected.capabilities.adapter.name
-                ),
-                capabilities: Box::new(selected.capabilities),
-            });
-        }
-
-        let required_limits =
-            wgpu::Limits::default().using_minimum_supported_acceleration_structure_values();
-        let (device, queue) = request_native_device(
-            &selected.adapter,
-            wgpu::Features::EXPERIMENTAL_RAY_QUERY,
-            required_limits,
-        )
-        .await?;
-        let surface_config = surface
-            .get_default_config(&selected.adapter, width.max(1), height.max(1))
-            .ok_or_else(|| NativeError::GpuInitialization {
-                detail: format!(
-                    "{REQUIRED_BACKEND_NAME} adapter does not support the native surface"
-                ),
-            })?;
-        surface.configure(&device, &surface_config);
-
-        Ok(Self {
-            surface,
-            device,
-            queue,
-            surface_config,
-            capabilities: selected.capabilities,
-        })
-    }
-
-    pub fn resize(&mut self, width: u32, height: u32) {
-        self.surface_config.width = width.max(1);
-        self.surface_config.height = height.max(1);
-        self.surface.configure(&self.device, &self.surface_config);
-    }
-}
-
+#[cfg_attr(
+    not(any(test, feature = "conformance", feature = "reference")),
+    allow(dead_code)
+)]
 pub(crate) fn create_readback_buffer(
     device: &wgpu::Device,
     label: &str,
@@ -239,6 +195,10 @@ pub(crate) fn create_compute_pipeline_wgsl(
     })
 }
 
+#[cfg_attr(
+    not(any(test, feature = "conformance", feature = "reference")),
+    allow(dead_code)
+)]
 pub(crate) fn create_bind_group_entries(
     device: &wgpu::Device,
     label: &str,
@@ -259,6 +219,10 @@ pub(crate) fn create_bind_group_entries(
     })
 }
 
+#[cfg_attr(
+    not(any(test, feature = "conformance", feature = "reference")),
+    allow(dead_code)
+)]
 pub(crate) fn map_readback_pod<T: bytemuck::Pod>(
     device: &wgpu::Device,
     readback: &wgpu::Buffer,

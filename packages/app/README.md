@@ -989,11 +989,6 @@ execution: { bootstrap, workers: { engine: false } }
 > this form reports Engine Workers disabled. Use a bootstrap module for auto
 > placement, and declare renderer requirements in the build configuration plugin.
 
-Measured responsiveness, baseline costs and recovery evidence are documented in
-Render Worker validation. The
-Laya source comparison distinguishes native command
-consumption from the browser GPU receipt boundary.
-
 An enabled Render Worker keeps World, asset loading, gameplay, input consumption, and audio
 intent production in the source Worker. A child Worker owns the Renderer and
 GPU. It isolates simulation/message responsiveness under rendering pressure;
@@ -2067,11 +2062,10 @@ App starts before awaited frontend activation so runtime asset work can proceed;
 this ordering supports games that send play commands after frontend configuration,
 and does not delay Engine startup audio until the frontend is ready.
 
-For [quantized music](../audio/README.md#quantized-layered-music), load ordinary
-clips on the Host and call `consumer.prepareMusic` in that factory. Engine Worker
-frames receive the bounded Host music state and send ordered controls; music
-preparation bytes and native objects stay on the Host. `audio.music` and
-`audio.cache` in the execution report retain the owning consumer's observations.
+For [audio-clock scheduling and bus updates](../audio/README.md#audio-clock-scheduling-and-bus-updates), load ordinary
+clips on the Host and drive scheduled stem playback through `AudioBackend`
+buses and playback controls; native audio objects stay on the Host.
+`audio.cache` in the execution report retains the owning consumer's observations.
 Worker `performance.hostAudioMs` includes state snapshot creation and synchronous
 frame publication as well as Host intent consumption, so the feedback cost is
 charged to the same audio frame budget.

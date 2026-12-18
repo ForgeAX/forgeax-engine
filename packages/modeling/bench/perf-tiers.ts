@@ -1,7 +1,6 @@
 import type { Point2 } from '../src/primitives';
 import { type Model, model } from '../src/model';
 import { nurbs } from '../src/nurbs';
-import { recipes } from '../src/recipes';
 import { sel } from '../src/selectors';
 import { SPIKE_CASES } from '../src/__tests__/boolean-cases';
 
@@ -37,12 +36,6 @@ function circle(radius: number, n: number): Point2[] {
     const a = (2 * Math.PI * i) / n;
     return [radius * Math.cos(a), radius * Math.sin(a)] as Point2;
   });
-}
-
-function recipe(build: () => ReturnType<typeof recipes.gear>): Model {
-  const part = build();
-  if (!part.ok) throw new Error(`recipe failed: ${part.error.message}`);
-  return part.value.model;
 }
 
 function spike(name: string): Model {
@@ -174,25 +167,6 @@ export const PERF_CASES: readonly PerfCase[] = [
       });
       return boxUv(m);
     },
-  },
-  {
-    name: 'recipe hinge',
-    tier: 'runtime',
-    build: () =>
-      recipe(() =>
-        recipes.hinge({ length: 0.1, leafWidth: 0.04, thickness: 0.003, pin: 0.006, holes: 3 }),
-      ),
-  },
-  {
-    name: 'recipe gear 12',
-    tier: 'runtime',
-    build: () => recipe(() => recipes.gear({ module: 0.002, teeth: 12, width: 0.01 })),
-  },
-  {
-    name: 'recipe coil spring',
-    tier: 'runtime',
-    build: () =>
-      recipe(() => recipes.coilSpring({ radius: 0.02, wire: 0.004, pitch: 0.008, turns: 5 })),
   },
   {
     name: 'shrinkwrap skirt rim onto body 48x24',

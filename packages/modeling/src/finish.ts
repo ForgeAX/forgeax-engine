@@ -67,6 +67,8 @@ export interface ExportOptions {
   readonly checkTopology?: boolean;
   /** Report the P2-S1 surface contract findings in `diagnostics` (the export is unchanged). */
   readonly surface?: SurfaceContract;
+  /** Emit `'interleaved'` to omit duplicate per-channel arrays on the resulting MeshAsset. */
+  readonly attributeStorage?: 'interleaved';
   /**
    * The session's recorded patches, for `{ mode: 'surface' }`.
    * @internal

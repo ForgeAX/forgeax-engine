@@ -68,13 +68,19 @@ ${dependency ? '#import game::color::{shade}' : ''}
           ]
         : []),
     ];
+    const mainMaterial = {
+      kind: 'material',
+      passes,
+      parameters: [{ name: 'factor', type: 'f32', default: 1 }],
+      values: { factor: 1 },
+    };
     await writeFile(
       join(assets, `${name}.pack.ts`),
       `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { ok } from '@forgeax/engine-types';
 export default definePack({ schemaVersion: '2.0.0', packageId: definePackageId('${packageId}'),
-build() { return ok({ 'material/main': ${JSON.stringify({ kind: 'material', passes, parameters: [{ name: 'factor', type: 'f32', default: 1 }], values: { factor: 1 } })}
-${index === 0 ? `, 'material/child': { kind: 'material', parent: new Uint8Array(${JSON.stringify([...AssetGuid.derive(parsed.value, 'material/main')])}), values: {} }` : ''}
+build() { return ok({ 'material/main': ${JSON.stringify(mainMaterial)}
+${index === 0 ? `, 'material/child': ${JSON.stringify(mainMaterial)}` : ''}
 }); } });\n`,
     );
   }

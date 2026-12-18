@@ -54,22 +54,6 @@ function projectStandardPbrFamily(source: string): readonly StockShaderVariant[]
   ];
 }
 
-function projectSpriteFamily(source: string): readonly StockShaderVariant[] {
-  return [
-    {
-      fileName: 'sprite.wgsl',
-      source: projectShaderConditionals(source, { SPRITE_LIT: false }, ['SPRITE_LIT'], true),
-    },
-    {
-      fileName: 'sprite-lit.wgsl',
-      source: projectShaderConditionals(source, { SPRITE_LIT: true }, ['SPRITE_LIT'], true).replace(
-        /^\s*#define_import_path\s+forgeax_material::sprite\s*$/m,
-        '#define_import_path forgeax_material::sprite-lit',
-      ),
-    },
-  ];
-}
-
 /** Logical files published by the stock source tree and by the Vite manifest. */
 export function stockShaderVariants(
   fileName: string,
@@ -81,13 +65,6 @@ export function stockShaderVariants(
     /^#define_import_path forgeax_material::standard$/m.test(source)
   ) {
     return projectStandardPbrFamily(source);
-  }
-  if (
-    fileName === 'sprite.wgsl' &&
-    /^#ifdef SPRITE_LIT$/m.test(source) &&
-    /^#define_import_path forgeax_material::sprite$/m.test(source)
-  ) {
-    return projectSpriteFamily(source);
   }
   if (
     fileName === 'water-info-raster.wgsl' &&

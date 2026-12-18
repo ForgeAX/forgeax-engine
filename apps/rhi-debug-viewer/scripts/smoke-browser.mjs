@@ -37,7 +37,7 @@ fn fs_main() -> @location(0) vec4<f32> {
   ]);
   const bufferBytes = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]);
   const tape = {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 21, blobCount: 2 },
+    header: { rhiCaps: {}, eventCount: 21, blobCount: 2 },
     bootstrap: [
       {
         handleId: 'encoder:1',
@@ -524,7 +524,7 @@ try {
   const coordinate = structure.workCoordinates[0] ?? { workIndex: 0, eventIndex: null, passIndex: null };
   const coldStart = [
     { step: 'capture', input: { frame: 0 }, output: { status: 'ok', artifactRef } },
-    { step: 'summary', input: { artifactRef }, output: { status: 'ok', formatVersion: 7, workCount: structure.workCount, resourceCount: structure.resourceCount } },
+    { step: 'summary', input: { artifactRef }, output: { status: 'ok', workCount: structure.workCount, resourceCount: structure.resourceCount } },
     { step: 'inspect', input: { artifactRef, coordinate }, output: { status: 'ok', stableCoordinate: coordinate, panels: structure.panels } },
     { step: 'readback', input: { artifactRef, resourceId: 'texture:color' }, output: { status: textureStatus === 'ok' ? 'ok' : 'recovery', provenance: textureStatus === 'ok' ? 'canonical' : null, code: textureStatus === 'ok' ? null : 'readback-unsupported', action: textureStatus === 'ok' ? 'retain canonical pixels' : 'open the tape in a WebGPU-capable host' } },
     { step: 'preview', input: { artifactRef, coordinate, shaderFacts: structure.shaderFacts }, output: { status: 'ok', provenance: 'preview', canvas: shaderPreview.pixels, statusText: shaderPreview.status } },

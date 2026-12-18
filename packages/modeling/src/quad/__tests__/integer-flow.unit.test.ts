@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { solveIntegerOffsets } from '../remesh';
+import { alignedPositionField } from './helpers/aligned-field';
 import {
   bracket,
   brepSphere,
@@ -6,9 +8,7 @@ import {
   chamferBox,
   flangedTee,
   lumpy,
-} from '../../../examples/quad-field/models';
-import { alignedPositionField } from '../../../examples/quad-flow/aligned-field';
-import { solveIntegerOffsets } from '../remesh';
+} from './helpers/quad-field-models';
 import type { TriMesh } from './helpers/trimesh';
 
 function solve(mesh: TriMesh, flowDisabled = false) {

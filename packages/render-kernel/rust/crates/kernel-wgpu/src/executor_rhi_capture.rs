@@ -62,7 +62,7 @@ impl WgpuKernelExecutor {
                 self.rhi_capture_scope_depth -= 1;
                 if self.rhi_capture_scope_depth == 0 {
                     if let Some(ref rec) = self.rhi_tape_recorder {
-                        rec.on_frame_end();
+                        rec.on_frame_end(&self.device, &self.queue);
                     }
                 }
             }

@@ -14,7 +14,15 @@ test('retains ordinary Content sources in a Git projection without private Asset
   try {
     const tracked = spawnSync(
       'git',
-      ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'packages/content'],
+      [
+        'ls-files',
+        '-z',
+        '--cached',
+        '--others',
+        '--exclude-standard',
+        '--',
+        'packages/engine/content',
+      ],
       {
         cwd: repositoryRoot,
         encoding: 'utf8',
@@ -24,11 +32,11 @@ test('retains ordinary Content sources in a Git projection without private Asset
     const files = tracked.stdout
       .split('\0')
       .filter((file) => file && existsSync(resolve(repositoryRoot, file)));
-    assert.ok(files.includes('packages/content/assets/checker.pack.ts'));
-    assert.ok(files.includes('packages/content/assets/water/materials.pack.ts'));
-    assert.ok(files.includes('packages/content/assets/water/surface-textures.pack.ts'));
-    assert.ok(files.includes('packages/content/assets/water/impulse-noise.pack.ts'));
-    assert.ok(files.includes('packages/content/assets/water/volume-noise.pack.ts'));
+    assert.ok(files.includes('packages/engine/content/assets/checker.pack.ts'));
+    assert.ok(files.includes('packages/engine/content/assets/water/materials.pack.ts'));
+    assert.ok(files.includes('packages/engine/content/assets/water/surface-textures.pack.ts'));
+    assert.ok(files.includes('packages/engine/content/assets/water/impulse-noise.pack.ts'));
+    assert.ok(files.includes('packages/engine/content/assets/water/volume-noise.pack.ts'));
     assert.equal(
       files.some((file) => /\.(?:png|jpe?g)$/i.test(file)),
       false,
@@ -68,12 +76,12 @@ test('resource preparation preserves projected Content sources and excludes unli
       await cp(resolve(originalRoot, entry.sourceRoot), resolve(repositoryRoot, entry.sourceRoot), {
         recursive: true,
       });
-    const contentPath = 'packages/content/assets/checker.pack.ts';
+    const contentPath = 'packages/engine/content/assets/checker.pack.ts';
     await mkdir(dirname(resolve(repositoryRoot, contentPath)), { recursive: true });
     await mkdir(dirname(resolve(sourceRoot, contentPath)), { recursive: true });
     await writeFile(resolve(repositoryRoot, contentPath), 'unprojected working source\n');
     await writeFile(resolve(sourceRoot, contentPath), 'projected source\n');
-    const unlisted = 'packages/content/assets/unlisted.png';
+    const unlisted = 'packages/engine/content/assets/unlisted.png';
     await writeFile(resolve(repositoryRoot, unlisted), 'unlisted resource');
     await prepareEngineWithoutViewContent({ repositoryRoot, sourceRoot });
     assert.equal(await readFile(resolve(sourceRoot, contentPath), 'utf8'), 'projected source\n');

@@ -55,22 +55,26 @@ export const CLOUD_FRAME = {
   atmosphereOriginRadius: 156,
   /** `vec4f`: x atmosphere thickness (km), yzw reserved for `AtmosphereMedium`. */
   atmosphereGeometry: 160,
-  floats: 164,
+  /** `vec4f`: xyz fog color, w density (negative for exp2, linear far when maxOpacity < 0). */
+  fogColorDensity: 164,
+  /** `vec4f`: x heightFalloff (or linear near), y maxOpacity (negative for linear), z aerialFadeEnabled, w fogEnabled. */
+  fogHeightOpacity: 168,
+  floats: 172,
 } as const;
 
-const CLOUD_FRAME_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_wgsl/001'];
+const CLOUD_FRAME_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/frame'];
 
-const PROCEDURAL_MEDIUM_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_wgsl/002'];
+const PROCEDURAL_MEDIUM_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/procedural-medium'];
 
-const ANALYTIC_MEDIUM_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_wgsl/003'];
+const ANALYTIC_MEDIUM_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/analytic-medium'];
 
 // A cooked program material: the author's function is the medium. Occupancy is the layer alone,
 // so each in-layer sample evaluates the function once.
-const PROGRAM_MEDIUM_ADAPTER_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_wgsl/004'];
+const PROGRAM_MEDIUM_ADAPTER_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/program-medium-adapter'];
 
 function mediumBindingsWgsl(medium: CloudKernelMedium, first: number): string {
   const body = medium === 'sampled' ? 'texture_3d<f32>' : 'texture_2d<f32>';
-  return RENDER_WGSL_ASSETS['cloud__kernel_wgsl/005']
+  return RENDER_WGSL_ASSETS['cloud/kernel/medium-bindings']
     .replaceAll('__FX_RTPL_0__', String(first))
     .replaceAll('__FX_RTPL_1__', String(first + 1))
     .replaceAll('__FX_RTPL_2__', String(first + 2))
@@ -98,7 +102,7 @@ function programBindingsWgsl(
 const CLOUD_KERNEL_ATMOSPHERE_STUB_PATTERN =
   /struct AtmosphereMedium \{ planet: vec4f \}\s*fn atmosphere_position\([\s\S]*?fn atmosphere_solar_transmittance\([\s\S]*?\}/;
 
-const CLOUD_KERNEL_REAL_ATMOSPHERE_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_wgsl/006'];
+const CLOUD_KERNEL_REAL_ATMOSPHERE_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/kernel-real-atmosphere'];
 
 /** Shared program text: frame uniform, the selected medium and the production kernels. */
 function cloudProgramWgsl(medium: CloudKernelMedium, programWgsl: string | undefined): string {
@@ -123,7 +127,7 @@ function cloudProgramWgsl(medium: CloudKernelMedium, programWgsl: string | undef
 }
 
 function depthWgsl(binding: number, msaa: boolean): string {
-  return RENDER_WGSL_ASSETS['cloud__kernel_wgsl/007']
+  return RENDER_WGSL_ASSETS['cloud/kernel/depth-size']
     .replaceAll('__FX_RTPL_0__', String(binding))
     .replaceAll(
       '__FX_RTPL_1__',
@@ -134,7 +138,7 @@ function depthWgsl(binding: number, msaa: boolean): string {
 
 // The lit trace of the view ray through uv with the frame's settings; `range` is the nearest
 // and farthest scene distance in meters the ray may meet.
-const TRACE_RAY_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_wgsl/008'];
+const TRACE_RAY_WGSL = RENDER_WGSL_ASSETS['cloud/kernel/trace-ray'];
 
 const KM = 'vec4f(0.001)';
 const MAX_KM = 'vec4f(65504.0)';
@@ -151,7 +155,7 @@ export function cloudTraceWgsl(
   programTextures?: readonly CloudKernelProgramTextureBinding[],
   programSamplerName?: string,
 ): string {
-  return RENDER_WGSL_ASSETS['cloud__kernel_wgsl/009']
+  return RENDER_WGSL_ASSETS['cloud/kernel/msaa-depth-resolve']
     .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl)))
     .replaceAll('__FX_RTPL_1__', String(depthWgsl(1, msaaDepth)))
     .replaceAll('__FX_RTPL_2__', String(mediumBindingsWgsl(medium, 2)))
@@ -178,7 +182,7 @@ export function cloudProbeWgsl(
   programTextures?: readonly CloudKernelProgramTextureBinding[],
   programSamplerName?: string,
 ): string {
-  return RENDER_WGSL_ASSETS['cloud__kernel_wgsl/010']
+  return RENDER_WGSL_ASSETS['cloud/kernel/single-sample-depth-resolve']
     .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl)))
     .replaceAll('__FX_RTPL_1__', String(depthWgsl(1, msaaDepth)))
     .replaceAll('__FX_RTPL_2__', String(mediumBindingsWgsl(medium, 2)))
@@ -191,7 +195,7 @@ export function cloudProbeWgsl(
 
 /** Half-resolution reconstruction: this frame's phase is traced, the rest is reprojected. */
 export function cloudReconstructWgsl(): string {
-  return RENDER_WGSL_ASSETS['cloud__kernel_wgsl/011']
+  return RENDER_WGSL_ASSETS['cloud/kernel/reconstruct-output']
     .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl('procedural', undefined)))
     .replaceAll('__FX_RTPL_1__', String(KM))
     .replaceAll('__FX_RTPL_2__', String(MAX_KM));
@@ -199,7 +203,7 @@ export function cloudReconstructWgsl(): string {
 
 /** Full-resolution depth-aware upsample over the scene color, or a diagnostic display. */
 export function cloudComposeWgsl(msaaDepth: boolean): string {
-  return RENDER_WGSL_ASSETS['cloud__kernel_wgsl/012']
+  return RENDER_WGSL_ASSETS['cloud/kernel/cloud-compose']
     .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl('procedural', undefined)))
     .replaceAll('__FX_RTPL_1__', String(depthWgsl(1, msaaDepth)));
 }
@@ -211,7 +215,7 @@ export function cloudShadowWgsl(
   programTextures?: readonly CloudKernelProgramTextureBinding[],
   programSamplerName?: string,
 ): string {
-  return RENDER_WGSL_ASSETS['cloud__kernel_wgsl/013']
+  return RENDER_WGSL_ASSETS['cloud/kernel/medium']
     .replaceAll('__FX_RTPL_0__', String(cloudProgramWgsl(medium, programWgsl)))
     .replaceAll('__FX_RTPL_1__', String(mediumBindingsWgsl(medium, 1)))
     .replaceAll(
@@ -222,7 +226,7 @@ export function cloudShadowWgsl(
 
 /** One 2x2 reduction of the encoded Beer shadow map. */
 export function cloudShadowFilterWgsl(): string {
-  return RENDER_WGSL_ASSETS['cloud__kernel_wgsl/014'].replaceAll(
+  return RENDER_WGSL_ASSETS['cloud/kernel/cloud-shadow-filter'].replaceAll(
     '__FX_RTPL_0__',
     String(cloudProgramWgsl('procedural', undefined)),
   );

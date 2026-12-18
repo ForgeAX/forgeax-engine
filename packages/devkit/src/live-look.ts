@@ -93,6 +93,11 @@ export interface LookDriver {
   releaseCamera(): Promise<void>;
   /** Reflection probes the Renderer accepted that have no completed capture yet. */
   pendingReflectionProbes?(): Promise<number>;
+  /**
+   * Extra frames to settle after a viewport/camera cut before capturing (for example,
+   * draining the render-worker queue and converging UE 5.8 TSR 16-sample history).
+   */
+  temporalSettleFrames?(): Promise<number>;
   /** Classify the next presented frame's HDR luminance (`simulation.observation.luminance()`). */
   luminance?(): Promise<LuminanceObservation>;
   /** HDR value and frontmost surface under one pixel of the current view (`simulation.observation.pick()`). */
@@ -117,6 +122,58 @@ function isVector(value: unknown): value is readonly number[] {
   return Array.isArray(value) && value.length >= 3 && value.every((item) => Number.isFinite(item));
 }
 
+function validateCameraLensBounds(candidate: Record<string, unknown>): void {
+  const fov = candidate.fov as number | undefined;
+  if (fov !== undefined && (fov <= 0 || fov >= Math.PI))
+    throw new LookRequestError(
+      'live-look-invalid-camera',
+      'A camera lens.fov must be vertical FOV in radians within (0, Math.PI); convert degrees with deg * Math.PI / 180.',
+    );
+  for (const field of ['aspect', 'near', 'far'] as const) {
+    const value = candidate[field] as number | undefined;
+    if (value !== undefined && value <= 0)
+      throw new LookRequestError(
+        'live-look-invalid-camera',
+        `A camera lens.${field} must be a positive number.`,
+      );
+  }
+  if (
+    candidate.near !== undefined &&
+    candidate.far !== undefined &&
+    (candidate.far as number) <= (candidate.near as number)
+  )
+    throw new LookRequestError(
+      'live-look-invalid-camera',
+      'A camera lens.far must be greater than lens.near.',
+    );
+}
+
+function validateCameraLens(lens: unknown): void {
+  if (lens === undefined) return;
+  if (lens === null || typeof lens !== 'object' || Array.isArray(lens))
+    throw new LookRequestError('live-look-invalid-camera', 'A camera lens must be an object.');
+  const candidate = lens as Record<string, unknown>;
+  if (
+    candidate.projection !== undefined &&
+    candidate.projection !== 'perspective' &&
+    candidate.projection !== 'orthographic'
+  )
+    throw new LookRequestError(
+      'live-look-invalid-camera',
+      "A camera lens.projection must be 'perspective' or 'orthographic'.",
+    );
+  const finiteFields = ['fov', 'aspect', 'near', 'far', 'left', 'right', 'bottom', 'top'] as const;
+  for (const field of finiteFields) {
+    const value = candidate[field];
+    if (value !== undefined && (typeof value !== 'number' || !Number.isFinite(value)))
+      throw new LookRequestError(
+        'live-look-invalid-camera',
+        `A camera lens.${field} must be a finite number.`,
+      );
+  }
+  validateCameraLensBounds(candidate);
+}
+
 function parseCamera(value: unknown): LookCamera {
   const camera = value as Partial<LookCamera> | null;
   if (camera === null || typeof camera !== 'object' || !isVector(camera.position))
@@ -125,6 +182,7 @@ function parseCamera(value: unknown): LookCamera {
     throw new LookRequestError('live-look-invalid-camera', 'Each camera needs target [x,y,z].');
   if (camera.up !== undefined && !isVector(camera.up))
     throw new LookRequestError('live-look-invalid-camera', 'A camera up must be [x,y,z].');
+  validateCameraLens(camera.lens);
   return camera as LookCamera;
 }
 
@@ -243,13 +301,15 @@ async function awaitStartupOverlayGone(driver: LookDriver, waitMs: number): Prom
 }
 
 /**
- * Two submissions: the first may predate a resize or camera change. Without them
- * the page still shows an earlier frame, so the requested view cannot be captured.
+ * At least two submissions: the first may predate a resize or camera change.
+ * When `extraFrames > 0` (e.g. draining the render-worker queue and converging
+ * temporal AA such as UE 5.8 TSR's 16-sample history), wait for those additional
+ * submitted frames before capturing.
  */
-async function awaitFreshFrames(driver: LookDriver): Promise<void> {
+async function awaitFreshFrames(driver: LookDriver, extraFrames = 0): Promise<void> {
+  const total = 2 + Math.max(0, Math.trunc(extraFrames));
   try {
-    await driver.nextFrame(FRAME_WAIT_MS);
-    await driver.nextFrame(FRAME_WAIT_MS);
+    for (let i = 0; i < total; i++) await driver.nextFrame(FRAME_WAIT_MS);
   } catch (error) {
     // A closed page or a lost bridge must surface as itself.
     if (!(error instanceof Error) || error.name !== 'TimeoutError') throw error;
@@ -302,7 +362,9 @@ async function captureView(
   mode: LookViewMode = 'final',
   points: readonly LookSamplePoint[] = [],
 ): Promise<LookView> {
-  await awaitFreshFrames(driver);
+  const settleFrames =
+    driver.temporalSettleFrames === undefined ? 0 : await driver.temporalSettleFrames();
+  await awaitFreshFrames(driver, settleFrames);
   // Loaded on use, like every browser owner the live daemon reaches.
   const { captureBrowserExecutionSurface } = await import('./browser-capture.js');
   const png = await withUiHidden(driver.execution.realm, hideUi, () =>

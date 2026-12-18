@@ -21,8 +21,6 @@ const writers = [
   ['default-standard-pbr.wgsl', 'forgeax::default-standard-pbr', false, true],
   ['default-standard-pbr-skin.wgsl', 'forgeax::pbr-skin', true, false],
   ['unlit.wgsl', 'forgeax::default-unlit', false, false],
-  ['sprite.wgsl', 'forgeax::sprite', false, false],
-  ['sprite-lit.wgsl', 'forgeax::sprite-lit', false, false],
   ['msdf-text.wgsl', 'forgeax::msdf-text', false, false],
   ['points-lines.wgsl', 'forgeax::points-lines', false, false],
 ] as const;

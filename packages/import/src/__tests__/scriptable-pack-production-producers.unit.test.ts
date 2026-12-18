@@ -213,7 +213,6 @@ describe('standard ScriptablePack output producers', () => {
       'texture-generator': 'texture-generator/1',
       terrain: 'ordinary-pod/1',
       'navigation-mesh': 'ordinary-pod/1',
-      tileset: 'ordinary-pod/1',
       video: 'ordinary-pod/1',
       'water-body': 'water-runtime/2',
       'water-zone': 'water-runtime/2',
@@ -552,18 +551,14 @@ describe('standard ScriptablePack output producers', () => {
     if (meshResult.ok)
       expect(meshResult.value.artifacts.body?.bytes.byteLength).toBeGreaterThan(28);
 
-    const materialAsset: MaterialAsset = { kind: 'material', parent: MATERIAL_GUID };
     const materialResult = await material.produce({
       guid: AssetGuid.format(MATERIAL_GUID),
       sourceKey: 'material/generated',
-      asset: materialAsset,
+      asset: { kind: 'material', parent: MATERIAL_GUID } as unknown as MaterialAsset,
     });
-    expect(materialResult.ok).toBe(true);
-    if (materialResult.ok) {
-      expect(materialResult.value.payload).toMatchObject({ parent: 0 });
-      expect(materialResult.value.refs).toEqual([
-        { guid: AssetGuid.format(MATERIAL_GUID), sourceField: { fieldName: 'parent' } },
-      ]);
+    expect(materialResult.ok).toBe(false);
+    if (!materialResult.ok) {
+      expect(JSON.stringify(materialResult.error.detail)).toContain('material-parent-unsupported');
     }
   });
 

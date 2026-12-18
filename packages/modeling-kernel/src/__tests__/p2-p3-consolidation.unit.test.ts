@@ -25,10 +25,8 @@ import {
   rustBrepBooleanSolids,
   rustBrepBuildBox,
   rustBrepBuildCylinder,
-  rustBrepDeleteFaces,
   rustBrepFieldQuads,
   rustBrepFieldQuadsToMesh,
-  rustBrepFilletBox,
   rustBrepLiveCount,
   rustBrepQuadrangulate,
   rustBrepQuadrangulateToMesh,
@@ -124,6 +122,66 @@ function makeSurfaceFromFn(
   return expectDomainOk(
     rustNurbsInterpolateGrid(rows, { degreeU: 3, degreeV: 3, parametrization: 'uniform' }).unwrap(),
   );
+}
+
+function requireIndex<T>(items: readonly T[], index: number, label: string): T {
+  const item = items[index];
+  if (item === undefined) throw new Error(`Missing ${label} at index ${index}`);
+  return item;
+}
+
+function isolateBrepFace(shape: RustBrepShape, faceIndex: number): RustBrepShape {
+  const face = requireIndex(shape.faces, faceIndex, 'face');
+  const usedLoops = new Map<number, number>();
+  const usedCoedges = new Map<number, number>();
+  const usedEdges = new Map<number, number>();
+  const usedVertices = new Map<number, number>();
+  const loops: RustBrepShape['loops'][number][] = [];
+  const coedges: RustBrepShape['coedges'][number][] = [];
+  const edges: RustBrepShape['edges'][number][] = [];
+  const vertices: RustBrepShape['vertices'][number][] = [];
+  const remapVertex = (v: number): number => {
+    const existing = usedVertices.get(v);
+    if (existing !== undefined) return existing;
+    const id = vertices.length;
+    usedVertices.set(v, id);
+    vertices.push(requireIndex(shape.vertices, v, 'vertex'));
+    return id;
+  };
+  const remapEdge = (e: number): number => {
+    const existing = usedEdges.get(e);
+    if (existing !== undefined) return existing;
+    const id = edges.length;
+    usedEdges.set(e, id);
+    const src = requireIndex(shape.edges, e, 'edge');
+    edges.push({ ...src, v0: remapVertex(src.v0), v1: remapVertex(src.v1) });
+    return id;
+  };
+  const remapCoedge = (c: number): number => {
+    const existing = usedCoedges.get(c);
+    if (existing !== undefined) return existing;
+    const id = coedges.length;
+    usedCoedges.set(c, id);
+    const src = requireIndex(shape.coedges, c, 'coedge');
+    coedges.push({ ...src, edge: remapEdge(src.edge) });
+    return id;
+  };
+  const faceLoops = face.loops.map((l) => {
+    const id = loops.length;
+    usedLoops.set(l, id);
+    const src = requireIndex(shape.loops, l, 'loop');
+    loops.push({ ...src, coedges: src.coedges.map(remapCoedge) });
+    return id;
+  });
+  return {
+    ...shape,
+    vertices,
+    edges,
+    coedges,
+    loops,
+    faces: [{ ...face, loops: faceLoops }],
+    shells: [{ faces: [0], closed: false }],
+  };
 }
 
 function makeHoledPlateBrep(): RustBrepShape {
@@ -559,15 +617,15 @@ describe('P2 Freeform Direct-to-Mesh Tessellation', () => {
 // =============================================================================
 
 describe('P2 B-Rep Direct-to-Mesh Tessellation & Quadrangulation', () => {
-  it('tessellates a filleted B-Rep directly to a watertight RustEditMesh via rustBrepTessellateToMesh', () => {
+  it('tessellates a boolean B-Rep directly to a watertight RustEditMesh via rustBrepTessellateToMesh', () => {
     const beforeMeshes = liveRustMeshCount();
     const beforeBrep = rustBrepLiveCount().unwrap();
-    const fbox = expectDomainOk(rustBrepFilletBox({ size: [2, 2, 2], radius: 0.2 }).unwrap());
+    const holed = makeHoledPlateBrep();
     try {
       const fxemSampled = expectDomainOk(
-        rustBrepTessellateSampledFxem(fbox, { angle: 0.25 }).unwrap(),
+        rustBrepTessellateSampledFxem(holed, { angle: 0.25 }).unwrap(),
       );
-      const direct = expectDomainOk(rustBrepTessellateToMesh(fbox, { angle: 0.25 }).unwrap());
+      const direct = expectDomainOk(rustBrepTessellateToMesh(holed, { angle: 0.25 }).unwrap());
       const refMesh = createRustEditMesh().unwrap();
       try {
         expect(rustMeshDecodeFxem(refMesh, fxemSampled.fxem).unwrap().ok).toBe(true);
@@ -585,7 +643,7 @@ describe('P2 B-Rep Direct-to-Mesh Tessellation & Quadrangulation', () => {
         direct.mesh.dispose();
       }
     } finally {
-      rustBrepReleaseShape(fbox);
+      rustBrepReleaseShape(holed);
     }
     expect(liveRustMeshCount()).toBe(beforeMeshes);
     expect(rustBrepLiveCount().unwrap()).toBe(beforeBrep);
@@ -643,14 +701,13 @@ describe('P2 B-Rep Direct-to-Mesh Tessellation & Quadrangulation', () => {
         rustBrepSelectFaces(holed, { normal: { dir: [0, 0, 1], angle: 0.01 } }).unwrap(),
       );
       const topFace = topFaces[0] as number;
-      const otherFaces = holed.faces.map((_, idx) => idx).filter((idx) => idx !== topFace);
-      const isolated = expectDomainOk(rustBrepDeleteFaces(holed, otherFaces).unwrap());
+      const isolated = isolateBrepFace(holed, topFace);
       try {
         const fxemFq = expectDomainOk(
-          rustBrepFieldQuads(isolated.shape, 0, { spacing: 0.4, fallback: 'triangles' }).unwrap(),
+          rustBrepFieldQuads(isolated, 0, { spacing: 0.4, fallback: 'triangles' }).unwrap(),
         );
         const directFq = expectDomainOk(
-          rustBrepFieldQuadsToMesh(isolated.shape, 0, {
+          rustBrepFieldQuadsToMesh(isolated, 0, {
             spacing: 0.4,
             fallback: 'triangles',
           }).unwrap(),
@@ -668,12 +725,12 @@ describe('P2 B-Rep Direct-to-Mesh Tessellation & Quadrangulation', () => {
           directFq.mesh.dispose();
         }
 
-        const badFace = rustBrepFieldQuadsToMesh(isolated.shape, -1).unwrap();
+        const badFace = rustBrepFieldQuadsToMesh(isolated, -1).unwrap();
         expect(badFace.ok).toBe(false);
-        const badRows = rustBrepFieldQuadsToMesh(isolated.shape, 0, { rows: 0 }).unwrap();
+        const badRows = rustBrepFieldQuadsToMesh(isolated, 0, { rows: 0 }).unwrap();
         expect(badRows.ok).toBe(false);
       } finally {
-        rustBrepReleaseShape(isolated.shape);
+        rustBrepReleaseShape(isolated);
       }
     } finally {
       rustBrepReleaseShape(holed);

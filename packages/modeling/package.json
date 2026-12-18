@@ -15,10 +15,6 @@
       "types": "./dist/poly/index.d.ts",
       "import": "./dist/poly/index.mjs"
     },
-    "./brep": {
-      "types": "./dist/brep/index.d.ts",
-      "import": "./dist/brep/index.mjs"
-    },
     "./quad": {
       "types": "./dist/quad/index.d.ts",
       "import": "./dist/quad/index.mjs"

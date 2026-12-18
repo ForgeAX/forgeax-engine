@@ -1,27 +1,25 @@
-import type {
-  NetError,
-  NetRecoverySnapshot,
-  NetSession,
-  NetSessionFailure,
-  NetSessionState,
-  SessionId,
-} from '@forgeax/engine-net';
 import { expectTypeOf } from 'vitest';
-import type { createClientWithEndpoint } from '../client';
+import type { createClientWithSocket } from '../client';
+import type {
+  SnakeSessionLifecycleState,
+  SnakeSessionSnapshot,
+  SnakeSyncError,
+  SnakeSyncErrorCode,
+} from '../shared/protocol';
+import type { SnakeClientSession } from '../shared/session';
 
 type ConsumerSessionSurface = {
-  readonly session: NetSession;
-  readonly sessionId: SessionId;
-  readonly getRecoverySnapshot: () => NetRecoverySnapshot;
+  readonly session: SnakeClientSession;
+  readonly sessionId: number;
+  readonly getRecoverySnapshot: () => SnakeSessionSnapshot;
   readonly dispose: () => void;
 };
 
 type CommandDeliverySurface = {
-  readonly sendToAuthority: (sessionId: SessionId, data: Uint8Array) => unknown;
-  readonly sendToSession: (sessionId: SessionId, data: Uint8Array) => unknown;
+  readonly sendToAuthority: (sessionId: number, data: Uint8Array) => unknown;
 };
 
-function lifecycleLabel(state: NetSessionState): string {
+function lifecycleLabel(state: SnakeSessionLifecycleState): string {
   switch (state.kind) {
     case 'connecting':
       return state.kind;
@@ -38,38 +36,30 @@ function lifecycleLabel(state: NetSessionState): string {
   }
 }
 
-function failureHint(failure: NetSessionFailure): string {
-  switch (failure.code) {
-    case 'peer-not-found':
+function failureHint(code: SnakeSyncErrorCode): string {
+  switch (code) {
+    case 'connection-failed':
     case 'connection-closed':
     case 'send-failed':
     case 'already-closed':
-    case 'connection-failed':
-    case 'handshake-profile-mismatch':
     case 'decode-invalid-payload':
     case 'decode-limit-exceeded':
-    case 'ordering-invalid-tick':
-    case 'identity-invalid':
-    case 'schema-invalid':
-    case 'remap-unresolved-reference':
-    case 'apply-invariant-failed':
     case 'protocol-unsupported-version':
     case 'session-illegal-transition':
-    case 'recovery-policy-invalid':
     case 'recovery-rejected':
     case 'recovery-exhausted':
     case 'ack-retry-exhausted':
     case 'session-capacity-exceeded':
-      return failure.hint;
+      return code;
   }
 }
 
 expectTypeOf<
-  Awaited<ReturnType<typeof createClientWithEndpoint>>
+  Awaited<ReturnType<typeof createClientWithSocket>>
 >().toMatchTypeOf<ConsumerSessionSurface>();
-expectTypeOf<NetSession>().toMatchTypeOf<CommandDeliverySurface>();
-expectTypeOf<NetRecoverySnapshot['sessionId']>().toEqualTypeOf<SessionId>();
-expectTypeOf<NetRecoverySnapshot['state']>().toEqualTypeOf<NetSessionState>();
-expectTypeOf<NetError['code']>().toEqualTypeOf<NetError['code']>();
-expectTypeOf(lifecycleLabel).parameter(0).toEqualTypeOf<NetSessionState>();
-expectTypeOf(failureHint).parameter(0).toEqualTypeOf<NetSessionFailure>();
+expectTypeOf<SnakeClientSession>().toMatchTypeOf<CommandDeliverySurface>();
+expectTypeOf<SnakeSessionSnapshot['sessionId']>().toEqualTypeOf<number>();
+expectTypeOf<SnakeSessionSnapshot['state']>().toEqualTypeOf<SnakeSessionLifecycleState>();
+expectTypeOf<SnakeSyncError['code']>().toEqualTypeOf<SnakeSyncErrorCode>();
+expectTypeOf(lifecycleLabel).parameter(0).toEqualTypeOf<SnakeSessionLifecycleState>();
+expectTypeOf(failureHint).parameter(0).toEqualTypeOf<SnakeSyncErrorCode>();

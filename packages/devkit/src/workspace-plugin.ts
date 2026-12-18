@@ -1,3 +1,4 @@
+import { stat } from 'node:fs/promises';
 import {
   createEngineWorkspaceRuntime,
   createEngineWorkspaceTools,
@@ -8,11 +9,12 @@ import {
   snapshotEngineWorkspace,
 } from '@forgeax/engine-app/workspace';
 import type { Context } from '@forgeax/engine-plugin';
-import type { ToolApi, ToolExecutionContext } from '@forgeax/engine-tool-runtime';
+import type { ArtifactRef, ToolApi, ToolExecutionContext } from '@forgeax/engine-tool-runtime';
+import { sha256 } from '@forgeax/engine-types';
 import type { createWorkspaceSelection } from './backend-lifetime.js';
 import type { DevKitHostBinding } from './host-binding.js';
 import { createProjectCatalogueTools } from './known-projects.js';
-import { createOperationHistoryTools } from './operation-history.js';
+import { createOperationHistoryStore, createOperationHistoryTools } from './operation-history.js';
 import { createWorkspaceLiveTools } from './workspace-live-tools.js';
 import { runningWorkspaceTarget } from './workspace-preparation.js';
 import {
@@ -24,6 +26,83 @@ import { createWorkspaceThumbnails } from './workspace-thumbnails.js';
 
 export const ENGINE_WORKSPACE_CALL_SERVICE = 'engine.workspace.call';
 export const ENGINE_WORKSPACE_CAPABILITIES_SERVICE = 'engine.workspace.capabilities';
+
+const WORKSPACE_EVIDENCE_OPERATIONS = new Set([
+  'engine.target.pick',
+  'engine.target.capture',
+  'engine.run.capture',
+]);
+
+function extractWorkspaceEvidenceArtifacts(value: unknown): ArtifactRef[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  const record = value as Record<string, unknown>;
+  const artifacts: ArtifactRef[] = [];
+  if (typeof record.png === 'string' && record.png.startsWith('data:image/png;base64,')) {
+    const bytes = Buffer.from(record.png.slice('data:image/png;base64,'.length), 'base64');
+    artifacts.push({
+      kind: 'png',
+      uri: record.png,
+      mediaType: 'image/png',
+      digest: `sha256:${sha256(bytes)}`,
+    });
+  }
+  const screenshot = record.screenshot;
+  if (
+    screenshot &&
+    typeof screenshot === 'object' &&
+    !Array.isArray(screenshot) &&
+    typeof (screenshot as Record<string, unknown>).uri === 'string' &&
+    typeof (screenshot as Record<string, unknown>).digest === 'string'
+  ) {
+    const shot = screenshot as Record<string, unknown>;
+    artifacts.push({
+      kind: 'png',
+      uri: shot.uri as string,
+      mediaType: typeof shot.mediaType === 'string' ? shot.mediaType : 'image/png',
+      digest: shot.digest as string,
+    });
+  }
+  return artifacts;
+}
+
+async function persistWorkspaceEvidence(
+  projectRoot: string | undefined,
+  operation: string,
+  args: unknown,
+  result: unknown,
+): Promise<unknown> {
+  if (
+    !projectRoot ||
+    !WORKSPACE_EVIDENCE_OPERATIONS.has(operation) ||
+    !result ||
+    typeof result !== 'object' ||
+    Array.isArray(result)
+  )
+    return result;
+  const record = result as Record<string, unknown>;
+  if (record.ok === false) return result;
+  try {
+    if (!(await stat(projectRoot)).isDirectory()) return result;
+    const store = await createOperationHistoryStore(projectRoot);
+    const artifacts = extractWorkspaceEvidenceArtifacts(record);
+    let recordedId: string | undefined;
+    await store.track(
+      operation,
+      args,
+      async () => ({
+        outcome: 'succeeded' as const,
+        result: record,
+        artifacts,
+      }),
+      (id) => {
+        recordedId = id;
+      },
+    );
+    return recordedId === undefined ? result : { ...record, evidenceOperationId: recordedId };
+  } catch {
+    return result;
+  }
+}
 
 export interface DevKitWorkspacePluginOptions extends DevKitWorkspaceProviderOptions {
   readonly hostBinding: DevKitHostBinding;
@@ -205,6 +284,14 @@ export const devKitWorkspacePlugin = {
         ) {
           thumbnails.refresh();
           await saveSelection(result);
+        }
+        if (WORKSPACE_EVIDENCE_OPERATIONS.has(tool.descriptor.id)) {
+          const input = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+          const projectRoot =
+            tool.descriptor.id.startsWith('engine.run.') && typeof input.root === 'string'
+              ? input.root
+              : runtime.project?.project.root;
+          return persistWorkspaceEvidence(projectRoot, tool.descriptor.id, args, result);
         }
         return result;
       },

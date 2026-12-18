@@ -16,7 +16,13 @@ import {
   textureBytes,
 } from './asset-budget';
 import { type BakeResult, bakeMaps } from './bake';
-import type { QuadOptions, QuadReport, QuadResult, QuadStoreResult } from './brep/quad';
+import {
+  type QuadOptions,
+  type QuadReport,
+  type QuadResult,
+  type QuadStoreResult,
+  quadrangulate,
+} from './brep/quad';
 import type { Shape } from './brep/types';
 import type { BakeGroupReport } from './compute/job';
 import { measureUv } from './compute/uv-ts';
@@ -25,7 +31,7 @@ import { encodeSnapshot } from './fxem';
 import { lodTopologyReport } from './lod-topology';
 import type { EditMesh } from './mesh';
 import type { RustEditMeshStore } from './mesh-store-rust';
-import { type ExactStage, type Model, model } from './model';
+import { type Model, model } from './model';
 import type { Issue } from './report';
 import { sel } from './selectors';
 import { encodeSrgb } from './texture';
@@ -76,8 +82,6 @@ export interface DeliverBake {
 }
 
 export interface DeliverOptions {
-  /** The exact stage, injected as `model({ exact })` is: `await import('@forgeax/engine-modeling/brep')`. */
-  readonly exact: ExactStage;
   /** Quad sizes tried in order; the first whose verdict passes is delivered. Required: no hidden quality default. */
   readonly sizes: readonly number[];
   /** Source material slot -> output slot, applied before unwrap. */
@@ -297,9 +301,9 @@ function quadPartRow(mode: QuadMode, rep: QuadReport): QuadTry {
   };
 }
 
-function quadPart(stage: ExactStage, part: DeliveryPart, size: number): PartQuad | DeliveryError {
+function quadPart(part: DeliveryPart, size: number): PartQuad | DeliveryError {
   const toRustStore = (
-    stage.quadrangulate as typeof stage.quadrangulate & {
+    quadrangulate as typeof quadrangulate & {
       readonly toRustStore?: (
         shape: Shape,
         options: QuadOptions,
@@ -333,7 +337,7 @@ function quadPart(stage: ExactStage, part: DeliveryPart, size: number): PartQuad
       }
       continue;
     }
-    const r = stage.quadrangulate(part.shape, quadOptions(mode, size));
+    const r = quadrangulate(part.shape, quadOptions(mode, size));
     if (!r.ok) {
       tried.push({ mode, status: 'refused', code: r.error.code });
       continue;
@@ -570,13 +574,12 @@ function partSlot(
 }
 
 function quadAllParts(
-  stage: ExactStage,
   parts: readonly DeliveryPart[],
   size: number,
 ): Result<PartQuad[], DeliveryError> {
   const quads: PartQuad[] = [];
   for (const part of parts) {
-    const q = quadPart(stage, part, size);
+    const q = quadPart(part, size);
     if (isDeliveryError(q)) {
       disposePartQuads(quads);
       return err(q);
@@ -591,13 +594,12 @@ function quadAllParts(
  * it comes back as `report.refusal` with `pass: false`, and only a detail that cannot be built is a delivery error.
  */
 function bakeDetail(
-  stage: ExactStage,
   parts: readonly DeliveryPart[],
   base: Model,
   detailSize: number,
   bake: DeliverBake,
 ): Result<BakeStep, DeliveryError> {
-  const quadsRes = quadAllParts(stage, parts, detailSize);
+  const quadsRes = quadAllParts(parts, detailSize);
   if (!quadsRes.ok) return quadsRes;
   let detail: Result<Assembled, DeliveryError>;
   try {
@@ -693,7 +695,7 @@ function buildLods(
   const meshes: MeshAsset[] = [lod0];
   const rows: LodRow[] = [];
   for (const size of requested) {
-    const quadsRes = quadAllParts(options.exact, parts, size);
+    const quadsRes = quadAllParts(parts, size);
     if (!quadsRes.ok) return quadsRes;
     let built: Result<Assembled, DeliveryError>;
     try {
@@ -793,7 +795,7 @@ export function deliverAsset(
   }
   const attempts: DeliveryAttempt[] = [];
   for (const size of sizes) {
-    const quadsRes = quadAllParts(options.exact, source.parts, size);
+    const quadsRes = quadAllParts(source.parts, size);
     if (!quadsRes.ok) return quadsRes;
     const quads = quadsRes.value;
     const merge = options.merge ?? defaultMerge(quads, limits.maxMaterials);
@@ -828,7 +830,7 @@ export function deliverAsset(
     const steps: DeliveryStepReport[] = [...a.steps];
     let bake: BakeStep | undefined;
     if (options.bake !== undefined) {
-      const baked = bakeDetail(options.exact, source.parts, a.model, detailSize, options.bake);
+      const baked = bakeDetail(source.parts, a.model, detailSize, options.bake);
       if (!baked.ok) return baked;
       bake = baked.value;
       steps.push({

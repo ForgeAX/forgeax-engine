@@ -1,14 +1,14 @@
 {
   "schemaVersion": 2,
-  "sourceSha256": "9046efec09c6701a8144ccfc578bd0a8dd6b0d775015ac7783d27fc9e8b08d54",
+  "sourceSha256": "282828849b1501957c47963bd0d3e887efe467810e4b8007f129bdd87c02b34e",
   "artifacts": {
     "full": {
       "wasmFile": "modeling_kernel.wasm",
       "gzipFile": "modeling_kernel.wasm.gz",
-      "wasmSha256": "7c2cd9faf14c0fff38c4d03413caaa5a563b128741e228952b39cdc42937e712",
-      "gzipSha256": "fba4d66268d24eef01513823e4af0be36cb2fbafecb750fd42b03e5f14e36abb",
-      "bytes": 9288134,
-      "gzipBytes": 3362817,
+      "wasmSha256": "a88f59cc3014c37f92f90c52b2079d20083bc45fd6cedc7b29e40f22a1160d90",
+      "gzipSha256": "b188d3ea05731b66b98d013e6ecd89adab1c4dfc58609a428516cd886774730c",
+      "bytes": 8577260,
+      "gzipBytes": 3132747,
       "exports": 214
     },
     "poly": {

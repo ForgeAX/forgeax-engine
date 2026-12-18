@@ -5,6 +5,11 @@ import {
   ColliderShapeValue,
   finitePhysicsVector,
   RigidBodyTypeValue,
+  type StaticPhysicsGroup,
+  StaticResidencyError,
+  type StaticResidencyErrorCode,
+  type StaticResidencyStatus,
+  type StaticResidentMember,
   unitPhysicsQuaternion,
   validateAdditionalSolverIterations,
 } from '@forgeax/engine-physics';
@@ -17,57 +22,14 @@ import {
   validAuthoredColliderDimensions,
 } from './physics-sync-descriptor.js';
 
-export type StaticResidencyErrorCode =
-  | 'static-residency-invalid'
-  | 'static-residency-stale'
-  | 'static-residency-closed'
-  | 'static-residency-fault';
-export class StaticResidencyError extends Error {
-  override readonly name = 'StaticResidencyError';
-  readonly expected = 'one guarded static roster and the same native bodies until retirement';
-  readonly hint = 'retire the candidate; rebuild physics after a native acceptance fault';
-  constructor(
-    readonly code: StaticResidencyErrorCode,
-    readonly detail: {
-      readonly reason: string;
-      readonly entity?: number;
-    },
-    cause?: unknown,
-  ) {
-    super(`[${code}] ${detail.reason}`, { cause });
-  }
-}
-export interface StaticResidentMember {
-  readonly entity: EntityHandle;
-  /** Effective authored participation; temporary preparation Disabled is independent. */
-  readonly participates: boolean;
-}
-export interface StaticResidencyStatus {
-  readonly phase:
-    | 'preparing'
-    | 'prepared'
-    | 'active'
-    | 'retiring'
-    | 'retired'
-    | 'closed'
-    | 'failed';
-  readonly participation: 'inactive' | 'active' | 'unconfirmed';
-  readonly prepared: number;
-  readonly remaining: number;
-}
-export interface StaticPhysicsGroup {
-  isCurrent(): boolean;
-  prepareStep(): Result<StaticResidencyStatus, StaticResidencyError>;
-  /** Caller owns the exclusive legal fixed boundary and preflights every source write.
-   * A successful source callback accepts the complete effective roster synchronously.
-   * A callback error must leave that roster unchanged; side effects are never rolled back. */
-  accept(
-    active: boolean,
-    acceptSource: () => Result<void, unknown>,
-  ): Result<void, StaticResidencyError>;
-  retireStep(): Result<StaticResidencyStatus, StaticResidencyError>;
-  inspect(): StaticResidencyStatus;
-}
+export {
+  type StaticPhysicsGroup,
+  StaticResidencyError,
+  type StaticResidencyErrorCode,
+  type StaticResidencyStatus,
+  type StaticResidentMember,
+};
+
 interface StaticResidencyHost {
   check(): void;
   exclusive<T>(run: () => T): T;

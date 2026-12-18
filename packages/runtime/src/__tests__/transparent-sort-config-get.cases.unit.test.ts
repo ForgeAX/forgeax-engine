@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   getTransparentSortConfig,
   TRANSPARENT_SORT_CONFIG_KEY,
-} from '../../../render/src/systems/transparent-sort-config';
+} from '../../../render/src/systems/active-camera';
 
 afterEach(() => vi.restoreAllMocks());
 {

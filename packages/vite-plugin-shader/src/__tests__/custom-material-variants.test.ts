@@ -121,7 +121,7 @@ describe('user material shader variant manifest', () => {
   it('can compile Pack-owned materials without publishing a second runtime entry', async () => {
     const sourcePath = resolve(
       repoRoot,
-      'apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.wgsl',
+      'packages/vite-plugin-shader/src/__tests__/fixtures/alpha-test.wgsl',
     );
     const source = await readFile(sourcePath, 'utf8');
     const plugin = forgeaxShader({
@@ -130,7 +130,7 @@ describe('user material shader variant manifest', () => {
       materialPackages: [
         resolve(
           repoRoot,
-          'apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.pack.json',
+          'packages/vite-plugin-shader/src/__tests__/fixtures/alpha-test.pack.json',
         ),
       ],
     });
@@ -156,11 +156,11 @@ describe('user material shader variant manifest', () => {
   it('refreshes authored material entries when the provider switches active games', async () => {
     const alphaPack = resolve(
       repoRoot,
-      'apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.pack.json',
+      'packages/vite-plugin-shader/src/__tests__/fixtures/alpha-test.pack.json',
     );
     const blinnPhongPack = resolve(
       repoRoot,
-      'apps/learn-render/5.advanced-lighting/1.advanced-lighting/src/blinn-phong.pack.json',
+      'packages/vite-plugin-shader/src/__tests__/fixtures/blinn-phong.pack.json',
     );
     let activePack = alphaPack;
     const plugin = forgeaxShader({
@@ -215,7 +215,7 @@ describe('user material shader variant manifest', () => {
   ])('matches authored material paths with alternate separators and suffix %s', async (suffix) => {
     const sourcePath = resolve(
       repoRoot,
-      'apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.wgsl',
+      'packages/vite-plugin-shader/src/__tests__/fixtures/alpha-test.wgsl',
     );
     const source = await readFile(sourcePath, 'utf8');
     const alternateSeparatorPath = sourcePath.includes('\\')
@@ -226,7 +226,7 @@ describe('user material shader variant manifest', () => {
       materialPackages: [
         resolve(
           repoRoot,
-          'apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.pack.json',
+          'packages/vite-plugin-shader/src/__tests__/fixtures/alpha-test.pack.json',
         ),
       ],
     });
@@ -246,7 +246,7 @@ describe('user material shader variant manifest', () => {
   it('compiles both WEBGL2_COMPAT branches and inlines them into materialShaders[]', async () => {
     const sourcePath = resolve(
       repoRoot,
-      'apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.wgsl',
+      'packages/vite-plugin-shader/src/__tests__/fixtures/alpha-test.wgsl',
     );
     const source = await readFile(sourcePath, 'utf8');
 
@@ -255,7 +255,7 @@ describe('user material shader variant manifest', () => {
       materialPackages: [
         resolve(
           repoRoot,
-          'apps/learn-render/4.advanced-opengl/3.blending/src/alpha-test.pack.json',
+          'packages/vite-plugin-shader/src/__tests__/fixtures/alpha-test.pack.json',
         ),
       ],
     });
@@ -358,7 +358,7 @@ describe('user material shader variant manifest', () => {
   it('infers the storage-buffer capability axis for mesh-importing custom shaders', async () => {
     const sourcePath = resolve(
       repoRoot,
-      'apps/learn-render/5.advanced-lighting/1.advanced-lighting/src/blinn-phong.wgsl',
+      'packages/vite-plugin-shader/src/__tests__/fixtures/blinn-phong.wgsl',
     );
     const source = await readFile(sourcePath, 'utf8');
 
@@ -367,7 +367,7 @@ describe('user material shader variant manifest', () => {
       materialPackages: [
         resolve(
           repoRoot,
-          'apps/learn-render/5.advanced-lighting/1.advanced-lighting/src/blinn-phong.pack.json',
+          'packages/vite-plugin-shader/src/__tests__/fixtures/blinn-phong.pack.json',
         ),
       ],
     });

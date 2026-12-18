@@ -140,20 +140,32 @@ fn decodeSceneVelocity(word: u32) -> vec2<f32> {
 // responsiveness in the second word. Basic velocity only stores the first.
 const SCENE_VELOCITY_INVALID_DEPTH = 0xffffffffu;
 const SCENE_VELOCITY_RESPONSIVE_BIT = 0x80000000u;
+const SCENE_VELOCITY_PIXEL_ANIM_BIT = 0x40000000u;
+const SCENE_VELOCITY_FLAG_MASK = 0xc0000000u;
 
 fn sceneVelocityPreviousDepth(word: u32) -> f32 {
-  return bitcast<f32>((word & ~SCENE_VELOCITY_RESPONSIVE_BIT) - 1u);
+  return bitcast<f32>((word & ~SCENE_VELOCITY_FLAG_MASK) - 1u);
 }
 
 fn sceneVelocityReactive(word: u32) -> f32 {
-  return select(0.0, 1.0, word != SCENE_VELOCITY_INVALID_DEPTH && (word & SCENE_VELOCITY_RESPONSIVE_BIT) != 0u);
+  if (word == SCENE_VELOCITY_INVALID_DEPTH) {
+    return 0.0;
+  }
+  if ((word & SCENE_VELOCITY_RESPONSIVE_BIT) != 0u) {
+    return 1.0;
+  }
+  return select(0.0, 0.85, (word & SCENE_VELOCITY_PIXEL_ANIM_BIT) != 0u);
 }
 
 fn encodeSceneVelocityWithDepth(temporal: vec4<f32>, previousClip: vec4<f32>) -> vec2<u32> {
   let xy = encodeSceneVelocity(temporal.xy);
   let depth = previousClip.z / previousClip.w;
   let valid = temporal.w < 2.0 && previousClip.w > 0.0 && previousClip.w < 1e30 && depth >= 0.0 && depth <= 1.0;
-  let responsive = select(0u, SCENE_VELOCITY_RESPONSIVE_BIT, temporal.w > 0.0);
+  let responsive = select(
+    select(0u, SCENE_VELOCITY_PIXEL_ANIM_BIT, temporal.w > 0.0),
+    SCENE_VELOCITY_RESPONSIVE_BIT,
+    temporal.w >= 0.99,
+  );
   let word = select(SCENE_VELOCITY_INVALID_DEPTH, (bitcast<u32>(max(depth, 0.0)) + 1u) | responsive, valid);
   return vec2<u32>(xy, word);
 }

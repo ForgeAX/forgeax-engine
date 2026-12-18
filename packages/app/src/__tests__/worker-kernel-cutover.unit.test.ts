@@ -20,7 +20,6 @@ import {
   Materials,
   MeshFilter,
   MeshRenderer,
-  Outline,
   PlanarReflection,
   PointLight,
   PointLightShadow,
@@ -39,13 +38,12 @@ import {
   VolumetricFog,
   VolumetricFogSamplingValue,
 } from '@forgeax/engine-render';
+import { getTransparentSortConfig } from '@forgeax/engine-render/internal';
+import { EngineEnvironmentError, type RenderPublication } from '@forgeax/engine-runtime';
 import {
   encodeRenderPublication,
-  getTransparentSortConfig,
   RENDER_WORLD_COMPONENTS,
-  type RenderPublication,
-} from '@forgeax/engine-render/internal';
-import { EngineEnvironmentError } from '@forgeax/engine-runtime';
+} from '@forgeax/engine-runtime/internal/publication';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import { err, ok } from '@forgeax/engine-types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1306,7 +1304,7 @@ describe('createKernelPublishedRendererAdapter', () => {
     const planarTargetRef = source.world.internSharedRef('RenderTarget', planarTargetToken);
     const cubeTargetRef = source.world.internSharedRef('RenderTarget', cubeTargetToken);
 
-    const meshEntity = source.world
+    source.world
       .spawn(
         { component: Transform, data: { pos: [0, 0, 0] } },
         { component: GlobalTransform, data: { world: AT_X5 } },
@@ -1339,7 +1337,6 @@ describe('createKernelPublishedRendererAdapter', () => {
         { component: ScreenSpaceReflection, data: { maxDistance: 24 } as never },
         { component: DepthOfField, data: { focusDistance: 6 } as never },
         { component: LightShafts, data: { intensity: 1.8 } as never },
-        { component: Outline, data: { entities: [meshEntity] } as never },
       )
       .unwrap() as number;
 
@@ -1538,7 +1535,6 @@ describe('createKernelPublishedRendererAdapter', () => {
               ScreenSpaceReflection,
               DepthOfField,
               LightShafts,
-              Outline,
             ],
           })
           .unwrap(),
@@ -1563,7 +1559,6 @@ describe('createKernelPublishedRendererAdapter', () => {
           .resolve<'RenderTarget', { readonly localTargetId?: number }>(pr.target as never)
           .unwrap();
         expect(boundPlanarTarget?.localTargetId).toBe(1);
-        expect(camRow.get(Outline).entities.length).toBe(1);
       }
 
       const cubeRows = [...attachedWorld.query({ read: [CubeCamera] }).unwrap()];

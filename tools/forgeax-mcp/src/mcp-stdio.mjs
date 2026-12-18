@@ -39,6 +39,19 @@ const tools = [
     targetId: z.string().min(1).max(128), targetGeneration: z.number().int().positive(),
     entityId: z.string().min(1).max(128),
   }).strict()],
+  ['engine.history.evidence.resolve', 'Resolve a copied evidence reference or retained operation history ID without requiring View.', z.object({
+    reference: z.union([z.string().min(1).max(16_384), z.record(z.string(), z.unknown())]).optional(),
+    operationId: z.string().min(1).max(128).optional(),
+    artifactIndex: z.number().int().min(0).max(63).optional(),
+  }).strict()],
+  ['engine.history.compare', 'Compare two retained outputs at matched camera, time, and quality, reporting input mismatches.', z.object({
+    before: z.union([z.string().min(1).max(16_384), z.record(z.string(), z.unknown())]),
+    after: z.union([z.string().min(1).max(16_384), z.record(z.string(), z.unknown())]),
+    region: z.object({
+      x: z.number().nonnegative(), y: z.number().nonnegative(),
+      width: z.number().positive(), height: z.number().positive(),
+    }).strict().optional(),
+  }).strict()],
 ];
 
 void serveStdio(() => {

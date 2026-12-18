@@ -5,7 +5,6 @@ import type { ArrayOptions } from './array';
 import { maxOf, replaceAll } from './arrays';
 import { type BevelOptions, bevelOnRustStore, resolveWidthsOnRustStore } from './bevel';
 import type { BooleanOptions } from './boolean';
-import type * as exact from './brep';
 import {
   authorSite,
   type CaptureOptions,
@@ -22,7 +21,7 @@ import type {
 import type { FlowGuide } from './compute/line-field';
 import { growOutline } from './contour';
 import { type Contour, type Drawing, type ResolvedDrawing, resolveDrawing } from './drawing';
-import { ModelingError, modelingError } from './errors';
+import { type ModelingError, modelingError } from './errors';
 import {
   type ExportOptions,
   type ExportReport,
@@ -62,10 +61,8 @@ import {
 } from './mesh-store-rust';
 import {
   type Checkpoint,
-  checkedStage,
   contourItem,
   decodeOperand,
-  type ExactStage,
   type ExtrudeContourOptions,
   type FinishOptions,
   InvariantError,
@@ -74,14 +71,12 @@ import {
   type ModelDiagnostics,
   type ModelInspection,
   type ModelOptions,
-  noExactStage,
   type OpReport,
   type OpStatus,
   PRODUCING_OPS,
   poisonedOperand,
   type SmoothOperation,
   type StepSnapshot,
-  shapeSize,
   type ThreeViewOptions,
 } from './model-helpers';
 import type {
@@ -190,7 +185,6 @@ import type { ApplyDraftOptions } from './shell';
 
 export {
   type Checkpoint,
-  type ExactStage,
   type ExtrudeContourOptions,
   type FinishOptions,
   InvariantError,
@@ -223,7 +217,6 @@ import {
   rustLayer,
   rustPathExtrude,
   rustPipeNetwork,
-  rustSheet,
   rustSnapToLimit,
   rustStrands,
   rustSubdivisionLimit,
@@ -270,7 +263,6 @@ import {
   sel,
   type VertSelector,
 } from './selectors';
-import type { SheetMetalSpec } from './sheet';
 import type { ShrinkwrapOptions } from './shell';
 import {
   type PanelLineOptions,
@@ -331,7 +323,6 @@ export class Model {
   private readonly workBudget: number | undefined;
   private readonly compute: ComputePolicy;
   private readonly native: ComputeBackend | undefined;
-  private exactStage: ExactStage | undefined;
   private readonly rollbackOnInternal: boolean | undefined;
   private rustStore: RustEditMeshStore | undefined;
   private readonly heldRustSnapshots = new Map<RustEditMeshStore, number>();
@@ -366,7 +357,6 @@ export class Model {
    */
   private adoptedPatches: string[] = [];
   private readonly featureLines: FeatureLine[] = [];
-  private readonly shapes = new Map<string, exact.Shape>();
   /** Operation index that declared each surface and feature line, for located reports. */
   private readonly qualitySources = new Map<string, number>();
   /** Declared patch layouts, with their matched patches once `surface({ layout })` built them. */
@@ -385,11 +375,6 @@ export class Model {
     this.workBudget = options.budget?.work;
     this.compute = options.compute ?? 'auto';
     this.native = options.native;
-    if (options.exact !== undefined || 'exact' in options) {
-      const checked = checkedStage(options.exact);
-      if (checked instanceof ModelingError) this.failure = checked;
-      else this.exactStage = checked;
-    }
     this.rollbackOnInternal = options.rollbackOnInternal;
     this.capture = registerCapturedSession(this);
   }
@@ -709,18 +694,6 @@ export class Model {
   }
 
   /**
-   * Fold a sheet-metal flat pattern (`outline`, `bends`, `thickness`, `kFactor`) into a
-   * solid: the pattern is the source, the body derived. Roles `sheet`, `bend` and
-   * `sheet-edge`; a pattern that cannot fold is `model-precondition` with
-   * `reason: 'not-sheet'`. `sheet.dxf` / `sheet.drawing` project the same pattern.
-   */
-  sheet(spec: SheetMetalSpec & Placement): OpReport {
-    return this.runRust('sheet', spec, spec, (store, attribution) =>
-      rustSheet(store, spec, attribution, this.tolerance),
-    );
-  }
-
-  /**
    * Sweep a closed `[x, y]` section (or several, morphed by arc length) along a
    * path: polyline (optionally with bent corners), Catmull-Rom, arc or helix. Frames
    * are rotation-minimizing ('rmf', default) or keep `up` ('up'); twist and scale
@@ -852,126 +825,6 @@ export class Model {
     this.surfaces.push({ name: id, surface, ...facts });
     this.qualitySources.set(id, this.entries.length);
     return id;
-  }
-
-  /**
-   * Exact (B-rep) build ops: each stores a named, frozen `Shape` in the session and leaves the
-   * mesh unchanged; `fromShape` is the only crossing into the mesh. The journal records the name
-   * and plain parameters, never Shape bytes, so a replay rebuilds the Shape.
-   */
-  readonly brep = {
-    box: (name: string, options: exact.BoxOptions) =>
-      this.buildShape('brep.box', name, options, (stage, o) => stage.box(o)),
-    cylinder: (name: string, options: exact.CylinderOptions) =>
-      this.buildShape('brep.cylinder', name, options, (stage, o) => stage.cylinder(o)),
-    cone: (name: string, options: exact.ConeOptions) =>
-      this.buildShape('brep.cone', name, options, (stage, o) => stage.cone(o)),
-    sphere: (name: string, options: exact.SphereOptions) =>
-      this.buildShape('brep.sphere', name, options, (stage, o) => stage.sphere(o)),
-    torus: (name: string, options: exact.TorusOptions) =>
-      this.buildShape('brep.torus', name, options, (stage, o) => stage.torus(o)),
-    extrude: (name: string, options: exact.ExtrudeOptions) =>
-      this.buildShape('brep.extrude', name, options, (stage, o) => stage.extrude(o)),
-    revolve: (name: string, options: exact.RevolveOptions) =>
-      this.buildShape('brep.revolve', name, options, (stage, o) => stage.revolve(o)),
-  } as const;
-
-  /** The named exact shape of this session, if any. */
-  shape(name: string): exact.Shape | undefined {
-    return this.shapes.get(name);
-  }
-
-  private buildShape<O extends object>(
-    op: string,
-    name: string,
-    options: O,
-    make: (stage: ExactStage, options: O) => Result<exact.Shape, ModelingError>,
-  ): OpReport {
-    return this.runMeta(op, { ...options, name }, {}, () => {
-      const stage = this.exactStage;
-      if (stage === undefined) return noExactStage(op);
-      if (
-        typeof name !== 'string' ||
-        name.length === 0 ||
-        typeof options !== 'object' ||
-        options === null
-      )
-        return err(stage.brepError('brep-bad-argument', 'a shape name and an options object', {}));
-      if (this.shapes.has(name))
-        return err(stage.brepError('brep-bad-argument', 'shape names are unique', { name }));
-      const made = make(stage, options);
-      if (!made.ok) return made;
-      const size = shapeSize(made.value);
-      if (size.faces > stage.BREP_LIMITS.faces || size.edges > stage.BREP_LIMITS.edges)
-        return err(
-          modelingError(
-            'model-work-budget',
-            `a shape within ${stage.BREP_LIMITS.faces} faces and ${stage.BREP_LIMITS.edges} edges`,
-            { name, ...size },
-          ),
-        );
-      this.shapes.set(name, made.value);
-      return ok({});
-    });
-  }
-
-  /**
-   * Tessellate a named exact shape and append it to the mesh beside any authored geometry. Faces
-   * keep the shape's labels and roles, analytic creases are flagged sharp, and `uv0` is a metric
-   * packed chart per face (option `uv`). The one crossing from the exact stage into the editable mesh.
-   */
-  fromShape(name: string, options: exact.TessellateOptions = {}): OpReport {
-    let read: exact.TessellateOptions | undefined;
-    try {
-      read = { ...options };
-    } catch {
-      read = undefined;
-    }
-    return this.runRust('fromShape', { name, ...read }, {}, (s, attribution) => {
-      const stage = this.exactStage;
-      if (stage === undefined) return noExactStage('fromShape');
-      if (read === undefined)
-        return err(
-          stage.brepError('brep-bad-argument', 'options are readable (a property access threw)', {
-            name,
-          }),
-        );
-      const shape = typeof name === 'string' ? this.shapes.get(name) : undefined;
-      if (shape === undefined)
-        return err(stage.brepError('brep-bad-argument', 'the name of a built shape', { name }));
-      const toRustStore = (
-        stage.tessellate as typeof stage.tessellate & {
-          readonly toRustStore?: (
-            s: exact.Shape,
-            opts?: exact.TessellateOptions,
-          ) => Result<RustEditMeshStore, ModelingError>;
-        }
-      ).toRustStore;
-      if (toRustStore !== undefined) {
-        const meshed = toRustStore(shape, read);
-        if (!meshed.ok) return meshed;
-        try {
-          return rustAppend(
-            s,
-            attribution,
-            false,
-            { rustStore: meshed.value, poisoned: undefined },
-            undefined,
-          );
-        } finally {
-          meshed.value.dispose();
-        }
-      }
-      const meshed = stage.tessellate(shape, read);
-      if (!meshed.ok) return meshed;
-      return rustAppend(
-        s,
-        attribution,
-        false,
-        { rustStore: undefined, poisoned: undefined, mesh: meshed.value },
-        undefined,
-      );
-    });
   }
 
   /**
@@ -2849,7 +2702,6 @@ export class Model {
       adoptedCarrier: this.adoptedCarrier,
       adoptedPatches: [...this.adoptedPatches],
       featureLines: [...this.featureLines],
-      shapes: new Map(this.shapes),
       qualitySources: new Map(this.qualitySources),
       layouts: this.layouts.map((layout) => ({ layout, fields: { ...layout } })),
       provenance: this.provenance,
@@ -2898,8 +2750,6 @@ export class Model {
     this.adoptedCarrier = state.adoptedCarrier;
     this.adoptedPatches = [...state.adoptedPatches];
     replaceAll(this.featureLines, state.featureLines);
-    this.shapes.clear();
-    for (const [key, value] of state.shapes) this.shapes.set(key, value);
     this.qualitySources.clear();
     for (const [key, value] of state.qualitySources) this.qualitySources.set(key, value);
     this.layouts.length = 0;
@@ -3510,7 +3360,6 @@ const FULL_REBUILD_INVARIANT_OPS = new Set([
   'weld',
   'skin',
   'surface',
-  'fromShape',
   'voxel.union',
   'voxel.offset',
   'voxel.fill',
@@ -3882,7 +3731,6 @@ interface SessionState {
   readonly adoptedCarrier: boolean;
   readonly adoptedPatches: string[];
   readonly featureLines: FeatureLine[];
-  readonly shapes: Map<string, exact.Shape>;
   readonly qualitySources: Map<string, number>;
   readonly layouts: { readonly layout: DeclaredLayout; readonly fields: DeclaredLayout }[];
   readonly provenance: ModelDiagnostics['provenance'];

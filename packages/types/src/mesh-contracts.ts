@@ -106,6 +106,8 @@ export interface MeshAsset {
   /** Axis-aligned bounding box in local space: 6 floats [minX, minY, minZ, maxX, maxY, maxZ]. */
   readonly aabb?: Float32Array;
   readonly submeshes: readonly Submesh[];
+  /** Optional offline GPU-Driven Cluster LOD DAG payload (`ClusterLodBin v1`). */
+  readonly clusterLod?: Uint8Array;
   /** Offline local-space representation of the entire static mesh. */
   readonly cardLayout?: MeshCardLayout;
   /** Optional validated offline visibility data, loaded with this mesh publication. */

@@ -1,7 +1,6 @@
 import { definePackageId } from '@forgeax/engine-pack/source';
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
-import { recipes } from '../recipes';
 import { type JointSpec, type Pose, type Rig, rig } from '../rig';
 import {
   poseRigManifest,
@@ -413,19 +412,19 @@ describe('rig manifest: determinism and loops', () => {
     if (!r.ok) expect(r.error.code).toBe('model-invalid-argument');
   });
 
-  it('a recipe hinge with a gear pair produces a valid document', () => {
-    const h = recipes.hinge({
-      length: 0.24,
-      leafWidth: 0.06,
-      thickness: 0.006,
-      pin: 0.012,
-      knuckles: 5,
-      holes: 2,
-      name: 'fh',
-    });
-    if (!h.ok) throw h.error;
+  it('a two-leaf hinge with a gear pair produces a valid document', () => {
     const m = model();
-    m.append(h.value.model, { tag: 'fh' });
+    m.box({ size: [0.06, 0.24, 0.006], center: [0.038, 0, 0], label: 'fh-a', tag: 'fh' });
+    m.cylinder({
+      radiusTop: 0.006,
+      radiusBottom: 0.006,
+      height: 0.24,
+      radialSegments: 16,
+      label: 'fh-pin',
+      tag: 'fh',
+    });
+    m.box({ size: [0.06, 0.24, 0.006], center: [-0.038, 0, 0], label: 'fh-b', tag: 'fh-b' });
+    m.tag(sel.tag('fh-b'), 'fh');
     const r = rig(m, {
       joints: [
         { name: 'root', parent: null, position: [0, 0, 0] },

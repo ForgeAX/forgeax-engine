@@ -10,7 +10,11 @@ import type { FrameReceipt, RenderError, Renderer, RenderFrameInput } from '@for
 import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { RhiError } from '@forgeax/engine-types/internal/rhi';
-import { type AssetRuntimeAssembly, createAssetRuntimeAssembly } from './asset-runtime-catalog';
+import {
+  type AssetRuntimeAssembly,
+  assembleAssetRuntime,
+  resolveAssetRuntimeRegistry,
+} from './asset-runtime-core';
 import type { BrowserFrameCompleted, BrowserFrameSubmitted } from './browser-frame-signal';
 import { AppError, makeAppError } from './errors';
 import {
@@ -25,7 +29,7 @@ import { createLocalExecutionControl } from './execution/control';
 import { createLocalHdrFrameObserver } from './execution/hdr-frame-observation';
 import { withCompletedFrameEvidence, withFrameReceiptEvidence } from './execution/protocol';
 import { projectComponentIntrospection } from './internal/component-introspection';
-import { assetProfilePlugins, type EngineProfileBase } from './internal/engine-profile';
+import { assetProfilePlugins, type EngineProfileBase } from './internal/engine-core-profile';
 import { ErrorFanoutRegistry } from './internal/error-fanout';
 import { createFrameLoop } from './internal/frame-loop';
 import { remoteServerPlugin } from './internal/remote-server-plugin';
@@ -128,19 +132,41 @@ export async function createAppFromAssemble(
     args.assets !== undefined ||
     args.assetCatalog !== undefined ||
     args.assetDecoders !== undefined ||
+    args.assetDecoderMode !== undefined ||
+    args.requiredAssetDecoderKinds !== undefined ||
     args.pluginPrograms !== undefined ||
     args.runtimePacks !== undefined ||
     args.assetRuntimeBinding !== undefined;
   let assetAssembly: AssetRuntimeAssembly | undefined;
   if (assetAssemblyRequested) {
-    const assetAssemblyResult = createAssetRuntimeAssembly(args.assets, {
-      ...(args.assets === undefined ? {} : { registry: args.assets }),
-      ...(args.assetCatalog === undefined ? {} : { catalogSource: args.assetCatalog }),
-      ...(args.assetDecoders === undefined ? {} : { decoderContributions: args.assetDecoders }),
-      ...(args.assetRuntimeBinding === undefined
-        ? {}
-        : { runtimeBinding: args.assetRuntimeBinding }),
-    });
+    let assetAssemblyResult: ReturnType<typeof assembleAssetRuntime>;
+    if (args.assetDecoderMode === 'explicit') {
+      const resolved = resolveAssetRuntimeRegistry(args.assets, args.assets);
+      assetAssemblyResult = resolved.ok
+        ? assembleAssetRuntime(resolved.value, args.assetDecoders ?? [], {
+            ...(args.assetCatalog === undefined ? {} : { catalogSource: args.assetCatalog }),
+            ...(args.assetRuntimeBinding === undefined
+              ? {}
+              : { runtimeBinding: args.assetRuntimeBinding }),
+            ...(args.requiredAssetDecoderKinds === undefined
+              ? {}
+              : { requiredDecoderKinds: args.requiredAssetDecoderKinds }),
+          })
+        : resolved;
+    } else {
+      const { createAssetRuntimeAssembly } = await import('./asset-runtime-catalog');
+      assetAssemblyResult = createAssetRuntimeAssembly(args.assets, {
+        ...(args.assets === undefined ? {} : { registry: args.assets }),
+        ...(args.assetCatalog === undefined ? {} : { catalogSource: args.assetCatalog }),
+        ...(args.assetDecoders === undefined ? {} : { decoderContributions: args.assetDecoders }),
+        ...(args.requiredAssetDecoderKinds === undefined
+          ? {}
+          : { requiredDecoderKinds: args.requiredAssetDecoderKinds }),
+        ...(args.assetRuntimeBinding === undefined
+          ? {}
+          : { runtimeBinding: args.assetRuntimeBinding }),
+      });
+    }
     if (!assetAssemblyResult.ok) return err(assetAssemblyResult.error);
     assetAssembly = assetAssemblyResult.value;
   }
@@ -287,10 +313,7 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
 
   // Physics is a Context service; the App exposes the active provider without
   // storing a second mutable slot.
-  function readPhysicsWorld():
-    | import('@forgeax/engine-physics').PhysicsWorld
-    | import('@forgeax/engine-physics').PhysicsWorld2D
-    | undefined {
+  function readPhysicsWorld(): import('@forgeax/engine-physics').PhysicsWorld | undefined {
     return pluginContext.get('physics');
   }
   // M4 (w11): listener registry replaces the M3 inline Set so console.error
@@ -512,10 +535,7 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
     pluginContext,
     ...(inputBackend !== undefined ? { input: inputBackend } : {}),
     ...(audioBackend !== undefined ? { audio: audioBackend } : {}),
-    get physics():
-      | import('@forgeax/engine-physics').PhysicsWorld
-      | import('@forgeax/engine-physics').PhysicsWorld2D
-      | undefined {
+    get physics(): import('@forgeax/engine-physics').PhysicsWorld | undefined {
       return readPhysicsWorld();
     },
     start(): Result<void, AppError> {

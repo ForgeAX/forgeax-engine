@@ -1,3 +1,4 @@
+import { meshAttributeLayout } from '@forgeax/engine-geometry';
 import {
   err,
   type MeshAsset,
@@ -199,7 +200,11 @@ function validateMaterialSlotNames(slotNames: readonly string[]): Result<void, M
   return ok(undefined);
 }
 
-function buildMeshAssetFromPacket(packet: RustExportPacket, meta: RawExportReportJson): MeshAsset {
+function buildMeshAssetFromPacket(
+  packet: RustExportPacket,
+  meta: RawExportReportJson,
+  attributeStorage?: 'interleaved',
+): MeshAsset {
   const vertices =
     packet.interleaved !== undefined && packet.interleaved.byteLength > 0
       ? new Float32Array(
@@ -221,6 +226,11 @@ function buildMeshAssetFromPacket(packet: RustExportPacket, meta: RawExportRepor
   }
   if (packet.color !== undefined) attributes.color = packet.color;
 
+  const finalAttributes =
+    attributeStorage === 'interleaved'
+      ? meshAttributeLayout(attributes as VertexAttributeMap)
+      : (attributes as VertexAttributeMap);
+
   const submeshes: readonly Submesh[] = Object.freeze(
     meta.submeshes.map((sm) =>
       Object.freeze({
@@ -240,7 +250,8 @@ function buildMeshAssetFromPacket(packet: RustExportPacket, meta: RawExportRepor
     kind: 'mesh' as const,
     vertices,
     ...(packet.indexCount === 0 ? {} : { indices: packet.indices }),
-    attributes: attributes as VertexAttributeMap,
+    attributes: finalAttributes,
+    ...(attributeStorage === 'interleaved' ? { attributeStorage: 'interleaved' as const } : {}),
     aabb: packet.aabb,
     submeshes,
     materialSlots,
@@ -249,12 +260,13 @@ function buildMeshAssetFromPacket(packet: RustExportPacket, meta: RawExportRepor
 
 function buildExportResultFromPacket(
   packet: RustExportPacket,
+  attributeStorage?: 'interleaved',
 ): Result<ExportResult, ModelingError> {
   const meta = JSON.parse(packet.reportJson) as RawExportReportJson;
   const slotsOk = validateMaterialSlotNames(meta.materialSlots);
   if (!slotsOk.ok) return slotsOk;
 
-  const mesh = buildMeshAssetFromPacket(packet, meta);
+  const mesh = buildMeshAssetFromPacket(packet, meta, attributeStorage);
   const aabb: readonly [number, number, number, number, number, number] =
     packet.aabb.length >= 6
       ? [
@@ -326,5 +338,5 @@ export function rustStoreExportMesh(
   const res = rustMeshExportWithSurface(store.rustMesh, JSON.stringify(payload), extra);
   if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(structuredRustErrorToModelingError(res.value.error));
-  return buildExportResultFromPacket(res.value.packet);
+  return buildExportResultFromPacket(res.value.packet, options?.attributeStorage);
 }

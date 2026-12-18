@@ -14,17 +14,17 @@ export async function createOwnedHeadlessKernelWithDevice(
   options: {
     readonly validation?: boolean;
     /** Called with the device before the kernel issues its first call. */
-    readonly deviceCreated?: (device: GPUDevice) => void;
+    readonly deviceCreated?: (device: GPUDevice) => void | Promise<void>;
   } = {},
 ): Promise<{ readonly kernel: WasmWgpuRenderKernel; readonly native: GPUDevice }> {
   const module = (await ensureReady()) as unknown as WasmWgpuKernelModule;
   let native: GPUDevice | undefined;
   const kernel = await WasmWgpuRenderKernel.createForCanvas(module, null, 'webgpu', {
     gpuDeviceObserver: {
-      deviceCreated(device) {
+      async deviceCreated(device) {
         native = device;
         if (options.validation === true) device.pushErrorScope('validation');
-        options.deviceCreated?.(device);
+        await options.deviceCreated?.(device);
       },
     },
   });

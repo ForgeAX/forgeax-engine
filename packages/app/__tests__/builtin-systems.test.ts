@@ -7,9 +7,6 @@ import { World } from '@forgeax/engine-ecs';
 import { INPUT_BACKEND_KEY, InputFrameStartScan, InputSet } from '@forgeax/engine-input';
 import { PhysicsSet } from '@forgeax/engine-physics';
 import {
-  registerPhysicsSystems2D,
-} from '@forgeax/engine-physics-rapier2d';
-import {
   registerPhysicsSystems,
 } from '@forgeax/engine-physics-rapier3d';
 import { AdvanceAnimationPlayer, registerAdvanceAnimationPlayer } from '@forgeax/engine-animation';
@@ -80,7 +77,6 @@ describe('builtin-systems.test.ts', () => {
       registerAdvanceAnimationPlayer(world);
       world.addSystems(Update, InputSet, [InputFrameStartScan]);
       registerPhysicsSystems(world);
-      registerPhysicsSystems2D(world);
 
       const setsBySystem = new Map(world.inspect().systems.map((system) => [system.name, system.sets]));
       for (const [name, set] of [
@@ -91,9 +87,6 @@ describe('builtin-systems.test.ts', () => {
         ['physicsStepSimulation', PhysicsSet.name],
         ['physicsWriteback', PhysicsSet.name],
         ['physicsCollisionSync', PhysicsSet.name],
-        ['physicsSyncBackend2D', PhysicsSet.name],
-        ['physicsStepSimulation2D', PhysicsSet.name],
-        ['physicsWriteback2D', PhysicsSet.name],
       ]) {
         expect(setsBySystem.get(name)).toContain(set);
       }

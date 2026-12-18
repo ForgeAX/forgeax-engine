@@ -1,23 +1,23 @@
 ---
 name: forgeax-engine-physics
 description: >-
-  ForgeAX ECS physics and Rapier backend route. Use when adding bodies, colliders, character
-  movement, collisions, joints, skeletal blending, retiring stopped colliders, or selecting a 2D/3D backend.
+  ForgeAX ECS physics and Rapier 3D backend route. Use when adding bodies, colliders, character
+  movement, collisions, joints, skeletal blending, or retiring stopped colliders.
 ---
 
 # forgeax-engine-physics
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
-> Physics attaches `Transform + RigidBody + Collider` to an entity. Static/kinematic colliders synchronize resolved world TRS; dynamic bodies write simulated pose back to `Transform`. `@forgeax/engine/physics` defines component schemas (`RigidBody` / `Collider` / `CollidingEntities`), `PhysicsWorld` / `PhysicsWorld2D` resources, and the closed `PhysicsErrorCode` union. Import the default backend plugin from `@forgeax/engine/physics-rapier3d` or `@forgeax/engine/physics-rapier2d` and pass it in `createApp` plugins (or register it in a root plugin).
+> Physics attaches `Transform + RigidBody + Collider` to an entity. Static/kinematic colliders synchronize resolved world TRS; dynamic bodies write simulated pose back to `Transform`. `@forgeax/engine/physics` defines component schemas (`RigidBody` / `Collider` / `CollidingEntities`), the `PhysicsWorld` resource, and the closed `PhysicsErrorCode` union. Import the default backend plugin from `@forgeax/engine/physics-rapier3d` and pass it in `createApp` plugins (or register it in a root plugin).
 
 ## Usage skeleton
 
-Register `physics3d` from `@forgeax/engine/physics-rapier3d` (or `physics2d` from `@forgeax/engine/physics-rapier2d`) in `createApp(canvas, { plugins: [physics3d] })`, then spawn entities with `Transform`, `RigidBody` (`RigidBodyTypeValue.dynamic` / `static` / `kinematic`), and `Collider` (`ColliderShapeValue.*`). See the compiled example in [`physics-basics.ts`](../../packages/engine/examples/physics-basics.ts).
+Register `physics3d` from `@forgeax/engine/physics-rapier3d` in `createApp(canvas, { plugins: [physics3d] })`, then spawn entities with `Transform`, `RigidBody` (`RigidBodyTypeValue.dynamic` / `static` / `kinematic`), and `Collider` (`ColliderShapeValue.*`). See the compiled example in [`physics-basics.ts`](../../packages/engine/examples/physics-basics.ts).
 
 ## Mental model
 
-Physics is component-driven: attach components instead of calling a body-creation API. `physicsSyncBackend` scans `(Transform, RigidBody, Collider)` archetypes and calls `ensureBody` for new entities; `physicsStepSimulation` advances simulation; `physicsWriteback` writes dynamic positions/rotations to `Transform`. After `propagateTransforms`, resolved world TRS supplies static and non-CharacterController kinematic collider poses, including hierarchy, rotation, and scale. Rapier owns dynamic pose after creation. The selected backend publishes its ready resource under `PhysicsWorldResource` or `PhysicsWorld2DResource`; the interfaces are `PhysicsWorld2D` and `PhysicsWorld`. World clamps host delta into `Time.delta`, then advances constant `FixedTime.delta` up to `maxStepsPerUpdate`. Discarded whole steps accumulate in `droppedSeconds` / `droppedUpdates`; only fractional `overstep` survives, with no later replay. Native plugin readiness completes before the App starts simulation. Read current collision pairs through read-only `CollidingEntities`.
+Physics is component-driven: attach components instead of calling a body-creation API. `physicsSyncBackend` scans `(Transform, RigidBody, Collider)` archetypes and calls `ensureBody` for new entities; `physicsStepSimulation` advances simulation; `physicsWriteback` writes dynamic positions/rotations to `Transform`. After `propagateTransforms`, resolved world TRS supplies static and non-CharacterController kinematic collider poses, including hierarchy, rotation, and scale. Rapier owns dynamic pose after creation. The selected backend publishes its ready resource under `PhysicsWorldResource` (`PhysicsWorld`). World clamps host delta into `Time.delta`, then advances constant `FixedTime.delta` up to `maxStepsPerUpdate`. Discarded whole steps accumulate in `droppedSeconds` / `droppedUpdates`; only fractional `overstep` survives, with no later replay. Native plugin readiness completes before the App starts simulation. Read current collision pairs through read-only `CollidingEntities`.
 
 Ordinary `Collider` projection follows resolved world TRS and treats negative
 scale as magnitude. Source-owned static derived geometry is an explicit
@@ -39,7 +39,7 @@ compiled WASM into a published game. See the backend README's Patched WASM deliv
 ## Solver precision
 
 In a root plugin, configure the selected backend with
-`await ctx.plugin(physics3d, { solverIterations: 2 })` (or `physics2d`).
+`await ctx.plugin(physics3d, { solverIterations: 2 })`.
 `PhysicsOptions.solverIterations` is an integer [1,32], defaults to 4, and applies
 at activation; manual world constructors/factories accept the same options.
 Fewer iterations can soften contacts/joints, increase penetration or jitter and
@@ -55,10 +55,9 @@ workload and settling. Read the [owning contract](../../packages/physics/README.
 | `RigidBody` | physics | Component | Body `type` (`RigidBodyTypeValue.{dynamic,static,kinematic}`), `mass`, and other parameters. |
 | `Collider` | physics | Component | `shape` (see `ColliderShapeValue`), dimensions, and ordinary `mesh` shared ref. |
 | `CollidingEntities` | physics | Read-only component | Entities touching this entity in the current frame. |
-| `collisionEvents(after)` | physics | `PhysicsWorld` / `PhysicsWorld2D` method | Started/stopped records `{ type, entityA, entityB, sequence }` for contacts and sensors. Keep the last `sequence` handled and pass it back; every reader sees each record once. Use it to react when touching begins or ends; use `CollidingEntities` for who touches now. |
+| `collisionEvents(after)` | physics | `PhysicsWorld` method | Started/stopped records `{ type, entityA, entityB, sequence }` for contacts and sensors. Keep the last `sequence` handled and pass it back; every reader sees each record once. Use it to react when touching begins or ends; use `CollidingEntities` for who touches now. |
 | `CharacterController` | physics | Component | Offset, slope, autostep, snap; angles in degrees; engine-written boolean `grounded`. |
-| `CharacterMotor` + `stepCharacterMotor` | physics | Component + function (3D) | Gravity, jump with coyote time, landing, ceiling stop and resolved velocity on top of `moveAndSlide`. The game passes `{ velocityX, velocityZ, jump }` once per fixed tick. Start here for a walking, jumping character. |
-| `PhysicsWorld.moveAndSlide` | physics | Method (3D `Vec3` / 2D `Vec2`) | Collision-aware movement: resolve `desiredDelta`, then write `Transform` and `grounded`. |
+| `PhysicsWorld.moveAndSlide` | physics | Method (3D `Vec3`) | Collision-aware movement: resolve `desiredDelta`, then write `Transform` and `grounded`. |
 | `Deformable` | physics | Component | Opt-in ECS deformable physics paired with `Transform` and `Cloth` or `Flesh` (`@forgeax/engine/scene`); reads asset `pinnedNodes`/`anchors`/`physics` and writes local poses back in `physicsWriteback`. Cloth needs no physics block; choose a fabric with `physics: { preset }` (`silk`, `cotton`, `denim`, `leather`, `rubber`) and weight with `arealDensity`. The pose is drawn with no renderer feature to register, and queries and collision events report the entity. |
 | `Joint` | physics | Component | Connect two `RigidBody` entities: `kind` from `JointKindValue` (`fixed`, `hinge`, `slider`, `ball`, `distance`, `spring`), `connectedTo`, `anchor` and `axis` in the first body's space; the other side is derived. `limited`/`limitMin`/`limitMax` and `drive` (`JointDriveValue.position`/`velocity`) with `driveTarget` make doors, lifts and motors; changing the drive does not rebuild the joint. Read failures with `PhysicsWorld.getJointStatus(entity)`. |
 | `raycastAll` / `castShape` / `overlapShape` / `closestPoint` | physics | `PhysicsWorld` methods | Scene queries returning the owning entity (deformables included). Filter with `{ groups, excludeEntities, includeSensors }`; name layers once with `collisionLayers([...])` and use `layers.groups(...)` on colliders and `layers.query([...])` in filters. Probe `inspectPhysicsCapabilities(world).sceneQueries`. |
@@ -66,16 +65,14 @@ workload and settling. Read the [owning contract](../../packages/physics/README.
 | `PhysicsWorld.teleportDeformable(entity, 'keep' \| 'reset')` | physics | Method | Call with a `Transform` write that is a teleport: `keep` carries shape and velocity, `reset` returns to rest. Jumps over 3 m or 60 degrees are carried automatically; ordinary motion drags the cloth by its pins. A cape is a child entity of its character with a pinned collar. |
 | `PhysicsDebugLines` | physics | Resource | `{ enabled: true }` overlays colliders, joints and deformables; first step when physics looks wrong. `getDeformableStatus(entity)` / `getDeformableErrors()` say why a `Deformable` is not simulated. |
 | `PhysicsWorld` | physics | 3D resource interface | Backend implements `step()` / `ensureBody` / `moveAndSlide` / `writebackDynamicBodies()` (awake dynamic bodies only; unchanged poses are not rewritten). Rapier 0.36.1 optionally exposes ECS deformable interaction (`*Deformable*`; probe `inspectPhysicsCapabilities(...).deformable`) and direct SoftBody constructors (`inspectPhysicsCapabilities(...).softBody`). |
-| `PhysicsWorld2D` | physics | 2D resource interface | Equivalent 2D interface; `moveAndSlide` accepts and returns `Vec2`. `castShape` / `overlapShape` take `[x, y]` and an angle with the 3D `QueryFilter` (ground probes, pickups, wall checks). `Joint` components work in 2D (anchors and slider axis in the XY plane; `getJointStatus` / `getJointErrors`). |
-| `mergeGridRectangles(columns, rows, solid)` | physics | Function | Tile grid to few rectangles: spawn one static box per rectangle instead of one collider per tile. |
+| `mergeGridRectangles(columns, rows, solid)` | physics | Function | Grid to few rectangles: spawn one static box per rectangle instead of one collider per cell. |
 | `RigidBodyTypeValue` / `ColliderShapeValue` | physics | Enum constants and `*FromF32` narrowing helpers | Type-safe component enum values. |
 | `createRapier3DPhysicsWorld` | rapier3d | `async fn` | Construct a 3D PhysicsWorld manually; also used internally by `createApp`. |
-| `createRapier2DPhysicsWorld` | rapier2d | `async fn` | Construct a 2D PhysicsWorld manually. |
 | `PhysicsErrorCode` | physics (types SSOT) | Closed union; read members from source | Structured failure codes. |
 
 ### Collider transform projection
 
-Physics consumes resolved world TRS, so child colliders follow parent translation, rotation, and scale. Cuboid half-extents use absolute per-axis scale. Spheres conservatively use the largest absolute scale. Capsules scale half-height along Y and cross-section by max(X,Z) in 3D or X in 2D. Negative scale uses its magnitude, without mirrored collision shapes. 2D projects only Z rotation into Rapier's scalar angle.
+Physics consumes resolved world TRS, so child colliders follow parent translation, rotation, and scale. Cuboid half-extents use absolute per-axis scale. Spheres conservatively use the largest absolute scale. Capsules scale half-height along Y and cross-section by max(X,Z). Negative scale uses its magnitude, without mirrored collision shapes.
 
 Use render `Visibility` to hide a mesh while keeping collision. When replacing a
 starter prop, remove its scene entry with its body and collider. Rapier 3D
@@ -88,7 +85,7 @@ and resolved scale, including the parent chain. See [Transform Pose Projection](
 
 ## Kinematic characters: moveAndSlide
 
-Character movement is explicitly driven once per fixed tick with `PhysicsWorld.moveAndSlide(entity, desiredDelta)`, using `Vec3` in 3D and `Vec2` in 2D. Attach kinematic `RigidBody`, `Collider`, and `CharacterController`; combine input, gravity, and jump into `desiredDelta` inside a `FixedUpdate` system ordered `after: [PhysicsSync]` and `before: [PhysicsSimulation]`. The method resolves collisions, slopes, autostep, and ground snapping; writes resolved position to `Transform` and contacts to `CharacterController.grounded`; returns actual displacement. There are no options or `dt` argument because displacement already includes time. Parameters are reread from components every frame. See `addCharacterControllerSystem` in [`physics-basics.ts`](../../packages/engine/examples/physics-basics.ts).
+Character movement is explicitly driven once per fixed tick with `PhysicsWorld.moveAndSlide(entity, desiredDelta)`, using a branded `Vec3`. Attach kinematic `RigidBody`, `Collider`, and `CharacterController`; combine input, gravity, and jump into `desiredDelta` inside a `FixedUpdate` system ordered `after: [PhysicsSync]` and `before: [PhysicsSimulation]`. The method resolves collisions, slopes, autostep, and ground snapping; writes resolved position to `Transform` and contacts to `CharacterController.grounded`; returns actual displacement. There are no options or `dt` argument because displacement already includes time. Parameters are reread from components every frame. See [`physics-basics.ts`](../../packages/engine/examples/physics-basics.ts).
 
 > [!CAUTION]
 > Common pitfalls: compare boolean `grounded` with `=== true` (`!== 0` is always true). A capsule's total height is `2 * (halfHeight + radius)` (not `2 * halfHeight`), and KCC adds `offset` clearance; spawn capsules at rest height (`groundTop + radius + halfHeight + offset`) so they do not embed in the floor. To resize a character collider at runtime (e.g. crouch), update `Collider.halfHeight` via `world.set` and call `pw.synchronizeCharacter(entity, { position, grounded })` to commit the resized capsule before the next `moveAndSlide`. Check trajectory Y for continuous-slope snapping rather than relying on `computedGrounded()`. Guard asynchronous initialization with `if (!pw.hasBody(entity)) return;`, not by catching `body-not-found`. `physicsSyncBackend` skips kinematic mirroring for CharacterController archetypes to avoid double writes.
@@ -129,7 +126,6 @@ flowchart TD
 - **Components attached but no movement**: check `Transform` (writeback target) and `createApp(canvas, { plugins: [physics3d] })` (tick installation). All three components are required.
 - **No physics in initial frames**: asynchronous WASM loading leaves PhysicsWorld temporarily unavailable; systems return early by design.
 - **Large host deltas**: let World feed physics: it clamps `Time.delta` to `maxDeltaSeconds`, runs at most `maxStepsPerUpdate` fixed steps, and records dropped whole steps without later catch-up. The `physicsStepSimulation` guard for `dt <= 0` / `> 0.1s` is backend defense, not host-frame recovery.
-- **2D/3D mismatch**: `'rapier-2d'` uses `PhysicsWorld2D`; `'rapier-3d'` uses `PhysicsWorld`. Schemas are shared but coordinate dimensions differ.
 
 ## Managed joints and skeletal motion
 
@@ -144,7 +140,7 @@ flowchart TD
 
 ## Retiring stopped dynamic bodies
 
-When many settled dynamic bodies no longer need active simulation, remove their `RigidBody` and `Collider` before `physicsSyncBackend` and publish their occupancy on a static body through `prepareDerivedShapeCandidate` / `admitDerivedShapeCandidate` (same `sourceKey`, strictly increasing `revision`). See Compact voxel shapes in [`packages/physics/README.md`](../../packages/physics/README.md).
+When many settled dynamic bodies no longer need active simulation, remove their `RigidBody` and `Collider` before `physicsSyncBackend` and publish their combined static collision geometry on an existing static body through `prepareDerivedShapeCandidate` / `admitDerivedShapeCandidate` (same `sourceKey`, strictly increasing `revision`). Keep `ccdEnabled: false` on piled or bulk debris (reserve CCD for fast projectiles) so stacked fragments do not form large continuously-awake swept-TOI islands. See [Derived shape candidates (3D)](../../packages/physics/README.md#derived-shape-candidates-3d).
 
 ## Further reading
 
@@ -164,7 +160,7 @@ its `expected`, `hint`, and `detail`.
 
 Use `Collider.mesh` with a cooked MeshAsset and `ColliderShapeValue.convexHull`
 or `.trimesh` in Rapier 3D. Convex hulls allow dynamic bodies; triangle meshes
-allow static/kinematic bodies. Rapier 2D rejects these shapes and cylinder/cone.
+allow static/kinematic bodies.
 Opt into glTF/FBX `importSettings.meshCollision: true`, or call Geometry's
 `buildMeshCollision` for Scriptable Packs. Source/scale changes rebuild native
 shapes; stable ticks and pose-only motion reuse them. Runtime vertex edits

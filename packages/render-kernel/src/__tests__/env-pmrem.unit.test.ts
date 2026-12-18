@@ -1,3 +1,8 @@
+import {
+  PMREM_CUBE_UV_MIN_WIDTH_UNIT,
+  PMREM_DEFAULT_FACES_PER_STEP,
+  pmremCubeUvExtent,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   buildKernel4BglCustomSurfaceWgsl,
@@ -7,11 +12,6 @@ import {
   prefilterEnvironmentCubemapRgba16f,
   WGSL_KERNEL_4BGL_PBR,
 } from '../index.js';
-import {
-  PMREM_CUBE_UV_MIN_WIDTH_UNIT,
-  PMREM_DEFAULT_FACES_PER_STEP,
-  pmremCubeUvExtent,
-} from '../pipeline/env-pmrem.js';
 
 function makeSolidCubemapU16(
   faceSize: number,

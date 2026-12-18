@@ -1,14 +1,15 @@
+// Zero-copy attribute/index view over MeshAsset payloads with WeakMap memoization per MeshAsset.
 import {
   deriveVertexLayoutProjection,
   type ReadonlyMeshAttributeWindow,
   type VertexLayoutProjection,
 } from '@forgeax/engine-geometry';
-import type { WaterDependencySnapshot } from './contracts.js';
+import { asRecord, gpuFinite, safeInt } from './validation-schema.js';
 
 export interface WaterDependencyMeshView {
   readonly position: ReadonlyMeshAttributeWindow;
   readonly color?: ReadonlyMeshAttributeWindow;
-  readonly indices: readonly number[];
+  readonly indices: ArrayLike<number>;
   readonly submeshes: readonly Readonly<{
     topology: string;
     indexOffset: number;
@@ -16,13 +17,15 @@ export interface WaterDependencyMeshView {
   }>[];
 }
 
-function frozenNumbers(value: unknown): value is readonly number[] {
-  return (
-    Array.isArray(value) && Object.isFrozen(value) && value.every((v) => typeof v === 'number')
-  );
+export interface WaterMeshArrayKinds {
+  readonly vertices?: 'float32' | 'uint16' | 'uint32';
+  readonly indices?: 'float32' | 'uint16' | 'uint32';
+  readonly attributes?: Readonly<Record<string, 'float32' | 'uint16' | 'uint32'>>;
 }
 
-interface DependencyMeshRecord {
+type ArrayScalarKind = 'float32' | 'uint16' | 'uint32';
+
+interface CandidateMeshRecord {
   readonly attributeStorage?: 'interleaved';
   readonly vertices?: unknown;
   readonly attributes: Record<string, unknown>;
@@ -30,148 +33,168 @@ interface DependencyMeshRecord {
   readonly submeshes: readonly unknown[];
 }
 
-function dependencyMeshRecord(value: unknown): DependencyMeshRecord | undefined {
-  if (!value || typeof value !== 'object' || !Object.isFrozen(value)) return undefined;
-  const mesh = value as {
-    kind?: unknown;
-    attributeStorage?: unknown;
-    vertices?: unknown;
-    attributes?: Record<string, unknown>;
-    indices?: unknown;
-    submeshes?: unknown;
-  };
-  if (
-    mesh.kind !== 'mesh' ||
-    !mesh.attributes ||
-    typeof mesh.attributes !== 'object' ||
-    !Object.isFrozen(mesh.attributes) ||
-    !Array.isArray(mesh.submeshes) ||
-    !Object.isFrozen(mesh.submeshes) ||
-    (mesh.attributeStorage !== undefined && mesh.attributeStorage !== 'interleaved')
-  )
-    return undefined;
-  return mesh as DependencyMeshRecord;
+const DEPENDENCY_MESH_VIEW_CACHE = new WeakMap<object, WaterDependencyMeshView | null>();
+const isSafeInteger = safeInt();
+
+const isFrozenNumberArray = (value: unknown): value is readonly number[] =>
+  Array.isArray(value) && Object.isFrozen(value) && value.every((item) => typeof item === 'number');
+
+function resolveArrayKind(value: unknown, fallback?: ArrayScalarKind): ArrayScalarKind | undefined {
+  if (value instanceof Float32Array) return 'float32';
+  if (value instanceof Uint16Array) return 'uint16';
+  if (value instanceof Uint32Array) return 'uint32';
+  return isFrozenNumberArray(value) ? fallback : undefined;
 }
 
-function validInterleavedStorage(
-  mesh: DependencyMeshRecord,
+const asFloat32Backing = (
+  value: unknown,
+  fallback?: ArrayScalarKind,
+): ArrayLike<number> | undefined =>
+  value instanceof Float32Array
+    ? value
+    : fallback === 'float32' && isFrozenNumberArray(value)
+      ? value
+      : undefined;
+
+function hasValidInterleavedStorage(
+  mesh: CandidateMeshRecord,
   layout: VertexLayoutProjection,
-  kinds: WaterDependencySnapshot['payloadArrayKinds'],
+  kinds?: WaterMeshArrayKinds,
 ): boolean {
   if (mesh.attributeStorage !== 'interleaved') return true;
-  return !(
-    !frozenNumbers(mesh.vertices) ||
-    kinds?.vertices !== 'float32' ||
-    layout.arrayStride === 0 ||
-    (mesh.vertices.length * 4) % layout.arrayStride !== 0 ||
-    layout.attributes.some((entry) => {
-      const declaration = mesh.attributes?.[entry.key];
-      const kind =
-        entry.format === 'uint32' ? 'uint32' : entry.format === 'uint16x4' ? 'uint16' : 'float32';
-      return (
-        !frozenNumbers(declaration) ||
-        declaration.length !== 0 ||
-        kinds?.attributes?.[entry.key] !== kind
-      );
-    })
-  );
+  const vertices = asFloat32Backing(mesh.vertices, kinds?.vertices);
+  if (!vertices || layout.arrayStride === 0 || (vertices.length * 4) % layout.arrayStride !== 0) {
+    return false;
+  }
+  return layout.attributes.every((entry) => {
+    const declaration = mesh.attributes[entry.key];
+    const expectedKind: ArrayScalarKind =
+      entry.format === 'uint32' ? 'uint32' : entry.format === 'uint16x4' ? 'uint16' : 'float32';
+    return (
+      resolveArrayKind(declaration, kinds?.attributes?.[entry.key]) === expectedKind &&
+      (declaration as ArrayLike<number>).length === 0
+    );
+  });
 }
 
-function attributeWindow(
-  mesh: DependencyMeshRecord,
+function extractFloatAttributeWindow(
+  mesh: CandidateMeshRecord,
   layout: VertexLayoutProjection,
-  kinds: WaterDependencySnapshot['payloadArrayKinds'],
-  key: 'position' | 'color',
+  attributeKey: 'position' | 'color',
+  kinds?: WaterMeshArrayKinds,
 ): ReadonlyMeshAttributeWindow | undefined {
   const interleaved = mesh.attributeStorage === 'interleaved';
-  const entry = layout.attributes.find((row) => row.key === key);
-  if (!entry || kinds?.attributes?.[key] !== 'float32') return undefined;
-  const data = interleaved ? mesh.vertices : mesh.attributes?.[key];
-  if (!frozenNumbers(data)) return undefined;
-  const components = entry.byteLength / 4;
+  const layoutEntry = layout.attributes.find((attr) => attr.key === attributeKey);
+  const attrKind = kinds?.attributes?.[attributeKey];
+  if (!layoutEntry || resolveArrayKind(mesh.attributes[attributeKey], attrKind) !== 'float32') {
+    return undefined;
+  }
+  const backing = interleaved
+    ? asFloat32Backing(mesh.vertices, kinds?.vertices)
+    : asFloat32Backing(mesh.attributes[attributeKey], attrKind);
+  if (!backing) return undefined;
+  const components = layoutEntry.byteLength / 4;
   const stride = interleaved ? layout.arrayStride / 4 : components;
-  const count = data.length / stride;
-  const offset = interleaved ? entry.offset / 4 : 0;
+  const count = backing.length / stride;
+  const offset = interleaved ? layoutEntry.offset / 4 : 0;
   if (!Number.isSafeInteger(count) || count === 0) return undefined;
-  for (let vertex = 0; vertex < count; vertex++)
-    for (let component = 0; component < components; component++) {
-      const v = data[offset + vertex * stride + component];
-      if (v === undefined || !Number.isFinite(v) || !Number.isFinite(Math.fround(v)))
-        return undefined;
+  for (let vertex = 0; vertex < count; vertex++) {
+    const base = offset + vertex * stride;
+    for (let channel = 0; channel < components; channel++) {
+      if (!gpuFinite(backing[base + channel])) return undefined;
     }
-  return Object.freeze({ data, offset, stride, components, count });
+  }
+  return Object.freeze({ data: backing, offset, stride, components, count });
 }
 
-function validIndices(
-  indices: unknown,
-  kinds: WaterDependencySnapshot['payloadArrayKinds'],
+function validateMeshIndices(
+  rawIndices: unknown,
   vertexCount: number,
-): indices is readonly number[] {
-  const maximumIndex =
-    kinds?.indices === 'uint16' ? 0xffff : kinds?.indices === 'uint32' ? 0xffffffff : -1;
-  return (
-    frozenNumbers(indices) &&
-    indices.length > 0 &&
-    maximumIndex >= 0 &&
-    indices.every((i) => Number.isSafeInteger(i) && i >= 0 && i <= maximumIndex && i < vertexCount)
-  );
+  kinds?: WaterMeshArrayKinds,
+): ArrayLike<number> | undefined {
+  const kind = resolveArrayKind(rawIndices, kinds?.indices);
+  const maxIndex = kind === 'uint16' ? 0xffff : kind === 'uint32' ? 0xffffffff : -1;
+  if (maxIndex < 0) return undefined;
+  const indices = rawIndices as ArrayLike<number>;
+  if (indices.length === 0) return undefined;
+  const maxValid = Math.min(maxIndex, vertexCount - 1);
+  for (let i = 0; i < indices.length; i++) {
+    const index = indices[i];
+    if (!isSafeInteger(index) || (index as number) > maxValid) return undefined;
+  }
+  return indices;
 }
 
-type DependencySubmesh = WaterDependencyMeshView['submeshes'][number];
-
-function validSubmeshRange(value: unknown, indexCount: number): value is DependencySubmesh {
-  if (!value || typeof value !== 'object' || !Object.isFrozen(value)) return false;
-  const row = value as { topology?: unknown; indexOffset?: unknown; indexCount?: unknown };
-  if (
-    typeof row.topology !== 'string' ||
-    typeof row.indexOffset !== 'number' ||
-    typeof row.indexCount !== 'number' ||
-    !Number.isSafeInteger(row.indexOffset) ||
-    !Number.isSafeInteger(row.indexCount) ||
-    row.indexOffset < 0 ||
-    row.indexCount < 0 ||
-    row.indexOffset + row.indexCount > indexCount
-  )
-    return false;
-  return row.topology !== 'triangle-list' || row.indexCount % 3 === 0;
-}
-
-function validTriangleSubmeshes(
+function validateTriangleSubmeshes(
   submeshes: readonly unknown[],
   indexCount: number,
 ): submeshes is WaterDependencyMeshView['submeshes'] {
   let hasTriangles = false;
-  for (const row of submeshes) {
-    if (!validSubmeshRange(row, indexCount)) return false;
-    if (row.topology === 'triangle-list') hasTriangles ||= row.indexCount > 0;
+  for (const entry of submeshes) {
+    const submesh = asRecord(entry);
+    if (
+      !submesh ||
+      typeof submesh.topology !== 'string' ||
+      !isSafeInteger(submesh.indexOffset) ||
+      !isSafeInteger(submesh.indexCount) ||
+      submesh.indexOffset + submesh.indexCount > indexCount
+    ) {
+      return false;
+    }
+    if (submesh.topology === 'triangle-list') {
+      if (submesh.indexCount % 3 !== 0) return false;
+      hasTriangles ||= submesh.indexCount > 0;
+    }
   }
   return hasTriangles;
 }
 
-/** Reads the immutable dependency backing directly, using Geometry's canonical layout.
- * Packed integer lanes are never interpreted as finite float attributes. */
-export function waterDependencyMeshView(
+function buildUnmemoizedMeshView(
   value: unknown,
-  kinds: WaterDependencySnapshot['payloadArrayKinds'],
+  kinds?: WaterMeshArrayKinds,
 ): WaterDependencyMeshView | undefined {
-  const mesh = dependencyMeshRecord(value);
-  if (!mesh) return undefined;
-  const layout = deriveVertexLayoutProjection(mesh.attributes);
-  if (!validInterleavedStorage(mesh, layout, kinds)) return undefined;
-  const position = attributeWindow(mesh, layout, kinds, 'position');
-  const color = attributeWindow(mesh, layout, kinds, 'color');
+  const record = asRecord(value);
+  if (
+    record?.kind !== 'mesh' ||
+    !asRecord(record.attributes) ||
+    !Array.isArray(record.submeshes) ||
+    (record.attributeStorage !== undefined && record.attributeStorage !== 'interleaved')
+  ) {
+    return undefined;
+  }
+  const mesh = record as CandidateMeshRecord;
+  const layout = deriveVertexLayoutProjection(
+    mesh.attributes as Parameters<typeof deriveVertexLayoutProjection>[0],
+  );
+  if (!hasValidInterleavedStorage(mesh, layout, kinds)) return undefined;
+  const position = extractFloatAttributeWindow(mesh, layout, 'position', kinds);
+  const color = extractFloatAttributeWindow(mesh, layout, 'color', kinds);
   if (
     !position ||
     (mesh.attributes.color !== undefined && (!color || color.count !== position.count))
-  )
+  ) {
     return undefined;
-  const indices = mesh.indices;
-  if (!validIndices(indices, kinds, position.count)) return undefined;
-  if (!validTriangleSubmeshes(mesh.submeshes, indices.length)) return undefined;
+  }
+  const indices = validateMeshIndices(mesh.indices, position.count, kinds);
+  if (!indices || !validateTriangleSubmeshes(mesh.submeshes, indices.length)) return undefined;
   return Object.freeze({
     position,
     ...(color ? { color } : {}),
     indices,
     submeshes: mesh.submeshes,
   });
+}
+
+/** Zero-copy view over native MeshAsset TypedArrays, memoized per MeshAsset object via WeakMap. */
+export function waterDependencyMeshView(
+  value: unknown,
+  kinds?: WaterMeshArrayKinds,
+): WaterDependencyMeshView | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  if (kinds !== undefined) return buildUnmemoizedMeshView(value, kinds);
+  const cached = DEPENDENCY_MESH_VIEW_CACHE.get(value);
+  if (cached !== undefined) return cached ?? undefined;
+  const computed = buildUnmemoizedMeshView(value);
+  DEPENDENCY_MESH_VIEW_CACHE.set(value, computed ?? null);
+  return computed;
 }

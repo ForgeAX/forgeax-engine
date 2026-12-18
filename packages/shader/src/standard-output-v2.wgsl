@@ -73,7 +73,11 @@ fn sampleBloom(uv: vec2<f32>) -> vec3<f32> {
 fn gradeScene(scene: vec3<f32>, bloom: vec3<f32>) -> vec3<f32> {
   // Working Rec.709 can be negative for valid wide-gamut colors. Bound
   // binary16 magnitude here; the selected output gamut owns the LDR clamp.
-  let exposed = clamp(scene + bloom, vec3<f32>(-65504.0), vec3<f32>(65504.0)) * max(candidate.x, 0.0);
+  // Multiply by `candidate.x * oneOverPreExposure` so `SceneColor = L * P_N` cancels `P_N` algebraically.
+  let oneOverPreExposure = select(1.0, output.exposureTone.x, output.exposureTone.x > 0.0);
+  let exposed =
+    clamp(scene + bloom, vec3<f32>(-65504.0), vec3<f32>(65504.0)) *
+    (max(candidate.x, 0.0) * oneOverPreExposure);
   let balanced = vec3<f32>(
     dot(output.whiteBalanceR.xyz, exposed),
     dot(output.whiteBalanceG.xyz, exposed),

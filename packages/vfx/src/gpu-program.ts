@@ -49,7 +49,6 @@ export interface VfxGpuRendererReflection
   readonly sorting?: ParticleRendererSortingV3;
   readonly stripKey?: 'alive-index';
   readonly historyLength?: number;
-  readonly endpointField?: 'velocity';
   readonly lighting?: 'unlit' | 'standard';
   readonly castShadows: boolean;
   readonly receiveShadows: boolean;

@@ -45,7 +45,20 @@ try {
   try {
     assert.equal(client.getServerVersion().name, 'forgeax-tools');
     const listed = await client.listTools();
-    assert.equal(listed.tools.length, 6);
+    assert.equal(listed.tools.length, 8);
+    assert.deepEqual(
+      listed.tools.map((tool) => tool.name).sort(),
+      [
+        'forgeax_asset_inspect',
+        'forgeax_engine_asset_inspect',
+        'forgeax_engine_entity_inspect',
+        'forgeax_engine_history_compare',
+        'forgeax_engine_history_evidence_resolve',
+        'forgeax_engine_scene_tree_get',
+        'forgeax_view_status',
+        'forgeax_view_workspace_pack_reveal',
+      ],
+    );
     const status = (await client.callTool({ name: 'forgeax_view_status', arguments: {} })).structuredContent;
     assert.equal(status?.error?.code, 'backend-not-ready');
   } finally {
@@ -120,7 +133,7 @@ try {
        const compiled=(await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'))).default;
        if(compiled.load('entry.mjs').value!==42)throw new Error('Packaged program did not execute');`], {cwd:temp,stdio:'pipe'});
   } finally { await appClient.close(); }
-  console.log(JSON.stringify({ toolServerTools: 6, appServerTools: 7, marketplaceName: generated.marketplaceName }));
+  console.log(JSON.stringify({ toolServerTools: 8, appServerTools: 8, marketplaceName: generated.marketplaceName }));
 } finally {
   await rm(temp, { recursive: true, force: true });
 }

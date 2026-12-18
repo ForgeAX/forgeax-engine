@@ -45,6 +45,7 @@ import type {
   KernelGraphRasterPassDesc,
   KernelGraphReadbackPassDesc,
   KernelGraphResourceInfo,
+  KernelGraphSurfaceCachePreparePassDesc,
   KernelGraphTextureHandle,
   KernelGraphTextureRef,
 } from './types.js';
@@ -103,6 +104,11 @@ export type CompiledGraphPassEntry<Frame> =
       readonly kind: 'native-ui';
       readonly name: string;
       readonly desc: KernelGraphNativeUiPassDesc;
+    }
+  | {
+      readonly kind: 'surface-cache-prepare';
+      readonly name: string;
+      readonly desc: KernelGraphSurfaceCachePreparePassDesc<Frame>;
     }
   | {
       readonly kind: 'copy-buffer';
@@ -344,6 +350,15 @@ class ReusableFrameResources implements KernelGraphFrameResources {
   }
   bindSceneRtTriangles(builder: BindingSetBuilder, slot: number): void {
     builder.bindSceneRtTriangles(slot);
+  }
+  bindSceneRtTexTable(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneRtTexTable(slot);
+  }
+  bindSceneLights(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneLights(slot);
+  }
+  bindSceneLightTree(builder: BindingSetBuilder, slot: number): void {
+    builder.bindSceneLightTree(slot);
   }
 }
 
@@ -620,6 +635,26 @@ export class CompiledKernelGraph<Frame> {
     }
   }
 
+  private emitSurfaceCachePreparePass(
+    name: string,
+    desc: KernelGraphSurfaceCachePreparePassDesc<Frame>,
+    recorder: FrameRecorder,
+    frame: Frame,
+  ): void {
+    if (desc.when !== undefined && !desc.when(frame)) return;
+    const scParams = desc.getParams(frame);
+    if (scParams === undefined) return;
+    this.executedPassNames.push(name);
+    recorder.prepareSurfaceCache(
+      scParams.atlasSize,
+      scParams.defaultCardShaderId,
+      scParams.cameraPos,
+      scParams.cachedPreExposure ?? 1,
+      scParams.maxCapturesPerFrame ?? 300,
+      scParams.customQueues,
+    );
+  }
+
   private emitPass(
     entry: CompiledGraphPassEntry<Frame>,
     passIndex: number,
@@ -650,6 +685,9 @@ export class CompiledKernelGraph<Frame> {
               : undefined,
           );
         }
+        break;
+      case 'surface-cache-prepare':
+        this.emitSurfaceCachePreparePass(entry.name, entry.desc, recorder, frame);
         break;
       case 'copy-buffer':
         if (this.emitCopyBufferPass(entry.desc, recorder, frame)) {

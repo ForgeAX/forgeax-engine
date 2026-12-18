@@ -3,71 +3,318 @@ use anyrender::{
     filters::{Filter, FilterEffect},
 };
 use blitz_dom::{BaseDocument, NodeId, node::TextBrush, util::ToColorColor};
-use kurbo::{Affine, BezPath, Cap, Circle, Rect, Stroke};
+use kurbo::{Affine, BezPath, Cap, Circle, Insets, Rect, Stroke, Vec2};
 use parley::{Affinity, Cursor, Layout, Line, PositionedLayoutItem, Selection};
 use peniko::{Fill, Mix, StyleRef};
 use std::collections::HashMap;
 use std::sync::Arc;
 use style::properties::generated::longhands::text_decoration_style::computed_value::T as TextDecorationStyle;
 use style::values::computed::{
-    Length, LengthPercentage, TextDecorationLength, TextDecorationLine, TextUnderlinePosition,
+    BorderCornerRadius, CSSPixelLength, Length, LengthPercentage, TextDecorationLength,
+    TextDecorationLine, TextUnderlinePosition,
 };
 use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
 use style::values::specified::svg::PaintOrder;
 
 use crate::color::{Color, ToColorColor as _};
+use crate::kurbo_css::{CssBox, Edge, NonUniformRoundedRectRadii};
 use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
 
-/// Draw the backgrounds of inline elements (e.g. `<span style="background: ...">`).
+struct InlineBoxFragment {
+    line_idx: usize,
+    node_id: NodeId,
+    depth: usize,
+    min_x: f64,
+    max_x: f64,
+    own_font_y: Option<(f64, f64)>,
+    first_font_y: (f64, f64),
+}
+
+/// Draw backgrounds and borders of non-atomic inline elements (e.g. `<mark>`,
+/// `<span style="background: ...; padding: ...; border: ...; border-radius: ...">`).
 ///
-/// Each glyph run carries the node id of the innermost inline element it belongs to
-/// (via its brush). We look up that node's `background-color` and, if non-transparent,
-/// fill a rectangle covering the run's advance and its font's ascent/descent so that the
-/// background sits behind the text.
+/// Follows CSS 2.1 §10.6.1 & CSS Backgrounds and Borders Level 3 §3.5
+/// (`box-decoration-break: slice`):
+/// - Ancestor inline elements paint before their inline descendants (outer to inner).
+/// - Consecutive runs of the same inline element on a line are merged into a single
+///   line fragment so translucent backgrounds do not double-blend and `border-radius`
+///   applies cleanly to the fragment rather than individual glyph runs.
+/// - Vertical padding and border expand symmetrically on every fragment; horizontal
+///   start padding/border/radii apply on the element's first line fragment and
+///   horizontal end padding/border/radii apply on its last line fragment.
 ///
-/// The inline root's own background is painted separately (as a normal block box), so
-/// runs belonging to the root are skipped to avoid drawing it twice.
+/// The inline root's own box is painted separately as a normal block box and skipped here.
 pub(crate) fn draw_inline_backgrounds<'a>(
     scene: &mut impl PaintScene,
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
     doc: &BaseDocument,
     transform: Affine,
+    layout_scale: f64,
     inline_root_id: NodeId,
 ) {
-    for line in lines {
+    let cb_width = doc
+        .get_node(inline_root_id)
+        .map_or(0.0, |n| n.final_layout().content_box_width());
+    let cb_width_len = CSSPixelLength::new(cb_width);
+
+    let mut fragments: Vec<InlineBoxFragment> = Vec::new();
+    let mut line_spans: HashMap<NodeId, (usize, usize)> = HashMap::new();
+    let mut path_scratch: Vec<NodeId> = Vec::new();
+
+    for (line_idx, line) in lines.enumerate() {
+        let line_frag_start = fragments.len();
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
 
-            let node_id = glyph_run.style().brush.id;
-            if node_id == inline_root_id {
+            let run_node_id = glyph_run.style().brush.id;
+            if run_node_id == inline_root_id {
                 continue;
             }
 
-            let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
-                continue;
-            };
-
-            let current_color = styles.clone_color();
-            let bg_color = styles
-                .get_background()
-                .background_color
-                .resolve_to_absolute(&current_color)
-                .as_srgb_color();
-            if bg_color == Color::TRANSPARENT {
+            path_scratch.clear();
+            let mut walk_id = Some(run_node_id);
+            while let Some(node_id) = walk_id {
+                if node_id == inline_root_id {
+                    break;
+                }
+                let Some(node) = doc.get_node(node_id) else {
+                    break;
+                };
+                if node.is_non_atomic_inline() {
+                    path_scratch.push(node_id);
+                } else if !node.is_text_node()
+                    && !node
+                        .primary_styles()
+                        .is_some_and(|s| s.clone_display().is_contents())
+                {
+                    // Stop at any block / atomic box boundary outside the inline
+                    // formatting context (e.g. when `inline_root_id` is an
+                    // anonymous block wrapping inline children of a styled block).
+                    break;
+                }
+                walk_id = node.layout_parent.get().or(node.parent);
+            }
+            if path_scratch.is_empty() {
                 continue;
             }
+            path_scratch.reverse();
 
             let metrics = glyph_run.run().font_metrics();
-            let x = glyph_run.offset() as f64;
-            let w = glyph_run.advance() as f64;
+            let x0 = glyph_run.offset() as f64;
+            let x1 = x0 + glyph_run.advance() as f64;
             let baseline = glyph_run.baseline() as f64;
-            let y0 = baseline - metrics.ascent as f64;
-            let y1 = baseline + metrics.descent as f64;
-            let rect = Rect::new(x, y0, x + w, y1);
+            let font_y = (baseline - metrics.ascent as f64, baseline + metrics.descent as f64);
 
-            scene.fill(Fill::NonZero, transform, bg_color, None, &rect);
+            for (depth, &node_id) in path_scratch.iter().enumerate() {
+                let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles())
+                else {
+                    continue;
+                };
+                if styles.clone_display().is_contents() {
+                    continue;
+                }
+
+                let current_color = styles.clone_color();
+                let bg_alpha = styles
+                    .get_background()
+                    .background_color
+                    .resolve_to_absolute(&current_color)
+                    .as_srgb_color()
+                    .components[3];
+                let border = styles.get_border();
+                let has_border = (!border.border_top_style.none_or_hidden()
+                    && border.border_top_width.0.to_f64_px() > 0.0)
+                    || (!border.border_right_style.none_or_hidden()
+                        && border.border_right_width.0.to_f64_px() > 0.0)
+                    || (!border.border_bottom_style.none_or_hidden()
+                        && border.border_bottom_width.0.to_f64_px() > 0.0)
+                    || (!border.border_left_style.none_or_hidden()
+                        && border.border_left_width.0.to_f64_px() > 0.0);
+                if bg_alpha <= 0.0 && !has_border {
+                    continue;
+                }
+
+                line_spans
+                    .entry(node_id)
+                    .and_modify(|(first, last)| {
+                        *first = (*first).min(line_idx);
+                        *last = (*last).max(line_idx);
+                    })
+                    .or_insert((line_idx, line_idx));
+
+                if let Some(frag) = fragments[line_frag_start..]
+                    .iter_mut()
+                    .find(|f| f.node_id == node_id)
+                {
+                    frag.min_x = frag.min_x.min(x0);
+                    frag.max_x = frag.max_x.max(x1);
+                    if node_id == run_node_id && frag.own_font_y.is_none() {
+                        frag.own_font_y = Some(font_y);
+                    }
+                } else {
+                    fragments.push(InlineBoxFragment {
+                        line_idx,
+                        node_id,
+                        depth,
+                        min_x: x0,
+                        max_x: x1,
+                        own_font_y: (node_id == run_node_id).then_some(font_y),
+                        first_font_y: font_y,
+                    });
+                }
+            }
+        }
+    }
+
+    if fragments.is_empty() {
+        return;
+    }
+
+    // Paint outer inline ancestors before inner inline descendants (CSS 2.1 Appendix E).
+    fragments.sort_by_key(|f| (f.depth, f.line_idx));
+
+    for frag in &fragments {
+        let Some(styles) = doc
+            .get_node(frag.node_id)
+            .and_then(|node| node.primary_styles())
+        else {
+            continue;
+        };
+        let &(first_line, last_line) = line_spans
+            .get(&frag.node_id)
+            .unwrap_or(&(frag.line_idx, frag.line_idx));
+        let is_first = frag.line_idx == first_line;
+        let is_last = frag.line_idx == last_line;
+
+        let padding = styles.get_padding();
+        let pad_top = padding.padding_top.0.resolve(cb_width_len).px() as f64 * layout_scale;
+        let pad_bottom = padding.padding_bottom.0.resolve(cb_width_len).px() as f64 * layout_scale;
+        let pad_left = if is_first {
+            padding.padding_left.0.resolve(cb_width_len).px() as f64 * layout_scale
+        } else {
+            0.0
+        };
+        let pad_right = if is_last {
+            padding.padding_right.0.resolve(cb_width_len).px() as f64 * layout_scale
+        } else {
+            0.0
+        };
+
+        let s_border = styles.get_border();
+        let bdr_top = if s_border.border_top_style.none_or_hidden() {
+            0.0
+        } else {
+            s_border.border_top_width.0.to_f64_px() * layout_scale
+        };
+        let bdr_bottom = if s_border.border_bottom_style.none_or_hidden() {
+            0.0
+        } else {
+            s_border.border_bottom_width.0.to_f64_px() * layout_scale
+        };
+        let bdr_left = if is_first && !s_border.border_left_style.none_or_hidden() {
+            s_border.border_left_width.0.to_f64_px() * layout_scale
+        } else {
+            0.0
+        };
+        let bdr_right = if is_last && !s_border.border_right_style.none_or_hidden() {
+            s_border.border_right_width.0.to_f64_px() * layout_scale
+        } else {
+            0.0
+        };
+
+        let (font_top, font_bottom) = frag.own_font_y.unwrap_or(frag.first_font_y);
+        let border_box = Rect::new(
+            frag.min_x - pad_left - bdr_left,
+            font_top - pad_top - bdr_top,
+            frag.max_x + pad_right + bdr_right,
+            font_bottom + pad_bottom + bdr_bottom,
+        );
+        if border_box.width() <= 0.0 || border_box.height() <= 0.0 {
+            continue;
+        }
+
+        let resolve_w = CSSPixelLength::new((border_box.width() / layout_scale) as f32);
+        let resolve_h = CSSPixelLength::new((border_box.height() / layout_scale) as f32);
+        let resolve_radii = |radius: &BorderCornerRadius| -> Vec2 {
+            Vec2 {
+                x: layout_scale * radius.0.width.0.resolve(resolve_w).px() as f64,
+                y: layout_scale * radius.0.height.0.resolve(resolve_h).px() as f64,
+            }
+        };
+        let border_radii = NonUniformRoundedRectRadii {
+            top_left: if is_first {
+                resolve_radii(&s_border.border_top_left_radius)
+            } else {
+                Vec2::ZERO
+            },
+            bottom_left: if is_first {
+                resolve_radii(&s_border.border_bottom_left_radius)
+            } else {
+                Vec2::ZERO
+            },
+            top_right: if is_last {
+                resolve_radii(&s_border.border_top_right_radius)
+            } else {
+                Vec2::ZERO
+            },
+            bottom_right: if is_last {
+                resolve_radii(&s_border.border_bottom_right_radius)
+            } else {
+                Vec2::ZERO
+            },
+        };
+
+        let css_box = CssBox::new(
+            border_box,
+            Insets::new(bdr_left, bdr_top, bdr_right, bdr_bottom),
+            Insets::new(pad_left, pad_top, pad_right, pad_bottom),
+            0.0,
+            border_radii,
+        );
+
+        let current_color = styles.clone_color();
+        let bg_color = styles
+            .get_background()
+            .background_color
+            .resolve_to_absolute(&current_color)
+            .as_srgb_color();
+        if bg_color.components[3] > 0.0 {
+            if css_box.has_border_radius() {
+                scene.fill(
+                    Fill::NonZero,
+                    transform,
+                    bg_color,
+                    None,
+                    &css_box.border_box_path(),
+                );
+            } else {
+                scene.fill(Fill::NonZero, transform, bg_color, None, &css_box.border_box);
+            }
+        }
+
+        let edges = [
+            (Edge::Top, bdr_top, &s_border.border_top_color),
+            (Edge::Right, bdr_right, &s_border.border_right_color),
+            (Edge::Bottom, bdr_bottom, &s_border.border_bottom_color),
+            (Edge::Left, bdr_left, &s_border.border_left_color),
+        ];
+        for (edge, width, color) in edges {
+            if width <= 0.0 {
+                continue;
+            }
+            let edge_color = color.resolve_to_absolute(&current_color).as_srgb_color();
+            if edge_color.components[3] <= 0.0 {
+                continue;
+            }
+            scene.fill(
+                Fill::NonZero,
+                transform,
+                edge_color,
+                None,
+                &css_box.border_edge_shape(edge),
+            );
         }
     }
 }
@@ -582,12 +829,31 @@ fn flush_line_decorations(
     }
 }
 
+/// Whether glyph outlines should undergo TrueType/auto grid-fitting during rasterization.
+///
+/// Unhinted outlines preserve true cap heights and optical overshoots matching Parley's
+/// unhinted layout metrics and modern HiDPI / game UI engines (CoreText, Skia, Flutter).
+/// Synthetic emboldening (`embolden != 0`) keeps pixel-space rasterization (`hint = true`)
+/// because `glifo 0.4` expands unhinted outlines in `upem` cache space rather than device pixels.
+#[inline]
+pub(crate) fn should_hint_glyphs(embolden: kurbo::Vec2) -> bool {
+    embolden != kurbo::Vec2::ZERO
+}
+
 fn glyph_embolden(font_size: f32, scale: f64, synthesize_bold: bool) -> kurbo::Vec2 {
     // Parley resolves real weight faces/axes first. Its synthesis request is
     // used only when the prepared font has no matching bold face.
     if synthesize_bold {
-        let radius = f64::from(font_size) * 0.025;
-        kurbo::Vec2::new(radius, radius)
+        // Match Skia's SkScalerContext::computeFakeBoldScale: total horizontal stroke
+        // expansion interpolates linearly from 1/24 (<= 9 CSS px) to 1/32 (>= 36 CSS px).
+        // `kurbo::expand_path` offsets each side by `amount`, so per-side radius is half
+        // of total expansion, with gentler vertical expansion to preserve cap height.
+        let css_size = (f64::from(font_size) / scale.max(1e-3)).clamp(9.0, 36.0);
+        let t = (css_size - 9.0) / (36.0 - 9.0);
+        let total_factor = (1.0 / 24.0) + ((1.0 / 32.0) - (1.0 / 24.0)) * t;
+        let rx = f64::from(font_size) * total_factor * 0.5;
+        let ry = rx * 0.5;
+        kurbo::Vec2::new(rx, ry)
     } else if FONT_EMBOLDEN_ENABLED {
         let fs = f64::from(font_size) / scale;
         kurbo::Vec2::new((0.015125 * fs).min(0.3), (0.0121 * fs).min(0.3))
@@ -602,12 +868,17 @@ pub(crate) fn stroke_text<'a>(
     doc: &BaseDocument,
     transform: Affine,
     scale: f64,
+    layout_scale: f64,
     inline_root_id: NodeId,
     context: &mut DrawTextContext,
 ) {
+    let layout_to_device = scale / layout_scale.max(1e-6);
+    let layout_to_device_f32 = layout_to_device as f32;
+
     // Shadows inherit with the run's computed style. Paint every shadow before
     // the foreground glyphs (including later runs/lines), with the first CSS
-    // shadow on top. Offsets/blur are CSS pixels; Parley's positions are scaled.
+    // shadow on top. Offsets/blur are CSS pixels; Parley's positions are in
+    // `layout_scale` units and scaled into device pixels via `layout_to_device`.
     let shadow_count = lines
         .clone()
         .flat_map(|line| line.items())
@@ -642,7 +913,7 @@ pub(crate) fn stroke_text<'a>(
                     .resolve_to_absolute(&styles.clone_color())
                     .as_color_color();
                 let run = glyph_run.run();
-                let font_size = run.font_size();
+                let font_size = run.font_size() * layout_to_device_f32;
                 let metrics = run.font_metrics();
                 let shadow_transform = transform
                     * Affine::translate((
@@ -655,10 +926,10 @@ pub(crate) fn stroke_text<'a>(
                     let filter = Filter::single(FilterEffect::blur(sigma as f32));
                     let outset = f64::from(font_size) + sigma * 3.0;
                     let clip = Rect::new(
-                        f64::from(glyph_run.offset()) - outset,
-                        f64::from(glyph_run.baseline() - metrics.ascent) - outset,
-                        f64::from(glyph_run.offset() + glyph_run.advance()) + outset,
-                        f64::from(glyph_run.baseline() + metrics.descent) + outset,
+                        f64::from(glyph_run.offset()) * layout_to_device - outset,
+                        f64::from(glyph_run.baseline() - metrics.ascent) * layout_to_device - outset,
+                        f64::from(glyph_run.offset() + glyph_run.advance()) * layout_to_device + outset,
+                        f64::from(glyph_run.baseline() + metrics.descent) * layout_to_device + outset,
                     );
                     scene.push_layer(
                         Fill::NonZero,
@@ -682,7 +953,7 @@ pub(crate) fn stroke_text<'a>(
                     scene.draw_glyphs(
                         run.font(),
                         font_size,
-                        !FONT_EMBOLDEN_ENABLED,
+                        should_hint_glyphs(embolden),
                         bytemuck::cast_slice(run.normalized_coords()),
                         embolden,
                         &stroke,
@@ -692,15 +963,15 @@ pub(crate) fn stroke_text<'a>(
                         glyph_xform,
                         glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
                             id: glyph.id as _,
-                            x: glyph.x,
-                            y: glyph.y,
+                            x: glyph.x * layout_to_device_f32,
+                            y: glyph.y * layout_to_device_f32,
                         }),
                     );
                 }
                 scene.draw_glyphs(
                     run.font(),
                     font_size,
-                    !FONT_EMBOLDEN_ENABLED,
+                    should_hint_glyphs(embolden),
                     bytemuck::cast_slice(run.normalized_coords()),
                     embolden,
                     Fill::NonZero,
@@ -710,8 +981,8 @@ pub(crate) fn stroke_text<'a>(
                     glyph_xform,
                     glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
                         id: glyph.id as _,
-                        x: glyph.x,
-                        y: glyph.y,
+                        x: glyph.x * layout_to_device_f32,
+                        y: glyph.y * layout_to_device_f32,
                     }),
                 );
                 if sigma > 0.0 {
@@ -748,7 +1019,7 @@ pub(crate) fn stroke_text<'a>(
             if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
                 let run = glyph_run.run();
                 let font = run.font();
-                let font_size = run.font_size();
+                let font_size = run.font_size() * layout_to_device_f32;
                 let metrics = run.font_metrics();
                 let style = glyph_run.style();
                 let synthesis = run.synthesis();
@@ -825,7 +1096,7 @@ pub(crate) fn stroke_text<'a>(
                     scene.draw_glyphs(
                         font,
                         font_size,
-                        !FONT_EMBOLDEN_ENABLED,
+                        should_hint_glyphs(embolden),
                         normalized_coords,
                         embolden,
                         paint_style,
@@ -835,8 +1106,8 @@ pub(crate) fn stroke_text<'a>(
                         glyph_xform,
                         glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
                             id: glyph.id as _,
-                            x: glyph.x,
-                            y: glyph.y,
+                            x: glyph.x * layout_to_device_f32,
+                            y: glyph.y * layout_to_device_f32,
                         }),
                     );
                 }
@@ -846,19 +1117,19 @@ pub(crate) fn stroke_text<'a>(
                 // walked (see `flush_line_decorations`), so mixed font sizes within a box
                 // produce a single straight line rather than one stepped segment per run.
                 let geometry = DecorationRunGeometry {
-                    baseline: glyph_run.baseline(),
-                    ascent: metrics.ascent,
-                    descent: metrics.descent,
-                    underline_offset: metrics.underline_offset,
-                    underline_size: metrics.underline_size,
-                    strikethrough_size: metrics.strikethrough_size,
+                    baseline: glyph_run.baseline() * layout_to_device_f32,
+                    ascent: metrics.ascent * layout_to_device_f32,
+                    descent: metrics.descent * layout_to_device_f32,
+                    underline_offset: metrics.underline_offset * layout_to_device_f32,
+                    underline_size: metrics.underline_size * layout_to_device_f32,
+                    strikethrough_size: metrics.strikethrough_size * layout_to_device_f32,
                     font: font.clone(),
                     font_size,
                     css_font_size,
                 };
                 let run_node_id = style.brush.id;
-                let run_x0 = glyph_run.offset() as f64;
-                let run_x1 = run_x0 + glyph_run.advance() as f64;
+                let run_x0 = glyph_run.offset() as f64 * layout_to_device;
+                let run_x1 = run_x0 + glyph_run.advance() as f64 * layout_to_device;
 
                 for entry in stack.iter() {
                     if entry.decoration.is_none() {
@@ -900,7 +1171,7 @@ pub(crate) fn stroke_text<'a>(
             deco_boxes,
             win_ascent_ratios,
             inline_root_id,
-            line.metrics().baseline,
+            line.metrics().baseline * layout_to_device_f32,
         );
     }
 }

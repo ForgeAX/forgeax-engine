@@ -31,9 +31,7 @@ const normalizedParticleResourcesSource = particleResourcesSource.replace(/\s+/g
 
 describe('VFX render vocabulary owners', () => {
   it('keeps the full renderer vocabulary exact and bilateral', () => {
-    expectTypeOf<RendererKind>().toEqualTypeOf<
-      'billboard' | 'mesh' | 'ribbon' | 'trail' | 'beam'
-    >();
+    expectTypeOf<RendererKind>().toEqualTypeOf<'billboard' | 'mesh' | 'ribbon' | 'trail'>();
     expectTypeOf<RendererKind>().toEqualTypeOf<VfxRenderInspectInput['topology']>();
     expectTypeOf<VfxRenderInspectInput['topology']>().toEqualTypeOf<RendererKind>();
     expectTypeOf<
@@ -44,7 +42,7 @@ describe('VFX render vocabulary owners', () => {
   });
 
   it('derives topology-only views from required-capacity renderers', () => {
-    expectTypeOf<TopologyKind>().toEqualTypeOf<'ribbon' | 'trail' | 'beam'>();
+    expectTypeOf<TopologyKind>().toEqualTypeOf<'ribbon' | 'trail'>();
     expectTypeOf<TopologyKind>().toEqualTypeOf<Parameters<typeof topologyRecoveryHint>[0]>();
     expectTypeOf<Parameters<typeof topologyRecoveryHint>[0]>().toEqualTypeOf<TopologyKind>();
     expectTypeOf<TopologyResourcePlan['topology']>().toEqualTypeOf<TopologyKind>();

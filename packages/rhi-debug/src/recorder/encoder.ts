@@ -9,7 +9,13 @@ import type {
 } from '../ray-query';
 import type { HandleId, RecordedBlasBuild, RecordedTlasBuild } from '../types';
 import type { RecorderInternal } from './core';
-import { allocHandleId, getHandleId, invalidateTinyTextureShadow, pushEvent } from './core';
+import {
+  allocHandleId,
+  getHandleId,
+  invalidateTinyTextureShadow,
+  pushEvent,
+  shouldRecord,
+} from './core';
 import { createComputePassProxy, createRenderPassProxy } from './pass';
 
 function recordedBuilds(
@@ -124,26 +130,25 @@ export function createCommandEncoderProxy(
       const passHId = allocHandleId('renderPass');
       const colorAttachmentViewHandleIds: (HandleId | undefined)[] = [];
       const colorAttachmentResolveTargetHandleIds: (HandleId | undefined)[] = [];
+      const resolveViewHandleId = (
+        view: GPUTexture | GPUTextureView | undefined | null,
+      ): HandleId | undefined => {
+        if (view === undefined || view === null) return undefined;
+        return (
+          s.handleMap.get(view)?.handleId ??
+          (shouldRecord(s) ? s.ensureSwapchainViewHandle(view) : undefined)
+        );
+      };
       for (const att of desc.colorAttachments) {
         if (att === null || att === undefined) {
           colorAttachmentViewHandleIds.push(undefined);
           colorAttachmentResolveTargetHandleIds.push(undefined);
         } else {
-          const view = att.view;
-          colorAttachmentViewHandleIds.push(
-            view !== undefined && view !== null ? s.handleMap.get(view)?.handleId : undefined,
-          );
-          const resolveTarget = att.resolveTarget;
-          colorAttachmentResolveTargetHandleIds.push(
-            resolveTarget !== undefined && resolveTarget !== null
-              ? s.handleMap.get(resolveTarget)?.handleId
-              : undefined,
-          );
+          colorAttachmentViewHandleIds.push(resolveViewHandleId(att.view));
+          colorAttachmentResolveTargetHandleIds.push(resolveViewHandleId(att.resolveTarget));
         }
       }
-      const dsView = desc.depthStencilAttachment?.view;
-      const depthStencilViewHandleId =
-        dsView !== undefined && dsView !== null ? s.handleMap.get(dsView)?.handleId : undefined;
+      const depthStencilViewHandleId = resolveViewHandleId(desc.depthStencilAttachment?.view);
       pushEvent(s, {
         kind: 'beginRenderPass',
         cmdHandleId: cmdHId,

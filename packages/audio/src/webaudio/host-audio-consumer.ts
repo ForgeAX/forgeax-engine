@@ -9,11 +9,9 @@ import {
   type AudioPreparationReceipt,
   type AudioState,
   createAudioIntentBackend,
-  type MusicPreparation,
   validAudioStream,
 } from '../index.js';
-import { audioClipKey, borrowAudioClip } from '../internal.js';
-import { MusicTransport } from './music-transport';
+import { audioClipKey } from '../internal.js';
 import { WebAudioEngine } from './web-audio-engine';
 
 interface PendingPlay {
@@ -21,8 +19,6 @@ interface PendingPlay {
 }
 
 export interface HostAudioConsumer {
-  /** Host asset bytes stay here; Worker music intents carry controls only. */
-  prepareMusic(requestId: number, score: MusicPreparation): void;
   consume(intent: AudioIntent): AudioClipIdentity | undefined;
   state(): AudioState;
   dispose(): void;
@@ -107,7 +103,6 @@ export function createHostAudioConsumer(
     release(entry);
   };
   engine.setStreamBudget(maxCachedBytes, cachedBytes);
-  const music = new MusicTransport(() => engine.musicOutput());
   const pendingPlays = new Map<number, PendingPlay>();
   let lastError: { sourceKey: string; revision?: number; error: AudioError } | undefined;
   let disposed = false;
@@ -137,7 +132,6 @@ export function createHostAudioConsumer(
   const setGlobalPlaybackRate = (scale: number): void => {
     if (!Number.isFinite(scale) || scale <= 0) return;
     engine.setGlobalPlaybackRate(scale);
-    music.setGlobalPlaybackRate(scale);
   };
   const patchPendingOptions = (entityId: number, patch: Partial<AudioPlayOptions>) => {
     const pending = pendingPlays.get(entityId);
@@ -235,54 +229,8 @@ export function createHostAudioConsumer(
   };
   const consumer: HostAudioConsumer = {
     engine,
-    prepareMusic(requestId, score): void {
-      if (disposed) return;
-      const epoch = music.beginPrepare({ kind: 'prepare', requestId, score });
-      if (epoch === undefined) return;
-      const prepared: ReturnType<typeof prepareBuffer>[] = [];
-      let released = false;
-      const releasePrepared = () => {
-        if (released) return;
-        released = true;
-        for (const item of prepared) {
-          item.entry.holds--;
-          release(item.entry);
-        }
-        prepared.length = 0;
-      };
-      try {
-        const clips = score.stems.map((stem) => borrowAudioClip(score.assets, stem.clip));
-        if (clips.some(({ clip }) => clip.stream)) {
-          music.failPrepare(
-            requestId,
-            epoch,
-            'synchronized music requires buffered clips',
-            'unsupported-stream',
-          );
-          return;
-        }
-        for (const { identity, clip } of clips) {
-          const item = prepareBuffer(identity, clip.sourceKey, clip.bytes);
-          item.entry.holds++;
-          prepared.push(item);
-        }
-        let adopted = false;
-        void Promise.all(prepared.map((item) => item.promise))
-          .then((values) => {
-            if (!disposed) adopted = music.finishPrepare(requestId, epoch, values, releasePrepared);
-          })
-          .catch((cause) => music.failPrepare(requestId, epoch, String(cause)))
-          .finally(() => {
-            if (!adopted) releasePrepared();
-          });
-      } catch (cause) {
-        releasePrepared();
-        music.failPrepare(requestId, epoch, String(cause));
-      }
-    },
     consume(intent): AudioClipIdentity | undefined {
       if (disposed && intent.kind !== 'destroy') {
-        if (intent.kind === 'music') music.command(intent.command);
         return;
       }
       if (consumeBusControl(intent)) return;
@@ -345,19 +293,6 @@ export function createHostAudioConsumer(
             .catch(reject);
           return;
         }
-        case 'music': {
-          music.command(intent.command);
-          return;
-        }
-        case 'set-acoustic-routes':
-          if (engine.setAcousticRoutes(intent.entityId, intent.routes).ok)
-            patchPendingOptions(intent.entityId, {
-              acousticRoutes: structuredClone(intent.routes),
-            });
-          return;
-        case 'set-acoustic-environment':
-          engine.setAcousticEnvironment(intent.environment);
-          return;
         case 'play': {
           pendingPlays.delete(intent.entityId);
           engine.stop(intent.entityId);
@@ -514,12 +449,10 @@ export function createHostAudioConsumer(
         consumer.dispose();
         state = engine.getState();
       }
-      const musical = music.state();
       bytesHighWater = Math.max(bytesHighWater, cachedBytes());
       return {
         ...state,
         ...(preparation ? { preparation } : {}),
-        music: musical,
         cache: {
           sources: sources.size,
           encodedBytes,
@@ -527,14 +460,13 @@ export function createHostAudioConsumer(
           bytesHighWater,
           pendingPlays: pendingPlays.size,
         },
-        activeSourceCount: state.activeSourceCount + musical.nodes / 2,
+        activeSourceCount: state.activeSourceCount,
         lastError: state.lastError ?? lastError?.error ?? null,
       };
     },
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      music.dispose();
       pendingPlays.clear();
       preparation = undefined;
       for (const entry of sources.values()) retire(entry);
@@ -557,17 +489,11 @@ export function createWebAudioBackend(
   },
 ): AudioBackend {
   const consumer = createHostAudioConsumer(engine, options?.host);
-  const backend = createAudioIntentBackend({
+  return createAudioIntentBackend({
     ...options?.publication,
     emit: (intent) => consumer.consume(intent),
     state: () => consumer.state(),
   });
-  const control = backend.music;
-  backend.music = (command) => {
-    if (command.kind === 'prepare') consumer.prepareMusic(command.requestId, command.score);
-    else control(command);
-  };
-  return backend;
 }
 
 export function webAudioPlugin(

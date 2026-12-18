@@ -1,0 +1,378 @@
+import {
+  assertMaterialStaticSelection,
+  findMaterialPassProgram,
+  type MaterialRenderProjection,
+  selectMaterialPassProgram,
+  VIDEO_SOURCE_PROVIDER_KEY,
+} from '@forgeax/engine-assets-runtime';
+import { runtimeAssetReference, runtimeAssetSource } from '@forgeax/engine-assets-runtime/internal';
+import { parseKtx2, transcodeBasis, transcodeKtx2 } from '@forgeax/engine-codec';
+import { Time, type World } from '@forgeax/engine-ecs';
+import {
+  copyMeshAttribute,
+  decodeTangentFrame32,
+  deriveVertexLayoutProjection,
+  deriveVertexLayoutProjectionFromMask,
+  meshAttributeLayout,
+  meshAttributeWindow,
+} from '@forgeax/engine-geometry';
+import { decodeClusterLodBin } from '@forgeax/engine-pack';
+import { AssetGuid } from '@forgeax/engine-pack/guid';
+import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
+import * as K from '@forgeax/engine-render-kernel';
+import type * as T from '@forgeax/engine-types';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
+import {
+  compileSingleLayerMedium4BglShader,
+  isSingleLayerMediumMaterialAsset,
+  MEDIUM_EXTRA_GROUP1_LAYOUT,
+  readSingleLayerMediumModuleName,
+  registerCompiledSurfaceArtifactInCloud,
+} from '../cloud/syncer/medium-surface-wgsl';
+
+export type ActiveMediumSurfaceArtifact = K.ActiveMediumSurfaceArtifactCore;
+export type PublishedCanvasFrameInput = K.PublishedCanvasFrameCore;
+export type EcsMeshSubmeshMeta = K.KernelBridgeSubmeshMeta;
+export type CachedMaterialFacts = K.CachedMaterialFacts;
+
+export function renderMaterialContext(
+  caps: Pick<RhiCaps, 'backendKind' | 'storageBuffer'>,
+  limits?: Readonly<{ maxSampledTexturesPerShaderStage?: number }>,
+  visibleSurface = false,
+): { readonly materialContext?: MaterialCookRasterContext } {
+  return K.computeRenderMaterialContextShape(caps, limits, visibleSurface) as {
+    readonly materialContext?: MaterialCookRasterContext;
+  };
+}
+
+const WEBGPU_STORAGE_DEVICE = renderMaterialContext({ backendKind: 'webgpu', storageBuffer: true })
+  .materialContext as MaterialCookRasterContext;
+
+export function buildKernelVerticesFromMeshAsset(
+  mesh: T.MeshAsset,
+  uvChannel: 'uv' | 'uv1' = 'uv',
+  options?: {
+    readonly preferTangentFrame32?: boolean | undefined;
+    readonly includeSplitStreams?: boolean | undefined;
+  },
+) {
+  const res = K.packKernelMeshFromAttributeWindows(
+    mesh,
+    (k) => meshAttributeWindow(mesh, k as 'position'),
+    (k) => {
+      const r = mesh.attributes.tangentFrame ? copyMeshAttribute(mesh, k) : undefined;
+      return r instanceof Float32Array ? r : undefined;
+    },
+    uvChannel,
+    options?.preferTangentFrame32 === true,
+  );
+  if (options?.includeSplitStreams === false) {
+    const { splitVertexData: _s, vertexStreams: _vs, ...rest } = res;
+    return rest;
+  }
+  return res;
+}
+
+export function packDeformableMeshFromAsset(mesh: T.MeshAsset) {
+  return K.packDeformableMeshFromAttributeWindows(
+    mesh,
+    (k) => meshAttributeWindow(mesh, k as 'position'),
+    (k) => {
+      const r = mesh.attributes.tangentFrame ? copyMeshAttribute(mesh, k) : undefined;
+      return r instanceof Float32Array ? r : undefined;
+    },
+  );
+}
+
+function expandClusterLodMesh(
+  asset: T.MeshAsset,
+  generation: number,
+): K.ExpandedClusterLodMesh | undefined {
+  if (!(asset.clusterLod instanceof Uint8Array)) return undefined;
+  const decodedRes = decodeClusterLodBin(asset.clusterLod);
+  if (!decodedRes.ok) return undefined;
+  return K.buildExpandedClusterLodMeshFromDecoded(
+    asset,
+    generation,
+    decodedRes.value,
+    (mask, expectedStride) => {
+      const proj = deriveVertexLayoutProjectionFromMask(mask);
+      return proj.ok && proj.value.arrayStride === expectedStride
+        ? meshAttributeLayout(proj.value)
+        : undefined;
+    },
+  );
+}
+
+const ASSET_BRIDGE_HOOKS: K.KernelAssetBridgeHooks = {
+  expandClusterLodMesh,
+  resolveGuid: (owner, guid) => {
+    try {
+      return runtimeAssetReference(owner, guid);
+    } catch {
+      return undefined;
+    }
+  },
+  meshRanges: {
+    getAttributeWindow: (mesh, key) => meshAttributeWindow(mesh, key),
+    deriveVertexLayout: (attrs) => deriveVertexLayoutProjection(attrs),
+    decodeTangentFrame32: (packed, out, dst) => decodeTangentFrame32(packed, out, dst),
+  },
+  selection: {
+    assertStaticSelection(staticSwitches, projection, material, asset) {
+      assertMaterialStaticSelection(
+        staticSwitches,
+        projection as MaterialRenderProjection | undefined,
+        material,
+        asset,
+      );
+    },
+    findPassProgram(projection, passName, context, address, vertexColorAvailable) {
+      return findMaterialPassProgram(
+        projection as unknown as MaterialRenderProjection,
+        passName,
+        context as unknown as MaterialCookRasterContext,
+        address,
+        vertexColorAvailable,
+      );
+    },
+    selectPassProgram(projection, passName, context, address, vertexColorAvailable) {
+      return selectMaterialPassProgram(
+        projection as unknown as MaterialRenderProjection,
+        passName,
+        context as unknown as MaterialCookRasterContext,
+        address,
+        vertexColorAvailable,
+      );
+    },
+  },
+  packMeshVertices: (mesh, tf32) =>
+    buildKernelVerticesFromMeshAsset(mesh, 'uv', { preferTangentFrame32: tf32 }),
+  packMeshVerticesUv1: (mesh) =>
+    buildKernelVerticesFromMeshAsset(mesh, 'uv1', { preferTangentFrame32: false }),
+  isSingleLayerMedium: isSingleLayerMediumMaterialAsset,
+  readSingleLayerMediumModule: readSingleLayerMediumModuleName,
+  compileSingleLayerMedium: compileSingleLayerMedium4BglShader,
+  mediumExtraGroup1Layout: MEDIUM_EXTRA_GROUP1_LAYOUT,
+  registerCompiledSurfaceArtifact: registerCompiledSurfaceArtifactInCloud,
+  async transcodeEncodedTexture(bytes) {
+    const parsed = parseKtx2(bytes);
+    const decoded = parsed.ok
+      ? await transcodeKtx2(parsed.value, 'rgba8unorm')
+      : await transcodeBasis(bytes, 'rgba8unorm');
+    const mip0 = decoded.ok ? decoded.value.mips[0] : undefined;
+    return mip0
+      ? { width: mip0.width, height: mip0.height, data: new Uint8Array(mip0.data) }
+      : undefined;
+  },
+  resolveVideoSource(world, handle) {
+    const w = world as World | undefined;
+    if (!w) return undefined;
+    const clip = handle as T.AssetHandle<'video'>;
+    if (typeof w.hasResource === 'function' && w.hasResource(VIDEO_SOURCE_PROVIDER_KEY)) {
+      const d = w.getResource(VIDEO_SOURCE_PROVIDER_KEY).getSource(0 as never, clip);
+      if (d !== undefined) return d;
+    }
+    const raw = (
+      w as unknown as {
+        readonly resources?: ReadonlyMap<
+          { readonly name?: string },
+          { getSource?: (e: unknown, c: unknown) => unknown }
+        >;
+      }
+    ).resources;
+    if (!raw) return undefined;
+    let found: unknown;
+    for (const [k, v] of raw) {
+      if (k?.name === 'VideoSourceProvider' && typeof v?.getSource === 'function') {
+        const c = v.getSource(0 as never, clip);
+        if (c !== undefined) found = c;
+      }
+    }
+    return found;
+  },
+};
+
+const getReg = (w: World): K.KernelAssetBridgeRegistryLike | undefined => {
+  const c = (w as { readonly assets?: unknown }).assets;
+  return c &&
+    typeof c === 'object' &&
+    typeof (c as Partial<K.KernelAssetBridgeRegistryLike>).snapshot === 'function'
+    ? (c as K.KernelAssetBridgeRegistryLike)
+    : undefined;
+};
+
+function resolveCacheKey(world: World, h: T.AssetHandle): string | number {
+  const owner = (world as { readonly assets?: T.AssetReferenceOwner }).assets;
+  if (owner) {
+    try {
+      const g = runtimeAssetSource(owner, h);
+      if (typeof g === 'string' && g.length > 0) return `${g}#${Number(h)}`;
+    } catch {}
+  }
+  return Number(h);
+}
+
+function resolveParent(
+  world: World,
+  reg: K.MaterialSnapshotReaderLike | undefined,
+  p: unknown,
+): number | undefined {
+  if (typeof p === 'number' && p > 0) return p;
+  const gs =
+    typeof p === 'string'
+      ? p
+      : p && typeof p === 'object'
+        ? AssetGuid.format(p as T.AssetGuid)
+        : '';
+  if (gs.length > 0) {
+    const f = reg?.findByGuid?.(gs);
+    if (f !== undefined && Number(f) > 0) return Number(f);
+    const owner = (world as { readonly assets?: T.AssetReferenceOwner }).assets;
+    if (owner) {
+      try {
+        const r = runtimeAssetReference(owner, gs);
+        if (r !== undefined && Number(r) > 0) return Number(r);
+      } catch {}
+    }
+  }
+  return undefined;
+}
+
+function readElapsedSeconds(world: World): number {
+  return typeof world.hasResource === 'function' && world.hasResource(Time)
+    ? (world.getResource(Time) as { readonly elapsed: number }).elapsed
+    : 0;
+}
+
+export class MaterialRevisionCache extends K.MaterialChainSnapshotCache {
+  private lastReg: unknown;
+  read(world: World, handle: T.AssetHandle): CachedMaterialFacts | undefined {
+    const reg = getReg(world);
+    if (reg !== this.lastReg) {
+      this.clear();
+      this.lastReg = reg;
+    }
+    return this.readWith(
+      reg,
+      handle,
+      () => resolveCacheKey(world, handle),
+      (r, p) => resolveParent(world, r, p),
+    );
+  }
+  collectSubsurfaceProfiles(
+    world: World,
+    handles: Iterable<number>,
+  ): readonly K.SubsurfaceProfileEntry[] {
+    return this.collectSubsurfaceWith(handles, (h) => this.read(world, h));
+  }
+}
+
+export class EcsAssetBridge extends K.KernelAssetBridgeCore {
+  expandClusterLodMesh = expandClusterLodMesh;
+  readonly materialCache = new MaterialRevisionCache();
+
+  constructor(
+    source: K.KernelSceneSource,
+    deviceOrRegistry?: MaterialCookRasterContext | unknown,
+    _gpuTextureSync?: unknown,
+    explicitDevice?: MaterialCookRasterContext,
+  ) {
+    const device =
+      explicitDevice ??
+      (deviceOrRegistry && typeof deviceOrRegistry === 'object' && 'backend' in deviceOrRegistry
+        ? (deviceOrRegistry as MaterialCookRasterContext)
+        : WEBGPU_STORAGE_DEVICE);
+    super(source, device, ASSET_BRIDGE_HOOKS);
+  }
+
+  ensureMesh(world: World, handle: T.AssetHandle): boolean {
+    return this.syncCoreMesh(getReg(world), handle).needReupsert;
+  }
+
+  resolveMaterialTexture(
+    world: World,
+    val: T.MaterialValue | null | undefined,
+    matKey: number,
+  ): K.KernelResourceKey | undefined {
+    this.setActiveWorld(world);
+    return this.resolveTex(getReg(world), val, matKey);
+  }
+
+  ensureTexture(world: World, handle: T.AssetHandle): K.KernelResourceKey | undefined {
+    this.setActiveWorld(world);
+    return this.ensureCoreTexture(getReg(world), handle);
+  }
+
+  ensureMaterial(world: World, handle: T.AssetHandle): boolean {
+    this.setActiveWorld(world);
+    return this.ensureCoreMaterial(
+      getReg(world),
+      handle,
+      this.materialCache.read(world, handle),
+      readElapsedSeconds(world),
+    );
+  }
+
+  resolveMeshLodChain(world: World, meshKey: number): K.KernelLodChainMeta | undefined {
+    const reg = getReg(world);
+    return this.resolveCoreMeshLodChain(reg, meshKey, (ref) => resolveParent(world, reg, ref));
+  }
+
+  resolveSubmeshMeshKey(
+    world: World,
+    meshKey: number,
+    effectiveMeshKey: K.KernelResourceKey,
+    rawMatKey: number,
+  ): K.KernelResourceKey {
+    return this.resolveCoreSubmeshMeshKey(getReg(world), meshKey, effectiveMeshKey, rawMatKey);
+  }
+
+  ensureMeshLodChain(world: World, meshKey: number): void {
+    const reg = getReg(world);
+    this.ensureCoreMeshLodChain(reg, meshKey, (ref) => resolveParent(world, reg, ref));
+  }
+
+  syncTrackedRevisions(world: World, elapsedSeconds?: number): ReadonlySet<number> | undefined {
+    this.setActiveWorld(world);
+    return this.syncCoreTrackedRevisions(
+      getReg(world),
+      (h) => this.materialCache.read(world, h),
+      elapsedSeconds ?? readElapsedSeconds(world),
+    );
+  }
+
+  syncSubsurfaceProfileSlots(world: World, keys: readonly number[]): boolean {
+    this.setActiveWorld(world);
+    return this.syncCoreSubsurfaceProfileSlots(
+      getReg(world),
+      keys,
+      (h) => this.materialCache.read(world, h),
+      readElapsedSeconds(world),
+    );
+  }
+
+  override clear(): void {
+    this.materialCache.clear();
+    super.clear();
+  }
+}
+
+export { EcsAssetBridge as EcsAssetSync };
+
+export function resolveShadowCasterCookedArtifact(
+  registry: K.MaterialAdmissionRegistryLike | undefined,
+  key: number,
+  asset: T.MaterialAsset,
+  device: MaterialCookRasterContext,
+) {
+  return K.resolveShadowCasterCookedArtifact(
+    registry,
+    key,
+    asset,
+    device,
+    ASSET_BRIDGE_HOOKS.selection,
+  );
+}
+
+export { expandClusterLodMesh as decodeAndExpandClusterLodMesh };

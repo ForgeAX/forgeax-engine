@@ -9,7 +9,6 @@ import {
 import { AssetGuid } from '@forgeax/engine-pack';
 import {
   Camera,
-  createRenderPublisher,
   DirectionalLight,
   type FrameReceipt,
   MeshFilter,
@@ -17,8 +16,6 @@ import {
   PointLight,
   PointLightShadow,
   type RenderError,
-  renderPublicationAssetTransfers,
-  renderPublicationTransfers,
   Skylight,
   SpotLight,
 } from '@forgeax/engine-render';
@@ -30,6 +27,11 @@ import {
   type RecorderAttachment,
   replayDeviceRequest,
 } from '@forgeax/engine-rhi-debug';
+import {
+  createRenderPublisher,
+  renderPublicationAssetTransfers,
+  renderPublicationTransfers,
+} from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { createBuiltinMaterialAsset } from '@forgeax/engine-shader';
 import {

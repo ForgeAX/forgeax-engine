@@ -107,6 +107,7 @@ struct PreparedFullscreenPso {
     fmt_key: Option<FullscreenPsoFormat>,
     label: String,
     module: wgpu::ShaderModule,
+    fragment_module: wgpu::ShaderModule,
     layout: Option<wgpu::PipelineLayout>,
     vertex_entry: String,
     fragment_entry: String,
@@ -132,7 +133,7 @@ impl PreparedFullscreenPso {
                     buffers: &[],
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &self.module,
+                    module: &self.fragment_module,
                     entry_point: Some(&self.fragment_entry),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &self.color_targets,
@@ -1285,12 +1286,13 @@ impl WgpuKernelExecutor {
             } else {
                 &shader_default_formats
             };
-            let has_frag_location1 = shader
-                .desc
-                .code
-                .find("@fragment")
-                .map(|idx| shader.desc.code[idx..].contains("@location(1)"))
-                .unwrap_or(false);
+            let has_frag_location1 = shader_default_formats.len() > 1
+                || shader
+                    .desc
+                    .code
+                    .find("@fragment")
+                    .map(|idx| shader.desc.code[idx..].contains("@location(1)"))
+                    .unwrap_or(false);
             effective_formats
                 .iter()
                 .enumerate()
@@ -1650,7 +1652,7 @@ impl WgpuKernelExecutor {
             if !is_4bgl {
                 continue;
             }
-            let is_transparent = scene.queues[row] > 2500;
+            let is_transparent = scene.queues[row] > 2500 && scene.queues[row] <= 5000;
             let (pass_tag, sig_opt) = if is_transparent {
                 (
                     PASS_TAG_FORWARD_TRANSPARENT,
@@ -2060,6 +2062,11 @@ impl WgpuKernelExecutor {
             .map(|l| format!("{l}.fullscreen"))
             .unwrap_or_else(|| format!("kernel.fs.{shader_id}"));
         let module = shader.module.as_ref()?.clone();
+        let fragment_module = shader
+            .fragment_module
+            .as_ref()
+            .unwrap_or(&module)
+            .clone();
         let layout = declared_pipeline_layout(
             &self.device,
             &shader.desc,
@@ -2072,6 +2079,7 @@ impl WgpuKernelExecutor {
             fmt_key,
             label,
             module,
+            fragment_module,
             layout,
             vertex_entry: shader
                 .desc
@@ -2266,12 +2274,16 @@ impl WgpuKernelExecutor {
                 self.defer_or_destroy_buffer(old);
             }
             let cap = needed.next_power_of_two().max(4096);
+            let mut usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+            if self.device.limits().max_storage_buffers_per_shader_stage > 0 {
+                usage |= wgpu::BufferUsages::STORAGE;
+            }
             self.frame_uniform_buffer = Some(crate::executor::create_traceable_buffer(
                 &self.device,
                 &wgpu::BufferDescriptor {
                     label: Some("kernel.frame-uniform-ring"),
                     size: cap,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    usage,
                     mapped_at_creation: false,
                 },
             ));

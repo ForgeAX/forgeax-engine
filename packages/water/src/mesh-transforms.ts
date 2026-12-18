@@ -1,4 +1,4 @@
-import { requireWaterValue } from './required-value.js';
+import { requireWaterValue } from './contracts.js';
 
 export function waterInfoZoneTransformSupported(matrix: readonly number[]): boolean {
   const epsilon = 1e-5;

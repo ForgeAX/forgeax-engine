@@ -136,9 +136,13 @@ const editorAssistanceBrowserFile = 'packages/app/__tests__/editor-assistance.br
 // Run 44681831426 completed the Level file in 130 seconds and exhausted the
 // mixed process deadline before Editor reported. Reserve each native journey
 // independently, including cold browser and Worker startup.
+const executionModeEquivalenceBrowserFile =
+  'packages/app/src/__tests__/execution-mode-equivalence.browser.test.ts';
 const appNativeBrowserFileSeconds = new Map([
   [editorAssistanceBrowserFile, 180],
   ['packages/app/__tests__/level-runtime-split.browser.test.ts', 150],
+  [executionModeEquivalenceBrowserFile, 165],
+  ['packages/app/src/__tests__/webgl2-material-slot-isolation.browser.test.ts', 95],
 ]);
 const exclusiveRunnerBrowserFiles = new Set([
   // Genuine exclusive owners: deliberate context/device loss, CPU benchmark,
@@ -147,13 +151,16 @@ const exclusiveRunnerBrowserFiles = new Set([
   'packages/runtime/src/__tests__/webgl-context-loss.browser.test.ts',
   'packages/runtime/src/__tests__/backend-selection.browser.test.ts',
   'packages/app/__tests__/device-lost.browser.test.ts',
+  executionModeEquivalenceBrowserFile,
   'packages/runtime/src/__tests__/wave1-rendering-recovery.browser.test.ts',
   renderWorkerPreloadBrowserFile,
   instancingStaticBrowserFile,
   generatedLodBrowserFile,
   editorAssistanceBrowserFile,
   'packages/runtime/src/__tests__/tsr-renderer.browser.test.ts',
+  'packages/runtime/src/__tests__/virtual-shadow-map.browser.test.ts',
   'packages/runtime/src/__tests__/lighting-channels-views-world.browser.test.ts',
+  'packages/runtime/src/__tests__/lighting-channels-world-physical.browser.test.ts',
 ]);
 const browserProcessIsolatedFiles = new Set([
   // Custom Vitest config owners (must remain singleton processes).
@@ -178,10 +185,15 @@ const browserProcessIsolatedFiles = new Set([
   editorAssistanceBrowserFile,
   renderWorkerPressureBrowserFile,
   'packages/runtime/src/__tests__/tsr-renderer.browser.test.ts',
+  'packages/runtime/src/__tests__/virtual-shadow-map.browser.test.ts',
   'packages/app/__tests__/render-worker-deformation.browser.test.ts',
   'packages/app/__tests__/worker-policy.browser.test.ts',
   'packages/app/__tests__/render-worker.browser.test.ts',
   'packages/runtime/src/__tests__/multi-camera.browser.test.ts',
+  executionModeEquivalenceBrowserFile,
+  'packages/engine/src/__tests__/water-tiers.browser.test.ts',
+  'packages/engine/src/__tests__/cloud-tiers.browser.test.ts',
+  'packages/three/src/__tests__/features-0.browser.test.ts',
 ]);
 const renderingGroupSize = 10;
 function isRenderingBrowserFile(file) {
@@ -321,6 +333,8 @@ function estimatedShadowQualitySeconds(file) {
   )
     return 120;
   if (file === 'packages/runtime/src/__tests__/curved-shadow-receiver.browser.test.ts') return 180;
+  if (file === 'packages/runtime/src/__tests__/virtual-shadow-map.browser.test.ts') return 150;
+  if (file === 'packages/runtime/src/__tests__/visibility-buffer.browser.test.ts') return 90;
 }
 
 function estimatedThreeBrowserFileSeconds(file) {
@@ -362,6 +376,9 @@ function estimatedBrowserFileSeconds(file) {
   if (renderWorkerBrowserFile.test(file)) return 75;
   // Reserve both device-loss journeys and a cold Surface publication.
   if (file === surfaceLifecycleBrowserFile) return 120;
+  if (file.startsWith('packages/app/__tests__/') || file.startsWith('packages/app/src/__tests__/'))
+    return 25;
+  if (file.startsWith('packages/engine/src/__tests__/')) return 30;
   if (file.startsWith('packages/runtime/src/__tests__/')) return 20;
   if (file.startsWith(colorLightingCasePrefix)) return colorLightingCaseSeconds;
   return 5;
@@ -414,7 +431,7 @@ export function browserGroupRunOrder(
 }
 
 // Reserve the serial discovery and CSM work on their physical runners.
-export const ciBrowserShardTailSeconds = Object.freeze([0, 0, 0, 0]);
+export const ciBrowserShardTailSeconds = Object.freeze([0, 0, 0, 0, 0, 0, 0, 0]);
 
 export function assignBrowserGroupsToShards(
   groups,
@@ -499,8 +516,8 @@ function chunk(values, size, fileWeight) {
   for (const file of values) {
     const cost = fileWeight(file);
     // File count alone can fill a five-minute process with several heavy
-    // owners. Cap planned batch weight at 180s to amortize cold Vite/Chromium boot while keeping 120s headroom under 300s.
-    if (group.length && (group.length >= size || seconds + cost > 180)) {
+    // owners. Cap planned batch weight at 130s so even 2x Lavapipe contention stays safely under the 300s process deadline.
+    if (group.length && (group.length >= size || seconds + cost > 130)) {
       groups.push(group);
       group = [];
       seconds = 0;
@@ -513,7 +530,7 @@ function chunk(values, size, fileWeight) {
   const last = groups.at(-1);
   if (previous?.length > 2 && last?.length === 1) {
     const neighbor = previous.at(-1);
-    if (fileWeight(neighbor) + fileWeight(last[0]) <= 180) {
+    if (fileWeight(neighbor) + fileWeight(last[0]) <= 130) {
       previous.pop();
       last.unshift(neighbor);
     }

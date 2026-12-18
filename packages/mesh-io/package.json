@@ -33,10 +33,10 @@
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "three": "0.187.0",
-    "linkedom": "0.18.13",
-    "@forgeax/engine-gltf": "workspace:*"
+    "linkedom": "0.18.13"
   },
   "devDependencies": {
+    "@forgeax/engine-gltf": "workspace:*",
     "@types/three": "0.187.0",
     "@types/node": "^20.14.0",
     "@webgpu/types": "^0.1.74",

@@ -1,3 +1,17 @@
+import type {
+  KernelStandardCameraInput,
+  KernelStandardLightInput,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  packSpotShadowUniforms,
+  packStandardViewTailUniforms,
+  SPOT_SHADOW_ATLAS_RECT_FLOAT_OFFSET,
+  SPOT_SHADOW_LIGHTS_FLOAT_OFFSET,
+  SPOT_SHADOW_VP_FLOAT_OFFSET,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../../command-stream.js';
 import type { KernelAssetApi, RenderKernelExecutionTarget } from '../../contract.js';
@@ -14,23 +28,14 @@ import type {
 } from '../../handles.js';
 import { VIEW_UNIFORM_BYTES, VIEW_UNIFORM_SLOT_STRIDE } from '../../pso-key.js';
 import { SceneDeltaWriter } from '../../scene-delta.js';
-import { kernelMat4LookAt, kernelMat4Multiply, kernelMat4Perspective } from '../math.js';
 import { WGSL_KERNEL_4BGL_PBR, WGSL_KERNEL_4BGL_PBR_SKINNED } from '../shaders.js';
 import { KERNEL_STANDARD_VIEW_UNIFORM, KernelViewUniform } from '../shared-shaders.js';
 import { KernelStandardSceneRenderer } from '../standard-renderer.js';
-import {
-  packSpotShadowUniforms,
-  packStandardViewTailUniforms,
-  SPOT_SHADOW_ATLAS_RECT_FLOAT_OFFSET,
-  SPOT_SHADOW_LIGHTS_FLOAT_OFFSET,
-  SPOT_SHADOW_VP_FLOAT_OFFSET,
-} from '../standard-renderer-helpers.js';
 import {
   computeShadowAtlasLayout,
   MAX_SHADOW_SLOTS,
   MAX_SPOT_SHADOW_SLOTS,
 } from '../standard-renderer-resources.js';
-import type { KernelStandardCameraInput, KernelStandardLightInput } from '../types.js';
 
 function createCamera(): KernelStandardCameraInput {
   const view = new Float32Array(16);

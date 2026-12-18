@@ -365,6 +365,9 @@ export interface PackedTranscodedTexture {
   readonly data: Uint8Array;
 }
 
+/** Default upper bound for one transcoded texture output buffer (256 MiB). */
+export const DEFAULT_MAX_TRANSCODE_OUTPUT_BYTES = 256 * 1024 * 1024;
+
 /** Cooperative checkpoint offered between levels. */
 export interface TranscodeCheckpoint {
   readonly aborted: boolean;
@@ -485,16 +488,27 @@ export async function transcodeKtx2Packed(
   try {
     const count = startKtx2Levels(file, targetFormat);
     if (typeof count !== 'number') return count;
+    if (!Number.isInteger(count) || count <= 0)
+      return transcodeFail('invalid-ktx2-level-count', targetFormat);
     const levels: PackedTextureLevel[] = [];
     let length = 0;
     let scratch = 0;
     for (let level = 0; level < count; level++) {
       const info = file.getImageLevelInfo(level, 0, 0);
       const size = file.getImageTranscodedSizeInBytes(level, 0, 0, targetEnum);
+      if (!Number.isSafeInteger(size) || size < 0)
+        return transcodeFail('invalid-ktx2-level-size', targetFormat);
       const byteLength = channels === undefined ? size : (size / 4) * channels;
+      if (!Number.isSafeInteger(byteLength) || byteLength < 0)
+        return transcodeFail('invalid-ktx2-level-size', targetFormat);
       levels.push({ width: info.origWidth, height: info.origHeight, byteLength });
       length += byteLength;
       scratch = Math.max(scratch, size);
+      if (
+        length > DEFAULT_MAX_TRANSCODE_OUTPUT_BYTES ||
+        scratch > DEFAULT_MAX_TRANSCODE_OUTPUT_BYTES
+      )
+        return transcodeFail('decoded-output-limit-exceeded', targetFormat);
     }
     const data = new Uint8Array(length);
     const rgba = channels === undefined ? undefined : new Uint8Array(scratch);
@@ -548,6 +562,7 @@ export async function transcodeKtx2(
 export async function transcodeBasis(
   bytes: Uint8Array,
   targetFormat: GPUTextureFormat,
+  checkpoint?: TranscodeCheckpoint,
 ): Promise<CodecResult<TranscodedTexture>> {
   const loaded = await loadTranscoder();
   if (!loaded.ok) return loaded;
@@ -558,13 +573,28 @@ export async function transcodeBasis(
   const targetEnum = mod.transcoder_texture_format[target.basis].value;
   const file = new mod.BasisFile(bytes);
   try {
-    if (file.getNumImages() <= 0 || file.getNumLevels(0) <= 0)
+    const levelCount = file.getNumLevels(0);
+    if (file.getNumImages() <= 0 || !Number.isInteger(levelCount) || levelCount <= 0)
       return transcodeFail('invalid-basis-file', targetFormat);
     if (file.startTranscoding() === 0)
       return transcodeFail('start-transcoding-failed', targetFormat);
     const mips: TranscodedMip[] = [];
-    for (let level = 0; level < file.getNumLevels(0); level++) {
-      const data = new Uint8Array(file.getImageTranscodedSizeInBytes(0, level, targetEnum));
+    let totalBytes = 0;
+    for (let level = 0; level < levelCount; level++) {
+      if (level > 0) await checkpoint?.yield();
+      if (checkpoint?.aborted) throw transcodeAborted();
+      const size = file.getImageTranscodedSizeInBytes(0, level, targetEnum);
+      if (!Number.isSafeInteger(size) || size < 0)
+        return transcodeFail(`raw-basis-level-${level}-size`, targetFormat);
+      const outputBytes = target.channels === undefined ? size : (size / 4) * target.channels;
+      totalBytes += outputBytes;
+      if (
+        size > DEFAULT_MAX_TRANSCODE_OUTPUT_BYTES ||
+        totalBytes > DEFAULT_MAX_TRANSCODE_OUTPUT_BYTES
+      ) {
+        return transcodeFail('decoded-output-limit-exceeded', targetFormat);
+      }
+      const data = new Uint8Array(size);
       if (file.transcodeImage(data, 0, level, targetEnum, 0) === 0)
         return transcodeFail(`raw-basis-level-${level}`, targetFormat);
       mips.push({
@@ -602,7 +632,7 @@ export async function transcodeTexturePacked(
 ): Promise<CodecResult<PackedTranscodedTexture>> {
   let result: CodecResult<TranscodedTexture>;
   if (request.encoding === 'basis') {
-    result = await transcodeBasis(request.data, request.target);
+    result = await transcodeBasis(request.data, request.target, checkpoint);
   } else {
     const parsed = parseKtx2(request.data);
     if (!parsed.ok) return parsed;

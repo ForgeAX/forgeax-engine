@@ -7,7 +7,7 @@ async function readSource(relativePath: string): Promise<string> {
 
 describe('direct light snapshot integration contract', () => {
   it('uses one normalized spot snapshot for both forward pipelines', async () => {
-    const extract = await readSource('../../../../../../packages/render/src/render-system-extract.ts');
+    const extract = await readSource('../../../../../../packages/render/src/bridge/view-extract.ts');
     const standardClusterShader = await readSource('../../../../../../packages/shader/src/standard-cluster.wgsl');
 
     expect(extract).toContain('direction: dirN');

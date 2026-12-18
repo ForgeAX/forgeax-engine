@@ -17,6 +17,9 @@ A `.pack.ts` build calls it as ordinary functions and returns `{ 'mesh/<key>': M
 It is **not** an editor (no viewport to click in; you see your work only through
 `forgeax model render`), not a CAD B-rep kernel (curves and surfaces tessellate
 into the mesh), and not a runtime compiler (players load the exported mesh).
+For interactive runtime parameter rebuilding in the browser, import
+`@forgeax/engine/modeling/poly`, initialize once with `await loadModelingKernelPoly()`,
+and replace meshes via `assets.replace()`.
 
 For indexed triangle batches whose topology is already decided, use
 [Geometry MeshBuilder sections](../../packages/geometry/README.md#independent-triangle-sections).

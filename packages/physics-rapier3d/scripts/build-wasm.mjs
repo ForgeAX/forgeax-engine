@@ -10,11 +10,15 @@ import { bundleRapierDeclarations } from './build-declarations.mjs';
 import { buildSimdPayload } from './build-simd-payload.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const dimension = process.argv.includes('--2d') ? '2d' : '3d';
-const owner = resolve(root, `../physics-rapier${dimension}`);
-const stem = `rapier_wasm${dimension}`;
-const bindingsManifest = dimension === '2d' ? 'scripts/bindings-2d.Cargo.toml' : 'scripts/bindings.Cargo.toml';
-const lockfile = dimension === '2d' ? 'scripts/Cargo-2d.lock' : 'scripts/Cargo.lock';
+const allowedFlags = new Set(['--ensure', '--key', '--verify', '--force', '--check', '--simd-only']);
+const unsupportedFlag = process.argv.slice(2).find((arg) => arg.startsWith('--') && !allowedFlags.has(arg));
+if (unsupportedFlag !== undefined) {
+  throw new Error(`Unsupported build-wasm flag "${unsupportedFlag}": only 3D Rapier WASM is supported.`);
+}
+const owner = root;
+const stem = 'rapier_wasm3d';
+const bindingsManifest = 'scripts/bindings.Cargo.toml';
+const lockfile = 'scripts/Cargo.lock';
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const source = JSON.parse(await readFile(join(root, 'scripts/source.json'), 'utf8'));
 const inputs = [
@@ -32,7 +36,7 @@ const inputs = [
   lockfile,
   '../../scripts/lib/rust-build-paths.mjs',
   '../../scripts/lib/git-http-environment.mjs',
-  ...(dimension === '3d' ? (await readdir(join(root, 'patches'))).sort().map((name) => `patches/${name}`) : []),
+  ...(await readdir(join(root, 'patches'))).sort().map((name) => `patches/${name}`),
 ];
 const inputHashes = Object.fromEntries(
   await Promise.all(inputs.map(async (name) => [name, sha256(await readFile(join(root, name)))])),
@@ -101,11 +105,10 @@ await mkdir(work, { recursive: true });
 const { rapierDir: rapier } = await prepareRapierSource({
   root,
   targetDir: work,
-  patched: dimension === '3d',
+  patched: true,
   force: true,
 });
 if (process.argv.includes('--test-native')) {
-  if (dimension !== '3d') throw new Error('shared geometry native tests are 3D');
   const tests = join(work, 'native-tests');
   await mkdir(tests, { recursive: true });
   await cp(join(root, 'scripts/native-tests.Cargo.toml'), join(tests, 'Cargo.toml'));
@@ -137,26 +140,25 @@ await writeFile(
   join(bindings, 'Cargo.toml'),
   `[workspace]
 resolver = "2"
-members = ["builds/rapier${dimension}"]
+members = ["builds/rapier3d"]
 [profile.release]
 codegen-units = 1
 strip = true
 [patch.crates-io]
 rapier3d = {path = "../../crates/rapier3d"}
-rapier2d = {path = "../../crates/rapier2d"}
-parry${dimension} = {path = "../../../parry/crates/parry${dimension}"}
+parry3d = {path = "../../../parry/crates/parry3d"}
 `,
 );
-await mkdir(join(bindings, `builds/rapier${dimension}`), { recursive: true });
-await cp(join(root, bindingsManifest), join(bindings, `builds/rapier${dimension}/Cargo.toml`));
+await mkdir(join(bindings, 'builds/rapier3d'), { recursive: true });
+await cp(join(root, bindingsManifest), join(bindings, 'builds/rapier3d/Cargo.toml'));
 await cp(join(root, lockfile), join(bindings, 'Cargo.lock'));
 run('cargo', ['fetch', '--locked', '--manifest-path', join(bindings, 'Cargo.toml')], root);
 const wasm = join(work, 'wasm');
-const targetDirectory = join(resolve(process.env.CARGO_TARGET_DIR ?? join(cache, 'target')), dimension);
+const targetDirectory = join(resolve(process.env.CARGO_TARGET_DIR ?? join(cache, 'target')), '3d');
 run(
   'wasm-pack',
   ['build', '--target', 'web', '--release', '--out-dir', wasm, '--', '--locked'],
-  join(bindings, `builds/rapier${dimension}`),
+  join(bindings, 'builds/rapier3d'),
   {
     CARGO_ENCODED_RUSTFLAGS: portableRustFlags(resolve(root, '../..'), { ...process.env, CARGO_TARGET_DIR: targetDirectory }),
     CARGO_TARGET_DIR: targetDirectory,
@@ -173,17 +175,11 @@ async function copyTypescript(from, to) {
     else
       await writeFile(
         b,
-        // Strip the opposite-dimension block. Trailing commas after `#endif` are
+        // Strip the DIM2 blocks. Trailing commas after `#endif` are
         // kept by some upstream TS files (`// #endif,`) and must be removed with
         // the block or they become orphaned `,` tokens after preprocessing.
         (await readFile(a, 'utf8'))
-          .replace(
-            new RegExp(
-              `//\\s*#if DIM${dimension === '2d' ? 3 : 2}[\\s\\S]*?//\\s*#endif,?`,
-              'g',
-            ),
-            '',
-          )
+          .replace(/\/\/\s*#if DIM2[\s\S]*?\/\/\s*#endif,?/g, '')
           .replace(/\/\/\s*#endif,/g, '// #endif'),
       );
   }
@@ -280,7 +276,7 @@ await build({
     {
       name: 'rapier-native-host',
       setup(builder) {
-        builder.onLoad({ filter: /rapier_wasm[23]d\.js$/ }, ({ path }) => {
+        builder.onLoad({ filter: /rapier_wasm3d\.js$/ }, ({ path }) => {
           if (path !== join(js, `${stem}.js`)) return;
           return { contents: nativeGlue, resolveDir: root };
         });
@@ -322,7 +318,7 @@ await writeFile(
 run('node', [fileURLToPath(import.meta.resolve('typescript/bin/tsc')), '-p', tsconfig], root);
 await cp(join(wasm, `${stem}.d.ts`), join(declarations, `${stem}.d.ts`));
 await bundleRapierDeclarations(declarations, staged, tsconfig);
-if (dimension === '3d') await buildSimdPayload({ root, work, bindings, staged, cache, run });
+await buildSimdPayload({ root, work, bindings, staged, cache, run });
 await cp(join(bindings, 'LICENSE'), join(staged, 'LICENSE'));
 const artifacts = Object.fromEntries(
   await Promise.all(

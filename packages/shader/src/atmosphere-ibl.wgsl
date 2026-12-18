@@ -30,13 +30,14 @@ fn atmosphere_ibl_vs(input: AtmosphereIblVsIn) -> AtmosphereIblVsOut {
   let x = input.faceVertex.x;
   let y = input.faceVertex.y;
   output.clip = vec4<f32>(x, y, 0.5, 1.0);
+  // Standard WebGPU cubemap face orientation (+Y up / sky, -Y down / ground).
   switch face {
-    case 0u: { output.direction = vec3<f32>(1.0, -y, -x); }
-    case 1u: { output.direction = vec3<f32>(-1.0, -y, x); }
-    case 2u: { output.direction = vec3<f32>(x, -1.0, -y); }
-    case 3u: { output.direction = vec3<f32>(x, 1.0, y); }
-    case 4u: { output.direction = vec3<f32>(x, -y, 1.0); }
-    default: { output.direction = vec3<f32>(-x, -y, -1.0); }
+    case 0u: { output.direction = vec3<f32>(1.0, y, -x); }
+    case 1u: { output.direction = vec3<f32>(-1.0, y, x); }
+    case 2u: { output.direction = vec3<f32>(x, 1.0, -y); }
+    case 3u: { output.direction = vec3<f32>(x, -1.0, y); }
+    case 4u: { output.direction = vec3<f32>(x, y, 1.0); }
+    default: { output.direction = vec3<f32>(-x, y, -1.0); }
   }
   return output;
 }
@@ -71,12 +72,7 @@ fn atmosphere_irradiance_fs(input: AtmosphereIblVsOut) -> @location(0) vec4<f32>
       );
       let sampleDirection = frame * tangentSample;
       let weight = cos(theta) * sin(theta);
-      let cubeSampleDirection = vec3<f32>(
-        sampleDirection.x,
-        -sampleDirection.y,
-        sampleDirection.z,
-      );
-      irradiance += textureSampleLevel(sky, skySampler, cubeSampleDirection, 0.0).rgb * weight;
+      irradiance += textureSampleLevel(sky, skySampler, sampleDirection, 0.0).rgb * weight;
       sampleCount += 1.0;
       thetaIndex = thetaIndex + 1u;
     }

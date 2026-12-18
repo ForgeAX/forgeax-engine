@@ -1,4 +1,4 @@
-import { EngineContent } from '@forgeax/engine/content';
+import { WaterContent } from '@forgeax/engine/water/content';
 import type { WaterFluidSimulationSource } from '@forgeax/engine/types';
 import { COAST_FOAM_CAPTURE } from '../src/identity';
 
@@ -16,7 +16,7 @@ export function oceanFoamRecipe(): WaterFluidSimulationSource & { kind: 'water-s
     solverMode: 'ripple', terrainMode: 'constant-depth', resolution: [64, 64],
     virtualFps: 60, maxStepsPerFrame: 4, gridExtentM: [24, 24],
     waveFoam: { resolution: 256, gridExtentM: COAST_FOAM_CAPTURE.extentM }, maxImpulses: 256,
-    impulseNoiseGuid: EngineContent.water.textures['impulse-noise'],
+    impulseNoiseGuid: WaterContent.textures['impulse-noise'],
     targets: {
       height: color('ripple-height-m'),
       velocity: { ...color('ripple-height-m'), format: 'rg32float', channels: 'velocity-xz-m/s' },

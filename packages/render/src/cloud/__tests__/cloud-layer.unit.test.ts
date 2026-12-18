@@ -1,6 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { describe, expect, it, vi } from 'vitest';
-import { DirectionalLight } from '../../components/directional-light';
+import { DirectionalLight } from '../../components/index';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
 import { extractStandardCloudLayer } from '../extract';
 import { cloudHenyeyGreenstein } from './helpers/optics';

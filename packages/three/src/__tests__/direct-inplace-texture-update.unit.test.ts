@@ -6,7 +6,7 @@ import {
 } from '@forgeax/engine-render-kernel';
 import { DataTexture, RGBAFormat, UnsignedByteType } from 'three/src/Three.Core.js';
 import { describe, expect, it } from 'vitest';
-import { ThreeDirectAssetCache } from '../direct/direct-asset-cache';
+import { ThinThreeAssetBridge } from '../assets/thin-asset-bridge';
 
 function createMockTextureRenderer() {
   let nextTexId = 100;
@@ -36,66 +36,44 @@ function createMockTextureRenderer() {
       removeCalls.push(String(key));
       keyToId.delete(String(key));
     },
+    ensureSampler() {
+      return ok(1 as never);
+    },
+    getSamplerId() {
+      return 1 as never;
+    },
   } as unknown as KernelStandardSceneRenderer;
 
   return { renderer, ensureCalls, updateCalls, removeCalls };
 }
 
-describe('ThreeDirectAssetCache in-place texture updates (R4-B)', () => {
+describe('ThinThreeAssetBridge in-place texture updates', () => {
   it('reuses key and TextureId via updateTexture when a DataTexture mutates across frames', () => {
     const { renderer, ensureCalls, updateCalls, removeCalls } = createMockTextureRenderer();
-    const cache = new ThreeDirectAssetCache(renderer);
+    const cache = new ThinThreeAssetBridge(renderer);
 
     const pixels = new Uint8Array(16 * 16 * 4).fill(255);
     const tex = new DataTexture(pixels, 16, 16, RGBAFormat, UnsignedByteType);
     tex.needsUpdate = true;
 
-    cache.beginFrameEpoch();
-    const first = cache.ensureTexture(tex);
+    cache.beginFrame();
+    const first = cache.ensureRuntimeTexture(tex);
     expect(first).toBeDefined();
     expect(ensureCalls).toHaveLength(1);
     expect(updateCalls).toHaveLength(0);
     expect(removeCalls).toHaveLength(0);
 
-    // Mutate pixel data on subsequent frames: must reuse the exact same key and TextureId.
     for (let frame = 0; frame < 5; frame++) {
       pixels[0] = frame;
       tex.needsUpdate = true;
-      cache.beginFrameEpoch();
-      const updated = cache.ensureTexture(tex);
+      cache.beginFrame();
+      const updated = cache.ensureRuntimeTexture(tex);
       expect(updated?.key).toBe(first?.key);
       expect(updated?.textureId).toBe(first?.textureId);
     }
 
     expect(ensureCalls).toHaveLength(1);
     expect(updateCalls).toHaveLength(5);
-    expect(removeCalls).toHaveLength(0);
-  });
-
-  it('reuses key and TextureId via updateTexture on repeated uploadExternalTexturePixels', () => {
-    const { renderer, ensureCalls, updateCalls, removeCalls } = createMockTextureRenderer();
-    const cache = new ThreeDirectAssetCache(renderer);
-
-    const pixels = new Uint8Array(8 * 8 * 4).fill(128);
-    const tex = new DataTexture(pixels, 8, 8, RGBAFormat, UnsignedByteType);
-
-    cache.beginFrameEpoch();
-    cache.uploadExternalTexturePixels(tex, 8, 8, pixels, false);
-    const first = cache.ensureTexture(tex);
-    expect(first).toBeDefined();
-    expect(ensureCalls).toHaveLength(1);
-    expect(updateCalls).toHaveLength(0);
-
-    for (let i = 0; i < 3; i++) {
-      cache.beginFrameEpoch();
-      cache.uploadExternalTexturePixels(tex, 8, 8, pixels, false);
-    }
-
-    const after = cache.ensureTexture(tex);
-    expect(after?.key).toBe(first?.key);
-    expect(after?.textureId).toBe(first?.textureId);
-    expect(ensureCalls).toHaveLength(1);
-    expect(updateCalls).toHaveLength(3);
     expect(removeCalls).toHaveLength(0);
   });
 });

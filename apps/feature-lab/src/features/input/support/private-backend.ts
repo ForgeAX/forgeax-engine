@@ -1,8 +1,6 @@
 import {
-  type ActionConfig,
   attachBrowserInputBackend,
   type BrowserInputBackendOptions,
-  deriveActionStates,
   type InputBackend,
   type InputSnapshot,
   snapshotFromSample,
@@ -14,7 +12,7 @@ export interface PrivateBackend {
   readonly clock: { now: number };
   readonly backend: InputBackend;
   focused: boolean;
-  step(inputMap?: readonly ActionConfig[]): InputSnapshot;
+  step(): InputSnapshot;
   key(type: 'keydown' | 'keyup', key: string, code: string): void;
   pointer(type: string, init: PointerEventInit & { x?: number; y?: number }): void;
   dispose(): void;
@@ -25,7 +23,7 @@ export interface PrivateBackend {
  * reach the live App; `step()` samples exactly one frame through snapshotFromSample.
  */
 export function privateBackend(
-  options: Omit<BrowserInputBackendOptions, 'window' | 'document' | 'now'> = {},
+  options: Omit<BrowserInputBackendOptions, 'window' | 'document'> = {},
 ): PrivateBackend {
   const win = new EventTarget();
   const state = { focused: true };
@@ -44,7 +42,6 @@ export function privateBackend(
     ...options,
     window: win as unknown as Window,
     document: doc as unknown as Document,
-    now: () => clock.now,
   });
   let previous: InputSnapshot | undefined;
   const handle: PrivateBackend = {
@@ -58,17 +55,9 @@ export function privateBackend(
     set focused(value: boolean) {
       state.focused = value;
     },
-    step(inputMap) {
+    step() {
       const sample = detach.backend.sample();
-      const actions =
-        inputMap === undefined
-          ? undefined
-          : deriveActionStates(
-              sample,
-              inputMap,
-              (action) => previous?.action(action).isPressed() ?? false,
-            );
-      previous = snapshotFromSample(sample, actions, previous);
+      previous = snapshotFromSample(sample, previous);
       return previous;
     },
     key(type, key, code) {

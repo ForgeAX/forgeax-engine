@@ -121,6 +121,31 @@ describe('createAppObservation', () => {
     observation.release();
   });
 
+  it('rejects out-of-range radians lens.fov (such as degrees) and inverted near/far clip planes', () => {
+    const world = new World();
+    world
+      .spawn(
+        { component: Transform, data: { pos: [0, 1, 5] } },
+        { component: Camera, data: { fov: Math.PI / 3, near: 0.1, far: 100 } },
+      )
+      .unwrap();
+    const observation = createAppObservation(
+      world,
+      { bounds: () => undefined } as unknown as Renderer,
+      { report: () => ({}) },
+    );
+    expect(() => observation.camera.set({ lens: { fov: 44 } })).toThrow(/radians/);
+    expect(() => observation.camera.set({ lens: { fov: 0 } })).toThrow(/radians/);
+    expect(() => observation.camera.set({ lens: { fov: Math.PI } })).toThrow(/radians/);
+    expect(() => observation.camera.set({ lens: { near: 10, far: 5 } })).toThrow(/far/);
+    expect(() => observation.camera.set({ lens: 'bad' })).toThrow(/object/);
+    const okState = observation.camera.set({
+      lens: { fov: (44 * Math.PI) / 180, near: 0.2, far: 500 },
+    }) as { lens: { fov: number; near: number; far: number } };
+    expect(okState.lens.fov).toBeCloseTo((44 * Math.PI) / 180, 5);
+    observation.release();
+  });
+
   it('restores the camera active at acquisition, rather than at observation creation', () => {
     const world = new World();
     world.spawn({ component: Transform, data: {} }, { component: Camera, data: {} }).unwrap();
@@ -257,4 +282,26 @@ it('rejects unknown mesh bounds before acquiring an observer camera', async () =
   );
   await expect(observation.focus({ name: 'Pending' })).rejects.toThrow(/bounds-unavailable/);
   expect(observation.camera.get()).toMatchObject({ entity: camera, control: 'game' });
+});
+
+it('increments Camera.historyVersion on every observation camera cut without mutating the game camera', () => {
+  const world = new World();
+  const camera = world
+    .spawn({ component: Transform, data: { pos: [0, 2, 5] } }, { component: Camera, data: {} })
+    .unwrap();
+  const observation = createAppObservation(
+    world,
+    { bounds: () => undefined } as unknown as Renderer,
+    { report: () => ({}) },
+  );
+  const first = observation.camera.set({ position: [10, 4, 10], target: [0, 0, 0] }) as {
+    camera: { historyVersion: number };
+  };
+  const second = observation.camera.set({ position: [-10, 4, 10], target: [0, 0, 0] }) as {
+    camera: { historyVersion: number };
+  };
+  expect(first.camera.historyVersion).toBe(1);
+  expect(second.camera.historyVersion).toBe(2);
+  expect(world.get(camera, Camera).unwrap().historyVersion).toBe(0);
+  observation.release();
 });

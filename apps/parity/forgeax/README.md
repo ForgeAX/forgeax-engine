@@ -71,14 +71,12 @@ sits at the low end (charter proposition 4: explicit failure preferred).
 
 ## Bottom-section fallback (deep references)
 
-  carries D-P1..D-P12 decisions (8-dim lock rationale, D-P5 case C unlit
-  selection, MetricErrorDetail discriminated union design, naming conventions).
-  carries the T-011 spike data section and T-014 placeholder backfill TODO
-  (GH Larger workflow_dispatch path to compute `ceil(p95 * 1.10)` from 10
-  real samples once the macOS R-1 environment limitation can be bypassed
-  on a Linux CI runner).
-  Finding 5 anchors the `createImageBitmap` readback strategy; Finding 10
-  anchors the industry `maxDiffPixels` band the placeholder maps to.
-- `.knowledge-base/wiki/forgeax-vs-threejs-gap.md` §3.13 carries the
-  pixel-parity-bench row in the metric-registry capability matrix and
-  §7 K6 quotes `epsilon = threshold / (512 * 512)` quantitative phrasing.
+- [`src/evaluate-parity.ts`](./src/evaluate-parity.ts) owns the pixelmatch
+  evaluator SDK, YIQ threshold fallback (`0.1`), and structured `ParityVerdict`
+  / `MetricError` handling.
+- [`scripts/bench/pixel-parity.mjs`](../../../scripts/bench/pixel-parity.mjs)
+  owns the bench runner, capture orchestration, and Layer B aggregate pixel cap
+  enforcement.
+- [`packages/types/src/index.ts`](../../../packages/types/src/index.ts) defines
+  the closed `MetricErrorCode` union and `ParityThresholdDetail` /
+  `ParityCaptureDetail` variants.

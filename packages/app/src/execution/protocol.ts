@@ -9,6 +9,7 @@ import type {
   ExecutionDiagnosticsOptions,
   ExecutionFault,
   ExecutionFrameInspection,
+  ExecutionRenderBackendSelection,
   ExecutionRenderCapabilities,
   ExecutionRenderLimits,
 } from './types';
@@ -45,7 +46,7 @@ export function withFrameReceiptEvidence<T extends object>(
   if (receipt.configurationRevision !== undefined)
     target.configurationRevision = receipt.configurationRevision;
   if (receipt.graphGeneration !== undefined) target.graphGeneration = receipt.graphGeneration;
-  if (receipt.barrelDistortion !== undefined) target.barrelDistortion = receipt.barrelDistortion;
+  if (receipt.displayMapping !== undefined) target.displayMapping = receipt.displayMapping;
   return target;
 }
 
@@ -516,6 +517,7 @@ export interface RenderWorkerDiagnostics {
     'backendKind' | 'compute' | 'storageBuffer'
   >;
   readonly limits?: Readonly<Record<string, number>>;
+  readonly backend?: ExecutionRenderBackendSelection;
   readonly inspectionError?: string;
 }
 
@@ -547,6 +549,7 @@ export type EngineToHostMessage =
       readonly epoch: number;
       readonly capabilities?: ExecutionRenderCapabilities;
       readonly limits?: ExecutionRenderLimits;
+      readonly backend?: ExecutionRenderBackendSelection;
       /** Device texture bound for Host canvas sizing; not part of the report limits. */
       readonly maxTextureDimension2D?: number;
       readonly gi?: import('@forgeax/engine-render').GiDiagnostics;

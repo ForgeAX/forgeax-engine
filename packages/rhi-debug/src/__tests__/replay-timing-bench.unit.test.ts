@@ -25,7 +25,7 @@ const events: Tape['events'] = [
   { kind: 'frameMark', frameIdx: 0 },
 ];
 const tape: Tape = {
-  header: { formatVersion: 7, rhiCaps: {}, eventCount: events.length, blobCount: 1 },
+  header: { rhiCaps: {}, eventCount: events.length, blobCount: 1 },
   bootstrap: [],
   events,
   blobs: [{ hash: 'payload', bytes: new Uint8Array([1, 2, 3, 4]), compression: 'none' }],

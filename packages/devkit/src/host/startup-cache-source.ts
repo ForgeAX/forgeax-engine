@@ -42,7 +42,11 @@ export function startupCacheSource(
     const retire = () => { complete = true; cancellation.abort(); globalThis.removeEventListener('pagehide', retire); };
     globalThis.addEventListener('pagehide', retire, { once: true });
     const withCombinedSignal = (${withCombinedSignal.toString()});
-    const withSignal = operation => withCombinedSignal([cancellation.signal, AbortSignal.timeout(10000)], operation);
+    const withSignal = operation => {
+      const timeout = new AbortController();
+      const timer = setTimeout(() => timeout.abort(Error('Startup request timed out')), 10000);
+      return Promise.resolve().then(() => withCombinedSignal([cancellation.signal, timeout.signal], operation)).finally(() => clearTimeout(timer));
+    };
     const read = (s, n) => { try { return globalThis[s]?.getItem(n); } catch { return null; } };
     const write = (s, n, v) => { try { globalThis[s]?.setItem(n, v); } catch {} };
     const remove = (s, n) => { try { globalThis[s]?.removeItem(n); } catch {} };

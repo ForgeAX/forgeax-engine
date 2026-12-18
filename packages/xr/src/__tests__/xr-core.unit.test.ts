@@ -6,9 +6,11 @@ import {
   createFxr1FrameState,
   createNativeXrTransport,
   createXrPlugin,
+  createXrStereoCameraPair,
   decodeFxr1Frame,
   encodeFxr1Frame,
   encodeFxs1Submit,
+  evaluateHandPinch,
   type ForgeaxNativeXrHost,
   FXR1_TOTAL_BYTES,
   FXS1_HEADER_BYTES,
@@ -16,10 +18,13 @@ import {
   FXS1_UI_LAYER_STRIDE_BYTES,
   intersectRayXrUiPanel,
   MockXrTransport,
+  setFxr1HandJoint,
+  syncXrStereoCameras,
   XR_FRAME_RESOURCE_KEY,
   XR_HAND_JOINT_COUNT,
   XR_SESSION_RESOURCE_KEY,
   XrController,
+  XrHandJointIndex,
   XrHandValue,
   XrHead,
   XrOrigin,
@@ -393,5 +398,74 @@ describe('@forgeax/engine-xr core contracts', () => {
     if (!postDispose.ok) {
       expect(postDispose.error.code).toBe('xr-session-lost');
     }
+  });
+
+  it('refuses to substitute stale or single-eye views when a stereo eye is missing or invalid', () => {
+    const world = new World();
+    world.components.register(Transform).unwrap();
+    world.components.register(GlobalTransform).unwrap();
+    world.components.register(XrOrigin).unwrap();
+    const origin = world
+      .spawn(
+        { component: Transform, data: { pos: [1, 0, -2] } },
+        { component: GlobalTransform, data: {} },
+        { component: XrOrigin, data: { trackingScale: 1 } },
+      )
+      .unwrap();
+    propagateTransforms(world);
+
+    const frame = createFxr1FrameState();
+    frame.viewsValid = true;
+    frame.viewCount = 2;
+    frame.views[0].pose.pos.set([-0.032, 1.6, 0]);
+    frame.views[1].pose.pos.set([0.032, 1.6, 0]);
+
+    const pair = createXrStereoCameraPair();
+    expect(syncXrStereoCameras(world, origin, frame, pair)).toBe(true);
+    expect(pair.left.worldPos[0]).toBeCloseTo(0.968, 4);
+    expect(pair.right.worldPos[0]).toBeCloseTo(1.032, 4);
+
+    // Missing second eye (viewCount = 1) must fail cleanly without mutating or duplicating eyes.
+    frame.viewCount = 1;
+    frame.views[0].pose.pos.set([9, 9, 9]);
+    expect(syncXrStereoCameras(world, origin, frame, pair)).toBe(false);
+    expect(pair.left.worldPos[0]).toBeCloseTo(0.968, 4);
+    expect(pair.right.worldPos[0]).toBeCloseTo(1.032, 4);
+
+    // Invalid frustum on right eye must fail cleanly without substituting left eye.
+    frame.viewCount = 2;
+    frame.views[1].tanLeft = 0.5;
+    frame.views[1].tanRight = -0.5;
+    expect(syncXrStereoCameras(world, origin, frame, pair)).toBe(false);
+    expect(pair.left.worldPos[0]).toBeCloseTo(0.968, 4);
+  });
+
+  it('clears viewsValid on session exit and evaluates raw 26-joint hand tracking without grab policy', () => {
+    const transport = new MockXrTransport();
+    const world = new World();
+    createXrPlugin(transport).install(world);
+    world.update(1 / 90).unwrap();
+
+    const frame = world.getResource(XR_FRAME_RESOURCE_KEY);
+    expect(frame.viewsValid).toBe(true);
+    expect(frame.viewCount).toBe(2);
+
+    transport.nextFrame.sessionState = 'stopping';
+    world.update(1 / 90).unwrap();
+    expect(frame.shouldRender).toBe(false);
+    expect(frame.viewsValid).toBe(false);
+    expect(frame.viewCount).toBe(0);
+
+    const joints = new Float32Array(XR_HAND_JOINT_COUNT * 8);
+    setFxr1HandJoint(joints, XrHandJointIndex.thumbTip, [0.1, 1.2, -0.4]);
+    setFxr1HandJoint(joints, XrHandJointIndex.indexTip, [0.115, 1.2, -0.4]);
+    const pinched = evaluateHandPinch(joints, true, false);
+    expect(pinched.tracked).toBe(true);
+    expect(pinched.pinching).toBe(true);
+    expect(pinched.distanceMeters).toBeCloseTo(0.015, 4);
+
+    setFxr1HandJoint(joints, XrHandJointIndex.indexTip, [0.18, 1.2, -0.4]);
+    const released = evaluateHandPinch(joints, true, true);
+    expect(released.pinching).toBe(false);
   });
 });

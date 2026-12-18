@@ -15,6 +15,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./decoder": {
+      "types": "./dist/assets/audio-decoder.d.ts",
+      "import": "./dist/assets/audio-decoder.mjs"
+    },
     "./webaudio": {
       "types": "./dist/webaudio/index.d.ts",
       "import": "./dist/webaudio/index.mjs"

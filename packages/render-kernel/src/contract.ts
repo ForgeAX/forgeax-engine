@@ -412,11 +412,27 @@ export interface KernelOwnedAssetApi {
     height: number,
     source: DynamicTextureUploadSource,
   ): Result<boolean, KernelError>;
+  /**
+   * Enqueues a non-blocking same-size dynamic texture upload in FIFO order without draining the
+   * render thread. Callers must only use this when dimensions match the existing texture; use
+   * `uploadDynamicTexture` on first upload or resize so View reallocation is observed.
+   */
+  uploadDynamicTextureAsync?(
+    id: DynamicTextureId,
+    revision: number,
+    width: number,
+    height: number,
+    source: DynamicTextureUploadSource,
+  ): Result<void, KernelError>;
   destroyDynamicTexture(id: DynamicTextureId): Result<void, KernelError>;
 
   createBuffer(desc: KernelBufferDesc, initialBytes?: Uint8Array): Result<BufferId, KernelError>;
   writeBuffer(id: BufferId, offset: number, bytes: Uint8Array): Result<void, KernelError>;
   destroyBuffer(id: BufferId): Result<void, KernelError>;
+  /** Starts a non-blocking async GPU->CPU buffer readback and returns a poll ticket (0-stall PreExposure). */
+  beginReadBuffer?(id: BufferId, size: number): number | undefined;
+  /** Non-blockingly polls a ticket from `beginReadBuffer`; returns bytes when ready or `undefined` while pending. */
+  pollReadBuffer?(ticketId: number): Uint8Array | undefined;
 
   createSampler(desc: KernelSamplerDesc): Result<SamplerId, KernelError>;
   destroySampler(id: SamplerId): Result<void, KernelError>;
@@ -703,8 +719,11 @@ export interface RenderKernelExecutionTarget {
   readonly rg16floatRenderable?: boolean | (() => boolean);
   readonly rgba16floatRenderable?: boolean | (() => boolean);
   readonly rgba32floatRenderable?: boolean | (() => boolean);
+  readonly supportsPrimitiveIndex?: boolean | (() => boolean);
   readonly maxColorAttachments?: number | (() => number);
   readonly maxColorAttachmentBytesPerSample?: number | (() => number);
+  deviceLimits?(): Readonly<Record<string, number>> | undefined;
+  peakMeshRetiringBytes?(): number | undefined;
   /** Whether this backend maintains a hardware-ray-traced scene TLAS (`BINDING_KIND_SCENE_TLAS`). */
   readonly supportsSceneAccel?: boolean | (() => boolean);
   /** Binds Group 2 typed shadow arrays (`@binding(2)` CSM, `@binding(22)` Spot, `@binding(23)` Point); 0 restores fallback. */

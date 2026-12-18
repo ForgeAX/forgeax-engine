@@ -91,45 +91,36 @@ describe('registry load graph', () => {
     }
   });
 
-  it('preserves zero and integer child values through production, JSON and source inheritance', async () => {
+  it('preserves zero and integer material values through production and rejects legacy parent', async () => {
     const registry = new AssetRegistry();
     registry.installDecoder(materialContribution.kind, materialContribution.decoder);
     const values = { emissionStrength: 0, pigmentStrength: 0, surfaceMetallic: 0, bandCount: 1 };
-    const root = (
+    const flat = (
       await materialAssetOutputProducer.produce({
-        guid: A,
-        sourceKey: 'root',
+        guid: B,
+        sourceKey: 'flat',
         asset: {
           kind: 'material',
           passes: [{ name: 'Forward', program: { module: 'test::toon' } }],
           parameters: Object.keys(values).map((name) => ({ name, type: 'f32' as const })),
-          values: { emissionStrength: 2, pigmentStrength: 2, surfaceMetallic: 2, bandCount: 2 },
+          values,
         },
       })
     ).unwrap();
-    const child = (
-      await materialAssetOutputProducer.produce({
-        guid: B,
-        sourceKey: 'child',
-        asset: { kind: 'material', parent: registry.parseGuid(A), values },
-      })
-    ).unwrap();
-    expect(root.artifacts).toEqual({});
-    expect(child.artifacts).toEqual({});
+    const rejected = await materialAssetOutputProducer.produce({
+      guid: A,
+      sourceKey: 'legacy-child',
+      asset: { kind: 'material', parent: registry.parseGuid(A) as never, values },
+    });
+    expect(rejected.ok).toBe(false);
+    expect(flat.artifacts).toEqual({});
     publish(registry, [
       {
-        guid: A,
-        kind: 'material',
-        payload: root.payload,
-        artifacts: {},
-        refs: root.refs.map((ref) => ref.guid),
-      },
-      {
         guid: B,
         kind: 'material',
-        payload: child.payload,
+        payload: flat.payload,
         artifacts: {},
-        refs: child.refs.map((ref) => ref.guid),
+        refs: flat.refs.map((ref) => ref.guid),
       },
     ]);
     onTestFinished(() => registry.dispose());

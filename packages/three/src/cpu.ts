@@ -1,14 +1,22 @@
-export { default as Storage3DTexture } from 'three/src/renderers/common/Storage3DTexture.js';
-export { default as StorageArrayTexture } from 'three/src/renderers/common/StorageArrayTexture.js';
-export { default as StorageTexture } from 'three/src/renderers/common/StorageTexture.js';
-// Preserve the pinned upstream CPU/data constructors without bundling a GPU renderer.
-
 export { default as IESSpotLight } from 'three/src/lights/webgpu/IESSpotLight.js';
 export { default as ProjectorLight } from 'three/src/lights/webgpu/ProjectorLight.js';
 export { default as Line2NodeMaterial } from 'three/src/materials/nodes/Line2NodeMaterial.js';
 export { default as MeshPhongNodeMaterial } from 'three/src/materials/nodes/MeshPhongNodeMaterial.js';
 export { default as MeshSSSNodeMaterial } from 'three/src/materials/nodes/MeshSSSNodeMaterial.js';
 export { default as MeshToonNodeMaterial } from 'three/src/materials/nodes/MeshToonNodeMaterial.js';
+export {
+  LineBasicNodeMaterial,
+  LineDashedNodeMaterial,
+  MeshBasicNodeMaterial,
+  MeshLambertNodeMaterial,
+  MeshMatcapNodeMaterial,
+  MeshNormalNodeMaterial,
+  MeshPhysicalNodeMaterial,
+  MeshStandardNodeMaterial,
+  NodeMaterial,
+  PointsNodeMaterial,
+  SpriteNodeMaterial,
+} from 'three/src/materials/nodes/NodeMaterials.js';
 export { default as ShadowNodeMaterial } from 'three/src/materials/nodes/ShadowNodeMaterial.js';
 export { default as VolumeNodeMaterial } from 'three/src/materials/nodes/VolumeNodeMaterial.js';
 export { default as BufferAttributeNode } from 'three/src/nodes/accessors/BufferAttributeNode.js';
@@ -139,64 +147,56 @@ export { default as BlendMode } from 'three/src/renderers/common/BlendMode.js';
 export { default as BundleGroup } from 'three/src/renderers/common/BundleGroup.js';
 export { default as CanvasTarget } from 'three/src/renderers/common/CanvasTarget.js';
 export { default as CubeRenderTarget } from 'three/src/renderers/common/CubeRenderTarget.js';
-export { default as InspectorBase } from 'three/src/renderers/common/InspectorBase.js';
+export {
+  default as InspectorBase,
+  type InspectorBaseEventMap,
+} from 'three/src/renderers/common/InspectorBase.js';
 export { default as ReadbackBuffer } from 'three/src/renderers/common/ReadbackBuffer.js';
+export { default as Storage3DTexture } from 'three/src/renderers/common/Storage3DTexture.js';
+export { default as StorageArrayTexture } from 'three/src/renderers/common/StorageArrayTexture.js';
+export { default as StorageTexture } from 'three/src/renderers/common/StorageTexture.js';
 export { UniformsUtils } from 'three/src/renderers/shaders/UniformsUtils.js';
 export * from 'three/src/Three.Core.js';
-export { AnimationClip } from './animation-clip';
 export {
-  EventNode,
-  type EventNodeType,
-  JoinNode,
-  MemberNode,
-  NodeFrame,
-  SetNode,
-} from './node-authoring';
-export {
+  AnimationClip,
   AssignNode,
   AttributeNode,
+  BasicNodeLibrary,
   CodeNode,
+  ComputeNode,
+  EventNode,
+  type EventNodeType,
   FunctionNode,
   FunctionOverloadingNode,
   GLSLNodeParser,
-  MaterialReferenceNode,
-  NodeFunctionInput,
-  StackTrace,
-  StructNode,
-} from './node-code';
-export { ComputeNode, StorageArrayElementNode, StorageBufferNode } from './node-compute';
-
-export {
-  BasicNodeLibrary,
+  IndirectStorageBufferAttribute,
+  JoinNode,
   Lighting,
+  MaterialReferenceNode,
+  MemberNode,
+  NodeFrame,
+  NodeFunctionInput,
+  NodeLoader,
+  NodeMaterialInstance,
+  NodeMaterialLoader,
   NodeMaterialObserver,
   type NodeMaterialObserverContext,
+  NodeObjectLoader,
+  PointShadowNode,
+  ReferenceBaseNode,
+  ReferenceNode,
+  RTTNode,
+  SetNode,
+  ShadowNode,
+  Sprite,
+  StackTrace,
   StandardNodeLibrary,
-} from './node-library';
-
-export { NodeLoader, NodeMaterialLoader, NodeObjectLoader } from './node-loaders';
-export { NodeMaterialInstance, Sprite } from './node-material-instance';
-export {
-  LineBasicNodeMaterial,
-  LineDashedNodeMaterial,
-  MeshBasicNodeMaterial,
-  MeshLambertNodeMaterial,
-  MeshMatcapNodeMaterial,
-  MeshNormalNodeMaterial,
-  MeshPhysicalNodeMaterial,
-  MeshStandardNodeMaterial,
-  NodeMaterial,
-  PointsNodeMaterial,
-  SpriteNodeMaterial,
-} from './node-materials';
-
-export { RTTNode } from './node-rtt';
-export { PointShadowNode, ShadowNode } from './node-shadow';
-export { ReferenceBaseNode, ReferenceNode, UserDataNode } from './reference-nodes';
-export * as RendererUtils from './renderer-utils';
-export {
-  IndirectStorageBufferAttribute,
+  StorageArrayElementNode,
   StorageBufferAttribute,
+  StorageBufferNode,
   StorageInstancedBufferAttribute,
-} from './storage-attributes';
+  StructNode,
+  UserDataNode,
+} from './node-patches';
+export * as RendererUtils from './renderer-utils';
 export * as TSL from './tsl';

@@ -1,3 +1,12 @@
+import type {
+  KernelStandardFrameInput,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  addGBufferPass,
+  buildStandardTopologyKey,
+  type KernelStandardGraphTopology,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { CMD_DRAW_FULLSCREEN, DRAW_FLAG_SEEDED_DEPTH, FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi } from '../contract.js';
@@ -12,13 +21,7 @@ import type {
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import { createSceneVelocityKernelFeature } from '../pipeline/features/scene-velocity-feature.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
-import {
-  addGBufferPass,
-  type KernelStandardGraphTopology,
-} from '../pipeline/standard-graph-passes.js';
 import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
-import { buildStandardTopologyKey } from '../pipeline/standard-renderer-helpers.js';
-import type { KernelStandardFrameInput, KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 const GPU_TEX_COPY_SRC = 0x01;
 const IDENT_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -897,7 +900,7 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
 
   it('skips un-prepassed custom masked queues (e.g. foliage cutout queue 2364) in depth prepass and clears DRAW_FLAG_SEEDED_DEPTH in opaque color pass', async () => {
     const { addUnifiedDepthPrepass, addOpaqueScenePass } = await import(
-      '../pipeline/standard-graph-passes.js'
+      '@forgeax/engine-shader/kernel-srp'
     );
     const { DRAW_FLAG_SEEDED_DEPTH } = await import('../command-stream.js');
 

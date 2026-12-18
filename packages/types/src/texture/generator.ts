@@ -43,7 +43,7 @@ export interface TextureGenerationRasterPass {
   readonly writes: readonly string[];
 }
 
-/** Evaluate a scalar WGSL volumeValue function over a 3D R8 target. */
+/** Evaluate a WGSL volumeValue function over a 3D r8unorm (f32) or rgba8unorm (vec4<f32>) target. */
 export interface TextureGenerationVolumePass {
   readonly kind: 'compute-volume';
   readonly program: { readonly module: string };
@@ -336,10 +336,10 @@ function validatePasses(
       const target = resources.get(name);
       if (
         !Object.hasOwn(outputs, name) ||
-        target?.format !== 'r8unorm' ||
+        (target?.format !== 'r8unorm' && target?.format !== 'rgba8unorm') ||
         (target.shape as TextureShape).viewDimension !== '3d'
       )
-        return invalid('one published 3D r8unorm output for a volume compute pass');
+        return invalid('one published 3D r8unorm or rgba8unorm output for a volume compute pass');
       written.add(subresource(name, 0));
       continue;
     }

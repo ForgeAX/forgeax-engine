@@ -6,7 +6,7 @@ import {
   openReplay,
   type RecorderAttachment,
   requestReplayBackend,
-  type V7Tape,
+  type Tape,
 } from '@forgeax/engine-rhi-debug';
 import {
   type ArtifactRef,
@@ -148,9 +148,9 @@ const dataUriBytes = (uri: string): Uint8Array =>
   Uint8Array.from(atob(uri.slice(uri.indexOf(',') + 1)), (char) => char.charCodeAt(0));
 const RENDER_DRAW_KINDS = new Set(['draw', 'drawIndexed', 'drawIndirect', 'drawIndexedIndirect']);
 const isRenderDraw = (kind: string): boolean => RENDER_DRAW_KINDS.has(kind);
-const countDrawCalls = (tape: V7Tape): number =>
+const countDrawCalls = (tape: Tape): number =>
   buildTapeIndex(tape).works.filter((work) => isRenderDraw(work.kind)).length;
-const lastRenderDrawIndex = (tape: V7Tape): number =>
+const lastRenderDrawIndex = (tape: Tape): number =>
   buildTapeIndex(tape).works.reduce(
     (last, work) => (isRenderDraw(work.kind) ? work.workIndex : last),
     -1,
@@ -261,7 +261,7 @@ function countNonBlackPixels(ctx: CanvasRenderingContext2D, width: number, heigh
 }
 
 async function replayAndEncodeFrame(
-  parsed: { readonly value: V7Tape },
+  parsed: { readonly value: Tape },
   drawCalls: number,
   appErrors: readonly unknown[],
 ): Promise<

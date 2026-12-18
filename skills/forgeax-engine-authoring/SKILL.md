@@ -130,12 +130,11 @@ Available capabilities are enabled only when your `forge.json`, plugins, compone
 
 For a full list of engine capability names, see [the capability catalog](references/feature-catalog.md) if needed.
 
-## Visual check tips
+## Visual inspection commands
 
-- Use `forgeax dev look --hide-ui true --json` against a running `dev start --headless true` for quick scene screenshots while tuning lighting, materials, fog or camera framing.
-- Use `forgeax asset preview --kind scene --guid <guid> --json` to render a `SceneAsset` through its authored camera without running gameplay.
-- Use `forgeax project play <script> --json` when you want to verify real input, gameplay state and final frames.
-- Useful things to sanity-check when inspecting a screenshot: exposure/brightness (no blown-out whites or crushed blacks), colour saturation (fog or cool `Skylight` fill can wash out colours), figure/ground contrast, camera framing/occlusion, and whether placeholder template assets were replaced as intended.
+- `forgeax dev look --hide-ui true --json`: captures scene PNGs against a running `dev start --headless true` owner (supports `--viewports WxH,...`, `--cameras '[{position,target,lens?}]'` with `lens.fov` in radians, `--view luminance`, and `--samples '[[x,y]]'`).
+- `forgeax asset preview --kind scene --guid <guid> --json`: renders a `SceneAsset` through its authored camera without running gameplay logic.
+- `forgeax project play <script> --json`: runs a real-input playthrough script in a fresh runtime and applies the `dev verify` acceptance gate.
 
 ## Plugin asset authoring
 

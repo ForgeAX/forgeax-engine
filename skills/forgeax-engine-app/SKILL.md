@@ -64,6 +64,8 @@ Pass `execution: { bootstrap, workers }` to `createApp` (omitted worker policies
 | Immutable native local carrier | With `engine: false`, pass the same-graph `localBootstrap` entry to preserve decoder/component identity; retain `bootstrap` as the Worker URL. See the [execution contract](../../packages/app/README.md#worker-execution). |
 | Partial Kernel write | Call `app.execution.rebuild()` and use the new World identity |
 | Fixed presentation rate (e.g. 30 FPS) | `app.execution.setFrameRateLimit(30)`; `null` removes it. Admission stays on display callbacks and World time is unchanged |
+| Select render backend (startup-only) | Set `rendering.renderBackend: 'auto' \| 'webgpu' \| 'webgl2'` or pass `?forgeax-render-backend=webgpu\|webgl2\|auto` in the browser host URL; switching requires reload |
+| Measure presented Render FPS | Subscribe on the browser canvas with `subscribeBrowserFrameCompleted` from `@forgeax/engine/app` and count `event.presentation === 'ready'`; do not measure Render FPS from ECS `Update` ticks (in split-worker mode, `Update` keeps ticking while rendering is GPU-bound) |
 
 World and Assets stay in the Engine Worker. With `render` enabled, a child owns
 Renderer/WebGPU; source plugins inject World/Assets and use bootstrap
@@ -98,7 +100,7 @@ realm before execution capability probing and forwards the profile to the Engine
 and Render Workers, which install it before their Renderer exists. Worker WebGPU
 counts as available, so the selected topology matches a GPU host. Generated hosts
 map `?forgeax-gpu-stub=1` to `DEFAULT_WEBGPU_STUB_PROFILE`. CPU attribution only;
-see the performance skill.
+see [WebGPU stub](../../packages/app/README.md#webgpu-stub) and the [performance skill](../forgeax-engine-performance/SKILL.md#qualify-allocation-and-performance-evidence).
 
 ## Optional CPU profiling
 
@@ -114,7 +116,7 @@ Loading is recorded by default at negligible cost; nothing needs to be attached.
 Mark game milestones with `markLoadTimeline('home-ready')` / `markLoadTimeline('map-ready')`
 from `@forgeax/engine/app` in any realm, and read every realm with
 `await collectLoadTimeline()` or `globalThis.__forgeaxLoadTimeline.collect()`.
-Record kinds and limits: performance measurement.
+Record kinds and limits: see [Load progress](../../packages/app/README.md#load-progress) and the [performance skill](../forgeax-engine-performance/SKILL.md#drive-the-optimization).
 
 ## Render-owned evidence boundary
 
@@ -250,7 +252,7 @@ Pointer-lock FPS / mouse look (reference: `templates/game-3d/assets/camera/camer
   `version` and add `migrations[previous]` whenever the stored shape changes
   ("Game saves and save formats" in `packages/app/README.md`).
 
-Read `INPUT_SNAPSHOT_RESOURCE_KEY` inside an `Update` system (`input.keyboard.downCode('KeyW')` / `input.keyboard.down(...)`, `input.mouse.*`), and compose optional capability packages such as physics and audio as native Cordis plugins (`inject`, `provide`, `ctx.effect` cleanup) installed via `createApp(..., { plugins })` or `app.pluginContext.plugin(...)`. See [`app-takeoff.ts`](../../packages/engine/examples/app-takeoff.ts) for verified input and plugin wiring.
+Read `INPUT_SNAPSHOT_RESOURCE_KEY` inside an `Update` system (`input.keyboard.downCode('KeyW')` / `input.keyboard.down(...)`, `input.mouse.movementDelta.x` / `.y`, scalar `input.mouse.wheelDelta`, `input.mouse.button(0)`), use `row.mut(Component)` (not read-only `row.get(Component)`) for scalar writes and call `world.markComponentChanged(cameraEntity, Transform)` after in-place TypedArray camera writes in Split-Worker mode, and compose optional capability packages such as physics and audio as native Cordis plugins (`inject`, `provide`, `ctx.effect` cleanup) installed via `createApp(..., { plugins })` or `app.pluginContext.plugin(...)`. See [`app-takeoff.ts`](../../packages/engine/examples/app-takeoff.ts) for verified input and plugin wiring.
 
 `app.stop()` only stops frame scheduling. `app.dispose()` drains the Cordis realm and then releases simulation/Host/renderer ownership. An assemble-form host supplies its own World, renderer, input backend, and plugin set explicitly; the App still owns the Context it assembled around them.
 

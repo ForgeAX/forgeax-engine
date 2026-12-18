@@ -7,7 +7,6 @@ describe('Batch B renderer reflection', () => {
       { kind: 'billboard', material: 'vfx', sorting: 'view-depth' },
       { kind: 'ribbon', material: 'vfx', stripKey: 'alive-index', capacity: 32 },
       { kind: 'trail', material: 'vfx', historyLength: 8, capacity: 32 },
-      { kind: 'beam', material: 'vfx', endpointField: 'velocity', capacity: 16 },
     ]);
 
     expect(reflected.ok).toBe(true);
@@ -16,10 +15,9 @@ describe('Batch B renderer reflection', () => {
         'billboard',
         'ribbon',
         'trail',
-        'beam',
       ]);
-      expect(reflected.value.map((entry) => entry.capacity)).toEqual([64, 32, 32, 16]);
-      expect(new Set(reflected.value.map((entry) => entry.resource)).size).toBe(4);
+      expect(reflected.value.map((entry) => entry.capacity)).toEqual([64, 32, 32]);
+      expect(new Set(reflected.value.map((entry) => entry.resource)).size).toBe(3);
     }
   });
 
@@ -27,7 +25,7 @@ describe('Batch B renderer reflection', () => {
     const mesh = reflectVfxRenderer([{ kind: 'mesh', material: 'vfx', mesh: 'cube' }]);
     expect(mesh.ok && mesh.value[0]?.shaderInputs).toEqual(['mesh']);
 
-    const unknown = reflectVfxRenderer([{ kind: 'sprite', material: 'vfx' }]);
+    const unknown = reflectVfxRenderer([{ kind: 'beam', material: 'vfx' }]);
     expect(unknown.ok).toBe(false);
     if (!unknown.ok) {
       expect(unknown.error.code).toBe('vfx-renderer-invalid');

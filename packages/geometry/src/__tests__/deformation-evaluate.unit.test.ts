@@ -118,3 +118,103 @@ it('bends cloth normals with the surface', () => {
   expect(Math.abs(flatNormalX)).toBeLessThan(1e-6);
   expect(foldedNormalX).toBeLessThan(-0.5);
 });
+
+function buildCurvedShell(nu: number, nv: number) {
+  const pos: number[] = [];
+  const nrm: number[] = [];
+  const uv: number[] = [];
+  const tan: number[] = [];
+  const indices: number[] = [];
+  const stride = nu + 1;
+  for (let j = 0; j <= nv; j++) {
+    const v = j / nv;
+    const r = 0.2 + 0.12 * v;
+    const y = 1.0 - 0.5 * v;
+    for (let i = 0; i <= nu; i++) {
+      const u = i / nu;
+      const theta = u * Math.PI * 2;
+      const c = Math.cos(theta);
+      const s = Math.sin(theta);
+      pos.push(r * c, y, r * s);
+      const len = Math.hypot(0.5, 0.12);
+      nrm.push((0.5 / len) * c, 0.12 / len, (0.5 / len) * s);
+      uv.push(u, v);
+      tan.push(-s, 0, c, 1);
+      if (i < nu && j < nv) {
+        const a = j * stride + i;
+        indices.push(a, a + stride, a + stride + 1, a, a + stride + 1, a + 1);
+      }
+    }
+  }
+  return { pos, nrm, uv, tan, indices };
+}
+
+function measureRestErrors(vertices: Float32Array, restVerts: Float32Array, vertexCount: number) {
+  let maxPosErr = 0;
+  let maxNormalAngleDeg = 0;
+  for (let v = 0; v < vertexCount; v++) {
+    const o = v * 12;
+    const dp = Math.hypot(
+      (vertices[o] ?? 0) - (restVerts[o] ?? 0),
+      (vertices[o + 1] ?? 0) - (restVerts[o + 1] ?? 0),
+      (vertices[o + 2] ?? 0) - (restVerts[o + 2] ?? 0),
+    );
+    if (dp > maxPosErr) maxPosErr = dp;
+    const dotN =
+      (vertices[o + 3] ?? 0) * (restVerts[o + 3] ?? 0) +
+      (vertices[o + 4] ?? 0) * (restVerts[o + 4] ?? 0) +
+      (vertices[o + 5] ?? 0) * (restVerts[o + 5] ?? 0);
+    const deg = (Math.acos(Math.max(-1, Math.min(1, dotN))) * 180) / Math.PI;
+    if (deg > maxNormalAngleDeg) maxNormalAngleDeg = deg;
+  }
+  return { maxPosErr, maxNormalAngleDeg };
+}
+
+for (const influences of [1, 5] as const) {
+  it(`curved shell (influences=${influences}): reproduces rest positions and normals within 0.1 deg`, () => {
+    const ctrl = buildCurvedShell(9, 4);
+    const disp = buildCurvedShell(36, 12);
+    const displayMesh = createMeshBuilder({
+      attributes: {
+        position: Float32Array.from(disp.pos),
+        normal: Float32Array.from(disp.nrm),
+        uv: Float32Array.from(disp.uv),
+        tangent: Float32Array.from(disp.tan),
+      },
+      indices: Uint32Array.from(disp.indices),
+    })
+      .build()
+      .unwrap();
+    const asset = bakeClothSurface('curved-display', displayMesh, ctrl.pos, ctrl.indices, {
+      shell: true,
+      nearest: true,
+      ...(influences > 1 ? { influences } : {}),
+    }).unwrap();
+    const restVerts = interleavedMesh(displayMesh).vertices;
+    const evaluator = createDeformationEvaluator(asset, restVerts);
+    if (!evaluator) throw new Error('curved shell evaluator');
+    const { maxPosErr, maxNormalAngleDeg } = measureRestErrors(
+      evaluator.vertices,
+      restVerts,
+      evaluator.vertexCount,
+    );
+    expect(maxPosErr).toBeLessThan(1e-4);
+    expect(maxNormalAngleDeg).toBeLessThan(0.1);
+
+    // Rigid rotation + translation still carries positions and normals accurately.
+    expect(evaluator.evaluate(move(ctrl.pos))).toBe(true);
+    for (let v = 0; v < evaluator.vertexCount; v += 7) {
+      const o = v * 12;
+      expect(evaluator.vertices[o]).toBeCloseTo(-(restVerts[o + 1] ?? 0) + 2, 3);
+      expect(evaluator.vertices[o + 1]).toBeCloseTo((restVerts[o] ?? 0) - 1, 3);
+      expect(evaluator.vertices[o + 2]).toBeCloseTo((restVerts[o + 2] ?? 0) + 3, 3);
+      expect(evaluator.vertices[o + 3]).toBeCloseTo(-(restVerts[o + 4] ?? 0), 3);
+      expect(evaluator.vertices[o + 4]).toBeCloseTo(restVerts[o + 3] ?? 0, 3);
+    }
+    if (influences > 1) {
+      expect(
+        createDeformationEvaluator({ ...asset, bindingWeights: undefined }, restVerts),
+      ).toBeUndefined();
+    }
+  });
+}

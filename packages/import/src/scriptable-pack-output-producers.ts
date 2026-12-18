@@ -42,7 +42,6 @@ import type {
   SubsurfaceProfileAsset,
   TerrainAsset,
   TextureAsset,
-  TilesetAsset,
   VideoAsset,
   WorldAsset,
 } from '@forgeax/engine-types';
@@ -50,11 +49,13 @@ import {
   builtinAssetKinds,
   canonicalJson,
   collectWaterAssetReferences,
+  createMaterialError,
   deriveTextureLayout,
   err,
   ImportError,
   isMaterialTextureParameterType,
   MATERIAL_TEXTURE_SLOTS,
+  materialGuidText,
   ok,
   sha256,
   validateTextureGenerator,
@@ -246,6 +247,17 @@ function createCookedProducer(
 function materialProduct(input: AssetOutputInput): AssetOutputProduct {
   if (input.asset.kind !== 'material') throw new TypeError('expected MaterialAsset');
   const material = input.asset as MaterialAsset;
+  const legacyParent = (material as { readonly parent?: unknown }).parent;
+  if (legacyParent !== undefined)
+    throw createMaterialError('material-parent-unsupported', {
+      code: 'material-parent-unsupported',
+      material: input.guid,
+      parent:
+        typeof legacyParent === 'string' || legacyParent instanceof Uint8Array
+          ? materialGuidText(legacyParent)
+          : String(legacyParent),
+      action: 'inline-material',
+    });
   const requirePersistable = (value: unknown): void => {
     if (isRecord(value) && 'source' in value)
       throw new TypeError(
@@ -273,8 +285,6 @@ function materialProduct(input: AssetOutputInput): AssetOutputProduct {
           .filter((p) => isMaterialTextureParameterType(p.type))
           .map((p) => p.name),
   );
-  const parent =
-    material.parent === undefined ? undefined : addRef(material.parent, { fieldName: 'parent' });
   const values: Record<string, unknown> = {};
   for (const fieldName of Object.keys(material.values ?? {}).sort()) {
     const value = material.values?.[fieldName];
@@ -297,11 +307,11 @@ function materialProduct(input: AssetOutputInput): AssetOutputProduct {
   }
   if (material.subsurfaceProfile)
     addRef(material.subsurfaceProfile, { fieldName: 'subsurfaceProfile' });
-  const { parent: _parent, values: _values, ...materialShape } = material;
+  const { values: _values, ...materialShape } = material;
   return {
     payload: {
       ...materialShape,
-      ...defined({ parent, values: material.values === undefined ? undefined : values }),
+      ...defined({ values: material.values === undefined ? undefined : values }),
     },
     refs,
     artifacts: {},
@@ -605,18 +615,6 @@ function terrainProduct(terrain: TerrainAsset): AssetOutputProduct {
   });
 }
 
-function tilesetProduct(tileset: TilesetAsset): AssetOutputProduct {
-  const refs = tileset.atlases.map((atlas, i) =>
-    sourceRef(
-      atlas,
-      'atlases',
-      'Pack Tileset atlases require source GUIDs; runtime handles cannot be persisted',
-      i,
-    ),
-  );
-  return jsonProduct({ ...tileset, atlases: refs.map((_, i) => i) }, refs, tileset);
-}
-
 function videoProduct(video: VideoAsset): AssetOutputProduct {
   try {
     const url = new URL(video.url);
@@ -688,8 +686,6 @@ function ordinaryPodProduct(input: AssetOutputInput): AssetOutputProduct {
       return fontProduct(asset);
     case 'terrain':
       return terrainProduct(asset);
-    case 'tileset':
-      return tilesetProduct(asset);
     case 'video':
       return videoProduct(asset);
     case 'skin':
@@ -868,25 +864,57 @@ export function createAssetOutputProducerRegistry(
 }
 
 /** The complete Mesh product, unlike the geometry-only binary encoder, carries derived data. */
+const MESH_CLUSTER_LOD_CODEC = {
+  name: 'forgeax-cluster-lod',
+  version: '1',
+} as const;
+
+function attachClusterLodArtifact(
+  product: Exclude<AssetOutputProduct, Promise<unknown>>,
+  clusterLod: Uint8Array | undefined,
+): Exclude<AssetOutputProduct, Promise<unknown>> {
+  if (!(clusterLod instanceof Uint8Array)) return product;
+  return {
+    ...product,
+    artifacts: {
+      ...product.artifacts,
+      'cluster-lod.bin': {
+        mediaType: 'application/octet-stream',
+        assetCodec: MESH_CLUSTER_LOD_CODEC,
+        bytes: clusterLod,
+      },
+    },
+  };
+}
+
 function meshProducer(
   version: string,
   produceGeometry: (input: AssetOutputInput) => AssetOutputProduct,
 ): AssetOutputProducer {
   return createSafeProducer('mesh', version, (input) => {
-    if (input.asset.kind !== 'mesh' || input.asset.distanceField === undefined)
-      return produceGeometry(input);
-    const sourceMesh = input.asset;
-    return encodeMeshDistanceFieldProduct(sourceMesh).then((attached) => {
-      const { distanceField: _, ...mesh } = sourceMesh;
-      const product = produceGeometry({ ...input, asset: mesh });
-      return {
-        ...product,
-        payload: {
-          ...product.payload,
-          ...(attached === undefined ? {} : { distanceField: attached.payload }),
+    if (input.asset.kind !== 'mesh') return produceGeometry(input);
+    const { clusterLod, distanceField } = input.asset;
+    if (distanceField === undefined && clusterLod === undefined) return produceGeometry(input);
+    const { clusterLod: _cl, distanceField: _df, ...baseMesh } = input.asset;
+    if (distanceField === undefined) {
+      const baseProduct = produceGeometry({ ...input, asset: baseMesh });
+      return baseProduct instanceof Promise
+        ? baseProduct.then((resolved) => attachClusterLodArtifact(resolved, clusterLod))
+        : attachClusterLodArtifact(baseProduct, clusterLod);
+    }
+    return encodeMeshDistanceFieldProduct(input.asset).then(async (attached) => {
+      const product = await produceGeometry({ ...input, asset: baseMesh });
+      return attachClusterLodArtifact(
+        {
+          ...product,
+          payload: {
+            ...product.payload,
+            ...(attached === undefined ? {} : { distanceField: attached.payload }),
+          },
+          artifacts: { ...product.artifacts, ...attached?.artifacts },
         },
-        artifacts: { ...product.artifacts, ...attached?.artifacts },
-      };
+        clusterLod,
+      );
     });
   });
 }

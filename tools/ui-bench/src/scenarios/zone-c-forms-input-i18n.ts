@@ -267,6 +267,12 @@ const S16_DUAL_STICK_TOUCH: BenchCase = {
       </div>
     </div>`,
   ),
+  setup(doc) {
+    // Virtual joystick prevents default pointerdown so touching it does not blur active chat input.
+    doc.getElementById('s16-stick-left')?.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+    });
+  },
   step(ctx) {
     if (ctx.frameIndex === 1) {
       const input = ctx.document.getElementById('s16-chat-input') as HTMLElement | null;

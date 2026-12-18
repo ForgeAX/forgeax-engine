@@ -6,7 +6,6 @@ import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   ANTIALIAS_MSAA,
   Atmosphere,
-  type BarrelDistortionMapping,
   CAMERA_EXPOSURE_MODE_AUTO_UE,
   Camera,
   CapsuleShadow,
@@ -34,9 +33,9 @@ import {
   type ViewportOutputInspection,
   Visibility,
   VisibilityStateValue,
+  VolumetricCloudLayer,
   VolumetricFog,
 } from '@forgeax/engine-render';
-import { projectDirectionalShadowInspectionSource } from '@forgeax/engine-render/internal';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
 import { Transform } from '@forgeax/engine-scene';
 import { materialShaderTemplateOffersPointShadows } from '@forgeax/engine-shader';
@@ -48,6 +47,7 @@ import type {
   KernelFrameTimingHandle,
   KernelRuntimeRenderer,
 } from './createKernelRenderer';
+import { projectDirectionalShadowInspectionSource } from './directional-shadow-inspection';
 import {
   appendCompatShadowPassNames,
   buildCompatPointShadowInspection,
@@ -1052,6 +1052,7 @@ function buildSsrDependenciesInspection(
 function buildEnvironmentInspection(
   world: World | undefined,
   profile: RenderProfile,
+  effectiveAerialQuality?: 'fast' | 'rgb',
 ): {
   readonly activeSignature: string;
   readonly transport: {
@@ -1086,7 +1087,7 @@ function buildEnvironmentInspection(
   }
   const activeTransport = hasAtmosphere && !backgroundOnly;
   const aerialQuality: 'fast' | 'rgb' =
-    profile.atmosphere?.aerialPerspectiveQuality === 'fast' ? 'fast' : 'rgb';
+    profile.atmosphere?.aerialPerspectiveQuality ?? effectiveAerialQuality ?? 'rgb';
   const transport = activeTransport
     ? {
         solar: (perPixel ? 'per-pixel' : 'ground') as 'per-pixel' | 'ground',
@@ -1281,6 +1282,39 @@ export function hasPublishedPointShadowProgram(assets: AssetRegistry | undefined
   return materialShaderTemplateOffersPointShadows(entry);
 }
 
+function worldHasSkinnedMesh(world: World): boolean {
+  let found = false;
+  const skinQ = world.query({ read: [MeshRenderer], with: [Skin] });
+  if (skinQ.ok) {
+    skinQ.value.forEach(() => {
+      found = true;
+    });
+  }
+  return found;
+}
+
+function worldHasSurfaceCloudShadow(world: World): boolean {
+  let active = false;
+  const cloudQ = world.query({ read: [VolumetricCloudLayer] });
+  if (cloudQ.ok) {
+    cloudQ.value.forEach((row) => {
+      const layer = row.get(VolumetricCloudLayer);
+      if (layer.enabled && layer.castCloudShadows && layer.surfaceShadowStrength > 0) {
+        active = true;
+      }
+    });
+  }
+  return active;
+}
+
+function isGiOnlyInspectRequest(inspectOpts: CompatInspectOptions | undefined): boolean {
+  return (
+    inspectOpts?.fields !== undefined &&
+    inspectOpts.fields.length === 1 &&
+    inspectOpts.fields[0] === 'gi'
+  );
+}
+
 export function inspectForwardScreenShadowEligibility(
   world: World | undefined,
   profile: RenderProfile,
@@ -1310,7 +1344,6 @@ export function inspectForwardScreenShadowEligibility(
   }
   let cameraUsesMsaa = false;
   let cameraHasClippingPlanes = false;
-  let hasSkinnedShadowReceiver = false;
   let hasDirectionalShadow = false;
   let hasPointShadow = false;
   const localSpheres: {
@@ -1339,13 +1372,9 @@ export function inspectForwardScreenShadowEligibility(
       inlineAoPossible: false,
     };
   }
-  const skinQ = world.query({ read: [MeshRenderer], with: [Skin] });
-  if (skinQ.ok) {
-    skinQ.value.forEach(() => {
-      hasSkinnedShadowReceiver = true;
-    });
-  }
-  if (cameraHasClippingPlanes || hasSkinnedShadowReceiver) {
+  const hasSkinnedShadowReceiver = worldHasSkinnedMesh(world);
+  const hasSurfaceCloudShadow = worldHasSurfaceCloudShadow(world);
+  if (cameraHasClippingPlanes || hasSkinnedShadowReceiver || hasSurfaceCloudShadow) {
     return {
       eligible: false,
       reason: 'coverage',
@@ -1420,6 +1449,188 @@ export function inspectForwardScreenShadowEligibility(
   };
 }
 
+function countRequestedLocalLights(world: World | undefined): number {
+  if (world === undefined) return 0;
+  let requested = 0;
+  const pq = world.query({ with: [PointLight] });
+  if (pq.ok) {
+    pq.value.forEach(() => {
+      requested += 1;
+    });
+  }
+  const sq = world.query({ with: [SpotLight] });
+  if (sq.ok) {
+    sq.value.forEach(() => {
+      requested += 1;
+    });
+  }
+  return requested;
+}
+
+function resolveClusterTransportAndProducer(
+  requested: number,
+  rhiBackend: 'webgpu' | 'wgpu-webgl2',
+  compute: boolean,
+  storageBuffer: boolean,
+) {
+  const useCpuTexture = rhiBackend === 'wgpu-webgl2' || !storageBuffer;
+  const transport =
+    requested === 0
+      ? ('not-required' as const)
+      : useCpuTexture
+        ? ('cpu-texture' as const)
+        : compute
+          ? ('compute-storage' as const)
+          : ('cpu-storage' as const);
+  const producer =
+    transport === 'not-required'
+      ? ('none' as const)
+      : transport === 'compute-storage'
+        ? ('gpu-compute' as const)
+        : ('cpu' as const);
+  return { transport, producer };
+}
+
+function resolveAoUnavailableReason(aoRequested: boolean, profile: RenderProfile) {
+  if (!aoRequested || profile.renderPath === 'deferred') return undefined;
+  if (profile.directOutput === true) return 'forward-direct-output' as const;
+  if (profile.forwardPrepass === false) return 'forward-prepass-disabled' as const;
+  return undefined;
+}
+
+function resolveAoExecutionMode(
+  profile: RenderProfile,
+  rhiBackend: 'webgpu' | 'wgpu-webgl2',
+  compute: boolean,
+  gtaoState: CompatGtaoState | undefined,
+  isDeferredGtao: boolean,
+): 'compute' | 'fragment' {
+  const canCompute = compute && rhiBackend !== 'wgpu-webgl2';
+  if (isDeferredGtao) {
+    if (gtaoState?.executionOverride === 'fragment') return 'fragment';
+    return canCompute ? 'compute' : 'fragment';
+  }
+  return profile.renderPath === 'deferred' && canCompute ? 'compute' : 'fragment';
+}
+
+function resolveAoPasses(
+  aoActive: boolean,
+  isDeferredGtao: boolean,
+  aoExecution: 'compute' | 'fragment',
+  aoResolved: ReturnType<typeof readEffectiveAmbientOcclusion>,
+  renderPath: RenderProfile['renderPath'],
+): readonly string[] {
+  if (!aoActive) return [];
+  if (isDeferredGtao) {
+    return [
+      aoExecution === 'compute' ? 'gtao-calc-compute' : 'gtao-calc',
+      ...(aoResolved.spatialFilter ? ['gtao-spatial'] : []),
+      ...(aoResolved.temporalFilter ? ['gtao-temporal'] : []),
+      'gtao-resolve',
+    ];
+  }
+  if (renderPath === 'forward') {
+    return [aoResolved.method === 'gtao' ? 'gtao-horizon' : 'ssao-raw'];
+  }
+  return ['ssao-raw', 'ssao-blur'];
+}
+
+function buildAmbientOcclusionInspection(params: {
+  readonly world: World | undefined;
+  readonly profile: RenderProfile;
+  readonly rhiBackend: 'webgpu' | 'wgpu-webgl2';
+  readonly compute: boolean;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
+  readonly graphGeneration?: number | undefined;
+  readonly gtaoState?: CompatGtaoState | undefined;
+  readonly forwardScreenShadowAoChannel?: boolean | undefined;
+}) {
+  const aoRequested = isAmbientOcclusionActive(params.world, params.profile, params.gtaoState);
+  const aoUnavailableReason = resolveAoUnavailableReason(aoRequested, params.profile);
+  const aoActive = aoRequested && aoUnavailableReason === undefined;
+  const aoResolved = readEffectiveAmbientOcclusion(params.world, params.profile);
+  const isDeferredGtao = params.profile.renderPath === 'deferred' && aoResolved.method === 'gtao';
+  const aoExecution = resolveAoExecutionMode(
+    params.profile,
+    params.rhiBackend,
+    params.compute,
+    params.gtaoState,
+    isDeferredGtao,
+  );
+  const aoPasses = resolveAoPasses(
+    aoActive,
+    isDeferredGtao,
+    aoExecution,
+    aoResolved,
+    params.profile.renderPath,
+  );
+  const effectiveMethod =
+    params.profile.renderPath === 'deferred' ? aoResolved.method : ('ssao' as const);
+  return Object.freeze({
+    status: aoActive
+      ? ('active' as const)
+      : aoUnavailableReason !== undefined
+        ? ('requested-unavailable' as const)
+        : ('off' as const),
+    ...(aoUnavailableReason === undefined ? {} : { reason: aoUnavailableReason }),
+    method: aoResolved.method,
+    algorithm: effectiveMethod,
+    execution: aoExecution,
+    requestedMethod: aoResolved.method,
+    effectiveMethod,
+    levels: 1,
+    input: Object.freeze({
+      normalSchema:
+        params.profile.renderPath === 'deferred'
+          ? ('gbuffer-normal-v2' as const)
+          : ('depth-reconstruction' as const),
+    }),
+    output: Object.freeze({
+      ...(params.width !== undefined && params.height !== undefined
+        ? { extent: Object.freeze({ width: params.width, height: params.height }) }
+        : {}),
+      filteredFormat: 'r8unorm' as const,
+      clusterRegionBytes: 0,
+      ...(params.forwardScreenShadowAoChannel === true ? { channel: 'a' as const } : {}),
+    }),
+    passes: Object.freeze(aoPasses),
+    ...(params.graphGeneration === undefined ? {} : { graphGeneration: params.graphGeneration }),
+    historyFrames: aoActive ? (params.gtaoState?.historyFrames ?? 0) : 0,
+    numerical: Object.freeze({
+      intensity: aoResolved.intensity,
+      quality: aoResolved.quality,
+      radius: aoResolved.radius,
+      spatialFilter: aoResolved.spatialFilter,
+    }),
+  });
+}
+
+function buildClusterStatsMetrics(
+  requested: number,
+  maxLights: number,
+  stats: ReturnType<KernelRenderHost['getLastClusterLightingStats']> | undefined,
+) {
+  const statsMatches = stats?.active === true && stats.requestedLocalLights === requested;
+  const admitted = statsMatches ? stats.admittedLocalLights : Math.min(requested, maxLights);
+  const droppedLocalLights = statsMatches
+    ? stats.droppedLocalLights
+    : Math.max(0, requested - admitted);
+  const activeStats = requested === 0 ? undefined : stats;
+  return {
+    admitted,
+    droppedLocalLights,
+    clusterEntryCapK: activeStats?.clusterEntryCapK ?? null,
+    droppedClusterEntries: activeStats?.droppedClusterEntries ?? 0,
+    indexCount: activeStats?.indexCount ?? 0,
+    occupied: activeStats?.occupied ?? 0,
+    clusterGridBytes: activeStats?.clusterGridBytes ?? 0,
+    lightIndexListBytes: activeStats?.lightIndexListBytes ?? 0,
+    lightDataBytes: activeStats?.lightDataBytes ?? 0,
+    lightBoundsBytes: activeStats?.lightBoundsBytes ?? 0,
+  };
+}
+
 function buildStandardLightingInspection(params: {
   readonly world: World | undefined;
   readonly profile: RenderProfile;
@@ -1434,149 +1645,40 @@ function buildStandardLightingInspection(params: {
   readonly gtaoState?: CompatGtaoState | undefined;
   readonly forwardScreenShadowAoChannel?: boolean | undefined;
 }) {
-  let requested = 0;
-  if (params.world !== undefined) {
-    const pq = params.world.query({ with: [PointLight] });
-    if (pq.ok) {
-      pq.value.forEach(() => {
-        requested += 1;
-      });
-    }
-    const sq = params.world.query({ with: [SpotLight] });
-    if (sq.ok) {
-      sq.value.forEach(() => {
-        requested += 1;
-      });
-    }
-  }
+  const requested = countRequestedLocalLights(params.world);
   const rawMax = params.profile.lightCount;
   const maxLights =
     typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax >= 0
       ? Math.trunc(rawMax)
       : 1024;
-  const stats = params.clusterStats;
-  const statsMatches = stats?.active === true && stats.requestedLocalLights === requested;
-  const admitted = statsMatches ? stats.admittedLocalLights : Math.min(requested, maxLights);
-  const droppedLocalLights = statsMatches
-    ? stats.droppedLocalLights
-    : Math.max(0, requested - admitted);
-  const useCpuTexture = params.rhiBackend === 'wgpu-webgl2' || !params.storageBuffer;
-  const transport =
-    requested === 0
-      ? ('not-required' as const)
-      : useCpuTexture
-        ? ('cpu-texture' as const)
-        : params.compute
-          ? ('compute-storage' as const)
-          : ('cpu-storage' as const);
-  const producer =
-    transport === 'not-required'
-      ? ('none' as const)
-      : transport === 'compute-storage'
-        ? ('gpu-compute' as const)
-        : ('cpu' as const);
-  const aoRequested = isAmbientOcclusionActive(params.world, params.profile, params.gtaoState);
-  const isForwardDirectOutput =
-    params.profile.renderPath !== 'deferred' && params.profile.directOutput === true;
-  const isForwardPrepassDisabled =
-    params.profile.renderPath !== 'deferred' && params.profile.forwardPrepass === false;
-  const aoUnavailableReason = aoRequested
-    ? isForwardDirectOutput
-      ? ('forward-direct-output' as const)
-      : isForwardPrepassDisabled
-        ? ('forward-prepass-disabled' as const)
-        : undefined
-    : undefined;
-  const aoActive = aoRequested && aoUnavailableReason === undefined;
-  const aoResolved = readEffectiveAmbientOcclusion(params.world, params.profile);
-  const isDeferredGtao = params.profile.renderPath === 'deferred' && aoResolved.method === 'gtao';
-  const deferredGtaoExecution: 'compute' | 'fragment' =
-    params.gtaoState?.executionOverride === 'fragment'
-      ? 'fragment'
-      : params.gtaoState?.executionOverride === 'compute'
-        ? params.compute && params.rhiBackend !== 'wgpu-webgl2'
-          ? 'compute'
-          : 'fragment'
-        : params.compute && params.rhiBackend !== 'wgpu-webgl2'
-          ? 'compute'
-          : 'fragment';
-  const aoExecution: 'compute' | 'fragment' = isDeferredGtao
-    ? deferredGtaoExecution
-    : params.profile.renderPath === 'deferred' &&
-        params.compute &&
-        params.rhiBackend !== 'wgpu-webgl2'
-      ? 'compute'
-      : 'fragment';
-  const aoPasses: readonly string[] = !aoActive
-    ? []
-    : isDeferredGtao
-      ? [
-          aoExecution === 'compute' ? 'gtao-calc-compute' : 'gtao-calc',
-          ...(aoResolved.spatialFilter ? ['gtao-spatial'] : []),
-          ...(aoResolved.temporalFilter ? ['gtao-temporal'] : []),
-          'gtao-resolve',
-        ]
-      : params.profile.renderPath === 'forward'
-        ? [aoResolved.method === 'gtao' ? 'gtao-horizon' : 'ssao-raw']
-        : ['ssao-raw', 'ssao-blur'];
-  const grid = stats?.grid ?? { x: 16, y: 9, z: 24 };
+  const metrics = buildClusterStatsMetrics(requested, maxLights, params.clusterStats);
+  const { transport, producer } = resolveClusterTransportAndProducer(
+    requested,
+    params.rhiBackend,
+    params.compute,
+    params.storageBuffer,
+  );
+  const grid = params.clusterStats?.grid ?? { x: 16, y: 9, z: 24 };
   return Object.freeze({
     renderPath:
       params.profile.renderPath === 'deferred' ? ('deferred' as const) : ('forward' as const),
     transport,
     producer,
     requested,
-    admitted,
-    droppedLocalLights,
-    clusterEntryCapK: requested === 0 ? null : (stats?.clusterEntryCapK ?? null),
-    droppedClusterEntries: requested === 0 ? 0 : (stats?.droppedClusterEntries ?? 0),
+    admitted: metrics.admitted,
+    droppedLocalLights: metrics.droppedLocalLights,
+    clusterEntryCapK: metrics.clusterEntryCapK,
+    droppedClusterEntries: metrics.droppedClusterEntries,
     shadowed: params.shadowedLocalLights,
     maxLights,
-    indexCount: requested === 0 ? 0 : (stats?.indexCount ?? 0),
-    occupied: requested === 0 ? 0 : (stats?.occupied ?? 0),
-    clusterGridBytes: requested === 0 ? 0 : (stats?.clusterGridBytes ?? 0),
-    lightIndexListBytes: requested === 0 ? 0 : (stats?.lightIndexListBytes ?? 0),
-    lightDataBytes: requested === 0 ? 0 : (stats?.lightDataBytes ?? 0),
-    lightBoundsBytes: requested === 0 ? 0 : (stats?.lightBoundsBytes ?? 0),
+    indexCount: metrics.indexCount,
+    occupied: metrics.occupied,
+    clusterGridBytes: metrics.clusterGridBytes,
+    lightIndexListBytes: metrics.lightIndexListBytes,
+    lightDataBytes: metrics.lightDataBytes,
+    lightBoundsBytes: metrics.lightBoundsBytes,
     grid: Object.freeze({ x: grid.x, y: grid.y, z: grid.z }),
-    ambientOcclusion: Object.freeze({
-      status: aoActive
-        ? ('active' as const)
-        : aoUnavailableReason !== undefined
-          ? ('requested-unavailable' as const)
-          : ('off' as const),
-      ...(aoUnavailableReason === undefined ? {} : { reason: aoUnavailableReason }),
-      method: aoResolved.method,
-      algorithm: params.profile.renderPath === 'deferred' ? aoResolved.method : ('ssao' as const),
-      execution: aoExecution,
-      requestedMethod: aoResolved.method,
-      effectiveMethod:
-        params.profile.renderPath === 'deferred' ? aoResolved.method : ('ssao' as const),
-      levels: 1,
-      input: Object.freeze({
-        normalSchema:
-          params.profile.renderPath === 'deferred'
-            ? ('gbuffer-normal-v2' as const)
-            : ('depth-reconstruction' as const),
-      }),
-      output: Object.freeze({
-        ...(params.width !== undefined && params.height !== undefined
-          ? { extent: Object.freeze({ width: params.width, height: params.height }) }
-          : {}),
-        filteredFormat: 'r8unorm' as const,
-        clusterRegionBytes: 0,
-        ...(params.forwardScreenShadowAoChannel === true ? { channel: 'a' as const } : {}),
-      }),
-      passes: Object.freeze(aoPasses),
-      ...(params.graphGeneration === undefined ? {} : { graphGeneration: params.graphGeneration }),
-      historyFrames: aoActive ? (params.gtaoState?.historyFrames ?? 0) : 0,
-      numerical: Object.freeze({
-        intensity: aoResolved.intensity,
-        quality: aoResolved.quality,
-        radius: aoResolved.radius,
-        spatialFilter: aoResolved.spatialFilter,
-      }),
-    }),
+    ambientOcclusion: buildAmbientOcclusionInspection(params),
   });
 }
 
@@ -1943,23 +2045,36 @@ export function buildCompatCapabilities(
 function buildOptionalPostEffectInspection(
   dofInspection: ReturnType<KernelRenderHost['inspectDepthOfField']>,
   volumetricFog: CompatVolumetricFogInspection,
-  barrelMapping: BarrelDistortionMapping | undefined,
-  frameId: number,
-  deviceGeneration: number,
-  graphGeneration: number,
 ) {
   return {
-    barrelDistortion: Object.freeze({
-      effectiveMapping: barrelMapping,
-      active: (barrelMapping?.strength ?? 0) !== 0,
-      lastKnownGood: false,
-      frameId,
-      deviceGeneration,
-      graphGeneration,
-    }),
     depthOfField: dofInspection,
     volumetricFog,
   };
+}
+
+function buildCompatVisibilityBufferInspection(host: KernelRenderHost): {
+  readonly visibilityBuffer?: ReturnType<
+    NonNullable<KernelRenderHost['getVisibilityBufferDiagnostics']>
+  >;
+} {
+  const vb = host.getVisibilityBufferDiagnostics?.();
+  return vb !== undefined && (vb.requested || vb.active) ? { visibilityBuffer: vb } : {};
+}
+
+function buildCompatClusterLodInspection(host: KernelRenderHost): {
+  readonly clusterLod?: ReturnType<NonNullable<KernelRenderHost['getClusterLodDiagnostics']>>;
+} {
+  const cl = host.getClusterLodDiagnostics?.();
+  return cl !== undefined && (cl.enabled || cl.active) ? { clusterLod: cl } : {};
+}
+
+function buildCompatVirtualShadowMapInspection(host: KernelRenderHost): {
+  readonly virtualShadowMap?: ReturnType<
+    NonNullable<KernelRenderHost['getVirtualShadowMapDiagnostics']>
+  >;
+} {
+  const vsm = host.getVirtualShadowMapDiagnostics?.();
+  return vsm !== undefined && (vsm.enabled || vsm.active) ? { virtualShadowMap: vsm } : {};
 }
 
 function buildCompatDeviceMemoryInspection(host: KernelRenderHost): {
@@ -1967,6 +2082,23 @@ function buildCompatDeviceMemoryInspection(host: KernelRenderHost): {
 } {
   const kernelBytes = host.deviceMemoryBytes();
   return kernelBytes === undefined ? {} : { deviceMemory: Object.freeze({ kernelBytes }) };
+}
+
+function isCompatSsrAdmitted(
+  world: World | undefined,
+  profile: RenderProfile,
+  ssrDependencies: ReturnType<typeof buildSsrDependenciesInspection>,
+  backendKind: KernelRuntimeRenderer['backendKind'],
+  deviceCaps: KernelDeviceCaps | undefined,
+): boolean {
+  return (
+    worldHasActiveSsr(world) &&
+    profile.directOutput !== true &&
+    (profile.renderPath === 'deferred' || profile.forwardPrepass !== false) &&
+    (ssrDependencies.status === 'admitted' ||
+      backendKind === 'wgpu-webgl2' ||
+      deviceCaps?.backendKind === 'wgpu-webgl2')
+  );
 }
 
 /**
@@ -1983,7 +2115,6 @@ export function createCompatInspection(params: {
   readonly backendKind: KernelRuntimeRenderer['backendKind'];
   readonly outputFormat: GPUTextureFormat;
   readonly outputColorSpaceReport: OutputColorSpaceReport;
-  readonly lastSubmittedMapping: BarrelDistortionMapping | undefined;
   readonly deviceCaps: KernelDeviceCaps | undefined;
   readonly deviceLimits?: Readonly<Record<string, number>> | undefined;
   readonly viewportOutput: ViewportOutputInspection;
@@ -2025,7 +2156,13 @@ export function createCompatInspection(params: {
   readonly temporalSnapshot: CompatTemporalSubmittedSnapshot | undefined;
   readonly gtaoState: CompatGtaoState;
   readonly lastRequestedLane: 'automatic' | 'direct' | 'gpu-driven';
+  readonly staleLossEvents?: number | undefined;
 }): RenderInspection {
+  if (isGiOnlyInspectRequest(params.inspectOpts)) {
+    return {
+      gi: params.host.getGiDiagnostics(),
+    } as unknown as RenderInspection;
+  }
   const { rhiBackend, capabilities } = buildCompatCapabilities(
     params.deviceCaps,
     params.backendKind,
@@ -2072,13 +2209,13 @@ export function createCompatInspection(params: {
     params.ssrProbe,
     params.deviceGeneration,
   );
-  const ssrAdmitted =
-    worldHasActiveSsr(params.world) &&
-    params.profile.directOutput !== true &&
-    (params.profile.renderPath === 'deferred' || params.profile.forwardPrepass !== false) &&
-    (ssrDependencies.status === 'admitted' ||
-      params.backendKind === 'wgpu-webgl2' ||
-      params.deviceCaps?.backendKind === 'wgpu-webgl2');
+  const ssrAdmitted = isCompatSsrAdmitted(
+    params.world,
+    params.profile,
+    ssrDependencies,
+    params.backendKind,
+    params.deviceCaps,
+  );
   const hasWaterBodies = collectActiveWaterBodyEntities(params.world).length > 0;
   const waterDisplay = hasWaterBodies
     ? {
@@ -2172,14 +2309,7 @@ export function createCompatInspection(params: {
       world: params.world,
       lastObservationDomains: params.lastObservationDomains,
     }),
-    ...buildOptionalPostEffectInspection(
-      dofInspection,
-      params.volumetricFog,
-      params.lastSubmittedMapping,
-      params.frameId,
-      params.deviceGeneration,
-      params.graphGeneration,
-    ),
+    ...buildOptionalPostEffectInspection(dofInspection, params.volumetricFog),
     iblBinding: Object.freeze({
       active:
         params.frameId > 0 && worldHasActiveSkylightEquirect(params.world)
@@ -2198,6 +2328,9 @@ export function createCompatInspection(params: {
     },
     visibilityStats: Object.freeze({ explicitlyHidden }),
     featureDiagnostics: params.host.getFeatureDiagnostics(),
+    ...buildCompatVisibilityBufferInspection(params.host),
+    ...buildCompatClusterLodInspection(params.host),
+    ...buildCompatVirtualShadowMapInspection(params.host),
     frustumStats: Object.freeze({ total: hostStats.objectCount, culled: 0 }),
     bindGroupCounts: Object.freeze({ createBindGroup: 0, cacheHits: 0, cacheMisses: 0 }),
     extendedLighting: Object.freeze({
@@ -2373,7 +2506,11 @@ export function createCompatInspection(params: {
       params.temporalSnapshot,
     ),
     motionBlur: buildCompatMotionBlurInspection(temporalState),
-    recovery: buildCompatRecoveryInspection(params.state, params.deviceGeneration),
+    recovery: buildCompatRecoveryInspection(
+      params.state,
+      params.deviceGeneration,
+      params.staleLossEvents ?? 0,
+    ),
     ...buildCompatDeviceMemoryInspection(params.host),
     // Counts of the last frame whose statistics were read back; asking keeps them coming.
     lodOcclusion: Object.freeze({
@@ -2403,7 +2540,11 @@ export function createCompatInspection(params: {
       graph,
       meshResidencyEpoch: hostStats.meshCount,
     }),
-    environment: buildEnvironmentInspection(params.world, params.profile),
+    environment: buildEnvironmentInspection(
+      params.world,
+      params.profile,
+      params.host.getAtmosphereAerialQuality?.(),
+    ),
     reflectionProbes: buildReflectionProbesInspection({
       frameId: params.frameId,
       deviceGeneration: params.deviceGeneration,

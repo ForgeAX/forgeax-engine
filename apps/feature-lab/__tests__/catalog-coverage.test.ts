@@ -16,31 +16,32 @@ const features = collectFeatures({
  */
 const GATE_PROVED_ROWS = new Set([
   // Renderer internals observed only through perf and pixel-parity gates.
-  'Render bundle reuse',
   'Custom ShadowCaster pass',
+  // Dynamic texture lifecycle unit gate: packages/render-kernel/src/__tests__/dynamic-texture-lifecycle.unit.test.ts.
+  'Dynamic texture operations',
+  // Volumetric cloud browser/Dawn gates: packages/engine/src/__tests__/cloud-tiers.browser.test.ts and packages/render/src/cloud/__tests__/*.dawn.test.ts.
+  'Volumetric clouds and programmable cloud materials',
+  // Three.js native interop / bridge gates in packages/three/src/__tests__/.
+  'Three.js native interoperation',
+  // WebGPU CPU diagnostics stub gate: packages/app/src/__tests__/gpu-stub-kernel.browser.test.ts.
+  'WebGPU CPU diagnostics',
   // Water owner/cook/publication tests, native Dawn, browser distribution and R3 project pixels.
   'Water system',
   // Water source/receiving-frame checks and actual Browser/Dawn shader conformance.
   'Shared Gerstner geometry sampling',
   'Refractive optical primitives',
   'Water caustics field and receiver',
-  // R5 independent project GPU stages and actual Worker solver lifetimes.
-  'GPU WaterMesh',
-  'Async water solver buoyancy',
   // R4 native fixed-step dynamics, exact-body CPU DI and captured Ocean foam pixels.
   'Synchronous water buoyancy',
   'Water CPU particle queries',
-  'Static water foam',
   // R6 saved-scene dual-solver Demo, native field readback and browser/Dawn owner gates.
   'Local water fluid simulation',
-  // R7 needs its producer-backed Pack project, completed GPU readbacks and durable reload.
-  'Advanced shallow water simulation',
+  // R7 producer-backed Pack project, completed GPU readbacks and durable reload.
   'River water bake',
   'World Ocean FFT patch',
   // Fresh-device field composition and native contact replay, documented in README.
   'Managed scene SDF collision',
   'GPU-driven custom Surface ABI',
-  'Native wgpu/Ray Query spike',
   // Build-time Pack LOD production: Import unit tests and its C-015 Dawn case.
   'Automatic Mesh LOD generation',
   // Worker execution tiers and frame pacing.
@@ -54,9 +55,7 @@ const GATE_PROVED_ROWS = new Set([
   'Static plugin programs',
   // Native Host/Worker and producer-served Range fixtures; see README gate routes.
   'Gamepad feedback',
-  // Native PCM, sample-clock and bus-ramp fixtures need their owning Host gates.
-  'Acoustic regions',
-  'Quantized layered music',
+  // Native PCM output and real bounded Range responses use the owning HTTP fixture.
   'Long audio windows',
   // Project asset-library mount; DevKit asset-libraries integration, content unit and template tests.
   'Engine Content library',
@@ -65,8 +64,6 @@ const GATE_PROVED_ROWS = new Set([
   'Resident Host Pack selection',
   'Bound Preview host',
   'Project preview',
-  // Generated pre-module Host markup; see the DevKit startup UI and generated-host gates.
-  'Project startup presentation',
   'Cached asset thumbnails',
   'Material preview',
   'Mesh preview',
@@ -83,10 +80,7 @@ const GATE_PROVED_ROWS = new Set([
   // A scripted gameplay journey owns its own project, browser and final-frame gate.
   'Scripted gameplay verification',
   'RHI debug viewer',
-  // Native PCM output and real bounded Range responses use the owning HTTP fixture.
-  'Long audio windows',
   // Packaging, SDK and release.
-  'Tauri platform packaging',
   'Single-HTML offline delivery',
   'Player Asset Bundles',
   'Asset/format producers',
@@ -97,7 +91,6 @@ const GATE_PROVED_ROWS = new Set([
   'SDK npm carrier bootstrap',
   '`game-3d` starter',
   'SDK agent onboarding',
-  'SDK update discovery',
   'Verified Candidate / Promotion',
   'Concurrent focused npm publish',
   'Maintenance CLI',

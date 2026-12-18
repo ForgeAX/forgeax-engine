@@ -123,6 +123,6 @@ fn tsrDilate(pixel: vec2<i32>, origin: vec2<i32>) -> TsrDilateResult {
   let delta = (best.packed.xy - own.xy) * params.inputSize;
   let edge = saturate(1.1 - dot(abs(delta), vec2<f32>(1.1)));
   return TsrDilateResult(best.packed,
-    vec4<f32>(edge, select(0.0, 1.0, hasOffset), select(0.0, 1.0, depthEdge),
+    vec4<f32>(edge, tsrEncodeDilateOffset(hasOffset, best.key), select(0.0, 1.0, depthEdge),
       tsrIsMoving(best.packed, pixel)));
 }

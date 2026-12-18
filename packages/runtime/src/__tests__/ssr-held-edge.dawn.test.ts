@@ -15,12 +15,8 @@ import {
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import {
-  createBarrelRendererFixture,
-  pixelOffset,
-  readBarrelPixels,
-} from './barrel-distortion-gpu-fixture';
 import { testAssets } from './helpers/runtime-assets';
+import { createGpuRendererFixture, pixelOffset, readGpuPixels } from './post-process-gpu-fixture';
 
 const WIDTH = 960;
 const HEIGHT = 540;
@@ -57,7 +53,7 @@ it('settles the reflection edges of a held TSR camera on a wet floor', {
   timeout: 240_000,
 }, async () => {
   const identity = 'fixture:ssr-held-edge';
-  const fixture = await createBarrelRendererFixture({
+  const fixture = await createGpuRendererFixture({
     width: WIDTH,
     height: HEIGHT,
     ssrIdentity: {
@@ -149,7 +145,7 @@ it('settles the reflection edges of a held TSR camera on a wet floor', {
     const frames: Uint8Array[] = [];
     for (let frame = 0; frame < SAMPLES; frame++) {
       await draw();
-      frames.push(await readBarrelPixels(device, fixture.renderTarget, WIDTH, HEIGHT));
+      frames.push(await readGpuPixels(device, fixture.renderTarget, WIDTH, HEIGHT));
     }
     expect(errors).toEqual([]);
     // The wet floor below the horizon: reflections and where they end.

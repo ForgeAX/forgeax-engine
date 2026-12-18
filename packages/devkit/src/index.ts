@@ -40,6 +40,7 @@ export type {
   EngineWorkspaceStatus,
 } from './engine-binding.js';
 export { inspectEngineWorkspace } from './engine-binding.js';
+export * from './evidence-reference.js';
 export { createViteConfig } from './host.js';
 export type { DevKitHostBinding } from './host-binding.js';
 export { createInitPlan } from './init.js';

@@ -184,4 +184,343 @@ describe('game time control', () => {
     expect(status).toMatchObject({ running: true, frames: 2 });
     expect((status as { gameSeconds: number }).gameSeconds).toBeCloseTo(5 * STEP, 12);
   });
+
+  it('serializes explicit advance ahead of a later clock step during a credit wait (20, 20, 10 ms)', async () => {
+    let blockCredit = true;
+    const { app, log, deltas, rendered } = fakeApp(() => (blockCredit ? 'credit' : undefined));
+    const idleWaiters: Array<() => void> = [];
+    let now = 1000;
+    const time = createGameTimeControl({
+      now: () => now,
+      async delay(ms) {
+        now += ms;
+      },
+      idle() {
+        return new Promise<void>((resolve) => {
+          idleWaiters.push(resolve);
+        });
+      },
+    });
+
+    time.clock(app, { action: 'start', scale: 4, stepSeconds: 0.01 });
+    const advancePromise = time.advance(app, {
+      seconds: 0.04,
+      stepSeconds: 0.02,
+      timeoutMs: 500,
+    });
+    // Wait a microtask so advance reaches its first credit wait and holds idle().
+    await Promise.resolve();
+    expect(idleWaiters).toHaveLength(1);
+
+    const stepPromise = time.clock(app, { action: 'step', frames: 1 });
+    await Promise.resolve();
+    expect(deltas).toEqual([]);
+
+    blockCredit = false;
+    idleWaiters.shift()?.();
+
+    const [advanceResult, stepStatus] = await Promise.all([advancePromise, stepPromise]);
+    expect(advanceResult).toEqual({ ok: true, frames: 2 });
+    expect(deltas).toEqual([0.02, 0.02, 0.01]);
+    expect(rendered).toEqual([2, 3]);
+    expect(stepStatus).toMatchObject({ running: true, frames: 1 });
+    expect((stepStatus as { gameSeconds: number }).gameSeconds).toBeCloseTo(0.05, 12);
+    expect(log).toEqual(['pause']);
+  });
+
+  it('serializes a clock step ahead of a later explicit advance during a credit wait (10, 20, 20 ms)', async () => {
+    let blockCredit = true;
+    const { app, log, deltas, rendered } = fakeApp(() => (blockCredit ? 'credit' : undefined));
+    const idleWaiters: Array<() => void> = [];
+    let now = 1000;
+    const time = createGameTimeControl({
+      now: () => now,
+      async delay(ms) {
+        now += ms;
+      },
+      idle() {
+        return new Promise<void>((resolve) => {
+          idleWaiters.push(resolve);
+        });
+      },
+    });
+
+    time.clock(app, { action: 'start', scale: 4, stepSeconds: 0.01 });
+    const stepPromise = time.clock(app, { action: 'step', frames: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(idleWaiters).toHaveLength(1);
+
+    const advancePromise = time.advance(app, {
+      seconds: 0.04,
+      stepSeconds: 0.02,
+      timeoutMs: 500,
+    });
+    await Promise.resolve();
+    expect(deltas).toEqual([]);
+
+    blockCredit = false;
+    idleWaiters.shift()?.();
+
+    const [stepStatus, advanceResult] = await Promise.all([stepPromise, advancePromise]);
+    expect(stepStatus).toMatchObject({ running: true, frames: 1 });
+    expect(advanceResult).toEqual({ ok: true, frames: 2 });
+    expect(deltas).toEqual([0.01, 0.02, 0.02]);
+    expect(rendered).toEqual([1, 3]);
+    const finalStatus = time.clock(app, { action: 'status' });
+    expect((finalStatus as { gameSeconds: number }).gameSeconds).toBeCloseTo(0.05, 12);
+    expect(log).toEqual(['pause']);
+  });
+
+  it('keeps the queue moving after an advance failure and after a clock failure', async () => {
+    // 1) Advance fails on its second step; a queued clock step still runs after it.
+    {
+      const { app, deltas } = fakeApp((call) => (call === 2 ? 'state' : undefined));
+      const time = createGameTimeControl(fakeEnvironment().environment);
+      time.clock(app, { action: 'start', scale: 4, stepSeconds: 0.01 });
+
+      const advancePromise = time.advance(app, {
+        seconds: 0.04,
+        stepSeconds: 0.02,
+        timeoutMs: 100,
+      });
+      const stepPromise = time.clock(app, { action: 'step', frames: 1 });
+
+      const [advanceResult, stepStatus] = await Promise.all([advancePromise, stepPromise]);
+      expect(advanceResult).toMatchObject({ ok: false, frames: 1 });
+      expect(stepStatus).toMatchObject({ running: true, frames: 1 });
+      expect(deltas).toEqual([0.02, 0.01]);
+      expect((stepStatus as { gameSeconds: number }).gameSeconds).toBeCloseTo(0.03, 12);
+    }
+
+    // 2) Clock step fails and stops the clock; a queued advance pauses, steps and resumes once.
+    {
+      const { app, log, deltas } = fakeApp((call) => (call === 1 ? 'state' : undefined));
+      const time = createGameTimeControl(fakeEnvironment().environment);
+      time.clock(app, { action: 'start', scale: 4, stepSeconds: 0.01 });
+
+      const stepPromise = time.clock(app, { action: 'step', frames: 1 });
+      const advancePromise = time.advance(app, {
+        seconds: 0.02,
+        stepSeconds: 0.02,
+        timeoutMs: 100,
+      });
+
+      const [stepStatus, advanceResult] = await Promise.all([stepPromise, advancePromise]);
+      expect(stepStatus).toMatchObject({ running: false, frames: 0 });
+      expect(advanceResult).toEqual({ ok: true, frames: 1 });
+      expect(deltas).toEqual([0.02]);
+      expect(log).toEqual(['pause', 'resume', 'pause', 'resume']);
+    }
+  });
+
+  it('cancels an in-flight or queued advance cleanly without stalling later clock steps', async () => {
+    let blockCredit = true;
+    const { app, deltas } = fakeApp(() => (blockCredit ? 'credit' : undefined));
+    const idleWaiters: Array<() => void> = [];
+    let now = 1000;
+    const time = createGameTimeControl({
+      now: () => now,
+      async delay(ms) {
+        now += ms;
+      },
+      idle() {
+        return new Promise<void>((resolve) => {
+          idleWaiters.push(resolve);
+        });
+      },
+    });
+
+    time.clock(app, { action: 'start', scale: 4, stepSeconds: 0.01 });
+    const firstAbort = new AbortController();
+    const secondAbort = new AbortController();
+
+    const firstAdvance = time.advance(app, {
+      seconds: 0.04,
+      stepSeconds: 0.02,
+      timeoutMs: 500,
+      signal: firstAbort.signal,
+    });
+    const queuedAdvance = time.advance(app, {
+      seconds: 0.02,
+      stepSeconds: 0.02,
+      timeoutMs: 500,
+      signal: secondAbort.signal,
+    });
+    const clockStep = time.clock(app, { action: 'step', frames: 1 });
+
+    await Promise.resolve();
+    expect(idleWaiters).toHaveLength(1);
+
+    // Abort the queued advance before its turn; it resolves immediately with 0 frames.
+    secondAbort.abort('cancelled-in-queue');
+    expect(await queuedAdvance).toEqual({
+      ok: false,
+      frames: 0,
+      error: 'cancelled-in-queue',
+    });
+
+    // Abort the active advance while waiting on credit; then release credit so the clock step runs.
+    blockCredit = false;
+    firstAbort.abort('cancelled-in-flight');
+    const [firstResult, stepStatus] = await Promise.all([firstAdvance, clockStep]);
+    expect(firstResult).toEqual({ ok: false, frames: 0, error: 'cancelled-in-flight' });
+    expect(stepStatus).toMatchObject({ running: true, frames: 1 });
+    expect(deltas).toEqual([0.01]);
+    expect((stepStatus as { gameSeconds: number }).gameSeconds).toBeCloseTo(0.01, 12);
+  });
+
+  it('handles stop and restart during in-flight waits without double resume', async () => {
+    // 1) Stop while advance waits on credit: App stays paused until advance finishes, then resumes once.
+    {
+      let blockCredit = true;
+      const { app, log, deltas } = fakeApp(() => (blockCredit ? 'credit' : undefined));
+      const idleWaiters: Array<() => void> = [];
+      let now = 1000;
+      const time = createGameTimeControl({
+        now: () => now,
+        async delay(ms) {
+          now += ms;
+        },
+        idle() {
+          return new Promise<void>((resolve) => {
+            idleWaiters.push(resolve);
+          });
+        },
+      });
+
+      time.clock(app, { action: 'start', scale: 4, stepSeconds: 0.01 });
+      const advancePromise = time.advance(app, {
+        seconds: 0.02,
+        stepSeconds: 0.02,
+        timeoutMs: 500,
+      });
+      await Promise.resolve();
+      expect(idleWaiters).toHaveLength(1);
+
+      expect(time.clock(app, { action: 'stop' })).toMatchObject({ running: false });
+      expect(time.clock(app, { action: 'stop' })).toEqual({ running: false });
+      // Still paused while advance owns the App.
+      expect(log).toEqual(['pause']);
+
+      blockCredit = false;
+      idleWaiters.shift()?.();
+      expect(await advancePromise).toEqual({ ok: true, frames: 1 });
+      expect(deltas).toEqual([0.02]);
+      expect(log).toEqual(['pause', 'resume']);
+    }
+
+    // 2) Restart while advance waits on credit: new clock step serializes behind advance, single resume on stop.
+    {
+      let blockCredit = true;
+      const { app, log, deltas } = fakeApp(() => (blockCredit ? 'credit' : undefined));
+      const idleWaiters: Array<() => void> = [];
+      let now = 1000;
+      const time = createGameTimeControl({
+        now: () => now,
+        async delay(ms) {
+          now += ms;
+        },
+        idle() {
+          return new Promise<void>((resolve) => {
+            idleWaiters.push(resolve);
+          });
+        },
+      });
+
+      time.clock(app, { action: 'start', scale: 4, stepSeconds: 0.01 });
+      const advancePromise = time.advance(app, {
+        seconds: 0.02,
+        stepSeconds: 0.02,
+        timeoutMs: 500,
+      });
+      await Promise.resolve();
+      expect(idleWaiters).toHaveLength(1);
+
+      expect(time.clock(app, { action: 'start', scale: 2, stepSeconds: 0.015 })).toMatchObject({
+        running: true,
+        scale: 2,
+      });
+      const newStepPromise = time.clock(app, { action: 'step', frames: 1 });
+
+      blockCredit = false;
+      idleWaiters.shift()?.();
+      const [advanceResult, newStepStatus] = await Promise.all([advancePromise, newStepPromise]);
+      expect(advanceResult).toEqual({ ok: true, frames: 1 });
+      expect(newStepStatus).toMatchObject({ running: true, frames: 1 });
+      expect(deltas).toEqual([0.02, 0.015]);
+      expect(log).toEqual(['pause']);
+
+      time.clock(app, { action: 'stop' });
+      expect(log).toEqual(['pause', 'resume']);
+    }
+
+    // 3) Stop while clock step waits on held credit: waiting step exits promptly with one resume.
+    {
+      const { app, log, deltas } = fakeApp(() => 'credit');
+      let now = 1000;
+      const time = createGameTimeControl({
+        now: () => now,
+        async delay(ms) {
+          now += ms;
+        },
+        idle() {
+          return new Promise<void>(() => {
+            // Never resolves; stop() must wake and cancel the waiting step.
+          });
+        },
+      });
+
+      time.clock(app, { action: 'start', scale: 4, stepSeconds: 0.01 });
+      const stepPromise = time.clock(app, { action: 'step', frames: 1 });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      time.clock(app, { action: 'stop' });
+      const stepStatus = await stepPromise;
+      expect(stepStatus).toMatchObject({ running: false, frames: 0 });
+      expect(deltas).toEqual([]);
+      expect(log).toEqual(['pause', 'resume']);
+    }
+  });
+
+  it('releases ownership after an advance credit timeout so a queued clock step runs', async () => {
+    let refuseAdvance = true;
+    let now = 1000;
+    const { app, deltas } = fakeApp(() => {
+      if (refuseAdvance) {
+        now += 30;
+        return 'credit';
+      }
+      return undefined;
+    });
+    const time = createGameTimeControl({
+      now: () => now,
+      async delay(ms) {
+        now += ms;
+      },
+      async idle() {
+        // After the second refusal passes the 50 ms timeout, clear credit for the queued clock step.
+        if (now > 1050) refuseAdvance = false;
+      },
+    });
+
+    time.clock(app, { action: 'start', scale: 4, stepSeconds: 0.01 });
+    const advancePromise = time.advance(app, {
+      seconds: 0.02,
+      stepSeconds: 0.02,
+      timeoutMs: 50,
+    });
+    const stepPromise = time.clock(app, { action: 'step', frames: 1 });
+
+    const [advanceResult, stepStatus] = await Promise.all([advancePromise, stepPromise]);
+    expect(advanceResult).toEqual({
+      ok: false,
+      frames: 0,
+      error: 'app-dispatch-refused {"reason":"credit"}',
+    });
+    expect(stepStatus).toMatchObject({ running: true, frames: 1 });
+    expect(deltas).toEqual([0.01]);
+    expect((stepStatus as { gameSeconds: number }).gameSeconds).toBeCloseTo(0.01, 12);
+  });
 });

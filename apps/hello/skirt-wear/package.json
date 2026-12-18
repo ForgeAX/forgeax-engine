@@ -1,0 +1,48 @@
+{
+  "name": "@forgeax/hello-skirt-wear",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Closed-shell skirt cloth showcase with procedural GPU fabric textures and kinematic body collision on the engine fixed step.",
+  "scripts": {
+    "dev": "vite --port 5204 --host --strictPort",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build",
+    "preview": "vite preview --port 5204 --host --strictPort",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@forgeax/engine": "workspace:*",
+    "@forgeax/engine-app": "workspace:*",
+    "@forgeax/engine-ecs": "workspace:*",
+    "@forgeax/engine-geometry": "workspace:*",
+    "@forgeax/engine-pack": "workspace:*",
+    "@forgeax/engine-physics": "workspace:*",
+    "@forgeax/engine-physics-rapier3d": "workspace:*",
+    "@forgeax/engine-render": "workspace:*",
+    "@forgeax/engine-scene": "workspace:*",
+    "@forgeax/engine-types": "workspace:*"
+  },
+  "devDependencies": {
+    "@forgeax/apps-shared": "workspace:*",
+    "@forgeax/engine-devkit": "workspace:*",
+    "@forgeax/engine-shader-compiler": "workspace:*",
+    "@forgeax/engine-vite-plugin-pack": "workspace:*",
+    "@forgeax/engine-vite-plugin-shader": "workspace:*",
+    "@types/node": "^25.8.0",
+    "@webgpu/types": "^0.1.74",
+    "upstream-webgpu": "npm:webgpu@0.6.2",
+    "vite": "8.3.8"
+  },
+  "forgeax": {
+    "smokeInvocation": "pnpm --filter @forgeax/hello-skirt-wear smoke",
+    "metrics": {
+      "bundle-size": { "enabled": false, "reason": "local skirt-wear hello" },
+      "fps": { "enabled": false, "reason": "manual interactive showcase" },
+      "bench": { "enabled": false, "reason": "demo exemplar" },
+      "gate": { "enabled": true, "command": "pnpm --filter @forgeax/hello-skirt-wear smoke" },
+      "spike-report": { "enabled": false, "reason": "not a spike" }
+    }
+  }
+}

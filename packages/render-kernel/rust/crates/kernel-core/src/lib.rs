@@ -292,7 +292,7 @@ impl RenderKernelCore {
     }
 
     pub fn commit_scene_delta(&mut self, bytes: &[u8]) -> Result<u32, KernelCoreError> {
-        Ok(self.scene.apply_scene_delta(bytes)?)
+        Ok(self.scene.apply_scene_delta_with_slabs(&mut self.slabs, bytes)?)
     }
 
     /// Propagates dirty local TRS hierarchy rows inside `self.slabs` into `self.scene`
@@ -2187,5 +2187,113 @@ mod tests {
         let stats = core.submit_frame(&cmds).unwrap();
         assert_eq!(stats.submitted_scene_draw_count, 1);
         assert_eq!(stats.submitted_triangle_count, 2);
+    }
+
+    #[test]
+    fn fxk1_slab_opcodes_drive_propagate_slabs_and_compute_skinned_joints_zero_cabi() {
+        use crate::scene::{
+            DELTA_FLAG_BASELINE, OBJ_FLAG_FRUSTUM_CULLED, OBJ_FLAG_VISIBLE,
+            OP_SLAB_COMPUTE_SKIN_JOINTS, OP_SLAB_SET_LOCAL_TRS, OP_SLAB_UPSERT_NODES,
+            OP_UPSERT_OBJECTS, SCENE_DELTA_HEADER_BYTES, SCENE_DELTA_MAGIC, SCENE_DELTA_VERSION,
+            SubmeshRange,
+        };
+        use crate::slab::{INVALID_SLAB_SLOT, MAT4_IDENTITY};
+
+        let mut core = RenderKernelCore::new();
+        let mesh = core
+            .register_mesh(MeshMeta {
+                vertex_layout_id: 0,
+                index_count: 3,
+                vertex_count: 3,
+                is_uint32_index: false,
+                topology: 0,
+                submeshes: vec![SubmeshRange {
+                    first_index: 0,
+                    index_count: 3,
+                    base_vertex: 0,
+                    first_vertex: 0,
+                    vertex_count: 3,
+                }],
+            })
+            .unwrap();
+        let mat = core
+            .register_material(MaterialMeta {
+                shader_program_id: 1,
+                layout_family_id: 0,
+                render_state_bits: 0,
+                variant_flags: 0,
+                queue: 2000,
+                param_bytes: Vec::new(),
+                param_dirty: false,
+                dynamic_tex_refs: Vec::new(),
+                bind_group_generation: 0,
+            })
+            .unwrap();
+
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+        let push_f32 = |buf: &mut Vec<u8>, v: f32| buf.extend_from_slice(&v.to_le_bytes());
+
+        let mut payload = Vec::new();
+        push_u32(&mut payload, OP_UPSERT_OBJECTS as u32);
+        push_u32(&mut payload, 1);
+        push_u32(&mut payload, 701);
+        push_u32(&mut payload, mesh);
+        push_u32(&mut payload, 1);
+        push_u32(&mut payload, mat);
+        push_u32(&mut payload, 1);
+        push_u32(&mut payload, OBJ_FLAG_VISIBLE | OBJ_FLAG_FRUSTUM_CULLED);
+        push_u32(&mut payload, 0);
+        push_u32(&mut payload, 2000u32 << 16);
+        for &v in &[-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0] {
+            push_f32(&mut payload, v);
+        }
+        push_u32(&mut payload, OP_SLAB_UPSERT_NODES as u32);
+        push_u32(&mut payload, 2);
+        push_u32(&mut payload, 0);
+        push_u32(&mut payload, INVALID_SLAB_SLOT);
+        push_u32(&mut payload, 0);
+        push_u32(&mut payload, 1);
+        push_u32(&mut payload, 0);
+        push_u32(&mut payload, 701);
+        push_u32(&mut payload, OP_SLAB_SET_LOCAL_TRS as u32);
+        push_u32(&mut payload, 2);
+        push_u32(&mut payload, 0);
+        for &v in &[10.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0] {
+            push_f32(&mut payload, v);
+        }
+        push_u32(&mut payload, 0);
+        push_u32(&mut payload, 1);
+        for &v in &[3.0f32, 4.0, 5.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0] {
+            push_f32(&mut payload, v);
+        }
+        push_u32(&mut payload, 0);
+        push_u32(&mut payload, OP_SLAB_COMPUTE_SKIN_JOINTS as u32);
+        push_u32(&mut payload, 1);
+        push_u32(&mut payload, 1);
+        push_u32(&mut payload, INVALID_SLAB_SLOT);
+        push_u32(&mut payload, 0);
+        push_u32(&mut payload, 0);
+        for &v in &MAT4_IDENTITY {
+            push_f32(&mut payload, v);
+        }
+
+        let mut delta = Vec::with_capacity(SCENE_DELTA_HEADER_BYTES + payload.len());
+        push_u32(&mut delta, SCENE_DELTA_MAGIC);
+        push_u32(&mut delta, SCENE_DELTA_VERSION);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, 0);
+        push_u32(&mut delta, DELTA_FLAG_BASELINE);
+        push_u32(&mut delta, 4);
+        push_u32(&mut delta, payload.len() as u32);
+        delta.extend_from_slice(&[0u8; 32]);
+        delta.extend_from_slice(&payload);
+
+        core.commit_scene_delta(&delta).unwrap();
+        let row = core.scene.object_to_row[&701];
+        assert!((core.scene.transforms[row][12] - 16.0).abs() < 1e-5);
+        assert!((core.scene.transforms[row][13] - 8.0).abs() < 1e-5);
+        assert!((core.scene.transforms[row][14] - 10.0).abs() < 1e-5);
+        assert!((core.scene.skin_joints[0][12] - 16.0).abs() < 1e-5);
     }
 }

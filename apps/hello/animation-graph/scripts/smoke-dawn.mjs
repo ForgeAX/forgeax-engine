@@ -1,36 +1,33 @@
 #!/usr/bin/env node
-// hello-animation-graph headless numerical smoke (feat-20260713-animation-state-machine-plugin M5 / w34).
+// Code-driven animation playback headless numerical smoke (D13).
 //
-// Validates AnimationGraph DAG evaluation correctness via PURE NUMERICAL assertions --
-// no WebGPU / GPU / dawn required. Uses World + animationPlugin + defineAnimationGraph
-// directly (same pattern as the integration test in animation-graph-default-path).
+// Validates ordinary clip/blend/player and bindRig playback without AnimationGraph
+// or defineAnimationStates DSLs:
+//   1. Multi-slot clip blending (Walk/Run equal blend -> real Transform position)
+//   2. Locomotion + additive rig layer (Survey/Walk/Run base + additive overlay@0.3)
+//   3. Code-driven state transitions (idle -> walk -> jump -> idle), triggers,
+//      interruptions, priority rejection, layer release, and real joint movement
+//   4. Save/recovery of player clocks, weights, and game state
 //
-// On this host (glibc 2.28) dawn-node is unavailable; the smoke targets DAG evaluation
-// correctness only. The "dawn" suffix in the filename follows the hello-* smoke naming
-// convention established by the fleet.
-//
-// Covered acceptance criteria:
-//   AC-04: Blend(Walk@1, Run@1) -> weights ~= [0.5, 0.5]  (Blend normalizes)
-//   AC-05: Add(base sum=1, additive@0.3) -> total sum ~= 1.3 (Add does not normalize)
-//   AC-07: orthogonal product -- nodeWeights[leaf]*staticWeight = 0.5 * 0.4 = 0.2
-//   AC-08: full DAG N-slot distribution -- Add(Blend(Survey,Blend(Walk,Run)), overlay@0.3)
-//          with locomotion=0.5, walkRunRatio=0.5, overlayOn=true
-//
-// Output literals (grep-friendly for CI log inspection):
-//   [smoke] case=<name> weights=<json> PASS
-//   [smoke] PASS - N/N cases green
+// Output literals:
+//   [smoke] case=<name> ... PASS
+//   [smoke] PASS - 4/4 cases green
 
 import process from 'node:process';
 
-// --- 1. Import engine ECS + animation primitives ---
-
 const { AssetRegistry } = await import('@forgeax/engine-assets-runtime');
 const { createWorldContext, World } = await import('@forgeax/engine-ecs');
-const { animationPlugin, defineAnimationGraph, AnimationPlayer } = await import('@forgeax/engine-animation');
+const { ChildOf, scenePlugin, Transform } = await import('@forgeax/engine-scene');
+const {
+  animationPlugin,
+  AnimationPlayer,
+  AnimationTargetId,
+  bindAnimationTargets,
+  bindRig,
+  deriveAnimationTargetId,
+} = await import('@forgeax/engine-animation');
 
-// --- 2. Assertion helpers ---
-
-const EPS = 1e-5;
+const EPS = 1e-4;
 
 function assertClose(label, actual, expected, tolerance = EPS) {
   const diff = Math.abs(actual - expected);
@@ -42,189 +39,202 @@ function assertClose(label, actual, expected, tolerance = EPS) {
   }
 }
 
-function assertWeights(label, weights, expected, tolerance = EPS) {
-  if (weights.length !== expected.length) {
-    process.stderr.write(
-      `[smoke] FAIL - ${label}: weights.length=${weights.length} != expected.length=${expected.length}\n`,
-    );
+function assertEqual(label, actual, expected) {
+  if (actual !== expected) {
+    process.stderr.write(`[smoke] FAIL - ${label}: got ${String(actual)}, expected ${String(expected)}\n`);
     process.exit(1);
   }
-  for (let i = 0; i < expected.length; i++) {
-    assertClose(`${label}[${i}]`, weights[i] ?? 0, expected[i] ?? 0, tolerance);
-  }
-  process.stdout.write(
-    `[smoke] case=${label} weights=${JSON.stringify([...weights].map((w) => +w.toFixed(6)))} PASS\n`,
-  );
 }
 
-// --- 3. World factory with animationPlugin ---
-
-async function makeWorld() {
+async function makeRigWorld(jointCount = 3) {
   const assets = new AssetRegistry();
   const world = new World({ assets });
-  await createWorldContext(world, [animationPlugin()]);
-  return { world, assets };
-}
-
-function createClip(assets, duration) {
-  return assets.create({ kind: 'animation-clip', duration, channels: [] }).unwrap();
-}
-
-function readWeights(world, ent) {
-  const apRes = world.get(ent, AnimationPlayer);
-  if (!apRes.ok) throw new Error('[smoke] AnimationPlayer not found');
-  return apRes.value.weights;
-}
-
-// --- 4. Case AC-04: Blend(Walk@1, Run@1) -> [0.5, 0.5] ---
-
-{
-  const { world, assets } = await makeWorld();
-  const walk = createClip(assets, 10);
-  const run = createClip(assets, 10);
-  const gr = defineAnimationGraph((b) => b.blend([b.clip(walk), b.clip(run)]));
-  if (!gr.ok) { process.stderr.write(`[smoke] FAIL - AC-04 graph build: ${gr.error.code}\n`); process.exit(1); }
-  const graphH = assets.create(gr.value).unwrap();
-  const ent = world.spawn({ component: AnimationPlayer, data: { graph: graphH } }).unwrap();
-  world.update().unwrap();
-  assertWeights('AC-04:Blend-equal', readWeights(world, ent), [0.5, 0.5], 1e-5);
-}
-
-// --- 5. Case AC-05: Add(base sum=1, additive@0.3) -> total sum = 1.3 ---
-
-{
-  const { world, assets } = await makeWorld();
-  const survey = createClip(assets, 8);
-  const overlay = createClip(assets, 8);
-  // base = single clip (effective weight 1); additive = clip with static weight 0.3.
-  const gr = defineAnimationGraph((b) => {
-    const baseLeaf = b.clip(survey);
-    const additiveLeaf = b.clip(overlay, 0.3);
-    return b.add(baseLeaf, [additiveLeaf]);
-  });
-  if (!gr.ok) { process.stderr.write(`[smoke] FAIL - AC-05 graph build: ${gr.error.code}\n`); process.exit(1); }
-  const graphH = assets.create(gr.value).unwrap();
-  const ent = world.spawn({ component: AnimationPlayer, data: { graph: graphH } }).unwrap();
-  world.update().unwrap();
-  const w = readWeights(world, ent);
-  // slot 0 = baseLeaf (effective 1), slot 1 = additiveLeaf (effective 0.3)
-  assertClose('AC-05:base-weight', w[0] ?? 0, 1.0, 1e-5);
-  assertClose('AC-05:additive-weight', w[1] ?? 0, 0.3, 1e-5);
-  const total = (w[0] ?? 0) + (w[1] ?? 0);
-  assertClose('AC-05:sum', total, 1.3, 1e-5);
-  process.stdout.write(`[smoke] case=AC-05:Add-sum weights=${JSON.stringify([...w].map((v) => +v.toFixed(6)))} sum=${total.toFixed(6)} PASS\n`);
-}
-
-// --- 6. Case AC-07: orthogonal product 0.5 * 0.4 = 0.2 ---
-
-{
-  const { world, assets } = await makeWorld();
-  const clip = createClip(assets, 5);
-  // Static weight 0.4 in graph; runtime nodeWeights[0]=0.5.
-  const gr = defineAnimationGraph((b) => b.clip(clip, 0.4));
-  if (!gr.ok) { process.stderr.write(`[smoke] FAIL - AC-07 graph build: ${gr.error.code}\n`); process.exit(1); }
-  const graphH = assets.create(gr.value).unwrap();
-  // nodeWeights[0] = 0.5 (runtime weight for the single clip node)
-  const ent = world
-    .spawn({
-      component: AnimationPlayer,
-      data: { graph: graphH, nodeWeights: new Float32Array([0.5]) },
-    })
+  await createWorldContext(world, [scenePlugin(), animationPlugin()]);
+  const player = world
+    .spawn({ component: Transform, data: {} }, { component: AnimationPlayer, data: {} })
     .unwrap();
-  world.update().unwrap();
-  const w = readWeights(world, ent);
-  // effective = incoming(1) * runtimeWeight(0.5) * staticWeight(0.4) = 0.2
-  assertClose('AC-07:orthogonal-product', w[0] ?? 0, 0.2, 1e-5);
-  process.stdout.write(`[smoke] case=AC-07:orthogonal-product weights=${JSON.stringify([...w].map((v) => +v.toFixed(6)))} PASS\n`);
-}
-
-// --- 7. Case AC-08: full DAG N-slot distribution ---
-//
-// Graph: Add(base=Blend(Survey, Blend(Walk, Run)), additive=overlay@0.3)
-// Params: locomotion=0.5, walkRunRatio=0.5, overlayOn=true
-// Node indices:
-//   0: surveyBase  clip (in outer Blend)
-//   1: walkLeaf    clip (in inner Blend)
-//   2: runLeaf     clip (in inner Blend)
-//   3: walkRunBlend blend([1,2])
-//   4: baseBlend   blend([0,3])
-//   5: overlayLeaf clip(survey, weight=0.3)
-//   6: root        add(4, [5])
-//
-// Expected per-slot effective weights (locomotion=0.5, walkRunRatio=0.5):
-//   Total from base normalization (Blend normalizes all contributions to 1):
-//     nodeWeights[0]=0.5 (surveyBase), nodeWeights[3]=0.5 (walkRunBlend)
-//     outer Blend total = 0.5*1 + 0.5*1 = 1.0
-//     surveyBase -> eff = (1/1.0) * 0.5 * 1 = 0.5
-//     walkRunBlend -> eff = (1/1.0) * 0.5 * 1 = 0.5
-//     inner Blend(Walk,Run): total = 0.5*1 + 0.5*1 = 1.0
-//       Walk -> eff = (0.5/1.0) * 0.5 * 1 = 0.25
-//       Run  -> eff = (0.5/1.0) * 0.5 * 1 = 0.25
-//   Add additive: overlayLeaf eff = 1 * 1 * 0.3 = 0.3 (non-normalizing)
-//
-// Slot order (clip leaves in graph construction order):
-//   slot 0 = surveyBase    -> 0.5
-//   slot 1 = walkLeaf      -> 0.25
-//   slot 2 = runLeaf       -> 0.25
-//   slot 3 = overlayLeaf   -> 0.3
-//   total sum = 0.5 + 0.25 + 0.25 + 0.3 = 1.3
-
-{
-  const { world, assets } = await makeWorld();
-  const survey = createClip(assets, 8);
-  const walk = createClip(assets, 12);
-  const run = createClip(assets, 7);
-  const gr = defineAnimationGraph((b) => {
-    const surveyBase = b.clip(survey);
-    const walkLeaf = b.clip(walk);
-    const runLeaf = b.clip(run);
-    const walkRunBlend = b.blend([walkLeaf, runLeaf]);
-    const baseBlend = b.blend([surveyBase, walkRunBlend]);
-    const overlayLeaf = b.clip(survey, 0.3);
-    return b.add(baseBlend, [overlayLeaf]);
-  });
-  if (!gr.ok) { process.stderr.write(`[smoke] FAIL - AC-08 graph build: ${gr.error.code}\n`); process.exit(1); }
-  const graphH = assets.create(gr.value).unwrap();
-  // locomotion=0.5 -> nodeWeights[0]=0.5(survey), nodeWeights[3]=0.5(walkRunBlend)
-  // walkRunRatio=0.5 -> nodeWeights[1]=0.5(walk), nodeWeights[2]=0.5(run)
-  // overlayOn -> nodeWeights[5]=1
-  const ent = world
-    .spawn({
-      component: AnimationPlayer,
-      data: {
-        graph: graphH,
-        nodeWeights: new Float32Array([
-          0.5, // 0: surveyBase
-          0.5, // 1: walkLeaf
-          0.5, // 2: runLeaf
-          0.5, // 3: walkRunBlend
-          1,   // 4: baseBlend
-          1,   // 5: overlayLeaf
-          1,   // 6: root Add
-        ]),
-        looping: true,
-      },
-    })
-    .unwrap();
-  world.update().unwrap();
-  const w = readWeights(world, ent);
-  // 4 clip leaves -> 4 slots
-  if (w.length !== 4) {
-    process.stderr.write(`[smoke] FAIL - AC-08: expected 4 slots, got ${w.length}\n`);
-    process.exit(1);
+  const joints = [];
+  const ids = [];
+  let parent = player;
+  for (let i = 0; i < jointCount; i++) {
+    const id = deriveAnimationTargetId(['Rig', `Joint${i}`]);
+    const joint = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: ChildOf, data: { parent } },
+        { component: AnimationTargetId, data: { value: id } },
+      )
+      .unwrap();
+    joints.push(joint);
+    ids.push(id);
+    parent = joint;
   }
-  assertClose('AC-08:survey-base', w[0] ?? 0, 0.5, 1e-5);
-  assertClose('AC-08:walk', w[1] ?? 0, 0.25, 1e-5);
-  assertClose('AC-08:run', w[2] ?? 0, 0.25, 1e-5);
-  assertClose('AC-08:overlay', w[3] ?? 0, 0.3, 1e-5);
-  const total = [...w].reduce((a, v) => a + v, 0);
-  assertClose('AC-08:total-sum', total, 1.3, 1e-5);
+  bindAnimationTargets(world, player, joints).unwrap();
+  return { world, assets, player, joints, ids };
+}
+
+function translationClip(assets, targetId, startX, endX, duration = 1) {
+  return assets
+    .create({
+      kind: 'animation-clip',
+      duration,
+      channels: [
+        {
+          targetId,
+          property: 'translation',
+          sampler: {
+            input: new Float32Array([0, duration]),
+            output: new Float32Array([startX, 0, 0, endX, 0, 0]),
+            interpolation: 'LINEAR',
+          },
+        },
+      ],
+    })
+    .unwrap();
+}
+
+function computeLocomotionWeights(locomotion, walkRunRatio, overlayOn) {
+  const loco = Math.min(1, Math.max(0, locomotion));
+  const ratio = Math.min(1, Math.max(0, walkRunRatio));
+  return new Float32Array([1 - loco, loco * (1 - ratio), loco * ratio, overlayOn ? 0.3 : 0]);
+}
+
+// --- Case 1: Direct equal blend of Walk and Run moves joint to exact midpoint ---
+{
+  const { world, assets, player, joints, ids } = await makeRigWorld(2);
+  const walk = translationClip(assets, ids[0], 0, 4, 2);
+  const run = translationClip(assets, ids[0], 0, 12, 2);
+  world
+    .set(player, AnimationPlayer, {
+      clips: [walk, run],
+      times: [0, 0],
+      weights: [0.5, 0.5],
+      speeds: [1, 1],
+    })
+    .unwrap();
+  for (let i = 0; i < 10; i++) world.update(0.1).unwrap();
+  const posX = world.get(joints[0], Transform).unwrap().pos[0];
+  // At t=1 (half duration): walk=2, run=6 -> 0.5*2 + 0.5*6 = 4
+  assertClose('direct-blend-posX', posX, 4.0, 1e-4);
+  process.stdout.write(`[smoke] case=direct-blend posX=${posX.toFixed(4)} PASS\n`);
+}
+
+// --- Case 2: Locomotion blend + additive overlay layer ---
+{
+  const { world, assets, player, joints, ids } = await makeRigWorld(2);
+  const rig = bindRig(world, player, {
+    layers: [{ name: 'overlay', mode: 'additive', space: 'local' }],
+  }).unwrap();
+  const survey = translationClip(assets, ids[0], 0, 0, 2);
+  const walk = translationClip(assets, ids[0], 2, 2, 2);
+  const run = translationClip(assets, ids[0], 6, 6, 2);
+  const overlay = translationClip(assets, ids[0], 0, 10, 2);
+  const weights = computeLocomotionWeights(0.5, 0.5, true);
+  world
+    .set(player, AnimationPlayer, {
+      clips: [survey, walk, run, overlay],
+      times: [1, 1, 1, 1],
+      weights,
+      speeds: [0, 0, 0, 0],
+      layers: [0, 0, 0, 1],
+    })
+    .unwrap();
+  world.update(0).unwrap();
+  const w = world.get(player, AnimationPlayer).unwrap().weights;
+  assertClose('locomotion-survey', w[0], 0.5, 1e-5);
+  assertClose('locomotion-walk', w[1], 0.25, 1e-5);
+  assertClose('locomotion-run', w[2], 0.25, 1e-5);
+  assertClose('locomotion-overlay', w[3], 0.3, 1e-5);
+  const totalW = w[0] + w[1] + w[2] + w[3];
+  assertClose('locomotion-total-weight', totalW, 1.3, 1e-5);
+  // Base: 0.5*0 + 0.25*2 + 0.25*6 = 2.0; additive delta at t=1 is (5 - 0)*0.3 = 1.5 => 3.5
+  const posX = world.get(joints[0], Transform).unwrap().pos[0];
+  assertClose('locomotion-additive-posX', posX, 3.5, 1e-3);
+  rig.dispose();
   process.stdout.write(
-    `[smoke] case=AC-08:full-DAG-distribution weights=${JSON.stringify([...w].map((v) => +v.toFixed(6)))} sum=${total.toFixed(6)} PASS\n`,
+    `[smoke] case=locomotion-additive weights=${JSON.stringify([...w].map((v) => +v.toFixed(4)))} posX=${posX.toFixed(4)} PASS\n`,
   );
 }
 
-// --- 8. Final verdict ---
+// --- Case 3: State transitions, triggers, interruptions, priority rejection, layer release ---
+{
+  const { world, assets, player, joints, ids } = await makeRigWorld(3);
+  const rig = bindRig(world, player, {
+    layers: [{ name: 'action', mode: 'override', space: 'local' }],
+  }).unwrap();
+  const duration = 0.5;
+  const idle = translationClip(assets, ids[1], 0, 0, duration);
+  const walk = translationClip(assets, ids[1], 2, 2, duration);
+  const jump = translationClip(assets, ids[1], 5, 5, duration);
+  const parry = translationClip(assets, ids[2], 3, 3, duration);
+  const emote = translationClip(assets, ids[2], -3, -3, duration);
 
-process.stdout.write('[smoke] PASS - 4/4 cases green (AC-04 Blend-equal, AC-05 Add-sum, AC-07 orthogonal-product, AC-08 full-DAG)\n');
+  let state = 'idle';
+  rig.play('base', idle, { duration: 0 }).unwrap();
+  const clock = () => world.get(player, AnimationPlayer).unwrap().times[0];
+  const stepState = (speed, jumpTrigger) => {
+    let next = state;
+    if (state === 'idle' && speed > 0.1) next = 'walk';
+    else if (state === 'walk' && speed < 0.1) next = 'idle';
+    else if (state !== 'jump' && jumpTrigger) next = 'jump';
+    else if (state === 'jump' && duration - clock() <= 0.05) next = 'idle';
+    if (next === state) return;
+    const opts = next === 'jump' ? { duration: 0.1, loop: false } : { duration: 0.15 };
+    if (rig.play('base', { idle, walk, jump }[next], opts).unwrap()) state = next;
+  };
+
+  stepState(1, false);
+  assertEqual('state-walk', state, 'walk');
+  stepState(1, true);
+  assertEqual('state-jump', state, 'jump');
+  // Upper-layer priority rejection & release
+  assertEqual('action-parry-start', rig.play('action', parry, { duration: 0, priority: 2 }).unwrap(), true);
+  assertEqual('action-emote-rejected', rig.play('action', emote, { duration: 0, priority: 1 }).unwrap(), false);
+  for (let i = 0; i < 12; i++) world.update(1 / 60).unwrap();
+  assertClose('action-parry-posX', world.get(joints[2], Transform).unwrap().pos[0], 3.0, 1e-3);
+  rig.stop('action', { duration: 0 }).unwrap();
+  for (let i = 0; i < 20; i++) world.update(1 / 60).unwrap();
+  stepState(1, false);
+  assertEqual('state-return-idle', state, 'idle');
+  assertEqual('released-slot-count', world.get(player, AnimationPlayer).unwrap().clips.length, 1);
+  assertClose('action-released-posX', world.get(joints[2], Transform).unwrap().pos[0], 0.0, 1e-3);
+  process.stdout.write('[smoke] case=transitions-layers-priority PASS\n');
+}
+
+// --- Case 4: Save & recovery of playback clocks and state ---
+{
+  const { world, assets, player, joints, ids } = await makeRigWorld(2);
+  const clip = translationClip(assets, ids[0], 0, 10, 2);
+  world
+    .set(player, AnimationPlayer, {
+      clips: [clip],
+      times: [0],
+      weights: [1],
+      speeds: [1],
+    })
+    .unwrap();
+  for (let i = 0; i < 30; i++) world.update(1 / 60).unwrap();
+  const savedTime = world.get(player, AnimationPlayer).unwrap().times[0];
+  const savedPosX = world.get(joints[0], Transform).unwrap().pos[0];
+
+  // Reconstruct a fresh World and restore the saved playback time.
+  const restored = await makeRigWorld(2);
+  const clip2 = translationClip(restored.assets, restored.ids[0], 0, 10, 2);
+  restored.world
+    .set(restored.player, AnimationPlayer, {
+      clips: [clip2],
+      times: [savedTime],
+      weights: [1],
+      speeds: [1],
+    })
+    .unwrap();
+  restored.world.update(0).unwrap();
+  const restoredPosX = restored.world.get(restored.joints[0], Transform).unwrap().pos[0];
+  assertClose('save-restore-posX', restoredPosX, savedPosX, 1e-4);
+  process.stdout.write(
+    `[smoke] case=save-recovery savedTime=${savedTime.toFixed(4)} posX=${restoredPosX.toFixed(4)} PASS\n`,
+  );
+}
+
+process.stdout.write('[smoke] PASS - 4/4 cases green\n');
 process.exit(0);

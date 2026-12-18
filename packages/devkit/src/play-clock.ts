@@ -98,6 +98,10 @@ export function createPlayClock(
   let refilled = started;
   let error: string | undefined;
   let queue: Promise<unknown> = Promise.resolve();
+  let resolveStop!: () => void;
+  const stopped = new Promise<void>((resolve) => {
+    resolveStop = resolve;
+  });
   const status = (): PlayClockStatus => ({
     running,
     scale,
@@ -112,6 +116,7 @@ export function createPlayClock(
   const stop = (): PlayClockStatus => {
     if (running) {
       running = false;
+      resolveStop();
       if (paused) app.resume();
     }
     return status();
@@ -133,7 +138,8 @@ export function createPlayClock(
       while (tokens < 1 - 1e-9 && running) {
         const wait = ((1 - tokens) * stepMs) / scale;
         const before = environment.now();
-        await environment.delay(Math.max(1, Math.ceil(wait)));
+        await Promise.race([environment.delay(Math.max(1, Math.ceil(wait))), stopped]);
+        if (!running) return;
         heldMs += environment.now() - before;
         capped = true;
         refill();
@@ -142,13 +148,14 @@ export function createPlayClock(
       const render = capped || index === count - 1;
       const deadline = environment.now() + creditWaitMs;
       for (;;) {
+        if (!running) return;
         const result = app.stepFrame(stepSeconds, { render });
         if (result.ok) break;
         if (result.error.detail?.reason !== 'credit' || environment.now() > deadline) {
           fail(`${result.error.code} ${JSON.stringify(result.error.detail ?? {})}`);
           return;
         }
-        await environment.idle();
+        await Promise.race([environment.idle(), stopped]);
         if (!running) return;
       }
       tokens -= 1;
@@ -169,17 +176,24 @@ export function createPlayClock(
   };
   const suspend = () => {
     let released = false;
+    let releaseTurn!: () => void;
+    const done = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    queue = queue.then(() => Promise.race([done, stopped]));
     return (steppedSeconds: number) => {
       if (released) return;
       released = true;
       extraSeconds += steppedSeconds;
       // Time the other caller stepped does not bank speed-cap credit.
       refilled = environment.now();
+      releaseTurn();
     };
   };
   if (!paused) {
     error = 'the App frame loop could not be paused';
     running = false;
+    resolveStop();
   }
   return { status, stop, suspend, step };
 }

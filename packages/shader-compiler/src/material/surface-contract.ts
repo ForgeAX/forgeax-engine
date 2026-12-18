@@ -35,6 +35,10 @@ export interface SurfaceContract {
   readonly finish: boolean;
   /** The module also declares `deform_vertex`, the vertex hook. */
   readonly vertex: boolean;
+  /** The module also declares `deform_vertex_previous`, the previous-sample vertex position hook. */
+  readonly vertexPrevious: boolean;
+  /** `deform_vertex` (or a vertex-side helper in the module) reads `frameTime`. */
+  readonly vertexUsesFrameTime: boolean;
 }
 
 type SurfaceContractError =
@@ -153,6 +157,37 @@ export function validateSurfaceDependency(
   return validateForbiddenInterfaces(request, request.source);
 }
 
+function stripNamedFunctionBodies(source: string, names: readonly string[]): string {
+  let out = source;
+  for (const name of names) {
+    const pattern = new RegExp(`\\bfn\\s+${name}\\s*\\(`, 'gu');
+    let match = pattern.exec(out);
+    while (match !== null) {
+      const start = match.index;
+      const openBrace = out.indexOf('{', start + match[0].length);
+      if (openBrace < 0) break;
+      let depth = 0;
+      let end = -1;
+      for (let i = openBrace; i < out.length; i++) {
+        const ch = out[i];
+        if (ch === '{') depth++;
+        else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+      if (end < 0) break;
+      out = `${out.slice(0, start)}${out.slice(end)}`;
+      pattern.lastIndex = start;
+      match = pattern.exec(out);
+    }
+  }
+  return out;
+}
+
 /** Validate the narrow author-facing Surface ABI before invoking the compiler. */
 export function validateSurfaceSource(
   request: SurfaceContractRequest,
@@ -200,11 +235,31 @@ export function validateSurfaceSource(
     )
       return abiMismatch(request, 'deform_vertex signature');
   }
+  // An optional fourth export: the Surface supplies its previous-sample object-space position for motion vectors.
+  const vertexPrevious = /\bfn\s+deform_vertex_previous\s*\(/u.test(withoutComments);
+  if (vertexPrevious) {
+    if (request.model !== undefined && request.model !== 'standard')
+      return abiMismatch(request, `deform_vertex_previous on a ${request.model} Surface`);
+    if (!vertex) return abiMismatch(request, 'deform_vertex_previous without deform_vertex');
+    if (
+      !/fn\s+deform_vertex_previous\s*\(\s*input\s*:\s*SurfaceVertexInput\s*(?:,\s*)?\)\s*->\s*vec3(?:<\s*f32\s*>|f)\s*\{/u.test(
+        withoutComments,
+      )
+    )
+      return abiMismatch(request, 'deform_vertex_previous signature');
+  }
+  const vertexUsesFrameTime =
+    vertex &&
+    /\bframeTime\b/u.test(
+      stripNamedFunctionBodies(withoutComments, ['evaluate_surface', 'finish_surface']),
+    );
   return ok({
     module: moduleName(source),
     sourcePath: request.sourcePath,
     exportName: SURFACE_EXPORT,
     finish,
     vertex,
+    vertexPrevious,
+    vertexUsesFrameTime,
   });
 }

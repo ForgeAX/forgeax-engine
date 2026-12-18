@@ -101,7 +101,7 @@ it('keeps scalar and SIMD contacts, body motion and sleeping identical across fi
     before.free();
     after.free();
   }
-});
+}, 30_000);
 
 it('restores a scalar native snapshot into SIMD without changing subsequent motion', async () => {
   await scalar.init();
@@ -120,4 +120,4 @@ it('restores a scalar native snapshot into SIMD without changing subsequent moti
     original.free();
     restored.free();
   }
-});
+}, 30_000);

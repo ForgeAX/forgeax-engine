@@ -61,7 +61,7 @@ export default defineFeature({
       new TextDecoder().decode(second.value.artifact.bytes),
       programText,
     );
-    checks.equal('five emitters', asset.emitters.length, 5);
+    checks.equal('four emitters', asset.emitters.length, 4);
     checks.equal(
       'refs are the sorted material and mesh GUIDs',
       refs.join(','),
@@ -72,7 +72,7 @@ export default defineFeature({
       artifact.program.emitters
         .map((emitter) => emitter.renderers.map((renderer) => renderer.kind).join('+'))
         .join(','),
-      'billboard,mesh,ribbon,trail,beam',
+      'billboard,mesh,ribbon,trail',
     );
 
     const fixture = JSON.stringify({ payload: asset, programText }, null, 2);

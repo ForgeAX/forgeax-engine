@@ -405,8 +405,8 @@ const S05_STAR_MAP_4500: BenchCase = {
     const vp = ctx.document.getElementById('s05-viewport');
     if (vp === null) return;
     const ratio = ctx.frameIndex / 10;
-    vp.scrollLeft = Math.round(3900 * ratio);
-    vp.scrollTop = Math.round(3900 * ratio);
+    vp.scrollLeft = Math.round(4050 * ratio);
+    vp.scrollTop = Math.round(4050 * ratio);
   },
   verify(ctx) {
     const vp = ctx.document.getElementById('s05-viewport');

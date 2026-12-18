@@ -32,6 +32,9 @@ struct TsrParams {
   // snapshot exposure in resurrection.y (UE Resurrection.PreExposure).
   clipToResurrectionClip: mat4x4<f32>,
   resurrection: vec4<u32>,
+  // x = OneOverPreExposure (1 / P_N), y = PrevPreExposureCorrection (P_N / P_{N-1}),
+  // z = ResurrectionPreExposureCorrection (P_N / P_R), w = 0.
+  preExposure: vec4<f32>,
 };
 
 // Reject decision alpha (UE HistoryRejectionOutput BitMask, TSRRejectShading.usf:880-882):
@@ -41,6 +44,10 @@ fn tsrDecisionResurrected(a: f32) -> bool { return (u32(round(a * 255.0)) & 2u) 
 
 // Exposure scalar for shading/guide/luma spaces (default 1 when uninitialized).
 fn tsrExposure(exposure: f32) -> f32 { return select(exposure, 1.0, exposure <= 0.0); }
+// Convert pre-exposed SceneColor (L * P_N) into exposed radiance (L * E_N) via E_N * (1 / P_N).
+fn tsrSceneToExposed(exposure: f32, oneOverPreExposure: f32) -> f32 {
+  return tsrExposure(exposure) * tsrExposure(oneOverPreExposure);
+}
 
 // UE 5.8.1 TSRColorSpace.ush PreExposureCorrectGCS / TSRDecimateHistory.usf:90-121:
 // Rescale a GCS value g = (c * E_old) / (c * E_old + k) to E_new with ratio r = E_new / E_old.
@@ -202,51 +209,91 @@ fn tsrExpectedPrevDepth(uv: vec2<f32>, depth: f32, depthModel: vec4<f32>,
   return select(depth, prevW, prevW > 1e-4 && prevW < 1e30);
 }
 
+fn tsrEncodeDilateOffset(hasOffset: bool, key: i32) -> f32 {
+  return select(0.0, f32(128 + clamp(key, 0, 10)) * (1.0 / 255.0), hasOffset);
+}
+
+fn tsrDecodeDilateOffset(encodedG: f32) -> vec2<i32> {
+  let raw = i32(round(encodedG * 255.0));
+  if (raw < 128 || raw > 138) {
+    return vec2<i32>(0, 0);
+  }
+  let key = raw - 128;
+  let oy = key / 4;
+  let ox = key - oy * 4;
+  return vec2<i32>(ox - 1, oy - 1);
+}
+
+fn tsrCommonDeviceZAtDepth(depth: f32, depthModel: vec4<f32>) -> f32 {
+  return select(1.0 / depth, saturate(1.0 - depth / depthModel.z), depthModel.z > 0.0);
+}
+
+fn tsrCommonTupleDepth(packed: vec4<f32>) -> f32 {
+  return max(exp2(packed.z) - 1.0, 1e-6);
+}
+
+fn tsrCommonDeviceZ(packed: vec4<f32>, depthModel: vec4<f32>) -> f32 {
+  return select(tsrCommonDeviceZAtDepth(tsrCommonTupleDepth(packed), depthModel), 0.0, packed.z < 0.0);
+}
+
+fn tsrCommonPixelDeviceZError(packed: vec4<f32>, depthModel: vec4<f32>) -> f32 {
+  let depth = tsrCommonTupleDepth(packed);
+  let radius = depthModel.x * depth + depthModel.y;
+  return select(
+    abs(tsrCommonDeviceZAtDepth(depth + radius * 2.0, depthModel) - tsrCommonDeviceZAtDepth(depth, depthModel)),
+    0.0,
+    packed.z < 0.0,
+  );
+}
+
 struct TsrReprojection {
   motionUv: vec2<f32>,
-  // The pixel's own reprojection reaches its surface (UE: not a parallax disocclusion).
   matches: bool,
-  // History can be fetched at previousUv = uv - motionUv: matches, or hole filling reaches a surface.
   usable: bool,
+  clampBox: bool,
 };
 
-// Fused unrolled 4-tap parallax match + closest-occluder extraction (eliminates redundant point
-// load and second 4-tap tsrOccluderMotion fetch on disocclusions).
+fn tsrCloserOccluderTap(
+  tap: SceneTemporalV1,
+  tapMatch: f32,
+  weight: f32,
+  expectedDepth: f32,
+  depthErrorAbs: f32,
+) -> bool {
+  return weight > 0.01 && tap.validDepth && tapMatch < 0.5 && tap.viewDepth + depthErrorAbs < expectedDepth;
+}
+
+// Fused unrolled 4-tap parallax match + closest-occluder extraction.
 fn tsrReproject(a: SceneTemporalV1, previous: texture_2d<f32>, uv: vec2<f32>, motionUv: vec2<f32>,
   depthModel: vec4<f32>, clipToPrevClip: mat4x4<f32>, rotationalClipToPrevClip: mat4x4<f32>,
   projectionZ: vec4<f32>, edge: bool,
   prevJitter: vec2<f32>, prevExtentF: vec2<f32>, velScaleF: vec2<f32>) -> TsrReprojection {
   let maxP = vec2<i32>(prevExtentF) - vec2<i32>(1);
   if (!a.validDepth) {
-    // Cleared background has no finite surface depth; reproject via rotational camera motion.
-    // Keep history when previous frame was also background or static sub-pixel geometry missed
-    // by jitter this frame, while rejecting moving-foreground disocclusions.
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let farDepth = select(1e4, depthModel.z, depthModel.z > 0.0);
     let rotClip = rotationalClipToPrevClip * tsrClipAtDepth(ndc, farDepth, projectionZ);
     let bgPrevUv = select(uv, tsrScreenToUv(rotClip.xy / rotClip.w), abs(rotClip.w) >= 1e-6);
     let bgMotionUv = uv - bgPrevUv;
     if (!tsrInside(bgPrevUv)) {
-      return TsrReprojection(bgMotionUv, false, false);
+      return TsrReprojection(bgMotionUv, false, false, true);
     }
     let prevBg = unpackSceneTemporalV1(textureLoad(previous, tsrPixel(bgPrevUv + prevJitter, vec2<u32>(prevExtentF)), 0));
     let bgSpeed = length(bgMotionUv * velScaleF);
     let prevStatic = !prevBg.validDepth ||
       (prevBg.motionValid && length(prevBg.motionUv * velScaleF) < 0.25 && bgSpeed < 0.25);
-    return TsrReprojection(bgMotionUv, prevStatic, prevStatic);
+    return TsrReprojection(bgMotionUv, prevStatic, prevStatic, !prevStatic);
   }
   let previousUv = uv - motionUv;
   if (!tsrInside(previousUv) || !a.motionValid) {
-    return TsrReprojection(motionUv, false, false);
+    return TsrReprojection(motionUv, false, false, true);
   }
   let speed = length(motionUv * velScaleF);
   let expectedDepth = tsrExpectedPrevDepth(uv, a.viewDepth, depthModel, clipToPrevClip, projectionZ);
   let position = (previousUv + prevJitter) * prevExtentF - vec2<f32>(0.5);
   let base = vec2<i32>(floor(position));
   let fraction = position - vec2<f32>(base);
-  // Nearest-first exact branch-and-bound parallax match: since every tap contribution
-  // w * tsrParallaxTap(...) >= 0, returning as soon as partial mask >= 0.5 is bit-exact
-  // while cutting previousTemporal loads from 4 to 1 (static) or 1-2 (motion).
+  let coarsePrev = any(velScaleF > prevExtentF * vec2<f32>(1.05));
   let nearX = select(0, 1, fraction.x >= 0.5);
   let nearY = select(0, 1, fraction.y >= 0.5);
   let farX = 1 - nearX;
@@ -255,40 +302,56 @@ fn tsrReproject(a: SceneTemporalV1, previous: texture_2d<f32>, uv: vec2<f32>, mo
   let wyNear = select(1.0 - fraction.y, fraction.y, nearY != 0);
   let wxFar = 1.0 - wxNear;
   let wyFar = 1.0 - wyNear;
+  let w1 = wxNear * wyNear;
   let sNear = unpackSceneTemporalV1(textureLoad(previous, clamp(base + vec2<i32>(nearX, nearY), vec2<i32>(0), maxP), 0));
   if (!sNear.validDepth && edge && speed < 0.25) {
-    return TsrReprojection(motionUv, true, true);
+    return TsrReprojection(motionUv, true, true, false);
   }
   let ortho = depthModel.z > 0.0;
   let radius = depthModel.x * expectedDepth + depthModel.y;
   let depthErrorAbs = abs(select(expectedDepth - 1.0 / (2.0 / expectedDepth - 1.0 / (expectedDepth + radius * 2.0)), radius * 2.0, ortho));
   var mask = 0.0;
+  var t1 = 0.0;
   if (sNear.validDepth) {
-    mask = (wxNear * wyNear) * tsrParallaxTap(sNear, expectedDepth, depthErrorAbs, depthModel, velScaleF, a.motionUv, true);
-    if (mask >= 0.5) { return TsrReprojection(motionUv, true, true); }
+    t1 = tsrParallaxTap(sNear, expectedDepth, depthErrorAbs, depthModel, velScaleF, motionUv, true);
+    mask = w1 * t1;
+    if (!coarsePrev && mask >= 0.5) { return TsrReprojection(motionUv, true, true, false); }
   }
-  // Pick the 2nd-largest bilinear corner first so wxNear*wyNear + w2 = max(wxNear, wyNear) >= 0.5.
   let pickYFirst = wxNear >= wyNear;
   let o2 = select(vec2<i32>(farX, nearY), vec2<i32>(nearX, farY), pickYFirst);
   let o3 = select(vec2<i32>(nearX, farY), vec2<i32>(farX, nearY), pickYFirst);
   let w2 = select(wxFar * wyNear, wxNear * wyFar, pickYFirst);
   let w3 = select(wxNear * wyFar, wxFar * wyNear, pickYFirst);
+  let w4 = wxFar * wyFar;
   let s2 = unpackSceneTemporalV1(textureLoad(previous, clamp(base + o2, vec2<i32>(0), maxP), 0));
-  if (sNear.validDepth) {
-    mask += w2 * tsrParallaxTap(s2, expectedDepth, depthErrorAbs, depthModel, velScaleF, a.motionUv, true);
-    if (mask >= 0.5) { return TsrReprojection(motionUv, true, true); }
+  var t2 = 0.0;
+  if (sNear.validDepth || coarsePrev) {
+    t2 = tsrParallaxTap(s2, expectedDepth, depthErrorAbs, depthModel, velScaleF, motionUv, true);
+    mask += w2 * t2;
+    if (!coarsePrev && sNear.validDepth && mask >= 0.5) { return TsrReprojection(motionUv, true, true, false); }
   }
   let s3 = unpackSceneTemporalV1(textureLoad(previous, clamp(base + o3, vec2<i32>(0), maxP), 0));
-  if (sNear.validDepth) {
-    mask += w3 * tsrParallaxTap(s3, expectedDepth, depthErrorAbs, depthModel, velScaleF, a.motionUv, true);
-    if (mask >= 0.5) { return TsrReprojection(motionUv, true, true); }
+  var t3 = 0.0;
+  if (sNear.validDepth || coarsePrev) {
+    t3 = tsrParallaxTap(s3, expectedDepth, depthErrorAbs, depthModel, velScaleF, motionUv, true);
+    mask += w3 * t3;
+    if (!coarsePrev && sNear.validDepth && mask >= 0.5) { return TsrReprojection(motionUv, true, true, false); }
   }
   let s4 = unpackSceneTemporalV1(textureLoad(previous, clamp(base + vec2<i32>(farX, farY), vec2<i32>(0), maxP), 0));
-  if (sNear.validDepth) {
-    mask += (wxFar * wyFar) * tsrParallaxTap(s4, expectedDepth, depthErrorAbs, depthModel, velScaleF, a.motionUv, true);
-    if (mask >= 0.5) { return TsrReprojection(motionUv, true, true); }
+  var t4 = 0.0;
+  if (sNear.validDepth || coarsePrev) {
+    t4 = tsrParallaxTap(s4, expectedDepth, depthErrorAbs, depthModel, velScaleF, motionUv, true);
+    mask += w4 * t4;
+    if (mask >= 0.5) {
+      let closerBorder = coarsePrev && (
+        tsrCloserOccluderTap(sNear, t1, w1, expectedDepth, depthErrorAbs) ||
+        tsrCloserOccluderTap(s2, t2, w2, expectedDepth, depthErrorAbs) ||
+        tsrCloserOccluderTap(s3, t3, w3, expectedDepth, depthErrorAbs) ||
+        tsrCloserOccluderTap(s4, t4, w4, expectedDepth, depthErrorAbs)
+      );
+      return TsrReprojection(motionUv, true, true, closerBorder);
+    }
   }
-  // Hole filling using the exact same 4 already-loaded corners (zero extra texture loads).
   var found = vec3<f32>(0.0);
   var closest = expectedDepth;
   if (sNear.validDepth && sNear.motionValid && sNear.viewDepth < closest) { closest = sNear.viewDepth; found = vec3<f32>(sNear.motionUv, 1.0); }
@@ -298,9 +361,9 @@ fn tsrReproject(a: SceneTemporalV1, previous: texture_2d<f32>, uv: vec2<f32>, mo
   let filledUv = uv - found.xy;
   if (found.z > 0.0 && tsrInside(filledUv) &&
     tsrParallaxMask(previous, filledUv, expectedDepth, depthModel, motionUv, false, prevJitter, prevExtentF, velScaleF) >= 0.5) {
-    return TsrReprojection(found.xy, false, true);
+    return TsrReprojection(found.xy, false, true, true);
   }
-  return TsrReprojection(motionUv, false, false);
+  return TsrReprojection(motionUv, false, false, true);
 }
 
 // Coverage holes at a jittered silhouette are not new surfaces. Borrow one

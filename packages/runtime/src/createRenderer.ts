@@ -10,6 +10,7 @@ import {
   type CreateKernelCompatRendererOptions,
   createKernelCompatRenderer,
 } from './createKernelCompatRenderer';
+import { validateWorldPhysicsForDraw } from './kernel-compat-physics-validation';
 
 function buildDiagnosticCompatOptions(
   options: RendererOptions | undefined,
@@ -122,6 +123,9 @@ export function buildKernelCompatOptions(
     ...(options?.androidBackendPolicy === undefined
       ? {}
       : { androidBackendPolicy: options.androidBackendPolicy }),
+    ...(options?.resolveRecoveryCanvas === undefined
+      ? {}
+      : { resolveRecoveryCanvas: options.resolveRecoveryCanvas }),
     ...(options?.features === undefined ? {} : { features: options.features }),
     ...(options?.receivedWorldSystems === undefined
       ? {}
@@ -137,6 +141,7 @@ export function buildKernelCompatOptions(
     ...buildDiagnosticCompatOptions(options),
     ...(width === undefined ? {} : { width }),
     ...(height === undefined ? {} : { height }),
+    validateWorldPhysics: validateWorldPhysicsForDraw,
   };
 }
 

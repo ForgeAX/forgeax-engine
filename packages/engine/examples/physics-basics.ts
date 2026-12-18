@@ -1,8 +1,8 @@
 import { createApp } from '@forgeax/engine/app/browser';
 import { defineSystem, FixedTime, FixedUpdate } from '@forgeax/engine/ecs';
+import { vec3 } from '@forgeax/engine/math';
 import {
   CharacterController,
-  CharacterMotor,
   Collider,
   ColliderShapeValue,
   PhysicsSimulation,
@@ -10,7 +10,6 @@ import {
   PhysicsWorldResource,
   RigidBody,
   RigidBodyTypeValue,
-  stepCharacterMotor,
 } from '@forgeax/engine/physics';
 import physics3d from '@forgeax/engine/physics-rapier3d';
 import { Transform } from '@forgeax/engine/scene';
@@ -37,7 +36,7 @@ export async function runPhysicsBasics(canvas: HTMLCanvasElement) {
     )
     .unwrap();
 
-  // Kinematic character driven by the engine character motor
+  // Kinematic character driven directly by physics moveAndSlide
   const character = world
     .spawn(
       { component: Transform, data: { pos: [0, 1.81, 0] } },
@@ -47,11 +46,11 @@ export async function runPhysicsBasics(canvas: HTMLCanvasElement) {
         data: { shape: ColliderShapeValue.capsule, radius: 0.3, halfHeight: 0.5 },
       },
       { component: CharacterController, data: {} },
-      { component: CharacterMotor, data: {} },
     )
     .unwrap();
 
-  const standStill = { velocityX: 0, velocityZ: 0, jump: false };
+  let velocityY = 0;
+  const desiredDelta = vec3.create();
   world
     .addSystem(
       FixedUpdate,
@@ -64,8 +63,11 @@ export async function runPhysicsBasics(canvas: HTMLCanvasElement) {
           if (!world.hasResource(PhysicsWorldResource)) return;
           const pw = world.getResource(PhysicsWorldResource);
           if (!pw.hasBody(character)) return;
-          // Gravity, jump and landing live in the motor; the game supplies intent.
-          stepCharacterMotor(world, pw, character, standStill, world.getResource(FixedTime).delta);
+          const dt = world.getResource(FixedTime).delta;
+          velocityY -= 9.81 * dt;
+          vec3.set(desiredDelta, 0, velocityY * dt, 0);
+          pw.moveAndSlide(character, desiredDelta);
+          if (world.get(character, CharacterController).unwrap().grounded === true) velocityY = 0;
         },
       }),
     )

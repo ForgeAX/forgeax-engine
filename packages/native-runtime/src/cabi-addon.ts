@@ -377,6 +377,8 @@ export interface CabiRenderKernelHandle {
   ): number;
   readbackPoolTexture(slotId: number): { width: number; height: number; pixels: Uint8Array };
   readbackBuffer(bufId: number, offset: number, size: number): Uint8Array;
+  beginReadBuffer?(bufId: number, size: number): number;
+  pollReadBuffer?(ticketId: number): Uint8Array;
   readbackTicket(ticketId: number): {
     width: number;
     height: number;
@@ -1060,6 +1062,14 @@ export function createCabiNativeAddon(
         offset,
         size,
       );
+    }
+
+    beginReadBuffer(bufId: number, size: number): number {
+      return requireFn(host, 'kernelBeginReadBuffer')(this[FORGEAX_NATIVE_HANDLE], bufId, size);
+    }
+
+    pollReadBuffer(ticketId: number): Uint8Array {
+      return requireFn(host, 'kernelPollReadBuffer')(this[FORGEAX_NATIVE_HANDLE], ticketId);
     }
 
     readbackTicket(ticketId: number): {

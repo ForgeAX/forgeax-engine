@@ -1,3 +1,4 @@
+import { createRenderPublisher, renderPublicationAssetTransfers, renderPublicationTransfers } from '@forgeax/engine-runtime';
 import { AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { assetDataBytes, runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
@@ -5,18 +6,7 @@ import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { meshAssetOutputProducer } from '@forgeax/engine-import';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import { MESH_BIN_HEADER_BYTES } from '@forgeax/engine-pack/mesh-bin-contract';
-import {
-  ANTIALIAS_NONE,
-  BLOOM_DISABLED,
-  Camera,
-  createRenderPublisher,
-  editorAssistance,
-  Materials,
-  MeshFilter,
-  MeshRenderer,
-  renderPublicationAssetTransfers,
-  renderPublicationTransfers,
-} from '@forgeax/engine-render';
+import { ANTIALIAS_NONE, BLOOM_DISABLED, Camera, editorAssistance, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { createRenderer } from '@forgeax/engine-runtime';
 import { stagePublicationShaders } from '@forgeax/engine-runtime/internal/shader-publication';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';

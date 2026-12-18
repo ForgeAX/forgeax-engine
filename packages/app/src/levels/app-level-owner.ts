@@ -1,7 +1,6 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { defineSystem, FixedUpdate, type SystemToken, type World } from '@forgeax/engine-ecs';
 import { PhysicsSimulation, PhysicsSync } from '@forgeax/engine-physics';
-import { RapierPhysicsWorld3D } from '@forgeax/engine-physics-rapier3d';
 import { type AssetHandle, err, ok, type Result } from '@forgeax/engine-types';
 import type { App } from '../types';
 import {
@@ -100,6 +99,8 @@ export class AppLevelOwner {
       readonly assets: AssetRegistry | undefined;
       now(): number;
       physics(): unknown;
+      /** Optional disposer when the host owns the physics solver (never supplied for borrowed solvers). */
+      disposeOwnedPhysics?: () => void;
       stopped(): boolean;
     },
   ) {
@@ -135,7 +136,7 @@ export class AppLevelOwner {
       scene,
       render,
       stopped: this.host.stopped,
-      ...(physics instanceof RapierPhysicsWorld3D ? { physics } : {}),
+      ...(physics !== undefined ? { physics } : {}),
     });
     const handle: AppLevelCandidate = {
       get members() {
@@ -516,8 +517,7 @@ export class AppLevelOwner {
     if (candidate.needsStop) {
       const stopped = candidate.accept(false);
       if (!stopped.ok) {
-        const physics = this.host.physics();
-        if (physics instanceof RapierPhysicsWorld3D) physics.dispose();
+        this.host.disposeOwnedPhysics?.();
       }
     }
     for (;;) {

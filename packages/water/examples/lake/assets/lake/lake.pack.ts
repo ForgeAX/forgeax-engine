@@ -1,8 +1,7 @@
-import { EngineContent } from '@forgeax/engine/content';
+import type {} from '@forgeax/engine/devkit/plugin-build';
 import { createBoxGeometry } from '@forgeax/engine/geometry';
 import { quat } from '@forgeax/engine/math';
 import { AssetGuid, definePack, definePackageId } from '@forgeax/engine/pack/source';
-import type {} from '@forgeax/engine/devkit/plugin-build';
 import type { Plugin } from '@forgeax/engine/plugin';
 import {
   Camera,
@@ -18,14 +17,8 @@ import {
   WaterZoneInstance,
   worldDespawnScene,
 } from '@forgeax/engine/scene';
-import {
-  ok,
-  type SceneAsset,
-  type WaterBodySource,
-  type WaterWaveSetSource,
-  type WaterZoneAsset,
-} from '@forgeax/engine/types';
-import { buildWaterPackOutputs, waterMaterialFamilySlots } from '@forgeax/engine/water';
+import { ok, type SceneAsset } from '@forgeax/engine/types';
+import { buildWaterPackOutputs } from '@forgeax/engine/water';
 
 const packageId = definePackageId('019bd2b6-9d9a-74ec-9432-f7c554beff1d');
 const guid = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key));
@@ -110,7 +103,7 @@ export default definePack({
     Skylight,
   ],
   async build() {
-    const waves: WaterWaveSetSource = {
+    const waves = {
       kind: 'water-wave-set',
       waveSource: {
         kind: 'predefined',
@@ -119,54 +112,18 @@ export default definePack({
           { directionXZ: [0, 1], wavelengthM: 3, amplitudeM: 0.05, steepness: 0.04 },
         ],
       },
-      maxWaveHeightM: 0.2,
-      depthMaskM: 1.5,
-      timeSource: 'scene-clock',
     };
-    const zone: WaterZoneAsset = {
+    const zone = {
       kind: 'water-zone',
       extentM: { spanXM: 16, spanZM: 16 },
-      tileSizeM: 2,
-      tessellationFactor: 4,
-      lodScale: 1,
-      waterInfo: {
-        resolution: { widthPx: 64, heightPx: 64 },
-        format: 'rgba16f',
-        blurRadius: 0,
-        localTessellation: false,
-      },
+      waterInfo: { resolution: { widthPx: 64, heightPx: 64 }, blurRadius: 0 },
     };
-    const body: WaterBodySource = {
+    const body = {
       kind: 'water-body',
       type: 'lake',
-      ...waterMaterialFamilySlots({ guids: EngineContent.water.materials }, 'lake'),
       zoneGuid: guid('zone/lake'),
       waveSetGuid: guid('waves/lake'),
-      baseHeightM: 0,
-      maxWaveHeightM: 0.2,
-      overlapPriority: 0,
-      flags: { affectsWaterInfo: true, affectsWaterMesh: true, affectsLandscape: false },
-      collision: { type: 'none', enabled: false },
-      queryFootprint: corners,
-      spline: {
-        closed: true,
-        interpolationVersion: 'water-spline/2',
-        points: corners.map(([x, z], inputKey) => ({
-          inputKey,
-          interpolationMode: 'linear',
-          positionM: [x, 0, z],
-          arriveTangentM: [0, 0, 0],
-          leaveTangentM: [0, 0, 0],
-          rotationQuat: [0, 0, 0, 1],
-          up: [0, 1, 0],
-          rollAngle: 0,
-          angleUnit: 'degrees',
-          widthM: 1,
-          depthM: 1.5,
-          velocityMPerSec: 0,
-          audioIntensity: 0,
-        })),
-      },
+      spline: { points: corners.map(([x, z]) => ({ positionM: [x, 0, z] })) },
     };
     const cooked = await buildWaterPackOutputs(
       { 'zone/lake': zone, 'body/lake': body, 'waves/lake': waves },

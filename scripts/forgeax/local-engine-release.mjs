@@ -35,7 +35,6 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const args = process.argv.slice(2);
 const OWNER = 'forgeax-engine-release';
 const NATIVE_INPUTS = [
-  'packages/physics-rapier2d/pkg',
   'packages/physics-rapier3d/pkg',
   'packages/ui-blitz/pkg',
   'packages/modeling-kernel/pkg',
@@ -1071,7 +1070,6 @@ async function prepareLanes(run, lanes = LANES) {
           await readFile(resolve(run.root, 'native-inputs-ready.json'), 'utf8'),
         );
         const required = [
-          'packages/physics-rapier2d/pkg',
           'packages/physics-rapier3d/pkg',
           'packages/render-wasm/pkg',
           'packages/fbx/pkg',

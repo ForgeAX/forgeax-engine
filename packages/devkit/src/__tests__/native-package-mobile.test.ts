@@ -2,8 +2,16 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { nativeGameSource, nativeWasmPackages } from '../build/native-game-source.js';
-import { planMobileNativePackage, stageMobileNativeBundle } from '../native-package-mobile.js';
+import {
+  nativeGameSource,
+  nativeHostSource,
+  nativeWasmPackages,
+} from '../build/native-game-source.js';
+import {
+  planMobileNativePackage,
+  resolveDefaultMobileAddon,
+  stageMobileNativeBundle,
+} from '../native-package-mobile.js';
 import type { PackageOptions, ProjectFacts } from '../types.js';
 
 const sampleFacts: Pick<ProjectFacts, 'root' | 'id' | 'name' | 'packageJson'> = {
@@ -143,6 +151,27 @@ describe('mobile native package planning & Zero-WASM staging', () => {
       expect(source).not.toContain("wasmHost('rapier3d')");
       expect(source).toContain('initializeNativeRapier2D()');
       expect(source).toContain('initializeNativeRapier3D()');
+      expect(source).toContain('if (!hasNativeBasisTranscoder()) await initBasisTranscoder');
+    }
+
+    const playerHost = nativeHostSource({}, { target: 'player' });
+    expect(playerHost.graphics).toContain("ui: { kind: 'rgba', paint: time => ui.paint(time) }");
+    expect(playerHost.imports).not.toContain('gpuShaders');
+  });
+
+  it('resolves FORGEAX_MOBILE_RUNTIME_PATH override for workspace subprojects', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'forgeax-mobile-addon-resolve-'));
+    const prev = process.env.FORGEAX_MOBILE_RUNTIME_PATH;
+    try {
+      const aar = join(root, 'forgeax-runtime.aar');
+      await writeFile(aar, 'PK-aar', 'utf8');
+      process.env.FORGEAX_MOBILE_RUNTIME_PATH = aar;
+      const found = await resolveDefaultMobileAddon(root, 'android', 'v8-host');
+      expect(found).toBe(aar);
+    } finally {
+      if (prev === undefined) delete process.env.FORGEAX_MOBILE_RUNTIME_PATH;
+      else process.env.FORGEAX_MOBILE_RUNTIME_PATH = prev;
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

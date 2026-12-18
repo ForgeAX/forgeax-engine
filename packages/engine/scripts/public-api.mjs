@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import * as ts from 'typescript';
 import { upstreamThreeAddon } from '../../three/scripts/addon-source.mjs';
 import {
+  SDK_OWNED_FACADES,
   engineApiTiers,
   publicEngineFacades,
   publicEngineMembers,
@@ -123,9 +124,24 @@ export function readPublicExports(repositoryRoot, members, tiers) {
   for (const source of sources.values()) {
     if (source.module !== undefined) paths[source.specifier] = [source.module];
   }
-  const recorded = [...sources].filter(([, { directory }]) =>
-    SNAPSHOT_API_TIERS.includes(tiers.get(directory)),
-  );
+  const recorded = [
+    ...[...sources].filter(([, { directory }]) =>
+      SNAPSHOT_API_TIERS.includes(tiers.get(directory)),
+    ),
+    ...SDK_OWNED_FACADES.filter(({ tier }) => SNAPSHOT_API_TIERS.includes(tier)).map(
+      ({ subpath, source }) => {
+        const module = resolve(repositoryRoot, 'packages/engine', source);
+        return [
+          subpath,
+          {
+            directory: 'engine',
+            specifier: `@forgeax/engine/${subpath}`,
+            module: existsSync(module) ? module : undefined,
+          },
+        ];
+      },
+    ),
+  ];
   const unresolved = recorded.filter(([, { module }]) => module === undefined);
   if (unresolved.length > 0) {
     throw new Error(`public-api-source-unresolved: ${unresolved.map(([subpath]) => subpath).join(', ')}`);

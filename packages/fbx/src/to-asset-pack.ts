@@ -43,6 +43,11 @@ import {
   standardSurfaceParameters,
 } from '@forgeax/engine-types';
 import type { FbxLodGroupPod } from './lod/parse-lod-group.js';
+import {
+  FBX_MATERIAL_FACTS_ARTIFACT,
+  type FbxParsedMaterial,
+  isFbxParsedMaterial,
+} from './parse-material.js';
 import { buildFbxNodePaths, buildFbxParentMap } from './parse-scene.js';
 
 type SubAssetIndex = ReadonlyMap<string, ImportSubAsset>;
@@ -216,44 +221,66 @@ export function buildMeshAsset(
 }
 
 function buildMaterialAsset(
-  pod: MaterialPod,
+  pod: MaterialPod | FbxParsedMaterial,
   guid: string,
+  subIndex: SubAssetIndex,
   skinned = false,
-  standardMaterialGuid?: string,
 ): ImportedAsset<unknown> {
-  const values = {
+  const parsed = isFbxParsedMaterial(pod) ? pod : undefined;
+  const factsArtifacts =
+    parsed === undefined
+      ? {}
+      : {
+          [FBX_MATERIAL_FACTS_ARTIFACT]: {
+            mediaType: 'application/json',
+            bytes: new TextEncoder().encode(JSON.stringify(parsed.facts)),
+          },
+        };
+  if (parsed?.replacement?.materialAsset !== undefined) {
+    return {
+      guid,
+      kind: 'material',
+      ...(pod.name !== undefined ? { name: pod.name } : {}),
+      payload: parsed.replacement.materialAsset,
+      refs: [],
+      artifacts: factsArtifacts,
+    };
+  }
+  const refs: AssetRef[] = [];
+  const values: Record<string, unknown> = {
     baseColor: pod.baseColorFactor as readonly [number, number, number, number],
     metallic: pod.metallicFactor,
     roughness: pod.roughnessFactor,
   };
-  const payload: MaterialAsset =
-    standardMaterialGuid === undefined
-      ? {
-          kind: 'material',
-          colorSpace: 'linear',
-          parameters: standardSurfaceParameters(
-            standardMaterialParameters(new Set(Object.keys(values))),
-          ),
-          passes: [
-            {
-              name: 'Forward',
-              program: { module: skinned ? 'forgeax::pbr-skin' : 'forgeax::default-standard-pbr' },
-              renderState: { tags: { LightMode: 'Forward' }, queue: 2000 },
-            },
-          ],
-          values,
-        }
-      : { kind: 'material', parent: standardMaterialGuid as unknown as AssetGuidType, values };
+  for (const binding of pod.textureBindings ?? []) {
+    const texSub = subIndex.get(`texture:${binding.textureIndex}`);
+    if (texSub === undefined) continue;
+    values[binding.slot] = {
+      texture: refs.length,
+      ...(binding.texCoord === undefined ? {} : { coordinates: { set: binding.texCoord } }),
+    };
+    refs.push({ guid: texSub.guid, sourceField: { fieldName: binding.slot } });
+  }
+  const payload: MaterialAsset = {
+    kind: 'material',
+    colorSpace: 'linear',
+    parameters: standardSurfaceParameters(standardMaterialParameters(new Set(Object.keys(values)))),
+    passes: [
+      {
+        name: 'Forward',
+        program: { module: skinned ? 'forgeax::pbr-skin' : 'forgeax::default-standard-pbr' },
+        renderState: { tags: { LightMode: 'Forward' }, queue: 2000 },
+      },
+    ],
+    values: values as NonNullable<MaterialAsset['values']>,
+  };
   return {
     guid,
     kind: 'material',
     ...(pod.name !== undefined ? { name: pod.name } : {}),
     payload,
-    refs:
-      standardMaterialGuid === undefined
-        ? []
-        : [{ guid: standardMaterialGuid, sourceField: { fieldName: 'parent' } }],
-    artifacts: {},
+    refs,
+    artifacts: factsArtifacts,
   };
 }
 
@@ -341,7 +368,7 @@ interface FbxAssetPackInput {
   readonly meshes: readonly MeshPod[];
   readonly meshCollision?: unknown;
   readonly scene: ScenePod;
-  readonly materials: readonly MaterialPod[];
+  readonly materials: readonly (MaterialPod | FbxParsedMaterial)[];
   readonly textures: readonly TexturePod[];
   readonly skeleton: SkeletonPod;
   readonly skin: SkinPod;
@@ -500,10 +527,14 @@ function buildSlotSource(
   const nameByIndex = new Map<number, string>();
   const sourceKeyByIndex = new Map<number, string>();
   for (let i = 0; i < params.materials.length; i++) {
+    const mat = params.materials[i];
     const sub = subIndex.get(`material:${i}`);
-    if (sub) guidByIndex.set(i, sub.guid);
+    const replacementGuid =
+      mat !== undefined && isFbxParsedMaterial(mat) ? mat.replacement?.materialGuid : undefined;
+    if (replacementGuid !== undefined) guidByIndex.set(i, replacementGuid);
+    else if (sub) guidByIndex.set(i, sub.guid);
     if (sub?.sourceKey) sourceKeyByIndex.set(i, sub.sourceKey);
-    const name = params.materials[i]?.name;
+    const name = mat?.name;
     if (name !== undefined) nameByIndex.set(i, name);
   }
   return { guidByIndex, nameByIndex, sourceKeyByIndex };
@@ -587,10 +618,7 @@ function appendPrimaryAssets(
   for (let i = 0; i < params.materials.length; i++) {
     const mat = params.materials[i];
     const guid = subIndex.get(`material:${i}`)?.guid;
-    if (mat && guid)
-      assets.push(
-        buildMaterialAsset(mat, guid, skinnedMaterials.has(i), params.standardMaterialGuid),
-      );
+    if (mat && guid) assets.push(buildMaterialAsset(mat, guid, subIndex, skinnedMaterials.has(i)));
   }
 }
 

@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 
 use serde_json::Value;
 
-use crate::v7_decode::ReplayError;
+use crate::decode::ReplayError;
 
 pub fn parse_texture_format(name: &str) -> Option<wgpu::TextureFormat> {
     use wgpu::{AstcBlock as B, AstcChannel as C, TextureFormat as F};
@@ -655,11 +655,15 @@ pub fn parse_bind_group_layout_entries(
             ));
         };
 
+        let count = entry
+            .get("count")
+            .and_then(Value::as_u64)
+            .and_then(|n| std::num::NonZeroU32::new(n as u32));
         out.push(wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
             ty,
-            count: None,
+            count,
         });
     }
     Ok(out)

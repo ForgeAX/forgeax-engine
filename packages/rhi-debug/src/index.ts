@@ -1,6 +1,6 @@
 /// <reference types="@webgpu/types" preserve="true" />
 
-// @forgeax/engine-rhi-debug/src/index.ts -- v7 public contract.
+// @forgeax/engine-rhi-debug/src/index.ts -- public contract.
 //
 // AI cold-start path: one .rhitape ArtifactRef, one FrameModel workIndex, and one
 // fresh ReplaySession. Consumers should use structured Result errors and keep
@@ -75,17 +75,14 @@ export * from './protocol/tape-index';
 export type {
   BootstrapResource,
   InitialDataSlice,
-  RhiCallEvent as V7RhiCallEvent,
-  RhiCapsRecorded as V7RhiCapsRecorded,
-  Tape as V7Tape,
-  TapeBlob as V7TapeBlob,
+  RhiCallEvent,
+  RhiCapsRecorded,
+  Tape,
+  TapeBlob,
   TapeBlobCompression,
   TapeEncodeOptions,
 } from './protocol/types';
-export {
-  TAPE_FORMAT_VERSION as V7_TAPE_FORMAT_VERSION,
-  TAPE_MAGIC,
-} from './protocol/types';
+export { TAPE_MAGIC } from './protocol/types';
 export * from './protocol/upload';
 export * from './ray-query';
 export { readbackTexturePixels } from './readback';
@@ -169,3 +166,8 @@ export {
   type FormatInfo,
   formatInfo,
 } from './texel-layout';
+
+export * from './tsr-diagnostics';
+export * from './tsr-motion-metrics';
+export * from './tsr-run-manifest';
+export * from './tsr-visualize';

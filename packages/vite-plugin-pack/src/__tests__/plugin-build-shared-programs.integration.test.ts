@@ -74,7 +74,11 @@ describe('imported material programs in one production output', () => {
   }
 
   function packArtifacts(emitted: readonly Emitted[], guid: string): Record<string, string> {
-    const pack = emitted.find((asset) => asset.fileName === `assets/${guid}.runtime-pack.json`);
+    const pack = emitted.find(
+      (asset) =>
+        asset.fileName !== undefined &&
+        new RegExp(`^assets/${guid}\\.[0-9a-f]{16}\\.runtime-pack\\.json$`).test(asset.fileName),
+    );
     if (pack === undefined) throw new Error(`missing Pack for ${guid}`);
     const text =
       typeof pack.source === 'string' ? pack.source : new TextDecoder().decode(pack.source);

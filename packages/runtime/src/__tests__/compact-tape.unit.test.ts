@@ -1,11 +1,11 @@
-import { decodeTape, encodeTape, tapeArtifact, type V7Tape } from '@forgeax/engine-rhi-debug';
+import { decodeTape, encodeTape, type Tape, tapeArtifact } from '@forgeax/engine-rhi-debug';
 import { expect, it } from 'vitest';
 import { compactTape } from './compact-tape.fixture';
 
 it('reuses one lazy compressed artifact without dropping any seed, event or payload', () => {
   const data = new Uint8Array(64 * 1024).fill(17);
-  const tape: V7Tape = {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 1, blobCount: 1 },
+  const tape: Tape = {
+    header: { rhiCaps: {}, eventCount: 1, blobCount: 1 },
     bootstrap: [{ handleId: 'buffer:fixture', kind: 'buffer', create: {}, initialData: [] }],
     events: [
       {
@@ -32,8 +32,8 @@ it('reuses one lazy compressed artifact without dropping any seed, event or payl
 });
 
 it('keeps an already compressed capture without decoding or encoding its payloads again', () => {
-  const tape: V7Tape = {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 1, blobCount: 2 },
+  const tape: Tape = {
+    header: { rhiCaps: {}, eventCount: 1, blobCount: 2 },
     bootstrap: [],
     events: [{ kind: 'frameMark', frameIdx: 0 }],
     blobs: [
@@ -43,7 +43,7 @@ it('keeps an already compressed capture without decoding or encoding its payload
   };
   const artifact = {
     ...tapeArtifact([encodeTape(tape, { compression: 'auto' }).unwrap()]),
-    get tape(): V7Tape {
+    get tape(): Tape {
       throw new Error('compressed evidence must stay encoded');
     },
   };

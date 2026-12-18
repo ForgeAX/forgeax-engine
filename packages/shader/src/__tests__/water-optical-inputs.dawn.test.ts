@@ -803,7 +803,10 @@ ${sampling}
     const expected = [
       { label: 'zero offset', values: original },
       { label: 'four submerged taps', values: [1.25, 1.75, 3, 0.37, 0.4375, 0.5625] },
-      { label: 'foreground tap with nonzero weight', values: original },
+      {
+        label: 'foreground tap bilaterally culled and normalized',
+        values: [2, 1.75, 3.75, 0.4, 0.625, 0.5625],
+      },
       { label: 'foreground tap with zero weight', values: [2, 1, 3, 0.34, 0.625, 0.375] },
     ];
     for (const [sample, { label, values }] of expected.entries())

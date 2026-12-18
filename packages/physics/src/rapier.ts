@@ -171,8 +171,17 @@ export function requireCharacterBody<B extends { numColliders(): number; bodyTyp
   return body;
 }
 
+export interface CharacterUpVector {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export const DEFAULT_CHARACTER_UP: CharacterUpVector = Object.freeze({ x: 0, y: 1, z: 0 });
+
 interface NativeController {
   setOffset(offset: number): void;
+  setUp?(up: CharacterUpVector): void;
   setMaxSlopeClimbAngle(angle: number): void;
   setMinSlopeSlideAngle(angle: number): void;
   setSlideEnabled(value: boolean): void;
@@ -206,6 +215,7 @@ export class RapierCharacterControllers<C extends NativeController> extends Map<
     entity: number,
     data: CharacterControllerData,
     impulses = true,
+    up: CharacterUpVector = DEFAULT_CHARACTER_UP,
   ): C {
     let controller = this.get(entity);
     if (!controller) controller = this.create(world, entity, data.offset);
@@ -213,6 +223,7 @@ export class RapierCharacterControllers<C extends NativeController> extends Map<
       controller.setOffset(data.offset);
       this.offsets.set(entity, data.offset);
     }
+    controller.setUp?.(up);
     controller.setMaxSlopeClimbAngle(data.maxSlopeClimbDeg * DEG_TO_RAD);
     controller.setMinSlopeSlideAngle(data.minSlopeSlideDeg * DEG_TO_RAD);
     controller.setSlideEnabled(true);
@@ -250,7 +261,7 @@ export class RapierCharacterControllers<C extends NativeController> extends Map<
   }
 }
 
-/** Shared collision-pair and event ledger used by both Rapier 2D and 3D worlds. */
+/** Collision-pair and event ledger used by the Rapier 3D world. */
 export class RapierCollisionLedger<E extends Omit<CollisionEventRecord, 'sequence'>> {
   readonly pairs = new Map<number, Set<number>>();
   private readonly events = new CollisionEventLog<E>();
@@ -329,7 +340,7 @@ interface RapierBodyDescFactory<D extends RapierBodyDescLike> {
   kinematicPositionBased(): D;
 }
 
-/** Configure dimension-neutral RigidBodyDesc policy shared by Rapier 2D and 3D. */
+/** Configure RigidBodyDesc policy for Rapier 3D. */
 export function configureRapierRigidBodyDesc<F extends RapierBodyDescFactory<RapierBodyDescLike>>(
   factory: F,
   rigidBody: PhysicsRigidBodyConfig,

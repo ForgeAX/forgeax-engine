@@ -115,7 +115,6 @@ function labRenderAssets(): Map<string, MaterialAsset | MeshAsset> {
     ],
     [LAB_MATERIALS.ribbon, particleMaterial([1, 1, 1, 1])],
     [LAB_MATERIALS.trail, particleMaterial([1, 1, 1, 1])],
-    [LAB_MATERIALS.beam, particleMaterial([1, 1, 1, 1])],
   ]);
   if (cube.ok) assets.set(LAB_CUBE_MESH_GUID, cube.value);
   return assets;
@@ -163,7 +162,6 @@ export const LAB_DEFAULT_KINDS: readonly LabEmitterKind[] = [
   'mesh',
   'ribbon',
   'trail',
-  'beam',
 ];
 
 export async function setupLabVfx(lab: LabHost, app: App, world: World): Promise<LabSetupResult> {

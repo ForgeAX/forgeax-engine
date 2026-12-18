@@ -1,5 +1,5 @@
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
+import { err, ok, type Result, type SampledTextureAsset } from '@forgeax/engine-types';
 import type {
   CloudMaterialAsset,
   CloudMaterialInstanceAsset,
@@ -9,24 +9,20 @@ import type {
   CloudProgramVariant,
 } from '../contracts';
 import { cloudIdentity } from './identity';
-
 export type CloudAuthoringErrorCode =
   | 'cloud-material-invalid'
   | 'cloud-layer-invalid'
   | 'cloud-program-invalid'
   | 'cloud-dependency-invalid'
   | 'cloud-publication-stale';
-
 export interface CloudAuthoringLocation {
   readonly guid: string;
   readonly source: string;
 }
-
 export interface CloudAuthoringError {
   readonly code: CloudAuthoringErrorCode;
   readonly detail: CloudAuthoringLocation & { readonly field: string; readonly reason: string };
 }
-
 export function cloudAuthoringError(
   code: CloudAuthoringErrorCode,
   location: CloudAuthoringLocation,
@@ -35,7 +31,6 @@ export function cloudAuthoringError(
 ): CloudAuthoringError {
   return { code, detail: { ...location, field, reason } };
 }
-
 export const CLOUD_PARAMETER_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const reservedParameters = new Set([
   'positionMeters',
@@ -47,19 +42,15 @@ const reservedParameters = new Set([
   '__proto__',
   'constructor',
 ]);
-
 export function cloudRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-
 export function cloudFinite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
-
 export function cloudGuid(value: unknown): value is string {
   return typeof value === 'string' && AssetGuid.parse(value).ok;
 }
-
 function vectorInRange(value: unknown, length: number, lower: number, upper: number): boolean {
   return (
     Array.isArray(value) &&
@@ -67,7 +58,6 @@ function vectorInRange(value: unknown, length: number, lower: number, upper: num
     value.every((v) => cloudFinite(v) && v >= lower && v <= upper)
   );
 }
-
 export function cloudParameterValueMatches(parameter: CloudParameter, value: unknown): boolean {
   switch (parameter.kind) {
     case 'scalar':
@@ -84,9 +74,7 @@ export function cloudParameterValueMatches(parameter: CloudParameter, value: unk
       return cloudGuid(value);
   }
 }
-
 const CLOUD_SCALAR_UNITS: readonly unknown[] = ['m', 'm/s', 'm^-1', 'unitless'];
-
 function validScalarDefinition(value: Record<string, unknown>): boolean {
   if (!CLOUD_SCALAR_UNITS.includes(value.unit)) return false;
   if (
@@ -107,7 +95,6 @@ function validScalarDefinition(value: Record<string, unknown>): boolean {
     return false;
   return true;
 }
-
 function validParameterMetadata(value: Record<string, unknown>): boolean {
   for (const key of ['label', 'group']) {
     const entry = value[key];
@@ -117,7 +104,6 @@ function validParameterMetadata(value: Record<string, unknown>): boolean {
   }
   return true;
 }
-
 function parameterDefinition(value: unknown): value is CloudParameter {
   if (!cloudRecord(value)) return false;
   if (!validParameterMetadata(value)) return false;
@@ -149,7 +135,6 @@ function parameterDefinition(value: unknown): value is CloudParameter {
   }
   return cloudParameterValueMatches(value as CloudParameter, value.default);
 }
-
 function invalidUniformSample(sample: unknown): [string, string] | undefined {
   if (!cloudRecord(sample)) return ['model.sample', 'expected a medium sample'];
   if (!cloudFinite(sample.extinctionPerMeter) || sample.extinctionPerMeter < 0) {
@@ -168,8 +153,6 @@ function invalidUniformSample(sample: unknown): [string, string] | undefined {
   }
   return undefined;
 }
-
-/** The field and reason of one invalid public parameter, or undefined when it is valid. */
 function invalidParameter(name: string, parameter: unknown): readonly [string, string] | undefined {
   if (!CLOUD_PARAMETER_NAME.test(name) || reservedParameters.has(name))
     return [`parameters.${name}`, 'invalid or reserved public parameter name'];
@@ -189,7 +172,6 @@ function invalidParameter(name: string, parameter: unknown): readonly [string, s
     ];
   return undefined;
 }
-
 export function validateCloudMaterial(
   value: unknown,
   location: CloudAuthoringLocation,
@@ -223,7 +205,6 @@ export function validateCloudMaterial(
   }
   return ok(structuredClone(value) as unknown as CloudMaterialSource);
 }
-
 export function resolveCloudParameters(
   parameters: Readonly<Record<string, CloudParameter>>,
   overrides: unknown,
@@ -255,16 +236,14 @@ export function resolveCloudParameters(
     ),
   );
 }
-
 export interface ResolvedCloudMaterial {
   readonly material: CloudMaterialAsset;
   readonly values: Readonly<Record<string, CloudParameterValue>>;
   readonly variant: CloudProgramVariant | undefined;
 }
-
 export function verifyCloudTexture(
   parameter: Extract<CloudParameter, { readonly kind: 'texture' }>,
-  texture: TextureAsset,
+  texture: SampledTextureAsset,
 ): boolean {
   const { extent } = texture.shape;
   const maxDimension = Math.max(extent.width, extent.height, 'depth' in extent ? extent.depth : 1);
@@ -282,12 +261,11 @@ export function verifyCloudTexture(
     levels === parameter.mipLevels
   );
 }
-
 export function resolveCloudMaterial(
   material: CloudMaterialAsset,
   instance: CloudMaterialInstanceAsset | undefined,
   location: CloudAuthoringLocation,
-  textures: ReadonlyMap<string, TextureAsset>,
+  textures: ReadonlyMap<string, SampledTextureAsset>,
 ): Result<ResolvedCloudMaterial, CloudAuthoringError> {
   const fail = (code: CloudAuthoringErrorCode, field: string, reason: string) =>
     err(cloudAuthoringError(code, location, field, reason));

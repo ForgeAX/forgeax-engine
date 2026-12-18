@@ -76,18 +76,17 @@ function loadNodeBlitzAssets(): Promise<{
 }
 
 describe('Blitz Bench Catalog (83 Single-Tag Pages, 14 Input Types, CSS/Drag & Multi-Font WASM)', () => {
-  it('covers 100% of UI_AUTHORING_PROFILE elements, input types, and 5 non-portable probes', () => {
+  it('covers 100% of UI_AUTHORING_PROFILE elements, input types, and 4 non-portable probes', () => {
     const audit = auditProfileCoverage(CATALOG_CASES);
     expect(audit.missingNative).toEqual([]);
     expect(audit.missingDocument).toEqual([]);
     expect(audit.missingInputTypes).toEqual([]);
-    expect(audit.coveredNative.length).toBe(69);
+    expect(audit.coveredNative.length).toBe(70);
     expect(audit.coveredDocument.length).toBe(9);
     expect(audit.coveredInputTypes.length).toBe(14);
-    expect(audit.probeElements.length).toBe(5);
+    expect(audit.probeElements.length).toBe(4);
     expect(audit.totalCoveredElements).toBe(83);
-    expect(audit.anomalies.map((a) => a.id)).toContain('profile-missing-legend');
-    expect(audit.anomalies.map((a) => a.id)).toContain('profile-inert-misplaced');
+    expect(audit.anomalies).toEqual([]);
   });
 
   it('executes all C1-C8 clusters in real Blitz WASM (CPU + GPU + attribute toggles)', async () => {
@@ -132,14 +131,14 @@ describe('Blitz Bench Catalog (83 Single-Tag Pages, 14 Input Types, CSS/Drag & M
     expect(defects.length).toBeGreaterThan(0);
   }, 60_000);
 
-  it('dedicates 113 zero-merged standalone pages (97 HTML tag/input pages + 16 CSS/Drag suites) and renders every specimen non-blank in WASM', async () => {
+  it('dedicates 116 zero-merged standalone pages (97 HTML tag/input pages + 19 CSS/Drag suites) and renders every specimen non-blank in WASM', async () => {
     const { ATLAS_PAGES, toSpecimenBenchCase } = await import('../src/catalog/index.ts');
     const htmlPages = ATLAS_PAGES.filter((p) => p.dimension === 'html');
     const cssPages = ATLAS_PAGES.filter((p) => p.dimension === 'css');
 
     expect(htmlPages.length).toBe(97);
-    expect(cssPages.length).toBe(16);
-    expect(ATLAS_PAGES.length).toBe(113);
+    expect(cssPages.length).toBe(19);
+    expect(ATLAS_PAGES.length).toBe(116);
 
     // Strictly zero merged HTML tag badges (e.g. never "<select> <option>" or "<figure> <figcaption>").
     for (const page of htmlPages) {

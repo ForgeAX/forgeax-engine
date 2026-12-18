@@ -27,7 +27,7 @@ describe.skipIf(SKIP_DAWN)('forgeax rhi read on Dawn', () => {
     }
     const hash = tapeDigest(atlas);
     const bytes = encodeTape({
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 1, blobCount: 1 },
+      header: { rhiCaps: {}, eventCount: 1, blobCount: 1 },
       bootstrap: [
         {
           handleId: 'buffer:probes',
@@ -169,7 +169,7 @@ describe.skipIf(SKIP_DAWN)('forgeax rhi read on Dawn', () => {
     const prevMode = process.env.FORGEAX_RHI_REPLAY_PROVIDER;
     process.env.FORGEAX_RHI_REPLAY_PROVIDER = 'dawn';
     const bytes = encodeTape({
-      header: { formatVersion: 7, rhiCaps: {}, eventCount: 2, blobCount: 0 },
+      header: { rhiCaps: {}, eventCount: 2, blobCount: 0 },
       bootstrap: [],
       events: [
         { kind: 'createTlas', handleId: 'tlas:scene', desc: { maxInstances: 1 } },

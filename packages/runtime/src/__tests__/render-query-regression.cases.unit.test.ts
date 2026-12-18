@@ -2,10 +2,9 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { defineComponent, World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
+import { extractWorldToKernelFrame } from '@forgeax/engine-render/kernel';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
-import { prepareExtractContext } from '../../../render/src/render-system-extract';
-import { extractFrame } from '../../../render/src/render-system-extract-tail';
 
 function fixture() {
   const assets = new AssetRegistry();
@@ -48,8 +47,8 @@ describe('Bug 1: registerComponent before spawn does not break render query', ()
       )
       .unwrap();
 
-    const frame = extractFrame(world, prepareExtractContext(world, { cull: 'none' }));
-    expect(frame.renderables.length).toBe(1);
+    const frame = extractWorldToKernelFrame(world, { width: 64, height: 64 });
+    expect(frame.objects.length).toBe(1);
   });
 
   it('query still matches when the render component itself is pre-registered', () => {
@@ -76,8 +75,8 @@ describe('Bug 1: registerComponent before spawn does not break render query', ()
       )
       .unwrap();
 
-    const frame = extractFrame(world, prepareExtractContext(world, { cull: 'none' }));
-    expect(frame.renderables.length).toBe(1);
+    const frame = extractWorldToKernelFrame(world, { width: 64, height: 64 });
+    expect(frame.objects.length).toBe(1);
   });
 });
 
@@ -114,8 +113,8 @@ describe('Bug 2: ChildOf entities are included in renderables', () => {
       )
       .unwrap();
 
-    const frame = extractFrame(world, prepareExtractContext(world));
-    expect(frame.renderables.length).toBe(1);
+    const frame = extractWorldToKernelFrame(world, { width: 64, height: 64 });
+    expect(frame.objects.length).toBe(1);
   });
 
   it('multiple ChildOf entities all appear in renderables', () => {
@@ -152,8 +151,8 @@ describe('Bug 2: ChildOf entities are included in renderables', () => {
         .unwrap();
     }
 
-    const frame = extractFrame(world, prepareExtractContext(world));
-    expect(frame.renderables.length).toBe(3);
+    const frame = extractWorldToKernelFrame(world, { width: 64, height: 64 });
+    expect(frame.objects.length).toBe(3);
   });
 });
 
@@ -182,11 +181,10 @@ describe('Bug 3: unlit material renders without DirectionalLight', () => {
       )
       .unwrap();
 
-    const frame = extractFrame(world, prepareExtractContext(world));
+    const frame = extractWorldToKernelFrame(world, { width: 64, height: 64 });
     // No lights spawned - but unlit material should still produce renderables.
-    expect(frame.lights.directional).toBeUndefined();
-    expect(frame.lights.directionalCount).toBe(0);
-    expect(frame.renderables.length).toBe(1);
+    expect(frame.lights.length).toBe(0);
+    expect(frame.objects.length).toBe(1);
   });
 
   it('extractFrame does not early-return when no light entity exists', () => {
@@ -224,8 +222,8 @@ describe('Bug 3: unlit material renders without DirectionalLight', () => {
       )
       .unwrap();
 
-    const frame = extractFrame(world, prepareExtractContext(world));
-    expect(frame.renderables.length).toBe(2);
-    expect(frame.cameras.length).toBe(1);
+    const frame = extractWorldToKernelFrame(world, { width: 64, height: 64 });
+    expect(frame.objects.length).toBe(2);
+    expect(frame.camera).toBeDefined();
   });
 });

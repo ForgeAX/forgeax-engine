@@ -31,30 +31,17 @@ it('pins the published variant row count per engine material and program', async
     const key = file.reservedIdentifier ?? file.id;
     rows[key] = (rows[key] ?? 0) + rowCount;
     if (key === 'forgeax::default-standard-pbr' || key === 'forgeax::default-shadow-caster') {
-      const rowsPerWaterLane: Readonly<Record<`${boolean}/${boolean}`, number>> =
-        key === 'forgeax::default-standard-pbr'
-          ? { 'false/false': 1992, 'false/true': 352, 'true/false': 1856, 'true/true': 1840 }
-          : { 'false/false': 224, 'false/true': 32, 'true/false': 160, 'true/true': 160 };
-      // Independent full-receiver lean lighting adds 96 rows per active lane;
-      // its 32 lean-input rows also retain the dormant Water format.
-      // Water draws retain both formats on storage backends. Inactive ordinary
-      // rows omit the unused format; the maintained lean-input lanes retain it.
-      for (const waves of [false, true] as const) {
-        for (const rgba16 of [false, true] as const) {
-          expect(
-            variants.filter(
-              (variant) =>
-                !variant.FORWARD_INLINE_SSR &&
-                variant.WATER_WAVES_AVAILABLE === waves &&
-                variant.WATER_INFO_RGBA16 === rgba16,
-            ),
-          ).toHaveLength(rowsPerWaterLane[`${waves}/${rgba16}`]);
-        }
+      for (const variant of variants) {
+        expect(Object.hasOwn(variant, 'WATER_WAVES_AVAILABLE')).toBe(false);
+        expect(Object.hasOwn(variant, 'WATER_INFO_RGBA16')).toBe(false);
       }
+      expect(variants.filter((variant) => !variant.FORWARD_INLINE_SSR)).toHaveLength(
+        key === 'forgeax::default-standard-pbr' ? 1992 : 224,
+      );
     }
     if (key === 'forgeax::default-standard-pbr' || key === 'forgeax::pbr-skin') {
       expect(variants.filter((row) => row.COVERAGE_ONLY)).toHaveLength(
-        key === 'forgeax::default-standard-pbr' ? 40 : 12,
+        key === 'forgeax::default-standard-pbr' ? 24 : 12,
       );
     }
     if (key === 'forgeax::engine-standard-deferred-lighting') {
@@ -89,23 +76,19 @@ it('pins the published variant row count per engine material and program', async
   expect({ total, rows }).toMatchInlineSnapshot(`
     {
       "rows": {
-        "forgeax::default-shadow-caster": 576,
-        "forgeax::default-standard-pbr": 7048,
+        "forgeax::default-shadow-caster": 224,
+        "forgeax::default-standard-pbr": 2352,
         "forgeax::default-unlit": 416,
         "forgeax::engine-ray-path-tracer": 2,
         "forgeax::engine-standard-deferred-lighting": 64,
         "forgeax::msdf-text": 6,
         "forgeax::pbr-skin": 844,
-        "forgeax::sprite": 12,
-        "forgeax::sprite-lit": 12,
         "forgeax::standard-terrain": 124,
         "forgeax::standard-terrain-detail": 124,
         "forgeax::standard-terrain-detail-shadow": 16,
         "forgeax::standard-terrain-ids": 124,
         "forgeax::standard-terrain-ids-shadow": 16,
         "forgeax::standard-terrain-shadow": 16,
-        "forgeax::vfx-render.particles.beam": 3,
-        "forgeax::vfx-render.particles.beam-inputs": 3,
         "forgeax::vfx-render.particles.billboard": 3,
         "forgeax::vfx-render.particles.billboard-inputs": 3,
         "forgeax::vfx-render.particles.billboard-water-sphere": 3,
@@ -119,7 +102,7 @@ it('pins the published variant row count per engine material and program', async
         "forgeax::vfx-render.particles.trail": 3,
         "forgeax::vfx-render.particles.trail-inputs": 3,
       },
-      "total": 9475,
+      "total": 4397,
     }
   `);
 });

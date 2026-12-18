@@ -14,18 +14,16 @@ import {
   computeIso9241Throughput,
   createXrPlugin,
   createXrStereoCameraPair,
+  evaluateHandPinch,
   type FittsLawTrial,
   type Fxr1FrameState,
   type Iso9241Summary,
-  stepXrGrabInteraction,
-  stepXrHandPinchGrab,
   stepXrUiPointerRouting,
   syncXrStereoCameras,
   XR_FRAME_RESOURCE_KEY,
   XR_SESSION_RESOURCE_KEY,
   XrController,
-  XrGrabbable,
-  XrGrabTracker,
+  type XrHandPinchState,
   XrHandPinchTracker,
   XrHandValue,
   XrHead,
@@ -58,8 +56,6 @@ export interface XrLabRig {
   readonly head: EntityHandle;
   readonly leftController: EntityHandle;
   readonly rightController: EntityHandle;
-  readonly grabTracker: XrGrabTracker;
-  readonly handGrabTracker: XrGrabTracker;
   readonly handPinchTracker: XrHandPinchTracker;
   readonly uiPointerTracker: XrUiPointerTracker;
   readonly uiPaintScheduler: XrUiPaintScheduler;
@@ -95,7 +91,7 @@ export interface FittsLawUiEntities {
 
 export interface Workbench3duiEntities {
   readonly table: EntityHandle;
-  readonly grabbableBlocks: readonly EntityHandle[];
+  readonly workbenchBlocks: readonly EntityHandle[];
   readonly controlPanel: EntityHandle;
 }
 
@@ -113,7 +109,6 @@ export function createXrLabRig(transport: XrTransport): XrLabRig {
   world.components.register(XrHead).unwrap();
   world.components.register(XrController).unwrap();
   world.components.register(XrUiPanel).unwrap();
-  world.components.register(XrGrabbable).unwrap();
   world.components.register(XrSpatialMesh).unwrap();
   world.components.register(AudioSource).unwrap();
   world.components.register(AudioListener).unwrap();
@@ -170,8 +165,6 @@ export function createXrLabRig(transport: XrTransport): XrLabRig {
     head,
     leftController,
     rightController,
-    grabTracker: new XrGrabTracker(),
-    handGrabTracker: new XrGrabTracker(),
     handPinchTracker: new XrHandPinchTracker(),
     uiPointerTracker: new XrUiPointerTracker(),
     uiPaintScheduler: new XrUiPaintScheduler(),
@@ -251,11 +244,10 @@ export function spawnVirtualPitScene(world: World): VirtualPitEntities {
         component: Collider,
         data: { shape: ColliderShapeValue.sphere, radius: 0.12, restitution: 0.35 },
       },
-      { component: XrGrabbable, data: { grabRadius: 0.22, throwVelocityScale: 1.2 } },
     )
     .unwrap();
 
-  // Grabbable block resting on the wooden plank (y=0.10m).
+  // Dynamic block resting on the wooden plank (y=0.10m).
   const plankBlock = world
     .spawn(
       { component: Transform, data: { pos: [0, 0.1, -1.0] } },
@@ -265,7 +257,6 @@ export function spawnVirtualPitScene(world: World): VirtualPitEntities {
         component: Collider,
         data: { shape: ColliderShapeValue.cuboid, halfExtents: [0.08, 0.08, 0.08] },
       },
-      { component: XrGrabbable, data: { grabRadius: 0.22, throwVelocityScale: 1.2 } },
     )
     .unwrap();
 
@@ -369,14 +360,13 @@ export function spawnWorkbench3duiScene(world: World): Workbench3duiEntities {
     [0.0, 0.92, -0.65],
     [0.25, 0.92, -0.65],
   ];
-  const grabbableBlocks: EntityHandle[] = [];
+  const workbenchBlocks: EntityHandle[] = [];
   for (const pos of blockPositions) {
-    grabbableBlocks.push(
+    workbenchBlocks.push(
       world
         .spawn(
           { component: Transform, data: { pos: [pos[0], pos[1], pos[2]] } },
           { component: GlobalTransform, data: {} },
-          { component: XrGrabbable, data: { grabRadius: 0.2, throwVelocityScale: 1.2 } },
         )
         .unwrap(),
     );
@@ -402,11 +392,11 @@ export function spawnWorkbench3duiScene(world: World): Workbench3duiEntities {
     )
     .unwrap();
 
-  return { table, grabbableBlocks, controlPanel };
+  return { table, workbenchBlocks, controlPanel };
 }
 
 /**
- * Scene 4 (Phase 2): 26-joint Hand Pinch Grab + Orbiting HRTF Spatial Audio Orb
+ * Scene 4 (Phase 2): 26-joint Hand Tracking + Orbiting HRTF Spatial Audio Orb
  * + Compositor Quad HUD with dirty-only zero-reraster budget.
  */
 export function spawnHandHrtfMultiviewScene(world: World): HandHrtfMultiviewEntities {
@@ -414,7 +404,6 @@ export function spawnHandHrtfMultiviewScene(world: World): HandHrtfMultiviewEnti
     .spawn(
       { component: Transform, data: { pos: [0.15, 1.25, -0.45] } },
       { component: GlobalTransform, data: {} },
-      { component: XrGrabbable, data: { grabRadius: 0.14, throwVelocityScale: 1.1 } },
     )
     .unwrap();
 
@@ -492,7 +481,6 @@ export function spawnMrPassthroughTableScene(world: World): MrPassthroughTableEn
         component: Collider,
         data: { shape: ColliderShapeValue.cuboid, halfExtents: [0.08, 0.08, 0.08] },
       },
-      { component: XrGrabbable, data: { grabRadius: 0.2, throwVelocityScale: 1.15 } },
     )
     .unwrap();
 
@@ -501,7 +489,7 @@ export function spawnMrPassthroughTableScene(world: World): MrPassthroughTableEn
 
 /**
  * Steps one full XR Lab tick: `Update` (XR poll + hierarchy sync) -> `propagateTransforms`
- * -> direct grab/throw & 26-joint hand pinch -> stereo camera sync -> spatial UI ray routing.
+ * -> raw 26-joint hand pinch readout -> stereo camera sync -> spatial UI ray routing.
  */
 export function stepXrLabFrame(
   rig: XrLabRig,
@@ -510,26 +498,32 @@ export function stepXrLabFrame(
   readonly frame: Fxr1FrameState;
   readonly session: XrSessionResource;
   readonly uiEvents: readonly XrUiPointerEvent[];
-  readonly grabEvents: ReturnType<typeof stepXrGrabInteraction>;
-  readonly handPinchEvents: ReturnType<typeof stepXrHandPinchGrab>;
+  readonly handPinchStates: readonly [XrHandPinchState, XrHandPinchState];
 } {
   rig.world.update(dtSeconds).unwrap();
   propagateTransforms(rig.world);
   const frame = rig.world.getResource(XR_FRAME_RESOURCE_KEY);
   const session = rig.world.getResource(XR_SESSION_RESOURCE_KEY);
-  const grabEvents = stepXrGrabInteraction(rig.world, frame, rig.grabTracker, dtSeconds, session);
-  const handPinchEvents = stepXrHandPinchGrab(
-    rig.world,
-    rig.origin,
-    frame,
-    rig.handPinchTracker,
-    rig.handGrabTracker,
-    dtSeconds,
+  const leftPinch = evaluateHandPinch(
+    frame.leftHandJoints,
+    frame.leftHandTracked,
+    rig.handPinchTracker.pinching[0],
   );
-  propagateTransforms(rig.world);
+  const rightPinch = evaluateHandPinch(
+    frame.rightHandJoints,
+    frame.rightHandTracked,
+    rig.handPinchTracker.pinching[1],
+  );
+  rig.handPinchTracker.pinching[0] = leftPinch.pinching;
+  rig.handPinchTracker.pinching[1] = rightPinch.pinching;
   syncXrStereoCameras(rig.world, rig.origin, frame, rig.stereoCameras);
   const uiEvents = stepXrUiPointerRouting(rig.world, frame, rig.uiPointerTracker);
-  return { frame, session, uiEvents, grabEvents, handPinchEvents };
+  return {
+    frame,
+    session,
+    uiEvents,
+    handPinchStates: [leftPinch, rightPinch],
+  };
 }
 
 export function evaluateFittsLawRingTrials(

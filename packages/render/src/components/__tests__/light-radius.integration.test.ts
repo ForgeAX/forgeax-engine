@@ -1,8 +1,8 @@
 import { createWorldContext, World } from '@forgeax/engine-ecs';
+import { validateDirectionalLightData } from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
 import { renderComponentsPlugin } from '../../plugin';
-import { DirectionalLight, DirectionalShadowFilterValue } from '../directional-light';
-import { validateDirectionalLightData } from '../light-helpers';
+import { DirectionalLight, DirectionalShadowFilterValue } from '../index';
 
 function adjacentFloat32(value: number, direction: -1 | 1): number {
   const floats = new Float32Array([value]);

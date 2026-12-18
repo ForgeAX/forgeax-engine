@@ -19,7 +19,6 @@ import type {
   MaterialAsset,
   MeshAsset,
   Result,
-  TilesetAsset,
 } from '@forgeax/engine-types';
 import type { ImportAssetProduct, TerminalImportProduct } from './import-product.js';
 
@@ -62,7 +61,6 @@ type SerializedPayloads = {
     readonly distanceField?: MeshDistanceFieldDescriptor;
   };
   readonly material: Omit<MaterialAsset, 'parent' | 'values'> & {
-    readonly parent?: number;
     readonly values?: Readonly<Record<string, unknown>>;
   };
   readonly scene: { readonly kind: 'scene'; readonly [key: string]: unknown };
@@ -70,7 +68,6 @@ type SerializedPayloads = {
     readonly atlasGuid: string;
     readonly samplerGuid: string;
   };
-  readonly tileset: Omit<TilesetAsset, 'atlases'> & { readonly atlases: readonly number[] };
   readonly 'animation-graph': Omit<AnimationGraph, 'nodes'> & {
     readonly nodes: readonly (
       | Exclude<AnimationGraph['nodes'][number], { readonly type: 'clip' }>

@@ -11,8 +11,12 @@ import type { AssetGuid, SceneAsset, SceneEntity } from '@forgeax/engine/types';
 import { ok } from '@forgeax/engine/types';
 import { assetGuid, guidText, PACKAGE_IDS, SUN_OUTGOING_DIRECTION } from './shared/asset-refs.ts';
 import { PLAYER_COLLIDER, PLAYER_RIG } from './shared/player-rig.ts';
-import { orbitPosition } from '@forgeax/engine/scene';
-import { CAMERA_DISTANCE, CAMERA_TARGET_HEIGHT, INITIAL_CAMERA_PITCH } from './shared/third-person.ts';
+import {
+  CAMERA_DISTANCE,
+  CAMERA_TARGET_HEIGHT,
+  INITIAL_CAMERA_PITCH,
+  orbitPosition,
+} from './shared/third-person.ts';
 
 function meshEntity(
   key: string,
@@ -185,7 +189,6 @@ function showcaseScene(): SceneAsset {
             autoStepMinWidth: 0.15,
             snapToGroundDist: 0.24,
           },
-          CharacterMotor: { gravity: 17, jumpSpeed: 6.25 },
         },
       }),
       meshEntity('player-body', 'Player Body', assetGuid(PACKAGE_IDS.character, 'mesh/player'), [0, 0, 0], [1, 1, 1], [0, 0, 0, 1], {

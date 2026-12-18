@@ -1,7 +1,7 @@
 import type {
   RenderFeatureGpuBindingsRef,
   RenderFeatureGpuDispatch,
-} from '../../../../render/src/features/prepared-gpu-work.js';
+} from '@forgeax/engine-render/internal';
 import {
   PARTICLE_MANAGED_STAGE_IDS,
   PARTICLE_STAGE_RESOURCE_NAMES,

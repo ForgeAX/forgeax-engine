@@ -246,7 +246,7 @@ async function consumer(item, local) {
       '--no-fund',
       `${name}@${item.version}`,
     ]);
-    for (const template of ['empty', 'game-2d', 'game-3d']) {
+    for (const template of ['empty', 'game-3d']) {
       const project = resolve(work, template);
       await run(cli, ['project', 'new', project, '--template', template, '--json']);
       const game = JSON.parse(await readFile(resolve(project, 'package.json'), 'utf8'));
@@ -259,7 +259,7 @@ async function consumer(item, local) {
     }
     return {
       ok: true,
-      templates: ['empty', 'game-2d', 'game-3d'],
+      templates: ['empty', 'game-3d'],
       view: true,
       registry: local ? 'isolated' : 'public',
     };

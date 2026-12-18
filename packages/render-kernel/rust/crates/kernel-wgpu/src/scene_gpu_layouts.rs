@@ -1376,7 +1376,8 @@ impl Scene4BglState {
         visible_surface_rows: &[u32],
         prev_objects_bytes: &[u8],
         temporal_view_bytes: &[u8],
-    ) {
+    ) -> bool {
+        let prev_ver = self.visible_surface_prev_obj_ver;
         let min_row_bytes = (visible_surface_rows.len() * 4).max(16);
         if self.visible_surface_rows_buf.is_none() || min_row_bytes > self.visible_surface_rows_cap
         {
@@ -1421,8 +1422,6 @@ impl Scene4BglState {
                     mapped_at_creation: false,
                 }));
             self.visible_surface_prev_obj_cap = next_cap;
-            self.visible_surface_prev_obj_ver =
-                self.visible_surface_prev_obj_ver.wrapping_add(1).max(1);
             self.invalidate_visible_surface_bgs();
         }
         if let Some(ref buf) = self.visible_surface_prev_obj_buf {
@@ -1447,9 +1446,12 @@ impl Scene4BglState {
                 queue.write_buffer(buf, 0, &temporal_view_bytes[..144]);
             }
         }
+        self.visible_surface_prev_obj_ver != prev_ver
     }
 
     pub(super) fn invalidate_visible_surface_bgs(&mut self) {
+        self.visible_surface_prev_obj_ver =
+            self.visible_surface_prev_obj_ver.wrapping_add(1).max(1);
         self.visible_surface_instances_bg = None;
         if let Some(ref mut draws) = self.occlusion_draws {
             draws.visible_surface_visible_bg = None;
@@ -1579,6 +1581,53 @@ impl Scene4BglState {
 
     pub fn visible_surface_instances_bg(&self) -> Option<&wgpu::BindGroup> {
         self.visible_surface_instances_bg.as_ref()
+    }
+
+    pub fn visible_surface_prev_obj_version(&self) -> u64 {
+        self.visible_surface_prev_obj_ver
+    }
+
+    pub fn create_visible_surface_custom_g3_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        row_buf: &wgpu::Buffer,
+        row_offset: u64,
+    ) -> Option<(wgpu::BindGroup, u64)> {
+        if row_offset >= row_buf.size() {
+            return None;
+        }
+        self.ensure_visible_surface_instances_bg(device);
+        let bgl_inst = self.visible_surface_bgl_instances.as_ref()?;
+        let prev_buf = self.visible_surface_prev_obj_buf.as_ref()?;
+        let temporal_buf = self.visible_surface_temporal_view_buf.as_ref()?;
+        let rows_buf = self.visible_surface_rows_buf.as_ref()?;
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kernel.visible-surface.custom-g3.bg"),
+            layout: bgl_inst,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: row_buf,
+                        offset: row_offset,
+                        size: None,
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: prev_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: temporal_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: rows_buf.as_entire_binding(),
+                },
+            ],
+        });
+        Some((bg, self.visible_surface_prev_obj_ver))
     }
 
     pub fn scene_objects_buffer(&self) -> (&wgpu::Buffer, u64) {

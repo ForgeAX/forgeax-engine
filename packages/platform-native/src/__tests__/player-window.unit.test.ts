@@ -131,3 +131,55 @@ test('runs a pending frame on redraw, retries a missed redraw and stops cleanly'
     vi.useRealTimers();
   }
 });
+
+test('projects mobile safe-area insets in logical units and emits display updates on inset changes', () => {
+  let facts: NativeWindowFacts = {
+    width: 2532,
+    height: 1170,
+    scaleFactor: 3,
+    visible: true,
+    safeAreaTop: 0,
+    safeAreaRight: 47,
+    safeAreaBottom: 21,
+    safeAreaLeft: 47,
+  };
+  const initial = nativeWindowDisplay(facts);
+  expect(initial).toEqual({
+    width: 844,
+    height: 390,
+    drawingWidth: 2532,
+    drawingHeight: 1170,
+    pixelRatio: 3,
+    safeArea: { x: 47, y: 0, width: 750, height: 369 },
+  });
+
+  const platform = createNativePlatform({
+    spi: { nowMs: () => 0 } as NativeHostSpi,
+    initialDisplay: initial,
+  });
+  const seen: PlatformEvent[] = [];
+  platform.subscribe((event) => seen.push(event)).unwrap();
+  const router = createNativeWindowRouter({
+    platform,
+    facts: () => facts,
+    input: () => {},
+    close: () => {},
+  });
+
+  facts = { ...facts, safeAreaLeft: 0, safeAreaRight: 0, safeAreaTop: 47, safeAreaBottom: 34 };
+  router.route([{ kind: 'redraw' }]);
+  expect(seen).toEqual([
+    {
+      kind: 'display',
+      display: {
+        width: 844,
+        height: 390,
+        drawingWidth: 2532,
+        drawingHeight: 1170,
+        pixelRatio: 3,
+        safeArea: { x: 0, y: 47, width: 844, height: 309 },
+      },
+    },
+  ]);
+  platform.dispose();
+});

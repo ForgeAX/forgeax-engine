@@ -7,10 +7,11 @@
  * open shadow roots so the stable page startup cover can observe its canvas.
  */
 
+import { freezeSubmittedEditorAssistanceFrame } from '@forgeax/engine-render/internal/host-data';
 import {
-  freezeBarrelDistortionMapping,
-  freezeSubmittedEditorAssistanceFrame,
-} from '@forgeax/engine-render/internal/host-data';
+  freezeSubmittedDisplayMapping,
+  type SubmittedDisplayMapping,
+} from '@forgeax/engine-runtime/picking';
 import { loadTimelineNow, recordLoadTimeline } from '@forgeax/engine-types';
 
 export const FORGEAX_FRAME_SUBMITTED_EVENT = 'forgeax:frame-submitted';
@@ -43,8 +44,10 @@ export function retainBrowserFrameSubmitted(
 
 export type FrameReceiptEvidence = Pick<
   import('@forgeax/engine-render').FrameReceipt,
-  'shadowWorkload' | 'configurationRevision' | 'graphGeneration' | 'barrelDistortion'
->;
+  'shadowWorkload' | 'configurationRevision' | 'graphGeneration'
+> & {
+  readonly displayMapping?: SubmittedDisplayMapping;
+};
 
 export interface BrowserFrameSubmitted extends FrameReceiptEvidence {
   readonly presentation?: import('@forgeax/engine-render').FramePresentation;
@@ -171,6 +174,12 @@ export function readBrowserFrameSubmitted(
   return canvas.forgeaxFrameProgress?.submitted;
 }
 
+export function readBrowserFrameCompleted(
+  canvas: HTMLCanvasElement,
+): BrowserFrameCompleted | undefined {
+  return canvas.forgeaxFrameProgress?.completed;
+}
+
 export function resetBrowserFrameProgress(canvas: HTMLCanvasElement): void {
   delete canvas.forgeaxFrameProgress;
 }
@@ -189,9 +198,9 @@ export function publishBrowserFrameSubmitted(
       : { configurationRevision: event.configurationRevision }),
     ...(event.presentation === undefined ? {} : { presentation: event.presentation }),
     ...(event.graphGeneration === undefined ? {} : { graphGeneration: event.graphGeneration }),
-    ...(event.barrelDistortion === undefined
+    ...(event.displayMapping === undefined
       ? {}
-      : { barrelDistortion: freezeBarrelDistortionMapping(event.barrelDistortion) }),
+      : { displayMapping: freezeSubmittedDisplayMapping(event.displayMapping) }),
   });
   canvas.forgeaxFrameProgress = Object.freeze({
     ...canvas.forgeaxFrameProgress,
@@ -243,4 +252,19 @@ export function publishBrowserFrameCompleted(
         composed: true,
       }),
     );
+}
+
+/** Subscribe to immutable completed-frame facts on a browser canvas (check `event.presentation === 'ready'` for presented Render FPS). */
+export function subscribeBrowserFrameCompleted(
+  canvas: HTMLCanvasElement,
+  listener: (event: BrowserFrameCompleted) => void,
+): () => void {
+  if (typeof canvas.addEventListener !== 'function') return () => undefined;
+  const handler = (event: Event): void => {
+    const detail = (event as CustomEvent<BrowserFrameCompleted>).detail;
+    if (detail === undefined) return;
+    listener(detail);
+  };
+  canvas.addEventListener(FORGEAX_FRAME_COMPLETED_EVENT, handler);
+  return () => canvas.removeEventListener(FORGEAX_FRAME_COMPLETED_EVENT, handler);
 }

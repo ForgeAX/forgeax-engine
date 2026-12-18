@@ -4,7 +4,7 @@ import { Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { assert, describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { createFullscreenRenderFeature } from '../../../render/src/features/fullscreen';
+import { createFullscreenRenderFeature } from '../../../render/src/features/plan';
 import { createRenderer } from '../createRenderer';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { offscreenCanvas } from './hdr-evidence.fixture';

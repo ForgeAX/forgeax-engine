@@ -90,7 +90,16 @@ fn tsr_moire_history(
   let fadeIn = saturate(count * params.flicker.x - 0.5);
   let error = (abs(variation * inverseCount) + count * TSR_MOIRE_ENCODING_ERROR) * fadeIn;
   let modification = tsrLoadIn(moireFieldTex, pixel).z;
+  let thinWeight = tsrDetectThinRidge(
+    moireFieldTex,
+    tsrLoadIn(moireGuideTex, pixel).a,
+    tsrLoadIn(moireEdgeTex, pixel).b > 0.5,
+    isStatic,
+    pixel,
+  );
   textureStore(moireHistoryOutput, pixel,
     vec4<f32>(own.w, gradient * (127.0 / 255.0) + 127.0 / 255.0, variation, quantized / TSR_MOIRE_MAX_COUNT));
-  textureStore(moireErrorOutput, pixel, vec4<f32>(saturate(error * isStatic - modification), 0.0, 0.0, 0.0));
+  var moireOut = vec4<f32>(saturate(error * isStatic - modification), 0.0, 0.0, 0.0);
+  moireOut.g = thinWeight;
+  textureStore(moireErrorOutput, pixel, moireOut);
 }

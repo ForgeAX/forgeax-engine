@@ -1,3 +1,16 @@
+import type {
+  KernelStandardCameraInput,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  addMotionBlurPass,
+  EMPTY_MOTION_BLUR_HANDLES,
+  linearizeMotionBlurReverseZ,
+  MOTION_BLUR_DEPTH_PARAMS_OFFSET_F32,
+  MOTION_BLUR_UBO_FLOATS,
+  MotionBlurResources,
+  packMotionBlurUniform,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   BINDING_KIND_BUFFER,
@@ -26,16 +39,6 @@ import {
 } from '../pipeline/features/auto-exposure-feature.js';
 import { createCameraPostEffectsKernelFeature } from '../pipeline/features/camera-post-effects-feature.js';
 import { SCENE_VELOCITY_EXTRA_KEY } from '../pipeline/features/scene-velocity-feature.js';
-import {
-  addMotionBlurPass,
-  EMPTY_MOTION_BLUR_HANDLES,
-  linearizeMotionBlurReverseZ,
-  MOTION_BLUR_DEPTH_PARAMS_OFFSET_F32,
-  MOTION_BLUR_UBO_FLOATS,
-  MotionBlurResources,
-  packMotionBlurUniform,
-} from '../pipeline/motion-blur.js';
-import type { KernelStandardCameraInput, KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 const POST_SCENE_COLOR_HALF_EXTRA_SLOT = 'post-scene-color-half';
 const GPU_BUFFER_STORAGE = 0x80;

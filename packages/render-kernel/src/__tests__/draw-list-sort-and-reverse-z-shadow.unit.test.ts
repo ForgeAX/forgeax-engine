@@ -1,3 +1,27 @@
+import type {
+  KernelStandardCameraInput,
+  KernelStandardLightInput,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  BuiltinResources,
+  ChangedShadowBoundsTracker,
+  computeFallbackTargetCascades,
+  computePointShadowFaceMatricesReverseZ,
+  computeSpotShadowMatrixReverseZ,
+  computeTexelSnappedCascades,
+  createCsmRetainedState,
+  createTexelSnappedCsmScratch,
+  extractFrustumPlanes,
+  extractReverseZShadowFrustumPlanes,
+  FALLBACK_SCENE_UBO_FLOATS,
+  KernelTypedShadowArrayCache,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4Perspective,
+  MAX_FALLBACK_LIGHTS,
+  packFallbackSceneUniform,
+  resolveTypedShadowArrayShapes,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import {
   FrameRecorder,
@@ -18,33 +42,10 @@ import {
 } from '../contract.js';
 import { ok } from '../errors.js';
 import type { BufferId, ShaderProgramId, TextureId } from '../handles.js';
-import { BuiltinResources } from '../pipeline/builtin-resources.js';
 import {
   KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS,
   KernelClusterLightingBuilder,
 } from '../pipeline/cluster-lighting.js';
-import {
-  computeFallbackTargetCascades,
-  computePointShadowFaceMatricesReverseZ,
-  computeSpotShadowMatrixReverseZ,
-  computeTexelSnappedCascades,
-  createCsmRetainedState,
-  createTexelSnappedCsmScratch,
-  extractReverseZShadowFrustumPlanes,
-} from '../pipeline/csm-math.js';
-import { kernelMat4LookAt, kernelMat4Multiply, kernelMat4Perspective } from '../pipeline/math.js';
-import {
-  ChangedShadowBoundsTracker,
-  extractFrustumPlanes,
-  KernelTypedShadowArrayCache,
-  resolveTypedShadowArrayShapes,
-} from '../pipeline/shadow-cache.js';
-import {
-  FALLBACK_SCENE_UBO_FLOATS,
-  MAX_FALLBACK_LIGHTS,
-  packFallbackSceneUniform,
-} from '../pipeline/standard-fallback-uniforms.js';
-import type { KernelStandardCameraInput, KernelStandardLightInput } from '../pipeline/types.js';
 import { type RawWasmWgpuKernel, WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
 
 const IDENT_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);

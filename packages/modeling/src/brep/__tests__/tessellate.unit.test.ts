@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import { edgeKinds } from '../../finish';
 import { meshVolume } from '../../geom';
 import { EDGE_SHARP } from '../../mesh';
-import { measure } from '../measure';
 import { tessellate } from '../tessellate';
 import { validate } from '../validate';
 import { boundaryEdges, meshEuler, primitives } from './support';
@@ -73,12 +72,10 @@ describe('tessellate: volume converges monotonically under chord halving', () =>
   );
   for (const c of curved) {
     it(`${c.name}: |volume error| does not increase over 3 halvings`, () => {
-      const exact = measure(c.shape);
-      if (!exact.ok) throw new Error('measure');
       const base = 0.4;
       const errs = [0, 1, 2, 3].map((k) => {
         const m = mesh(c.shape, { angle: Math.PI, chord: base / 2 ** k });
-        return Math.abs(meshVolume(m) - exact.value.volume) / exact.value.volume;
+        return Math.abs(meshVolume(m) - c.volume) / c.volume;
       });
       for (let k = 1; k < errs.length; k++)
         expect(errs[k]!).toBeLessThanOrEqual(errs[k - 1]! + 1e-12);
@@ -95,19 +92,10 @@ describe('tessellate: volume converges monotonically under chord halving', () =>
   });
 });
 
-describe('tessellate: determinism and measure', () => {
+describe('tessellate: determinism and topology', () => {
   for (const c of cases) {
     it(`${c.name}: byte-identical on repeat`, () => {
       expect(signature(mesh(c.shape))).toBe(signature(mesh(c.shape)));
-    });
-
-    it(`${c.name}: exact measure matches the closed form (ratio 1 +- 1e-6)`, () => {
-      const r = measure(c.shape);
-      if (!r.ok) throw new Error('measure');
-      expect(r.value.volume / c.volume).toBeGreaterThan(1 - 1e-6);
-      expect(r.value.volume / c.volume).toBeLessThan(1 + 1e-6);
-      expect(r.value.area / c.area).toBeGreaterThan(1 - 1e-6);
-      expect(r.value.area / c.area).toBeLessThan(1 + 1e-6);
     });
 
     it(`${c.name}: validates with the expected topology`, () => {

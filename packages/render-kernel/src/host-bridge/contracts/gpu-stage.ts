@@ -1,0 +1,2 @@
+export const GPU_SHADER_STAGE_VERTEX = 0x1;
+export const GPU_SHADER_STAGE_FRAGMENT = 0x2;

@@ -1,0 +1,886 @@
+// UE 5.8.1 LumenSceneDirectLighting, 4-Step Card Radiosity & Combine RenderGraph pass module.
+// Strictly follows Unreal Engine's Surface Cache lighting pipeline (no light-tree BVH):
+//   Direct Lighting (11 passes, UpdateFactor = 32):
+//     1. ClearCardUpdateContextCS
+//     2. BuildPageUpdatePriorityHistogramCS (16 buckets, 2x frustum, 8x light-dirty, Bucket 0 new)
+//     3. SelectMaxUpdateBucketCS
+//     4. BuildCardsUpdateListCS
+//     5. SpliceCardPagesIntoTilesCS (8x8 Morton Z-order)
+//     6. CalculateCardTileDepthRangesCS (f16x2 depth min/max)
+//     7. BuildLightTilesCS (tight Tile OBB + direct s_lights walk + Top-8 ranking)
+//     8. ShadowMaskFromLightAttenuationCS (analytic atten/NoL + persistent 2x2 adaptive mask)
+//     9. DirectLightingHardwareRayTracingCS (1D indirect HWRT shadow rays + alpha cutout)
+//    10. LumenCardBatchDirectLightingCS (Top-8 sum + tile uniformity bitmask -> DirectLightingAtlas)
+//    11. LumenCardCombineLightingCS ((Direct + Indirect) * Albedo/PI + Emissive -> FinalLightingAtlas)
+//   Card Radiosity (10 passes reusing 019..023 & 029, UpdateFactor = 64):
+//    12..16. Clear -> PriorityHist(rad) -> SelectBucket -> UpdateList(rad) -> SpliceTiles
+//    17. LumenRadiosityTraceCS (ProbeSpacing=4, 4x4 uniform hemisphere rays -> t_sc_final + sky)
+//    18. LumenRadiositySpatialFilterCS (5-tap cross plane/normal neighbor filter)
+//    19. LumenRadiosityConvertToSHCS (2-Band SH projection + prev Indirect stash)
+//    20. LumenRadiosityIntegrateCS (expanded bilinear 2x2 probe SH + MaxFramesAccumulated=4 EMA -> IndirectLightingAtlas)
+//    21. LumenCardCombineLightingCS (re-combines updated Radiosity tiles -> FinalLightingAtlas)
+
+import {
+  WGSL_LUMEN_SC_BATCH_DIRECT,
+  WGSL_LUMEN_SC_BUILD_LIGHT_TILES,
+  WGSL_LUMEN_SC_BUILD_PRIORITY_HIST,
+  WGSL_LUMEN_SC_BUILD_UPDATE_LIST,
+  WGSL_LUMEN_SC_CLEAR_UPDATE_CTX,
+  WGSL_LUMEN_SC_COMBINE,
+  WGSL_LUMEN_SC_DIRECT_HWRT,
+  WGSL_LUMEN_SC_RAD_FILTER,
+  WGSL_LUMEN_SC_RAD_INTEGRATE,
+  WGSL_LUMEN_SC_RAD_TO_SH,
+  WGSL_LUMEN_SC_RAD_TRACE,
+  WGSL_LUMEN_SC_SELECT_BUCKET,
+  WGSL_LUMEN_SC_SHADOW_MASK_ATTEN,
+  WGSL_LUMEN_SC_SPLICE_TILES,
+  WGSL_LUMEN_SC_TILE_DEPTH_RANGES,
+} from '../../kernel/index.js';
+import type {
+  KernelAssetApi,
+  KernelGraphBufferHandle,
+  KernelGraphTextureHandle,
+  KernelRenderGraphBuilderLike,
+} from '../kernel-interfaces.js';
+import {
+  type BindingSetId,
+  type BufferId,
+  type KernelError,
+  ok,
+  type Result,
+  type SamplerId,
+  type ShaderProgramId,
+} from '../kernel-primitives.js';
+import type { KernelStandardPipelineFrame } from '../types.js';
+
+const STORAGE_BUF = 0x80 | 0x08 | 0x04; // STORAGE | COPY_DST | COPY_SRC
+const INDIRECT_STORAGE_BUF = 0x100 | STORAGE_BUF;
+const SC_DIRECT_UPDATE_FACTOR = 32;
+const SC_RADIOSITY_UPDATE_FACTOR = 64;
+const SC_MAX_LIGHTS_PER_TILE = 8;
+const SC_MAX_RESIDENT_PAGES = 16384;
+const SC_UBO_BYTES = 176; // 11 x vec4
+
+type ScDirectShaderKey =
+  | 'clearUpdateCtx'
+  | 'buildPriorityHist'
+  | 'selectBucket'
+  | 'buildUpdateList'
+  | 'spliceTiles'
+  | 'tileDepthRanges'
+  | 'buildLightTiles'
+  | 'shadowMaskAtten'
+  | 'directHwrt'
+  | 'batchDirect'
+  | 'combine'
+  | 'radTrace'
+  | 'radFilter'
+  | 'radToSh'
+  | 'radIntegrate';
+
+const SC_BUF_KEYS = [
+  'updateCtx',
+  'indirectArgsA',
+  'indirectArgsB',
+  'updatePages',
+  'cardTiles',
+  'tileLightCounts',
+  'tileLightRefs',
+  'lightTiles',
+  'shadowMaskTiles',
+  'shadowTraces',
+  'radTileMap',
+  'radProbePos',
+  'radProbeNrm',
+  'radTraceRad',
+  'radTraceFilt',
+  'radProbeSh',
+  'radPrevIrr',
+] as const;
+type ScDirectBufferKey = (typeof SC_BUF_KEYS)[number];
+
+const SC_SHADER_SPECS: readonly (readonly [ScDirectShaderKey, string, string])[] = [
+  ['clearUpdateCtx', WGSL_LUMEN_SC_CLEAR_UPDATE_CTX, 'sc-clear-update-ctx'],
+  ['buildPriorityHist', WGSL_LUMEN_SC_BUILD_PRIORITY_HIST, 'sc-build-priority-hist'],
+  ['selectBucket', WGSL_LUMEN_SC_SELECT_BUCKET, 'sc-select-bucket'],
+  ['buildUpdateList', WGSL_LUMEN_SC_BUILD_UPDATE_LIST, 'sc-build-update-list'],
+  ['spliceTiles', WGSL_LUMEN_SC_SPLICE_TILES, 'sc-splice-tiles'],
+  ['tileDepthRanges', WGSL_LUMEN_SC_TILE_DEPTH_RANGES, 'sc-tile-depth-ranges'],
+  ['buildLightTiles', WGSL_LUMEN_SC_BUILD_LIGHT_TILES, 'sc-build-light-tiles'],
+  ['shadowMaskAtten', WGSL_LUMEN_SC_SHADOW_MASK_ATTEN, 'sc-shadow-mask-atten'],
+  ['directHwrt', WGSL_LUMEN_SC_DIRECT_HWRT, 'sc-direct-hwrt'],
+  ['batchDirect', WGSL_LUMEN_SC_BATCH_DIRECT, 'sc-batch-direct'],
+  ['combine', WGSL_LUMEN_SC_COMBINE, 'sc-combine'],
+  ['radTrace', WGSL_LUMEN_SC_RAD_TRACE, 'sc-rad-trace'],
+  ['radFilter', WGSL_LUMEN_SC_RAD_FILTER, 'sc-rad-filter'],
+  ['radToSh', WGSL_LUMEN_SC_RAD_TO_SH, 'sc-rad-to-sh'],
+  ['radIntegrate', WGSL_LUMEN_SC_RAD_INTEGRATE, 'sc-rad-integrate'],
+];
+
+export type ScDirectShaders = Readonly<Record<ScDirectShaderKey, ShaderProgramId>>;
+
+export interface ScDirectBudgets {
+  readonly atlasSize: number;
+  readonly atlasTilesPerAxis: number;
+  readonly maxUpdateTiles: number;
+  readonly maxCardTiles: number;
+  readonly maxLightTiles: number;
+  readonly maxShadowTraces: number;
+  readonly maxRadUpdateTiles: number;
+  readonly maxRadTiles: number;
+}
+
+export interface ScDirectResources {
+  readonly shaders: ScDirectShaders;
+  readonly bufs: Record<ScDirectBufferKey, BufferId | 0>;
+  budgets: ScDirectBudgets;
+  readonly uboF32: Float32Array;
+  readonly uboU32: Uint32Array;
+  readonly uboBytes: Uint8Array;
+  readonly radUboF32: Float32Array;
+  readonly radUboU32: Uint32Array;
+  readonly radUboBytes: Uint8Array;
+}
+
+export type ScDirectGraphHandles = Readonly<Record<ScDirectBufferKey, KernelGraphBufferHandle>>;
+
+export function computeScDirectBudgets(rawAtlasSize: number): ScDirectBudgets {
+  const clamped = Math.max(128, Math.min(4096, Math.floor(rawAtlasSize / 128) * 128 || 128));
+  const atlasTilesPerAxis = clamped >>> 3;
+  const totalAtlasTiles = atlasTilesPerAxis * atlasTilesPerAxis;
+  const maxUpdateTiles = Math.max(Math.ceil(totalAtlasTiles / SC_DIRECT_UPDATE_FACTOR), 256);
+  const maxCardTiles = Math.max(Math.min(maxUpdateTiles * 2, 16384), 2048);
+  const maxLightTiles = Math.min(maxCardTiles * SC_MAX_LIGHTS_PER_TILE, 32768);
+  const maxShadowTraces = Math.min(maxLightTiles * 64, 262144);
+  const maxRadUpdateTiles = Math.max(Math.ceil(totalAtlasTiles / SC_RADIOSITY_UPDATE_FACTOR), 256);
+  const maxRadTiles = Math.max(Math.min(maxRadUpdateTiles, 4096), 512);
+  return {
+    atlasSize: clamped,
+    atlasTilesPerAxis,
+    maxUpdateTiles,
+    maxCardTiles,
+    maxLightTiles,
+    maxShadowTraces,
+    maxRadUpdateTiles,
+    maxRadTiles,
+  };
+}
+
+function emptyScBufs(): Record<ScDirectBufferKey, BufferId | 0> {
+  return Object.fromEntries(SC_BUF_KEYS.map((k) => [k, 0])) as Record<
+    ScDirectBufferKey,
+    BufferId | 0
+  >;
+}
+
+export function createScDirectResources(
+  assets: KernelAssetApi,
+  name: string,
+  initialAtlasSize: number,
+): Result<ScDirectResources, KernelError> {
+  const created: ShaderProgramId[] = [];
+  const shaders = {} as Record<ScDirectShaderKey, ShaderProgramId>;
+  for (const [key, code, tag] of SC_SHADER_SPECS) {
+    const r = assets.registerShaderProgram({
+      code,
+      computeEntryPoint: 'cs_main',
+      layoutFamilyId: 0,
+      label: `${name}.${tag}`,
+    });
+    if (!r.ok) {
+      for (const id of created) assets.destroyShaderProgram(id);
+      return r;
+    }
+    created.push(r.value);
+    shaders[key] = r.value;
+  }
+  const uboBuf = new ArrayBuffer(SC_UBO_BYTES);
+  const radUboBuf = new ArrayBuffer(SC_UBO_BYTES);
+  const res: ScDirectResources = {
+    shaders,
+    bufs: emptyScBufs(),
+    budgets: {
+      atlasSize: 0,
+      atlasTilesPerAxis: 0,
+      maxUpdateTiles: 0,
+      maxCardTiles: 0,
+      maxLightTiles: 0,
+      maxShadowTraces: 0,
+      maxRadUpdateTiles: 0,
+      maxRadTiles: 0,
+    },
+    uboF32: new Float32Array(uboBuf),
+    uboU32: new Uint32Array(uboBuf),
+    uboBytes: new Uint8Array(uboBuf),
+    radUboF32: new Float32Array(radUboBuf),
+    radUboU32: new Uint32Array(radUboBuf),
+    radUboBytes: new Uint8Array(radUboBuf),
+  };
+  ensureScDirectBuffers(assets, name, res, initialAtlasSize);
+  return ok(res);
+}
+
+export function ensureScDirectBuffers(
+  assets: KernelAssetApi,
+  name: string,
+  sc: ScDirectResources,
+  rawAtlasSize: number,
+): void {
+  const b = computeScDirectBudgets(rawAtlasSize);
+  if (sc.budgets.atlasSize === b.atlasSize && sc.bufs.updateCtx !== 0) return;
+  for (const k of SC_BUF_KEYS) {
+    if (sc.bufs[k] !== 0) {
+      assets.destroyBuffer(sc.bufs[k] as BufferId);
+      sc.bufs[k] = 0;
+    }
+  }
+  sc.budgets = b;
+  const totalAtlasTiles = b.atlasTilesPerAxis * b.atlasTilesPerAxis;
+  const specs: readonly (readonly [ScDirectBufferKey, number, number])[] = [
+    ['updateCtx', 96, STORAGE_BUF],
+    ['indirectArgsA', 64, INDIRECT_STORAGE_BUF],
+    ['indirectArgsB', 64, INDIRECT_STORAGE_BUF],
+    ['updatePages', SC_MAX_RESIDENT_PAGES * 4, STORAGE_BUF],
+    ['cardTiles', b.maxCardTiles * 16, STORAGE_BUF],
+    ['tileLightCounts', b.maxCardTiles * 4, STORAGE_BUF],
+    ['tileLightRefs', b.maxCardTiles * SC_MAX_LIGHTS_PER_TILE * 8, STORAGE_BUF],
+    ['lightTiles', b.maxLightTiles * 16, STORAGE_BUF],
+    ['shadowMaskTiles', b.maxLightTiles * 64 * 4, STORAGE_BUF],
+    ['shadowTraces', b.maxShadowTraces * 16, STORAGE_BUF],
+    ['radTileMap', totalAtlasTiles * 4, STORAGE_BUF],
+    ['radProbePos', b.maxRadTiles * 4 * 16, STORAGE_BUF],
+    ['radProbeNrm', b.maxRadTiles * 4 * 16, STORAGE_BUF],
+    ['radTraceRad', b.maxRadTiles * 64 * 16, STORAGE_BUF],
+    ['radTraceFilt', b.maxRadTiles * 64 * 16, STORAGE_BUF],
+    ['radProbeSh', b.maxRadTiles * 4 * 3 * 16, STORAGE_BUF],
+    ['radPrevIrr', b.maxRadTiles * 64 * 8, STORAGE_BUF],
+  ];
+  for (const [k, size, usage] of specs) {
+    const r = assets.createBuffer({ size: Math.max(64, size), usage, label: `${name}.sc.${k}` });
+    sc.bufs[k] = r.ok ? r.value : 0;
+  }
+}
+
+export function destroyScDirectResources(assets: KernelAssetApi, sc: ScDirectResources): void {
+  for (const [key] of SC_SHADER_SPECS) assets.destroyShaderProgram(sc.shaders[key]);
+  for (const k of SC_BUF_KEYS) {
+    if (sc.bufs[k] !== 0) {
+      assets.destroyBuffer(sc.bufs[k] as BufferId);
+      sc.bufs[k] = 0;
+    }
+  }
+}
+
+function writeNormalizedPlane(
+  out: Float32Array,
+  off: number,
+  nx: number,
+  ny: number,
+  nz: number,
+  d: number,
+): void {
+  const len = Math.hypot(nx, ny, nz);
+  if (len > 1e-8) {
+    const inv = 1 / len;
+    out[off] = nx * inv;
+    out[off + 1] = ny * inv;
+    out[off + 2] = nz * inv;
+    out[off + 3] = d * inv;
+  } else {
+    out[off] = 0;
+    out[off + 1] = 1;
+    out[off + 2] = 0;
+    out[off + 3] = 1e6;
+  }
+}
+
+function writeViewProjFrustumPlanes(out: Float32Array, off: number, m: Float32Array): void {
+  // Extract 6 world-space WebGPU [0, 1] clip frustum planes from column-major viewProj.
+  const r0x = m[0] ?? 0;
+  const r0y = m[4] ?? 0;
+  const r0z = m[8] ?? 0;
+  const r0w = m[12] ?? 0;
+  const r1x = m[1] ?? 0;
+  const r1y = m[5] ?? 0;
+  const r1z = m[9] ?? 0;
+  const r1w = m[13] ?? 0;
+  const r2x = m[2] ?? 0;
+  const r2y = m[6] ?? 0;
+  const r2z = m[10] ?? 0;
+  const r2w = m[14] ?? 0;
+  const r3x = m[3] ?? 0;
+  const r3y = m[7] ?? 0;
+  const r3z = m[11] ?? 0;
+  const r3w = m[15] ?? 0;
+  writeNormalizedPlane(out, off, r3x + r0x, r3y + r0y, r3z + r0z, r3w + r0w);
+  writeNormalizedPlane(out, off + 4, r3x - r0x, r3y - r0y, r3z - r0z, r3w - r0w);
+  writeNormalizedPlane(out, off + 8, r3x + r1x, r3y + r1y, r3z + r1z, r3w + r1w);
+  writeNormalizedPlane(out, off + 12, r3x - r1x, r3y - r1y, r3z - r1z, r3w - r1w);
+  writeNormalizedPlane(out, off + 16, r2x, r2y, r2z, r2w);
+  writeNormalizedPlane(out, off + 20, r3x - r2x, r3y - r2y, r3z - r2z, r3w - r2w);
+}
+
+function packScUniformCommon(
+  frame: KernelStandardPipelineFrame,
+  u: Uint32Array,
+  f: Float32Array,
+  frameIndex: number,
+  maxUpdateTiles: number,
+  maxCardTiles: number,
+  maxLightTiles: number,
+  maxShadowTraces: number,
+  atlasTilesPerAxis: number,
+  updateFactor: number,
+  channelMode: 0 | 1,
+): void {
+  u[0] = Math.max(1, frameIndex + 1);
+  u[1] = maxUpdateTiles;
+  u[2] = maxCardTiles;
+  u[3] = maxLightTiles;
+
+  u[4] = maxShadowTraces;
+  u[5] = frame.lights?.length ?? 0;
+  u[6] = atlasTilesPerAxis;
+  u[7] = updateFactor;
+
+  const p = frame.camera.position;
+  f[8] = p[0];
+  f[9] = p[1];
+  f[10] = p[2];
+  f[11] = 1.0;
+
+  f[12] = 1.0;
+  f[13] = 0.015;
+  f[14] = frameIndex & 0x3fffffff;
+  f[15] = channelMode;
+
+  const pvt = frame.camera.preViewTranslation;
+  f[16] = pvt?.[0] ?? 0;
+  f[17] = pvt?.[1] ?? 0;
+  f[18] = pvt?.[2] ?? 0;
+  f[19] = 0.0;
+
+  writeViewProjFrustumPlanes(f, 20, frame.camera.viewProj);
+}
+
+export function packScDirectUniforms(
+  frame: KernelStandardPipelineFrame,
+  sc: ScDirectResources,
+  frameIndex: number,
+): void {
+  const b = sc.budgets;
+  packScUniformCommon(
+    frame,
+    sc.uboU32,
+    sc.uboF32,
+    frameIndex,
+    b.maxUpdateTiles,
+    b.maxCardTiles,
+    b.maxLightTiles,
+    b.maxShadowTraces,
+    b.atlasTilesPerAxis,
+    SC_DIRECT_UPDATE_FACTOR,
+    0,
+  );
+  packScUniformCommon(
+    frame,
+    sc.radUboU32,
+    sc.radUboF32,
+    frameIndex,
+    b.maxRadUpdateTiles,
+    b.maxRadTiles,
+    0,
+    0,
+    b.atlasTilesPerAxis,
+    SC_RADIOSITY_UPDATE_FACTOR,
+    1,
+  );
+}
+
+export function importScDirectHandles(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  name: string,
+  sc: ScDirectResources,
+  ensureAtlas: () => void,
+): Result<ScDirectGraphHandles, KernelError> {
+  const out = {} as Record<ScDirectBufferKey, KernelGraphBufferHandle>;
+  for (const k of SC_BUF_KEYS) {
+    const r = builder.importBuffer(`${name}.sc.${k}`, () => {
+      ensureAtlas();
+      return sc.bufs[k] as never;
+    });
+    if (!r.ok) return r;
+    out[k] = r.value;
+  }
+  return ok(out);
+}
+
+export interface ScDirectPassContext {
+  readonly name: string;
+  readonly sc: ScDirectResources;
+  readonly h: ScDirectGraphHandles;
+  readonly linearSampler: SamplerId;
+  readonly atmoIblCube?: KernelGraphTextureHandle | undefined;
+  readonly getLumenUbo: () => { readonly offset: number; readonly length: number };
+  readonly isActive: () => boolean;
+  readonly isRadiosityActive: () => boolean;
+  readonly getFrameIndex: () => number;
+  readonly ensureAtlas: () => void;
+}
+
+type PassRes = Parameters<
+  NonNullable<
+    Parameters<
+      KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addComputePass']
+    >[1]['prepare']
+  >
+>[1];
+type BgBuilder = ReturnType<PassRes['beginBindingSet']>;
+
+interface ScCompSpec {
+  readonly tag: string;
+  readonly shader: ShaderProgramId;
+  readonly when?: () => boolean;
+  readonly texR?: readonly KernelGraphTextureHandle[];
+  readonly bufR?: readonly KernelGraphBufferHandle[];
+  readonly bufW?: readonly KernelGraphBufferHandle[];
+  readonly bind: (
+    frame: KernelStandardPipelineFrame,
+    b: BgBuilder,
+    res: PassRes,
+    ubo: { offset: number; length: number },
+  ) => void;
+  readonly dispatchX?: number;
+  readonly indirectBuf?: 'indirectArgsA' | 'indirectArgsB';
+  readonly indirectOffset?: number;
+}
+
+function addScDirectPassBatch(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: ScDirectPassContext,
+  getUbo: () => { offset: number; length: number },
+  onFirstPrepare: (frame: KernelStandardPipelineFrame, res: PassRes) => void,
+  specs: readonly ScCompSpec[],
+): Result<void, KernelError> {
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i] as ScCompSpec;
+    const isFirst = i === 0;
+    const activeFn = spec.when ?? ctx.isActive;
+    let bg: BindingSetId | 0 = 0;
+    const r = builder.addComputePass(`${ctx.name}.${spec.tag}`, {
+      when: activeFn,
+      ...(spec.texR ? { textureReads: spec.texR } : {}),
+      ...(spec.bufR ? { bufferReads: spec.bufR } : {}),
+      ...(spec.bufW ? { bufferWrites: spec.bufW } : {}),
+      prepare(frame, res) {
+        if (isFirst) onFirstPrepare(frame, res);
+        const b = res.beginBindingSet();
+        spec.bind(frame, b, res, getUbo());
+        bg = b.finish();
+      },
+      encode(pass) {
+        if (bg === 0 || !activeFn()) return;
+        if (spec.indirectOffset !== undefined && spec.indirectBuf !== undefined) {
+          const ind = ctx.sc.bufs[spec.indirectBuf];
+          if (ind !== 0) pass.dispatchIndirect(spec.shader, bg, ind, spec.indirectOffset);
+        } else if (spec.dispatchX !== undefined && spec.dispatchX > 0) {
+          pass.dispatch(spec.shader, bg, 0, 0, spec.dispatchX, 1, 1);
+        }
+      },
+    });
+    if (!r.ok) return r;
+  }
+  return ok(undefined);
+}
+
+function buildScheduleSpecs(
+  prefix: string,
+  s: ScDirectShaders,
+  h: ScDirectGraphHandles,
+  bf: (k: ScDirectBufferKey) => BufferId,
+  pageGroups: number,
+  whenFn?: () => boolean,
+): readonly ScCompSpec[] {
+  return [
+    {
+      tag: `${prefix}-clear-update-ctx`,
+      shader: s.clearUpdateCtx,
+      ...(whenFn ? { when: whenFn } : {}),
+      bufW: [h.updateCtx, h.indirectArgsA, h.indirectArgsB],
+      bind: (_f, b) => {
+        b.bindBuffer(0, bf('updateCtx'), 0);
+        b.bindBuffer(1, bf('indirectArgsA'), 0);
+        b.bindBuffer(2, bf('indirectArgsB'), 0);
+      },
+      dispatchX: 1,
+    },
+    {
+      tag: `${prefix}-build-priority-hist`,
+      shader: s.buildPriorityHist,
+      ...(whenFn ? { when: whenFn } : {}),
+      bufW: [h.updateCtx],
+      bind: (_f, b, _res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindSceneScParams(1);
+        b.bindSceneScCards(2);
+        b.bindSceneScCardPages(3);
+        b.bindSceneScPageState(4);
+        b.bindBuffer(5, bf('updateCtx'), 0);
+      },
+      dispatchX: pageGroups,
+    },
+    {
+      tag: `${prefix}-select-bucket`,
+      shader: s.selectBucket,
+      ...(whenFn ? { when: whenFn } : {}),
+      bufW: [h.updateCtx],
+      bind: (_f, b, _res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindBuffer(1, bf('updateCtx'), 0);
+      },
+      dispatchX: 1,
+    },
+    {
+      tag: `${prefix}-build-update-list`,
+      shader: s.buildUpdateList,
+      ...(whenFn ? { when: whenFn } : {}),
+      bufW: [h.updateCtx, h.updatePages, h.indirectArgsA],
+      bind: (_f, b, _res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindSceneScParams(1);
+        b.bindSceneScCards(2);
+        b.bindSceneScCardPages(3);
+        b.bindSceneScPageState(4);
+        b.bindBuffer(5, bf('updateCtx'), 0);
+        b.bindBuffer(6, bf('updatePages'), 0);
+        b.bindBuffer(7, bf('indirectArgsA'), 0);
+      },
+      dispatchX: pageGroups,
+    },
+    {
+      tag: `${prefix}-splice-tiles`,
+      shader: s.spliceTiles,
+      ...(whenFn ? { when: whenFn } : {}),
+      bufR: [h.updatePages, h.indirectArgsA],
+      bufW: [h.updateCtx, h.cardTiles, h.indirectArgsB],
+      bind: (_f, b, _res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindSceneScCardPages(1);
+        b.bindBuffer(2, bf('updatePages'), 0);
+        b.bindBuffer(3, bf('updateCtx'), 0);
+        b.bindBuffer(4, bf('cardTiles'), 0);
+        b.bindBuffer(5, bf('indirectArgsB'), 0);
+      },
+      indirectBuf: 'indirectArgsA',
+      indirectOffset: 0,
+    },
+  ];
+}
+
+function buildDirectSpecs(
+  s: ScDirectShaders,
+  h: ScDirectGraphHandles,
+  bf: (k: ScDirectBufferKey) => BufferId,
+  linearSampler: SamplerId,
+): readonly ScCompSpec[] {
+  return [
+    {
+      tag: 'sc-tile-depth-ranges',
+      shader: s.tileDepthRanges,
+      bufR: [h.indirectArgsB],
+      bufW: [h.cardTiles],
+      bind: (_f, b) => {
+        b.bindSceneScDepthAtlas(0);
+        b.bindBuffer(1, bf('cardTiles'), 0);
+      },
+      indirectBuf: 'indirectArgsB',
+      indirectOffset: 16,
+    },
+    {
+      tag: 'sc-build-light-tiles',
+      shader: s.buildLightTiles,
+      bufR: [h.cardTiles, h.indirectArgsB],
+      bufW: [h.updateCtx, h.lightTiles, h.tileLightCounts, h.tileLightRefs, h.indirectArgsA],
+      bind: (_f, b, res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindSceneScCards(1);
+        b.bindSceneScCardPages(2);
+        b.bindBuffer(3, bf('cardTiles'), 0);
+        res.bindSceneLights(b, 4);
+        b.bindBuffer(5, bf('updateCtx'), 0);
+        b.bindBuffer(6, bf('lightTiles'), 0);
+        b.bindBuffer(7, bf('tileLightCounts'), 0);
+        b.bindBuffer(8, bf('tileLightRefs'), 0);
+        b.bindBuffer(9, bf('indirectArgsA'), 0);
+      },
+      indirectBuf: 'indirectArgsB',
+      indirectOffset: 16,
+    },
+    {
+      tag: 'sc-shadow-mask-atten',
+      shader: s.shadowMaskAtten,
+      bufR: [h.cardTiles, h.lightTiles, h.indirectArgsA],
+      bufW: [h.updateCtx, h.shadowMaskTiles, h.shadowTraces, h.indirectArgsB],
+      bind: (_f, b, res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindSceneScCards(1);
+        b.bindSceneScCardPages(2);
+        b.bindBuffer(3, bf('cardTiles'), 0);
+        b.bindBuffer(4, bf('lightTiles'), 0);
+        res.bindSceneLights(b, 5);
+        b.bindSceneScTileShadowDs(6);
+        b.bindSceneScDepthAtlas(7);
+        b.bindSceneScNormalAtlas(8);
+        b.bindBuffer(9, bf('updateCtx'), 0);
+        b.bindBuffer(10, bf('shadowMaskTiles'), 0);
+        b.bindBuffer(11, bf('shadowTraces'), 0);
+        b.bindBuffer(12, bf('indirectArgsB'), 0);
+      },
+      indirectBuf: 'indirectArgsA',
+      indirectOffset: 32,
+    },
+    {
+      tag: 'sc-direct-hwrt',
+      shader: s.directHwrt,
+      bufR: [h.cardTiles, h.shadowTraces, h.updateCtx, h.indirectArgsB],
+      bufW: [h.shadowMaskTiles],
+      bind: (_f, b, res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        res.bindSceneTlas(b, 1);
+        res.bindSceneRtInstances(b, 2);
+        res.bindSceneRtTriangles(b, 3);
+        res.bindSceneRtTexTable(b, 4);
+        b.bindSampler(5, linearSampler);
+        b.bindSceneScCards(6);
+        b.bindSceneScCardPages(7);
+        b.bindBuffer(8, bf('cardTiles'), 0);
+        res.bindSceneLights(b, 9);
+        b.bindBuffer(10, bf('shadowTraces'), 0);
+        b.bindBuffer(11, bf('updateCtx'), 0);
+        b.bindSceneScDepthAtlas(12);
+        b.bindSceneScNormalAtlas(13);
+        b.bindBuffer(14, bf('shadowMaskTiles'), 0);
+      },
+      indirectBuf: 'indirectArgsB',
+      indirectOffset: 48,
+    },
+    {
+      tag: 'sc-batch-direct',
+      shader: s.batchDirect,
+      bufR: [h.cardTiles, h.tileLightCounts, h.tileLightRefs, h.shadowMaskTiles, h.indirectArgsB],
+      bufW: [h.updateCtx],
+      bind: (_f, b, res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindSceneScCards(1);
+        b.bindSceneScCardPages(2);
+        b.bindBuffer(3, bf('cardTiles'), 0);
+        res.bindSceneLights(b, 4);
+        b.bindBuffer(5, bf('tileLightCounts'), 0);
+        b.bindBuffer(6, bf('tileLightRefs'), 0);
+        b.bindBuffer(7, bf('shadowMaskTiles'), 0);
+        b.bindSceneScDepthAtlas(8);
+        b.bindSceneScNormalAtlas(9);
+        b.bindSceneScTileShadowDs(10);
+        b.bindSceneScDirectStorage(11);
+      },
+      indirectBuf: 'indirectArgsB',
+      indirectOffset: 16,
+    },
+    {
+      tag: 'sc-combine',
+      shader: s.combine,
+      bufR: [h.cardTiles, h.indirectArgsB],
+      bufW: [h.updateCtx],
+      bind: (_f, b, _res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindBuffer(1, bf('cardTiles'), 0);
+        b.bindSceneScDepthAtlas(2);
+        b.bindSceneScAlbedoAtlas(3);
+        b.bindSceneScEmissiveAtlas(4);
+        b.bindSceneScDirectAtlas(5);
+        b.bindSceneScIndirectAtlas(6);
+        b.bindSceneScFinalStorage(7);
+      },
+      indirectBuf: 'indirectArgsB',
+      indirectOffset: 16,
+    },
+  ];
+}
+
+function buildRadiositySpecs(
+  ctx: ScDirectPassContext,
+  bf: (k: ScDirectBufferKey) => BufferId,
+): readonly ScCompSpec[] {
+  const { sc, h, linearSampler, atmoIblCube, getLumenUbo, isRadiosityActive } = ctx;
+  const s = sc.shaders;
+  const skyRead = atmoIblCube !== undefined ? [atmoIblCube] : [];
+  return [
+    {
+      tag: 'sc-rad-trace',
+      shader: s.radTrace,
+      when: isRadiosityActive,
+      texR: skyRead,
+      bufR: [h.cardTiles, h.indirectArgsB],
+      bufW: [h.radTileMap, h.radProbePos, h.radProbeNrm, h.radTraceRad],
+      bind: (frame, b, res, u) => {
+        const lu = getLumenUbo();
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindUniformSlice(1, lu.offset, lu.length);
+        res.bindSceneTlas(b, 2);
+        res.bindSceneRtInstances(b, 3);
+        res.bindSceneRtTriangles(b, 4);
+        b.bindSceneScMeshCards(5);
+        b.bindSceneScCards(6);
+        b.bindSceneScCardPages(7);
+        b.bindSceneScPageTable(8);
+        b.bindBuffer(9, bf('cardTiles'), 0);
+        b.bindSceneScDepthAtlas(10);
+        b.bindSceneScNormalAtlas(11);
+        b.bindSceneScFinalAtlas(12);
+        b.bindTextureView(13, frame.envCubeTextureId ?? frame.defaultEnvCubeTexture, {
+          dimension: 'cube',
+          baseArrayLayer: 0,
+        });
+        b.bindSampler(14, linearSampler);
+        b.bindBuffer(15, bf('radTileMap'), 0);
+        b.bindBuffer(16, bf('radProbePos'), 0);
+        b.bindBuffer(17, bf('radProbeNrm'), 0);
+        b.bindBuffer(18, bf('radTraceRad'), 0);
+      },
+      indirectBuf: 'indirectArgsB',
+      indirectOffset: 16,
+    },
+    {
+      tag: 'sc-rad-filter',
+      shader: s.radFilter,
+      when: isRadiosityActive,
+      bufR: [
+        h.cardTiles,
+        h.radTileMap,
+        h.radProbePos,
+        h.radProbeNrm,
+        h.radTraceRad,
+        h.indirectArgsB,
+      ],
+      bufW: [h.radTraceFilt],
+      bind: (_f, b, _res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindBuffer(1, bf('cardTiles'), 0);
+        b.bindBuffer(2, bf('radTileMap'), 0);
+        b.bindBuffer(3, bf('radProbePos'), 0);
+        b.bindBuffer(4, bf('radProbeNrm'), 0);
+        b.bindBuffer(5, bf('radTraceRad'), 0);
+        b.bindBuffer(6, bf('radTraceFilt'), 0);
+      },
+      indirectBuf: 'indirectArgsB',
+      indirectOffset: 16,
+    },
+    {
+      tag: 'sc-rad-to-sh',
+      shader: s.radToSh,
+      when: isRadiosityActive,
+      bufR: [h.cardTiles, h.radProbePos, h.radProbeNrm, h.radTraceFilt, h.indirectArgsB],
+      bufW: [h.radProbeSh, h.radPrevIrr],
+      bind: (_f, b, _res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindBuffer(1, bf('cardTiles'), 0);
+        b.bindBuffer(2, bf('radProbePos'), 0);
+        b.bindBuffer(3, bf('radProbeNrm'), 0);
+        b.bindBuffer(4, bf('radTraceFilt'), 0);
+        b.bindSceneScIndirectAtlas(5);
+        b.bindBuffer(6, bf('radProbeSh'), 0);
+        b.bindBuffer(7, bf('radPrevIrr'), 0);
+      },
+      indirectBuf: 'indirectArgsB',
+      indirectOffset: 16,
+    },
+    {
+      tag: 'sc-rad-integrate',
+      shader: s.radIntegrate,
+      when: isRadiosityActive,
+      bufR: [
+        h.cardTiles,
+        h.radTileMap,
+        h.radProbePos,
+        h.radProbeNrm,
+        h.radProbeSh,
+        h.radPrevIrr,
+        h.indirectArgsB,
+      ],
+      bufW: [h.updateCtx],
+      bind: (_f, b, _res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindSceneScCards(1);
+        b.bindSceneScCardPages(2);
+        b.bindSceneScPageState(3);
+        b.bindBuffer(4, bf('cardTiles'), 0);
+        b.bindBuffer(5, bf('radTileMap'), 0);
+        b.bindBuffer(6, bf('radProbePos'), 0);
+        b.bindBuffer(7, bf('radProbeNrm'), 0);
+        b.bindBuffer(8, bf('radProbeSh'), 0);
+        b.bindBuffer(9, bf('radPrevIrr'), 0);
+        b.bindSceneScDepthAtlas(10);
+        b.bindSceneScNormalAtlas(11);
+        b.bindSceneScIndirectStorage(12);
+      },
+      indirectBuf: 'indirectArgsB',
+      indirectOffset: 16,
+    },
+    {
+      tag: 'sc-rad-combine',
+      shader: s.combine,
+      when: isRadiosityActive,
+      bufR: [h.cardTiles, h.indirectArgsB, h.updateCtx],
+      bufW: [h.updateCtx],
+      bind: (_f, b, _res, u) => {
+        b.bindUniformSlice(0, u.offset, u.length);
+        b.bindBuffer(1, bf('cardTiles'), 0);
+        b.bindSceneScDepthAtlas(2);
+        b.bindSceneScAlbedoAtlas(3);
+        b.bindSceneScEmissiveAtlas(4);
+        b.bindSceneScDirectAtlas(5);
+        b.bindSceneScIndirectAtlas(6);
+        b.bindSceneScFinalStorage(7);
+      },
+      indirectBuf: 'indirectArgsB',
+      indirectOffset: 16,
+    },
+  ];
+}
+
+export function addScDirectLightingGraphPasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: ScDirectPassContext,
+): Result<void, KernelError> {
+  const { sc, h, linearSampler } = ctx;
+  const s = sc.shaders;
+  const bf = (k: ScDirectBufferKey) => sc.bufs[k] as BufferId;
+  const pageGroups = Math.ceil(SC_MAX_RESIDENT_PAGES / 64);
+
+  let directUbo = { offset: 0, length: 0 };
+  let radUbo = { offset: 0, length: 0 };
+  const onFirstDirect = (frame: KernelStandardPipelineFrame, res: PassRes) => {
+    ctx.ensureAtlas();
+    packScDirectUniforms(frame, sc, ctx.getFrameIndex());
+    directUbo = res.writeUniform(sc.uboBytes);
+    radUbo = res.writeUniform(sc.radUboBytes);
+  };
+
+  const directRes = addScDirectPassBatch(builder, ctx, () => directUbo, onFirstDirect, [
+    ...buildScheduleSpecs('sc', s, h, bf, pageGroups),
+    ...buildDirectSpecs(s, h, bf, linearSampler),
+  ]);
+  if (!directRes.ok) return directRes;
+
+  return addScDirectPassBatch(
+    builder,
+    ctx,
+    () => radUbo,
+    () => {},
+    [
+      ...buildScheduleSpecs('sc-rad', s, h, bf, pageGroups, ctx.isRadiosityActive),
+      ...buildRadiositySpecs(ctx, bf),
+    ],
+  );
+}

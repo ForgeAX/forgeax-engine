@@ -1,19 +1,19 @@
 import type { App } from '@forgeax/engine-app';
 import { defineSystem, Update } from '@forgeax/engine-ecs';
-import type { NetRecoverySnapshot, NetSession } from '@forgeax/engine-net';
-import { isEndpointError } from '@forgeax/engine-net';
 import type { Renderer } from '@forgeax/engine-render';
 import { recordSnakeBrowserError } from './browser-diagnostics';
 import { createClient } from './client';
+import { isSnakeSyncError, type SnakeSessionSnapshot } from './shared/protocol';
+import type { SnakeClientSession } from './shared/session';
 
 type SnakeBrowserProbe = {
-  readonly recover: () => ReturnType<NetSession['recover']>;
+  readonly recover: () => ReturnType<SnakeClientSession['recover']>;
   readonly recoverRenderer: () => ReturnType<Renderer['recover']>;
   readonly rendererInspection: () => ReturnType<Renderer['inspect']>;
   readonly appLastError: () => App['lastError'];
   readonly completedFrames: () => number;
   readonly advanceRecovery: () => void;
-  readonly snapshot: () => NetRecoverySnapshot;
+  readonly snapshot: () => SnakeSessionSnapshot;
   readonly directionCommandSendCount: () => number;
   readonly dispose: () => void;
 };
@@ -65,7 +65,7 @@ async function main(): Promise<void> {
     if (browserProbeEnabled) window.__forgeaxSnake = browserProbe;
     disposeClient = browserProbe.dispose;
 
-    const systemToken1 = defineSystem({
+    const observabilitySystem = defineSystem({
       name: 'snake-client-observability',
       queries: [],
       fn: () => {
@@ -106,7 +106,7 @@ async function main(): Promise<void> {
         state.dataset.renderableCulled = String(frustumStats.culled);
       },
     });
-    client.world.addSystem(Update, systemToken1).unwrap();
+    client.world.addSystem(Update, observabilitySystem).unwrap();
 
     const appErrors: string[] = [];
     const status = document.querySelector<HTMLElement>('#round-status') ?? undefined;
@@ -118,7 +118,7 @@ async function main(): Promise<void> {
   } catch (error) {
     state.dataset.lifecycle = 'failed';
     disposeClient?.();
-    if (isEndpointError(error)) {
+    if (isSnakeSyncError(error)) {
       state.textContent = `${error.code}: ${error.hint} (${JSON.stringify(error.detail)})`;
     } else {
       state.textContent = error instanceof Error ? error.message : String(error);

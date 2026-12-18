@@ -4,7 +4,6 @@ import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desk
 import { ok } from '../errors.js';
 import {
   compileKernelRenderPipeline,
-  createDebugDrawKernelFeature,
   type KernelAssetApi,
   type KernelRenderFeature,
   KernelRenderGraphBuilder,
@@ -14,6 +13,7 @@ import {
   type SamplerId,
   type ShaderProgramId,
 } from '../index.js';
+import { createDebugDrawKernelFeature } from '../pipeline/features/debug-draw-feature.js';
 import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
 import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
@@ -764,13 +764,15 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
       },
     }).unwrap();
 
+    let capturedPassName: string | undefined;
     let capturedWhen: ((frame: unknown) => boolean) | undefined;
     let capturedPrepare: ((frame: unknown, res: unknown) => void) | undefined;
     const fakeBuilder = {
       addRasterPass(
-        _name: string,
+        name: string,
         desc: { when?: (f: unknown) => boolean; prepare?: (f: unknown, r: unknown) => void },
       ) {
+        capturedPassName = name;
         capturedWhen = desc.when;
         capturedPrepare = desc.prepare;
         return ok(undefined);
@@ -784,6 +786,8 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
       } as never,
     );
     expect(installed.ok).toBe(true);
+    expect(dbg.feature.name).toBe('kernel.debug-draw');
+    expect(capturedPassName).toBe('debug-overlay');
     expect(capturedWhen).toBeDefined();
     expect(capturedPrepare).toBeDefined();
 

@@ -280,6 +280,19 @@ describe('createMeshBuilder', () => {
     expect(invalidRange.ok).toBe(false);
     if (!invalidRange.ok)
       expect(invalidRange.error.detail).toMatchObject({ field: 'submeshes[0]' });
+
+    const typoSubmesh = { firstIndex: 3, indexCount: 3, materialSlot: 0 };
+    const unknownFirstIndex = createMeshBuilder({
+      attributes: { position: trianglePositions },
+      indices: [0, 1, 2, 0, 1, 2],
+      submeshes: [typoSubmesh],
+    }).build();
+    expect(unknownFirstIndex.ok).toBe(false);
+    if (!unknownFirstIndex.ok) {
+      expect(unknownFirstIndex.error.code).toBe('asset-invalid-value');
+      expect(unknownFirstIndex.error.detail).toMatchObject({ field: 'submeshes[0].firstIndex' });
+      expect(unknownFirstIndex.error.expected).toContain('indexOffset');
+    }
   });
 
   it('copies accumulated source data and preserves built output immutability', () => {

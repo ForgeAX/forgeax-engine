@@ -11,6 +11,8 @@ export const CATALOG_BASE_CSS = `
     font-size: 13px;
     line-height: 1.45;
   }
+  button, input, select { font-family: "DejaVu Sans", sans-serif; }
+  textarea { font-family: "DejaVu Sans Mono", monospace; }
   .bench-shell {
     padding: 14px;
     display: flex;

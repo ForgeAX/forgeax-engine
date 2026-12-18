@@ -6,7 +6,7 @@ import {
   OUTPUT_GAMUT_WGSL_BEGIN,
   OUTPUT_GAMUT_WGSL_END,
   renderOutputGamutWgsl,
-} from '../../packages/render/src/output-color-space';
+} from '../../packages/render-kernel/src/host-bridge/contracts/output-color-space';
 
 const path = resolve(import.meta.dir, '../../packages/shader/src/output-encoding.wgsl');
 const source = readFileSync(path, 'utf8');

@@ -29,7 +29,6 @@ const source = defineParticleEffectSourceV3({
       { kind: 'billboard', material: 'material-public', capacity: 64, sorting: 'view-depth' },
       { kind: 'ribbon', material: 'material-public', stripKey: 'alive-index', capacity: 32 },
       { kind: 'trail', material: 'material-public', historyLength: 8, capacity: 32 },
-      { kind: 'beam', material: 'material-public', endpointField: 'velocity', capacity: 16 },
     ],
   }],
 });
@@ -49,7 +48,6 @@ const topologyPlans = renderers
     capacity: renderer.capacity,
     ...(renderer.topology === 'ribbon' ? { stripKey: renderer.stripKey } : {}),
     ...(renderer.topology === 'trail' ? { historyLength: renderer.historyLength } : {}),
-    ...(renderer.topology === 'beam' ? { endpointField: renderer.endpointField } : {}),
   }), `${renderer.topology} resources`));
 
 const layout = requireOk(reflectVfxLayout({

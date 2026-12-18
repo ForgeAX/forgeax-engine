@@ -1,64 +1,3 @@
-/** Structured errors for `defineAnimationGraph` construction-time validation. */
-export class AnimationGraphEmptyError extends Error {
-  readonly code = 'animation-graph-empty' as const;
-  readonly expected = 'an AnimationGraph declares at least one node';
-  readonly hint =
-    'declare at least one clip/blend/add node inside defineAnimationGraph(...) and return its ref as the root';
-
-  constructor() {
-    super('AnimationGraph is empty: the builder produced zero nodes');
-    this.name = 'AnimationGraphEmptyError';
-  }
-}
-
-export class AnimationGraphNodeOutOfRangeError extends Error {
-  readonly code = 'animation-graph-node-out-of-range' as const;
-  readonly expected = 'every node reference is a valid index in [0, nodeCount)';
-  readonly hint: string;
-
-  constructor(
-    readonly detail: { readonly node: number; readonly ref: number; readonly nodeCount: number },
-  ) {
-    const { node, ref, nodeCount } = detail;
-    super(
-      `AnimationGraph node ${node} references out-of-range node ${ref} (graph has ${nodeCount} nodes)`,
-    );
-    this.name = 'AnimationGraphNodeOutOfRangeError';
-    this.hint = `node ${node} references index ${ref}, but valid indices are 0..${nodeCount - 1}; reference only node refs returned by the builder in this graph`;
-  }
-}
-
-export class AnimationGraphNodeWeightInvalidError extends Error {
-  readonly code = 'animation-graph-node-weight-invalid' as const;
-  readonly expected = 'every node static weight is a finite number >= 0';
-  readonly hint: string;
-
-  constructor(readonly detail: { readonly node: number; readonly weight: number }) {
-    const { node, weight } = detail;
-    super(`AnimationGraph node ${node} has an invalid static weight ${weight}`);
-    this.name = 'AnimationGraphNodeWeightInvalidError';
-    this.hint = `node ${node} has weight ${weight}; pass a finite non-negative static weight (Add layers may sum above 1, but a single node weight must be >= 0)`;
-  }
-}
-
-export class AnimationGraphCycleError extends Error {
-  readonly code = 'animation-graph-cycle' as const;
-  readonly expected = 'the AnimationGraph is a DAG (no node reaches itself)';
-  readonly hint: string;
-
-  constructor(readonly detail: { readonly node: number }) {
-    super(`AnimationGraph contains a cycle reachable from node ${detail.node}`);
-    this.name = 'AnimationGraphCycleError';
-    this.hint = `node ${detail.node} participates in a cycle; a graph must be acyclic -- remove the self/back reference so no node transitively references itself`;
-  }
-}
-
-export type AnimationGraphError =
-  | AnimationGraphEmptyError
-  | AnimationGraphNodeOutOfRangeError
-  | AnimationGraphNodeWeightInvalidError
-  | AnimationGraphCycleError;
-
 /** Structured error when `clips`/`times`/`weights`/`speeds` lengths disagree on an AnimationPlayer. */
 export class AnimationPlayerSlotLengthMismatchError extends Error {
   readonly code = 'animation-player-slot-length-mismatch' as const;
@@ -83,22 +22,8 @@ export class AnimationPlayerSlotLengthMismatchError extends Error {
   }
 }
 
-interface PropertyBindingDetail {
-  readonly player: number;
-  readonly target: string;
-  readonly name: string;
-  readonly entity?: number;
-  readonly field?: string;
-  readonly cause?: string;
-}
-
 interface AnimationErrorDetails {
   readonly 'animation-retarget-clip-invalid': { readonly reason: string };
-  readonly 'animation-property-binding-invalid': PropertyBindingDetail;
-  readonly 'animation-property-binding-conflict': PropertyBindingDetail;
-  readonly 'animation-property-binding-missing': PropertyBindingDetail;
-  readonly 'animation-property-target-stale': PropertyBindingDetail;
-  readonly 'animation-property-sampler-invalid': PropertyBindingDetail;
   readonly 'animation-skeleton-invalid': {
     readonly reason: string;
     readonly entity?: number;
@@ -118,7 +43,6 @@ interface AnimationErrorDetails {
     readonly maxAngle?: number;
   };
   readonly 'animation-solver-write-failed': { readonly entity: number; readonly cause: string };
-  readonly 'animation-states-invalid': { readonly reason: string };
   readonly 'animation-rig-invalid': {
     readonly reason: string;
     readonly entity?: number;
@@ -161,7 +85,7 @@ interface AnimationBlendErrorDetails {
   };
   readonly 'animation-player-mask-length-mismatch': {
     readonly entity: number;
-    readonly field: 'masks' | 'nodeMasks';
+    readonly field: 'masks';
     readonly expectedLength: number;
     readonly actualLength: number;
   };

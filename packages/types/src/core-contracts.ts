@@ -112,6 +112,14 @@ export interface ClothPhysics extends DeformableCommonPhysics {
    * ways with softer diagonal (shear) springs: stiffer in its own plane, and it comes to rest.
    */
   readonly tensionOnly?: boolean;
+  /** Surface collider faces both ways. Default keeps the solver's one-sided flags. */
+  readonly oriented?: boolean;
+  /** Radius of the per-particle surface ball. Default stays the backend's 0.05. */
+  readonly surfaceRadius?: number;
+  /** Contact skin on the surface collider. */
+  readonly contactSkin?: number;
+  /** Extra PGS iterations for this soft body. */
+  readonly additionalIterations?: number;
 }
 
 /** Constitutive physics properties authored on a tetrahedral flesh asset. */
@@ -146,7 +154,19 @@ export interface ClothAsset extends DeformableTopologyAnnotations {
   readonly meshSignature: string;
   readonly rest: readonly number[];
   readonly triangles: readonly number[];
+  /** Structural edges (pairs). Omit to let the solver derive them from triangles. */
+  readonly edges?: readonly number[];
+  /** Bend edges (pairs). Omit to derive skip-one edges from the triangles. */
+  readonly bendEdges?: readonly number[];
   readonly bindings: readonly number[];
+  /**
+   * Number of control-triangle influences per display vertex (1..5, UE `ClothNumInfluencesPerVertex`).
+   * Omit (or 1) for single-influence bindings (10 floats per vertex).
+   * When > 1, `bindings` stores `influencesPerVertex` packed 10-float entries per vertex weighted by `bindingWeights`.
+   */
+  readonly influencesPerVertex?: number;
+  /** Normalized per-influence weights (length = bindings.length / 10); present when `influencesPerVertex > 1`. */
+  readonly bindingWeights?: readonly number[];
   readonly physics?: ClothPhysics;
 }
 

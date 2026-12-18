@@ -10,6 +10,7 @@ function createMockCAbiHost() {
     abiVersion: FORGEAX_NATIVE_ABI_VERSION,
     abiHash: FORGEAX_NATIVE_ABI_HASH,
     runtimeVersion: () => 'forgeax-native-runtime/test',
+    nagaCallJson: () => '{}',
     runtimeFeaturesJson: () => '{"render":true,"ui":true,"canvas2d":true}',
     kernelCreate: (maxInFlight, winJson) => {
       calls.push({ name: 'kernelCreate', args: [maxInFlight, winJson] });

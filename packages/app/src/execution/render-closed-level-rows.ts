@@ -1,13 +1,13 @@
 import type { RenderPublicationIdentity } from '@forgeax/engine-render';
+import type { RenderPublication } from '@forgeax/engine-runtime';
 import {
   type ClosedLevelAssetHold,
   type ClosedLevelAssetPublication,
   collectPublicationDependencies,
   decodeClosedLevelRows,
-  type RenderPublication,
   type RenderPublicationRows,
   sameClosedLevelRows,
-} from '@forgeax/engine-render/internal';
+} from '@forgeax/engine-runtime/internal/publication';
 import {
   CLOSED_LEVEL_ROWS_PER_CHUNK,
   type ClosedLevelRowIdentity,

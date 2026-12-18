@@ -1,12 +1,12 @@
 #![recursion_limit = "256"]
 #![cfg(not(target_arch = "wasm32"))]
-//! `forgeax-rhi-tape-replayer` — Pure-Rust `.rhitape` v7 native `wgpu` replay,
+//! `forgeax-rhi-tape-replayer` — Pure-Rust `.rhitape` native `wgpu` replay,
 //! buffer/texture/depth subresource readback, and hardware timestamp-query pass timing engine.
 
+pub mod decode;
 pub mod descriptors;
 pub mod execute;
 pub mod readback;
-pub mod v7_decode;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,9 +15,9 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::decode::{decode_tape, ReplayError};
 use crate::execute::{ReplayExecutor, TimedRunOptions};
 use crate::readback::{read_table_items, ReadItemMeta, ReadItemRequest};
-use crate::v7_decode::{decode_v7_tape, ReplayError};
 
 struct SessionEntry {
     executor: ReplayExecutor,
@@ -167,7 +167,7 @@ fn device_type_name(dt: wgpu::DeviceType) -> &'static str {
 /// required features (including `EXPERIMENTAL_RAY_QUERY` + `TIMESTAMP_QUERY` when available),
 /// validates bootstrap creation/seeding, and registers an active replay session handle (`> 0`).
 pub fn open_session(tape_bytes: &[u8]) -> Result<u64, ReplayError> {
-    let decoded = decode_v7_tape(tape_bytes)?;
+    let decoded = decode_tape(tape_bytes)?;
     let mut executor = ReplayExecutor::open(decoded)?;
     executor.reset_and_prepare()?;
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
@@ -389,17 +389,16 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_invalid_and_unsupported_versions() {
-        let err_short = decode_v7_tape(b"SHORT").expect_err("short bytes must fail");
+    fn decode_rejects_invalid_tapes() {
+        let err_short = decode_tape(b"SHORT").expect_err("short bytes must fail");
         assert_eq!(err_short.code, "tape-invalid");
 
-        let mut bad_ver = Vec::from(&b"RHITAPE\0"[..]);
-        bad_ver.extend_from_slice(&6u32.to_le_bytes());
-        bad_ver.extend_from_slice(&0u32.to_le_bytes());
-        bad_ver.extend_from_slice(&2u32.to_le_bytes());
-        bad_ver.extend_from_slice(b"{}");
-        let err_ver = decode_v7_tape(&bad_ver).expect_err("v6 must fail");
-        assert_eq!(err_ver.code, "tape-version-unsupported");
+        let mut bad_magic = Vec::from(&b"BADMAGC"[..]);
+        bad_magic.extend_from_slice(&2u32.to_le_bytes());
+        bad_magic.extend_from_slice(&0u32.to_le_bytes());
+        bad_magic.extend_from_slice(b"{}");
+        let err_magic = decode_tape(&bad_magic).expect_err("bad magic must fail");
+        assert_eq!(err_magic.code, "tape-invalid");
     }
 
     #[test]
@@ -586,14 +585,14 @@ mod tests {
         }
         queue.submit([enc.finish()]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        recorder.on_frame_end();
+        recorder.on_frame_end(&device, &queue);
 
         let tape_bytes = recorder
             .take_capture(cap_id)
             .expect("capture completed")
             .expect("capture ok");
 
-        let decoded = decode_v7_tape(&tape_bytes).expect("decode v7");
+        let decoded = decode_tape(&tape_bytes).expect("decode tape");
         assert_eq!(decoded.works.len(), 2);
 
         // Locate handle IDs from bootstrap entries by label.
@@ -848,14 +847,14 @@ mod tests {
         }
         queue.submit([enc.finish()]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        recorder.on_frame_end();
+        recorder.on_frame_end(&device, &queue);
 
         let tape_bytes = recorder
             .take_capture(cap_id)
             .expect("rt capture completed")
             .expect("rt capture ok");
 
-        let decoded = decode_v7_tape(&tape_bytes).expect("decode rt tape");
+        let decoded = decode_tape(&tape_bytes).expect("decode rt tape");
         assert!(decoded.uses_acceleration_structures);
         let out_id = decoded
             .bootstrap

@@ -1,3 +1,4 @@
+import { packStandardViewTailUniforms } from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { reinterleaveStandardMeshStreams } from '../desktop/core.js';
 import {
@@ -35,7 +36,6 @@ import {
   VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET,
 } from '../index.js';
 import { KernelViewUniform } from '../pipeline/shared-shaders.js';
-import { packStandardViewTailUniforms } from '../pipeline/standard-renderer-helpers.js';
 
 describe('Wave E Step 0 & Stream E1 contracts', () => {
   it('verifies Contract A 26+4 texture slots, standardReusesOcclusionFromMR, Tier-0/Tier-1 resolution, and 48B UV tail', () => {

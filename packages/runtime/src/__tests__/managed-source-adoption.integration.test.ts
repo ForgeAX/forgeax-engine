@@ -1,4 +1,4 @@
-import { animationClipContribution, animationGraphContribution } from '@forgeax/engine-animation';
+import { animationClipContribution } from '@forgeax/engine-animation';
 import {
   AssetRegistry,
   createCatalogSource,
@@ -116,11 +116,11 @@ function setup(
   return { registry, publication, rows };
 }
 
-it('decodes, flattens and binds a source material through the native publication path', async () => {
+it('decodes and binds a source material through the native publication path', async () => {
   const { registry } = setup(
     [
       {
-        guid: A,
+        guid: B,
         kind: 'material',
         refs: [],
         payload: {
@@ -130,14 +130,8 @@ it('decodes, flattens and binds a source material through the native publication
             { name: 'roughness', type: 'f32' },
             { name: 'metallic', type: 'f32' },
           ],
-          values: { roughness: 1, metallic: 0.5 },
+          values: { roughness: 0.2, metallic: 0.5 },
         },
-      },
-      {
-        guid: B,
-        kind: 'material',
-        refs: [A],
-        payload: { kind: 'material', parent: 0, values: { roughness: 0.2 } },
       },
       {
         guid: C,
@@ -160,7 +154,6 @@ it('decodes, flattens and binds a source material through the native publication
     expect(registry.read(material).unwrap()).toMatchObject({
       values: { roughness: 0.2, metallic: 0.5 },
     });
-    expect(registry.read(material).unwrap().parent).toBeUndefined();
     const fixed = registry.snapshot(scene).unwrap();
     expect(fixed.read<MaterialAsset>(material).unwrap().values?.roughness).toBe(0.2);
     registry.update(material, { values: { roughness: 0.6 } }).unwrap();
@@ -178,7 +171,7 @@ it('decodes, flattens and binds a source material through the native publication
   }
 });
 
-it('links decoded graph clips and retains outer publication dependencies in the same fixed closure', async () => {
+it('loads a decoded animation clip and rejects unselected kinds without replacing live assets', async () => {
   const { registry } = setup(
     [
       {
@@ -188,36 +181,15 @@ it('links decoded graph clips and retains outer publication dependencies in the 
         payload: { kind: 'animation-clip', channels: [], duration: 1 },
       },
       { guid: B, kind: 'sampler', refs: [], payload: { kind: 'sampler' } },
-      {
-        guid: C,
-        kind: 'animation-graph',
-        refs: [A, B],
-        payload: {
-          kind: 'animation-graph',
-          root: 0,
-          nodes: [{ type: 'clip', clip: 0, weight: 1 }],
-        },
-      },
     ],
-    [
-      animationClipContribution,
-      animationGraphContribution,
-      samplerContribution,
-    ] as readonly AssetDecoderContributionRef[],
+    [animationClipContribution] as readonly AssetDecoderContributionRef[],
   );
   try {
-    const graph = (await registry.load(C, 'animation-graph')).unwrap();
     const clip = (await registry.load(A, 'animation-clip')).unwrap();
-    const sampler = (await registry.load(B, 'sampler')).unwrap();
-    expect(registry.read(graph).unwrap().nodes[0]).toMatchObject({ clip });
-    const fixed = registry.snapshot(graph).unwrap();
-    expect(fixed.read(sampler).unwrap()).toMatchObject({ kind: 'sampler' });
-    const revision = runtimeAssets(registry).version(graph).unwrap();
-    registry.update(clip, { duration: 2 }).unwrap();
-    expect(runtimeAssets(registry).version(graph).unwrap()).toBe(revision);
-    expect(fixed.read<AnimationClip>(clip).unwrap().duration).toBe(1);
-    expect(fixed.matchesCurrent()).toBe(false);
-    fixed.dispose();
+    expect((registry.read(clip).unwrap() as AnimationClip).duration).toBe(1);
+    const missing = await registry.load(B, 'sampler');
+    expect(missing.ok).toBe(false);
+    expect((registry.read(clip).unwrap() as AnimationClip).duration).toBe(1);
   } finally {
     registry.dispose();
   }

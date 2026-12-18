@@ -14,7 +14,7 @@ import {
   type RenderFeature,
   type Renderer,
 } from '@forgeax/engine-render';
-import { GlyphText, Tilemap } from '@forgeax/engine-render/authoring';
+import { GlyphText } from '@forgeax/engine-render/authoring';
 import { VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-assets-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { ok, type FontAsset, type TextureAsset } from '@forgeax/engine-types';
@@ -193,30 +193,6 @@ const entry: ExecutionBootstrapEntry = (data) => {
             update = () => {
               world.set(label, GlyphText, { text: 'AAA', color: [0, 1, 0, 1] }).unwrap();
             };
-          } else if (mode === 'tile-layer' || mode === 'tile-cell') {
-            const texture=assets.create(atlas).unwrap();
-            const tileset=assets
-              .create({
-                kind: 'tileset',
-                atlases: [texture],
-                tileWidth: 8,
-                tileHeight: 8,
-                columns: 1,
-                rows: 1,
-                regions: [{ x: 0, y: 0, width: 8, height: 8 }],
-                tiles: [{ regionIndex: 0 }],
-              })
-              .unwrap();
-            const map = world
-              .spawn(
-                { component: Transform, data: { pos: [-1, -1, 0] } },
-                {
-                  component: Tilemap,
-                  data: { cols: 2, rows: 2, tileSize: [1, 1], chunkSize: 2, tileset, tiles: [1,0,0,0], sortScope: mode === 'tile-cell' ? 1 : 0 },
-                },
-              )
-              .unwrap();
-            update = () => {world.set(map,Tilemap,{tiles:[0,1,1,1]}).unwrap();};
           } else if (mode === 'environment') {
             world.set(cameraEntity, Camera, { tonemap: 1 }).unwrap();
             const hdr = new Uint16Array(8 * 4 * 4);

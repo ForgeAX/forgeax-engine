@@ -15,6 +15,7 @@ export function inspectPhysicsCapabilities(world: PhysicsWorld | undefined) {
     debugDraw: typeof world?.writeDebugLines === 'function',
     softBody: typeof world?.createTrimeshSoftBody === 'function',
     deformable: typeof world?.hasDeformable === 'function',
+    staticResidency: typeof world?.beginStaticResidency === 'function',
   };
 }
 

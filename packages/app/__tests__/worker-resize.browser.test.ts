@@ -38,21 +38,18 @@ function waitForFrameCompletion(
     let off = (): void => undefined;
     const timeout = window.setTimeout(() => {
       off();
-      reject(new Error(`worker did not report barrel frame ${frameId}`));
+      reject(new Error(`worker did not report display mapping frame ${frameId}`));
     }, 10_000);
     off = session.listen((message) => {
       if (message.kind !== 'frame-complete' || message.frameId !== frameId) return;
       window.clearTimeout(timeout);
       off();
       try {
-        expect(message.barrelDistortion).toMatchObject({
+        expect(message.displayMapping).toMatchObject({
           width: expectedWidth,
           height: expectedHeight,
-          centerX: 0.5,
-          centerY: 0.5,
         });
-        expect(message.barrelDistortion?.strength).toBeCloseTo(0.2, 6);
-        expect(message.barrelDistortion?.camera).toBeDefined();
+        expect(message.displayMapping?.camera).toBeDefined();
         resolve(message);
       } catch (error) {
         reject(error);
@@ -211,8 +208,8 @@ describe('Engine Worker canvas resize', () => {
       sendFrame(1);
       await waitForAspect(channel.port1, 320 / 180);
       const firstReceipt = await firstCompletion;
-      expect(firstReceipt.barrelDistortion?.width).toBe(firstSize.width);
-      expect(firstReceipt.barrelDistortion?.height).toBe(firstSize.height);
+      expect(firstReceipt.displayMapping?.width).toBe(firstSize.width);
+      expect(firstReceipt.displayMapping?.height).toBe(firstSize.height);
 
       canvas.style.width = '400px';
       canvas.style.height = '200px';
@@ -226,9 +223,9 @@ describe('Engine Worker canvas resize', () => {
       sendFrame(2);
       await waitForAspect(channel.port1, 2);
       const resizedReceipt = await resizedCompletion;
-      expect(resizedReceipt.barrelDistortion?.width).toBe(resizedSize.width);
-      expect(resizedReceipt.barrelDistortion?.height).toBe(resizedSize.height);
-      expect(resizedReceipt.barrelDistortion?.camera).toBeDefined();
+      expect(resizedReceipt.displayMapping?.width).toBe(resizedSize.width);
+      expect(resizedReceipt.displayMapping?.height).toBe(resizedSize.height);
+      expect(resizedReceipt.displayMapping?.camera).toBeDefined();
 
       // Keep the same Worker realm alive while the host alternates its CSS
       // size. Each completion is a real submitted frame, so this observes
@@ -246,8 +243,8 @@ describe('Engine Worker canvas resize', () => {
       sendFrame(3);
       await waitForAspect(channel.port1, 320 / 180);
       const restoredReceipt = await restoredCompletion;
-      expect(restoredReceipt.barrelDistortion?.width).toBe(restoredSize.width);
-      expect(restoredReceipt.barrelDistortion?.height).toBe(restoredSize.height);
+      expect(restoredReceipt.displayMapping?.width).toBe(restoredSize.width);
+      expect(restoredReceipt.displayMapping?.height).toBe(restoredSize.height);
 
       canvas.style.width = '400px';
       canvas.style.height = '200px';
@@ -261,8 +258,8 @@ describe('Engine Worker canvas resize', () => {
       sendFrame(4);
       await waitForAspect(channel.port1, 2);
       const secondResizeReceipt = await secondResizeCompletion;
-      expect(secondResizeReceipt.barrelDistortion?.width).toBe(secondResizeSize.width);
-      expect(secondResizeReceipt.barrelDistortion?.height).toBe(secondResizeSize.height);
+      expect(secondResizeReceipt.displayMapping?.width).toBe(secondResizeSize.width);
+      expect(secondResizeReceipt.displayMapping?.height).toBe(secondResizeSize.height);
 
       let lateCompletionCount = 0;
       const offLateCompletion = session.listen((message) => {

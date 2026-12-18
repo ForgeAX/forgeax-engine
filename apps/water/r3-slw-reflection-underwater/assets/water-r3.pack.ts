@@ -1,4 +1,3 @@
-import { EngineContent } from '@forgeax/engine/content';
 import {
   createBoxGeometry,
   createSphereGeometry,
@@ -6,19 +5,25 @@ import {
   meshFromInterleaved,
 } from '@forgeax/engine/geometry';
 import { AssetGuid, definePack } from '@forgeax/engine/pack/source';
+import { Materials } from '@forgeax/engine/render';
 import { buildTerrainAssets } from '@forgeax/engine/terrain/cook';
 import {
   type MaterialAsset,
   type MaterialRootAsset,
+  type MaterialStaticSwitches,
+  type MaterialValue,
   ok,
   standardSurfaceParameters,
   type WaterBodySource,
 } from '@forgeax/engine/types';
 import {
+  buildWaterMaterialFamily,
   buildWaterPackOutputs,
   cookWaterAsset,
+  type WaterMaterialFamilyKey,
   waterMaterialFamilySlots,
 } from '@forgeax/engine/water';
+import { WATER_CONTENT_PACKAGE_IDS, WaterContent } from '@forgeax/engine/water/content';
 import { presentationGuid } from '../../presentation-identity';
 import { terrainPresentation } from '../../terrain-presentation';
 import {
@@ -78,7 +83,56 @@ export default definePack({
   name: 'Water R3 Reflection Basin',
   build: async ({ packageId, readByGuid }) => {
     const guid = (key: string) => AssetGuid.format(AssetGuid.derive(packageId, key));
-    const family = { guids: EngineContent.water.materials };
+    const family = { guids: WaterContent.materials };
+    const stockWaterFamily = buildWaterMaterialFamily(
+      WATER_CONTENT_PACKAGE_IDS.water,
+      'material/water',
+      {
+        waterNormalTexture: {
+          texture: WaterContent.textures.normal,
+          sampler: WaterContent.sampler,
+        },
+        waterFlowTexture: {
+          texture: WaterContent.textures['river-diffuse'],
+          sampler: WaterContent.sampler,
+        },
+        waterFlowNormalTexture: {
+          texture: WaterContent.textures['river-normal'],
+          sampler: WaterContent.sampler,
+        },
+        waterFoamTexture: {
+          texture: WaterContent.textures.foam,
+          sampler: WaterContent.sampler,
+        },
+        waterFoamNormalTexture: {
+          texture: WaterContent.textures['foam-normal'],
+          sampler: WaterContent.sampler,
+        },
+        waterNoiseTexture: {
+          texture: WaterContent.textures.noise,
+          sampler: WaterContent.sampler,
+        },
+        waterVolumeNoiseTexture: {
+          texture: WaterContent.textures['volume-noise'],
+          sampler: WaterContent.sampler,
+        },
+      },
+    );
+    const deriveStockWater = (
+      key: WaterMaterialFamilyKey,
+      values?: Readonly<Record<string, MaterialValue>>,
+      staticSwitches?: MaterialStaticSwitches,
+    ): MaterialAsset => {
+      const base = stockWaterFamily.outputs[`material/water/${key}`];
+      if (base === undefined) throw new Error(`Missing stock water material ${key}`);
+      return {
+        ...base,
+        ...(staticSwitches === undefined
+          ? {}
+          : { staticSwitches: { ...base.staticSwitches, ...staticSwitches } }),
+        ...(values === undefined ? {} : { values: { ...base.values, ...values } }),
+      };
+    };
     const waves = cookWaterAsset({
       kind: 'water-wave-set',
       waveSource: {
@@ -311,17 +365,13 @@ export default definePack({
     const independent = Object.fromEntries(
       (['lake', 'river', 'ocean', 'custom'] as const).map((type) => [
         `material/independent/${type}`,
-        { kind: 'material', parent: family.guids[type], values: {} } satisfies MaterialAsset,
+        deriveStockWater(type),
       ]),
     );
     const clear = Object.fromEntries(
       CLEAR_WATER_MATERIAL_KEYS.map((key) => [
         `material/clear/${key}`,
-        {
-          kind: 'material',
-          parent: family.guids[key],
-          values: CLEAR_WATER_VALUES,
-        } satisfies MaterialAsset,
+        deriveStockWater(key, CLEAR_WATER_VALUES),
       ]),
     );
     return ok({
@@ -408,12 +458,16 @@ export default definePack({
       'mesh/sphere': createSphereGeometry(1, 36, 24).unwrap(),
       'mesh/ring': createTorusGeometry(1, 0.16, 16, 64).unwrap(),
       'material/ground': standard([0.58, 0.66, 0.62, 1], 0.92),
-      'material/stone': {
-        kind: 'material',
-        parent: presentationGuid('material/rock'),
-        values: { baseColor: [0.3, 0.38, 0.36, 1] },
-      },
-      'material/pier': { kind: 'material', parent: presentationGuid('material/wood'), values: {} },
+      'material/stone': Materials.standard({
+        baseColor: [0.3, 0.38, 0.36, 1],
+        roughness: 0.92,
+        baseColorTexture: presentationGuid('texture/rock'),
+      }),
+      'material/pier': Materials.standard({
+        baseColor: [0.45, 0.26, 0.12, 1],
+        roughness: 0.78,
+        baseColorTexture: presentationGuid('texture/wood'),
+      }),
       'material/red': standard([0.8, 0.045, 0.035, 1], 0.28),
       'material/yellow': standard([0.95, 0.62, 0.035, 1], 0.3),
       'material/teal': standard([0.025, 0.55, 0.48, 1], 0.25),
@@ -443,24 +497,16 @@ export default definePack({
           },
         ],
       },
-      'material/custom-baked': {
-        kind: 'material',
-        parent: family.guids.custom,
-        staticSwitches: {
-          waterBakedSimulation: true,
-          waterFixedHeight: false,
-          waterFixedDepth: false,
-        },
-      },
-      'material/custom-baked-underwater': {
-        kind: 'material',
-        parent: family.guids['custom-underwater'],
-        staticSwitches: {
-          waterBakedSimulation: true,
-          waterFixedHeight: false,
-          waterFixedDepth: false,
-        },
-      },
+      'material/custom-baked': deriveStockWater('custom', undefined, {
+        waterBakedSimulation: true,
+        waterFixedHeight: false,
+        waterFixedDepth: false,
+      }),
+      'material/custom-baked-underwater': deriveStockWater('custom-underwater', undefined, {
+        waterBakedSimulation: true,
+        waterFixedHeight: false,
+        waterFixedDepth: false,
+      }),
     });
   },
 });

@@ -1,7 +1,11 @@
-import { PhysicsWorldResource } from '@forgeax/engine/physics';
+import {
+  Collider,
+  type PhysicsWorld,
+  PhysicsWorldResource,
+  RigidBody,
+} from '@forgeax/engine/physics';
 import { createWorldContext, World } from '@forgeax/engine/ecs';
 import { definePackageId } from '@forgeax/engine/pack/source';
-import { Collider, type PhysicsWorld, RigidBody } from '@forgeax/engine/physics';
 import physics3d from '@forgeax/engine/physics-rapier3d';
 import {
   scenePlugin,
@@ -10,8 +14,9 @@ import {
   WaterPontoonSet,
   WaterShallowCollider,
 } from '@forgeax/engine/scene';
-import { buildWaterPackOutputs, WaterOceanPatch, WaterSystem } from '@forgeax/engine/water';
+import { buildWaterPackOutputs, WaterSystem } from '@forgeax/engine/water';
 import { expect, it, vi } from 'vitest';
+import { oceanFoamRecipe } from '../../assets/ocean-foam';
 import {
   ironBallPhysics,
   ironBallSubmerged,
@@ -51,80 +56,58 @@ it('spawns an ordinary native iron ball without buoyancy or contact probes', () 
 it('releases water collision participation without retiring an already enqueued wave impulse', () => {
   const world = new World();
   const entity = world.spawn(...ironBallPhysics(100, 0.6)).unwrap();
-  const ocean = WaterOceanPatch.create({
-    guid: '019a0000-0000-7000-8000-000000000400',
-    contentVersion: 'iron-ball-entry',
-    asset: {
-      kind: 'water-simulation-recipe',
-      system: 'water-advanced',
-      configurationVersion: 1,
-      enabledFeatures: ['oceanPatch'],
-      materialGuids: [],
-      textureGuids: [],
-      oceanPatchConfig: {
-        algorithm: 'mode-projected-gravity/1',
-        fftResolution: 32,
-        domainLengthM: 16,
-        centerXZ: [0, 0],
-        baseHeightM: 0,
-        referenceDepthM: 4,
-        gravityMPerSec2: 9.81,
-        sourceSlabBoundariesM: [-4, -3, -2, -1, 0],
-        collisions: {
-          kind: 'simple',
-          collisionGroups: 0xffffffff,
-          maxElements: 10,
-          fieldStepM: 0.1,
-          maximumFieldSamplesPerColumn: 128,
-        },
-        maximumIntervalSeconds: 0.2,
-        boundary: { kind: 'periodic' },
-        foam: { slopeThreshold: 0.1, emissionPerSecond: 1, decayPerSecond: 0.1 },
-        normalRtFormat: 'rgba32float',
-        gridMesh: null,
+  const water = new WaterSystem(() => undefined);
+  const instanceId = 'iron-ball-entry-fluid';
+  water.fluid
+    .reconcile([
+      {
+        instanceId,
+        recipeGuid: '019a0000-0000-7000-8000-000000000400',
+        recipeVersion: 'iron-ball-entry',
+        bodyGuid: '019a0000-0000-7000-8000-000000000401',
+        recipe: oceanFoamRecipe(),
+        bodyGeneration: 1,
+        resetRevision: 0,
+        centerM: [0, 0, 0],
+        enabled: true,
       },
-    },
-  }).unwrap();
-  const native = {};
-  ocean.update(1 / 60).unwrap();
-  ocean.bindNativeSourceTime(native, 1, 60).unwrap();
-  const bootstrap = ocean.frame();
-  if (!bootstrap) throw new Error('Expected native bootstrap frame');
-  ocean.submitted(bootstrap).unwrap();
-  ocean.allocated(1, 0);
-  const sourceReceiver = { entity, generation: 1 };
-  const sequence = ocean
-    .enqueueWaveImpulse({
-      positionXZ: [0, 0],
-      radiusM: 0.6,
-      velocityImpulseMps: 2,
-      timeSeconds: 1,
-      sourceReceiver,
+    ])
+    .unwrap();
+  const sequence = water.fluid
+    .enqueueImpulse(instanceId, {
+      kind: 'splash',
+      positionM: [1.5, 0, -0.75],
+      radiusM: 0.72,
+      heightDeltaM: -0.45,
+      foamStrength: 0.9,
+      lifetimeSeconds: 1.2,
+      startOffsetSeconds: 0,
+      strengthOverLifePower: 1.5,
     })
     .unwrap();
-  const held = ocean.frame();
-  if (!held) throw new Error('Expected native impulse frame');
+  expect(sequence).toBe(1);
+  expect(water.fluid.inspect()[instanceId]?.queuedImpulses).toBe(1);
+
   releaseIronBallWaterCollider(world, entity).unwrap();
+
   expect(world.hasComponent(entity, WaterShallowCollider)).toBe(false);
   expect(world.hasComponent(entity, Collider)).toBe(true);
   expect(world.hasComponent(entity, RigidBody)).toBe(true);
-  expect(ocean.inspect().pendingWaveImpulses).toBe(1);
-  ocean.discarded(held);
-  const retry = ocean.frame();
-  if (!retry) throw new Error('Expected retained impulse retry');
-  expect(retry.waveImpulses).toHaveLength(1);
-  expect(retry.waveImpulses?.[0]).toMatchObject({ sequence, sourceReceiver });
-  ocean.submitted(retry).unwrap();
-  expect(ocean.inspect().pendingWaveImpulses).toBe(0);
-  ocean.update(1 / 60).unwrap();
-  ocean.bindNativeSourceTime(native, 61 / 60, 61).unwrap();
-  const next = ocean.frame();
-  if (!next) throw new Error('Expected continuing native wave frame');
-  expect(next.reset).toBe(false);
-  expect(next.generation).toBe(retry.generation);
-  expect(next.timeSeconds).toBeGreaterThan(retry.timeSeconds);
-  ocean.submitted(next).unwrap();
-  ocean.retire();
+  expect(water.fluid.inspect()[instanceId]?.queuedImpulses).toBe(1);
+  expect(water.fluid.takePendingImpulses(instanceId)).toEqual([
+    {
+      kind: 'splash',
+      positionM: [1.5, 0, -0.75],
+      radiusM: 0.72,
+      heightDeltaM: -0.45,
+      foamStrength: 0.9,
+      lifetimeSeconds: 1.2,
+      startOffsetSeconds: 0,
+      strengthOverLifePower: 1.5,
+      sequence: 1,
+    },
+  ]);
+  expect(water.fluid.inspect()[instanceId]?.queuedImpulses).toBe(0);
 });
 
 it('observes native entry without buoyancy and stops water queries after capture while physics continues', async () => {

@@ -1,4 +1,21 @@
 import { SCENE_VELOCITY_WRITER_WGSL } from '@forgeax/engine-shader';
+import type {
+  KernelStandardLightInput,
+  KernelStandardPipelineFrame,
+  KernelUniformFallbackDraw,
+} from '@forgeax/engine-shader/kernel-srp';
+import {
+  addOpaqueScenePass,
+  addTransparentScenePass,
+  buildForwardDepthPrepassCustomWgsl,
+  FALLBACK_SCENE_UBO_FLOATS,
+  packFallbackSceneUniform,
+  WGSL_FORWARD_DEPTH_POSITION_ONLY,
+  WGSL_FORWARD_DEPTH_PREPASS_MASKED,
+  WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED,
+  WGSL_FORWARD_SCREEN_SHADOW_RECEIVER,
+  WGSL_FORWARD_SHADOW_PROJECTION,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import type {
@@ -30,19 +47,9 @@ import {
   KernelClusterLightingBuilder,
 } from '../pipeline/cluster-lighting.js';
 import { createDepthPyramidKernelFeature } from '../pipeline/features/depth-pyramid-feature.js';
-import { createEditorAssistanceKernelFeature } from '../pipeline/features/editor-assistance-feature.js';
 import { createFroxelVolumetricFogFeature } from '../pipeline/features/froxel-volumetric-fog-feature.js';
 import { createGtaoKernelFeature } from '../pipeline/features/gtao-feature.js';
 import { createLightShaftsKernelFeature } from '../pipeline/features/light-shafts-feature.js';
-import { createOutlineKernelFeature } from '../pipeline/features/outline-feature.js';
-import {
-  buildForwardDepthPrepassCustomWgsl,
-  WGSL_FORWARD_DEPTH_POSITION_ONLY,
-  WGSL_FORWARD_DEPTH_PREPASS_MASKED,
-  WGSL_FORWARD_DEPTH_PREPASS_MASKED_SKINNED,
-  WGSL_FORWARD_SCREEN_SHADOW_RECEIVER,
-  WGSL_FORWARD_SHADOW_PROJECTION,
-} from '../pipeline/forward-screen-shadow.js';
 import {
   buildKernel4BglCustomSurfaceWgsl,
   WGSL_KERNEL_4BGL_PBR,
@@ -72,18 +79,8 @@ import {
   WGSL_KERNEL_SHADOW_MASKED_SKINNED,
   WGSL_KERNEL_SHADOW_SKINNED,
 } from '../pipeline/shared-shaders.js';
-import {
-  FALLBACK_SCENE_UBO_FLOATS,
-  packFallbackSceneUniform,
-} from '../pipeline/standard-fallback-uniforms.js';
-import { addOpaqueScenePass, addTransparentScenePass } from '../pipeline/standard-graph-passes.js';
 import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
 import { createStandardResources } from '../pipeline/standard-renderer-resources.js';
-import type {
-  KernelStandardLightInput,
-  KernelStandardPipelineFrame,
-  KernelUniformFallbackDraw,
-} from '../pipeline/types.js';
 
 const GPU_BUF_STORAGE = 0x80;
 const IDENT_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
@@ -476,20 +473,12 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
   it('CAP-P0-8: lazily registers MSAA depth shaders and never compiles texture_depth_multisampled_2d when !supportsScene4Bgl', () => {
     const rec = createRecordingAssets({ rejectMsaaDepthShader: true });
 
-    // All 5 features must construct cleanly without compiling any `texture_depth_multisampled_2d` shader.
+    // All 3 features must construct cleanly without compiling any `texture_depth_multisampled_2d` shader.
     const gtao = createGtaoKernelFeature(rec.assets, { supportsMsaaDepth: false }).unwrap();
     const pyramid = createDepthPyramidKernelFeature(rec.assets, {
       supportsMsaaDepth: false,
     }).unwrap();
     const shafts = createLightShaftsKernelFeature(rec.assets, {
-      supportsMsaaDepth: false,
-      enabled: true,
-    }).unwrap();
-    const outline = createOutlineKernelFeature(rec.assets, {
-      supportsMsaaDepth: false,
-      enabled: true,
-    }).unwrap();
-    const editor = createEditorAssistanceKernelFeature(rec.assets, {
       supportsMsaaDepth: false,
       enabled: true,
     }).unwrap();
@@ -499,8 +488,6 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
     const lazyGtao = createGtaoKernelFeature(lazyRec.assets).unwrap();
     const lazyPyramid = createDepthPyramidKernelFeature(lazyRec.assets).unwrap();
     const lazyShafts = createLightShaftsKernelFeature(lazyRec.assets).unwrap();
-    const lazyOutline = createOutlineKernelFeature(lazyRec.assets).unwrap();
-    const lazyEditor = createEditorAssistanceKernelFeature(lazyRec.assets).unwrap();
 
     try {
       expect(rec.shaders.some((s) => s.desc.code.includes('texture_depth_multisampled_2d'))).toBe(
@@ -512,12 +499,6 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
 
       // Install and record a 4x MSAA frame with `supportsScene4Bgl: false` (WebGL2) — still 0 MSAA depth shaders!
       shafts.setParams({ active: true, towardSun: [0, 0.5, -0.8], lightIntensity: 1 });
-      editor.setGeometry(
-        new Float32Array([
-          0, 0, 0.5, 1, 1, 0, 0, 1, 1, 0, 0.5, 1, 1, 0, 0, 1, 0, 1, 0.5, 1, 1, 0, 0, 1,
-        ]),
-        new Float32Array(0),
-      );
       const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
       const sceneColor = builder.createTexture('scene-color', { format: 'rgba16float' }).unwrap();
       const sceneDepth = builder
@@ -565,8 +546,6 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
       expect(gtao.feature.install(builder, targets).ok).toBe(true);
       expect(pyramid.feature.install(builder, targets).ok).toBe(true);
       expect(shafts.feature.install(builder, targets).ok).toBe(true);
-      expect(outline.feature.install(builder, targets).ok).toBe(true);
-      expect(editor.feature.install(builder, targets).ok).toBe(true);
 
       const compiled = builder.compile({ surfaceSize: { width: 64, height: 64 } }).unwrap();
       const recorder = new FrameRecorder();
@@ -586,13 +565,9 @@ describe('Wave A capability plumbing, BGL trimming, and WGSL invariance contract
       gtao.dispose();
       pyramid.dispose();
       shafts.dispose();
-      outline.dispose();
-      editor.dispose();
       lazyGtao.dispose();
       lazyPyramid.dispose();
       lazyShafts.dispose();
-      lazyOutline.dispose();
-      lazyEditor.dispose();
     }
   });
 

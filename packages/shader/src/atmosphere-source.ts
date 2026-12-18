@@ -193,6 +193,7 @@ fn atmosphere_cubemap_vs(
 ) -> AtmosphereCubeVsOut {
   let x = select(-1.0, 3.0, vertexIndex == 1u);
   let y = select(-1.0, 3.0, vertexIndex == 2u);
+  // atmosphere_cubemap_vertex already emits standard WebGPU Y-up cubemap directions (+Y = sky).
   return atmosphere_cubemap_vertex(AtmosphereCubeVsIn(vec3<f32>(x, y, f32(faceIndex + 1u))));
 }`;
   return [ATMOSPHERE_OPTICS_CORE_WGSL, helperized, entry].join('\n');

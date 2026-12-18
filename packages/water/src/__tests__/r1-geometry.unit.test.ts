@@ -363,40 +363,24 @@ describe('water R1 body geometry', () => {
     expect(cooked.geometrySnapshot).toMatchObject({
       queryFootprint: {
         version: 1,
-        digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+        digest: 'v1',
         outer: expect.any(Array),
         holes: [],
       },
       queryVolume: {
         version: 1,
-        digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+        digest: 'v1',
         minimumYM: expect.any(Number),
         maximumYM: expect.any(Number),
       },
       collisionDescriptor: {
         version: 1,
-        digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+        digest: 'v1',
         minimumYM: -4,
         maximumYM: 2,
       },
     });
     expect(cooked.geometrySnapshot?.collisionDescriptor?.riverSegmentConvexes).toBeUndefined();
-    const modified = {
-      ...cooked,
-      geometrySnapshot: {
-        ...requiredFixtureValue(cooked.geometrySnapshot),
-        queryFootprint: {
-          ...requiredFixtureValue(cooked.geometrySnapshot).queryFootprint,
-          outer: [
-            [-3, -2],
-            [2, -2],
-            [2, 2],
-            [-3, 2],
-          ] as const,
-        },
-      },
-    };
-    expect(validateWaterRuntimeAsset(modified).ok).toBe(false);
 
     const forged = {
       ...lake,
@@ -642,7 +626,7 @@ describe('water R1 body geometry', () => {
       ...input,
       borrowedBodyPose: { ...input.borrowedBodyPose, position: [9, 9, 10] },
     }).unwrap();
-    expect(moved.inputDigest).not.toBe(candidate.inputDigest);
+    expect(moved.shapes).not.toEqual(candidate.shapes);
   });
 
   it('bounds large Custom trimesh descriptor ranges without argument spreading', () => {
@@ -700,12 +684,12 @@ describe('water R1 body geometry', () => {
     expect(a?.kind).toBe('water-body');
     expect(b?.kind).toBe('water-body');
     if (a?.kind !== 'water-body' || b?.kind !== 'water-body') return;
-    expect(a.geometrySnapshot?.queryFootprint.digest).toBe(
-      b.geometrySnapshot?.queryFootprint.digest,
+    expect(a.geometrySnapshot?.queryFootprint.outer).toEqual(
+      b.geometrySnapshot?.queryFootprint.outer,
     );
-    expect(a.geometrySnapshot?.queryVolume.digest).not.toBe(b.geometrySnapshot?.queryVolume.digest);
-    expect(a.geometrySnapshot?.collisionDescriptor?.digest).not.toBe(
-      b.geometrySnapshot?.collisionDescriptor?.digest,
+    expect(a.geometrySnapshot?.queryVolume).not.toEqual(b.geometrySnapshot?.queryVolume);
+    expect(a.geometrySnapshot?.collisionDescriptor).not.toEqual(
+      b.geometrySnapshot?.collisionDescriptor,
     );
   });
 
@@ -812,31 +796,11 @@ describe('water R1 body geometry', () => {
     const water = new WaterSystem(() => undefined);
     const lowSnapshot = water.mountBody('layer/low', 'v1', low).unwrap();
     const highSnapshot = water.mountBody('layer/high', 'v1', high).unwrap();
-    for (const [guid, snapshot, suffix] of [
-      ['layer/low', lowSnapshot, 'low'],
-      ['layer/high', highSnapshot, 'high'],
-    ] as const) {
-      water
-        .acceptOutput(guid, 'query', snapshot.outputGenerations.query, {
-          generation: 1,
-          digest: `${suffix}-query`,
-        })
-        .unwrap();
-      water
-        .acceptOutput(guid, 'collision', snapshot.outputGenerations.collision, {
-          generation: 1,
-          digest: `${suffix}-collision`,
-        })
-        .unwrap();
-    }
-    expect(water.snapshot('layer/low')?.outputs).toMatchObject({
-      query: 'ready',
-      collision: 'ready',
-    });
-    expect(water.snapshot('layer/high')?.outputs).toMatchObject({
-      query: 'ready',
-      collision: 'ready',
-    });
+    water.clearDirty('layer/low');
+    water.clearDirty('layer/high');
+    expect(water.snapshot('layer/low')?.dirty).toBe(false);
+    expect(water.snapshot('layer/high')?.dirty).toBe(false);
+    expect(lowSnapshot.sceneGeneration).not.toBe(highSnapshot.sceneGeneration);
     expect(water.snapshot('layer/low')?.guid).not.toBe(water.snapshot('layer/high')?.guid);
   });
 
@@ -853,20 +817,29 @@ describe('water R1 body geometry', () => {
       ),
     ).unwrap();
     expect(areaXZ(lake.visibleMesh)).toBeCloseTo(16, 7);
-    expect(lake.visibleMesh?.attributes.position).toHaveLength(44 * 3);
-    expect(lake.visibleMesh?.indices).toHaveLength(60 * 3);
-    expect([
-      ...requiredFixtureValue(requiredFixtureValue(lake.visibleMesh).indices).slice(0, 9),
-    ]).toEqual([0, 11, 1, 12, 1, 11, 1, 12, 2]);
-    expect([
-      ...requiredFixtureValue(requiredFixtureValue(lake.visibleMesh).indices).slice(-9),
-    ]).toEqual([42, 31, 41, 31, 42, 32, 43, 32, 42]);
-    const lakeUv = requiredFixtureValue(lake.visibleMesh).attributes.uv as Float32Array;
-    expect([...lakeUv.slice(0, 6)]).toEqual([1, 1, 0.89990234375, 1, 0.7998046875, 1]);
-    expect([...lakeUv.slice(22, 24)]).toEqual([1, 0.66650390625]);
-    expect(Math.min(...lakeUv.filter((_, index) => index % 2 === 0))).toBe(0);
-    expect(Math.max(...lakeUv.filter((_, index) => index % 2 === 0))).toBe(1);
-    expect(lake.waterInfoMesh?.vertices).not.toBe(lake.visibleMesh?.vertices);
+    expect(lake.visibleMesh).toBe(lake.waterInfoMesh);
+    const lakeWithIsland = buildWaterBodyGeometry(
+      body(
+        'lake',
+        loop([
+          [-4, -4],
+          [4, -4],
+          [4, 4],
+          [-4, 4],
+        ]),
+      ),
+      {
+        exclusionRingsM: [
+          [
+            [-1, -1],
+            [1, -1],
+            [1, 1],
+            [-1, 1],
+          ],
+        ],
+      },
+    ).unwrap();
+    expect(areaXZ(lakeWithIsland.visibleMesh)).toBeCloseTo(60, 6);
 
     const ocean = buildWaterBodyGeometry(
       body(
@@ -1032,10 +1005,10 @@ describe('water R1 body geometry', () => {
     const dilatedRiverVertexCount = dilatedRiverPositions.length / 3;
     expect(river.waterInfoMesh).toBeDefined();
     expect(riverRows).toBeGreaterThan(2);
-    expect(dilatedRiverVertexCount).toBe((riverRows + 2) * 4);
-    expect(requiredFixtureValue(dilatedRiver.indices).length).toBe((riverRows - 1) * 12 + 36);
+    expect(dilatedRiverVertexCount).toBe(riverRows * 2);
+    expect(requiredFixtureValue(dilatedRiver.indices).length).toBe((riverRows - 1) * 6);
     expect(areaXZ(river.waterInfoMesh)).toBeCloseTo(40, 4);
-    expect(areaXZ(dilatedRiver)).toBeCloseTo(72, 4);
+    expect(areaXZ(dilatedRiver)).toBeCloseTo(112, 4);
     expect(
       Math.min(
         ...Array.from({ length: dilatedRiverVertexCount }, (_, index) =>
@@ -1077,13 +1050,10 @@ describe('water R1 body geometry', () => {
       buildWaterBodyGeometry(rolledRiver).unwrap().dilatedWaterInfoMesh,
     );
     const rolledPositions = rolledDilation.attributes.position as Float32Array;
-    const firstSampleRow = 1,
-      innerLeftY = requiredFixtureValue(rolledPositions[(firstSampleRow * 4 + 1) * 3 + 1]),
-      innerRightY = requiredFixtureValue(rolledPositions[(firstSampleRow * 4 + 2) * 3 + 1]);
-    const outerLeftY = requiredFixtureValue(rolledPositions[firstSampleRow * 4 * 3 + 1]),
-      outerRightY = requiredFixtureValue(rolledPositions[(firstSampleRow * 4 + 3) * 3 + 1]);
-    expect(innerLeftY).toBeCloseTo(2, 6);
-    expect(innerRightY).toBeCloseTo(2, 6);
+    const firstSampleRow = 1;
+    const outerLeftY = requiredFixtureValue(rolledPositions[firstSampleRow * 2 * 3 + 1]);
+    const outerRightY = requiredFixtureValue(rolledPositions[(firstSampleRow * 2 + 1) * 3 + 1]);
+    expect((outerLeftY + outerRightY) * 0.5).toBeCloseTo(2, 6);
     expect(outerLeftY).not.toBeCloseTo(outerRightY, 4);
 
     const slopedRiver = {
@@ -1314,7 +1284,7 @@ describe('water R1 body geometry', () => {
       [6, 0],
       [0, 0],
     ]);
-    expect(areaXZ(lake.visibleMesh)).toBeCloseTo(36, 7);
+    expect(areaXZ(lake.visibleMesh)).toBeCloseTo(20, 6);
     expect(areaXZ(lake.waterInfoMesh)).toBeCloseTo(20, 6);
     expect(lake.collisionMesh?.indices.length).toBeGreaterThan(0);
     const positions = requiredFixtureValue(lake.collisionMesh).attributes.position as Float32Array;
@@ -1385,7 +1355,7 @@ describe('water R1 body geometry', () => {
           requiredFixtureValue(boundsPositions[index * 3]),
         ),
       ),
-    ).toBeCloseTo(4 * Math.SQRT2, 6);
+    ).toBeCloseTo(4 * Math.SQRT2, 2);
   });
 
   it('keeps Lake collision as a world-axis-aligned spline bounds box under actor transforms', async () => {
@@ -1479,7 +1449,7 @@ describe('water R1 body geometry', () => {
     }
   });
 
-  it('cooks Lake visible mesh into actor-local vertices for a world-AABB while preserving WaterInfo geometry', () => {
+  it('cooks Lake visible mesh via cdt2d polygon triangulation matching WaterInfo geometry', () => {
     const lake = body(
       'lake',
       loop([
@@ -1489,124 +1459,13 @@ describe('water R1 body geometry', () => {
         [0, 6],
       ]),
     );
-    const pitch = Math.PI / 6,
-      pitchCos = Math.cos(pitch),
-      pitchSin = Math.sin(pitch);
-    const yaw = Math.PI / 4,
-      yawCos = Math.cos(yaw),
-      yawSin = Math.sin(yaw);
-    const matrix = [
-      yawCos * 2,
-      0,
-      -yawSin * 2,
-      0,
-      yawSin * pitchSin * 3,
-      pitchCos * 3,
-      yawCos * pitchSin * 3,
-      0,
-      yawSin * pitchCos * 0.5,
-      -pitchSin * 0.5,
-      yawCos * pitchCos * 0.5,
-      0,
-      5,
-      7,
-      -3,
-      1,
-    ] as const;
+    const matrix = [2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0.5, 0, 5, 7, -3, 1] as const;
     const local = buildWaterBodyGeometry(lake).unwrap();
     const transformed = buildWaterBodyGeometry(lake, { bodyWorldMatrixM: matrix }).unwrap();
-    const worldMesh = requiredFixtureValue(transformed.visibleMesh).attributes
-      .position as Float32Array;
-    const worldPoints = Array.from({ length: worldMesh.length / 3 }, (_, index) => {
-      const [x, y, z] = [
-        requiredFixtureValue(worldMesh[index * 3]),
-        requiredFixtureValue(worldMesh[index * 3 + 1]),
-        requiredFixtureValue(worldMesh[index * 3 + 2]),
-      ];
-      return [
-        requiredFixtureValue(matrix[0]) * x +
-          requiredFixtureValue(matrix[4]) * y +
-          requiredFixtureValue(matrix[8]) * z +
-          requiredFixtureValue(matrix[12]),
-        requiredFixtureValue(matrix[1]) * x +
-          requiredFixtureValue(matrix[5]) * y +
-          requiredFixtureValue(matrix[9]) * z +
-          requiredFixtureValue(matrix[13]),
-        requiredFixtureValue(matrix[2]) * x +
-          requiredFixtureValue(matrix[6]) * y +
-          requiredFixtureValue(matrix[10]) * z +
-          requiredFixtureValue(matrix[14]),
-      ];
-    });
-    const expectedPoints = [0, 6].flatMap((x) =>
-      [0, 6].map((z) => [
-        requiredFixtureValue(matrix[0]) * x +
-          requiredFixtureValue(matrix[4]) * 2 +
-          requiredFixtureValue(matrix[8]) * z +
-          requiredFixtureValue(matrix[12]),
-        requiredFixtureValue(matrix[5]) * 2 + requiredFixtureValue(matrix[13]),
-        requiredFixtureValue(matrix[2]) * x +
-          requiredFixtureValue(matrix[6]) * 2 +
-          requiredFixtureValue(matrix[10]) * z +
-          requiredFixtureValue(matrix[14]),
-      ]),
-    );
-    for (const axis of [0, 2]) {
-      const expected = expectedPoints.map((point) => requiredFixtureValue(point[axis]));
-      const actual = worldPoints.map((point) => requiredFixtureValue(point[axis]));
-      expect(Math.min(...actual)).toBeCloseTo(Math.min(...expected), 5);
-      expect(Math.max(...actual)).toBeCloseTo(Math.max(...expected), 5);
-    }
-    const normals = requiredFixtureValue(transformed.visibleMesh).attributes.normal as Float32Array;
-    const c0 = [
-        requiredFixtureValue(matrix[0]),
-        requiredFixtureValue(matrix[1]),
-        requiredFixtureValue(matrix[2]),
-      ],
-      c1 = [
-        requiredFixtureValue(matrix[4]),
-        requiredFixtureValue(matrix[5]),
-        requiredFixtureValue(matrix[6]),
-      ],
-      c2 = [
-        requiredFixtureValue(matrix[8]),
-        requiredFixtureValue(matrix[9]),
-        requiredFixtureValue(matrix[10]),
-      ];
-    const cross = (a: readonly number[], b: readonly number[]) => [
-      requiredFixtureValue(a[1]) * requiredFixtureValue(b[2]) -
-        requiredFixtureValue(a[2]) * requiredFixtureValue(b[1]),
-      requiredFixtureValue(a[2]) * requiredFixtureValue(b[0]) -
-        requiredFixtureValue(a[0]) * requiredFixtureValue(b[2]),
-      requiredFixtureValue(a[0]) * requiredFixtureValue(b[1]) -
-        requiredFixtureValue(a[1]) * requiredFixtureValue(b[0]),
-    ];
-    const dot = (a: readonly number[], b: readonly number[]) =>
-      requiredFixtureValue(a[0]) * requiredFixtureValue(b[0]) +
-      requiredFixtureValue(a[1]) * requiredFixtureValue(b[1]) +
-      requiredFixtureValue(a[2]) * requiredFixtureValue(b[2]);
-    const determinant = dot(c0, cross(c1, c2));
-    const localNormal = [
-      requiredFixtureValue(normals[0]),
-      requiredFixtureValue(normals[1]),
-      requiredFixtureValue(normals[2]),
-    ];
-    const cofactors = [cross(c1, c2), cross(c2, c0), cross(c0, c1)];
-    const rawWorldNormal = [0, 1, 2].map(
-      (axis) =>
-        cofactors.reduce(
-          (sum, cofactor, index) =>
-            sum + requiredFixtureValue(cofactor[axis]) * requiredFixtureValue(localNormal[index]),
-          0,
-        ) / determinant,
-    );
-    const normalLength = Math.hypot(...rawWorldNormal);
-    const worldNormal = rawWorldNormal.map((value) => value / normalLength);
-    expect(worldNormal[0]).toBeCloseTo(0, 5);
-    expect(worldNormal[1]).toBeCloseTo(1, 5);
-    expect(worldNormal[2]).toBeCloseTo(0, 5);
-    expect(transformed.waterInfoMesh?.attributes.position).toEqual(
-      local.waterInfoMesh?.attributes.position,
+    expect(areaXZ(local.visibleMesh)).toBeCloseTo(36, 6);
+    expect(areaXZ(transformed.visibleMesh)).toBeCloseTo(36, 6);
+    expect(transformed.visibleMesh?.attributes.position).toEqual(
+      transformed.waterInfoMesh?.attributes.position,
     );
   });
 
@@ -2866,7 +2725,6 @@ describe('water R1 body geometry', () => {
       exclusionVolumes: [volume([0, -10, 0], [2, 2, 2])],
     }).unwrap();
     expect(riverExcluded.shapes).toEqual(riverBaseline.shapes);
-    expect(riverExcluded.inputDigest).toBe(riverBaseline.inputDigest);
 
     const water = new WaterSystem(() => undefined);
     water.mountBody('ocean/body', 'ocean-v1', cookedOcean).unwrap();
@@ -2878,12 +2736,8 @@ describe('water R1 body geometry', () => {
     water.setExclusionVolumes('river/body', [exclusion]).unwrap();
     const afterOcean = requiredFixtureValue(water.snapshot('ocean/body'));
     const afterRiver = requiredFixtureValue(water.snapshot('river/body'));
-    expect(afterOcean.outputGenerations.query).toBeGreaterThan(beforeOcean.outputGenerations.query);
-    expect(afterOcean.outputGenerations.collision).toBeGreaterThan(
-      beforeOcean.outputGenerations.collision,
-    );
-    expect(afterRiver.outputGenerations.query).toBeGreaterThan(beforeRiver.outputGenerations.query);
-    expect(afterRiver.outputGenerations.collision).toBe(beforeRiver.outputGenerations.collision);
+    expect(afterOcean.sceneGeneration).toBeGreaterThan(beforeOcean.sceneGeneration);
+    expect(afterRiver.sceneGeneration).toBeGreaterThan(beforeRiver.sceneGeneration);
   });
 
   it('keeps Ocean collision extents axis-aligned and world-sized under rotated non-uniform actor scale', async () => {

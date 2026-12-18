@@ -3364,32 +3364,69 @@ export class AssetRecords implements AssetReferenceOwner {
       node.ranges.length = 0;
     }
     for (const field of fields) node.fields.set(field, this.revision);
-    if (range !== undefined) {
-      let start = range.byteOffset;
-      let end = start + range.byteLength;
+    if (fields.length > 0 && node.ranges.length > 0) {
       for (let index = node.ranges.length - 1; index >= 0; index--) {
-        const prior = node.ranges[index] as AssetRange;
-        if (
-          prior.byteStride !== undefined ||
-          range.byteStride !== undefined ||
-          prior.path.length !== range.path.length ||
-          !prior.path.every((key, index) => key === range.path[index])
-        )
-          continue;
-        const priorEnd = prior.byteOffset + prior.byteLength;
-        if (priorEnd < start || end < prior.byteOffset) continue;
-        start = Math.min(start, prior.byteOffset);
-        end = Math.max(end, priorEnd);
-        node.ranges.splice(index, 1);
+        const top = node.ranges[index]?.path[0];
+        if (top !== undefined && fields.includes(top)) node.ranges.splice(index, 1);
       }
-      node.ranges.push({
-        path: [...range.path],
-        byteOffset: start,
-        byteLength: end - start,
-        ...(range.rowBytes === undefined ? {} : { rowBytes: range.rowBytes }),
-        ...(range.byteStride === undefined ? {} : { byteStride: range.byteStride }),
-        revision: this.revision,
-      });
+    }
+    if (range !== undefined) {
+      if (range.byteStride === undefined) {
+        let start = range.byteOffset;
+        let end = start + range.byteLength;
+        for (let index = node.ranges.length - 1; index >= 0; index--) {
+          const prior = node.ranges[index] as AssetRange;
+          if (
+            prior.byteStride !== undefined ||
+            prior.path.length !== range.path.length ||
+            !prior.path.every((key, i) => key === range.path[i])
+          )
+            continue;
+          const priorEnd = prior.byteOffset + prior.byteLength;
+          if (priorEnd < start || end < prior.byteOffset) continue;
+          start = Math.min(start, prior.byteOffset);
+          end = Math.max(end, priorEnd);
+          node.ranges.splice(index, 1);
+        }
+        node.ranges.push({
+          path: [...range.path],
+          byteOffset: start,
+          byteLength: end - start,
+          ...(range.rowBytes === undefined ? {} : { rowBytes: range.rowBytes }),
+          revision: this.revision,
+        });
+      } else {
+        const stride = range.byteStride;
+        const rowBytes = range.rowBytes ?? range.byteLength;
+        const col = range.byteOffset % stride;
+        let firstRow = Math.floor(range.byteOffset / stride);
+        let lastRow = firstRow + (range.byteLength - rowBytes) / stride + 1;
+        for (let index = node.ranges.length - 1; index >= 0; index--) {
+          const prior = node.ranges[index] as AssetRange;
+          if (
+            prior.byteStride !== stride ||
+            (prior.rowBytes ?? prior.byteLength) !== rowBytes ||
+            prior.byteOffset % stride !== col ||
+            prior.path.length !== range.path.length ||
+            !prior.path.every((key, i) => key === range.path[i])
+          )
+            continue;
+          const priorFirst = Math.floor(prior.byteOffset / stride);
+          const priorLast = priorFirst + (prior.byteLength - rowBytes) / stride + 1;
+          if (priorLast < firstRow || lastRow < priorFirst) continue;
+          firstRow = Math.min(firstRow, priorFirst);
+          lastRow = Math.max(lastRow, priorLast);
+          node.ranges.splice(index, 1);
+        }
+        node.ranges.push({
+          path: [...range.path],
+          byteOffset: firstRow * stride + col,
+          byteLength: (lastRow - firstRow - 1) * stride + rowBytes,
+          rowBytes,
+          byteStride: stride,
+          revision: this.revision,
+        });
+      }
       if (node.ranges.length > this.limits.maxRanges) {
         for (const entry of node.ranges) node.fields.set(entry.path[0] ?? '', this.revision);
         node.ranges.length = 0;

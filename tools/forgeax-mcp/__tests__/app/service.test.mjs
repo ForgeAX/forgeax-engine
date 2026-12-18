@@ -183,3 +183,39 @@ test('public presentation identity retires source bytes even when its URL stays 
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('document compilation decodes HTML character references in module script src attributes', async () => {
+  const requestedUrls = [];
+  const server = createServer((request, response) => {
+    requestedUrls.push(request.url);
+    if (request.url === '/') {
+      response.setHeader('content-type', 'text/html');
+      response.end(
+        '<html><head></head><body><script type="module" src="/index.html?html-proxy&amp;index=0.js"></script></body></html>',
+      );
+      return;
+    }
+    if (request.url === '/index.html?html-proxy&index=0.js') {
+      response.setHeader('content-type', 'text/javascript');
+      response.end('globalThis.htmlProxyEntry = 7;');
+      return;
+    }
+    response.writeHead(404).end('not found');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  const service = createViewService({ root: '/html-proxy', async request() {
+    return { ok: true, value: { url, presentationId: 'html-proxy' } };
+  } });
+  try {
+    const reference = await loadDocumentReference(args => service.invoke(args), url);
+    const html = new TextDecoder().decode(await readResourceBytes(reference, args => service.invoke(args)));
+    assert.match(html, /htmlProxyEntry\s*=\s*7/);
+    assert.deepEqual(requestedUrls, ['/', '/index.html?html-proxy&index=0.js']);
+  } finally {
+    service.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

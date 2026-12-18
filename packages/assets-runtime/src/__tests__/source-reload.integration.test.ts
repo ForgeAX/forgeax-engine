@@ -22,19 +22,12 @@ afterEach(() => {
   for (const owner of owners.splice(0)) owner.dispose();
 });
 
-it('resolves published inheritance from captured source while preserving separately edited runtime parents', async () => {
+it('rejects legacy parent-bearing source materials explicitly while loading flat parents normally', async () => {
   const f = fixture(true);
   f.publish(1);
   const parent = (await f.registry.load(PARENT, 'material')).unwrap();
-  f.registry.update(parent, { values: { roughness: 0.9 } }).unwrap();
-  const root = (await f.registry.load(ROOT, 'material')).unwrap();
-  expect(f.registry.read(root).unwrap().values?.roughness).toBe(0.1);
-  expect(f.registry.read(parent).unwrap().values?.roughness).toBe(0.9);
-  f.publish(2, { roughness: 0.3 });
-  (await f.registry.reload(root, { conflict: 'overwrite' })).unwrap();
-  expect(f.registry.read(root).unwrap().values?.roughness).toBe(0.3);
-  expect(f.registry.read(parent).unwrap().values?.roughness).toBe(0.9);
-  f.registry.release(root).unwrap();
+  expect(f.registry.read(parent).unwrap().values?.roughness).toBe(0.1);
+  expect((await f.registry.load(ROOT, 'material')).ok).toBe(false);
   f.registry.release(parent).unwrap();
 });
 
@@ -304,11 +297,10 @@ it('adopts a changed dependency without revising its unchanged parent from the s
   observer.dispose();
 });
 
-it('rebuilds flattened child content when only an inherited source changes', async () => {
-  const f = fixture(true);
+it('reloads flat material content when its published source changes while keeping old snapshots', async () => {
+  const f = fixture(false);
   f.publish(1);
   const root = (await f.registry.load(ROOT, 'material')).unwrap();
-  expect(f.registry.read(root).unwrap().parent).toBeUndefined();
   expect(f.registry.read(root).unwrap().values?.roughness).toBe(0.1);
   const fixed = f.registry.snapshot(root).unwrap();
   f.publish(2);

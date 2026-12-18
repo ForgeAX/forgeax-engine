@@ -6,7 +6,6 @@ import {
   Camera,
   CameraView,
   CubeCamera,
-  createRenderPublisher,
   DynamicResolution,
   type FrameReceipt,
   Materials,
@@ -14,8 +13,6 @@ import {
   MeshRenderer,
   PointLight,
   type Renderer,
-  RenderPublicationTargetOwner,
-  renderPublicationTransfers,
   ScreenSpaceReflection,
 } from '@forgeax/engine-render';
 import {
@@ -27,6 +24,11 @@ import {
   type RecorderAttachment,
   requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
+import {
+  createRenderPublisher,
+  RenderPublicationTargetOwner,
+  renderPublicationTransfers,
+} from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';

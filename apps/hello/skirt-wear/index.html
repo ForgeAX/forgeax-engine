@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Skirt Wear — ForgeaX Cloth Showcase</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-brand">
+        <h1>Skirt Wear</h1>
+        <span class="badge">Procedural GPU Weave</span>
+      </div>
+      <div class="demo-switch" role="tablist" aria-label="Skirt scenarios" id="skirt-wear-scenes"></div>
+      <div class="transport">
+        <button type="button" id="skirt-wear-start" class="primary">Play</button>
+        <button type="button" id="skirt-wear-stop">Pause</button>
+        <button type="button" id="skirt-wear-step">Step</button>
+        <button type="button" id="skirt-wear-restart">Reset</button>
+        <button type="button" id="skirt-wear-spawn" class="btn-cannon">Launch Ball (Space)</button>
+      </div>
+    </header>
+
+    <main id="panel-skirt-wear" class="studio-layout">
+      <section class="viewport-stage">
+        <canvas id="canvas-skirt-wear"></canvas>
+        <div class="viewport-overlay-top">
+          <span id="skirt-wear-caption" class="viewport-pill">Still Drape · Long Pleated · Silk</span>
+        </div>
+        <div class="viewport-overlay-bottom">
+          <p id="skirt-wear-hint" class="viewport-hint"></p>
+        </div>
+      </section>
+
+      <aside class="inspector-sidebar">
+        <section class="inspector-section">
+          <h2>Garment &amp; Surface</h2>
+          <div class="field-grid">
+            <label class="engine-field">
+              <span>Shape</span>
+              <select id="skirt-wear-shape" class="engine-select" aria-label="Skirt shape"></select>
+            </label>
+            <label class="engine-field">
+              <span>Fabric</span>
+              <select id="skirt-wear-fabric" class="engine-select" aria-label="Fabric preset"></select>
+            </label>
+            <label class="engine-field">
+              <span>Weave (GPU)</span>
+              <select id="skirt-wear-textures" class="engine-select" aria-label="Procedural GPU weave"></select>
+            </label>
+            <label class="engine-field" title="Physics control shell density driving the full-resolution display mesh.">
+              <span>Control Mesh</span>
+              <select id="skirt-wear-control" class="engine-select" aria-label="Control mesh density">
+                <option value="full" selected>Full</option>
+                <option value="half">1/2</option>
+                <option value="quarter">1/4</option>
+              </select>
+            </label>
+          </div>
+        </section>
+
+        <section class="inspector-section">
+          <h2>Physics Tuning</h2>
+          <div class="param-stack">
+            <label class="cloth-param-row">
+              <span class="cloth-param-head"><span>Wind Scale</span><b id="skirt-wear-wind-label">1.00×</b></span>
+              <input id="skirt-wear-wind" type="range" min="0" max="200" value="100" />
+            </label>
+            <div class="skirt-wear-tune" id="skirt-wear-tune">
+              <label class="cloth-param-row" title="Pulls particles back toward the rest shape horizontally.">
+                <span class="cloth-param-head"><span>Shape Memory</span><b data-for="memory">0</b></span>
+                <input data-key="memory" type="range" min="0" max="24" step="0.1" value="0" />
+              </label>
+              <label class="cloth-param-row" title="Structural edge frequency (Hz).">
+                <span class="cloth-param-head"><span>Edge Freq Hz</span><b data-for="edgeHz">0</b></span>
+                <input data-key="edgeHz" type="range" min="1" max="60" step="0.5" value="1" />
+              </label>
+              <label class="cloth-param-row" title="Bending frequency (Hz).">
+                <span class="cloth-param-head"><span>Bend Freq Hz</span><b data-for="bendHz">0</b></span>
+                <input data-key="bendHz" type="range" min="0" max="20" step="0.1" value="0" />
+              </label>
+              <label class="cloth-param-row" title="Damping ratio applied to structural and bend springs.">
+                <span class="cloth-param-head"><span>Damping Ratio</span><b data-for="damp">0</b></span>
+                <input data-key="damp" type="range" min="0.02" max="0.95" step="0.01" value="0.02" />
+              </label>
+              <label class="cloth-param-row" title="Vertical share of shape memory.">
+                <span class="cloth-param-head"><span>Height Memory</span><b data-for="heightKeep">0</b></span>
+                <input data-key="heightKeep" type="range" min="0" max="1" step="0.01" value="0" />
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <section class="inspector-section inspector-metrics">
+          <h2>Cloth Pipeline</h2>
+          <table class="cloth-compare-table">
+            <tbody id="skirt-wear-stats"></tbody>
+          </table>
+        </section>
+      </aside>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -3,19 +3,28 @@ import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { FixedTime, type World } from '@forgeax/engine-ecs';
 import { serveTaskClient } from '@forgeax/engine-platform';
 import {
-  createDynamicGeometryLifecycle,
-  createRenderPublisher,
   DynamicGeometryError,
   type FeatureTextureObservation,
   type FeatureTextureReadbackResult,
   type GpuPassTimingObservation,
+  MeshRenderer,
   type RenderFeature,
   type RenderFeatureCompletion,
   type RenderInspection,
-  type RenderPublicationCandidate,
-  type RenderPublicationTargetOwner,
   type RenderSceneBounds,
 } from '@forgeax/engine-render';
+import { sourceMaterialProgramDemand } from '@forgeax/engine-render/internal';
+import {
+  type CaptureFrameOptions,
+  createRhiDebugError,
+  tapeArtifact,
+} from '@forgeax/engine-rhi-debug';
+import {
+  createDynamicGeometryLifecycle,
+  createRenderPublisher,
+  type RenderPublicationCandidate,
+  type RenderPublicationTargetOwner,
+} from '@forgeax/engine-runtime';
 import {
   captureMeshPipelinePreparation,
   createDynamicGeometrySourceHost,
@@ -24,13 +33,7 @@ import {
   prepareSourceMeshPrograms,
   renderMaterialContext,
   StagedMeshSourceError,
-  sourceMaterialProgramDemand,
-} from '@forgeax/engine-render/internal';
-import {
-  type CaptureFrameOptions,
-  createRhiDebugError,
-  tapeArtifact,
-} from '@forgeax/engine-rhi-debug';
+} from '@forgeax/engine-runtime/internal/publication';
 import {
   beginLoadTimeline,
   err,
@@ -290,6 +293,7 @@ export class SourceRenderWorker {
   private disposed = false;
   private inspectionReady = false;
   private preparingMeshBaseline = false;
+  private initialScenePreparationGranted = false;
   private readonly inspectionRequests = new PendingRpcTable<
     ExecutionRendererInspectionResult<Partial<RenderInspection>>
   >();
@@ -311,6 +315,7 @@ export class SourceRenderWorker {
     import('@forgeax/engine-render').ViewportHitResult
   >();
   private readonly captureSlot = new OneShotRpcSlot<CaptureResult>();
+  private activeCaptureDeadlineMs = 0;
   private latestGpuPassTiming:
     | {
         readonly frameId: number;
@@ -606,7 +611,9 @@ export class SourceRenderWorker {
           const limit = message.maxSampledTexturesPerShaderStage;
           // Request the same program domain as the first source publication.
           // Scene/frame ownership remains with the ordinary frame admission.
-          const demand = sourceMaterialProgramDemand(this.init.startup.rendering.profile);
+          const demand = sourceMaterialProgramDemand(this.init.startup.rendering.profile, {
+            deferSourceTemplates: true,
+          });
           prepareSourceMeshPrograms(this.world, {
             assets: this.assets,
             ...renderMaterialContext(
@@ -788,13 +795,20 @@ export class SourceRenderWorker {
             if (this.worker !== worker || this.epoch !== epoch || !acceptsSceneMessages()) return;
             clearTimeout(this.deadline);
             const material = renderMaterialContext(message.capabilities, message.limits);
-            this.levelContext = () =>
-              prepareExtractContext(this.world, {
+            this.levelContext = () => {
+              const demand =
+                this.publisher?.materialProgramDemand ??
+                sourceMaterialProgramDemand(this.init.startup?.rendering.profile, {
+                  deferSourceTemplates: true,
+                });
+              return prepareExtractContext(this.world, {
                 assets: this.assets,
                 ...material,
+                ...(demand === undefined ? {} : { materialProgramDemand: demand }),
                 cull: 'none',
                 retainHidden: true,
               });
+            };
             this.captureCandidatePipelines = (input) => {
               const demand = this.publisher?.materialProgramDemand;
               const captured = captureMeshPipelinePreparation({
@@ -828,7 +842,9 @@ export class SourceRenderWorker {
               (handle, revision) => this.meshResidency.holdsPrepared(handle, revision),
               (handle) => this.dynamicGeometry.pendingMeshPreparation(this.world, handle),
               (entity) => this.closedLevelEntities.has(entity),
-              sourceMaterialProgramDemand(this.init.startup?.rendering.profile),
+              sourceMaterialProgramDemand(this.init.startup?.rendering.profile, {
+                deferSourceTemplates: true,
+              }),
             );
             if (message.gi !== undefined)
               this.latestGiDiagnostics = freezeGiDiagnostics(message.gi);
@@ -845,6 +861,7 @@ export class SourceRenderWorker {
                 storageBuffer: message.capabilities.storageBuffer,
               },
               ...renderReadyLimits(message.limits),
+              ...(message.backend === undefined ? {} : { backend: message.backend }),
               ...(this.latestGiDiagnostics === undefined ? {} : { gi: this.latestGiDiagnostics }),
             });
             resolve();
@@ -1023,10 +1040,18 @@ export class SourceRenderWorker {
       }
       this.sendInitialization(worker, canvas, epoch);
       // The same failure owner handles a GPU queue that never completes.
+      // Extend the frame watchdog to cover an active RHI frame capture (snapshot + tape assembly).
       const frameDeadlineMs = renderFrameDeadlineMs(this.init.frameTimeoutMs);
       this.armFrameDeadline = () => {
         if (frameDeadlineMs === null) return;
-        this.deadline = setTimeout(() => failure('Render Worker frame timed out'), frameDeadlineMs);
+        clearTimeout(this.deadline);
+        const effectiveDeadlineMs = this.captureSlot.busy
+          ? Math.max(frameDeadlineMs, this.activeCaptureDeadlineMs)
+          : frameDeadlineMs;
+        this.deadline = setTimeout(
+          () => failure('Render Worker frame timed out'),
+          effectiveDeadlineMs,
+        );
       };
     });
   }
@@ -1146,7 +1171,26 @@ export class SourceRenderWorker {
       throw new Error('Render Worker is not ready');
     const geometryFault = this.dynamicGeometry.dynamicGeometryFault(this.world);
     if (geometryFault !== undefined) throw geometryFault;
-    if (publisher.materialProgramExpansionPending)
+    // Async startup scenes (such as `empty`'s `scene-owner`) can let frame 1
+    // finish on an empty World before instantiating the real scene on a later
+    // frame. Grant the one-time preparation budget on the first frame that
+    // actually has renderable scene entities to populate.
+    let initialScenePending = false;
+    if (
+      !this.initialScenePreparationGranted &&
+      frame.frameId > 1 &&
+      publisher.inspect().members === 0
+    ) {
+      const renderables = this.world.query({ with: [MeshRenderer] });
+      if (renderables.ok) {
+        for (const _ of renderables.value) {
+          initialScenePending = true;
+          this.initialScenePreparationGranted = true;
+          break;
+        }
+      }
+    }
+    if (publisher.materialProgramExpansionPending || initialScenePending)
       this.post({
         kind: 'frame-admission',
         worldIdentity: this.world.identity,
@@ -1345,7 +1389,7 @@ export class SourceRenderWorker {
       return err(staleConfiguration('the Render Worker is unavailable'));
     if (
       this.publisher?.requireMaterialPrograms(
-        sourceMaterialProgramDemand(plan.rendering.profile),
+        sourceMaterialProgramDemand(plan.rendering.profile, { deferSourceTemplates: true }),
       ) === true
     ) {
       try {
@@ -1581,10 +1625,23 @@ export class SourceRenderWorker {
         'Render Worker capture was cancelled or did not complete before its deadline',
       );
     };
+    const captureTimeoutMs = (options.snapshotTimeoutMs ?? 30_000) + 30_000;
     return dispatchWorkerRpc<CaptureResult>({
-      timeoutMs: (options.snapshotTimeoutMs ?? 30_000) + 30_000,
+      timeoutMs: captureTimeoutMs,
       signal: options.signal,
-      register: (finish) => this.captureSlot.register(id, finish),
+      register: (finish) => {
+        const unregister = this.captureSlot.register(id, finish);
+        this.activeCaptureDeadlineMs = captureTimeoutMs;
+        if (this.publishedFrames.size !== 0) this.armFrameDeadline();
+        return () => {
+          this.activeCaptureDeadlineMs = 0;
+          const removed = unregister();
+          if (removed && !this.disposed && this.publishedFrames.size !== 0) {
+            this.armFrameDeadline();
+          }
+          return removed;
+        };
+      },
       send: () =>
         worker.postMessage({
           kind: 'capture',

@@ -9,7 +9,7 @@ import {
 
 function tapeWith(bootstrap: Tape['bootstrap'], events: Tape['events'] = []): Tape {
   return {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: events.length, blobCount: 0 },
+    header: { rhiCaps: {}, eventCount: events.length, blobCount: 0 },
     bootstrap,
     events,
     blobs: [],

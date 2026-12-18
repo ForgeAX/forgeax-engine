@@ -29,10 +29,15 @@ export interface LiveEngineSessionOptions {
 export interface LiveEngineSession {
   readonly ui: BlitzUi;
   getLastPixels(): Uint8Array | null;
+  paintNow(): void;
   setSafeAreaInsets(insets: UiSafeAreaInsets): void;
   setReducedMotion(reduce: boolean): void;
   pause(): void;
   resume(): void;
+  dispose(): void;
+}
+
+export interface LazyLiveSessionHandle {
   dispose(): void;
 }
 
@@ -61,6 +66,48 @@ export function disposeAllLiveSessions(): void {
     session.dispose();
   }
   activeSessions.clear();
+}
+
+function isScrollableAxis(el: Element, deltaX: number, deltaY: number): boolean {
+  const canScrollY = el.scrollHeight > el.clientHeight + 1;
+  const canScrollX = el.scrollWidth > el.clientWidth + 1;
+  if (Math.abs(deltaY) >= Math.abs(deltaX)) {
+    return canScrollY || (deltaY === 0 && canScrollX);
+  }
+  return canScrollX || canScrollY;
+}
+
+function hasScrollableTargetAt(
+  ui: BlitzUi,
+  x: number,
+  y: number,
+  deltaX: number,
+  deltaY: number,
+): boolean {
+  let node: Element | null = ui.elementFromPoint(x, y);
+  while (node !== null) {
+    if (isScrollableAxis(node, deltaX, deltaY)) return true;
+    node = node.parentElement;
+  }
+  return false;
+}
+
+const CAPTURED_KEYS = new Set([
+  ' ',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Tab',
+  'Backspace',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+]);
+
+function shouldPreventDefaultKey(ev: KeyboardEvent): boolean {
+  return !ev.metaKey && !ev.ctrlKey && CAPTURED_KEYS.has(ev.key);
 }
 
 function paintRgbaToCanvas(
@@ -131,6 +178,7 @@ export async function mountLiveEngineSession(
     return {
       ui,
       getLastPixels: () => null,
+      paintNow() {},
       setSafeAreaInsets() {},
       setReducedMotion() {},
       pause() {},
@@ -323,6 +371,10 @@ export async function mountLiveEngineSession(
   const onWheel = (ev: WheelEvent): void => {
     if (disposed) return;
     const { x, y } = toLogical(ev);
+    if (hasScrollableTargetAt(ui, x, y, ev.deltaX, ev.deltaY)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    }
     ui.input.wheel({
       x,
       y,
@@ -333,10 +385,25 @@ export async function mountLiveEngineSession(
       metaKey: ev.metaKey,
       shiftKey: ev.shiftKey,
     });
+    void paintFrame(Math.max(0, performance.now() - startTime));
+  };
+
+  const onPointerLeave = (): void => {
+    if (disposed) return;
+    ui.input.pointer({
+      phase: 'move',
+      pointerId: 1,
+      pointerType: 'mouse',
+      x: -1,
+      y: -1,
+    });
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
     if (disposed) return;
+    if (shouldPreventDefaultKey(ev)) {
+      ev.preventDefault();
+    }
     ui.input.key({
       type: 'keydown',
       key: ev.key,
@@ -348,6 +415,7 @@ export async function mountLiveEngineSession(
       shiftKey: ev.shiftKey,
       ...(ev.key.length === 1 ? { nativeText: { text: ev.key } } : {}),
     });
+    void paintFrame(Math.max(0, performance.now() - startTime));
   };
 
   const onKeyUp = (ev: KeyboardEvent): void => {
@@ -367,7 +435,8 @@ export async function mountLiveEngineSession(
   canvas.addEventListener('pointermove', onPointerMove);
   canvas.addEventListener('pointerup', onPointerUp);
   canvas.addEventListener('pointercancel', onPointerCancel);
-  canvas.addEventListener('wheel', onWheel, { passive: true });
+  canvas.addEventListener('pointerleave', onPointerLeave);
+  canvas.addEventListener('wheel', onWheel, { passive: false });
   canvas.addEventListener('keydown', onKeyDown);
   canvas.addEventListener('keyup', onKeyUp);
 
@@ -396,6 +465,10 @@ export async function mountLiveEngineSession(
   const session: LiveEngineSession = {
     ui,
     getLastPixels: () => lastPixels,
+    paintNow() {
+      if (disposed) return;
+      void paintFrame(Math.max(0, performance.now() - startTime));
+    },
     setSafeAreaInsets(insets) {
       if (disposed) return;
       ui.setSafeAreaInsets(insets);
@@ -427,6 +500,7 @@ export async function mountLiveEngineSession(
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
       canvas.removeEventListener('pointercancel', onPointerCancel);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('keydown', onKeyDown);
       canvas.removeEventListener('keyup', onKeyUp);
@@ -455,4 +529,160 @@ export async function mountLiveEngineSession(
   opts.onStatusChange?.(isRunning());
 
   return session;
+}
+
+interface LazyPoolEntry {
+  evict(): void;
+}
+
+const lazyPool: LazyPoolEntry[] = [];
+const DEFAULT_MAX_LAZY_SESSIONS = 4;
+
+function touchLazyPool(entry: LazyPoolEntry, maxLiveSessions: number): void {
+  const idx = lazyPool.indexOf(entry);
+  if (idx !== -1) lazyPool.splice(idx, 1);
+  lazyPool.push(entry);
+  while (lazyPool.length > maxLiveSessions) {
+    const oldest = lazyPool.shift();
+    if (oldest !== undefined && oldest !== entry) {
+      oldest.evict();
+    }
+  }
+}
+
+function removeFromLazyPool(entry: LazyPoolEntry): void {
+  const idx = lazyPool.indexOf(entry);
+  if (idx !== -1) lazyPool.splice(idx, 1);
+}
+
+interface QueuedPointerEvent {
+  readonly phase: 'down' | 'move' | 'up';
+  readonly pointerId: number;
+  readonly pointerType: 'mouse' | 'touch' | 'pen';
+  readonly pressure: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+function toQueuedPointer(
+  canvas: HTMLCanvasElement,
+  cssW: number,
+  cssH: number,
+  phase: 'down' | 'move' | 'up',
+  ev: PointerEvent,
+): QueuedPointerEvent {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = rect.width > 0 ? cssW / rect.width : 1;
+  const scaleY = rect.height > 0 ? cssH / rect.height : 1;
+  const pt = ev.pointerType;
+  return {
+    phase,
+    pointerId: ev.pointerId || 1,
+    pointerType: pt === 'touch' || pt === 'pen' ? pt : 'mouse',
+    pressure: ev.pressure,
+    x: (ev.clientX - rect.left) * scaleX,
+    y: (ev.clientY - rect.top) * scaleY,
+  };
+}
+
+/**
+ * Attaches an on-demand interactive ForgeAX Engine UI session to a specimen
+ * `<canvas>`. Static frames consume zero WASM memory; moving the pointer over
+ * the canvas pre-warms the live session so clicks/toggles respond immediately,
+ * and an LRU cap bounds concurrent live WASM instances per page.
+ */
+export function attachLazyLiveEngineSession(
+  opts: LiveEngineSessionOptions & { readonly maxLiveSessions?: number },
+): LazyLiveSessionHandle {
+  const { canvas, benchCase } = opts;
+  const maxLive = opts.maxLiveSessions ?? DEFAULT_MAX_LAZY_SESSIONS;
+
+  let disposed = false;
+  let activeSession: LiveEngineSession | null = null;
+  let mounting: Promise<void> | null = null;
+  const pendingEvents: QueuedPointerEvent[] = [];
+
+  const poolEntry: LazyPoolEntry = {
+    evict() {
+      if (activeSession !== null) {
+        activeSession.dispose();
+        activeSession = null;
+      }
+      if (!disposed) {
+        wireBootstrap();
+      }
+    },
+  };
+
+  const replayPending = (session: LiveEngineSession): void => {
+    if (pendingEvents.length === 0) return;
+    for (const queued of pendingEvents.splice(0)) {
+      session.ui.input.pointer(queued);
+    }
+    session.paintNow();
+  };
+
+  const ensureMounted = (): void => {
+    if (disposed || activeSession !== null || mounting !== null) return;
+    mounting = mountLiveEngineSession(opts)
+      .then((session) => {
+        mounting = null;
+        if (disposed) {
+          session.dispose();
+          return;
+        }
+        activeSession = session;
+        unwireBootstrap();
+        touchLazyPool(poolEntry, maxLive);
+        replayPending(session);
+      })
+      .catch(() => {
+        mounting = null;
+        pendingEvents.length = 0;
+      });
+  };
+
+  const onBootstrapEnter = (): void => {
+    ensureMounted();
+  };
+
+  const onBootstrapDown = (ev: PointerEvent): void => {
+    if (disposed || activeSession !== null) return;
+    canvas.focus({ preventScroll: true });
+    pendingEvents.push(toQueuedPointer(canvas, benchCase.width, benchCase.height, 'down', ev));
+    ensureMounted();
+  };
+
+  const onBootstrapUp = (ev: PointerEvent): void => {
+    if (disposed || activeSession !== null || pendingEvents.length === 0) return;
+    pendingEvents.push(toQueuedPointer(canvas, benchCase.width, benchCase.height, 'up', ev));
+  };
+
+  const wireBootstrap = (): void => {
+    canvas.addEventListener('pointerenter', onBootstrapEnter);
+    canvas.addEventListener('pointerdown', onBootstrapDown);
+    canvas.addEventListener('pointerup', onBootstrapUp);
+  };
+
+  const unwireBootstrap = (): void => {
+    canvas.removeEventListener('pointerenter', onBootstrapEnter);
+    canvas.removeEventListener('pointerdown', onBootstrapDown);
+    canvas.removeEventListener('pointerup', onBootstrapUp);
+  };
+
+  wireBootstrap();
+
+  return {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      unwireBootstrap();
+      pendingEvents.length = 0;
+      removeFromLazyPool(poolEntry);
+      if (activeSession !== null) {
+        activeSession.dispose();
+        activeSession = null;
+      }
+    },
+  };
 }

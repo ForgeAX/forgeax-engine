@@ -46,7 +46,7 @@ a[href] {
 }
 
 /* https://html.spec.whatwg.org/#bidi-rendering */
-input[type=tel]:dir(ltr) {
+input[type="tel" i]:dir(ltr) {
     direction: ltr;
 }
 
@@ -83,14 +83,14 @@ input[type="radio" i] {
     background: transparent;
 }
 
-input[type="checkbox"] {
+input[type="checkbox" i] {
     box-sizing: border-box;
     margin: 3px 3px 3px 4px;
     padding: 0;
     border: 0;
 }
 
-input[type="radio"] {
+input[type="radio" i] {
     box-sizing: border-box;
     border-radius: 14px;
     border: none;
@@ -103,6 +103,13 @@ textarea {
     border: 1px solid #999;
     padding: 2px;
     background-color: white;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+}
+
+textarea[wrap="off" i] {
+    white-space: pre;
+    overflow-x: auto;
 }
 
 input {
@@ -115,14 +122,13 @@ select,
 button {
     font-family: system-ui, sans-serif;
     font-size: 13.333333px;
-}
-
-textarea {
-    font-size: 13.333333px;
+    line-height: normal;
 }
 
 textarea {
     font-family: monospace;
+    font-size: 13.333333px;
+    line-height: normal;
 }
 
 :focus-visible {
@@ -135,8 +141,6 @@ input[type="number" i] {
 
 input[type="range" i] {
     appearance: auto;
-    width: 129px;
-    height: 16px;
     margin: 2px;
     padding: 0;
     border: 0;
@@ -144,9 +148,9 @@ input[type="range" i] {
 }
 
 button,
-input[type="submit"],
-input[type="reset"],
-input[type="button"] {
+input[type="submit" i],
+input[type="reset" i],
+input[type="button" i] {
     box-sizing: border-box;
     border: 2px solid light-dark(#999, #767676);
     border-radius: 2px;
@@ -194,16 +198,32 @@ select:disabled {
  * produce a scrolling mechanism. This matches the UA stylesheet mandated by
  * the HTML standard (https://html.spec.whatwg.org/#form-controls) and prevents
  * an over-long value label from contributing overflow to the page. */
-input[type="submit"],
-input[type="reset"],
-input[type="button"] {
+input[type="submit" i],
+input[type="reset" i],
+input[type="button" i] {
     overflow: clip !important;
 }
 
-input[type="file"] {
+input[type="file" i] {
     border: none;
     padding: 0;
     background-color: transparent;
+}
+
+meter {
+    display: inline-block;
+    box-sizing: border-box;
+    inline-size: 5em;
+    block-size: 1em;
+    vertical-align: -0.2em;
+}
+
+progress {
+    display: inline-block;
+    box-sizing: border-box;
+    inline-size: 10em;
+    block-size: 1em;
+    vertical-align: -0.2em;
 }
 
 /* https://html.spec.whatwg.org/#the-fieldset-and-legend-elements */
@@ -221,12 +241,40 @@ fieldset {
 
 legend {
     display: block;
+    inline-size: fit-content;
     padding-inline-start: 2px;
     padding-inline-end: 2px;
 }
 
+optgroup {
+    display: none;
+    font-weight: bold;
+    white-space: nowrap;
+}
+
+optgroup:disabled {
+    color: #808080;
+}
+
 option {
     display: none;
+    font-weight: normal;
+    white-space: nowrap;
+    padding: 0 2px 1px;
+    min-height: 1.2em;
+}
+
+optgroup > option {
+    padding-inline-start: 20px;
+}
+
+option:checked {
+    background-color: light-dark(#cecece, #545454);
+    color: light-dark(#101010, #ffffff);
+}
+
+option:disabled {
+    color: #808080;
 }
 
 picture {
@@ -429,7 +477,7 @@ h6 {
 
 listing {
     display: block;
-    font-family: -moz-fixed;
+    font-family: monospace;
     font-size: medium;
     white-space: pre;
     margin-block-start: 1em;
@@ -440,7 +488,7 @@ xmp,
 pre,
 plaintext {
     display: block;
-    font-family: -moz-fixed;
+    font-family: monospace;
     white-space: pre;
     margin-block-start: 1em;
     margin-block-end: 1em;
@@ -744,7 +792,7 @@ tt,
 code,
 kbd,
 samp {
-    font-family: -moz-fixed;
+    font-family: monospace;
 }
 
 u,
@@ -780,9 +828,10 @@ nobr {
     white-space: nowrap;
 }
 
+/* https://html.spec.whatwg.org/#phrasing-content-3 */
 mark {
-    background: Mark;
-    color: MarkText;
+    background: yellow;
+    color: black;
 }
 
 /* titles */
@@ -875,7 +924,7 @@ hr[size="1"] {
  * broken. But non-broken images/inputs will have a replaced box, and thus we
  * won't we don't generate the pseudo-element anyways. This prevents
  * unnecessary reframing when images become broken / non-broken. */
-input[type=image]::before,
+input[type="image" i]::before,
 img::before {
     content: -moz-alt-content !important;
     unicode-bidi: isolate;
@@ -909,6 +958,11 @@ spacer {
 
 canvas {
     user-select: none;
+}
+
+/* SVG 2 §14.3 / Blink svg.css / Gecko svg.css: non-root <svg> establishes a clipped viewport. */
+svg:not(:root) {
+    overflow: hidden;
 }
 
 iframe:focus,

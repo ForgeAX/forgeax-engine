@@ -5,6 +5,10 @@ import {
   SCENE_VELOCITY_SKINNED_WGSL,
   SCENE_VELOCITY_WRITER_WGSL,
 } from '@forgeax/engine-shader';
+import type {
+  KernelStandardCameraInput,
+  KernelStandardPipelineFrame,
+} from '@forgeax/engine-shader/kernel-srp';
 import { describe, expect, it } from 'vitest';
 import { FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi, KernelShaderProgramDesc } from '../contract.js';
@@ -38,7 +42,6 @@ import {
   temporalMaterialTextureMipBias,
   usesTsrCompute,
 } from '../pipeline/features/tsr-feature.js';
-import type { KernelStandardCameraInput, KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 interface RecordedBindingEntry {
   readonly slot: number;

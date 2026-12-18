@@ -3,23 +3,22 @@ import { applyPoint, invertRigid } from '../affine';
 import { extractFaces } from '../boolean';
 import { exportMesh } from '../finish';
 import { model } from '../model';
-import { recipes } from '../recipes';
 import { rig } from '../rig';
 import { sel } from '../selectors';
 
 it('part meshes export exactly like the whole session with the other faces removed', () => {
   const m = model();
-  const h = recipes.hinge({
-    length: 0.24,
-    leafWidth: 0.06,
-    thickness: 0.006,
-    pin: 0.012,
-    knuckles: 5,
-    holes: 2,
-    name: 'fh',
+  m.box({ size: [0.06, 0.24, 0.006], center: [0.038, 0, 0], label: 'fh-a', tag: 'fh' });
+  m.cylinder({
+    radiusTop: 0.006,
+    radiusBottom: 0.006,
+    height: 0.24,
+    radialSegments: 16,
+    label: 'fh-pin',
+    tag: 'fh',
   });
-  if (!h.ok) throw h.error;
-  m.append(h.value.model, { tag: 'fh' });
+  m.box({ size: [0.06, 0.24, 0.006], center: [-0.038, 0, 0], label: 'fh-b', tag: 'fh-b' });
+  m.tag(sel.tag('fh-b'), 'fh');
   m.box({ size: [0.2, 0.1, 0.1], center: [0.3, 0, 0], label: 'blk', material: 'paint' });
   m.uv.project({ mode: 'box', scale: 0.1 });
   const r = rig(m, {

@@ -598,9 +598,9 @@ and independently apply the variant offset. Verify every sampled height and the
 complete Pack output digest, then execute the complete Water coverage child.
 Do not round coordinates, coarsen the Terrain or raise the case deadline.
 
-Water's registered CPU Node projects derive unit and coverage Focus package-only
-preparation from the existing project roster. R4–R5 boat regressions belong to
-`@forgeax/water-r5-gpu-mesh-async-pontoons`, the sole combined boat application.
+Water's registered CPU Node projects (`@forgeax/water-mesh-demo` and
+`@forgeax/water-r8-integration-acceptance`) derive unit and coverage Focus
+package-only preparation from the existing project roster.
 Do not build an unused Engine
 shader fleet before that complete instrumented child; preserve the original
 preparation failure and keep runtime consumers' Engine prerequisite. Common
@@ -2228,10 +2228,6 @@ If that parser exceeds the complexity gate, separate conditional branch
 aggregation from scalar/matrix classification and rerun both policy tests and
 the complete function-complexity gate; keep its fail-closed assertions.
 
-For cookbook missing-export diagnostics, repair the independently owned Harness
-recipes and compile the full cookbook against the current Engine. Then update
-the explicit Preflight documentation pin through the [input contract](../../scripts/ci/README.md).
-
 For a Pack draft that retains a source-declaration error after repair, compare
 the source digest with the draft revision. Explicit reopen uses Pack's serialized
 source refresh and preserves edits; verify the native authoring recovery gate
@@ -3097,7 +3093,7 @@ Its upload must succeed before fanout. The shared `prepare-ci-inputs` Action
 verifies restored bytes before provisioning wgpu/Rapier for a genuine source miss.
 Keep native preparation off the successful restoration path. A filtered pnpm
 install still runs root lifecycle hooks unless `--ignore-scripts` is set; inspect
-Harness-clone postinstall costs before blaming Rust or the package cache.
+root postinstall hook costs before blaming Rust or the package cache.
 Distinguish action-download stalls from actual artifact transfer using the last
 executed producer log entry.
 If `Getting action download info` stalls before a composite starts, its unused
@@ -3394,38 +3390,38 @@ change. Localized ordinary README files remain permitted.
 | Symptom | Likely cause | Reference |
 |:--|:--|:--|
 | CPU profiling needed on a Linux/CI host without a GPU; `requestAdapter()` returns null or only a software adapter | No usable GPU; software WebGPU would spend the measured CPU on emulation. | [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) |
-| Textured demo shows a white square without texture or lighting gradient | Texture paramValues contain unresolved GUID strings instead of Handles. | White textures |
-| spawn-data-unknown-field or invisible/gray entities | Misspelled/stale data field, such as MeshRenderer.material instead of materials. | Spawn fields |
-| register MaterialAsset reports shader not registered | Stale shader identifier in pack.json. | Shader identifiers |
-| CI fails despite all assertions passing | Unhandled rejection during teardown sets exit 1. | Exit status |
-| Fresh worktree alone fails with ENOENT/unresolved package | Submodule initialization or build missing. | Worktree setup |
-| Texture disappears after warm HMR | vite-plugin-pack DDC loses sourcePath or writes to source tree. | Pack HMR |
-| Windows-only failures or CRLF diffs | Missing LF attributes or path-separator handling. | Windows |
-| Upside-down cubemap | Redundant V-flip in skybox.wgsl. | Skybox V-flip |
-| All CSM shadows fully lit despite valid matrices and running cascades | Negative viewZ compared to positive splitPlanes selects the near cascade; distant projections leave the tile and return 1.0. | CSM depth sign |
-| Meshes do not cast shadows although castShadow is enabled | Hand-authored materials omit ShadowCaster and never enter the shadow depth pass. | ShadowCaster |
-| Standard material black during cold startup or without IBL | Asynchronous Skylight cubemap is the only ambient source. | Ambient readiness |
-| Multi-mesh glTF nodes bind every mesh's materials | Bridge fails to filter by meshIndex. | glTF materials |
+| Textured demo shows a white square without texture or lighting gradient | Texture paramValues contain unresolved GUID strings instead of Handles. | [Material skill](../forgeax-engine-material/SKILL.md), [Assets Runtime](../../packages/assets-runtime/README.md) |
+| spawn-data-unknown-field or invisible/gray entities | Misspelled/stale data field, such as MeshRenderer.material instead of materials. | [Scene contract](../../packages/scene/README.md) |
+| register MaterialAsset reports shader not registered | Stale shader identifier in pack.json. | [Shader skill](../forgeax-engine-shader/SKILL.md), [Pack](../../packages/pack/README.md) |
+| CI fails despite all assertions passing | Unhandled rejection during teardown sets exit 1. | [CI operations](../../scripts/ci/README.md) |
+| Fresh worktree alone fails with ENOENT/unresolved package | Submodule initialization or build missing. | [Source setup](../../README.md#get-started), [CI operations](../../scripts/ci/README.md) |
+| Texture disappears after warm HMR | vite-plugin-pack DDC loses sourcePath or writes to source tree. | [vite-plugin-pack](../../packages/vite-plugin-pack/README.md) |
+| Windows-only failures or CRLF diffs | Missing LF attributes or path-separator handling. | [CI operations](../../scripts/ci/README.md) |
+| Upside-down cubemap | Redundant V-flip in skybox.wgsl. | [Render Pipeline skill](../forgeax-engine-render-pipeline/SKILL.md), [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) |
+| All CSM shadows fully lit despite valid matrices and running cascades | Negative viewZ compared to positive splitPlanes selects the near cascade; distant projections leave the tile and return 1.0. | [Render contract](../../packages/render/README.md), [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) |
+| Meshes do not cast shadows although castShadow is enabled | Hand-authored materials omit ShadowCaster and never enter the shadow depth pass. | [Material skill](../forgeax-engine-material/SKILL.md), [Render contract](../../packages/render/README.md) |
+| Standard material black during cold startup or without IBL | Asynchronous Skylight cubemap is the only ambient source. | [Material skill](../forgeax-engine-material/SKILL.md), [Render contract](../../packages/render/README.md) |
+| Multi-mesh glTF nodes bind every mesh's materials | Bridge fails to filter by meshIndex. | [Import contract](../../packages/import/README.md), [Assets skill](../forgeax-engine-assets/SKILL.md) |
 | One mesh missing while the rest of the frame renders; onError `rhi-descriptor-invalid` names a missing `@location(N)` | The material's vertex stage reads an attribute the mesh layout lacks; the renderer skips that draw instead of creating an invalid pipeline. Author the attribute (MeshBuilder completes normal/uv/tangent for triangle lists) or use a material that does not read it. | `packages/render/src/vertex-input-guard.ts` |
-| pbr-skin pipeline fails with missing binding/vertex slot 5 | Skin shader reuses standard PBR layout; JOINTS_0/WEIGHTS_0 are not uploaded. | Skin pipeline |
-| Browser skin black but Dawn passes; VBO 768 instead of 1152 bytes | Break in parser, bridge, mesh-loader, render-data, pipeline context, or extraction. | Attribute chain |
-| hello-skin dev Fox black with asset-not-imported while smoke passes | Missing build/submodule or sibling using the port. | Fox dev loading |
-| Skin remains in bind pose while clip/world matrices advance | Palette allocator/dynamic-offset/extract wiring, MAX_JOINTS overflow, or async instantiation before SkinAsset registration. Skin.joints.length=0 and JointCountMismatchError identify the latter; e5e68b35 added SceneAsset.skinGuids and fail-fast skin-asset-unresolved. | Static skin |
-| Distorted/flipped FBX skin animation in historical SDK implementation | Removed binding.cc misread Euler degrees as quaternions and sampled one axis; ufbx bridge.c uses ufbx_evaluate_transform. | Historical FBX deformation |
-| FBX parity snapshot fails | bridge.c drift in axis conversion, material classification, node filtering, or animation extraction. | FBX parity |
-| FBX WASM ENOENT | Contributor checkout lacks generated pkg payloads. | FBX WASM |
-| FBX WASM initializes in browser but fails in Node | ENVIRONMENT flags or Node version mismatch. | Node WASM |
-| SkinPaletteOverflowError needs=16384 cap=16320 at first frame | MAX_JOINTS=256 exceeds the pbr-skin group-2 binding-1 capacity established by PR #361. | Palette overflow |
-| Edge adapter-unavailable and black output | Browser settings disable hardware GL. | Edge configuration |
-| Startup/release reports only WebGPU, adapter-unavailable, or object Object | Flattened diagnostics or only one backend channel observed; insufficient to declare the machine unsupported. | Capability diagnosis |
-| WebGL2 fallback validation panic: storage/uniform mismatch or VIEW_FORMATS | Missing capability gates in variant keys, graph viewFormats, or texture reinterpretation. | Fallback gates |
-| WebKit reports mesh SSBO ceiling 0 B and black scene | Downlevel defaults report maxStorageBufferBindingSize=0, incorrectly consumed as a real ceiling. | SSBO ceiling |
-| WebKit black/GPU loss after submit without onError | wgpu error-sink failures never reach JS. | Submit errors |
-| WebKit probe panics Surface does not exist while hello-triangle works | Probe main returns after a finite loop without retaining Renderer; GC finalizes the WASM Surface. | Probe lifetime |
+| pbr-skin pipeline fails with missing binding/vertex slot 5 | Skin shader reuses standard PBR layout; JOINTS_0/WEIGHTS_0 are not uploaded. | [Skinning contract](../../packages/geometry/src/skinning/README.md), [Shader skill](../forgeax-engine-shader/SKILL.md) |
+| Browser skin black but Dawn passes; VBO 768 instead of 1152 bytes | Break in parser, bridge, mesh-loader, render-data, pipeline context, or extraction. | [Skinning contract](../../packages/geometry/src/skinning/README.md), [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) |
+| hello-skin dev Fox black with asset-not-imported while smoke passes | Missing build/submodule or sibling using the port. | [Assets skill](../forgeax-engine-assets/SKILL.md), [Source setup](../../README.md#get-started) |
+| Skin remains in bind pose while clip/world matrices advance | Palette allocator/dynamic-offset/extract wiring, MAX_JOINTS overflow, or async instantiation before SkinAsset registration. Skin.joints.length=0 and JointCountMismatchError identify the latter; SceneAsset.skinGuids and fail-fast skin-asset-unresolved guard registration order. | [Skinning contract](../../packages/geometry/src/skinning/README.md), [Skin palettes](../../packages/render/README.md#skin-palettes) |
+| Distorted/flipped FBX skin animation in historical SDK implementation | Removed binding.cc misread Euler degrees as quaternions and sampled one axis; ufbx bridge.c uses ufbx_evaluate_transform. | [FBX package](../../packages/fbx/README.md) |
+| FBX parity snapshot fails | bridge.c drift in axis conversion, material classification, node filtering, or animation extraction. | [FBX package](../../packages/fbx/README.md) |
+| FBX WASM ENOENT | Contributor checkout lacks generated pkg payloads. | [FBX package](../../packages/fbx/README.md) |
+| FBX WASM initializes in browser but fails in Node | ENVIRONMENT flags or Node version mismatch. | [FBX package](../../packages/fbx/README.md) |
+| SkinPaletteOverflowError needs=16384 cap=16320 at first frame | MAX_JOINTS=256 exceeds the pbr-skin group-2 binding-1 capacity. | [Skin palettes](../../packages/render/README.md#skin-palettes) |
+| Edge adapter-unavailable and black output | Browser settings disable hardware GL. | [Runtime contract](../../packages/runtime/README.md), [App skill](../forgeax-engine-app/SKILL.md) |
+| Startup/release reports only WebGPU, adapter-unavailable, or object Object | Flattened diagnostics or only one backend channel observed; insufficient to declare the machine unsupported. | [Runtime contract](../../packages/runtime/README.md), [DevKit startup diagnostics](../../packages/devkit/README.md#startup-diagnostics) |
+| WebGL2 fallback validation panic: storage/uniform mismatch or VIEW_FORMATS | Missing capability gates in variant keys, graph viewFormats, or texture reinterpretation. | [Render WASM](../../packages/render-wasm/README.md), [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) |
+| WebKit reports mesh SSBO ceiling 0 B and black scene | Downlevel defaults report maxStorageBufferBindingSize=0, incorrectly consumed as a real ceiling. | [Render WASM](../../packages/render-wasm/README.md), [Render Kernel](../../packages/render-kernel/README.md) |
+| WebKit black/GPU loss after submit without onError | wgpu error-sink failures never reach JS. | [Render WASM](../../packages/render-wasm/README.md), [Runtime contract](../../packages/runtime/README.md) |
+| WebKit probe panics Surface does not exist while hello-triangle works | Probe main returns after a finite loop without retaining Renderer; GC finalizes the WASM Surface. | [Render WASM](../../packages/render-wasm/README.md), [Runtime contract](../../packages/runtime/README.md) |
 | CI job, cache or skip behavior differs from old troubleshooting notes | Workflow layout has changed; verify the failing commit before applying historical advice | [CI operating guide](../../scripts/ci/README.md) |
-| GPU buffer/texture/cubemap counts grow throughout long sessions | Missing symmetric release in store eviction, instance buffers, transient resize, or handle-keyed WeakMaps. | Resource growth |
+| GPU buffer/texture/cubemap counts grow throughout long sessions | Missing symmetric release in store eviction, instance buffers, transient resize, or handle-keyed WeakMaps. | [Performance skill](../forgeax-engine-performance/SKILL.md#numeric-allocation-ownership), [Render WASM](../../packages/render-wasm/README.md) |
 
-Open the relevant linked recipe; verify its hypothesis against the current
+Open the owning contract or skill; verify the hypothesis against the current
 failing frame or process. Package contracts remain the design authority.
 
 For a PR SDK seed timeout, separate checkout fetch time from assembly and consumer

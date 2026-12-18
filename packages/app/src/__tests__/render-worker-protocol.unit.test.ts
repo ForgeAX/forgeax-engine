@@ -11,7 +11,7 @@ import {
 } from '@forgeax/engine-render';
 import { tapeArtifact } from '@forgeax/engine-rhi-debug';
 import { ok } from '@forgeax/engine-types';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { resolveEngineStartup } from '../configuration';
 import type { RenderWorkerInput } from '../execution/render-worker-protocol';
 
@@ -66,21 +66,28 @@ function mockConstructedRenderHost() {
     },
   };
 }
-vi.mock('@forgeax/engine-runtime', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@forgeax/engine-runtime')>()),
-  createKernelCompatRenderer: (...args: unknown[]) => {
-    mocks.construct(...args);
-    if (mocks.admittedBackend !== undefined) {
-      mocks.inspect.mockReturnValue({
-        state: 'alive',
-        frame: { frameId: 0, deviceGeneration: 7 },
-        capabilities: { backendKind: mocks.admittedBackend, storageBuffer: true },
-        limits: { maxSampledTexturesPerShaderStage: 32 },
-      });
-    }
-    return Promise.resolve(mockConstructedRenderHost());
-  },
-}));
+let actualEngineRuntime: Promise<typeof import('@forgeax/engine-runtime')> | undefined;
+vi.mock('@forgeax/engine-runtime', async (importOriginal) => {
+  if (actualEngineRuntime === undefined) {
+    actualEngineRuntime = importOriginal<typeof import('@forgeax/engine-runtime')>();
+  }
+  const actual = await actualEngineRuntime;
+  return {
+    ...actual,
+    createKernelCompatRenderer: (...args: unknown[]) => {
+      mocks.construct(...args);
+      if (mocks.admittedBackend !== undefined) {
+        mocks.inspect.mockReturnValue({
+          state: 'alive',
+          frame: { frameId: 0, deviceGeneration: 7 },
+          capabilities: { backendKind: mocks.admittedBackend, storageBuffer: true },
+          limits: { maxSampledTexturesPerShaderStage: 32 },
+        });
+      }
+      return Promise.resolve(mockConstructedRenderHost());
+    },
+  };
+});
 vi.mock('../internal/worker-renderer-recorder', () => ({
   // The recorder of the kernel's device: its frame boundary arrives from the device observer.
   // The Worker hands the recorder its submitted-frame callback; the tests fire it by hand.
@@ -96,6 +103,11 @@ vi.mock('../execution/render-worker-task-turn', () => ({
   yieldRenderWorkerTaskTurn: () => mocks.turn(),
   createRenderWorkerTaskTurns: () => ({ yield: () => mocks.turn(), dispose: () => undefined }),
 }));
+vi.setConfig({ testTimeout: 15_000 });
+beforeAll(async () => {
+  await import('@forgeax/engine-runtime');
+  await import('../execution/render-worker-runtime');
+}, 30_000);
 afterEach(() => vi.unstubAllGlobals());
 beforeEach(() => {
   vi.resetModules();
@@ -183,7 +195,7 @@ it.each([
       profile: { ...plan.rendering.profile, renderPath: 'forward' as const },
     },
   };
-  const { post } = await start({ startup });
+  const { post, receive } = await start({ startup });
   const startupMessages = post.mock.calls
     .map(([message]) => message)
     .filter(({ kind }) => kind === 'device-admitted' || kind === 'ready');
@@ -198,6 +210,8 @@ it.each([
       expect.objectContaining({ kind: 'ready' }),
     ]);
   else expect(startupMessages).toEqual([expect.objectContaining({ kind: 'ready' })]);
+  receive({ data: { kind: 'dispose' } });
+  await vi.waitFor(() => expect(post).toHaveBeenCalledWith({ kind: 'disposed' }));
 });
 
 /** A hand-built empty protocol record; the Renderer is mocked, so no column is decoded. */

@@ -1,3 +1,5 @@
+import { createBoxGeometry, deriveVertexLayoutProjection } from '@forgeax/engine-geometry';
+import type { MeshAsset } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { AssetRegistry } from '../asset-registry';
 import { runtimeAssets } from '../internal';
@@ -101,5 +103,74 @@ it('keeps range evidence when pin admission fails and later retries after more w
   next.dispose();
   first.dispose();
   expect(records.inspect().snapshots).toBe(0);
+  assets.dispose();
+});
+
+it('tracks coalesced and disjoint mesh ranges per pinned version and drops superseded ranges on replace', () => {
+  const assets = new AssetRegistry();
+  const records = runtimeAssets(assets);
+  const mesh = createBoxGeometry(2, 2, 2).unwrap();
+  const stride = deriveVertexLayoutProjection(mesh.attributes).arrayStride;
+  const handle = assets.createOwned(mesh).unwrap();
+
+  const first = records.pin<MeshAsset>(handle).unwrap();
+  assets
+    .writeRange(handle, { attribute: 'position', first: 0, values: Float32Array.of(2, 0, 0) })
+    .unwrap();
+  assets
+    .writeRange(handle, { attribute: 'position', first: 1, values: Float32Array.of(3, 0, 0) })
+    .unwrap();
+  assets
+    .writeRange(handle, { attribute: 'position', first: 8, values: Float32Array.of(4, 0, 0) })
+    .unwrap();
+  assets
+    .writeRange(handle, { attribute: 'normal', first: 8, values: Float32Array.of(0, 1, 0) })
+    .unwrap();
+
+  const second = records.pin<MeshAsset>(handle).unwrap();
+  expect(second.delta).toMatchObject({
+    from: first.revision,
+    fields: ['aabb'],
+    ranges: [
+      {
+        path: ['vertices'],
+        byteOffset: 0,
+        byteLength: stride + 12,
+        rowBytes: 12,
+        byteStride: stride,
+      },
+      {
+        path: ['vertices'],
+        byteOffset: 8 * stride,
+        byteLength: 12,
+        rowBytes: 12,
+        byteStride: stride,
+      },
+      {
+        path: ['vertices'],
+        byteOffset: 8 * stride + 12,
+        byteLength: 12,
+        rowBytes: 12,
+        byteStride: stride,
+      },
+    ],
+  });
+
+  // Independent readers retain their exact versions until disposed.
+  expect(first.value.aabb?.[3]).toBe(1);
+  expect(second.value.aabb?.[3]).toBe(4);
+
+  // Full replacement clears superseded vertex ranges and reports full field replacement.
+  assets.replace(handle, createBoxGeometry(6, 6, 6).unwrap()).unwrap();
+  const third = records.pin<MeshAsset>(handle).unwrap();
+  expect(third.delta?.from).toBe(second.revision);
+  expect(third.delta?.fields).toContain('vertices');
+  expect(third.delta?.ranges).toEqual([]);
+
+  first.dispose();
+  second.dispose();
+  third.dispose();
+  expect(records.inspect().snapshots).toBe(0);
+  expect(records.inspect().snapshotBytes).toBe(0);
   assets.dispose();
 });

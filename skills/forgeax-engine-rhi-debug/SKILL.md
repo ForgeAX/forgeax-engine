@@ -224,6 +224,12 @@ Each `works[].bindings` row carries its static `bufferOffset` and the
 effective offset of a buffer binding is `(bufferOffset ?? 0) + (dynamicOffset ?? 0)`;
 use it to prove which uniform slot a draw read, such as a per-composition View copy.
 `bindingReadRequest(work, group, binding)` applies that rule and returns a read request.
+When reading multiple resources at the same `workIndex`—especially paired GPU
+`atomicAdd`-indexed buffers (e.g., an allocation counter/indirection table alongside its
+payload buffer)—pass all `bindingReadRequest(work, group, binding)` items together to
+`session.readAtWorks(requests)` instead of separate `readResourceAtWork` calls so they
+share one consistent replay execution rather than observing non-deterministic cross-run
+atomic ordering.
 
 Multisampled passes: read the 1x targets named by
 `works[i].attachments.colorResolveViewHandleIds` (attachment order, `null` when
@@ -235,10 +241,9 @@ after the composite, separates an accumulation fault from a composite fault.
 
 ## Protocol and lifecycle rules
 
-- Accept only `RHITAPE` with `formatVersion: 7`.
-- Validate canonical JSON, digest, typed arrays, handles, blobs, cardinality,
+- Accept only current `RHITAPE` binary containers (15-byte preamble: `RHITAPE` + `jsonLen` + `payloadLen`; no protocol versioning or backwards-compatibility shims).
+- Validate canonical JSON, digest, typed arrays, handles, blobs, seed tags (`'omitted' | 'written'`), cardinality,
   and create/dispose history before replay.
-- Reject versions 2 through 6 explicitly.
 - Use the same `workIndex` for EventBrowser, PipelineState, TextureViewer,
   ResourceInspector, and DevKit inspect.
 - Let `ResourceTable` validate generations and own disposal.
@@ -264,7 +269,6 @@ message text to decide control flow.
 | `capture-unavailable` | Enable the recorder on the real live host and invoke its `rhiCapture` root; retain startup errors if no frame can run. |
 | `capture-snapshot-failed` / `capture-timeout` | Preserve the original cause and `detail.progress`; distinguish queue drain from the named resource readback before choosing a repair owner. |
 | `tape-invalid` | Preserve the original bytes and capture again if the source is stale. |
-| `tape-version-unsupported` | Use a producer that emits v7; older formats are not compatibility inputs. |
 | `replay-capability-mismatch` | Create a fresh backend with the recorded capabilities or record again; a tape with BLAS/TLAS needs a replay device whose `caps.rayQuery.supported` is true. |
 | `replay-position-invalid` | Select a `workIndex` from the current `FrameModel`. |
 | `readback-unsupported` | Keep structural evidence and report the missing backend format capability; try the `outputs` field before concluding a work has nothing readable. |
